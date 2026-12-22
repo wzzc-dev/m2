@@ -15,6 +15,8 @@ priv enum ResTy {
   ResInt16
   /// Unsigned 16-bit integer (core `UInt16`).
   ResUInt16
+  /// 8-bit unsigned integer (core `Byte`).
+  ResByte
   /// 32-bit floating point (core `Float`).
   ResFloat
   /// 64-bit floating point (core `Double`).
@@ -28,6 +30,9 @@ priv enum ResTy {
   /// array plus start/length (see `lower_view_drop`).
   ResArrayView(ResTy)
   ResString
+  /// Owned byte sequence (core `Bytes`); a counted heap object of
+  /// `Byte` elements, distinct from `Array[Byte]`.
+  ResBytes
   ResFn(Array[ResTy], ResTy)
   /// A `struct` heap object (named type, see `object-model-design.md`).
   ResStruct(String)
@@ -114,6 +119,22 @@ priv enum TeKind {
   /// `xs[start:end]` — read-only `ArrayView[T]`; start/end are
   /// `None` for the defaults 0 / length.
   TEArrayView(TypedExpr, TypedExpr?, TypedExpr?)
+  /// Byte literal (`b'...'`).
+  TEByteLit(Int32)
+  /// Bytes literal (`b"..."`).
+  TEBytesLit(Array[Int32])
+  /// `Byte(x)` / `x.to_byte()` — `Int`/`Byte` -> `Byte`.
+  TEByteConv(TypedExpr)
+  /// `Bytes::make(len, init)`.
+  TEBytesMake(TypedExpr, TypedExpr)
+  /// `Bytes::from_array(xs)` — `Array[Byte]` -> `Bytes`.
+  TEBytesFromArray(TypedExpr)
+  /// `s.to_bytes()` — `String` -> `Bytes` (UTF-16LE).
+  TEStringToBytes(TypedExpr)
+  /// `bs.to_array()` — `Bytes` -> `Array[Byte]`.
+  TEBytesToArray(TypedExpr)
+  /// `bs + other` — `Bytes` concatenation.
+  TEBytesAdd(TypedExpr, TypedExpr)
   /// `s.contains(sub)` — result Bool.
   TEStringContains(TypedExpr, TypedExpr)
   /// `s.substring(start, end?)` — UTF-16 code units; result String.
@@ -194,6 +215,7 @@ fn ty_name(ty : Ty) -> String {
     TyUInt64 => "UInt64"
     TyInt16 => "Int16"
     TyUInt16 => "UInt16"
+    TyByte => "Byte"
     TyFloat => "Float"
     TyDouble => "Double"
     TyBool => "Bool"
@@ -201,6 +223,7 @@ fn ty_name(ty : Ty) -> String {
     TyArray(elem) => "Array[\{ty_name(elem)}]"
     TyArrayView(elem) => "ArrayView[\{ty_name(elem)}]"
     TyString => "String"
+    TyBytes => "Bytes"
     TyVar(name) => name
     TyStruct(name) => name
     TyEnum(name) => name
@@ -231,6 +254,7 @@ fn res_name(ty : ResTy) -> String {
     ResUInt64 => "UInt64"
     ResInt16 => "Int16"
     ResUInt16 => "UInt16"
+    ResByte => "Byte"
     ResFloat => "Float"
     ResDouble => "Double"
     ResBool => "Bool"
@@ -239,6 +263,7 @@ fn res_name(ty : ResTy) -> String {
     ResArray(elem) => "Array[\{res_name(elem)}]"
     ResArrayView(elem) => "ArrayView[\{res_name(elem)}]"
     ResString => "String"
+    ResBytes => "Bytes"
     ResStruct(name) => name
     ResEnum(name) => name
     ResFn(params, ret) => {
@@ -260,6 +285,7 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
     TyUInt64 => ResUInt64
     TyInt16 => ResInt16
     TyUInt16 => ResUInt16
+    TyByte => ResByte
     TyFloat => ResFloat
     TyDouble => ResDouble
     TyBool => ResBool
@@ -267,6 +293,7 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
     TyArray(elem) => ResArray(ty_to_res(elem))
     TyArrayView(elem) => ResArrayView(ty_to_res(elem))
     TyString => ResString
+    TyBytes => ResBytes
     TyStruct(name) => ResStruct(name)
     TyEnum(name) => ResEnum(name)
     TyNamed(name) =>
@@ -300,6 +327,7 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
     ResUInt64 => TyUInt64
     ResInt16 => TyInt16
     ResUInt16 => TyUInt16
+    ResByte => TyByte
     ResFloat => TyFloat
     ResDouble => TyDouble
     ResBool => TyBool
@@ -307,6 +335,7 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
     ResArray(elem) => TyArray(res_to_ty(elem))
     ResArrayView(elem) => TyArrayView(res_to_ty(elem))
     ResString => TyString
+    ResBytes => TyBytes
     ResStruct(name) => TyStruct(name)
     ResEnum(name) => TyEnum(name)
     ResFn(params, ret) => {
@@ -356,6 +385,11 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
         ResUInt16 => true
         _ => false
       }
+    ResByte =>
+      match b {
+        ResByte => true
+        _ => false
+      }
     ResFloat =>
       match b {
         ResFloat => true
@@ -394,6 +428,11 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
     ResString =>
       match b {
         ResString => true
+        _ => false
+      }
+    ResBytes =>
+      match b {
+        ResBytes => true
         _ => false
       }
     ResStruct(name) =>
@@ -458,6 +497,11 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
         TyUInt16 => true
         _ => false
       }
+    TyByte =>
+      match b {
+        TyByte => true
+        _ => false
+      }
     TyFloat =>
       match b {
         TyFloat => true
@@ -491,6 +535,11 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
     TyString =>
       match b {
         TyString => true
+        _ => false
+      }
+    TyBytes =>
+      match b {
+        TyBytes => true
         _ => false
       }
     TyStruct(name) =>
@@ -1564,6 +1613,7 @@ fn mk(kind : TeKind, ty : ResTy) -> TypedExpr {
 fn is_counted_ty(ty : ResTy) -> Bool {
   match ty {
     ResString
+    | ResBytes
     | ResArray(_)
     | ResArrayView(_)
     | ResStruct(_)
@@ -1583,7 +1633,8 @@ fn require_int(actual : ResTy, op : String) -> Unit raise FrontendError {
 /// `UInt`, `UInt64`, `Int16`, `UInt16`).
 fn is_integer_ty(ty : ResTy) -> Bool {
   match ty {
-    ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 => true
+    ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 | ResByte =>
+      true
     _ => false
   }
 }
@@ -1595,6 +1646,7 @@ fn int_width(ty : ResTy) -> Int32 {
     ResInt | ResUInt => 32
     ResInt64 | ResUInt64 => 64
     ResInt16 | ResUInt16 => 16
+    ResByte => 8
     _ => 0
   }
 }
@@ -1663,6 +1715,17 @@ fn trunc16_literal(value : Int32, expected : ResTy?) -> Int32? {
   match expected {
     Some(ResInt16) => Some(Int16::from_int(value).to_int())
     Some(ResUInt16) => Some(value.to_uint16().to_int())
+    _ => None
+  }
+}
+
+///|
+/// Truncate a plain `Int` literal value to `Byte` (low 8 bits),
+/// mirroring core's `Int32::to_byte`. Returns `None` when `expected`
+/// is not `Byte`.
+fn trunc8_literal(value : Int32, expected : ResTy?) -> Int32? {
+  match expected {
+    Some(ResByte) => Some(value & 0xFF)
     _ => None
   }
 }
@@ -1997,8 +2060,9 @@ fn check_expr_mut(
   match expr {
     SIntLit(value) =>
       // A plain literal in an `Int16`/`UInt16` context truncates to
-      // 16 bits (core `Int16::from_int` / `UInt16` from-Int); every
-      // other context keeps the plain `Int` typing.
+      // 16 bits (core `Int16::from_int` / `UInt16` from-Int) and in a
+      // `Byte` context to 8 bits (core `Int32::to_byte`); every other
+      // context keeps the plain `Int` typing.
       match trunc16_literal(value, expected) {
         Some(truncated) =>
           mk(
@@ -2008,7 +2072,11 @@ fn check_expr_mut(
               _ => ResUInt16
             },
           )
-        None => mk(TEIntLit(value), ResInt)
+        None =>
+          match trunc8_literal(value, expected) {
+            Some(truncated) => mk(TEByteLit(truncated), ResByte)
+            None => mk(TEIntLit(value), ResInt)
+          }
       }
     SInt64Lit(value) => mk(TEInt64Lit(value), ResInt64)
     SUIntLit(value) => mk(TEUIntLit(value), ResUInt)
@@ -2022,6 +2090,8 @@ fn check_expr_mut(
         Some(ResFloat) => mk(TEFloatLit(Float::from_double(value)), ResFloat)
         _ => mk(TEDoubleLit(value), ResDouble)
       }
+    SByteLit(value) => mk(TEByteLit(value), ResByte)
+    SBytesLit(bytes) => mk(TEBytesLit(bytes), ResBytes)
     SBoolLit(value) => mk(TEBoolLit(value), ResBool)
     SUnitLit => mk(TEUnitLit, ResUnit)
     SVar(name) =>
@@ -2290,6 +2360,11 @@ fn check_expr_mut(
               expect_strict(rhs_typed.ty, TyString, "right operand of '+'")
               mk(TEBin(op, lhs_typed, rhs_typed), ResString)
             }
+            ResBytes => {
+              // `Bytes + Bytes` concatenates (core `Bytes::add`).
+              expect_strict(rhs_typed.ty, TyBytes, "right operand of '+'")
+              mk(TEBytesAdd(lhs_typed, rhs_typed), ResBytes)
+            }
             ResFloat | ResDouble => {
               require_same_float(lhs_typed.ty, rhs_typed.ty, op)
               mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
@@ -2520,6 +2595,7 @@ fn check_expr_mut(
         | ResUInt64
         | ResInt16
         | ResUInt16
+        | ResByte
         | ResFloat
         | ResDouble
         | ResBool
@@ -2567,18 +2643,30 @@ fn check_expr_mut(
       )
       let elem_ty = match array_typed.ty {
         ResArray(elem) | ResArrayView(elem) => elem
+        // `Bytes[i]` (core `Bytes::at`) yields a `Byte`; the lowering
+        // reads the same `i8` payload as an array element.
+        ResBytes => ResByte
         ResNever =>
           raise FrontendError("indexing target: expression never returns")
         other =>
           raise FrontendError(
-            "indexing target: expected an Array or ArrayView type, found \{res_name(other)}",
+            "indexing target: expected an Array, ArrayView or Bytes type, found \{res_name(other)}",
           )
       }
       let index_typed = check_expr_mut(
         index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected,
       )
-      require_int(index_typed.ty, "array index")
+      // A `Byte` index is accepted as its `i32` container value (core
+      // `Bytes::at` takes an `Int`; a Byte's container already holds
+      // the 0..255 index).
+      match index_typed.ty {
+        ResInt | ResByte => ()
+        _ =>
+          raise FrontendError(
+            "operand of 'array index': expected Int, found \{res_name(index_typed.ty)}",
+          )
+      }
       mk(TEIndexGet(array_typed, index_typed), elem_ty)
     }
     SIndexSet(array, index, value, aug_op) => {
@@ -2674,10 +2762,11 @@ fn check_expr_mut(
         resume_ty, ctx, expected,
       )
       match typed.ty {
-        ResArray(_) | ResArrayView(_) | ResString => mk(TELength(typed), ResInt)
+        ResArray(_) | ResArrayView(_) | ResString | ResBytes =>
+          mk(TELength(typed), ResInt)
         _ =>
           raise FrontendError(
-            "'.length()' is only supported on Array, ArrayView and String in the subset, found \{res_name(typed.ty)}",
+            "'.length()' is only supported on Array, ArrayView, String and Bytes in the subset, found \{res_name(typed.ty)}",
           )
       }
     }
@@ -2781,6 +2870,110 @@ fn check_expr_mut(
           )
       }
     }
+    SByteConv(argument) => {
+      // `Byte(x)` is core's identity constructor for `Byte`; for any
+      // other argument the subset reads it as `Int32::to_byte`
+      // (low 8 bits). Only `Int` and `Byte` arguments are accepted.
+      let typed = check_expr_mut(
+        argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match typed.ty {
+        ResInt | ResByte => mk(TEByteConv(typed), ResByte)
+        _ =>
+          raise FrontendError(
+            "'Byte(...)' / '.to_byte()' only supports Int or Byte arguments in the subset, found \{res_name(typed.ty)}",
+          )
+      }
+    }
+    SBytesMake(len, init) => {
+      let len_typed = check_expr_mut(
+        len,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+      )
+      require_int(len_typed.ty, "'Bytes::make' length")
+      let init_typed = check_expr_mut(
+        init,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(ResByte),
+      )
+      match init_typed.ty {
+        ResByte => ()
+        _ =>
+          raise FrontendError(
+            "'Bytes::make' initial value must be a Byte, found \{res_name(init_typed.ty)}",
+          )
+      }
+      mk(TEBytesMake(len_typed, init_typed), ResBytes)
+    }
+    SBytesFromArray(argument) => {
+      let typed = check_expr_mut(
+        argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match typed.ty {
+        ResArray(ResByte) => mk(TEBytesFromArray(typed), ResBytes)
+        ResNever =>
+          raise FrontendError(
+            "'Bytes::from_array' argument: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'Bytes::from_array' requires an Array[Byte] in the subset, found \{res_name(other)}",
+          )
+      }
+    }
+    SStringToBytes(target) => {
+      let typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match typed.ty {
+        ResString => mk(TEStringToBytes(typed), ResBytes)
+        ResNever =>
+          raise FrontendError("'.to_bytes()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.to_bytes()' is only supported on String in the subset, found \{res_name(other)}",
+          )
+      }
+    }
+    SBytesToArray(target) => {
+      let typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match typed.ty {
+        ResBytes => mk(TEBytesToArray(typed), ResArray(ResByte))
+        ResNever =>
+          raise FrontendError("'.to_array()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.to_array()' is only supported on Bytes in the subset, found \{res_name(other)}",
+          )
+      }
+    }
     SToString(target) => {
       let typed = check_expr_mut(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -2793,6 +2986,7 @@ fn check_expr_mut(
         | ResUInt64
         | ResInt16
         | ResUInt16
+        | ResByte
         | ResFloat
         | ResDouble
         | ResBool
@@ -2815,6 +3009,7 @@ fn check_expr_mut(
         | ResUInt64
         | ResInt16
         | ResUInt16
+        | ResByte
         | ResFloat
         | ResDouble
         | ResBool
@@ -2897,18 +3092,26 @@ fn check_expr_mut(
       )
       let elem_ty = match target_typed.ty {
         ResArray(elem) | ResArrayView(elem) => elem
+        // `Bytes::get` yields `Option[Byte]`, same as `Array[Byte]::get`.
+        ResBytes => ResByte
         ResNever =>
           raise FrontendError("'.get()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.get()' target: expected an Array or ArrayView type, found \{res_name(other)}",
+            "'.get()' target: expected an Array, ArrayView or Bytes type, found \{res_name(other)}",
           )
       }
       let index_typed = check_expr_mut(
         index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected,
       )
-      require_int(index_typed.ty, "'.get()' index")
+      match index_typed.ty {
+        ResInt | ResByte => ()
+        _ =>
+          raise FrontendError(
+            "operand of '.get()' index: expected Int, found \{res_name(index_typed.ty)}",
+          )
+      }
       let instance_name = instance_key("Option", [res_to_ty(elem_ty)])
       ensure_instance("Option", false, [res_to_ty(elem_ty)], ctx)
       mk(TEGet(target_typed, index_typed), ResEnum(instance_name))
@@ -3213,6 +3416,7 @@ fn check_expr_mut(
         ResUInt64 => TyUInt64
         ResInt16 => TyInt16
         ResUInt16 => TyUInt16
+        ResByte => TyByte
         ResBool => TyBool
         ResFloat =>
           raise FrontendError(
@@ -3242,6 +3446,10 @@ fn check_expr_mut(
         ResString =>
           raise FrontendError(
             "match in the subset only supports integer, Bool and enum scrutinees, found String",
+          )
+        ResBytes =>
+          raise FrontendError(
+            "match in the subset only supports integer, Bool and enum scrutinees, found Bytes",
           )
         ResStruct(name) =>
           raise FrontendError(
@@ -3316,8 +3524,8 @@ fn check_expr_mut(
           SPIntLit(value) => {
             match scrutinee_ty {
               TyInt => ()
-              TyInt16 | TyUInt16 =>
-                // A plain literal matching a 16-bit scrutinee is
+              TyInt16 | TyUInt16 | TyByte =>
+                // A plain literal matching a 16/8-bit scrutinee is
                 // truncated to the scrutinee's width, mirroring the
                 // literal-context coercion.
                 ()
@@ -3329,6 +3537,7 @@ fn check_expr_mut(
             let normalized = match scrutinee_ty {
               TyInt16 => Int16::from_int(value).to_int()
               TyUInt16 => value.to_uint16().to_int()
+              TyByte => value & 0xFF
               _ => value
             }
             if seen_ints.contains(normalized) {
@@ -3337,6 +3546,21 @@ fn check_expr_mut(
               )
             }
             seen_ints.push(normalized)
+          }
+          SPByteLit(value) => {
+            match scrutinee_ty {
+              TyByte => ()
+              _ =>
+                raise FrontendError(
+                  "byte literal pattern cannot match a \{ty_name(scrutinee_ty)} scrutinee",
+                )
+            }
+            if seen_ints.contains(value) {
+              raise FrontendError(
+                "duplicate byte literal pattern \{value} in match",
+              )
+            }
+            seen_ints.push(value)
           }
           SPInt64Lit(value) => {
             match scrutinee_ty {
@@ -4855,12 +5079,14 @@ fn collect_free_vars(
     }
     SLabelledBlock(_, body) => collect_free_vars(body, bound, out)
     SStringLit(_)
+    | SBytesLit(_)
     | SIntLit(_)
     | SInt64Lit(_)
     | SUIntLit(_)
     | SUInt64Lit(_)
     | SFloatLit(_)
     | SDoubleLit(_)
+    | SByteLit(_)
     | SBoolLit(_)
     | SUnitLit => ()
     SArrayLit(elements) =>
@@ -4894,6 +5120,14 @@ fn collect_free_vars(
       collect_free_vars(fun, bound, out)
     }
     SToString(target) => collect_free_vars(target, bound, out)
+    SByteConv(target) => collect_free_vars(target, bound, out)
+    SBytesMake(len, init) => {
+      collect_free_vars(len, bound, out)
+      collect_free_vars(init, bound, out)
+    }
+    SBytesFromArray(target) => collect_free_vars(target, bound, out)
+    SStringToBytes(target) => collect_free_vars(target, bound, out)
+    SBytesToArray(target) => collect_free_vars(target, bound, out)
     SPrint(target, _) => collect_free_vars(target, bound, out)
     SParseInt(target) => collect_free_vars(target, bound, out)
     SParseInt64(target) => collect_free_vars(target, bound, out)
@@ -5038,11 +5272,13 @@ fn encode_ty_key(ty : Ty) -> String {
     TyUInt64 => "UInt64"
     TyInt16 => "Int16"
     TyUInt16 => "UInt16"
+    TyByte => "Byte"
     TyFloat => "Float"
     TyDouble => "Double"
     TyBool => "Bool"
     TyUnit => "Unit"
     TyString => "String"
+    TyBytes => "Bytes"
     TyArray(elem) => "Array__" + encode_ty_key(elem)
     TyArrayView(elem) => "ArrayView__" + encode_ty_key(elem)
     TyStruct(name) | TyEnum(name) => name
@@ -5243,8 +5479,17 @@ fn parse_ty_key(s : String, pos : Int32) -> (Ty, Int32)? {
     let word = substring(s, pos, end)
     match word {
       "Int" => Some((TyInt, end))
+      "Int64" => Some((TyInt64, end))
+      "UInt" => Some((TyUInt, end))
+      "UInt64" => Some((TyUInt64, end))
+      "Int16" => Some((TyInt16, end))
+      "UInt16" => Some((TyUInt16, end))
+      "Byte" => Some((TyByte, end))
+      "Float" => Some((TyFloat, end))
+      "Double" => Some((TyDouble, end))
       "Bool" => Some((TyBool, end))
       "String" => Some((TyString, end))
+      "Bytes" => Some((TyBytes, end))
       "Unit" => Some((TyUnit, end))
       _ => Some((TyNamed(word), end))
     }

@@ -100,11 +100,11 @@ test "Int16 and UInt16 store normalized i32 values and truncate on every op" {
   let ir = ir_of(source)
   assert_has(ir, "define i32 @i16_add(i32 %a, i32 %b)")
   assert_has(ir, "add i32 %a, %b")
-  // After the add, a << 16 / >> 16 pair (arithmetic shift for
-  // Int16, logical for UInt16) restores the 16-bit invariant.
-  assert_has(ir, "shl i32 %")
-  assert_has(ir, "ashr i32 %")
-  assert_has(ir, "lshr i32 %")
+  // After the add, an `and 65535` mask restores the 16-bit
+  // invariant (Int16 then sign-extends with `xor 32768; sub 32768`).
+  assert_has(ir, "and i32 %")
+  assert_has(ir, "xor i32 %")
+  assert_has(ir, "sub i32 %")
   assert_has(ir, "ret i32 -25536")
   assert_has(ir, "ret i32 4464")
 }
@@ -118,10 +118,11 @@ test "Int16 and UInt16 shifts use i32 with 16-bit normalization" {
   assert_has(ir, "and i32 %n, 31")
   assert_has(ir, "shl i32 %x, %")
   assert_has(ir, "lshr i32 %x, %")
-  // Shift results are re-normalized with << 16 / >> 16 pairs.
-  assert_has(ir, "shl i32 %")
-  assert_has(ir, "ashr i32 %")
-  assert_has(ir, "lshr i32 %")
+  // Shift results are re-normalized with `and 65535` masks
+  // (Int16 then sign-extends with `xor 32768; sub 32768`).
+  assert_has(ir, "and i32 %")
+  assert_has(ir, "xor i32 %")
+  assert_has(ir, "sub i32 %")
 }
 
 ///|

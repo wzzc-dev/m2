@@ -48,6 +48,11 @@ pub enum Ty {
   /// exists; plain integer literals in a `UInt16` context are
   /// truncated to 16 bits.
   TyUInt16
+  /// 8-bit unsigned integer (core `Byte`). Byte literals use the
+  /// `b'...'` form (`b'A'`, `b'\xFF'`); plain integer literals in a
+  /// `Byte` context are truncated to 8 bits, mirroring
+  /// `Int32::to_byte`.
+  TyByte
   /// 32-bit floating point (core `Float`). Literals use the `F`
   /// suffix (`2.25F`); a plain decimal literal (`2.25`) in a
   /// `Float` context is converted from the decimal text.
@@ -61,6 +66,9 @@ pub enum Ty {
   /// start/length; reads pass through to the backing array.
   TyArrayView(Ty)
   TyString
+  /// Owned byte sequence (core `Bytes`); heap object of `Byte`
+  /// elements, distinct from `Array[Byte]`.
+  TyBytes
   TyVar(String)
   TyFn(Array[Ty], Ty)
   /// A named `struct` type (heap object, see `object-model-design.md`).
@@ -91,6 +99,9 @@ priv enum SubPattern {
   /// `UInt64` literal pattern (`42UL`); matches only a `UInt64`
   /// scrutinee.
   SPUInt64Lit(UInt64)
+  /// Byte literal pattern (`b'...'`); matches only a `Byte`
+  /// scrutinee.
+  SPByteLit(Int32)
   SPBoolLit(Bool)
   SPWild
   SPBind(String)
@@ -119,6 +130,12 @@ priv enum SubExpr {
   SFloatLit(Float)
   /// `Double` literal (`2.25`).
   SDoubleLit(Double)
+  /// Byte literal (`b'...'`, e.g. `b'A'`, `b'\xFF'`); value in
+  /// `[0, 255]`.
+  SByteLit(Int32)
+  /// Bytes literal (`b"..."`); raw bytes (ASCII/UTF-8), already
+  /// escape-decoded.
+  SBytesLit(Array[Int32])
   SBoolLit(Bool)
   SUnitLit
   SVar(String)
@@ -182,8 +199,22 @@ priv enum SubExpr {
   /// `xs.filter(f)` (core `Array::filter`; f is a `(T) -> Bool` closure value)
   SFilter(SubExpr, SubExpr)
   /// `xs.get(i)` (core `Array::get`: `Some(elem)` in bounds, `None`
-  /// otherwise; never traps)
+  /// otherwise; never traps) or `bs.get(i)` (`Bytes::get`, same
+  /// `Option[Byte]` result)
   SGet(SubExpr, SubExpr)
+  /// `Byte(x)` (core `Byte::Byte` identity) or `x.to_byte()` (core
+  /// `Int32::to_byte`: low 8 bits). Argument must be `Int` or
+  /// `Byte`; result `Byte`.
+  SByteConv(SubExpr)
+  /// `Bytes::make(len, init)` (core `Bytes::make`).
+  SBytesMake(SubExpr, SubExpr)
+  /// `Bytes::from_array(xs)` (core `Bytes::from_array` on
+  /// `Array[Byte]`).
+  SBytesFromArray(SubExpr)
+  /// `s.to_bytes()` (core `String::to_bytes`: UTF-16LE bytes).
+  SStringToBytes(SubExpr)
+  /// `bs.to_array()` (core `Bytes::to_array`).
+  SBytesToArray(SubExpr)
   /// `xs.set(i, v)` (core `Array::set`; receiver must be `let mut`,
   /// out-of-bounds traps via `mb_abort`)
   SSet(SubExpr, SubExpr, SubExpr)
@@ -610,6 +641,387 @@ fn decode_string_literal(
 }
 
 ///|
+/// Value of one hex digit code unit, or `None` for non-hex digits.
+fn hex_digit_value(d : Int32) -> Int32? {
+  match d {
+    48 => Some(0)
+    49 => Some(1)
+    50 => Some(2)
+    51 => Some(3)
+    52 => Some(4)
+    53 => Some(5)
+    54 => Some(6)
+    55 => Some(7)
+    56 => Some(8)
+    57 => Some(9)
+    97 => Some(10)
+    98 => Some(11)
+    99 => Some(12)
+    100 => Some(13)
+    101 => Some(14)
+    102 => Some(15)
+    65 => Some(10)
+    66 => Some(11)
+    67 => Some(12)
+    68 => Some(13)
+    69 => Some(14)
+    70 => Some(15)
+    _ => None
+  }
+}
+
+///|
+/// Decode one `b'...'` byte literal body (the parser strips the `b`
+/// prefix and quotes) into a value in `[0, 255]`. The lexer accepts a
+/// single ASCII character, `\xHH`, `\oOOO` (first digit `0`-`3`) and
+/// the simple escapes `\\ \' \" \` \n \t \b \r \f \/ ` and space;
+/// anything else (including `\u{...}`) is rejected.
+fn decode_byte_literal(
+  text : String,
+  loc : @basic.Location,
+) -> Int32 raise FrontendError {
+  let mut i = 0
+  match text.get(i) {
+    None => raise error_at(loc, "empty byte literal")
+    Some(c0) => {
+      let c = c0.to_int()
+      if c != 92 {
+        // A single ASCII character (the lexer only accepts this form
+        // for ASCII input).
+        if text.length() != 1 {
+          raise error_at(loc, "byte literal must contain exactly one character")
+        }
+        if c < 0 || c > 127 {
+          raise error_at(loc, "byte literal character must be ASCII")
+        }
+        c
+      } else {
+        i = i + 1
+        match text.get(i) {
+          None =>
+            raise error_at(loc, "unterminated escape sequence in byte literal")
+          Some(esc0) => {
+            let esc = esc0.to_int()
+            match esc {
+              110 => 10
+              116 => 9
+              98 => 8
+              114 => 13
+              102 => 12
+              92 => 92
+              39 => 39
+              34 => 34
+              96 => 96
+              47 => 47
+              32 => 32
+              120 => {
+                // \xHH
+                let mut value : Int32 = 0
+                let mut digits = 0
+                while digits < 2 {
+                  i = i + 1
+                  match text.get(i) {
+                    Some(d0) => {
+                      let d = d0.to_int()
+                      match hex_digit_value(d) {
+                        Some(digit) => value = value * 16 + digit
+                        None =>
+                          raise error_at(
+                            loc, "invalid hex digit in '\\x' escape in byte literal",
+                          )
+                      }
+                    }
+                    None =>
+                      raise error_at(
+                        loc, "unterminated '\\x' escape in byte literal",
+                      )
+                  }
+                  digits = digits + 1
+                }
+                if i != text.length() - 1 {
+                  raise error_at(
+                    loc, "byte literal must contain exactly one value",
+                  )
+                }
+                value
+              }
+              111 => {
+                // \oOOO, first digit 0-3
+                let mut value : Int32 = 0
+                let mut digits = 0
+                while digits < 3 {
+                  i = i + 1
+                  match text.get(i) {
+                    Some(d0) => {
+                      let d = d0.to_int()
+                      if d >= 48 && d <= 55 {
+                        value = value * 8 + (d - 48)
+                      } else {
+                        raise error_at(
+                          loc, "invalid octal digit in '\\o' escape in byte literal",
+                        )
+                      }
+                    }
+                    None =>
+                      raise error_at(
+                        loc, "unterminated '\\o' escape in byte literal",
+                      )
+                  }
+                  digits = digits + 1
+                }
+                if i != text.length() - 1 {
+                  raise error_at(
+                    loc, "byte literal must contain exactly one value",
+                  )
+                }
+                if value > 255 {
+                  raise error_at(
+                    loc, "octal escape in byte literal exceeds 255",
+                  )
+                }
+                value
+              }
+              _ =>
+                raise error_at(
+                  loc, "unsupported escape sequence in byte literal",
+                )
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Decode a parser `b"..."` bytes literal body (the parser strips
+/// the `b"` prefix and closing quote) into raw byte values. Plain
+/// characters contribute their UTF-8 encoding (so a non-ASCII
+/// character becomes its UTF-8 bytes); escapes follow the lexer's
+/// string set: the simple escapes, `\xHH`, `\oOOO`, `\uXXXX` and
+/// `\u{...}` (the latter two encoded as UTF-8).
+fn decode_bytes_literal(
+  text : String,
+  loc : @basic.Location,
+) -> Array[Int32] raise FrontendError {
+  let bytes : Array[Int32] = []
+  let mut i = 0
+  while i < text.length() {
+    match text.get(i) {
+      None => raise error_at(loc, "bytes literal ended unexpectedly")
+      Some(code0) => {
+        let code = code0.to_int()
+        if code == 92 {
+          i = i + 1
+          match text.get(i) {
+            None =>
+              raise error_at(
+                loc, "unterminated escape sequence in bytes literal",
+              )
+            Some(esc0) => {
+              let esc = esc0.to_int()
+              match esc {
+                110 => bytes.push(10)
+                116 => bytes.push(9)
+                98 => bytes.push(8)
+                114 => bytes.push(13)
+                102 => bytes.push(12)
+                92 => bytes.push(92)
+                34 => bytes.push(34)
+                39 => bytes.push(39)
+                96 => bytes.push(96)
+                47 => bytes.push(47)
+                32 => bytes.push(32)
+                48 => bytes.push(0)
+                120 => {
+                  // \xHH
+                  let mut value : Int32 = 0
+                  let mut digits = 0
+                  while digits < 2 {
+                    i = i + 1
+                    match text.get(i) {
+                      Some(d0) => {
+                        let d = d0.to_int()
+                        match hex_digit_value(d) {
+                          Some(digit) => value = value * 16 + digit
+                          None =>
+                            raise error_at(
+                              loc, "invalid hex digit in '\\x' escape in bytes literal",
+                            )
+                        }
+                      }
+                      None =>
+                        raise error_at(
+                          loc, "unterminated '\\x' escape in bytes literal",
+                        )
+                    }
+                    digits = digits + 1
+                  }
+                  bytes.push(value)
+                }
+                111 => {
+                  // \oOOO
+                  let mut value : Int32 = 0
+                  let mut digits = 0
+                  while digits < 3 {
+                    i = i + 1
+                    match text.get(i) {
+                      Some(d0) => {
+                        let d = d0.to_int()
+                        if d >= 48 && d <= 55 {
+                          value = value * 8 + (d - 48)
+                        } else {
+                          raise error_at(
+                            loc, "invalid octal digit in '\\o' escape in bytes literal",
+                          )
+                        }
+                      }
+                      None =>
+                        raise error_at(
+                          loc, "unterminated '\\o' escape in bytes literal",
+                        )
+                    }
+                    digits = digits + 1
+                  }
+                  if value > 255 {
+                    raise error_at(
+                      loc, "octal escape in bytes literal exceeds 255",
+                    )
+                  }
+                  bytes.push(value)
+                }
+                117 => {
+                  // \uXXXX or \u{...}
+                  let mut value : Int32 = 0
+                  let mut j = i + 1
+                  match text.get(j) {
+                    Some(123) => {
+                      j = j + 1
+                      let mut digits = 0
+                      let mut closed = false
+                      while j < text.length() {
+                        match text.get(j) {
+                          Some(125) => {
+                            closed = true
+                            break
+                          }
+                          Some(d0) => {
+                            let d = d0.to_int()
+                            match hex_digit_value(d) {
+                              Some(digit) => {
+                                value = value * 16 + digit
+                                digits = digits + 1
+                              }
+                              None =>
+                                raise error_at(
+                                  loc, "invalid hex digit in '\\u{...}' escape in bytes literal",
+                                )
+                            }
+                          }
+                          None =>
+                            raise error_at(
+                              loc, "unterminated '\\u{...}' escape in bytes literal",
+                            )
+                        }
+                        j = j + 1
+                      }
+                      if !closed {
+                        raise error_at(
+                          loc, "unterminated '\\u{...}' escape in bytes literal",
+                        )
+                      }
+                      if digits == 0 {
+                        raise error_at(
+                          loc, "'\\u{...}' escape in bytes literal must have at least one hex digit",
+                        )
+                      }
+                      i = j
+                    }
+                    _ => {
+                      let mut digits = 0
+                      while digits < 4 {
+                        j = j + 1
+                        match text.get(j) {
+                          Some(d0) => {
+                            let d = d0.to_int()
+                            match hex_digit_value(d) {
+                              Some(digit) => value = value * 16 + digit
+                              None =>
+                                raise error_at(
+                                  loc, "invalid hex digit in '\\u' escape in bytes literal",
+                                )
+                            }
+                          }
+                          None =>
+                            raise error_at(
+                              loc, "unterminated '\\u' escape in bytes literal",
+                            )
+                        }
+                        digits = digits + 1
+                      }
+                      i = j
+                    }
+                  }
+                  if value > 0x10FFFF {
+                    raise error_at(
+                      loc, "unicode escape in bytes literal exceeds U+10FFFF",
+                    )
+                  }
+                  push_utf8(bytes, value)
+                }
+                _ =>
+                  raise error_at(
+                    loc, "unsupported escape sequence in bytes literal",
+                  )
+              }
+            }
+          }
+          // Plain character: encode as UTF-8. Surrogate code units
+          // (0xD800-0xDBFF) pair with the following unit into one
+          // scalar; a lone surrogate is rejected.
+        } else if code >= 0xD800 && code <= 0xDBFF {
+          match text.get(i + 1) {
+            Some(low0) if low0.to_int() >= 0xDC00 && low0.to_int() <= 0xDFFF => {
+              let low = low0.to_int()
+              let scalar = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+              push_utf8(bytes, scalar)
+              i = i + 1
+            }
+            _ => raise error_at(loc, "lone surrogate in bytes literal")
+          }
+        } else if code >= 0xDC00 && code <= 0xDFFF {
+          raise error_at(loc, "lone surrogate in bytes literal")
+        } else {
+          push_utf8(bytes, code)
+        }
+        i = i + 1
+      }
+    }
+  }
+  bytes
+}
+
+///|
+/// Append the UTF-8 encoding of scalar `value` to `bytes`.
+fn push_utf8(bytes : Array[Int32], value : Int32) -> Unit {
+  if value < 0x80 {
+    bytes.push(value)
+  } else if value < 0x800 {
+    bytes.push(0xC0 | (value >> 6))
+    bytes.push(0x80 | (value & 0x3F))
+  } else if value < 0x10000 {
+    bytes.push(0xE0 | (value >> 12))
+    bytes.push(0x80 | ((value >> 6) & 0x3F))
+    bytes.push(0x80 | (value & 0x3F))
+  } else {
+    bytes.push(0xF0 | (value >> 18))
+    bytes.push(0x80 | ((value >> 12) & 0x3F))
+    bytes.push(0x80 | ((value >> 6) & 0x3F))
+    bytes.push(0x80 | (value & 0x3F))
+  }
+}
+
+///|
 /// Extract a subset type. `type_params` is the enclosing
 /// declaration's declared type parameters (a function or a generic
 /// `struct`/`enum`): a bare name in that list becomes `TyVar`.
@@ -648,6 +1060,7 @@ fn extract_type(
         | "UInt64"
         | "Int16"
         | "UInt16"
+        | "Byte"
         | "Float"
         | "Double" => {
           if tys.length() != 0 {
@@ -662,6 +1075,7 @@ fn extract_type(
             "UInt64" => TyUInt64
             "Int16" => TyInt16
             "UInt16" => TyUInt16
+            "Byte" => TyByte
             "Float" => TyFloat
             _ => TyDouble
           }
@@ -684,6 +1098,7 @@ fn extract_type(
             | TyUInt64
             | TyInt16
             | TyUInt16
+            | TyByte
             | TyFloat
             | TyDouble
             | TyBool
@@ -719,6 +1134,7 @@ fn extract_type(
             | TyUInt64
             | TyInt16
             | TyUInt16
+            | TyByte
             | TyFloat
             | TyDouble
             | TyBool
@@ -745,6 +1161,14 @@ fn extract_type(
             )
           }
           TyString
+        }
+        "Bytes" => {
+          if tys.length() != 0 {
+            raise error_at(
+              loc, "Bytes does not take type arguments in the subset",
+            )
+          }
+          TyBytes
         }
         _ =>
           // Named struct/enum types are resolved against the program's
@@ -981,10 +1405,16 @@ fn extract_pattern_constant(
       }
       SPUInt64Lit(value)
     }
+    Byte(text) => {
+      let value = decode_byte_literal(text, loc) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      SPByteLit(value)
+    }
     Bool(value) => SPBoolLit(value)
     _ =>
       raise error_at(
-        loc, "only integer and boolean literal patterns are supported",
+        loc, "only integer, byte and boolean literal patterns are supported",
       )
   }
 }
@@ -1111,9 +1541,21 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
         }
         Bool(value) => SBoolLit(value)
         String(text) => SStringLit(decode_string_literal(text, loc))
+        Byte(text) => {
+          let value = decode_byte_literal(text, loc) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SByteLit(value)
+        }
+        Bytes(text) => {
+          let bytes = decode_bytes_literal(text, loc) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SBytesLit(bytes)
+        }
         _ =>
           raise error_at(
-            loc, "only integer, boolean and string literals are supported in the subset",
+            loc, "only integer, byte, bytes, boolean and string literals are supported in the subset",
           )
       }
     Ident(id~, loc~) => {
@@ -1200,6 +1642,13 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               )
             }
             SParseDouble(arguments[0])
+          } else if name == "Byte" {
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'Byte' takes exactly one argument in the subset",
+              )
+            }
+            SByteConv(arguments[0])
           } else {
             SCall(name, arguments)
           }
@@ -1210,6 +1659,44 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               // `Variant(args...)` or `TypeName::Variant(args...)`
               // enum construction.
               SEnumConstr(constr.name.name, arguments)
+            Method(type_name~, method_name~, ..) => {
+              // `Bytes::make` / `Bytes::from_array` -- core
+              // constructors on the `Bytes` type (not effect
+              // operations).
+              let type_name = extract_long_ident(type_name.name) catch {
+                FrontendError(message) => raise error_at(loc, message)
+              }
+              if type_name == "Bytes" {
+                match method_name.name {
+                  "make" => {
+                    if arguments.length() != 2 {
+                      raise error_at(
+                        loc, "'Bytes::make' takes exactly two arguments in the subset",
+                      )
+                    }
+                    SBytesMake(arguments[0], arguments[1])
+                  }
+                  "from_array" => {
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'Bytes::from_array' takes exactly one argument in the subset",
+                      )
+                    }
+                    SBytesFromArray(arguments[0])
+                  }
+                  _ =>
+                    raise error_at(
+                      loc,
+                      "unsupported 'Bytes::\{method_name.name}' in the subset",
+                    )
+                }
+              } else {
+                raise error_at(
+                  loc,
+                  "unsupported '\{type_name}::\{method_name.name}' in the subset",
+                )
+              }
+            }
             Ident(id~) => {
               // `__mb_clause(op, fn...)` inside a `__mb_handle` call.
               let fname = extract_long_ident(id.name) catch {
@@ -1399,6 +1886,50 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       }
       match self {
         Constr(constr~) => {
+          // `Bytes::make` / `Bytes::from_array` -- core constructors
+          // on the `Bytes` type (not effect operations).
+          if constr.name.name == "Bytes" {
+            match method_name.name {
+              "make" => {
+                if args.length() != 2 {
+                  raise error_at(
+                    loc, "'Bytes::make' takes exactly two arguments in the subset",
+                  )
+                }
+                let positional : Array[SubExpr] = []
+                for arg in args.to_array() {
+                  match arg.kind {
+                    Positional => positional.push(extract_expr(arg.value))
+                    _ =>
+                      raise error_at(
+                        loc, "labelled/optional arguments are not supported in the subset",
+                      )
+                  }
+                }
+                return SBytesMake(positional[0], positional[1])
+              }
+              "from_array" => {
+                if args.length() != 1 {
+                  raise error_at(
+                    loc, "'Bytes::from_array' takes exactly one argument in the subset",
+                  )
+                }
+                let only = args.to_array()[0]
+                match only.kind {
+                  Positional => return SBytesFromArray(extract_expr(only.value))
+                  _ =>
+                    raise error_at(
+                      loc, "labelled/optional arguments are not supported in the subset",
+                    )
+                }
+              }
+              _ =>
+                raise error_at(
+                  loc,
+                  "unsupported 'Bytes::\{method_name.name}' in the subset",
+                )
+            }
+          }
           // `Effect.op(args)` -- an effect operation call (also used as
           // the payload of `raise`).
           let arguments : Array[SubExpr] = []
@@ -1556,6 +2087,27 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               )
             }
             SToString(extract_expr(self))
+          } else if method_name.name == "to_bytes" {
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.to_bytes()' takes no arguments in the subset",
+              )
+            }
+            SStringToBytes(extract_expr(self))
+          } else if method_name.name == "to_array" {
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.to_array()' takes no arguments in the subset",
+              )
+            }
+            SBytesToArray(extract_expr(self))
+          } else if method_name.name == "to_byte" {
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.to_byte()' takes no arguments in the subset",
+              )
+            }
+            SByteConv(extract_expr(self))
           } else {
             // Trait method call on a struct/enum receiver, e.g.
             // `p.greet()`. Typecheck resolves the impl by the
@@ -1593,6 +2145,16 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       // Zero-argument enum variant: `Variant` or `TypeName::Variant`.
       let _ = loc
       SEnumConstr(constr.name.name, [])
+    }
+    Method(type_name~, method_name~, loc~) => {
+      // A bare `TypeName::method` reference (no call): the
+      // `Bytes::make` / `Bytes::from_array` constructors are only
+      // handled in call position, by the `Method` arm of `Apply`
+      // above. Reject here.
+      let _ = (type_name, method_name)
+      raise error_at(
+        loc, "bare 'TypeName::method' reference is not supported in the subset",
+      )
     }
     Record(type_name~, fields~, loc~, ..) => {
       let type_name = match type_name {

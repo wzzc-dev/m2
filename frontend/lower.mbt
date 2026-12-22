@@ -121,7 +121,7 @@ fn Lowerer::return_type_for_ty(
   ty : Ty,
 ) -> &@IR.Type raise FrontendError {
   match ty {
-    TyInt | TyUInt | TyInt16 | TyUInt16 => (self.i32_ty : &@IR.Type)
+    TyInt | TyUInt | TyInt16 | TyUInt16 | TyByte => (self.i32_ty : &@IR.Type)
     TyInt64 | TyUInt64 => (self.i64_ty : &@IR.Type)
     TyFloat => (self.f32_ty : &@IR.Type)
     TyDouble => (self.f64_ty : &@IR.Type)
@@ -130,6 +130,7 @@ fn Lowerer::return_type_for_ty(
     TyArray(_)
     | TyArrayView(_)
     | TyString
+    | TyBytes
     | TyFn(_, _)
     | TyStruct(_)
     | TyEnum(_) => (self.ptr_ty : &@IR.Type)
@@ -154,7 +155,7 @@ fn Lowerer::param_type_for_ty(
   ty : Ty,
 ) -> &@IR.Type raise FrontendError {
   match ty {
-    TyInt | TyUInt | TyInt16 | TyUInt16 => (self.i32_ty : &@IR.Type)
+    TyInt | TyUInt | TyInt16 | TyUInt16 | TyByte => (self.i32_ty : &@IR.Type)
     TyInt64 | TyUInt64 => (self.i64_ty : &@IR.Type)
     TyFloat => (self.f32_ty : &@IR.Type)
     TyDouble => (self.f64_ty : &@IR.Type)
@@ -163,6 +164,7 @@ fn Lowerer::param_type_for_ty(
     TyArray(_)
     | TyArrayView(_)
     | TyString
+    | TyBytes
     | TyFn(_, _)
     | TyStruct(_)
     | TyEnum(_) => (self.ptr_ty : &@IR.Type)
@@ -187,7 +189,8 @@ fn Lowerer::phi_type(
   ty : ResTy,
 ) -> &@IR.Type raise FrontendError {
   match ty {
-    ResInt | ResUInt | ResInt16 | ResUInt16 => (self.i32_ty : &@IR.Type)
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte =>
+      (self.i32_ty : &@IR.Type)
     ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
     ResFloat => (self.f32_ty : &@IR.Type)
     ResDouble => (self.f64_ty : &@IR.Type)
@@ -195,6 +198,7 @@ fn Lowerer::phi_type(
     ResArray(_)
     | ResArrayView(_)
     | ResString
+    | ResBytes
     | ResFn(_, _)
     | ResStruct(_)
     | ResEnum(_) => (self.ptr_ty : &@IR.Type)
@@ -212,7 +216,8 @@ fn Lowerer::value_type(
   ty : ResTy,
 ) -> &@IR.Type raise FrontendError {
   match ty {
-    ResInt | ResUInt | ResInt16 | ResUInt16 => (self.i32_ty : &@IR.Type)
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte =>
+      (self.i32_ty : &@IR.Type)
     ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
     ResFloat => (self.f32_ty : &@IR.Type)
     ResDouble => (self.f64_ty : &@IR.Type)
@@ -220,6 +225,7 @@ fn Lowerer::value_type(
     ResArray(_)
     | ResArrayView(_)
     | ResString
+    | ResBytes
     | ResFn(_, _)
     | ResStruct(_)
     | ResEnum(_) => (self.ptr_ty : &@IR.Type)
@@ -237,7 +243,8 @@ fn Lowerer::elem_type(
   elem : ResTy,
 ) -> &@IR.Type raise FrontendError {
   match elem {
-    ResInt | ResUInt | ResInt16 | ResUInt16 => (self.i32_ty : &@IR.Type)
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte =>
+      (self.i32_ty : &@IR.Type)
     ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
     ResFloat => (self.f32_ty : &@IR.Type)
     ResDouble => (self.f64_ty : &@IR.Type)
@@ -678,7 +685,7 @@ fn Lowerer::comparison_operands(
   match operand_ty {
     ResInt | ResInt16 =>
       (self.sign_extend_i32(lhs_value), self.sign_extend_i32(rhs_value))
-    ResUInt | ResUInt16 =>
+    ResUInt | ResUInt16 | ResByte =>
       (self.zero_extend_i32(lhs_value), self.zero_extend_i32(rhs_value))
     ResInt64 | ResUInt64 => (lhs_value, rhs_value)
     ResBool => (lhs_value, rhs_value)
@@ -721,6 +728,7 @@ fn Lowerer::literal_pattern_value(
     SPUIntLit(value) => (self.ctx.getConstInt32(value.to_int()) : &@IR.Value)
     SPUInt64Lit(value) =>
       (self.ctx.getConstInt64(value.to_int64()) : &@IR.Value)
+    SPByteLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
     SPBoolLit(value) => (self.ctx.getConstBool(value) : &@IR.Value)
     _ =>
       raise FrontendError("internal lowering error: expected a literal pattern")
@@ -774,7 +782,8 @@ fn Lowerer::alloca_type(
   ty : ResTy,
 ) -> &@IR.Type raise FrontendError {
   match ty {
-    ResInt | ResUInt | ResInt16 | ResUInt16 => (self.i32_ty : &@IR.Type)
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte =>
+      (self.i32_ty : &@IR.Type)
     ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
     ResFloat => (self.f32_ty : &@IR.Type)
     ResDouble => (self.f64_ty : &@IR.Type)
@@ -782,6 +791,7 @@ fn Lowerer::alloca_type(
     ResArray(_)
     | ResArrayView(_)
     | ResString
+    | ResBytes
     | ResFn(_, _)
     | ResStruct(_)
     | ResEnum(_) => (self.ptr_ty : &@IR.Type)
@@ -793,17 +803,21 @@ fn Lowerer::alloca_type(
 }
 
 ///|
-/// Normalize an `i32` container value to its 16-bit type's invariant:
-/// `Int16` values are sign-extended from 16 bits (the low 16 bits
-/// hold the two's-complement pattern, the upper bits replicate the
-/// sign bit), `UInt16` values are masked with `0xFFFF`. Mirrors
-/// core's `Int16::from_int` / `UInt16` from-Int conversions. Any
+/// Normalize an `i32` container value to its narrow-integer type's
+/// invariant: `Int16` values are sign-extended from 16 bits (the
+/// low 16 bits hold the two's-complement pattern, the upper bits
+/// replicate the sign bit), `UInt16` values are masked with
+/// `0xFFFF`, and `Byte` values are masked with `0xFF` (core's
+/// `Byte::to_int`/`to_byte` round-trip keeps the low 8 bits). Any
 /// other type passes through unchanged.
 ///
-/// Implemented as a shift pair (`<< 16` then `>> 16`) rather than
-/// trunc/extend: the trunc+sext sequence makes the riscv64 backend
-/// emit `andi a0, a0, 65535`, whose immediate exceeds the 12-bit
-/// `andi` field, while the shift pair assembles on both targets.
+/// Implemented with `and` masks rather than a shift pair or
+/// trunc/extend: on the 64-bit targets `shl`/`lshr` operate on the
+/// full 64-bit register, so a `<< 24` then `>> 24` pair is a no-op
+/// instead of an 8-bit mask (and `<< 16`/`>> 16` likewise fails to
+/// mask to 16 bits). The mask constants assemble cleanly on both
+/// targets (MoonMIR materializes 65535 with `li` and uses `and`,
+/// and 255 fits in `andi`).
 fn Lowerer::normalize_int16(
   self : Lowerer,
   value : &@IR.Value,
@@ -811,13 +825,30 @@ fn Lowerer::normalize_int16(
 ) -> &@IR.Value raise {
   match ty {
     ResInt16 => {
-      let shifted = self.builder.createShl(value, self.ctx.getConstInt32(16))
-      self.builder.createAShr(shifted, self.ctx.getConstInt32(16))
+      // Mask to 16 bits, then sign-extend with the branch-free
+      // `xor 0x8000; sub 0x8000` idiom: for a masked value `t`,
+      // `t ^ 0x8000 - 0x8000` is `t` when bit 15 is clear and
+      // `t - 65536` when it is set.
+      let masked = self.builder.createAnd(
+        value,
+        (self.ctx.getConstInt32(0xFFFF) : &@IR.Value),
+      )
+      let flipped = self.builder.createXor(
+        masked,
+        (self.ctx.getConstInt32(0x8000) : &@IR.Value),
+      )
+      self.builder.createSub(
+        flipped,
+        (self.ctx.getConstInt32(0x8000) : &@IR.Value),
+      )
     }
-    ResUInt16 => {
-      let shifted = self.builder.createShl(value, self.ctx.getConstInt32(16))
-      self.builder.createLShr(shifted, self.ctx.getConstInt32(16))
-    }
+    ResUInt16 =>
+      self.builder.createAnd(
+        value,
+        (self.ctx.getConstInt32(0xFFFF) : &@IR.Value),
+      )
+    ResByte =>
+      self.builder.createAnd(value, (self.ctx.getConstInt32(0xFF) : &@IR.Value))
     _ => value
   }
 }
@@ -872,14 +903,14 @@ fn Lowerer::join_branches(
     | ResUInt64
     | ResInt16
     | ResUInt16
-    | ResFloat
-    | ResDouble
+    | ResByte
     | ResFloat
     | ResDouble
     | ResBool
     | ResArray(_)
     | ResArrayView(_)
     | ResString
+    | ResBytes
     | ResFn(_, _)
     | ResStruct(_)
     | ResEnum(_) => {
@@ -1379,8 +1410,303 @@ fn Lowerer::lower_expr(
       Some((self.ctx.getConstInt64(value.to_int64()) : &@IR.Value))
     TEFloatLit(value) => Some((self.ctx.getConstFloat(value) : &@IR.Value))
     TEDoubleLit(value) => Some((self.ctx.getConstDouble(value) : &@IR.Value))
+    TEByteLit(value) => Some((self.ctx.getConstInt32(value) : &@IR.Value))
     TEBoolLit(value) => Some((self.ctx.getConstBool(value) : &@IR.Value))
     TEUnitLit => None
+    TEBytesLit(bytes) => {
+      // A `Bytes` object: headed VAL_ARRAY-kind allocation with an
+      // `i8` payload. Allocate via `mb_bytes_make_raw` and store
+      // each byte (a plain `i8` store; the runtime zeroes the
+      // payload, so an empty literal needs no stores).
+      let len_value = (self.ctx.getConstInt32(bytes.length()) : &@IR.Value)
+      let ptr = self.call_runtime_ptr("mb_bytes_make_raw", [len_value])
+      let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
+      for i, byte in bytes {
+        let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
+        let elem_ptr = self.element_ptr(ptr, i8_as_type, index_value)
+        let _ = self.builder.createStore(
+          (self.ctx.getConstInt8(byte) : &@IR.Value),
+          elem_ptr,
+        )
+      }
+      Some(ptr)
+    }
+    TEByteConv(argument) => {
+      // `Byte(x)` / `.to_byte()`: core's `Int32::to_byte` keeps the
+      // low 8 bits; `Byte` inputs pass through (already in range).
+      let value = self.lower_as_value(
+        argument, env, mut_env, loops, "'Byte(...)' / '.to_byte()' argument",
+      )
+      Some(self.normalize_int16(value, ResByte))
+    }
+    TEBytesMake(len, init) => {
+      // `Bytes::make(len, init)`: negative `len` yields an empty
+      // object (core semantics); otherwise allocate and fill every
+      // slot with `init`.
+      let len_value = self.lower_as_value(
+        len, env, mut_env, loops, "'Bytes::make' length",
+      )
+      let init_value = self.lower_as_value(
+        init, env, mut_env, loops, "'Bytes::make' initial value",
+      )
+      let func = self.builder.getInsertFunction()
+      let fill_bb = self.add_block(func, "bytes_make_fill")
+      let neg_bb = self.add_block(func, "bytes_make_negative")
+      let done_bb = self.add_block(func, "bytes_make_done")
+      let zero_value = (self.ctx.getConstInt32(0) : &@IR.Value)
+      let _ = self.builder.createCondBr(
+        self.builder.createICmpSGE(
+          self.sign_extend_i32(len_value),
+          self.sign_extend_i32(zero_value),
+        ),
+        fill_bb,
+        neg_bb,
+      )
+      self.builder.setInsertPoint(neg_bb)
+      // Only the negative-length path allocates the empty fallback.
+      let empty_ptr = self.call_runtime_ptr("mb_bytes_make_raw", [zero_value])
+      let _ = self.builder.createBr(done_bb)
+      self.builder.setInsertPoint(fill_bb)
+      let ptr = self.call_runtime_ptr("mb_bytes_make_raw", [len_value])
+      let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
+      let loop_bb = self.add_block(func, "bytes_make_loop")
+      let body_bb = self.add_block(func, "bytes_make_body")
+      let _ = self.builder.createBr(loop_bb)
+      self.builder.setInsertPoint(loop_bb)
+      let i_phi = self.builder.createPHI(
+        self.i32_ty,
+        name=self.fresh_name("make_i"),
+      )
+      let _ = self.builder.createCondBr(
+        self.builder.createICmpSLT(
+          self.sign_extend_i32((i_phi : &@IR.Value)),
+          self.sign_extend_i32(len_value),
+        ),
+        body_bb,
+        done_bb,
+      )
+      self.builder.setInsertPoint(body_bb)
+      let elem_ptr = self.element_ptr(ptr, i8_as_type, (i_phi : &@IR.Value))
+      let _ = self.builder.createStore(
+        self.builder.createTrunc(
+          init_value,
+          (self.ctx.getInt8Ty() : &@IR.IntegerType),
+        ),
+        elem_ptr,
+      )
+      let next = self.builder.createAdd(
+        (i_phi : &@IR.Value),
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      )
+      let _ = self.builder.createBr(loop_bb)
+      let _ = i_phi.addIncoming(zero_value, fill_bb)
+      let _ = i_phi.addIncoming(next, body_bb)
+      self.builder.setInsertPoint(done_bb)
+      let result = self.builder.createPHI(
+        self.ptr_ty,
+        name=self.fresh_name("bytes_make_result"),
+      )
+      let _ = result.addIncoming(empty_ptr, neg_bb)
+      let _ = result.addIncoming(ptr, loop_bb)
+      Some((result : &@IR.Value))
+    }
+    TEBytesFromArray(argument) => {
+      // `Bytes::from_array`: copy the `i32` elements of an
+      // `Array[Byte]` into a fresh `i8` Bytes payload (truncating
+      // each). The source's fresh owned reference is released.
+      let array_ptr = self.lower_as_value(
+        argument, env, mut_env, loops, "'Bytes::from_array' argument",
+      )
+      let len_value = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(array_ptr),
+      )
+      let ptr = self.call_runtime_ptr("mb_bytes_make_raw", [len_value])
+      let i32_as_type = (self.i32_ty : &@IR.Type)
+      let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
+      let func = self.builder.getInsertFunction()
+      let loop_bb = self.add_block(func, "bytes_from_array_loop")
+      let body_bb = self.add_block(func, "bytes_from_array_body")
+      let done_bb = self.add_block(func, "bytes_from_array_done")
+      let entry_block = self.builder.getInsertBlock()
+      let _ = self.builder.createBr(loop_bb)
+      self.builder.setInsertPoint(loop_bb)
+      let i_phi = self.builder.createPHI(
+        self.i32_ty,
+        name=self.fresh_name("from_array_i"),
+      )
+      let _ = self.builder.createCondBr(
+        self.builder.createICmpSLT(
+          self.sign_extend_i32((i_phi : &@IR.Value)),
+          self.sign_extend_i32(len_value),
+        ),
+        body_bb,
+        done_bb,
+      )
+      self.builder.setInsertPoint(body_bb)
+      let src_elem = self.builder.createLoad(
+        i32_as_type,
+        self.element_ptr(array_ptr, i32_as_type, (i_phi : &@IR.Value)),
+      )
+      let dst_elem = self.element_ptr(ptr, i8_as_type, (i_phi : &@IR.Value))
+      let _ = self.builder.createStore(
+        self.builder.createTrunc(
+          src_elem,
+          (self.ctx.getInt8Ty() : &@IR.IntegerType),
+        ),
+        dst_elem,
+      )
+      let next = self.builder.createAdd(
+        (i_phi : &@IR.Value),
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      )
+      let _ = self.builder.createBr(loop_bb)
+      let _ = i_phi.addIncoming(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        entry_block,
+      )
+      let _ = i_phi.addIncoming(next, body_bb)
+      self.builder.setInsertPoint(done_bb)
+      if !self.block_terminated() {
+        self.drop_value(argument.ty, array_ptr)
+      }
+      Some(ptr)
+    }
+    TEStringToBytes(target) => {
+      // `String::to_bytes()` in core produces the string's UTF-16LE
+      // byte sequence. The String payload is already `i16` units in
+      // little-endian memory order, so a byte-for-byte copy of
+      // `2 * length` bytes is exactly the UTF-16LE encoding.
+      let string_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'.to_bytes()' target",
+      )
+      let len_value = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(string_ptr),
+      )
+      let byte_len = self.builder.createMul(
+        len_value,
+        (self.ctx.getConstInt32(2) : &@IR.Value),
+      )
+      let ptr = self.call_runtime_ptr("mb_bytes_make_raw", [byte_len])
+      let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
+      let func = self.builder.getInsertFunction()
+      let loop_bb = self.add_block(func, "string_to_bytes_loop")
+      let body_bb = self.add_block(func, "string_to_bytes_body")
+      let done_bb = self.add_block(func, "string_to_bytes_done")
+      let entry_block = self.builder.getInsertBlock()
+      let _ = self.builder.createBr(loop_bb)
+      self.builder.setInsertPoint(loop_bb)
+      let i_phi = self.builder.createPHI(
+        self.i32_ty,
+        name=self.fresh_name("to_bytes_i"),
+      )
+      let _ = self.builder.createCondBr(
+        self.builder.createICmpSLT(
+          self.sign_extend_i32((i_phi : &@IR.Value)),
+          self.sign_extend_i32(byte_len),
+        ),
+        body_bb,
+        done_bb,
+      )
+      self.builder.setInsertPoint(body_bb)
+      let src_byte = self.builder.createLoad(
+        (self.ctx.getInt8Ty() : &@IR.Type),
+        self.element_ptr(string_ptr, i8_as_type, (i_phi : &@IR.Value)),
+      )
+      let _ = self.builder.createStore(
+        src_byte,
+        self.element_ptr(ptr, i8_as_type, (i_phi : &@IR.Value)),
+      )
+      let next = self.builder.createAdd(
+        (i_phi : &@IR.Value),
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      )
+      let _ = self.builder.createBr(loop_bb)
+      let _ = i_phi.addIncoming(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        entry_block,
+      )
+      let _ = i_phi.addIncoming(next, body_bb)
+      self.builder.setInsertPoint(done_bb)
+      if !self.block_terminated() {
+        self.drop_value(target.ty, string_ptr)
+      }
+      Some(ptr)
+    }
+    TEBytesToArray(target) => {
+      // `Bytes::to_array()`: copy the `i8` payload into a fresh
+      // `Array[Byte]` (zero-extending each byte to `i32`). The
+      // Bytes argument's fresh owned reference is released.
+      let bytes_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'.to_array()' target",
+      )
+      let len_value = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(bytes_ptr),
+      )
+      let ptr = self.call_runtime_ptr("mb_array_make_raw", [len_value])
+      let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
+      let func = self.builder.getInsertFunction()
+      let loop_bb = self.add_block(func, "bytes_to_array_loop")
+      let body_bb = self.add_block(func, "bytes_to_array_body")
+      let done_bb = self.add_block(func, "bytes_to_array_done")
+      let entry_block = self.builder.getInsertBlock()
+      let _ = self.builder.createBr(loop_bb)
+      self.builder.setInsertPoint(loop_bb)
+      let i_phi = self.builder.createPHI(
+        self.i32_ty,
+        name=self.fresh_name("to_array_i"),
+      )
+      let _ = self.builder.createCondBr(
+        self.builder.createICmpSLT(
+          self.sign_extend_i32((i_phi : &@IR.Value)),
+          self.sign_extend_i32(len_value),
+        ),
+        body_bb,
+        done_bb,
+      )
+      self.builder.setInsertPoint(body_bb)
+      let src_byte = self.builder.createLoad(
+        (self.ctx.getInt8Ty() : &@IR.Type),
+        self.element_ptr(bytes_ptr, i8_as_type, (i_phi : &@IR.Value)),
+      )
+      let _ = self.builder.createStore(
+        self.builder.createZExt(src_byte, (self.i32_ty : &@IR.IntegerType)),
+        self.element_ptr(ptr, (self.i32_ty : &@IR.Type), (i_phi : &@IR.Value)),
+      )
+      let next = self.builder.createAdd(
+        (i_phi : &@IR.Value),
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      )
+      let _ = self.builder.createBr(loop_bb)
+      let _ = i_phi.addIncoming(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        entry_block,
+      )
+      let _ = i_phi.addIncoming(next, body_bb)
+      self.builder.setInsertPoint(done_bb)
+      if !self.block_terminated() {
+        self.drop_value(target.ty, bytes_ptr)
+      }
+      Some(ptr)
+    }
+    TEBytesAdd(lhs, rhs) => {
+      // `Bytes + Bytes`: runtime concatenates into a fresh object;
+      // both operands' fresh owned references are released.
+      let lhs_value = self.lower_as_value(
+        lhs, env, mut_env, loops, "left operand of '+'",
+      )
+      let rhs_value = self.lower_as_value(
+        rhs, env, mut_env, loops, "right operand of '+'",
+      )
+      let result = self.call_runtime_ptr("mb_bytes_concat", [
+        lhs_value, rhs_value,
+      ])
+      self.drop_value(lhs.ty, lhs_value)
+      self.drop_value(rhs.ty, rhs_value)
+      Some(result)
+    }
     TEVar(name) =>
       match mut_env.get(name) {
         Some(ptr) =>
@@ -1392,12 +1718,14 @@ fn Lowerer::lower_expr(
             | ResUInt64
             | ResInt16
             | ResUInt16
+            | ResByte
             | ResFloat
             | ResDouble
             | ResBool
             | ResArray(_)
             | ResArrayView(_)
             | ResString
+            | ResBytes
             | ResFn(_, _)
             | ResStruct(_)
             | ResEnum(_) => {
@@ -1423,12 +1751,14 @@ fn Lowerer::lower_expr(
             | ResUInt64
             | ResInt16
             | ResUInt16
+            | ResByte
             | ResFloat
             | ResDouble
             | ResBool
             | ResArray(_)
             | ResArrayView(_)
             | ResString
+            | ResBytes
             | ResFn(_, _)
             | ResStruct(_)
             | ResEnum(_) =>
@@ -1472,12 +1802,14 @@ fn Lowerer::lower_expr(
           | ResUInt64
           | ResInt16
           | ResUInt16
+          | ResByte
           | ResFloat
           | ResDouble
           | ResBool
           | ResArray(_)
           | ResArrayView(_)
           | ResString
+          | ResBytes
           | ResFn(_, _)
           | ResStruct(_)
           | ResEnum(_) =>
@@ -1501,12 +1833,14 @@ fn Lowerer::lower_expr(
         | ResUInt64
         | ResInt16
         | ResUInt16
+        | ResByte
         | ResFloat
         | ResDouble
         | ResBool
         | ResArray(_)
         | ResArrayView(_)
         | ResString
+        | ResBytes
         | ResFn(_, _)
         | ResStruct(_)
         | ResEnum(_) => Some((call : &@IR.Value))
@@ -1623,16 +1957,16 @@ fn Lowerer::lower_expr(
               match (op, lhs.ty) {
                 ("==", _) => self.builder.createICmpEQ(cmp_lhs, cmp_rhs)
                 ("!=", _) => self.builder.createICmpNE(cmp_lhs, cmp_rhs)
-                ("<", ResUInt | ResUInt64 | ResUInt16) =>
+                ("<", ResUInt | ResUInt64 | ResUInt16 | ResByte) =>
                   self.builder.createICmpULT(cmp_lhs, cmp_rhs)
                 ("<", _) => self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
-                ("<=", ResUInt | ResUInt64 | ResUInt16) =>
+                ("<=", ResUInt | ResUInt64 | ResUInt16 | ResByte) =>
                   self.builder.createICmpULE(cmp_lhs, cmp_rhs)
                 ("<=", _) => self.builder.createICmpSLE(cmp_lhs, cmp_rhs)
-                (">", ResUInt | ResUInt64 | ResUInt16) =>
+                (">", ResUInt | ResUInt64 | ResUInt16 | ResByte) =>
                   self.builder.createICmpUGT(cmp_lhs, cmp_rhs)
                 (">", _) => self.builder.createICmpSGT(cmp_lhs, cmp_rhs)
-                (">=", ResUInt | ResUInt64 | ResUInt16) =>
+                (">=", ResUInt | ResUInt64 | ResUInt16 | ResByte) =>
                   self.builder.createICmpUGE(cmp_lhs, cmp_rhs)
                 (">=", _) => self.builder.createICmpSGE(cmp_lhs, cmp_rhs)
                 _ =>
@@ -1715,12 +2049,14 @@ fn Lowerer::lower_expr(
         | ResUInt64
         | ResInt16
         | ResUInt16
+        | ResByte
         | ResFloat
         | ResDouble
         | ResBool
         | ResArray(_)
         | ResArrayView(_)
         | ResString
+        | ResBytes
         | ResFn(_, _)
         | ResStruct(_)
         | ResEnum(_) =>
@@ -2040,12 +2376,14 @@ fn Lowerer::lower_expr(
               | ResUInt64
               | ResInt16
               | ResUInt16
+              | ResByte
               | ResFloat
               | ResDouble
               | ResBool
               | ResArray(_)
               | ResArrayView(_)
               | ResString
+              | ResBytes
               | ResFn(_, _)
               | ResStruct(_)
               | ResEnum(_) => {
@@ -2573,12 +2911,14 @@ fn Lowerer::lower_expr(
         | ResUInt64
         | ResInt16
         | ResUInt16
+        | ResByte
         | ResFloat
         | ResDouble
         | ResBool
         | ResArray(_)
         | ResArrayView(_)
         | ResString
+        | ResBytes
         | ResFn(_, _)
         | ResStruct(_)
         | ResEnum(_) => Some((call : &@IR.Value))
@@ -2595,16 +2935,33 @@ fn Lowerer::lower_expr(
       let index_value = self.lower_as_value(
         index, env, mut_env, loops, "array index",
       )
-      let elem_ty = self.elem_type(expr.ty)
-      // A view indexes the backing array at `start + index` (no
-      // bounds check, like `Array::at` on a plain array); the view
-      // object itself is dropped below.
-      let elem_ptr = match array.ty {
-        ResArrayView(_) =>
-          self.view_element_ptr(array_ptr, elem_ty, index_value)
-        _ => self.element_ptr(array_ptr, elem_ty, index_value)
+      let loaded = match array.ty {
+        // A `Bytes` payload is `i8`; zero-extend the byte to the
+        // `Byte` `i32` container (core `Bytes::at`).
+        ResBytes => {
+          let byte = self.builder.createLoad(
+            (self.ctx.getInt8Ty() : &@IR.Type),
+            self.element_ptr(
+              array_ptr,
+              (self.ctx.getInt8Ty() : &@IR.Type),
+              index_value,
+            ),
+          )
+          self.builder.createZExt(byte, (self.i32_ty : &@IR.IntegerType))
+        }
+        _ => {
+          let elem_ty = self.elem_type(expr.ty)
+          // A view indexes the backing array at `start + index` (no
+          // bounds check, like `Array::at` on a plain array); the view
+          // object itself is dropped below.
+          let elem_ptr = match array.ty {
+            ResArrayView(_) =>
+              self.view_element_ptr(array_ptr, elem_ty, index_value)
+            _ => self.element_ptr(array_ptr, elem_ty, index_value)
+          }
+          self.builder.createLoad(elem_ty, elem_ptr)
+        }
       }
-      let loaded = self.builder.createLoad(elem_ty, elem_ptr)
       // The array owns its elements; reading one yields a fresh owned
       // reference. The indexing target's fresh owned reference is
       // released here.
@@ -2697,7 +3054,9 @@ fn Lowerer::lower_expr(
         ResInt | ResInt16 =>
           Some(self.call_runtime_ptr("mb_int_to_string", [value]))
         ResInt64 => Some(self.call_runtime_ptr("mb_int64_to_string", [value]))
-        ResUInt | ResUInt16 =>
+        // `Byte` prints as its unsigned decimal value, like
+        // `Byte::to_string` in core.
+        ResByte | ResUInt | ResUInt16 =>
           Some(self.call_runtime_ptr("mb_uint_to_string", [value]))
         ResUInt64 => Some(self.call_runtime_ptr("mb_uint64_to_string", [value]))
         ResFloat => Some(self.call_runtime_ptr("mb_float_to_string", [value]))
@@ -2725,7 +3084,7 @@ fn Lowerer::lower_expr(
       let string_value = match target.ty {
         ResInt | ResInt16 => self.call_runtime_ptr("mb_int_to_string", [value])
         ResInt64 => self.call_runtime_ptr("mb_int64_to_string", [value])
-        ResUInt | ResUInt16 =>
+        ResByte | ResUInt | ResUInt16 =>
           self.call_runtime_ptr("mb_uint_to_string", [value])
         ResUInt64 => self.call_runtime_ptr("mb_uint64_to_string", [value])
         ResFloat => self.call_runtime_ptr("mb_float_to_string", [value])
@@ -2894,12 +3253,14 @@ fn Lowerer::lower_expr(
         | ResUInt64
         | ResInt16
         | ResUInt16
+        | ResByte
         | ResFloat
         | ResDouble
         | ResBool
         | ResArray(_)
         | ResArrayView(_)
         | ResString
+        | ResBytes
         | ResFn(_, _)
         | ResStruct(_)
         | ResEnum(_) =>
@@ -2920,12 +3281,14 @@ fn Lowerer::lower_expr(
         | ResUInt64
         | ResInt16
         | ResUInt16
+        | ResByte
         | ResFloat
         | ResDouble
         | ResBool
         | ResArray(_)
         | ResArrayView(_)
         | ResString
+        | ResBytes
         | ResFn(_, _)
         | ResStruct(_)
         | ResEnum(_) => {
@@ -3039,7 +3402,7 @@ fn Lowerer::closure_struct_type(
       fields.push((self.ptr_ty : &@IR.Type))
     } else {
       match capture_ty {
-        TyInt | TyUInt | TyInt16 | TyUInt16 =>
+        TyInt | TyUInt | TyInt16 | TyUInt16 | TyByte =>
           fields.push((self.i32_ty : &@IR.Type))
         TyInt64 | TyUInt64 => fields.push((self.i64_ty : &@IR.Type))
         TyFloat => fields.push((self.f32_ty : &@IR.Type))
@@ -3049,6 +3412,7 @@ fn Lowerer::closure_struct_type(
         TyArray(_)
         | TyArrayView(_)
         | TyString
+        | TyBytes
         | TyFn(_, _)
         | TyStruct(_)
         | TyEnum(_)
@@ -3215,12 +3579,14 @@ fn Lowerer::lower_closure(
       | TyUInt64
       | TyInt16
       | TyUInt16
+      | TyByte
       | TyFloat
       | TyDouble
       | TyBool
       | TyArray(_)
       | TyArrayView(_)
       | TyString
+      | TyBytes
       | TyFn(_, _)
       | TyStruct(_)
       | TyEnum(_) => body_env.set(param_name, (arg : &@IR.Value))
@@ -3252,7 +3618,7 @@ fn Lowerer::lower_closure(
       body_mut.set(capture_name, (slot : &@IR.Value))
     } else {
       match capture_ty {
-        TyInt | TyUInt | TyInt16 | TyUInt16 =>
+        TyInt | TyUInt | TyInt16 | TyUInt16 | TyByte =>
           body_env.set(
             capture_name,
             self.builder.createLoad(self.i32_ty, field_ptr),
@@ -3281,6 +3647,7 @@ fn Lowerer::lower_closure(
         TyArray(_)
         | TyArrayView(_)
         | TyString
+        | TyBytes
         | TyFn(_, _)
         | TyStruct(_)
         | TyEnum(_)
@@ -3346,12 +3713,14 @@ fn Lowerer::lower_closure(
       | TyUInt64
       | TyInt16
       | TyUInt16
+      | TyByte
       | TyFloat
       | TyDouble
       | TyBool
       | TyArray(_)
       | TyArrayView(_)
       | TyString
+      | TyBytes
       | TyFn(_, _)
       | TyStruct(_)
       | TyEnum(_) => {
@@ -3419,12 +3788,14 @@ fn Lowerer::call_closure_value(
       | ResUInt64
       | ResInt16
       | ResUInt16
+      | ResByte
       | ResFloat
       | ResDouble
       | ResBool
       | ResArray(_)
       | ResArrayView(_)
       | ResString
+      | ResBytes
       | ResFn(_, _)
       | ResStruct(_)
       | ResEnum(_) =>
@@ -4073,12 +4444,14 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyUInt64
       | TyInt16
       | TyUInt16
+      | TyByte
       | TyFloat
       | TyDouble
       | TyBool
       | TyArray(_)
       | TyArrayView(_)
       | TyString
+      | TyBytes
       | TyFn(_, _)
       | TyStruct(_)
       | TyEnum(_) => env.set(param_name, (arg : &@IR.Value))
@@ -4134,12 +4507,14 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyUInt64
       | TyInt16
       | TyUInt16
+      | TyByte
       | TyFloat
       | TyDouble
       | TyBool
       | TyArray(_)
       | TyArrayView(_)
       | TyString
+      | TyBytes
       | TyFn(_, _)
       | TyStruct(_)
       | TyEnum(_) => {
@@ -4444,6 +4819,8 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     ("mb_ref_array_make_raw", ptr_as_type, [i32_as_type]),
     ("mb_string_make_raw", ptr_as_type, [i32_as_type]),
     ("mb_string_concat", ptr_as_type, [ptr_as_type, ptr_as_type]),
+    ("mb_bytes_make_raw", ptr_as_type, [i32_as_type]),
+    ("mb_bytes_concat", ptr_as_type, [ptr_as_type, ptr_as_type]),
     ("mb_alloc_raw", ptr_as_type, [i32_as_type]),
     ("mb_free_raw", (void_ty : &@IR.Type), [ptr_as_type]),
     ("mb_closure_make_raw", ptr_as_type, [i32_as_type, i32_as_type]),
@@ -4755,9 +5132,10 @@ fn Lowerer::lower_get(
 ) -> &@IR.Value? raise {
   let elem_ty = match target.ty {
     ResArray(elem) | ResArrayView(elem) => elem
+    ResBytes => ResByte
     _ =>
       raise FrontendError(
-        "internal lowering error: '.get()' target is not an Array or ArrayView",
+        "internal lowering error: '.get()' target is not an Array, ArrayView or Bytes",
       )
   }
   let is_view = match target.ty {
@@ -4799,12 +5177,29 @@ fn Lowerer::lower_get(
     let _ = self.builder.createCondBr(in_range, some_bb, none_bb)
   }
   self.builder.setInsertPoint(some_bb)
-  let elem_ptr = if is_view {
-    self.view_element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
-  } else {
-    self.element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
+  let element = match target.ty {
+    // A `Bytes` payload is `i8`; zero-extend the byte to the
+    // `Byte` `i32` container (core `Bytes::get`).
+    ResBytes => {
+      let byte = self.builder.createLoad(
+        (self.ctx.getInt8Ty() : &@IR.Type),
+        self.element_ptr(
+          array_ptr,
+          (self.ctx.getInt8Ty() : &@IR.Type),
+          index_value,
+        ),
+      )
+      self.builder.createZExt(byte, (self.i32_ty : &@IR.IntegerType))
+    }
+    _ => {
+      let elem_ptr = if is_view {
+        self.view_element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
+      } else {
+        self.element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
+      }
+      self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
+    }
   }
-  let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
   self.incref(elem_ty, element)
   let some_payload = self.variant_payload_type([res_to_ty(elem_ty)])
   let some_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
@@ -5541,7 +5936,7 @@ fn Lowerer::lower_push(
     value, env, mut_env, loops, "'.push()' value",
   )
   let new_ptr = match elem_ty {
-    ResInt | ResUInt | ResInt16 | ResUInt16 =>
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte =>
       self.call_runtime_ptr("mb_array_push_int", [
         current,
         self.normalize_int16(value_value, elem_ty),
@@ -5605,7 +6000,7 @@ fn Lowerer::lower_append(
     other, env, mut_env, loops, "'.append()' argument",
   )
   let new_ptr = match elem_ty {
-    ResInt | ResUInt | ResInt16 | ResUInt16 =>
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte =>
       self.call_runtime_ptr("mb_array_append_int", [current, other_value])
     ResInt64 | ResUInt64 =>
       self.call_runtime_ptr("mb_array_append_int64", [current, other_value])
@@ -6001,12 +6396,14 @@ fn Lowerer::lower_effect_call(
       | ResUInt64
       | ResInt16
       | ResUInt16
+      | ResByte
       | ResFloat
       | ResDouble
       | ResBool
       | ResArray(_)
       | ResArrayView(_)
       | ResString
+      | ResBytes
       | ResFn(_, _)
       | ResStruct(_)
       | ResEnum(_) =>
@@ -6072,7 +6469,8 @@ fn Lowerer::lower_effect_call(
   let fn_ptr = self.builder.createLoad(self.ptr_ty, fn_ptr_slot)
   let call_ret_ty = match ret {
     ResUnit => (self.void_ty : &@IR.Type)
-    ResInt | ResUInt | ResInt16 | ResUInt16 => (self.i32_ty : &@IR.Type)
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte =>
+      (self.i32_ty : &@IR.Type)
     ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
     ResFloat => (self.f32_ty : &@IR.Type)
     ResDouble => (self.f64_ty : &@IR.Type)
@@ -6080,6 +6478,7 @@ fn Lowerer::lower_effect_call(
     ResArray(_)
     | ResArrayView(_)
     | ResString
+    | ResBytes
     | ResFn(_, _)
     | ResStruct(_)
     | ResEnum(_) => (self.ptr_ty : &@IR.Type)
@@ -6092,7 +6491,7 @@ fn Lowerer::lower_effect_call(
   for arg in args {
     match arg.ty {
       ResUnit => ir_param_types.push((self.ptr_ty : &@IR.Type))
-      ResInt | ResUInt | ResInt16 | ResUInt16 =>
+      ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte =>
         ir_param_types.push((self.i32_ty : &@IR.Type))
       ResInt64 | ResUInt64 => ir_param_types.push((self.i64_ty : &@IR.Type))
       ResFloat => ir_param_types.push((self.f32_ty : &@IR.Type))
@@ -6101,6 +6500,7 @@ fn Lowerer::lower_effect_call(
       ResArray(_)
       | ResArrayView(_)
       | ResString
+      | ResBytes
       | ResFn(_, _)
       | ResStruct(_)
       | ResEnum(_) => ir_param_types.push((self.ptr_ty : &@IR.Type))
@@ -6158,12 +6558,14 @@ fn Lowerer::lower_resume(
           | ResUInt64
           | ResInt16
           | ResUInt16
+          | ResByte
           | ResFloat
           | ResDouble
           | ResBool
           | ResArray(_)
           | ResArrayView(_)
           | ResString
+          | ResBytes
           | ResFn(_, _)
           | ResStruct(_)
           | ResEnum(_) => {

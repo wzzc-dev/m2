@@ -242,6 +242,9 @@ extern void **mb_ref_array_make_raw(int32_t len)
 extern uint16_t *mb_string_make_raw(int32_t len) __asm__("_mb_string_make_raw");
 extern uint16_t *mb_string_concat(const uint16_t *a, const uint16_t *b)
     __asm__("_mb_string_concat");
+extern uint8_t *mb_bytes_make_raw(int32_t len) __asm__("_mb_bytes_make_raw");
+extern uint8_t *mb_bytes_concat(const uint8_t *a, const uint8_t *b)
+    __asm__("_mb_bytes_concat");
 extern void *mb_alloc_raw(int32_t size) __asm__("_mb_alloc_raw");
 extern void mb_free_raw(void *block) __asm__("_mb_free_raw");
 extern void *mb_closure_make_raw(int32_t layout_id, int32_t size)
@@ -460,6 +463,31 @@ uint16_t *mb_string_concat(const uint16_t *a, const uint16_t *b) {
   uint16_t *payload = mb_string_make_raw(len_a + len_b);
   memcpy(payload, a, (size_t)len_a * sizeof(uint16_t));
   memcpy(payload + len_a, b, (size_t)len_b * sizeof(uint16_t));
+  return payload;
+}
+
+/* `uint8_t *mb_bytes_make_raw(int32_t len)` -> uint8_t[len] payload
+ * of a headed VAL_ARRAY-kind object (the `Bytes` representation),
+ * zeroed, with `meta` = len. Negative `len` aborts: callers that
+ * accept a negative length (e.g. `Bytes::make`) map it to 0 first. */
+uint8_t *mb_bytes_make_raw(int32_t len) {
+  if (len < 0) {
+    abort();
+  }
+  uint8_t *payload = (uint8_t *)(mb_alloc((size_t)len, len) + 1);
+  memset(payload, 0, (size_t)len);
+  return payload;
+}
+
+/* `uint8_t *mb_bytes_concat(const uint8_t *a, const uint8_t *b)` ->
+ * fresh Bytes holding the bytes of `a` followed by those of `b`
+ * (core `Bytes::add`). */
+uint8_t *mb_bytes_concat(const uint8_t *a, const uint8_t *b) {
+  int32_t len_a = mb_length(a);
+  int32_t len_b = mb_length(b);
+  uint8_t *payload = mb_bytes_make_raw(len_a + len_b);
+  memcpy(payload, a, (size_t)len_a);
+  memcpy(payload + len_a, b, (size_t)len_b);
   return payload;
 }
 

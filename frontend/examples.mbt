@@ -1706,5 +1706,159 @@ pub fn acceptance_source() -> String {
     #|fn double_parse(s : String) -> Double {
     #|  parse_double(s)
     #|}
+    #|
+    #|fn byte_wrap_add() -> Byte {
+    #|  b'\xFF' + b'\x02'
+    #|}
+    #|
+    #|fn byte_wrap_mul() -> Byte {
+    #|  b'\x10' * b'\x10'
+    #|}
+    #|
+    #|fn byte_wrap_sub() -> Byte {
+    #|  b'\x00' - b'\x01'
+    #|}
+    #|
+    #|fn byte_div() -> Byte {
+    #|  200 / 3
+    #|}
+    #|
+    #|fn byte_rem() -> Byte {
+    #|  200 % 30
+    #|}
+    #|
+    #|fn byte_shl_trunc() -> Byte {
+    #|  b'\xC0' << 2
+    #|}
+    #|
+    #|fn byte_shr_logical() -> Byte {
+    #|  b'\x80' >> 7
+    #|}
+    #|
+    #|fn byte_bitwise() -> Byte {
+    #|  (b'\xF0' & b'\x3C') | b'\x01'
+    #|}
+    #|
+    #|fn byte_cmp() -> Int {
+    #|  if b'\xFF' > b'\x01' && b'\x00' < b'\x01' { 1 } else { 0 }
+    #|}
+    #|
+    #|fn byte_conv() -> Byte {
+    #|  (300).to_byte()
+    #|}
+    #|
+    #|fn byte_lit_trunc() -> Byte {
+    #|  258
+    #|}
+    #|
+    #|fn byte_char() -> Byte {
+    #|  b'A'
+    #|}
+    #|
+    #|fn byte_to_string_len() -> Int {
+    #|  b'\xFF'.to_string().length()
+    #|}
+    #|
+    #|fn byte_array_sum() -> Byte {
+    #|  let xs = [b'\xC8', b'\x64', b'\x32']
+    #|  xs[0] + xs[1] + xs[2]
+    #|}
+    #|
+    #|fn byte_array_push() -> Byte {
+    #|  let mut xs = [b'\x01']
+    #|  xs.push(b'\x02')
+    #|  xs[1]
+    #|}
+    #|
+    #|fn byte_array_push_sum() -> Byte {
+    #|  let mut xs = [b'\xC8']
+    #|  xs.push(b'\x64')
+    #|  xs[0] + xs[1]
+    #|}
+    #|
+    #|fn byte_array_append() -> Byte {
+    #|  let mut xs = [b'\x01']
+    #|  xs.append([b'\x02', b'\x03'])
+    #|  xs[2]
+    #|}
+    #|
+    #|fn byte_match() -> Int {
+    #|  let b = b'\xFF'
+    #|  match b {
+    #|    b'\x00' => 0
+    #|    b'\xFF' => 1
+    #|    _ => 2
+    #|  }
+    #|}
+    #|
+    #|fn bytes_lit_length() -> Int {
+    #|  b"Hello".length()
+    #|}
+    #|
+    #|fn bytes_lit_index() -> Byte {
+    #|  b"Hello"[1]
+    #|}
+    #|
+    #|fn bytes_make_length() -> Int {
+    #|  Bytes::make(4, b'\x07').length()
+    #|}
+    #|
+    #|fn bytes_make_index() -> Byte {
+    #|  Bytes::make(3, b'\x09')[2]
+    #|}
+    #|
+    #|fn bytes_make_negative() -> Int {
+    #|  Bytes::make(-1, b'\x00').length()
+    #|}
+    #|
+    #|fn bytes_concat_length() -> Int {
+    #|  (b"ab" + b"cde").length()
+    #|}
+    #|
+    #|fn bytes_concat_index() -> Byte {
+    #|  (b"ab" + b"cde")[3]
+    #|}
+    #|
+    #|fn bytes_from_array_length() -> Int {
+    #|  Bytes::from_array([b'A', b'B', b'C']).length()
+    #|}
+    #|
+    #|fn bytes_from_array_index() -> Byte {
+    #|  Bytes::from_array([b'\x01', b'\x02'])[1]
+    #|}
+    #|
+    #|fn bytes_to_array_length() -> Int {
+    #|  b"xy".to_array().length()
+    #|}
+    #|
+    #|fn bytes_to_array_index() -> Byte {
+    #|  b"xy".to_array()[1]
+    #|}
+    #|
+    #|fn string_to_bytes_length() -> Int {
+    #|  "AB".to_bytes().length()
+    #|}
+    #|
+    #|fn string_to_bytes_index() -> Byte {
+    #|  "AB".to_bytes()[2]
+    #|}
+    #|
+    #|fn bytes_get_some() -> Int {
+    #|  match b"Hi".get(1) {
+    #|    Some(v) => v.to_string().length()
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn bytes_get_none() -> Int {
+    #|  match b"Hi".get(5) {
+    #|    Some(_) => 1
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn bytes_lit_escape_index() -> Byte {
+    #|  b"\x41\x42"[1]
+    #|}
   source
 }

@@ -351,7 +351,7 @@ test "errors: unsupported patterns and match guards" {
     #|  }
     #|}
   expect_failure(
-    string_pattern, "only integer and boolean literal patterns are supported",
+    string_pattern, "only integer, byte and boolean literal patterns are supported",
   )
   let guarded =
     #|fn f(x : Int) -> Int {
