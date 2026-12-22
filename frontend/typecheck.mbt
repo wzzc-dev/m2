@@ -105,12 +105,29 @@ priv enum TeKind {
   TEMatch(TypedExpr, Array[TypedMatchCase])
   TEReturn(TypedExpr?)
   TESeq(Array[TypedExpr], TypedExpr)
-  TEWhile(TypedExpr, TypedExpr, String?)
-  TEFor(String, TypedExpr, TypedExpr?, TypedExpr, TypedExpr, String?)
-  TEForEach(String, TypedExpr, TypedExpr, TypedExpr, String?, Bool, Bool)
+  TEWhile(TypedExpr, TypedExpr, TypedExpr?, String?)
+  TEFor(
+    String,
+    TypedExpr,
+    TypedExpr?,
+    TypedExpr,
+    TypedExpr,
+    TypedExpr?,
+    String?,
+  )
+  TEForEach(
+    String,
+    TypedExpr,
+    TypedExpr,
+    TypedExpr,
+    TypedExpr?,
+    String?,
+    Bool,
+    Bool,
+  )
   TELetMut(String, TypedExpr, TypedExpr)
   TEAssign(String, TypedExpr, String?)
-  TEBreak(String?)
+  TEBreak(TypedExpr?, String?)
   TEContinue(String?)
   TELabelledBlock(String, TypedExpr)
   TEStringLit(Array[Int32])
@@ -243,7 +260,7 @@ priv enum TeKind {
   /// `s.to_lower()` / `s.to_upper()` — ASCII-only case fold; result
   /// a fresh `String`.
   TEStringCase(TypedExpr, Bool)
-  TEForEachArray(String, TypedExpr, TypedExpr, String?)
+  TEForEachArray(String, TypedExpr, TypedExpr, TypedExpr?, String?)
   /// A closure literal with its captured variables already resolved
   /// (name + type + mutable flag, in first-use order).
   TEClosure(Array[(String, Ty)], Ty, TypedExpr, Array[(String, Ty, Bool)])
@@ -2575,6 +2592,365 @@ fn has_jump_target(loops : Array[JumpCtx], name : String) -> Bool {
 }
 
 ///|
+/// Collect the types of every `break` targeting the innermost loop
+/// (unlabelled) or the labelled target `label` inside `expr` (a
+/// `TypedExpr` tree), descending through nested constructs but not
+/// through shadowing labelled blocks or loops (a same-named inner
+/// target captures its own breaks) and not through closures or
+/// handler clauses (function boundaries). Used to unify a target's
+/// break values with its fall-through value *before* the body is
+/// checked, so each break value can be checked against the unified
+/// type. Breaks whose value is `ResNever` (e.g. `break return ...`)
+/// are skipped: they never produce a value.
+fn collect_break_types(
+  expr : TypedExpr,
+  target : String?,
+  out : Array[ResTy],
+) -> Unit {
+  fn sub(expr : TypedExpr) -> Unit {
+    collect_break_types(expr, target, out)
+  }
+  fn subs(exprs : Array[TypedExpr]) -> Unit {
+    for e in exprs {
+      collect_break_types(e, target, out)
+    }
+  }
+  fn opt(expr_opt : TypedExpr?) -> Unit {
+    match expr_opt {
+      Some(e) => collect_break_types(e, target, out)
+      None => ()
+    }
+  }
+  match expr.kind {
+    TEBreak(value_opt, label) =>
+      if label == target {
+        match value_opt {
+          Some(value) => if !res_eq(value.ty, ResNever) { out.push(value.ty) }
+          None => out.push(ResUnit)
+        }
+      }
+    TEContinue(_) => ()
+    TEClosure(_, _, _, _) => ()
+    TEHandle(body, _, _) => sub(body)
+    TELabelledBlock(inner_label, body) =>
+      if Some(inner_label) != target {
+        sub(body)
+      }
+    TEWhile(cond, body, else_opt, label) =>
+      if label != target {
+        sub(cond)
+        sub(body)
+        opt(else_opt)
+      }
+    TEFor(_, init, cond_opt, step, body, else_opt, label) =>
+      if label != target {
+        sub(init)
+        opt(cond_opt)
+        sub(step)
+        sub(body)
+        opt(else_opt)
+      }
+    TEForEach(_, lo, hi, body, else_opt, label, _, _) =>
+      if label != target {
+        sub(lo)
+        sub(hi)
+        sub(body)
+        opt(else_opt)
+      }
+    TEForEachArray(_, iterable, body, else_opt, label) =>
+      if label != target {
+        sub(iterable)
+        sub(body)
+        opt(else_opt)
+      }
+    TECall(_, args) => subs(args)
+    TEBin(_, lhs, rhs) => {
+      sub(lhs)
+      sub(rhs)
+    }
+    TEUn(_, operand) => sub(operand)
+    TELet(_, rhs, body) => {
+      sub(rhs)
+      sub(body)
+    }
+    TELetDiscard(rhs, body) => {
+      sub(rhs)
+      sub(body)
+    }
+    TELetMut(_, rhs, body) => {
+      sub(rhs)
+      sub(body)
+    }
+    TELetPattern(_, rhs, body) => {
+      sub(rhs)
+      sub(body)
+    }
+    TEIf(cond, then_expr, else_opt) => {
+      sub(cond)
+      sub(then_expr)
+      opt(else_opt)
+    }
+    TEMatch(scrutinee, cases) => {
+      sub(scrutinee)
+      for case_ in cases {
+        opt(case_.guard_)
+        sub(case_.body)
+      }
+    }
+    TEReturn(value_opt) => opt(value_opt)
+    TESeq(exprs, last_expr) => {
+      subs(exprs)
+      sub(last_expr)
+    }
+    TEAssign(_, rhs, _) => sub(rhs)
+    TEArrayLit(elements) => subs(elements)
+    TETupleLit(elements) => subs(elements)
+    TEStructLit(_, fields) =>
+      for (_, field_expr) in fields {
+        sub(field_expr)
+      }
+    TEEnumConstr(_, _, arguments) => subs(arguments)
+    TEImplCall(_, receiver, arguments) => {
+      sub(receiver)
+      subs(arguments)
+    }
+    TEIndexGet(array, index) => {
+      sub(array)
+      sub(index)
+    }
+    TEIndexSet(array, index, value, _) => {
+      sub(array)
+      sub(index)
+      sub(value)
+    }
+    TEField(receiver, _, _) => sub(receiver)
+    TEFieldSet(receiver, _, value, _) => {
+      sub(receiver)
+      sub(value)
+    }
+    TETupleField(receiver, _) => sub(receiver)
+    TELength(target_expr) => sub(target_expr)
+    TEPush(_, value) => sub(value)
+    TEAppend(_, other) => sub(other)
+    TEMap(target_expr, fun) => {
+      sub(target_expr)
+      sub(fun)
+    }
+    TEFilter(target_expr, fun) => {
+      sub(target_expr)
+      sub(fun)
+    }
+    TETostring(target_expr) => sub(target_expr)
+    TEPrint(target_expr, _) => sub(target_expr)
+    TEParseInt(target_expr) => sub(target_expr)
+    TEParseInt64(target_expr) => sub(target_expr)
+    TEParseUInt(target_expr) => sub(target_expr)
+    TEParseUInt64(target_expr) => sub(target_expr)
+    TEParseDouble(target_expr) => sub(target_expr)
+    TEGet(target_expr, index) => {
+      sub(target_expr)
+      sub(index)
+    }
+    TESet(_, _, target_expr, value) => {
+      sub(target_expr)
+      sub(value)
+    }
+    TEContains(target_expr, value) => {
+      sub(target_expr)
+      sub(value)
+    }
+    TESlice(target_expr, start, end_opt) => {
+      sub(target_expr)
+      sub(start)
+      opt(end_opt)
+    }
+    TERev(target_expr) => sub(target_expr)
+    TERevInPlace(_, _) => ()
+    TESort(_, _) => ()
+    TECopy(target_expr) => sub(target_expr)
+    TEContainsAll(target_expr, other) => {
+      sub(target_expr)
+      sub(other)
+    }
+    TEFixedArrayMake(len, init, _) => {
+      sub(len)
+      sub(init)
+    }
+    TEFixedArrayMakei(len, fun, _) => {
+      sub(len)
+      sub(fun)
+    }
+    TEFixedArrayFromArray(target_expr, _) => sub(target_expr)
+    TEArrayFromFixedArray(target_expr, _) => sub(target_expr)
+    TEIsEmpty(target_expr) => sub(target_expr)
+    TEConcat(target_expr, other) => {
+      sub(target_expr)
+      sub(other)
+    }
+    TEArrayView(target_expr, start, end_opt) => {
+      sub(target_expr)
+      opt(start)
+      opt(end_opt)
+    }
+    TEMutArrayView(target_expr, start, end_opt) => {
+      sub(target_expr)
+      opt(start)
+      opt(end_opt)
+    }
+    TEExactView(target_expr, start, end_opt) => {
+      sub(target_expr)
+      opt(start)
+      opt(end_opt)
+    }
+    TEByteConv(target_expr) => sub(target_expr)
+    TELNot(target_expr) => sub(target_expr)
+    TECharFromInt(target_expr) => sub(target_expr)
+    TECharToInt(target_expr) => sub(target_expr)
+    TECharToUInt(target_expr) => sub(target_expr)
+    TEBytesMake(len, init) => {
+      sub(len)
+      sub(init)
+    }
+    TEBytesFromArray(target_expr) => sub(target_expr)
+    TEStringToBytes(target_expr) => sub(target_expr)
+    TEBytesToArray(target_expr) => sub(target_expr)
+    TEBytesAdd(lhs, rhs) => {
+      sub(lhs)
+      sub(rhs)
+    }
+    TEStringContains(target_expr, sub_expr) => {
+      sub(target_expr)
+      sub(sub_expr)
+    }
+    TESubstring(target_expr, start, end_opt) => {
+      sub(target_expr)
+      sub(start)
+      opt(end_opt)
+    }
+    TEStringFind(target_expr, sub_expr) => {
+      sub(target_expr)
+      sub(sub_expr)
+    }
+    TEStringSplit(target_expr, sep) => {
+      sub(target_expr)
+      sub(sep)
+    }
+    TEStringTrim(target_expr, chars_opt) => {
+      sub(target_expr)
+      opt(chars_opt)
+    }
+    TEStringCase(target_expr, _) => sub(target_expr)
+    TEHashMapNew(elements, _) => subs(elements)
+    TEHashSetNew(elements, _) => subs(elements)
+    TEHashMapSet(_, _, _, key, value) => {
+      sub(key)
+      sub(value)
+    }
+    TEHashMapGet(target_expr, key) => {
+      sub(target_expr)
+      sub(key)
+    }
+    TEHashMapRemove(_, _, _, key) => sub(key)
+    TEHashMapContains(target_expr, key) => {
+      sub(target_expr)
+      sub(key)
+    }
+    TEHashSetInsert(_, _, value) => sub(value)
+    TEHashSetRemove(_, _, value) => sub(value)
+    TEHashSetContains(target_expr, value) => {
+      sub(target_expr)
+      sub(value)
+    }
+    TEHashSetToArray(target_expr) => sub(target_expr)
+    TEContainerClear(_, _) => ()
+    TEContainerIsEmpty(target_expr) => sub(target_expr)
+    TEHashMapGetOrDefault(target_expr, key, default) => {
+      sub(target_expr)
+      sub(key)
+      sub(default)
+    }
+    TEHashMapUpdate(_, _, _, key, fun) => {
+      sub(key)
+      sub(fun)
+    }
+    TEHashMapRemoveAndGet(_, _, _, key) => sub(key)
+    TEHashMapCopy(target_expr) => sub(target_expr)
+    TEHashSetCopy(target_expr) => sub(target_expr)
+    TEHashMapIter(_) => ()
+    TEHashMapKeys(target_expr) => sub(target_expr)
+    TEHashMapValues(target_expr) => sub(target_expr)
+    TEHashSetIter(_) => ()
+    TEIter(target_expr) => sub(target_expr)
+    TERange(lo, hi, _, _) => {
+      sub(lo)
+      sub(hi)
+    }
+    TEIterMap(target_expr, fun) => {
+      sub(target_expr)
+      sub(fun)
+    }
+    TEIterFilter(target_expr, fun) => {
+      sub(target_expr)
+      sub(fun)
+    }
+    TEIterTake(target_expr, count) => {
+      sub(target_expr)
+      sub(count)
+    }
+    TEIterDrop(target_expr, count) => {
+      sub(target_expr)
+      sub(count)
+    }
+    TEIterZip(target_expr, other) => {
+      sub(target_expr)
+      sub(other)
+    }
+    TEIterConcat(target_expr, other) => {
+      sub(target_expr)
+      sub(other)
+    }
+    TEIterFindFirst(target_expr, fun) => {
+      sub(target_expr)
+      sub(fun)
+    }
+    TEIterAny(target_expr, fun) => {
+      sub(target_expr)
+      sub(fun)
+    }
+    TEIterAll(target_expr, fun) => {
+      sub(target_expr)
+      sub(fun)
+    }
+    TEIterFold(target_expr, init, fun) => {
+      sub(target_expr)
+      sub(init)
+      sub(fun)
+    }
+    TEIterCollect(target_expr) => sub(target_expr)
+    TEIterCount(target_expr) => sub(target_expr)
+    TECallExpr(callee, args) => {
+      sub(callee)
+      subs(args)
+    }
+    TEEffectCall(_, _, args, _) => subs(args)
+    TEResume(value_opt) => opt(value_opt)
+    TEIntLit(_)
+    | TEInt64Lit(_)
+    | TEUIntLit(_)
+    | TEUInt64Lit(_)
+    | TEFloatLit(_)
+    | TEDoubleLit(_)
+    | TEBoolLit(_)
+    | TEUnitLit
+    | TEVar(_)
+    | TEStringLit(_)
+    | TEByteLit(_)
+    | TECharLit(_)
+    | TEBytesLit(_) => ()
+  }
+}
+
+///|
 /// Resolve a `break`/`continue` against the enclosing jump-target
 /// stack. Unlabelled jumps target the innermost *loop*; an
 /// unlabelled jump whose innermost target is a plain labelled block
@@ -2672,7 +3048,7 @@ fn subexprs_contain_break_to(exprs : Array[SubExpr], target : String) -> Bool {
 /// `break`s outright).
 fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
   match expr {
-    SBreak(label) =>
+    SBreak(_, label) =>
       match label {
         Some(name) => name == target
         None => false
@@ -2686,14 +3062,20 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       }
     SClosure(_, _, _) => false
     SHandle(body, _, _) => expr_contains_break_to(body, target)
-    SWhile(cond, body, label) =>
+    SWhile(cond, body, else_opt, label) =>
       if label == Some(target) {
         false
       } else {
-        expr_contains_break_to(cond, target) ||
-        expr_contains_break_to(body, target)
+        let mut found = expr_contains_break_to(cond, target) ||
+          expr_contains_break_to(body, target)
+        match else_opt {
+          Some(else_expr) =>
+            found = found || expr_contains_break_to(else_expr, target)
+          None => ()
+        }
+        found
       }
-    SFor(_, init, cond_opt, step, body, label) =>
+    SFor(_, init, cond_opt, step, body, else_opt, label) =>
       if label == Some(target) {
         false
       } else {
@@ -2704,22 +3086,39 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
         }
         found = found || expr_contains_break_to(step, target)
         found = found || expr_contains_break_to(body, target)
+        match else_opt {
+          Some(else_expr) =>
+            found = found || expr_contains_break_to(else_expr, target)
+          None => ()
+        }
         found
       }
-    SForEach(_, lo, hi, body, label, _, _) =>
+    SForEach(_, lo, hi, body, else_opt, label, _, _) =>
       if label == Some(target) {
         false
       } else {
-        expr_contains_break_to(lo, target) ||
-        expr_contains_break_to(hi, target) ||
-        expr_contains_break_to(body, target)
+        let mut found = expr_contains_break_to(lo, target) ||
+          expr_contains_break_to(hi, target) ||
+          expr_contains_break_to(body, target)
+        match else_opt {
+          Some(else_expr) =>
+            found = found || expr_contains_break_to(else_expr, target)
+          None => ()
+        }
+        found
       }
-    SForEachArray(_, iterable, body, label) =>
+    SForEachArray(_, iterable, body, else_opt, label) =>
       if label == Some(target) {
         false
       } else {
-        expr_contains_break_to(iterable, target) ||
-        expr_contains_break_to(body, target)
+        let mut found = expr_contains_break_to(iterable, target) ||
+          expr_contains_break_to(body, target)
+        match else_opt {
+          Some(else_expr) =>
+            found = found || expr_contains_break_to(else_expr, target)
+          None => ()
+        }
+        found
       }
     SVar(_)
     | SIntLit(_)
@@ -3544,6 +3943,50 @@ fn pattern_binds_name(pat : SubPattern) -> Bool {
       // binds anything.
       pattern_binds_name(branches[0])
     _ => false
+  }
+}
+
+///|
+/// Unify the types of every `break` targeting `label` (or the
+/// innermost loop, for `None`) inside the already-checked `expr`
+/// with the `fallthrough` type of the target itself. A target with
+/// no breaks takes the fallthrough type; a target whose breaks are
+/// all `Never` (no value produced) also takes the fallthrough type.
+/// All other break types must be equal to each other and to the
+/// fallthrough type (loose: a `Never` fallthrough does not
+/// constrain the breaks, matching core, where the result type is
+/// fixed by the breaks alone). Returns the unified result type.
+fn unify_break_types(
+  expr : TypedExpr,
+  label : String?,
+  fallthrough : ResTy,
+  context : String,
+) -> ResTy raise FrontendError {
+  let break_types : Array[ResTy] = []
+  collect_break_types(expr, label, break_types)
+  let mut result : ResTy? = None
+  for break_ty in break_types {
+    match result {
+      None => result = Some(break_ty)
+      Some(current) =>
+        if !res_eq(current, break_ty) {
+          raise FrontendError(
+            "\{context}: break values have incompatible types \{res_name(current)} and \{res_name(break_ty)}",
+          )
+        }
+    }
+  }
+  match (result, fallthrough) {
+    (Some(break_ty), ResNever) => break_ty
+    (Some(break_ty), _) =>
+      if res_eq(break_ty, fallthrough) {
+        break_ty
+      } else {
+        raise FrontendError(
+          "\{context}: break value of type \{res_name(break_ty)} does not match the fall-through value of type \{res_name(fallthrough)}",
+        )
+      }
+    (None, _) => fallthrough
   }
 }
 
@@ -7086,7 +7529,7 @@ fn check_expr_mut(
       let result_ty = if front_never { ResNever } else { last_typed.ty }
       mk(TESeq(typed_front, last_typed), result_ty)
     }
-    SWhile(cond, body, label) => {
+    SWhile(cond, body, else_opt, label) => {
       let cond_typed = check_expr_mut(
         cond, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected,
@@ -7099,9 +7542,39 @@ fn check_expr_mut(
         body, env, mut_env, body_loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected,
       )
-      mk(TEWhile(cond_typed, body_typed, label), ResUnit)
+      let else_typed = match else_opt {
+        Some(else_expr) =>
+          Some(
+            check_expr_mut(
+              else_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+              effects, resume_ty, ctx, expected,
+            ),
+          )
+        None => None
+      }
+      // Without a `nobreak` block the loop is Unit-valued and a
+      // valued break is rejected (core 4110). With one, the loop
+      // yields the nobreak value's type, unified with every break
+      // targeting this loop (valueless breaks count as Unit).
+      let result_ty = match else_typed {
+        None => {
+          let break_types : Array[ResTy] = []
+          collect_break_types(body_typed, label, break_types)
+          for break_ty in break_types {
+            if !res_eq(break_ty, ResUnit) {
+              raise FrontendError(
+                "valued 'break' in a 'while' loop without a 'nobreak' block is not supported in the subset; add a 'nobreak' block or remove the break value",
+              )
+            }
+          }
+          ResUnit
+        }
+        Some(else_typed) =>
+          unify_break_types(body_typed, label, else_typed.ty, "while loop")
+      }
+      mk(TEWhile(cond_typed, body_typed, else_typed, label), result_ty)
     }
-    SFor(name, init, cond_opt, step, body, label) => {
+    SFor(name, init, cond_opt, step, body, else_opt, label) => {
       let init_typed = check_expr_mut(
         init, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected,
@@ -7134,12 +7607,49 @@ fn check_expr_mut(
         step, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen,
         effects, resume_ty, ctx, expected,
       )
+      let else_typed = match else_opt {
+        Some(else_expr) =>
+          Some(
+            check_expr_mut(
+              else_expr, loop_env, loop_mut, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx, expected,
+            ),
+          )
+        None => None
+      }
+      // Without a `nobreak` block the loop is Unit-valued and a
+      // valued break is rejected (core 4110); with one, the loop
+      // yields the nobreak value's type unified with every break
+      // targeting this loop. The step is not checked for breaks:
+      // typecheck already pushed the loop context there, so a
+      // break in the step (core allows it) is collected too.
+      let result_ty = match else_typed {
+        None => {
+          let break_types : Array[ResTy] = []
+          collect_break_types(body_typed, label, break_types)
+          collect_break_types(step_typed, label, break_types)
+          for break_ty in break_types {
+            if !res_eq(break_ty, ResUnit) {
+              raise FrontendError(
+                "valued 'break' in a 'for' loop without a 'nobreak' block is not supported in the subset; add a 'nobreak' block or remove the break value",
+              )
+            }
+          }
+          ResUnit
+        }
+        Some(else_typed) => {
+          let probe = mk(TESeq([body_typed, step_typed], body_typed), ResUnit)
+          unify_break_types(probe, label, else_typed.ty, "for loop")
+        }
+      }
       mk(
-        TEFor(name, init_typed, cond_typed, step_typed, body_typed, label),
-        ResUnit,
+        TEFor(
+          name, init_typed, cond_typed, step_typed, body_typed, else_typed, label,
+        ),
+        result_ty,
       )
     }
-    SForEach(name, lo, hi, body, label, inclusive, reverse) => {
+    SForEach(name, lo, hi, body, else_opt, label, inclusive, reverse) => {
       // The parser only surfaces an `Infix` range here; the extractor
       // already rejected non-range expressions and non-variable patterns.
       let lo_typed = check_expr_mut(
@@ -7163,14 +7673,45 @@ fn check_expr_mut(
         body, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen,
         effects, resume_ty, ctx, expected,
       )
+      let else_typed = match else_opt {
+        Some(else_expr) =>
+          Some(
+            check_expr_mut(
+              else_expr, loop_env, loop_mut, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx, expected,
+            ),
+          )
+        None => None
+      }
+      let result_ty = match else_typed {
+        None => {
+          let break_types : Array[ResTy] = []
+          collect_break_types(body_typed, label, break_types)
+          for break_ty in break_types {
+            if !res_eq(break_ty, ResUnit) {
+              raise FrontendError(
+                "valued 'break' in a 'for x in ...' loop without a 'nobreak' block is not supported in the subset; add a 'nobreak' block or remove the break value",
+              )
+            }
+          }
+          ResUnit
+        }
+        Some(else_typed) =>
+          unify_break_types(
+            body_typed,
+            label,
+            else_typed.ty,
+            "for x in ... loop",
+          )
+      }
       mk(
         TEForEach(
-          name, lo_typed, hi_typed, body_typed, label, inclusive, reverse,
+          name, lo_typed, hi_typed, body_typed, else_typed, label, inclusive, reverse,
         ),
-        ResUnit,
+        result_ty,
       )
     }
-    SForEachArray(name, iterable, body, label) => {
+    SForEachArray(name, iterable, body, else_opt, label) => {
       let iterable_typed = check_expr_mut(
         iterable, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected,
@@ -7200,11 +7741,65 @@ fn check_expr_mut(
         body, loop_env, mut_env, body_loops, sigs, ret_ty, generic, records, seen,
         effects, resume_ty, ctx, expected,
       )
-      mk(TEForEachArray(name, iterable_typed, body_typed, label), ResUnit)
+      let else_typed = match else_opt {
+        Some(else_expr) =>
+          Some(
+            check_expr_mut(
+              else_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+              effects, resume_ty, ctx, expected,
+            ),
+          )
+        None => None
+      }
+      let result_ty = match else_typed {
+        None => {
+          let break_types : Array[ResTy] = []
+          collect_break_types(body_typed, label, break_types)
+          for break_ty in break_types {
+            if !res_eq(break_ty, ResUnit) {
+              raise FrontendError(
+                "valued 'break' in a 'for x in ...' loop without a 'nobreak' block is not supported in the subset; add a 'nobreak' block or remove the break value",
+              )
+            }
+          }
+          ResUnit
+        }
+        Some(else_typed) =>
+          unify_break_types(
+            body_typed,
+            label,
+            else_typed.ty,
+            "for x in ... loop",
+          )
+      }
+      mk(
+        TEForEachArray(name, iterable_typed, body_typed, else_typed, label),
+        result_ty,
+      )
     }
-    SBreak(label) => {
+    SBreak(value_opt, label) => {
       resolve_loop_target(label, loops, "break")
-      mk(TEBreak(label), ResNever)
+      let value_typed = match value_opt {
+        Some(value) =>
+          Some(
+            check_expr_mut(
+              value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              resume_ty, ctx, expected,
+            ),
+          )
+        None => None
+      }
+      // A break value of `ResNever` (e.g. `break return ...`) never
+      // produces a value; the enclosing target's unification skips
+      // it. Other values must be bindable (not Iter).
+      match value_typed {
+        Some(value) =>
+          if !res_eq(value.ty, ResNever) {
+            expect_bindable(value.ty, "break value")
+          }
+        None => ()
+      }
+      mk(TEBreak(value_typed, label), ResNever)
     }
     SContinue(label) => {
       resolve_loop_target(label, loops, "continue")
@@ -7222,18 +7817,17 @@ fn check_expr_mut(
         body, env, mut_env, body_loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected,
       )
-      // The extractor rejects `break` with a value, so a `break
-      // label~` here is valueless; core requires a value when the
-      // block's result is not Unit (error 4014). The subset has no
-      // valueless-break-to-typed-block form, so reject it.
-      if !res_eq(body_typed.ty, ResUnit) &&
-        !res_eq(body_typed.ty, ResNever) &&
-        expr_contains_break_to(body, label) {
-        raise FrontendError(
-          "'break \{label}~' without a value in a labelled block whose result is not Unit is not supported in the subset",
-        )
-      }
-      mk(TELabelledBlock(label, body_typed), body_typed.ty)
+      // The block's type is the unified type of the body fall-through
+      // value and every `break label~` value (valueless breaks count
+      // as Unit, so a valueless break in a non-Unit block is a type
+      // error, mirroring core 4014).
+      let result_ty = unify_break_types(
+        body_typed,
+        Some(label),
+        body_typed.ty,
+        "labelled block '\{label}~'",
+      )
+      mk(TELabelledBlock(label, body_typed), result_ty)
     }
     SLetMut(name, ann_opt, rhs, body) => {
       // The annotation (if any) participates in inference: it is
@@ -8206,11 +8800,15 @@ fn collect_free_vars(
       }
       collect_free_vars(last_expr, bound, out)
     }
-    SWhile(cond, body, _) => {
+    SWhile(cond, body, else_opt, _) => {
       collect_free_vars(cond, bound, out)
       collect_free_vars(body, bound, out)
+      match else_opt {
+        Some(else_expr) => collect_free_vars(else_expr, bound, out)
+        None => ()
+      }
     }
-    SFor(name, init, cond_opt, step, body, _) => {
+    SFor(name, init, cond_opt, step, body, else_opt, _) => {
       collect_free_vars(init, bound, out)
       let extended = bound.copy()
       extended.push(name)
@@ -8220,15 +8818,27 @@ fn collect_free_vars(
       }
       collect_free_vars(step, extended, out)
       collect_free_vars(body, extended, out)
+      match else_opt {
+        Some(else_expr) => collect_free_vars(else_expr, extended, out)
+        None => ()
+      }
     }
-    SForEach(name, lo, hi, body, _, _, _) => {
+    SForEach(name, lo, hi, body, else_opt, _, _, _) => {
       collect_free_vars(lo, bound, out)
       collect_free_vars(hi, bound, out)
       with_bound(name, body)
+      match else_opt {
+        Some(else_expr) => collect_free_vars(else_expr, bound, out)
+        None => ()
+      }
     }
-    SForEachArray(name, iterable, body, _) => {
+    SForEachArray(name, iterable, body, else_opt, _) => {
       collect_free_vars(iterable, bound, out)
       with_bound(name, body)
+      match else_opt {
+        Some(else_expr) => collect_free_vars(else_expr, bound, out)
+        None => ()
+      }
     }
     SAssign(name, rhs, _) => {
       record(name)
@@ -8498,7 +9108,12 @@ fn collect_free_vars(
       }
       collect_free_vars(body, extended, out)
     }
-    SBreak(_) | SContinue(_) => ()
+    SBreak(value_opt, _) =>
+      match value_opt {
+        Some(value) => collect_free_vars(value, bound, out)
+        None => ()
+      }
+    SContinue(_) => ()
     SRaise(_, _, args) =>
       for arg in args {
         collect_free_vars(arg, bound, out)
@@ -9734,11 +10349,15 @@ fn collect_container_types(
           }
           walk(last_expr)
         }
-        TEWhile(cond, body, _) => {
+        TEWhile(cond, body, else_opt, _) => {
           walk(cond)
           walk(body)
+          match else_opt {
+            Some(else_expr) => walk(else_expr)
+            None => ()
+          }
         }
-        TEFor(_, init, cond_opt, step, body, _) => {
+        TEFor(_, init, cond_opt, step, body, else_opt, _) => {
           walk(init)
           match cond_opt {
             Some(cond) => walk(cond)
@@ -9746,15 +10365,27 @@ fn collect_container_types(
           }
           walk(step)
           walk(body)
+          match else_opt {
+            Some(else_expr) => walk(else_expr)
+            None => ()
+          }
         }
-        TEForEach(_, lo, hi, body, _, _, _) => {
+        TEForEach(_, lo, hi, body, else_opt, _, _, _) => {
           walk(lo)
           walk(hi)
           walk(body)
+          match else_opt {
+            Some(else_expr) => walk(else_expr)
+            None => ()
+          }
         }
-        TEForEachArray(_, iterable, body, _) => {
+        TEForEachArray(_, iterable, body, else_opt, _) => {
           walk(iterable)
           walk(body)
+          match else_opt {
+            Some(else_expr) => walk(else_expr)
+            None => ()
+          }
         }
         TELetMut(_, rhs, body) => {
           walk(rhs)
@@ -10064,7 +10695,6 @@ fn collect_container_types(
         | TEBoolLit(_)
         | TEUnitLit
         | TEVar(_)
-        | TEBreak(_)
         | TEContinue(_)
         | TEStringLit(_)
         | TERevInPlace(_, _)
@@ -10072,6 +10702,11 @@ fn collect_container_types(
         | TEByteLit(_)
         | TECharLit(_)
         | TEBytesLit(_) => ()
+        TEBreak(value_opt, _) =>
+          match value_opt {
+            Some(value) => walk(value)
+            None => ()
+          }
       }
     }
     walk(func.body)
@@ -10254,11 +10889,15 @@ fn collect_tuple_types(
           }
           walk(last_expr)
         }
-        TEWhile(cond, body, _) => {
+        TEWhile(cond, body, else_opt, _) => {
           walk(cond)
           walk(body)
+          match else_opt {
+            Some(else_expr) => walk(else_expr)
+            None => ()
+          }
         }
-        TEFor(_, init, cond_opt, step, body, _) => {
+        TEFor(_, init, cond_opt, step, body, else_opt, _) => {
           walk(init)
           match cond_opt {
             Some(cond) => walk(cond)
@@ -10266,15 +10905,27 @@ fn collect_tuple_types(
           }
           walk(step)
           walk(body)
+          match else_opt {
+            Some(else_expr) => walk(else_expr)
+            None => ()
+          }
         }
-        TEForEach(_, lo, hi, body, _, _, _) => {
+        TEForEach(_, lo, hi, body, else_opt, _, _, _) => {
           walk(lo)
           walk(hi)
           walk(body)
+          match else_opt {
+            Some(else_expr) => walk(else_expr)
+            None => ()
+          }
         }
-        TEForEachArray(_, iterable, body, _) => {
+        TEForEachArray(_, iterable, body, else_opt, _) => {
           walk(iterable)
           walk(body)
+          match else_opt {
+            Some(else_expr) => walk(else_expr)
+            None => ()
+          }
         }
         TELetMut(_, rhs, body) => {
           walk(rhs)
@@ -10584,7 +11235,6 @@ fn collect_tuple_types(
         | TEBoolLit(_)
         | TEUnitLit
         | TEVar(_)
-        | TEBreak(_)
         | TEContinue(_)
         | TEStringLit(_)
         | TERevInPlace(_, _)
@@ -10592,6 +11242,11 @@ fn collect_tuple_types(
         | TEByteLit(_)
         | TECharLit(_)
         | TEBytesLit(_) => ()
+        TEBreak(value_opt, _) =>
+          match value_opt {
+            Some(value) => walk(value)
+            None => ()
+          }
       }
     }
     walk(func.body)

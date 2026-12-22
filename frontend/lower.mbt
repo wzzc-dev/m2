@@ -71,6 +71,13 @@ priv struct LoopTarget {
   /// `handle_frames` depth at loop entry; `break`/`continue` restore
   /// the handler stack to this depth.
   handle_depth : Int32
+  /// For a valued target (a labelled block or a loop with a
+  /// `nobreak` block): every `break` value that reaches `merge_bb`,
+  /// as (predecessor block, value) pairs, in lowering order.
+  /// `None` for Unit targets. The merge joins these with the
+  /// fall-through predecessor through `join_branches`; a `break`
+  /// appends its own entry before branching.
+  break_vals : Array[(@IR.BasicBlock, &@IR.Value)]?
 }
 
 ///|
@@ -1067,6 +1074,41 @@ fn find_loop_target(label : String?, loops : Array[LoopTarget]) -> LoopTarget? {
 }
 
 ///|
+/// The merge value for a valued jump target whose body fell through:
+/// joins the break predecessors recorded in `target.break_vals` with
+/// the fall-through predecessor `fallthrough_end` carrying
+/// `fallthrough_val`, in merge order. A target with no recorded
+/// breaks returns the fall-through value directly; a target whose
+/// fall-through never reaches (terminated) joins only the breaks.
+/// The result type is the target's unified type (`expr.ty` at the
+/// call site). `break_vals` is the shared array the `break`s
+/// appended to; it is only read here.
+fn Lowerer::join_break_merge(
+  self : Lowerer,
+  merge_bb : @IR.BasicBlock,
+  result_ty : ResTy,
+  break_vals : Array[(@IR.BasicBlock, &@IR.Value)],
+  fallthrough_end : @IR.BasicBlock,
+  fallthrough_val : &@IR.Value?,
+  fallthrough_reaches : Bool,
+) -> &@IR.Value? raise {
+  let ends : Array[@IR.BasicBlock] = []
+  let vals : Array[&@IR.Value?] = []
+  let reaches : Array[Bool] = []
+  for (pred, value) in break_vals {
+    ends.push(pred)
+    vals.push(Some(value))
+    reaches.push(true)
+  }
+  if fallthrough_reaches {
+    ends.push(fallthrough_end)
+    vals.push(fallthrough_val)
+    reaches.push(true)
+  }
+  self.join_branches(merge_bb, result_ty, ends, vals, reaches)
+}
+
+///|
 /// Find the innermost *loop* matching `label` (None = innermost
 /// loop). Plain labelled blocks are skipped: `continue` may only
 /// target loops (typecheck enforces this, core 4112).
@@ -1210,9 +1252,14 @@ fn Lowerer::join_branches(
   if reaching_ends.length() == 0 {
     // All branches terminate: the join block is unreachable, so remove it and
     // continue from a terminating block. Any later expression is dead code and
-    // will be skipped by the block_terminated guard.
+    // will be skipped by the block_terminated guard. `ends` may itself be
+    // empty (a valued target with no break predecessors and a diverging
+    // fall-through), in which case the current insert point is already a
+    // terminating block.
     merge_bb.removeFromParent()
-    self.builder.setInsertPoint(ends[0])
+    if ends.length() != 0 {
+      self.builder.setInsertPoint(ends[0])
+    }
     return None
   }
   match result_ty {
@@ -3600,11 +3647,20 @@ fn Lowerer::lower_expr(
           None
         }
       }
-    TEWhile(cond, body, label) => {
+    TEWhile(cond, body, else_opt, label) => {
       let func = self.builder.getInsertFunction()
       let cond_bb = self.add_block(func, "while_cond")
       let body_bb = self.add_block(func, "while_body")
       let merge_bb = self.add_block(func, "while_merge")
+      // A valued loop needs a dedicated `nobreak` block between the
+      // condition's false edge and the merge: the merge PHI joins the
+      // break values with the nobreak value, not with a bare
+      // condition-false predecessor.
+      let nobreak_bb = match else_opt {
+        Some(_) => Some(self.add_block(func, "while_nobreak"))
+        None => None
+      }
+      let break_vals : Array[(@IR.BasicBlock, &@IR.Value)] = []
       let _ = self.builder.createBr(cond_bb)
       self.builder.setInsertPoint(cond_bb)
       let cond_value = self.lower_as_value(
@@ -3612,7 +3668,14 @@ fn Lowerer::lower_expr(
       )
       let cond_end = self.builder.getInsertBlock()
       if cond_end.getTerminator() is None {
-        let _ = self.builder.createCondBr(cond_value, body_bb, merge_bb)
+        let _ = self.builder.createCondBr(
+          cond_value,
+          body_bb,
+          match nobreak_bb {
+            Some(bb) => bb
+            None => merge_bb
+          },
+        )
       }
       self.builder.setInsertPoint(body_bb)
       let body_loops = loops.copy()
@@ -3623,16 +3686,43 @@ fn Lowerer::lower_expr(
         continue_bb: cond_bb,
         scope_depth: self.drop_scopes.length(),
         handle_depth: self.handle_frames.length(),
+        break_vals: match else_opt {
+          Some(_) => Some(break_vals)
+          None => None
+        },
       })
       let _ = self.lower_expr(body, env, mut_env, body_loops)
       let body_end = self.builder.getInsertBlock()
       if body_end.getTerminator() is None {
         let _ = self.builder.createBr(cond_bb)
       }
-      self.builder.setInsertPoint(merge_bb)
-      None
+      match (else_opt, nobreak_bb) {
+        (None, None) => {
+          self.builder.setInsertPoint(merge_bb)
+          None
+        }
+        (Some(else_expr), Some(nobreak_block)) => {
+          self.builder.setInsertPoint(nobreak_block)
+          let else_val = self.lower_expr(else_expr, env, mut_env, loops)
+          let else_end = self.builder.getInsertBlock()
+          let else_reaches = else_end.getTerminator() is None
+          if else_reaches {
+            let _ = self.builder.createBr(merge_bb)
+          }
+          self.join_break_merge(
+            merge_bb,
+            expr.ty,
+            break_vals,
+            else_end,
+            else_val,
+            else_reaches,
+          )
+        }
+        _ =>
+          raise FrontendError("internal lowering error: while nobreak mismatch")
+      }
     }
-    TEFor(name, init, cond_opt, step, body, label) => {
+    TEFor(name, init, cond_opt, step, body, else_opt, label) => {
       let init_value = self.lower_as_value(
         init, env, mut_env, loops, "for loop init",
       )
@@ -3649,6 +3739,11 @@ fn Lowerer::lower_expr(
       let body_bb = self.add_block(func, "for_body")
       let step_bb = self.add_block(func, "for_step")
       let merge_bb = self.add_block(func, "for_merge")
+      let nobreak_bb = match else_opt {
+        Some(_) => Some(self.add_block(func, "for_nobreak"))
+        None => None
+      }
+      let break_vals : Array[(@IR.BasicBlock, &@IR.Value)] = []
       let _ = self.builder.createBr(cond_bb)
       self.builder.setInsertPoint(cond_bb)
       match cond_opt {
@@ -3658,7 +3753,14 @@ fn Lowerer::lower_expr(
           )
           let cond_end = self.builder.getInsertBlock()
           if cond_end.getTerminator() is None {
-            let _ = self.builder.createCondBr(cond_value, body_bb, merge_bb)
+            let _ = self.builder.createCondBr(
+              cond_value,
+              body_bb,
+              match nobreak_bb {
+                Some(bb) => bb
+                None => merge_bb
+              },
+            )
           }
         }
         None => {
@@ -3675,6 +3777,10 @@ fn Lowerer::lower_expr(
         continue_bb: step_bb,
         scope_depth: self.drop_scopes.length(),
         handle_depth: self.handle_frames.length(),
+        break_vals: match else_opt {
+          Some(_) => Some(break_vals)
+          None => None
+        },
       })
       let _ = self.lower_expr(body, loop_env, loop_mut, body_loops)
       let body_end = self.builder.getInsertBlock()
@@ -3687,10 +3793,38 @@ fn Lowerer::lower_expr(
       if step_end.getTerminator() is None {
         let _ = self.builder.createBr(cond_bb)
       }
-      self.builder.setInsertPoint(merge_bb)
-      None
+      match (else_opt, nobreak_bb) {
+        (None, None) => {
+          self.builder.setInsertPoint(merge_bb)
+          None
+        }
+        (Some(else_expr), Some(nobreak_block)) => {
+          // The `nobreak` block is the normal-exit predecessor:
+          // its value joins the break values through a PHI. The
+          // loop variable is still bound here (the nobreak block
+          // may reference it), but breaks in it were already
+          // collected from body/step only.
+          self.builder.setInsertPoint(nobreak_block)
+          let else_val = self.lower_expr(else_expr, loop_env, loop_mut, loops)
+          let else_end = self.builder.getInsertBlock()
+          let else_reaches = else_end.getTerminator() is None
+          if else_reaches {
+            let _ = self.builder.createBr(merge_bb)
+          }
+          self.join_break_merge(
+            merge_bb,
+            expr.ty,
+            break_vals,
+            else_end,
+            else_val,
+            else_reaches,
+          )
+        }
+        _ =>
+          raise FrontendError("internal lowering error: for nobreak mismatch")
+      }
     }
-    TEForEach(name, lo, hi, body, label, inclusive, reverse) => {
+    TEForEach(name, lo, hi, body, else_opt, label, inclusive, reverse) => {
       // Integer range `lo op hi`: bounds are evaluated once, the loop
       // variable is an i32 alloca advanced by 1 (or -1 for reverse
       // ranges) each iteration and the condition re-loads the current
@@ -3715,6 +3849,11 @@ fn Lowerer::lower_expr(
       let body_bb = self.add_block(func, "for_each_body")
       let step_bb = self.add_block(func, "for_each_step")
       let merge_bb = self.add_block(func, "for_each_merge")
+      let nobreak_bb = match else_opt {
+        Some(_) => Some(self.add_block(func, "for_each_nobreak"))
+        None => None
+      }
+      let break_vals : Array[(@IR.BasicBlock, &@IR.Value)] = []
       let _ = self.builder.createBr(cond_bb)
       self.builder.setInsertPoint(cond_bb)
       let current = self.builder.createLoad(self.alloca_type(lo.ty), ptr)
@@ -3731,7 +3870,14 @@ fn Lowerer::lower_expr(
       }
       let cond_end = self.builder.getInsertBlock()
       if cond_end.getTerminator() is None {
-        let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+        let _ = self.builder.createCondBr(
+          in_range,
+          body_bb,
+          match nobreak_bb {
+            Some(bb) => bb
+            None => merge_bb
+          },
+        )
       }
       self.builder.setInsertPoint(body_bb)
       let body_loops = loops.copy()
@@ -3742,6 +3888,10 @@ fn Lowerer::lower_expr(
         continue_bb: step_bb,
         scope_depth: self.drop_scopes.length(),
         handle_depth: self.handle_frames.length(),
+        break_vals: match else_opt {
+          Some(_) => Some(break_vals)
+          None => None
+        },
       })
       let _ = self.lower_expr(body, env, loop_mut, body_loops)
       let body_end = self.builder.getInsertBlock()
@@ -3758,16 +3908,76 @@ fn Lowerer::lower_expr(
       if step_end.getTerminator() is None {
         let _ = self.builder.createBr(cond_bb)
       }
-      self.builder.setInsertPoint(merge_bb)
-      None
+      match (else_opt, nobreak_bb) {
+        (None, None) => {
+          self.builder.setInsertPoint(merge_bb)
+          None
+        }
+        (Some(else_expr), Some(nobreak_block)) => {
+          // The `nobreak` block is the normal-exit predecessor:
+          // its value joins the break values through a PHI.
+          self.builder.setInsertPoint(nobreak_block)
+          let else_val = self.lower_expr(else_expr, env, loop_mut, loops)
+          let else_end = self.builder.getInsertBlock()
+          let else_reaches = else_end.getTerminator() is None
+          if else_reaches {
+            let _ = self.builder.createBr(merge_bb)
+          }
+          self.join_break_merge(
+            merge_bb,
+            expr.ty,
+            break_vals,
+            else_end,
+            else_val,
+            else_reaches,
+          )
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: for x in nobreak mismatch",
+          )
+      }
     }
-    TEBreak(label) => {
+    TEBreak(value_opt, label) => {
       match find_loop_target(label, loops) {
         Some(target) =>
           if !self.block_terminated() {
-            self.unwind_scopes(target.scope_depth)
-            self.unwind_handles(target.handle_depth)
-            let _ = self.builder.createBr(target.merge_bb)
+            // A valued break evaluates its value *before* unwinding
+            // scopes/handles, so the value's own bindings and handler
+            // frames are still live. The value then joins the
+            // target's PHI (recorded in `break_vals`); a valueless
+            // break is the Unit value, only recorded when the target
+            // is Unit-typed — typecheck has already enforced that
+            // valueless breaks only reach Unit targets.
+            match target.break_vals {
+              Some(break_vals) => {
+                // `lower_as_value` rejects `ResUnit` results, so a
+                // Unit break value (including an explicit `break ()`)
+                // is represented by the null unit value directly.
+                let value = match value_opt {
+                  Some(value_expr) =>
+                    if res_eq(value_expr.ty, ResUnit) {
+                      let _ = self.lower_expr(value_expr, env, mut_env, loops)
+                      self.unit_value()
+                    } else {
+                      self.lower_as_value(
+                        value_expr, env, mut_env, loops, "break value",
+                      )
+                    }
+                  None => self.unit_value()
+                }
+                let pred = self.builder.getInsertBlock()
+                break_vals.push((pred, value))
+                self.unwind_scopes(target.scope_depth)
+                self.unwind_handles(target.handle_depth)
+                let _ = self.builder.createBr(target.merge_bb)
+              }
+              None => {
+                self.unwind_scopes(target.scope_depth)
+                self.unwind_handles(target.handle_depth)
+                let _ = self.builder.createBr(target.merge_bb)
+              }
+            }
           }
         None =>
           raise FrontendError(
@@ -3797,13 +4007,14 @@ fn Lowerer::lower_expr(
       // (unwinding scopes/handles above the block entry, same as loop
       // breaks). The body is lowered in a dedicated block so a
       // fall-through body can branch to the merge; `break` targets
-      // the merge directly. The block's value (when it is not Unit)
-      // is produced on the fall-through path only — typecheck has
-      // rejected valueless `break label~` in non-Unit blocks, and
-      // the extractor rejects valued breaks, so no phi is needed.
+      // the merge directly. The block's value joins the fall-through
+      // value with every `break label~` value through a PHI in the
+      // merge (all paths carry the unified type enforced by
+      // typecheck; a Unit block needs no PHI).
       let func = self.builder.getInsertFunction()
       let body_bb = self.add_block(func, "labelled_block_body")
       let merge_bb = self.add_block(func, "labelled_block_merge")
+      let break_vals : Array[(@IR.BasicBlock, &@IR.Value)] = []
       let _ = self.builder.createBr(body_bb)
       self.builder.setInsertPoint(body_bb)
       let block_loops = loops.copy()
@@ -3814,14 +4025,31 @@ fn Lowerer::lower_expr(
         continue_bb: merge_bb,
         scope_depth: self.drop_scopes.length(),
         handle_depth: self.handle_frames.length(),
+        break_vals: if res_eq(expr.ty, ResUnit) {
+          None
+        } else {
+          Some(break_vals)
+        },
       })
       let result = self.lower_expr(body, env, mut_env, block_loops)
       let body_end = self.builder.getInsertBlock()
-      if body_end.getTerminator() is None {
+      let body_reaches = body_end.getTerminator() is None
+      if body_reaches {
         let _ = self.builder.createBr(merge_bb)
       }
-      self.builder.setInsertPoint(merge_bb)
-      result
+      if res_eq(expr.ty, ResUnit) {
+        self.builder.setInsertPoint(merge_bb)
+        None
+      } else {
+        self.join_break_merge(
+          merge_bb,
+          expr.ty,
+          break_vals,
+          body_end,
+          result,
+          body_reaches,
+        )
+      }
     }
     TEStringLit(units) => {
       // Allocate a fresh String object, then store each UTF-16 code
@@ -4651,7 +4879,7 @@ fn Lowerer::lower_expr(
       self.lower_string_trim(target, chars_opt, env, mut_env, loops)
     TEStringCase(target, to_lower) =>
       self.lower_string_case(target, to_lower, env, mut_env, loops)
-    TEForEachArray(name, iterable, body, label) => {
+    TEForEachArray(name, iterable, body, else_opt, label) => {
       // `for x in xs`: index `i` walks 0..length-1 against a cached
       // length read once up front (bounds are fixed at loop entry).
       // The iterable's fresh owned reference is held for the whole
@@ -4676,6 +4904,11 @@ fn Lowerer::lower_expr(
       let body_bb = self.add_block(func, "for_each_array_body")
       let step_bb = self.add_block(func, "for_each_array_step")
       let merge_bb = self.add_block(func, "for_each_array_merge")
+      let nobreak_bb = match else_opt {
+        Some(_) => Some(self.add_block(func, "for_each_array_nobreak"))
+        None => None
+      }
+      let break_vals : Array[(@IR.BasicBlock, &@IR.Value)] = []
       let _ = self.builder.createBr(cond_bb)
       self.builder.setInsertPoint(cond_bb)
       let current = self.builder.createLoad(self.i32_ty, index_ptr)
@@ -4687,7 +4920,14 @@ fn Lowerer::lower_expr(
       let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
       let cond_end = self.builder.getInsertBlock()
       if cond_end.getTerminator() is None {
-        let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+        let _ = self.builder.createCondBr(
+          in_range,
+          body_bb,
+          match nobreak_bb {
+            Some(bb) => bb
+            None => merge_bb
+          },
+        )
       }
       self.builder.setInsertPoint(body_bb)
       let body_loops = loops.copy()
@@ -4698,6 +4938,10 @@ fn Lowerer::lower_expr(
         continue_bb: step_bb,
         scope_depth: self.drop_scopes.length(),
         handle_depth: self.handle_frames.length(),
+        break_vals: match else_opt {
+          Some(_) => Some(break_vals)
+          None => None
+        },
       })
       // The loop variable binds the element value (loaded via GEP) in a
       // fresh immutable environment; it is not mutable. The element
@@ -4733,9 +4977,44 @@ fn Lowerer::lower_expr(
       if step_end.getTerminator() is None {
         let _ = self.builder.createBr(cond_bb)
       }
-      self.builder.setInsertPoint(merge_bb)
-      self.drop_value(iterable.ty, array_ptr)
-      None
+      match (else_opt, nobreak_bb) {
+        (None, None) => {
+          self.builder.setInsertPoint(merge_bb)
+          self.drop_value(iterable.ty, array_ptr)
+          None
+        }
+        (Some(else_expr), Some(nobreak_block)) => {
+          // The `nobreak` block is the normal-exit predecessor:
+          // its value joins the break values through a PHI. The
+          // iterable is not a tracked scope (a `break` unwinds only
+          // scopes above the loop's entry depth), so it is released
+          // once in `merge_bb` after the join — every predecessor
+          // (break or fall-through) reaches the merge exactly once.
+          self.builder.setInsertPoint(nobreak_block)
+          let else_val = self.lower_expr(else_expr, env, mut_env, loops)
+          let else_end = self.builder.getInsertBlock()
+          let else_reaches = else_end.getTerminator() is None
+          if else_reaches {
+            let _ = self.builder.createBr(merge_bb)
+          }
+          let joined = self.join_break_merge(
+            merge_bb,
+            expr.ty,
+            break_vals,
+            else_end,
+            else_val,
+            else_reaches,
+          )
+          if self.builder.getInsertBlock() == merge_bb {
+            self.drop_value(iterable.ty, array_ptr)
+          }
+          joined
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: for x in ... array nobreak mismatch",
+          )
+      }
     }
     TELetMut(name, rhs, body) => {
       let stored : &@IR.Value = match rhs.ty {

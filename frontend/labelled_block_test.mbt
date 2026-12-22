@@ -237,8 +237,9 @@ test "errors: unknown block label and non-Unit block break" {
     unknown, "'break' label 'missing' does not match any enclosing loop or block",
   )
   // A valueless `break blk~` in a block whose result is not Unit:
-  // core requires a value (error 4014) and the subset rejects
-  // valued breaks, so this is rejected too.
+  // core requires a value (error 4014); the valueless break
+  // contributes `Unit`, which does not unify with the fall-through
+  // value.
   let non_unit_block =
     #|fn f(c : Bool) -> Int {
     #|  blk~: {
@@ -249,6 +250,6 @@ test "errors: unknown block label and non-Unit block break" {
     #|  }
     #|}
   expect_failure(
-    non_unit_block, "'break blk~' without a value in a labelled block whose result is not Unit",
+    non_unit_block, "labelled block 'blk~': break value of type Unit does not match the fall-through value of type Int",
   )
 }

@@ -3501,5 +3501,104 @@ pub fn acceptance_source() -> String {
     #|    _ => 3
     #|  }
     #|}
+    #|
+    #|fn valued_block_two(c : Bool, d : Bool) -> Int {
+    #|  blk~: {
+    #|    if c {
+    #|      break blk~ 1
+    #|    }
+    #|    if d {
+    #|      break blk~ 2
+    #|    }
+    #|    3
+    #|  }
+    #|}
+    #|
+    #|fn valued_block_mixed(c : Bool) -> Int {
+    #|  let mut total = 0
+    #|  let v = blk~: {
+    #|    if c {
+    #|      break blk~ 10
+    #|    }
+    #|    total = 5
+    #|    20
+    #|  }
+    #|  v + total
+    #|}
+    #|
+    #|fn valued_block_string(c : Bool) -> Int {
+    #|  let s = blk~: {
+    #|    if c {
+    #|      break blk~ "hello"
+    #|    }
+    #|    "hi"
+    #|  }
+    #|  s.length()
+    #|}
+    #|
+    #|fn valued_block_array(c : Bool) -> Int {
+    #|  let xs = blk~: {
+    #|    if c {
+    #|      break blk~ [1, 2, 3]
+    #|    }
+    #|    [4]
+    #|  }
+    #|  xs.length()
+    #|}
+    #|
+    #|fn while_valued(n : Int) -> Int {
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    i = i + 1
+    #|    if i == 3 {
+    #|      break i * 10
+    #|    }
+    #|  } nobreak {
+    #|    -1
+    #|  }
+    #|}
+    #|
+    #|fn for_valued(n : Int) -> Int {
+    #|  for i = 0; i < n; i = i + 1 {
+    #|    if i == 2 {
+    #|      break i * 100
+    #|    }
+    #|  } nobreak {
+    #|    999
+    #|  }
+    #|}
+    #|
+    #|fn range_valued(n : Int) -> Int {
+    #|  for i in 0..<n {
+    #|    if i == 2 {
+    #|      break i * 10
+    #|    }
+    #|  } nobreak {
+    #|    -1
+    #|  }
+    #|}
+    #|
+    #|fn array_valued(xs : Array[Int]) -> Int {
+    #|  for x in xs {
+    #|    if x == 2 {
+    #|      break x * 10
+    #|    }
+    #|  } nobreak {
+    #|    -1
+    #|  }
+    #|}
+    #|
+    #|fn while_valued_string(n : Int) -> Int {
+    #|  let mut i = 0
+    #|  let s = while i < n {
+    #|    i = i + 1
+    #|    if i == 2 {
+    #|      break "found"
+    #|    }
+    #|  } nobreak {
+    #|    "none"
+    #|  }
+    #|  s.length()
+    #|}
   source
 }

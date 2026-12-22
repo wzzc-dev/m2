@@ -36,7 +36,9 @@ test "errors: break/continue with value arguments" {
     #|  }
     #|  0
     #|}
-  expect_failure(break_arg, "break with a value argument is not supported")
+  expect_failure(
+    break_arg, "valued 'break' in a 'while' loop without a 'nobreak' block is not supported in the subset; add a 'nobreak' block or remove the break value",
+  )
   let continue_args =
     #|fn f() -> Int {
     #|  while true {

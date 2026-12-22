@@ -477,6 +477,15 @@ extern int block_break_mut(void) __asm__("_block_break_mut");
 extern int nested_block_break(void) __asm__("_nested_block_break");
 extern int loop_block_break(int) __asm__("_loop_block_break");
 extern int block_continue_loop(int) __asm__("_block_continue_loop");
+extern int valued_block_two(int, int) __asm__("_valued_block_two");
+extern int valued_block_mixed(int) __asm__("_valued_block_mixed");
+extern int valued_block_string(int) __asm__("_valued_block_string");
+extern int valued_block_array(int) __asm__("_valued_block_array");
+extern int while_valued(int) __asm__("_while_valued");
+extern int for_valued(int) __asm__("_for_valued");
+extern int range_valued(int) __asm__("_range_valued");
+extern int array_valued(int32_t *) __asm__("_array_valued");
+extern int while_valued_string(int) __asm__("_while_valued_string");
 extern int grade(int) __asm__("_grade");
 extern int rev_range(int) __asm__("_rev_range");
 extern int oddish(int) __asm__("_oddish");
@@ -1042,6 +1051,15 @@ extern int block_break_mut(void);
 extern int nested_block_break(void);
 extern int loop_block_break(int);
 extern int block_continue_loop(int);
+extern int valued_block_two(int, int);
+extern int valued_block_mixed(int);
+extern int valued_block_string(int);
+extern int valued_block_array(int);
+extern int while_valued(int);
+extern int for_valued(int);
+extern int range_valued(int);
+extern int array_valued(int32_t *);
+extern int while_valued_string(int);
 extern int grade(int);
 extern int rev_range(int);
 extern int oddish(int);
@@ -2052,6 +2070,39 @@ int main(void) {
   printf("nested_block_break()=%d\n", nested_block_break());
   printf("loop_block_break(5)=%d\n", loop_block_break(5));
   printf("block_continue_loop(4)=%d\n", block_continue_loop(4));
+  printf("valued_block_two(true, false)=%d\n", valued_block_two(1, 0));
+  printf("valued_block_two(false, true)=%d\n", valued_block_two(0, 1));
+  printf("valued_block_two(false, false)=%d\n", valued_block_two(0, 0));
+  printf("valued_block_mixed(true)=%d\n", valued_block_mixed(1));
+  printf("valued_block_mixed(false)=%d\n", valued_block_mixed(0));
+  printf("valued_block_string(true)=%d\n", valued_block_string(1));
+  printf("valued_block_string(false)=%d\n", valued_block_string(0));
+  printf("valued_block_array(true)=%d\n", valued_block_array(1));
+  printf("valued_block_array(false)=%d\n", valued_block_array(0));
+  printf("while_valued(10)=%d\n", while_valued(10));
+  printf("while_valued(2)=%d\n", while_valued(2));
+  printf("for_valued(10)=%d\n", for_valued(10));
+  printf("for_valued(1)=%d\n", for_valued(1));
+  printf("range_valued(10)=%d\n", range_valued(10));
+  printf("range_valued(2)=%d\n", range_valued(2));
+  {
+    struct mb_object {
+      int32_t rc;
+      uint32_t len;
+    };
+    int32_t data[5] = {1, 2, 3, 4, 5};
+    struct mb_object *arr = (struct mb_object *)malloc(sizeof(*arr) +
+                                                       sizeof(data));
+    // Ownership transfer: the frontend call drops the parameter, so
+    // grant one reference for the call plus one C-owned reference.
+    arr->rc = (2 << 5) | 1;
+    arr->len = 5;
+    memcpy(arr + 1, data, sizeof(data));
+    printf("array_valued(5 elems)=%d\n", array_valued((int32_t *)(arr + 1)));
+    free(arr);
+  }
+  printf("while_valued_string(10)=%d\n", while_valued_string(10));
+  printf("while_valued_string(1)=%d\n", while_valued_string(1));
   printf("grade(-1)=%d\n", grade(-1));
   printf("grade(0)=%d\n", grade(0));
   printf("grade(59)=%d\n", grade(59));

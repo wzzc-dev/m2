@@ -236,23 +236,29 @@ priv enum SubExpr {
   SMatch(SubExpr, Array[SubMatchCase])
   SReturn(SubExpr?)
   SSeq(Array[SubExpr], SubExpr)
-  /// `while cond { body }` (Unit result; else rejected; label is a String?
-  /// naming the loop for `break`/`continue`)
-  SWhile(SubExpr, SubExpr, String?)
-  /// C-style `for name = init; cond?; step { body }` (Unit result; else/where rejected; label is a String?)
-  SFor(String, SubExpr, SubExpr?, SubExpr, SubExpr, String?)
+  /// `while cond { body } nobreak { else }?` (else is the `nobreak`
+  /// block; present only when the loop yields a value — see
+  /// typecheck. Without it the result is Unit; `else` rejected)
+  SWhile(SubExpr, SubExpr, SubExpr?, String?)
+  /// C-style `for name = init; cond?; step { body } nobreak { else }?`
+  /// (else is the `nobreak` block; present only when the loop yields
+  /// a value. Without it the result is Unit; else/where rejected)
+  SFor(String, SubExpr, SubExpr?, SubExpr, SubExpr, SubExpr?, String?)
   /// `for name in lo op hi` where op is `..<`/`..=`/`..<=`/`>=..`/`>..`
-  /// (Unit result; lo/hi must both be Int; inclusive/reverse flags carry
-  /// the operator's endpoint and direction semantics)
-  SForEach(String, SubExpr, SubExpr, SubExpr, String?, Bool, Bool)
+  /// (lo/hi must both be Int; inclusive/reverse flags carry the
+  /// operator's endpoint and direction semantics; `else` is the
+  /// `nobreak` block, present only when the loop yields a value)
+  SForEach(String, SubExpr, SubExpr, SubExpr, SubExpr?, String?, Bool, Bool)
   /// `let mut name (: Ty)? = rhs; body` — the annotation, if present,
   /// participates in type inference: it drives the empty-array-literal
   /// element type and is checked against the RHS type.
   SLetMut(String, Ty?, SubExpr, SubExpr)
   /// `name = rhs` or `name += rhs` etc. (augmented op name or None)
   SAssign(String, SubExpr, String?)
-  /// `break` (label is a String?; argument is rejected by the extractor)
-  SBreak(String?)
+  /// `break value?` (label is a String?; a valued break yields the
+  /// target block/loop's result, which must unify with the other
+  /// break values and the fall-through value — see typecheck)
+  SBreak(SubExpr?, String?)
   /// `continue` (label is a String?; arguments are rejected by the extractor)
   SContinue(String?)
   /// `label~: { body }` (LabelledBlock; body is lowered with the label bound)
@@ -390,8 +396,10 @@ priv enum SubExpr {
   SParseUInt64(SubExpr)
   /// `parse_double(s)` (core `String::parse_double`)
   SParseDouble(SubExpr)
-  /// `for x in xs { body }` where `xs` is an `Array[Int]` (Unit result)
-  SForEachArray(String, SubExpr, SubExpr, String?)
+  /// `for x in xs { body } nobreak { else }?` where `xs` is an
+  /// `Array[Int]` (else is the `nobreak` block, present only when the
+  /// loop yields a value)
+  SForEachArray(String, SubExpr, SubExpr, SubExpr?, String?)
   /// `raise Effect.op(args)` -- an effect operation call.
   SRaise(String, String, Array[SubExpr])
   /// `handle { body } with Effect { op(pats) => handler_body ... }`.
@@ -2643,14 +2651,14 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
     Unit(..) => SUnitLit
     Group(expr~, ..) => extract_expr(expr)
     While(loop_cond~, loop_body~, while_else~, label~, loc~) => {
-      match while_else {
-        Some(_) =>
-          raise error_at(loc, "while ... else is not supported in the subset")
-        None => ()
-      }
+      let _ = loc
       SWhile(
         extract_expr(loop_cond),
         extract_expr(loop_body),
+        match while_else {
+          Some(else_expr) => Some(extract_expr(else_expr))
+          None => None
+        },
         match label {
           Some(l) => Some(l.name)
           None => None
@@ -3827,11 +3835,6 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       label~,
       loc~,
     ) => {
-      match for_else {
-        Some(_) =>
-          raise error_at(loc, "for ... else is not supported in the subset")
-        None => ()
-      }
       match where_clause {
         Some(_) =>
           raise error_at(loc, "where clauses are not supported in the subset")
@@ -3875,6 +3878,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
         },
         SAssign(init_binder.name, extract_expr(step_expr), None),
         extract_expr(body),
+        match for_else {
+          Some(else_expr) => Some(extract_expr(else_expr))
+          None => None
+        },
         match label {
           Some(l) => Some(l.name)
           None => None
@@ -3892,13 +3899,6 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       label~,
       loc~,
     ) => {
-      match else_block {
-        Some(_) =>
-          raise error_at(
-            loc, "for x in ... else is not supported in the subset",
-          )
-        None => ()
-      }
       match where_clause {
         Some(_) =>
           raise error_at(loc, "where clauses are not supported in the subset")
@@ -3952,6 +3952,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                 extract_expr(lhs),
                 extract_expr(rhs),
                 extract_expr(body),
+                match else_block {
+                  Some(else_expr) => Some(extract_expr(else_expr))
+                  None => None
+                },
                 match label {
                   Some(l) => Some(l.name)
                   None => None
@@ -3974,6 +3978,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             binder.name,
             extract_expr(expr),
             extract_expr(body),
+            match else_block {
+              Some(else_expr) => Some(extract_expr(else_expr))
+              None => None
+            },
             match label {
               Some(l) => Some(l.name)
               None => None
@@ -3982,14 +3990,12 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       }
     }
     Break(arg~, label~, loc~) => {
-      match arg {
-        Some(_) =>
-          raise error_at(
-            loc, "break with a value argument is not supported in the subset",
-          )
-        None => ()
-      }
+      let _ = loc
       SBreak(
+        match arg {
+          Some(value) => Some(extract_expr(value))
+          None => None
+        },
         match label {
           Some(l) => Some(l.name)
           None => None
