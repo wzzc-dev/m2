@@ -2539,43 +2539,482 @@ fn is_mutable_var(name : String, mut_env : Map[String, Ty]) -> Bool {
 }
 
 ///|
-/// A loop currently being checked, innermost last. `label` is the loop's
-/// label (None for unlabelled loops); `break`/`continue` resolve against
-/// this stack so labelled jumps can skip nested loops.
-priv struct LoopCtx {
+/// A jump target currently being checked, innermost last: either a
+/// loop (carrying its label, None for unlabelled loops) or a plain
+/// labelled block `label~: { ... }`. `break`/`continue` resolve
+/// against this stack so labelled jumps can skip nested loops and
+/// blocks. A `continue` may only target a loop — targeting a plain
+/// block is rejected, mirroring core (error 4112), as is an
+/// unlabelled jump inside a labelled block (core error 4111).
+priv struct JumpCtx {
   label : String?
+  is_loop : Bool
 }
 
 ///|
-/// Resolve a `break`/`continue` against the enclosing-loop stack.
-/// Unlabelled jumps target the innermost loop; a label must match an
-/// enclosing loop (searched innermost-first, so inner shadowing wins).
+/// The innermost jump target, if any.
+fn innermost_jump_ctx(loops : Array[JumpCtx]) -> JumpCtx? {
+  if loops.length() == 0 {
+    None
+  } else {
+    Some(loops[loops.length() - 1])
+  }
+}
+
+///|
+/// Whether `loops` contains a target (innermost-first) with `name`.
+fn has_jump_target(loops : Array[JumpCtx], name : String) -> Bool {
+  let mut found = false
+  for target in loops {
+    match target.label {
+      Some(l) => if l == name { found = true }
+      None => ()
+    }
+  }
+  found
+}
+
+///|
+/// Resolve a `break`/`continue` against the enclosing jump-target
+/// stack. Unlabelled jumps target the innermost *loop*; an
+/// unlabelled jump whose innermost target is a plain labelled block
+/// is rejected (core 4111), as is an unlabelled jump with no
+/// enclosing loop. A labelled jump must match an enclosing target
+/// (searched innermost-first, so inner shadowing wins); `continue`
+/// may only match a loop — a label matching only a plain block is
+/// rejected (core 4112).
 fn resolve_loop_target(
   label : String?,
-  loops : Array[LoopCtx],
+  loops : Array[JumpCtx],
   keyword : String,
 ) -> Unit raise FrontendError {
   match label {
     None =>
-      if loops.length() == 0 {
-        raise FrontendError(
-          "'\{keyword}' outside a loop is not supported in the subset",
-        )
+      match innermost_jump_ctx(loops) {
+        None =>
+          raise FrontendError(
+            "'\{keyword}' outside a loop is not supported in the subset",
+          )
+        Some(target) =>
+          if !target.is_loop {
+            match target.label {
+              Some(block_label) =>
+                raise FrontendError(
+                  "'\{keyword}' inside labelled block '\{block_label}~' must specify a label",
+                )
+              None =>
+                raise FrontendError(
+                  "'\{keyword}' inside a labelled block must specify a label",
+                )
+            }
+          }
       }
-    Some(name) => {
-      let mut found = false
-      for target in loops {
-        match target.label {
-          Some(l) => if l == name { found = true }
+    Some(name) =>
+      match keyword {
+        "continue" => {
+          let mut found_loop = false
+          let mut found_block = false
+          for target in loops {
+            match target.label {
+              Some(l) =>
+                if l == name {
+                  if target.is_loop {
+                    found_loop = true
+                  } else {
+                    found_block = true
+                  }
+                }
+              None => ()
+            }
+          }
+          if found_loop {
+            ()
+          } else if found_block {
+            raise FrontendError(
+              "'continue' label '\{name}' targets a labelled block, not a loop, in the subset",
+            )
+          } else {
+            raise FrontendError(
+              "'continue' label '\{name}' does not match any enclosing loop or block in the subset",
+            )
+          }
+        }
+        _ =>
+          if !has_jump_target(loops, name) {
+            raise FrontendError(
+              "'break' label '\{name}' does not match any enclosing loop or block in the subset",
+            )
+          }
+      }
+  }
+}
+
+///|
+/// Whether any `exprs` contains a `break target~` (see
+/// `expr_contains_break_to`).
+fn subexprs_contain_break_to(exprs : Array[SubExpr], target : String) -> Bool {
+  for expr in exprs {
+    if expr_contains_break_to(expr, target) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Whether `expr` contains a `break target~` that would exit the
+/// labelled block `target~` itself. Nested constructs that bind
+/// `target~` again (a same-named labelled block or loop) shadow it,
+/// so their bodies are skipped; closures and handler clauses are
+/// function boundaries and are skipped too. Used only to reject a
+/// valueless `break target~` in a non-`Unit` labelled block (core
+/// requires a value there, and the extractor rejects valued
+/// `break`s outright).
+fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
+  match expr {
+    SBreak(label) =>
+      match label {
+        Some(name) => name == target
+        None => false
+      }
+    SContinue(_) => false
+    SLabelledBlock(inner_label, body) =>
+      if inner_label == target {
+        false
+      } else {
+        expr_contains_break_to(body, target)
+      }
+    SClosure(_, _, _) => false
+    SHandle(body, _, _) => expr_contains_break_to(body, target)
+    SWhile(cond, body, label) =>
+      if label == Some(target) {
+        false
+      } else {
+        expr_contains_break_to(cond, target) ||
+        expr_contains_break_to(body, target)
+      }
+    SFor(_, init, cond_opt, step, body, label) =>
+      if label == Some(target) {
+        false
+      } else {
+        let mut found = expr_contains_break_to(init, target)
+        match cond_opt {
+          Some(cond) => found = found || expr_contains_break_to(cond, target)
           None => ()
         }
+        found = found || expr_contains_break_to(step, target)
+        found = found || expr_contains_break_to(body, target)
+        found
       }
-      if !found {
-        raise FrontendError(
-          "'\{keyword}' label '\{name}' does not match any enclosing loop in the subset",
-        )
+    SForEach(_, lo, hi, body, label, _, _) =>
+      if label == Some(target) {
+        false
+      } else {
+        expr_contains_break_to(lo, target) ||
+        expr_contains_break_to(hi, target) ||
+        expr_contains_break_to(body, target)
       }
+    SForEachArray(_, iterable, body, label) =>
+      if label == Some(target) {
+        false
+      } else {
+        expr_contains_break_to(iterable, target) ||
+        expr_contains_break_to(body, target)
+      }
+    SVar(_)
+    | SIntLit(_)
+    | SInt64Lit(_)
+    | SUIntLit(_)
+    | SUInt64Lit(_)
+    | SFloatLit(_)
+    | SDoubleLit(_)
+    | SByteLit(_)
+    | SCharLit(_)
+    | SBytesLit(_)
+    | SBoolLit(_)
+    | SUnitLit
+    | SStringLit(_)
+    | SRevInPlace(_)
+    | SSort(_)
+    | SClear(_)
+    | SContainerIter(_) => false
+    SCall(_, arguments) => subexprs_contain_break_to(arguments, target)
+    SCallExpr(callee, arguments) =>
+      expr_contains_break_to(callee, target) ||
+      subexprs_contain_break_to(arguments, target)
+    SBin(_, lhs, rhs) =>
+      expr_contains_break_to(lhs, target) || expr_contains_break_to(rhs, target)
+    SUn(_, operand) => expr_contains_break_to(operand, target)
+    SLet(_, rhs, body) =>
+      expr_contains_break_to(rhs, target) ||
+      expr_contains_break_to(body, target)
+    SLetMut(_, _, rhs, body) =>
+      expr_contains_break_to(rhs, target) ||
+      expr_contains_break_to(body, target)
+    SLetDiscard(rhs, body) =>
+      expr_contains_break_to(rhs, target) ||
+      expr_contains_break_to(body, target)
+    SLetPattern(_, rhs, body) =>
+      expr_contains_break_to(rhs, target) ||
+      expr_contains_break_to(body, target)
+    SIf(cond, then_expr, else_opt) => {
+      let mut found = expr_contains_break_to(cond, target) ||
+        expr_contains_break_to(then_expr, target)
+      match else_opt {
+        Some(else_expr) =>
+          found = found || expr_contains_break_to(else_expr, target)
+        None => ()
+      }
+      found
     }
+    SMatch(scrutinee, cases) => {
+      if expr_contains_break_to(scrutinee, target) {
+        return true
+      }
+      for case_ in cases {
+        match case_.guard_ {
+          Some(guard_expr) =>
+            if expr_contains_break_to(guard_expr, target) {
+              return true
+            }
+          None => ()
+        }
+        if expr_contains_break_to(case_.body, target) {
+          return true
+        }
+      }
+      false
+    }
+    SReturn(value_opt) =>
+      match value_opt {
+        Some(value) => expr_contains_break_to(value, target)
+        None => false
+      }
+    SResume(value_opt) =>
+      match value_opt {
+        Some(value) => expr_contains_break_to(value, target)
+        None => false
+      }
+    SSeq(exprs, last_expr) =>
+      subexprs_contain_break_to(exprs, target) ||
+      expr_contains_break_to(last_expr, target)
+    SAssign(_, rhs, _) => expr_contains_break_to(rhs, target)
+    SArrayLit(elements) => subexprs_contain_break_to(elements, target)
+    STupleLit(elements) => subexprs_contain_break_to(elements, target)
+    SStructLit(_, fields) => {
+      for (_, field_expr) in fields {
+        if expr_contains_break_to(field_expr, target) {
+          return true
+        }
+      }
+      false
+    }
+    SEnumConstr(_, arguments) => subexprs_contain_break_to(arguments, target)
+    SMethodCall(receiver, _, arguments) =>
+      expr_contains_break_to(receiver, target) ||
+      subexprs_contain_break_to(arguments, target)
+    SIndexGet(array, index) =>
+      expr_contains_break_to(array, target) ||
+      expr_contains_break_to(index, target)
+    SIndexSet(array, index, value, _) =>
+      expr_contains_break_to(array, target) ||
+      expr_contains_break_to(index, target) ||
+      expr_contains_break_to(value, target)
+    SField(receiver, _) => expr_contains_break_to(receiver, target)
+    SFieldSet(receiver, _, value, _) =>
+      expr_contains_break_to(receiver, target) ||
+      expr_contains_break_to(value, target)
+    STupleField(receiver, _) => expr_contains_break_to(receiver, target)
+    SLength(target_expr) => expr_contains_break_to(target_expr, target)
+    SPush(target_expr, value) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(value, target)
+    SAppend(target_expr, other) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(other, target)
+    SMap(target_expr, fun) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(fun, target)
+    SFilter(target_expr, fun) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(fun, target)
+    SIter(target_expr) => expr_contains_break_to(target_expr, target)
+    SRange(lo, hi, _, _) =>
+      expr_contains_break_to(lo, target) || expr_contains_break_to(hi, target)
+    SIterMap(target_expr, fun) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(fun, target)
+    SIterFilter(target_expr, fun) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(fun, target)
+    SIterTake(target_expr, count) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(count, target)
+    SIterDrop(target_expr, count) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(count, target)
+    SIterZip(target_expr, other) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(other, target)
+    SIterConcat(target_expr, other) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(other, target)
+    SIterFindFirst(target_expr, fun) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(fun, target)
+    SIterAny(target_expr, fun) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(fun, target)
+    SIterAll(target_expr, fun) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(fun, target)
+    SIterFold(target_expr, init, fun) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(init, target) ||
+      expr_contains_break_to(fun, target)
+    SIterCollect(target_expr) => expr_contains_break_to(target_expr, target)
+    SIterCount(target_expr) => expr_contains_break_to(target_expr, target)
+    SToString(target_expr) => expr_contains_break_to(target_expr, target)
+    SByteConv(target_expr) => expr_contains_break_to(target_expr, target)
+    SLNot(target_expr) => expr_contains_break_to(target_expr, target)
+    SCharFromInt(target_expr) => expr_contains_break_to(target_expr, target)
+    SCharToInt(target_expr) => expr_contains_break_to(target_expr, target)
+    SCharToUInt(target_expr) => expr_contains_break_to(target_expr, target)
+    SBytesMake(len, init) =>
+      expr_contains_break_to(len, target) ||
+      expr_contains_break_to(init, target)
+    SBytesFromArray(target_expr) => expr_contains_break_to(target_expr, target)
+    SFixedArrayMake(len, init) =>
+      expr_contains_break_to(len, target) ||
+      expr_contains_break_to(init, target)
+    SFixedArrayMakei(len, fun) =>
+      expr_contains_break_to(len, target) || expr_contains_break_to(fun, target)
+    SFixedArrayFromArray(target_expr) =>
+      expr_contains_break_to(target_expr, target)
+    SArrayFromFixedArray(target_expr) =>
+      expr_contains_break_to(target_expr, target)
+    SIsEmpty(target_expr) => expr_contains_break_to(target_expr, target)
+    SStringToBytes(target_expr) => expr_contains_break_to(target_expr, target)
+    SHashMapNew(seed) => expr_contains_break_to(seed, target)
+    SHashSetNew(seed) => expr_contains_break_to(seed, target)
+    SHashMapSet(_, key, value) =>
+      expr_contains_break_to(key, target) ||
+      expr_contains_break_to(value, target)
+    SHashMapGet(target_expr, key) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(key, target)
+    SContainerRemove(_, arg) => expr_contains_break_to(arg, target)
+    SHashMapContains(target_expr, key) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(key, target)
+    SHashSetInsert(_, value) => expr_contains_break_to(value, target)
+    SHashSetContains(target_expr, value) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(value, target)
+    SHashSetToArray(target_expr) => expr_contains_break_to(target_expr, target)
+    SHashMapGetOrDefault(target_expr, key, default) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(key, target) ||
+      expr_contains_break_to(default, target)
+    SHashMapUpdate(_, key, fun) =>
+      expr_contains_break_to(key, target) || expr_contains_break_to(fun, target)
+    SHashMapRemoveAndGet(_, key) => expr_contains_break_to(key, target)
+    SHashMapKeys(target_expr) => expr_contains_break_to(target_expr, target)
+    SHashMapValues(target_expr) => expr_contains_break_to(target_expr, target)
+    SPrint(target_expr, _) => expr_contains_break_to(target_expr, target)
+    SParseInt(target_expr) => expr_contains_break_to(target_expr, target)
+    SParseInt64(target_expr) => expr_contains_break_to(target_expr, target)
+    SParseUInt(target_expr) => expr_contains_break_to(target_expr, target)
+    SParseUInt64(target_expr) => expr_contains_break_to(target_expr, target)
+    SParseDouble(target_expr) => expr_contains_break_to(target_expr, target)
+    SGet(target_expr, index) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(index, target)
+    SSet(target_expr, index, value) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(index, target) ||
+      expr_contains_break_to(value, target)
+    SContains(target_expr, value) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(value, target)
+    SSlice(target_expr, start, end_opt) => {
+      let mut found = expr_contains_break_to(target_expr, target) ||
+        expr_contains_break_to(start, target)
+      match end_opt {
+        Some(end) => found = found || expr_contains_break_to(end, target)
+        None => ()
+      }
+      found
+    }
+    SRev(target_expr) => expr_contains_break_to(target_expr, target)
+    SCopy(target_expr) => expr_contains_break_to(target_expr, target)
+    SContainsAll(target_expr, other) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(other, target)
+    SConcat(target_expr, other) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(other, target)
+    SArrayView(target_expr, start_opt, end_opt) => {
+      let mut found = expr_contains_break_to(target_expr, target)
+      match start_opt {
+        Some(start) => found = found || expr_contains_break_to(start, target)
+        None => ()
+      }
+      match end_opt {
+        Some(end) => found = found || expr_contains_break_to(end, target)
+        None => ()
+      }
+      found
+    }
+    SMutArrayView(target_expr, start_opt, end_opt) => {
+      let mut found = expr_contains_break_to(target_expr, target)
+      match start_opt {
+        Some(start) => found = found || expr_contains_break_to(start, target)
+        None => ()
+      }
+      match end_opt {
+        Some(end) => found = found || expr_contains_break_to(end, target)
+        None => ()
+      }
+      found
+    }
+    SExactView(target_expr, start_opt, end_opt) => {
+      let mut found = expr_contains_break_to(target_expr, target)
+      match start_opt {
+        Some(start) => found = found || expr_contains_break_to(start, target)
+        None => ()
+      }
+      match end_opt {
+        Some(end) => found = found || expr_contains_break_to(end, target)
+        None => ()
+      }
+      found
+    }
+    SSubstring(target_expr, start, end_opt) => {
+      let mut found = expr_contains_break_to(target_expr, target) ||
+        expr_contains_break_to(start, target)
+      match end_opt {
+        Some(end) => found = found || expr_contains_break_to(end, target)
+        None => ()
+      }
+      found
+    }
+    SStringFind(target_expr, sub) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(sub, target)
+    SStringSplit(target_expr, sep) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(sep, target)
+    SStringTrim(target_expr, chars_opt) => {
+      let mut found = expr_contains_break_to(target_expr, target)
+      match chars_opt {
+        Some(chars) => found = found || expr_contains_break_to(chars, target)
+        None => ()
+      }
+      found
+    }
+    SStringCase(target_expr, _) => expr_contains_break_to(target_expr, target)
+    SRaise(_, _, args) => subexprs_contain_break_to(args, target)
   }
 }
 
@@ -2968,7 +3407,7 @@ fn check_expr_mut_with_expected(
   expr : SubExpr,
   env : Map[String, Ty],
   mut_env : Map[String, Ty],
-  loops : Array[LoopCtx],
+  loops : Array[JumpCtx],
   sigs : Map[String, FuncSig],
   ret_ty : Ty,
   generic : Map[String, SubFunc],
@@ -2999,7 +3438,7 @@ fn check_iter_receiver(
   expr : SubExpr,
   env : Map[String, Ty],
   mut_env : Map[String, Ty],
-  loops : Array[LoopCtx],
+  loops : Array[JumpCtx],
   sigs : Map[String, FuncSig],
   ret_ty : Ty,
   generic : Map[String, SubFunc],
@@ -3031,7 +3470,7 @@ fn check_iter_predicate(
   expr : SubExpr,
   env : Map[String, Ty],
   mut_env : Map[String, Ty],
-  loops : Array[LoopCtx],
+  loops : Array[JumpCtx],
   sigs : Map[String, FuncSig],
   ret_ty : Ty,
   generic : Map[String, SubFunc],
@@ -3071,7 +3510,7 @@ fn check_expr_mut(
   expr : SubExpr,
   env : Map[String, Ty],
   mut_env : Map[String, Ty],
-  loops : Array[LoopCtx],
+  loops : Array[JumpCtx],
   sigs : Map[String, FuncSig],
   ret_ty : Ty,
   generic : Map[String, SubFunc],
@@ -6465,7 +6904,7 @@ fn check_expr_mut(
         resume_ty, ctx, expected,
       )
       require_bool(cond_typed.ty, "while condition")
-      let loop_ctx = { label, }
+      let loop_ctx = { label, is_loop: true, }
       let body_loops = loops.copy()
       body_loops.push(loop_ctx)
       let body_typed = check_expr_mut(
@@ -6485,7 +6924,7 @@ fn check_expr_mut(
       loop_env.set(name, binding_ty)
       let loop_mut = mut_env.copy()
       loop_mut.set(name, binding_ty)
-      let loop_ctx = { label, }
+      let loop_ctx = { label, is_loop: true, }
       let body_loops = loops.copy()
       body_loops.push(loop_ctx)
       let cond_typed = match cond_opt {
@@ -6529,7 +6968,7 @@ fn check_expr_mut(
       loop_env.set(name, TyInt)
       let loop_mut = mut_env.copy()
       loop_mut.set(name, TyInt)
-      let loop_ctx = { label, }
+      let loop_ctx = { label, is_loop: true, }
       let body_loops = loops.copy()
       body_loops.push(loop_ctx)
       let body_typed = check_expr_mut(
@@ -6566,7 +7005,7 @@ fn check_expr_mut(
       loop_env.set(name, elem_ty_as_ty)
       // The loop variable is read-only: it is not added to mut_env, so
       // `name = ...` inside the body is rejected as immutable assignment.
-      let loop_ctx = { label, }
+      let loop_ctx = { label, is_loop: true, }
       let body_loops = loops.copy()
       body_loops.push(loop_ctx)
       let body_typed = check_expr_mut(
@@ -6584,10 +7023,28 @@ fn check_expr_mut(
       mk(TEContinue(label), ResNever)
     }
     SLabelledBlock(label, body) => {
+      // A plain labelled block is a `break` target (core: `break
+      // label~` exits it); push it as a non-loop jump target so
+      // `break label~` resolves and unlabelled jumps inside it are
+      // rejected, mirroring core errors 4111/4112.
+      let block_ctx = { label: Some(label), is_loop: false, }
+      let body_loops = loops.copy()
+      body_loops.push(block_ctx)
       let body_typed = check_expr_mut(
-        body, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        body, env, mut_env, body_loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected,
       )
+      // The extractor rejects `break` with a value, so a `break
+      // label~` here is valueless; core requires a value when the
+      // block's result is not Unit (error 4014). The subset has no
+      // valueless-break-to-typed-block form, so reject it.
+      if !res_eq(body_typed.ty, ResUnit) &&
+        !res_eq(body_typed.ty, ResNever) &&
+        expr_contains_break_to(body, label) {
+        raise FrontendError(
+          "'break \{label}~' without a value in a labelled block whose result is not Unit is not supported in the subset",
+        )
+      }
       mk(TELabelledBlock(label, body_typed), body_typed.ty)
     }
     SLetMut(name, ann_opt, rhs, body) => {

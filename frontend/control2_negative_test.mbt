@@ -10,7 +10,7 @@ test "errors: break/continue outside loops and with unknown labels" {
     #|  0
     #|}
   expect_failure(
-    bad_label, "'break' label 'missing' does not match any enclosing loop",
+    bad_label, "'break' label 'missing' does not match any enclosing loop or block",
   )
   let bad_continue_label =
     #|fn f() -> Int {
@@ -20,18 +20,11 @@ test "errors: break/continue outside loops and with unknown labels" {
     #|  0
     #|}
   expect_failure(
-    bad_continue_label, "'continue' label 'missing' does not match any enclosing loop",
+    bad_continue_label, "'continue' label 'missing' does not match any enclosing loop or block",
   )
-  let labelled_block_break =
-    #|fn f() -> Int {
-    #|  outer~: {
-    #|    break outer~
-    #|  }
-    #|  0
-    #|}
-  expect_failure(
-    labelled_block_break, "'break' label 'outer' does not match any enclosing loop",
-  )
+  // `break outer~` inside a plain labelled block is now legal
+  // (see labelled_block_test.mbt); the remaining negative cases for
+  // blocks live there too.
 }
 
 ///|

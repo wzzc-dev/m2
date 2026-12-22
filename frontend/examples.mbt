@@ -3383,5 +3383,74 @@ pub fn acceptance_source() -> String {
     #|  xs.set(2, 30)
     #|  xs[0] * 100 + xs[1] * 10 + xs[2]
     #|}
+    #|
+    #|fn block_break_skip() -> Int {
+    #|  let mut x = 0
+    #|  outer~: {
+    #|    x = 1
+    #|    if true {
+    #|      break outer~
+    #|    }
+    #|    x = 2
+    #|  }
+    #|  x
+    #|}
+    #|
+    #|fn block_break_mut() -> Int {
+    #|  let mut x = 0
+    #|  outer~: {
+    #|    let mut y = 10
+    #|    y = y + 5
+    #|    if true {
+    #|      x = y
+    #|      break outer~
+    #|    }
+    #|    x = 99
+    #|  }
+    #|  x
+    #|}
+    #|
+    #|fn nested_block_break() -> Int {
+    #|  let mut x = 0
+    #|  outer~: {
+    #|    x = 1
+    #|    inner~: {
+    #|      break outer~
+    #|      x = 2
+    #|    }
+    #|    x = 3
+    #|  }
+    #|  x
+    #|}
+    #|
+    #|fn loop_block_break(n : Int) -> Int {
+    #|  let mut total = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    i = i + 1
+    #|    blk~: {
+    #|      if i == 2 {
+    #|        break blk~
+    #|      }
+    #|      total = total + 10
+    #|    }
+    #|  }
+    #|  total
+    #|}
+    #|
+    #|fn block_continue_loop(n : Int) -> Int {
+    #|  let mut x = 0
+    #|  let mut y = 0
+    #|  outer~: while x < n {
+    #|    x = x + 1
+    #|    blk~: {
+    #|      if x == 2 {
+    #|        continue outer~
+    #|      }
+    #|      y = y + 10
+    #|    }
+    #|  }
+    #|  y
+    #|}
   source
 }

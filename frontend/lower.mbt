@@ -53,11 +53,16 @@ priv struct Lowerer {
 }
 
 ///|
-/// A loop currently being lowered, innermost last. `break` branches to
+/// A jump target currently being lowered, innermost last: a loop or a
+/// plain labelled block `label~: { ... }`. `break` branches to
 /// `merge_bb`; `continue` branches to `continue_bb` (the condition block
-/// for `while`/`for x in`, the step block for C-style `for`).
+/// for `while`/`for x in`, the step block for C-style `for`). Plain
+/// blocks have no `continue` destination (typecheck rejects
+/// `continue` targeting a block, core 4112); their `continue_bb`
+/// field is unused and mirrors `merge_bb` so the record stays uniform.
 priv struct LoopTarget {
   label : String?
+  is_loop : Bool
   merge_bb : @IR.BasicBlock
   continue_bb : @IR.BasicBlock
   /// `drop_scopes` depth at loop entry; `break`/`continue` unwind
@@ -1037,7 +1042,9 @@ fn Lowerer::lower_as_value(
 }
 
 ///|
-/// Find the innermost loop matching `label` (None = innermost loop).
+/// Find the innermost jump target matching `label` (None = innermost
+/// target). Used by `break`, which may target loops and plain
+/// labelled blocks alike.
 fn find_loop_target(label : String?, loops : Array[LoopTarget]) -> LoopTarget? {
   match label {
     None =>
@@ -1051,6 +1058,38 @@ fn find_loop_target(label : String?, loops : Array[LoopTarget]) -> LoopTarget? {
       for target in loops {
         match target.label {
           Some(l) => if l == name { found = Some(target) }
+          None => ()
+        }
+      }
+      found
+    }
+  }
+}
+
+///|
+/// Find the innermost *loop* matching `label` (None = innermost
+/// loop). Plain labelled blocks are skipped: `continue` may only
+/// target loops (typecheck enforces this, core 4112).
+fn find_continue_target(
+  label : String?,
+  loops : Array[LoopTarget],
+) -> LoopTarget? {
+  match label {
+    None => {
+      let mut i = loops.length()
+      while i > 0 {
+        i = i - 1
+        if loops[i].is_loop {
+          return Some(loops[i])
+        }
+      }
+      None
+    }
+    Some(name) => {
+      let mut found : LoopTarget? = None
+      for target in loops {
+        match target.label {
+          Some(l) => if l == name && target.is_loop { found = Some(target) }
           None => ()
         }
       }
@@ -3395,6 +3434,7 @@ fn Lowerer::lower_expr(
       let body_loops = loops.copy()
       body_loops.push({
         label,
+        is_loop: true,
         merge_bb,
         continue_bb: cond_bb,
         scope_depth: self.drop_scopes.length(),
@@ -3446,6 +3486,7 @@ fn Lowerer::lower_expr(
       let body_loops = loops.copy()
       body_loops.push({
         label,
+        is_loop: true,
         merge_bb,
         continue_bb: step_bb,
         scope_depth: self.drop_scopes.length(),
@@ -3512,6 +3553,7 @@ fn Lowerer::lower_expr(
       let body_loops = loops.copy()
       body_loops.push({
         label,
+        is_loop: true,
         merge_bb,
         continue_bb: step_bb,
         scope_depth: self.drop_scopes.length(),
@@ -3551,7 +3593,7 @@ fn Lowerer::lower_expr(
       None
     }
     TEContinue(label) => {
-      match find_loop_target(label, loops) {
+      match find_continue_target(label, loops) {
         Some(target) =>
           if !self.block_terminated() {
             self.unwind_scopes(target.scope_depth)
@@ -3566,11 +3608,36 @@ fn Lowerer::lower_expr(
       None
     }
     TELabelledBlock(label, body) => {
-      // A label on a plain block is a `break` target only in the type
-      // checker (which rejects break/continue there); lowering just
-      // lowers the body unchanged.
-      let _ = label
-      self.lower_expr(body, env, mut_env, loops)
+      // A plain labelled block is a `break` target: `break label~`
+      // branches to a fresh merge block, exactly like a loop's merge
+      // (unwinding scopes/handles above the block entry, same as loop
+      // breaks). The body is lowered in a dedicated block so a
+      // fall-through body can branch to the merge; `break` targets
+      // the merge directly. The block's value (when it is not Unit)
+      // is produced on the fall-through path only — typecheck has
+      // rejected valueless `break label~` in non-Unit blocks, and
+      // the extractor rejects valued breaks, so no phi is needed.
+      let func = self.builder.getInsertFunction()
+      let body_bb = self.add_block(func, "labelled_block_body")
+      let merge_bb = self.add_block(func, "labelled_block_merge")
+      let _ = self.builder.createBr(body_bb)
+      self.builder.setInsertPoint(body_bb)
+      let block_loops = loops.copy()
+      block_loops.push({
+        label: Some(label),
+        is_loop: false,
+        merge_bb,
+        continue_bb: merge_bb,
+        scope_depth: self.drop_scopes.length(),
+        handle_depth: self.handle_frames.length(),
+      })
+      let result = self.lower_expr(body, env, mut_env, block_loops)
+      let body_end = self.builder.getInsertBlock()
+      if body_end.getTerminator() is None {
+        let _ = self.builder.createBr(merge_bb)
+      }
+      self.builder.setInsertPoint(merge_bb)
+      result
     }
     TEStringLit(units) => {
       // Allocate a fresh String object, then store each UTF-16 code
@@ -4442,6 +4509,7 @@ fn Lowerer::lower_expr(
       let body_loops = loops.copy()
       body_loops.push({
         label,
+        is_loop: true,
         merge_bb,
         continue_bb: step_bb,
         scope_depth: self.drop_scopes.length(),

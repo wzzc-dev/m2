@@ -472,6 +472,11 @@ extern int fixedarray_contains(void) __asm__("_fixedarray_contains");
 extern int fixedarray_is_empty(void) __asm__("_fixedarray_is_empty");
 extern int fixedarray_view(void) __asm__("_fixedarray_view");
 extern int fixedarray_set(void) __asm__("_fixedarray_set");
+extern int block_break_skip(void) __asm__("_block_break_skip");
+extern int block_break_mut(void) __asm__("_block_break_mut");
+extern int nested_block_break(void) __asm__("_nested_block_break");
+extern int loop_block_break(int) __asm__("_loop_block_break");
+extern int block_continue_loop(int) __asm__("_block_continue_loop");
 extern int bytes_lit_length(void) __asm__("_bytes_lit_length");
 extern int bytes_lit_index(void) __asm__("_bytes_lit_index");
 extern int bytes_make_length(void) __asm__("_bytes_make_length");
@@ -1026,6 +1031,11 @@ extern int fixedarray_contains(void);
 extern int fixedarray_is_empty(void);
 extern int fixedarray_view(void);
 extern int fixedarray_set(void);
+extern int block_break_skip(void);
+extern int block_break_mut(void);
+extern int nested_block_break(void);
+extern int loop_block_break(int);
+extern int block_continue_loop(int);
 extern int bytes_lit_length(void);
 extern int bytes_lit_index(void);
 extern int bytes_make_length(void);
@@ -2025,6 +2035,11 @@ int main(void) {
   printf("fixedarray_is_empty()=%d\n", fixedarray_is_empty());
   printf("fixedarray_view()=%d\n", fixedarray_view());
   printf("fixedarray_set()=%d\n", fixedarray_set());
+  printf("block_break_skip()=%d\n", block_break_skip());
+  printf("block_break_mut()=%d\n", block_break_mut());
+  printf("nested_block_break()=%d\n", nested_block_break());
+  printf("loop_block_break(5)=%d\n", loop_block_break(5));
+  printf("block_continue_loop(4)=%d\n", block_continue_loop(4));
   // Reclaim any cycle whose last external reference was dropped
   // after the final allocation-triggered collection.
   mb_flush_cycles();
