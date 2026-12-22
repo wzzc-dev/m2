@@ -27,6 +27,14 @@ priv struct Lowerer {
   mut block_counter : Int32
   /// Global handler-stack pointer (see `lower_handle`).
   mut handler_stack : @IR.GlobalVariable?
+  /// Global `raise` channel: flag (i32, 0 = none / 1 = raised) and
+  /// payload (ptr, a fresh owned String). A `raise`-declared
+  /// function stores the payload here on `raise` / fallible
+  /// `parse_*` failure and returns a dummy value; its callers check
+  /// the flag immediately after the call and branch to the nearest
+  /// `try` catch block (see `lower_function` / `TECall`).
+  mut raise_flag : @IR.GlobalVariable?
+  mut raise_msg : @IR.GlobalVariable?
   /// Effect name -> index (declaration order).
   effect_ids : Map[String, Int32]
   /// Open `let`/`let mut` scopes of counted bindings (see `OwnedBinding`).
@@ -63,6 +71,33 @@ priv struct Lowerer {
   mut next_closure_layout_id : Int32
   /// Shell block pending from the most recent `emit_rc_guard`.
   mut drop_shell_block : @IR.BasicBlock?
+  /// Open `try` handlers (innermost last): each entry is the
+  /// payload slot and catch block of one `TETry`. `TERaise` and
+  /// fallible `parse_*` calls branch to the innermost entry.
+  /// Independent of `handle_frames` (effect handlers).
+  mut try_handlers : Array[TryHandler]
+  /// Names of functions declared with an error type (`-> T raise`):
+  /// `TECall` to one of these checks the global raise flag after
+  /// the call (see `lower_function`).
+  raising_funcs : Map[String, Bool]
+}
+
+///|
+/// One open `try` expression (or a `raise`-declared function's
+/// `raise_exit` handler): the alloca holding the raised `Failure`
+/// payload (a `String` ptr) and the block that matches it. Both are
+/// defined in the block that entered the `try`, which dominates
+/// every block of the body, so a raise anywhere in the body can
+/// store into the slot and branch to the catch block.
+priv struct TryHandler {
+  payload_slot : &@IR.Value
+  catch_bb : @IR.BasicBlock
+  /// True for the handler installed by `lower_function` for a
+  /// `raise`-declared function: `lower_raise` / `lower_parse` store
+  /// the payload in the global `raise` channel and branch to
+  /// `raise_exit`, which returns a dummy value; the nearest `try`
+  /// call site consumes the global payload.
+  raise_exit : Bool
 }
 
 ///|
@@ -1860,6 +1895,81 @@ fn Lowerer::handler_stack_var(
 }
 
 ///|
+fn Lowerer::raise_flag_var(
+  self : Lowerer,
+) -> @IR.GlobalVariable raise FrontendError {
+  match self.raise_flag {
+    Some(g) => g
+    None =>
+      raise FrontendError("internal lowering error: raise flag not initialised")
+  }
+}
+
+///|
+fn Lowerer::raise_msg_var(
+  self : Lowerer,
+) -> @IR.GlobalVariable raise FrontendError {
+  match self.raise_msg {
+    Some(g) => g
+    None =>
+      raise FrontendError(
+        "internal lowering error: raise message not initialised",
+      )
+  }
+}
+
+///|
+/// Store a raised payload into the global `raise` channel (flag = 1,
+/// message = the fresh owned payload reference) and return the
+/// caller's exit block: a `try` catch block (the payload is first
+/// copied into the handler's payload slot), or a `raise`-declared
+/// function's `raise_exit` block (the payload stays in the global
+/// until the nearest `try` call site consumes it). The caller then
+/// branches to the returned block. `handler` is the innermost entry
+/// on `try_handlers`; the `raise`-declared-function case is
+/// distinguished by `handler.raise_exit` being true.
+fn Lowerer::store_raise_channel(
+  self : Lowerer,
+  payload : &@IR.Value,
+  handler : TryHandler,
+) -> @IR.BasicBlock raise {
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+    (self.raise_flag_var() : &@IR.Value),
+  )
+  let _ = self.builder.createStore(payload, (self.raise_msg_var() : &@IR.Value))
+  if handler.raise_exit {
+    handler.catch_bb
+  } else {
+    // Local `try`: hand the payload over to the catch block's
+    // payload slot (ownership transfers) and clear the global so a
+    // nested `raise`-declared call later starts from a clean flag.
+    let _ = self.builder.createStore(payload, handler.payload_slot)
+    let _ = self.builder.createStore(
+      (self.ctx.getConstInt32(0) : &@IR.Value),
+      (self.raise_flag_var() : &@IR.Value),
+    )
+    handler.catch_bb
+  }
+}
+
+///|
+/// A zero dummy value of `ty` for a `raise`-declared function's
+/// `raise_exit` path: the caller checks the global raise flag and
+/// never reads the value when the flag is set.
+fn Lowerer::zero_value_for(self : Lowerer, ty : Ty) -> &@IR.Value raise {
+  match ty {
+    TyInt | TyUInt | TyInt16 | TyUInt16 | TyByte | TyChar =>
+      (self.ctx.getConstInt32(0) : &@IR.Value)
+    TyInt64 | TyUInt64 => (self.ctx.getConstInt64(0) : &@IR.Value)
+    TyFloat => (self.ctx.getConstFloat(Float::from_double(0.0)) : &@IR.Value)
+    TyDouble => (self.ctx.getConstDouble(0.0) : &@IR.Value)
+    TyBool => (self.ctx.getConstFalse() : &@IR.Value)
+    _ => (self.ctx.getConstPointerNull((self.ptr_ty : &@IR.Type)) : &@IR.Value)
+  }
+}
+
+///|
 /// Ownership invariant: every counted (String / Array) value returned
 /// by `lower_expr` is a *fresh owned* reference that the consumer owns
 /// and must release (decref) unless ownership transfers into a
@@ -3422,6 +3532,43 @@ fn Lowerer::lower_expr(
         }
       }
       let call = self.builder.createCall(func, arg_values)
+      // A `raise`-declared callee may have raised: check the global
+      // raise flag. If set, load the payload and route it to the
+      // innermost open `try` handler (a local `try` catch block, or
+      // this function's own `raise_exit` when nested inside another
+      // raising function); the dummy return value is discarded on
+      // that path. Typecheck guarantees an enclosing `try` or a
+      // raising function, so `try_handlers` is non-empty here.
+      if self.raising_funcs.contains(name) {
+        let func_ = self.builder.getInsertFunction()
+        let ok_bb = self.add_block(func_, "call_ok")
+        let raise_bb = self.add_block(func_, "call_raise")
+        let flag = self.builder.createLoad(
+          self.i32_ty,
+          (self.raise_flag_var() : &@IR.Value),
+        )
+        let raised = self.builder.createICmpNE(
+          flag,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        )
+        if !self.block_terminated() {
+          let _ = self.builder.createCondBr(raised, raise_bb, ok_bb)
+        }
+        self.builder.setInsertPoint(raise_bb)
+        let msg = self.builder.createLoad(
+          self.ptr_ty,
+          (self.raise_msg_var() : &@IR.Value),
+        )
+        let handler = match self.try_handlers {
+          [] =>
+            raise FrontendError(
+              "internal lowering error: raising call '\{name}' with no enclosing try handler",
+            )
+          _ => self.try_handlers[self.try_handlers.length() - 1]
+        }
+        let _ = self.builder.createBr(self.store_raise_channel(msg, handler))
+        self.builder.setInsertPoint(ok_bb)
+      }
       match expr.ty {
         ResUnit => None
         ResInt
@@ -5265,38 +5412,61 @@ fn Lowerer::lower_expr(
       }
       None
     }
-    TEParseInt(target) => {
-      let ptr = self.lower_as_value(
-        target, env, mut_env, loops, "'parse_int' argument",
+    TEParseInt(target) =>
+      self.lower_parse(
+        target,
+        ResInt,
+        "mb_parse_int",
+        "mb_parse_int_try",
+        env,
+        mut_env,
+        loops,
+        "'parse_int'",
       )
-      // The runtime takes ownership of the fresh owned reference and
-      // decref's it after parsing.
-      Some(self.call_runtime("mb_parse_int", [ptr]))
-    }
-    TEParseInt64(target) => {
-      let ptr = self.lower_as_value(
-        target, env, mut_env, loops, "'parse_int64' argument",
+    TEParseInt64(target) =>
+      self.lower_parse(
+        target,
+        ResInt64,
+        "mb_parse_int64",
+        "mb_parse_int64_try",
+        env,
+        mut_env,
+        loops,
+        "'parse_int64'",
       )
-      Some(self.call_runtime("mb_parse_int64", [ptr]))
-    }
-    TEParseUInt(target) => {
-      let ptr = self.lower_as_value(
-        target, env, mut_env, loops, "'parse_uint' argument",
+    TEParseUInt(target) =>
+      self.lower_parse(
+        target,
+        ResUInt,
+        "mb_parse_uint",
+        "mb_parse_uint_try",
+        env,
+        mut_env,
+        loops,
+        "'parse_uint'",
       )
-      Some(self.call_runtime("mb_parse_uint", [ptr]))
-    }
-    TEParseUInt64(target) => {
-      let ptr = self.lower_as_value(
-        target, env, mut_env, loops, "'parse_uint64' argument",
+    TEParseUInt64(target) =>
+      self.lower_parse(
+        target,
+        ResUInt64,
+        "mb_parse_uint64",
+        "mb_parse_uint64_try",
+        env,
+        mut_env,
+        loops,
+        "'parse_uint64'",
       )
-      Some(self.call_runtime("mb_parse_uint64", [ptr]))
-    }
-    TEParseDouble(target) => {
-      let ptr = self.lower_as_value(
-        target, env, mut_env, loops, "'parse_double' argument",
+    TEParseDouble(target) =>
+      self.lower_parse(
+        target,
+        ResDouble,
+        "mb_parse_double",
+        "mb_parse_double_try",
+        env,
+        mut_env,
+        loops,
+        "'parse_double'",
       )
-      Some(self.call_runtime("mb_parse_double", [ptr]))
-    }
     TEGet(target, index) => self.lower_get(target, index, env, mut_env, loops)
     TEFixedArrayMake(len, init, elem_ty) =>
       self.lower_fixed_array_make(len, init, elem_ty, env, mut_env, loops)
@@ -5638,6 +5808,8 @@ fn Lowerer::lower_expr(
       self.lower_effect_call(effect, op, args, ret, env, mut_env, loops)
     TEHandle(body, effect, clauses) =>
       self.lower_handle(body, effect, clauses, env, mut_env, loops)
+    TETry(body, cases) => self.lower_try(body, cases, env, mut_env, loops)
+    TERaise(value) => self.lower_raise(value, env, mut_env, loops)
     TEResume(value_opt) => self.lower_resume(value_opt, env, mut_env, loops)
   }
 }
@@ -5819,6 +5991,8 @@ fn Lowerer::lower_closure(
   self.drop_scopes = []
   let saved_handles = self.handle_frames
   self.handle_frames = []
+  let saved_trys = self.try_handlers
+  self.try_handlers = []
   let caller_block = self.builder.getInsertBlock()
   let entry = closure_func.addBasicBlock(name="entry")
   self.builder.setInsertPoint(entry)
@@ -6052,6 +6226,7 @@ fn Lowerer::lower_closure(
   }
   self.drop_scopes = saved_scopes
   self.handle_frames = saved_handles
+  self.try_handlers = saved_trys
   self.builder.setInsertPoint(caller_block)
   (env_ptr : &@IR.Value)
 }
@@ -7136,6 +7311,7 @@ fn Lowerer::lower_drop_shell_only(
 fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
   self.drop_scopes = []
   self.handle_frames = []
+  self.try_handlers = []
   let llvm_func = match self.funcs.get(func.name) {
     Some(llvm_func) => llvm_func
     None =>
@@ -7223,7 +7399,55 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
   }
   let depth_before = self.drop_scopes.length()
   self.drop_scopes.push(param_scope)
+  // A `raise`-declared function installs a `raise_exit` handler for
+  // its whole body: `raise` / fallible `parse_*` / nested raising
+  // calls store the payload in the global `raise` channel and branch
+  // here, returning a dummy value; the caller's flag check then
+  // routes the payload to the nearest `try`. The normal fall-through
+  // path clears the flag first so a stale raise from an earlier call
+  // cannot leak into this function's return.
+  let raise_exit_bb = match func.err_ty {
+    Some(_) => {
+      let exit_bb = self.add_block(llvm_func, "raise_exit")
+      self.try_handlers.push({
+        payload_slot: (
+          self.ctx.getConstPointerNull((self.ptr_ty : &@IR.Type)) : &@IR.Value),
+        catch_bb: exit_bb,
+        raise_exit: true,
+      })
+      Some(exit_bb)
+    }
+    None => None
+  }
   let body_value = self.lower_expr(func.body, env, Map([]), [])
+  match raise_exit_bb {
+    Some(exit_bb) => {
+      let _ = self.try_handlers.pop()
+      let body_end = self.builder.getInsertBlock()
+      let body_reaches = body_end.getTerminator() is None
+      if body_reaches {
+        let _ = self.builder.createStore(
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+          (self.raise_flag_var() : &@IR.Value),
+        )
+      }
+      // Lower the exit block now: the body may already have branched
+      // to it from deep inside loops/handles, so it must be filled
+      // before the fall-through return below moves the insert point.
+      self.builder.setInsertPoint(exit_bb)
+      match func.ret {
+        TyUnit => {
+          let _ = self.builder.createRetVoid()
+        }
+        _ => {
+          let _ = self.builder.createRet(self.zero_value_for(func.ret))
+        }
+      }
+      // Resume in the body's last block for the fall-through path.
+      self.builder.setInsertPoint(body_end)
+    }
+    None => ()
+  }
   if !self.block_terminated() {
     self.drop_scope(param_scope)
     if self.drop_scopes.length() > depth_before {
@@ -7696,9 +7920,13 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     runtime_funcs,
     block_counter: 0,
     handler_stack: None,
+    raise_flag: None,
+    raise_msg: None,
     effect_ids: Map([]),
     drop_scopes: [],
     handle_frames: [],
+    try_handlers: [],
+    raising_funcs: Map([]),
     struct_fields: Map([]),
     drop_funcs: Map([]),
     drop_shell_block: None,
@@ -7754,6 +7982,12 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     ("mb_parse_uint", i32_as_type, [ptr_as_type]),
     ("mb_parse_uint64", i64_as_type, [ptr_as_type]),
     ("mb_parse_double", f64_as_type, [ptr_as_type]),
+    ("mb_parse_int_try", i32_as_type, [ptr_as_type, ptr_as_type]),
+    ("mb_parse_int64_try", i32_as_type, [ptr_as_type, ptr_as_type]),
+    ("mb_parse_uint_try", i32_as_type, [ptr_as_type, ptr_as_type]),
+    ("mb_parse_uint64_try", i32_as_type, [ptr_as_type, ptr_as_type]),
+    ("mb_parse_double_try", i32_as_type, [ptr_as_type, ptr_as_type]),
+    ("mb_parse_error", ptr_as_type, []),
     ("mb_fmod32", f32_as_type, [f32_as_type, f32_as_type]),
     ("mb_fmod64", f64_as_type, [f64_as_type, f64_as_type]),
     ("mb_float_to_string", ptr_as_type, [f32_as_type]),
@@ -7815,6 +8049,10 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     let function_type = ctx.getFunctionType(return_type, param_types)
     let llvm_func = module_.addFunction(function_type, func.name)
     funcs.set(func.name, llvm_func)
+    match func.err_ty {
+      Some(_) => lowerer.raising_funcs.set(func.name, true)
+      None => ()
+    }
   }
   // Effect handler stack: a single global pointer to the head of the
   // handler-frame linked list. It is initialised to null and managed
@@ -7826,6 +8064,23 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     linkage=Internal,
   )
   lowerer.handler_stack = Some(stack_gv)
+  // `raise` channel: a single-threaded global flag + payload slot
+  // shared by `raise`-declared functions and their callers (see the
+  // `Lowerer.raise_flag` field comment). Initialised to 0 / null.
+  let raise_flag_gv = module_.addGlobalVariable(
+    i32_as_type,
+    "__mb_raise_flag",
+    initializer=(ctx.getConstInt32(0) : &@IR.Constant),
+    linkage=Internal,
+  )
+  let raise_msg_gv = module_.addGlobalVariable(
+    ptr_as_type,
+    "__mb_raise_msg",
+    initializer=(ctx.getConstPointerNull(ptr_as_type) : &@IR.Constant),
+    linkage=Internal,
+  )
+  lowerer.raise_flag = Some(raise_flag_gv)
+  lowerer.raise_msg = Some(raise_msg_gv)
   // Effect ids are assigned in declaration order; the frontend keeps
   // the same order in `program.effects`.
   let mut effect_index = 0
@@ -9034,6 +9289,308 @@ fn Lowerer::lower_handle(
     self.builder.setInsertPoint(body_end)
   }
   body_value
+}
+
+///|
+/// Lower a `parse_*` call. Inside a `try` body the fallible
+/// `*_try` runtime entry reports success in an `i32` flag and
+/// stores the value in an alloca; on failure it leaves a fresh
+/// `Failure` message in `mb_parse_error`, which is stored into
+/// the innermost `try`'s payload slot and branched to its catch
+/// block. The success path branches to a merge block carrying
+/// the parsed value. Outside any `try` (only reachable from
+/// dead code, since typecheck requires an enclosing `try`) the
+/// trapping entry point is used.
+fn Lowerer::lower_parse(
+  self : Lowerer,
+  target : TypedExpr,
+  result_ty : ResTy,
+  trap_name : String,
+  try_name : String,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+  context : String,
+) -> &@IR.Value? raise {
+  let ptr = self.lower_as_value(
+    target,
+    env,
+    mut_env,
+    loops,
+    context + " argument",
+  )
+  match self.try_handlers {
+    [] => Some(self.call_runtime(trap_name, [ptr]))
+    _ => {
+      let func = self.builder.getInsertFunction()
+      let out_slot = self.builder.createAlloca(
+        self.alloca_type(result_ty),
+        name=self.fresh_name("parse_out"),
+      )
+      let ok = self.call_runtime(try_name, [ptr, out_slot])
+      let ok_bb = self.add_block(func, "parse_ok")
+      let fail_bb = self.add_block(func, "parse_fail")
+      let merge_bb = self.add_block(func, "parse_merge")
+      let handler = self.try_handlers[self.try_handlers.length() - 1]
+      if !self.block_terminated() {
+        // `*_try` returns an `i32` flag (1 = success); `CondBr`
+        // needs an `i1`.
+        let ok_flag = self.builder.createICmpNE(
+          ok,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        )
+        let _ = self.builder.createCondBr(ok_flag, ok_bb, fail_bb)
+      }
+      self.builder.setInsertPoint(fail_bb)
+      let msg = self.call_runtime_ptr("mb_parse_error", [])
+      let _ = self.builder.createBr(self.store_raise_channel(msg, handler))
+      self.builder.setInsertPoint(ok_bb)
+      let value = self.builder.createLoad(self.alloca_type(result_ty), out_slot)
+      let _ = self.builder.createBr(merge_bb)
+      self.builder.setInsertPoint(merge_bb)
+      Some(value)
+    }
+  }
+}
+
+///|
+/// Lower `raise <Failure>`: store the payload into the innermost
+/// `try`'s payload slot and branch to its catch block. The raise is
+/// `ResNever`, so the current block is terminated and nothing is
+/// returned. Typecheck guarantees an enclosing `try`; the defensive
+/// `mb_abort` path is unreachable.
+fn Lowerer::lower_raise(
+  self : Lowerer,
+  value : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let payload = self.lower_as_value(
+    value, env, mut_env, loops, "'raise' payload",
+  )
+  match self.try_handlers {
+    [] => {
+      let _ = self.call_runtime("mb_decref", [payload])
+      let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
+      None
+    }
+    _ => {
+      let handler = self.try_handlers[self.try_handlers.length() - 1]
+      // Store the payload into the global `raise` channel (or the
+      // innermost `try`'s payload slot) and branch to the handler.
+      let _ = self.builder.createBr(self.store_raise_channel(payload, handler))
+      None
+    }
+  }
+}
+
+///|
+/// Lower `try <body> catch { <cases> }`. The body is lowered with
+/// this `try` pushed on `try_handlers`; a normal fall-through stores
+/// its value in a result slot and branches to the merge. A `raise`
+/// (or a fallible `parse_*`) inside the body stores the payload in
+/// the payload slot and branches to the catch block, which matches
+/// the payload against the cases exactly like `TEMatch` (a single
+/// unguarded catch-all is a direct bind) and stores the handler's
+/// value in the same result slot. The merge loads the result slot,
+/// so normal and caught paths join without a PHI. Early exits
+/// (`return`/`break`/`continue`) inside the body terminate their
+/// own blocks and never reach the merge, exactly as in
+/// `lower_handle` — the result slot is simply never stored on
+/// those paths. `drop_scopes` are deliberately *not* unwound on
+/// the raise path: `TERaise` is lowered after evaluating its
+/// payload, and the catch block runs in the enclosing scope, so
+/// bindings opened inside the body keep their normal LIFO drop
+/// when the body falls through; a raise skips those drops (the
+/// subset has no destructors, and the acceptance programs do not
+/// rely on drops of body-local bindings on the raise path).
+fn Lowerer::lower_try(
+  self : Lowerer,
+  body : TypedExpr,
+  cases : Array[TypedMatchCase],
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let func = self.builder.getInsertFunction()
+  let result_slot = self.builder.createAlloca(
+    self.alloca_type(body.ty),
+    name=self.fresh_name("try_result"),
+  )
+  let payload_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("try_payload"),
+  )
+  let body_bb = self.add_block(func, "try_body")
+  let catch_bb = self.add_block(func, "try_catch")
+  let merge_bb = self.add_block(func, "try_merge")
+  let _ = self.builder.createBr(body_bb)
+  self.builder.setInsertPoint(body_bb)
+  self.try_handlers.push({ payload_slot, catch_bb, raise_exit: false, })
+  let body_value = self.lower_expr(body, env, mut_env, loops)
+  let _ = self.try_handlers.pop()
+  let body_end = self.builder.getInsertBlock()
+  let body_reaches = body_end.getTerminator() is None
+  if body_reaches {
+    match body.ty {
+      ResUnit => ()
+      _ =>
+        match body_value {
+          Some(value) => {
+            let _ = self.builder.createStore(value, result_slot)
+          }
+          None =>
+            raise FrontendError(
+              "internal lowering error: try body produced no value",
+            )
+        }
+    }
+    let _ = self.builder.createBr(merge_bb)
+  }
+  // Catch block: match the payload (a String) against the cases.
+  self.builder.setInsertPoint(catch_bb)
+  let payload_value = self.builder.createLoad(self.ptr_ty, payload_slot)
+  // A single unguarded catch-all (`_ => ...` / `msg => ...`) binds
+  // directly; no test chain is needed.
+  let last_case = cases[cases.length() - 1]
+  if cases.length() == 1 &&
+    is_catch_all(last_case.pattern) &&
+    last_case.guard_ is None {
+    let body_env = env.copy()
+    let scope : Array[OwnedBinding] = []
+    let depth_before = self.drop_scopes.length()
+    self.drop_scopes.push(scope)
+    self.bind_pattern(
+      last_case.pattern,
+      ResString,
+      payload_value,
+      body_env,
+      scope,
+      loops,
+    )
+    let handler_value = self.lower_expr(
+      last_case.body,
+      body_env,
+      mut_env,
+      loops,
+    )
+    if !self.block_terminated() {
+      if self.drop_scopes.length() > depth_before {
+        let _ = self.pop_scope()
+      }
+      self.drop_value(ResString, payload_value)
+      self.drop_scope(scope)
+      match body.ty {
+        ResUnit => ()
+        _ =>
+          match handler_value {
+            Some(value) => {
+              let _ = self.builder.createStore(value, result_slot)
+            }
+            None =>
+              raise FrontendError(
+                "internal lowering error: catch handler produced no value",
+              )
+          }
+      }
+      let _ = self.builder.createBr(merge_bb)
+    }
+    if body_reaches {
+      self.builder.setInsertPoint(merge_bb)
+    } else {
+      // Body never falls through (all paths raise/return): the
+      // merge is only reachable from the catch block; stay there.
+      self.builder.setInsertPoint(merge_bb)
+    }
+    return match body.ty {
+      ResUnit => None
+      _ => Some(self.builder.createLoad(self.alloca_type(body.ty), result_slot))
+    }
+  }
+  // General chain, mirroring `TEMatch`: sequential tests, guard
+  // fall-through, handler value into the result slot, then merge.
+  let trap_bb = self.add_block(func, "try_trap")
+  let test_blocks : Array[@IR.BasicBlock] = []
+  let body_blocks : Array[@IR.BasicBlock] = []
+  for _ in 0..<cases.length() {
+    test_blocks.push(self.add_block(func, "try_test"))
+    body_blocks.push(self.add_block(func, "try_case"))
+  }
+  let _ = self.builder.createBr(test_blocks[0])
+  for i in 0..<cases.length() {
+    let case_ = cases[i]
+    let next_test = if i + 1 < cases.length() {
+      test_blocks[i + 1]
+    } else {
+      trap_bb
+    }
+    self.builder.setInsertPoint(test_blocks[i])
+    if !is_catch_all(case_.pattern) {
+      self.test_pattern(case_.pattern, ResString, payload_value, next_test)
+    }
+    if self.builder.getInsertBlock() != body_blocks[i] {
+      let _ = self.builder.createBr(body_blocks[i])
+    }
+    self.builder.setInsertPoint(body_blocks[i])
+    let body_env = env.copy()
+    let scope : Array[OwnedBinding] = []
+    self.bind_pattern(
+      case_.pattern,
+      ResString,
+      payload_value,
+      body_env,
+      scope,
+      loops,
+    )
+    let depth_before = self.drop_scopes.length()
+    self.drop_scopes.push(scope)
+    match case_.guard_ {
+      Some(guard_expr) => {
+        let guard_value = self.lower_as_value(
+          guard_expr, body_env, mut_env, loops, "try/catch guard",
+        )
+        let body_after_guard = self.add_block(func, "try_guard_body")
+        if !self.block_terminated() {
+          let _ = self.builder.createCondBr(
+            guard_value, body_after_guard, next_test,
+          )
+        }
+        self.builder.setInsertPoint(body_after_guard)
+      }
+      None => ()
+    }
+    let handler_value = self.lower_expr(case_.body, body_env, mut_env, loops)
+    if !self.block_terminated() {
+      if self.drop_scopes.length() > depth_before {
+        let _ = self.pop_scope()
+      }
+      self.drop_value(ResString, payload_value)
+      self.drop_scope(scope)
+      match body.ty {
+        ResUnit => ()
+        _ =>
+          match handler_value {
+            Some(value) => {
+              let _ = self.builder.createStore(value, result_slot)
+            }
+            None =>
+              raise FrontendError(
+                "internal lowering error: catch handler produced no value",
+              )
+          }
+      }
+      let _ = self.builder.createBr(merge_bb)
+    }
+  }
+  self.builder.setInsertPoint(trap_bb)
+  let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
+  let _ = self.builder.createRet(self.ctx.getConstInt32(0))
+  self.builder.setInsertPoint(merge_bb)
+  match body.ty {
+    ResUnit => None
+    _ => Some(self.builder.createLoad(self.alloca_type(body.ty), result_slot))
+  }
 }
 
 ///|

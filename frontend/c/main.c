@@ -507,6 +507,16 @@ extern int for_valued(int) __asm__("_for_valued");
 extern int range_valued(int) __asm__("_range_valued");
 extern int array_valued(int32_t *) __asm__("_array_valued");
 extern int while_valued_string(int) __asm__("_while_valued_string");
+extern int parse_int_or(uint16_t *, int) __asm__("_parse_int_or");
+extern int parse_int_or_msg(uint16_t *, int) __asm__("_parse_int_or_msg");
+extern int64_t parse_int64_or(uint16_t *) __asm__("_parse_int64_or");
+extern uint32_t parse_uint_or(uint16_t *) __asm__("_parse_uint_or");
+extern double parse_double_or(uint16_t *) __asm__("_parse_double_or");
+extern int maybe_fail_or(int, int) __asm__("_maybe_fail_or");
+extern int nested_parse(uint16_t *) __asm__("_nested_parse");
+extern int loop_raise(int) __asm__("_loop_raise");
+extern int try_break(int) __asm__("_try_break");
+extern int try_return(int) __asm__("_try_return");
 extern int grade(int) __asm__("_grade");
 extern int rev_range(int) __asm__("_rev_range");
 extern int oddish(int) __asm__("_oddish");
@@ -1117,6 +1127,16 @@ extern int for_valued(int);
 extern int range_valued(int);
 extern int array_valued(int32_t *);
 extern int while_valued_string(int);
+extern int parse_int_or(uint16_t *, int);
+extern int parse_int_or_msg(uint16_t *, int);
+extern int64_t parse_int64_or(uint16_t *);
+extern uint32_t parse_uint_or(uint16_t *);
+extern double parse_double_or(uint16_t *);
+extern int maybe_fail_or(int, int);
+extern int nested_parse(uint16_t *);
+extern int loop_raise(int);
+extern int try_break(int);
+extern int try_return(int);
 extern int grade(int);
 extern int rev_range(int);
 extern int oddish(int);
@@ -2337,6 +2357,69 @@ int main(void) {
     free(o4);
     free(o5);
   }
+  {
+    // `raise` / `try` acceptance: hand-built String objects, one
+    // reference per call plus one C-owned reference (the frontend
+    // decref's its parameter exactly once, success or failure).
+    struct mb_object {
+      int32_t rc;
+      uint32_t len;
+    };
+    struct {
+      const char *text;
+      uint16_t buf[32];
+    } cases[] = {
+      { "42", { 0 } },
+      { "0x2a", { 0 } },
+      { "0b101", { 0 } },
+      { "-7", { 0 } },
+      { "abc", { 0 } },
+      { "", { 0 } },
+      { "2147483648", { 0 } },
+      { "12_34", { 0 } },
+      { "1.5", { 0 } },
+      { "-2.25", { 0 } },
+      { "notanumber", { 0 } },
+      { "0xFF", { 0 } },
+      { "3.5", { 0 } },
+    };
+    int n_cases = (int)(sizeof(cases) / sizeof(cases[0]));
+    for (int k = 0; k < n_cases; k++) {
+      const char *text = cases[k].text;
+      size_t len = strlen(text);
+      for (size_t j = 0; j < len; j++) {
+        cases[k].buf[j] = (uint16_t)(unsigned char)text[j];
+      }
+      cases[k].buf[len] = 0;
+      struct mb_object *o = (struct mb_object *)malloc(sizeof(*o) +
+                                                       sizeof(cases[k].buf));
+      // Six calls, each decref'ing twice (the `*_try` runtime entry
+      // and the parameter drop), plus one C-owned reference.
+      o->rc = (13 << 5) | 1;
+      o->len = (uint32_t)len;
+      memcpy(o + 1, cases[k].buf, sizeof(cases[k].buf));
+      uint16_t *s = (uint16_t *)(o + 1);
+      printf("parse_int_or(%s,-1)=%d\n", text, parse_int_or(s, -1));
+      printf("parse_int_or_msg(%s,10)=%d\n", text, parse_int_or_msg(s, 10));
+      printf("parse_int64_or(%s)=%lld\n", text,
+             (long long)parse_int64_or(s));
+      printf("parse_uint_or(%s)=%u\n", text, parse_uint_or(s));
+      printf("parse_double_or(%s)=%g\n", text, parse_double_or(s));
+      printf("nested_parse(%s)=%d\n", text, nested_parse(s));
+      free(o);
+    }
+  }
+  printf("maybe_fail_or(0,10)=%d\n", maybe_fail_or(0, 10));
+  printf("maybe_fail_or(3,10)=%d\n", maybe_fail_or(3, 10));
+  printf("maybe_fail_or(-2,10)=%d\n", maybe_fail_or(-2, 10));
+  printf("loop_raise(2)=%d\n", loop_raise(2));
+  printf("loop_raise(3)=%d\n", loop_raise(3));
+  printf("loop_raise(10)=%d\n", loop_raise(10));
+  printf("try_break(0)=%d\n", try_break(0));
+  printf("try_break(1)=%d\n", try_break(1));
+  printf("try_break(10)=%d\n", try_break(10));
+  printf("try_return(0)=%d\n", try_return(0));
+  printf("try_return(1)=%d\n", try_return(1));
   // Reclaim any cycle whose last external reference was dropped
   // after the final allocation-triggered collection.
   mb_flush_cycles();

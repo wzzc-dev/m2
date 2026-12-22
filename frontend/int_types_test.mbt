@@ -158,16 +158,18 @@ test "Int64, UInt and UInt64 to_string and parse bindings" {
     #|fn i64_str(x : Int64) -> String { x.to_string() }
     #|fn u_str(x : UInt) -> String { x.to_string() }
     #|fn u64_str(x : UInt64) -> String { x.to_string() }
-    #|fn p64(s : String) -> Int64 { parse_int64(s) }
-    #|fn pu(s : String) -> UInt { parse_uint(s) }
-    #|fn pu64(s : String) -> UInt64 { parse_uint64(s) }
+    #|fn p64(s : String) -> Int64 raise { parse_int64(s) }
+    #|fn pu(s : String) -> UInt raise { parse_uint(s) }
+    #|fn pu64(s : String) -> UInt64 raise { parse_uint64(s) }
   let ir = ir_of(source)
   assert_has(ir, "call ptr @mb_int64_to_string(i64 %x)")
   assert_has(ir, "call ptr @mb_uint_to_string(i32 %x)")
   assert_has(ir, "call ptr @mb_uint64_to_string(i64 %x)")
-  assert_has(ir, "call i64 @mb_parse_int64(ptr %s)")
-  assert_has(ir, "call i32 @mb_parse_uint(ptr %s)")
-  assert_has(ir, "call i64 @mb_parse_uint64(ptr %s)")
+  // `parse_*` in a `raise`-declared function lowers to the fallible
+  // `*_try` entry (see raise_try_test.mbt).
+  assert_has(ir, "call i32 @mb_parse_int64_try")
+  assert_has(ir, "call i32 @mb_parse_uint_try")
+  assert_has(ir, "call i32 @mb_parse_uint64_try")
 }
 
 ///|
@@ -260,19 +262,25 @@ test "riscv64 and aarch64 assembly emit for 64-bit and unsigned programs" {
 
 ///|
 test "parse_int family bindings reject non-String and arity errors" {
+  // Declared with `raise` so the argument/arity checks (not the
+  // enclosing-`try` gate) are what fires.
   let bad =
-    #|fn f(x : Int) -> Int { parse_int(x) }
+    #|fn f(x : Int) -> Int raise { parse_int(x) }
   expect_failure(bad, "'parse_int' expects a String argument")
   let bad64 =
-    #|fn f(s : String) -> Int64 { parse_int64(s, s) }
+    #|fn f(s : String) -> Int64 raise { parse_int64(s, s) }
   expect_failure(bad64, "'parse_int64' takes exactly one argument")
   let badu =
-    #|fn f(x : Int) -> UInt { parse_uint(x) }
+    #|fn f(x : Int) -> UInt raise { parse_uint(x) }
   expect_failure(badu, "'parse_uint' expects a String argument")
   let badu64 =
-    #|fn f(x : Int) -> UInt64 { parse_uint64(x) }
+    #|fn f(x : Int) -> UInt64 raise { parse_uint64(x) }
   expect_failure(badu64, "'parse_uint64' expects a String argument")
   let badd =
-    #|fn f(x : Int) -> Double { parse_double(x) }
+    #|fn f(x : Int) -> Double raise { parse_double(x) }
   expect_failure(badd, "'parse_double' expects a String argument")
+  // Outside a `try` / `raise` function the fallibility gate fires.
+  expect_failure(
+    "fn f(s : String) -> Int { parse_int(s) }", "call it inside a 'try' block or a function declared with 'raise'",
+  )
 }

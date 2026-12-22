@@ -34,7 +34,7 @@ test "to_string and parse_int lower to runtime calls" {
     #|fn string_to_string_len(s : String) -> Int {
     #|  s.to_string().length()
     #|}
-    #|fn parse_int_len(s : String) -> Int {
+    #|fn parse_int_len(s : String) -> Int raise {
     #|  parse_int(s)
     #|}
   let ir = ir_of(source)
@@ -44,10 +44,12 @@ test "to_string and parse_int lower to runtime calls" {
   assert_has(ir, "call ptr @mb_bool_to_string(i32")
   assert_has(ir, "define i32 @string_to_string_len(ptr %s)")
   assert_has(ir, "define i32 @parse_int_len(ptr %s)")
-  assert_has(ir, "call i32 @mb_parse_int(ptr %s)")
+  // `parse_int` in a `raise`-declared function lowers to the
+  // fallible `*_try` entry (see raise_try_test.mbt).
+  assert_has(ir, "call i32 @mb_parse_int_try")
   let aarch64 = aarch64_of(source)
   assert_has(aarch64, "bl _mb_int_to_string")
-  assert_has(aarch64, "bl _mb_parse_int")
+  assert_has(aarch64, "bl _mb_parse_int_try")
 }
 
 ///|
@@ -213,7 +215,7 @@ test "core calls reject unsupported receivers, arguments and shapes" {
     bad_print, "'println'/'print' only support integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found Array[([Int]) -> Int]",
   )
   let bad_parse =
-    #|fn bad_parse() -> Int {
+    #|fn bad_parse() -> Int raise {
     #|  parse_int(42)
     #|}
   expect_failure(bad_parse, "'parse_int' expects a String argument")

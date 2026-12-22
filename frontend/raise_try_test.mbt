@@ -1,0 +1,223 @@
+///|
+test "parse_int inside try lowers to the fallible mb_parse_int_try entry" {
+  let source =
+    #|fn parse_or_default(s : String) -> Int {
+    #|  try parse_int(s) catch {
+    #|    _ => -1
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call i32 @mb_parse_int_try")
+  assert_has(ir, "call ptr @mb_parse_error")
+  assert_not_has(ir, "call i32 @mb_parse_int(")
+}
+
+///|
+test "parse_int outside try is rejected" {
+  expect_failure(
+    "fn f(s : String) -> Int { parse_int(s) }", "call it inside a 'try' block",
+  )
+}
+
+///|
+test "parse_int64 / parse_uint / parse_uint64 / parse_double inside try" {
+  let source =
+    #|fn p64(s : String) -> Int64 {
+    #|  try parse_int64(s) catch {
+    #|    _ => 0L
+    #|  }
+    #|}
+    #|
+    #|fn pu(s : String) -> UInt {
+    #|  try parse_uint(s) catch {
+    #|    _ => 0U
+    #|  }
+    #|}
+    #|
+    #|fn pu64(s : String) -> UInt64 {
+    #|  try parse_uint64(s) catch {
+    #|    _ => 0UL
+    #|  }
+    #|}
+    #|
+    #|fn pd(s : String) -> Double {
+    #|  try parse_double(s) catch {
+    #|    _ => 0.0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call i32 @mb_parse_int64_try")
+  assert_has(ir, "call i32 @mb_parse_uint_try")
+  assert_has(ir, "call i32 @mb_parse_uint64_try")
+  assert_has(ir, "call i32 @mb_parse_double_try")
+}
+
+///|
+test "raise Failure inside try lowers to a store + branch to the catch block" {
+  let source =
+    #|fn fail_or_default(s : String) -> Int {
+    #|  try {
+    #|    if s.length() == 0 {
+    #|      raise Failure("empty")
+    #|    }
+    #|    42
+    #|  } catch {
+    #|    _ => -1
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "try_catch")
+  assert_has(ir, "try_merge")
+}
+
+///|
+test "raise Failure outside try / raising function is rejected" {
+  expect_failure(
+    "fn f() -> Int { raise Failure(\"x\") }", "'raise' requires an enclosing 'try' block",
+  )
+}
+
+///|
+test "raise Failure inside a raising function lowers via the raise channel" {
+  let source =
+    #|fn maybe_fail(x : Int) -> Int raise {
+    #|  if x == 0 {
+    #|    raise Failure("zero")
+    #|  }
+    #|  x
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "__mb_raise_flag")
+  assert_has(ir, "__mb_raise_msg")
+  assert_has(ir, "raise_exit")
+}
+
+///|
+test "raise with a non-String payload is rejected" {
+  expect_failure(
+    "fn f() -> Int raise { try { raise 42 } catch { _ => 0 } }", "'raise' expects a 'Failure' (String) value",
+  )
+  expect_failure(
+    "fn f() -> Int raise { try { raise Failure(42) } catch { _ => 0 } }", "'raise Failure(...)' expects a String message",
+  )
+}
+
+///|
+test "a raising function may only be called inside try" {
+  let ok =
+    #|fn maybe_fail(x : Int) -> Int raise {
+    #|  if x == 0 {
+    #|    raise Failure("zero")
+    #|  }
+    #|  x
+    #|}
+    #|
+    #|fn call_it(x : Int) -> Int {
+    #|  try maybe_fail(x) catch {
+    #|    _ => -1
+    #|  }
+    #|}
+  let _ = ir_of(ok)
+  let bad =
+    #|fn maybe_fail(x : Int) -> Int raise {
+    #|  if x == 0 {
+    #|    raise Failure("zero")
+    #|  }
+    #|  x
+    #|}
+    #|
+    #|fn call_it(x : Int) -> Int {
+    #|  maybe_fail(x)
+    #|}
+  expect_failure(bad, "call to 'maybe_fail' can raise 'Failure'")
+}
+
+///|
+test "non-Failure error types are rejected" {
+  expect_failure(
+    "fn f() -> Int raise MyError { 1 }", "only the 'Failure' error type is supported",
+  )
+}
+
+///|
+test "try/catch without a catch-all is rejected" {
+  expect_failure(
+    "fn f(s : String) -> Int { try parse_int(s) catch { \"invalid syntax\" => -1 } }",
+    "try/catch must end with a wildcard",
+  )
+}
+
+///|
+test "try/noraise clauses are rejected" {
+  expect_failure(
+    "fn f() -> Int { try 1 catch { _ => 0 } noraise { _ => 0 } }", "try/noraise clauses are not supported",
+  )
+}
+
+///|
+test "nested try: inner catch handles, outer catch only sees outer raises" {
+  let source =
+    #|fn nested(s : String) -> Int {
+    #|  try {
+    #|    try parse_int(s) catch {
+    #|      _ => 7
+    #|    }
+    #|  } catch {
+    #|    _ => -1
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "try_catch")
+  let rv = riscv_of(source)
+  let a64 = aarch64_of(source)
+  assert_has(rv, "mb_parse_int_try")
+  assert_has(a64, "mb_parse_int_try")
+}
+
+///|
+test "catch handler binding receives the Failure message" {
+  let source =
+    #|fn msg_len(s : String) -> Int {
+    #|  try parse_int(s) catch {
+    #|    msg => msg.length()
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "try_catch")
+}
+
+///|
+test "raise in a catch handler targets the next enclosing try" {
+  let source =
+    #|fn rethrow(s : String) -> Int {
+    #|  try {
+    #|    try parse_int(s) catch {
+    #|      _ => raise Failure("again")
+    #|    }
+    #|  } catch {
+    #|    _ => -2
+    #|  }
+    #|}
+  let _ = ir_of(source)
+}
+
+///|
+test "raise inside a loop inside try is accepted" {
+  let source =
+    #|fn loop_raise(n : Int) -> Int {
+    #|  try {
+    #|    let mut i = 0
+    #|    while i < n {
+    #|      i = i + 1
+    #|      if i == 3 {
+    #|        raise Failure("three")
+    #|      }
+    #|    }
+    #|    99
+    #|  } catch {
+    #|    _ => -3
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "try_catch")
+}

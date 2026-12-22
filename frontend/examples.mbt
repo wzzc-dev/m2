@@ -456,7 +456,7 @@ pub fn acceptance_source() -> String {
     #|  n.to_string().length()
     #|}
     #|
-    #|fn int_to_string_value(n : Int) -> Int {
+    #|fn int_to_string_value(n : Int) -> Int raise {
     #|  parse_int(n.to_string())
     #|}
     #|
@@ -468,11 +468,11 @@ pub fn acceptance_source() -> String {
     #|  s.to_string().length()
     #|}
     #|
-    #|fn parse_int_value(s : String) -> Int {
+    #|fn parse_int_value(s : String) -> Int raise {
     #|  parse_int(s)
     #|}
     #|
-    #|fn parse_int_negative(s : String) -> Int {
+    #|fn parse_int_negative(s : String) -> Int raise {
     #|  parse_int(s) + 10
     #|}
     #|
@@ -1841,30 +1841,30 @@ pub fn acceptance_source() -> String {
     #|  (-9223372036854775808L).to_string().length()
     #|}
     #|
-    #|fn i64_parse_min(s : String) -> Int64 {
+    #|fn i64_parse_min(s : String) -> Int64 raise {
     #|  parse_int64(s)
     #|}
-    #|fn parse_int_hex(s : String) -> Int {
+    #|fn parse_int_hex(s : String) -> Int raise {
     #|  parse_int(s)
     #|}
     #|
-    #|fn parse_int_underscore(s : String) -> Int {
+    #|fn parse_int_underscore(s : String) -> Int raise {
     #|  parse_int(s)
     #|}
     #|
-    #|fn parse_int64_hex(s : String) -> Int64 {
+    #|fn parse_int64_hex(s : String) -> Int64 raise {
     #|  parse_int64(s)
     #|}
     #|
-    #|fn parse_uint_hex(s : String) -> UInt {
+    #|fn parse_uint_hex(s : String) -> UInt raise {
     #|  parse_uint(s)
     #|}
     #|
-    #|fn parse_uint64_hex(s : String) -> UInt64 {
+    #|fn parse_uint64_hex(s : String) -> UInt64 raise {
     #|  parse_uint64(s)
     #|}
     #|
-    #|fn double_parse_underscore(s : String) -> Double {
+    #|fn double_parse_underscore(s : String) -> Double raise {
     #|  parse_double(s)
     #|}
     #|
@@ -1904,7 +1904,7 @@ pub fn acceptance_source() -> String {
     #|  (4294967295U).to_string().length()
     #|}
     #|
-    #|fn uint_parse_max(s : String) -> UInt {
+    #|fn uint_parse_max(s : String) -> UInt raise {
     #|  parse_uint(s)
     #|}
     #|
@@ -1940,7 +1940,7 @@ pub fn acceptance_source() -> String {
     #|  (18446744073709551615UL).to_string().length()
     #|}
     #|
-    #|fn uint64_parse_max(s : String) -> UInt64 {
+    #|fn uint64_parse_max(s : String) -> UInt64 raise {
     #|  parse_uint64(s)
     #|}
     #|
@@ -2091,7 +2091,7 @@ pub fn acceptance_source() -> String {
     #|  xs[0] + xs[1]
     #|}
     #|
-    #|fn double_parse(s : String) -> Double {
+    #|fn double_parse(s : String) -> Double raise {
     #|  parse_double(s)
     #|}
     #|
@@ -3765,6 +3765,98 @@ pub fn acceptance_source() -> String {
     #|    "none"
     #|  }
     #|  s.length()
+    #|}
+    #|// `raise` / `try` acceptance: `parse_*` failures are caught by
+    #|// the innermost `try` and fall back to a default; a
+    #|// `raise`-declared helper propagates through the global raise
+    #|// channel to the nearest `try` call site. Hand-computed
+    #|// expectations live in c/expected.txt.
+    #|fn parse_int_or(s : String, dflt : Int) -> Int {
+    #|  try parse_int(s) catch {
+    #|    _ => dflt
+    #|  }
+    #|}
+    #|fn parse_int_or_msg(s : String, dflt : Int) -> Int {
+    #|  try parse_int(s) catch {
+    #|    msg => msg.length() + dflt
+    #|  }
+    #|}
+    #|fn parse_int64_or(s : String) -> Int64 {
+    #|  try parse_int64(s) catch {
+    #|    _ => -1L
+    #|  }
+    #|}
+    #|fn parse_uint_or(s : String) -> UInt {
+    #|  try parse_uint(s) catch {
+    #|    _ => 99U
+    #|  }
+    #|}
+    #|fn parse_double_or(s : String) -> Double {
+    #|  try parse_double(s) catch {
+    #|    _ => -1.0
+    #|  }
+    #|}
+    #|fn maybe_fail(x : Int) -> Int raise {
+    #|  if x == 0 {
+    #|    raise Failure("zero")
+    #|  }
+    #|  x * 10
+    #|}
+    #|fn maybe_fail_or(x : Int, dflt : Int) -> Int {
+    #|  try maybe_fail(x) catch {
+    #|    msg => dflt + msg.length()
+    #|  }
+    #|}
+    #|fn nested_parse(s : String) -> Int {
+    #|  try {
+    #|    try parse_int(s) catch {
+    #|      _ => 7
+    #|    }
+    #|  } catch {
+    #|    _ => -1
+    #|  }
+    #|}
+    #|fn loop_raise(n : Int) -> Int {
+    #|  try {
+    #|    let mut i = 0
+    #|    while i < n {
+    #|      i = i + 1
+    #|      if i == 3 {
+    #|        raise Failure("three")
+    #|      }
+    #|    }
+    #|    99
+    #|  } catch {
+    #|    _ => -3
+    #|  }
+    #|}
+    #|fn try_break(n : Int) -> Int {
+    #|  let mut acc = 0
+    #|  let r = try {
+    #|    let mut i = 0
+    #|    while i < n {
+    #|      i = i + 1
+    #|      if i == 2 {
+    #|        acc = acc + 1000
+    #|        break
+    #|      }
+    #|      acc = acc + i
+    #|    }
+    #|    100
+    #|  } catch {
+    #|    _ => -1
+    #|  }
+    #|  acc + r
+    #|}
+    #|fn try_return(n : Int) -> Int {
+    #|  try {
+    #|    if n == 0 {
+    #|      return 55
+    #|    }
+    #|    parse_int("42")
+    #|  } catch {
+    #|    _ => -1
+    #|  }
     #|}
   source
 }

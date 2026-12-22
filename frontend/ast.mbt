@@ -412,6 +412,16 @@ priv enum SubExpr {
   SParseUInt64(SubExpr)
   /// `parse_double(s)` (core `String::parse_double`)
   SParseDouble(SubExpr)
+  /// `raise <expr>` — a user-level error raise. The value must be a
+  /// `Failure` (a `String` payload, core `exception Failure`).
+  /// Degraded to a jump to the innermost enclosing `STry` handler
+  /// (or a trap when there is none); see `TETry` in typecheck.
+  SUserRaise(SubExpr)
+  /// `try <body> catch { <cases> }` — the catch cases are match-like
+  /// `SubMatchCase`s over the raised `Failure` value. A `try` with a
+  /// `noraise` clause is rejected at extraction (the subset only
+  /// supports catching `Failure`).
+  STry(SubExpr, Array[SubMatchCase])
   /// `for x in xs { body } nobreak { else }?` where `xs` is an
   /// `Array[Int]` (else is the `nobreak` block, present only when the
   /// loop yields a value)
@@ -587,6 +597,14 @@ priv struct SubFunc {
   constraints : Array[(String, String)]
   params : Array[(String, Ty)]
   ret : Ty
+  /// Declared error type: `Some(TyNamed("Failure"))` for a bare
+  /// `raise` clause (`-> T raise`) or `raise Failure`; `None` when
+  /// the function declares no error type (`NoErrorType`/`noraise`).
+  /// Only `Failure` is supported in the subset; a function with
+  /// `err_ty == Some(...)` may use `SUserRaise` / fallible
+  /// `parse_*` calls and may be called only inside a `STry`
+  /// (typecheck enforces the enclosing `try`).
+  err_ty : Ty?
   body : SubExpr
 }
 
@@ -3975,8 +3993,26 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
           )
       }
     Raise(err_value~, loc~) => extract_raise(err_value, loc)
-    Try(loc~, ..) =>
-      raise error_at(loc, "try/catch is not supported in the subset")
+    Try(body~, catch_~, try_else~, has_try~, loc~) => {
+      let _ = has_try
+      match try_else {
+        Some(_) =>
+          raise error_at(
+            loc, "try/noraise clauses are not supported in the subset (use 'catch' only)",
+          )
+        None => ()
+      }
+      let cases : Array[SubMatchCase] = []
+      for case_ in catch_.to_array() {
+        cases.push(extract_case(case_))
+      }
+      if cases.length() == 0 {
+        raise error_at(loc, "'try ... catch' needs at least one catch case")
+      }
+      STry(extract_expr(body), cases)
+    }
+    TryOperator(loc~, ..) =>
+      raise error_at(loc, "'try!' is not supported in the subset")
     Pipe(loc~, ..) =>
       raise error_at(loc, "pipeline operators are not supported in the subset")
     For(
@@ -4244,6 +4280,47 @@ fn extract_closure(
 }
 
 ///|
+/// Extract a function signature's error-type clause. Only the
+/// `Failure` error type is supported: a bare `raise` clause
+/// (`ErrorType::DefaultErrorType`, core's default error type) or
+/// an explicit `raise Failure` (`ErrorType::ErrorType` naming
+/// `Failure`) both yield `Some(TyNamed("Failure"))`; `NoErrorType`
+/// yields `None`. `noraise` is accepted as `None` (it is the
+/// explicit absence of errors, not a distinct subset feature).
+/// Any other error type (a named type other than `Failure`, a
+/// `MaybeError` / `?` suffix) is rejected.
+fn extract_error_type(
+  error_type : @syntax.ErrorType,
+  type_params : Array[String],
+  loc : @basic.Location,
+) -> Ty? raise FrontendError {
+  match error_type {
+    NoErrorType => None
+    Noraise(loc~) => {
+      let _ = loc
+      None
+    }
+    DefaultErrorType(loc~) => {
+      let _ = loc
+      Some(TyNamed("Failure"))
+    }
+    ErrorType(ty~) =>
+      match extract_type(ty, type_params) {
+        TyNamed(name) if name == "Failure" => Some(TyNamed("Failure"))
+        other =>
+          raise error_at(
+            loc,
+            "only the 'Failure' error type is supported in the subset, got \{ty_name(other)}",
+          )
+      }
+    MaybeError(..) =>
+      raise error_at(
+        loc, "only the 'Failure' error type is supported in the subset (no '?' error suffix)",
+      )
+  }
+}
+
+///|
 fn extract_fun(
   fun_decl : @syntax.FunDecl,
   decl_body : @syntax.DeclBody,
@@ -4278,23 +4355,11 @@ fn extract_fun(
   if fun_decl.attrs.length() != 0 {
     raise error_at(fun_decl.loc, "attributes are not supported in the subset")
   }
-  match fun_decl.error_type {
-    NoErrorType => ()
-    ErrorType(..) =>
-      raise error_at(
-        fun_decl.loc,
-        "error types are not supported in the subset",
-      )
-    DefaultErrorType(loc~) =>
-      raise error_at(loc, "error types are not supported in the subset")
-    Noraise(loc~) =>
-      raise error_at(loc, "noraise is not supported in the subset")
-    MaybeError(..) =>
-      raise error_at(
-        fun_decl.loc,
-        "error types are not supported in the subset",
-      )
-  }
+  let err_ty = extract_error_type(
+    fun_decl.error_type,
+    type_params,
+    fun_decl.loc,
+  )
   let params = match fun_decl.decl_params {
     Some(parameter_list) =>
       extract_params(
@@ -4319,7 +4384,15 @@ fn extract_fun(
         loc, "function declarations without a body are not supported in the subset",
       )
   }
-  { name: fun_decl.name.name, type_params, constraints, params, ret, body, }
+  {
+    name: fun_decl.name.name,
+    type_params,
+    constraints,
+    params,
+    ret,
+    err_ty,
+    body,
+  }
 }
 
 ///|
@@ -4779,8 +4852,12 @@ fn extract_program(source : String) -> SubProgram raise FrontendError {
 }
 
 ///|
-/// Extract `raise Effect.op(args)`: the parser gives `Raise(DotApply(
-/// Constr(Effect), op, args))`. A bare `raise expr` is rejected.
+/// Extract `raise <expr>`: the parser gives `Raise(expr)`. An
+/// effect-operation call (`raise Effect.op(args)`, i.e.
+/// `Raise(DotApply(Constr(Effect), op, args))`) becomes `SRaise`;
+/// anything else — `raise Failure("...")` or `raise <value>` —
+/// becomes `SUserRaise` (a user-level error raise, typed against
+/// the enclosing function's `raise Failure` clause by typecheck).
 fn extract_raise(
   err_value : @syntax.Expr,
   loc : @basic.Location,
@@ -4806,16 +4883,10 @@ fn extract_raise(
           }
           SRaise(constr.name.name, method_name.name, arguments)
         }
-        _ =>
-          raise error_at(
-            loc, "'raise' requires an effect operation call, e.g. 'raise Console.println(\"hi\")'",
-          )
+        _ => SUserRaise(extract_expr(err_value))
       }
     }
-    _ =>
-      raise error_at(
-        loc, "'raise' requires an effect operation call, e.g. 'raise Console.println(\"hi\")'",
-      )
+    _ => SUserRaise(extract_expr(err_value))
   }
 }
 

@@ -276,6 +276,21 @@ extern int64_t mb_parse_int64(const uint16_t *s) __asm__("_mb_parse_int64");
 extern int32_t mb_parse_uint(const uint16_t *s) __asm__("_mb_parse_uint");
 extern int64_t mb_parse_uint64(const uint16_t *s) __asm__("_mb_parse_uint64");
 extern double mb_parse_double(const uint16_t *s) __asm__("_mb_parse_double");
+/* Fallible variants: return 1 and store the value in *out on
+ * success; return 0 (and leave a fresh `Failure` message in
+ * `mb_parse_error`) on a syntax/range error. The argument is
+ * decref'd in both cases, as with the trapping entry points. */
+extern int32_t mb_parse_int_try(const uint16_t *s, int32_t *out)
+    __asm__("_mb_parse_int_try");
+extern int32_t mb_parse_int64_try(const uint16_t *s, int64_t *out)
+    __asm__("_mb_parse_int64_try");
+extern int32_t mb_parse_uint_try(const uint16_t *s, int32_t *out)
+    __asm__("_mb_parse_uint_try");
+extern int32_t mb_parse_uint64_try(const uint16_t *s, int64_t *out)
+    __asm__("_mb_parse_uint64_try");
+extern int32_t mb_parse_double_try(const uint16_t *s, double *out)
+    __asm__("_mb_parse_double_try");
+extern uint16_t *mb_parse_error(void) __asm__("_mb_parse_error");
 extern float mb_fmod32(float a, float b) __asm__("_mb_fmod32");
 extern double mb_fmod64(double a, double b) __asm__("_mb_fmod64");
 extern uint16_t *mb_float_to_string(float value) __asm__("_mb_float_to_string");
@@ -877,6 +892,163 @@ static int64_t mb_parse_uint64_radix0(const uint16_t *s) {
  * the i32 range (core raises `Failure`; see the shared parser). */
 int32_t mb_parse_int(const uint16_t *s) {
   return mb_parse_int32_radix0(s);
+}
+
+/* Fallible `mb_parse_*` variants for `try`-guarded calls: the same
+ * radix-0 grammar as the trapping entry points, but a syntax/range
+ * error is reported as 0 with a fresh `Failure` message left in
+ * `mb_parse_error` (core raises `Failure("invalid syntax")` /
+ * `Failure("value out of range")`; the frontend's `try` catches
+ * that message). `mb_parse_error` is a single-threaded global
+ * (see the file header): the frontend's `lower_try` consumes it
+ * immediately after the call, before any further runtime entry
+ * point runs. */
+static uint16_t *mb_parse_error_msg = NULL;
+uint16_t *mb_parse_error(void) { return mb_parse_error_msg; }
+
+static int32_t mb_parse_int32_try_impl(const uint16_t *s, int32_t *out) {
+  int32_t len = mb_length(s);
+  uint64_t acc = 0;
+  int neg = 0;
+  uint64_t limit = (len > 0 && s[0] == '-')
+                       ? (uint64_t)INT32_MAX + 1U
+                       : (uint64_t)INT32_MAX;
+  int rc = mb_parse_int_radix0(s, len, 1, limit, &acc, &neg);
+  mb_decref((void *)s);
+  if (rc != 0) {
+    mb_parse_error_msg =
+        mb_string_from_ascii("invalid syntax", 14);
+    return 0;
+  }
+  if (neg) {
+    if (acc == (uint64_t)INT32_MAX + 1U) {
+      *out = INT32_MIN;
+    } else {
+      *out = -(int32_t)acc;
+    }
+  } else {
+    *out = (int32_t)acc;
+  }
+  return 1;
+}
+
+int32_t mb_parse_int_try(const uint16_t *s, int32_t *out) {
+  if (s == NULL) {
+    mb_parse_error_msg = mb_string_from_ascii("invalid syntax", 14);
+    return 0;
+  }
+  return mb_parse_int32_try_impl(s, out);
+}
+
+int32_t mb_parse_int64_try(const uint16_t *s, int64_t *out) {
+  if (s == NULL) {
+    mb_parse_error_msg = mb_string_from_ascii("invalid syntax", 14);
+    return 0;
+  }
+  int32_t len = mb_length(s);
+  uint64_t acc = 0;
+  int neg = 0;
+  uint64_t limit = (len > 0 && s[0] == '-')
+                       ? (uint64_t)INT64_MAX + 1U
+                       : (uint64_t)INT64_MAX;
+  int rc = mb_parse_int_radix0(s, len, 1, limit, &acc, &neg);
+  mb_decref((void *)s);
+  if (rc != 0) {
+    mb_parse_error_msg = mb_string_from_ascii("invalid syntax", 14);
+    return 0;
+  }
+  if (neg) {
+    if (acc == (uint64_t)INT64_MAX + 1U) {
+      *out = INT64_MIN;
+    } else {
+      *out = -(int64_t)acc;
+    }
+  } else {
+    *out = (int64_t)acc;
+  }
+  return 1;
+}
+
+int32_t mb_parse_uint_try(const uint16_t *s, int32_t *out) {
+  if (s == NULL) {
+    mb_parse_error_msg = mb_string_from_ascii("invalid syntax", 14);
+    return 0;
+  }
+  int32_t len = mb_length(s);
+  uint64_t acc = 0;
+  int neg = 0;
+  if (mb_parse_int_radix0(s, len, 0, (uint64_t)UINT32_MAX, &acc, &neg) != 0) {
+    mb_decref((void *)s);
+    mb_parse_error_msg = mb_string_from_ascii("invalid syntax", 14);
+    return 0;
+  }
+  mb_decref((void *)s);
+  *out = (int32_t)(uint32_t)acc;
+  return 1;
+}
+
+int32_t mb_parse_uint64_try(const uint16_t *s, int64_t *out) {
+  if (s == NULL) {
+    mb_parse_error_msg = mb_string_from_ascii("invalid syntax", 14);
+    return 0;
+  }
+  int32_t len = mb_length(s);
+  uint64_t acc = 0;
+  int neg = 0;
+  if (mb_parse_int_radix0(s, len, 0, UINT64_MAX, &acc, &neg) != 0) {
+    mb_decref((void *)s);
+    mb_parse_error_msg = mb_string_from_ascii("invalid syntax", 14);
+    return 0;
+  }
+  mb_decref((void *)s);
+  *out = (int64_t)acc;
+  return 1;
+}
+
+/* Fallible `mb_parse_double`: same ASCII subset as the trapping
+ * entry point, but a syntax error returns 0 with the message. */
+int32_t mb_parse_double_try(const uint16_t *s, double *out) {
+  if (s == NULL) {
+    mb_parse_error_msg = mb_string_from_ascii("invalid syntax", 14);
+    return 0;
+  }
+  int32_t len = mb_length(s);
+  if (len == 0 || len >= 256) {
+    mb_decref((void *)s);
+    mb_parse_error_msg = mb_string_from_ascii("invalid syntax", 14);
+    return 0;
+  }
+  char buf[256];
+  int32_t out_len = 0;
+  int32_t prev_is_digit = 0;
+  for (int32_t i = 0; i < len; i++) {
+    if (s[i] > 0x7F) {
+      mb_decref((void *)s);
+      mb_parse_error_msg = mb_string_from_ascii("invalid syntax", 14);
+      return 0;
+    }
+    if (s[i] == '_') {
+      if (!prev_is_digit || i + 1 >= len ||
+          s[i + 1] < '0' || s[i + 1] > '9') {
+        mb_decref((void *)s);
+        mb_parse_error_msg = mb_string_from_ascii("invalid syntax", 14);
+        return 0;
+      }
+      continue;
+    }
+    buf[out_len++] = (char)s[i];
+    prev_is_digit = (s[i] >= '0' && s[i] <= '9');
+  }
+  buf[out_len] = '\0';
+  char *end = NULL;
+  double value = strtod(buf, &end);
+  mb_decref((void *)s);
+  if (end != buf + out_len) {
+    mb_parse_error_msg = mb_string_from_ascii("invalid syntax", 14);
+    return 0;
+  }
+  *out = value;
+  return 1;
 }
 
 /* `int64_t mb_parse_int64(uint16_t *s)` — parse an Int64 from `s`

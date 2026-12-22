@@ -79,11 +79,11 @@ test "Float and Double to_string and parse_double bindings" {
   let source =
     #|fn f_str(x : Float) -> String { x.to_string() }
     #|fn d_str(x : Double) -> String { x.to_string() }
-    #|fn pd(s : String) -> Double { parse_double(s) }
+    #|fn pd(s : String) -> Double raise { parse_double(s) }
   let ir = ir_of(source)
   assert_has(ir, "call ptr @mb_float_to_string(float %x)")
   assert_has(ir, "call ptr @mb_double_to_string(double %x)")
-  assert_has(ir, "call double @mb_parse_double(ptr %s)")
+  assert_has(ir, "call i32 @mb_parse_double_try")
 }
 
 ///|

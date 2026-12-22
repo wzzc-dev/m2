@@ -290,6 +290,24 @@ priv enum TeKind {
   /// return type is the operation's return type; `resume(v)` inside a
   /// clause body is a `return v` from that closure function.
   TEHandle(TypedExpr, String, Array[TypedExpr])
+  /// `try <body> catch { <cases> }`: `body` is checked with the
+  /// innermost-`try` flag set (so `raise` and fallible `parse_*`
+  /// calls are permitted); each catch case is a `TypedMatchCase`
+  /// whose pattern is checked against the `Failure` (String)
+  /// payload and whose body is checked in the *enclosing* `try`
+  /// context (a raise inside a catch handler targets the next
+  /// enclosing `try`, not this one). Lowering: the body runs with
+  /// a per-`try` error-flag slot and a result slot; a raise inside
+  /// the body sets the flag, stores the payload, and branches to
+  /// the catch block, which matches the payload and joins the
+  /// result slot with the body's value (see `lower_try`).
+  TETry(TypedExpr, Array[TypedMatchCase])
+  /// `raise <expr>` where `<expr>` is a `Failure` value. Lowering:
+  /// store the payload into the innermost `try`'s payload slot, set
+  /// its error flag, and branch to its catch block (or `mb_abort`
+  /// when there is no enclosing `try` — typecheck rejects that
+  /// case, so this is only a defensive path).
+  TERaise(TypedExpr)
   /// `resume(value)` / `resume()` inside a handler clause body.
   TEResume(TypedExpr?)
   /// `T::{ field: expr, ... }` struct literal; `fields` are in
@@ -426,6 +444,11 @@ priv struct FuncSig {
   constraints : Array[(String, String)]
   params : Array[Ty]
   ret : Ty
+  /// Declared error type (`Some(TyNamed("Failure"))` for a `raise`
+  /// clause, `None` otherwise). Calls to a function with `err_ty`
+  /// set are only allowed inside a `try` (see `in_try` in
+  /// `check_expr_mut`); a call outside a `try` is rejected.
+  err_ty : Ty?
 }
 
 ///|
@@ -433,6 +456,11 @@ priv struct TypedFunc {
   name : String
   params : Array[(String, Ty)]
   ret : Ty
+  /// Whether the function declares an error type (`-> T raise` /
+  /// `raise Failure`). Lowering installs a `raise_exit` handler for
+  /// its whole body and call sites check the global raise flag after
+  /// the call (see `lower_function` / `TECall` in lower.mbt).
+  err_ty : Ty?
   body : TypedExpr
 }
 
@@ -1953,6 +1981,10 @@ fn instantiate(
     constraints: [],
     params,
     ret: subst_ty(sig.ret, sig.type_params, values),
+    err_ty: match sig.err_ty {
+      Some(ty) => Some(subst_ty(ty, sig.type_params, values))
+      None => None
+    },
   }
 }
 
@@ -2705,6 +2737,14 @@ fn collect_break_types(
     TEContinue(_) => ()
     TEClosure(_, _, _, _) => ()
     TEHandle(body, _, _) => sub(body)
+    TETry(body, cases) => {
+      sub(body)
+      for case_ in cases {
+        opt(case_.guard_)
+        sub(case_.body)
+      }
+    }
+    TERaise(value) => sub(value)
     TELabelledBlock(inner_label, body) =>
       if Some(inner_label) != target {
         sub(body)
@@ -3149,6 +3189,18 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       }
     SClosure(_, _, _) => false
     SHandle(body, _, _) => expr_contains_break_to(body, target)
+    SUserRaise(value) => expr_contains_break_to(value, target)
+    STry(body, cases) => {
+      let mut found = expr_contains_break_to(body, target)
+      for case_ in cases {
+        match case_.guard_ {
+          Some(g) => found = found || expr_contains_break_to(g, target)
+          None => ()
+        }
+        found = found || expr_contains_break_to(case_.body, target)
+      }
+      found
+    }
     SWhile(cond, body, else_opt, label) =>
       if label == Some(target) {
         false
@@ -4226,6 +4278,38 @@ fn check_expr_mut(
   ctx : CheckCtx,
   expected : ResTy?,
 ) -> TypedExpr raise FrontendError {
+  check_expr_mut_try(
+    expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty,
+    ctx, expected, false,
+  )
+}
+
+///|
+/// Like `check_expr_mut`, with `in_try` recording whether the
+/// current expression is lexically inside a `try` body (the
+/// innermost enclosing `try` is the one that catches `raise` /
+/// fallible `parse_*` failures). A `STry` checks its body with
+/// `in_try = true` and its catch handlers with the *outer* value;
+/// every other construct forwards `in_try` unchanged. The public
+/// entry points call `check_expr_mut` (top level: `in_try = false`);
+/// only the `STry` arm and the `SUserRaise` / `SCall` / `SParse*`
+/// arms consult it.
+fn check_expr_mut_try(
+  expr : SubExpr,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  in_try : Bool,
+) -> TypedExpr raise FrontendError {
   match expr {
     SIntLit(value) =>
       // A plain literal in an `Int16`/`UInt16` context truncates to
@@ -4285,7 +4369,7 @@ fn check_expr_mut(
       // same name (e.g. `let bump = () => ...` vs `fn bump(n : Int)`).
       match env.get(name) {
         Some(TyFn(_, _)) =>
-          return check_expr_mut(
+          return check_expr_mut_try(
             SCallExpr(SVar(name), arguments),
             env,
             mut_env,
@@ -4299,6 +4383,7 @@ fn check_expr_mut(
             resume_ty,
             ctx,
             expected,
+            in_try,
           )
         _ => ()
       }
@@ -4310,6 +4395,19 @@ fn check_expr_mut(
             None => raise FrontendError("unknown function '\{name}' in call")
           }
       }
+      // A function declared with `raise Failure` may raise; its
+      // calls are only allowed inside a `try` body, which catches
+      // the failure. (The subset has no cross-function error
+      // propagation: a raising callee must be called under a `try`.)
+      match raw_sig.err_ty {
+        Some(_) =>
+          if !in_try {
+            raise FrontendError(
+              "call to '\{name}' can raise 'Failure'; call it inside a 'try' block or a function declared with 'raise' in the subset",
+            )
+          }
+        None => ()
+      }
       if arguments.length() != raw_sig.params.length() {
         raise FrontendError(
           "call to '\{name}' expects \{raw_sig.params.length()} argument(s), got \{arguments.length()}",
@@ -4320,7 +4418,7 @@ fn check_expr_mut(
         let typed_args : Array[TypedExpr] = []
         let mut index = 0
         for arg in arguments {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             arg,
             env,
             mut_env,
@@ -4334,6 +4432,7 @@ fn check_expr_mut(
             resume_ty,
             ctx,
             Some(ty_to_res(sig.params[index])),
+            in_try,
           )
           expect_strict(
             typed.ty,
@@ -4351,9 +4450,9 @@ fn check_expr_mut(
         let typed_args : Array[TypedExpr] = []
         let mut index = 0
         for arg in arguments {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           let context = "argument \{index + 1} of call to '\{name}'"
           match typed.ty {
@@ -4383,9 +4482,9 @@ fn check_expr_mut(
       }
     }
     SCallExpr(callee, arguments) => {
-      let callee_typed = check_expr_mut(
+      let callee_typed = check_expr_mut_try(
         callee, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let (param_tys, ret_res) = match callee_typed.ty {
         ResFn(params, ret) => (params, ret)
@@ -4406,7 +4505,7 @@ fn check_expr_mut(
       let typed_args : Array[TypedExpr] = []
       let mut index = 0
       for arg in arguments {
-        let typed = check_expr_mut(
+        let typed = check_expr_mut_try(
           arg,
           env,
           mut_env,
@@ -4420,6 +4519,7 @@ fn check_expr_mut(
           resume_ty,
           ctx,
           Some(param_tys[index]),
+          in_try,
         )
         expect_res(
           typed.ty,
@@ -4466,7 +4566,7 @@ fn check_expr_mut(
         Some(ResFn(_, ret)) => Some(ret)
         _ => expected
       }
-      let body_typed = check_expr_mut(
+      let body_typed = check_expr_mut_try(
         body,
         body_env,
         mut_env,
@@ -4486,6 +4586,10 @@ fn check_expr_mut(
           Some(ty) => Some(ty_to_res(ty))
           None => body_expected
         },
+        // A closure is a function boundary: a `try` outside it does
+        // not catch raises inside it (it may be called later, outside
+        // the `try`), so the body is checked with `in_try = false`.
+        false,
       )
       let ret_ty_ = match annotated_ret {
         Some(ty) => {
@@ -4534,13 +4638,13 @@ fn check_expr_mut(
     SBin(op, lhs, rhs) =>
       match op {
         "+" => {
-          let lhs_typed = check_expr_mut(
+          let lhs_typed = check_expr_mut_try(
             lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
-          let rhs_typed = check_expr_mut(
+          let rhs_typed = check_expr_mut_try(
             rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           match lhs_typed.ty {
             ResString => {
@@ -4563,13 +4667,13 @@ fn check_expr_mut(
           }
         }
         "-" | "*" | "/" => {
-          let lhs_typed = check_expr_mut(
+          let lhs_typed = check_expr_mut_try(
             lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
-          let rhs_typed = check_expr_mut(
+          let rhs_typed = check_expr_mut_try(
             rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           if is_float_ty(lhs_typed.ty) {
             require_same_float(lhs_typed.ty, rhs_typed.ty, op)
@@ -4579,13 +4683,13 @@ fn check_expr_mut(
           mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
         }
         "%" => {
-          let lhs_typed = check_expr_mut(
+          let lhs_typed = check_expr_mut_try(
             lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
-          let rhs_typed = check_expr_mut(
+          let rhs_typed = check_expr_mut_try(
             rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           // `Float`/`Double` `%` is `frem` (truncated remainder,
           // sign of the dividend); integers keep the existing path.
@@ -4597,14 +4701,14 @@ fn check_expr_mut(
           mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
         }
         "<<" | ">>" => {
-          let lhs_typed = check_expr_mut(
+          let lhs_typed = check_expr_mut_try(
             lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           // A shift amount is always an `Int`; it must not inherit
           // the enclosing type (e.g. a 16-bit LHS would coerce a
           // plain literal to that width).
-          let rhs_typed = check_expr_mut(
+          let rhs_typed = check_expr_mut_try(
             rhs,
             env,
             mut_env,
@@ -4618,6 +4722,7 @@ fn check_expr_mut(
             resume_ty,
             ctx,
             None,
+            in_try,
           )
           if !is_integer_ty(lhs_typed.ty) {
             raise FrontendError(
@@ -4628,25 +4733,25 @@ fn check_expr_mut(
           mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
         }
         "&" | "|" | "^" => {
-          let lhs_typed = check_expr_mut(
+          let lhs_typed = check_expr_mut_try(
             lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
-          let rhs_typed = check_expr_mut(
+          let rhs_typed = check_expr_mut_try(
             rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
           mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
         }
         "==" | "!=" => {
-          let lhs_typed = check_expr_mut(
+          let lhs_typed = check_expr_mut_try(
             lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
-          let rhs_typed = check_expr_mut(
+          let rhs_typed = check_expr_mut_try(
             rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           match lhs_typed.ty {
             ResBool =>
@@ -4682,13 +4787,13 @@ fn check_expr_mut(
           mk(TEBin(op, lhs_typed, rhs_typed), ResBool)
         }
         "<" | "<=" | ">" | ">=" => {
-          let lhs_typed = check_expr_mut(
+          let lhs_typed = check_expr_mut_try(
             lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
-          let rhs_typed = check_expr_mut(
+          let rhs_typed = check_expr_mut_try(
             rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           if is_float_ty(lhs_typed.ty) {
             require_same_float(lhs_typed.ty, rhs_typed.ty, op)
@@ -4705,13 +4810,13 @@ fn check_expr_mut(
           mk(TEBin(op, lhs_typed, rhs_typed), ResBool)
         }
         "&&" | "||" => {
-          let lhs_typed = check_expr_mut(
+          let lhs_typed = check_expr_mut_try(
             lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
-          let rhs_typed = check_expr_mut(
+          let rhs_typed = check_expr_mut_try(
             rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           require_bool(lhs_typed.ty, op)
           require_bool(rhs_typed.ty, op)
@@ -4725,17 +4830,17 @@ fn check_expr_mut(
     SUn(op, operand) =>
       match op {
         "!" => {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             operand, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           require_bool(typed.ty, "!")
           mk(TEUn("!", typed), ResBool)
         }
         "-" => {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             operand, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           if !is_integer_ty(typed.ty) && !is_float_ty(typed.ty) {
             require_int(typed.ty, "-")
@@ -4745,9 +4850,9 @@ fn check_expr_mut(
           mk(TEUn("-", typed), typed.ty)
         }
         "+" => {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             operand, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           if !is_integer_ty(typed.ty) && !is_float_ty(typed.ty) {
             require_int(typed.ty, "+")
@@ -4775,7 +4880,7 @@ fn check_expr_mut(
         Some(ResArray(elem)) | Some(ResFixedArray(elem)) => Some(elem)
         _ => None
       }
-      let first = check_expr_mut(
+      let first = check_expr_mut_try(
         elements[0],
         env,
         mut_env,
@@ -4789,6 +4894,7 @@ fn check_expr_mut(
         resume_ty,
         ctx,
         first_expected,
+        in_try,
       )
       let elem_ty = match first.ty {
         ResInt
@@ -4820,7 +4926,7 @@ fn check_expr_mut(
       let mut element_index = 1
       while element_index < elements.length() {
         let element = elements[element_index]
-        let typed = check_expr_mut(
+        let typed = check_expr_mut_try(
           element,
           env,
           mut_env,
@@ -4834,6 +4940,7 @@ fn check_expr_mut(
           resume_ty,
           ctx,
           Some(elem_ty),
+          in_try,
         )
         expect_res(typed.ty, elem_ty, "array literal element")
         typed_elements.push(typed)
@@ -4868,7 +4975,7 @@ fn check_expr_mut(
         SArrayLit(elements) => {
           let typed_elements : Array[TypedExpr] = []
           for element in elements {
-            let typed = check_expr_mut(
+            let typed = check_expr_mut_try(
               element,
               env,
               mut_env,
@@ -4882,6 +4989,7 @@ fn check_expr_mut(
               resume_ty,
               ctx,
               Some(ResTuple([key_ty, value_ty])),
+              in_try,
             )
             let pair = match typed.kind {
               TETupleLit([key_expr, value_expr]) => (key_expr, value_expr)
@@ -4922,7 +5030,7 @@ fn check_expr_mut(
         SArrayLit(elements) => {
           let typed_elements : Array[TypedExpr] = []
           for element in elements {
-            let typed = check_expr_mut(
+            let typed = check_expr_mut_try(
               element,
               env,
               mut_env,
@@ -4936,6 +5044,7 @@ fn check_expr_mut(
               resume_ty,
               ctx,
               Some(elem_ty),
+              in_try,
             )
             expect_res(typed.ty, elem_ty, "'HashSet(...)' seed element")
             typed_elements.push(typed)
@@ -4972,18 +5081,18 @@ fn check_expr_mut(
       match mut_env.get(name) {
         Some(TyMap(_, _)) => {
           let (key_ty, value_ty) = mut_map_ty(name, mut_env, "remove")
-          let key_typed = check_expr_mut(
+          let key_typed = check_expr_mut_try(
             arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           expect_res(key_typed.ty, key_ty, "argument of '.remove'")
           mk(TEHashMapRemove(name, key_ty, value_ty, key_typed), ResUnit)
         }
         Some(TySet(_)) => {
           let elem_ty = mut_set_ty(name, mut_env, "remove")
-          let value_typed = check_expr_mut(
+          let value_typed = check_expr_mut_try(
             arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           expect_res(value_typed.ty, elem_ty, "argument of '.remove'")
           mk(TEHashSetRemove(name, elem_ty, value_typed), ResUnit)
@@ -4999,9 +5108,9 @@ fn check_expr_mut(
       }
     SHashSetInsert(name, value) => {
       let elem_ty = mut_set_ty(name, mut_env, "insert")
-      let value_typed = check_expr_mut(
+      let value_typed = check_expr_mut_try(
         value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       expect_res(value_typed.ty, elem_ty, "argument of '.insert'")
       mk(TEHashSetInsert(name, elem_ty, value_typed), ResUnit)
@@ -5022,9 +5131,9 @@ fn check_expr_mut(
       mk(TEContainerClear(name, res), ResUnit)
     }
     SHashMapGetOrDefault(target, key, default) => {
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let (key_ty, value_ty) = match target_typed.ty {
         ResMap(key, value) => (key, value)
@@ -5037,14 +5146,14 @@ fn check_expr_mut(
             "'.get_or_default()' target: expected a HashMap type, found \{res_name(other)}",
           )
       }
-      let key_typed = check_expr_mut(
+      let key_typed = check_expr_mut_try(
         key, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       expect_res(key_typed.ty, key_ty, "argument of '.get_or_default'")
-      let default_typed = check_expr_mut(
+      let default_typed = check_expr_mut_try(
         default, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       expect_res(default_typed.ty, value_ty, "argument of '.get_or_default'")
       mk(
@@ -5055,9 +5164,9 @@ fn check_expr_mut(
     SHashMapUpdate(name, key, fun) => {
       let (key_ty, value_ty) = mut_map_ty(name, mut_env, "update")
       ensure_instance("Option", false, [res_to_ty(value_ty)], ctx)
-      let key_typed = check_expr_mut(
+      let key_typed = check_expr_mut_try(
         key, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       expect_res(key_typed.ty, key_ty, "argument of '.update'")
       // Give the callback its expected signature up front: an
@@ -5065,7 +5174,7 @@ fn check_expr_mut(
       // `match` whose cases all return `None`) cannot infer the
       // `Option[V]` result type on its own.
       let option_instance = instance_key("Option", [res_to_ty(value_ty)])
-      let fun_typed = check_expr_mut(
+      let fun_typed = check_expr_mut_try(
         fun,
         env,
         mut_env,
@@ -5079,6 +5188,7 @@ fn check_expr_mut(
         resume_ty,
         ctx,
         Some(ResFn([ResEnum(option_instance)], ResEnum(option_instance))),
+        in_try,
       )
       match fun_typed.ty {
         ResFn(params, ret) => {
@@ -5107,9 +5217,9 @@ fn check_expr_mut(
     }
     SHashMapRemoveAndGet(name, key) => {
       let (key_ty, value_ty) = mut_map_ty(name, mut_env, "remove_and_get")
-      let key_typed = check_expr_mut(
+      let key_typed = check_expr_mut_try(
         key, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       expect_res(key_typed.ty, key_ty, "argument of '.remove_and_get'")
       let instance_name = instance_key("Option", [res_to_ty(value_ty)])
@@ -5157,9 +5267,9 @@ fn check_expr_mut(
           }
       }
     SHashMapKeys(target) => {
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
         ResMap(key_ty, _) => mk(TEHashMapKeys(typed), ResIter(key_ty))
@@ -5172,9 +5282,9 @@ fn check_expr_mut(
       }
     }
     SHashMapValues(target) => {
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
         ResMap(_, value_ty) => mk(TEHashMapValues(typed), ResIter(value_ty))
@@ -5187,9 +5297,9 @@ fn check_expr_mut(
       }
     }
     SHashSetToArray(target) => {
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
         ResSet(elem_ty) => mk(TEHashSetToArray(typed), ResArray(elem_ty))
@@ -5203,9 +5313,9 @@ fn check_expr_mut(
       }
     }
     SIndexGet(array, index) => {
-      let array_typed = check_expr_mut(
+      let array_typed = check_expr_mut_try(
         array, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match array_typed.ty {
         ResArray(elem)
@@ -5223,9 +5333,9 @@ fn check_expr_mut(
             "indexing target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes or BytesView type, found \{res_name(other)}",
           )
       }
-      let index_typed = check_expr_mut(
+      let index_typed = check_expr_mut_try(
         index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       // A `Byte` index is accepted as its `i32` container value (core
       // `Bytes::at` takes an `Int`; a Byte's container already holds
@@ -5240,9 +5350,9 @@ fn check_expr_mut(
       mk(TEIndexGet(array_typed, index_typed), elem_ty)
     }
     SIndexSet(array, index, value, aug_op) => {
-      let array_typed = check_expr_mut(
+      let array_typed = check_expr_mut_try(
         array, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match array_typed.ty {
         ResArray(elem) | ResFixedArray(elem) | ResMutArrayView(elem) => elem
@@ -5290,16 +5400,16 @@ fn check_expr_mut(
           }
         _ => ()
       }
-      let index_typed = check_expr_mut(
+      let index_typed = check_expr_mut_try(
         index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       require_int(index_typed.ty, "array index")
       match aug_op {
         None => {
-          let value_typed = check_expr_mut(
+          let value_typed = check_expr_mut_try(
             value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           expect_res(value_typed.ty, elem_ty, "assigned array element")
           mk(TEIndexSet(array_typed, index_typed, value_typed, None), ResUnit)
@@ -5312,9 +5422,9 @@ fn check_expr_mut(
                   "augmented index assignment '\{op}=' requires an integer or floating-point element type in the subset, found Array[\{res_name(elem_ty)}]",
                 )
               }
-              let value_typed = check_expr_mut(
+              let value_typed = check_expr_mut_try(
                 value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected,
+                effects, resume_ty, ctx, expected, in_try,
               )
               if is_float_ty(elem_ty) {
                 require_same_float(elem_ty, value_typed.ty, op)
@@ -5333,7 +5443,7 @@ fn check_expr_mut(
                 )
               }
               // Shift amounts are always `Int`.
-              let value_typed = check_expr_mut(
+              let value_typed = check_expr_mut_try(
                 value,
                 env,
                 mut_env,
@@ -5347,6 +5457,7 @@ fn check_expr_mut(
                 resume_ty,
                 ctx,
                 None,
+                in_try,
               )
               require_shift_amount(value_typed.ty, op)
               mk(
@@ -5362,9 +5473,9 @@ fn check_expr_mut(
       }
     }
     SLength(target) => {
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
         ResArray(_)
@@ -5386,9 +5497,9 @@ fn check_expr_mut(
       match target {
         SVar(name) => {
           let elem_ty = mut_array_elem_ty(name, mut_env, "push")
-          let value_typed = check_expr_mut(
+          let value_typed = check_expr_mut_try(
             value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           expect_res(value_typed.ty, elem_ty, "argument of '.push'")
           mk(TEPush(name, value_typed), ResUnit)
@@ -5402,9 +5513,9 @@ fn check_expr_mut(
       match target {
         SVar(name) => {
           let elem_ty = mut_array_elem_ty(name, mut_env, "append")
-          let other_typed = check_expr_mut(
+          let other_typed = check_expr_mut_try(
             other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           expect_res(other_typed.ty, ResArray(elem_ty), "argument of '.append'")
           mk(TEAppend(name, other_typed), ResUnit)
@@ -5415,9 +5526,9 @@ fn check_expr_mut(
           )
       }
     SMap(target, fun) => {
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
@@ -5428,9 +5539,9 @@ fn check_expr_mut(
             "'.map()' target: expected an Array type, found \{res_name(other)}",
           )
       }
-      let fun_typed = check_expr_mut(
+      let fun_typed = check_expr_mut_try(
         fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match fun_typed.ty {
         ResFn(params, ret) => {
@@ -5448,9 +5559,9 @@ fn check_expr_mut(
       }
     }
     SFilter(target, fun) => {
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
@@ -5461,9 +5572,9 @@ fn check_expr_mut(
             "'.filter()' target: expected an Array type, found \{res_name(other)}",
           )
       }
-      let fun_typed = check_expr_mut(
+      let fun_typed = check_expr_mut_try(
         fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match fun_typed.ty {
         ResFn(params, ret) => {
@@ -5487,9 +5598,9 @@ fn check_expr_mut(
       // array. The iterator is an expression-only value: it may not
       // be bound, passed or returned, so it is consumed exactly
       // once by construction (see `require_not_iter`).
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
         ResArray(elem) => mk(TEIter(target_typed), ResIter(elem))
@@ -5508,14 +5619,14 @@ fn check_expr_mut(
       // `lo..<hi` etc. as a value (core `Int32::until` shape): a
       // lazy `Iter[Int]` with a unit step; bounds are `Int` and are
       // evaluated once by lowering.
-      let lo_typed = check_expr_mut(
+      let lo_typed = check_expr_mut_try(
         lo, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty,
-        ctx, expected,
+        ctx, expected, in_try,
       )
       require_int(lo_typed.ty, "range start")
-      let hi_typed = check_expr_mut(
+      let hi_typed = check_expr_mut_try(
         hi, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty,
-        ctx, expected,
+        ctx, expected, in_try,
       )
       require_int(hi_typed.ty, "range end")
       mk(TERange(lo_typed, hi_typed, inclusive, reverse), ResIter(ResInt))
@@ -5536,9 +5647,9 @@ fn check_expr_mut(
             "internal typecheck error: '.map()' receiver is not an Iter",
           )
       }
-      let fun_typed = check_expr_mut(
+      let fun_typed = check_expr_mut_try(
         fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match fun_typed.ty {
         ResFn(params, ret) => {
@@ -5568,9 +5679,9 @@ fn check_expr_mut(
             "internal typecheck error: '.filter()' receiver is not an Iter",
           )
       }
-      let fun_typed = check_expr_mut(
+      let fun_typed = check_expr_mut_try(
         fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match fun_typed.ty {
         ResFn(params, ret) => {
@@ -5602,9 +5713,9 @@ fn check_expr_mut(
             "internal typecheck error: '.take()' receiver is not an Iter",
           )
       }
-      let count_typed = check_expr_mut(
+      let count_typed = check_expr_mut_try(
         count, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       require_int(count_typed.ty, "'.take()' count")
       mk(TEIterTake(target_typed, count_typed), ResIter(elem_ty))
@@ -5622,9 +5733,9 @@ fn check_expr_mut(
             "internal typecheck error: '.drop()' receiver is not an Iter",
           )
       }
-      let count_typed = check_expr_mut(
+      let count_typed = check_expr_mut_try(
         count, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       require_int(count_typed.ty, "'.drop()' count")
       mk(TEIterDrop(target_typed, count_typed), ResIter(elem_ty))
@@ -5770,14 +5881,14 @@ fn check_expr_mut(
             "internal typecheck error: '.fold()' receiver is not an Iter",
           )
       }
-      let init_typed = check_expr_mut(
+      let init_typed = check_expr_mut_try(
         init, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let acc_ty = init_typed.ty
-      let fun_typed = check_expr_mut(
+      let fun_typed = check_expr_mut_try(
         fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match fun_typed.ty {
         ResFn(params, ret) => {
@@ -5800,9 +5911,9 @@ fn check_expr_mut(
     SIterCollect(target) => {
       // `it.collect()` / `it.to_array()` (core `Iter::to_array`,
       // alias `collect`): consume the iterator into a fresh Array.
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
         ResIter(elem) => mk(TEIterCollect(target_typed), ResArray(elem))
@@ -5817,9 +5928,9 @@ fn check_expr_mut(
     SIterCount(target) => {
       // `it.count()` / `it.length()` (core `Iter::count`, alias
       // `length`): consume the iterator and count its elements.
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
         ResIter(_) => mk(TEIterCount(target_typed), ResInt)
@@ -5835,9 +5946,9 @@ fn check_expr_mut(
       // `Byte(x)` is core's identity constructor for `Byte`; for any
       // other argument the subset reads it as `Int32::to_byte`
       // (low 8 bits). Only `Int` and `Byte` arguments are accepted.
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
         ResInt | ResByte => mk(TEByteConv(typed), ResByte)
@@ -5852,9 +5963,9 @@ fn check_expr_mut(
       // `Int16::lnot`): flips every bit within the operand's width
       // and keeps the operand's integer type. parser 0.4.10 has no
       // `~` prefix token, so this method is the only spelling.
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       if !is_integer_ty(typed.ty) {
         raise FrontendError(
@@ -5868,9 +5979,9 @@ fn check_expr_mut(
       // `Byte::to_char`): an `Int`/`UInt`/`Byte` code point becomes
       // `Char?` (`Some` when a valid Unicode scalar, `None`
       // otherwise). The result is an `Option[Char]` enum value.
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
         ResInt | ResUInt | ResByte => {
@@ -5889,9 +6000,9 @@ fn check_expr_mut(
     SCharToInt(argument) => {
       // `c.to_int()` (core `Char::to_int`): identity on the code
       // point container.
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
         ResChar => mk(TECharToInt(typed), ResInt)
@@ -5906,9 +6017,9 @@ fn check_expr_mut(
     SCharToUInt(argument) => {
       // `c.to_uint()` (core `Char::to_uint`): identity on the code
       // point container, reinterpreted as unsigned.
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
         ResChar => mk(TECharToUInt(typed), ResUInt)
@@ -5921,7 +6032,7 @@ fn check_expr_mut(
       }
     }
     SBytesMake(len, init) => {
-      let len_typed = check_expr_mut(
+      let len_typed = check_expr_mut_try(
         len,
         env,
         mut_env,
@@ -5935,9 +6046,10 @@ fn check_expr_mut(
         resume_ty,
         ctx,
         None,
+        in_try,
       )
       require_int(len_typed.ty, "'Bytes::make' length")
-      let init_typed = check_expr_mut(
+      let init_typed = check_expr_mut_try(
         init,
         env,
         mut_env,
@@ -5951,6 +6063,7 @@ fn check_expr_mut(
         resume_ty,
         ctx,
         Some(ResByte),
+        in_try,
       )
       match init_typed.ty {
         ResByte => ()
@@ -5962,9 +6075,9 @@ fn check_expr_mut(
       mk(TEBytesMake(len_typed, init_typed), ResBytes)
     }
     SBytesFromArray(argument) => {
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
         ResArray(ResByte) => mk(TEBytesFromArray(typed), ResBytes)
@@ -5983,7 +6096,7 @@ fn check_expr_mut(
       // closure must take an `Int` index and return a `Byte`
       // (core's `(Int32) -> Byte`); `len <= 0` yields an empty
       // `Bytes` without calling `f`.
-      let len_typed = check_expr_mut(
+      let len_typed = check_expr_mut_try(
         len,
         env,
         mut_env,
@@ -5997,9 +6110,10 @@ fn check_expr_mut(
         resume_ty,
         ctx,
         None,
+        in_try,
       )
       require_int(len_typed.ty, "'Bytes::makei' length")
-      let fun_typed = check_expr_mut(
+      let fun_typed = check_expr_mut_try(
         fun,
         env,
         mut_env,
@@ -6013,6 +6127,7 @@ fn check_expr_mut(
         resume_ty,
         ctx,
         None,
+        in_try,
       )
       match fun_typed.ty {
         ResFn(params, ret) =>
@@ -6051,9 +6166,9 @@ fn check_expr_mut(
       // Core `Bytes::get_view(start~, end?)` / `BytesView::get_view`:
       // `BytesView?`; `start` defaults to 0, `end` to the receiver's
       // length. The result is `Option[BytesView]`.
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
         ResBytes | ResBytesView => ()
@@ -6066,7 +6181,7 @@ fn check_expr_mut(
       }
       let start_typed = match start_opt {
         Some(start) => {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             start,
             env,
             mut_env,
@@ -6080,6 +6195,7 @@ fn check_expr_mut(
             resume_ty,
             ctx,
             None,
+            in_try,
           )
           require_int(typed.ty, "'.get_view()' start")
           Some(typed)
@@ -6088,7 +6204,7 @@ fn check_expr_mut(
       }
       let end_typed = match end_opt {
         Some(end) => {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             end,
             env,
             mut_env,
@@ -6102,6 +6218,7 @@ fn check_expr_mut(
             resume_ty,
             ctx,
             None,
+            in_try,
           )
           require_int(typed.ty, "'.get_view()' end")
           Some(typed)
@@ -6119,9 +6236,9 @@ fn check_expr_mut(
       // Frontend extension (core has no `subbytes`): a fresh owned
       // `Bytes` copy of `target[start..end]`; `end` defaults to the
       // length; out-of-bounds traps at lowering.
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
         ResBytes => ()
@@ -6132,7 +6249,7 @@ fn check_expr_mut(
             "'.subbytes()' target: expected a Bytes type, found \{res_name(other)}",
           )
       }
-      let start_typed = check_expr_mut(
+      let start_typed = check_expr_mut_try(
         start,
         env,
         mut_env,
@@ -6146,11 +6263,12 @@ fn check_expr_mut(
         resume_ty,
         ctx,
         None,
+        in_try,
       )
       require_int(start_typed.ty, "'.subbytes()' start")
       let end_typed = match end_opt {
         Some(end) => {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             end,
             env,
             mut_env,
@@ -6164,6 +6282,7 @@ fn check_expr_mut(
             resume_ty,
             ctx,
             None,
+            in_try,
           )
           require_int(typed.ty, "'.subbytes()' end")
           Some(typed)
@@ -6173,9 +6292,9 @@ fn check_expr_mut(
       mk(TEBytesSubbytes(target_typed, start_typed, end_typed), ResBytes)
     }
     SStringToBytes(target) => {
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
         ResString => mk(TEStringToBytes(typed), ResBytes)
@@ -6200,7 +6319,7 @@ fn check_expr_mut(
           )
         None => None
       }
-      let len_typed = check_expr_mut(
+      let len_typed = check_expr_mut_try(
         len,
         env,
         mut_env,
@@ -6214,11 +6333,12 @@ fn check_expr_mut(
         resume_ty,
         ctx,
         None,
+        in_try,
       )
       require_int(len_typed.ty, "'FixedArray::make' length")
-      let init_typed = check_expr_mut(
+      let init_typed = check_expr_mut_try(
         init, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, elem_ty,
+        resume_ty, ctx, elem_ty, in_try,
       )
       let elem_res = match elem_ty {
         Some(elem) => elem
@@ -6242,7 +6362,7 @@ fn check_expr_mut(
           )
         None => None
       }
-      let len_typed = check_expr_mut(
+      let len_typed = check_expr_mut_try(
         len,
         env,
         mut_env,
@@ -6256,9 +6376,10 @@ fn check_expr_mut(
         resume_ty,
         ctx,
         None,
+        in_try,
       )
       require_int(len_typed.ty, "'FixedArray::makei' length")
-      let fun_typed = check_expr_mut(
+      let fun_typed = check_expr_mut_try(
         fun,
         env,
         mut_env,
@@ -6272,6 +6393,7 @@ fn check_expr_mut(
         resume_ty,
         ctx,
         None,
+        in_try,
       )
       let (param_ty, ret_ty_) = match fun_typed.ty {
         ResFn(params, ret) =>
@@ -6311,9 +6433,9 @@ fn check_expr_mut(
       )
     }
     SFixedArrayFromArray(argument) => {
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
         ResArray(elem)
@@ -6332,9 +6454,9 @@ fn check_expr_mut(
       }
     }
     SArrayFromFixedArray(argument) => {
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
         ResFixedArray(elem) =>
@@ -6350,9 +6472,9 @@ fn check_expr_mut(
       }
     }
     SIsEmpty(target) => {
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
         ResArray(_)
@@ -6371,9 +6493,9 @@ fn check_expr_mut(
       }
     }
     SToString(target) => {
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       if is_show_ty(typed.ty) {
         mk(TETostring(typed), ResString)
@@ -6384,9 +6506,9 @@ fn check_expr_mut(
       }
     }
     SPrint(target, newline) => {
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       if is_show_ty(typed.ty) {
         mk(TEPrint(typed, newline), ResUnit)
@@ -6397,10 +6519,15 @@ fn check_expr_mut(
       }
     }
     SParseInt(target) => {
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
+      if !in_try {
+        raise FrontendError(
+          "'parse_int' can fail with 'Failure'; call it inside a 'try' block or a function declared with 'raise' in the subset",
+        )
+      }
       match typed.ty {
         ResString => mk(TEParseInt(typed), ResInt)
         _ =>
@@ -6410,10 +6537,15 @@ fn check_expr_mut(
       }
     }
     SParseInt64(target) => {
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
+      if !in_try {
+        raise FrontendError(
+          "'parse_int64' can fail with 'Failure'; call it inside a 'try' block or a function declared with 'raise' in the subset",
+        )
+      }
       match typed.ty {
         ResString => mk(TEParseInt64(typed), ResInt64)
         _ =>
@@ -6423,10 +6555,15 @@ fn check_expr_mut(
       }
     }
     SParseUInt(target) => {
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
+      if !in_try {
+        raise FrontendError(
+          "'parse_uint' can fail with 'Failure'; call it inside a 'try' block or a function declared with 'raise' in the subset",
+        )
+      }
       match typed.ty {
         ResString => mk(TEParseUInt(typed), ResUInt)
         _ =>
@@ -6436,10 +6573,15 @@ fn check_expr_mut(
       }
     }
     SParseUInt64(target) => {
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
+      if !in_try {
+        raise FrontendError(
+          "'parse_uint64' can fail with 'Failure'; call it inside a 'try' block or a function declared with 'raise' in the subset",
+        )
+      }
       match typed.ty {
         ResString => mk(TEParseUInt64(typed), ResUInt64)
         _ =>
@@ -6449,10 +6591,15 @@ fn check_expr_mut(
       }
     }
     SParseDouble(target) => {
-      let typed = check_expr_mut(
+      let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
+      if !in_try {
+        raise FrontendError(
+          "'parse_double' can fail with 'Failure'; call it inside a 'try' block or a function declared with 'raise' in the subset",
+        )
+      }
       match typed.ty {
         ResString => mk(TEParseDouble(typed), ResDouble)
         _ =>
@@ -6462,15 +6609,15 @@ fn check_expr_mut(
       }
     }
     SGet(target, index) => {
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
         ResMap(key_ty, value_ty) => {
-          let key_typed = check_expr_mut(
+          let key_typed = check_expr_mut_try(
             index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           expect_res(key_typed.ty, key_ty, "argument of '.get'")
           let instance_name = instance_key("Option", [res_to_ty(value_ty)])
@@ -6482,9 +6629,9 @@ fn check_expr_mut(
         | ResArrayView(elem)
         | ResMutArrayView(elem) => {
           let elem_ty = elem
-          let index_typed = check_expr_mut(
+          let index_typed = check_expr_mut_try(
             index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           match index_typed.ty {
             ResInt | ResByte => ()
@@ -6499,9 +6646,9 @@ fn check_expr_mut(
         }
         ResBytes => {
           let elem_ty = ResByte
-          let index_typed = check_expr_mut(
+          let index_typed = check_expr_mut_try(
             index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           match index_typed.ty {
             ResInt | ResByte => ()
@@ -6539,14 +6686,14 @@ fn check_expr_mut(
             TyMap(key_ty, value_ty) => {
               let key_res = ty_to_res(key_ty)
               let value_res = ty_to_res(value_ty)
-              let key_typed = check_expr_mut(
+              let key_typed = check_expr_mut_try(
                 index, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected,
+                effects, resume_ty, ctx, expected, in_try,
               )
               expect_res(key_typed.ty, key_res, "argument of '.set'")
-              let value_typed = check_expr_mut(
+              let value_typed = check_expr_mut_try(
                 value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected,
+                effects, resume_ty, ctx, expected, in_try,
               )
               expect_res(value_typed.ty, value_res, "argument of '.set'")
               mk(
@@ -6560,14 +6707,14 @@ fn check_expr_mut(
               // `{ buf, start, length }` object into the backing
               // array; the receiver must be `let mut`.
               let elem_res = ty_to_res(elem)
-              let index_typed = check_expr_mut(
+              let index_typed = check_expr_mut_try(
                 index, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected,
+                effects, resume_ty, ctx, expected, in_try,
               )
               require_int(index_typed.ty, "'.set()' index")
-              let value_typed = check_expr_mut(
+              let value_typed = check_expr_mut_try(
                 value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected,
+                effects, resume_ty, ctx, expected, in_try,
               )
               expect_res(value_typed.ty, elem_res, "argument of '.set'")
               mk(
@@ -6580,14 +6727,14 @@ fn check_expr_mut(
               // case, but the write is bounds-checked against the
               // header `meta` (the lowering traps out of range).
               let elem_res = ty_to_res(elem)
-              let index_typed = check_expr_mut(
+              let index_typed = check_expr_mut_try(
                 index, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected,
+                effects, resume_ty, ctx, expected, in_try,
               )
               require_int(index_typed.ty, "'.set()' index")
-              let value_typed = check_expr_mut(
+              let value_typed = check_expr_mut_try(
                 value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected,
+                effects, resume_ty, ctx, expected, in_try,
               )
               expect_res(value_typed.ty, elem_res, "argument of '.set'")
               mk(
@@ -6601,9 +6748,9 @@ fn check_expr_mut(
               // binding's `i8` payload; out-of-bounds traps. A
               // `Byte` index is accepted as its `i32` container
               // value, like `Bytes[i]`.
-              let index_typed = check_expr_mut(
+              let index_typed = check_expr_mut_try(
                 index, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected,
+                effects, resume_ty, ctx, expected, in_try,
               )
               match index_typed.ty {
                 ResInt | ResByte => ()
@@ -6612,23 +6759,23 @@ fn check_expr_mut(
                     "operand of 'array index': expected Int, found \{res_name(index_typed.ty)}",
                   )
               }
-              let value_typed = check_expr_mut(
+              let value_typed = check_expr_mut_try(
                 value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected,
+                effects, resume_ty, ctx, expected, in_try,
               )
               expect_res(value_typed.ty, ResByte, "argument of '.set'")
               mk(TESet(name, ResBytes, index_typed, value_typed), ResUnit)
             }
             _ => {
               let elem_ty = mut_array_elem_ty(name, mut_env, "set")
-              let index_typed = check_expr_mut(
+              let index_typed = check_expr_mut_try(
                 index, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected,
+                effects, resume_ty, ctx, expected, in_try,
               )
               require_int(index_typed.ty, "'.set()' index")
-              let value_typed = check_expr_mut(
+              let value_typed = check_expr_mut_try(
                 value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected,
+                effects, resume_ty, ctx, expected, in_try,
               )
               expect_res(value_typed.ty, elem_ty, "argument of '.set'")
               mk(
@@ -6647,31 +6794,31 @@ fn check_expr_mut(
       // `contains` is shared by `Array::contains`,
       // `String::contains`, `HashMap::contains` and
       // `HashSet::contains`; dispatch on the receiver type.
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
         ResMap(key_ty, _) => {
-          let key_typed = check_expr_mut(
+          let key_typed = check_expr_mut_try(
             value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           expect_res(key_typed.ty, key_ty, "argument of '.contains'")
           mk(TEHashMapContains(target_typed, key_typed), ResBool)
         }
         ResSet(elem_ty) => {
-          let elem_typed = check_expr_mut(
+          let elem_typed = check_expr_mut_try(
             value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           expect_res(elem_typed.ty, elem_ty, "argument of '.contains'")
           mk(TEHashSetContains(target_typed, elem_typed), ResBool)
         }
         ResString => {
-          let sub_typed = check_expr_mut(
+          let sub_typed = check_expr_mut_try(
             value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           match sub_typed.ty {
             ResString => ()
@@ -6693,9 +6840,9 @@ fn check_expr_mut(
                 "'.contains()' is only supported on Array[Int], Array[Bool], Array[String], FixedArray[Int], FixedArray[Bool], FixedArray[String] and the corresponding ArrayView/MutArrayView types in the subset, found \{res_name(target_typed.ty)}",
               )
           }
-          let value_typed = check_expr_mut(
+          let value_typed = check_expr_mut_try(
             value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           expect_res(value_typed.ty, elem_ty, "argument of '.contains'")
           mk(TEContains(target_typed, value_typed), ResBool)
@@ -6709,9 +6856,9 @@ fn check_expr_mut(
       }
     }
     SSlice(target, start, end_opt) => {
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
@@ -6722,16 +6869,16 @@ fn check_expr_mut(
             "'.slice()' target: expected an Array type, found \{res_name(other)}",
           )
       }
-      let start_typed = check_expr_mut(
+      let start_typed = check_expr_mut_try(
         start, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       require_int(start_typed.ty, "'.slice()' start")
       let end_typed = match end_opt {
         Some(end) => {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             end, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           require_int(typed.ty, "'.slice()' end")
           Some(typed)
@@ -6741,9 +6888,9 @@ fn check_expr_mut(
       mk(TESlice(target_typed, start_typed, end_typed), ResArray(elem_ty))
     }
     SRev(target) => {
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
@@ -6770,9 +6917,9 @@ fn check_expr_mut(
       mk(TESort(name, elem_ty), ResUnit)
     }
     SCopy(target) => {
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
         ResArray(elem) => mk(TECopy(target_typed), ResArray(elem))
@@ -6787,9 +6934,9 @@ fn check_expr_mut(
       }
     }
     SContainsAll(target, other) => {
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match target_typed.ty {
         ResArray(elem) | ResArrayView(elem) | ResMutArrayView(elem) => elem
@@ -6809,9 +6956,9 @@ fn check_expr_mut(
             "'.contains_all()' is only supported on Array[Int], Array[Bool], Array[String] and the corresponding ArrayView/MutArrayView types in the subset, found \{res_name(target_typed.ty)}",
           )
       }
-      let other_typed = check_expr_mut(
+      let other_typed = check_expr_mut_try(
         other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match other_typed.ty {
         ResArray(elem2) | ResArrayView(elem2) | ResMutArrayView(elem2) =>
@@ -6832,9 +6979,9 @@ fn check_expr_mut(
       mk(TEContainsAll(target_typed, other_typed), ResBool)
     }
     SConcat(target, other) => {
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
@@ -6845,17 +6992,17 @@ fn check_expr_mut(
             "'.concat()' target: expected an Array type, found \{res_name(other)}",
           )
       }
-      let other_typed = check_expr_mut(
+      let other_typed = check_expr_mut_try(
         other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       expect_res(other_typed.ty, ResArray(elem_ty), "argument of '.concat'")
       mk(TEConcat(target_typed, other_typed), ResArray(elem_ty))
     }
     SArrayView(target, start_opt, end_opt) => {
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
@@ -6870,9 +7017,9 @@ fn check_expr_mut(
       }
       let start_typed = match start_opt {
         Some(start) => {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             start, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           require_int(typed.ty, "array view start")
           Some(typed)
@@ -6881,9 +7028,9 @@ fn check_expr_mut(
       }
       let end_typed = match end_opt {
         Some(end) => {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             end, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           require_int(typed.ty, "array view end")
           Some(typed)
@@ -6902,9 +7049,9 @@ fn check_expr_mut(
       // onto the original backing array. Read-only ArrayView is
       // rejected: a writable window must not be derived from a
       // read-only one.
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
@@ -6918,9 +7065,9 @@ fn check_expr_mut(
       }
       let start_typed = match start_opt {
         Some(start) => {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             start, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           require_int(typed.ty, "mut view start")
           Some(typed)
@@ -6929,9 +7076,9 @@ fn check_expr_mut(
       }
       let end_typed = match end_opt {
         Some(end) => {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             end, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           require_int(typed.ty, "mut view end")
           Some(typed)
@@ -6948,9 +7095,9 @@ fn check_expr_mut(
       // window into a writable view. `Array::exact_view` /
       // `ArrayView::exact_view` are not in the subset (the `[...]`
       // slice already covers the Array/ArrayView spelling).
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match target_typed.ty {
         ResMutArrayView(elem) => elem
@@ -6965,9 +7112,9 @@ fn check_expr_mut(
       }
       let start_typed = match start_opt {
         Some(start) => {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             start, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           require_int(typed.ty, "'.exact_view()' start")
           Some(typed)
@@ -6976,9 +7123,9 @@ fn check_expr_mut(
       }
       let end_typed = match end_opt {
         Some(end) => {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             end, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           require_int(typed.ty, "'.exact_view()' end")
           Some(typed)
@@ -6991,9 +7138,9 @@ fn check_expr_mut(
       )
     }
     SSubstring(target, start, end_opt) => {
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
         ResString => ()
@@ -7004,16 +7151,16 @@ fn check_expr_mut(
             "'.substring()' target: expected a String, found \{res_name(other)}",
           )
       }
-      let start_typed = check_expr_mut(
+      let start_typed = check_expr_mut_try(
         start, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       require_int(start_typed.ty, "'.substring()' start")
       let end_typed = match end_opt {
         Some(end) => {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             end, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           require_int(typed.ty, "'.substring()' end")
           Some(typed)
@@ -7025,9 +7172,9 @@ fn check_expr_mut(
     SStringFind(target, sub) => {
       // `find` is core's name; `index_of` is accepted as an alias
       // spelling in extraction. Both return `Option[Int]`.
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
         ResString => ()
@@ -7038,9 +7185,9 @@ fn check_expr_mut(
             "'.find()' target: expected a String, found \{res_name(other)}",
           )
       }
-      let sub_typed = check_expr_mut(
+      let sub_typed = check_expr_mut_try(
         sub, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match sub_typed.ty {
         ResString => ()
@@ -7054,9 +7201,9 @@ fn check_expr_mut(
       mk(TEStringFind(target_typed, sub_typed), ResEnum(instance_name))
     }
     SStringSplit(target, sep) => {
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
         ResString => ()
@@ -7067,9 +7214,9 @@ fn check_expr_mut(
             "'.split()' target: expected a String, found \{res_name(other)}",
           )
       }
-      let sep_typed = check_expr_mut(
+      let sep_typed = check_expr_mut_try(
         sep, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match sep_typed.ty {
         ResString => ()
@@ -7081,9 +7228,9 @@ fn check_expr_mut(
       mk(TEStringSplit(target_typed, sep_typed), ResArray(ResString))
     }
     SStringTrim(target, chars_opt) => {
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
         ResString => ()
@@ -7096,9 +7243,9 @@ fn check_expr_mut(
       }
       let chars_typed = match chars_opt {
         Some(chars) => {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             chars, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           match typed.ty {
             ResString => ()
@@ -7114,9 +7261,9 @@ fn check_expr_mut(
       mk(TEStringTrim(target_typed, chars_typed), ResString)
     }
     SStringCase(target, to_lower) => {
-      let target_typed = check_expr_mut(
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
         ResString => ()
@@ -7132,9 +7279,9 @@ fn check_expr_mut(
       mk(TEStringCase(target_typed, to_lower), ResString)
     }
     SLet(name, rhs, body) => {
-      let rhs_typed = check_expr_mut(
+      let rhs_typed = check_expr_mut_try(
         rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       expect_bindable(rhs_typed.ty, "let '\{name}'")
       let binding_ty = res_to_ty(rhs_typed.ty)
@@ -7143,14 +7290,14 @@ fn check_expr_mut(
       // An immutable `let` shadows any outer `let mut` of the same name.
       let body_mut = mut_env.copy()
       body_mut.remove(name)
-      let body_typed = check_expr_mut(
+      let body_typed = check_expr_mut_try(
         body, body_env, body_mut, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       mk(TELet(name, rhs_typed, body_typed), body_typed.ty)
     }
     SLetPattern(pattern, rhs, body) => {
-      let rhs_typed = check_expr_mut(
+      let rhs_typed = check_expr_mut_try(
         rhs,
         env,
         mut_env,
@@ -7164,6 +7311,7 @@ fn check_expr_mut(
         resume_ty,
         ctx,
         None,
+        in_try,
       )
       let rhs_ty = res_to_ty(rhs_typed.ty)
       check_pattern(pattern, rhs_ty, ctx)
@@ -7177,9 +7325,9 @@ fn check_expr_mut(
       for bound_name in bound_names {
         body_mut.remove(bound_name)
       }
-      let body_typed = check_expr_mut(
+      let body_typed = check_expr_mut_try(
         body, body_env, body_mut, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       mk(TELetPattern(pattern, rhs_typed, body_typed), body_typed.ty)
     }
@@ -7187,7 +7335,7 @@ fn check_expr_mut(
       let typed_elems : Array[TypedExpr] = []
       let res_elems : Array[ResTy] = []
       for element in elements {
-        let typed = check_expr_mut(
+        let typed = check_expr_mut_try(
           element,
           env,
           mut_env,
@@ -7201,6 +7349,7 @@ fn check_expr_mut(
           resume_ty,
           ctx,
           None,
+          in_try,
         )
         typed_elems.push(typed)
         res_elems.push(typed.ty)
@@ -7208,7 +7357,7 @@ fn check_expr_mut(
       mk(TETupleLit(typed_elems), ResTuple(res_elems))
     }
     STupleField(receiver, index) => {
-      let receiver_typed = check_expr_mut(
+      let receiver_typed = check_expr_mut_try(
         receiver,
         env,
         mut_env,
@@ -7222,6 +7371,7 @@ fn check_expr_mut(
         resume_ty,
         ctx,
         None,
+        in_try,
       )
       match receiver_typed.ty {
         ResTuple(elems) =>
@@ -7239,21 +7389,21 @@ fn check_expr_mut(
       }
     }
     SLetDiscard(rhs, body) => {
-      let rhs_typed = check_expr_mut(
+      let rhs_typed = check_expr_mut_try(
         rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       expect_bindable(rhs_typed.ty, "discarded let binding")
-      let body_typed = check_expr_mut(
+      let body_typed = check_expr_mut_try(
         body, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       mk(TELetDiscard(rhs_typed, body_typed), body_typed.ty)
     }
     SIf(cond, then_expr, else_opt) => {
-      let cond_typed = check_expr_mut(
+      let cond_typed = check_expr_mut_try(
         cond, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       require_bool(cond_typed.ty, "if condition")
       match else_opt {
@@ -7266,9 +7416,9 @@ fn check_expr_mut(
           // the then-branch guided by its type (the mirror image
           // guides the else-branch when the then-branch succeeded).
           let then_attempt : TypedExpr? = Some(
-            check_expr_mut(
+            check_expr_mut_try(
               then_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-              effects, resume_ty, ctx, expected,
+              effects, resume_ty, ctx, expected, in_try,
             ),
           ) catch {
             FrontendError(_) => None
@@ -7283,9 +7433,9 @@ fn check_expr_mut(
                     _ => Some(then_typed.ty)
                   }
               }
-              let else_typed = check_expr_mut(
+              let else_typed = check_expr_mut_try(
                 else_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, else_expected,
+                effects, resume_ty, ctx, else_expected, in_try,
               )
               let result_ty = loose_unify(
                 then_typed.ty,
@@ -7295,17 +7445,17 @@ fn check_expr_mut(
               mk(TEIf(cond_typed, then_typed, Some(else_typed)), result_ty)
             }
             None => {
-              let else_typed = check_expr_mut(
+              let else_typed = check_expr_mut_try(
                 else_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected,
+                effects, resume_ty, ctx, expected, in_try,
               )
               let then_expected = match else_typed.ty {
                 ResNever => None
                 _ => Some(else_typed.ty)
               }
-              let then_typed = check_expr_mut(
+              let then_typed = check_expr_mut_try(
                 then_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, then_expected,
+                effects, resume_ty, ctx, then_expected, in_try,
               )
               let result_ty = loose_unify(
                 then_typed.ty,
@@ -7317,9 +7467,9 @@ fn check_expr_mut(
           }
         }
         None => {
-          let then_typed = check_expr_mut(
+          let then_typed = check_expr_mut_try(
             then_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-            effects, resume_ty, ctx, expected,
+            effects, resume_ty, ctx, expected, in_try,
           )
           match then_typed.ty {
             ResUnit => ()
@@ -7337,9 +7487,9 @@ fn check_expr_mut(
       if cases.length() == 0 {
         raise FrontendError("match requires at least one case")
       }
-      let scrutinee_typed = check_expr_mut(
+      let scrutinee_typed = check_expr_mut_try(
         scrutinee, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       // Convert the resolved scrutinee type back to a declaration-level
       // type so `check_pattern` validates every case uniformly.
@@ -7507,7 +7657,7 @@ fn check_expr_mut(
         bind_pattern(pattern, scrutinee_ty, body_env, ctx)
         let guard_typed = match case_.guard_ {
           Some(guard_expr) => {
-            let typed = check_expr_mut(
+            let typed = check_expr_mut_try(
               guard_expr,
               body_env,
               mut_env,
@@ -7521,6 +7671,7 @@ fn check_expr_mut(
               resume_ty,
               ctx,
               None,
+              in_try,
             )
             require_bool(typed.ty, "match guard")
             Some(typed)
@@ -7543,7 +7694,7 @@ fn check_expr_mut(
               None => None
             }
         }
-        let body_typed = check_expr_mut(
+        let body_typed = check_expr_mut_try(
           case_.body,
           body_env,
           mut_env,
@@ -7557,6 +7708,7 @@ fn check_expr_mut(
           resume_ty,
           ctx,
           case_expected,
+          in_try,
         )
         let next_ty = match result_ty {
           Some(prev) =>
@@ -7639,9 +7791,9 @@ fn check_expr_mut(
       let typed_args : Array[TypedExpr] = []
       let mut index = 0
       for arg in args {
-        let typed = check_expr_mut(
+        let typed = check_expr_mut_try(
           arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-          resume_ty, ctx, expected,
+          resume_ty, ctx, expected, in_try,
         )
         expect_strict(
           typed.ty,
@@ -7656,6 +7808,192 @@ fn check_expr_mut(
         ty_to_res(signature.ret),
       )
     }
+    SUserRaise(value) => {
+      // `raise <Failure>` requires an enclosing `try` (the subset
+      // has no cross-function error propagation) and a value of the
+      // `Failure` type, i.e. a `String` (core `exception Failure`
+      // carries a single `String` payload). `raise Failure("...")`
+      // is sugar for the same `String` payload.
+      if !in_try {
+        raise FrontendError(
+          "'raise' requires an enclosing 'try' block or a function declared with 'raise' in the subset",
+        )
+      }
+      match value {
+        SEnumConstr(variant, args) if variant == "Failure" =>
+          if args.length() == 1 {
+            let typed = check_expr_mut_try(
+              args[0],
+              env,
+              mut_env,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              None,
+              in_try,
+            )
+            match typed.ty {
+              ResString => mk(TERaise(typed), ResNever)
+              _ =>
+                raise FrontendError(
+                  "'raise Failure(...)' expects a String message in the subset, found \{res_name(typed.ty)}",
+                )
+            }
+          } else {
+            raise FrontendError(
+              "'raise Failure(...)' takes exactly one String message in the subset",
+            )
+          }
+        _ => {
+          let typed = check_expr_mut_try(
+            value,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+            in_try,
+          )
+          match typed.ty {
+            ResString => mk(TERaise(typed), ResNever)
+            _ =>
+              raise FrontendError(
+                "'raise' expects a 'Failure' (String) value in the subset, found \{res_name(typed.ty)}",
+              )
+          }
+        }
+      }
+    }
+    STry(body, cases) => {
+      // The body is checked with `in_try = true` (the innermost
+      // `try` catches its `raise` / fallible `parse_*` calls);
+      // catch handlers are checked with the *outer* `in_try`, so a
+      // raise inside a handler targets the next enclosing `try`.
+      let body_typed = check_expr_mut_try(
+        body, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, true,
+      )
+      let typed_cases : Array[TypedMatchCase] = []
+      let mut result_ty : ResTy? = None
+      let mut catch_all = false
+      let last_index = cases.length() - 1
+      for i, case_ in cases {
+        check_pattern(case_.pattern, TyString, ctx)
+        match case_.pattern {
+          SPWild | SPBind(_) =>
+            if i != last_index {
+              raise FrontendError(
+                "unguarded wildcard/binding catch-all pattern must be the last case in try/catch",
+              )
+            }
+          _ => ()
+        }
+        let body_env = env.copy()
+        bind_pattern(case_.pattern, TyString, body_env, ctx)
+        let guard_typed = match case_.guard_ {
+          Some(guard_expr) => {
+            let guard_typed = check_expr_mut_try(
+              guard_expr,
+              body_env,
+              mut_env,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              None,
+              in_try,
+            )
+            require_bool(guard_typed.ty, "try/catch guard")
+            Some(guard_typed)
+          }
+          None => None
+        }
+        let case_expected = match expected {
+          Some(_) => expected
+          None =>
+            match result_ty {
+              Some(prev) =>
+                match prev {
+                  ResNever => None
+                  _ => Some(prev)
+                }
+              None => None
+            }
+        }
+        let typed_body = check_expr_mut_try(
+          case_.body,
+          body_env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          case_expected,
+          in_try,
+        )
+        result_ty = match result_ty {
+          Some(prev) =>
+            Some(loose_unify(prev, typed_body.ty, "try/catch handler bodies"))
+          None => Some(typed_body.ty)
+        }
+        match case_.pattern {
+          SPWild | SPBind(_) => catch_all = true
+          _ => ()
+        }
+        typed_cases.push({
+          pattern: case_.pattern,
+          guard_: guard_typed,
+          body: typed_body,
+        })
+      }
+      if !catch_all {
+        raise FrontendError(
+          "try/catch must end with a wildcard '_' or binding catch-all pattern",
+        )
+      }
+      // Every handler body must produce the body's type (the `try`
+      // expression's type is the body's type; a Never handler is
+      // compatible, matching `loose_unify`).
+      match body_typed.ty {
+        ResNever => ()
+        other =>
+          for case_typed in typed_cases {
+            match case_typed.body.ty {
+              ResNever => ()
+              _ =>
+                if !res_eq(case_typed.body.ty, other) {
+                  raise FrontendError(
+                    "try/catch handler must return \{res_name(other)}, found \{res_name(case_typed.body.ty)}",
+                  )
+                }
+            }
+          }
+      }
+      mk(TETry(body_typed, typed_cases), body_typed.ty)
+    }
     SHandle(body, effect, clauses) => {
       let effect_decl = match effects.get(effect) {
         Some(decl) => decl
@@ -7667,9 +8005,9 @@ fn check_expr_mut(
       // The body is checked with the enclosing environment; any raise
       // inside it (in this or nested functions) dispatches through the
       // handler stack at runtime.
-      let body_typed = check_expr_mut(
+      let body_typed = check_expr_mut_try(
         body, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let typed_clauses : Array[TypedExpr] = []
       for clause in clauses {
@@ -7702,7 +8040,7 @@ fn check_expr_mut(
         // The clause body is checked with `resume_ty` set to the
         // operation's return type, so `resume(v)` is checked against
         // it and lowers to a `return` from the clause function.
-        let handler_typed = check_expr_mut(
+        let handler_typed = check_expr_mut_try(
           clause.body,
           clause_env,
           mut_env,
@@ -7716,6 +8054,8 @@ fn check_expr_mut(
           Some(signature.ret),
           ctx,
           None,
+          // Handler clauses are function boundaries too (see SClosure).
+          false,
         )
         expect_function_result(
           handler_typed.ty,
@@ -7761,7 +8101,7 @@ fn check_expr_mut(
         Some(expected) =>
           match value_opt {
             Some(value) => {
-              let typed = check_expr_mut(
+              let typed = check_expr_mut_try(
                 value,
                 env,
                 mut_env,
@@ -7775,6 +8115,7 @@ fn check_expr_mut(
                 resume_ty,
                 ctx,
                 None,
+                in_try,
               )
               expect_loose(typed.ty, expected, "'resume' argument")
               mk(TEReturn(Some(typed)), ResNever)
@@ -7792,7 +8133,7 @@ fn check_expr_mut(
     SReturn(value_opt) =>
       match value_opt {
         Some(value) => {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             value,
             env,
             mut_env,
@@ -7806,6 +8147,7 @@ fn check_expr_mut(
             resume_ty,
             ctx,
             None,
+            in_try,
           )
           expect_loose(typed.ty, ret_ty, "return value")
           mk(TEReturn(Some(typed)), ResNever)
@@ -7825,41 +8167,41 @@ fn check_expr_mut(
       let typed_front : Array[TypedExpr] = []
       let mut front_never = false
       for expr in exprs {
-        let typed = check_expr_mut(
+        let typed = check_expr_mut_try(
           expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-          resume_ty, ctx, expected,
+          resume_ty, ctx, expected, in_try,
         )
         if res_eq(typed.ty, ResNever) {
           front_never = true
         }
         typed_front.push(typed)
       }
-      let last_typed = check_expr_mut(
+      let last_typed = check_expr_mut_try(
         last_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let result_ty = if front_never { ResNever } else { last_typed.ty }
       mk(TESeq(typed_front, last_typed), result_ty)
     }
     SWhile(cond, body, else_opt, label) => {
-      let cond_typed = check_expr_mut(
+      let cond_typed = check_expr_mut_try(
         cond, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       require_bool(cond_typed.ty, "while condition")
       let loop_ctx = { label, is_loop: true, }
       let body_loops = loops.copy()
       body_loops.push(loop_ctx)
-      let body_typed = check_expr_mut(
+      let body_typed = check_expr_mut_try(
         body, env, mut_env, body_loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let else_typed = match else_opt {
         Some(else_expr) =>
           Some(
-            check_expr_mut(
+            check_expr_mut_try(
               else_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-              effects, resume_ty, ctx, expected,
+              effects, resume_ty, ctx, expected, in_try,
             ),
           )
         None => None
@@ -7887,9 +8229,9 @@ fn check_expr_mut(
       mk(TEWhile(cond_typed, body_typed, else_typed, label), result_ty)
     }
     SFor(name, init, cond_opt, step, body, else_opt, label) => {
-      let init_typed = check_expr_mut(
+      let init_typed = check_expr_mut_try(
         init, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       expect_bindable(init_typed.ty, "for loop variable '\{name}'")
       let binding_ty = res_to_ty(init_typed.ty)
@@ -7902,29 +8244,29 @@ fn check_expr_mut(
       body_loops.push(loop_ctx)
       let cond_typed = match cond_opt {
         Some(cond) => {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             cond, loop_env, loop_mut, loops, sigs, ret_ty, generic, records, seen,
-            effects, resume_ty, ctx, expected,
+            effects, resume_ty, ctx, expected, in_try,
           )
           require_bool(typed.ty, "for condition")
           Some(typed)
         }
         None => None
       }
-      let body_typed = check_expr_mut(
+      let body_typed = check_expr_mut_try(
         body, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen,
-        effects, resume_ty, ctx, expected,
+        effects, resume_ty, ctx, expected, in_try,
       )
-      let step_typed = check_expr_mut(
+      let step_typed = check_expr_mut_try(
         step, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen,
-        effects, resume_ty, ctx, expected,
+        effects, resume_ty, ctx, expected, in_try,
       )
       let else_typed = match else_opt {
         Some(else_expr) =>
           Some(
-            check_expr_mut(
+            check_expr_mut_try(
               else_expr, loop_env, loop_mut, loops, sigs, ret_ty, generic, records,
-              seen, effects, resume_ty, ctx, expected,
+              seen, effects, resume_ty, ctx, expected, in_try,
             ),
           )
         None => None
@@ -7964,14 +8306,14 @@ fn check_expr_mut(
     SForEach(name, lo, hi, body, else_opt, label, inclusive, reverse) => {
       // The parser only surfaces an `Infix` range here; the extractor
       // already rejected non-range expressions and non-variable patterns.
-      let lo_typed = check_expr_mut(
+      let lo_typed = check_expr_mut_try(
         lo, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty,
-        ctx, expected,
+        ctx, expected, in_try,
       )
       require_int(lo_typed.ty, "for x in ... range start")
-      let hi_typed = check_expr_mut(
+      let hi_typed = check_expr_mut_try(
         hi, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty,
-        ctx, expected,
+        ctx, expected, in_try,
       )
       require_int(hi_typed.ty, "for x in ... range end")
       let loop_env = env.copy()
@@ -7981,16 +8323,16 @@ fn check_expr_mut(
       let loop_ctx = { label, is_loop: true, }
       let body_loops = loops.copy()
       body_loops.push(loop_ctx)
-      let body_typed = check_expr_mut(
+      let body_typed = check_expr_mut_try(
         body, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen,
-        effects, resume_ty, ctx, expected,
+        effects, resume_ty, ctx, expected, in_try,
       )
       let else_typed = match else_opt {
         Some(else_expr) =>
           Some(
-            check_expr_mut(
+            check_expr_mut_try(
               else_expr, loop_env, loop_mut, loops, sigs, ret_ty, generic, records,
-              seen, effects, resume_ty, ctx, expected,
+              seen, effects, resume_ty, ctx, expected, in_try,
             ),
           )
         None => None
@@ -8024,9 +8366,9 @@ fn check_expr_mut(
       )
     }
     SForEachArray(name, iterable, body, else_opt, label) => {
-      let iterable_typed = check_expr_mut(
+      let iterable_typed = check_expr_mut_try(
         iterable, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match iterable_typed.ty {
         ResArray(elem) => elem
@@ -8049,16 +8391,16 @@ fn check_expr_mut(
       let loop_ctx = { label, is_loop: true, }
       let body_loops = loops.copy()
       body_loops.push(loop_ctx)
-      let body_typed = check_expr_mut(
+      let body_typed = check_expr_mut_try(
         body, loop_env, mut_env, body_loops, sigs, ret_ty, generic, records, seen,
-        effects, resume_ty, ctx, expected,
+        effects, resume_ty, ctx, expected, in_try,
       )
       let else_typed = match else_opt {
         Some(else_expr) =>
           Some(
-            check_expr_mut(
+            check_expr_mut_try(
               else_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-              effects, resume_ty, ctx, expected,
+              effects, resume_ty, ctx, expected, in_try,
             ),
           )
         None => None
@@ -8094,9 +8436,9 @@ fn check_expr_mut(
       let value_typed = match value_opt {
         Some(value) =>
           Some(
-            check_expr_mut(
+            check_expr_mut_try(
               value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-              resume_ty, ctx, expected,
+              resume_ty, ctx, expected, in_try,
             ),
           )
         None => None
@@ -8125,9 +8467,9 @@ fn check_expr_mut(
       let block_ctx = { label: Some(label), is_loop: false, }
       let body_loops = loops.copy()
       body_loops.push(block_ctx)
-      let body_typed = check_expr_mut(
+      let body_typed = check_expr_mut_try(
         body, env, mut_env, body_loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       // The block's type is the unified type of the body fall-through
       // value and every `break label~` value (valueless breaks count
@@ -8165,9 +8507,9 @@ fn check_expr_mut(
       body_env.set(name, binding_ty)
       let body_mut = mut_env.copy()
       body_mut.set(name, binding_ty)
-      let body_typed = check_expr_mut(
+      let body_typed = check_expr_mut_try(
         body, body_env, body_mut, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       mk(TELetMut(name, rhs_typed, body_typed), body_typed.ty)
     }
@@ -8185,9 +8527,9 @@ fn check_expr_mut(
       }
       match aug_op {
         None => {
-          let rhs_typed = check_expr_mut(
+          let rhs_typed = check_expr_mut_try(
             rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           expect_strict(rhs_typed.ty, target_ty, "assigned value to '\{name}'")
           mk(TEAssign(name, rhs_typed, None), ResUnit)
@@ -8201,9 +8543,9 @@ fn check_expr_mut(
                   "augmented assignment '\{op}=' requires an integer or floating-point variable in the subset, got '\{name}' of type \{ty_name(target_ty)}",
                 )
               }
-              let rhs_typed = check_expr_mut(
+              let rhs_typed = check_expr_mut_try(
                 rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-                resume_ty, ctx, expected,
+                resume_ty, ctx, expected, in_try,
               )
               if is_float_ty(target_res) {
                 require_same_float(target_res, rhs_typed.ty, op)
@@ -8220,7 +8562,7 @@ fn check_expr_mut(
                 )
               }
               // Shift amounts are always `Int`.
-              let rhs_typed = check_expr_mut(
+              let rhs_typed = check_expr_mut_try(
                 rhs,
                 env,
                 mut_env,
@@ -8234,6 +8576,7 @@ fn check_expr_mut(
                 resume_ty,
                 ctx,
                 None,
+                in_try,
               )
               require_shift_amount(rhs_typed.ty, op)
               mk(TEAssign(name, rhs_typed, Some(op)), ResUnit)
@@ -8270,9 +8613,9 @@ fn check_expr_mut(
                   "struct '\{type_name}' has no field '\{field_name}'",
                 )
             }
-            let typed = check_expr_mut(
+            let typed = check_expr_mut_try(
               field_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-              effects, resume_ty, ctx, expected,
+              effects, resume_ty, ctx, expected, in_try,
             )
             match typed.ty {
               ResNever =>
@@ -8361,9 +8704,9 @@ fn check_expr_mut(
                   "struct '\{type_name}' has no field '\{field_name}'",
                 )
             }
-            let typed = check_expr_mut(
+            let typed = check_expr_mut_try(
               field_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-              effects, resume_ty, ctx, expected,
+              effects, resume_ty, ctx, expected, in_try,
             )
             expect_strict(
               typed.ty,
@@ -8383,9 +8726,9 @@ fn check_expr_mut(
         }
       }
     SField(receiver, field_name) => {
-      let receiver_typed = check_expr_mut(
+      let receiver_typed = check_expr_mut_try(
         receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let type_name = match receiver_typed.ty {
         ResStruct(name) => name
@@ -8460,18 +8803,18 @@ fn check_expr_mut(
       }
       match aug_op {
         None => {
-          let value_typed = check_expr_mut(
+          let value_typed = check_expr_mut_try(
             value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           expect_strict(
             value_typed.ty,
             resolve_decl_ty(field_decl.ty, ctx),
             "field '\{field_name}' of struct '\{type_name}'",
           )
-          let receiver_typed = check_expr_mut(
+          let receiver_typed = check_expr_mut_try(
             receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-            effects, resume_ty, ctx, expected,
+            effects, resume_ty, ctx, expected, in_try,
           )
           mk(TEFieldSet(receiver_typed, field_name, value_typed, None), ResUnit)
         }
@@ -8484,14 +8827,14 @@ fn check_expr_mut(
                   "augmented field assignment '\{op}=' requires an integer field in the subset, got field '\{field_name}' of type \{ty_name(field_decl.ty)}",
                 )
               }
-              let value_typed = check_expr_mut(
+              let value_typed = check_expr_mut_try(
                 value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected,
+                effects, resume_ty, ctx, expected, in_try,
               )
               require_same_integer(field_res, value_typed.ty, op)
-              let receiver_typed = check_expr_mut(
+              let receiver_typed = check_expr_mut_try(
                 receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected,
+                effects, resume_ty, ctx, expected, in_try,
               )
               mk(
                 TEFieldSet(receiver_typed, field_name, value_typed, Some(op)),
@@ -8506,7 +8849,7 @@ fn check_expr_mut(
                 )
               }
               // Shift amounts are always `Int`.
-              let value_typed = check_expr_mut(
+              let value_typed = check_expr_mut_try(
                 value,
                 env,
                 mut_env,
@@ -8520,11 +8863,12 @@ fn check_expr_mut(
                 resume_ty,
                 ctx,
                 None,
+                in_try,
               )
               require_shift_amount(value_typed.ty, op)
-              let receiver_typed = check_expr_mut(
+              let receiver_typed = check_expr_mut_try(
                 receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected,
+                effects, resume_ty, ctx, expected, in_try,
               )
               mk(
                 TEFieldSet(receiver_typed, field_name, value_typed, Some(op)),
@@ -8610,9 +8954,9 @@ fn check_expr_mut(
                 }
               _ => None
             }
-            let typed = check_expr_mut(
+            let typed = check_expr_mut_try(
               arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-              resume_ty, ctx, arg_expected,
+              resume_ty, ctx, arg_expected, in_try,
             )
             match typed.ty {
               ResNever =>
@@ -8713,9 +9057,9 @@ fn check_expr_mut(
           let typed_args : Array[TypedExpr] = []
           let mut index = 0
           for arg in arguments {
-            let typed = check_expr_mut(
+            let typed = check_expr_mut_try(
               arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-              resume_ty, ctx, expected,
+              resume_ty, ctx, expected, in_try,
             )
             expect_strict(
               typed.ty,
@@ -8730,9 +9074,9 @@ fn check_expr_mut(
       }
     }
     SMethodCall(receiver, method, arguments) => {
-      let receiver_typed = check_expr_mut(
+      let receiver_typed = check_expr_mut_try(
         receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, in_try,
       )
       let type_name = match receiver_typed.ty {
         ResStruct(name) => name
@@ -8754,7 +9098,7 @@ fn check_expr_mut(
               Some(field_decl) =>
                 match resolve_decl_ty(field_decl.ty, ctx) {
                   TyFn(_, _) =>
-                    return check_expr_mut(
+                    return check_expr_mut_try(
                       SCallExpr(SField(receiver, method), arguments),
                       env,
                       mut_env,
@@ -8768,6 +9112,7 @@ fn check_expr_mut(
                       resume_ty,
                       ctx,
                       expected,
+                      in_try,
                     )
                   _ => ()
                 }
@@ -8792,9 +9137,9 @@ fn check_expr_mut(
         let typed_args : Array[TypedExpr] = []
         let mut index = 0
         for arg in arguments {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           expect_strict(
             typed.ty,
@@ -8844,9 +9189,9 @@ fn check_expr_mut(
         let typed_args : Array[TypedExpr] = []
         let mut index = 0
         for arg in arguments {
-          let typed = check_expr_mut(
+          let typed = check_expr_mut_try(
             arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected,
+            resume_ty, ctx, expected, in_try,
           )
           match typed.ty {
             ResNever =>
@@ -8872,6 +9217,7 @@ fn check_expr_mut(
             constraints: impl_decl.constraints,
             params: [],
             ret: TyUnit,
+            err_ty: None,
           },
           bindings,
           method,
@@ -9094,6 +9440,17 @@ fn collect_free_vars(
       collect_free_vars(body, bound, out)
       for clause in clauses {
         collect_free_vars(clause.body, bound, out)
+      }
+    }
+    SUserRaise(value) => collect_free_vars(value, bound, out)
+    STry(body, cases) => {
+      collect_free_vars(body, bound, out)
+      for case_ in cases {
+        match case_.guard_ {
+          Some(g) => collect_free_vars(g, bound, out)
+          None => ()
+        }
+        collect_free_vars(case_.body, bound, out)
       }
     }
     SResume(value_opt) =>
@@ -9459,6 +9816,17 @@ fn collect_free_vars(
         collect_free_vars(clause.body, bound, out)
       }
     }
+    SUserRaise(value) => collect_free_vars(value, bound, out)
+    STry(body, cases) => {
+      collect_free_vars(body, bound, out)
+      for case_ in cases {
+        match case_.guard_ {
+          Some(g) => collect_free_vars(g, bound, out)
+          None => ()
+        }
+        collect_free_vars(case_.body, bound, out)
+      }
+    }
     SResume(value_opt) =>
       match value_opt {
         Some(value) => collect_free_vars(value, bound, out)
@@ -9484,6 +9852,10 @@ fn instantiate_func(func : SubFunc, values : Array[Ty]) -> SubFunc {
     constraints: [],
     params,
     ret: subst_ty(func.ret, func.type_params, values),
+    err_ty: match func.err_ty {
+      Some(ty) => Some(subst_ty(ty, func.type_params, values))
+      None => None
+    },
     body: func.body,
   }
 }
@@ -9907,7 +10279,12 @@ fn check_one_func(
   // The return type is threaded as `expected` so a bare plain
   // integer literal in an `Int16`/`UInt16` return position truncates
   // (mirroring `Int16::from_int`); other expression forms ignore it.
-  let body = check_expr_mut(
+  // A function declared with an error type (`-> T raise`) may `raise`
+  // or call fallible functions anywhere in its own body: those
+  // propagate through the global raise channel to the nearest
+  // enclosing `try` at a call site (see lower.mbt), so the body is
+  // checked with `in_try = true`.
+  let body = check_expr_mut_try(
     func.body,
     env,
     Map([]),
@@ -9921,6 +10298,7 @@ fn check_one_func(
     None,
     ctx,
     Some(ty_to_res(ret)),
+    func.err_ty is Some(_),
   )
   expect_function_result(body.ty, ret, func.name)
   let resolved_params : Array[(String, Ty)] = []
@@ -9928,7 +10306,7 @@ fn check_one_func(
     let (param_name, param_ty) = pair
     resolved_params.push((param_name, resolve_decl_ty(param_ty, ctx)))
   }
-  { name: func.name, params: resolved_params, ret, body, }
+  { name: func.name, params: resolved_params, ret, err_ty: func.err_ty, body, }
 }
 
 ///|
@@ -10043,6 +10421,7 @@ fn check_impl_with_name(
     constraints: [],
     params,
     ret,
+    err_ty: None,
     body: impl_decl.body,
   }
   check_one_func(func, sigs, generic, records, seen, effects, ctx)
@@ -10092,6 +10471,25 @@ fn builtin_option_decl() -> SubEnum {
 }
 
 ///|
+/// Built-in `Failure` exception (core `exception Failure`): a
+/// single-variant enum whose one variant `Failure` carries a single
+/// `String` payload (core's `Failure` is a suberror with a message).
+/// It is registered in `generic_enums` under the name `Failure` so
+/// `raise Failure` / `raise Failure("...")` resolve through the
+/// ordinary enum path, and `TyNamed("Failure")` error types resolve
+/// to `TyEnum("Failure")`. The variant name `Failure` is reserved
+/// (user enums may not declare it). `Failure` values are only ever
+/// constructed as the payload of `SUserRaise` and matched in
+/// `STry` catch handlers, which special-case the `String` payload.
+fn builtin_failure_decl() -> SubEnum {
+  {
+    name: "Failure",
+    type_params: [],
+    variants: [{ name: "Failure", args: [TyString], }],
+  }
+}
+
+///|
 fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
   let effects : Map[String, SubEffect] = Map([])
   for effect in program.effects {
@@ -10129,9 +10527,15 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
   // before user declarations so a user `Option` / `Some` / `None`
   // collides with it in the duplicate checks below.
   generic_enums.set("Option", builtin_option_decl())
+  // Built-in `Failure` exception (see `builtin_failure_decl`):
+  // a concrete enum so `raise Failure` / `raise Failure("...")`
+  // and `raise Failure` signatures resolve; user `Failure` /
+  // `Failure` variant declarations collide as duplicates.
+  enums.set("Failure", builtin_failure_decl())
   let variant_owners : Map[String, String] = Map([])
   variant_owners.set("Some", "Option")
   variant_owners.set("None", "Option")
+  variant_owners.set("Failure", "Failure")
   for decl in program.enums {
     if enums.contains(decl.name) ||
       generic_enums.contains(decl.name) ||
@@ -10436,6 +10840,15 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
         generic_structs,
         generic_enums,
       ),
+      err_ty: match func.err_ty {
+        Some(ty) =>
+          Some(
+            resolve_named_ty_with_generic(
+              ty, structs, enums, generic_structs, generic_enums,
+            ),
+          )
+        None => None
+      },
     })
     if func.type_params.length() == 0 {
       plain.push(func)
@@ -10479,6 +10892,7 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
       constraints: [],
       params: instance.params,
       ret: instance.ret,
+      err_ty: instance.err_ty,
       body: instance.body,
     }
     // Register the instance signature so nested calls to the same
@@ -10493,6 +10907,7 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
       constraints: [],
       params: instance_param_tys,
       ret: renamed.ret,
+      err_ty: renamed.err_ty,
     })
     typed_funcs.push(
       check_one_func(renamed, sigs, generic, records, seen, effects, ctx),
@@ -10919,6 +11334,17 @@ fn collect_container_types(
             walk(clause)
           }
         }
+        TETry(body, cases) => {
+          walk(body)
+          for case_ in cases {
+            match case_.guard_ {
+              Some(g) => walk(g)
+              None => ()
+            }
+            walk(case_.body)
+          }
+        }
+        TERaise(value) => walk(value)
         TEResume(value_opt) =>
           match value_opt {
             Some(value) => walk(value)
@@ -11483,6 +11909,17 @@ fn collect_tuple_types(
             walk(clause)
           }
         }
+        TETry(body, cases) => {
+          walk(body)
+          for case_ in cases {
+            match case_.guard_ {
+              Some(g) => walk(g)
+              None => ()
+            }
+            walk(case_.body)
+          }
+        }
+        TERaise(value) => walk(value)
         TEResume(value_opt) =>
           match value_opt {
             Some(value) => walk(value)

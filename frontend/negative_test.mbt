@@ -46,19 +46,16 @@ test "errors: unsupported function declarations and modifiers" {
     "async fn f(x : Int) -> Int { x }", "async functions are not supported in the subset",
   )
   expect_failure(
-    "fn f(x : Int) -> Int noraise { x }", "noraise is not supported in the subset",
-  )
-  expect_failure(
     "fn f(x : Int) -> Int nocancel { x }", "nocancel functions are not supported in the subset",
   )
+  // `noraise` is accepted as a no-error declaration and bare `raise`
+  // declares `Failure` (see raise_try_test.mbt); only non-`Failure`
+  // error types and the `'?'` suffix are rejected.
   expect_failure(
-    "fn f() -> Int raise E { 1 }", "error types are not supported in the subset",
+    "fn f() -> Int raise E { 1 }", "only the 'Failure' error type is supported",
   )
   expect_failure(
-    "fn f() -> Int raise { 1 }", "error types are not supported in the subset",
-  )
-  expect_failure(
-    "fn f() -> Int raise E? { 1 }", "error types are not supported in the subset",
+    "fn f() -> Int raise E? { 1 }", "only the 'Failure' error type is supported",
   )
   // Generic functions and trait constraints are supported (see
   // traits_test.mbt); a constraint naming an undeclared trait is
@@ -220,13 +217,13 @@ test "errors: unsupported expression constructs" {
   expect_failure(
     record_source, "anonymous record literals are not supported in the subset",
   )
-  // `raise Failure("x")` is an effect-operation call; `Failure` is
-  // not a declared effect in this source, so it is rejected.
+  // `raise Failure("x")` outside a `try` / `raise`-declared function
+  // is rejected (see raise_try_test.mbt for the supported forms).
   expect_failure(
-    "fn f() -> Int { raise Failure(\"x\") }", "'raise' requires an effect operation call",
+    "fn f() -> Int { raise Failure(\"x\") }", "'raise' requires an enclosing 'try' block",
   )
   expect_failure(
-    "fn f() -> Int { try g() catch { _ => 0 } }", "try/catch is not supported in the subset",
+    "fn f() -> Int { try g() catch { _ => 0 } }", "unknown function 'g'",
   )
   expect_failure(
     "fn f(x : Int) -> Int { x |> y => { y } }", "pipeline operators are not supported in the subset",
