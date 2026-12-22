@@ -1202,5 +1202,156 @@ pub fn acceptance_source() -> String {
     #|fn option_array_none() -> Int {
     #|  option_array_first([None, Some(4)])
     #|}
+    #|
+    #|fn array_get_first(xs : Array[Int]) -> Int {
+    #|  match xs.get(0) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn array_get_last(xs : Array[Int]) -> Int {
+    #|  match xs.get(xs.length() - 1) {
+    #|    Some(v) => v
+    #|    None => -2
+    #|  }
+    #|}
+    #|
+    #|fn array_get_oob() -> Int { array_get_first([7, 8]) }
+    #|
+    #|fn array_get_negative() -> Int {
+    #|  let mut xs : Array[Int] = []
+    #|  array_get_last(xs)
+    #|}
+    #|
+    #|fn array_get_string_len() -> Int {
+    #|  match ["a", "bb", "ccc"].get(2) {
+    #|    Some(s) => s.length()
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn array_get_string_oob() -> Int {
+    #|  match ["a"].get(1) {
+    #|    Some(s) => s.length()
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn array_get_bool() -> Int {
+    #|  match [true, false].get(1) {
+    #|    Some(b) => if b { 1 } else { 0 }
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn array_set_int() -> Int {
+    #|  let mut xs = [1, 2, 3]
+    #|  xs.set(1, 20)
+    #|  xs[1]
+    #|}
+    #|
+    #|fn array_set_string() -> Int {
+    #|  let mut xs = ["a", "bb"]
+    #|  xs.set(0, "ccc")
+    #|  xs[0].length()
+    #|}
+    #|
+    #|fn array_set_bool() -> Int {
+    #|  let mut xs = [true]
+    #|  xs.set(0, false)
+    #|  if xs[0] { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_set_preserves() -> Int {
+    #|  let mut xs = [1, 2, 3]
+    #|  xs.set(1, 20)
+    #|  xs[0] + xs[2]
+    #|}
+    #|
+    #|fn array_contains_int() -> Int {
+    #|  if [1, 2, 3].contains(2) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_contains_int_missing() -> Int {
+    #|  if [1, 2, 3].contains(9) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_contains_empty() -> Int {
+    #|  let mut xs : Array[Int] = []
+    #|  if xs.contains(1) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_contains_string() -> Int {
+    #|  if ["aa", "bb"].contains("bb") { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_contains_string_missing() -> Int {
+    #|  if ["aa", "bb"].contains("cc") { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_contains_bool() -> Int {
+    #|  if [true].contains(false) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_slice_middle() -> Int {
+    #|  [1, 2, 3, 4, 5].slice(1, 4)[0] + [1, 2, 3, 4, 5].slice(1, 4)[2]
+    #|}
+    #|
+    #|fn array_slice_to_end() -> Int {
+    #|  [1, 2, 3].slice(1).length()
+    #|}
+    #|
+    #|fn array_slice_empty() -> Int {
+    #|  [1, 2, 3].slice(2, 2).length()
+    #|}
+    #|
+    #|fn array_slice_first() -> Int {
+    #|  [1, 2, 3].slice(0, 1)[0]
+    #|}
+    #|
+    #|fn array_slice_string() -> Int {
+    #|  ["a", "bb", "ccc"].slice(1, 3)[1].length()
+    #|}
+    #|
+    #|fn string_contains_sub() -> Int {
+    #|  if "hello world".contains("world") { 1 } else { 0 }
+    #|}
+    #|
+    #|fn string_contains_missing() -> Int {
+    #|  if "hello".contains("z") { 1 } else { 0 }
+    #|}
+    #|
+    #|fn string_contains_empty_needle() -> Int {
+    #|  if "hello".contains("") { 1 } else { 0 }
+    #|}
+    #|
+    #|fn string_contains_longer_needle() -> Int {
+    #|  if "hi".contains("hello") { 1 } else { 0 }
+    #|}
+    #|
+    #|fn string_contains_empty() -> Int {
+    #|  if "".contains("") { 1 } else { 0 }
+    #|}
+    #|
+    #|fn string_substring_middle() -> Int {
+    #|  "hello world".substring(6, 11).length()
+    #|}
+    #|
+    #|fn string_substring_to_end() -> Int {
+    #|  "hello".substring(1).length()
+    #|}
+    #|
+    #|fn string_substring_empty() -> Int {
+    #|  "hello".substring(3, 3).length()
+    #|}
+    #|
+    #|fn string_substring_first() -> Int {
+    #|  "hello".substring(0, 1).length()
+    #|}
+    #|
+    #|fn string_substring_full() -> Int {
+    #|  "hello".substring(0, 5).length()
+    #|}
   source
 }

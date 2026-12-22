@@ -2327,6 +2327,17 @@ fn Lowerer::lower_expr(
       // decref's it after parsing.
       Some(self.call_runtime("mb_parse_int", [ptr]))
     }
+    TEGet(target, index) => self.lower_get(target, index, env, mut_env, loops)
+    TESet(name, index, value) =>
+      self.lower_set(name, index, value, env, mut_env, loops)
+    TEContains(target, value) =>
+      self.lower_array_contains(target, value, env, mut_env, loops)
+    TESlice(target, start, end_opt) =>
+      self.lower_slice(target, start, end_opt, env, mut_env, loops)
+    TEStringContains(target, sub) =>
+      self.lower_string_contains(target, sub, env, mut_env, loops)
+    TESubstring(target, start, end_opt) =>
+      self.lower_substring(target, start, end_opt, env, mut_env, loops)
     TEForEachArray(name, iterable, body, label) => {
       // `for x in xs`: index `i` walks 0..length-1 against a cached
       // length read once up front (bounds are fixed at loop entry).
@@ -3846,6 +3857,16 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     ("mb_array_append_int", ptr_as_type, [ptr_as_type, ptr_as_type]),
     ("mb_array_append_bool", ptr_as_type, [ptr_as_type, ptr_as_type]),
     ("mb_array_append_ref", ptr_as_type, [ptr_as_type, ptr_as_type]),
+    (
+      "mb_string_range_equal",
+      (i1_ty : &@IR.Type),
+      [ptr_as_type, i32_as_type, ptr_as_type, i32_as_type, i32_as_type],
+    ),
+    (
+      "mb_string_substring",
+      ptr_as_type,
+      [ptr_as_type, i32_as_type, i32_as_type],
+    ),
     ("mb_struct_make_raw", ptr_as_type, [i32_as_type, i32_as_type]),
     ("mb_enum_make_raw", ptr_as_type, [i32_as_type, i32_as_type, i32_as_type]),
   ]
@@ -4072,6 +4093,631 @@ fn Lowerer::lower_handle(
 /// reference and of the value's owned reference) and returns a fresh
 /// owned reference, which is stored back into the alloca; the binding
 /// still owns exactly one reference, so the scope drop stays correct.
+/// Lower `xs.get(i)`: `Some(elem)` when `0 <= i < length`, else
+/// `None`. The check is a signed range test, so negative indices and
+/// indices past the end yield `None` (never a trap); a `Some`
+/// payload takes a fresh owned reference (incref, like an index
+/// read). The `Option[T]` instance is materialized by typecheck;
+/// its layout id is looked up here.
+fn Lowerer::lower_get(
+  self : Lowerer,
+  target : TypedExpr,
+  index : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResArray(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.get()' target is not an Array",
+      )
+  }
+  let array_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.get()' target",
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(array_ptr),
+  )
+  let index_value = self.lower_as_value(
+    index, env, mut_env, loops, "'.get()' index",
+  )
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    index_value,
+    length_value,
+  )
+  let in_range = self.builder.createAnd(
+    self.builder.createICmpSGE(
+      cmp_lhs,
+      self.sign_extend_i32((self.ctx.getConstInt32(0) : &@IR.Value)),
+    ),
+    self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
+  )
+  let func = self.builder.getInsertFunction()
+  let some_bb = self.add_block(func, "get_some")
+  let none_bb = self.add_block(func, "get_none")
+  let merge_bb = self.add_block(func, "get_merge")
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, some_bb, none_bb)
+  }
+  self.builder.setInsertPoint(some_bb)
+  let elem_ptr = self.element_ptr(
+    array_ptr,
+    self.elem_type(elem_ty),
+    index_value,
+  )
+  let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
+  self.incref(elem_ty, element)
+  let some_payload = self.variant_payload_type([res_to_ty(elem_ty)])
+  let some_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
+    (
+      self.ctx.getConstInt32(self.layout_id_of(expr_option_instance(elem_ty))) :
+      &@IR.Value),
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((some_payload : &@IR.Type)),
+    ),
+  ])
+  let _ = self.builder.createStore(
+    element,
+    self.struct_field_ptr(some_ptr, some_payload, 0),
+  )
+  let some_end = self.builder.getInsertBlock()
+  if some_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(none_bb)
+  let none_payload = self.variant_payload_type([])
+  let none_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
+    (
+      self.ctx.getConstInt32(self.layout_id_of(expr_option_instance(elem_ty))) :
+      &@IR.Value),
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((none_payload : &@IR.Type)),
+    ),
+  ])
+  let none_end = self.builder.getInsertBlock()
+  if none_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createPHI(
+    self.ptr_ty,
+    name=self.fresh_name("get_result"),
+  )
+  let _ = result.addIncoming(some_ptr, some_end)
+  let _ = result.addIncoming(none_ptr, none_end)
+  self.drop_value(target.ty, array_ptr)
+  Some((result : &@IR.Value))
+}
+
+///|
+/// `Option[T]` instance name for element type `elem`, mirroring the
+/// name typecheck materialized for `TEGet` results.
+fn expr_option_instance(elem : ResTy) -> String raise FrontendError {
+  "Option__" + encode_ty_key(res_to_ty(elem))
+}
+
+///|
+/// Lower `xs.set(i, v)` for a `let mut` array `xs`. The write is
+/// in place through the slot's current array (no reallocation):
+/// an out-of-bounds index traps via `mb_abort`, matching core's
+/// `guard!` (the frontend has no raise/effects channel for it).
+/// Reference elements transfer the value's fresh owned reference
+/// and the old element is released after the store.
+fn Lowerer::lower_set(
+  self : Lowerer,
+  name : String,
+  index : TypedExpr,
+  value : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let slot = match mut_env.get(name) {
+    Some(slot) => slot
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.set()' on unbound mutable '\{name}'",
+      )
+  }
+  let elem_ty = value.ty
+  let current = self.builder.createLoad(self.ptr_ty, slot)
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(current),
+  )
+  let index_value = self.lower_as_value(
+    index, env, mut_env, loops, "'.set()' index",
+  )
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    index_value,
+    length_value,
+  )
+  let in_range = self.builder.createAnd(
+    self.builder.createICmpSGE(
+      cmp_lhs,
+      self.sign_extend_i32((self.ctx.getConstInt32(0) : &@IR.Value)),
+    ),
+    self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
+  )
+  let func = self.builder.getInsertFunction()
+  let ok_bb = self.add_block(func, "set_ok")
+  let trap_bb = self.add_block(func, "set_trap")
+  let merge_bb = self.add_block(func, "set_merge")
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, ok_bb, trap_bb)
+  }
+  self.builder.setInsertPoint(trap_bb)
+  let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
+  let _ = self.builder.createRet(self.ctx.getConstInt32(0))
+  self.builder.setInsertPoint(ok_bb)
+  let elem_ptr = self.element_ptr(current, self.elem_type(elem_ty), index_value)
+  let value_value = self.lower_as_value(
+    value, env, mut_env, loops, "'.set()' value",
+  )
+  let old_value : &@IR.Value? = if is_ref_elem(elem_ty) {
+    Some(self.builder.createLoad(self.elem_type(elem_ty), elem_ptr))
+  } else {
+    None
+  }
+  let _ = self.builder.createStore(value_value, elem_ptr)
+  match old_value {
+    Some(old) => self.drop_value(elem_ty, old)
+    None => ()
+  }
+  let ok_end = self.builder.getInsertBlock()
+  if ok_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  None
+}
+
+///|
+/// Lower `xs.contains(v)`: linear scan, comparing each element with
+/// `==` (Int/Bool scalars directly; Strings through
+/// `mb_string_range_equal`, the runtime's code-unit range compare).
+/// The needle's fresh owned reference is held for the whole scan and
+/// released at the end.
+fn Lowerer::lower_array_contains(
+  self : Lowerer,
+  target : TypedExpr,
+  value : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResArray(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.contains()' target is not an Array",
+      )
+  }
+  let array_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.contains()' target",
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(array_ptr),
+  )
+  let needle = self.lower_as_value(
+    value, env, mut_env, loops, "'.contains()' value",
+  )
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("contains_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "contains_cond")
+  let body_bb = self.add_block(func, "contains_body")
+  let found_bb = self.add_block(func, "contains_found")
+  let step_bb = self.add_block(func, "contains_step")
+  let miss_bb = self.add_block(func, "contains_miss")
+  let merge_bb = self.add_block(func, "contains_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    current,
+    length_value,
+  )
+  let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, miss_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let elem_ptr = self.element_ptr(
+    array_ptr,
+    self.elem_type(elem_ty),
+    index_value,
+  )
+  let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
+  let is_match = match elem_ty {
+    ResInt => {
+      let (lhs, rhs) = self.comparison_operands(ResInt, element, needle)
+      self.builder.createICmpEQ(lhs, rhs)
+    }
+    ResBool => self.builder.createICmpEQ(element, needle)
+    ResString => {
+      // Fresh owned references for both operands; the range-equal
+      // runtime takes ownership of both and decrefs them after
+      // reading, so the scan's `needle` survives for the next round.
+      self.incref(ResString, element)
+      self.incref(ResString, needle)
+      self.call_runtime("mb_string_range_equal", [
+        element,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        needle,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        self.builder.createLoad(self.i32_ty, self.header_meta_ptr(needle)),
+      ])
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.contains()' element type \{res_name(elem_ty)}",
+      )
+  }
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(is_match, found_bb, step_bb)
+  }
+  self.builder.setInsertPoint(found_bb)
+  let found_end = self.builder.getInsertBlock()
+  if found_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let incremented = self.builder.createAdd(
+    next_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(incremented, index_ptr)
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(miss_bb)
+  let miss_end = self.builder.getInsertBlock()
+  if miss_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createPHI(
+    self.i1_ty,
+    name=self.fresh_name("contains_result"),
+  )
+  let _ = result.addIncoming((self.ctx.getConstTrue() : &@IR.Value), found_end)
+  let _ = result.addIncoming((self.ctx.getConstFalse() : &@IR.Value), miss_end)
+  self.drop_value(value.ty, needle)
+  self.drop_value(target.ty, array_ptr)
+  Some((result : &@IR.Value))
+}
+
+///|
+/// Lower `xs.slice(start, end?)`: allocate a fresh `Array[T]` holding
+/// copies of `xs[start..end]` (elements transferred, not shared —
+/// the subset has no `ArrayView`). `end` defaults to the length.
+/// `start < 0`, `start > end`, or `end > length` traps via
+/// `mb_abort`, matching core's `exact_view` `guard`.
+fn Lowerer::lower_slice(
+  self : Lowerer,
+  target : TypedExpr,
+  start : TypedExpr,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResArray(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.slice()' target is not an Array",
+      )
+  }
+  let array_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.slice()' target",
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(array_ptr),
+  )
+  let start_value = self.lower_as_value(
+    start, env, mut_env, loops, "'.slice()' start",
+  )
+  let end_value = match end_opt {
+    Some(end_expr) =>
+      self.lower_as_value(end_expr, env, mut_env, loops, "'.slice()' end")
+    None => length_value
+  }
+  let count = self.builder.createSub(end_value, start_value)
+  let (start_lhs, start_rhs) = self.comparison_operands(
+    ResInt,
+    start_value,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+  )
+  let start_ok = self.builder.createICmpSGE(start_lhs, start_rhs)
+  let (end_lhs, end_rhs) = self.comparison_operands(
+    ResInt,
+    end_value,
+    length_value,
+  )
+  let end_ok = self.builder.createICmpSLE(end_lhs, end_rhs)
+  let range_ok = self.builder.createAnd(
+    start_ok,
+    self.builder.createAnd(
+      self.builder.createICmpSLE(start_lhs, end_lhs),
+      end_ok,
+    ),
+  )
+  let func = self.builder.getInsertFunction()
+  let ok_bb = self.add_block(func, "slice_ok")
+  let trap_bb = self.add_block(func, "slice_trap")
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(range_ok, ok_bb, trap_bb)
+  }
+  self.builder.setInsertPoint(trap_bb)
+  let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
+  let _ = self.builder.createRet(self.ctx.getConstInt32(0))
+  self.builder.setInsertPoint(ok_bb)
+  let result_ptr = if is_ref_elem(elem_ty) {
+    self.call_runtime_ptr("mb_ref_array_make_raw", [count])
+  } else {
+    self.call_runtime_ptr("mb_array_make_raw", [count])
+  }
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("slice_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "slice_cond")
+  let body_bb = self.add_block(func, "slice_body")
+  let step_bb = self.add_block(func, "slice_step")
+  let merge_bb = self.add_block(func, "slice_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, count)
+  let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let src_index = self.builder.createAdd(index_value, start_value)
+  let src_elem_ptr = self.element_ptr(
+    array_ptr,
+    self.elem_type(elem_ty),
+    src_index,
+  )
+  let element = self.builder.createLoad(self.elem_type(elem_ty), src_elem_ptr)
+  // The copy takes a fresh owned reference (reference elements).
+  self.incref(elem_ty, element)
+  let dst_elem_ptr = self.element_ptr(
+    result_ptr,
+    self.elem_type(elem_ty),
+    index_value,
+  )
+  let _ = self.builder.createStore(element, dst_elem_ptr)
+  let body_end = self.builder.getInsertBlock()
+  if body_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let incremented = self.builder.createAdd(
+    next_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(incremented, index_ptr)
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(target.ty, array_ptr)
+  Some(result_ptr)
+}
+
+///|
+/// Lower `s.contains(sub)`: a naive O(n·m) code-unit scan via the
+/// runtime's `mb_string_range_equal`. An empty needle matches at
+/// position 0 (core `StringView::contains` returns `true` for an
+/// empty needle); a needle longer than the haystack never matches.
+fn Lowerer::lower_string_contains(
+  self : Lowerer,
+  target : TypedExpr,
+  sub : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let haystack = self.lower_as_value(
+    target, env, mut_env, loops, "'.contains()' target",
+  )
+  let needle = self.lower_as_value(
+    sub, env, mut_env, loops, "'.contains()' argument",
+  )
+  let haystack_len = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(haystack),
+  )
+  let needle_len = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(needle),
+  )
+  let last_start = self.builder.createSub(haystack_len, needle_len)
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("scontains_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "scontains_cond")
+  let body_bb = self.add_block(func, "scontains_body")
+  let found_bb = self.add_block(func, "scontains_found")
+  let step_bb = self.add_block(func, "scontains_step")
+  let miss_bb = self.add_block(func, "scontains_miss")
+  let merge_bb = self.add_block(func, "scontains_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, last_start)
+  // `last_start < 0` (needle longer than haystack) skips straight to
+  // the miss; the empty-needle case (needle_len == 0) matches at 0
+  // via the range-equal call with length 0.
+  let in_range = self.builder.createICmpSLE(cmp_lhs, cmp_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, miss_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let pos = self.builder.createLoad(self.i32_ty, index_ptr)
+  // The range-equal runtime takes ownership of both operands and
+  // decref's them after reading, so hand it fresh owned references.
+  self.incref(ResString, haystack)
+  self.incref(ResString, needle)
+  let is_match = self.call_runtime("mb_string_range_equal", [
+    haystack,
+    pos,
+    needle,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    needle_len,
+  ])
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(is_match, found_bb, step_bb)
+  }
+  self.builder.setInsertPoint(found_bb)
+  let found_end = self.builder.getInsertBlock()
+  if found_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let incremented = self.builder.createAdd(
+    next_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(incremented, index_ptr)
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(miss_bb)
+  let miss_end = self.builder.getInsertBlock()
+  if miss_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createPHI(
+    self.i1_ty,
+    name=self.fresh_name("scontains_result"),
+  )
+  let _ = result.addIncoming((self.ctx.getConstTrue() : &@IR.Value), found_end)
+  let _ = result.addIncoming((self.ctx.getConstFalse() : &@IR.Value), miss_end)
+  self.drop_value(sub.ty, needle)
+  self.drop_value(target.ty, haystack)
+  Some((result : &@IR.Value))
+}
+
+///|
+/// Lower `s.substring(start, end?)`: copy `s[start..end]` code units
+/// into a fresh String (`end` defaults to the length). Out-of-bounds
+/// indices trap via `mb_abort`, matching core's `guard!`. Offsets
+/// count UTF-16 code units (the runtime's `meta`), exactly like
+/// `String::length`.
+fn Lowerer::lower_substring(
+  self : Lowerer,
+  target : TypedExpr,
+  start : TypedExpr,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let source = self.lower_as_value(
+    target, env, mut_env, loops, "'.substring()' target",
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(source),
+  )
+  let start_value = self.lower_as_value(
+    start, env, mut_env, loops, "'.substring()' start",
+  )
+  let end_value = match end_opt {
+    Some(end_expr) =>
+      self.lower_as_value(end_expr, env, mut_env, loops, "'.substring()' end")
+    None => length_value
+  }
+  let count = self.builder.createSub(end_value, start_value)
+  let (start_lhs, start_rhs) = self.comparison_operands(
+    ResInt,
+    start_value,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+  )
+  let start_ok = self.builder.createICmpSGE(start_lhs, start_rhs)
+  let (end_lhs, end_rhs) = self.comparison_operands(
+    ResInt,
+    end_value,
+    length_value,
+  )
+  let range_ok = self.builder.createAnd(
+    start_ok,
+    self.builder.createAnd(
+      self.builder.createICmpSLE(start_lhs, end_lhs),
+      self.builder.createICmpSLE(end_lhs, end_rhs),
+    ),
+  )
+  let func = self.builder.getInsertFunction()
+  let ok_bb = self.add_block(func, "substring_ok")
+  let trap_bb = self.add_block(func, "substring_trap")
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(range_ok, ok_bb, trap_bb)
+  }
+  self.builder.setInsertPoint(trap_bb)
+  let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
+  let _ = self.builder.createRet(self.ctx.getConstInt32(0))
+  self.builder.setInsertPoint(ok_bb)
+  let result = self.call_runtime_ptr("mb_string_substring", [
+    source, start_value, count,
+  ])
+  // The runtime takes ownership of `source` and returns a fresh
+  // owned String.
+  Some(result)
+}
+
+///|
 fn Lowerer::lower_push(
   self : Lowerer,
   name : String,

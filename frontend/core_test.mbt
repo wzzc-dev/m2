@@ -194,6 +194,208 @@ test "core calls reject unsupported receivers, arguments and shapes" {
 }
 
 ///|
+test "Array::get lowers to a bounds check producing Option[T]" {
+  let source =
+    #|fn get_first(xs : Array[Int]) -> Int {
+    #|  match xs.get(0) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|fn get_string_len(xs : Array[String]) -> Int {
+    #|  match xs.get(1) {
+    #|    Some(s) => s.length()
+    #|    None => 0
+    #|  }
+    #|}
+    #|fn get_first_int() -> Int { get_first([10, 20, 30]) }
+    #|fn get_oob() -> Int { get_first([1]) }
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @get_first(ptr %xs)")
+  assert_has(ir, "define void @mb_drop_Option__Int(ptr %p)")
+  assert_has(ir, "call ptr @mb_enum_make_raw(i32 0, i32 0, i32 4)")
+  assert_has(ir, "call ptr @mb_enum_make_raw(i32 0, i32 1, i32 1)")
+  assert_has(ir, "icmp slt")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "Array::set lowers to an in-place store with an mb_abort trap" {
+  let source =
+    #|fn set_int() -> Int {
+    #|  let mut xs = [1, 2, 3]
+    #|  xs.set(1, 20)
+    #|  xs[1]
+    #|}
+    #|fn set_string() -> Int {
+    #|  let mut xs = ["a", "bb"]
+    #|  xs.set(0, "ccc")
+    #|  xs[0].length()
+    #|}
+    #|fn set_bool() -> Int {
+    #|  let mut xs = [true]
+    #|  xs.set(0, false)
+    #|  if xs[0] { 1 } else { 0 }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call void @mb_abort()")
+  assert_has(ir, "icmp slt")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "Array::contains lowers to a scan loop" {
+  let source =
+    #|fn has_int() -> Int {
+    #|  if [1, 2, 3].contains(2) { 1 } else { 0 }
+    #|}
+    #|fn has_string() -> Int {
+    #|  if ["aa", "bb"].contains("bb") { 1 } else { 0 }
+    #|}
+    #|fn has_empty() -> Int {
+    #|  let mut xs : Array[Int] = []
+    #|  if xs.contains(1) { 1 } else { 0 }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "contains_cond_")
+  assert_has(ir, "contains_body_")
+  assert_has(ir, "contains_found_")
+  assert_has(ir, "contains_miss_")
+  assert_has(ir, "call i1 @mb_string_range_equal(ptr")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "Array::slice lowers to a fresh-array copy loop" {
+  let source =
+    #|fn slice_int() -> Int {
+    #|  [1, 2, 3, 4, 5].slice(1, 4)[0] + [1, 2, 3, 4, 5].slice(1, 4)[2]
+    #|}
+    #|fn slice_to_end() -> Int {
+    #|  [1, 2, 3].slice(1).length()
+    #|}
+    #|fn slice_empty() -> Int {
+    #|  [1, 2, 3].slice(2, 2).length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "slice_cond_")
+  assert_has(ir, "slice_body_")
+  assert_has(ir, "call ptr @mb_array_make_raw(i32")
+  assert_has(ir, "call void @mb_abort()")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "String::contains and String::substring lower to runtime helpers" {
+  let source =
+    #|fn has_sub() -> Int {
+    #|  if "hello world".contains("world") { 1 } else { 0 }
+    #|}
+    #|fn has_missing() -> Int {
+    #|  if "hello".contains("z") { 1 } else { 0 }
+    #|}
+    #|fn sub_len() -> Int {
+    #|  "hello world".substring(6, 11).length()
+    #|}
+    #|fn sub_to_end() -> Int {
+    #|  "hello".substring(1).length()
+    #|}
+    #|fn sub_empty() -> Int {
+    #|  "hello".substring(3, 3).length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "scontains_cond_")
+  assert_has(ir, "call i1 @mb_string_range_equal(ptr")
+  assert_has(ir, "call ptr @mb_string_substring(ptr")
+  assert_has(ir, "call void @mb_abort()")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "new core calls reject bad receivers, arguments and shapes" {
+  let bad_get_receiver =
+    #|fn bad_get_receiver() -> Int {
+    #|  let x = 42
+    #|  match x.get(0) {
+    #|    Some(v) => v
+    #|    None => 0
+    #|  }
+    #|}
+  expect_failure(bad_get_receiver, "'.get()' target: expected an Array type")
+  let bad_get_index =
+    #|fn bad_get_index() -> Int {
+    #|  match [1].get(true) {
+    #|    Some(v) => v
+    #|    None => 0
+    #|  }
+    #|}
+  expect_failure(bad_get_index, "'.get()' index")
+  let bad_set_receiver =
+    #|fn bad_set_receiver() -> Int {
+    #|  let xs = [1, 2]
+    #|  xs.set(0, 9)
+    #|  xs[0]
+    #|}
+  expect_failure(
+    bad_set_receiver, "'.set()' receiver 'xs' must be a 'let mut' variable",
+  )
+  let bad_set_type =
+    #|fn bad_set_type() -> Int {
+    #|  let mut xs = [1, 2]
+    #|  xs.set(0, true)
+    #|  xs[0]
+    #|}
+  expect_failure(bad_set_type, "argument of '.set'")
+  let bad_contains_type =
+    #|fn bad_contains_type() -> Int {
+    #|  if [1, 2].contains("x") { 1 } else { 0 }
+    #|}
+  expect_failure(bad_contains_type, "argument of '.contains'")
+  let bad_contains_elem =
+    #|fn bad_contains_elem() -> Int {
+    #|  if [[1]].contains([1]) { 1 } else { 0 }
+    #|}
+  expect_failure(
+    bad_contains_elem, "'.contains()' is only supported on Array[Int], Array[Bool] and Array[String]",
+  )
+  let bad_slice_receiver =
+    #|fn bad_slice_receiver() -> Int {
+    #|  "hello".slice(1).length()
+    #|}
+  expect_failure(
+    bad_slice_receiver, "'.slice()' target: expected an Array type",
+  )
+  let bad_string_contains_arg =
+    #|fn bad_string_contains_arg() -> Int {
+    #|  if "hello".contains(42) { 1 } else { 0 }
+    #|}
+  expect_failure(
+    bad_string_contains_arg, "'.contains()' argument must be a String",
+  )
+  let bad_substring_receiver =
+    #|fn bad_substring_receiver() -> Int {
+    #|  [1].substring(0).length()
+    #|}
+  expect_failure(
+    bad_substring_receiver, "'.substring()' target: expected a String",
+  )
+  let bad_pop =
+    #|fn bad_pop() -> Int {
+    #|  let xs = [1, 2]
+    #|  xs.pop()
+    #|  xs.length()
+    #|}
+  expect_failure(
+    bad_pop, "method call '.pop()' on a non-struct/non-enum value of type Array[Int]",
+  )
+}
+
+///|
 test "let mut annotation drives the empty array literal element type" {
   let source =
     #|fn empty_ints() -> Int {

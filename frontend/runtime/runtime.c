@@ -273,6 +273,13 @@ extern void *mb_array_append_bool(uint8_t *dst, uint8_t *src)
     __asm__("_mb_array_append_bool");
 extern void *mb_array_append_ref(void **dst, void **src)
     __asm__("_mb_array_append_ref");
+extern int mb_string_range_equal(const uint16_t *a, int32_t a_start,
+                                 const uint16_t *b, int32_t b_start,
+                                 int32_t len)
+    __asm__("_mb_string_range_equal");
+extern uint16_t *mb_string_substring(const uint16_t *s, int32_t start,
+                                     int32_t len)
+    __asm__("_mb_string_substring");
 #endif
 
 /* `void *mb_array_make_raw(int32_t len)` -> int32_t[len] payload. */
@@ -633,6 +640,46 @@ void *mb_array_append_ref(void **dst, void **src) {
   free((struct moonbit_object *)dst - 1);
   free((struct moonbit_object *)src - 1);
   return new_payload;
+}
+
+/* `int mb_string_range_equal(const uint16_t *a, int32_t a_start,
+ *     const uint16_t *b, int32_t b_start, int32_t len)` — 1 when the
+ * `len` code units of `a` starting at `a_start` equal those of `b`
+ * starting at `b_start`, else 0. Takes ownership of both owned
+ * references and decrefs them after reading (core
+ * `String::range_equal` compares code units, not characters). */
+int mb_string_range_equal(const uint16_t *a, int32_t a_start,
+                          const uint16_t *b, int32_t b_start, int32_t len) {
+  int equal = 1;
+  if (len < 0 || a_start < 0 || b_start < 0 ||
+      a_start + len > mb_length(a) || b_start + len > mb_length(b)) {
+    abort();
+  }
+  for (int32_t i = 0; i < len; i++) {
+    if (a[a_start + i] != b[b_start + i]) {
+      equal = 0;
+      break;
+    }
+  }
+  mb_decref((void *)a);
+  mb_decref((void *)b);
+  return equal;
+}
+
+/* `uint16_t *mb_string_substring(const uint16_t *s, int32_t start,
+ *     int32_t len)` — fresh owned String holding the `len` code
+ * units of `s` starting at `start` (UTF-16 code units, matching
+ * `String::length` / `String::substring`). Takes ownership of the
+ * caller's owned reference to `s` and decrefs it after copying. */
+uint16_t *mb_string_substring(const uint16_t *s, int32_t start,
+                              int32_t len) {
+  if (start < 0 || len < 0 || start + len > mb_length(s)) {
+    abort();
+  }
+  uint16_t *payload = mb_string_make_raw(len);
+  memcpy(payload, s + start, (size_t)len * sizeof(uint16_t));
+  mb_decref((void *)s);
+  return payload;
 }
 
 /* ============================

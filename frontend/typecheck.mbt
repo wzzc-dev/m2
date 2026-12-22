@@ -67,6 +67,18 @@ priv enum TeKind {
   TEPrint(TypedExpr, Bool)
   /// `parse_int(s)` — String -> Int.
   TEParseInt(TypedExpr)
+  /// `xs.get(i)` — `Option[T]` (`Some(elem)` / `None`).
+  TEGet(TypedExpr, TypedExpr)
+  /// `xs.set(i, v)` — `let mut` array receiver; result Unit.
+  TESet(String, TypedExpr, TypedExpr)
+  /// `xs.contains(v)` — `Eq` element types (Int/Bool/String); result Bool.
+  TEContains(TypedExpr, TypedExpr)
+  /// `xs.slice(start, end?)` — fresh `Array[T]` copy; result Array[T].
+  TESlice(TypedExpr, TypedExpr, TypedExpr?)
+  /// `s.contains(sub)` — result Bool.
+  TEStringContains(TypedExpr, TypedExpr)
+  /// `s.substring(start, end?)` — UTF-16 code units; result String.
+  TESubstring(TypedExpr, TypedExpr, TypedExpr?)
   TEForEachArray(String, TypedExpr, TypedExpr, String?)
   /// A closure literal with its captured variables already resolved
   /// (name + type + mutable flag, in first-use order).
@@ -2387,6 +2399,159 @@ fn check_expr_mut(
           )
       }
     }
+    SGet(target, index) => {
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      let elem_ty = match target_typed.ty {
+        ResArray(elem) => elem
+        ResNever =>
+          raise FrontendError("'.get()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.get()' target: expected an Array type, found \{res_name(other)}",
+          )
+      }
+      let index_typed = check_expr_mut(
+        index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      require_int(index_typed.ty, "'.get()' index")
+      let instance_name = instance_key("Option", [res_to_ty(elem_ty)])
+      ensure_instance("Option", false, [res_to_ty(elem_ty)], ctx)
+      mk(TEGet(target_typed, index_typed), ResEnum(instance_name))
+    }
+    SSet(target, index, value) =>
+      match target {
+        SVar(name) => {
+          let elem_ty = mut_array_elem_ty(name, mut_env, "set")
+          let index_typed = check_expr_mut(
+            index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          require_int(index_typed.ty, "'.set()' index")
+          let value_typed = check_expr_mut(
+            value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          expect_res(value_typed.ty, elem_ty, "argument of '.set'")
+          mk(TESet(name, index_typed, value_typed), ResUnit)
+        }
+        _ =>
+          raise FrontendError(
+            "'.set()' receiver must be a 'let mut' variable in the subset",
+          )
+      }
+    SContains(target, value) => {
+      // `contains` is shared by `Array::contains` and
+      // `String::contains`; dispatch on the receiver type.
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match target_typed.ty {
+        ResString => {
+          let sub_typed = check_expr_mut(
+            value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          match sub_typed.ty {
+            ResString => ()
+            _ =>
+              raise FrontendError(
+                "'.contains()' argument must be a String in the subset, found \{res_name(sub_typed.ty)}",
+              )
+          }
+          mk(TEStringContains(target_typed, sub_typed), ResBool)
+        }
+        ResArray(elem_ty) => {
+          match elem_ty {
+            ResInt | ResBool | ResString => ()
+            _ =>
+              raise FrontendError(
+                "'.contains()' is only supported on Array[Int], Array[Bool] and Array[String] in the subset, found Array[\{res_name(elem_ty)}]",
+              )
+          }
+          let value_typed = check_expr_mut(
+            value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          expect_res(value_typed.ty, elem_ty, "argument of '.contains'")
+          mk(TEContains(target_typed, value_typed), ResBool)
+        }
+        ResNever =>
+          raise FrontendError("'.contains()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.contains()' target: expected an Array or String, found \{res_name(other)}",
+          )
+      }
+    }
+    SSlice(target, start, end_opt) => {
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      let elem_ty = match target_typed.ty {
+        ResArray(elem) => elem
+        ResNever =>
+          raise FrontendError("'.slice()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.slice()' target: expected an Array type, found \{res_name(other)}",
+          )
+      }
+      let start_typed = check_expr_mut(
+        start, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      require_int(start_typed.ty, "'.slice()' start")
+      let end_typed = match end_opt {
+        Some(end) => {
+          let typed = check_expr_mut(
+            end, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          require_int(typed.ty, "'.slice()' end")
+          Some(typed)
+        }
+        None => None
+      }
+      mk(TESlice(target_typed, start_typed, end_typed), ResArray(elem_ty))
+    }
+    SSubstring(target, start, end_opt) => {
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match target_typed.ty {
+        ResString => ()
+        ResNever =>
+          raise FrontendError("'.substring()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.substring()' target: expected a String, found \{res_name(other)}",
+          )
+      }
+      let start_typed = check_expr_mut(
+        start, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      require_int(start_typed.ty, "'.substring()' start")
+      let end_typed = match end_opt {
+        Some(end) => {
+          let typed = check_expr_mut(
+            end, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          require_int(typed.ty, "'.substring()' end")
+          Some(typed)
+        }
+        None => None
+      }
+      mk(TESubstring(target_typed, start_typed, end_typed), ResString)
+    }
     SLet(name, rhs, body) => {
       let rhs_typed = check_expr_mut(
         rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -4050,6 +4215,35 @@ fn collect_free_vars(
     SToString(target) => collect_free_vars(target, bound, out)
     SPrint(target, _) => collect_free_vars(target, bound, out)
     SParseInt(target) => collect_free_vars(target, bound, out)
+    SGet(target, index) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(index, bound, out)
+    }
+    SSet(target, index, value) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(index, bound, out)
+      collect_free_vars(value, bound, out)
+    }
+    SContains(target, value) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(value, bound, out)
+    }
+    SSlice(target, start, end_opt) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(start, bound, out)
+      match end_opt {
+        Some(end) => collect_free_vars(end, bound, out)
+        None => ()
+      }
+    }
+    SSubstring(target, start, end_opt) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(start, bound, out)
+      match end_opt {
+        Some(end) => collect_free_vars(end, bound, out)
+        None => ()
+      }
+    }
     SClosure(params, _, body) => {
       let extended = bound.copy()
       for pair in params {

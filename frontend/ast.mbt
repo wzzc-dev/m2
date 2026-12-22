@@ -130,6 +130,22 @@ priv enum SubExpr {
   SMap(SubExpr, SubExpr)
   /// `xs.filter(f)` (core `Array::filter`; f is a `(T) -> Bool` closure value)
   SFilter(SubExpr, SubExpr)
+  /// `xs.get(i)` (core `Array::get`: `Some(elem)` in bounds, `None`
+  /// otherwise; never traps)
+  SGet(SubExpr, SubExpr)
+  /// `xs.set(i, v)` (core `Array::set`; receiver must be `let mut`,
+  /// out-of-bounds traps via `mb_abort`)
+  SSet(SubExpr, SubExpr, SubExpr)
+  /// `xs.contains(v)` (core `Array::contains`; `Eq` element types only)
+  /// or `s.contains(sub)` (core `String::contains`; empty needle is
+  /// true) — dispatched on the receiver type at typecheck.
+  SContains(SubExpr, SubExpr)
+  /// `xs.slice(start, end?)` — a fresh `Array[T]` copy of `xs[start..end]`
+  /// (the subset has no `ArrayView`; out-of-bounds traps via `mb_abort`)
+  SSlice(SubExpr, SubExpr, SubExpr?)
+  /// `s.substring(start, end?)` (core `String::substring`, UTF-16 code
+  /// units; out-of-bounds traps via `mb_abort`)
+  SSubstring(SubExpr, SubExpr, SubExpr?)
   /// `x.to_string()` for `Int`/`Bool`/`String` (core `Show::to_string`)
   SToString(SubExpr)
   /// `println(x)` / `print(x)` for `Int`/`Bool`/`String` (core
@@ -1160,6 +1176,98 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               _ =>
                 raise error_at(
                   loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "get" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.get()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional => SGet(extract_expr(self), extract_expr(only.value))
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "contains" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.contains()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                SContains(extract_expr(self), extract_expr(only.value))
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "set" {
+            if args.length() != 2 {
+              raise error_at(
+                loc, "'.set()' takes exactly two arguments in the subset",
+              )
+            }
+            let positional : Array[SubExpr] = []
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => positional.push(extract_expr(arg.value))
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            SSet(extract_expr(self), positional[0], positional[1])
+          } else if method_name.name == "slice" {
+            if args.length() != 1 && args.length() != 2 {
+              raise error_at(
+                loc, "'.slice()' takes one or two arguments in the subset",
+              )
+            }
+            let positional : Array[SubExpr] = []
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => positional.push(extract_expr(arg.value))
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            match positional.length() {
+              1 => SSlice(extract_expr(self), positional[0], None)
+              _ =>
+                SSlice(extract_expr(self), positional[0], Some(positional[1]))
+            }
+          } else if method_name.name == "substring" {
+            if args.length() != 1 && args.length() != 2 {
+              raise error_at(
+                loc, "'.substring()' takes one or two arguments in the subset",
+              )
+            }
+            let positional : Array[SubExpr] = []
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => positional.push(extract_expr(arg.value))
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            match positional.length() {
+              1 => SSubstring(extract_expr(self), positional[0], None)
+              _ =>
+                SSubstring(
+                  extract_expr(self),
+                  positional[0],
+                  Some(positional[1]),
                 )
             }
           } else if method_name.name == "to_string" {
