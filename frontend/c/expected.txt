@@ -123,6 +123,25 @@ println_string()=2
 true
 println_bool()=3
 7print_int()=4
+[1, 2, 3]
+println_array_int()=10
+[a, bb]
+println_array_string()=11
+[[1, 2], [3]]
+println_array_nested()=12
+b"a\x01z"
+println_bytes()=13
+[true, false]print_array_bool()=14
+array_int_to_string_len()=12
+array_empty_to_string_len()=2
+array_string_to_string_len()=7
+array_nested_to_string_len()=13
+array_float_to_string_len()=8
+array_char_to_string_len()=6
+fixed_array_to_string_len()=9
+bytes_to_string_len()=10
+bytes_escape_to_string_len()=12
+bytes_quote_to_string_len()=9
 point_sum()=7
 point_move()=18
 point_make_and_sum()=23

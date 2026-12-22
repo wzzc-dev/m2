@@ -937,7 +937,7 @@ fn Lowerer::lower_char_to_string(
   ])
   let i16_as_type = (self.ctx.getInt16Ty() : &@IR.Type)
   let _ = self.builder.createStore(
-    self.builder.createTrunc(value, (self.ctx.getInt16Ty() : &@IR.IntegerType)),
+    self.low16_bits(value),
     self.element_ptr(
       bmp_ptr,
       i16_as_type,
@@ -968,7 +968,7 @@ fn Lowerer::lower_char_to_string(
     (self.ctx.getConstInt32(0xDC00) : &@IR.Value),
   )
   let _ = self.builder.createStore(
-    self.builder.createTrunc(high, (self.ctx.getInt16Ty() : &@IR.IntegerType)),
+    self.low16_bits(high),
     self.element_ptr(
       astral_ptr,
       i16_as_type,
@@ -976,7 +976,7 @@ fn Lowerer::lower_char_to_string(
     ),
   )
   let _ = self.builder.createStore(
-    self.builder.createTrunc(low, (self.ctx.getInt16Ty() : &@IR.IntegerType)),
+    self.low16_bits(low),
     self.element_ptr(
       astral_ptr,
       i16_as_type,
@@ -996,6 +996,452 @@ fn Lowerer::lower_char_to_string(
   let _ = result.addIncoming(astral_ptr, astral_end)
   let _ = entry_block
   (result : &@IR.Value)
+}
+
+///|
+/// Whether the subset's static `Show` approximation (see
+/// `is_show_ty` in `typecheck.mbt`) covers `ty`. The lowering
+/// mirrors it by dispatching on the concrete type instead of a
+/// trait object, so an unsupported type reaching here is an
+/// internal error.
+
+///|
+/// Convert an i32 nibble (`0..=15`) to its lowercase hex digit
+/// code point: `'0' + v` for `v < 10`, `'a' + v - 10` otherwise.
+/// A branch + PHI, because MoonMIR's backends have no
+/// `SelectInst` translation yet.
+fn Lowerer::hex_digit_value(
+  self : Lowerer,
+  nibble : &@IR.Value,
+  prefix : String,
+) -> &@IR.Value raise {
+  let func = self.builder.getInsertFunction()
+  let dec_bb = self.add_block(func, prefix + "_dec")
+  let hex_bb = self.add_block(func, prefix + "_hex")
+  let merge_bb = self.add_block(func, prefix + "_merge")
+  let is_dec = self.builder.createICmpSLT(
+    nibble,
+    (self.ctx.getConstInt32(10) : &@IR.Value),
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(is_dec, dec_bb, hex_bb)
+  }
+  self.builder.setInsertPoint(dec_bb)
+  let dec_value = self.builder.createAdd(
+    nibble,
+    (self.ctx.getConstInt32(48) : &@IR.Value),
+  )
+  let dec_end = self.builder.getInsertBlock()
+  if dec_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(hex_bb)
+  let hex_value = self.builder.createAdd(
+    self.builder.createSub(nibble, (self.ctx.getConstInt32(10) : &@IR.Value)),
+    (self.ctx.getConstInt32(97) : &@IR.Value),
+  )
+  let hex_end = self.builder.getInsertBlock()
+  if hex_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createPHI(
+    self.i32_ty,
+    name=self.fresh_name(prefix + "_digit"),
+  )
+  let _ = result.addIncoming(dec_value, dec_end)
+  let _ = result.addIncoming(hex_value, hex_end)
+  (result : &@IR.Value)
+}
+
+///|
+/// The low 16 bits of an i32 `value`, as an i32 holding them
+/// zero-extended (so it stores identically into an `i16` slot).
+/// Splitting into two `and 255` byte masks instead of
+/// `createTrunc(i32 -> i16)`: MoonMIR's riscv64 `Trunc(32, 16)`
+/// emits `andi …, 65535`, which GAS rejects (12-bit immediate
+/// range), while `and 255` is a legal immediate on both backends.
+fn Lowerer::low16_bits(self : Lowerer, value : &@IR.Value) -> &@IR.Value raise {
+  let lo = self.builder.createAnd(
+    value,
+    (self.ctx.getConstInt32(0xFF) : &@IR.Value),
+  )
+  let hi = self.builder.createShl(
+    self.builder.createAnd(
+      self.builder.createLShr(value, (self.ctx.getConstInt32(8) : &@IR.Value)),
+      (self.ctx.getConstInt32(0xFF) : &@IR.Value),
+    ),
+    (self.ctx.getConstInt32(8) : &@IR.Value),
+  )
+  self.builder.createOr(lo, hi)
+}
+
+///|
+/// Allocate a fresh one-unit `String` holding the ASCII unit
+/// `unit` (a compile-time constant; the `to_string` / `println`
+/// bracketing and separators are all ASCII, so no UTF-16 pair
+/// handling is needed).
+fn Lowerer::ascii_string_literal(
+  self : Lowerer,
+  unit : Int32,
+) -> &@IR.Value raise {
+  let ptr = self.call_runtime_ptr("mb_string_make_raw", [
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  ])
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+    self.element_ptr(
+      ptr,
+      (self.ctx.getInt16Ty() : &@IR.Type),
+      (self.ctx.getConstInt32(0) : &@IR.Value),
+    ),
+  )
+  (ptr : &@IR.Value)
+}
+
+///|
+/// Allocate a fresh one-unit `String` holding the ASCII unit in
+/// the i32 `unit` value (used for a `Bytes` byte being printed:
+/// the byte is a runtime value, not a compile-time constant).
+/// Stores via `low16_bits` to avoid the riscv64 `andi 65535`
+/// emission of `createTrunc(i32 -> i16)`.
+fn Lowerer::string_from_i32_unit(
+  self : Lowerer,
+  unit : &@IR.Value,
+) -> &@IR.Value raise {
+  let ptr = self.call_runtime_ptr("mb_string_make_raw", [
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  ])
+  let _ = self.builder.createStore(
+    self.low16_bits(unit),
+    self.element_ptr(
+      ptr,
+      (self.ctx.getInt16Ty() : &@IR.Type),
+      (self.ctx.getConstInt32(0) : &@IR.Value),
+    ),
+  )
+  (ptr : &@IR.Value)
+}
+
+///|
+/// Append a literal ASCII fragment `units` (UTF-16 code units, all
+/// ASCII in practice) to `acc`, consuming `acc` and returning the
+/// fresh concatenation. Each unit is a one-unit allocation merged
+/// with `mb_string_concat`; both operands are dropped after the
+/// call, since the runtime copies their code units.
+fn Lowerer::append_ascii(
+  self : Lowerer,
+  acc : &@IR.Value,
+  units : Array[Int32],
+) -> &@IR.Value raise {
+  let mut result = acc
+  for unit in units {
+    let fragment = self.ascii_string_literal(unit)
+    let merged = self.call_runtime_ptr("mb_string_concat", [result, fragment])
+    self.drop_value(ResString, result)
+    self.drop_value(ResString, fragment)
+    result = merged
+  }
+  result
+}
+
+///|
+/// Format one `String` value (owned reference, consumed here) as
+/// the core `Show` representation: the string itself, verbatim —
+/// no quotes or escapes (core `Show for String` is the identity).
+fn show_string_value(value : &@IR.Value) -> &@IR.Value {
+  value
+}
+
+///|
+/// Format a `Bytes` value (owned reference, consumed here) the way
+/// core's `Show for Bytes` does: `b"..."` with printable ASCII
+/// (`0x20..=0x7E` except `"` and `\`) verbatim and every other byte
+/// as `\xHH` (lowercase hex), matching `BytesView::escape_to`.
+/// Built with `mb_string_concat` fragments, like `Array` formatting;
+/// the byte loop is a plain index loop over the `i8` payload.
+fn Lowerer::show_bytes_value(
+  self : Lowerer,
+  value : &@IR.Value,
+) -> &@IR.Value raise {
+  let func = self.builder.getInsertFunction()
+  let length = self.builder.createLoad(self.i32_ty, self.header_meta_ptr(value))
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("show_bytes_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let acc_ptr = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("show_bytes_acc"),
+  )
+  let _ = self.builder.createStore(
+    self.append_ascii(
+      self.ascii_string_literal(98), // 'b'
+      [34], // '"'
+    ),
+    acc_ptr,
+  )
+  let cond_bb = self.add_block(func, "show_bytes_cond")
+  let body_bb = self.add_block(func, "show_bytes_body")
+  let step_bb = self.add_block(func, "show_bytes_step")
+  let merge_bb = self.add_block(func, "show_bytes_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, length)
+  let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let byte = self.builder.createZExt(
+    self.builder.createLoad(
+      (self.ctx.getInt8Ty() : &@IR.Type),
+      self.element_ptr(value, (self.ctx.getInt8Ty() : &@IR.Type), index_value),
+    ),
+    (self.i32_ty : &@IR.IntegerType),
+  )
+  let printable = self.builder.createAnd(
+    self.builder.createICmpSGE(
+      byte,
+      (self.ctx.getConstInt32(0x20) : &@IR.Value),
+    ),
+    self.builder.createICmpSLE(
+      byte,
+      (self.ctx.getConstInt32(0x7E) : &@IR.Value),
+    ),
+  )
+  let is_quote = self.builder.createICmpEQ(
+    byte,
+    (self.ctx.getConstInt32(0x22) : &@IR.Value),
+  )
+  let is_backslash = self.builder.createICmpEQ(
+    byte,
+    (self.ctx.getConstInt32(0x5C) : &@IR.Value),
+  )
+  let is_plain = self.builder.createAnd(
+    printable,
+    self.builder.createAnd(
+      self.builder.createNot(is_quote),
+      self.builder.createNot(is_backslash),
+    ),
+  )
+  let plain_bb = self.add_block(func, "show_bytes_plain")
+  let escape_bb = self.add_block(func, "show_bytes_escape")
+  let join_bb = self.add_block(func, "show_bytes_join")
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(is_plain, plain_bb, escape_bb)
+  }
+  self.builder.setInsertPoint(plain_bb)
+  let acc_plain = self.builder.createLoad(self.ptr_ty, acc_ptr)
+  let plain_char = self.string_from_i32_unit(byte)
+  let plain_joined = self.call_runtime_ptr("mb_string_concat", [
+    acc_plain, plain_char,
+  ])
+  self.drop_value(ResString, acc_plain)
+  self.drop_value(ResString, plain_char)
+  let _ = self.builder.createStore(plain_joined, acc_ptr)
+  let _ = self.builder.createBr(join_bb)
+  self.builder.setInsertPoint(escape_bb)
+  let acc_esc = self.builder.createLoad(self.ptr_ty, acc_ptr)
+  let escaped = self.append_ascii(acc_esc, [92, 120]) // '\', 'x'
+  let high = self.builder.createLShr(
+    byte,
+    (self.ctx.getConstInt32(4) : &@IR.Value),
+  )
+  let low = self.builder.createAnd(
+    byte,
+    (self.ctx.getConstInt32(0x0F) : &@IR.Value),
+  )
+  let high_digit = self.hex_digit_value(high, "show_bytes_high")
+  let low_digit = self.hex_digit_value(low, "show_bytes_low")
+  let high_char = self.string_from_i32_unit(high_digit)
+  let with_high = self.call_runtime_ptr("mb_string_concat", [escaped, high_char])
+  self.drop_value(ResString, escaped)
+  self.drop_value(ResString, high_char)
+  let low_char = self.string_from_i32_unit(low_digit)
+  let with_low = self.call_runtime_ptr("mb_string_concat", [with_high, low_char])
+  self.drop_value(ResString, with_high)
+  self.drop_value(ResString, low_char)
+  let _ = self.builder.createStore(with_low, acc_ptr)
+  let _ = self.builder.createBr(join_bb)
+  self.builder.setInsertPoint(join_bb)
+  let _ = self.builder.createBr(step_bb)
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(next_value, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    index_ptr,
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createLoad(self.ptr_ty, acc_ptr)
+  let closed = self.append_ascii(result, [34]) // '"'
+  self.drop_value(ResBytes, value)
+  closed
+}
+
+///|
+/// Format a `ResArray` / `ResFixedArray` value (owned reference,
+/// consumed here) the way core's `Show` does: `[e0, e1, ...]` with
+/// `", "` separators, elements formatted recursively (a nested
+/// array prints as a nested `[...]`; a `String` element prints
+/// verbatim, unquoted). `elem` is the element type, already
+/// checked by `is_show_ty`. The loop holds the accumulator in an
+/// alloca (updated each iteration) and emits a separator before
+/// every element after the first.
+fn Lowerer::show_array_value(
+  self : Lowerer,
+  ty : ResTy,
+  value : &@IR.Value,
+) -> &@IR.Value raise {
+  let elem = match ty {
+    ResArray(elem) | ResFixedArray(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: Show formatting on non-array type \{res_name(ty)}",
+      )
+  }
+  let func = self.builder.getInsertFunction()
+  let length = self.builder.createLoad(self.i32_ty, self.header_meta_ptr(value))
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("show_array_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let acc_ptr = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("show_array_acc"),
+  )
+  let _ = self.builder.createStore(
+    self.ascii_string_literal(91), // '['
+    acc_ptr,
+  )
+  let cond_bb = self.add_block(func, "show_array_cond")
+  let body_bb = self.add_block(func, "show_array_body")
+  let step_bb = self.add_block(func, "show_array_step")
+  let merge_bb = self.add_block(func, "show_array_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, length)
+  let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let first = self.builder.createICmpEQ(
+    index_value,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+  )
+  let acc = self.builder.createLoad(self.ptr_ty, acc_ptr)
+  // Separator before every element after the first: a first-element
+  // branch keeps the accumulator as-is, the other branch appends
+  // ", " (a comma plus a space, core's `write_iter` default).
+  let sep_bb = self.add_block(func, "show_array_sep")
+  let first_bb = self.add_block(func, "show_array_first")
+  let join_bb = self.add_block(func, "show_array_join")
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(first, first_bb, sep_bb)
+  }
+  self.builder.setInsertPoint(first_bb)
+  let _ = self.builder.createBr(join_bb)
+  self.builder.setInsertPoint(sep_bb)
+  let comma = self.ascii_string_literal(44) // ','
+  let with_comma = self.call_runtime_ptr("mb_string_concat", [acc, comma])
+  self.drop_value(ResString, acc)
+  self.drop_value(ResString, comma)
+  let space = self.ascii_string_literal(32) // ' '
+  let separated_value = self.call_runtime_ptr("mb_string_concat", [
+    with_comma, space,
+  ])
+  self.drop_value(ResString, with_comma)
+  self.drop_value(ResString, space)
+  let _ = self.builder.createStore(separated_value, acc_ptr)
+  let _ = self.builder.createBr(join_bb)
+  self.builder.setInsertPoint(join_bb)
+  let separated = self.builder.createLoad(self.ptr_ty, acc_ptr)
+  let element = self.builder.createLoad(
+    self.elem_type(elem),
+    self.element_ptr(value, self.elem_type(elem), index_value),
+  )
+  // A raw load borrows the array's element: reference elements
+  // need an incref to become the fresh owned reference the
+  // formatter consumes; scalars are plain values.
+  self.incref(elem, element)
+  let formatted = self.show_value(elem, element)
+  let joined = self.call_runtime_ptr("mb_string_concat", [separated, formatted])
+  self.drop_value(ResString, separated)
+  self.drop_value(ResString, formatted)
+  let _ = self.builder.createStore(joined, acc_ptr)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(next_value, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    index_ptr,
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createLoad(self.ptr_ty, acc_ptr)
+  let closed = self.append_ascii(result, [93]) // ']'
+  self.drop_value(ty, value)
+  closed
+}
+
+///|
+/// Format any `Show`-capable value the static way: dispatch on the
+/// concrete `ResTy` to the same `mb_*_to_string` helpers the
+/// scalar `to_string` path uses, recursing into `Array` /
+/// `FixedArray` / `Bytes`. `value` must be a fresh owned reference
+/// for heap types (as `lower_as_value` produces) and is consumed:
+/// heap values are dropped or transferred into the formatted
+/// result, never leaked. This is the frontend's approximation of
+/// core's `Show` trait dispatch — there is no trait-object
+/// indirection; the type is known at lowering time, so the
+/// recursion is fully static. User-defined `Show` impls are not
+/// consulted (struct/enum `Show` is rejected at typecheck).
+fn Lowerer::show_value(
+  self : Lowerer,
+  ty : ResTy,
+  value : &@IR.Value,
+) -> &@IR.Value raise {
+  match ty {
+    ResInt | ResInt16 => self.call_runtime_ptr("mb_int_to_string", [value])
+    ResInt64 => self.call_runtime_ptr("mb_int64_to_string", [value])
+    ResByte | ResUInt | ResUInt16 =>
+      self.call_runtime_ptr("mb_uint_to_string", [value])
+    ResUInt64 => self.call_runtime_ptr("mb_uint64_to_string", [value])
+    ResChar => self.lower_char_to_string(value)
+    ResFloat => self.call_runtime_ptr("mb_float_to_string", [value])
+    ResDouble => self.call_runtime_ptr("mb_double_to_string", [value])
+    ResBool => {
+      let int_value = self.builder.createZExt(value, self.i32_ty)
+      self.call_runtime_ptr("mb_bool_to_string", [int_value])
+    }
+    ResString => show_string_value(value)
+    ResBytes => self.show_bytes_value(value)
+    ResArray(_) | ResFixedArray(_) => self.show_array_value(ty, value)
+    _ =>
+      raise FrontendError(
+        "internal lowering error: Show formatting on unsupported type \{res_name(ty)}",
+      )
+  }
 }
 
 ///|
@@ -4784,65 +5230,29 @@ fn Lowerer::lower_expr(
     TEIterFold(target, init, fun) =>
       self.lower_iter_fold(target, init, fun, env, mut_env, loops)
     TETostring(target) => {
+      // `x.to_string()` is core's `Show::to_string`. The subset
+      // approximates it with a static dispatch on the concrete
+      // type (see `show_value`): scalars use the same
+      // `mb_*_to_string` helpers as before, `String` is the
+      // identity, and `Array` / `FixedArray` / `Bytes` recurse.
+      // The fresh owned reference from `lower_as_value` is
+      // consumed by the formatter (heap types) or ignored
+      // (scalars); the result is a fresh owned String.
       let value = self.lower_as_value(
         target, env, mut_env, loops, "'.to_string()' target",
       )
-      match target.ty {
-        ResInt | ResInt16 =>
-          Some(self.call_runtime_ptr("mb_int_to_string", [value]))
-        ResInt64 => Some(self.call_runtime_ptr("mb_int64_to_string", [value]))
-        // `Byte` prints as its unsigned decimal value, like
-        // `Byte::to_string` in core.
-        ResByte | ResUInt | ResUInt16 =>
-          Some(self.call_runtime_ptr("mb_uint_to_string", [value]))
-        ResUInt64 => Some(self.call_runtime_ptr("mb_uint64_to_string", [value]))
-        // `Char::to_string` (core `Show` for `Char`) yields a
-        // one-character String: a single UTF-16 unit, or a
-        // surrogate pair above U+FFFF (see `lower_char_to_string`).
-        ResChar => Some(self.lower_char_to_string(value))
-        ResFloat => Some(self.call_runtime_ptr("mb_float_to_string", [value]))
-        ResDouble => Some(self.call_runtime_ptr("mb_double_to_string", [value]))
-        ResBool => {
-          let int_value = self.builder.createZExt(value, self.i32_ty)
-          Some(self.call_runtime_ptr("mb_bool_to_string", [int_value]))
-        }
-        ResString => {
-          // A fresh owned reference to the same string: the caller
-          // hands its owned reference over, so incref once.
-          self.incref(ResString, value)
-          Some(value)
-        }
-        _ =>
-          raise FrontendError(
-            "internal lowering error: '.to_string()' on \{res_name(target.ty)}",
-          )
-      }
+      Some(self.show_value(target.ty, value))
     }
     TEPrint(target, newline) => {
+      // `println` / `print` are core's `println[T : Show]` (no
+      // `print` in core; the frontend keeps the no-newline alias)
+      // applied to the same static `Show` approximation: format
+      // the argument, then hand the fresh String to the runtime
+      // printer, which decref's it.
       let value = self.lower_as_value(
         target, env, mut_env, loops, "'println'/'print' argument",
       )
-      let string_value = match target.ty {
-        ResInt | ResInt16 => self.call_runtime_ptr("mb_int_to_string", [value])
-        ResInt64 => self.call_runtime_ptr("mb_int64_to_string", [value])
-        ResByte | ResUInt | ResUInt16 =>
-          self.call_runtime_ptr("mb_uint_to_string", [value])
-        ResUInt64 => self.call_runtime_ptr("mb_uint64_to_string", [value])
-        // `println`/`print` of a `Char` prints the character itself
-        // (core `Show` for `Char`), not its code point.
-        ResChar => self.lower_char_to_string(value)
-        ResFloat => self.call_runtime_ptr("mb_float_to_string", [value])
-        ResDouble => self.call_runtime_ptr("mb_double_to_string", [value])
-        ResBool => {
-          let int_value = self.builder.createZExt(value, self.i32_ty)
-          self.call_runtime_ptr("mb_bool_to_string", [int_value])
-        }
-        ResString => value
-        _ =>
-          raise FrontendError(
-            "internal lowering error: 'println'/'print' on \{res_name(target.ty)}",
-          )
-      }
+      let string_value = self.show_value(target.ty, value)
       if !self.block_terminated() {
         let _ = self.call_runtime(
           if newline {

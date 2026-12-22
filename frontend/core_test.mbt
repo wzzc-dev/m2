@@ -51,6 +51,50 @@ test "to_string and parse_int lower to runtime calls" {
 }
 
 ///|
+/// `Array` / `FixedArray` / `Bytes` `to_string` and `println`
+/// use the static `Show` approximation: the IR builds
+/// `[e0, e1, ...]` / `b"..."` with `mb_string_concat` fragments
+/// and per-element `mb_*_to_string` calls, recursing into nested
+/// arrays. The dual-arch acceptance rows in `c/expected.txt`
+/// carry the hand-computed lengths.
+test "Array, FixedArray and Bytes to_string / println lower to mb_string_concat loops" {
+  let source =
+    #|fn array_int_to_string_len() -> Int {
+    #|  [1, 2, 3].to_string().length()
+    #|}
+    #|fn array_string_to_string_len() -> Int {
+    #|  ["a", "bb"].to_string().length()
+    #|}
+    #|fn array_nested_to_string_len() -> Int {
+    #|  [[1, 2], [3]].to_string().length()
+    #|}
+    #|fn bytes_to_string_len() -> Int {
+    #|  b"a\x01".to_string().length()
+    #|}
+    #|fn println_array() -> Unit {
+    #|  println([1, 2])
+    #|}
+  let ir = ir_of(source)
+  // Array formatting loop with a separator branch and recursive
+  // element formatting through the same `mb_string_concat` path.
+  assert_has(ir, "show_array_cond")
+  assert_has(ir, "show_array_sep")
+  assert_has(ir, "call ptr @mb_string_concat(ptr")
+  assert_has(ir, "call ptr @mb_int_to_string(i32")
+  // Bytes formatting walks the `i8` payload with an escape branch.
+  assert_has(ir, "show_bytes_cond")
+  assert_has(ir, "show_bytes_escape")
+  assert_has(ir, "show_bytes_plain")
+  // `println` of an array still ends in the runtime printer.
+  assert_has(ir, "call void @mb_println_string(ptr")
+  let riscv = riscv_of(source)
+  assert_has(riscv, "call mb_string_concat")
+  let aarch64 = aarch64_of(source)
+  assert_has(aarch64, "bl _mb_string_concat")
+  assert_has(aarch64, "bl _mb_println_string")
+}
+
+///|
 test "push and append lower to the runtime grow helpers" {
   let source =
     #|fn push_int() -> Int {
@@ -159,24 +203,27 @@ test "core calls reject unsupported receivers, arguments and shapes" {
     #|  xs.filter((x : Int) => x)[0]
     #|}
   expect_failure(bad_filter, "'.filter()' predicate must be a")
+  // `println` of an array with a non-Show element is rejected:
+  // `Array[(Int) -> Int]` has no `Show` in the subset.
   let bad_print =
     #|fn bad_print() -> Unit {
-    #|  println([1, 2])
+    #|  println([(x : Int) => x])
     #|}
   expect_failure(
-    bad_print, "'println'/'print' only support integer, Float, Double, Bool and String types in the subset, found Array[Int]",
+    bad_print, "'println'/'print' only support integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found Array[([Int]) -> Int]",
   )
   let bad_parse =
     #|fn bad_parse() -> Int {
     #|  parse_int(42)
     #|}
   expect_failure(bad_parse, "'parse_int' expects a String argument")
+  // `to_string` on a `Unit` value is rejected.
   let bad_to_string =
     #|fn bad_to_string() -> Int {
-    #|  [1, 2].to_string().length()
+    #|  ().to_string().length()
     #|}
   expect_failure(
-    bad_to_string, "'.to_string()' is only supported on integer, Float, Double, Bool and String types in the subset, found Array[Int]",
+    bad_to_string, "'.to_string()' is only supported on integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found Unit",
   )
   let bad_push_receiver =
     #|fn bad_push_receiver() -> Int {

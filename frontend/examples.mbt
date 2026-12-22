@@ -559,6 +559,73 @@ pub fn acceptance_source() -> String {
     #|  4
     #|}
     #|
+    #|fn println_array_int() -> Int {
+    #|  println([1, 2, 3])
+    #|  10
+    #|}
+    #|
+    #|fn println_array_string() -> Int {
+    #|  println(["a", "bb"])
+    #|  11
+    #|}
+    #|
+    #|fn println_array_nested() -> Int {
+    #|  println([[1, 2], [3]])
+    #|  12
+    #|}
+    #|
+    #|fn println_bytes() -> Int {
+    #|  println(b"a\x01z")
+    #|  13
+    #|}
+    #|
+    #|fn print_array_bool() -> Int {
+    #|  print([true, false])
+    #|  14
+    #|}
+    #|
+    #|fn array_int_to_string_len() -> Int {
+    #|  [1, 22, 333].to_string().length()
+    #|}
+    #|
+    #|fn array_empty_to_string_len() -> Int {
+    #|  let mut xs : Array[Int] = []
+    #|  xs.to_string().length()
+    #|}
+    #|
+    #|fn array_string_to_string_len() -> Int {
+    #|  ["a", "bb"].to_string().length()
+    #|}
+    #|
+    #|fn array_nested_to_string_len() -> Int {
+    #|  [[1, 2], [3]].to_string().length()
+    #|}
+    #|
+    #|fn array_float_to_string_len() -> Int {
+    #|  [1.5F, 2.0F].to_string().length()
+    #|}
+    #|
+    #|fn array_char_to_string_len() -> Int {
+    #|  ['a', 'é'].to_string().length()
+    #|}
+    #|
+    #|fn fixed_array_to_string_len() -> Int {
+    #|  let mut xs : FixedArray[Int] = [4, 5, 6]
+    #|  xs.to_string().length()
+    #|}
+    #|
+    #|fn bytes_to_string_len() -> Int {
+    #|  b"abcdefg".to_string().length()
+    #|}
+    #|
+    #|fn bytes_escape_to_string_len() -> Int {
+    #|  b"\x00\xff\x63".to_string().length()
+    #|}
+    #|
+    #|fn bytes_quote_to_string_len() -> Int {
+    #|  b"a\"b".to_string().length()
+    #|}
+    #|
     #|effect Ask {
     #|  ask() -> Int
     #|}

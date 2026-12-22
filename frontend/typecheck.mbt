@@ -602,6 +602,36 @@ fn validate_map_shape(key : ResTy, value : ResTy) -> Unit raise FrontendError {
 }
 
 ///|
+/// Whether `ty` has a `Show` representation in the subset: the
+/// scalar types (`Int`/`Int64`/`UInt`/`UInt64`/`Int16`/`UInt16`/
+/// `Byte`/`Char`/`Float`/`Double`/`Bool`/`String`/`Bytes`) plus
+/// `Array[T]` / `FixedArray[T]` whose element recursively has one.
+/// `Unit`, tuples, structs, enums, views, maps/sets, functions and
+/// iterators have no subset `Show` (core's `Unit` and tuple impls
+/// and the `Bytes` escape are approximated only where the lowering
+/// can produce them faithfully; see the `SToString` / `SPrint`
+/// checks below). Shared by `x.to_string()` and `println`/`print`.
+fn is_show_ty(ty : ResTy) -> Bool {
+  match ty {
+    ResInt
+    | ResInt64
+    | ResUInt
+    | ResUInt64
+    | ResInt16
+    | ResUInt16
+    | ResByte
+    | ResChar
+    | ResFloat
+    | ResDouble
+    | ResBool
+    | ResString
+    | ResBytes => true
+    ResArray(elem) | ResFixedArray(elem) => is_show_ty(elem)
+    _ => false
+  }
+}
+
+///|
 /// Validate a resolved `HashSet` instantiation (see `is_set_elem_ty`).
 fn validate_set_shape(elem : ResTy) -> Unit raise FrontendError {
   if !is_set_elem_ty(elem) {
@@ -6345,23 +6375,12 @@ fn check_expr_mut(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected,
       )
-      match typed.ty {
-        ResInt
-        | ResInt64
-        | ResUInt
-        | ResUInt64
-        | ResInt16
-        | ResUInt16
-        | ResByte
-        | ResChar
-        | ResFloat
-        | ResDouble
-        | ResBool
-        | ResString => mk(TETostring(typed), ResString)
-        _ =>
-          raise FrontendError(
-            "'.to_string()' is only supported on integer, Float, Double, Bool and String types in the subset, found \{res_name(typed.ty)}",
-          )
+      if is_show_ty(typed.ty) {
+        mk(TETostring(typed), ResString)
+      } else {
+        raise FrontendError(
+          "'.to_string()' is only supported on integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found \{res_name(typed.ty)}",
+        )
       }
     }
     SPrint(target, newline) => {
@@ -6369,23 +6388,12 @@ fn check_expr_mut(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected,
       )
-      match typed.ty {
-        ResInt
-        | ResInt64
-        | ResUInt
-        | ResUInt64
-        | ResInt16
-        | ResUInt16
-        | ResByte
-        | ResChar
-        | ResFloat
-        | ResDouble
-        | ResBool
-        | ResString => mk(TEPrint(typed, newline), ResUnit)
-        _ =>
-          raise FrontendError(
-            "'println'/'print' only support integer, Float, Double, Bool and String types in the subset, found \{res_name(typed.ty)}",
-          )
+      if is_show_ty(typed.ty) {
+        mk(TEPrint(typed, newline), ResUnit)
+      } else {
+        raise FrontendError(
+          "'println'/'print' only support integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found \{res_name(typed.ty)}",
+        )
       }
     }
     SParseInt(target) => {
