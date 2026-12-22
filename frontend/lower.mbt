@@ -121,7 +121,8 @@ fn Lowerer::return_type_for_ty(
   ty : Ty,
 ) -> &@IR.Type raise FrontendError {
   match ty {
-    TyInt | TyUInt | TyInt16 | TyUInt16 | TyByte => (self.i32_ty : &@IR.Type)
+    TyInt | TyUInt | TyInt16 | TyUInt16 | TyByte | TyChar =>
+      (self.i32_ty : &@IR.Type)
     TyInt64 | TyUInt64 => (self.i64_ty : &@IR.Type)
     TyFloat => (self.f32_ty : &@IR.Type)
     TyDouble => (self.f64_ty : &@IR.Type)
@@ -155,7 +156,8 @@ fn Lowerer::param_type_for_ty(
   ty : Ty,
 ) -> &@IR.Type raise FrontendError {
   match ty {
-    TyInt | TyUInt | TyInt16 | TyUInt16 | TyByte => (self.i32_ty : &@IR.Type)
+    TyInt | TyUInt | TyInt16 | TyUInt16 | TyByte | TyChar =>
+      (self.i32_ty : &@IR.Type)
     TyInt64 | TyUInt64 => (self.i64_ty : &@IR.Type)
     TyFloat => (self.f32_ty : &@IR.Type)
     TyDouble => (self.f64_ty : &@IR.Type)
@@ -189,7 +191,7 @@ fn Lowerer::phi_type(
   ty : ResTy,
 ) -> &@IR.Type raise FrontendError {
   match ty {
-    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte =>
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
       (self.i32_ty : &@IR.Type)
     ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
     ResFloat => (self.f32_ty : &@IR.Type)
@@ -216,7 +218,7 @@ fn Lowerer::value_type(
   ty : ResTy,
 ) -> &@IR.Type raise FrontendError {
   match ty {
-    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte =>
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
       (self.i32_ty : &@IR.Type)
     ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
     ResFloat => (self.f32_ty : &@IR.Type)
@@ -243,7 +245,7 @@ fn Lowerer::elem_type(
   elem : ResTy,
 ) -> &@IR.Type raise FrontendError {
   match elem {
-    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte =>
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
       (self.i32_ty : &@IR.Type)
     ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
     ResFloat => (self.f32_ty : &@IR.Type)
@@ -676,6 +678,117 @@ fn Lowerer::zero_extend_i32(
 }
 
 ///|
+/// Test whether an `i32` code point is a valid Unicode scalar
+/// (`0..=0xD7FF` or `0xE000..=0x10FFFF`); shared by `x.to_char()`
+/// and `Char::to_string`.
+fn Lowerer::char_scalar_test(
+  self : Lowerer,
+  value : &@IR.Value,
+) -> &@IR.Value raise {
+  let zero = (self.ctx.getConstInt32(0) : &@IR.Value)
+  let d7ff = (self.ctx.getConstInt32(0xD7FF) : &@IR.Value)
+  let e000 = (self.ctx.getConstInt32(0xE000) : &@IR.Value)
+  let max_cp = (self.ctx.getConstInt32(0x10FFFF) : &@IR.Value)
+  let low = self.builder.createAnd(
+    self.builder.createICmpSGE(value, zero),
+    self.builder.createICmpSLE(value, d7ff),
+  )
+  let high = self.builder.createAnd(
+    self.builder.createICmpSGE(value, e000),
+    self.builder.createICmpSLE(value, max_cp),
+  )
+  self.builder.createOr(low, high)
+}
+
+///|
+/// Lower `Char::to_string` (core `Show` for `Char`): a fresh
+/// `String` holding the character's UTF-16 encoding — one code unit
+/// at or below U+FFFF, a surrogate pair above it. The input is a
+/// validated scalar; a `Char` value out of range (only reachable
+/// through a hand-written `to_char` bypass) is encoded verbatim
+/// as a single unit.
+fn Lowerer::lower_char_to_string(
+  self : Lowerer,
+  value : &@IR.Value,
+) -> &@IR.Value raise {
+  let func = self.builder.getInsertFunction()
+  let bmp_bb = self.add_block(func, "char_to_string_bmp")
+  let astral_bb = self.add_block(func, "char_to_string_astral")
+  let merge_bb = self.add_block(func, "char_to_string_merge")
+  let entry_block = self.builder.getInsertBlock()
+  let is_bmp = self.builder.createICmpSLE(
+    value,
+    (self.ctx.getConstInt32(0xFFFF) : &@IR.Value),
+  )
+  let _ = self.builder.createCondBr(is_bmp, bmp_bb, astral_bb)
+  self.builder.setInsertPoint(bmp_bb)
+  let bmp_ptr = self.call_runtime_ptr("mb_string_make_raw", [
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  ])
+  let i16_as_type = (self.ctx.getInt16Ty() : &@IR.Type)
+  let _ = self.builder.createStore(
+    self.builder.createTrunc(value, (self.ctx.getInt16Ty() : &@IR.IntegerType)),
+    self.element_ptr(
+      bmp_ptr,
+      i16_as_type,
+      (self.ctx.getConstInt32(0) : &@IR.Value),
+    ),
+  )
+  let bmp_end = self.builder.getInsertBlock()
+  if bmp_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(astral_bb)
+  let astral_ptr = self.call_runtime_ptr("mb_string_make_raw", [
+    (self.ctx.getConstInt32(2) : &@IR.Value),
+  ])
+  let v = self.builder.createSub(
+    value,
+    (self.ctx.getConstInt32(0x10000) : &@IR.Value),
+  )
+  let high = self.builder.createOr(
+    self.builder.createAnd(
+      self.builder.createLShr(v, (self.ctx.getConstInt32(10) : &@IR.Value)),
+      (self.ctx.getConstInt32(0x03FF) : &@IR.Value),
+    ),
+    (self.ctx.getConstInt32(0xD800) : &@IR.Value),
+  )
+  let low = self.builder.createOr(
+    self.builder.createAnd(v, (self.ctx.getConstInt32(0x03FF) : &@IR.Value)),
+    (self.ctx.getConstInt32(0xDC00) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(
+    self.builder.createTrunc(high, (self.ctx.getInt16Ty() : &@IR.IntegerType)),
+    self.element_ptr(
+      astral_ptr,
+      i16_as_type,
+      (self.ctx.getConstInt32(0) : &@IR.Value),
+    ),
+  )
+  let _ = self.builder.createStore(
+    self.builder.createTrunc(low, (self.ctx.getInt16Ty() : &@IR.IntegerType)),
+    self.element_ptr(
+      astral_ptr,
+      i16_as_type,
+      (self.ctx.getConstInt32(1) : &@IR.Value),
+    ),
+  )
+  let astral_end = self.builder.getInsertBlock()
+  if astral_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createPHI(
+    self.ptr_ty,
+    name=self.fresh_name("char_to_string_result"),
+  )
+  let _ = result.addIncoming(bmp_ptr, bmp_end)
+  let _ = result.addIncoming(astral_ptr, astral_end)
+  let _ = entry_block
+  (result : &@IR.Value)
+}
+
+///|
 fn Lowerer::comparison_operands(
   self : Lowerer,
   operand_ty : ResTy,
@@ -685,7 +798,7 @@ fn Lowerer::comparison_operands(
   match operand_ty {
     ResInt | ResInt16 =>
       (self.sign_extend_i32(lhs_value), self.sign_extend_i32(rhs_value))
-    ResUInt | ResUInt16 | ResByte =>
+    ResUInt | ResUInt16 | ResByte | ResChar =>
       (self.zero_extend_i32(lhs_value), self.zero_extend_i32(rhs_value))
     ResInt64 | ResUInt64 => (lhs_value, rhs_value)
     ResBool => (lhs_value, rhs_value)
@@ -729,6 +842,7 @@ fn Lowerer::literal_pattern_value(
     SPUInt64Lit(value) =>
       (self.ctx.getConstInt64(value.to_int64()) : &@IR.Value)
     SPByteLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
+    SPCharLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
     SPBoolLit(value) => (self.ctx.getConstBool(value) : &@IR.Value)
     _ =>
       raise FrontendError("internal lowering error: expected a literal pattern")
@@ -782,7 +896,7 @@ fn Lowerer::alloca_type(
   ty : ResTy,
 ) -> &@IR.Type raise FrontendError {
   match ty {
-    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte =>
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
       (self.i32_ty : &@IR.Type)
     ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
     ResFloat => (self.f32_ty : &@IR.Type)
@@ -904,6 +1018,7 @@ fn Lowerer::join_branches(
     | ResInt16
     | ResUInt16
     | ResByte
+    | ResChar
     | ResFloat
     | ResDouble
     | ResBool
@@ -1411,6 +1526,7 @@ fn Lowerer::lower_expr(
     TEFloatLit(value) => Some((self.ctx.getConstFloat(value) : &@IR.Value))
     TEDoubleLit(value) => Some((self.ctx.getConstDouble(value) : &@IR.Value))
     TEByteLit(value) => Some((self.ctx.getConstInt32(value) : &@IR.Value))
+    TECharLit(value) => Some((self.ctx.getConstInt32(value) : &@IR.Value))
     TEBoolLit(value) => Some((self.ctx.getConstBool(value) : &@IR.Value))
     TEUnitLit => None
     TEBytesLit(bytes) => {
@@ -1438,6 +1554,87 @@ fn Lowerer::lower_expr(
         argument, env, mut_env, loops, "'Byte(...)' / '.to_byte()' argument",
       )
       Some(self.normalize_int16(value, ResByte))
+    }
+    TECharToInt(argument) =>
+      // `c.to_int()` (core `Char::to_int`): identity on the code
+      // point container.
+      Some(
+        self.lower_as_value(
+          argument, env, mut_env, loops, "'.to_int()' argument",
+        ),
+      )
+    TECharToUInt(argument) =>
+      // `c.to_uint()` (core `Char::to_uint`): identity on the code
+      // point container, reinterpreted as unsigned.
+      Some(
+        self.lower_as_value(
+          argument, env, mut_env, loops, "'.to_uint()' argument",
+        ),
+      )
+    TECharFromInt(argument) => {
+      // `x.to_char()` (core `Int32::to_char` / `UInt16::to_char` /
+      // `Byte::to_char`): `Some(char)` when the code point is a
+      // valid Unicode scalar, `None` otherwise. The result is an
+      // `Option[Char]` enum object (tag 0 = `Some`, tag 1 = `None`,
+      // mirroring `TEGet`'s materialization).
+      let value = self.lower_as_value(
+        argument, env, mut_env, loops, "'.to_char()' argument",
+      )
+      let instance_name = expr_option_instance(ResChar)
+      let payload_ty = self.variant_payload_type([TyChar])
+      let func = self.builder.getInsertFunction()
+      let some_bb = self.add_block(func, "char_from_int_some")
+      let none_bb = self.add_block(func, "char_from_int_none")
+      let merge_bb = self.add_block(func, "char_from_int_merge")
+      let entry_block = self.builder.getInsertBlock()
+      let valid = self.char_scalar_test(value)
+      let _ = self.builder.createCondBr(valid, some_bb, none_bb)
+      self.builder.setInsertPoint(some_bb)
+      let some_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
+        (self.ctx.getConstInt32(self.layout_id_of(instance_name)) : &@IR.Value),
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        self.ctx.getConstInt32(
+          self.builder
+          .getInsertFunction()
+          .getModule()
+          .getDataLayout()
+          .getTypeAllocSize((payload_ty : &@IR.Type)),
+        ),
+      ])
+      let _ = self.builder.createStore(
+        value,
+        self.struct_field_ptr(some_ptr, payload_ty, 0),
+      )
+      let some_end = self.builder.getInsertBlock()
+      if some_end.getTerminator() is None {
+        let _ = self.builder.createBr(merge_bb)
+      }
+      self.builder.setInsertPoint(none_bb)
+      let none_payload = self.variant_payload_type([])
+      let none_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
+        (self.ctx.getConstInt32(self.layout_id_of(instance_name)) : &@IR.Value),
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+        self.ctx.getConstInt32(
+          self.builder
+          .getInsertFunction()
+          .getModule()
+          .getDataLayout()
+          .getTypeAllocSize((none_payload : &@IR.Type)),
+        ),
+      ])
+      let none_end = self.builder.getInsertBlock()
+      if none_end.getTerminator() is None {
+        let _ = self.builder.createBr(merge_bb)
+      }
+      self.builder.setInsertPoint(merge_bb)
+      let result = self.builder.createPHI(
+        self.ptr_ty,
+        name=self.fresh_name("char_from_int_result"),
+      )
+      let _ = result.addIncoming(some_ptr, some_end)
+      let _ = result.addIncoming(none_ptr, none_end)
+      let _ = entry_block
+      Some((result : &@IR.Value))
     }
     TEBytesMake(len, init) => {
       // `Bytes::make(len, init)`: negative `len` yields an empty
@@ -1719,6 +1916,7 @@ fn Lowerer::lower_expr(
             | ResInt16
             | ResUInt16
             | ResByte
+            | ResChar
             | ResFloat
             | ResDouble
             | ResBool
@@ -1752,6 +1950,7 @@ fn Lowerer::lower_expr(
             | ResInt16
             | ResUInt16
             | ResByte
+            | ResChar
             | ResFloat
             | ResDouble
             | ResBool
@@ -1803,6 +2002,7 @@ fn Lowerer::lower_expr(
           | ResInt16
           | ResUInt16
           | ResByte
+          | ResChar
           | ResFloat
           | ResDouble
           | ResBool
@@ -1834,6 +2034,7 @@ fn Lowerer::lower_expr(
         | ResInt16
         | ResUInt16
         | ResByte
+        | ResChar
         | ResFloat
         | ResDouble
         | ResBool
@@ -1957,16 +2158,16 @@ fn Lowerer::lower_expr(
               match (op, lhs.ty) {
                 ("==", _) => self.builder.createICmpEQ(cmp_lhs, cmp_rhs)
                 ("!=", _) => self.builder.createICmpNE(cmp_lhs, cmp_rhs)
-                ("<", ResUInt | ResUInt64 | ResUInt16 | ResByte) =>
+                ("<", ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar) =>
                   self.builder.createICmpULT(cmp_lhs, cmp_rhs)
                 ("<", _) => self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
-                ("<=", ResUInt | ResUInt64 | ResUInt16 | ResByte) =>
+                ("<=", ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar) =>
                   self.builder.createICmpULE(cmp_lhs, cmp_rhs)
                 ("<=", _) => self.builder.createICmpSLE(cmp_lhs, cmp_rhs)
-                (">", ResUInt | ResUInt64 | ResUInt16 | ResByte) =>
+                (">", ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar) =>
                   self.builder.createICmpUGT(cmp_lhs, cmp_rhs)
                 (">", _) => self.builder.createICmpSGT(cmp_lhs, cmp_rhs)
-                (">=", ResUInt | ResUInt64 | ResUInt16 | ResByte) =>
+                (">=", ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar) =>
                   self.builder.createICmpUGE(cmp_lhs, cmp_rhs)
                 (">=", _) => self.builder.createICmpSGE(cmp_lhs, cmp_rhs)
                 _ =>
@@ -2050,6 +2251,7 @@ fn Lowerer::lower_expr(
         | ResInt16
         | ResUInt16
         | ResByte
+        | ResChar
         | ResFloat
         | ResDouble
         | ResBool
@@ -2377,6 +2579,7 @@ fn Lowerer::lower_expr(
               | ResInt16
               | ResUInt16
               | ResByte
+              | ResChar
               | ResFloat
               | ResDouble
               | ResBool
@@ -2912,6 +3115,7 @@ fn Lowerer::lower_expr(
         | ResInt16
         | ResUInt16
         | ResByte
+        | ResChar
         | ResFloat
         | ResDouble
         | ResBool
@@ -3059,6 +3263,10 @@ fn Lowerer::lower_expr(
         ResByte | ResUInt | ResUInt16 =>
           Some(self.call_runtime_ptr("mb_uint_to_string", [value]))
         ResUInt64 => Some(self.call_runtime_ptr("mb_uint64_to_string", [value]))
+        // `Char::to_string` (core `Show` for `Char`) yields a
+        // one-character String: a single UTF-16 unit, or a
+        // surrogate pair above U+FFFF (see `lower_char_to_string`).
+        ResChar => Some(self.lower_char_to_string(value))
         ResFloat => Some(self.call_runtime_ptr("mb_float_to_string", [value]))
         ResDouble => Some(self.call_runtime_ptr("mb_double_to_string", [value]))
         ResBool => {
@@ -3087,6 +3295,9 @@ fn Lowerer::lower_expr(
         ResByte | ResUInt | ResUInt16 =>
           self.call_runtime_ptr("mb_uint_to_string", [value])
         ResUInt64 => self.call_runtime_ptr("mb_uint64_to_string", [value])
+        // `println`/`print` of a `Char` prints the character itself
+        // (core `Show` for `Char`), not its code point.
+        ResChar => self.lower_char_to_string(value)
         ResFloat => self.call_runtime_ptr("mb_float_to_string", [value])
         ResDouble => self.call_runtime_ptr("mb_double_to_string", [value])
         ResBool => {
@@ -3254,6 +3465,7 @@ fn Lowerer::lower_expr(
         | ResInt16
         | ResUInt16
         | ResByte
+        | ResChar
         | ResFloat
         | ResDouble
         | ResBool
@@ -3282,6 +3494,7 @@ fn Lowerer::lower_expr(
         | ResInt16
         | ResUInt16
         | ResByte
+        | ResChar
         | ResFloat
         | ResDouble
         | ResBool
@@ -3402,7 +3615,7 @@ fn Lowerer::closure_struct_type(
       fields.push((self.ptr_ty : &@IR.Type))
     } else {
       match capture_ty {
-        TyInt | TyUInt | TyInt16 | TyUInt16 | TyByte =>
+        TyInt | TyUInt | TyInt16 | TyUInt16 | TyByte | TyChar =>
           fields.push((self.i32_ty : &@IR.Type))
         TyInt64 | TyUInt64 => fields.push((self.i64_ty : &@IR.Type))
         TyFloat => fields.push((self.f32_ty : &@IR.Type))
@@ -3580,6 +3793,7 @@ fn Lowerer::lower_closure(
       | TyInt16
       | TyUInt16
       | TyByte
+      | TyChar
       | TyFloat
       | TyDouble
       | TyBool
@@ -3618,7 +3832,7 @@ fn Lowerer::lower_closure(
       body_mut.set(capture_name, (slot : &@IR.Value))
     } else {
       match capture_ty {
-        TyInt | TyUInt | TyInt16 | TyUInt16 | TyByte =>
+        TyInt | TyUInt | TyInt16 | TyUInt16 | TyByte | TyChar =>
           body_env.set(
             capture_name,
             self.builder.createLoad(self.i32_ty, field_ptr),
@@ -3714,6 +3928,7 @@ fn Lowerer::lower_closure(
       | TyInt16
       | TyUInt16
       | TyByte
+      | TyChar
       | TyFloat
       | TyDouble
       | TyBool
@@ -3789,6 +4004,7 @@ fn Lowerer::call_closure_value(
       | ResInt16
       | ResUInt16
       | ResByte
+      | ResChar
       | ResFloat
       | ResDouble
       | ResBool
@@ -4445,6 +4661,7 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyInt16
       | TyUInt16
       | TyByte
+      | TyChar
       | TyFloat
       | TyDouble
       | TyBool
@@ -4508,6 +4725,7 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyInt16
       | TyUInt16
       | TyByte
+      | TyChar
       | TyFloat
       | TyDouble
       | TyBool
@@ -5413,7 +5631,14 @@ fn Lowerer::lower_array_contains(
   }
   let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
   let is_match = match elem_ty {
-    ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 => {
+    ResInt
+    | ResInt64
+    | ResUInt
+    | ResUInt64
+    | ResInt16
+    | ResUInt16
+    | ResByte
+    | ResChar => {
       let (lhs, rhs) = self.comparison_operands(elem_ty, element, needle)
       self.builder.createICmpEQ(lhs, rhs)
     }
@@ -5936,7 +6161,7 @@ fn Lowerer::lower_push(
     value, env, mut_env, loops, "'.push()' value",
   )
   let new_ptr = match elem_ty {
-    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte =>
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
       self.call_runtime_ptr("mb_array_push_int", [
         current,
         self.normalize_int16(value_value, elem_ty),
@@ -6000,7 +6225,7 @@ fn Lowerer::lower_append(
     other, env, mut_env, loops, "'.append()' argument",
   )
   let new_ptr = match elem_ty {
-    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte =>
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
       self.call_runtime_ptr("mb_array_append_int", [current, other_value])
     ResInt64 | ResUInt64 =>
       self.call_runtime_ptr("mb_array_append_int64", [current, other_value])
@@ -6397,6 +6622,7 @@ fn Lowerer::lower_effect_call(
       | ResInt16
       | ResUInt16
       | ResByte
+      | ResChar
       | ResFloat
       | ResDouble
       | ResBool
@@ -6469,7 +6695,7 @@ fn Lowerer::lower_effect_call(
   let fn_ptr = self.builder.createLoad(self.ptr_ty, fn_ptr_slot)
   let call_ret_ty = match ret {
     ResUnit => (self.void_ty : &@IR.Type)
-    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte =>
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
       (self.i32_ty : &@IR.Type)
     ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
     ResFloat => (self.f32_ty : &@IR.Type)
@@ -6491,7 +6717,7 @@ fn Lowerer::lower_effect_call(
   for arg in args {
     match arg.ty {
       ResUnit => ir_param_types.push((self.ptr_ty : &@IR.Type))
-      ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte =>
+      ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
         ir_param_types.push((self.i32_ty : &@IR.Type))
       ResInt64 | ResUInt64 => ir_param_types.push((self.i64_ty : &@IR.Type))
       ResFloat => ir_param_types.push((self.f32_ty : &@IR.Type))
@@ -6559,6 +6785,7 @@ fn Lowerer::lower_resume(
           | ResInt16
           | ResUInt16
           | ResByte
+          | ResChar
           | ResFloat
           | ResDouble
           | ResBool

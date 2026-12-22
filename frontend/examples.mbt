@@ -1860,5 +1860,185 @@ pub fn acceptance_source() -> String {
     #|fn bytes_lit_escape_index() -> Byte {
     #|  b"\x41\x42"[1]
     #|}
+    #|
+    #|fn char_ascii_code() -> Int {
+    #|  'A'.to_int()
+    #|}
+    #|
+    #|fn char_eacute_code() -> Int {
+    #|  'é'.to_int()
+    #|}
+    #|
+    #|fn char_cjk_code() -> Int {
+    #|  '中'.to_int()
+    #|}
+    #|
+    #|fn char_astral_code() -> Int {
+    #|  '😀'.to_int()
+    #|}
+    #|
+    #|fn char_escape_code() -> Int {
+    #|  '\u{4E2D}'.to_int()
+    #|}
+    #|
+    #|fn char_hex_escape_code() -> Int {
+    #|  '\x41'.to_int()
+    #|}
+    #|
+    #|fn char_to_uint() -> UInt {
+    #|  'é'.to_uint()
+    #|}
+    #|
+    #|fn char_param_code(c : Char) -> Int {
+    #|  c.to_int()
+    #|}
+    #|
+    #|fn char_param_call() -> Int {
+    #|  char_param_code('B')
+    #|}
+    #|
+    #|fn char_compare() -> Int {
+    #|  if 'a' < 'b' && 'é' > 'A' && '中' > 'é' && 'A' != 'a' {
+    #|    1
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|
+    #|fn char_equality() -> Int {
+    #|  if 'é' == 'é' && '中' != 'A' {
+    #|    1
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|
+    #|fn char_match() -> Int {
+    #|  match 'é' {
+    #|    'A' => 1
+    #|    'é' => 2
+    #|    _ => 0
+    #|  }
+    #|}
+    #|
+    #|fn char_to_string_len_ascii() -> Int {
+    #|  'A'.to_string().length()
+    #|}
+    #|
+    #|fn char_to_string_len_bmp() -> Int {
+    #|  '中'.to_string().length()
+    #|}
+    #|
+    #|fn char_to_string_len_astral() -> Int {
+    #|  '😀'.to_string().length()
+    #|}
+    #|
+    #|fn char_to_string_roundtrip() -> Int {
+    #|  'é'.to_string().length()
+    #|}
+    #|
+    #|fn char_to_string_concat_len() -> Int {
+    #|  ('A'.to_string() + 'é'.to_string()).length()
+    #|}
+    #|
+    #|fn char_to_bytes_len() -> Int {
+    #|  'é'.to_string().to_bytes().length()
+    #|}
+    #|
+    #|fn char_to_bytes_index() -> Byte {
+    #|  'é'.to_string().to_bytes()[0]
+    #|}
+    #|
+    #|fn char_to_bytes_astral_len() -> Int {
+    #|  '😀'.to_string().to_bytes().length()
+    #|}
+    #|
+    #|fn char_to_bytes_astral_first() -> Byte {
+    #|  '😀'.to_string().to_bytes()[0]
+    #|}
+    #|
+    #|fn char_to_bytes_astral_second() -> Byte {
+    #|  '😀'.to_string().to_bytes()[2]
+    #|}
+    #|
+    #|fn int_to_char_some() -> Int {
+    #|  match (233).to_char() {
+    #|    Some(c) => c.to_int()
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn int_to_char_none() -> Int {
+    #|  match (-1).to_char() {
+    #|    Some(_) => 1
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn int_to_char_surrogate_none() -> Int {
+    #|  match (55296).to_char() {
+    #|    Some(_) => 1
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn uint_to_char() -> Int {
+    #|  match 20013U.to_char() {
+    #|    Some(c) => c.to_int()
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn byte_to_char() -> Int {
+    #|  match b'A'.to_char() {
+    #|    Some(c) => c.to_int()
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn char_array_sum() -> Int {
+    #|  let xs = ['A', 'é']
+    #|  xs[0].to_int() + xs[1].to_int()
+    #|}
+    #|
+    #|fn char_array_push() -> Int {
+    #|  let mut xs = ['A']
+    #|  xs.push('é')
+    #|  xs[1].to_int()
+    #|}
+    #|
+    #|fn char_array_push_sum() -> Int {
+    #|  let mut xs = ['A']
+    #|  xs.push('é')
+    #|  xs[0].to_int() + xs[1].to_int()
+    #|}
+    #|
+    #|fn char_array_get_some() -> Int {
+    #|  match ['A', 'é'].get(1) {
+    #|    Some(c) => c.to_int()
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn char_array_get_none() -> Int {
+    #|  match ['A'].get(5) {
+    #|    Some(_) => 1
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn char_array_contains() -> Int {
+    #|  if ['A', 'é'].contains('é') {
+    #|    1
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|
+    #|fn char_array_set() -> Int {
+    #|  let mut xs = ['A', 'B']
+    #|  xs.set(1, 'é')
+    #|  xs[1].to_int()
+    #|}
   source
 }

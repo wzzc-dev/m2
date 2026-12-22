@@ -53,6 +53,11 @@ pub enum Ty {
   /// `Byte` context are truncated to 8 bits, mirroring
   /// `Int32::to_byte`.
   TyByte
+  /// Unicode scalar value (core `Char`); stored as the code point
+  /// in an `i32` container, `0..=0x10FFFF` excluding the surrogate
+  /// range `0xD800..=0xDFFF`. Char literals use the `'...'` form
+  /// (`'A'`, `'\u{4E2D}'`, `'😀'`).
+  TyChar
   /// 32-bit floating point (core `Float`). Literals use the `F`
   /// suffix (`2.25F`); a plain decimal literal (`2.25`) in a
   /// `Float` context is converted from the decimal text.
@@ -102,6 +107,9 @@ priv enum SubPattern {
   /// Byte literal pattern (`b'...'`); matches only a `Byte`
   /// scrutinee.
   SPByteLit(Int32)
+  /// Char literal pattern (`'...'`, e.g. `'A'`, `'\u{4E2D}'`);
+  /// value is the Unicode scalar; matches only a `Char` scrutinee.
+  SPCharLit(Int32)
   SPBoolLit(Bool)
   SPWild
   SPBind(String)
@@ -133,6 +141,10 @@ priv enum SubExpr {
   /// Byte literal (`b'...'`, e.g. `b'A'`, `b'\xFF'`); value in
   /// `[0, 255]`.
   SByteLit(Int32)
+  /// Char literal (`'...'`, e.g. `'A'`, `'\u{4E2D}'`, `'😀'`);
+  /// value is the Unicode scalar (code point), `0..=0x10FFFF`
+  /// excluding the surrogate range `0xD800..=0xDFFF`.
+  SCharLit(Int32)
   /// Bytes literal (`b"..."`); raw bytes (ASCII/UTF-8), already
   /// escape-decoded.
   SBytesLit(Array[Int32])
@@ -206,6 +218,16 @@ priv enum SubExpr {
   /// `Int32::to_byte`: low 8 bits). Argument must be `Int` or
   /// `Byte`; result `Byte`.
   SByteConv(SubExpr)
+  /// `x.to_char()` (core `Int32::to_char` / `UInt16::to_char` /
+  /// `Byte::to_char`): `Int`/`UInt`/`Byte` code point -> `Char?`
+  /// (`Some` when the value is a valid Unicode scalar).
+  SCharFromInt(SubExpr)
+  /// `c.to_int()` (core `Char::to_int`): code point -> `Int`;
+  /// identity on the `i32` container.
+  SCharToInt(SubExpr)
+  /// `c.to_uint()` (core `Char::to_uint`): code point -> `UInt`;
+  /// identity on the `i32` container.
+  SCharToUInt(SubExpr)
   /// `Bytes::make(len, init)` (core `Bytes::make`).
   SBytesMake(SubExpr, SubExpr)
   /// `Bytes::from_array(xs)` (core `Bytes::from_array` on
@@ -641,6 +663,251 @@ fn decode_string_literal(
 }
 
 ///|
+/// Whether `value` is a valid Unicode scalar: `0..=0x10FFFF`
+/// excluding the UTF-16 surrogate range `0xD800..=0xDFFF`
+/// (core `Int32::to_char`'s validity test).
+fn is_unicode_scalar(value : Int32) -> Bool {
+  (value >= 0 && value <= 0xD7FF) || (value >= 0xE000 && value <= 0x10FFFF)
+}
+
+///|
+/// Decode a parser `Char` literal body (the parser strips the
+/// quotes) into a Unicode scalar (code point). The lexer accepts a
+/// single character (a non-ASCII character arrives as a UTF-16
+/// surrogate pair in the String, which must be recombined), the
+/// simple escapes `\\ \' \" \` \n \t \b \r \f \/ ` and space,
+/// `\xHH`, `\oOOO` (first digit `0`-`3`), `\uXXXX` and `\u{...}`.
+/// Surrogate code points (`0xD800..=0xDFFF`), values above
+/// `U+10FFFF` and lone surrogates are rejected, mirroring core's
+/// scalar validity rule.
+fn decode_char_literal(
+  text : String,
+  loc : @basic.Location,
+) -> Int32 raise FrontendError {
+  // `\u{...}` is the only form whose value may exceed 0xFFFF.
+  if text.length() >= 3 && text.get(0) is Some(92) && text.get(1) is Some(117) {
+    if text.get(2) is Some(123) {
+      let mut j = 3
+      let mut v : Int32 = 0
+      let mut digits = 0
+      let mut closed = false
+      while j < text.length() {
+        match text.get(j) {
+          Some(125) => {
+            closed = true
+            break
+          }
+          Some(d) => {
+            let digit = match d {
+              48 => 0
+              49 => 1
+              50 => 2
+              51 => 3
+              52 => 4
+              53 => 5
+              54 => 6
+              55 => 7
+              56 => 8
+              57 => 9
+              97 => 10
+              98 => 11
+              99 => 12
+              100 => 13
+              101 => 14
+              102 => 15
+              65 => 10
+              66 => 11
+              67 => 12
+              68 => 13
+              69 => 14
+              70 => 15
+              _ => raise error_at(loc, "invalid hex digit in '\\u{...}' escape")
+            }
+            v = v * 16 + digit
+            digits = digits + 1
+            if v > 0x10FFFF {
+              raise error_at(loc, "'\\u{...}' escape exceeds U+10FFFF")
+            }
+            j = j + 1
+          }
+          None => raise error_at(loc, "unterminated '\\u{...}' escape")
+        }
+      }
+      if !closed {
+        raise error_at(loc, "unterminated '\\u{...}' escape")
+      }
+      if digits == 0 {
+        raise error_at(
+          loc, "'\\u{...}' escape must have at least one hex digit",
+        )
+      }
+      if j != text.length() - 1 {
+        raise error_at(loc, "char literal must contain exactly one value")
+      }
+      if !is_unicode_scalar(v) {
+        raise error_at(loc, "'\\u{...}' escape is not a valid Unicode scalar")
+      }
+      return v
+    }
+  }
+  let mut i = 0
+  let value = match text.get(i) {
+    None => raise error_at(loc, "empty char literal")
+    Some(c0) => {
+      let c = c0.to_int()
+      if c != 92 {
+        // A single plain character: either one code unit, or a
+        // UTF-16 surrogate pair for a code point above U+FFFF.
+        if text.length() == 1 {
+          c
+        } else if text.length() == 2 && c >= 0xD800 && c <= 0xDBFF {
+          match text.get(1) {
+            Some(low0) =>
+              if low0.to_int() >= 0xDC00 && low0.to_int() <= 0xDFFF {
+                0x10000 + ((c - 0xD800) << 10) + (low0.to_int() - 0xDC00)
+              } else {
+                raise error_at(loc, "lone surrogate in char literal")
+              }
+            None => raise error_at(loc, "unterminated char literal")
+          }
+        } else {
+          raise error_at(loc, "char literal must contain exactly one character")
+        }
+      } else {
+        i = i + 1
+        match text.get(i) {
+          None =>
+            raise error_at(loc, "unterminated escape sequence in char literal")
+          Some(esc0) => {
+            let esc = esc0.to_int()
+            match esc {
+              110 => 10
+              116 => 9
+              98 => 8
+              114 => 13
+              102 => 12
+              92 => 92
+              39 => 39
+              34 => 34
+              96 => 96
+              47 => 47
+              32 => 32
+              48 => 0
+              120 => {
+                // \xHH
+                let mut v : Int32 = 0
+                let mut digits = 0
+                while digits < 2 {
+                  i = i + 1
+                  match text.get(i) {
+                    Some(d0) => {
+                      let d = d0.to_int()
+                      match hex_digit_value(d) {
+                        Some(digit) => v = v * 16 + digit
+                        None =>
+                          raise error_at(
+                            loc, "invalid hex digit in '\\x' escape in char literal",
+                          )
+                      }
+                    }
+                    None =>
+                      raise error_at(
+                        loc, "unterminated '\\x' escape in char literal",
+                      )
+                  }
+                  digits = digits + 1
+                }
+                if i != text.length() - 1 {
+                  raise error_at(
+                    loc, "char literal must contain exactly one value",
+                  )
+                }
+                v
+              }
+              111 => {
+                // \oOOO, first digit 0-3
+                let mut v : Int32 = 0
+                let mut digits = 0
+                while digits < 3 {
+                  i = i + 1
+                  match text.get(i) {
+                    Some(d0) => {
+                      let d = d0.to_int()
+                      if d >= 48 && d <= 55 {
+                        v = v * 8 + (d - 48)
+                      } else {
+                        raise error_at(
+                          loc, "invalid octal digit in '\\o' escape in char literal",
+                        )
+                      }
+                    }
+                    None =>
+                      raise error_at(
+                        loc, "unterminated '\\o' escape in char literal",
+                      )
+                  }
+                  digits = digits + 1
+                }
+                if i != text.length() - 1 {
+                  raise error_at(
+                    loc, "char literal must contain exactly one value",
+                  )
+                }
+                if v > 255 {
+                  raise error_at(
+                    loc, "octal escape in char literal exceeds 255",
+                  )
+                }
+                v
+              }
+              117 => {
+                // \uXXXX (exactly 4 hex digits)
+                let mut v : Int32 = 0
+                let mut digits = 0
+                while digits < 4 {
+                  i = i + 1
+                  match text.get(i) {
+                    Some(d0) => {
+                      let d = d0.to_int()
+                      match hex_digit_value(d) {
+                        Some(digit) => v = v * 16 + digit
+                        None =>
+                          raise error_at(
+                            loc, "invalid hex digit in '\\u' escape in char literal",
+                          )
+                      }
+                    }
+                    None =>
+                      raise error_at(
+                        loc, "unterminated '\\u' escape in char literal",
+                      )
+                  }
+                  digits = digits + 1
+                }
+                if i != text.length() - 1 {
+                  raise error_at(
+                    loc, "char literal must contain exactly one value",
+                  )
+                }
+                v
+              }
+              _ =>
+                raise error_at(
+                  loc, "unsupported escape sequence in char literal",
+                )
+            }
+          }
+        }
+      }
+    }
+  }
+  if !is_unicode_scalar(value) {
+    raise error_at(loc, "char literal is not a valid Unicode scalar")
+  }
+  value
+}
+
+///|
 /// Value of one hex digit code unit, or `None` for non-hex digits.
 fn hex_digit_value(d : Int32) -> Int32? {
   match d {
@@ -1061,6 +1328,7 @@ fn extract_type(
         | "Int16"
         | "UInt16"
         | "Byte"
+        | "Char"
         | "Float"
         | "Double" => {
           if tys.length() != 0 {
@@ -1076,6 +1344,7 @@ fn extract_type(
             "Int16" => TyInt16
             "UInt16" => TyUInt16
             "Byte" => TyByte
+            "Char" => TyChar
             "Float" => TyFloat
             _ => TyDouble
           }
@@ -1099,6 +1368,7 @@ fn extract_type(
             | TyInt16
             | TyUInt16
             | TyByte
+            | TyChar
             | TyFloat
             | TyDouble
             | TyBool
@@ -1135,6 +1405,7 @@ fn extract_type(
             | TyInt16
             | TyUInt16
             | TyByte
+            | TyChar
             | TyFloat
             | TyDouble
             | TyBool
@@ -1411,10 +1682,16 @@ fn extract_pattern_constant(
       }
       SPByteLit(value)
     }
+    Char(text) => {
+      let value = decode_char_literal(text, loc) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      SPCharLit(value)
+    }
     Bool(value) => SPBoolLit(value)
     _ =>
       raise error_at(
-        loc, "only integer, byte and boolean literal patterns are supported",
+        loc, "only integer, byte, char and boolean literal patterns are supported",
       )
   }
 }
@@ -1547,6 +1824,12 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
           }
           SByteLit(value)
         }
+        Char(text) => {
+          let value = decode_char_literal(text, loc) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SCharLit(value)
+        }
         Bytes(text) => {
           let bytes = decode_bytes_literal(text, loc) catch {
             FrontendError(message) => raise error_at(loc, message)
@@ -1555,7 +1838,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
         }
         _ =>
           raise error_at(
-            loc, "only integer, byte, bytes, boolean and string literals are supported in the subset",
+            loc, "only integer, byte, bytes, char, boolean and string literals are supported in the subset",
           )
       }
     Ident(id~, loc~) => {
@@ -2108,6 +2391,27 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               )
             }
             SByteConv(extract_expr(self))
+          } else if method_name.name == "to_char" {
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.to_char()' takes no arguments in the subset",
+              )
+            }
+            SCharFromInt(extract_expr(self))
+          } else if method_name.name == "to_int" {
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.to_int()' takes no arguments in the subset",
+              )
+            }
+            SCharToInt(extract_expr(self))
+          } else if method_name.name == "to_uint" {
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.to_uint()' takes no arguments in the subset",
+              )
+            }
+            SCharToUInt(extract_expr(self))
           } else {
             // Trait method call on a struct/enum receiver, e.g.
             // `p.greet()`. Typecheck resolves the impl by the

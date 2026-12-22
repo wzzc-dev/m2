@@ -17,6 +17,10 @@ priv enum ResTy {
   ResUInt16
   /// 8-bit unsigned integer (core `Byte`).
   ResByte
+  /// Unicode scalar (core `Char`); an `i32` container holding the
+  /// code point (`0..=0x10FFFF` excluding `0xD800..=0xDFFF`), not
+  /// an arithmetic integer type.
+  ResChar
   /// 32-bit floating point (core `Float`).
   ResFloat
   /// 64-bit floating point (core `Double`).
@@ -121,10 +125,22 @@ priv enum TeKind {
   TEArrayView(TypedExpr, TypedExpr?, TypedExpr?)
   /// Byte literal (`b'...'`).
   TEByteLit(Int32)
+  /// Char literal (`'...'`, e.g. `'A'`, `'\u{4E2D}'`); the code
+  /// point, `0..=0x10FFFF` excluding the surrogate range.
+  TECharLit(Int32)
   /// Bytes literal (`b"..."`).
   TEBytesLit(Array[Int32])
   /// `Byte(x)` / `x.to_byte()` — `Int`/`Byte` -> `Byte`.
   TEByteConv(TypedExpr)
+  /// `x.to_char()` — `Int`/`UInt`/`Byte` code point -> `Char?`
+  /// (`Some` when the value is a valid Unicode scalar).
+  TECharFromInt(TypedExpr)
+  /// `c.to_int()` — `Char` code point -> `Int` (identity on the
+  /// `i32` container).
+  TECharToInt(TypedExpr)
+  /// `c.to_uint()` — `Char` code point -> `UInt` (identity on the
+  /// `i32` container).
+  TECharToUInt(TypedExpr)
   /// `Bytes::make(len, init)`.
   TEBytesMake(TypedExpr, TypedExpr)
   /// `Bytes::from_array(xs)` — `Array[Byte]` -> `Bytes`.
@@ -216,6 +232,7 @@ fn ty_name(ty : Ty) -> String {
     TyInt16 => "Int16"
     TyUInt16 => "UInt16"
     TyByte => "Byte"
+    TyChar => "Char"
     TyFloat => "Float"
     TyDouble => "Double"
     TyBool => "Bool"
@@ -255,6 +272,7 @@ fn res_name(ty : ResTy) -> String {
     ResInt16 => "Int16"
     ResUInt16 => "UInt16"
     ResByte => "Byte"
+    ResChar => "Char"
     ResFloat => "Float"
     ResDouble => "Double"
     ResBool => "Bool"
@@ -286,6 +304,7 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
     TyInt16 => ResInt16
     TyUInt16 => ResUInt16
     TyByte => ResByte
+    TyChar => ResChar
     TyFloat => ResFloat
     TyDouble => ResDouble
     TyBool => ResBool
@@ -328,6 +347,7 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
     ResInt16 => TyInt16
     ResUInt16 => TyUInt16
     ResByte => TyByte
+    ResChar => TyChar
     ResFloat => TyFloat
     ResDouble => TyDouble
     ResBool => TyBool
@@ -388,6 +408,11 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
     ResByte =>
       match b {
         ResByte => true
+        _ => false
+      }
+    ResChar =>
+      match b {
+        ResChar => true
         _ => false
       }
     ResFloat =>
@@ -500,6 +525,11 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
     TyByte =>
       match b {
         TyByte => true
+        _ => false
+      }
+    TyChar =>
+      match b {
+        TyChar => true
         _ => false
       }
     TyFloat =>
@@ -1630,7 +1660,9 @@ fn require_int(actual : ResTy, op : String) -> Unit raise FrontendError {
 
 ///|
 /// Whether `ty` is any integer type of the subset (`Int`, `Int64`,
-/// `UInt`, `UInt64`, `Int16`, `UInt16`).
+/// `UInt`, `UInt64`, `Int16`, `UInt16`). `Char` is a code point
+/// container, not an arithmetic integer: it supports comparisons
+/// but not `+`/`-`/`*`/`/`/`%`/shifts/bitwise ops.
 fn is_integer_ty(ty : ResTy) -> Bool {
   match ty {
     ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 | ResByte =>
@@ -2091,6 +2123,7 @@ fn check_expr_mut(
         _ => mk(TEDoubleLit(value), ResDouble)
       }
     SByteLit(value) => mk(TEByteLit(value), ResByte)
+    SCharLit(value) => mk(TECharLit(value), ResChar)
     SBytesLit(bytes) => mk(TEBytesLit(bytes), ResBytes)
     SBoolLit(value) => mk(TEBoolLit(value), ResBool)
     SUnitLit => mk(TEUnitLit, ResUnit)
@@ -2466,6 +2499,10 @@ fn check_expr_mut(
               expect_strict(rhs_typed.ty, TyBool, "right operand of '\{op}'")
             ResFloat | ResDouble =>
               require_same_float(lhs_typed.ty, rhs_typed.ty, op)
+            ResChar =>
+              // `Char` compares by code point (core `Eq`/`Compare`
+              // for `Char`); both operands must be `Char`.
+              expect_strict(rhs_typed.ty, TyChar, "right operand of '\{op}'")
             _ => {
               if !is_integer_ty(lhs_typed.ty) {
                 raise FrontendError(
@@ -2497,6 +2534,9 @@ fn check_expr_mut(
           )
           if is_float_ty(lhs_typed.ty) {
             require_same_float(lhs_typed.ty, rhs_typed.ty, op)
+          } else if res_eq(lhs_typed.ty, ResChar) {
+            // Ordered `Char` comparison by code point.
+            expect_strict(rhs_typed.ty, TyChar, "right operand of '\{op}'")
           } else {
             require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
           }
@@ -2596,6 +2636,7 @@ fn check_expr_mut(
         | ResInt16
         | ResUInt16
         | ResByte
+        | ResChar
         | ResFloat
         | ResDouble
         | ResBool
@@ -2886,6 +2927,63 @@ fn check_expr_mut(
           )
       }
     }
+    SCharFromInt(argument) => {
+      // `x.to_char()` (core `Int32::to_char` / `UInt16::to_char` /
+      // `Byte::to_char`): an `Int`/`UInt`/`Byte` code point becomes
+      // `Char?` (`Some` when a valid Unicode scalar, `None`
+      // otherwise). The result is an `Option[Char]` enum value.
+      let typed = check_expr_mut(
+        argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match typed.ty {
+        ResInt | ResUInt | ResByte => {
+          let instance_name = instance_key("Option", [TyChar])
+          ensure_instance("Option", false, [TyChar], ctx)
+          mk(TECharFromInt(typed), ResEnum(instance_name))
+        }
+        ResNever =>
+          raise FrontendError("'.to_char()' argument: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.to_char()' only supports Int, UInt and Byte arguments in the subset, found \{res_name(other)}",
+          )
+      }
+    }
+    SCharToInt(argument) => {
+      // `c.to_int()` (core `Char::to_int`): identity on the code
+      // point container.
+      let typed = check_expr_mut(
+        argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match typed.ty {
+        ResChar => mk(TECharToInt(typed), ResInt)
+        ResNever =>
+          raise FrontendError("'.to_int()' argument: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.to_int()' is only supported on Char in the subset, found \{res_name(other)}",
+          )
+      }
+    }
+    SCharToUInt(argument) => {
+      // `c.to_uint()` (core `Char::to_uint`): identity on the code
+      // point container, reinterpreted as unsigned.
+      let typed = check_expr_mut(
+        argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match typed.ty {
+        ResChar => mk(TECharToUInt(typed), ResUInt)
+        ResNever =>
+          raise FrontendError("'.to_uint()' argument: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.to_uint()' is only supported on Char in the subset, found \{res_name(other)}",
+          )
+      }
+    }
     SBytesMake(len, init) => {
       let len_typed = check_expr_mut(
         len,
@@ -2987,6 +3085,7 @@ fn check_expr_mut(
         | ResInt16
         | ResUInt16
         | ResByte
+        | ResChar
         | ResFloat
         | ResDouble
         | ResBool
@@ -3010,6 +3109,7 @@ fn check_expr_mut(
         | ResInt16
         | ResUInt16
         | ResByte
+        | ResChar
         | ResFloat
         | ResDouble
         | ResBool
@@ -3161,7 +3261,7 @@ fn check_expr_mut(
         }
         ResArray(elem_ty) | ResArrayView(elem_ty) => {
           match elem_ty {
-            ResInt | ResBool | ResString => ()
+            ResInt | ResBool | ResString | ResChar => ()
             _ =>
               raise FrontendError(
                 "'.contains()' is only supported on Array[Int], Array[Bool], Array[String] and the corresponding ArrayView types in the subset, found \{res_name(target_typed.ty)}",
@@ -3417,6 +3517,7 @@ fn check_expr_mut(
         ResInt16 => TyInt16
         ResUInt16 => TyUInt16
         ResByte => TyByte
+        ResChar => TyChar
         ResBool => TyBool
         ResFloat =>
           raise FrontendError(
@@ -3464,6 +3565,7 @@ fn check_expr_mut(
       let mut result_ty : ResTy? = None
       let mut catch_all = false
       let seen_ints : Array[Int32] = []
+      let seen_chars : Array[Int32] = []
       let seen_int64s : Array[Int64] = []
       let seen_uints : Array[UInt32] = []
       let seen_uint64s : Array[UInt64] = []
@@ -3561,6 +3663,21 @@ fn check_expr_mut(
               )
             }
             seen_ints.push(value)
+          }
+          SPCharLit(value) => {
+            match scrutinee_ty {
+              TyChar => ()
+              _ =>
+                raise FrontendError(
+                  "char literal pattern cannot match a \{ty_name(scrutinee_ty)} scrutinee",
+                )
+            }
+            if seen_chars.contains(value) {
+              raise FrontendError(
+                "duplicate char literal pattern \{value} in match",
+              )
+            }
+            seen_chars.push(value)
           }
           SPInt64Lit(value) => {
             match scrutinee_ty {
@@ -5087,6 +5204,7 @@ fn collect_free_vars(
     | SFloatLit(_)
     | SDoubleLit(_)
     | SByteLit(_)
+    | SCharLit(_)
     | SBoolLit(_)
     | SUnitLit => ()
     SArrayLit(elements) =>
@@ -5121,6 +5239,9 @@ fn collect_free_vars(
     }
     SToString(target) => collect_free_vars(target, bound, out)
     SByteConv(target) => collect_free_vars(target, bound, out)
+    SCharFromInt(target) => collect_free_vars(target, bound, out)
+    SCharToInt(target) => collect_free_vars(target, bound, out)
+    SCharToUInt(target) => collect_free_vars(target, bound, out)
     SBytesMake(len, init) => {
       collect_free_vars(len, bound, out)
       collect_free_vars(init, bound, out)
@@ -5273,6 +5394,7 @@ fn encode_ty_key(ty : Ty) -> String {
     TyInt16 => "Int16"
     TyUInt16 => "UInt16"
     TyByte => "Byte"
+    TyChar => "Char"
     TyFloat => "Float"
     TyDouble => "Double"
     TyBool => "Bool"

@@ -1,0 +1,200 @@
+///|
+/// Char lowering smoke tests. The dual-arch acceptance rows in
+/// `c/expected.txt` carry the hand-computed numeric expectations;
+/// these tests pin the IR shape (i32 code-point container, unsigned
+/// code-point compares, UTF-16 `to_string` with surrogate pairs,
+/// `Option[Char]` materialization) and the rejection rules.
+test "char literals lower to i32 code point constants" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Char {
+      #|  'A'
+      #|}
+    ),
+  )
+  assert_has(ir, "ret i32 65")
+  let ir2 = ir_of(
+    (
+      #|fn f() -> Char {
+      #|  'é'
+      #|}
+    ),
+  )
+  assert_has(ir2, "ret i32 233")
+  let ir3 = ir_of(
+    (
+      #|fn f() -> Char {
+      #|  '中'
+      #|}
+    ),
+  )
+  assert_has(ir3, "ret i32 20013")
+  let ir4 = ir_of(
+    (
+      #|fn f() -> Char {
+      #|  '\u{1F600}'
+      #|}
+    ),
+  )
+  assert_has(ir4, "ret i32 128512")
+  let ir5 = ir_of(
+    (
+      #|fn f() -> Char {
+      #|  '\x41'
+      #|}
+    ),
+  )
+  assert_has(ir5, "ret i32 65")
+}
+
+///|
+test "char comparison zero-extends (unsigned code point)" {
+  let ir = ir_of(
+    (
+      #|fn f(a : Char, b : Char) -> Bool {
+      #|  a < b
+      #|}
+    ),
+  )
+  assert_has(ir, "zext")
+  assert_has(ir, "icmp ult")
+  let ir_eq = ir_of(
+    (
+      #|fn f(a : Char, b : Char) -> Bool {
+      #|  a == b
+      #|}
+    ),
+  )
+  assert_has(ir_eq, "icmp eq")
+}
+
+///|
+test "char to_string emits UTF-16 units via mb_string_make_raw" {
+  let ir = ir_of(
+    (
+      #|fn f(c : Char) -> String {
+      #|  c.to_string()
+      #|}
+    ),
+  )
+  assert_has(ir, "mb_string_make_raw")
+  // BMP path stores one i16 unit; astral path stores two.
+  assert_has(ir, "i16")
+}
+
+///|
+test "char to_string of a BMP literal has length 1 in IR" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  'é'.to_string().length()
+      #|}
+    ),
+  )
+  assert_has(ir, "mb_string_make_raw")
+}
+
+///|
+test "char to_int is an identity on the i32 container" {
+  let ir = ir_of(
+    (
+      #|fn f(c : Char) -> Int {
+      #|  c.to_int()
+      #|}
+    ),
+  )
+  // No conversion instruction: the container passes through.
+  assert_has(ir, "ret i32 %")
+}
+
+///|
+test "int to_char materializes Option[Char]" {
+  let ir = ir_of(
+    (
+      #|fn f(x : Int) -> Int {
+      #|  match x.to_char() {
+      #|    Some(c) => c.to_int()
+      #|    None => -1
+      #|  }
+      #|}
+    ),
+  )
+  assert_has(ir, "mb_enum_make_raw")
+  assert_has(ir, "Option__Char")
+}
+
+///|
+test "char is rejected for arithmetic" {
+  expect_failure(
+    (
+      #|fn f(a : Char, b : Char) -> Char {
+      #|  a + b
+      #|}
+    ),
+    "operand of '+': expected Int, found Char",
+  )
+}
+
+///|
+test "char literal rejects surrogate and out-of-range escapes" {
+  expect_failure(
+    (
+      #|fn f() -> Char {
+      #|  '\u{D800}'
+      #|}
+    ),
+    "not a valid Unicode scalar",
+  )
+  expect_failure(
+    (
+      #|fn f() -> Char {
+      #|  '\u{110000}'
+      #|}
+    ),
+    "exceeds U+10FFFF",
+  )
+}
+
+///|
+test "to_char rejects non-integer arguments" {
+  expect_failure(
+    (
+      #|fn f(b : Bool) -> Int {
+      #|  match b.to_char() {
+      #|    Some(c) => c.to_int()
+      #|    None => 0
+      #|  }
+      #|}
+    ),
+    "only supports Int, UInt and Byte",
+  )
+}
+
+///|
+test "char match patterns lower to code point compares" {
+  let ir = ir_of(
+    (
+      #|fn f(c : Char) -> Int {
+      #|  match c {
+      #|    'A' => 1
+      #|    'é' => 2
+      #|    _ => 0
+      #|  }
+      #|}
+    ),
+  )
+  assert_has(ir, "icmp eq")
+  assert_has(ir, "233")
+}
+
+///|
+test "char array and push use the int array path" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Array[Char] {
+      #|  ['A', 'é']
+      #|}
+    ),
+  )
+  assert_has(ir, "mb_array_make_raw")
+}
