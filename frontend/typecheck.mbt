@@ -46,7 +46,7 @@ priv enum TeKind {
   TEBreak(String?)
   TEContinue(String?)
   TELabelledBlock(String, TypedExpr)
-  TEStringLit(Array[Int])
+  TEStringLit(Array[Int32])
   TEArrayLit(Array[TypedExpr])
   TEIndexGet(TypedExpr, TypedExpr)
   TEIndexSet(TypedExpr, TypedExpr, TypedExpr, String?)
@@ -146,6 +146,13 @@ fn ty_name(ty : Ty) -> String {
     TyStruct(name) => name
     TyEnum(name) => name
     TyNamed(name) => name
+    TyNamedArgs(name, args) => {
+      let arg_names : Array[String] = []
+      for arg in args {
+        arg_names.push(ty_name(arg))
+      }
+      "\{name}[\{arg_names.join(", ")}]"
+    }
     TyFn(params, ret) => {
       let names : Array[String] = []
       for param in params {
@@ -188,9 +195,17 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
     TyStruct(name) => ResStruct(name)
     TyEnum(name) => ResEnum(name)
     TyNamed(name) =>
-      raise FrontendError("unresolved named type '\{name}': declaration was not resolved")
+      raise FrontendError(
+        "unresolved named type '\{name}': declaration was not resolved",
+      )
+    TyNamedArgs(name, _) =>
+      raise FrontendError(
+        "unresolved generic named type '\{name}': instantiation was not resolved",
+      )
     TyVar(name) =>
-      raise FrontendError("unresolved type parameter '\{name}': generic function was not instantiated")
+      raise FrontendError(
+        "unresolved type parameter '\{name}': generic function was not instantiated",
+      )
     TyFn(params, ret) => {
       let converted : Array[ResTy] = []
       for param in params {
@@ -219,23 +234,45 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
       TyFn(converted, res_to_ty(ret))
     }
     ResNever =>
-      raise FrontendError("internal typecheck error: Never cannot be bound as a value")
+      raise FrontendError(
+        "internal typecheck error: Never cannot be bound as a value",
+      )
   }
 }
 
 ///|
 fn res_eq(a : ResTy, b : ResTy) -> Bool {
   match a {
-    ResInt => match b { ResInt => true; _ => false }
-    ResBool => match b { ResBool => true; _ => false }
-    ResUnit => match b { ResUnit => true; _ => false }
-    ResNever => match b { ResNever => true; _ => false }
+    ResInt =>
+      match b {
+        ResInt => true
+        _ => false
+      }
+    ResBool =>
+      match b {
+        ResBool => true
+        _ => false
+      }
+    ResUnit =>
+      match b {
+        ResUnit => true
+        _ => false
+      }
+    ResNever =>
+      match b {
+        ResNever => true
+        _ => false
+      }
     ResArray(elem) =>
       match b {
         ResArray(other) => res_eq(elem, other)
         _ => false
       }
-    ResString => match b { ResString => true; _ => false }
+    ResString =>
+      match b {
+        ResString => true
+        _ => false
+      }
     ResStruct(name) =>
       match b {
         ResStruct(other) => name == other
@@ -248,7 +285,7 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
       }
     ResFn(params, ret) =>
       match b {
-        ResFn(other_params, other_ret) => {
+        ResFn(other_params, other_ret) =>
           if params.length() != other_params.length() {
             false
           } else {
@@ -260,7 +297,6 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
             }
             equal
           }
-        }
         _ => false
       }
   }
@@ -269,15 +305,31 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
 ///|
 fn ty_eq(a : Ty, b : Ty) -> Bool {
   match a {
-    TyInt => match b { TyInt => true; _ => false }
-    TyBool => match b { TyBool => true; _ => false }
-    TyUnit => match b { TyUnit => true; _ => false }
+    TyInt =>
+      match b {
+        TyInt => true
+        _ => false
+      }
+    TyBool =>
+      match b {
+        TyBool => true
+        _ => false
+      }
+    TyUnit =>
+      match b {
+        TyUnit => true
+        _ => false
+      }
     TyArray(elem) =>
       match b {
         TyArray(other) => ty_eq(elem, other)
         _ => false
       }
-    TyString => match b { TyString => true; _ => false }
+    TyString =>
+      match b {
+        TyString => true
+        _ => false
+      }
     TyStruct(name) =>
       match b {
         TyStruct(other) => name == other
@@ -293,6 +345,22 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
         TyNamed(other) => name == other
         _ => false
       }
+    TyNamedArgs(name, args) =>
+      match b {
+        TyNamedArgs(other, other_args) =>
+          if name != other || args.length() != other_args.length() {
+            false
+          } else {
+            let mut equal = true
+            let mut i = 0
+            while i < args.length() && equal {
+              equal = ty_eq(args[i], other_args[i])
+              i = i + 1
+            }
+            equal
+          }
+        _ => false
+      }
     TyVar(name) =>
       match b {
         TyVar(other) => name == other
@@ -300,7 +368,7 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
       }
     TyFn(params, ret) =>
       match b {
-        TyFn(other_params, other_ret) => {
+        TyFn(other_params, other_ret) =>
           if params.length() != other_params.length() {
             false
           } else {
@@ -312,7 +380,6 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
             }
             equal
           }
-        }
         _ => false
       }
   }
@@ -326,35 +393,495 @@ fn resolve_named_ty(
   ty : Ty,
   structs : Map[String, SubStruct],
   enums : Map[String, SubEnum],
+  generic_structs : Map[String, SubStruct],
+  generic_enums : Map[String, SubEnum],
 ) -> Ty raise FrontendError {
   match ty {
-    TyNamed(name) => {
+    TyNamed(name) =>
       if structs.contains(name) {
         TyStruct(name)
       } else if enums.contains(name) {
         TyEnum(name)
+      } else if generic_structs.contains(name) || generic_enums.contains(name) {
+        raise FrontendError(
+          "type '\{name}' is generic and requires type arguments",
+        )
       } else {
-        raise FrontendError("unknown type '\{name}' (no struct or enum declaration)")
+        raise FrontendError(
+          "unknown type '\{name}' (no struct or enum declaration)",
+        )
+      }
+    TyNamedArgs(name, args) => {
+      // A generic struct/enum occurrence: the arguments must
+      // already be concrete (resolved) here; a `TyVar` argument
+      // means the enclosing generic declaration has not been
+      // instantiated yet, which callers handle via `subst_ty`
+      // first. The instance name is computed, not materialized:
+      // `resolve_named_ty_with_generic` / `resolve_decl_ty` do
+      // the materialization.
+      let resolved_args : Array[Ty] = []
+      for arg in args {
+        resolved_args.push(
+          resolve_named_ty(arg, structs, enums, generic_structs, generic_enums),
+        )
+      }
+      if structs.contains(name) {
+        TyStruct(instance_key(name, resolved_args))
+      } else if enums.contains(name) {
+        TyEnum(instance_key(name, resolved_args))
+      } else {
+        raise FrontendError(
+          "unknown type '\{name}' (no struct or enum declaration)",
+        )
       }
     }
-    TyArray(elem) => TyArray(resolve_named_ty(elem, structs, enums))
+    TyArray(elem) =>
+      TyArray(
+        resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
+      )
     TyFn(params, ret) => {
       let resolved : Array[Ty] = []
       for param in params {
-        resolved.push(resolve_named_ty(param, structs, enums))
+        resolved.push(
+          resolve_named_ty(
+            param, structs, enums, generic_structs, generic_enums,
+          ),
+        )
       }
-      TyFn(resolved, resolve_named_ty(ret, structs, enums))
+      TyFn(
+        resolved,
+        resolve_named_ty(ret, structs, enums, generic_structs, generic_enums),
+      )
     }
     _ => ty
   }
 }
 
+///|
+/// Resolve a type occurrence that may mention a generic struct/enum
+/// name. Bare names are resolved as before; `TyNamedArgs` requires
+/// the name to be a generic declaration with matching arity and
+/// materializes (and returns) the instance name. The arguments are
+/// resolved recursively, so nested generics (`Box[Wrapper[Int]]`)
+/// resolve inside-out.
+fn resolve_named_ty_with_generic(
+  ty : Ty,
+  structs : Map[String, SubStruct],
+  enums : Map[String, SubEnum],
+  generic_structs : Map[String, SubStruct],
+  generic_enums : Map[String, SubEnum],
+) -> Ty raise FrontendError {
+  match ty {
+    TyNamedArgs(name, args) => {
+      let (decl_params, is_struct) = match generic_structs.get(name) {
+        Some(decl) => (decl.type_params, true)
+        _ =>
+          match generic_enums.get(name) {
+            Some(decl) => (decl.type_params, false)
+            _ => {
+              if structs.contains(name) || enums.contains(name) {
+                raise FrontendError(
+                  "type '\{name}' is not generic and does not take type arguments",
+                )
+              }
+              raise FrontendError(
+                "unknown type '\{name}' (no struct or enum declaration)",
+              )
+            }
+          }
+      }
+      if decl_params.length() != args.length() {
+        raise FrontendError(
+          "type '\{name}' expects \{decl_params.length()} type argument(s), got \{args.length()}",
+        )
+      }
+      let resolved : Array[Ty] = []
+      for arg in args {
+        resolved.push(
+          resolve_named_ty_with_generic(
+            arg, structs, enums, generic_structs, generic_enums,
+          ),
+        )
+      }
+      if is_struct {
+        TyStruct(instance_key(name, resolved))
+      } else {
+        TyEnum(instance_key(name, resolved))
+      }
+    }
+    TyArray(elem) =>
+      TyArray(
+        resolve_named_ty_with_generic(
+          elem, structs, enums, generic_structs, generic_enums,
+        ),
+      )
+    TyFn(params, ret) => {
+      let resolved : Array[Ty] = []
+      for param in params {
+        resolved.push(
+          resolve_named_ty_with_generic(
+            param, structs, enums, generic_structs, generic_enums,
+          ),
+        )
+      }
+      TyFn(
+        resolved,
+        resolve_named_ty_with_generic(
+          ret, structs, enums, generic_structs, generic_enums,
+        ),
+      )
+    }
+    _ => resolve_named_ty(ty, structs, enums, generic_structs, generic_enums)
+  }
+}
+
+///|
+/// Resolve each type argument of a `TyNamedArgs` occurrence and
+/// return the parallel `(name, resolved_args)` used to name and
+/// materialize the instance.
+fn resolve_ty_args(
+  name : String,
+  args : Array[Ty],
+  structs : Map[String, SubStruct],
+  enums : Map[String, SubEnum],
+  generic_structs : Map[String, SubStruct],
+  generic_enums : Map[String, SubEnum],
+) -> Array[Ty] raise FrontendError {
+  let resolved : Array[Ty] = []
+  for arg in args {
+    resolved.push(
+      resolve_named_ty_with_generic(
+        arg, structs, enums, generic_structs, generic_enums,
+      ),
+    )
+  }
+  resolved
+}
+
+///|
+/// Substitute a generic struct declaration's type parameters with
+/// concrete values, producing a concrete `SubStruct` named
+/// `instance_key(base, values)`.
+fn instantiate_struct_decl(decl : SubStruct, values : Array[Ty]) -> SubStruct {
+  let fields : Array[SubStructField] = []
+  for field in decl.fields {
+    fields.push({
+      name: field.name,
+      ty: subst_ty(field.ty, decl.type_params, values),
+      mut_: field.mut_,
+    })
+  }
+  { name: instance_key(decl.name, values), type_params: [], fields, }
+}
+
+///|
+/// Substitute a generic enum declaration's type parameters with
+/// concrete values, producing a concrete `SubEnum` named
+/// `instance_key(base, values)`.
+fn instantiate_enum_decl(decl : SubEnum, values : Array[Ty]) -> SubEnum {
+  let variants : Array[SubVariant] = []
+  for variant in decl.variants {
+    let args : Array[Ty] = []
+    for arg_ty in variant.args {
+      args.push(subst_ty(arg_ty, decl.type_params, values))
+    }
+    variants.push({ name: variant.name, args, })
+  }
+  { name: instance_key(decl.name, values), type_params: [], variants, }
+}
+
+///|
+/// Materialize every generic struct/enum instance mentioned by the
+/// program (function signatures, struct fields, variant arguments,
+/// and transitively the fields/variants of instances themselves)
+/// into the concrete `structs`/`enums` maps. The generic
+/// declarations stay in `generic_structs`/`generic_enums` for
+/// on-demand instantiation during typechecking; a `pending` queue
+/// drives the fixpoint so nested generics (`Box[Wrapper[Int]]`)
+/// materialize inside-out. Instances are appended to
+/// `materialized_structs`/`materialized_enums` in discovery order
+/// (after the base declarations) for lowering.
+fn materialize_type_instances(
+  structs : Map[String, SubStruct],
+  enums : Map[String, SubEnum],
+  generic_structs : Map[String, SubStruct],
+  generic_enums : Map[String, SubEnum],
+  program : SubProgram,
+  materialized_structs : Array[SubStruct],
+  materialized_enums : Array[SubEnum],
+) -> Unit raise FrontendError {
+  let seen : Map[String, Bool] = Map([])
+  let pending : Array[(String, Bool, Array[Ty])] = []
+  let mut pending_head = 0
+  fn queue_instance(
+    name : String,
+    is_struct : Bool,
+    values : Array[Ty],
+  ) -> Unit {
+    let key = instance_key(name, values)
+    if !seen.contains(key) {
+      seen.set(key, true)
+      pending.push((name, is_struct, values))
+    }
+  }
+  // Seed from every type occurrence that can mention a generic type.
+  // Only concrete occurrences are seeded: generic function signatures
+  // and generic declaration bodies mention `TyVar`s, whose bindings
+  // are only known at instantiation sites (struct/enum literals and
+  // generic calls), handled by `ensure_instance` / `SStructLit`.
+  fn scan_ty(ty : Ty) -> Unit raise FrontendError {
+    match ty {
+      TyNamedArgs(name, args) => {
+        for arg in args {
+          scan_ty(arg)
+        }
+        // Skip occurrences still mentioning a type variable: the
+        // enclosing generic declaration will be instantiated by its
+        // own use site, and `ensure_instance` materializes the
+        // nested instance then.
+        if !ty_contains_var(ty) {
+          let resolved = resolve_ty_args(
+            name, args, structs, enums, generic_structs, generic_enums,
+          )
+          let is_struct = generic_structs.contains(name)
+          queue_instance(name, is_struct, resolved)
+        }
+      }
+      TyArray(elem) => scan_ty(elem)
+      TyFn(params, ret) => {
+        for param in params {
+          scan_ty(param)
+        }
+        scan_ty(ret)
+      }
+      _ => ()
+    }
+  }
+  for func in program.funcs {
+    for pair in func.params {
+      scan_ty(pair.1)
+    }
+    scan_ty(func.ret)
+  }
+  for decl in program.structs {
+    for field in decl.fields {
+      scan_ty(field.ty)
+    }
+  }
+  for decl in program.enums {
+    for variant in decl.variants {
+      for arg_ty in variant.args {
+        scan_ty(arg_ty)
+      }
+    }
+  }
+  // Fixpoint: materializing an instance may mention further
+  // generic types in its substituted fields/variants.
+  while pending_head < pending.length() {
+    let (name, is_struct, values) = pending[pending_head]
+    pending_head = pending_head + 1
+    if is_struct {
+      let base = match generic_structs.get(name) {
+        Some(decl) => decl
+        None => continue
+      }
+      let instance = instantiate_struct_decl(base, values)
+      structs.set(instance.name, instance)
+      materialized_structs.push(instance)
+      for field in instance.fields {
+        scan_ty(field.ty)
+      }
+    } else {
+      let base = match generic_enums.get(name) {
+        Some(decl) => decl
+        None => continue
+      }
+      let instance = instantiate_enum_decl(base, values)
+      enums.set(instance.name, instance)
+      materialized_enums.push(instance)
+      for variant in instance.variants {
+        for arg_ty in variant.args {
+          scan_ty(arg_ty)
+        }
+      }
+    }
+  }
+}
+
+///|
+/// On-demand instance materialization during typechecking: if the
+/// `TyNamedArgs` occurrence is not yet in the concrete maps,
+/// instantiate it (and, recursively, any generic types in its
+/// substituted fields/variants). `structs`/`enums` are the shared
+/// concrete maps; `materialized_structs`/`materialized_enums` are
+/// the discovery-order arrays passed through `ctx`.
+fn ensure_instance(
+  name : String,
+  is_struct : Bool,
+  values : Array[Ty],
+  ctx : CheckCtx,
+) -> Unit raise FrontendError {
+  let instance_name = instance_key(name, values)
+  if is_struct {
+    if ctx.structs.contains(instance_name) {
+      return
+    }
+    let base = match ctx.generic_structs.get(name) {
+      Some(decl) => decl
+      None => return
+    }
+    let instance = instantiate_struct_decl(base, values)
+    ctx.structs.set(instance_name, instance)
+    ctx.materialized_structs.push(instance)
+    for field in instance.fields {
+      match field.ty {
+        TyNamedArgs(n, args) => {
+          let resolved = resolve_ty_args(
+            n,
+            args,
+            ctx.structs,
+            ctx.enums,
+            ctx.generic_structs,
+            ctx.generic_enums,
+          )
+          ensure_instance(n, ctx.generic_structs.contains(n), resolved, ctx)
+        }
+        TyArray(elem) => ensure_in_ty(elem, ctx)
+        TyFn(params, ret) => {
+          for param in params {
+            ensure_in_ty(param, ctx)
+          }
+          ensure_in_ty(ret, ctx)
+        }
+        _ => ()
+      }
+    }
+  } else {
+    if ctx.enums.contains(instance_name) {
+      return
+    }
+    let base = match ctx.generic_enums.get(name) {
+      Some(decl) => decl
+      None => return
+    }
+    let instance = instantiate_enum_decl(base, values)
+    ctx.enums.set(instance_name, instance)
+    ctx.materialized_enums.push(instance)
+    for variant in instance.variants {
+      for arg_ty in variant.args {
+        match arg_ty {
+          TyNamedArgs(n, args) => {
+            let resolved = resolve_ty_args(
+              n,
+              args,
+              ctx.structs,
+              ctx.enums,
+              ctx.generic_structs,
+              ctx.generic_enums,
+            )
+            ensure_instance(n, ctx.generic_structs.contains(n), resolved, ctx)
+          }
+          TyArray(elem) => ensure_in_ty(elem, ctx)
+          TyFn(params, ret) => {
+            for param in params {
+              ensure_in_ty(param, ctx)
+            }
+            ensure_in_ty(ret, ctx)
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Resolve a declaration field/variant type (raw `Ty` from a
+/// concrete struct/enum declaration) against the ctx tables,
+/// materializing any generic instance it mentions on demand.
+/// The returned type is always `TyStruct`/`TyEnum`/`TyArray`/
+/// `TyFn`/`TyInt`/`TyBool`/`TyString`/`TyUnit` (never `TyVar` or
+/// `TyNamedArgs`), so callers can feed it straight to `ty_to_res`
+/// or `expect_strict`.
+fn resolve_decl_ty(ty : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
+  match ty {
+    TyNamedArgs(name, args) => {
+      let resolved = resolve_ty_args(
+        name,
+        args,
+        ctx.structs,
+        ctx.enums,
+        ctx.generic_structs,
+        ctx.generic_enums,
+      )
+      ensure_instance(name, ctx.generic_structs.contains(name), resolved, ctx)
+      if ctx.generic_structs.contains(name) {
+        TyStruct(instance_key(name, resolved))
+      } else {
+        TyEnum(instance_key(name, resolved))
+      }
+    }
+    TyArray(elem) => TyArray(resolve_decl_ty(elem, ctx))
+    TyFn(params, ret) => {
+      let resolved : Array[Ty] = []
+      for param in params {
+        resolved.push(resolve_decl_ty(param, ctx))
+      }
+      TyFn(resolved, resolve_decl_ty(ret, ctx))
+    }
+    _ =>
+      resolve_named_ty(
+        ty,
+        ctx.structs,
+        ctx.enums,
+        ctx.generic_structs,
+        ctx.generic_enums,
+      )
+  }
+}
+
+///|
+/// On-demand instance materialization for a type occurrence that
+/// may contain `TyNamedArgs` (used by `ensure_instance`).
+fn ensure_in_ty(ty : Ty, ctx : CheckCtx) -> Unit raise FrontendError {
+  match ty {
+    TyNamedArgs(name, args) => {
+      let resolved = resolve_ty_args(
+        name,
+        args,
+        ctx.structs,
+        ctx.enums,
+        ctx.generic_structs,
+        ctx.generic_enums,
+      )
+      ensure_instance(name, ctx.generic_structs.contains(name), resolved, ctx)
+    }
+    TyArray(elem) => ensure_in_ty(elem, ctx)
+    TyFn(params, ret) => {
+      for param in params {
+        ensure_in_ty(param, ctx)
+      }
+      ensure_in_ty(ret, ctx)
+    }
+    _ => ()
+  }
+}
+
+///|
 /// Does `ty` mention any type variable?
 fn ty_contains_var(ty : Ty) -> Bool {
   match ty {
     TyVar(_) => true
     TyArray(elem) => ty_contains_var(elem)
-    TyFn(params, ret) => {
+    TyNamedArgs(_, args) => {
+      for arg in args {
+        if ty_contains_var(arg) {
+          return true
+        }
+      }
+      false
+    }
+    TyFn(params, ret) =>
       if ty_contains_var(ret) {
         true
       } else {
@@ -365,7 +892,6 @@ fn ty_contains_var(ty : Ty) -> Bool {
         }
         false
       }
-    }
     _ => false
   }
 }
@@ -374,23 +900,53 @@ fn ty_contains_var(ty : Ty) -> Bool {
 /// Unify a pattern type (which may contain `TyVar`s) with a concrete
 /// actual type, recording `name -> actual` into `bindings`. A `TyVar`
 /// already bound must agree; a second distinct binding is an error.
-fn unify_ty(pattern : Ty, actual : Ty, bindings : Map[String, Ty], context : String) -> Unit raise FrontendError {
+fn unify_ty(
+  pattern : Ty,
+  actual : Ty,
+  bindings : Map[String, Ty],
+  context : String,
+) -> Unit raise FrontendError {
   match pattern {
-    TyVar(name) => {
+    TyVar(name) =>
       match bindings.get(name) {
-        Some(bound) => {
+        Some(bound) =>
           if !ty_eq(bound, actual) {
             raise FrontendError(
               "\{context}: type parameter '\{name}' is already bound to \{ty_name(bound)}, cannot also be \{ty_name(actual)}",
             )
           }
-        }
         None => bindings.set(name, actual)
       }
-    }
     TyArray(elem) =>
       match actual {
         TyArray(other) => unify_ty(elem, other, bindings, context)
+        _ =>
+          raise FrontendError(
+            "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
+          )
+      }
+    TyNamedArgs(name, args) =>
+      // A generic struct/enum pattern (e.g. `Box[T]`) against a
+      // concrete instance name (`Box__Int`): bind each `TyVar`
+      // argument from the instance's encoded type arguments.
+      match actual {
+        TyStruct(instance_name) | TyEnum(instance_name) => {
+          let decoded = decode_instance_key(instance_name)
+          match decoded {
+            Some((base, values)) if base == name &&
+              values.length() == args.length() => {
+              let mut i = 0
+              while i < args.length() {
+                unify_ty(args[i], values[i], bindings, context)
+                i = i + 1
+              }
+            }
+            _ =>
+              raise FrontendError(
+                "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
+              )
+          }
+        }
         _ =>
           raise FrontendError(
             "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
@@ -416,19 +972,22 @@ fn unify_ty(pattern : Ty, actual : Ty, bindings : Map[String, Ty], context : Str
             "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
           )
       }
-    _ => {
+    _ =>
       if !ty_eq(pattern, actual) {
         raise FrontendError(
           "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
         )
       }
-    }
   }
 }
 
 ///|
 /// Check that every type parameter of `sig` was bound during inference.
-fn require_all_bound(sig : FuncSig, bindings : Map[String, Ty], name : String) -> Unit raise FrontendError {
+fn require_all_bound(
+  sig : FuncSig,
+  bindings : Map[String, Ty],
+  name : String,
+) -> Unit raise FrontendError {
   for type_param in sig.type_params {
     if !bindings.contains(type_param) {
       raise FrontendError(
@@ -439,7 +998,11 @@ fn require_all_bound(sig : FuncSig, bindings : Map[String, Ty], name : String) -
 }
 
 ///|
-fn instantiate(sig : FuncSig, bindings : Map[String, Ty], name : String) -> FuncSig raise FrontendError {
+fn instantiate(
+  sig : FuncSig,
+  bindings : Map[String, Ty],
+  name : String,
+) -> FuncSig raise FrontendError {
   require_all_bound(sig, bindings, name)
   let values : Array[Ty] = []
   for type_param in sig.type_params {
@@ -449,7 +1012,12 @@ fn instantiate(sig : FuncSig, bindings : Map[String, Ty], name : String) -> Func
   for param in sig.params {
     params.push(subst_ty(param, sig.type_params, values))
   }
-  { type_params: [], constraints: [], params, ret: subst_ty(sig.ret, sig.type_params, values) }
+  {
+    type_params: [],
+    constraints: [],
+    params,
+    ret: subst_ty(sig.ret, sig.type_params, values),
+  }
 }
 
 ///|
@@ -460,9 +1028,13 @@ fn instantiate(sig : FuncSig, bindings : Map[String, Ty], name : String) -> Func
 /// has no `impl Trait for T` relation declarations and no
 /// multi-method requirement tracking; each impl method is registered
 /// independently, mirroring `impl_key` lookups at call sites).
-fn type_has_trait_impl(ctx : CheckCtx, concrete : Ty, trait_name : String) -> Bool {
+fn type_has_trait_impl(
+  ctx : CheckCtx,
+  concrete : Ty,
+  trait_name : String,
+) -> Bool {
   match concrete {
-    TyStruct(name) | TyEnum(name) => {
+    TyStruct(name) | TyEnum(name) =>
       // Any impl of this trait for this type satisfies the constraint;
       // the impl table is keyed by (self type, method), so probe one
       // method of the trait (the subset requires at least one method
@@ -479,7 +1051,6 @@ fn type_has_trait_impl(ctx : CheckCtx, concrete : Ty, trait_name : String) -> Bo
         }
         None => false
       }
-    }
     _ => false
   }
 }
@@ -487,9 +1058,13 @@ fn type_has_trait_impl(ctx : CheckCtx, concrete : Ty, trait_name : String) -> Bo
 ///|
 /// Verify that every trait constraint of a generic function holds for
 /// the concrete bindings inferred at a call site.
-/// Reject function types (and unbound type variables) in struct field
-/// and enum variant argument positions; all other heap/scalar types
-/// are allowed once named types resolve.
+/// Validate a struct field / enum variant argument type: function
+/// types are allowed (they are headed kind-3 closure environments,
+/// the same representation as `Array` elements), as are named types
+/// that resolve to a declaration and `Array[...]` of those. Type
+/// variables are only allowed when they are declared type parameters
+/// of the enclosing generic struct/enum declaration (validated by
+/// `check_decl_type_vars`); unbound type variables are rejected.
 fn check_heap_field_type(
   ty : Ty,
   structs : Map[String, SubStruct],
@@ -497,24 +1072,134 @@ fn check_heap_field_type(
   context : String,
 ) -> Unit raise FrontendError {
   match ty {
-    TyFn(_, _) =>
-      raise FrontendError(
-        "\{context} has a function type, which is not supported in struct fields / enum variant arguments in the subset",
-      )
     TyVar(name) =>
       raise FrontendError(
         "\{context} mentions unbound type parameter '\{name}' in the subset",
       )
-    TyNamed(name) => {
+    TyNamed(name) =>
       if !structs.contains(name) && !enums.contains(name) {
-        raise FrontendError("unknown type '\{name}' (no struct or enum declaration)")
+        raise FrontendError(
+          "unknown type '\{name}' (no struct or enum declaration)",
+        )
+      }
+    TyNamedArgs(name, args) => {
+      let decl_params = match structs.get(name) {
+        Some(decl) => decl.type_params
+        _ =>
+          match enums.get(name) {
+            Some(decl) => decl.type_params
+            _ =>
+              raise FrontendError(
+                "unknown type '\{name}' (no struct or enum declaration)",
+              )
+          }
+      }
+      if decl_params.length() != args.length() {
+        raise FrontendError(
+          "type '\{name}' expects \{decl_params.length()} type argument(s), got \{args.length()}",
+        )
+      }
+      for arg in args {
+        check_heap_field_type(arg, structs, enums, context)
       }
     }
     TyArray(elem) => check_heap_field_type(elem, structs, enums, context)
+    TyFn(params, ret) => {
+      for param in params {
+        check_heap_field_type(param, structs, enums, context)
+      }
+      check_heap_field_type(ret, structs, enums, context)
+    }
     _ => ()
   }
 }
 
+///|
+/// Validate that every `TyVar` in a generic struct/enum declaration's
+/// field/variant type is one of the declaration's declared type
+/// parameters, and that a bare `TyNamed` of the declaration itself
+/// (recursive, e.g. `struct Node[T] { next : Node }`) is rejected.
+/// Type arguments of `TyNamedArgs` must name a generic declaration
+/// with the right arity; concrete argument shapes are re-validated
+/// per instantiation by `check_heap_field_type`.
+fn check_decl_type_vars(
+  ty : Ty,
+  params : Array[String],
+  structs : Map[String, SubStruct],
+  enums : Map[String, SubEnum],
+  generic_structs : Map[String, SubStruct],
+  generic_enums : Map[String, SubEnum],
+  context : String,
+) -> Unit raise FrontendError {
+  match ty {
+    TyVar(name) =>
+      if !params.contains(name) {
+        raise FrontendError("\{context} mentions type parameter '\{name}'")
+      }
+    TyNamed(name) =>
+      // In a generic declaration, a bare name that is not a declared
+      // struct/enum (concrete or generic) is an unbound type
+      // parameter spelled without brackets, e.g.
+      // `struct Box[T] { mut v : U }`. Concrete declarations leave
+      // unknown names to `check_heap_field_type`'s "unknown type"
+      // diagnostic instead.
+      if params.length() != 0 &&
+        !structs.contains(name) &&
+        !enums.contains(name) &&
+        !generic_structs.contains(name) &&
+        !generic_enums.contains(name) {
+        raise FrontendError("\{context} mentions type parameter '\{name}'")
+      }
+    TyNamedArgs(name, args) => {
+      let decl_params = match generic_structs.get(name) {
+        Some(decl) => decl.type_params
+        _ =>
+          match generic_enums.get(name) {
+            Some(decl) => decl.type_params
+            _ =>
+              match structs.get(name) {
+                Some(decl) => decl.type_params
+                _ =>
+                  match enums.get(name) {
+                    Some(decl) => decl.type_params
+                    _ =>
+                      raise FrontendError(
+                        "unknown type '\{name}' (no struct or enum declaration)",
+                      )
+                  }
+              }
+          }
+      }
+      if decl_params.length() != args.length() {
+        raise FrontendError(
+          "type '\{name}' expects \{decl_params.length()} type argument(s), got \{args.length()}",
+        )
+      }
+      for arg in args {
+        check_decl_type_vars(
+          arg, params, structs, enums, generic_structs, generic_enums, context,
+        )
+      }
+    }
+    TyArray(elem) =>
+      check_decl_type_vars(
+        elem, params, structs, enums, generic_structs, generic_enums, context,
+      )
+    TyFn(fn_params, ret) => {
+      for param in fn_params {
+        check_decl_type_vars(
+          param, params, structs, enums, generic_structs, generic_enums, context,
+        )
+      }
+      check_decl_type_vars(
+        ret, params, structs, enums, generic_structs, generic_enums, context,
+      )
+    }
+    _ => ()
+  }
+}
+
+///|
 fn check_constraints(
   constraints : Array[(String, String)],
   bindings : Map[String, Ty],
@@ -545,7 +1230,11 @@ fn check_constraints(
 ///|
 /// Instantiate a generic function and require its (instantiated)
 /// parameters and return type to be concrete (no `TyVar` left).
-fn instantiate_concrete(sig : FuncSig, bindings : Map[String, Ty], name : String) -> FuncSig raise FrontendError {
+fn instantiate_concrete(
+  sig : FuncSig,
+  bindings : Map[String, Ty],
+  name : String,
+) -> FuncSig raise FrontendError {
   let instantiated = instantiate(sig, bindings, name)
   for param in instantiated.params {
     if ty_contains_var(param) {
@@ -563,7 +1252,11 @@ fn instantiate_concrete(sig : FuncSig, bindings : Map[String, Ty], name : String
 }
 
 ///|
-fn expect_strict(actual : ResTy, expected : Ty, context : String) -> Unit raise FrontendError {
+fn expect_strict(
+  actual : ResTy,
+  expected : Ty,
+  context : String,
+) -> Unit raise FrontendError {
   match actual {
     ResNever =>
       raise FrontendError(
@@ -579,7 +1272,11 @@ fn expect_strict(actual : ResTy, expected : Ty, context : String) -> Unit raise 
 }
 
 ///|
-fn expect_res(actual : ResTy, expected : ResTy, context : String) -> Unit raise FrontendError {
+fn expect_res(
+  actual : ResTy,
+  expected : ResTy,
+  context : String,
+) -> Unit raise FrontendError {
   match actual {
     ResNever =>
       raise FrontendError(
@@ -595,7 +1292,10 @@ fn expect_res(actual : ResTy, expected : ResTy, context : String) -> Unit raise 
 }
 
 ///|
-fn expect_bindable(actual : ResTy, context : String) -> Unit raise FrontendError {
+fn expect_bindable(
+  actual : ResTy,
+  context : String,
+) -> Unit raise FrontendError {
   match actual {
     ResNever =>
       raise FrontendError(
@@ -606,27 +1306,34 @@ fn expect_bindable(actual : ResTy, context : String) -> Unit raise FrontendError
 }
 
 ///|
-fn expect_loose(actual : ResTy, expected : Ty, context : String) -> Unit raise FrontendError {
+fn expect_loose(
+  actual : ResTy,
+  expected : Ty,
+  context : String,
+) -> Unit raise FrontendError {
   match actual {
     ResNever => ()
-    _ => {
+    _ =>
       if !res_eq(actual, ty_to_res(expected)) {
         raise FrontendError(
           "\{context}: expected \{ty_name(expected)}, found \{res_name(actual)}",
         )
       }
-    }
   }
 }
 
 ///|
-fn loose_unify(a : ResTy, b : ResTy, context : String) -> ResTy raise FrontendError {
+fn loose_unify(
+  a : ResTy,
+  b : ResTy,
+  context : String,
+) -> ResTy raise FrontendError {
   match a {
     ResNever => b
     _ =>
       match b {
         ResNever => a
-        _ => {
+        _ =>
           if res_eq(a, b) {
             a
           } else {
@@ -634,24 +1341,24 @@ fn loose_unify(a : ResTy, b : ResTy, context : String) -> ResTy raise FrontendEr
               "\{context}: branches have incompatible types \{res_name(a)} and \{res_name(b)}",
             )
           }
-        }
       }
   }
 }
 
 ///|
 fn mk(kind : TeKind, ty : ResTy) -> TypedExpr {
-  { kind, ty }
+  { kind, ty, }
 }
 
 ///|
 /// Whether `ty` is a heap-object type managed by the reference-counting
-/// runtime (`String` / `Array[...]`). Closure values are heap objects too,
-/// but their raw environment blocks have no header, so they are not
-/// incref/decref'd; only this set participates in drop.
+/// runtime (`String` / `Array[...]` / struct / enum / function value).
+/// Closure environments are headed kind-3 objects (see
+/// `mb_closure_make_raw`), so `ResFn` values are incref/decref'd and
+/// dropped through `mb_drop_closure_env` like any other counted type.
 fn is_counted_ty(ty : ResTy) -> Bool {
   match ty {
-    ResString | ResArray(_) | ResStruct(_) | ResEnum(_) => true
+    ResString | ResArray(_) | ResStruct(_) | ResEnum(_) | ResFn(_, _) => true
     _ => false
   }
 }
@@ -666,9 +1373,13 @@ fn require_int(actual : ResTy, op : String) -> Unit raise FrontendError {
 /// in-place `push`/`append` methods. `mut_env` only tracks bindings
 /// whose alloca slot exists, so a missing entry means the receiver
 /// is not a `let mut` array variable.
-fn mut_array_elem_ty(name : String, mut_env : Map[String, Ty], verb : String) -> ResTy raise FrontendError {
+fn mut_array_elem_ty(
+  name : String,
+  mut_env : Map[String, Ty],
+  verb : String,
+) -> ResTy raise FrontendError {
   match mut_env.get(name) {
-    Some(ty) => {
+    Some(ty) =>
       match ty {
         TyArray(elem) => ty_to_res(elem)
         _ =>
@@ -676,7 +1387,6 @@ fn mut_array_elem_ty(name : String, mut_env : Map[String, Ty], verb : String) ->
             "'.\{verb}()' receiver '\{name}' must be an Array in the subset, found \{ty_name(ty)}",
           )
       }
-    }
     None =>
       raise FrontendError(
         "'.\{verb}()' receiver '\{name}' must be a 'let mut' variable in the subset",
@@ -704,27 +1414,27 @@ priv struct LoopCtx {
   label : String?
 }
 
+///|
 /// Resolve a `break`/`continue` against the enclosing-loop stack.
 /// Unlabelled jumps target the innermost loop; a label must match an
 /// enclosing loop (searched innermost-first, so inner shadowing wins).
-fn resolve_loop_target(label : String?, loops : Array[LoopCtx], keyword : String) -> Unit raise FrontendError {
+fn resolve_loop_target(
+  label : String?,
+  loops : Array[LoopCtx],
+  keyword : String,
+) -> Unit raise FrontendError {
   match label {
-    None => {
+    None =>
       if loops.length() == 0 {
         raise FrontendError(
           "'\{keyword}' outside a loop is not supported in the subset",
         )
       }
-    }
     Some(name) => {
       let mut found = false
       for target in loops {
         match target.label {
-          Some(l) => {
-            if l == name {
-              found = true
-            }
-          }
+          Some(l) => if l == name { found = true }
           None => ()
         }
       }
@@ -737,6 +1447,7 @@ fn resolve_loop_target(label : String?, loops : Array[LoopCtx], keyword : String
   }
 }
 
+///|
 /// Find an operation declaration inside an effect.
 fn find_effect_op(effect : SubEffect, op : String) -> SubEffectOp? {
   for candidate in effect.ops {
@@ -748,12 +1459,25 @@ fn find_effect_op(effect : SubEffect, op : String) -> SubEffectOp? {
 }
 
 ///|
-/// Program-level declaration tables shared by every 
+/// Program-level declaration tables shared by every
 /// call: struct/enum declarations (by name), trait methods (by
 /// trait), and impls indexed by (self type, method name).
 priv struct CheckCtx {
+  /// Concrete struct declarations, keyed by the (possibly
+  /// monomorphized) name used by `TyStruct`: base declarations
+  /// plus every `Box__Int`-style instance materialized by
+  /// `materialize_type_instances`. Generic declarations with
+  /// `type_params` are NOT in this map; they live in
+  /// `generic_structs`.
   structs : Map[String, SubStruct]
+  /// Concrete enum declarations, keyed by the (possibly
+  /// monomorphized) name used by `TyEnum`. Generic declarations
+  /// live in `generic_enums`.
   enums : Map[String, SubEnum]
+  /// Generic struct declarations by base name.
+  generic_structs : Map[String, SubStruct]
+  /// Generic enum declarations by base name.
+  generic_enums : Map[String, SubEnum]
   traits : Map[String, SubTrait]
   /// (self type name, method) -> impl declaration.
   impls : Map[String, SubImpl]
@@ -766,14 +1490,27 @@ priv struct CheckCtx {
   impl_records : Array[(String, Array[Ty])]
   /// Deduplication keys for `impl_records`.
   impl_seen : Map[String, Bool]
-  /// All enum declarations, for finding a variant by bare name.
-  enum_decls : Array[SubEnum]
+  /// All concrete enum declarations, for finding a variant by bare
+  /// name. Rebuilt at the end of `check_program` so generic
+  /// variants resolve to their materialized instances.
+  mut enum_decls : Array[SubEnum]
+  /// Concrete struct instances materialized by
+  /// `materialize_type_instances` / `ensure_instance`, in
+  /// discovery order (after the base declarations). `check_program`
+  /// returns these in `TypedProgram.structs` for lowering.
+  materialized_structs : Array[SubStruct]
+  /// Concrete enum instances materialized by
+  /// `materialize_type_instances` / `ensure_instance`, in
+  /// discovery order (after the base declarations).
+  materialized_enums : Array[SubEnum]
 }
 
+///|
 fn impl_key(self_name : String, method : String) -> String {
   self_name + "::" + method
 }
 
+///|
 fn find_variant(enum_decl : SubEnum, name : String) -> SubVariant? {
   for variant in enum_decl.variants {
     if variant.name == name {
@@ -783,6 +1520,7 @@ fn find_variant(enum_decl : SubEnum, name : String) -> SubVariant? {
   None
 }
 
+///|
 fn find_struct_field(decl : SubStruct, name : String) -> SubStructField? {
   for field in decl.fields {
     if field.name == name {
@@ -792,6 +1530,7 @@ fn find_struct_field(decl : SubStruct, name : String) -> SubStructField? {
   None
 }
 
+///|
 fn find_trait_method(trait_decl : SubTrait, name : String) -> SubTraitMethod? {
   for method in trait_decl.methods {
     if method.name == name {
@@ -801,24 +1540,38 @@ fn find_trait_method(trait_decl : SubTrait, name : String) -> SubTraitMethod? {
   None
 }
 
+///|
 /// Validate one argument pattern of a constructor pattern against
 /// the corresponding variant argument type. Only wildcard, binding
 /// and nested constructor patterns are supported; literal patterns
 /// are rejected (enum variant payloads are Int/Bool in this subset,
 /// so a literal test would need an equality branch per argument).
-fn check_constr_arg_pattern(pat : SubPattern, expected : Ty, ctx : CheckCtx) -> Unit raise FrontendError {
+fn check_constr_arg_pattern(
+  pat : SubPattern,
+  expected : Ty,
+  ctx : CheckCtx,
+) -> Unit raise FrontendError {
   match pat {
     SPWild | SPBind(_) => ()
-    SPConstr(variant, arg_pats) => {
-      match expected {
+    SPConstr(variant, arg_pats) =>
+      // `expected` is a declaration-level type (may be `TyNamedArgs`
+      // for a nested generic enum); resolve it to the concrete
+      // instance first, then descend into the instance's variant.
+      match resolve_decl_ty(expected, ctx) {
         TyEnum(enum_name) => {
           let decl = match ctx.enums.get(enum_name) {
             Some(decl) => decl
-            None => raise FrontendError("internal typecheck error: unknown enum '\{enum_name}'")
+            None =>
+              raise FrontendError(
+                "internal typecheck error: unknown enum '\{enum_name}'",
+              )
           }
           let variant_decl = match find_variant(decl, variant) {
             Some(decl) => decl
-            None => raise FrontendError("unknown variant '\{variant}' of enum '\{enum_name}'")
+            None =>
+              raise FrontendError(
+                "unknown variant '\{variant}' of enum '\{enum_name}'",
+              )
           }
           if arg_pats.length() != variant_decl.args.length() {
             raise FrontendError(
@@ -836,43 +1589,97 @@ fn check_constr_arg_pattern(pat : SubPattern, expected : Ty, ctx : CheckCtx) -> 
             "constructor pattern '\{variant}(...)' cannot match an argument of type \{ty_name(expected)}",
           )
       }
-    }
     SPIntLit(_) | SPBoolLit(_) =>
-      raise FrontendError("literal patterns inside constructor patterns are not supported in the subset")
-    _ => raise FrontendError("unsupported pattern in constructor pattern argument")
+      raise FrontendError(
+        "literal patterns inside constructor patterns are not supported in the subset",
+      )
+    _ =>
+      raise FrontendError("unsupported pattern in constructor pattern argument")
   }
 }
 
+///|
 /// Bind the names introduced by a constructor argument pattern into
 /// `env`, resolving nested constructor patterns against the enum
 /// declaration of the argument type.
-fn bind_constr_arg_pattern(pat : SubPattern, ty : Ty, env : Map[String, Ty], ctx : CheckCtx) -> Unit raise FrontendError {
+fn bind_constr_arg_pattern(
+  pat : SubPattern,
+  ty : Ty,
+  env : Map[String, Ty],
+  ctx : CheckCtx,
+) -> Unit raise FrontendError {
   match pat {
-    SPBind(name) => env.set(name, resolve_named_ty(ty, ctx.structs, ctx.enums))
-    SPConstr(variant, arg_pats) => {
-      match ty {
+    SPBind(name) => env.set(name, resolve_decl_ty(ty, ctx))
+    SPConstr(variant, arg_pats) =>
+      // `ty` is a declaration-level type (may be `TyNamedArgs` for a
+      // nested generic enum); resolve it to the concrete instance
+      // first, then descend into the instance's variant.
+      match resolve_decl_ty(ty, ctx) {
         TyEnum(enum_name) => {
           let decl = match ctx.enums.get(enum_name) {
             Some(decl) => decl
-            None => raise FrontendError("internal typecheck error: unknown enum '\{enum_name}'")
+            None =>
+              raise FrontendError(
+                "internal typecheck error: unknown enum '\{enum_name}'",
+              )
           }
           let variant_decl = match find_variant(decl, variant) {
             Some(decl) => decl
-            None => raise FrontendError("unknown variant '\{variant}' of enum '\{enum_name}'")
+            None =>
+              raise FrontendError(
+                "unknown variant '\{variant}' of enum '\{enum_name}'",
+              )
           }
           let mut j = 0
           for arg_pat in arg_pats {
-            bind_constr_arg_pattern(arg_pat, resolve_named_ty(variant_decl.args[j], ctx.structs, ctx.enums), env, ctx)
+            bind_constr_arg_pattern(arg_pat, variant_decl.args[j], env, ctx)
             j = j + 1
           }
         }
-        _ => raise FrontendError("constructor pattern cannot match a non-enum argument")
+        _ =>
+          raise FrontendError(
+            "constructor pattern cannot match a non-enum argument",
+          )
       }
-    }
     _ => ()
   }
 }
 
+///|
+/// Check `expr` with an optional expected type. The expectation is
+/// threaded through `let mut` right-hand sides (from the binding's
+/// annotation) so that an empty array literal can take its element
+/// type from the annotation instead of erroring; other expression
+/// forms ignore it and are checked exactly as `check_expr_mut` does.
+/// This is deliberately narrow: only the `SLetMut` annotation feeds
+/// it, so no other inference changes.
+fn check_expr_mut_with_expected(
+  expr : SubExpr,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[LoopCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+) -> TypedExpr raise FrontendError {
+  match (expr, expected) {
+    (SArrayLit(elements), Some(ResArray(elem))) if elements.length() == 0 =>
+      mk(TEArrayLit([]), ResArray(elem))
+    _ =>
+      check_expr_mut(
+        expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+  }
+}
+
+///|
 fn check_expr_mut(
   expr : SubExpr,
   env : Map[String, Ty],
@@ -886,12 +1693,13 @@ fn check_expr_mut(
   effects : Map[String, SubEffect],
   resume_ty : Ty?,
   ctx : CheckCtx,
+  expected : ResTy?,
 ) -> TypedExpr raise FrontendError {
   match expr {
     SIntLit(value) => mk(TEIntLit(value), ResInt)
     SBoolLit(value) => mk(TEBoolLit(value), ResBool)
     SUnitLit => mk(TEUnitLit, ResUnit)
-    SVar(name) => {
+    SVar(name) =>
       match env.get(name) {
         Some(ty) => mk(TEVar(name), ty_to_res(ty))
         None => {
@@ -903,7 +1711,6 @@ fn check_expr_mut(
           raise FrontendError("unknown variable '\{name}'")
         }
       }
-    }
     SCall(name, arguments) => {
       // A bare name that is not a top-level function may be a local
       // function value (e.g. `let add = make_adder(10); add(5)`); the
@@ -915,7 +1722,18 @@ fn check_expr_mut(
         Some(TyFn(_, _)) =>
           return check_expr_mut(
             SCallExpr(SVar(name), arguments),
-            env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
           )
         _ => ()
       }
@@ -937,7 +1755,21 @@ fn check_expr_mut(
         let typed_args : Array[TypedExpr] = []
         let mut index = 0
         for arg in arguments {
-          let typed = check_expr_mut(arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let typed = check_expr_mut(
+            arg,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            Some(ty_to_res(sig.params[index])),
+          )
           expect_strict(
             typed.ty,
             sig.params[index],
@@ -954,7 +1786,10 @@ fn check_expr_mut(
         let typed_args : Array[TypedExpr] = []
         let mut index = 0
         for arg in arguments {
-          let typed = check_expr_mut(arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let typed = check_expr_mut(
+            arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
           let context = "argument \{index + 1} of call to '\{name}'"
           match typed.ty {
             ResNever =>
@@ -983,7 +1818,10 @@ fn check_expr_mut(
       }
     }
     SCallExpr(callee, arguments) => {
-      let callee_typed = check_expr_mut(callee, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let callee_typed = check_expr_mut(
+        callee, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       let (param_tys, ret_res) = match callee_typed.ty {
         ResFn(params, ret) => (params, ret)
         ResNever =>
@@ -1003,7 +1841,21 @@ fn check_expr_mut(
       let typed_args : Array[TypedExpr] = []
       let mut index = 0
       for arg in arguments {
-        let typed = check_expr_mut(arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+        let typed = check_expr_mut(
+          arg,
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          Some(param_tys[index]),
+        )
         expect_res(
           typed.ty,
           param_tys[index],
@@ -1033,24 +1885,33 @@ fn check_expr_mut(
         None => None
       }
       let body_typed = check_expr_mut(
-        body, body_env, mut_env, loops, sigs,
+        body,
+        body_env,
+        mut_env,
+        loops,
+        sigs,
         match annotated_ret {
           Some(ty) => ty
           None => TyUnit
         },
-        generic, records, seen, effects, resume_ty, ctx,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        expected,
       )
       let ret_ty_ = match annotated_ret {
         Some(ty) => {
           expect_function_result(body_typed.ty, ty, "<closure>")
           ty
         }
-        None => {
+        None =>
           match body_typed.ty {
             ResNever => TyUnit
             other => res_to_ty(other)
           }
-        }
       }
       // Captures: every free variable the body refers to that is bound
       // in the enclosing `env` (and not shadowed by a parameter). The
@@ -1085,11 +1946,17 @@ fn check_expr_mut(
         ResFn(param_res, ty_to_res(ret_ty_)),
       )
     }
-    SBin(op, lhs, rhs) => {
+    SBin(op, lhs, rhs) =>
       match op {
         "+" => {
-          let lhs_typed = check_expr_mut(lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
-          let rhs_typed = check_expr_mut(rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let lhs_typed = check_expr_mut(
+            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          let rhs_typed = check_expr_mut(
+            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
           match lhs_typed.ty {
             ResString => {
               expect_strict(rhs_typed.ty, TyString, "right operand of '+'")
@@ -1103,18 +1970,32 @@ fn check_expr_mut(
           }
         }
         "-" | "*" | "/" | "%" => {
-          let lhs_typed = check_expr_mut(lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
-          let rhs_typed = check_expr_mut(rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let lhs_typed = check_expr_mut(
+            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          let rhs_typed = check_expr_mut(
+            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
           require_int(lhs_typed.ty, op)
           require_int(rhs_typed.ty, op)
           mk(TEBin(op, lhs_typed, rhs_typed), ResInt)
         }
         "==" | "!=" => {
-          let lhs_typed = check_expr_mut(lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
-          let rhs_typed = check_expr_mut(rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let lhs_typed = check_expr_mut(
+            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          let rhs_typed = check_expr_mut(
+            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
           match lhs_typed.ty {
-            ResInt => expect_strict(rhs_typed.ty, TyInt, "right operand of '\{op}'")
-            ResBool => expect_strict(rhs_typed.ty, TyBool, "right operand of '\{op}'")
+            ResInt =>
+              expect_strict(rhs_typed.ty, TyInt, "right operand of '\{op}'")
+            ResBool =>
+              expect_strict(rhs_typed.ty, TyBool, "right operand of '\{op}'")
             _ =>
               raise FrontendError(
                 "operator '\{op}' requires Int or Bool operands, found \{res_name(lhs_typed.ty)} and \{res_name(rhs_typed.ty)}",
@@ -1123,62 +2004,132 @@ fn check_expr_mut(
           mk(TEBin(op, lhs_typed, rhs_typed), ResBool)
         }
         "<" | "<=" | ">" | ">=" => {
-          let lhs_typed = check_expr_mut(lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
-          let rhs_typed = check_expr_mut(rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let lhs_typed = check_expr_mut(
+            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          let rhs_typed = check_expr_mut(
+            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
           require_int(lhs_typed.ty, op)
           require_int(rhs_typed.ty, op)
           mk(TEBin(op, lhs_typed, rhs_typed), ResBool)
         }
         "&&" | "||" => {
-          let lhs_typed = check_expr_mut(lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
-          let rhs_typed = check_expr_mut(rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let lhs_typed = check_expr_mut(
+            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          let rhs_typed = check_expr_mut(
+            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
           require_bool(lhs_typed.ty, op)
           require_bool(rhs_typed.ty, op)
           mk(TEBin(op, lhs_typed, rhs_typed), ResBool)
         }
-        _ => raise FrontendError("unsupported binary operator '\{op}' in the subset")
+        _ =>
+          raise FrontendError(
+            "unsupported binary operator '\{op}' in the subset",
+          )
       }
-    }
-    SUn(op, operand) => {
+    SUn(op, operand) =>
       match op {
         "!" => {
-          let typed = check_expr_mut(operand, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let typed = check_expr_mut(
+            operand, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
           require_bool(typed.ty, "!")
           mk(TEUn("!", typed), ResBool)
         }
         "-" => {
-          let typed = check_expr_mut(operand, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let typed = check_expr_mut(
+            operand, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
           require_int(typed.ty, "-")
           mk(TEUn("-", typed), ResInt)
         }
         "+" => {
-          let typed = check_expr_mut(operand, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let typed = check_expr_mut(
+            operand, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
           require_int(typed.ty, "+")
           mk(TEUn("+", typed), ResInt)
         }
-        _ => raise FrontendError("unsupported unary operator '\{op}' in the subset")
+        _ =>
+          raise FrontendError(
+            "unsupported unary operator '\{op}' in the subset",
+          )
       }
-    }
     SStringLit(units) => mk(TEStringLit(units), ResString)
     SArrayLit(elements) => {
       if elements.length() == 0 {
-        raise FrontendError("empty array literal has no element type in the subset; annotate it with a 'let' type or use it where Array[Int]/Array[Bool] is expected")
+        raise FrontendError(
+          "empty array literal has no element type in the subset; annotate it with a 'let mut' type, e.g. 'let mut xs : Array[Int] = []', or give it a non-empty initial value",
+        )
       }
-      let first = check_expr_mut(elements[0], env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      // An expected `Array[elem]` type (from a call argument, a field
+      // value or an annotation) guides the first element: a
+      // parameterless variant such as `None` infers its enum
+      // instantiation from `elem`, then the remaining elements are
+      // checked against the established element type.
+      let first_expected = match expected {
+        Some(ResArray(elem)) => Some(elem)
+        _ => None
+      }
+      let first = check_expr_mut(
+        elements[0],
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        first_expected,
+      )
       let elem_ty = match first.ty {
-        ResInt | ResBool | ResString | ResArray(_) | ResStruct(_) | ResEnum(_) => first.ty
+        ResInt
+        | ResBool
+        | ResString
+        | ResArray(_)
+        | ResStruct(_)
+        | ResEnum(_)
+        | ResFn(_, _) => first.ty
         ResNever =>
           raise FrontendError("array literal element: expression never returns")
         other =>
           raise FrontendError(
-            "array literal elements must be Int, Bool, String, an Array or a struct/enum value in the subset, found \{res_name(other)}",
+            "array literal elements must be Int, Bool, String, an Array, a struct/enum value or a function value in the subset, found \{res_name(other)}",
           )
       }
       let typed_elements : Array[TypedExpr] = [first]
       let mut element_index = 1
       while element_index < elements.length() {
         let element = elements[element_index]
-        let typed = check_expr_mut(element, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+        let typed = check_expr_mut(
+          element,
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          Some(elem_ty),
+        )
         expect_res(typed.ty, elem_ty, "array literal element")
         typed_elements.push(typed)
         element_index = element_index + 1
@@ -1186,7 +2137,10 @@ fn check_expr_mut(
       mk(TEArrayLit(typed_elements), ResArray(elem_ty))
     }
     SIndexGet(array, index) => {
-      let array_typed = check_expr_mut(array, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let array_typed = check_expr_mut(
+        array, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       let elem_ty = match array_typed.ty {
         ResArray(elem) => elem
         ResNever =>
@@ -1196,30 +2150,44 @@ fn check_expr_mut(
             "indexing target: expected an Array type, found \{res_name(other)}",
           )
       }
-      let index_typed = check_expr_mut(index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let index_typed = check_expr_mut(
+        index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       require_int(index_typed.ty, "array index")
       mk(TEIndexGet(array_typed, index_typed), elem_ty)
     }
     SIndexSet(array, index, value, aug_op) => {
-      let array_typed = check_expr_mut(array, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let array_typed = check_expr_mut(
+        array, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       let elem_ty = match array_typed.ty {
         ResArray(elem) => elem
         ResNever =>
-          raise FrontendError("index assignment target: expression never returns")
+          raise FrontendError(
+            "index assignment target: expression never returns",
+          )
         other =>
           raise FrontendError(
             "index assignment target: expected an Array type, found \{res_name(other)}",
           )
       }
-      let index_typed = check_expr_mut(index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let index_typed = check_expr_mut(
+        index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       require_int(index_typed.ty, "array index")
       match aug_op {
         None => {
-          let value_typed = check_expr_mut(value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let value_typed = check_expr_mut(
+            value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
           expect_res(value_typed.ty, elem_ty, "assigned array element")
           mk(TEIndexSet(array_typed, index_typed, value_typed, None), ResUnit)
         }
-        Some(op) => {
+        Some(op) =>
           match op {
             "+" | "-" | "*" | "/" | "%" => {
               match elem_ty {
@@ -1229,20 +2197,28 @@ fn check_expr_mut(
                     "augmented index assignment '\{op}=' is only supported for Array[Int] in the subset, found Array[\{res_name(elem_ty)}]",
                   )
               }
-              let value_typed = check_expr_mut(value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+              let value_typed = check_expr_mut(
+                value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected,
+              )
               require_int(value_typed.ty, op)
-              mk(TEIndexSet(array_typed, index_typed, value_typed, Some(op)), ResUnit)
+              mk(
+                TEIndexSet(array_typed, index_typed, value_typed, Some(op)),
+                ResUnit,
+              )
             }
             _ =>
               raise FrontendError(
                 "augmented index assignment '\{op}=' is not supported in the subset",
               )
           }
-        }
       }
     }
     SLength(target) => {
-      let typed = check_expr_mut(target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       match typed.ty {
         ResArray(_) | ResString => mk(TELength(typed), ResInt)
         _ =>
@@ -1251,11 +2227,14 @@ fn check_expr_mut(
           )
       }
     }
-    SPush(target, value) => {
+    SPush(target, value) =>
       match target {
         SVar(name) => {
           let elem_ty = mut_array_elem_ty(name, mut_env, "push")
-          let value_typed = check_expr_mut(value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let value_typed = check_expr_mut(
+            value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
           expect_res(value_typed.ty, elem_ty, "argument of '.push'")
           mk(TEPush(name, value_typed), ResUnit)
         }
@@ -1264,12 +2243,14 @@ fn check_expr_mut(
             "'.push()' receiver must be a 'let mut' variable in the subset",
           )
       }
-    }
-    SAppend(target, other) => {
+    SAppend(target, other) =>
       match target {
         SVar(name) => {
           let elem_ty = mut_array_elem_ty(name, mut_env, "append")
-          let other_typed = check_expr_mut(other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let other_typed = check_expr_mut(
+            other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
           expect_res(other_typed.ty, ResArray(elem_ty), "argument of '.append'")
           mk(TEAppend(name, other_typed), ResUnit)
         }
@@ -1278,21 +2259,24 @@ fn check_expr_mut(
             "'.append()' receiver must be a 'let mut' variable in the subset",
           )
       }
-    }
     SMap(target, fun) => {
-      let target_typed = check_expr_mut(target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
         ResNever =>
-          raise FrontendError(
-            "'.map()' target: expression never returns",
-          )
+          raise FrontendError("'.map()' target: expression never returns")
         other =>
           raise FrontendError(
             "'.map()' target: expected an Array type, found \{res_name(other)}",
           )
       }
-      let fun_typed = check_expr_mut(fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let fun_typed = check_expr_mut(
+        fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       match fun_typed.ty {
         ResFn(params, ret) => {
           if params.length() != 1 || !res_eq(params[0], elem_ty) {
@@ -1309,22 +2293,28 @@ fn check_expr_mut(
       }
     }
     SFilter(target, fun) => {
-      let target_typed = check_expr_mut(target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
         ResNever =>
-          raise FrontendError(
-            "'.filter()' target: expression never returns",
-          )
+          raise FrontendError("'.filter()' target: expression never returns")
         other =>
           raise FrontendError(
             "'.filter()' target: expected an Array type, found \{res_name(other)}",
           )
       }
-      let fun_typed = check_expr_mut(fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let fun_typed = check_expr_mut(
+        fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       match fun_typed.ty {
         ResFn(params, ret) => {
-          if params.length() != 1 || !res_eq(params[0], elem_ty) || !res_eq(ret, ResBool) {
+          if params.length() != 1 ||
+            !res_eq(params[0], elem_ty) ||
+            !res_eq(ret, ResBool) {
             raise FrontendError(
               "'.filter()' predicate must be a ( \{res_name(elem_ty)} ) -> Bool function, found \{res_name(fun_typed.ty)}",
             )
@@ -1338,7 +2328,10 @@ fn check_expr_mut(
       }
     }
     SToString(target) => {
-      let typed = check_expr_mut(target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       match typed.ty {
         ResInt | ResBool | ResString => mk(TETostring(typed), ResString)
         _ =>
@@ -1348,7 +2341,10 @@ fn check_expr_mut(
       }
     }
     SPrint(target, newline) => {
-      let typed = check_expr_mut(target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       match typed.ty {
         ResInt | ResBool | ResString => mk(TEPrint(typed, newline), ResUnit)
         _ =>
@@ -1358,7 +2354,10 @@ fn check_expr_mut(
       }
     }
     SParseInt(target) => {
-      let typed = check_expr_mut(target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       match typed.ty {
         ResString => mk(TEParseInt(typed), ResInt)
         _ =>
@@ -1368,7 +2367,10 @@ fn check_expr_mut(
       }
     }
     SLet(name, rhs, body) => {
-      let rhs_typed = check_expr_mut(rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let rhs_typed = check_expr_mut(
+        rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       expect_bindable(rhs_typed.ty, "let '\{name}'")
       let binding_ty = res_to_ty(rhs_typed.ty)
       let body_env = env.copy()
@@ -1376,22 +2378,40 @@ fn check_expr_mut(
       // An immutable `let` shadows any outer `let mut` of the same name.
       let body_mut = mut_env.copy()
       body_mut.remove(name)
-      let body_typed = check_expr_mut(body, body_env, body_mut, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let body_typed = check_expr_mut(
+        body, body_env, body_mut, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       mk(TELet(name, rhs_typed, body_typed), body_typed.ty)
     }
     SLetDiscard(rhs, body) => {
-      let rhs_typed = check_expr_mut(rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let rhs_typed = check_expr_mut(
+        rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       expect_bindable(rhs_typed.ty, "discarded let binding")
-      let body_typed = check_expr_mut(body, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let body_typed = check_expr_mut(
+        body, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       mk(TELetDiscard(rhs_typed, body_typed), body_typed.ty)
     }
     SIf(cond, then_expr, else_opt) => {
-      let cond_typed = check_expr_mut(cond, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let cond_typed = check_expr_mut(
+        cond, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       require_bool(cond_typed.ty, "if condition")
-      let then_typed = check_expr_mut(then_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let then_typed = check_expr_mut(
+        then_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       match else_opt {
         Some(else_expr) => {
-          let else_typed = check_expr_mut(else_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let else_typed = check_expr_mut(
+            else_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected,
+          )
           let result_ty = loose_unify(
             then_typed.ty,
             else_typed.ty,
@@ -1416,23 +2436,38 @@ fn check_expr_mut(
       if cases.length() == 0 {
         raise FrontendError("match requires at least one case")
       }
-      let scrutinee_typed = check_expr_mut(scrutinee, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let scrutinee_typed = check_expr_mut(
+        scrutinee, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       let scrutinee_ty = match scrutinee_typed.ty {
         ResInt => TyInt
         ResBool => TyBool
         ResEnum(name) => TyEnum(name)
         ResNever =>
-          raise FrontendError("match scrutinee never returns; cannot match on it")
+          raise FrontendError(
+            "match scrutinee never returns; cannot match on it",
+          )
         ResUnit =>
-          raise FrontendError("match in the subset only supports Int, Bool and enum scrutinees, found Unit")
+          raise FrontendError(
+            "match in the subset only supports Int, Bool and enum scrutinees, found Unit",
+          )
         ResArray(_) =>
-          raise FrontendError("match in the subset only supports Int, Bool and enum scrutinees, found Array")
+          raise FrontendError(
+            "match in the subset only supports Int, Bool and enum scrutinees, found Array",
+          )
         ResString =>
-          raise FrontendError("match in the subset only supports Int, Bool and enum scrutinees, found String")
+          raise FrontendError(
+            "match in the subset only supports Int, Bool and enum scrutinees, found String",
+          )
         ResStruct(name) =>
-          raise FrontendError("match in the subset only supports Int, Bool and enum scrutinees, found struct '\{name}'")
+          raise FrontendError(
+            "match in the subset only supports Int, Bool and enum scrutinees, found struct '\{name}'",
+          )
         ResFn(_, _) =>
-          raise FrontendError("match in the subset only supports Int, Bool and enum scrutinees, found a function type")
+          raise FrontendError(
+            "match in the subset only supports Int, Bool and enum scrutinees, found a function type",
+          )
       }
       let typed_cases : Array[TypedMatchCase] = []
       let mut result_ty : ResTy? = None
@@ -1446,19 +2481,27 @@ fn check_expr_mut(
       for i, case_ in cases {
         let pattern = case_.pattern
         match pattern {
-          SPConstr(variant, arg_pats) => {
+          SPConstr(variant, arg_pats) =>
             match scrutinee_ty {
               TyEnum(enum_name) => {
                 let decl = match ctx.enums.get(enum_name) {
                   Some(decl) => decl
-                  None => raise FrontendError("internal typecheck error: unknown enum '\{enum_name}'")
+                  None =>
+                    raise FrontendError(
+                      "internal typecheck error: unknown enum '\{enum_name}'",
+                    )
                 }
                 let variant_decl = match find_variant(decl, variant) {
                   Some(decl) => decl
-                  None => raise FrontendError("unknown variant '\{variant}' of enum '\{enum_name}'")
+                  None =>
+                    raise FrontendError(
+                      "unknown variant '\{variant}' of enum '\{enum_name}'",
+                    )
                 }
                 if seen_variants.contains(variant) {
-                  raise FrontendError("duplicate pattern for variant '\{variant}' in match")
+                  raise FrontendError(
+                    "duplicate pattern for variant '\{variant}' in match",
+                  )
                 }
                 seen_variants.push(variant)
                 if arg_pats.length() != variant_decl.args.length() {
@@ -1468,7 +2511,11 @@ fn check_expr_mut(
                 }
                 let mut j = 0
                 for arg_pat in arg_pats {
-                  check_constr_arg_pattern(arg_pat, variant_decl.args[j], ctx)
+                  check_constr_arg_pattern(
+                    arg_pat,
+                    resolve_decl_ty(variant_decl.args[j], ctx),
+                    ctx,
+                  )
                   j = j + 1
                 }
                 if i != last_index && false {
@@ -1480,7 +2527,6 @@ fn check_expr_mut(
                   "constructor pattern '\{variant}(...)' cannot match a \{ty_name(scrutinee_ty)} scrutinee",
                 )
             }
-          }
           SPIntLit(value) => {
             match scrutinee_ty {
               TyInt => ()
@@ -1505,9 +2551,7 @@ fn check_expr_mut(
                 )
             }
             if seen_bools.contains(value) {
-              raise FrontendError(
-                "duplicate boolean literal pattern in match",
-              )
+              raise FrontendError("duplicate boolean literal pattern in match")
             }
             seen_bools.push(value)
             if value {
@@ -1539,19 +2583,27 @@ fn check_expr_mut(
             bound_env.set(name, scrutinee_ty)
             bound_env
           }
-          SPConstr(variant, arg_pats) => {
+          SPConstr(variant, arg_pats) =>
             match scrutinee_ty {
               TyEnum(enum_name) => {
                 let decl = match ctx.enums.get(enum_name) {
                   Some(decl) => decl
-                  None => raise FrontendError("internal typecheck error: unknown enum '\{enum_name}'")
+                  None =>
+                    raise FrontendError(
+                      "internal typecheck error: unknown enum '\{enum_name}'",
+                    )
                 }
                 match find_variant(decl, variant) {
                   Some(variant_decl) => {
                     let bound_env = env.copy()
                     let mut j = 0
                     for arg_pat in arg_pats {
-                      bind_constr_arg_pattern(arg_pat, variant_decl.args[j], bound_env, ctx)
+                      bind_constr_arg_pattern(
+                        arg_pat,
+                        variant_decl.args[j],
+                        bound_env,
+                        ctx,
+                      )
                       j = j + 1
                     }
                     bound_env
@@ -1561,20 +2613,30 @@ fn check_expr_mut(
               }
               _ => env
             }
-          }
           _ => env
         }
         let body_typed = check_expr_mut(
-          case_.body, body_env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx,
+          case_.body,
+          body_env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          expected,
         )
         let next_ty = match result_ty {
-          Some(prev) => Some(
-            loose_unify(prev, body_typed.ty, "match case bodies"),
-          )
+          Some(prev) =>
+            Some(loose_unify(prev, body_typed.ty, "match case bodies"))
           None => Some(body_typed.ty)
         }
         result_ty = next_ty
-        typed_cases.push({ pattern, body: body_typed })
+        typed_cases.push({ pattern, body: body_typed, })
       }
       if !catch_all {
         match scrutinee_ty {
@@ -1582,17 +2644,19 @@ fn check_expr_mut(
             raise FrontendError(
               "match on Int must end with a wildcard '_' or binding catch-all pattern",
             )
-          TyBool => {
+          TyBool =>
             if !(saw_true && saw_false) {
               raise FrontendError(
                 "match on Bool must cover both true and false literals, or end with a wildcard/binding catch-all pattern",
               )
             }
-          }
           TyEnum(enum_name) => {
             let decl = match ctx.enums.get(enum_name) {
               Some(decl) => decl
-              None => raise FrontendError("internal typecheck error: unknown enum '\{enum_name}'")
+              None =>
+                raise FrontendError(
+                  "internal typecheck error: unknown enum '\{enum_name}'",
+                )
             }
             for variant in decl.variants {
               if !seen_variants.contains(variant.name) {
@@ -1613,15 +2677,15 @@ fn check_expr_mut(
     }
     SRaise(effect, op, args) => {
       let signature = match effects.get(effect) {
-        Some(effect_decl) => match find_effect_op(effect_decl, op) {
-          Some(signature) => signature
-          None =>
-            raise FrontendError(
-              "unknown operation '\{op}' of effect '\{effect}'",
-            )
-        }
-        None =>
-          raise FrontendError("unknown effect '\{effect}'")
+        Some(effect_decl) =>
+          match find_effect_op(effect_decl, op) {
+            Some(signature) => signature
+            None =>
+              raise FrontendError(
+                "unknown operation '\{op}' of effect '\{effect}'",
+              )
+          }
+        None => raise FrontendError("unknown effect '\{effect}'")
       }
       if args.length() != signature.params.length() {
         raise FrontendError(
@@ -1631,12 +2695,22 @@ fn check_expr_mut(
       let typed_args : Array[TypedExpr] = []
       let mut index = 0
       for arg in args {
-        let typed = check_expr_mut(arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
-        expect_strict(typed.ty, signature.params[index].1, "argument \{index + 1} of effect operation '\{effect}.\{op}'")
+        let typed = check_expr_mut(
+          arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+          resume_ty, ctx, expected,
+        )
+        expect_strict(
+          typed.ty,
+          signature.params[index].1,
+          "argument \{index + 1} of effect operation '\{effect}.\{op}'",
+        )
         typed_args.push(typed)
         index = index + 1
       }
-      mk(TEEffectCall(effect, op, typed_args, ty_to_res(signature.ret)), ty_to_res(signature.ret))
+      mk(
+        TEEffectCall(effect, op, typed_args, ty_to_res(signature.ret)),
+        ty_to_res(signature.ret),
+      )
     }
     SHandle(body, effect, clauses) => {
       let effect_decl = match effects.get(effect) {
@@ -1649,7 +2723,10 @@ fn check_expr_mut(
       // The body is checked with the enclosing environment; any raise
       // inside it (in this or nested functions) dispatches through the
       // handler stack at runtime.
-      let body_typed = check_expr_mut(body, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let body_typed = check_expr_mut(
+        body, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       let typed_clauses : Array[TypedExpr] = []
       for clause in clauses {
         let signature = match find_effect_op(effect_decl, clause.op) {
@@ -1682,9 +2759,25 @@ fn check_expr_mut(
         // operation's return type, so `resume(v)` is checked against
         // it and lowers to a `return` from the clause function.
         let handler_typed = check_expr_mut(
-          clause.body, clause_env, mut_env, loops, sigs, signature.ret, generic, records, seen, effects, Some(signature.ret), ctx,
+          clause.body,
+          clause_env,
+          mut_env,
+          loops,
+          sigs,
+          signature.ret,
+          generic,
+          records,
+          seen,
+          effects,
+          Some(signature.ret),
+          ctx,
+          None,
         )
-        expect_function_result(handler_typed.ty, signature.ret, "handler clause for '\{effect}.\{clause.op}'")
+        expect_function_result(
+          handler_typed.ty,
+          signature.ret,
+          "handler clause for '\{effect}.\{clause.op}'",
+        )
         // Rebuild as a TEClosure with the operation binders as params
         // and no captures recorded yet (computed by the caller via the
         // same free-variable analysis as ordinary closures).
@@ -1697,7 +2790,8 @@ fn check_expr_mut(
         let captures : Array[(String, Ty, Bool)] = []
         for free_name in free {
           match env.get(free_name) {
-            Some(ty) => captures.push((free_name, ty, is_mutable_var(free_name, mut_env)))
+            Some(ty) =>
+              captures.push((free_name, ty, is_mutable_var(free_name, mut_env)))
             None => ()
           }
         }
@@ -1705,25 +2799,43 @@ fn check_expr_mut(
         for pair in clause_params {
           clause_param_res.push(ty_to_res(pair.1))
         }
-        typed_clauses.push(mk(
-          TEClosure(clause_params, signature.ret, handler_typed, captures),
-          ResFn(clause_param_res, ty_to_res(signature.ret)),
-        ))
+        typed_clauses.push(
+          mk(
+            TEClosure(clause_params, signature.ret, handler_typed, captures),
+            ResFn(clause_param_res, ty_to_res(signature.ret)),
+          ),
+        )
       }
       mk(TEHandle(body_typed, effect, typed_clauses), body_typed.ty)
     }
-    SResume(value_opt) => {
+    SResume(value_opt) =>
       match resume_ty {
         None =>
-          raise FrontendError("'resume' is only supported inside an effect handler clause")
-        Some(expected) => {
+          raise FrontendError(
+            "'resume' is only supported inside an effect handler clause",
+          )
+        Some(expected) =>
           match value_opt {
             Some(value) => {
-              let typed = check_expr_mut(value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+              let typed = check_expr_mut(
+                value,
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                None,
+              )
               expect_loose(typed.ty, expected, "'resume' argument")
               mk(TEReturn(Some(typed)), ResNever)
             }
-            None => {
+            None =>
               match expected {
                 TyUnit => mk(TEReturn(None), ResNever)
                 _ =>
@@ -1731,15 +2843,26 @@ fn check_expr_mut(
                     "'resume' without a value requires the operation to return Unit, got \{ty_name(expected)}",
                   )
               }
-            }
           }
-        }
       }
-    }
-    SReturn(value_opt) => {
+    SReturn(value_opt) =>
       match value_opt {
         Some(value) => {
-          let typed = check_expr_mut(value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let typed = check_expr_mut(
+            value,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+          )
           expect_loose(typed.ty, ret_ty, "return value")
           mk(TEReturn(Some(typed)), ResNever)
         }
@@ -1754,32 +2877,46 @@ fn check_expr_mut(
           mk(TEReturn(None), ResNever)
         }
       }
-    }
     SSeq(exprs, last_expr) => {
       let typed_front : Array[TypedExpr] = []
       let mut front_never = false
       for expr in exprs {
-        let typed = check_expr_mut(expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+        let typed = check_expr_mut(
+          expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+          resume_ty, ctx, expected,
+        )
         if res_eq(typed.ty, ResNever) {
           front_never = true
         }
         typed_front.push(typed)
       }
-      let last_typed = check_expr_mut(last_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let last_typed = check_expr_mut(
+        last_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       let result_ty = if front_never { ResNever } else { last_typed.ty }
       mk(TESeq(typed_front, last_typed), result_ty)
     }
     SWhile(cond, body, label) => {
-      let cond_typed = check_expr_mut(cond, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let cond_typed = check_expr_mut(
+        cond, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       require_bool(cond_typed.ty, "while condition")
       let loop_ctx = { label, }
       let body_loops = loops.copy()
       body_loops.push(loop_ctx)
-      let body_typed = check_expr_mut(body, env, mut_env, body_loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let body_typed = check_expr_mut(
+        body, env, mut_env, body_loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       mk(TEWhile(cond_typed, body_typed, label), ResUnit)
     }
     SFor(name, init, cond_opt, step, body, label) => {
-      let init_typed = check_expr_mut(init, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let init_typed = check_expr_mut(
+        init, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       expect_bindable(init_typed.ty, "for loop variable '\{name}'")
       let binding_ty = res_to_ty(init_typed.ty)
       let loop_env = env.copy()
@@ -1791,22 +2928,40 @@ fn check_expr_mut(
       body_loops.push(loop_ctx)
       let cond_typed = match cond_opt {
         Some(cond) => {
-          let typed = check_expr_mut(cond, loop_env, loop_mut, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let typed = check_expr_mut(
+            cond, loop_env, loop_mut, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected,
+          )
           require_bool(typed.ty, "for condition")
           Some(typed)
         }
         None => None
       }
-      let body_typed = check_expr_mut(body, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
-      let step_typed = check_expr_mut(step, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
-      mk(TEFor(name, init_typed, cond_typed, step_typed, body_typed, label), ResUnit)
+      let body_typed = check_expr_mut(
+        body, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx, expected,
+      )
+      let step_typed = check_expr_mut(
+        step, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx, expected,
+      )
+      mk(
+        TEFor(name, init_typed, cond_typed, step_typed, body_typed, label),
+        ResUnit,
+      )
     }
     SForEach(name, lo, hi, body, label, inclusive, reverse) => {
       // The parser only surfaces an `Infix` range here; the extractor
       // already rejected non-range expressions and non-variable patterns.
-      let lo_typed = check_expr_mut(lo, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let lo_typed = check_expr_mut(
+        lo, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty,
+        ctx, expected,
+      )
       require_int(lo_typed.ty, "for x in ... range start")
-      let hi_typed = check_expr_mut(hi, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let hi_typed = check_expr_mut(
+        hi, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty,
+        ctx, expected,
+      )
       require_int(hi_typed.ty, "for x in ... range end")
       let loop_env = env.copy()
       loop_env.set(name, TyInt)
@@ -1815,14 +2970,22 @@ fn check_expr_mut(
       let loop_ctx = { label, }
       let body_loops = loops.copy()
       body_loops.push(loop_ctx)
-      let body_typed = check_expr_mut(body, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let body_typed = check_expr_mut(
+        body, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx, expected,
+      )
       mk(
-        TEForEach(name, lo_typed, hi_typed, body_typed, label, inclusive, reverse),
+        TEForEach(
+          name, lo_typed, hi_typed, body_typed, label, inclusive, reverse,
+        ),
         ResUnit,
       )
     }
     SForEachArray(name, iterable, body, label) => {
-      let iterable_typed = check_expr_mut(iterable, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let iterable_typed = check_expr_mut(
+        iterable, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       let elem_ty = match iterable_typed.ty {
         ResArray(elem) => elem
         ResNever =>
@@ -1840,7 +3003,10 @@ fn check_expr_mut(
       let loop_ctx = { label, }
       let body_loops = loops.copy()
       body_loops.push(loop_ctx)
-      let body_typed = check_expr_mut(body, loop_env, mut_env, body_loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let body_typed = check_expr_mut(
+        body, loop_env, mut_env, body_loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx, expected,
+      )
       mk(TEForEachArray(name, iterable_typed, body_typed, label), ResUnit)
     }
     SBreak(label) => {
@@ -1852,18 +3018,40 @@ fn check_expr_mut(
       mk(TEContinue(label), ResNever)
     }
     SLabelledBlock(label, body) => {
-      let body_typed = check_expr_mut(body, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let body_typed = check_expr_mut(
+        body, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       mk(TELabelledBlock(label, body_typed), body_typed.ty)
     }
-    SLetMut(name, rhs, body) => {
-      let rhs_typed = check_expr_mut(rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+    SLetMut(name, ann_opt, rhs, body) => {
+      // The annotation (if any) participates in inference: it is
+      // resolved before the RHS is checked, drives the element type
+      // of an empty array literal, and the RHS must match it
+      // strictly. Without it the binding type comes from the RHS.
+      let ann_res : ResTy? = match ann_opt {
+        Some(ann) => Some(ty_to_res(resolve_decl_ty(ann, ctx)))
+        None => None
+      }
+      let rhs_typed = check_expr_mut_with_expected(
+        rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, ann_res,
+      )
       expect_bindable(rhs_typed.ty, "let mut '\{name}'")
+      match ann_res {
+        Some(expected) =>
+          expect_res(rhs_typed.ty, expected, "annotation of 'let mut \{name}'")
+        None => ()
+      }
       let binding_ty = res_to_ty(rhs_typed.ty)
       let body_env = env.copy()
       body_env.set(name, binding_ty)
       let body_mut = mut_env.copy()
       body_mut.set(name, binding_ty)
-      let body_typed = check_expr_mut(body, body_env, body_mut, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let body_typed = check_expr_mut(
+        body, body_env, body_mut, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       mk(TELetMut(name, rhs_typed, body_typed), body_typed.ty)
     }
     SAssign(name, rhs, aug_op) => {
@@ -1880,11 +3068,14 @@ fn check_expr_mut(
       }
       match aug_op {
         None => {
-          let rhs_typed = check_expr_mut(rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let rhs_typed = check_expr_mut(
+            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
           expect_strict(rhs_typed.ty, target_ty, "assigned value to '\{name}'")
           mk(TEAssign(name, rhs_typed, None), ResUnit)
         }
-        Some(op) => {
+        Some(op) =>
           match op {
             "+" | "-" | "*" | "/" | "%" => {
               match target_ty {
@@ -1894,7 +3085,10 @@ fn check_expr_mut(
                     "augmented assignment '\{op}=' is only supported for Int variables in the subset, got '\{name}' of type \{ty_name(target_ty)}",
                   )
               }
-              let rhs_typed = check_expr_mut(rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+              let rhs_typed = check_expr_mut(
+                rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+                resume_ty, ctx, expected,
+              )
               require_int(rhs_typed.ty, op)
               mk(TEAssign(name, rhs_typed, Some(op)), ResUnit)
             }
@@ -1903,48 +3097,150 @@ fn check_expr_mut(
                 "augmented assignment '\{op}=' is not supported in the subset",
               )
           }
-        }
       }
     }
-    SStructLit(type_name, fields) => {
-      let decl = match ctx.structs.get(type_name) {
-        Some(decl) => decl
-        None =>
-          if ctx.enums.contains(type_name) {
-            raise FrontendError("cannot construct enum '\{type_name}' with a struct literal")
-          } else {
-            raise FrontendError("unknown struct type '\{type_name}'")
+    SStructLit(type_name, fields) =>
+      // A generic struct's instantiation is inferred from the field
+      // values: check each field against the generic declaration's
+      // pattern types, unify the `TyVar`s, then materialize the
+      // instance and re-check the fields against its concrete
+      // declaration. A non-generic struct checks exactly as before.
+      match ctx.generic_structs.get(type_name) {
+        Some(generic_decl) => {
+          let bindings : Map[String, Ty] = Map([])
+          let typed_fields : Array[(String, TypedExpr)] = []
+          let used : Array[String] = []
+          for (field_name, field_expr) in fields {
+            if used.contains(field_name) {
+              raise FrontendError(
+                "duplicate field '\{field_name}' in struct '\{type_name}' literal",
+              )
+            }
+            used.push(field_name)
+            let field_decl = match find_struct_field(generic_decl, field_name) {
+              Some(field_decl) => field_decl
+              None =>
+                raise FrontendError(
+                  "struct '\{type_name}' has no field '\{field_name}'",
+                )
+            }
+            let typed = check_expr_mut(
+              field_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+              effects, resume_ty, ctx, expected,
+            )
+            match typed.ty {
+              ResNever =>
+                raise FrontendError(
+                  "field '\{field_name}' of struct '\{type_name}': expected \{ty_name(field_decl.ty)}, but the expression never returns (it always returns)",
+                )
+              _ =>
+                unify_ty(
+                  field_decl.ty,
+                  res_to_ty(typed.ty),
+                  bindings,
+                  "field '\{field_name}' of struct '\{type_name}'",
+                )
+            }
+            typed_fields.push((field_name, typed))
           }
-      }
-      if fields.length() != decl.fields.length() {
-        raise FrontendError(
-          "struct '\{type_name}' expects \{decl.fields.length()} field(s), got \{fields.length()}",
-        )
-      }
-      let typed_fields : Array[(String, TypedExpr)] = []
-      let used : Array[String] = []
-      for (field_name, field_expr) in fields {
-        if used.contains(field_name) {
-          raise FrontendError("duplicate field '\{field_name}' in struct '\{type_name}' literal")
+          for field_decl in generic_decl.fields {
+            if !used.contains(field_decl.name) {
+              raise FrontendError(
+                "struct '\{type_name}' literal is missing field '\{field_decl.name}'",
+              )
+            }
+          }
+          for type_param in generic_decl.type_params {
+            if !bindings.contains(type_param) {
+              raise FrontendError(
+                "cannot infer type parameter '\{type_param}' of struct '\{type_name}': no field determines it",
+              )
+            }
+          }
+          let values : Array[Ty] = []
+          for type_param in generic_decl.type_params {
+            values.push(bindings.get(type_param).unwrap())
+          }
+          let instance_name = instance_key(type_name, values)
+          ensure_instance(type_name, true, values, ctx)
+          let instance = match ctx.structs.get(instance_name) {
+            Some(decl) => decl
+            None =>
+              raise FrontendError(
+                "internal typecheck error: missing struct instance '\{instance_name}'",
+              )
+          }
+          // Re-check every field against the materialized instance so
+          // errors name the concrete type, not the pattern.
+          for (field_name, typed) in typed_fields {
+            let field_decl = find_struct_field(instance, field_name).unwrap()
+            expect_strict(
+              typed.ty,
+              resolve_decl_ty(field_decl.ty, ctx),
+              "field '\{field_name}' of struct '\{instance_name}'",
+            )
+          }
+          mk(TEStructLit(instance_name, typed_fields), ResStruct(instance_name))
         }
-        used.push(field_name)
-        let field_decl = match find_struct_field(decl, field_name) {
-          Some(field_decl) => field_decl
-          None => raise FrontendError("struct '\{type_name}' has no field '\{field_name}'")
+        None => {
+          let decl = match ctx.structs.get(type_name) {
+            Some(decl) => decl
+            None =>
+              if ctx.enums.contains(type_name) {
+                raise FrontendError(
+                  "cannot construct enum '\{type_name}' with a struct literal",
+                )
+              } else {
+                raise FrontendError("unknown struct type '\{type_name}'")
+              }
+          }
+          if fields.length() != decl.fields.length() {
+            raise FrontendError(
+              "struct '\{type_name}' expects \{decl.fields.length()} field(s), got \{fields.length()}",
+            )
+          }
+          let typed_fields : Array[(String, TypedExpr)] = []
+          let used : Array[String] = []
+          for (field_name, field_expr) in fields {
+            if used.contains(field_name) {
+              raise FrontendError(
+                "duplicate field '\{field_name}' in struct '\{type_name}' literal",
+              )
+            }
+            used.push(field_name)
+            let field_decl = match find_struct_field(decl, field_name) {
+              Some(field_decl) => field_decl
+              None =>
+                raise FrontendError(
+                  "struct '\{type_name}' has no field '\{field_name}'",
+                )
+            }
+            let typed = check_expr_mut(
+              field_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+              effects, resume_ty, ctx, expected,
+            )
+            expect_strict(
+              typed.ty,
+              resolve_decl_ty(field_decl.ty, ctx),
+              "field '\{field_name}' of struct '\{type_name}'",
+            )
+            typed_fields.push((field_name, typed))
+          }
+          for field_decl in decl.fields {
+            if !used.contains(field_decl.name) {
+              raise FrontendError(
+                "struct '\{type_name}' literal is missing field '\{field_decl.name}'",
+              )
+            }
+          }
+          mk(TEStructLit(type_name, typed_fields), ResStruct(type_name))
         }
-        let typed = check_expr_mut(field_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
-        expect_strict(typed.ty, resolve_named_ty(field_decl.ty, ctx.structs, ctx.enums), "field '\{field_name}' of struct '\{type_name}'")
-        typed_fields.push((field_name, typed))
       }
-      for field_decl in decl.fields {
-        if !used.contains(field_decl.name) {
-          raise FrontendError("struct '\{type_name}' literal is missing field '\{field_decl.name}'")
-        }
-      }
-      mk(TEStructLit(type_name, typed_fields), ResStruct(type_name))
-    }
     SField(receiver, field_name) => {
-      let receiver_typed = check_expr_mut(receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let receiver_typed = check_expr_mut(
+        receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       let type_name = match receiver_typed.ty {
         ResStruct(name) => name
         _ =>
@@ -1954,18 +3250,30 @@ fn check_expr_mut(
       }
       let decl = match ctx.structs.get(type_name) {
         Some(decl) => decl
-        None => raise FrontendError("internal typecheck error: unknown struct '\{type_name}'")
+        None =>
+          raise FrontendError(
+            "internal typecheck error: unknown struct '\{type_name}'",
+          )
       }
       let field_decl = match find_struct_field(decl, field_name) {
         Some(field_decl) => field_decl
-        None => raise FrontendError("struct '\{type_name}' has no field '\{field_name}'")
+        None =>
+          raise FrontendError(
+            "struct '\{type_name}' has no field '\{field_name}'",
+          )
       }
-      mk(TEField(receiver_typed, field_name, type_name), ty_to_res(resolve_named_ty(field_decl.ty, ctx.structs, ctx.enums)))
+      mk(
+        TEField(receiver_typed, field_name, type_name),
+        ty_to_res(resolve_decl_ty(field_decl.ty, ctx)),
+      )
     }
     SFieldSet(receiver, field_name, value, aug_op) => {
       let variable = match receiver {
         SVar(name) => name
-        _ => raise FrontendError("field assignment requires a variable receiver, e.g. 'p.field = value'")
+        _ =>
+          raise FrontendError(
+            "field assignment requires a variable receiver, e.g. 'p.field = value'",
+          )
       }
       let target_ty = match mut_env.get(variable) {
         Some(ty) => ty
@@ -1987,23 +3295,41 @@ fn check_expr_mut(
       }
       let decl = match ctx.structs.get(type_name) {
         Some(decl) => decl
-        None => raise FrontendError("internal typecheck error: unknown struct '\{type_name}'")
+        None =>
+          raise FrontendError(
+            "internal typecheck error: unknown struct '\{type_name}'",
+          )
       }
       let field_decl = match find_struct_field(decl, field_name) {
         Some(field_decl) => field_decl
-        None => raise FrontendError("struct '\{type_name}' has no field '\{field_name}'")
+        None =>
+          raise FrontendError(
+            "struct '\{type_name}' has no field '\{field_name}'",
+          )
       }
       if !field_decl.mut_ {
-        raise FrontendError("field '\{field_name}' of struct '\{type_name}' is not mutable")
+        raise FrontendError(
+          "field '\{field_name}' of struct '\{type_name}' is not mutable",
+        )
       }
       match aug_op {
         None => {
-          let value_typed = check_expr_mut(value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
-          expect_strict(value_typed.ty, resolve_named_ty(field_decl.ty, ctx.structs, ctx.enums), "field '\{field_name}' of struct '\{type_name}'")
-          let receiver_typed = check_expr_mut(receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let value_typed = check_expr_mut(
+            value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          expect_strict(
+            value_typed.ty,
+            resolve_decl_ty(field_decl.ty, ctx),
+            "field '\{field_name}' of struct '\{type_name}'",
+          )
+          let receiver_typed = check_expr_mut(
+            receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected,
+          )
           mk(TEFieldSet(receiver_typed, field_name, value_typed, None), ResUnit)
         }
-        Some(op) => {
+        Some(op) =>
           match op {
             "+" | "-" | "*" | "/" | "%" => {
               match field_decl.ty {
@@ -2013,46 +3339,177 @@ fn check_expr_mut(
                     "augmented field assignment '\{op}=' is only supported for Int fields, got field '\{field_name}' of type \{ty_name(field_decl.ty)}",
                   )
               }
-              let value_typed = check_expr_mut(value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+              let value_typed = check_expr_mut(
+                value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected,
+              )
               require_int(value_typed.ty, op)
-              let receiver_typed = check_expr_mut(receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
-              mk(TEFieldSet(receiver_typed, field_name, value_typed, Some(op)), ResUnit)
+              let receiver_typed = check_expr_mut(
+                receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected,
+              )
+              mk(
+                TEFieldSet(receiver_typed, field_name, value_typed, Some(op)),
+                ResUnit,
+              )
             }
             _ =>
-              raise FrontendError("augmented field assignment '\{op}=' is not supported in the subset")
+              raise FrontendError(
+                "augmented field assignment '\{op}=' is not supported in the subset",
+              )
           }
-        }
       }
     }
     SEnumConstr(variant, arguments) => {
-      var found : (String, SubVariant)? = None
-      for enum_decl in ctx.enum_decls {
+      // A generic enum's instantiation is inferred from the variant
+      // arguments, exactly like a generic struct literal: unify the
+      // argument types against the generic declaration's pattern
+      // types, materialize the instance, then re-check against it.
+      // A variant name in a generic declaration wins over a
+      // materialized instance (variant names are globally unique).
+      let mut generic_found : (String, SubVariant)? = None
+      for enum_decl in ctx.generic_enums.values() {
         match find_variant(enum_decl, variant) {
-          Some(variant_decl) => found = Some((enum_decl.name, variant_decl))
+          Some(variant_decl) =>
+            generic_found = Some((enum_decl.name, variant_decl))
           None => ()
         }
       }
-      let (enum_name, variant_decl) = match found {
-        Some(pair) => pair
-        None => raise FrontendError("unknown enum variant '\{variant}'")
+      match generic_found {
+        Some((generic_name, generic_variant)) => {
+          if arguments.length() != generic_variant.args.length() {
+            raise FrontendError(
+              "variant '\{variant}' expects \{generic_variant.args.length()} argument(s), got \{arguments.length()}",
+            )
+          }
+          let bindings : Map[String, Ty] = Map([])
+          let typed_args : Array[TypedExpr] = []
+          let mut index = 0
+          for arg in arguments {
+            let typed = check_expr_mut(
+              arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              resume_ty, ctx, expected,
+            )
+            match typed.ty {
+              ResNever =>
+                raise FrontendError(
+                  "argument \{index + 1} of variant '\{variant}': expected \{ty_name(generic_variant.args[index])}, but the expression never returns (it always returns)",
+                )
+              _ =>
+                unify_ty(
+                  generic_variant.args[index],
+                  res_to_ty(typed.ty),
+                  bindings,
+                  "argument \{index + 1} of variant '\{variant}'",
+                )
+            }
+            typed_args.push(typed)
+            index = index + 1
+          }
+          let generic_decl = ctx.generic_enums.get(generic_name).unwrap()
+          // A parameterless variant (`None`) determines no type
+          // parameter from its arguments; when the enclosing context
+          // already expects a concrete instance of this enum (a call
+          // argument, a field value, an annotation, ...), decode the
+          // expected instance name and bind the remaining parameters
+          // from it. A `ResNever` argument already raised above, so
+          // bindings are otherwise complete.
+          match expected {
+            Some(ResEnum(instance_name)) =>
+              match decode_instance_key(instance_name) {
+                Some((base, values)) if base == generic_name &&
+                  values.length() == generic_decl.type_params.length() => {
+                  let mut param_index = 0
+                  for type_param in generic_decl.type_params {
+                    if !bindings.contains(type_param) {
+                      bindings.set(type_param, values[param_index])
+                    }
+                    param_index = param_index + 1
+                  }
+                }
+                _ => ()
+              }
+            _ => ()
+          }
+          for type_param in generic_decl.type_params {
+            if !bindings.contains(type_param) {
+              raise FrontendError(
+                "cannot infer type parameter '\{type_param}' of enum '\{generic_name}': no variant argument determines it",
+              )
+            }
+          }
+          let values : Array[Ty] = []
+          for type_param in generic_decl.type_params {
+            values.push(bindings.get(type_param).unwrap())
+          }
+          let instance_name = instance_key(generic_name, values)
+          ensure_instance(generic_name, false, values, ctx)
+          let instance = match ctx.enums.get(instance_name) {
+            Some(decl) => decl
+            None =>
+              raise FrontendError(
+                "internal typecheck error: missing enum instance '\{instance_name}'",
+              )
+          }
+          let instance_variant = find_variant(instance, variant).unwrap()
+          let mut index2 = 0
+          for typed in typed_args {
+            expect_strict(
+              typed.ty,
+              resolve_decl_ty(instance_variant.args[index2], ctx),
+              "argument \{index2 + 1} of variant '\{variant}'",
+            )
+            index2 = index2 + 1
+          }
+          mk(
+            TEEnumConstr(instance_name, variant, typed_args),
+            ResEnum(instance_name),
+          )
+        }
+        None => {
+          let mut found : (String, SubVariant)? = None
+          for enum_decl in ctx.enum_decls {
+            if enum_decl.type_params.length() != 0 {
+              continue
+            }
+            match find_variant(enum_decl, variant) {
+              Some(variant_decl) => found = Some((enum_decl.name, variant_decl))
+              None => ()
+            }
+          }
+          let (enum_name, variant_decl) = match found {
+            Some(pair) => pair
+            None => raise FrontendError("unknown enum variant '\{variant}'")
+          }
+          if arguments.length() != variant_decl.args.length() {
+            raise FrontendError(
+              "variant '\{variant}' expects \{variant_decl.args.length()} argument(s), got \{arguments.length()}",
+            )
+          }
+          let typed_args : Array[TypedExpr] = []
+          let mut index = 0
+          for arg in arguments {
+            let typed = check_expr_mut(
+              arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              resume_ty, ctx, expected,
+            )
+            expect_strict(
+              typed.ty,
+              resolve_decl_ty(variant_decl.args[index], ctx),
+              "argument \{index + 1} of variant '\{variant}'",
+            )
+            typed_args.push(typed)
+            index = index + 1
+          }
+          mk(TEEnumConstr(enum_name, variant, typed_args), ResEnum(enum_name))
+        }
       }
-      if arguments.length() != variant_decl.args.length() {
-        raise FrontendError(
-          "variant '\{variant}' expects \{variant_decl.args.length()} argument(s), got \{arguments.length()}",
-        )
-      }
-      let typed_args : Array[TypedExpr] = []
-      let mut index = 0
-      for arg in arguments {
-        let typed = check_expr_mut(arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
-        expect_strict(typed.ty, resolve_named_ty(variant_decl.args[index], ctx.structs, ctx.enums), "argument \{index + 1} of variant '\{variant}'")
-        typed_args.push(typed)
-        index = index + 1
-      }
-      mk(TEEnumConstr(enum_name, variant, typed_args), ResEnum(enum_name))
     }
     SMethodCall(receiver, method, arguments) => {
-      let receiver_typed = check_expr_mut(receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+      let receiver_typed = check_expr_mut(
+        receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
       let type_name = match receiver_typed.ty {
         ResStruct(name) => name
         ResEnum(name) => name
@@ -2060,6 +3517,40 @@ fn check_expr_mut(
           raise FrontendError(
             "method call '.\{method}()' on a non-struct/non-enum value of type \{res_name(receiver_typed.ty)}",
           )
+      }
+      // A field named like the callee that is itself a function value
+      // (`h.f(5)` on a struct with a `(Int) -> Int` field `f`) is a
+      // call through the field, not a trait method: fall back to a
+      // function-value call when no impl exists and the field type
+      // is a function type. An existing impl wins, as before.
+      if !ctx.impls.contains(impl_key(type_name, method)) {
+        match ctx.structs.get(type_name) {
+          Some(decl) =>
+            match find_struct_field(decl, method) {
+              Some(field_decl) =>
+                match resolve_decl_ty(field_decl.ty, ctx) {
+                  TyFn(_, _) =>
+                    return check_expr_mut(
+                      SCallExpr(SField(receiver, method), arguments),
+                      env,
+                      mut_env,
+                      loops,
+                      sigs,
+                      ret_ty,
+                      generic,
+                      records,
+                      seen,
+                      effects,
+                      resume_ty,
+                      ctx,
+                      expected,
+                    )
+                  _ => ()
+                }
+              None => ()
+            }
+          None => ()
+        }
       }
       let impl_decl = match ctx.impls.get(impl_key(type_name, method)) {
         Some(impl_decl) => impl_decl
@@ -2077,8 +3568,15 @@ fn check_expr_mut(
         let typed_args : Array[TypedExpr] = []
         let mut index = 0
         for arg in arguments {
-          let typed = check_expr_mut(arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
-          expect_strict(typed.ty, impl_decl.params[index].1, "argument \{index + 1} of method '\{method}'")
+          let typed = check_expr_mut(
+            arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          expect_strict(
+            typed.ty,
+            impl_decl.params[index].1,
+            "argument \{index + 1} of method '\{method}'",
+          )
           typed_args.push(typed)
           index = index + 1
         }
@@ -2089,11 +3587,18 @@ fn check_expr_mut(
           TyUnit => {
             let trait_decl = match ctx.traits.get(impl_decl.trait_name) {
               Some(decl) => decl
-              None => raise FrontendError("internal typecheck error: unknown trait '\{impl_decl.trait_name}'")
+              None =>
+                raise FrontendError(
+                  "internal typecheck error: unknown trait '\{impl_decl.trait_name}'",
+                )
             }
-            let trait_method = match find_trait_method(trait_decl, impl_decl.method) {
+            let trait_method = match
+              find_trait_method(trait_decl, impl_decl.method) {
               Some(method) => method
-              None => raise FrontendError("internal typecheck error: trait '\{impl_decl.trait_name}' has no method '\{impl_decl.method}'")
+              None =>
+                raise FrontendError(
+                  "internal typecheck error: trait '\{impl_decl.trait_name}' has no method '\{impl_decl.method}'",
+                )
             }
             match trait_method.ret {
               TyNamed(name) if name == "Self" => TyNamed(type_name)
@@ -2102,7 +3607,10 @@ fn check_expr_mut(
           }
           other => other
         }
-        mk(TEImplCall(impl_func_name(impl_decl), receiver_typed, typed_args), ty_to_res(resolve_named_ty(call_ret, ctx.structs, ctx.enums)))
+        mk(
+          TEImplCall(impl_func_name(impl_decl), receiver_typed, typed_args),
+          ty_to_res(resolve_decl_ty(call_ret, ctx)),
+        )
       } else {
         // Generic impl method: unify argument types against the
         // method's parameter patterns, check trait constraints, then
@@ -2112,7 +3620,10 @@ fn check_expr_mut(
         let typed_args : Array[TypedExpr] = []
         let mut index = 0
         for arg in arguments {
-          let typed = check_expr_mut(arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx)
+          let typed = check_expr_mut(
+            arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
           match typed.ty {
             ResNever =>
               raise FrontendError(
@@ -2120,14 +3631,24 @@ fn check_expr_mut(
               )
             _ => {
               let actual_ty = res_to_ty(typed.ty)
-              unify_ty(impl_decl.params[index].1, actual_ty, bindings, "argument \{index + 1} of method '\{method}'")
+              unify_ty(
+                impl_decl.params[index].1,
+                actual_ty,
+                bindings,
+                "argument \{index + 1} of method '\{method}'",
+              )
             }
           }
           typed_args.push(typed)
           index = index + 1
         }
         require_all_bound(
-          { type_params: impl_decl.type_params, constraints: impl_decl.constraints, params: [], ret: TyUnit },
+          {
+            type_params: impl_decl.type_params,
+            constraints: impl_decl.constraints,
+            params: [],
+            ret: TyUnit,
+          },
           bindings,
           method,
         )
@@ -2147,11 +3668,18 @@ fn check_expr_mut(
           TyUnit => {
             let trait_decl = match ctx.traits.get(impl_decl.trait_name) {
               Some(decl) => decl
-              None => raise FrontendError("internal typecheck error: unknown trait '\{impl_decl.trait_name}'")
+              None =>
+                raise FrontendError(
+                  "internal typecheck error: unknown trait '\{impl_decl.trait_name}'",
+                )
             }
-            let trait_method = match find_trait_method(trait_decl, impl_decl.method) {
+            let trait_method = match
+              find_trait_method(trait_decl, impl_decl.method) {
               Some(method) => method
-              None => raise FrontendError("internal typecheck error: trait '\{impl_decl.trait_name}' has no method '\{method}'")
+              None =>
+                raise FrontendError(
+                  "internal typecheck error: trait '\{impl_decl.trait_name}' has no method '\{method}'",
+                )
             }
             match subst_ty(trait_method.ret, impl_decl.type_params, values) {
               TyNamed(name) if name == "Self" => TyNamed(type_name)
@@ -2162,7 +3690,7 @@ fn check_expr_mut(
         }
         mk(
           TEImplCall(key, receiver_typed, typed_args),
-          ty_to_res(resolve_named_ty(call_ret, ctx.structs, ctx.enums)),
+          ty_to_res(resolve_decl_ty(call_ret, ctx)),
         )
       }
     }
@@ -2170,7 +3698,11 @@ fn check_expr_mut(
 }
 
 ///|
-fn expect_function_result(actual : ResTy, declared : Ty, name : String) -> Unit raise FrontendError {
+fn expect_function_result(
+  actual : ResTy,
+  declared : Ty,
+  name : String,
+) -> Unit raise FrontendError {
   match actual {
     ResNever => ()
     _ => expect_loose(actual, declared, "body of function '\{name}'")
@@ -2189,16 +3721,20 @@ fn expect_function_result(actual : ResTy, declared : Ty, name : String) -> Unit 
 fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
   match pat {
     SPBind(name) => bound.push(name)
-    SPConstr(_, arg_pats) => {
+    SPConstr(_, arg_pats) =>
       for arg_pat in arg_pats {
         collect_pattern_bindings(arg_pat, bound)
       }
-    }
     _ => ()
   }
 }
 
-fn collect_free_vars(expr : SubExpr, bound : Array[String], out : Array[String]) -> Unit {
+///|
+fn collect_free_vars(
+  expr : SubExpr,
+  bound : Array[String],
+  out : Array[String],
+) -> Unit {
   fn is_bound(name : String, bound : Array[String]) -> Bool {
     for candidate in bound {
       if candidate == name {
@@ -2219,7 +3755,12 @@ fn collect_free_vars(expr : SubExpr, bound : Array[String], out : Array[String])
   }
   match expr {
     SVar(name) => record(name)
-    SCall(_, arguments) => {
+    SCall(name, arguments) => {
+      // A bare call name may be a local function value (e.g. `inner(x)`
+      // inside a closure capturing `let inner = ...`). Record it as a
+      // free variable; top-level function names are filtered out by the
+      // caller's `env` lookup when captures are collected.
+      record(name)
       for arg in arguments {
         collect_free_vars(arg, bound, out)
       }
@@ -2239,7 +3780,7 @@ fn collect_free_vars(expr : SubExpr, bound : Array[String], out : Array[String])
       collect_free_vars(rhs, bound, out)
       with_bound(name, body)
     }
-    SLetMut(name, rhs, body) => {
+    SLetMut(name, _, rhs, body) => {
       collect_free_vars(rhs, bound, out)
       with_bound(name, body)
     }
@@ -2271,50 +3812,45 @@ fn collect_free_vars(expr : SubExpr, bound : Array[String], out : Array[String])
         }
       }
     }
-    SStructLit(_, fields) => {
+    SStructLit(_, fields) =>
       for (_, field_expr) in fields {
         collect_free_vars(field_expr, bound, out)
       }
-    }
     SField(receiver, _) => collect_free_vars(receiver, bound, out)
     SFieldSet(receiver, _, value, _) => {
       collect_free_vars(receiver, bound, out)
       collect_free_vars(value, bound, out)
     }
-    SEnumConstr(_, arguments) => {
+    SEnumConstr(_, arguments) =>
       for arg in arguments {
         collect_free_vars(arg, bound, out)
       }
-    }
     SMethodCall(receiver, _, arguments) => {
       collect_free_vars(receiver, bound, out)
       for arg in arguments {
         collect_free_vars(arg, bound, out)
       }
     }
-    SRaise(_, _, args) => {
+    SRaise(_, _, args) =>
       for arg in args {
         collect_free_vars(arg, bound, out)
       }
-    }
     SHandle(body, _, clauses) => {
       collect_free_vars(body, bound, out)
       for clause in clauses {
         collect_free_vars(clause.body, bound, out)
       }
     }
-    SResume(value_opt) => {
+    SResume(value_opt) =>
       match value_opt {
         Some(value) => collect_free_vars(value, bound, out)
         None => ()
       }
-    }
-    SReturn(value_opt) => {
+    SReturn(value_opt) =>
       match value_opt {
         Some(value) => collect_free_vars(value, bound, out)
         None => ()
       }
-    }
     SSeq(exprs, last_expr) => {
       for front in exprs {
         collect_free_vars(front, bound, out)
@@ -2351,11 +3887,10 @@ fn collect_free_vars(expr : SubExpr, bound : Array[String], out : Array[String])
     }
     SLabelledBlock(_, body) => collect_free_vars(body, bound, out)
     SStringLit(_) | SIntLit(_) | SBoolLit(_) | SUnitLit => ()
-    SArrayLit(elements) => {
+    SArrayLit(elements) =>
       for element in elements {
         collect_free_vars(element, bound, out)
       }
-    }
     SIndexGet(array, index) => {
       collect_free_vars(array, bound, out)
       collect_free_vars(index, bound, out)
@@ -2394,23 +3929,21 @@ fn collect_free_vars(expr : SubExpr, bound : Array[String], out : Array[String])
       collect_free_vars(body, extended, out)
     }
     SBreak(_) | SContinue(_) => ()
-    SRaise(_, _, args) => {
+    SRaise(_, _, args) =>
       for arg in args {
         collect_free_vars(arg, bound, out)
       }
-    }
     SHandle(body, _, clauses) => {
       collect_free_vars(body, bound, out)
       for clause in clauses {
         collect_free_vars(clause.body, bound, out)
       }
     }
-    SResume(value_opt) => {
+    SResume(value_opt) =>
       match value_opt {
         Some(value) => collect_free_vars(value, bound, out)
         None => ()
       }
-    }
   }
 }
 
@@ -2461,16 +3994,280 @@ fn instance_key(name : String, values : Array[Ty]) -> String {
       result = result + "_"
     }
     first = false
-    result = result + ty_name(value)
+    result = result + encode_ty_key(value)
   }
   result
 }
 
 ///|
-/// Typecheck one function body and return its typed form. `generic`
-/// maps generic function names to their declarations; instantiation
-/// requests discovered by `check_expr_mut` are appended to `records`
-/// (deduplicated via `seen`) for the worklist driver.
+/// Encode a concrete `Ty` as a single segment of an instance key.
+/// `encode_ty_key` is injective over the concrete types that can
+/// appear as a type argument and uses only identifier characters
+/// (`[A-Za-z0-9_]`) so instance keys stay valid LLVM/MoonMIR symbol
+/// names: `Int`/`Bool`/`String`/`Unit` are bare names, `Array[T]`
+/// is `Array__<elem>` (`__` keeps `Array[Int]` distinct from a
+/// hypothetical `Array_` prefix), and named types use their own
+/// instance key (or bare name for a non-generic declaration).
+/// `TyVar` is never encoded: instance keys are only built from
+/// concrete values.
+fn encode_ty_key(ty : Ty) -> String {
+  match ty {
+    TyInt => "Int"
+    TyBool => "Bool"
+    TyUnit => "Unit"
+    TyString => "String"
+    TyArray(elem) => "Array__" + encode_ty_key(elem)
+    TyStruct(name) | TyEnum(name) => name
+    TyNamed(name) => name
+    TyNamedArgs(name, args) => {
+      let mut result = name + "__"
+      let mut first = true
+      for arg in args {
+        if !first {
+          result = result + "_"
+        }
+        first = false
+        result = result + encode_ty_key(arg)
+      }
+      result
+    }
+    TyFn(params, ret) =>
+      // Zero parameters encode as `Fn_<ret>` (a single `_`
+      // separator); one or more encode as `Fn_<p1>_...<pn>__<ret>`
+      // with a `__` separator before the return type, so the two
+      // forms never collide.
+      if params.length() == 0 {
+        "Fn_" + encode_ty_key(ret)
+      } else {
+        let mut result = "Fn_"
+        let mut first = true
+        for param in params {
+          if !first {
+            result = result + "_"
+          }
+          first = false
+          result = result + encode_ty_key(param)
+        }
+        result + "__" + encode_ty_key(ret)
+      }
+    TyVar(name) => name
+  }
+}
+
+///|
+
+///|
+/// Decode an instance key produced by `instance_key` into the base
+/// type name and its type arguments. Returns `None` for names that
+/// are not instance keys (no `__` separator) or whose arguments do
+/// not parse back. The encoding is unambiguous because
+/// `encode_ty_key` only uses `__` as the separator between segments
+/// and brackets delimit nested encodings.
+
+///|
+/// Whether `s` starts with `prefix` at offset `pos`.
+fn has_prefix_at(s : String, pos : Int32, prefix : String) -> Bool {
+  if pos + prefix.length() > s.length() {
+    return false
+  }
+  let mut k = 0
+  while k < prefix.length() {
+    if code_at(s, pos + k) != code_at(prefix, k) {
+      return false
+    }
+    k = k + 1
+  }
+  true
+}
+
+///|
+fn decode_instance_key(key : String) -> (String, Array[Ty])? {
+  let sep = find_substring(key, "__")
+  match sep {
+    None => None
+    Some(i) => {
+      let base = substring(key, 0, i)
+      let rest = substring(key, i + 2, key.length())
+      if rest.length() == 0 {
+        None
+      } else {
+        let args : Array[Ty] = []
+        let mut pos = 0
+        while pos < rest.length() {
+          match parse_ty_key(rest, pos) {
+            Some((parsed, next)) => {
+              args.push(parsed)
+              pos = next
+              if pos < rest.length() && code_at(rest, pos) == 95 {
+                pos = pos + 1
+              }
+            }
+            None => return None
+          }
+        }
+        Some((base, args))
+      }
+    }
+  }
+}
+
+///|
+/// First index of `needle` in `s`, or `None`.
+fn find_substring(s : String, needle : String) -> Int32? {
+  if needle.length() == 0 || s.length() < needle.length() {
+    return None
+  }
+  let mut i = 0
+  while i + needle.length() <= s.length() {
+    let mut matched = true
+    let mut k = 0
+    while k < needle.length() {
+      if code_at(s, i + k) != code_at(needle, k) {
+        matched = false
+      }
+      k = k + 1
+    }
+    if matched {
+      return Some(i)
+    }
+    i = i + 1
+  }
+  None
+}
+
+///|
+/// Code point at index `i` of `s` (0 when out of range).
+fn code_at(s : String, i : Int32) -> Int32 {
+  match s.get(i) {
+    Some(c) => c.to_int()
+    None => 0
+  }
+}
+
+///|
+/// The characters of `s` in `[start, end)`.
+fn substring(s : String, start : Int32, end : Int32) -> String {
+  let mut out = ""
+  let mut i = start
+  while i < end && i < s.length() {
+    out = out + Char::from_int(code_at(s, i)).to_string()
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// Parse one `encode_ty_key` segment starting at `pos`, returning
+/// the decoded type and the index just past it.
+fn parse_ty_key(s : String, pos : Int32) -> (Ty, Int32)? {
+  if has_prefix_at(s, pos, "Array__") {
+    match parse_ty_key(s, pos + 7) {
+      Some((elem, next)) => Some((TyArray(elem), next))
+      None => None
+    }
+  } else if has_prefix_at(s, pos, "Fn_") {
+    // `Fn_<p1>_...<pn>__<ret>` for `n >= 1` parameters, `Fn_<ret>`
+    // for zero. Try the parameter form first (it requires a `__`
+    // separator before the return type); fall back to the
+    // zero-parameter form when no such separator exists.
+    match parse_fn_params(s, pos + 3) {
+      Some(pair) => Some(pair)
+      None =>
+        match parse_ty_key(s, pos + 3) {
+          Some((ret, after)) => Some((TyFn([], ret), after))
+          None => None
+        }
+    }
+  } else {
+    // A named type: either a bare name, or a nested instance key
+    // (`Box__Int` as an argument of `Outer__Box__Int`). Try
+    // progressively longer candidate words — each extension crosses
+    // one `__` separator and one more word — until one decodes back
+    // to itself under `instance_key`; otherwise the first word is a
+    // bare name.
+    let mut end = pos
+    while true {
+      match parse_bare_word(s, end) {
+        Some((_, word_end)) => {
+          let word = substring(s, pos, word_end)
+          match decode_instance_key(word) {
+            Some((base, values)) if instance_key(base, values) == word =>
+              return Some((TyNamedArgs(base, values), word_end))
+            _ => ()
+          }
+          if word_end + 1 < s.length() &&
+            code_at(s, word_end) == 95 &&
+            code_at(s, word_end + 1) == 95 {
+            end = word_end + 2
+          } else {
+            end = word_end
+            break
+          }
+        }
+        None => return None
+      }
+    }
+    let word = substring(s, pos, end)
+    match word {
+      "Int" => Some((TyInt, end))
+      "Bool" => Some((TyBool, end))
+      "String" => Some((TyString, end))
+      "Unit" => Some((TyUnit, end))
+      _ => Some((TyNamed(word), end))
+    }
+  }
+}
+
+///|
+/// Parse `p1_..._pn__ret` (the part after `Fn_`) as a `TyFn` with
+/// at least one parameter. `None` when the `__` separator before
+/// the return type is missing, which distinguishes the
+/// zero-parameter form `Fn_<ret>`.
+fn parse_fn_params(s : String, pos : Int32) -> (Ty, Int32)? {
+  let params : Array[Ty] = []
+  let mut next = pos
+  while true {
+    match parse_ty_key(s, next) {
+      Some((parsed, after)) => {
+        params.push(parsed)
+        next = after
+        if next + 1 < s.length() &&
+          code_at(s, next) == 95 &&
+          code_at(s, next + 1) == 95 {
+          next = next + 2
+          break
+        } else if next < s.length() && code_at(s, next) == 95 {
+          next = next + 1
+        } else {
+          return None
+        }
+      }
+      None => return None
+    }
+  }
+  match parse_ty_key(s, next) {
+    Some((ret, after)) => Some((TyFn(params, ret), after))
+    None => None
+  }
+}
+
+///|
+/// Read the maximal run of non-`_` characters starting at `pos`,
+/// returning the word and the index just past it. `None` when the
+/// run is empty.
+fn parse_bare_word(s : String, pos : Int32) -> (String, Int32)? {
+  let mut end = pos
+  while end < s.length() && code_at(s, end) != 95 {
+    end = end + 1
+  }
+  if end == pos {
+    None
+  } else {
+    Some((substring(s, pos, end), end))
+  }
+}
+
+///|
 fn check_one_func(
   func : SubFunc,
   sigs : Map[String, FuncSig],
@@ -2483,17 +4280,31 @@ fn check_one_func(
   let env : Map[String, Ty] = Map([])
   for pair in func.params {
     let (param_name, param_ty) = pair
-    env.set(param_name, resolve_named_ty(param_ty, ctx.structs, ctx.enums))
+    env.set(param_name, resolve_decl_ty(param_ty, ctx))
   }
-  let ret = resolve_named_ty(func.ret, ctx.structs, ctx.enums)
-  let body = check_expr_mut(func.body, env, Map([]), [], sigs, ret, generic, records, seen, effects, None, ctx)
+  let ret = resolve_decl_ty(func.ret, ctx)
+  let body = check_expr_mut(
+    func.body,
+    env,
+    Map([]),
+    [],
+    sigs,
+    ret,
+    generic,
+    records,
+    seen,
+    effects,
+    None,
+    ctx,
+    None,
+  )
   expect_function_result(body.ty, ret, func.name)
   let resolved_params : Array[(String, Ty)] = []
   for pair in func.params {
     let (param_name, param_ty) = pair
-    resolved_params.push((param_name, resolve_named_ty(param_ty, ctx.structs, ctx.enums)))
+    resolved_params.push((param_name, resolve_decl_ty(param_ty, ctx)))
   }
-  { name: func.name, params: resolved_params, ret, body }
+  { name: func.name, params: resolved_params, ret, body, }
 }
 
 ///|
@@ -2506,10 +4317,13 @@ fn impl_self_name(impl_decl : SubImpl) -> String raise FrontendError {
     TyNamed(name) => name
     TyStruct(name) | TyEnum(name) => name
     other =>
-      raise FrontendError("internal typecheck error: impl self type is not a named type: \{ty_name(other)}")
+      raise FrontendError(
+        "internal typecheck error: impl self type is not a named type: \{ty_name(other)}",
+      )
   }
 }
 
+///|
 /// Substitute the impl's type parameters in a (method-level generic)
 /// impl declaration, producing a concrete impl with the same self
 /// type and trait.
@@ -2531,6 +4345,7 @@ fn instantiate_impl(decl : SubImpl, values : Array[Ty]) -> SubImpl {
   }
 }
 
+///|
 fn check_impl(
   impl_decl : SubImpl,
   sigs : Map[String, FuncSig],
@@ -2540,9 +4355,19 @@ fn check_impl(
   effects : Map[String, SubEffect],
   ctx : CheckCtx,
 ) -> TypedFunc raise FrontendError {
-  check_impl_with_name(impl_decl, impl_func_name(impl_decl), sigs, generic, records, seen, effects, ctx)
+  check_impl_with_name(
+    impl_decl,
+    impl_func_name(impl_decl),
+    sigs,
+    generic,
+    records,
+    seen,
+    effects,
+    ctx,
+  )
 }
 
+///|
 fn check_impl_with_name(
   impl_decl : SubImpl,
   func_name : String,
@@ -2569,11 +4394,17 @@ fn check_impl_with_name(
     TyUnit => {
       let trait_decl = match ctx.traits.get(impl_decl.trait_name) {
         Some(decl) => decl
-        None => raise FrontendError("internal typecheck error: unknown trait '\{impl_decl.trait_name}'")
+        None =>
+          raise FrontendError(
+            "internal typecheck error: unknown trait '\{impl_decl.trait_name}'",
+          )
       }
       let trait_method = match find_trait_method(trait_decl, impl_decl.method) {
         Some(method) => method
-        None => raise FrontendError("internal typecheck error: trait '\{impl_decl.trait_name}' has no method '\{impl_decl.method}'")
+        None =>
+          raise FrontendError(
+            "internal typecheck error: trait '\{impl_decl.trait_name}' has no method '\{impl_decl.method}'",
+          )
       }
       match trait_method.ret {
         TyNamed(name) if name == "Self" => self_ty
@@ -2596,7 +4427,12 @@ fn check_impl_with_name(
 ///|
 /// Lowered name for an impl method function.
 fn impl_func_name(impl_decl : SubImpl) -> String raise FrontendError {
-  "impl_" + impl_decl.trait_name + "_" + impl_self_name(impl_decl) + "_" + impl_decl.method
+  "impl_" +
+  impl_decl.trait_name +
+  "_" +
+  impl_self_name(impl_decl) +
+  "_" +
+  impl_decl.method
 }
 
 ///|
@@ -2614,24 +4450,39 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
     effects.set(effect.name, effect)
   }
   // ---- struct / enum / trait / impl tables ----
+  // Generic declarations (with `type_params`) are kept apart: only
+  // concrete declarations and their materialized instances are
+  // lowered. A generic declaration that is never instantiated is
+  // dropped, exactly like an uncalled generic function.
   let structs : Map[String, SubStruct] = Map([])
+  let generic_structs : Map[String, SubStruct] = Map([])
   for decl in program.structs {
-    if structs.contains(decl.name) {
+    if structs.contains(decl.name) || generic_structs.contains(decl.name) {
       raise FrontendError("duplicate type definition '\{decl.name}'")
     }
     let field_names : Array[String] = []
     for field in decl.fields {
       if field_names.contains(field.name) {
-        raise FrontendError("duplicate field '\{field.name}' in struct '\{decl.name}'")
+        raise FrontendError(
+          "duplicate field '\{field.name}' in struct '\{decl.name}'",
+        )
       }
       field_names.push(field.name)
     }
-    structs.set(decl.name, decl)
+    if decl.type_params.length() == 0 {
+      structs.set(decl.name, decl)
+    } else {
+      generic_structs.set(decl.name, decl)
+    }
   }
   let enums : Map[String, SubEnum] = Map([])
+  let generic_enums : Map[String, SubEnum] = Map([])
   let variant_owners : Map[String, String] = Map([])
   for decl in program.enums {
-    if enums.contains(decl.name) || structs.contains(decl.name) {
+    if enums.contains(decl.name) ||
+      generic_enums.contains(decl.name) ||
+      structs.contains(decl.name) ||
+      generic_structs.contains(decl.name) {
       raise FrontendError("duplicate type definition '\{decl.name}'")
     }
     for variant in decl.variants {
@@ -2641,43 +4492,170 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
         )
       }
       variant_owners.set(variant.name, decl.name)
+      // Function types are allowed here too: a function value is a
+      // headed kind-3 closure environment, like an `Array[...]` /
+      // named struct/enum argument, and `check_heap_field_type`
+      // (below) validates the full recursive shape. `TyVar`s and
+      // `TyNamedArgs` are allowed for generic declarations; the
+      // type-parameter validation below checks they are declared.
       for arg_ty in variant.args {
         match arg_ty {
-          TyInt | TyBool | TyString | TyArray(_) | TyNamed(_) => ()
+          TyInt
+          | TyBool
+          | TyString
+          | TyArray(_)
+          | TyNamed(_)
+          | TyNamedArgs(_, _)
+          | TyVar(_)
+          | TyFn(_, _) => ()
           _ =>
             raise FrontendError(
-              "enum '\{decl.name}' variant '\{variant.name}' has unsupported argument type \{ty_name(arg_ty)}; enum variant arguments must be Int, Bool, String, Array[...] or a named struct/enum type in the subset",
+              "enum '\{decl.name}' variant '\{variant.name}' has unsupported argument type \{ty_name(arg_ty)}; enum variant arguments must be Int, Bool, String, Array[...], a function type or a named struct/enum type in the subset",
             )
         }
       }
     }
-    enums.set(decl.name, decl)
-  }
-  // Validate struct field types now that all enums are known (field
-  // types may name an enum declared later in the file). Heap-object
-  // fields (String, Array[...], named struct/enum) are supported:
-  // struct/enum objects carry a per-type drop helper that decrefs
-  // their counted fields when the object reaches refcount zero
-  // (see `lower_drop_helper`).
-  for decl in program.structs {
-    for field in decl.fields {
-      let _ = resolve_named_ty(field.ty, structs, enums)
+    if decl.type_params.length() == 0 {
+      enums.set(decl.name, decl)
+    } else {
+      generic_enums.set(decl.name, decl)
     }
   }
-  // Struct/enum types reachable through a struct field or enum
-  // variant argument must themselves be declared; `resolve_named_ty`
-  // above already rejects unknown names. Function types remain
-  // rejected in field/variant positions (they are not heap-counted
-  // in the same way and have no drop helper).
+  // Validate generic declaration bodies: every `TyVar` must be one
+  // of the declaration's own type parameters, and every
+  // `TyNamedArgs` must name a generic declaration with matching
+  // arity. Concrete declarations are validated the same way with an
+  // empty parameter list (a `TyVar` there is an error).
   for decl in program.structs {
     for field in decl.fields {
-      check_heap_field_type(field.ty, structs, enums, "struct '\{decl.name}' field '\{field.name}'")
+      check_decl_type_vars(
+        field.ty,
+        decl.type_params,
+        structs,
+        enums,
+        generic_structs,
+        generic_enums,
+        "struct '\{decl.name}' field '\{field.name}'",
+      )
     }
   }
   for decl in program.enums {
     for variant in decl.variants {
       for arg_ty in variant.args {
-        check_heap_field_type(arg_ty, structs, enums, "enum '\{decl.name}' variant '\{variant.name}' argument")
+        check_decl_type_vars(
+          arg_ty,
+          decl.type_params,
+          structs,
+          enums,
+          generic_structs,
+          generic_enums,
+          "enum '\{decl.name}' variant '\{variant.name}' argument",
+        )
+      }
+    }
+  }
+  // Materialize every generic instance mentioned by function
+  // signatures or (concrete) declaration bodies. Generic fields
+  // mentioning `TyVar` are only reachable through instances, so
+  // they are validated per instance below.
+  let materialized_structs : Array[SubStruct] = []
+  let materialized_enums : Array[SubEnum] = []
+  materialize_type_instances(
+    structs, enums, generic_structs, generic_enums, program, materialized_structs,
+    materialized_enums,
+  )
+  // Validate struct field types now that all enums (including
+  // materialized instances) are known. Heap-object fields (String,
+  // Array[...], named struct/enum) are supported: struct/enum
+  // objects carry a per-type drop helper that decrefs their
+  // counted fields when the object reaches refcount zero
+  // (see `lower_drop_helper`).
+  for decl in program.structs {
+    if decl.type_params.length() != 0 {
+      continue
+    }
+    for field in decl.fields {
+      let _ = resolve_named_ty_with_generic(
+        field.ty,
+        structs,
+        enums,
+        generic_structs,
+        generic_enums,
+      )
+    }
+  }
+  // Struct/enum types reachable through a struct field or enum
+  // variant argument must themselves be declared; `resolve_named_ty`
+  // above already rejects unknown names. Function types are allowed
+  // in field/variant positions: a function value is a headed kind-3
+  // closure environment (the same representation as an `Array`
+  // element), and the drop helpers already route it through
+  // `mb_drop_closure_env`.
+  for decl in program.structs {
+    if decl.type_params.length() != 0 {
+      continue
+    }
+    for field in decl.fields {
+      check_heap_field_type(
+        field.ty,
+        structs,
+        enums,
+        "struct '\{decl.name}' field '\{field.name}'",
+      )
+    }
+  }
+  for decl in program.enums {
+    if decl.type_params.length() != 0 {
+      continue
+    }
+    for variant in decl.variants {
+      for arg_ty in variant.args {
+        check_heap_field_type(
+          arg_ty,
+          structs,
+          enums,
+          "enum '\{decl.name}' variant '\{variant.name}' argument",
+        )
+      }
+    }
+  }
+  // Materialized instances are concrete by construction; validate
+  // them the same way so an instance of a generic declaration with
+  // an unknown nested type is still caught.
+  for decl in materialized_structs {
+    for field in decl.fields {
+      // `TyNamedArgs` in a substituted instance (e.g. a field of
+      // `Box[T]` written `Wrapper[T]`) is a concrete occurrence
+      // whose instance must exist; `resolve_named_ty_with_generic`
+      // names it (and `ensure`-style materialization already ran
+      // during `materialize_type_instances` for the seeded set).
+      let _ = resolve_named_ty_with_generic(
+        field.ty,
+        structs,
+        enums,
+        generic_structs,
+        generic_enums,
+      )
+      check_heap_field_type(
+        field.ty,
+        structs,
+        enums,
+        "struct '\{decl.name}' field '\{field.name}'",
+      )
+    }
+  }
+  for decl in materialized_enums {
+    for variant in decl.variants {
+      for arg_ty in variant.args {
+        let _ = resolve_named_ty_with_generic(
+          arg_ty, structs, enums, generic_structs, generic_enums,
+        )
+        check_heap_field_type(
+          arg_ty,
+          structs,
+          enums,
+          "enum '\{decl.name}' variant '\{variant.name}' argument",
+        )
       }
     }
   }
@@ -2693,7 +4671,8 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
   for impl_decl in program.impls {
     let trait_decl = match traits.get(impl_decl.trait_name) {
       Some(decl) => decl
-      None => raise FrontendError("impl for unknown trait '\{impl_decl.trait_name}'")
+      None =>
+        raise FrontendError("impl for unknown trait '\{impl_decl.trait_name}'")
     }
     let trait_method = match find_trait_method(trait_decl, impl_decl.method) {
       Some(method) => method
@@ -2704,7 +4683,9 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
     }
     let self_name = impl_self_name(impl_decl)
     if !structs.contains(self_name) && !enums.contains(self_name) {
-      raise FrontendError("impl self type '\{self_name}' is not a declared struct or enum")
+      raise FrontendError(
+        "impl self type '\{self_name}' is not a declared struct or enum",
+      )
     }
     if impl_decl.params.length() != trait_method.params.length() {
       raise FrontendError(
@@ -2730,7 +4711,9 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
     }
     let key = impl_key(self_name, impl_decl.method)
     if impls.contains(key) {
-      raise FrontendError("duplicate impl of method '\{impl_decl.method}' for type '\{self_name}'")
+      raise FrontendError(
+        "duplicate impl of method '\{impl_decl.method}' for type '\{self_name}'",
+      )
     }
     impls.set(key, impl_decl)
     let lowered = impl_func_name(impl_decl)
@@ -2750,12 +4733,16 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
   let ctx : CheckCtx = {
     structs,
     enums,
+    generic_structs,
+    generic_enums,
     traits,
     impls,
     generic_impls,
     impl_records,
     impl_seen,
     enum_decls: program.enums,
+    materialized_structs,
+    materialized_enums,
   }
   let sigs : Map[String, FuncSig] = Map([])
   let generic : Map[String, SubFunc] = Map([])
@@ -2767,13 +4754,23 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
     let param_tys : Array[Ty] = []
     for pair in func.params {
       let (_, param_ty) = pair
-      param_tys.push(resolve_named_ty(param_ty, structs, enums))
+      param_tys.push(
+        resolve_named_ty_with_generic(
+          param_ty, structs, enums, generic_structs, generic_enums,
+        ),
+      )
     }
     sigs.set(func.name, {
       type_params: func.type_params,
       constraints: func.constraints,
       params: param_tys,
-      ret: resolve_named_ty(func.ret, structs, enums),
+      ret: resolve_named_ty_with_generic(
+        func.ret,
+        structs,
+        enums,
+        generic_structs,
+        generic_enums,
+      ),
     })
     if func.type_params.length() == 0 {
       plain.push(func)
@@ -2785,11 +4782,15 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
   let seen : Map[String, Bool] = Map([])
   let typed_funcs : Array[TypedFunc] = []
   for func in plain {
-    typed_funcs.push(check_one_func(func, sigs, generic, records, seen, effects, ctx))
+    typed_funcs.push(
+      check_one_func(func, sigs, generic, records, seen, effects, ctx),
+    )
   }
   for impl_decl in program.impls {
     if impl_decl.type_params.length() == 0 {
-      typed_funcs.push(check_impl(impl_decl, sigs, generic, records, seen, effects, ctx))
+      typed_funcs.push(
+        check_impl(impl_decl, sigs, generic, records, seen, effects, ctx),
+      )
     }
     // Generic impls are checked lazily, once per instantiated type
     // argument combination, by the worklist below.
@@ -2828,7 +4829,9 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
       params: instance_param_tys,
       ret: renamed.ret,
     })
-    typed_funcs.push(check_one_func(renamed, sigs, generic, records, seen, effects, ctx))
+    typed_funcs.push(
+      check_one_func(renamed, sigs, generic, records, seen, effects, ctx),
+    )
   }
   // Worklist over generic impl instantiations discovered by method
   // call sites (see SMethodCall). Each instance is checked once.
@@ -2842,7 +4845,40 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
     }
     let instantiated = instantiate_impl(base, values)
     let instance_name = instance_key(base_name, values)
-    typed_funcs.push(check_impl_with_name(instantiated, instance_name, sigs, generic, records, seen, effects, ctx))
+    typed_funcs.push(
+      check_impl_with_name(
+        instantiated, instance_name, sigs, generic, records, seen, effects, ctx,
+      ),
+    )
   }
-  { funcs: typed_funcs, effects: program.effects, structs: program.structs, enums: program.enums }
+  // Lower only concrete declarations: generic declarations never
+  // reach lowering (they are instantiated on demand), and
+  // materialized instances are appended in discovery order.
+  let concrete_structs : Array[SubStruct] = []
+  for decl in program.structs {
+    if decl.type_params.length() == 0 {
+      concrete_structs.push(decl)
+    }
+  }
+  for decl in ctx.materialized_structs {
+    concrete_structs.push(decl)
+  }
+  let concrete_enums : Array[SubEnum] = []
+  for decl in program.enums {
+    if decl.type_params.length() == 0 {
+      concrete_enums.push(decl)
+    }
+  }
+  for decl in ctx.materialized_enums {
+    concrete_enums.push(decl)
+  }
+  // `enum_decls` (used by variant-name lookups) must list concrete
+  // declarations only; rebuild it from the same set.
+  ctx.enum_decls = concrete_enums
+  {
+    funcs: typed_funcs,
+    effects: program.effects,
+    structs: concrete_structs,
+    enums: concrete_enums,
+  }
 }

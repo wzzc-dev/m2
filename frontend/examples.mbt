@@ -588,6 +588,64 @@ pub fn acceptance_source() -> String {
     #|  }
     #|}
     #|
+    #|fn ask_early_return() -> Int {
+    #|  handle {
+    #|    return 1
+    #|  } with Ask {
+    #|    ask() => resume(42)
+    #|  }
+    #|}
+    #|
+    #|fn ask_break() -> Int {
+    #|  let mut i = 0
+    #|  handle {
+    #|    while i < 10 {
+    #|      i = i + 1
+    #|      if i == 3 {
+    #|        break
+    #|      }
+    #|    }
+    #|  } with Ask {
+    #|    ask() => resume(42)
+    #|  }
+    #|  i
+    #|}
+    #|
+    #|fn ask_continue() -> Int {
+    #|  let mut i = 0
+    #|  handle {
+    #|    while i < 5 {
+    #|      i = i + 1
+    #|      if i == 2 {
+    #|        continue
+    #|      }
+    #|    }
+    #|  } with Ask {
+    #|    ask() => resume(42)
+    #|  }
+    #|  i
+    #|}
+    #|
+    #|fn fn_array_apply() -> Int {
+    #|  let fs = [(x : Int) => x + 1, (x : Int) => x * 10]
+    #|  fs[0](5) + fs[1](5)
+    #|}
+    #|
+    #|fn fn_array_for_in() -> Int {
+    #|  let fs = [(x : Int) => x + 1, (x : Int) => x * 10]
+    #|  let mut total = 0
+    #|  for f in fs {
+    #|    total = total + f(3)
+    #|  }
+    #|  total
+    #|}
+    #|
+    #|fn fn_array_push() -> Int {
+    #|  let mut fs = [(x : Int) => x]
+    #|  fs.push((x : Int) => x + 100)
+    #|  fs[1](1)
+    #|}
+    #|
     #|fn ask_nested() -> Int {
     #|  handle {
     #|    handle {
@@ -597,6 +655,28 @@ pub fn acceptance_source() -> String {
     #|    }
     #|  } with Ask {
     #|    ask() => resume(2)
+    #|  }
+    #|}
+    #|
+    #|fn ask_multi_dispatch() -> Int {
+    #|  handle {
+    #|    let a = Ask.ask()
+    #|    let b = Ask.ask()
+    #|    let c = Ask.ask()
+    #|    let d = Ask.ask()
+    #|    let e = Ask.ask()
+    #|    return a + b + c + d + e
+    #|  } with Ask {
+    #|    ask() => resume(1)
+    #|  }
+    #|}
+    #|
+    #|fn ask_two_clauses() -> Int {
+    #|  handle {
+    #|    return Ask.ask() + Ask.ask() * 10
+    #|  } with Ask {
+    #|    ask() => resume(3)
+    #|    ask() => resume(4)
     #|  }
     #|}
     #|
@@ -799,6 +879,215 @@ pub fn acceptance_source() -> String {
     #|
     #|fn greet_shape_constrained() -> Int {
     #|  greet_via_constraint(Shape::Square(2, 3))
+    #|}
+    #|
+    #|enum Link {
+    #|  Ref(CycleNode)
+    #|  None
+    #|}
+    #|
+    #|struct CycleNode {
+    #|  mut next : Link
+    #|  v : Int
+    #|}
+    #|
+    #|fn cycle_self() -> Int {
+    #|  let mut n = CycleNode::{ next: None, v: 7 }
+    #|  n.next = Ref(n)
+    #|  n.v
+    #|}
+    #|
+    #|fn cycle_two() -> Int {
+    #|  let mut a = CycleNode::{ next: None, v: 11 }
+    #|  let mut b = CycleNode::{ next: None, v: 22 }
+    #|  a.next = Ref(b)
+    #|  b.next = Ref(a)
+    #|  a.v + b.v
+    #|}
+    #|
+    #|fn cycle_chain() -> Int {
+    #|  let mut a = CycleNode::{ next: None, v: 1 }
+    #|  let mut b = CycleNode::{ next: None, v: 2 }
+    #|  let mut c = CycleNode::{ next: None, v: 3 }
+    #|  a.next = Ref(b)
+    #|  b.next = Ref(c)
+    #|  c.next = Ref(a)
+    #|  a.v * 100 + b.v * 10 + c.v
+    #|}
+    #|
+    #|fn cycle_array_ring() -> Int {
+    #|  let mut a = CycleNode::{ next: None, v: 1 }
+    #|  let mut b = CycleNode::{ next: None, v: 2 }
+    #|  a.next = Ref(b)
+    #|  b.next = Ref(a)
+    #|  let arr = [a, b]
+    #|  arr.length() * 100 + arr[0].v + arr[1].v
+    #|}
+    #|
+    #|fn discard_closures() -> Int {
+    #|  let _ = (x : Int) => x + 1
+    #|  let _ = (x : Int) => x * 2
+    #|  let _ = make_adder(3)
+    #|  42
+    #|}
+    #|
+    #|fn discard_greeters() -> Int {
+    #|  let s = "hello"
+    #|  let _ = (x : Int) => x + s.length()
+    #|  43
+    #|}
+    #|
+    #|fn discard_nested_closures() -> Int {
+    #|  let inner = (x : Int) => x + 1
+    #|  let _ = (x : Int) => inner(x) * 10
+    #|  44
+    #|}
+    #|
+    #|struct Handler {
+    #|  mut f : (Int) -> Int
+    #|  n : Int
+    #|}
+    #|
+    #|fn handler_apply() -> Int {
+    #|  let mut h = Handler::{ f: (x : Int) => x + 1, n: 10 }
+    #|  let a = h.f(5)
+    #|  h.f = (x : Int) => x * 10
+    #|  a + h.f(2) + h.n
+    #|}
+    #|
+    #|fn handler_return(h : Handler) -> Int {
+    #|  h.f(3)
+    #|}
+    #|
+    #|fn handler_make_and_call() -> Int {
+    #|  handler_return(Handler::{ f: (x : Int) => x + 100, n: 0 })
+    #|}
+    #|
+    #|enum Op {
+    #|  Apply((Int) -> Int)
+    #|  NoOp
+    #|}
+    #|
+    #|fn op_apply(op : Op) -> Int {
+    #|  match op {
+    #|    Apply(f) => f(7)
+    #|    NoOp => -1
+    #|  }
+    #|}
+    #|
+    #|fn op_make() -> Int {
+    #|  op_apply(Apply((x : Int) => x * 3))
+    #|}
+    #|
+    #|fn empty_ints() -> Int {
+    #|  let mut xs : Array[Int] = []
+    #|  xs.push(3)
+    #|  xs.push(4)
+    #|  xs[0] + xs[1]
+    #|}
+    #|
+    #|fn empty_strings() -> Int {
+    #|  let mut ss : Array[String] = []
+    #|  ss.push("ab")
+    #|  ss[0].length()
+    #|}
+    #|
+    #|struct Box[T] {
+    #|  mut v : T
+    #|}
+    #|
+    #|enum Wrapper[T] {
+    #|  Wrap(T)
+    #|  NoWrap
+    #|}
+    #|
+    #|fn box_int_value() -> Int {
+    #|  let mut b = Box::{ v: 41 }
+    #|  b.v = b.v + 1
+    #|  b.v
+    #|}
+    #|
+    #|fn box_string_len() -> Int {
+    #|  let b = Box::{ v: "hello" }
+    #|  b.v.length()
+    #|}
+    #|
+    #|fn box_of_ints() -> Int {
+    #|  let b = Box::{ v: [10, 20, 30] }
+    #|  b.v[1] + b.v.length()
+    #|}
+    #|
+    #|fn box_of_point() -> Int {
+    #|  let b = Box::{ v: Point::{ x: 3, y: 4 } }
+    #|  b.v.x * 10 + b.v.y
+    #|}
+    #|
+    #|fn box_replace_value() -> Int {
+    #|  let mut b = Box::{ v: "ab" }
+    #|  b.v = "abcdef"
+    #|  b.v.length()
+    #|}
+    #|
+    #|fn unwrap_int(w : Wrapper[Int]) -> Int {
+    #|  match w {
+    #|    Wrap(v) => v
+    #|    NoWrap => -1
+    #|  }
+    #|}
+    #|
+    #|fn unwrap_string(w : Wrapper[String]) -> Int {
+    #|  match w {
+    #|    Wrap(v) => v.length()
+    #|    NoWrap => 0
+    #|  }
+    #|}
+    #|
+    #|fn unwrap_ints(w : Wrapper[Array[Int]]) -> Int {
+    #|  match w {
+    #|    Wrap(xs) => xs[0] + xs.length()
+    #|    NoWrap => -1
+    #|  }
+    #|}
+    #|
+    #|fn unwrap_box(w : Wrapper[Box[Int]]) -> Int {
+    #|  match w {
+    #|    Wrap(b) => b.v
+    #|    NoWrap => -1
+    #|  }
+    #|}
+    #|
+    #|fn box_wrap_value() -> Int {
+    #|  let w = Wrap(7)
+    #|  unwrap_int(w) + unwrap_int(NoWrap)
+    #|}
+    #|
+    #|fn wrapper_of_string() -> Int {
+    #|  unwrap_string(Wrap("abc")) + unwrap_string(NoWrap)
+    #|}
+    #|
+    #|fn wrapper_of_ints() -> Int {
+    #|  unwrap_ints(Wrap([5, 6]))
+    #|}
+    #|
+    #|fn wrapper_of_box() -> Int {
+    #|  unwrap_box(Wrap(Box::{ v: 12 }))
+    #|}
+    #|
+    #|fn box_of_wrapper() -> Int {
+    #|  let b = Box::{ v: Wrap(3) }
+    #|  match b.v {
+    #|    Wrap(n) => n * 10
+    #|    NoWrap => 0
+    #|  }
+    #|}
+    #|
+    #|fn box_array_sum() -> Int {
+    #|  let bs = [Box::{ v: 1 }, Box::{ v: 2 }, Box::{ v: 3 }]
+    #|  let mut total = 0
+    #|  for b in bs {
+    #|    total = total + b.v
+    #|  }
+    #|  total
     #|}
   source
 }

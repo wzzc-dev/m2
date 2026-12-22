@@ -22,7 +22,7 @@ test "struct literal, field access and field assignment lower to headed heap obj
   assert_has(ir, "define i32 @point_sum()")
   assert_has(ir, "define i32 @point_move()")
   assert_has(ir, "define i32 @point_return(ptr %p)")
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 8)")
+  assert_has(ir, "call ptr @mb_struct_make_raw(i32 0, i32 8)")
   assert_has(ir, "getelementptr { i32, i32 }, ptr")
   assert_has(ir, "store i32 3, ptr")
   assert_has(ir, "store i32 4, ptr")
@@ -82,15 +82,18 @@ test "struct field assignment requires a let mut binding and a mut field" {
     "cannot assign field '.y' of immutable variable 'p'; use 'let mut'",
   )
   expect_failure(
-    decl + "\nfn f() -> Int { let mut p = Point::{ x: 1, y: 2 }\n  p.x = 9\n  p.x }",
+    decl +
+    "\nfn f() -> Int { let mut p = Point::{ x: 1, y: 2 }\n  p.x = 9\n  p.x }",
     "field 'x' of struct 'Point' is not mutable",
   )
   expect_failure(
-    decl + "\nfn f() -> Int { let mut p = Point::{ x: 1, y: 2 }\n  p.z = 9\n  p.y }",
+    decl +
+    "\nfn f() -> Int { let mut p = Point::{ x: 1, y: 2 }\n  p.z = 9\n  p.y }",
     "struct 'Point' has no field 'z'",
   )
   expect_failure(
-    decl + "\nfn f() -> Int { let mut p = Point::{ x: 1, y: 2 }\n  p.y = true\n  p.y }",
+    decl +
+    "\nfn f() -> Int { let mut p = Point::{ x: 1, y: 2 }\n  p.y = true\n  p.y }",
     "field 'y' of struct 'Point': expected Int, found Bool",
   )
 }
@@ -127,4 +130,26 @@ test "struct fields support nested heap types (String, Array, struct, enum)" {
   assert_has(ir, "define void @mb_drop_Inner(ptr %p)")
   assert_has(ir, "define void @mb_drop_Choice(ptr %p)")
   assert_has(ir, "call void @mb_drop_Outer(ptr")
+}
+
+///|
+test "struct field of function type lowers to kind-3 closure field" {
+  let source =
+    #|struct Handler {
+    #|  mut f : (Int) -> Int
+    #|  n : Int
+    #|}
+    #|
+    #|fn handler_apply() -> Int {
+    #|  let mut h = Handler::{ f: (x : Int) => x + 1, n: 10 }
+    #|  let a = h.f(5)
+    #|  h.f = (x : Int) => x * 10
+    #|  a + h.f(2) + h.n
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @handler_apply()")
+  assert_has(ir, "define void @mb_drop_Handler(ptr %p)")
+  assert_has(ir, "call void @mb_drop_closure_env(ptr")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
 }

@@ -6,18 +6,45 @@
  *
  *   struct moonbit_object { int32_t rc; uint32_t meta; };
  *
- * `rc` low bits: bits 0..1 are the block kind (1 = VAL_ARRAY,
- * 2 = REF_ARRAY), bits 2..4 are reserved for cycle-collection
- * bookkeeping, bits 5..31 are the reference count (count << 5). `meta`
- * is the element length for arrays.
+ * `rc` low bits: bits 0..1 are the block kind (0 = REGULAR struct/enum,
+ * 1 = VAL_ARRAY, 2 = REF_ARRAY, 3 = closure environment), bits 2..3
+ * are reserved for cycle-collection bookkeeping (unused by the
+ * counting collector below), bit 4 is the in-root flag, bits 5..31
+ * are the reference count (count << 5). `meta` is the element length
+ * for arrays; for REGULAR objects it encodes `(layout_id << 8) | tag`,
+ * where the layout id selects a child-offset entry registered by the
+ * frontend-generated `mb_register_layouts()` and the low byte is the
+ * enum variant tag (0 for structs). For closure environments `meta`
+ * encodes just the layout id (the child-offset table of counted
+ * captures, registered with the same call plus a per-layout drop
+ * helper via `mb_register_layout_drop`).
+ *
+ * Single-threaded: every global below (`mb_live_objects`,
+ * `mb_cycle`, `mb_hash_table`, `mb_layouts`, `mb_collecting`) is
+ * unsynchronized. Callers must not invoke any runtime entry point
+ * concurrently; a future multi-threaded port needs a global lock
+ * around incref/decref/collection and the handler stack.
  *
  * Reference counting (see frontend/object-model-design.md): the
  * frontend emits `mb_incref` / `mb_decref` at ownership-transfer
  * points. `mb_decref` to zero frees the object; REF_ARRAY objects
  * first decref each element recursively, so nested reference arrays
- * are released tree-wise. Cycle collection is not implemented: a
- * pure reference cycle would leak (documented limitation). No bounds
- * checking.
+ * are released tree-wise. Pure reference cycles are reclaimed by a
+ * trial-deletion collector (see the "Cycle collection" section at
+ * the end of this file): a decref that leaves a cycle-capable object
+ * shared records it as a possible root, and `mb_collect_cycles()`
+ * counts internal edges of the candidate subgraph and frees the
+ * nodes whose reference count is fully explained by internal edges.
+ * Collection runs when the possible-root buffer grows past the
+ * threshold at allocation safe points and via `mb_flush_cycles()`.
+ * Closure environments are headed kind-3 objects whose counted
+ * captures are dropped by a per-layout generated helper
+ * (`mb_drop_closure_env`), so a discarded closure frees its
+ * environment and every captured reference. Handler frames stay
+ * `mb_alloc_raw` blocks (they hold only pointers, no counted
+ * children); the frame's closure reference is owned by the frame and
+ * released with `mb_drop_closure_env` when the handler scope ends.
+ * No bounds checking.
  */
 
 #include <stdint.h>
@@ -31,16 +58,21 @@ struct moonbit_object {
 };
 
 #define MB_RC_COUNT_SHIFT 5
+#define MB_BLOCK_KIND_REGULAR 0
 #define MB_BLOCK_KIND_VAL_ARRAY 1
 #define MB_BLOCK_KIND_REF_ARRAY 2
-/* Struct payloads (kind 0, `REGULAR`) and enum payloads (kind 4,
- * tag in `meta`) hold only Int/Bool values in this subset, so the
- * free path needs no child decrefs for them. */
+#define MB_BLOCK_KIND_CLOSURE 3
+/* REGULAR payloads are structs and enums. Their counted children
+ * are described by layout entries (see the cycle-collection
+ * section); the drop path for them lives in the frontend-generated
+ * `mb_drop_<Type>` helpers, not here. */
 
-/* Headed-object balance: increments in `mb_alloc`, decrements when a
- * `mb_decref` drops an object to zero. Raw `mb_alloc_raw` blocks have
- * no header and are not counted. Used by the acceptance driver to
- * verify that local bindings are actually released. */
+/* Headed-object balance: increments in `mb_alloc_with_kind`,
+ * decrements when a `mb_decref` drops an object to zero. Raw
+ * `mb_alloc_raw` blocks (handler frames only, after the closure
+ * environment change) have no header and are not counted. Used by
+ * the acceptance driver to verify that local bindings are actually
+ * released. */
 static int64_t mb_live_objects = 0;
 
 #if defined(__aarch64__)
@@ -50,8 +82,28 @@ int64_t mb_live_count(void) {
   return mb_live_objects;
 }
 
+/* Cycle-collection state. `mb_possible_root` records every
+ * cycle-capable object whose reference count stays above one after a
+ * decref; `mb_collect_cycles` consumes the buffer at safe points
+ * (allocation entry and `mb_flush_cycles`). Declared here so the
+ * allocation helpers below can poll the threshold. */
+static void mb_possible_root(void *payload);
+static void mb_collect_cycles(void);
+static int mb_cycle_collection_threshold(void);
+static int mb_collecting = 0;
+struct mb_hash_entry {
+  struct moonbit_object *header;
+  int32_t internal;
+  int32_t remaining;
+  int processed;
+};
+static struct mb_hash_entry *mb_hash_find(struct moonbit_object *header);
+
 static struct moonbit_object *mb_alloc_with_kind(size_t payload_size,
                                                  int32_t len, int32_t kind) {
+  if (mb_cycle_collection_threshold()) {
+    mb_collect_cycles();
+  }
   struct moonbit_object *header =
       (struct moonbit_object *)malloc(sizeof(struct moonbit_object) +
                                       payload_size);
@@ -70,6 +122,24 @@ static struct moonbit_object *mb_alloc(size_t payload_size, int32_t len) {
 
 static void mb_drop_object(struct moonbit_object *header);
 
+/* A child reachable from a cycle-capable object counts as
+ * cycle-capable itself: a REF_ARRAY or a REGULAR struct/enum with a
+ * registered layout. VAL_ARRAY objects (Int/Bool/String payloads)
+ * hold no children, so their edges are never internal to a cycle
+ * and they are excluded from the collector's bookkeeping. A
+ * REGULAR object with `meta == 0` has no counted fields and is
+ * never a cycle member. */
+static int mb_is_cycle_capable(struct moonbit_object *header) {
+  uint32_t kind = (uint32_t)header->rc & 3u;
+  if (kind == MB_BLOCK_KIND_REF_ARRAY || kind == MB_BLOCK_KIND_CLOSURE) {
+    return 1;
+  }
+  if (kind == MB_BLOCK_KIND_REGULAR) {
+    return header->meta != 0;
+  }
+  return 0;
+}
+
 void mb_incref(void *payload) {
   if (payload == NULL) {
     return;
@@ -79,6 +149,13 @@ void mb_incref(void *payload) {
     return; /* static / immortal sentinel */
   }
   header->rc += 1 << MB_RC_COUNT_SHIFT;
+  /* A new external reference revives a candidate: drop any pending
+   * root entry so the next collection does not mistake it for
+   * garbage. The stale buffer entry, if any, is discarded by the
+   * collection's capability check. */
+  if (mb_is_cycle_capable(header)) {
+    header->rc &= ~(1 << 4);
+  }
 }
 
 void mb_decref(void *payload) {
@@ -91,7 +168,24 @@ void mb_decref(void *payload) {
   }
   header->rc -= 1 << MB_RC_COUNT_SHIFT;
   if ((header->rc >> MB_RC_COUNT_SHIFT) == 0) {
-    mb_drop_object(header);
+    if (mb_collecting && mb_hash_find(header)->header == header) {
+      return;
+    }
+    if ((header->rc & 3) == MB_BLOCK_KIND_CLOSURE) {
+      /* Captured references must be released through the generated
+       * per-layout helper; `mb_drop_object` does not know the
+       * environment's capture layout. The helper's rc guard drops
+       * fields only when the count is exactly 1, so restore the
+       * count to 1 (the decref above already consumed the last
+       * reference) and let the helper drop captures and shell. */
+      extern void mb_drop_closure_env(void *);
+      header->rc = (1 << MB_RC_COUNT_SHIFT) | (header->rc & 31u);
+      mb_drop_closure_env(payload);
+    } else {
+      mb_drop_object(header);
+    }
+  } else if (mb_is_cycle_capable(header)) {
+    mb_possible_root(payload);
   }
 }
 
@@ -115,6 +209,8 @@ void mb_decref_shell(void *payload) {
   if ((header->rc >> MB_RC_COUNT_SHIFT) == 0) {
     mb_live_objects--;
     free(header);
+  } else if (mb_is_cycle_capable(header)) {
+    mb_possible_root(payload);
   }
 }
 
@@ -145,9 +241,14 @@ extern uint16_t *mb_string_make_raw(int32_t len) __asm__("_mb_string_make_raw");
 extern uint16_t *mb_string_concat(const uint16_t *a, const uint16_t *b)
     __asm__("_mb_string_concat");
 extern void *mb_alloc_raw(int32_t size) __asm__("_mb_alloc_raw");
+extern void mb_free_raw(void *block) __asm__("_mb_free_raw");
+extern void *mb_closure_make_raw(int32_t layout_id, int32_t size)
+    __asm__("_mb_closure_make_raw");
+extern void mb_drop_closure_env(void *payload) __asm__("_mb_drop_closure_env");
 extern void mb_abort(void) __asm__("_mb_abort");
-extern void *mb_struct_make_raw(int32_t size) __asm__("_mb_struct_make_raw");
-extern void *mb_enum_make_raw(int32_t tag, int32_t size)
+extern void *mb_struct_make_raw(int32_t layout_id, int32_t size)
+    __asm__("_mb_struct_make_raw");
+extern void *mb_enum_make_raw(int32_t layout_id, int32_t tag, int32_t size)
     __asm__("_mb_enum_make_raw");
 extern void mb_incref(void *payload) __asm__("_mb_incref");
 extern void mb_decref(void *payload) __asm__("_mb_decref");
@@ -193,23 +294,32 @@ void **mb_ref_array_make_raw(int32_t len) {
                    1);
 }
 
-/* `void *mb_struct_make_raw(int32_t size)` -> payload of a headed
- * struct object (kind 0, `meta` unused) with `size` payload bytes. */
-void *mb_struct_make_raw(int32_t size) {
-  if (size < 0) {
+/* `void *mb_struct_make_raw(int32_t layout_id, int32_t size)` ->
+ * payload of a headed struct object (kind 0) whose `meta` encodes
+ * `layout_id << 8` (the child-offset layout registered by
+ * `mb_register_layouts()`); the low tag byte is 0. */
+void *mb_struct_make_raw(int32_t layout_id, int32_t size) {
+  if (size < 0 || layout_id < 0) {
     abort();
   }
-  return (void *)(mb_alloc_with_kind((size_t)size, 0, 0) + 1);
+  return (void *)(mb_alloc_with_kind((size_t)size,
+                                     (layout_id << 8), MB_BLOCK_KIND_REGULAR) +
+                   1);
 }
 
-/* `void *mb_enum_make_raw(int32_t tag, int32_t size)` -> payload of
- * a headed enum object (kind 4) whose `meta` field holds the
- * variant tag and whose payload holds the variant arguments. */
-void *mb_enum_make_raw(int32_t tag, int32_t size) {
-  if (size < 0 || tag < 0) {
+/* `void *mb_enum_make_raw(int32_t layout_id, int32_t tag,
+ * int32_t size)` -> payload of a headed enum object (kind 0) whose
+ * `meta` encodes `(layout_id << 8) | tag`: the layout id selects
+ * the enum's child-offset table and the low byte is the variant
+ * tag. */
+void *mb_enum_make_raw(int32_t layout_id, int32_t tag, int32_t size) {
+  if (size < 0 || tag < 0 || layout_id < 0) {
     abort();
   }
-  return (void *)(mb_alloc_with_kind((size_t)size, tag, 4) + 1);
+  return (void *)(mb_alloc_with_kind((size_t)size,
+                                     (layout_id << 8) | tag,
+                                     MB_BLOCK_KIND_REGULAR) +
+                   1);
 }
 
 /* `void *mb_string_make_raw(int32_t len)` -> uint16_t[len] payload,
@@ -228,11 +338,29 @@ static int32_t mb_length(const void *payload) {
   return (int32_t)((const struct moonbit_object *)payload - 1)->meta;
 }
 
+/* `void *mb_closure_make_raw(int32_t layout_id, int32_t size)` ->
+ * headed kind-3 closure environment (rc = 1, `meta = layout_id`);
+ * the frontend stores a function pointer and the captured values
+ * into the payload. Unlike the old headerless `mb_alloc_raw`
+ * environment, the object is reference counted: `mb_incref` /
+ * `mb_decref` apply, and dropping to zero runs the generated
+ * `mb_drop_closure_env` helper, which releases counted captures and
+ * frees the shell. The layout id selects the child-offset table
+ * (and drop helper) registered by `mb_register_layouts()`. */
+void *mb_closure_make_raw(int32_t layout_id, int32_t size) {
+  if (size < 0 || layout_id < 0) {
+    abort();
+  }
+  return (void *)(mb_alloc_with_kind((size_t)size, layout_id,
+                                     MB_BLOCK_KIND_CLOSURE) +
+                  1);
+}
+
 /* `void *mb_alloc_raw(int32_t size)` -> `size` bytes of uninitialized
- * memory with no object header. Used for closure environment objects
- * (see frontend/object-model-design.md): the frontend stores a function
- * pointer and the captured values into the block itself. Same allocate-
- * only policy as the object constructors above: never freed. */
+ * memory with no object header. Retained only for effect handler
+ * frames (a `{ ptr next, i32, i32, ptr }` linked list): they hold no
+ * counted children, so they are not reference counted. Closure
+ * environments use `mb_closure_make_raw` instead. */
 void *mb_alloc_raw(int32_t size) {
   if (size < 0) {
     abort();
@@ -242,6 +370,13 @@ void *mb_alloc_raw(int32_t size) {
     abort();
   }
   return block;
+}
+
+/* `void mb_free_raw(void *block)` — release a headerless block
+ * from `mb_alloc_raw` (effect handler frames). Not counted in
+ * `mb_live_count`, which tracks headed objects only. */
+void mb_free_raw(void *block) {
+  free(block);
 }
 
 /* `void *mb_string_concat(void *a, void *b)` -> fresh String holding
@@ -499,3 +634,557 @@ void *mb_array_append_ref(void **dst, void **src) {
   free((struct moonbit_object *)src - 1);
   return new_payload;
 }
+
+/* ============================
+ * Cycle collection (trial deletion)
+ *
+ * The frontend emits `mb_incref` / `mb_decref` at every ownership
+ * transfer, so a pure reference cycle (a struct whose field points
+ * back to itself, or a REF_ARRAY containing itself) keeps every
+ * member's reference count above zero forever and tree-wise RC
+ * alone leaks it. This collector reclaims such cycles:
+ *
+ * 1. `mb_possible_root` records cycle-capable objects whose count
+ *    stays above zero after a decref (the trial-deletion candidate
+ *    roots, mirroring `moonbit_possible_root` upstream).
+ * 2. `mb_collect_cycles` snapshots the buffer, then counts, for
+ *    every candidate, how many references come from inside the
+ *    candidate subgraph (internal edges). A candidate whose whole
+ *    reference count is explained by internal edges has no live
+ *    external reference and is garbage.
+ * 3. Garbage candidates are dropped: REF_ARRAY / REGULAR objects by
+ *    a direct force-drop (decrementing each child exactly once), and
+ *    closure environments through their registered drop helper. Live
+ *    candidates are simply discarded from the buffer.
+ *
+ * Counting is done with a hash table keyed by object address, so
+ * the collector never rewrites `rc` bookkeeping bits or child
+ * slots (unlike the upstream implementation, which subtracts
+ * internal edges in place). `mb_incref` clears the in-root bit,
+ * so an object revived by a new external reference is not
+ * collected even if a stale entry remains in the buffer.
+ *
+ * Trigger: `mb_alloc_with_kind` polls the threshold (buffer
+ * outgrew its fixed capacity) at allocation safe points, and
+ * `mb_flush_cycles` drains everything at program end. Collection
+ * never starts from inside a drop: `mb_possible_root` only buffers.
+ *
+ * Limitations: layouts are registered once per program by the
+ * frontend-generated `mb_register_layouts()`; the acceptance
+ * driver calls it before the first generated function. Types
+ * without a registered layout (or with `meta == 0`, i.e. a
+ * scalar-only struct) are never candidates. The candidate hash
+ * table grows by doubling (initial capacity 1024, bounded only by
+ * memory); a candidate set larger than the previous fixed cap no
+ * longer aborts — collection simply uses a bigger table, at the
+ * cost of one heap allocation per doubling. Collection is
+ * single-threaded (see the header note): no locks guard any of
+ * the collector state.
+ */
+
+#define MB_LAYOUT_MAX_OFFSETS 64
+
+/* One layout entry: a struct's counted-child byte offsets, or one
+ * enum variant's. `count` is the number of offsets; `offsets`
+ * holds at most MB_LAYOUT_MAX_OFFSETS entries. */
+struct mb_layout_entry {
+  uint32_t count;
+  uint32_t offsets[MB_LAYOUT_MAX_OFFSETS];
+  /* Closure environments only: the generated `mb_drop_closure_env`
+   * helper for this layout, or NULL for struct/enum layouts. The
+   * collector invokes it (instead of its own force-drop) when a
+   * garbage closure environment is reclaimed, so captured counted
+   * references are released through the per-capture drop path. */
+  void (*drop_fn)(void *);
+};
+
+#define MB_LAYOUT_MAX 1024
+
+static struct mb_layout_entry mb_layouts[MB_LAYOUT_MAX];
+static uint32_t mb_layout_count = 0;
+
+/* `void mb_register_layout(uint32_t id, uint32_t count,
+ * uint32_t *offsets)` — install one layout entry. The frontend
+ * generates one call per struct and per enum variant, plus a
+ * `mb_register_layouts()` wrapper the acceptance driver invokes
+ * once at startup. Registration is idempotent for repeated ids
+ * with identical contents (the wrapper may be called again). */
+void mb_register_layout(uint32_t id, uint32_t count, uint32_t *offsets) {
+  if (id >= MB_LAYOUT_MAX || count > MB_LAYOUT_MAX_OFFSETS) {
+    abort();
+  }
+  if (mb_layout_count <= id) {
+    mb_layout_count = id + 1;
+  }
+  struct mb_layout_entry *entry = &mb_layouts[id];
+  entry->count = count;
+  for (uint32_t i = 0; i < count; i++) {
+    entry->offsets[i] = offsets[i];
+  }
+  entry->drop_fn = NULL;
+}
+
+/* `void mb_register_layout_drop(uint32_t id, void *drop_fn)` —
+ * attach the generated `mb_drop_closure_env` helper to a closure
+ * environment layout. Called from `mb_register_layouts()` right
+ * after the layout's `mb_register_layout` call. */
+void mb_register_layout_drop(uint32_t id, void *drop_fn) {
+  if (id >= MB_LAYOUT_MAX) {
+    abort();
+  }
+  if (mb_layout_count <= id) {
+    mb_layout_count = id + 1;
+  }
+  mb_layouts[id].drop_fn = (void (*)(void *))drop_fn;
+}
+
+#define MB_ROOT_CHUNK_SIZE 256
+
+typedef struct mb_root_list {
+  void *elems[MB_ROOT_CHUNK_SIZE];
+  uint32_t len;
+  struct mb_root_list *next;
+} mb_root_list;
+
+static struct {
+  mb_root_list *root;
+  uint32_t chunks;
+} mb_cycle = { NULL, 0 };
+
+static int mb_cycle_collection_threshold(void) {
+  return mb_cycle.chunks > 64;
+}
+
+static void mb_possible_root(void *payload) {
+  struct moonbit_object *header = (struct moonbit_object *)payload - 1;
+  if (header->rc & (1 << 4)) {
+    return; /* already buffered */
+  }
+  if (mb_cycle.root == NULL || mb_cycle.root->len == MB_ROOT_CHUNK_SIZE) {
+    mb_root_list *new_root =
+        (mb_root_list *)malloc(sizeof(mb_root_list));
+    if (new_root == NULL) {
+      abort();
+    }
+    new_root->len = 0;
+    new_root->next = mb_cycle.root;
+    mb_cycle.root = new_root;
+    mb_cycle.chunks++;
+  }
+  mb_cycle.root->elems[mb_cycle.root->len++] = payload;
+  header->rc |= (1 << 4);
+}
+
+static void mb_destroy_root_list(mb_root_list *list) {
+  while (list != NULL) {
+    mb_root_list *next = list->next;
+    free(list);
+    list = next;
+  }
+}
+
+/* `mb_collecting` is declared near the top of the file (used by
+ * `mb_decref`'s re-entry guard). */
+
+/* Address -> internal-edge-count hash table, rebuilt per
+ * collection. Open addressing with linear probing; keys are
+ * header addresses (never NULL) and 0 marks an empty slot. The
+ * table grows by doubling (initial capacity 1024) when the
+ * candidate set approaches capacity, so a large candidate set
+ * degrades to a bigger allocation instead of aborting. The table
+ * is heap-allocated per collection and freed at the end. */
+#define MB_HASH_INITIAL_CAP 1024
+
+static struct mb_hash_entry *mb_hash_table = NULL;
+static uint32_t mb_hash_cap = 0;
+static uint32_t mb_hash_used = 0;
+
+static void mb_hash_reset(void) {
+  for (uint32_t i = 0; i < mb_hash_cap; i++) {
+    mb_hash_table[i].header = NULL;
+    mb_hash_table[i].internal = 0;
+    mb_hash_table[i].remaining = 0;
+    mb_hash_table[i].processed = 0;
+  }
+  mb_hash_used = 0;
+}
+
+static struct mb_hash_entry *mb_hash_find(struct moonbit_object *header) {
+  uint32_t i = ((uintptr_t)header >> 3) & (mb_hash_cap - 1);
+  while (mb_hash_table[i].header != NULL &&
+         mb_hash_table[i].header != header) {
+    i = (i + 1) & (mb_hash_cap - 1);
+  }
+  return &mb_hash_table[i];
+}
+
+/* Ensure room for one more distinct candidate, doubling the table
+ * when the load factor would reach 70%. */
+static void mb_hash_grow(void) {
+  if (mb_hash_table == NULL) {
+    mb_hash_cap = MB_HASH_INITIAL_CAP;
+    mb_hash_table = (struct mb_hash_entry *)malloc(
+        sizeof(struct mb_hash_entry) * mb_hash_cap);
+    if (mb_hash_table == NULL) {
+      abort();
+    }
+    mb_hash_reset();
+    return;
+  }
+  if (mb_hash_used * 10 < mb_hash_cap * 7) {
+    return;
+  }
+  uint32_t new_cap = mb_hash_cap * 2;
+  struct mb_hash_entry *new_table = (struct mb_hash_entry *)malloc(
+      sizeof(struct mb_hash_entry) * new_cap);
+  if (new_table == NULL) {
+    abort();
+  }
+  for (uint32_t i = 0; i < new_cap; i++) {
+    new_table[i].header = NULL;
+    new_table[i].internal = 0;
+    new_table[i].remaining = 0;
+    new_table[i].processed = 0;
+  }
+  for (uint32_t i = 0; i < mb_hash_cap; i++) {
+    if (mb_hash_table[i].header != NULL) {
+      uint32_t j = ((uintptr_t)mb_hash_table[i].header >> 3) &
+                   (new_cap - 1);
+      while (new_table[j].header != NULL) {
+        j = (j + 1) & (new_cap - 1);
+      }
+      new_table[j] = mb_hash_table[i];
+    }
+  }
+  free(mb_hash_table);
+  mb_hash_table = new_table;
+  mb_hash_cap = new_cap;
+}
+
+/* Visit every counted child of `header` (a cycle-capable object),
+ * calling `visitor(child_payload)` for each non-NULL child. */
+static void mb_visit_children(struct moonbit_object *header,
+                              void (*visitor)(void *)) {
+  void *payload = (void *)(header + 1);
+  if ((header->rc & 3u) == MB_BLOCK_KIND_REF_ARRAY) {
+    void **elements = (void **)payload;
+    for (uint32_t i = 0; i < header->meta; i++) {
+      if (elements[i] != NULL) {
+        visitor(elements[i]);
+      }
+    }
+    return;
+  }
+  if ((header->rc & 3u) == MB_BLOCK_KIND_CLOSURE) {
+    uint32_t id = header->meta;
+    if (id >= mb_layout_count) {
+      return;
+    }
+    struct mb_layout_entry *entry = &mb_layouts[id];
+    uint8_t *base = (uint8_t *)payload;
+    for (uint32_t i = 0; i < entry->count; i++) {
+      void *child = *(void **)(base + entry->offsets[i]);
+      if (child != NULL) {
+        visitor(child);
+      }
+    }
+    return;
+  }
+  if ((header->rc & 3u) != MB_BLOCK_KIND_REGULAR || header->meta == 0) {
+    return;
+  }
+  uint32_t id = header->meta >> 8;
+  if (id >= mb_layout_count) {
+    return;
+  }
+  struct mb_layout_entry *entry = &mb_layouts[id];
+  uint8_t *base = (uint8_t *)payload;
+  for (uint32_t i = 0; i < entry->count; i++) {
+    void *child = *(void **)(base + entry->offsets[i]);
+    if (child != NULL) {
+      visitor(child);
+    }
+  }
+}
+
+static void mb_count_internal_visitor(void *child) {
+  struct moonbit_object *child_header = (struct moonbit_object *)child - 1;
+  struct mb_hash_entry *slot = mb_hash_find(child_header);
+  if (slot->header == child_header) {
+    slot->internal++;
+  }
+}
+
+/* Phase-1 seed insertion: record `header` as a candidate if it
+ * is cycle-capable and not already present. */
+static void mb_candidate_add(struct moonbit_object *header) {
+  if (!mb_is_cycle_capable(header)) {
+    return;
+  }
+  mb_hash_grow();
+  struct mb_hash_entry *slot = mb_hash_find(header);
+  if (slot->header == NULL) {
+    slot->header = header;
+    slot->internal = 0;
+    slot->remaining = 0;
+    slot->processed = 0;
+    mb_hash_used++;
+  }
+}
+
+static void mb_collect_cycles(void) {
+  mb_root_list *processing = mb_cycle.root;
+  if (processing == NULL) {
+    return;
+  }
+  if (mb_collecting) {
+    return;
+  }
+  mb_collecting = 1;
+  mb_cycle.root = NULL;
+  mb_cycle.chunks = 0;
+
+  /* Phase 1: build the candidate set. Seeds are buffered
+   * possible roots that are still cycle-capable and still carry
+   * the in-root flag. The set is then closed under children:
+   * members that were never decref'd (e.g. an enum stored
+   * directly as a field at rc == 1) are pulled in transitively,
+   * because a cycle can include objects whose only references
+   * are internal edges. */
+  mb_hash_grow();
+  mb_hash_reset();
+  mb_root_list *chunk = processing;
+  while (chunk != NULL) {
+    for (uint32_t i = 0; i < chunk->len; i++) {
+      void *payload = chunk->elems[i];
+      if (payload == NULL) {
+        continue;
+      }
+      struct moonbit_object *header =
+          (struct moonbit_object *)payload - 1;
+      if (!(header->rc & (1 << 4))) {
+        continue; /* revived by an incref */
+      }
+      mb_candidate_add(header);
+    }
+    chunk = chunk->next;
+  }
+  /* Scan candidates in hash-table order, adding children as
+   * they appear; new entries may land at any slot, so rescan
+   * until a full pass adds nothing. The capacity may double
+   * mid-pass; only entries inserted so far are scanned here,
+   * and the outer loop rescans the whole table afterwards. */
+  int added = 1;
+  while (added) {
+    added = 0;
+    for (uint32_t i = 0; i < mb_hash_cap; i++) {
+      struct moonbit_object *parent = mb_hash_table[i].header;
+      if (parent == NULL) {
+        continue;
+      }
+      if ((parent->rc & 3u) == MB_BLOCK_KIND_REF_ARRAY) {
+        void **elements = (void **)(parent + 1);
+        for (uint32_t j = 0; j < parent->meta; j++) {
+          if (elements[j] != NULL) {
+            uint32_t before = mb_hash_used;
+            mb_candidate_add((struct moonbit_object *)elements[j] - 1);
+            if (mb_hash_used > before) {
+              added = 1;
+            }
+          }
+        }
+      } else if ((parent->rc & 3u) == MB_BLOCK_KIND_CLOSURE) {
+        uint32_t id = parent->meta;
+        if (id < mb_layout_count) {
+          struct mb_layout_entry *entry = &mb_layouts[id];
+          uint8_t *base = (uint8_t *)(parent + 1);
+          for (uint32_t j = 0; j < entry->count; j++) {
+            void *child = *(void **)(base + entry->offsets[j]);
+            if (child != NULL) {
+              uint32_t before = mb_hash_used;
+              mb_candidate_add((struct moonbit_object *)child - 1);
+              if (mb_hash_used > before) {
+                added = 1;
+              }
+            }
+          }
+        }
+      } else if ((parent->rc & 3u) == MB_BLOCK_KIND_REGULAR &&
+                 parent->meta != 0) {
+        uint32_t id = parent->meta >> 8;
+        if (id < mb_layout_count) {
+          struct mb_layout_entry *entry = &mb_layouts[id];
+          uint8_t *base = (uint8_t *)(parent + 1);
+          for (uint32_t j = 0; j < entry->count; j++) {
+            void *child = *(void **)(base + entry->offsets[j]);
+            if (child != NULL) {
+              uint32_t before = mb_hash_used;
+              mb_candidate_add((struct moonbit_object *)child - 1);
+              if (mb_hash_used > before) {
+                added = 1;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /* Phase 2: count internal edges. For every candidate, walk its
+   * children; each child that is itself a candidate contributes
+   * one internal edge to its count. */
+  for (uint32_t i = 0; i < mb_hash_cap; i++) {
+    if (mb_hash_table[i].header != NULL) {
+      mb_visit_children(mb_hash_table[i].header,
+                        mb_count_internal_visitor);
+    }
+  }
+
+  /* Phase 3: free garbage. A candidate is garbage iff every
+   * reference it has comes from inside the candidate subgraph
+   * (count == internal); a candidate with any external reference
+   * is live and is left alone. Every garbage candidate is
+   * force-dropped exactly once: the drop decrements each child
+   * exactly once, and a child that is itself a garbage candidate
+   * keeps count > 0 until its own turn (its other internal
+   * edges are still held), so the `processed` guard is the only
+   * ordering needed. */
+  void **worklist = (void **)malloc(sizeof(void *) * (mb_hash_used > 0
+                                                         ? mb_hash_used
+                                                         : 1));
+  if (worklist == NULL) {
+    abort();
+  }
+  uint32_t work_head = 0;
+  uint32_t work_tail = 0;
+  for (uint32_t i = 0; i < mb_hash_cap; i++) {
+    struct mb_hash_entry *slot = &mb_hash_table[i];
+    if (slot->header != NULL) {
+      slot->header->rc &= ~(1 << 4);
+      if ((slot->header->rc >> MB_RC_COUNT_SHIFT) == slot->internal) {
+        worklist[work_tail++] = (void *)(slot->header + 1);
+      }
+    }
+  }
+  while (work_head < work_tail) {
+    void *payload = worklist[work_head++];
+    struct moonbit_object *header = (struct moonbit_object *)payload - 1;
+    struct mb_hash_entry *slot = mb_hash_find(header);
+    if (slot->header != header || slot->processed) {
+      continue; /* already dropped through a parent */
+    }
+    slot->processed = 1;
+    if ((header->rc & 3u) == MB_BLOCK_KIND_CLOSURE) {
+      /* A garbage closure environment: drop its counted captures
+       * through the registered per-layout helper, which expects
+       * count == 1 to drop fields. The shell count is exactly
+       * `internal` here (garbage), so reduce it to 1 first; the
+       * helper then drops each counted capture exactly once and
+       * decrefs the shell to zero. A capture that is itself a
+       * garbage candidate keeps a positive count until its own
+       * turn only if it still holds other internal edges; the
+       * helper frees a capture falling to zero via its own drop
+       * path, matching the non-candidate handling below. */
+      uint32_t id = header->meta;
+      if (id < mb_layout_count && mb_layouts[id].drop_fn != NULL &&
+          mb_layouts[id].count > 0) {
+        void (*drop_fn)(void *) = mb_layouts[id].drop_fn;
+        header->rc = (1 << MB_RC_COUNT_SHIFT) | (header->rc & 31u);
+        drop_fn(payload);
+        continue;
+      }
+      /* No counted captures (or no helper): free the shell
+       * directly, as for a scalar-only REGULAR object. */
+      mb_live_objects--;
+      free(header);
+      continue;
+    }
+    /* Snapshot the child pointers before the drop frees this
+     * object; the drop path decrements each child exactly once.
+     * The snapshot holds at most MB_LAYOUT_MAX_OFFSETS entries
+     * (REGULAR layouts) or `meta` entries (REF_ARRAY elements). */
+    uint32_t snapshot_cap = (header->rc & 3u) == MB_BLOCK_KIND_REF_ARRAY
+                                ? header->meta
+                                : MB_LAYOUT_MAX_OFFSETS;
+    void **children =
+        (void **)malloc(sizeof(void *) * (snapshot_cap > 0 ? snapshot_cap
+                                                           : 1));
+    if (children == NULL) {
+      abort();
+    }
+    uint32_t child_count = 0;
+    if ((header->rc & 3u) == MB_BLOCK_KIND_REF_ARRAY) {
+      void **elements = (void **)(header + 1);
+      for (uint32_t i = 0; i < header->meta; i++) {
+        if (elements[i] != NULL) {
+          children[child_count++] = elements[i];
+        }
+      }
+    } else if ((header->rc & 3u) == MB_BLOCK_KIND_REGULAR &&
+               header->meta != 0) {
+      uint32_t id = header->meta >> 8;
+      if (id < mb_layout_count) {
+        struct mb_layout_entry *entry = &mb_layouts[id];
+        uint8_t *base = (uint8_t *)(header + 1);
+        for (uint32_t i = 0; i < entry->count; i++) {
+          void *child = *(void **)(base + entry->offsets[i]);
+          if (child != NULL) {
+            children[child_count++] = child;
+          }
+        }
+      }
+    }
+    /* Force-drop this node without re-entering the drop helpers:
+     * decrement each snapshot child directly (a garbage
+     * candidate's count stays above zero until its own turn;
+     * a non-candidate child that falls to zero is freed here),
+     * then free this shell. Already-processed candidates were
+     * freed by their own turn and must not be touched again. */
+    for (uint32_t i = 0; i < child_count; i++) {
+      struct moonbit_object *child_header =
+          (struct moonbit_object *)children[i] - 1;
+      if (child_header->rc < 0) {
+        continue;
+      }
+      struct mb_hash_entry *child_slot = mb_hash_find(child_header);
+      if (child_slot->header == child_header && child_slot->processed) {
+        continue;
+      }
+      child_header->rc -= 1 << MB_RC_COUNT_SHIFT;
+      if ((child_header->rc >> MB_RC_COUNT_SHIFT) == 0 &&
+          mb_hash_find(child_header)->header != child_header) {
+        mb_drop_object(child_header);
+      }
+    }
+    free(children);
+    mb_live_objects--;
+    free(header);
+  }
+  free(worklist);
+  free(mb_hash_table);
+  mb_hash_table = NULL;
+  mb_hash_cap = 0;
+  mb_hash_used = 0;
+  mb_destroy_root_list(processing);
+  mb_collecting = 0;
+}
+
+/* `void mb_flush_cycles(void)` — drain every buffered possible
+ * root, in case the last collection was suppressed. The
+ * acceptance driver calls this before the live-count check so a
+ * program whose final cycle was created in the last few
+ * allocations still reclaims it. */
+void mb_flush_cycles(void) {
+  while (mb_cycle.root != NULL) {
+    mb_collect_cycles();
+  }
+}
+
+#if defined(__aarch64__)
+extern void mb_flush_cycles(void) __asm__("_mb_flush_cycles");
+extern void mb_register_layouts(void) __asm__("_mb_register_layouts");
+extern void mb_register_layout(uint32_t, uint32_t, uint32_t *)
+    __asm__("_mb_register_layout");
+extern void mb_register_layout_drop(uint32_t, void *)
+    __asm__("_mb_register_layout_drop");
+#endif

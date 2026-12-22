@@ -38,6 +38,12 @@ pub enum Ty {
   /// A named type whose kind (struct or enum) is resolved against the
   /// program's declarations at typecheck time.
   TyNamed(String)
+  /// A named generic `struct`/`enum` type with explicit type
+  /// arguments, e.g. `Box[Int]` or `Array[Box[T]]` (arguments may
+  /// mention `TyVar`s inside generic declarations). Typecheck
+  /// resolves it to `TyStruct`/`TyEnum` of a monomorphized instance
+  /// name (`Box__Int`) once the arguments are concrete.
+  TyNamedArgs(String, Array[Ty])
 }
 
 ///|
@@ -83,8 +89,10 @@ priv enum SubExpr {
   /// (Unit result; lo/hi must both be Int; inclusive/reverse flags carry
   /// the operator's endpoint and direction semantics)
   SForEach(String, SubExpr, SubExpr, SubExpr, String?, Bool, Bool)
-  /// `let mut name (: Ty)? = rhs; body` — rhs type is checked later
-  SLetMut(String, SubExpr, SubExpr)
+  /// `let mut name (: Ty)? = rhs; body` — the annotation, if present,
+  /// participates in type inference: it drives the empty-array-literal
+  /// element type and is checked against the RHS type.
+  SLetMut(String, Ty?, SubExpr, SubExpr)
   /// `name = rhs` or `name += rhs` etc. (augmented op name or None)
   SAssign(String, SubExpr, String?)
   /// `break` (label is a String?; argument is rejected by the extractor)
@@ -94,7 +102,7 @@ priv enum SubExpr {
   /// `label~: { body }` (LabelledBlock; body is lowered with the label bound)
   SLabelledBlock(String, SubExpr)
   /// String literal, already escape-decoded into UTF-16 code units.
-  SStringLit(Array[Int])
+  SStringLit(Array[Int32])
   /// Function literal `fn(params) -> Ret { body }` or `(params) => body`.
   /// Parameters carry explicit annotations; the return type is optional
   /// (omitted means `Unit`). The body is an ordinary subset expression;
@@ -155,6 +163,7 @@ priv enum SubExpr {
   SMethodCall(SubExpr, String, Array[SubExpr])
 }
 
+///|
 priv struct SubHandlerClause {
   op : String
   binders : Array[String]
@@ -183,12 +192,14 @@ priv struct SubEffectOp {
   ret : Ty
 }
 
+///|
 priv struct SubEffect {
   /// Effect name, e.g. `Console`.
   name : String
   ops : Array[SubEffectOp]
 }
 
+///|
 /// One field of a `struct` declaration.
 priv struct SubStructField {
   name : String
@@ -196,22 +207,36 @@ priv struct SubStructField {
   mut_ : Bool
 }
 
+///|
 priv struct SubStruct {
   name : String
+  /// Type parameter names declared by `struct Name[T, ...]`; empty
+  /// for plain structs. Field types may mention `TyVar` for these
+  /// names; typecheck monomorphizes generic structs per
+  /// instantiation (`Box[T]` -> `Box__Int`).
+  type_params : Array[String]
   fields : Array[SubStructField]
 }
 
+///|
 /// One variant of an `enum` declaration.
 priv struct SubVariant {
   name : String
   args : Array[Ty]
 }
 
+///|
 priv struct SubEnum {
   name : String
+  /// Type parameter names declared by `enum Name[T, ...]`; empty
+  /// for plain enums. Variant argument types may mention `TyVar`
+  /// for these names; typecheck monomorphizes generic enums per
+  /// instantiation (`Wrapper[T]` -> `Wrapper__Int`).
+  type_params : Array[String]
   variants : Array[SubVariant]
 }
 
+///|
 /// One method of a `trait` declaration. Generic methods
 /// (`fn [A] m(...)`) carry their own type parameters and trait
 /// constraints; `params` excludes `self`.
@@ -223,11 +248,13 @@ priv struct SubTraitMethod {
   ret : Ty
 }
 
+///|
 priv struct SubTrait {
   name : String
   methods : Array[SubTraitMethod]
 }
 
+///|
 /// One `impl Trait for Self with method(self, ...) { body }` block.
 /// `self_ty` is the concrete named type; `params` excludes `self`
 /// (handled specially by typecheck/lowering as `TEVar` binding).
@@ -245,6 +272,7 @@ priv struct SubImpl {
   body : SubExpr
 }
 
+///|
 priv struct SubProgram {
   funcs : Array[SubFunc]
   effects : Array[SubEffect]
@@ -294,7 +322,8 @@ fn parse_impls(source : String) -> Array[@syntax.Impl] raise FrontendError {
 ///|
 fn parse_int_literal(text : String) -> Int32 raise FrontendError {
   let value = @string.parse_int(text) catch {
-    e => raise FrontendError("invalid integer literal '\{text}': \{e.to_string()}")
+    e =>
+      raise FrontendError("invalid integer literal '\{text}': \{e.to_string()}")
   }
   value
 }
@@ -303,7 +332,10 @@ fn parse_int_literal(text : String) -> Int32 raise FrontendError {
 fn extract_long_ident(id : @syntax.LongIdent) -> String raise FrontendError {
   match id {
     Ident(name~) => name
-    _ => raise FrontendError("qualified identifiers are not supported in the subset")
+    _ =>
+      raise FrontendError(
+        "qualified identifiers are not supported in the subset",
+      )
   }
 }
 
@@ -313,8 +345,11 @@ fn extract_long_ident(id : @syntax.LongIdent) -> String raise FrontendError {
 /// `a`, `\`, `n`, `b`); supported escapes are `\n`, `\t`, `\r`, `\\`,
 /// `\"`, `\'`, `\0`, and `\u{XXXX}` (1-4 hex digits, one code unit).
 /// Surrogate-pair escapes and unknown escapes are rejected.
-fn decode_string_literal(text : String, loc : @basic.Location) -> Array[Int] raise FrontendError {
-  let units : Array[Int] = []
+fn decode_string_literal(
+  text : String,
+  loc : @basic.Location,
+) -> Array[Int32] raise FrontendError {
+  let units : Array[Int32] = []
   let mut i = 0
   while i < text.length() {
     match text.get(i) {
@@ -324,8 +359,11 @@ fn decode_string_literal(text : String, loc : @basic.Location) -> Array[Int] rai
           // Backslash: escape sequence.
           i = i + 1
           match text.get(i) {
-            None => raise error_at(loc, "unterminated escape sequence in string literal")
-            Some(esc) => {
+            None =>
+              raise error_at(
+                loc, "unterminated escape sequence in string literal",
+              )
+            Some(esc) =>
               match esc {
                 110 => units.push(10)
                 116 => units.push(9)
@@ -339,7 +377,10 @@ fn decode_string_literal(text : String, loc : @basic.Location) -> Array[Int] rai
                   let mut j = i + 1
                   match text.get(j) {
                     Some(123) => ()
-                    _ => raise error_at(loc, "expected '{' after '\\u' in string literal")
+                    _ =>
+                      raise error_at(
+                        loc, "expected '{' after '\\u' in string literal",
+                      )
                   }
                   j = j + 1
                   let mut value : Int32 = 0
@@ -375,30 +416,40 @@ fn decode_string_literal(text : String, loc : @basic.Location) -> Array[Int] rai
                           68 => 13
                           69 => 14
                           70 => 15
-                          _ => raise error_at(loc, "invalid hex digit in '\\u{...}' escape")
+                          _ =>
+                            raise error_at(
+                              loc, "invalid hex digit in '\\u{...}' escape",
+                            )
                         }
                         value = value * 16 + digit
                         digits = digits + 1
                         if digits > 4 {
-                          raise error_at(loc, "'\\u{...}' escape must have at most 4 hex digits")
+                          raise error_at(
+                            loc, "'\\u{...}' escape must have at most 4 hex digits",
+                          )
                         }
                         j = j + 1
                       }
-                      None => raise error_at(loc, "unterminated '\\u{...}' escape")
+                      None =>
+                        raise error_at(loc, "unterminated '\\u{...}' escape")
                     }
                   }
                   if !closed {
                     raise error_at(loc, "unterminated '\\u{...}' escape")
                   }
                   if digits == 0 {
-                    raise error_at(loc, "'\\u{...}' escape must have at least one hex digit")
+                    raise error_at(
+                      loc, "'\\u{...}' escape must have at least one hex digit",
+                    )
                   }
                   units.push(value)
                   i = j
                 }
-                _ => raise error_at(loc, "unsupported escape sequence in string literal")
+                _ =>
+                  raise error_at(
+                    loc, "unsupported escape sequence in string literal",
+                  )
               }
-            }
           }
         } else {
           // A lone surrogate code unit is not a valid scalar; the parser
@@ -414,13 +465,19 @@ fn decode_string_literal(text : String, loc : @basic.Location) -> Array[Int] rai
 }
 
 ///|
-/// Extract a subset type. `type_params` is the enclosing function's
-/// declared type parameters: a bare name in that list becomes `TyVar`.
+/// Extract a subset type. `type_params` is the enclosing
+/// declaration's declared type parameters (a function or a generic
+/// `struct`/`enum`): a bare name in that list becomes `TyVar`.
 /// `Array[T]` accepts value elements (`Int`/`Bool`), reference
 /// elements (`String` or a nested `Array[...]`), and a `TyVar`
 /// element inside a generic declaration (substituted away by
-/// monomorphization). `Arrow` types become `TyFn`.
-fn extract_type(ty : @syntax.Type, type_params : Array[String]) -> Ty raise FrontendError {
+/// monomorphization). `Arrow` types become `TyFn`. A named type with
+/// type arguments (e.g. `Box[Int]`) becomes `TyNamedArgs`, resolved
+/// at typecheck time against generic `struct`/`enum` declarations.
+fn extract_type(
+  ty : @syntax.Type,
+  type_params : Array[String],
+) -> Ty raise FrontendError {
   match ty {
     Name(constr_id~, tys~, loc~) => {
       let name = extract_long_ident(constr_id.id) catch {
@@ -428,7 +485,10 @@ fn extract_type(ty : @syntax.Type, type_params : Array[String]) -> Ty raise Fron
       }
       if type_params.contains(name) {
         if tys.length() != 0 {
-          raise error_at(loc, "type parameter '\{name}' does not take type arguments in the subset")
+          raise error_at(
+            loc,
+            "type parameter '\{name}' does not take type arguments in the subset",
+          )
         }
         return TyVar(name)
       }
@@ -446,12 +506,25 @@ fn extract_type(ty : @syntax.Type, type_params : Array[String]) -> Ty raise Fron
         "Array" => {
           let elems = tys.to_array()
           if elems.length() != 1 {
-            raise error_at(loc, "Array requires exactly one type argument in the subset, got \{elems.length()}")
+            raise error_at(
+              loc,
+              "Array requires exactly one type argument in the subset, got \{elems.length()}",
+            )
           }
           let elem = extract_type(elems[0], type_params)
           match elem {
-            TyInt | TyBool | TyString | TyArray(_) | TyVar(_) | TyNamed(_) | TyStruct(_) | TyEnum(_) =>
-              TyArray(elem)
+            // Function values are headed kind-3 RC objects, so they
+            // store as reference-array elements like String/Array.
+            TyInt
+            | TyBool
+            | TyString
+            | TyArray(_)
+            | TyVar(_)
+            | TyNamed(_)
+            | TyNamedArgs(_, _)
+            | TyStruct(_)
+            | TyEnum(_)
+            | TyFn(_, _) => TyArray(elem)
             other =>
               raise error_at(
                 loc,
@@ -461,19 +534,25 @@ fn extract_type(ty : @syntax.Type, type_params : Array[String]) -> Ty raise Fron
         }
         "String" => {
           if tys.length() != 0 {
-            raise error_at(loc, "String does not take type arguments in the subset")
+            raise error_at(
+              loc, "String does not take type arguments in the subset",
+            )
           }
           TyString
         }
-        _ => {
+        _ =>
           // Named struct/enum types are resolved against the program's
           // declarations at typecheck time; extraction only records
-          // the name (and rejects type arguments: no generics yet).
-          if tys.length() != 0 {
-            raise error_at(loc, "generic type '\{name}' is not supported in the subset")
+          // the name (or, with type arguments, `TyNamedArgs`).
+          if tys.length() == 0 {
+            TyNamed(name)
+          } else {
+            let args : Array[Ty] = []
+            for arg in tys.to_array() {
+              args.push(extract_type(arg, type_params))
+            }
+            TyNamedArgs(name, args)
           }
-          TyNamed(name)
-        }
       }
     }
     Any(loc~) => raise error_at(loc, "type Any is not supported in the subset")
@@ -483,11 +562,17 @@ fn extract_type(ty : @syntax.Type, type_params : Array[String]) -> Ty raise Fron
         _ => raise error_at(loc, "error types are not supported in the subset")
       }
       match is_async {
-        Some(loc) => raise error_at(loc, "async function types are not supported in the subset")
+        Some(loc) =>
+          raise error_at(
+            loc, "async function types are not supported in the subset",
+          )
         None => ()
       }
       match nocancel_ {
-        Some(loc) => raise error_at(loc, "nocancel function types are not supported in the subset")
+        Some(loc) =>
+          raise error_at(
+            loc, "nocancel function types are not supported in the subset",
+          )
         None => ()
       }
       let param_tys : Array[Ty] = []
@@ -496,9 +581,12 @@ fn extract_type(ty : @syntax.Type, type_params : Array[String]) -> Ty raise Fron
       }
       TyFn(param_tys, extract_type(res, type_params))
     }
-    Tuple(loc~, ..) => raise error_at(loc, "tuple types are not supported in the subset")
-    Option(loc~, ..) => raise error_at(loc, "option types are not supported in the subset")
-    Object(_) => raise FrontendError("object types are not supported in the subset")
+    Tuple(loc~, ..) =>
+      raise error_at(loc, "tuple types are not supported in the subset")
+    Option(loc~, ..) =>
+      raise error_at(loc, "option types are not supported in the subset")
+    Object(_) =>
+      raise FrontendError("object types are not supported in the subset")
   }
 }
 
@@ -530,6 +618,13 @@ fn subst_ty(ty : Ty, names : Array[String], values : Array[Ty]) -> Ty {
       }
       ty
     }
+    TyNamedArgs(name, args) => {
+      let substituted : Array[Ty] = []
+      for arg in args {
+        substituted.push(subst_ty(arg, names, values))
+      }
+      TyNamedArgs(name, substituted)
+    }
     TyFn(params, ret) => {
       let substituted : Array[Ty] = []
       for param in params {
@@ -557,7 +652,10 @@ fn extract_quantifiers(
   let constraints : Array[(String, String)] = []
   for binder in quantifiers.to_array() {
     if names.contains(binder.name) {
-      raise error_at(binder.name_loc, "duplicate type parameter '\{binder.name}'")
+      raise error_at(
+        binder.name_loc,
+        "duplicate type parameter '\{binder.name}'",
+      )
     }
     if binder.constraints.length() > 1 {
       raise error_at(
@@ -571,7 +669,10 @@ fn extract_quantifiers(
         let trait_name = match constraint.trait_ {
           @syntax.Ident(name~) => name
           @syntax.Dot(pkg~, id~) =>
-            raise error_at(constraint.loc, "qualified trait constraint '\{pkg}::\{id}' is not supported in the subset")
+            raise error_at(
+              constraint.loc,
+              "qualified trait constraint '\{pkg}::\{id}' is not supported in the subset",
+            )
         }
         constraints.push((binder.name, trait_name))
       }
@@ -587,17 +688,28 @@ fn extract_quantifiers(
 /// functions and function literals; parameters must carry explicit
 /// annotations, must not be discarded, labelled or optional, and must
 /// not repeat a name.
-fn extract_params(parameters : @list.List[@syntax.Parameter], type_params : Array[String], what : String) -> Array[(String, Ty)] raise FrontendError {
+fn extract_params(
+  parameters : @list.List[@syntax.Parameter],
+  type_params : Array[String],
+  what : String,
+) -> Array[(String, Ty)] raise FrontendError {
   let params : Array[(String, Ty)] = []
   for param in parameters.to_array() {
     match param {
       @syntax.Positional(binder~, ty~) => {
         let param_ty = match ty {
           Some(ty) => extract_type(ty, type_params)
-          None => raise error_at(binder.loc, "parameter '\{binder.name}' needs an explicit type annotation in the subset")
+          None =>
+            raise error_at(
+              binder.loc,
+              "parameter '\{binder.name}' needs an explicit type annotation in the subset",
+            )
         }
         if binder.name == "_" {
-          raise error_at(binder.loc, "discarded parameter '_' is not supported in the subset")
+          raise error_at(
+            binder.loc,
+            "discarded parameter '_' is not supported in the subset",
+          )
         }
         for pair in params {
           let (existing, _) = pair
@@ -607,10 +719,25 @@ fn extract_params(parameters : @list.List[@syntax.Parameter], type_params : Arra
         }
         params.push((binder.name, param_ty))
       }
-      @syntax.DiscardPositional(loc~, ..) => raise error_at(loc, "discarded parameters are not supported in the subset")
-      @syntax.Labelled(binder~, ..) => raise error_at(binder.loc, "labelled parameters are not supported in the subset")
-      @syntax.Optional(binder~, ..) => raise error_at(binder.loc, "optional parameters are not supported in the subset")
-      @syntax.QuestionOptional(binder~, ..) => raise error_at(binder.loc, "optional parameters are not supported in the subset")
+      @syntax.DiscardPositional(loc~, ..) =>
+        raise error_at(
+          loc, "discarded parameters are not supported in the subset",
+        )
+      @syntax.Labelled(binder~, ..) =>
+        raise error_at(
+          binder.loc,
+          "labelled parameters are not supported in the subset",
+        )
+      @syntax.Optional(binder~, ..) =>
+        raise error_at(
+          binder.loc,
+          "optional parameters are not supported in the subset",
+        )
+      @syntax.QuestionOptional(binder~, ..) =>
+        raise error_at(
+          binder.loc,
+          "optional parameters are not supported in the subset",
+        )
     }
   }
   let _ = what
@@ -618,7 +745,10 @@ fn extract_params(parameters : @list.List[@syntax.Parameter], type_params : Arra
 }
 
 ///|
-fn extract_pattern_constant(c : @syntax.Constant, loc : @basic.Location) -> SubPattern raise FrontendError {
+fn extract_pattern_constant(
+  c : @syntax.Constant,
+  loc : @basic.Location,
+) -> SubPattern raise FrontendError {
   match c {
     Int(text) => {
       let value = parse_int_literal(text) catch {
@@ -627,7 +757,10 @@ fn extract_pattern_constant(c : @syntax.Constant, loc : @basic.Location) -> SubP
       SPIntLit(value)
     }
     Bool(value) => SPBoolLit(value)
-    _ => raise error_at(loc, "only integer and boolean literal patterns are supported")
+    _ =>
+      raise error_at(
+        loc, "only integer and boolean literal patterns are supported",
+      )
   }
 }
 
@@ -640,38 +773,61 @@ fn extract_pattern(pattern : @syntax.Pattern) -> SubPattern raise FrontendError 
       SPWild
     }
     Var(binder) => SPBind(binder.name)
-    Alias(loc~, ..) => raise error_at(loc, "aliased patterns are not supported in the subset")
-    Array(loc~, ..) => raise error_at(loc, "array patterns are not supported in the subset")
-    Constraint(loc~, ..) => raise error_at(loc, "typed patterns are not supported in the subset")
+    Alias(loc~, ..) =>
+      raise error_at(loc, "aliased patterns are not supported in the subset")
+    Array(loc~, ..) =>
+      raise error_at(loc, "array patterns are not supported in the subset")
+    Constraint(loc~, ..) =>
+      raise error_at(loc, "typed patterns are not supported in the subset")
     Constr(constr~, args~, is_open~, loc~) => {
       if is_open {
-        raise error_at(loc, "open constructor patterns (Variant(..)) are not supported in the subset")
+        raise error_at(
+          loc, "open constructor patterns (Variant(..)) are not supported in the subset",
+        )
       }
       let name = match constr.extra_info {
-        TypeName(_) | NoExtraInfo | TypeNameWithConstrPackage(..) | Package(_) =>
-          constr.name.name
+        TypeName(_)
+        | NoExtraInfo
+        | TypeNameWithConstrPackage(..)
+        | Package(_) => constr.name.name
         _ => constr.name.name
       }
       let arg_pats : Array[SubPattern] = []
       match args {
-        Some(arg_list) => {
+        Some(arg_list) =>
           for arg in arg_list.to_array() {
             arg_pats.push(extract_pattern(arg.pat))
           }
-        }
         None => ()
       }
       SPConstr(name, arg_pats)
     }
-    ConstrAny(loc~, ..) => raise error_at(loc, "constructor patterns are not supported in the subset")
-    ConstrUnknown(loc~, ..) => raise error_at(loc, "constructor patterns are not supported in the subset")
-    Or(loc~, ..) => raise error_at(loc, "or-patterns are not supported in the subset")
-    Tuple(loc~, ..) => raise error_at(loc, "tuple patterns are not supported in the subset")
-    Record(loc~, ..) => raise error_at(loc, "record patterns are not supported in the subset")
-    Map(loc~, ..) => raise error_at(loc, "map patterns are not supported in the subset")
-    Range(loc~, ..) => raise error_at(loc, "range patterns are not supported in the subset")
-    With(loc~, ..) => raise error_at(loc, "pattern-with clauses are not supported in the subset")
-    SpecialConstr(loc~, ..) => raise error_at(loc, "constructor patterns are not supported in the subset")
+    ConstrAny(loc~, ..) =>
+      raise error_at(
+        loc, "constructor patterns are not supported in the subset",
+      )
+    ConstrUnknown(loc~, ..) =>
+      raise error_at(
+        loc, "constructor patterns are not supported in the subset",
+      )
+    Or(loc~, ..) =>
+      raise error_at(loc, "or-patterns are not supported in the subset")
+    Tuple(loc~, ..) =>
+      raise error_at(loc, "tuple patterns are not supported in the subset")
+    Record(loc~, ..) =>
+      raise error_at(loc, "record patterns are not supported in the subset")
+    Map(loc~, ..) =>
+      raise error_at(loc, "map patterns are not supported in the subset")
+    Range(loc~, ..) =>
+      raise error_at(loc, "range patterns are not supported in the subset")
+    With(loc~, ..) =>
+      raise error_at(
+        loc, "pattern-with clauses are not supported in the subset",
+      )
+    SpecialConstr(loc~, ..) =>
+      raise error_at(
+        loc, "constructor patterns are not supported in the subset",
+      )
   }
 }
 
@@ -684,24 +840,27 @@ fn extract_case(case_ : @syntax.Case) -> SubMatchCase raise FrontendError {
     }
     None => ()
   }
-  { pattern: extract_pattern(case_.pattern), body: extract_expr(case_.body) }
+  { pattern: extract_pattern(case_.pattern), body: extract_expr(case_.body), }
 }
-
 
 ///|
 fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
   match expr {
-    Constant(c~, loc~) => match c {
-      Int(text) => {
-        let value = parse_int_literal(text) catch {
-          FrontendError(message) => raise error_at(loc, message)
+    Constant(c~, loc~) =>
+      match c {
+        Int(text) => {
+          let value = parse_int_literal(text) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SIntLit(value)
         }
-        SIntLit(value)
+        Bool(value) => SBoolLit(value)
+        String(text) => SStringLit(decode_string_literal(text, loc))
+        _ =>
+          raise error_at(
+            loc, "only integer, boolean and string literals are supported in the subset",
+          )
       }
-      Bool(value) => SBoolLit(value)
-      String(text) => SStringLit(decode_string_literal(text, loc))
-      _ => raise error_at(loc, "only integer, boolean and string literals are supported in the subset")
-    }
     Ident(id~, loc~) => {
       let name = extract_long_ident(id.name) catch {
         FrontendError(message) => raise error_at(id.loc, message)
@@ -714,7 +873,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       for arg in args.to_array() {
         match arg.kind {
           Positional => arguments.push(extract_expr(arg.value))
-          _ => raise error_at(loc, "labelled/optional arguments are not supported in the subset")
+          _ =>
+            raise error_at(
+              loc, "labelled/optional arguments are not supported in the subset",
+            )
         }
       }
       match func {
@@ -730,7 +892,9 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             }
           } else if name == "~+" {
             if arguments.length() != 1 {
-              raise error_at(loc, "internal error: '~+' call without exactly one argument")
+              raise error_at(
+                loc, "internal error: '~+' call without exactly one argument",
+              )
             }
             // The parser represents unary `+x` as an internal `~+` call (see
             // `make_uplus` in the parser); surface it as a unary expression.
@@ -741,25 +905,28 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             extract_mb_clause(arguments, loc)
           } else if name == "println" || name == "print" {
             if arguments.length() != 1 {
-              raise error_at(loc, "'{name}' takes exactly one argument in the subset")
+              raise error_at(
+                loc, "'{name}' takes exactly one argument in the subset",
+              )
             }
             SPrint(arguments[0], name == "println")
           } else if name == "parse_int" {
             if arguments.length() != 1 {
-              raise error_at(loc, "'parse_int' takes exactly one argument in the subset")
+              raise error_at(
+                loc, "'parse_int' takes exactly one argument in the subset",
+              )
             }
             SParseInt(arguments[0])
           } else {
             SCall(name, arguments)
           }
         }
-        _ => {
+        _ =>
           match func {
-            Constr(constr~, ..) => {
+            Constr(constr~, ..) =>
               // `Variant(args...)` or `TypeName::Variant(args...)`
               // enum construction.
               SEnumConstr(constr.name.name, arguments)
-            }
             Ident(id~) => {
               // `__mb_clause(op, fn...)` inside a `__mb_handle` call.
               let fname = extract_long_ident(id.name) catch {
@@ -773,7 +940,6 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             }
             _ => SCallExpr(extract_expr(func), arguments)
           }
-        }
       }
     }
     Infix(op~, lhs~, rhs~, ..) => {
@@ -790,10 +956,14 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
     }
     If(cond~, ifso~, ifnot~, loc~) => {
       let _ = loc
-      SIf(extract_expr(cond), extract_expr(ifso), match ifnot {
-        Some(e) => Some(extract_expr(e))
-        None => None
-      })
+      SIf(
+        extract_expr(cond),
+        extract_expr(ifso),
+        match ifnot {
+          Some(e) => Some(extract_expr(e))
+          None => None
+        },
+      )
     }
     Match(expr~, cases~, loc~, ..) => {
       let _ = loc
@@ -803,13 +973,15 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       }
       SMatch(extract_expr(expr), extracted)
     }
-    Let(pattern~, expr~, body~, loc~) => {
+    Let(pattern~, expr~, body~, loc~) =>
       match pattern {
         Var(binder) => SLet(binder.name, extract_expr(expr), extract_expr(body))
         Any(..) => SLetDiscard(extract_expr(expr), extract_expr(body))
-        _ => raise error_at(loc, "let bindings only support a variable or wildcard pattern in the subset")
+        _ =>
+          raise error_at(
+            loc, "let bindings only support a variable or wildcard pattern in the subset",
+          )
       }
-    }
     Sequence(exprs~, last_expr~, loc~) => {
       let _ = loc
       let front : Array[SubExpr] = []
@@ -820,16 +992,19 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
     }
     Return(return_value~, loc~) => {
       let _ = loc
-      SReturn(match return_value {
-        Some(e) => Some(extract_expr(e))
-        None => None
-      })
+      SReturn(
+        match return_value {
+          Some(e) => Some(extract_expr(e))
+          None => None
+        },
+      )
     }
     Unit(..) => SUnitLit
     Group(expr~, ..) => extract_expr(expr)
     While(loop_cond~, loop_body~, while_else~, label~, loc~) => {
       match while_else {
-        Some(_) => raise error_at(loc, "while ... else is not supported in the subset")
+        Some(_) =>
+          raise error_at(loc, "while ... else is not supported in the subset")
         None => ()
       }
       SWhile(
@@ -844,16 +1019,23 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
     Function(func~, loc~) => extract_closure(func, loc)
     LetMut(binder~, ty~, expr~, body~, loc~) => {
       match binder.name {
-        "_" => raise error_at(loc, "discarded 'let mut _' bindings are not supported in the subset")
+        "_" =>
+          raise error_at(
+            loc, "discarded 'let mut _' bindings are not supported in the subset",
+          )
         _ => ()
       }
       match ty {
-        Some(ann) => {
-          let _ = extract_type(ann, [])
-        }
-        None => ()
+        Some(ann) =>
+          SLetMut(
+            binder.name,
+            Some(extract_type(ann, [])),
+            extract_expr(expr),
+            extract_expr(body),
+          )
+        None =>
+          SLetMut(binder.name, None, extract_expr(expr), extract_expr(body))
       }
-      SLetMut(binder.name, extract_expr(expr), extract_expr(body))
     }
     Assign(var_~, expr~, augmented_by~, loc~) => {
       let _ = loc
@@ -881,16 +1063,26 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       }
       SArrayLit(elements)
     }
-    ArraySpread(loc~, ..) => raise error_at(loc, "array spread literals are not supported in the subset")
-    ListComprehension(loc~, ..) => raise error_at(loc, "list comprehensions are not supported in the subset")
+    ArraySpread(loc~, ..) =>
+      raise error_at(
+        loc, "array spread literals are not supported in the subset",
+      )
+    ListComprehension(loc~, ..) =>
+      raise error_at(loc, "list comprehensions are not supported in the subset")
     ArrayGet(array~, index~, loc~) => {
       let _ = loc
       SIndexGet(extract_expr(array), extract_expr(index))
     }
-    ArrayGetSlice(loc~, ..) => raise error_at(loc, "array slices are not supported in the subset")
+    ArrayGetSlice(loc~, ..) =>
+      raise error_at(loc, "array slices are not supported in the subset")
     ArraySet(array~, index~, value~, loc~) => {
       let _ = loc
-      SIndexSet(extract_expr(array), extract_expr(index), extract_expr(value), None)
+      SIndexSet(
+        extract_expr(array),
+        extract_expr(index),
+        extract_expr(value),
+        None,
+      )
     }
     ArrayAugmentedSet(op~, array~, index~, value~, loc~) => {
       let _ = loc
@@ -906,7 +1098,9 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
     }
     DotApply(self~, method_name~, args~, return_self~, loc~) => {
       if return_self {
-        raise error_at(loc, "return-self method calls are not supported in the subset")
+        raise error_at(
+          loc, "return-self method calls are not supported in the subset",
+        )
       }
       match self {
         Constr(constr~) => {
@@ -916,66 +1110,98 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
           for arg in args.to_array() {
             match arg.kind {
               Positional => arguments.push(extract_expr(arg.value))
-              _ => raise error_at(loc, "labelled/optional arguments are not supported in the subset")
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
             }
           }
           SRaise(constr.name.name, method_name.name, arguments)
         }
-        _ => {
+        _ =>
           if method_name.name == "length" {
             if args.length() != 0 {
-              raise error_at(loc, "'.length()' takes no arguments in the subset")
+              raise error_at(
+                loc, "'.length()' takes no arguments in the subset",
+              )
             }
             SLength(extract_expr(self))
           } else if method_name.name == "push" || method_name.name == "append" {
             if args.length() != 1 {
-              raise error_at(loc, "'.{method_name.name}' takes exactly one argument in the subset")
+              raise error_at(
+                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+              )
             }
             let only = args.to_array()[0]
             match only.kind {
-              Positional => match method_name.name {
-                "push" => SPush(extract_expr(self), extract_expr(only.value))
-                _ => SAppend(extract_expr(self), extract_expr(only.value))
-              }
-              _ => raise error_at(loc, "labelled/optional arguments are not supported in the subset")
+              Positional =>
+                match method_name.name {
+                  "push" => SPush(extract_expr(self), extract_expr(only.value))
+                  _ => SAppend(extract_expr(self), extract_expr(only.value))
+                }
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
             }
           } else if method_name.name == "map" || method_name.name == "filter" {
             if args.length() != 1 {
-              raise error_at(loc, "'.{method_name.name}' takes exactly one argument in the subset")
+              raise error_at(
+                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+              )
             }
             let only = args.to_array()[0]
             match only.kind {
-              Positional => match method_name.name {
-                "map" => SMap(extract_expr(self), extract_expr(only.value))
-                _ => SFilter(extract_expr(self), extract_expr(only.value))
-              }
-              _ => raise error_at(loc, "labelled/optional arguments are not supported in the subset")
+              Positional =>
+                match method_name.name {
+                  "map" => SMap(extract_expr(self), extract_expr(only.value))
+                  _ => SFilter(extract_expr(self), extract_expr(only.value))
+                }
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
             }
           } else if method_name.name == "to_string" {
             if args.length() != 0 {
-              raise error_at(loc, "'.to_string()' takes no arguments in the subset")
+              raise error_at(
+                loc, "'.to_string()' takes no arguments in the subset",
+              )
             }
             SToString(extract_expr(self))
           } else {
             // Trait method call on a struct/enum receiver, e.g.
             // `p.greet()`. Typecheck resolves the impl by the
-            // receiver's concrete type.
+            // receiver's concrete type. A call on a struct field
+            // whose name is also a function value (`h.f(5)`) is
+            // rejected at typecheck time when no impl exists, so
+            // the extractor keeps it a method call here.
             let arguments : Array[SubExpr] = []
             for arg in args.to_array() {
               match arg.kind {
                 Positional => arguments.push(extract_expr(arg.value))
-                _ => raise error_at(loc, "labelled/optional arguments are not supported in the subset")
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
               }
             }
             SMethodCall(extract_expr(self), method_name.name, arguments)
           }
-        }
       }
     }
-    MultilineString(loc~, ..) => raise error_at(loc, "multiline string literals are not supported in the subset")
-    Interp(loc~, ..) => raise error_at(loc, "interpolated strings are not supported in the subset")
-    BytesInterp(loc~, ..) => raise error_at(loc, "interpolated bytes are not supported in the subset")
-    Constraint(loc~, ..) => raise error_at(loc, "type constraints are not supported in the subset")
+    MultilineString(loc~, ..) =>
+      raise error_at(
+        loc, "multiline string literals are not supported in the subset",
+      )
+    Interp(loc~, ..) =>
+      raise error_at(
+        loc, "interpolated strings are not supported in the subset",
+      )
+    BytesInterp(loc~, ..) =>
+      raise error_at(loc, "interpolated bytes are not supported in the subset")
+    Constraint(loc~, ..) =>
+      raise error_at(loc, "type constraints are not supported in the subset")
     Constr(constr~, loc~) => {
       // Zero-argument enum variant: `Variant` or `TypeName::Variant`.
       let _ = loc
@@ -983,31 +1209,45 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
     }
     Record(type_name~, fields~, loc~, ..) => {
       let type_name = match type_name {
-        Some(tn) => {
+        Some(tn) =>
           match tn.name {
             Ident(name~) => name
-            Dot(pkg~, id~) => raise error_at(loc, "qualified struct type '\{pkg}::\{id}' is not supported in the subset")
+            Dot(pkg~, id~) =>
+              raise error_at(
+                loc,
+                "qualified struct type '\{pkg}::\{id}' is not supported in the subset",
+              )
           }
-        }
-        None => raise error_at(loc, "anonymous record literals are not supported in the subset; use 'Type::{ ... }'")
+        None =>
+          raise error_at(
+            loc, "anonymous record literals are not supported in the subset; use 'Type::{ ... }'",
+          )
       }
       let extracted : Array[(String, SubExpr)] = []
       for field in fields.to_array() {
         if field.is_pun {
-          raise error_at(loc, "pun field '\{field.label.name}' in struct literal is not supported in the subset")
+          raise error_at(
+            loc,
+            "pun field '\{field.label.name}' in struct literal is not supported in the subset",
+          )
         }
         extracted.push((field.label.name, extract_expr(field.expr)))
       }
       SStructLit(type_name, extracted)
     }
-    Field(record~, accessor~, loc~) => {
+    Field(record~, accessor~, loc~) =>
       match accessor {
         Label(label) => SField(extract_expr(record), label.name)
-        Index(..) => raise error_at(loc, "tuple field access is not supported in the subset")
-        Newtype(..) => raise error_at(loc, "newtype field access is not supported in the subset")
+        Index(..) =>
+          raise error_at(
+            loc, "tuple field access is not supported in the subset",
+          )
+        Newtype(..) =>
+          raise error_at(
+            loc, "newtype field access is not supported in the subset",
+          )
       }
-    }
-    Mutate(record~, accessor~, field~, augmented_by~, loc~) => {
+    Mutate(record~, accessor~, field~, augmented_by~, loc~) =>
       match accessor {
         Label(label) => {
           let aug_op = match augmented_by {
@@ -1019,15 +1259,27 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             }
             None => None
           }
-          SFieldSet(extract_expr(record), label.name, extract_expr(field), aug_op)
+          SFieldSet(
+            extract_expr(record),
+            label.name,
+            extract_expr(field),
+            aug_op,
+          )
         }
-        Index(..) => raise error_at(loc, "tuple field assignment is not supported in the subset")
-        Newtype(..) => raise error_at(loc, "newtype field assignment is not supported in the subset")
+        Index(..) =>
+          raise error_at(
+            loc, "tuple field assignment is not supported in the subset",
+          )
+        Newtype(..) =>
+          raise error_at(
+            loc, "newtype field assignment is not supported in the subset",
+          )
       }
-    }
     Raise(err_value~, loc~) => extract_raise(err_value, loc)
-    Try(loc~, ..) => raise error_at(loc, "try/catch is not supported in the subset")
-    Pipe(loc~, ..) => raise error_at(loc, "pipeline operators are not supported in the subset")
+    Try(loc~, ..) =>
+      raise error_at(loc, "try/catch is not supported in the subset")
+    Pipe(loc~, ..) =>
+      raise error_at(loc, "pipeline operators are not supported in the subset")
     For(
       binders~,
       condition~,
@@ -1039,11 +1291,13 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       loc~,
     ) => {
       match for_else {
-        Some(_) => raise error_at(loc, "for ... else is not supported in the subset")
+        Some(_) =>
+          raise error_at(loc, "for ... else is not supported in the subset")
         None => ()
       }
       match where_clause {
-        Some(_) => raise error_at(loc, "where clauses are not supported in the subset")
+        Some(_) =>
+          raise error_at(loc, "where clauses are not supported in the subset")
         None => ()
       }
       let binders_list = binders.to_array()
@@ -1069,7 +1323,9 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
         )
       }
       if init_binder.name == "_" {
-        raise error_at(loc, "discarded for loop variable '_' is not supported in the subset")
+        raise error_at(
+          loc, "discarded for loop variable '_' is not supported in the subset",
+        )
       }
       // The step is an assignment of the loop variable (parser gives it as
       // a plain `(binder, expr)` pair), so wrap it in SAssign.
@@ -1088,19 +1344,32 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
         },
       )
     }
-    ForEach(patterns~, expr~, init~, continue_block~, body~, else_block~, where_clause~, label~, loc~) => {
+    ForEach(
+      patterns~,
+      expr~,
+      init~,
+      continue_block~,
+      body~,
+      else_block~,
+      where_clause~,
+      label~,
+      loc~,
+    ) => {
       match else_block {
-        Some(_) => raise error_at(loc, "for x in ... else is not supported in the subset")
+        Some(_) =>
+          raise error_at(
+            loc, "for x in ... else is not supported in the subset",
+          )
         None => ()
       }
       match where_clause {
-        Some(_) => raise error_at(loc, "where clauses are not supported in the subset")
+        Some(_) =>
+          raise error_at(loc, "where clauses are not supported in the subset")
         None => ()
       }
       if init.length() != 0 || continue_block.length() != 0 {
         raise error_at(
-          loc,
-          "for x in ... with init or continue blocks is not supported in the subset",
+          loc, "for x in ... with init or continue blocks is not supported in the subset",
         )
       }
       let patterns_list = patterns.to_array()
@@ -1114,12 +1383,13 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
         Var(binder) => binder
         _ =>
           raise error_at(
-            loc,
-            "for x in ... only supports a single variable pattern in the subset",
+            loc, "for x in ... only supports a single variable pattern in the subset",
           )
       }
       if binder.name == "_" {
-        raise error_at(loc, "discarded for x in ... variable '_' is not supported in the subset")
+        raise error_at(
+          loc, "discarded for x in ... variable '_' is not supported in the subset",
+        )
       }
       match expr {
         Infix(op~, lhs~, rhs~, ..) => {
@@ -1160,7 +1430,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               )
           }
         }
-        _ => {
+        _ =>
           // Non-range `for x in expr`: only `Array[Int]` iteration is
           // supported; typecheck rejects other iterable types.
           SForEachArray(
@@ -1172,34 +1442,35 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               None => None
             },
           )
-        }
       }
     }
     Break(arg~, label~, loc~) => {
       match arg {
         Some(_) =>
           raise error_at(
-            loc,
-            "break with a value argument is not supported in the subset",
+            loc, "break with a value argument is not supported in the subset",
           )
         None => ()
       }
-      SBreak(match label {
-        Some(l) => Some(l.name)
-        None => None
-      })
+      SBreak(
+        match label {
+          Some(l) => Some(l.name)
+          None => None
+        },
+      )
     }
     Continue(args~, label~, loc~) => {
       if args.length() != 0 {
         raise error_at(
-          loc,
-          "continue with value arguments is not supported in the subset",
+          loc, "continue with value arguments is not supported in the subset",
         )
       }
-      SContinue(match label {
-        Some(l) => Some(l.name)
-        None => None
-      })
+      SContinue(
+        match label {
+          Some(l) => Some(l.name)
+          None => None
+        },
+      )
     }
     LabelledBlock(label~, body~, loc~) => {
       let _ = loc
@@ -1213,21 +1484,34 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
 /// Extract a function literal (`Expr::Function`). The subset supports
 /// only non-generic, non-async literals whose parameters carry explicit
 /// annotations; the return type may be omitted (then `Unit`).
-fn extract_closure(func : @syntax.Func, loc : @basic.Location) -> SubExpr raise FrontendError {
+fn extract_closure(
+  func : @syntax.Func,
+  loc : @basic.Location,
+) -> SubExpr raise FrontendError {
   match func.is_async {
-    Some(async_loc) => raise error_at(async_loc, "async function literals are not supported in the subset")
+    Some(async_loc) =>
+      raise error_at(
+        async_loc, "async function literals are not supported in the subset",
+      )
     None => ()
   }
   match func.nocancel_ {
-    Some(cancel_loc) => raise error_at(cancel_loc, "nocancel function literals are not supported in the subset")
+    Some(cancel_loc) =>
+      raise error_at(
+        cancel_loc, "nocancel function literals are not supported in the subset",
+      )
     None => ()
   }
   match func.error_type {
     NoErrorType => ()
-    ErrorType(..) => raise error_at(loc, "error types are not supported in the subset")
-    DefaultErrorType(loc~) => raise error_at(loc, "error types are not supported in the subset")
-    Noraise(loc~) => raise error_at(loc, "noraise is not supported in the subset")
-    MaybeError(..) => raise error_at(loc, "error types are not supported in the subset")
+    ErrorType(..) =>
+      raise error_at(loc, "error types are not supported in the subset")
+    DefaultErrorType(loc~) =>
+      raise error_at(loc, "error types are not supported in the subset")
+    Noraise(loc~) =>
+      raise error_at(loc, "noraise is not supported in the subset")
+    MaybeError(..) =>
+      raise error_at(loc, "error types are not supported in the subset")
   }
   // Handler clause closures generated by the `handle` prepass carry
   // unannotated parameters (`fn(msg, __cont_idx, __cont_val)`); their
@@ -1236,11 +1520,10 @@ fn extract_closure(func : @syntax.Func, loc : @basic.Location) -> SubExpr raise 
   let mut is_clause = false
   for param in func.parameters.to_array() {
     match param {
-      @syntax.Positional(binder~, ..) => {
+      @syntax.Positional(binder~, ..) =>
         if binder.name == "__cont_idx" {
           is_clause = true
         }
-      }
       _ => ()
     }
   }
@@ -1264,32 +1547,64 @@ fn extract_closure(func : @syntax.Func, loc : @basic.Location) -> SubExpr raise 
 }
 
 ///|
-fn extract_fun(fun_decl : @syntax.FunDecl, decl_body : @syntax.DeclBody, loc : @basic.Location) -> SubFunc raise FrontendError {
+fn extract_fun(
+  fun_decl : @syntax.FunDecl,
+  decl_body : @syntax.DeclBody,
+  loc : @basic.Location,
+) -> SubFunc raise FrontendError {
   match fun_decl.type_name {
-    Some(_) => raise error_at(fun_decl.loc, "methods/impl blocks are not supported in the subset")
+    Some(_) =>
+      raise error_at(
+        fun_decl.loc,
+        "methods/impl blocks are not supported in the subset",
+      )
     None => ()
   }
   match fun_decl.is_async {
-    Some(async_loc) => raise error_at(async_loc, "async functions are not supported in the subset")
+    Some(async_loc) =>
+      raise error_at(
+        async_loc, "async functions are not supported in the subset",
+      )
     None => ()
   }
   match fun_decl.nocancel_ {
-    Some(cancel_loc) => raise error_at(cancel_loc, "nocancel functions are not supported in the subset")
+    Some(cancel_loc) =>
+      raise error_at(
+        cancel_loc, "nocancel functions are not supported in the subset",
+      )
     None => ()
   }
-  let (type_params, constraints) = extract_quantifiers(fun_decl.quantifiers, fun_decl.loc)
+  let (type_params, constraints) = extract_quantifiers(
+    fun_decl.quantifiers,
+    fun_decl.loc,
+  )
   if fun_decl.attrs.length() != 0 {
     raise error_at(fun_decl.loc, "attributes are not supported in the subset")
   }
   match fun_decl.error_type {
     NoErrorType => ()
-    ErrorType(..) => raise error_at(fun_decl.loc, "error types are not supported in the subset")
-    DefaultErrorType(loc~) => raise error_at(loc, "error types are not supported in the subset")
-    Noraise(loc~) => raise error_at(loc, "noraise is not supported in the subset")
-    MaybeError(..) => raise error_at(fun_decl.loc, "error types are not supported in the subset")
+    ErrorType(..) =>
+      raise error_at(
+        fun_decl.loc,
+        "error types are not supported in the subset",
+      )
+    DefaultErrorType(loc~) =>
+      raise error_at(loc, "error types are not supported in the subset")
+    Noraise(loc~) =>
+      raise error_at(loc, "noraise is not supported in the subset")
+    MaybeError(..) =>
+      raise error_at(
+        fun_decl.loc,
+        "error types are not supported in the subset",
+      )
   }
   let params = match fun_decl.decl_params {
-    Some(parameter_list) => extract_params(parameter_list, type_params, "function '\{fun_decl.name.name}'")
+    Some(parameter_list) =>
+      extract_params(
+        parameter_list,
+        type_params,
+        "function '\{fun_decl.name.name}'",
+      )
     None => []
   }
   let ret = match fun_decl.return_type {
@@ -1298,107 +1613,200 @@ fn extract_fun(fun_decl : @syntax.FunDecl, decl_body : @syntax.DeclBody, loc : @
   }
   let body = match decl_body {
     DeclBody(expr~) => extract_expr(expr)
-    DeclStubs(_) => raise error_at(loc, "external/embedded function stubs are not supported in the subset")
-    DeclNone => raise error_at(loc, "function declarations without a body are not supported in the subset")
+    DeclStubs(_) =>
+      raise error_at(
+        loc, "external/embedded function stubs are not supported in the subset",
+      )
+    DeclNone =>
+      raise error_at(
+        loc, "function declarations without a body are not supported in the subset",
+      )
   }
-  { name: fun_decl.name.name, type_params, constraints, params, ret, body }
+  { name: fun_decl.name.name, type_params, constraints, params, ret, body, }
 }
 
 ///|
 /// Extract a `struct T { field: Type; ... }` declaration. Only the
 /// named-record form with explicit field types is supported; `fn new`
-/// constructors, tuple structs, type parameters and `pub` visibility
-/// are rejected. Field types may be named struct/enum types
-/// (`TyNamed`); they are resolved at typecheck time.
-fn extract_struct_decl(decl : @syntax.TypeDecl) -> SubStruct raise FrontendError {
-  if decl.params.length() != 0 {
-    raise error_at(decl.loc, "generic struct '\{decl.tycon}' is not supported in the subset")
+/// constructors, tuple structs and `pub` visibility are rejected.
+/// Generic structs `struct T [A, ...] { ... }` are accepted (the
+/// parser's `TypeDecl.params` are name-only binders); field types
+/// may mention the declared type parameters as `TyVar`s and are
+/// monomorphized at typecheck time. Field types may also be named
+/// struct/enum types (`TyNamed`/`TyNamedArgs`); they are resolved at
+/// typecheck time.
+fn extract_struct_decl(
+  decl : @syntax.TypeDecl,
+) -> SubStruct raise FrontendError {
+  let type_params : Array[String] = []
+  for binder in decl.params.to_array() {
+    let binder_name = match binder.name {
+      Some(name) => name
+      None =>
+        raise error_at(
+          binder.loc,
+          "unnamed type parameter in struct '\{decl.tycon}'",
+        )
+    }
+    if type_params.contains(binder_name) {
+      raise error_at(
+        binder.loc,
+        "duplicate type parameter '\{binder_name}' in struct '\{decl.tycon}'",
+      )
+    }
+    type_params.push(binder_name)
   }
   if decl.is_declare {
-    raise error_at(decl.loc, "declared struct '\{decl.tycon}' has no body in the subset")
+    raise error_at(
+      decl.loc,
+      "declared struct '\{decl.tycon}' has no body in the subset",
+    )
   }
   if decl.attrs.length() != 0 || decl.deriving.length() != 0 {
-    raise error_at(decl.loc, "attributes/deriving on struct '\{decl.tycon}' are not supported in the subset")
+    raise error_at(
+      decl.loc,
+      "attributes/deriving on struct '\{decl.tycon}' are not supported in the subset",
+    )
   }
   match decl.components {
     Record(fields~, constr_decl~) => {
       match constr_decl {
-        Some(_) => raise error_at(decl.loc, "struct '\{decl.tycon}' with a 'fn new' constructor is not supported in the subset; use 'Type::{ field: value, ... }' literals")
+        Some(_) =>
+          raise error_at(
+            decl.loc,
+            "struct '\{decl.tycon}' with a 'fn new' constructor is not supported in the subset; use 'Type::{ field: value, ... }' literals",
+          )
         None => ()
       }
       let extracted : Array[SubStructField] = []
       for field in fields.to_array() {
-        let ty = extract_type(field.ty, [])
-        extracted.push({ name: field.name.label, ty, mut_: field.mut_ })
+        let ty = extract_type(field.ty, type_params)
+        extracted.push({ name: field.name.label, ty, mut_: field.mut_, })
       }
-      { name: decl.tycon, fields: extracted }
+      { name: decl.tycon, type_params, fields: extracted, }
     }
-    _ => raise error_at(decl.loc, "only named record structs are supported in the subset, got '\{decl.tycon}'")
+    _ =>
+      raise error_at(
+        decl.loc,
+        "only named record structs are supported in the subset, got '\{decl.tycon}'",
+      )
   }
 }
 
+///|
 /// Extract an `enum T { Variant(args); ... }` declaration. Variants
 /// take positional parameters only (no labelled parameters).
+/// Generic enums `enum T [A, ...] { ... }` are accepted (the
+/// parser's `TypeDecl.params` are name-only binders); variant
+/// argument types may mention the declared type parameters as
+/// `TyVar`s and are monomorphized at typecheck time.
 fn extract_enum_decl(decl : @syntax.TypeDecl) -> SubEnum raise FrontendError {
-  if decl.params.length() != 0 {
-    raise error_at(decl.loc, "generic enum '\{decl.tycon}' is not supported in the subset")
+  let type_params : Array[String] = []
+  for binder in decl.params.to_array() {
+    let binder_name = match binder.name {
+      Some(name) => name
+      None =>
+        raise error_at(
+          binder.loc,
+          "unnamed type parameter in enum '\{decl.tycon}'",
+        )
+    }
+    if type_params.contains(binder_name) {
+      raise error_at(
+        binder.loc,
+        "duplicate type parameter '\{binder_name}' in enum '\{decl.tycon}'",
+      )
+    }
+    type_params.push(binder_name)
   }
   if decl.is_declare {
-    raise error_at(decl.loc, "declared enum '\{decl.tycon}' has no body in the subset")
+    raise error_at(
+      decl.loc,
+      "declared enum '\{decl.tycon}' has no body in the subset",
+    )
   }
   if decl.attrs.length() != 0 || decl.deriving.length() != 0 {
-    raise error_at(decl.loc, "attributes/deriving on enum '\{decl.tycon}' are not supported in the subset")
+    raise error_at(
+      decl.loc,
+      "attributes/deriving on enum '\{decl.tycon}' are not supported in the subset",
+    )
   }
   match decl.components {
     Variant(constrs) => {
       let variants : Array[SubVariant] = []
       for constr in constrs.to_array() {
         match constr.tag {
-          Some((_, tag_loc)) => raise error_at(tag_loc, "explicit variant tags are not supported in the subset")
+          Some((_, tag_loc)) =>
+            raise error_at(
+              tag_loc, "explicit variant tags are not supported in the subset",
+            )
           None => ()
         }
         let args : Array[Ty] = []
         match constr.args {
           None => ()
-          Some(arg_list) => {
+          Some(arg_list) =>
             for arg in arg_list.to_array() {
               match arg.label {
-                Some(label) => raise error_at(label.loc, "labelled enum variant parameter '\{label.name}' is not supported in the subset")
+                Some(label) =>
+                  raise error_at(
+                    label.loc,
+                    "labelled enum variant parameter '\{label.name}' is not supported in the subset",
+                  )
                 None => ()
               }
-              args.push(extract_type(arg.ty, []))
+              args.push(extract_type(arg.ty, type_params))
             }
-          }
         }
-        variants.push({ name: constr.name.name, args })
+        variants.push({ name: constr.name.name, args, })
       }
-      { name: decl.tycon, variants }
+      { name: decl.tycon, type_params, variants, }
     }
-    _ => raise error_at(decl.loc, "only 'enum T { ... }' variant declarations are supported in the subset, got '\{decl.tycon}'")
+    _ =>
+      raise error_at(
+        decl.loc,
+        "only 'enum T { ... }' variant declarations are supported in the subset, got '\{decl.tycon}'",
+      )
   }
 }
 
+///|
 /// Extract a `trait T { method(self : Self, ...) -> R; ... }`
 /// declaration. Methods must take `self : Self` as the first parameter
 /// and must not be generic or async.
 fn extract_trait_decl(decl : @syntax.TraitDecl) -> SubTrait raise FrontendError {
   if decl.is_declare {
-    raise error_at(decl.loc, "declared trait '\{decl.name.name}' has no body in the subset")
+    raise error_at(
+      decl.loc,
+      "declared trait '\{decl.name.name}' has no body in the subset",
+    )
   }
   if decl.supers.length() != 0 {
-    raise error_at(decl.loc, "trait super-traits are not supported in the subset")
+    raise error_at(
+      decl.loc,
+      "trait super-traits are not supported in the subset",
+    )
   }
   if decl.attrs.length() != 0 {
-    raise error_at(decl.loc, "attributes on trait '\{decl.name.name}' are not supported in the subset")
+    raise error_at(
+      decl.loc,
+      "attributes on trait '\{decl.name.name}' are not supported in the subset",
+    )
   }
   let methods : Array[SubTraitMethod] = []
   for method in decl.methods.to_array() {
     match method.is_async {
-      Some(loc) => raise error_at(loc, "async trait methods are not supported in the subset")
+      Some(loc) =>
+        raise error_at(
+          loc, "async trait methods are not supported in the subset",
+        )
       None => ()
     }
     match method.nocancel_ {
-      Some(loc) => raise error_at(loc, "nocancel trait methods are not supported in the subset")
+      Some(loc) =>
+        raise error_at(
+          loc, "nocancel trait methods are not supported in the subset",
+        )
       None => ()
     }
     let (method_type_params, method_constraints) = extract_quantifiers(
@@ -1407,16 +1815,31 @@ fn extract_trait_decl(decl : @syntax.TraitDecl) -> SubTrait raise FrontendError 
     )
     match method.error_type {
       NoErrorType => ()
-      _ => raise error_at(method.loc, "error types on trait methods are not supported in the subset")
+      _ =>
+        raise error_at(
+          method.loc,
+          "error types on trait methods are not supported in the subset",
+        )
     }
-    let params = extract_params(method.params, method_type_params, "trait method '\{method.name.name}'")
+    let params = extract_params(
+      method.params,
+      method_type_params,
+      "trait method '\{method.name.name}'",
+    )
     if params.length() == 0 {
-      raise error_at(method.loc, "trait method '\{method.name.name}' must take 'self' as its first parameter")
+      raise error_at(
+        method.loc,
+        "trait method '\{method.name.name}' must take 'self' as its first parameter",
+      )
     }
     let (first_name, first_ty) = params[0]
     match first_ty {
       TyNamed(name) if name == "Self" => ()
-      _ => raise error_at(method.loc, "first parameter of trait method '\{method.name.name}' must be 'self : Self', got '\{first_name}'")
+      _ =>
+        raise error_at(
+          method.loc,
+          "first parameter of trait method '\{method.name.name}' must be 'self : Self', got '\{first_name}'",
+        )
     }
     let rest : Array[(String, Ty)] = []
     let mut i = 1
@@ -1436,9 +1859,10 @@ fn extract_trait_decl(decl : @syntax.TraitDecl) -> SubTrait raise FrontendError 
       ret,
     })
   }
-  { name: decl.name.name, methods }
+  { name: decl.name.name, methods, }
 }
 
+///|
 /// Extract `impl Trait for SelfType with method(self, ...) { body }`.
 /// The `self` parameter must be the first one; its annotation, if
 /// present, must name the impl's `SelfType`. The impl type must be a
@@ -1459,39 +1883,54 @@ fn extract_impl(
     raise error_at(loc, "generic impls are not supported in the subset")
   }
   let (method_type_params, method_constraints) = extract_quantifiers(
-    method_quantifiers,
-    loc,
+    method_quantifiers, loc,
   )
   let trait_name = match trait_.name {
     Ident(name~) => name
-    Dot(pkg~, id~) => raise error_at(trait_.loc, "qualified trait '\{pkg}::\{id}' is not supported in the subset")
+    Dot(pkg~, id~) =>
+      raise error_at(
+        trait_.loc,
+        "qualified trait '\{pkg}::\{id}' is not supported in the subset",
+      )
   }
   let self_ty = match self_ty {
-    Some(ty) => {
+    Some(ty) =>
       match extract_type(ty, []) {
         TyNamed(name) => TyNamed(name)
-        other => raise error_at(loc, "impl type must be a named struct/enum type in the subset, got \{ty_name(other)}")
+        other =>
+          raise error_at(
+            loc,
+            "impl type must be a named struct/enum type in the subset, got \{ty_name(other)}",
+          )
       }
-    }
-    None => raise error_at(loc, "impl without a 'for' type is not supported in the subset")
+    None =>
+      raise error_at(
+        loc, "impl without a 'for' type is not supported in the subset",
+      )
   }
   // The first parameter is `self`; it may be unannotated (the parser
   // reports no type) or annotated with the impl type. The remaining
   // parameters go through the usual annotated extraction.
   let param_list = params.to_array()
   if param_list.length() == 0 {
-    raise error_at(loc, "impl method '\{method_name.name}' must take 'self' as its first parameter")
+    raise error_at(
+      loc,
+      "impl method '\{method_name.name}' must take 'self' as its first parameter",
+    )
   }
   match param_list[0] {
     @syntax.Positional(binder~, ty~) => {
       if binder.name == "_" {
-        raise error_at(binder.loc, "impl method '\{method_name.name}' must name its 'self' parameter")
+        raise error_at(
+          binder.loc,
+          "impl method '\{method_name.name}' must name its 'self' parameter",
+        )
       }
       match ty {
         None => ()
-        Some(ty) => {
+        Some(ty) =>
           match extract_type(ty, []) {
-            TyNamed(name) => {
+            TyNamed(name) =>
               match self_ty {
                 TyNamed(self_name) if self_name == name => ()
                 _ =>
@@ -1500,14 +1939,12 @@ fn extract_impl(
                     "impl method '\{method_name.name}' self annotation must name the impl type, got '\{name}'",
                   )
               }
-            }
             _ =>
               raise error_at(
                 binder.loc,
                 "impl method '\{method_name.name}' self annotation must name the impl type",
               )
           }
-        }
       }
     }
     _ =>
@@ -1523,7 +1960,11 @@ fn extract_impl(
     i = i + 1
   }
   let rest_params = @list.List::from_array(rest_list)
-  let rest = extract_params(rest_params, method_type_params, "impl method '\{method_name.name}'")
+  let rest = extract_params(
+    rest_params,
+    method_type_params,
+    "impl method '\{method_name.name}'",
+  )
   let ret = match ret_ty {
     Some(ty) => extract_type(ty, method_type_params)
     None => TyUnit
@@ -1538,8 +1979,15 @@ fn extract_impl(
   }
   let body_expr = match body {
     DeclBody(expr~) => extract_expr(expr)
-    DeclStubs(_) => raise error_at(loc, "external/embedded impl method stubs are not supported in the subset")
-    DeclNone => raise error_at(loc, "impl method '\{method_name.name}' without a body is not supported in the subset")
+    DeclStubs(_) =>
+      raise error_at(
+        loc, "external/embedded impl method stubs are not supported in the subset",
+      )
+    DeclNone =>
+      raise error_at(
+        loc,
+        "impl method '\{method_name.name}' without a body is not supported in the subset",
+      )
   }
   {
     trait_name,
@@ -1553,6 +2001,7 @@ fn extract_impl(
   }
 }
 
+///|
 fn extract_program(source : String) -> SubProgram raise FrontendError {
   let (effects, rewritten) = parse_effect_declarations(source)
   let impls = parse_impls(rewritten)
@@ -1573,16 +2022,26 @@ fn extract_program(source : String) -> SubProgram raise FrontendError {
         }
         funcs.push(extract_fun(fun_decl, decl_body, loc))
       }
-      TopExpr(loc~, ..) => raise error_at(loc, "top-level expressions are not supported in the subset")
-      TopTest(loc~, ..) => raise error_at(loc, "top-level tests are not supported in the subset")
-      TopLetDef(loc~, ..) => raise error_at(loc, "top-level let bindings are not supported in the subset")
-      TopTypeDef(decl) => {
+      TopExpr(loc~, ..) =>
+        raise error_at(
+          loc, "top-level expressions are not supported in the subset",
+        )
+      TopTest(loc~, ..) =>
+        raise error_at(loc, "top-level tests are not supported in the subset")
+      TopLetDef(loc~, ..) =>
+        raise error_at(
+          loc, "top-level let bindings are not supported in the subset",
+        )
+      TopTypeDef(decl) =>
         match decl.components {
           Record(..) => structs.push(extract_struct_decl(decl))
           Variant(_) => enums.push(extract_enum_decl(decl))
-          _ => raise error_at(decl.loc, "only 'struct' and 'enum' type declarations are supported in the subset, got '\{decl.tycon}'")
+          _ =>
+            raise error_at(
+              decl.loc,
+              "only 'struct' and 'enum' type declarations are supported in the subset, got '\{decl.tycon}'",
+            )
         }
-      }
       TopTrait(decl) => traits.push(extract_trait_decl(decl))
       TopImpl(
         self_ty~,
@@ -1594,8 +2053,8 @@ fn extract_program(source : String) -> SubProgram raise FrontendError {
         ret_ty~,
         body~,
         loc~,
-        ..,
-      ) => {
+        ..
+      ) =>
         impl_decls.push(
           extract_impl(
             self_ty~,
@@ -1609,23 +2068,32 @@ fn extract_program(source : String) -> SubProgram raise FrontendError {
             loc~,
           ),
         )
-      }
-      TopImport(loc~, ..) => raise error_at(loc, "imports are not supported in the subset")
-      TopUsing(loc~, ..) => raise error_at(loc, "using declarations are not supported in the subset")
-      _ => raise FrontendError("unsupported top-level declaration in the subset")
+      TopImport(loc~, ..) =>
+        raise error_at(loc, "imports are not supported in the subset")
+      TopUsing(loc~, ..) =>
+        raise error_at(
+          loc, "using declarations are not supported in the subset",
+        )
+      _ =>
+        raise FrontendError("unsupported top-level declaration in the subset")
     }
   }
-  { funcs, effects, structs, enums, traits, impls: impl_decls }
+  { funcs, effects, structs, enums, traits, impls: impl_decls, }
 }
 
 ///|
 /// Extract `raise Effect.op(args)`: the parser gives `Raise(DotApply(
 /// Constr(Effect), op, args))`. A bare `raise expr` is rejected.
-fn extract_raise(err_value : @syntax.Expr, loc : @basic.Location) -> SubExpr raise FrontendError {
+fn extract_raise(
+  err_value : @syntax.Expr,
+  loc : @basic.Location,
+) -> SubExpr raise FrontendError {
   match err_value {
     DotApply(self~, method_name~, args~, return_self~, ..) => {
       if return_self {
-        raise error_at(loc, "return-self effect calls are not supported in the subset")
+        raise error_at(
+          loc, "return-self effect calls are not supported in the subset",
+        )
       }
       match self {
         Constr(constr~) => {
@@ -1633,22 +2101,23 @@ fn extract_raise(err_value : @syntax.Expr, loc : @basic.Location) -> SubExpr rai
           for arg in args.to_array() {
             match arg.kind {
               Positional => arguments.push(extract_expr(arg.value))
-              _ => raise error_at(loc, "labelled/optional arguments are not supported in the subset")
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
             }
           }
           SRaise(constr.name.name, method_name.name, arguments)
         }
         _ =>
           raise error_at(
-            loc,
-            "'raise' requires an effect operation call, e.g. 'raise Console.println(\"hi\")'",
+            loc, "'raise' requires an effect operation call, e.g. 'raise Console.println(\"hi\")'",
           )
       }
     }
     _ =>
       raise error_at(
-        loc,
-        "'raise' requires an effect operation call, e.g. 'raise Console.println(\"hi\")'",
+        loc, "'raise' requires an effect operation call, e.g. 'raise Console.println(\"hi\")'",
       )
   }
 }
@@ -1659,7 +2128,10 @@ fn extract_raise(err_value : @syntax.Expr, loc : @basic.Location) -> SubExpr rai
 /// placeholder encoded as a `SClosure` whose first parameter is named
 /// `__op_<op>`. The `__mb_handle` extractor reads the op name back from
 /// that marker parameter.
-fn extract_mb_clause(arguments : Array[SubExpr], loc : @basic.Location) -> SubExpr raise FrontendError {
+fn extract_mb_clause(
+  arguments : Array[SubExpr],
+  loc : @basic.Location,
+) -> SubExpr raise FrontendError {
   if arguments.length() != 2 {
     raise error_at(loc, "internal error: '__mb_clause' expects (op, closure)")
   }
@@ -1671,16 +2143,24 @@ fn extract_mb_clause(arguments : Array[SubExpr], loc : @basic.Location) -> SubEx
       }
       name
     }
-    _ => raise error_at(loc, "internal error: '__mb_clause' op was not a string literal")
+    _ =>
+      raise error_at(
+        loc, "internal error: '__mb_clause' op was not a string literal",
+      )
   }
   match arguments[1] {
     SClosure(params, ret_opt, body) => {
       match ret_opt {
-        Some(_) => raise error_at(loc, "handler clause functions must not annotate a return type")
+        Some(_) =>
+          raise error_at(
+            loc, "handler clause functions must not annotate a return type",
+          )
         None => ()
       }
       if params.length() < 2 {
-        raise error_at(loc, "handler clause functions take (binders..., __cont_idx, __cont_val)")
+        raise error_at(
+          loc, "handler clause functions take (binders..., __cont_idx, __cont_val)",
+        )
       }
       let marked = params.copy()
       marked[0] = ("__op_" + op_name, marked[0].1)
@@ -1695,9 +2175,14 @@ fn extract_mb_clause(arguments : Array[SubExpr], loc : @basic.Location) -> SubEx
 /// the `handle` prepass. Clause `i` is a closure literal whose first
 /// parameter was renamed to `__op_<op>` by `extract_mb_clause`; the last
 /// two parameters are the continuation index/value.
-fn extract_handle_call(arguments : Array[SubExpr], loc : @basic.Location) -> SubExpr raise FrontendError {
+fn extract_handle_call(
+  arguments : Array[SubExpr],
+  loc : @basic.Location,
+) -> SubExpr raise FrontendError {
   if arguments.length() < 3 {
-    raise error_at(loc, "'handle' requires an effect name, a body and at least one handler clause")
+    raise error_at(
+      loc, "'handle' requires an effect name, a body and at least one handler clause",
+    )
   }
   let effect_name = match arguments[0] {
     SStringLit(units) => {
@@ -1707,7 +2192,10 @@ fn extract_handle_call(arguments : Array[SubExpr], loc : @basic.Location) -> Sub
       }
       name
     }
-    _ => raise error_at(loc, "internal error: '__mb_handle' effect name was not a string literal")
+    _ =>
+      raise error_at(
+        loc, "internal error: '__mb_handle' effect name was not a string literal",
+      )
   }
   let body = arguments[1]
   let clauses : Array[SubHandlerClause] = []
@@ -1721,11 +2209,16 @@ fn extract_handle_call(arguments : Array[SubExpr], loc : @basic.Location) -> Sub
     match clause_fn {
       SClosure(params, ret_opt, clause_body) => {
         match ret_opt {
-          Some(_) => raise error_at(loc, "handler clause functions must not annotate a return type")
+          Some(_) =>
+            raise error_at(
+              loc, "handler clause functions must not annotate a return type",
+            )
           None => ()
         }
         if params.length() < 2 {
-          raise error_at(loc, "handler clause functions take (binders..., __cont_idx, __cont_val)")
+          raise error_at(
+            loc, "handler clause functions take (binders..., __cont_idx, __cont_val)",
+          )
         }
         let (first_name, _) = params[0]
         if !first_name.starts_with("__op_") {
@@ -1739,7 +2232,7 @@ fn extract_handle_call(arguments : Array[SubExpr], loc : @basic.Location) -> Sub
           binders.push(binder_name)
           index = index + 1
         }
-        clauses.push({ op, binders, body: clause_body })
+        clauses.push({ op, binders, body: clause_body, })
       }
       _ => raise error_at(loc, "handler clauses must be closure literals")
     }

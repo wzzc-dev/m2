@@ -126,20 +126,52 @@
     load 当前值），正常结束逆序 drop，`return`/`break`/`continue`
     经 `unwind_scopes` 释放被退出的作用域。`for x in` 元素每轮迭代
     拥有一份引用，迭代结束（或 break/continue unwind）decref。
-  - 闭包：不可变引用捕获存入环境对象时 incref，闭包返回时 decref
-    环境自有引用（`return` 提前退出时跳过，泄漏一个计数，无 UB）。
+  - 闭包：不可变引用捕获存入环境对象时 incref，环境对象拥有该
+    引用（闭包体不 decref）；环境对象本身是有头 kind-3 RC 对象
+    （`mb_closure_make_raw`），`ResFn` 与普通堆对象一样参与
+    incref/decref，归零时走 `mb_drop_closure_env` 释放捕获并
+    释放 shell。闭包调用后 callee 的新鲜引用在调用返回后
+    释放（`call_closure_value`）；`map`/`filter` 的回调引用
+    在循环 merge 块释放一次。
   - 丢弃的表达式（`TESeq`/`TELetDiscard`）decref 其新鲜值。
+- **循环回收（trial deletion，已实现）**：`mb_decref`/`mb_decref_shell`
+  把 cycle-capable 对象（`REF_ARRAY`、kind-3 闭包环境，或
+  `meta != 0` 的 REGULAR struct/enum）的计数减到仍 > 0 时登记为
+  possible root（rc bit 4 in-root 标志 + 缓冲列表）；`mb_incref`
+  清除 in-root 标志。
+  `mb_collect_cycles()` 在分配安全点（缓冲超过 64 个 chunk 时由
+  `mb_alloc_with_kind` 轮询）与 `mb_flush_cycles()`（驱动在
+  live-count 检查前调用）时运行：候选集 = 仍带 in-root 的
+  possible root 向子指针闭包扩展（从未被 decref 的 enum 成员
+  也会被拉入）；用地址哈希表计数每个候选的内部边；`count ==
+  internal` 的候选无外部引用，一次 force-drop（直接递减子
+  指针、非候选子归零时走 `mb_drop_object`），其余候选原样
+  保留。struct/enum 的子指针布局由前端生成的
+  `mb_register_layouts()` 注册（`meta = (layout_id << 8) | tag`，
+  偏移按 `DataLayout` 计算）；闭包环境以 `meta = layout_id` 注册，
+  归零时经 `mb_register_layout_drop` 附带的 `mb_drop_closure_env`
+  释放捕获（见 2.6）。运行时不改写 rc 的 cycle-status
+  位、不改子槽（与上游在位递减不同，用计数判据等价替代）。
+  候选集哈希表初始容量 1024，按 70% 负载因子翻倍扩容
+  （上限仅受内存约束），不再因候选集超限 `abort`——代价是每次
+  扩容一次堆分配、收集时间随候选集线性增长。
+  限制：单线程（`runtime.c` 的全局状态无锁，见 2.6 注记）；
+  布局注册须在首个生成函数前调用；`VAL_ARRAY`（Int/Bool/String）
+  不参与扫描（无子指针）。
+  验收：`cycle_self`/`cycle_two`/`cycle_chain`/`cycle_array_ring`
+  四个环用例 + `mb_live_count()=0`（双架构）。
 - **限制与 TODO**：
-  - 纯引用环（例如自引用数组——当前子集无引用类型，尚无构造方式）
-    在树形 RC 下泄漏；上游的 trial deletion 循环回收（decref 到 1
-    登记 possible root、分配时轮询 `moonbit_collect_cycles()`、
-    `moonbit_flush_cycles()`）**未实现**，后续里程碑再引入（需要
-    bits 2..4 的 cycle-status/in-root 记账与根扫描）。
-  - `handle` 体内 `return`/`break`/`continue` 提前退出不恢复处理器
-    栈；闭包 `return` 提前退出时捕获 decref 被跳过——均是泄漏而非
-    use-after-free，记为已知限制（见 README 4.5）。
-  - `mb_alloc_raw` 裸内存（闭包环境对象、handler 帧）无头不计入
-    RC，仍泄漏至进程结束。
+  - `handle` 体内 `return`/`break`/`continue` 提前退出经
+    `unwind_handles` 恢复处理器栈并释放帧（与 `unwind_scopes` 同
+    模式；`LoopTarget.handle_depth` 记录循环入口深度），正常完成
+    路径与提前退出共享 `restore_handle`。恢复直接用压帧块定义的
+    SSA 栈头/帧指针值（支配所有退出块）；#345 的 alloca 槽规避已
+    移除，跨块存活由 MoonMIR 的 PostRA caller-saved 保存/恢复兜底
+    （见 README “已知限制与偏差” 第 1.3 节的 MoonMIR 干涉图缺口
+    说明）。
+  - `mb_alloc_raw` 裸内存仅剩 handler 帧（`mb_free_raw` 在正常
+    `handle` 完成路径释放）；闭包环境已改为有头 kind-3 对象，
+    不再泄漏。
 - **越界**：运行时不做边界检查（与 MiniMoonbit 的 `array_int_get`
   一致）；越界是未定义行为，验收用例不覆盖。后续可加 `panic` 检查。
 
@@ -185,8 +217,9 @@
   `phi_type`、`return_type_for_ty`、`param_type_for_ty`、
   `alloca_type` 增加 `ptr` 分支（`Array[T]`/`String` 都是 `ptr`）。
 - `extract_type`：`Name("Array", [elem])` → `TyArray(elem)`，`elem`
-  接受 `Int`/`Bool`/`String`/`Array[...]`/`TyVar(_)`（函数类型元素
-  拒绝）；`Name("String", [])` → `TyString`；其他新类型拒绝。
+  接受 `Int`/`Bool`/`String`/`Array[...]`/`TyVar(_)`/`TyFn`（函数
+  类型元素作 kind-3 闭包环境存入 `REF_ARRAY`）；`Name("String", [])`
+  → `TyString`；其他新类型拒绝。
 - `extract_expr`：
   - `Constant(String)` → `SStringLit(decoded)`；
   - `Array(exprs, is_iter=false)` → `SArrayLit(elements)`；
@@ -235,36 +268,65 @@
 
 ### 2.5 不在本期范围
 
-- `Array[T]` 的函数类型元素（`Array[(Int) -> Int]` 等）、`pop` 等
-  可变方法（`push`/`append` 已在 2.7 落地）、`for x in xs` 的
-  `String` 迭代、`match` 上的数组/字符串模式、切片 `xs[a:b]`、
+- `pop` 等可变方法（`push`/`append` 已在 2.7 落地）、`for x in xs`
+  的 `String` 迭代、`match` 上的数组/字符串模式、切片 `xs[a:b]`、
   字符串索引/比较、转义以外的字符串操作。
-- 循环回收（trial deletion，见 2.2 TODO）；树形引用计数已实现。
+- 循环回收（trial deletion，见 2.2）；树形引用计数已实现。
 - 顶层 `let`/`const`、import、struct/enum/tuple。
 
 ### 2.6 泛型 `Array[T]` 与闭包环境对象（泛型/闭包里程碑）
 
 - **元素类型**：`Array[T]` 的 `T` 可为 `Int`/`Bool`（值元素，
   `VAL_ARRAY`）、`String`/`Array[...]`（引用元素，`REF_ARRAY`，
-  任意嵌套深度）以及泛型函数的 `TyVar`（单态化后落回上述类型）。
-  函数类型元素（`Array[(Int) -> Int]`）仍拒绝——闭包值是无头
-  `mb_alloc_raw` 块，不在 RC 体系内。引用元素已与 2.2 的
+  任意嵌套深度）、函数类型（`REF_ARRAY`，元素是 headed kind-3
+  闭包环境对象，`mb_decref` 归零经 `mb_drop_closure_env` 释放，
+  无需专用数组 drop helper）以及泛型函数的 `TyVar`（单态化后落回
+  上述类型）。引用元素已与 2.2 的
   incref/decref/drop 插入点一并实现（`mb_ref_array_make_raw`、
-  元素转移/替换、作用域 drop）。
+  元素转移/替换、作用域 drop）。struct 字段与 enum variant 参数
+  的函数类型走同一表示：字段/参数是 `ptr`（kind-3 闭包环境），
+  `mb_drop_<Name>` 按 `rc >> 5 == 1` 守卫逐字段 `drop_value`
+  （`ResFn` 经 `mb_drop_closure_env`），字段读 incref、字段写
+  drop 旧值；`match` 绑定函数参数时按计数绑定 incref 入作用域
+  drop。`let mut` 注解参与推断：注解先解析，空数组字面量从注解
+  取元素类型，非空初值时注解严格校验。
 - **泛型单态化**：泛型函数 `fn [T] ...` 不生成代码；调用点按参数
   模式统一（`unify_ty`）推断类型实参，实例以 `name__T1_T2` 命名，
   工作列表不动点求解（实例体内再调泛型函数也会登记新实例）。
   `Array[T]` 元素读写按实例化的元素类型（`i32`/`i1`）选择 GEP/load/store
   形式。
-- **闭包环境对象**：不复用 `moonbit_object` 头。`mb_alloc_raw(size)`
-  返回无头裸内存，布局为 struct `{ ptr fn, 捕获字段... }`：字段 0 是
-  实现函数指针，其余按捕获首次使用顺序排列。不可变捕获存值类型
-  （`i32`/`i1`/`ptr`），`let mut` 捕获存其 alloca 的 `ptr`，闭包写
-  回同一存储。实现函数为独立符号 `<parent>__closure_<id>`，首参为
-  环境指针；调用先 `load` 字段 0 再 `createCallPtr` 间接调用。
-  不可变引用捕获（`String`/`Array[...]`）存入环境时 incref，闭包
-  返回时 decref 环境自有引用；环境块本身仍 `mb_alloc_raw` 无头，
-  泄漏至进程结束（与 2.2 的裸内存限制一致）。
+- **泛型 `struct`/`enum`**：`struct Box[T] { mut v : T }` /
+  `enum Wrapper[T] { Wrap(T); NoWrap }` 的声明经 parser 0.4.10
+  的 `TypeDecl.params` 解析（仅名称 binder，无约束）；`TypeName`
+  无类型实参位，故实例化由字面量/构造的实参值类型统一推断
+  （无参 variant 从上下文期望类型推断）。每个不同的实参组合在
+  类型检查期物化为具体声明 `Box__Int`/`Wrapper__Array__Int`（实例
+  键只用 `[A-Za-z0-9_]`，`Array[T]` 编为 `Array__T`、函数类型编为
+  `Fn_...__...`，可解码回 `Ty`），布局与 `mb_drop_<Name>` /
+  `mb_drop_array_<Name>` 按实例生成；未被实例化的泛型声明不生成
+  代码。`Option[T]` 仍未支持。
+- **闭包环境对象**：有头 kind-3 RC 对象（`mb_closure_make_raw`，
+  `meta = layout_id`），布局为 struct `{ ptr fn, 捕获字段... }`：
+  字段 0 是实现函数指针，其余按捕获首次使用顺序排列。不可变捕获
+  存值类型（`i32`/`i1`/`ptr`），`let mut` 捕获存其 alloca 的
+  `ptr`，闭包写回同一存储。实现函数为独立符号
+  `<parent>__closure_<id>`，首参为环境指针；调用先 `load` 字段 0
+  再 `createCallPtr` 间接调用。捕获签名（类型 + 可变性）去重为
+  layout id（在 struct/enum id 之后分配），注册偏移表与
+  `mb_register_layout_drop`（`mb_drop_closure_env`）到
+  `mb_register_layouts()`。不可变引用捕获存入环境时 incref，
+  环境对象拥有该引用；环境归零时 `mb_drop_closure_env` 按
+  layout 分派：`rc >> 5 == 1` 时逐字段 `drop_value` 释放计数
+  捕获，再用 `mb_decref_shell` 释放 shell（不得用 `mb_decref`——
+  kind-3 归零会回头进入同一 helper，无限递归）。`mb_decref` 归零
+  与 cycle collector 的 force-drop 均经同一 helper。`ResFn` 已
+  加入 `is_counted_ty`，变量读取/参数/调用/drop 全部按 RC 处理。
+  **单线程限制**：`runtime.c` 的全部全局状态（`mb_live_objects`、
+  possible-root 缓冲、哈希表、布局表、`mb_collecting`）以及
+  `__mb_handler_stack` 均无锁；多线程调用未定义。需要多线程时
+  须先给这些全局状态加锁并处理 `mb_incref`/`mb_decref` 的原子性。
+  验收：`discard_closures`/`discard_greeters`/`discard_nested_closures`
+  （建后即弃的闭包环境）+ `mb_live_count()=0`（双架构）。
 
 ### 2.7 core 兼容第一步：extern C 绑定与 extern 边界所有权
 

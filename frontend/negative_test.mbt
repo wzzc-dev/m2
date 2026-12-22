@@ -2,74 +2,139 @@
 test "errors: parser diagnostics and invalid literals" {
   expect_failure("fn broken(x : Int) -> Int {", "parse error at")
   expect_failure("1 + 2", "parse error at")
-  expect_failure("fn bad() -> Int { 999999999999999999999999999999 }", "invalid integer literal")
+  expect_failure(
+    "fn bad() -> Int { 999999999999999999999999999999 }", "invalid integer literal",
+  )
 }
 
 ///|
 test "errors: unsupported top-level declarations" {
-  expect_failure("test \"sample\" { 1 }", "top-level tests are not supported in the subset")
-  expect_failure("let x = 1", "top-level let bindings are not supported in the subset")
-  expect_failure("const X = 1", "top-level let bindings are not supported in the subset")
+  expect_failure(
+    "test \"sample\" { 1 }", "top-level tests are not supported in the subset",
+  )
+  expect_failure(
+    "let x = 1", "top-level let bindings are not supported in the subset",
+  )
+  expect_failure(
+    "const X = 1", "top-level let bindings are not supported in the subset",
+  )
   // struct, enum, trait and impl declarations are now supported
   // (see structs_test.mbt / enums_test.mbt / traits_test.mbt); the
   // shapes below are still rejected.
-  expect_failure("struct S(Int)", "only 'struct' and 'enum' type declarations are supported in the subset")
+  expect_failure(
+    "struct S(Int)", "only 'struct' and 'enum' type declarations are supported in the subset",
+  )
   expect_failure("enum E { A; A }", "duplicate variant name 'A'")
   expect_failure("enum E { A; A }", "duplicate variant name 'A'")
-  expect_failure("trait T { m(self : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'")
-  expect_failure("impl T with f(self) { self }", "impl without a 'for' type is not supported")
-  expect_failure("import { \"pkg\" }", "imports are not supported in the subset")
-  expect_failure("using @pkg {}", "using declarations are not supported in the subset")
+  expect_failure(
+    "trait T { m(self : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
+  )
+  expect_failure(
+    "impl T with f(self) { self }", "impl without a 'for' type is not supported",
+  )
+  expect_failure(
+    "import { \"pkg\" }", "imports are not supported in the subset",
+  )
+  expect_failure(
+    "using @pkg {}", "using declarations are not supported in the subset",
+  )
 }
 
 ///|
 test "errors: unsupported function declarations and modifiers" {
-  expect_failure("async fn f(x : Int) -> Int { x }", "async functions are not supported in the subset")
-  expect_failure("fn f(x : Int) -> Int noraise { x }", "noraise is not supported in the subset")
-  expect_failure("fn f(x : Int) -> Int nocancel { x }", "nocancel functions are not supported in the subset")
-  expect_failure("fn f() -> Int raise E { 1 }", "error types are not supported in the subset")
-  expect_failure("fn f() -> Int raise { 1 }", "error types are not supported in the subset")
-  expect_failure("fn f() -> Int raise E? { 1 }", "error types are not supported in the subset")
+  expect_failure(
+    "async fn f(x : Int) -> Int { x }", "async functions are not supported in the subset",
+  )
+  expect_failure(
+    "fn f(x : Int) -> Int noraise { x }", "noraise is not supported in the subset",
+  )
+  expect_failure(
+    "fn f(x : Int) -> Int nocancel { x }", "nocancel functions are not supported in the subset",
+  )
+  expect_failure(
+    "fn f() -> Int raise E { 1 }", "error types are not supported in the subset",
+  )
+  expect_failure(
+    "fn f() -> Int raise { 1 }", "error types are not supported in the subset",
+  )
+  expect_failure(
+    "fn f() -> Int raise E? { 1 }", "error types are not supported in the subset",
+  )
   // Generic functions and trait constraints are supported (see
   // traits_test.mbt); a constraint naming an undeclared trait is
   // rejected, as is a multi-trait constraint.
-  expect_failure("fn [T : Show] show(x : T) -> T { x }\nfn f() -> Int { show(1) }", "has a constraint on type parameter 'T' requiring unknown trait 'Show'")
-  expect_failure("fn [T : A + B] f(x : T) -> T { x }", "has more than one trait constraint")
+  expect_failure(
+    "fn [T : Show] show(x : T) -> T { x }\nfn f() -> Int { show(1) }", "has a constraint on type parameter 'T' requiring unknown trait 'Show'",
+  )
+  expect_failure(
+    "fn [T : A + B] f(x : T) -> T { x }", "has more than one trait constraint",
+  )
   let attributed =
     #|#deprecated
     #|fn f() -> Int { 1 }
   expect_failure(attributed, "attributes are not supported in the subset")
-  expect_failure("fn Foo::bar(x : Int) -> Int { x }", "methods/impl blocks are not supported in the subset")
-  expect_failure("fn f(x : Int) -> Int where { proof: true } { x }", "where clauses are not supported in the subset")
-  expect_failure("extern \"C\" fn foo(x : Int) = \"foo\"", "external/embedded function stubs are not supported in the subset")
-  expect_failure("declare fn foo(x : Int) -> Int", "function declarations without a body are not supported in the subset")
-  expect_failure("fn f(x) -> Int { 0 }", "parameter 'x' needs an explicit type annotation in the subset")
+  expect_failure(
+    "fn Foo::bar(x : Int) -> Int { x }", "methods/impl blocks are not supported in the subset",
+  )
+  expect_failure(
+    "fn f(x : Int) -> Int where { proof: true } { x }", "where clauses are not supported in the subset",
+  )
+  expect_failure(
+    "extern \"C\" fn foo(x : Int) = \"foo\"", "external/embedded function stubs are not supported in the subset",
+  )
+  expect_failure(
+    "declare fn foo(x : Int) -> Int", "function declarations without a body are not supported in the subset",
+  )
+  expect_failure(
+    "fn f(x) -> Int { 0 }", "parameter 'x' needs an explicit type annotation in the subset",
+  )
   expect_failure("fn f(_ : Int) -> Int { 1 }", "discarded parameter")
-  expect_failure("fn f(x : Int, x : Bool) -> Int { 0 }", "duplicate parameter 'x'")
-  expect_failure("fn f(x~ : Int) -> Int { x }", "labelled parameters are not supported in the subset")
-  expect_failure("fn f(opt? : Int = 0) -> Int { opt }", "optional parameters are not supported in the subset")
+  expect_failure(
+    "fn f(x : Int, x : Bool) -> Int { 0 }", "duplicate parameter 'x'",
+  )
+  expect_failure(
+    "fn f(x~ : Int) -> Int { x }", "labelled parameters are not supported in the subset",
+  )
+  expect_failure(
+    "fn f(opt? : Int = 0) -> Int { opt }", "optional parameters are not supported in the subset",
+  )
 }
 
 ///|
 test "errors: unsupported types in signatures" {
   // Array[String], Array[Array[Int]] and deeper nestings are now
   // supported with reference counting (see object-model-design.md).
-  expect_failure("fn f(x : Array[(Int) -> Int]) -> Int { 0 }", "unsupported array element type in the subset")
-  expect_failure("fn f(x : Array[Unit]) -> Int { 0 }", "unsupported array element type in the subset, got Array[Unit]")
-  expect_failure("fn f(x : Array[Int, Int]) -> Int { 0 }", "Array requires exactly one type argument in the subset")
-  expect_failure("fn f(x : (Int, Bool)) -> Int { 0 }", "tuple types are not supported in the subset")
-  expect_failure("fn f(x : Int?) -> Int { 0 }", "option types are not supported in the subset")
+  expect_failure(
+    "fn f(x : Array[Unit]) -> Int { 0 }", "unsupported array element type in the subset, got Array[Unit]",
+  )
+  expect_failure(
+    "fn f(x : Array[Int, Int]) -> Int { 0 }", "Array requires exactly one type argument in the subset",
+  )
+  expect_failure(
+    "fn f(x : (Int, Bool)) -> Int { 0 }", "tuple types are not supported in the subset",
+  )
+  expect_failure(
+    "fn f(x : Int?) -> Int { 0 }", "option types are not supported in the subset",
+  )
   // Function types are now supported (see closures_test.mbt).
-  expect_failure("fn f(x : _) -> Int { 0 }", "type Any is not supported in the subset")
-  expect_failure("fn f(x : &Foo) -> Int { 0 }", "object types are not supported in the subset")
+  expect_failure(
+    "fn f(x : _) -> Int { 0 }", "type Any is not supported in the subset",
+  )
+  expect_failure(
+    "fn f(x : &Foo) -> Int { 0 }", "object types are not supported in the subset",
+  )
 }
 
 ///|
 test "errors: unsupported expression constructs" {
   // String literals are now supported; returning one from an Int
   // function is a type error, not an extraction error.
-  expect_failure("fn f() -> Int { \"hello\" }", "body of function 'f': expected Int, found String")
-  expect_failure("fn f() -> Int { 1.5 }", "only integer, boolean and string literals are supported in the subset")
+  expect_failure(
+    "fn f() -> Int { \"hello\" }", "body of function 'f': expected Int, found String",
+  )
+  expect_failure(
+    "fn f() -> Int { 1.5 }", "only integer, boolean and string literals are supported in the subset",
+  )
   // `while`, C-style `for`, `let mut` and assignment are now supported; the
   // shapes below are the remaining unsupported variants.
   // The parser itself rejects `while ... else` in this position, so the
@@ -100,7 +165,9 @@ test "errors: unsupported expression constructs" {
     #|  for i = 0; i < 2; j = i + 1 { () }
     #|  ()
     #|}
-  expect_failure(for_wrong_step_source, "for step must update the loop variable 'i'")
+  expect_failure(
+    for_wrong_step_source, "for step must update the loop variable 'i'",
+  )
   // Function literals are now supported (see closures_test.mbt); a
   // parameter without an annotation is still rejected.
   let closure_source =
@@ -108,7 +175,9 @@ test "errors: unsupported expression constructs" {
     #|  let g = fn(x) { x }
     #|  g(1)
     #|}
-  expect_failure(closure_source, "parameter 'x' needs an explicit type annotation in the subset")
+  expect_failure(
+    closure_source, "parameter 'x' needs an explicit type annotation in the subset",
+  )
   let assign_source =
     #|fn f(x : Int) -> Int {
     #|  x = 2
@@ -124,44 +193,58 @@ test "errors: unsupported expression constructs" {
     #|}
   expect_failure(mut_shadowing, "cannot assign to immutable variable 'x'")
   expect_failure(
-    "fn f() -> Int { let mut x = 1; x += true; x }",
-    "operand of '+': expected Int, found Bool",
+    "fn f() -> Int { let mut x = 1; x += true; x }", "operand of '+': expected Int, found Bool",
   )
   expect_failure(
-    "fn f() -> Int { let mut b = true; b += 1; b }",
-    "augmented assignment '+=' is only supported for Int variables",
+    "fn f() -> Int { let mut b = true; b += 1; b }", "augmented assignment '+=' is only supported for Int variables",
   )
   expect_failure(
-    "fn f() -> Int { let mut x = 1; x = true; x }",
-    "assigned value to 'x': expected Int, found Bool",
+    "fn f() -> Int { let mut x = 1; x = true; x }", "assigned value to 'x': expected Int, found Bool",
   )
   expect_failure(
-    "fn f() -> Int { let mut x = 1; while 1 { x = 2 }; x }",
-    "operand of 'while condition': expected Bool, found Int",
+    "fn f() -> Int { let mut x = 1; while 1 { x = 2 }; x }", "operand of 'while condition': expected Bool, found Int",
   )
-  expect_failure("fn f() -> Int { (1, 2) }", "unsupported expression construct in the subset")
-  expect_failure("fn f() -> Int { [1, 2] }", "body of function 'f': expected Int, found Array[Int]")
+  expect_failure(
+    "fn f() -> Int { (1, 2) }", "unsupported expression construct in the subset",
+  )
+  expect_failure(
+    "fn f() -> Int { [1, 2] }", "body of function 'f': expected Int, found Array[Int]",
+  )
   let record_source =
     #|fn f() -> Int {
     #|  let r = { x: 1 }
     #|  0
     #|}
-  expect_failure(record_source, "anonymous record literals are not supported in the subset")
+  expect_failure(
+    record_source, "anonymous record literals are not supported in the subset",
+  )
   // `raise Failure("x")` is an effect-operation call; `Failure` is
   // not a declared effect in this source, so it is rejected.
-  expect_failure("fn f() -> Int { raise Failure(\"x\") }", "'raise' requires an effect operation call")
-  expect_failure("fn f() -> Int { try g() catch { _ => 0 } }", "try/catch is not supported in the subset")
-  expect_failure("fn f(x : Int) -> Int { x |> y => { y } }", "pipeline operators are not supported in the subset")
+  expect_failure(
+    "fn f() -> Int { raise Failure(\"x\") }", "'raise' requires an effect operation call",
+  )
+  expect_failure(
+    "fn f() -> Int { try g() catch { _ => 0 } }", "try/catch is not supported in the subset",
+  )
+  expect_failure(
+    "fn f(x : Int) -> Int { x |> y => { y } }", "pipeline operators are not supported in the subset",
+  )
   let labelled_call =
     #|fn g(x : Int) -> Int { x }
     #|fn f() -> Int { g(x=1) }
-  expect_failure(labelled_call, "labelled/optional arguments are not supported in the subset")
+  expect_failure(
+    labelled_call, "labelled/optional arguments are not supported in the subset",
+  )
 }
 
 ///|
 test "errors: unsupported operators" {
-  expect_failure("fn f(a : Int, b : Int) -> Int { a & b }", "unsupported binary operator '&' in the subset")
-  expect_failure("fn f(a : Int, b : Int) -> Int { a << b }", "unsupported binary operator '<<' in the subset")
+  expect_failure(
+    "fn f(a : Int, b : Int) -> Int { a & b }", "unsupported binary operator '&' in the subset",
+  )
+  expect_failure(
+    "fn f(a : Int, b : Int) -> Int { a << b }", "unsupported binary operator '<<' in the subset",
+  )
 }
 
 ///|
@@ -173,7 +256,9 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(constructor_pattern, "constructor pattern 'Some(...)' cannot match a Int scrutinee")
+  expect_failure(
+    constructor_pattern, "constructor pattern 'Some(...)' cannot match a Int scrutinee",
+  )
   let tuple_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -181,7 +266,9 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(tuple_pattern, "tuple patterns are not supported in the subset")
+  expect_failure(
+    tuple_pattern, "tuple patterns are not supported in the subset",
+  )
   let array_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -189,7 +276,9 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(array_pattern, "array patterns are not supported in the subset")
+  expect_failure(
+    array_pattern, "array patterns are not supported in the subset",
+  )
   let record_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -197,7 +286,9 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(record_pattern, "record patterns are not supported in the subset")
+  expect_failure(
+    record_pattern, "record patterns are not supported in the subset",
+  )
   let map_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -213,7 +304,9 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(range_pattern, "range patterns are not supported in the subset")
+  expect_failure(
+    range_pattern, "range patterns are not supported in the subset",
+  )
   let or_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -229,7 +322,9 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(alias_pattern, "aliased patterns are not supported in the subset")
+  expect_failure(
+    alias_pattern, "aliased patterns are not supported in the subset",
+  )
   let typed_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -237,7 +332,9 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(typed_pattern, "typed patterns are not supported in the subset")
+  expect_failure(
+    typed_pattern, "typed patterns are not supported in the subset",
+  )
   let string_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -245,7 +342,9 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(string_pattern, "only integer and boolean literal patterns are supported")
+  expect_failure(
+    string_pattern, "only integer and boolean literal patterns are supported",
+  )
   let guarded =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -259,7 +358,9 @@ test "errors: unsupported patterns and match guards" {
     #|  let (a, b) = (1, 2)
     #|  0
     #|}
-  expect_failure(tuple_let, "let bindings only support a variable or wildcard pattern in the subset")
+  expect_failure(
+    tuple_let, "let bindings only support a variable or wildcard pattern in the subset",
+  )
 }
 
 ///|
@@ -280,7 +381,9 @@ test "errors: variables, function values and calls" {
   let argument_type =
     #|fn g(x : Int) -> Int { x }
     #|fn f(b : Bool) -> Int { g(b) }
-  expect_failure(argument_type, "argument 1 of call to 'g': expected Int, found Bool")
+  expect_failure(
+    argument_type, "argument 1 of call to 'g': expected Int, found Bool",
+  )
   let duplicate =
     #|fn f() -> Int { 1 }
     #|fn f() -> Int { 2 }
@@ -293,50 +396,94 @@ test "errors: variables, function values and calls" {
 
 ///|
 test "errors: arithmetic, relational, logical and equality operands" {
-  expect_failure("fn f(a : Bool) -> Int { a + 1 }", "operand of '+': expected Int, found Bool")
-  expect_failure("fn f(a : Int, b : Bool) -> Int { a + b }", "operand of '+': expected Int, found Bool")
-  expect_failure("fn f(a : Bool, b : Bool) -> Bool { a < b }", "operand of '<': expected Int, found Bool")
-  expect_failure("fn f(a : Int) -> Bool { a && true }", "operand of '&&': expected Bool, found Int")
-  expect_failure("fn f(a : Int, b : Bool) -> Bool { a == b }", "right operand of '==': expected Int, found Bool")
-  expect_failure("fn f(a : Bool) -> Bool { a == 1 }", "right operand of '==': expected Bool, found Int")
-  expect_failure("fn f(a : Unit, b : Unit) -> Bool { a == b }", "operator '==' requires Int or Bool operands, found Unit and Unit")
-  expect_failure("fn f(a : Int) -> Bool { !a }", "operand of '!': expected Bool, found Int")
-  expect_failure("fn f(a : Bool) -> Int { -a }", "operand of '-': expected Int, found Bool")
+  expect_failure(
+    "fn f(a : Bool) -> Int { a + 1 }", "operand of '+': expected Int, found Bool",
+  )
+  expect_failure(
+    "fn f(a : Int, b : Bool) -> Int { a + b }", "operand of '+': expected Int, found Bool",
+  )
+  expect_failure(
+    "fn f(a : Bool, b : Bool) -> Bool { a < b }", "operand of '<': expected Int, found Bool",
+  )
+  expect_failure(
+    "fn f(a : Int) -> Bool { a && true }", "operand of '&&': expected Bool, found Int",
+  )
+  expect_failure(
+    "fn f(a : Int, b : Bool) -> Bool { a == b }", "right operand of '==': expected Int, found Bool",
+  )
+  expect_failure(
+    "fn f(a : Bool) -> Bool { a == 1 }", "right operand of '==': expected Bool, found Int",
+  )
+  expect_failure(
+    "fn f(a : Unit, b : Unit) -> Bool { a == b }", "operator '==' requires Int or Bool operands, found Unit and Unit",
+  )
+  expect_failure(
+    "fn f(a : Int) -> Bool { !a }", "operand of '!': expected Bool, found Int",
+  )
+  expect_failure(
+    "fn f(a : Bool) -> Int { -a }", "operand of '-': expected Int, found Bool",
+  )
 }
 
 ///|
 test "errors: returns, bodies and let bindings that never return" {
-  expect_failure("fn f() -> Int { true }", "body of function 'f': expected Int, found Bool")
-  expect_failure("fn f() -> Unit { 1 }", "body of function 'f': expected Unit, found Int")
-  expect_failure("fn f() -> Int { return true }", "return value: expected Int, found Bool")
-  expect_failure("fn f() -> Int { return }", "bare 'return' is only valid in a function returning Unit (declared return type is Int)")
+  expect_failure(
+    "fn f() -> Int { true }", "body of function 'f': expected Int, found Bool",
+  )
+  expect_failure(
+    "fn f() -> Unit { 1 }", "body of function 'f': expected Unit, found Int",
+  )
+  expect_failure(
+    "fn f() -> Int { return true }", "return value: expected Int, found Bool",
+  )
+  expect_failure(
+    "fn f() -> Int { return }", "bare 'return' is only valid in a function returning Unit (declared return type is Int)",
+  )
   let never_let =
     #|fn f() -> Int {
     #|  let x = if true { return 1 } else { return 2 }
     #|  x
     #|}
-  expect_failure(never_let, "let 'x': cannot bind or discard an expression that never returns")
+  expect_failure(
+    never_let, "let 'x': cannot bind or discard an expression that never returns",
+  )
   let never_discard =
     #|fn f() -> Int {
     #|  let _ = if true { return 1 } else { return 2 }
     #|  0
     #|}
-  expect_failure(never_discard, "discarded let binding: cannot bind or discard an expression that never returns")
+  expect_failure(
+    never_discard, "discarded let binding: cannot bind or discard an expression that never returns",
+  )
 }
 
 ///|
 test "errors: if conditions and branches" {
-  expect_failure("fn f(x : Int) -> Int { if x { 1 } else { 2 } }", "operand of 'if condition': expected Bool, found Int")
-  expect_failure("fn f() -> Int { if true { 1 } }", "if without else must have Unit (or never-returning) then-branch, found Int")
-  expect_failure("fn f(x : Bool) -> Int { if x { 1 } else { true } }", "if branches: branches have incompatible types Int and Bool")
-  expect_failure("fn f(x : Bool) -> Int { if x { () } else { 1 } }", "if branches: branches have incompatible types Unit and Int")
-  expect_failure("fn f(u : Unit) -> Int { if u { 1 } else { 2 } }", "operand of 'if condition': expected Bool, found Unit")
+  expect_failure(
+    "fn f(x : Int) -> Int { if x { 1 } else { 2 } }", "operand of 'if condition': expected Bool, found Int",
+  )
+  expect_failure(
+    "fn f() -> Int { if true { 1 } }", "if without else must have Unit (or never-returning) then-branch, found Int",
+  )
+  expect_failure(
+    "fn f(x : Bool) -> Int { if x { 1 } else { true } }", "if branches: branches have incompatible types Int and Bool",
+  )
+  expect_failure(
+    "fn f(x : Bool) -> Int { if x { () } else { 1 } }", "if branches: branches have incompatible types Unit and Int",
+  )
+  expect_failure(
+    "fn f(u : Unit) -> Int { if u { 1 } else { 2 } }", "operand of 'if condition': expected Bool, found Unit",
+  )
 }
 
 ///|
 test "errors: match shape, exhaustiveness and patterns" {
-  expect_failure("fn f(x : Int) -> Int { match x { } }", "match requires at least one case")
-  expect_failure("fn f(u : Unit) -> Int { match u { _ => 1 } }", "match in the subset only supports Int, Bool and enum scrutinees, found Unit")
+  expect_failure(
+    "fn f(x : Int) -> Int { match x { } }", "match requires at least one case",
+  )
+  expect_failure(
+    "fn f(u : Unit) -> Int { match u { _ => 1 } }", "match in the subset only supports Int, Bool and enum scrutinees, found Unit",
+  )
   let int_bool_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -344,7 +491,9 @@ test "errors: match shape, exhaustiveness and patterns" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(int_bool_pattern, "boolean literal pattern cannot match a Int scrutinee")
+  expect_failure(
+    int_bool_pattern, "boolean literal pattern cannot match a Int scrutinee",
+  )
   let bool_int_pattern =
     #|fn f(b : Bool) -> Int {
     #|  match b {
@@ -352,7 +501,9 @@ test "errors: match shape, exhaustiveness and patterns" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(bool_int_pattern, "integer literal pattern cannot match a Bool scrutinee")
+  expect_failure(
+    bool_int_pattern, "integer literal pattern cannot match a Bool scrutinee",
+  )
   let duplicate_int =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -378,7 +529,9 @@ test "errors: match shape, exhaustiveness and patterns" {
     #|    0 => 2
     #|  }
     #|}
-  expect_failure(wild_not_last, "wildcard pattern '_' must be the last case in match")
+  expect_failure(
+    wild_not_last, "wildcard pattern '_' must be the last case in match",
+  )
   let binding_not_last =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -386,7 +539,9 @@ test "errors: match shape, exhaustiveness and patterns" {
     #|    0 => 2
     #|  }
     #|}
-  expect_failure(binding_not_last, "binding catch-all pattern 'y' must be the last case in match")
+  expect_failure(
+    binding_not_last, "binding catch-all pattern 'y' must be the last case in match",
+  )
   let int_non_exhaustive =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -394,14 +549,18 @@ test "errors: match shape, exhaustiveness and patterns" {
     #|    1 => 2
     #|  }
     #|}
-  expect_failure(int_non_exhaustive, "match on Int must end with a wildcard '_' or binding catch-all pattern")
+  expect_failure(
+    int_non_exhaustive, "match on Int must end with a wildcard '_' or binding catch-all pattern",
+  )
   let bool_non_exhaustive =
     #|fn f(b : Bool) -> Int {
     #|  match b {
     #|    true => 1
     #|  }
     #|}
-  expect_failure(bool_non_exhaustive, "match on Bool must cover both true and false literals, or end with a wildcard/binding catch-all pattern")
+  expect_failure(
+    bool_non_exhaustive, "match on Bool must cover both true and false literals, or end with a wildcard/binding catch-all pattern",
+  )
   let case_type_mismatch =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -409,5 +568,7 @@ test "errors: match shape, exhaustiveness and patterns" {
     #|    _ => true
     #|  }
     #|}
-  expect_failure(case_type_mismatch, "match case bodies: branches have incompatible types Int and Bool")
+  expect_failure(
+    case_type_mismatch, "match case bodies: branches have incompatible types Int and Bool",
+  )
 }

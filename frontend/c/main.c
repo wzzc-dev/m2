@@ -59,6 +59,14 @@ extern int ask_once(void) __asm__("_ask_once");
 extern int ask_twice(void) __asm__("_ask_twice");
 extern int ask_fallback(void) __asm__("_ask_fallback");
 extern int ask_nested(void) __asm__("_ask_nested");
+extern int ask_multi_dispatch(void) __asm__("_ask_multi_dispatch");
+extern int ask_two_clauses(void) __asm__("_ask_two_clauses");
+extern int ask_early_return(void) __asm__("_ask_early_return");
+extern int ask_break(void) __asm__("_ask_break");
+extern int ask_continue(void) __asm__("_ask_continue");
+extern int fn_array_apply(void) __asm__("_fn_array_apply");
+extern int fn_array_for_in(void) __asm__("_fn_array_for_in");
+extern int fn_array_push(void) __asm__("_fn_array_push");
 extern int string_array_total_length(void) __asm__("_string_array_total_length");
 extern int nested_array_sum(void) __asm__("_nested_array_sum");
 extern int deep_array_sum(void) __asm__("_deep_array_sum");
@@ -111,6 +119,31 @@ extern int vec_sized_int(void) __asm__("_vec_sized_int");
 extern int vec_sized_bool(void) __asm__("_vec_sized_bool");
 extern int greet_point_constrained(void) __asm__("_greet_point_constrained");
 extern int greet_shape_constrained(void) __asm__("_greet_shape_constrained");
+extern int cycle_self(void) __asm__("_cycle_self");
+extern int cycle_two(void) __asm__("_cycle_two");
+extern int cycle_chain(void) __asm__("_cycle_chain");
+extern int cycle_array_ring(void) __asm__("_cycle_array_ring");
+extern int discard_closures(void) __asm__("_discard_closures");
+extern int discard_greeters(void) __asm__("_discard_greeters");
+extern int discard_nested_closures(void) __asm__("_discard_nested_closures");
+extern int handler_apply(void) __asm__("_handler_apply");
+extern int handler_make_and_call(void) __asm__("_handler_make_and_call");
+extern int op_make(void) __asm__("_op_make");
+extern int empty_ints(void) __asm__("_empty_ints");
+extern int empty_strings(void) __asm__("_empty_strings");
+extern int box_int_value(void) __asm__("_box_int_value");
+extern int box_string_len(void) __asm__("_box_string_len");
+extern int box_of_ints(void) __asm__("_box_of_ints");
+extern int box_of_point(void) __asm__("_box_of_point");
+extern int box_replace_value(void) __asm__("_box_replace_value");
+extern int box_wrap_value(void) __asm__("_box_wrap_value");
+extern int wrapper_of_string(void) __asm__("_wrapper_of_string");
+extern int wrapper_of_ints(void) __asm__("_wrapper_of_ints");
+extern int wrapper_of_box(void) __asm__("_wrapper_of_box");
+extern int box_of_wrapper(void) __asm__("_box_of_wrapper");
+extern int box_array_sum(void) __asm__("_box_array_sum");
+extern void mb_register_layouts(void) __asm__("_mb_register_layouts");
+extern void mb_flush_cycles(void) __asm__("_mb_flush_cycles");
 extern int64_t mb_live_count(void) __asm__("_mb_live_count");
 #else
 extern int fib(int);
@@ -165,6 +198,14 @@ extern int ask_once(void);
 extern int ask_twice(void);
 extern int ask_fallback(void);
 extern int ask_nested(void);
+extern int ask_multi_dispatch(void);
+extern int ask_two_clauses(void);
+extern int ask_early_return(void);
+extern int ask_break(void);
+extern int ask_continue(void);
+extern int fn_array_apply(void);
+extern int fn_array_for_in(void);
+extern int fn_array_push(void);
 extern int string_array_total_length(void);
 extern int nested_array_sum(void);
 extern int deep_array_sum(void);
@@ -217,10 +258,38 @@ extern int vec_sized_int(void);
 extern int vec_sized_bool(void);
 extern int greet_point_constrained(void);
 extern int greet_shape_constrained(void);
+extern int cycle_self(void);
+extern int cycle_two(void);
+extern int cycle_chain(void);
+extern int cycle_array_ring(void);
+extern int discard_closures(void);
+extern int discard_greeters(void);
+extern int discard_nested_closures(void);
+extern int handler_apply(void);
+extern int handler_make_and_call(void);
+extern int op_make(void);
+extern int empty_ints(void);
+extern int empty_strings(void);
+extern int box_int_value(void);
+extern int box_string_len(void);
+extern int box_of_ints(void);
+extern int box_of_point(void);
+extern int box_replace_value(void);
+extern int box_wrap_value(void);
+extern int wrapper_of_string(void);
+extern int wrapper_of_ints(void);
+extern int wrapper_of_box(void);
+extern int box_of_wrapper(void);
+extern int box_array_sum(void);
+extern void mb_register_layouts(void);
+extern void mb_flush_cycles(void);
 extern int64_t mb_live_count(void);
 #endif
 
 int main(void) {
+  // Register cycle-collection child-offset layouts before any
+  // generated function allocates a struct/enum object.
+  mb_register_layouts();
   printf("fib(10)=%d\n", fib(10));
   printf("fib(12)=%d\n", fib(12));
 
@@ -392,6 +461,18 @@ int main(void) {
   printf("ask_twice()=%d\n", ask_twice());
   printf("ask_fallback()=%d\n", ask_fallback());
   printf("ask_nested()=%d\n", ask_nested());
+  printf("ask_multi_dispatch()=%d\n", ask_multi_dispatch());
+  printf("ask_two_clauses()=%d\n", ask_two_clauses());
+  // Effects: early return/break/continue inside a handle body restore
+  // the handler stack before exiting.
+  printf("ask_early_return()=%d\n", ask_early_return());
+  printf("ask_break()=%d\n", ask_break());
+  printf("ask_continue()=%d\n", ask_continue());
+  // Arrays of function values: kind-3 closure environments stored as
+  // reference-array elements, called through indexing and for-in.
+  printf("fn_array_apply()=%d\n", fn_array_apply());
+  printf("fn_array_for_in()=%d\n", fn_array_for_in());
+  printf("fn_array_push()=%d\n", fn_array_push());
 
   // Reference-element arrays (Array[String] / Array[Array[Int]]):
   // for-in sums element lengths, nested indexing walks ref-arrays.
@@ -531,6 +612,38 @@ int main(void) {
   printf("vec_sized_bool()=%d\n", vec_sized_bool());
   printf("greet_point_constrained()=%d\n", greet_point_constrained());
   printf("greet_shape_constrained()=%d\n", greet_shape_constrained());
+  printf("cycle_self()=%d\n", cycle_self());
+  printf("cycle_two()=%d\n", cycle_two());
+  printf("cycle_chain()=%d\n", cycle_chain());
+  printf("cycle_array_ring()=%d\n", cycle_array_ring());
+  // Create-and-discard closures: the headed kind-3 environments
+  // (including one capturing a String and one capturing another
+  // closure) must be reclaimed by reference counting, so the final
+  // mb_live_count() check still reads 0 without cycle collection.
+  printf("discard_closures()=%d\n", discard_closures());
+  printf("discard_greeters()=%d\n", discard_greeters());
+  printf("discard_nested_closures()=%d\n", discard_nested_closures());
+  // Struct field / enum variant function values and `let mut`
+  // annotations driving empty array literals.
+  printf("handler_apply()=%d\n", handler_apply());
+  printf("handler_make_and_call()=%d\n", handler_make_and_call());
+  printf("op_make()=%d\n", op_make());
+  printf("empty_ints()=%d\n", empty_ints());
+  printf("empty_strings()=%d\n", empty_strings());
+  printf("box_int_value()=%d\n", box_int_value());
+  printf("box_string_len()=%d\n", box_string_len());
+  printf("box_of_ints()=%d\n", box_of_ints());
+  printf("box_of_point()=%d\n", box_of_point());
+  printf("box_replace_value()=%d\n", box_replace_value());
+  printf("box_wrap_value()=%d\n", box_wrap_value());
+  printf("wrapper_of_string()=%d\n", wrapper_of_string());
+  printf("wrapper_of_ints()=%d\n", wrapper_of_ints());
+  printf("wrapper_of_box()=%d\n", wrapper_of_box());
+  printf("box_of_wrapper()=%d\n", box_of_wrapper());
+  printf("box_array_sum()=%d\n", box_array_sum());
+  // Reclaim any cycle whose last external reference was dropped
+  // after the final allocation-triggered collection.
+  mb_flush_cycles();
   printf("mb_live_count()=%lld\n", (long long)mb_live_count());
   return 0;
 }

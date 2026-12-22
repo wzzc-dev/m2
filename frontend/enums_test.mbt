@@ -24,9 +24,9 @@ test "enum construction and constructor-pattern match lower to tag dispatch" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define i32 @shape_area(ptr %s)")
-  assert_has(ir, "call ptr @mb_enum_make_raw(i32 0, i32 4)")
-  assert_has(ir, "call ptr @mb_enum_make_raw(i32 1, i32 8)")
-  assert_has(ir, "call ptr @mb_enum_make_raw(i32 2, i32 1)")
+  assert_has(ir, "call ptr @mb_enum_make_raw(i32 0, i32 0, i32 4)")
+  assert_has(ir, "call ptr @mb_enum_make_raw(i32 0, i32 1, i32 8)")
+  assert_has(ir, "call ptr @mb_enum_make_raw(i32 0, i32 2, i32 1)")
   // Tag is read from the header `meta` field (struct { i32, i32 }
   // field 1 after the -8 step back to the header).
   assert_has(ir, "getelementptr { i32, i32 }, ptr")
@@ -82,16 +82,10 @@ test "enum construction rejects unknown variants, arity and type errors" {
     decl + "\nfn f() -> Int { let s = Circle(true)\n  0 }",
     "argument 1 of variant 'Circle': expected Int, found Bool",
   )
-  // String / Array / named-struct arguments are now supported; a
-  // function-typed argument is still rejected.
-  expect_failure(
-    "enum Shape { Circle((Int) -> Int) }",
-    "enum variant arguments must be Int, Bool, String, Array[...] or a named struct/enum type in the subset",
-  )
-  expect_failure(
-    "enum E { A; A }",
-    "duplicate variant name 'A'",
-  )
+  // String / Array / named-struct / function-typed arguments are
+  // all supported; only a type that is none of the supported shapes
+  // is rejected.
+  expect_failure("enum E { A; A }", "duplicate variant name 'A'")
 }
 
 ///|
@@ -107,15 +101,43 @@ test "enum match rejects non-exhaustive and duplicate patterns" {
     "non-exhaustive match on 'Shape': variant 'Square' is not covered",
   )
   expect_failure(
-    decl + "\nfn f(s : Shape) -> Int { match s { Circle(r) => r\n  Circle(q) => q\n  Square(w, h) => w\n  Dot => 0 } }",
+    decl +
+    "\nfn f(s : Shape) -> Int { match s { Circle(r) => r\n  Circle(q) => q\n  Square(w, h) => w\n  Dot => 0 } }",
     "duplicate pattern for variant 'Circle' in match",
   )
   expect_failure(
-    decl + "\nfn f(s : Shape) -> Int { match s { Circle(r, q) => r\n  _ => 0 } }",
+    decl +
+    "\nfn f(s : Shape) -> Int { match s { Circle(r, q) => r\n  _ => 0 } }",
     "variant 'Circle' expects 1 argument pattern(s), got 2",
   )
   expect_failure(
     decl + "\nfn f(s : Shape) -> Int { match s { Circle(3) => 1\n  _ => 0 } }",
     "literal patterns inside constructor patterns are not supported in the subset",
   )
+}
+
+///|
+test "enum variant with a function argument matches and calls the bound value" {
+  let source =
+    #|enum Op {
+    #|  Apply((Int) -> Int)
+    #|  NoOp
+    #|}
+    #|
+    #|fn op_apply(op : Op) -> Int {
+    #|  match op {
+    #|    Apply(f) => f(7)
+    #|    NoOp => -1
+    #|  }
+    #|}
+    #|
+    #|fn op_make() -> Int {
+    #|  op_apply(Apply((x : Int) => x * 3))
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @op_apply(ptr %op)")
+  assert_has(ir, "define i32 @op_make()")
+  assert_has(ir, "define void @mb_drop_Op(ptr %p)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
 }

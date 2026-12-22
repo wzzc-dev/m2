@@ -2,7 +2,6 @@
 /// Core-compatibility first step: `println`/`print`, `to_string`,
 /// `parse_int`, `Array::push`/`append`/`map`/`filter` lower to the
 /// extern C entry points in `runtime/runtime.c`.
-
 test "println/print lower to mb_println_string / mb_print_string" {
   let source =
     #|fn greet() -> Unit {
@@ -23,6 +22,7 @@ test "println/print lower to mb_println_string / mb_print_string" {
   assert_has(aarch64, "bl _mb_print_string")
 }
 
+///|
 test "to_string and parse_int lower to runtime calls" {
   let source =
     #|fn int_to_string_len(n : Int) -> Int {
@@ -50,6 +50,7 @@ test "to_string and parse_int lower to runtime calls" {
   assert_has(aarch64, "bl _mb_parse_int")
 }
 
+///|
 test "push and append lower to the runtime grow helpers" {
   let source =
     #|fn push_int() -> Int {
@@ -85,6 +86,7 @@ test "push and append lower to the runtime grow helpers" {
   assert_has(aarch64, "bl _mb_array_append_bool")
 }
 
+///|
 test "map and filter lower to index loops calling the closure" {
   let source =
     #|fn mapped_sum() -> Int {
@@ -116,6 +118,7 @@ test "map and filter lower to index loops calling the closure" {
   assert_has(aarch64, "blr")
 }
 
+///|
 test "core calls reject unsupported receivers, arguments and shapes" {
   let bad_push =
     #|fn bad_push() -> Int {
@@ -170,7 +173,9 @@ test "core calls reject unsupported receivers, arguments and shapes" {
     #|fn bad_to_string() -> Int {
     #|  [1, 2].to_string().length()
     #|}
-  expect_failure(bad_to_string, "'.to_string()' is only supported on Int, Bool and String")
+  expect_failure(
+    bad_to_string, "'.to_string()' is only supported on Int, Bool and String",
+  )
   let bad_push_receiver =
     #|fn bad_push_receiver() -> Int {
     #|  [1, 2].push(3)
@@ -183,5 +188,39 @@ test "core calls reject unsupported receivers, arguments and shapes" {
     #|  xs.pop()
     #|  xs.length()
     #|}
-  expect_failure(bad_method, "method call '.pop()' on a non-struct/non-enum value of type Array[Int]")
+  expect_failure(
+    bad_method, "method call '.pop()' on a non-struct/non-enum value of type Array[Int]",
+  )
+}
+
+///|
+test "let mut annotation drives the empty array literal element type" {
+  let source =
+    #|fn empty_ints() -> Int {
+    #|  let mut xs : Array[Int] = []
+    #|  xs.push(3)
+    #|  xs.push(4)
+    #|  xs[0] + xs[1]
+    #|}
+    #|
+    #|fn empty_strings() -> Int {
+    #|  let mut ss : Array[String] = []
+    #|  ss.push("ab")
+    #|  ss[0].length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @empty_ints()")
+  assert_has(ir, "define i32 @empty_strings()")
+  assert_has(ir, "call ptr @mb_array_make_raw(i32 0)")
+  assert_has(ir, "call ptr @mb_ref_array_make_raw(i32 0)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+  // A mismatching annotation is still rejected strictly.
+  expect_failure(
+    "fn f() -> Int {\n  let mut xs : Array[String] = [1]\n  0\n}", "annotation of 'let mut xs'",
+  )
+  // Without an annotation an empty literal still has no element type.
+  expect_failure(
+    "fn f() -> Int {\n  let mut xs = []\n  0\n}", "empty array literal has no element type",
+  )
 }

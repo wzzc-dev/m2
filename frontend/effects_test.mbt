@@ -59,6 +59,71 @@ test "riscv64 and aarch64 assembly for effect handlers" {
 }
 
 ///|
+test "early return inside handle restores the handler stack" {
+  let source =
+    #|effect Ask {
+    #|  ask() -> Int
+    #|}
+    #|
+    #|fn ask_early_return() -> Int {
+    #|  handle {
+    #|    return 1
+    #|  } with Ask {
+    #|    ask() => resume(42)
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @ask_early_return")
+  // The early return restores the saved handler-stack head and frees
+  // the frame before returning, rather than leaving it pushed.
+  assert_has(ir, "store ptr")
+  assert_has(ir, "call void @mb_free_raw(ptr")
+}
+
+///|
+test "early break and continue inside handle restore the handler stack" {
+  let source =
+    #|effect Ask {
+    #|  ask() -> Int
+    #|}
+    #|
+    #|fn ask_break() -> Int {
+    #|  let mut i = 0
+    #|  handle {
+    #|    while i < 10 {
+    #|      i = i + 1
+    #|      if i == 3 {
+    #|        break
+    #|      }
+    #|    }
+    #|  } with Ask {
+    #|    ask() => resume(42)
+    #|  }
+    #|  i
+    #|}
+    #|
+    #|fn ask_continue() -> Int {
+    #|  let mut i = 0
+    #|  handle {
+    #|    while i < 5 {
+    #|      i = i + 1
+    #|      if i == 2 {
+    #|        continue
+    #|      }
+    #|    }
+    #|  } with Ask {
+    #|    ask() => resume(42)
+    #|  }
+    #|  i
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @ask_break")
+  assert_has(ir, "define i32 @ask_continue")
+  // Both early exits restore the handler stack before branching.
+  assert_has(ir, "call void @mb_free_raw(ptr")
+}
+
+///|
 test "errors: unknown effect and operation" {
   let missing_op =
     #|effect Ask {
@@ -90,5 +155,7 @@ test "errors: resume outside a handler clause" {
     #|fn f() -> Int {
     #|  resume(1)
     #|}
-  expect_failure(outside, "'resume' is only supported inside an effect handler clause")
+  expect_failure(
+    outside, "'resume' is only supported inside an effect handler clause",
+  )
 }
