@@ -48,6 +48,10 @@ priv enum ResTy {
   /// Owned byte sequence (core `Bytes`); a counted heap object of
   /// `Byte` elements, distinct from `Array[Byte]`.
   ResBytes
+  /// Read-only view into a section of a `Bytes` (core `BytesView`);
+  /// a counted heap object `{ buf, start, length }` where `buf` is
+  /// the backing `Bytes` (see `lower_bytes_get_view`).
+  ResBytesView
   ResFn(Array[ResTy], ResTy)
   /// A `struct` heap object (named type, see `object-model-design.md`).
   ResStruct(String)
@@ -245,6 +249,16 @@ priv enum TeKind {
   TEBytesToArray(TypedExpr)
   /// `bs + other` — `Bytes` concatenation.
   TEBytesAdd(TypedExpr, TypedExpr)
+  /// `Bytes::makei(len, f)` — element `i` is `f(i)` for `i` in
+  /// `0..<len`; `len <= 0` yields an empty `Bytes`.
+  TEBytesMakei(TypedExpr, TypedExpr)
+  /// `bs.get_view(start?, end?)` — `BytesView?` window; `None` when
+  /// `0 <= start <= end <= length` fails.
+  TEBytesGetView(TypedExpr, TypedExpr?, TypedExpr?)
+  /// `bs.subbytes(start, end?)` (frontend extension — core has no
+  /// `subbytes`) — a fresh owned `Bytes` copy of `bs[start..end]`;
+  /// out-of-bounds traps.
+  TEBytesSubbytes(TypedExpr, TypedExpr, TypedExpr?)
   /// `s.contains(sub)` — result Bool.
   TEStringContains(TypedExpr, TypedExpr)
   /// `s.substring(start, end?)` — UTF-16 code units; result String.
@@ -464,6 +478,7 @@ fn ty_name(ty : Ty) -> String {
     TySet(elem) => "HashSet[\{ty_name(elem)}]"
     TyString => "String"
     TyBytes => "Bytes"
+    TyBytesView => "BytesView"
     TyVar(name) => name
     TyStruct(name) => name
     TyEnum(name) => name
@@ -517,6 +532,7 @@ fn res_name(ty : ResTy) -> String {
     ResSet(elem) => "HashSet[\{res_name(elem)}]"
     ResString => "String"
     ResBytes => "Bytes"
+    ResBytesView => "BytesView"
     ResStruct(name) => name
     ResEnum(name) => name
     ResFn(params, ret) => {
@@ -627,6 +643,7 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
     }
     TyString => ResString
     TyBytes => ResBytes
+    TyBytesView => ResBytesView
     TyStruct(name) => ResStruct(name)
     TyEnum(name) => ResEnum(name)
     TyNamed(name) =>
@@ -682,6 +699,7 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
     ResSet(elem) => TySet(res_to_ty(elem))
     ResString => TyString
     ResBytes => TyBytes
+    ResBytesView => TyBytesView
     ResStruct(name) => TyStruct(name)
     ResEnum(name) => TyEnum(name)
     ResFn(params, ret) => {
@@ -813,6 +831,11 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
     ResBytes =>
       match b {
         ResBytes => true
+        _ => false
+      }
+    ResBytesView =>
+      match b {
+        ResBytesView => true
         _ => false
       }
     ResStruct(name) =>
@@ -974,6 +997,11 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
         TyBytes => true
         _ => false
       }
+    TyBytesView =>
+      match b {
+        TyBytesView => true
+        _ => false
+      }
     TyStruct(name) =>
       match b {
         TyStruct(other) => name == other
@@ -1111,6 +1139,7 @@ fn resolve_named_ty(
       TyMutArrayView(
         resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
       )
+    TyBytesView => TyBytesView
     TyMap(key, value) =>
       TyMap(
         resolve_named_ty(key, structs, enums, generic_structs, generic_enums),
@@ -1227,6 +1256,7 @@ fn resolve_named_ty_with_generic(
           elem, structs, enums, generic_structs, generic_enums,
         ),
       )
+    TyBytesView => TyBytesView
     TyMap(key, value) =>
       TyMap(
         resolve_named_ty_with_generic(
@@ -1395,6 +1425,7 @@ fn materialize_type_instances(
       TyFixedArray(elem) => scan_ty(elem)
       TyArrayView(elem) => scan_ty(elem)
       TyMutArrayView(elem) => scan_ty(elem)
+      TyBytesView => ()
       TyFn(params, ret) => {
         for param in params {
           scan_ty(param)
@@ -1586,6 +1617,7 @@ fn resolve_decl_ty(ty : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
     TyFixedArray(elem) => TyFixedArray(resolve_decl_ty(elem, ctx))
     TyArrayView(elem) => TyArrayView(resolve_decl_ty(elem, ctx))
     TyMutArrayView(elem) => TyMutArrayView(resolve_decl_ty(elem, ctx))
+    TyBytesView => TyBytesView
     TyMap(key, value) =>
       TyMap(resolve_decl_ty(key, ctx), resolve_decl_ty(value, ctx))
     TySet(elem) => TySet(resolve_decl_ty(elem, ctx))
@@ -1635,6 +1667,7 @@ fn ensure_in_ty(ty : Ty, ctx : CheckCtx) -> Unit raise FrontendError {
     TyFixedArray(elem) => ensure_in_ty(elem, ctx)
     TyArrayView(elem) => ensure_in_ty(elem, ctx)
     TyMutArrayView(elem) => ensure_in_ty(elem, ctx)
+    TyBytesView => ()
     TyMap(key, value) => {
       ensure_in_ty(key, ctx)
       ensure_in_ty(value, ctx)
@@ -1664,6 +1697,7 @@ fn ty_contains_var(ty : Ty) -> Bool {
     TyFixedArray(elem) => ty_contains_var(elem)
     TyArrayView(elem) => ty_contains_var(elem)
     TyMutArrayView(elem) => ty_contains_var(elem)
+    TyBytesView => false
     TyMap(key, value) => ty_contains_var(key) || ty_contains_var(value)
     TySet(elem) => ty_contains_var(elem)
     TyNamedArgs(_, args) => {
@@ -1746,6 +1780,14 @@ fn unify_ty(
     TyMutArrayView(elem) =>
       match actual {
         TyMutArrayView(other) => unify_ty(elem, other, bindings, context)
+        _ =>
+          raise FrontendError(
+            "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
+          )
+      }
+    TyBytesView =>
+      match actual {
+        TyBytesView => ()
         _ =>
           raise FrontendError(
             "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
@@ -2325,6 +2367,7 @@ fn is_counted_ty(ty : ResTy) -> Bool {
     | ResFixedArray(_)
     | ResArrayView(_)
     | ResMutArrayView(_)
+    | ResBytesView
     | ResStruct(_)
     | ResEnum(_)
     | ResTuple(_)
@@ -2818,6 +2861,20 @@ fn collect_break_types(
       sub(lhs)
       sub(rhs)
     }
+    TEBytesMakei(len, fun) => {
+      sub(len)
+      sub(fun)
+    }
+    TEBytesGetView(target, start_opt, end_opt) => {
+      sub(target)
+      opt(start_opt)
+      opt(end_opt)
+    }
+    TEBytesSubbytes(target, start, end_opt) => {
+      sub(target)
+      sub(start)
+      opt(end_opt)
+    }
     TEStringContains(target_expr, sub_expr) => {
       sub(target_expr)
       sub(sub_expr)
@@ -3283,6 +3340,29 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(len, target) ||
       expr_contains_break_to(init, target)
     SBytesFromArray(target_expr) => expr_contains_break_to(target_expr, target)
+    SBytesMakei(len, fun) =>
+      expr_contains_break_to(len, target) || expr_contains_break_to(fun, target)
+    SBytesGetView(target_expr, start_opt, end_opt) => {
+      let mut found = expr_contains_break_to(target_expr, target)
+      match start_opt {
+        Some(start) => found = found || expr_contains_break_to(start, target)
+        None => ()
+      }
+      match end_opt {
+        Some(end) => found = found || expr_contains_break_to(end, target)
+        None => ()
+      }
+      found
+    }
+    SBytesSubbytes(target_expr, start, end_opt) => {
+      let mut found = expr_contains_break_to(target_expr, target) ||
+        expr_contains_break_to(start, target)
+      match end_opt {
+        Some(end) => found = found || expr_contains_break_to(end, target)
+        None => ()
+      }
+      found
+    }
     SFixedArrayMake(len, init) =>
       expr_contains_break_to(len, target) ||
       expr_contains_break_to(init, target)
@@ -5103,13 +5183,14 @@ fn check_expr_mut(
         | ResArrayView(elem)
         | ResMutArrayView(elem) => elem
         // `Bytes[i]` (core `Bytes::at`) yields a `Byte`; the lowering
-        // reads the same `i8` payload as an array element.
-        ResBytes => ResByte
+        // reads the same `i8` payload as an array element. A
+        // `BytesView` indexes the backing `Bytes` at `start + i`.
+        ResBytes | ResBytesView => ResByte
         ResNever =>
           raise FrontendError("indexing target: expression never returns")
         other =>
           raise FrontendError(
-            "indexing target: expected an Array, FixedArray, ArrayView, MutArrayView or Bytes type, found \{res_name(other)}",
+            "indexing target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes or BytesView type, found \{res_name(other)}",
           )
       }
       let index_typed = check_expr_mut(
@@ -5262,11 +5343,12 @@ fn check_expr_mut(
         | ResMutArrayView(_)
         | ResString
         | ResBytes
+        | ResBytesView
         | ResMap(_, _)
         | ResSet(_) => mk(TELength(typed), ResInt)
         _ =>
           raise FrontendError(
-            "'.length()' is only supported on Array, FixedArray, ArrayView, MutArrayView, String, Bytes, HashMap and HashSet in the subset, found \{res_name(typed.ty)}",
+            "'.length()' is only supported on Array, FixedArray, ArrayView, MutArrayView, String, Bytes, BytesView, HashMap and HashSet in the subset, found \{res_name(typed.ty)}",
           )
       }
     }
@@ -5866,6 +5948,200 @@ fn check_expr_mut(
           )
       }
     }
+    SBytesMakei(len, fun) => {
+      // Core `Bytes::makei(len, f)`: element `i` is `f(i)`. The
+      // closure must take an `Int` index and return a `Byte`
+      // (core's `(Int32) -> Byte`); `len <= 0` yields an empty
+      // `Bytes` without calling `f`.
+      let len_typed = check_expr_mut(
+        len,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+      )
+      require_int(len_typed.ty, "'Bytes::makei' length")
+      let fun_typed = check_expr_mut(
+        fun,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+      )
+      match fun_typed.ty {
+        ResFn(params, ret) =>
+          if params.length() == 1 {
+            match params[0] {
+              ResInt => ()
+              _ =>
+                raise FrontendError(
+                  "'Bytes::makei' function must take an Int index, found \{res_name(params[0])}",
+                )
+            }
+            match ret {
+              ResByte => ()
+              _ =>
+                raise FrontendError(
+                  "'Bytes::makei' function must return a Byte, found \{res_name(ret)}",
+                )
+            }
+          } else {
+            raise FrontendError(
+              "'Bytes::makei' function must take exactly one argument, found \{res_name(fun_typed.ty)}",
+            )
+          }
+        ResNever =>
+          raise FrontendError(
+            "'Bytes::makei' function: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'Bytes::makei' second argument must be a function value, found \{res_name(other)}",
+          )
+      }
+      mk(TEBytesMakei(len_typed, fun_typed), ResBytes)
+    }
+    SBytesGetView(target, start_opt, end_opt) => {
+      // Core `Bytes::get_view(start~, end?)` / `BytesView::get_view`:
+      // `BytesView?`; `start` defaults to 0, `end` to the receiver's
+      // length. The result is `Option[BytesView]`.
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match target_typed.ty {
+        ResBytes | ResBytesView => ()
+        ResNever =>
+          raise FrontendError("'.get_view()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.get_view()' target: expected a Bytes or BytesView type, found \{res_name(other)}",
+          )
+      }
+      let start_typed = match start_opt {
+        Some(start) => {
+          let typed = check_expr_mut(
+            start,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+          )
+          require_int(typed.ty, "'.get_view()' start")
+          Some(typed)
+        }
+        None => None
+      }
+      let end_typed = match end_opt {
+        Some(end) => {
+          let typed = check_expr_mut(
+            end,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+          )
+          require_int(typed.ty, "'.get_view()' end")
+          Some(typed)
+        }
+        None => None
+      }
+      let instance_name = instance_key("Option", [TyBytesView])
+      ensure_instance("Option", false, [TyBytesView], ctx)
+      mk(
+        TEBytesGetView(target_typed, start_typed, end_typed),
+        ResEnum(instance_name),
+      )
+    }
+    SBytesSubbytes(target, start, end_opt) => {
+      // Frontend extension (core has no `subbytes`): a fresh owned
+      // `Bytes` copy of `target[start..end]`; `end` defaults to the
+      // length; out-of-bounds traps at lowering.
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match target_typed.ty {
+        ResBytes => ()
+        ResNever =>
+          raise FrontendError("'.subbytes()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.subbytes()' target: expected a Bytes type, found \{res_name(other)}",
+          )
+      }
+      let start_typed = check_expr_mut(
+        start,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+      )
+      require_int(start_typed.ty, "'.subbytes()' start")
+      let end_typed = match end_opt {
+        Some(end) => {
+          let typed = check_expr_mut(
+            end,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+          )
+          require_int(typed.ty, "'.subbytes()' end")
+          Some(typed)
+        }
+        None => None
+      }
+      mk(TEBytesSubbytes(target_typed, start_typed, end_typed), ResBytes)
+    }
     SStringToBytes(target) => {
       let typed = check_expr_mut(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -6049,14 +6325,18 @@ fn check_expr_mut(
         resume_ty, ctx, expected,
       )
       match typed.ty {
-        ResArray(_) | ResFixedArray(_) | ResArrayView(_) | ResMutArrayView(_) =>
-          mk(TEIsEmpty(typed), ResBool)
+        ResArray(_)
+        | ResFixedArray(_)
+        | ResArrayView(_)
+        | ResMutArrayView(_)
+        | ResBytes
+        | ResBytesView => mk(TEIsEmpty(typed), ResBool)
         ResMap(_, _) | ResSet(_) => mk(TEContainerIsEmpty(typed), ResBool)
         ResNever =>
           raise FrontendError("'.is_empty()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.is_empty()' is only supported on Array, FixedArray, ArrayView, MutArrayView, HashMap and HashSet in the subset, found \{res_name(other)}",
+            "'.is_empty()' is only supported on Array, FixedArray, ArrayView, MutArrayView, Bytes, BytesView, HashMap and HashSet in the subset, found \{res_name(other)}",
           )
       }
     }
@@ -6306,6 +6586,30 @@ fn check_expr_mut(
                 TESet(name, ResFixedArray(elem_res), index_typed, value_typed),
                 ResUnit,
               )
+            }
+            TyBytes => {
+              // Frontend extension (core has no `Bytes::set` -- core
+              // `Bytes` is immutable): write through the `let mut`
+              // binding's `i8` payload; out-of-bounds traps. A
+              // `Byte` index is accepted as its `i32` container
+              // value, like `Bytes[i]`.
+              let index_typed = check_expr_mut(
+                index, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected,
+              )
+              match index_typed.ty {
+                ResInt | ResByte => ()
+                _ =>
+                  raise FrontendError(
+                    "operand of 'array index': expected Int, found \{res_name(index_typed.ty)}",
+                  )
+              }
+              let value_typed = check_expr_mut(
+                value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected,
+              )
+              expect_res(value_typed.ty, ResByte, "argument of '.set'")
+              mk(TESet(name, ResBytes, index_typed, value_typed), ResUnit)
             }
             _ => {
               let elem_ty = mut_array_elem_ty(name, mut_env, "set")
@@ -8946,6 +9250,29 @@ fn collect_free_vars(
       collect_free_vars(init, bound, out)
     }
     SBytesFromArray(target) => collect_free_vars(target, bound, out)
+    SBytesMakei(len, fun) => {
+      collect_free_vars(len, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
+    SBytesGetView(target, start_opt, end_opt) => {
+      collect_free_vars(target, bound, out)
+      match start_opt {
+        Some(start) => collect_free_vars(start, bound, out)
+        None => ()
+      }
+      match end_opt {
+        Some(end) => collect_free_vars(end, bound, out)
+        None => ()
+      }
+    }
+    SBytesSubbytes(target, start, end_opt) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(start, bound, out)
+      match end_opt {
+        Some(end) => collect_free_vars(end, bound, out)
+        None => ()
+      }
+    }
     SFixedArrayMake(len, init) => {
       collect_free_vars(len, bound, out)
       collect_free_vars(init, bound, out)
@@ -9211,6 +9538,7 @@ fn encode_ty_key(ty : Ty) -> String {
     TyUnit => "Unit"
     TyString => "String"
     TyBytes => "Bytes"
+    TyBytesView => "BytesView"
     TyArray(elem) => "Array__" + encode_ty_key(elem)
     TyFixedArray(elem) => "FixedArray__" + encode_ty_key(elem)
     TyArrayView(elem) => "ArrayView__" + encode_ty_key(elem)
@@ -9496,6 +9824,7 @@ fn parse_ty_key(s : String, pos : Int32) -> (Ty, Int32)? {
       "Bool" => Some((TyBool, end))
       "String" => Some((TyString, end))
       "Bytes" => Some((TyBytes, end))
+      "BytesView" => Some((TyBytesView, end))
       "Unit" => Some((TyUnit, end))
       _ => Some((TyNamed(word), end))
     }
@@ -10514,6 +10843,29 @@ fn collect_container_types(
           walk(lhs)
           walk(rhs)
         }
+        TEBytesMakei(len, fun) => {
+          walk(len)
+          walk(fun)
+        }
+        TEBytesGetView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEBytesSubbytes(target, start, end_opt) => {
+          walk(target)
+          walk(start)
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
         TEStringContains(target, sub) => {
           walk(target)
           walk(sub)
@@ -10728,6 +11080,7 @@ fn resolve_decl_ty_safe(ty : Ty) -> Ty {
     TyFixedArray(elem) => TyFixedArray(resolve_decl_ty_safe(elem))
     TyArrayView(elem) => TyArrayView(resolve_decl_ty_safe(elem))
     TyMutArrayView(elem) => TyMutArrayView(resolve_decl_ty_safe(elem))
+    TyBytesView => TyBytesView
     TyMap(key, value) =>
       TyMap(resolve_decl_ty_safe(key), resolve_decl_ty_safe(value))
     TySet(elem) => TySet(resolve_decl_ty_safe(elem))
@@ -11053,6 +11406,29 @@ fn collect_tuple_types(
         TEBytesAdd(lhs, rhs) => {
           walk(lhs)
           walk(rhs)
+        }
+        TEBytesMakei(len, fun) => {
+          walk(len)
+          walk(fun)
+        }
+        TEBytesGetView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEBytesSubbytes(target, start, end_opt) => {
+          walk(target)
+          walk(start)
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
         }
         TEStringContains(target, sub) => {
           walk(target)

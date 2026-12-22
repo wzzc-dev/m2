@@ -1,4 +1,16 @@
 ///|
+
+///|
+/// Layout ids reserved for the built-in view types (`ArrayView`,
+/// `MutArrayView`, `BytesView`), which are assigned after the
+/// user declarations in `lower_program`. Closure environments start
+/// above this reserve so adding a built-in view never renumbers
+/// pre-existing closure layouts (the runtime's layout tables are
+/// keyed by id, and renumbering would churn every closure call
+/// site's `mb_closure_make_raw` argument).
+const VIEW_LAYOUT_RESERVE : Int32 = 4
+
+///|
 priv struct Lowerer {
   ctx : @IR.Context
   builder : @IR.IRBuilder
@@ -45,8 +57,9 @@ priv struct Lowerer {
   /// `mb_register_layouts`, and drops them through the generated
   /// `mb_drop_closure_env` helper.
   closure_layouts : Map[String, (Int32, @IR.StructType, Array[(Int32, ResTy)])]
-  /// Next free layout id for closure environments (starts after
-  /// the struct/enum ids assigned in `lower_program`).
+  /// Next free layout id for closure environments (starts above
+  /// the struct/enum and built-in view ids assigned in
+  /// `lower_program`, plus the `VIEW_LAYOUT_RESERVE` spare ids).
   mut next_closure_layout_id : Int32
   /// Shell block pending from the most recent `emit_rc_guard`.
   mut drop_shell_block : @IR.BasicBlock?
@@ -148,6 +161,7 @@ fn Lowerer::return_type_for_ty(
     | TySet(_)
     | TyString
     | TyBytes
+    | TyBytesView
     | TyFn(_, _)
     | TyStruct(_)
     | TyEnum(_)
@@ -192,6 +206,7 @@ fn Lowerer::param_type_for_ty(
     | TySet(_)
     | TyString
     | TyBytes
+    | TyBytesView
     | TyFn(_, _)
     | TyStruct(_)
     | TyEnum(_)
@@ -235,6 +250,7 @@ fn Lowerer::phi_type(
     | ResSet(_)
     | ResString
     | ResBytes
+    | ResBytesView
     | ResFn(_, _)
     | ResStruct(_)
     | ResEnum(_)
@@ -267,6 +283,7 @@ fn Lowerer::value_type(
     | ResSet(_)
     | ResString
     | ResBytes
+    | ResBytesView
     | ResFn(_, _)
     | ResStruct(_)
     | ResEnum(_)
@@ -296,6 +313,7 @@ fn Lowerer::elem_type(
     | ResMutArrayView(_)
     | ResString
     | ResBytes
+    | ResBytesView
     | ResFn(_, _)
     | ResStruct(_)
     | ResEnum(_)
@@ -390,6 +408,7 @@ fn is_ref_elem(ty : ResTy) -> Bool {
     | ResFixedArray(_)
     | ResArrayView(_)
     | ResMutArrayView(_)
+    | ResBytesView
     | ResStruct(_)
     | ResEnum(_)
     | ResTuple(_)
@@ -493,6 +512,16 @@ fn Lowerer::drop_value(
         None =>
           raise FrontendError(
             "internal lowering error: missing drop helper for ArrayView",
+          )
+      }
+    ResBytesView =>
+      match self.drop_funcs.get("mb_drop_bytes_view") {
+        Some(func) => {
+          let _ = self.builder.createCall(func, [value])
+        }
+        None =>
+          raise FrontendError(
+            "internal lowering error: missing drop helper for BytesView",
           )
       }
     ResMutArrayView(_) =>
@@ -1160,6 +1189,7 @@ fn Lowerer::alloca_type(
     | ResSet(_)
     | ResString
     | ResBytes
+    | ResBytesView
     | ResFn(_, _)
     | ResStruct(_)
     | ResEnum(_)
@@ -1294,6 +1324,7 @@ fn Lowerer::join_branches(
     | ResSet(_)
     | ResString
     | ResBytes
+    | ResBytesView
     | ResFn(_, _)
     | ResStruct(_)
     | ResEnum(_)
@@ -2818,6 +2849,7 @@ fn Lowerer::lower_expr(
             | ResSet(_)
             | ResString
             | ResBytes
+            | ResBytesView
             | ResFn(_, _)
             | ResStruct(_)
             | ResEnum(_)
@@ -2861,6 +2893,7 @@ fn Lowerer::lower_expr(
             | ResSet(_)
             | ResString
             | ResBytes
+            | ResBytesView
             | ResFn(_, _)
             | ResStruct(_)
             | ResEnum(_)
@@ -2922,6 +2955,7 @@ fn Lowerer::lower_expr(
           | ResSet(_)
           | ResString
           | ResBytes
+          | ResBytesView
           | ResFn(_, _)
           | ResStruct(_)
           | ResEnum(_)
@@ -2963,6 +2997,7 @@ fn Lowerer::lower_expr(
         | ResSet(_)
         | ResString
         | ResBytes
+        | ResBytesView
         | ResFn(_, _)
         | ResStruct(_)
         | ResEnum(_)
@@ -3256,6 +3291,7 @@ fn Lowerer::lower_expr(
         | ResSet(_)
         | ResString
         | ResBytes
+        | ResBytesView
         | ResFn(_, _)
         | ResStruct(_)
         | ResEnum(_)
@@ -3619,6 +3655,7 @@ fn Lowerer::lower_expr(
               | ResSet(_)
               | ResString
               | ResBytes
+              | ResBytesView
               | ResFn(_, _)
               | ResStruct(_)
               | ResEnum(_)
@@ -4435,6 +4472,7 @@ fn Lowerer::lower_expr(
         | ResSet(_)
         | ResString
         | ResBytes
+        | ResBytesView
         | ResFn(_, _)
         | ResStruct(_)
         | ResEnum(_)
@@ -4463,6 +4501,19 @@ fn Lowerer::lower_expr(
           let byte = self.builder.createLoad(
             (self.ctx.getInt8Ty() : &@IR.Type),
             self.element_ptr(
+              array_ptr,
+              (self.ctx.getInt8Ty() : &@IR.Type),
+              index_value,
+            ),
+          )
+          self.builder.createZExt(byte, (self.i32_ty : &@IR.IntegerType))
+        }
+        ResBytesView => {
+          // A `BytesView` payload is also `i8` (backing `Bytes`);
+          // read at `start + index` (core `BytesView::at`).
+          let byte = self.builder.createLoad(
+            (self.ctx.getInt8Ty() : &@IR.Type),
+            self.view_element_ptr(
               array_ptr,
               (self.ctx.getInt8Ty() : &@IR.Type),
               index_value,
@@ -4629,7 +4680,7 @@ fn Lowerer::lower_expr(
       // A map's length is its `keys` array's `meta`; a set's is
       // its `elems` array's `meta`.
       let length_value = match target.ty {
-        ResArrayView(_) | ResMutArrayView(_) =>
+        ResArrayView(_) | ResMutArrayView(_) | ResBytesView =>
           self.builder.createLoad(
             self.i32_ty,
             self.view_field_ptr(ptr, 2, self.i32_ty),
@@ -4841,6 +4892,12 @@ fn Lowerer::lower_expr(
       self.lower_fixed_array_make(len, init, elem_ty, env, mut_env, loops)
     TEFixedArrayMakei(len, fun, elem_ty) =>
       self.lower_fixed_array_makei(len, fun, elem_ty, env, mut_env, loops)
+    TEBytesMakei(len, fun) =>
+      self.lower_bytes_makei(len, fun, env, mut_env, loops)
+    TEBytesGetView(target, start_opt, end_opt) =>
+      self.lower_bytes_get_view(target, start_opt, end_opt, env, mut_env, loops)
+    TEBytesSubbytes(target, start, end_opt) =>
+      self.lower_bytes_subbytes(target, start, end_opt, env, mut_env, loops)
     TEFixedArrayFromArray(target, elem_ty) =>
       self.lower_fixed_array_from_array(target, elem_ty, env, mut_env, loops)
     TEArrayFromFixedArray(target, elem_ty) =>
@@ -5041,6 +5098,7 @@ fn Lowerer::lower_expr(
         | ResSet(_)
         | ResString
         | ResBytes
+        | ResBytesView
         | ResFn(_, _)
         | ResStruct(_)
         | ResEnum(_)
@@ -5079,6 +5137,7 @@ fn Lowerer::lower_expr(
         | ResSet(_)
         | ResString
         | ResBytes
+        | ResBytesView
         | ResFn(_, _)
         | ResStruct(_)
         | ResEnum(_)
@@ -5209,6 +5268,7 @@ fn Lowerer::closure_struct_type(
         | TySet(_)
         | TyString
         | TyBytes
+        | TyBytesView
         | TyFn(_, _)
         | TyStruct(_)
         | TyEnum(_)
@@ -5393,6 +5453,7 @@ fn Lowerer::lower_closure(
       | TySet(_)
       | TyString
       | TyBytes
+      | TyBytesView
       | TyFn(_, _)
       | TyStruct(_)
       | TyEnum(_)
@@ -5463,6 +5524,7 @@ fn Lowerer::lower_closure(
         | TySet(_)
         | TyString
         | TyBytes
+        | TyBytesView
         | TyFn(_, _)
         | TyStruct(_)
         | TyEnum(_)
@@ -5546,6 +5608,7 @@ fn Lowerer::lower_closure(
       | TySet(_)
       | TyString
       | TyBytes
+      | TyBytesView
       | TyFn(_, _)
       | TyStruct(_)
       | TyEnum(_)
@@ -5631,6 +5694,7 @@ fn Lowerer::call_closure_value(
       | ResSet(_)
       | ResString
       | ResBytes
+      | ResBytesView
       | ResFn(_, _)
       | ResStruct(_)
       | ResEnum(_)
@@ -5770,6 +5834,10 @@ fn Lowerer::declare_drop_helpers(
   self.drop_funcs.set("mb_drop_array_view", view_helper)
   let mut_view_helper = module_.addFunction(fn_ty, "mb_drop_mut_array_view")
   self.drop_funcs.set("mb_drop_mut_array_view", mut_view_helper)
+  // `BytesView` has the same `{ buf, start, length }` shape but its
+  // own helper (its `buf` is a `Bytes` payload).
+  let bytes_view_helper = module_.addFunction(fn_ty, "mb_drop_bytes_view")
+  self.drop_funcs.set("mb_drop_bytes_view", bytes_view_helper)
   // `HashMap[K, V]` / `HashSet[T]` are built-in counted heap types
   // too: one helper per distinct instantiation, dropping the
   // parallel key/value arrays (or the element array) when the last
@@ -5834,6 +5902,7 @@ fn Lowerer::lower_drop_helpers(
   }
   self.lower_view_drop()
   self.lower_mut_view_drop()
+  self.lower_bytes_view_drop()
 }
 
 ///|
@@ -5995,6 +6064,50 @@ fn Lowerer::lower_mut_view_drop(self : Lowerer) -> Unit raise {
     None =>
       raise FrontendError(
         "internal lowering error: drop helper 'mb_drop_mut_array_view' has no argument",
+      )
+  }
+  let _ = arg.setName("p")
+  self.emit_rc_guard(arg)
+  let buf = self.builder.createLoad(
+    self.ptr_ty,
+    self.view_field_ptr(arg, 0, self.ptr_ty),
+  )
+  let _ = self.builder.createCall(self.runtime_func("mb_decref"), [buf])
+  match self.drop_shell_block {
+    Some(shell) => {
+      self.drop_shell_block = None
+      let _ = self.builder.createBr(shell)
+      self.builder.setInsertPoint(shell)
+      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
+      let _ = self.builder.createRetVoid()
+    }
+    None => {
+      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
+      let _ = self.builder.createRetVoid()
+    }
+  }
+}
+
+///|
+/// Emit the body of `mb_drop_bytes_view(ptr)`: the `BytesView`
+/// counterpart of `lower_view_drop` — identical `{ buf, start,
+/// length }` shape, distinct helper so the byte view's layout
+/// drops through its own path.
+fn Lowerer::lower_bytes_view_drop(self : Lowerer) -> Unit raise {
+  let helper = match self.drop_funcs.get("mb_drop_bytes_view") {
+    Some(func) => func
+    None =>
+      raise FrontendError(
+        "internal lowering error: missing drop helper 'mb_drop_bytes_view'",
+      )
+  }
+  let entry = helper.addBasicBlock(name="entry")
+  self.builder.setInsertPoint(entry)
+  let arg = match helper.getArg(0) {
+    Some(arg) => arg
+    None =>
+      raise FrontendError(
+        "internal lowering error: drop helper 'mb_drop_bytes_view' has no argument",
       )
   }
   let _ = arg.setName("p")
@@ -6655,6 +6768,7 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TySet(_)
       | TyString
       | TyBytes
+      | TyBytesView
       | TyFn(_, _)
       | TyStruct(_)
       | TyEnum(_)
@@ -6728,6 +6842,7 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TySet(_)
       | TyString
       | TyBytes
+      | TyBytesView
       | TyFn(_, _)
       | TyStruct(_)
       | TyEnum(_)
@@ -6959,6 +7074,30 @@ fn Lowerer::lower_layout_registration(
     (self.ctx.getConstInt32(self.layout_id_of("MutArrayView")) : &@IR.Value),
     (self.ctx.getConstInt32(view_offsets.length()) : &@IR.Value),
     (mut_view_global : &@IR.Value),
+  ])
+  // The built-in `BytesView` layout: same `{ buf, start, length }`
+  // shape (one counted child, `buf` at payload offset 0), under its
+  // own id so the collector sees the byte view -> `Bytes` edge.
+  let bytes_view_table_name = "mb_layout_BytesView"
+  let bytes_view_array_ty = self.ctx.getArrayType(i32_ty, view_offsets.length())
+  let bytes_view_initializer = self.ctx.getConstInt32Array(view_offsets)
+  let _ = module_.addGlobalVariable(
+    (bytes_view_array_ty : &@IR.Type),
+    bytes_view_table_name,
+    initializer=(bytes_view_initializer : &@IR.Constant),
+    linkage=Private,
+  )
+  let bytes_view_global = match module_.globals.get(bytes_view_table_name) {
+    Some(gv) => gv
+    None =>
+      raise FrontendError(
+        "internal lowering error: missing layout table '\{bytes_view_table_name}'",
+      )
+  }
+  let _ = self.builder.createCall(register, [
+    (self.ctx.getConstInt32(self.layout_id_of("BytesView")) : &@IR.Value),
+    (self.ctx.getConstInt32(view_offsets.length()) : &@IR.Value),
+    (bytes_view_global : &@IR.Value),
   ])
   // `HashMap` / `HashSet` layouts: both child fields are counted
   // arrays, so the collector sees the container -> array edges.
@@ -7318,6 +7457,12 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
   // writable view's drop path and collector edge stay separate.
   lowerer.layout_ids.set("MutArrayView", layout_id)
   layout_id = layout_id + 1
+  // The built-in `BytesView` type gets one layout id of its own,
+  // right after `MutArrayView`; same `{ buf, start, length }`
+  // shape, distinct id so the byte view's drop path and collector
+  // edge stay separate.
+  lowerer.layout_ids.set("BytesView", layout_id)
+  layout_id = layout_id + 1
   // `HashMap[K, V]` / `HashSet[T]` instantiations (collected in
   // `check_program`) get one layout id each, in first-seen order,
   // after the built-in `ArrayView` id.
@@ -7337,8 +7482,11 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
   // Closure environment layout ids start after the largest id
   // actually used: enum variants register under `base + tag`, so
   // the last enum's variants reach `base + variants.length - 1`,
-  // which can exceed the struct/enum declaration count.
-  let mut max_layout_id = layout_id - 1
+  // which can exceed the struct/enum declaration count. The
+  // built-in view ids above are already inside `layout_id`, so
+  // reserve `VIEW_LAYOUT_RESERVE` spare ids above them: closure
+  // ids stay fixed when a new built-in view is added.
+  let mut max_layout_id = layout_id - 1 + VIEW_LAYOUT_RESERVE
   for decl in program.enums {
     let base = lowerer.layout_ids.get(decl.name).unwrap()
     let mut last = base - 1
@@ -8503,21 +8651,21 @@ fn Lowerer::lower_get(
     | ResFixedArray(elem)
     | ResArrayView(elem)
     | ResMutArrayView(elem) => elem
-    ResBytes => ResByte
+    ResBytes | ResBytesView => ResByte
     _ =>
       raise FrontendError(
-        "internal lowering error: '.get()' target is not an Array, FixedArray, ArrayView, MutArrayView or Bytes",
+        "internal lowering error: '.get()' target is not an Array, FixedArray, ArrayView, MutArrayView, Bytes or BytesView",
       )
   }
   let is_view = match target.ty {
-    ResArrayView(_) | ResMutArrayView(_) => true
+    ResArrayView(_) | ResMutArrayView(_) | ResBytesView => true
     _ => false
   }
   let array_ptr = self.lower_as_value(
     target, env, mut_env, loops, "'.get()' target",
   )
   let length_value = match target.ty {
-    ResArrayView(_) | ResMutArrayView(_) =>
+    ResArrayView(_) | ResMutArrayView(_) | ResBytesView =>
       self.builder.createLoad(
         self.i32_ty,
         self.view_field_ptr(array_ptr, 2, self.i32_ty),
@@ -8555,6 +8703,18 @@ fn Lowerer::lower_get(
       let byte = self.builder.createLoad(
         (self.ctx.getInt8Ty() : &@IR.Type),
         self.element_ptr(
+          array_ptr,
+          (self.ctx.getInt8Ty() : &@IR.Type),
+          index_value,
+        ),
+      )
+      self.builder.createZExt(byte, (self.i32_ty : &@IR.IntegerType))
+    }
+    ResBytesView => {
+      // `BytesView::get`: i8 payload at `start + index`.
+      let byte = self.builder.createLoad(
+        (self.ctx.getInt8Ty() : &@IR.Type),
+        self.view_element_ptr(
           array_ptr,
           (self.ctx.getInt8Ty() : &@IR.Type),
           index_value,
@@ -8698,11 +8858,18 @@ fn Lowerer::lower_set(
     let _ = self.builder.createCondBr(in_range, ok_bb, trap_bb)
   }
   self.builder.setInsertPoint(trap_bb)
-  let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
-  let _ = self.builder.createRet(self.ctx.getConstInt32(0))
+  self.trap_ret()
   self.builder.setInsertPoint(ok_bb)
+  let is_bytes = match receiver_ty {
+    ResBytes => true
+    _ => false
+  }
   let elem_ptr = if is_mut_view {
     self.view_element_ptr(current, self.elem_type(elem_ty), index_value)
+  } else if is_bytes {
+    // Frontend extension: a `let mut` `Bytes` writes its `i8`
+    // payload in place (bounds-checked above, like `Array::set`).
+    self.element_ptr(current, (self.ctx.getInt8Ty() : &@IR.Type), index_value)
   } else {
     self.element_ptr(current, self.elem_type(elem_ty), index_value)
   }
@@ -8714,7 +8881,17 @@ fn Lowerer::lower_set(
   } else {
     None
   }
-  let _ = self.builder.createStore(value_value, elem_ptr)
+  let _ = self.builder.createStore(
+    if is_bytes {
+      self.builder.createTrunc(
+        value_value,
+        (self.ctx.getInt8Ty() : &@IR.IntegerType),
+      )
+    } else {
+      value_value
+    },
+    elem_ptr,
+  )
   match old_value {
     Some(old) => self.drop_value(elem_ty, old)
     None => ()
@@ -8956,14 +9133,14 @@ fn Lowerer::lower_view(
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
   let is_source_view = match target.ty {
-    ResArrayView(_) | ResMutArrayView(_) => true
+    ResArrayView(_) | ResMutArrayView(_) | ResBytesView => true
     _ => false
   }
   let target_ptr = self.lower_as_value(
     target, env, mut_env, loops, "view target",
   )
   let length_value = match target.ty {
-    ResArrayView(_) | ResMutArrayView(_) =>
+    ResArrayView(_) | ResMutArrayView(_) | ResBytesView =>
       self.builder.createLoad(
         self.i32_ty,
         self.view_field_ptr(target_ptr, 2, self.i32_ty),
@@ -9336,6 +9513,408 @@ fn Lowerer::lower_fixed_array_make(
 }
 
 ///|
+
+/// Lower `Bytes::makei(length, f)`: allocate a fresh `i8` payload
+/// of `max(length, 0)` bytes and fill slot `i` with `f(i)`
+/// truncated to `i8`. The closure is called once per slot; for
+/// `length <= 0` the payload is empty and `f` is never called
+/// (core semantics).
+
+///|
+/// Emit a never-returning trap block's tail: call `mb_abort`, then
+/// return a zero of the enclosing function's return type. The `ret`
+/// is only reachable if `mb_abort` ever returns (it does not), but
+/// the builder requires a terminator of the right type.
+fn Lowerer::trap_ret(self : Lowerer) -> Unit raise {
+  let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
+  match self.builder.getInsertFunction().getReturnType().asTypeEnum() {
+    VoidType(_) => {
+      let _ = self.builder.createRetVoid()
+    }
+    Int1Type(_) => {
+      let _ = self.builder.createRet(
+        (self.ctx.getConstBool(false) : &@IR.Value),
+      )
+    }
+    Int32Type(_) => {
+      let _ = self.builder.createRet((self.ctx.getConstInt32(0) : &@IR.Value))
+    }
+    Int64Type(_) => {
+      let _ = self.builder.createRet((self.ctx.getConstInt64(0) : &@IR.Value))
+    }
+    FloatType(_) => {
+      let _ = self.builder.createRet((self.ctx.getConstFloat(0.0) : &@IR.Value))
+    }
+    DoubleType(_) => {
+      let _ = self.builder.createRet(
+        (self.ctx.getConstDouble(0.0) : &@IR.Value),
+      )
+    }
+    PointerType(_) => {
+      let _ = self.builder.createRet(
+        (self.ctx.getConstPointerNull(self.ptr_ty) : &@IR.Value),
+      )
+    }
+    _ => {
+      let _ = self.builder.createRet((self.ctx.getConstInt32(0) : &@IR.Value))
+    }
+  }
+}
+
+///|
+fn Lowerer::lower_bytes_makei(
+  self : Lowerer,
+  len : TypedExpr,
+  fun : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let len_value = self.lower_as_value(
+    len, env, mut_env, loops, "'Bytes::makei' length",
+  )
+  let count = self.clamp_fixed_array_length(len_value)
+  let closure_ptr = self.lower_as_value(
+    fun, env, mut_env, loops, "'Bytes::makei' function",
+  )
+  let result_ptr = self.call_runtime_ptr("mb_bytes_make_raw", [count])
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("bytes_makei_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "bytes_makei_cond")
+  let body_bb = self.add_block(func, "bytes_makei_body")
+  let step_bb = self.add_block(func, "bytes_makei_step")
+  let merge_bb = self.add_block(func, "bytes_makei_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, count)
+  let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let result_value = match
+    self.call_closure_value_with(closure_ptr, [index_value], [ResInt], ResByte) {
+    Some(value) => value
+    None =>
+      raise FrontendError(
+        "internal lowering error: 'Bytes::makei' function produced no value",
+      )
+  }
+  let _ = self.builder.createStore(
+    self.builder.createTrunc(
+      result_value,
+      (self.ctx.getInt8Ty() : &@IR.IntegerType),
+    ),
+    self.element_ptr(
+      result_ptr,
+      (self.ctx.getInt8Ty() : &@IR.Type),
+      index_value,
+    ),
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let incremented = self.builder.createAdd(
+    next_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(incremented, index_ptr)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(fun.ty, closure_ptr)
+  Some(result_ptr)
+}
+
+///|
+/// Lower `bs.get_view(start?, end?)` (core `Bytes::get_view` /
+/// `BytesView::get_view`): build a `BytesView?` — `Some(view)`
+/// when `0 <= start <= end <= length`, else `None` (never traps,
+/// unlike `exact_view`). The view reuses the `{ buf, start,
+/// length }` layout; from a `Bytes` the fresh owned reference
+/// transfers into the view, from a `BytesView` the view rebases
+/// onto the backing `Bytes`.
+fn Lowerer::lower_bytes_get_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start_opt : TypedExpr?,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let is_source_view = match target.ty {
+    ResBytesView => true
+    _ => false
+  }
+  let target_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.get_view()' target",
+  )
+  let length_value = match target.ty {
+    ResBytesView =>
+      self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target_ptr, 2, self.i32_ty),
+      )
+    _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(target_ptr))
+  }
+  let start_value = match start_opt {
+    Some(start_expr) =>
+      self.lower_as_value(
+        start_expr, env, mut_env, loops, "'.get_view()' start",
+      )
+    None => (self.ctx.getConstInt32(0) : &@IR.Value)
+  }
+  let end_value = match end_opt {
+    Some(end_expr) =>
+      self.lower_as_value(end_expr, env, mut_env, loops, "'.get_view()' end")
+    None => length_value
+  }
+  let (start_lhs, start_rhs) = self.comparison_operands(
+    ResInt,
+    start_value,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+  )
+  let (end_lhs, end_rhs) = self.comparison_operands(
+    ResInt,
+    end_value,
+    length_value,
+  )
+  let range_ok = self.builder.createAnd(
+    self.builder.createICmpSGE(start_lhs, start_rhs),
+    self.builder.createAnd(
+      self.builder.createICmpSLE(start_lhs, end_lhs),
+      self.builder.createICmpSLE(end_lhs, end_rhs),
+    ),
+  )
+  let func = self.builder.getInsertFunction()
+  let some_bb = self.add_block(func, "bytes_get_view_some")
+  let none_bb = self.add_block(func, "bytes_get_view_none")
+  let merge_bb = self.add_block(func, "bytes_get_view_merge")
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(range_ok, some_bb, none_bb)
+  }
+  self.builder.setInsertPoint(some_bb)
+  let view_length = self.builder.createSub(end_value, start_value)
+  let payload_ty = self.view_payload_type()
+  let view_ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+    (self.ctx.getConstInt32(self.layout_id_of("BytesView")) : &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((payload_ty : &@IR.Type)),
+    ),
+  ])
+  if is_source_view {
+    let buf = self.builder.createLoad(
+      self.ptr_ty,
+      self.view_field_ptr(target_ptr, 0, self.ptr_ty),
+    )
+    let base_start = self.builder.createLoad(
+      self.i32_ty,
+      self.view_field_ptr(target_ptr, 1, self.i32_ty),
+    )
+    let _ = self.builder.createStore(
+      buf,
+      self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+    )
+    let _ = self.builder.createStore(
+      self.builder.createAdd(base_start, start_value),
+      self.view_field_ptr(view_ptr, 1, self.i32_ty),
+    )
+    let _ = self.builder.createStore(
+      view_length,
+      self.view_field_ptr(view_ptr, 2, self.i32_ty),
+    )
+    let _ = self.builder.createCall(self.runtime_func("mb_incref"), [buf])
+    // Release the source view here (releasing its own `buf`
+    // reference); the new view holds the incref'd one above.
+    self.drop_value(target.ty, target_ptr)
+  } else {
+    // Transfer the target's fresh owned reference into the view:
+    // the view owns the backing Bytes now, so no drop here. (The
+    // None arm below drops the target when no view is created.)
+    let _ = self.builder.createStore(
+      target_ptr,
+      self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+    )
+    let _ = self.builder.createStore(
+      start_value,
+      self.view_field_ptr(view_ptr, 1, self.i32_ty),
+    )
+    let _ = self.builder.createStore(
+      view_length,
+      self.view_field_ptr(view_ptr, 2, self.i32_ty),
+    )
+  }
+  let some_payload = self.variant_payload_type([TyBytesView])
+  let some_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
+    (self.ctx.getConstInt32(self.layout_id_of("Option__BytesView")) : &@IR.Value),
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((some_payload : &@IR.Type)),
+    ),
+  ])
+  let _ = self.builder.createStore(
+    view_ptr,
+    self.struct_field_ptr(some_ptr, some_payload, 0),
+  )
+  let some_end = self.builder.getInsertBlock()
+  if some_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(none_bb)
+  let none_payload = self.variant_payload_type([])
+  let none_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
+    (self.ctx.getConstInt32(self.layout_id_of("Option__BytesView")) : &@IR.Value),
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((none_payload : &@IR.Type)),
+    ),
+  ])
+  let none_end = self.builder.getInsertBlock()
+  // No view was created: release the target before branching away.
+  self.drop_value(target.ty, target_ptr)
+  if none_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createPHI(
+    self.ptr_ty,
+    name=self.fresh_name("bytes_get_view_result"),
+  )
+  let _ = result.addIncoming(some_ptr, some_end)
+  let _ = result.addIncoming(none_ptr, none_end)
+  Some((result : &@IR.Value))
+}
+
+///|
+/// Lower `bs.subbytes(start, end?)` (frontend extension — core has
+/// no `subbytes`): copy `bs[start..end]` into a fresh owned
+/// `Bytes` (`end` defaults to the length); out-of-bounds traps
+/// via `mb_abort`, matching the subset's `exact_view`/`slice`
+/// contract.
+fn Lowerer::lower_bytes_subbytes(
+  self : Lowerer,
+  target : TypedExpr,
+  start : TypedExpr,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let bytes_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.subbytes()' target",
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(bytes_ptr),
+  )
+  let start_value = self.lower_as_value(
+    start, env, mut_env, loops, "'.subbytes()' start",
+  )
+  let end_value = match end_opt {
+    Some(end_expr) =>
+      self.lower_as_value(end_expr, env, mut_env, loops, "'.subbytes()' end")
+    None => length_value
+  }
+  let count = self.builder.createSub(end_value, start_value)
+  let (start_lhs, start_rhs) = self.comparison_operands(
+    ResInt,
+    start_value,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+  )
+  let start_ok = self.builder.createICmpSGE(start_lhs, start_rhs)
+  let (end_lhs, end_rhs) = self.comparison_operands(
+    ResInt,
+    end_value,
+    length_value,
+  )
+  let range_ok = self.builder.createAnd(
+    start_ok,
+    self.builder.createAnd(
+      self.builder.createICmpSLE(start_lhs, end_lhs),
+      self.builder.createICmpSLE(end_lhs, end_rhs),
+    ),
+  )
+  let func = self.builder.getInsertFunction()
+  let ok_bb = self.add_block(func, "subbytes_ok")
+  let trap_bb = self.add_block(func, "subbytes_trap")
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(range_ok, ok_bb, trap_bb)
+  }
+  self.builder.setInsertPoint(trap_bb)
+  self.trap_ret()
+  self.builder.setInsertPoint(ok_bb)
+  let result_ptr = self.call_runtime_ptr("mb_bytes_make_raw", [count])
+  let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
+  let loop_bb = self.add_block(func, "subbytes_loop")
+  let body_bb = self.add_block(func, "subbytes_body")
+  let done_bb = self.add_block(func, "subbytes_done")
+  let _ = self.builder.createBr(loop_bb)
+  self.builder.setInsertPoint(loop_bb)
+  let i_phi = self.builder.createPHI(
+    self.i32_ty,
+    name=self.fresh_name("subbytes_i"),
+  )
+  let _ = self.builder.createCondBr(
+    self.builder.createICmpSLT(
+      self.sign_extend_i32((i_phi : &@IR.Value)),
+      self.sign_extend_i32(count),
+    ),
+    body_bb,
+    done_bb,
+  )
+  self.builder.setInsertPoint(body_bb)
+  let src_byte = self.builder.createLoad(
+    i8_as_type,
+    self.element_ptr(
+      bytes_ptr,
+      i8_as_type,
+      self.builder.createAdd(start_value, (i_phi : &@IR.Value)),
+    ),
+  )
+  let _ = self.builder.createStore(
+    src_byte,
+    self.element_ptr(result_ptr, i8_as_type, (i_phi : &@IR.Value)),
+  )
+  let next = self.builder.createAdd(
+    (i_phi : &@IR.Value),
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createBr(loop_bb)
+  let _ = i_phi.addIncoming((self.ctx.getConstInt32(0) : &@IR.Value), ok_bb)
+  let _ = i_phi.addIncoming(next, body_bb)
+  self.builder.setInsertPoint(done_bb)
+  self.drop_value(target.ty, bytes_ptr)
+  Some(result_ptr)
+}
+
+///|
 /// Lower `FixedArray::makei(length, f)`: allocate a fresh payload
 /// and fill slot `i` with `f(i)`, calling the closure once per slot
 /// and storing the returned value directly (it is already a fresh
@@ -9558,16 +10137,16 @@ fn Lowerer::lower_is_empty(
     target, env, mut_env, loops, "'.is_empty()' target",
   )
   let length_value = match target.ty {
-    ResArrayView(_) | ResMutArrayView(_) =>
+    ResArrayView(_) | ResMutArrayView(_) | ResBytesView =>
       self.builder.createLoad(
         self.i32_ty,
         self.view_field_ptr(ptr, 2, self.i32_ty),
       )
-    ResArray(_) | ResFixedArray(_) =>
+    ResArray(_) | ResFixedArray(_) | ResBytes =>
       self.builder.createLoad(self.i32_ty, self.header_meta_ptr(ptr))
     _ =>
       raise FrontendError(
-        "internal lowering error: '.is_empty()' target is not an Array, FixedArray, ArrayView or MutArrayView",
+        "internal lowering error: '.is_empty()' target is not an Array, FixedArray, ArrayView, MutArrayView, Bytes or BytesView",
       )
   }
   let (cmp_lhs, cmp_rhs) = self.comparison_operands(
@@ -10751,6 +11330,7 @@ fn Lowerer::lower_push(
     | ResFixedArray(_)
     | ResArrayView(_)
     | ResMutArrayView(_)
+    | ResBytesView
     | ResStruct(_)
     | ResEnum(_)
     | ResTuple(_)
@@ -10813,6 +11393,7 @@ fn Lowerer::lower_append(
     | ResFixedArray(_)
     | ResArrayView(_)
     | ResMutArrayView(_)
+    | ResBytesView
     | ResStruct(_)
     | ResEnum(_)
     | ResTuple(_)
@@ -11081,6 +11662,7 @@ fn Lowerer::lower_filter(
     | ResFixedArray(_)
     | ResArrayView(_)
     | ResMutArrayView(_)
+    | ResBytesView
     | ResStruct(_)
     | ResEnum(_)
     | ResTuple(_)
@@ -12606,6 +13188,7 @@ fn Lowerer::iter_push_element(
     | ResFixedArray(_)
     | ResArrayView(_)
     | ResMutArrayView(_)
+    | ResBytesView
     | ResStruct(_)
     | ResEnum(_)
     | ResTuple(_)
@@ -12716,6 +13299,7 @@ fn Lowerer::lower_effect_call(
       | ResSet(_)
       | ResString
       | ResBytes
+      | ResBytesView
       | ResFn(_, _)
       | ResStruct(_)
       | ResEnum(_)
@@ -12800,6 +13384,7 @@ fn Lowerer::lower_effect_call(
     | ResSet(_)
     | ResString
     | ResBytes
+    | ResBytesView
     | ResFn(_, _)
     | ResStruct(_)
     | ResEnum(_)
@@ -12831,6 +13416,7 @@ fn Lowerer::lower_effect_call(
       | ResSet(_)
       | ResString
       | ResBytes
+      | ResBytesView
       | ResFn(_, _)
       | ResStruct(_)
       | ResEnum(_)
@@ -12906,6 +13492,7 @@ fn Lowerer::lower_resume(
           | ResSet(_)
           | ResString
           | ResBytes
+          | ResBytesView
           | ResFn(_, _)
           | ResStruct(_)
           | ResEnum(_)

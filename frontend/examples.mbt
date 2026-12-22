@@ -2159,6 +2159,82 @@ pub fn acceptance_source() -> String {
     #|  b"\x41\x42"[1]
     #|}
     #|
+    #|fn bytes_is_empty_empty() -> Bool {
+    #|  b"".is_empty()
+    #|}
+    #|
+    #|fn bytes_is_empty_nonempty() -> Bool {
+    #|  b"ab".is_empty()
+    #|}
+    #|
+    #|fn bytes_makei_length() -> Int {
+    #|  Bytes::makei(4, (i : Int) => (i + 65).to_byte()).length()
+    #|}
+    #|
+    #|fn bytes_makei_index() -> Byte {
+    #|  Bytes::makei(4, (i : Int) => (i + 65).to_byte())[2]
+    #|}
+    #|
+    #|fn bytes_makei_negative() -> Int {
+    #|  Bytes::makei(-2, (i : Int) => b'X').length()
+    #|}
+    #|
+    #|fn bytes_get_view_length() -> Int {
+    #|  match b"Hello".get_view(1, 4) {
+    #|    Some(v) => v.length()
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn bytes_get_view_index() -> Byte {
+    #|  match b"Hello".get_view(2) {
+    #|    Some(v) => v[1]
+    #|    None => b'?'
+    #|  }
+    #|}
+    #|
+    #|fn bytes_get_view_none() -> Int {
+    #|  match b"Hi".get_view(1, 5) {
+    #|    Some(_) => 1
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn bytes_get_view_is_empty() -> Bool {
+    #|  match b"Hi".get_view(1, 1) {
+    #|    Some(v) => v.is_empty()
+    #|    None => false
+    #|  }
+    #|}
+    #|
+    #|fn bytes_subbytes_length() -> Int {
+    #|  b"Hello".subbytes(1, 4).length()
+    #|}
+    #|
+    #|fn bytes_subbytes_index() -> Byte {
+    #|  b"Hello".subbytes(1, 4)[2]
+    #|}
+    #|
+    #|fn bytes_subbytes_default_end() -> Byte {
+    #|  b"Hello".subbytes(3)[1]
+    #|}
+    #|
+    #|fn bytes_subbytes_empty() -> Int {
+    #|  b"Hello".subbytes(2, 2).length()
+    #|}
+    #|
+    #|fn bytes_set_readback() -> Byte {
+    #|  let mut bs = b"ab"
+    #|  bs.set(0, b'Z')
+    #|  bs[0]
+    #|}
+    #|
+    #|fn bytes_set_keeps_other() -> Byte {
+    #|  let mut bs = b"ab"
+    #|  bs.set(1, b'Y')
+    #|  bs[0]
+    #|}
+    #|
     #|fn char_ascii_code() -> Int {
     #|  'A'.to_int()
     #|}

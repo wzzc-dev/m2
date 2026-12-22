@@ -105,6 +105,10 @@ pub enum Ty {
   /// Owned byte sequence (core `Bytes`); heap object of `Byte`
   /// elements, distinct from `Array[Byte]`.
   TyBytes
+  /// Read-only view into a section of a `Bytes` (core `BytesView`);
+  /// `{ ptr buf, i32 start, i32 length }` like `TyArrayView` but
+  /// the payload is the backing `Bytes`' `i8` buffer.
+  TyBytesView
   TyVar(String)
   TyFn(Array[Ty], Ty)
   /// A named `struct` type (heap object, see `object-model-design.md`).
@@ -319,6 +323,18 @@ priv enum SubExpr {
   /// `Bytes::from_array(xs)` (core `Bytes::from_array` on
   /// `Array[Byte]`).
   SBytesFromArray(SubExpr)
+  /// `Bytes::makei(len, f)` (core `Bytes::makei`; `len <= 0` yields
+  /// an empty `Bytes`, otherwise element `i` is `f(i)`).
+  SBytesMakei(SubExpr, SubExpr)
+  /// `bs.get_view(start?, end?)` (core `Bytes::get_view`): a
+  /// `BytesView?` window; `None` when `0 <= start <= end <=
+  /// length` fails (unlike `exact_view`, never traps). `end`
+  /// defaults to the length, `start` to 0.
+  SBytesGetView(SubExpr, SubExpr?, SubExpr?)
+  /// `bs.subbytes(start, end?)` (frontend extension — core has no
+  /// `subbytes`): a fresh owned `Bytes` copy of `bs[start..end]`
+  /// (defaults: start 0, end the length; out-of-bounds traps).
+  SBytesSubbytes(SubExpr, SubExpr, SubExpr?)
   /// `s.to_bytes()` (core `String::to_bytes`: UTF-16LE bytes).
   SStringToBytes(SubExpr)
   /// `xs.set(i, v)` (core `Array::set`; receiver must be `let mut`,
@@ -1898,6 +1914,7 @@ fn subst_ty(ty : Ty, names : Array[String], values : Array[Ty]) -> Ty {
     TyFixedArray(elem) => TyFixedArray(subst_ty(elem, names, values))
     TyArrayView(elem) => TyArrayView(subst_ty(elem, names, values))
     TyMutArrayView(elem) => TyMutArrayView(subst_ty(elem, names, values))
+    TyBytesView => TyBytesView
     TyMap(key, value) =>
       TyMap(subst_ty(key, names, values), subst_ty(value, names, values))
     TySet(elem) => TySet(subst_ty(elem, names, values))
@@ -2497,6 +2514,14 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                     }
                     SBytesFromArray(arguments[0])
                   }
+                  "makei" => {
+                    if arguments.length() != 2 {
+                      raise error_at(
+                        loc, "'Bytes::makei' takes exactly two arguments in the subset",
+                      )
+                    }
+                    SBytesMakei(arguments[0], arguments[1])
+                  }
                   _ =>
                     raise error_at(
                       loc,
@@ -2814,6 +2839,24 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                       loc, "labelled/optional arguments are not supported in the subset",
                     )
                 }
+              }
+              "makei" => {
+                if args.length() != 2 {
+                  raise error_at(
+                    loc, "'Bytes::makei' takes exactly two arguments in the subset",
+                  )
+                }
+                let positional : Array[SubExpr] = []
+                for arg in args.to_array() {
+                  match arg.kind {
+                    Positional => positional.push(extract_expr(arg.value))
+                    _ =>
+                      raise error_at(
+                        loc, "labelled/optional arguments are not supported in the subset",
+                      )
+                  }
+                }
+                return SBytesMakei(positional[0], positional[1])
               }
               _ =>
                 raise error_at(
@@ -3230,6 +3273,117 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               }
             }
             SSet(extract_expr(self), positional[0], positional[1])
+          } else if method_name.name == "get_view" {
+            // core `Bytes::get_view(start~ : Int32 = 0, end? : Int32)`
+            // / `BytesView::get_view`: the option-returning variant.
+            // Accept the labelled `start~`/`end?` spelling (the only
+            // core spelling) and positional arguments in `start`,
+            // `end` order; both defaults are represented as `None`.
+            let mut start : SubExpr? = None
+            let mut end : SubExpr? = None
+            let positional : Array[SubExpr] = []
+            fn set_bound(
+              name : String,
+              value : SubExpr,
+            ) -> Unit raise FrontendError {
+              if name == "start" {
+                if start is Some(_) {
+                  raise error_at(
+                    loc, "duplicate 'start~' argument for '.get_view()' in the subset",
+                  )
+                } else {
+                  start = Some(value)
+                }
+              } else if end is Some(_) {
+                raise error_at(
+                  loc, "duplicate 'end?' argument for '.get_view()' in the subset",
+                )
+              } else {
+                end = Some(value)
+              }
+            }
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => positional.push(extract_expr(arg.value))
+                Labelled(label, ..) =>
+                  match label.name {
+                    "start" | "end" =>
+                      set_bound(label.name, extract_expr(arg.value))
+                    _ =>
+                      raise error_at(
+                        loc,
+                        "'.get_view()' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}~'",
+                      )
+                  }
+                LabelledOption(label~, ..) =>
+                  match label.name {
+                    "start" | "end" =>
+                      set_bound(label.name, extract_expr(arg.value))
+                    _ =>
+                      raise error_at(
+                        loc,
+                        "'.get_view()' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}?'",
+                      )
+                  }
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            if positional.length() > 2 {
+              raise error_at(
+                loc, "'.get_view()' takes at most two arguments in the subset",
+              )
+            }
+            match positional.length() {
+              1 =>
+                if start is Some(_) {
+                  raise error_at(
+                    loc, "'.get_view()' takes both labelled 'start~' and positional arguments in the subset",
+                  )
+                } else {
+                  start = Some(positional[0])
+                }
+              2 =>
+                if start is Some(_) || end is Some(_) {
+                  raise error_at(
+                    loc, "'.get_view()' takes both labelled 'start~'/'end?' and positional arguments in the subset",
+                  )
+                } else {
+                  start = Some(positional[0])
+                  end = Some(positional[1])
+                }
+              _ => ()
+            }
+            SBytesGetView(extract_expr(self), start, end)
+          } else if method_name.name == "subbytes" {
+            // Frontend extension (core has no `subbytes`): positional
+            // `start`, optional positional `end`.
+            if args.length() != 1 && args.length() != 2 {
+              raise error_at(
+                loc, "'.subbytes()' takes one or two arguments in the subset",
+              )
+            }
+            let positional : Array[SubExpr] = []
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => positional.push(extract_expr(arg.value))
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            match positional.length() {
+              1 => SBytesSubbytes(extract_expr(self), positional[0], None)
+              _ =>
+                SBytesSubbytes(
+                  extract_expr(self),
+                  positional[0],
+                  Some(positional[1]),
+                )
+            }
           } else if method_name.name == "mut_view" ||
             method_name.name == "exact_view" {
             // core: `mut_view(start~ : Int32 = 0, end? : Int32)` /

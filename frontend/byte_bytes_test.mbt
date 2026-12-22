@@ -247,3 +247,171 @@ test "riscv64 and aarch64 emit bytes runtime calls" {
   assert_has(riscv_of(source), "mb_bytes_concat")
   assert_has(aarch64_of(source), "mb_bytes_concat")
 }
+
+///|
+test "bytes is_empty covers Bytes and BytesView" {
+  let ir = ir_of(
+    (
+      #|fn f(bs : Bytes) -> Bool {
+      #|  bs.is_empty()
+      #|}
+    ),
+  )
+  assert_has(ir, "load i32")
+  let ir_view = ir_of(
+    (
+      #|fn f(bs : Bytes) -> Int {
+      #|  match bs.get_view(0) {
+      #|    Some(v) => if v.is_empty() { 1 } else { 0 }
+      #|    None => -1
+      #|  }
+      #|}
+    ),
+  )
+  assert_has(ir_view, "Option__BytesView")
+  assert_has(ir_view, "mb_drop_bytes_view")
+}
+
+///|
+test "bytes makei allocates and calls the init closure per index" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Bytes {
+      #|  Bytes::makei(3, (i : Int) => (i + 65).to_byte())
+      #|}
+    ),
+  )
+  assert_has(ir, "mb_bytes_make_raw")
+  assert_has(ir, "mb_closure_make_raw")
+  assert_has(ir, "store i8")
+  // The closure is dropped after the fill loop.
+  assert_has(ir, "mb_drop_closure_env")
+}
+
+///|
+test "bytes get_view produces an Option[BytesView] with range checks" {
+  let ir = ir_of(
+    (
+      #|fn f(bs : Bytes) -> Int {
+      #|  match bs.get_view(1, 3) {
+      #|    Some(v) => v.length()
+      #|    None => -1
+      #|  }
+      #|}
+    ),
+  )
+  assert_has(ir, "Option__BytesView")
+  assert_has(ir, "mb_struct_make_raw")
+  // `get_view` borrows the backing Bytes without taking ownership.
+  assert_has(ir, "mb_drop_bytes_view")
+  let ir_default = ir_of(
+    (
+      #|fn f(bs : Bytes) -> Byte {
+      #|  match bs.get_view(1) {
+      #|    Some(v) => v[0]
+      #|    None => b'?'
+      #|  }
+      #|}
+    ),
+  )
+  assert_has(ir_default, "load i8")
+  assert_has(ir_default, "zext")
+}
+
+///|
+test "bytes subbytes copies a fresh range and traps out of range" {
+  let ir = ir_of(
+    (
+      #|fn f(bs : Bytes) -> Bytes {
+      #|  bs.subbytes(1, 3)
+      #|}
+    ),
+  )
+  assert_has(ir, "mb_bytes_make_raw")
+  assert_has(ir, "store i8")
+  assert_has(ir, "mb_abort")
+  let ir_default = ir_of(
+    (
+      #|fn f(bs : Bytes) -> Int {
+      #|  bs.subbytes(2).length()
+      #|}
+    ),
+  )
+  assert_has(ir_default, "mb_bytes_make_raw")
+}
+
+///|
+test "bytes set writes an i8 payload slot and traps out of range" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Byte {
+      #|  let mut bs = b"ab"
+      #|  bs.set(0, b'Z')
+      #|  bs[0]
+      #|}
+    ),
+  )
+  assert_has(ir, "store i8")
+  assert_has(ir, "load i8")
+  assert_has(ir, "mb_abort")
+}
+
+///|
+test "bytes view indexing reads through the backing Bytes" {
+  let ir = ir_of(
+    (
+      #|fn f(bs : Bytes) -> Byte {
+      #|  match bs.get_view(2) {
+      #|    Some(v) => v[0]
+      #|    None => b'?'
+      #|  }
+      #|}
+    ),
+  )
+  assert_has(ir, "load i8")
+  assert_has(ir, "zext")
+}
+
+///|
+test "bytes expansion typing rejects bad shapes" {
+  expect_failure(
+    "fn f(bs : Bytes) -> Bytes { bs.subbytes(0, 1.5) }", "operand of ''.subbytes()' end': expected Int, found Double",
+  )
+  expect_failure(
+    "fn f(s : String) -> Bytes { s.subbytes(0) }", "'.subbytes()' target: expected a Bytes type",
+  )
+  expect_failure(
+    "fn f(s : String) -> Int { match s.get_view(0) { Some(v) => 0\n    None => 1 } }",
+    "'.get_view()' target: expected a Bytes or BytesView type",
+  )
+  expect_failure(
+    "fn f() -> Bytes { Bytes::makei(3, (i : Int) => i) }", "'Bytes::makei' function must return a Byte",
+  )
+  expect_failure(
+    "fn f() -> Bytes { Bytes::makei(3, (i : Int, j : Int) => b'X') }", "'Bytes::makei' function must take exactly one argument",
+  )
+  expect_failure(
+    "fn f(bs : Bytes) -> Int { bs.set(0, b'X')\n  bs[0] }", "'.set()' receiver 'bs' must be a 'let mut' variable in the subset",
+  )
+  expect_failure(
+    "fn f() -> Int { let mut bs = b\"ab\"\n  bs.set(0, 65)\n  bs[0] }", "argument of '.set': expected Byte, found Int",
+  )
+  expect_failure(
+    "fn f() -> Int { let mut bs = b\"ab\"\n  bs.set(true, b'X')\n  bs[0] }", "operand of 'array index': expected Int, found Bool",
+  )
+}
+
+///|
+test "riscv64 and aarch64 emit the bytes view / subbytes runtime calls" {
+  let source =
+    #|fn f(bs : Bytes) -> Int {
+    #|  match bs.get_view(1) {
+    #|    Some(v) => v.length()
+    #|    None => bs.subbytes(0).length()
+    #|  }
+    #|}
+  assert_has(riscv_of(source), "mb_struct_make_raw")
+  assert_has(riscv_of(source), "mb_bytes_make_raw")
+  assert_has(aarch64_of(source), "mb_struct_make_raw")
+  assert_has(aarch64_of(source), "mb_bytes_make_raw")
+}
