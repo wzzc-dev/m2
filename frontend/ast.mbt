@@ -70,6 +70,20 @@ pub enum Ty {
   /// `ArrayView[T]`). Heap object holding the backing array plus
   /// start/length; reads pass through to the backing array.
   TyArrayView(Ty)
+  /// Association container (core `moonbitlang/core` `hashmap.HashMap[K, V]`,
+  /// spelled `HashMap[K, V]` in the subset). Heap object holding two
+  /// parallel arrays (keys and values); keys are restricted to `Int`
+  /// and `String` at typecheck. Mutations go through `let mut`
+  /// bindings (`set`/`remove`); lookups (`get`/`contains`/`length`)
+  /// work on any binding.
+  TyMap(Ty, Ty)
+  /// Membership container (core `hashset.HashSet[T]`, spelled
+  /// `HashSet[T]` in the subset). Heap object holding one array of
+  /// elements; elements are restricted to `Int`, `UInt` and `String`
+  /// at typecheck. Mutations go through `let mut` bindings
+  /// (`insert`/`remove`); lookups (`contains`/`length`/`to_array`)
+  /// work on any binding.
+  TySet(Ty)
   TyString
   /// Owned byte sequence (core `Bytes`); heap object of `Byte`
   /// elements, distinct from `Array[Byte]`.
@@ -259,8 +273,6 @@ priv enum SubExpr {
   SBytesFromArray(SubExpr)
   /// `s.to_bytes()` (core `String::to_bytes`: UTF-16LE bytes).
   SStringToBytes(SubExpr)
-  /// `bs.to_array()` (core `Bytes::to_array`).
-  SBytesToArray(SubExpr)
   /// `xs.set(i, v)` (core `Array::set`; receiver must be `let mut`,
   /// out-of-bounds traps via `mb_abort`)
   SSet(SubExpr, SubExpr, SubExpr)
@@ -359,6 +371,34 @@ priv enum SubExpr {
   /// pattern (tuple / constructor / array); a variable or `_`
   /// pattern keeps the dedicated `SLet` / `SLetDiscard` forms.
   SLetPattern(SubPattern, SubExpr, SubExpr)
+  /// `HashMap([])` constructor (core `hashmap.HashMap::HashMap` /
+  /// `from_array`): the key/value types come from the `expected`
+  /// type (a `let mut` annotation or a function return type); a
+  /// non-empty array literal of `(key, value)` tuples is seeded
+  /// through the same path.
+  SHashMapNew(SubExpr)
+  /// `HashSet([])` constructor (core `hashset.HashSet::HashSet` /
+  /// `from_array`): the element type comes from `expected`; a
+  /// non-empty array literal is seeded through the same path.
+  SHashSetNew(SubExpr)
+  /// `m.set(k, v)` (core `HashMap::set`; receiver must be `let mut`,
+  /// upsert semantics: an existing key replaces its value).
+  SHashMapSet(String, SubExpr, SubExpr)
+  /// `m.get(k)` (core `HashMap::get`: `Some(v)` / `None`).
+  SHashMapGet(SubExpr, SubExpr)
+  /// `c.remove(x)` (core `HashMap::remove` / `HashSet::remove`;
+  /// receiver must be `let mut`; the binding type decides at
+  /// typecheck).
+  SContainerRemove(String, SubExpr)
+  /// `m.contains(k)` (core `HashMap::contains`).
+  SHashMapContains(SubExpr, SubExpr)
+  /// `s.insert(v)` (core `HashSet::insert`; receiver must be `let mut`,
+  /// duplicate inserts are a no-op).
+  SHashSetInsert(String, SubExpr)
+  /// `s.contains(v)` (core `HashSet::contains`).
+  SHashSetContains(SubExpr, SubExpr)
+  /// `s.to_array()` (core `HashSet::to_array`; insertion order).
+  SHashSetToArray(SubExpr)
   /// `x.method(args...)` trait method call (only when `x`'s type is a
   /// named struct/enum type; `length`/`push`/etc. stay dedicated).
   SMethodCall(SubExpr, String, Array[SubExpr])
@@ -1495,6 +1535,33 @@ fn extract_type(
               )
           }
         }
+        "HashMap" => {
+          // Core `hashmap.HashMap[K, V]`; keys are restricted to
+          // Int/String and values to Int/String at typecheck.
+          let elems = tys.to_array()
+          if elems.length() != 2 {
+            raise error_at(
+              loc,
+              "HashMap requires exactly two type arguments in the subset, got \{elems.length()}",
+            )
+          }
+          TyMap(
+            extract_type(elems[0], type_params),
+            extract_type(elems[1], type_params),
+          )
+        }
+        "HashSet" => {
+          // Core `hashset.HashSet[T]`; elements are restricted to
+          // Int/UInt/String at typecheck.
+          let elems = tys.to_array()
+          if elems.length() != 1 {
+            raise error_at(
+              loc,
+              "HashSet requires exactly one type argument in the subset, got \{elems.length()}",
+            )
+          }
+          TySet(extract_type(elems[0], type_params))
+        }
         "String" => {
           if tys.length() != 0 {
             raise error_at(
@@ -1589,6 +1656,9 @@ fn subst_ty(ty : Ty, names : Array[String], values : Array[Ty]) -> Ty {
     }
     TyArray(elem) => TyArray(subst_ty(elem, names, values))
     TyArrayView(elem) => TyArrayView(subst_ty(elem, names, values))
+    TyMap(key, value) =>
+      TyMap(subst_ty(key, names, values), subst_ty(value, names, values))
+    TySet(elem) => TySet(subst_ty(elem, names, values))
     TyStruct(name) | TyEnum(name) | TyNamed(name) => {
       // A named type whose name is a bound type parameter is replaced
       // by its instantiation (named types are otherwise untouched).
@@ -2074,6 +2144,24 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               )
             }
             SByteConv(arguments[0])
+          } else if name == "HashMap" {
+            // Core `hashmap.HashMap::HashMap` / `from_array`: one
+            // array literal argument of `(key, value)` tuples.
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'HashMap' takes exactly one argument in the subset",
+              )
+            }
+            SHashMapNew(arguments[0])
+          } else if name == "HashSet" {
+            // Core `hashset.HashSet::HashSet` / `from_array`: one
+            // array literal argument.
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'HashSet' takes exactly one argument in the subset",
+              )
+            }
+            SHashSetNew(arguments[0])
           } else {
             SCall(name, arguments)
           }
@@ -2081,9 +2169,27 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
         _ =>
           match func {
             Constr(constr~, ..) =>
-              // `Variant(args...)` or `TypeName::Variant(args...)`
-              // enum construction.
-              SEnumConstr(constr.name.name, arguments)
+              if constr.name.name == "HashMap" || constr.name.name == "HashSet" {
+                // `HashMap([...])` / `HashSet([...])` constructors
+                // (the parser treats capitalized calls as
+                // constructors; the `Ident` arm above is never
+                // reached for them).
+                if arguments.length() != 1 {
+                  raise error_at(
+                    loc,
+                    "'\{constr.name.name}' takes exactly one argument in the subset",
+                  )
+                }
+                if constr.name.name == "HashMap" {
+                  SHashMapNew(arguments[0])
+                } else {
+                  SHashSetNew(arguments[0])
+                }
+              } else {
+                // `Variant(args...)` or `TypeName::Variant(args...)`
+                // enum construction.
+                SEnumConstr(constr.name.name, arguments)
+              }
             Method(type_name~, method_name~, ..) => {
               // `Bytes::make` / `Bytes::from_array` -- core
               // constructors on the `Bytes` type (not effect
@@ -2677,7 +2783,51 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                 loc, "'.to_array()' takes no arguments in the subset",
               )
             }
-            SBytesToArray(extract_expr(self))
+            // `HashSet::to_array` vs `Bytes::to_array`: the receiver
+            // type decides at typecheck (see `SHashSetToArray`).
+            SHashSetToArray(extract_expr(self))
+          } else if method_name.name == "remove" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.remove()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                match extract_expr(self) {
+                  SVar(name) => SContainerRemove(name, extract_expr(only.value))
+                  _ =>
+                    raise error_at(
+                      loc, "'.remove()' receiver must be a 'let mut' variable in the subset",
+                    )
+                }
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "insert" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.insert()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                match extract_expr(self) {
+                  SVar(name) => SHashSetInsert(name, extract_expr(only.value))
+                  _ =>
+                    raise error_at(
+                      loc, "'.insert()' receiver must be a 'let mut' variable in the subset",
+                    )
+                }
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
           } else if method_name.name == "to_byte" {
             if args.length() != 0 {
               raise error_at(

@@ -36,10 +36,10 @@ test "errors: array literal and indexing type rules" {
 ///|
 test "errors: length() and string typing rules" {
   expect_failure(
-    "fn f(n : Int) -> Int { n.length() }", "'.length()' is only supported on Array, ArrayView, String and Bytes in the subset",
+    "fn f(n : Int) -> Int { n.length() }", "'.length()' is only supported on Array, ArrayView, String, Bytes, HashMap and HashSet in the subset",
   )
   expect_failure(
-    "fn f(b : Bool) -> Int { b.length() }", "'.length()' is only supported on Array, ArrayView, String and Bytes in the subset",
+    "fn f(b : Bool) -> Int { b.length() }", "'.length()' is only supported on Array, ArrayView, String, Bytes, HashMap and HashSet in the subset",
   )
   expect_failure(
     "fn f(s : String) -> Int { s.length(1) }", "'.length()' takes no arguments in the subset",

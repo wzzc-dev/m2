@@ -2642,5 +2642,156 @@ pub fn acceptance_source() -> String {
     #|fn chain_nested() -> Int {
     #|  if 1 < 2 && 2 < 3 && 3 < 4 { 1 } else { 0 }
     #|}
+    #|
+    #|fn hashmap_int_get_hit() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.set(2, 20)
+    #|  match m.get(2) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn hashmap_int_get_miss() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  match m.get(9) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn hashmap_int_upsert() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.set(1, 11)
+    #|  m.length()
+    #|}
+    #|
+    #|fn hashmap_int_upsert_value() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.set(1, 11)
+    #|  match m.get(1) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn hashmap_int_length() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.set(2, 20)
+    #|  m.set(3, 30)
+    #|  m.length()
+    #|}
+    #|
+    #|fn hashmap_int_remove() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.set(2, 20)
+    #|  m.remove(1)
+    #|  m.length()
+    #|}
+    #|
+    #|fn hashmap_int_remove_then_get() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.set(2, 20)
+    #|  m.remove(1)
+    #|  match m.get(1) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn hashmap_int_contains() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  if m.contains(1) && !m.contains(2) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashmap_string_get() -> Int {
+    #|  let mut m : HashMap[String, Int] = HashMap([])
+    #|  m.set("a", 1)
+    #|  m.set("b", 2)
+    #|  match m.get("b") {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn hashmap_string_get_miss() -> Int {
+    #|  let mut m : HashMap[String, Int] = HashMap([])
+    #|  m.set("a", 1)
+    #|  match m.get("c") {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn hashmap_string_value() -> Int {
+    #|  let mut m : HashMap[String, String] = HashMap([])
+    #|  m.set("k", "hello")
+    #|  match m.get("k") {
+    #|    Some(s) => s.length()
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn hashmap_string_remove() -> Int {
+    #|  let mut m : HashMap[String, Int] = HashMap([])
+    #|  m.set("a", 1)
+    #|  m.set("b", 2)
+    #|  m.remove("a")
+    #|  if m.contains("b") && !m.contains("a") { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashmap_seeded() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([(1, 10), (2, 20)])
+    #|  match m.get(2) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn hashset_int_dedup() -> Int {
+    #|  let mut s : HashSet[Int] = HashSet([])
+    #|  s.insert(1)
+    #|  s.insert(1)
+    #|  s.insert(2)
+    #|  s.length()
+    #|}
+    #|
+    #|fn hashset_int_contains() -> Int {
+    #|  let mut s : HashSet[Int] = HashSet([])
+    #|  s.insert(1)
+    #|  if s.contains(1) && !s.contains(2) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashset_int_remove() -> Int {
+    #|  let mut s : HashSet[Int] = HashSet([])
+    #|  s.insert(1)
+    #|  s.insert(2)
+    #|  s.remove(1)
+    #|  if s.contains(2) && !s.contains(1) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashset_int_to_array() -> Int {
+    #|  let mut s : HashSet[Int] = HashSet([])
+    #|  s.insert(3)
+    #|  s.insert(1)
+    #|  s.insert(2)
+    #|  s.to_array()[0] * 100 + s.to_array()[1] * 10 + s.to_array()[2]
+    #|}
+    #|
+    #|fn hashset_string() -> Int {
+    #|  let mut s : HashSet[String] = HashSet([])
+    #|  s.insert("a")
+    #|  s.insert("b")
+    #|  s.insert("a")
+    #|  s.length()
+    #|}
   source
 }

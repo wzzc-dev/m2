@@ -130,6 +130,8 @@ fn Lowerer::return_type_for_ty(
     TyUnit => (self.void_ty : &@IR.Type)
     TyArray(_)
     | TyArrayView(_)
+    | TyMap(_, _)
+    | TySet(_)
     | TyString
     | TyBytes
     | TyFn(_, _)
@@ -166,6 +168,8 @@ fn Lowerer::param_type_for_ty(
     TyUnit => (self.ptr_ty : &@IR.Type)
     TyArray(_)
     | TyArrayView(_)
+    | TyMap(_, _)
+    | TySet(_)
     | TyString
     | TyBytes
     | TyFn(_, _)
@@ -201,6 +205,8 @@ fn Lowerer::phi_type(
     ResBool => (self.i1_ty : &@IR.Type)
     ResArray(_)
     | ResArrayView(_)
+    | ResMap(_, _)
+    | ResSet(_)
     | ResString
     | ResBytes
     | ResFn(_, _)
@@ -229,6 +235,8 @@ fn Lowerer::value_type(
     ResBool => (self.i1_ty : &@IR.Type)
     ResArray(_)
     | ResArrayView(_)
+    | ResMap(_, _)
+    | ResSet(_)
     | ResString
     | ResBytes
     | ResFn(_, _)
@@ -255,13 +263,16 @@ fn Lowerer::elem_type(
     ResFloat => (self.f32_ty : &@IR.Type)
     ResDouble => (self.f64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
-    ResString
-    | ResArray(_)
+    ResArray(_)
     | ResArrayView(_)
+    | ResString
+    | ResBytes
+    | ResFn(_, _)
     | ResStruct(_)
     | ResEnum(_)
     | ResTuple(_)
-    | ResFn(_, _) => (self.ptr_ty : &@IR.Type)
+    | ResMap(_, _)
+    | ResSet(_) => (self.ptr_ty : &@IR.Type)
     _ =>
       raise FrontendError(
         "internal lowering error: unsupported array element type \{res_name(elem)}",
@@ -453,6 +464,26 @@ fn Lowerer::drop_value(
             "internal lowering error: missing drop helper for ArrayView",
           )
       }
+    ResMap(k_ty, v_ty) =>
+      match self.drop_funcs.get("mb_drop_hashmap_" + map_key(k_ty, v_ty)) {
+        Some(func) => {
+          let _ = self.builder.createCall(func, [value])
+        }
+        None =>
+          raise FrontendError(
+            "internal lowering error: missing drop helper for HashMap[\{res_name(k_ty)}, \{res_name(v_ty)}]",
+          )
+      }
+    ResSet(e_ty) =>
+      match self.drop_funcs.get("mb_drop_hashset_" + set_key(e_ty)) {
+        Some(func) => {
+          let _ = self.builder.createCall(func, [value])
+        }
+        None =>
+          raise FrontendError(
+            "internal lowering error: missing drop helper for HashSet[\{res_name(e_ty)}]",
+          )
+      }
     _ => self.decref(ty, value)
   }
 }
@@ -602,6 +633,58 @@ fn Lowerer::tuple_layout_id_of(
   elems : Array[ResTy],
 ) -> Int32 raise FrontendError {
   self.layout_id_of(tuple_key(elems))
+}
+
+///|
+/// Stable name for a `HashMap[K, V]` instantiation: `encode_ty_key`
+/// of the `TyMap` (e.g. `HashMap__Int_String`). Used as the layout-id
+/// key and the `mb_drop_hashmap_<key>` helper name.
+fn map_key(key : ResTy, value : ResTy) -> String raise FrontendError {
+  encode_ty_key(res_to_ty(ResMap(key, value)))
+}
+
+///|
+/// Stable name for a `HashSet[T]` instantiation: `encode_ty_key` of
+/// the `TySet` (e.g. `HashSet__Int`). Used as the layout-id key and
+/// the `mb_drop_hashset_<key>` helper name.
+fn set_key(elem : ResTy) -> String raise FrontendError {
+  encode_ty_key(res_to_ty(ResSet(elem)))
+}
+
+///|
+/// IR payload type of a `HashMap` object: `struct { ptr keys, ptr
+/// values }` — two parallel arrays of equal length (field 0 is the
+/// key array, field 1 the value array).
+fn Lowerer::map_payload_type(self : Lowerer) -> @IR.StructType raise {
+  self.ctx.getStructType([(self.ptr_ty : &@IR.Type), (self.ptr_ty : &@IR.Type)])
+}
+
+///|
+/// IR payload type of a `HashSet` object: `struct { ptr elems }` —
+/// one array of elements.
+fn Lowerer::set_payload_type(self : Lowerer) -> @IR.StructType raise {
+  self.ctx.getStructType([(self.ptr_ty : &@IR.Type)])
+}
+
+///|
+/// Address of field `index` of a `HashMap` object (`0` = keys,
+/// `1` = values).
+fn Lowerer::map_field_ptr(
+  self : Lowerer,
+  map_ptr : &@IR.Value,
+  index : Int32,
+) -> &@IR.Value raise {
+  self.struct_field_ptr(map_ptr, self.map_payload_type(), index)
+}
+
+///|
+/// Address of field `index` of a `HashSet` object (`0` = elems).
+fn Lowerer::set_field_ptr(
+  self : Lowerer,
+  set_ptr : &@IR.Value,
+  index : Int32,
+) -> &@IR.Value raise {
+  self.struct_field_ptr(set_ptr, self.set_payload_type(), index)
 }
 
 ///|
@@ -961,6 +1044,8 @@ fn Lowerer::alloca_type(
     ResBool => (self.i1_ty : &@IR.Type)
     ResArray(_)
     | ResArrayView(_)
+    | ResMap(_, _)
+    | ResSet(_)
     | ResString
     | ResBytes
     | ResFn(_, _)
@@ -1082,6 +1167,8 @@ fn Lowerer::join_branches(
     | ResBool
     | ResArray(_)
     | ResArrayView(_)
+    | ResMap(_, _)
+    | ResSet(_)
     | ResString
     | ResBytes
     | ResFn(_, _)
@@ -2418,6 +2505,8 @@ fn Lowerer::lower_expr(
             | ResBool
             | ResArray(_)
             | ResArrayView(_)
+            | ResMap(_, _)
+            | ResSet(_)
             | ResString
             | ResBytes
             | ResFn(_, _)
@@ -2453,6 +2542,8 @@ fn Lowerer::lower_expr(
             | ResBool
             | ResArray(_)
             | ResArrayView(_)
+            | ResMap(_, _)
+            | ResSet(_)
             | ResString
             | ResBytes
             | ResFn(_, _)
@@ -2506,6 +2597,8 @@ fn Lowerer::lower_expr(
           | ResBool
           | ResArray(_)
           | ResArrayView(_)
+          | ResMap(_, _)
+          | ResSet(_)
           | ResString
           | ResBytes
           | ResFn(_, _)
@@ -2539,6 +2632,8 @@ fn Lowerer::lower_expr(
         | ResBool
         | ResArray(_)
         | ResArrayView(_)
+        | ResMap(_, _)
+        | ResSet(_)
         | ResString
         | ResBytes
         | ResFn(_, _)
@@ -2824,6 +2919,8 @@ fn Lowerer::lower_expr(
         | ResBool
         | ResArray(_)
         | ResArrayView(_)
+        | ResMap(_, _)
+        | ResSet(_)
         | ResString
         | ResBytes
         | ResFn(_, _)
@@ -3179,6 +3276,8 @@ fn Lowerer::lower_expr(
               | ResBool
               | ResArray(_)
               | ResArrayView(_)
+              | ResMap(_, _)
+              | ResSet(_)
               | ResString
               | ResBytes
               | ResFn(_, _)
@@ -3778,6 +3877,8 @@ fn Lowerer::lower_expr(
         | ResBool
         | ResArray(_)
         | ResArrayView(_)
+        | ResMap(_, _)
+        | ResSet(_)
         | ResString
         | ResBytes
         | ResFn(_, _)
@@ -3891,12 +3992,28 @@ fn Lowerer::lower_expr(
       )
       // A view's length is its stored `length` field (not the
       // backing array's `meta`); arrays and strings read `meta`.
+      // A map's length is its `keys` array's `meta`; a set's is
+      // its `elems` array's `meta`.
       let length_value = match target.ty {
         ResArrayView(_) =>
           self.builder.createLoad(
             self.i32_ty,
             self.view_field_ptr(ptr, 2, self.i32_ty),
           )
+        ResMap(_, _) => {
+          let keys = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(ptr, 0),
+          )
+          self.builder.createLoad(self.i32_ty, self.header_meta_ptr(keys))
+        }
+        ResSet(_) => {
+          let elems = self.builder.createLoad(
+            self.ptr_ty,
+            self.set_field_ptr(ptr, 0),
+          )
+          self.builder.createLoad(self.i32_ty, self.header_meta_ptr(elems))
+        }
         _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(ptr))
       }
       if !self.block_terminated() {
@@ -3905,6 +4022,30 @@ fn Lowerer::lower_expr(
       Some(length_value)
     }
     TEPush(name, value) => self.lower_push(name, value, env, mut_env, loops)
+    TEHashMapNew(elements, res) =>
+      self.lower_hashmap_new(elements, res, env, mut_env, loops)
+    TEHashSetNew(elements, res) =>
+      self.lower_hashset_new(elements, res, env, mut_env, loops)
+    TEHashMapSet(name, key_ty, value_ty, key, value) =>
+      self.lower_hashmap_set(
+        name, key_ty, value_ty, key, value, env, mut_env, loops,
+      )
+    TEHashMapGet(target, key) =>
+      self.lower_hashmap_get(target, key, env, mut_env, loops)
+    TEHashMapRemove(name, key_ty, value_ty, key) =>
+      self.lower_hashmap_remove(
+        name, key_ty, value_ty, key, env, mut_env, loops,
+      )
+    TEHashMapContains(target, key) =>
+      self.lower_hashmap_contains(target, key, env, mut_env, loops)
+    TEHashSetInsert(name, elem_ty, value) =>
+      self.lower_hashset_insert(name, elem_ty, value, env, mut_env, loops)
+    TEHashSetRemove(name, elem_ty, value) =>
+      self.lower_hashset_remove(name, elem_ty, value, env, mut_env, loops)
+    TEHashSetContains(target, value) =>
+      self.lower_hashset_contains(target, value, env, mut_env, loops)
+    TEHashSetToArray(target) =>
+      self.lower_hashset_to_array(target, env, mut_env, loops)
     TEAppend(name, other) => self.lower_append(name, other, env, mut_env, loops)
     TEMap(target, fun) => self.lower_map(target, fun, env, mut_env, loops)
     TEFilter(target, fun) => self.lower_filter(target, fun, env, mut_env, loops)
@@ -4146,6 +4287,8 @@ fn Lowerer::lower_expr(
         | ResBool
         | ResArray(_)
         | ResArrayView(_)
+        | ResMap(_, _)
+        | ResSet(_)
         | ResString
         | ResBytes
         | ResFn(_, _)
@@ -4176,6 +4319,8 @@ fn Lowerer::lower_expr(
         | ResBool
         | ResArray(_)
         | ResArrayView(_)
+        | ResMap(_, _)
+        | ResSet(_)
         | ResString
         | ResBytes
         | ResFn(_, _)
@@ -4301,6 +4446,8 @@ fn Lowerer::closure_struct_type(
         TyUnit => fields.push((self.ptr_ty : &@IR.Type))
         TyArray(_)
         | TyArrayView(_)
+        | TyMap(_, _)
+        | TySet(_)
         | TyString
         | TyBytes
         | TyFn(_, _)
@@ -4477,6 +4624,8 @@ fn Lowerer::lower_closure(
       | TyBool
       | TyArray(_)
       | TyArrayView(_)
+      | TyMap(_, _)
+      | TySet(_)
       | TyString
       | TyBytes
       | TyFn(_, _)
@@ -4539,6 +4688,8 @@ fn Lowerer::lower_closure(
         TyUnit => body_env.set(capture_name, self.unit_value())
         TyArray(_)
         | TyArrayView(_)
+        | TyMap(_, _)
+        | TySet(_)
         | TyString
         | TyBytes
         | TyFn(_, _)
@@ -4614,6 +4765,8 @@ fn Lowerer::lower_closure(
       | TyBool
       | TyArray(_)
       | TyArrayView(_)
+      | TyMap(_, _)
+      | TySet(_)
       | TyString
       | TyBytes
       | TyFn(_, _)
@@ -4691,6 +4844,8 @@ fn Lowerer::call_closure_value(
       | ResBool
       | ResArray(_)
       | ResArrayView(_)
+      | ResMap(_, _)
+      | ResSet(_)
       | ResString
       | ResBytes
       | ResFn(_, _)
@@ -4763,6 +4918,7 @@ fn Lowerer::declare_drop_helpers(
   structs : Array[SubStruct],
   enums : Array[SubEnum],
   tuple_types : Array[ResTy],
+  container_types : Array[ResTy],
 ) -> Unit raise {
   // Declare all helpers up front so function bodies (and recursive
   // helpers) can call them; bodies are filled in by
@@ -4823,6 +4979,25 @@ fn Lowerer::declare_drop_helpers(
   // when the last view reference goes away.
   let view_helper = module_.addFunction(fn_ty, "mb_drop_array_view")
   self.drop_funcs.set("mb_drop_array_view", view_helper)
+  // `HashMap[K, V]` / `HashSet[T]` are built-in counted heap types
+  // too: one helper per distinct instantiation, dropping the
+  // parallel key/value arrays (or the element array) when the last
+  // reference goes away.
+  for container_ty in container_types {
+    match container_ty {
+      ResMap(key, value) => {
+        let key_name = "mb_drop_hashmap_" + map_key(key, value)
+        let helper = module_.addFunction(fn_ty, key_name)
+        self.drop_funcs.set(key_name, helper)
+      }
+      ResSet(elem) => {
+        let key_name = "mb_drop_hashset_" + set_key(elem)
+        let helper = module_.addFunction(fn_ty, key_name)
+        self.drop_funcs.set(key_name, helper)
+      }
+      _ => ()
+    }
+  }
 }
 
 ///|
@@ -4832,6 +5007,7 @@ fn Lowerer::lower_drop_helpers(
   structs : Array[SubStruct],
   enums : Array[SubEnum],
   tuple_types : Array[ResTy],
+  container_types : Array[ResTy],
 ) -> Unit raise {
   let _ = module_
   for decl in structs {
@@ -4858,7 +5034,105 @@ fn Lowerer::lower_drop_helpers(
       _ => ()
     }
   }
+  for container_ty in container_types {
+    match container_ty {
+      ResMap(key, value) => self.lower_map_drop(key, value)
+      ResSet(elem) => self.lower_set_drop(elem)
+      _ => ()
+    }
+  }
   self.lower_view_drop()
+}
+
+///|
+/// Emit the body of `mb_drop_hashmap_<key>(ptr)`: when the map's
+/// refcount reaches zero (rc >> 5 == 1), drop the `keys` and
+/// `values` arrays held in fields 0 and 1, then decref the shell.
+/// While the map is still shared, only the shell reference is
+/// released and both arrays stay owned by the map object.
+fn Lowerer::lower_map_drop(
+  self : Lowerer,
+  key_ty : ResTy,
+  value_ty : ResTy,
+) -> Unit raise {
+  let helper_name = "mb_drop_hashmap_" + map_key(key_ty, value_ty)
+  let helper = match self.drop_funcs.get(helper_name) {
+    Some(func) => func
+    None =>
+      raise FrontendError(
+        "internal lowering error: missing drop helper '\{helper_name}'",
+      )
+  }
+  let entry = helper.addBasicBlock(name="entry")
+  self.builder.setInsertPoint(entry)
+  let arg = match helper.getArg(0) {
+    Some(arg) => arg
+    None =>
+      raise FrontendError(
+        "internal lowering error: drop helper '\{helper_name}' has no argument",
+      )
+  }
+  let _ = arg.setName("p")
+  self.emit_rc_guard(arg)
+  let keys = self.builder.createLoad(self.ptr_ty, self.map_field_ptr(arg, 0))
+  self.drop_value(ResArray(key_ty), keys)
+  let values = self.builder.createLoad(self.ptr_ty, self.map_field_ptr(arg, 1))
+  self.drop_value(ResArray(value_ty), values)
+  match self.drop_shell_block {
+    Some(shell) => {
+      self.drop_shell_block = None
+      let _ = self.builder.createBr(shell)
+      self.builder.setInsertPoint(shell)
+      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
+      let _ = self.builder.createRetVoid()
+    }
+    None => {
+      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
+      let _ = self.builder.createRetVoid()
+    }
+  }
+}
+
+///|
+/// Emit the body of `mb_drop_hashset_<key>(ptr)`: when the set's
+/// refcount reaches zero (rc >> 5 == 1), drop the `elems` array
+/// held in field 0, then decref the shell. While the set is still
+/// shared, only the shell reference is released.
+fn Lowerer::lower_set_drop(self : Lowerer, elem_ty : ResTy) -> Unit raise {
+  let helper_name = "mb_drop_hashset_" + set_key(elem_ty)
+  let helper = match self.drop_funcs.get(helper_name) {
+    Some(func) => func
+    None =>
+      raise FrontendError(
+        "internal lowering error: missing drop helper '\{helper_name}'",
+      )
+  }
+  let entry = helper.addBasicBlock(name="entry")
+  self.builder.setInsertPoint(entry)
+  let arg = match helper.getArg(0) {
+    Some(arg) => arg
+    None =>
+      raise FrontendError(
+        "internal lowering error: drop helper '\{helper_name}' has no argument",
+      )
+  }
+  let _ = arg.setName("p")
+  self.emit_rc_guard(arg)
+  let elems = self.builder.createLoad(self.ptr_ty, self.set_field_ptr(arg, 0))
+  self.drop_value(ResArray(elem_ty), elems)
+  match self.drop_shell_block {
+    Some(shell) => {
+      self.drop_shell_block = None
+      let _ = self.builder.createBr(shell)
+      self.builder.setInsertPoint(shell)
+      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
+      let _ = self.builder.createRetVoid()
+    }
+    None => {
+      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
+      let _ = self.builder.createRetVoid()
+    }
+  }
 }
 
 ///|
@@ -5539,6 +5813,8 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyBool
       | TyArray(_)
       | TyArrayView(_)
+      | TyMap(_, _)
+      | TySet(_)
       | TyString
       | TyBytes
       | TyFn(_, _)
@@ -5604,6 +5880,8 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyBool
       | TyArray(_)
       | TyArrayView(_)
+      | TyMap(_, _)
+      | TySet(_)
       | TyString
       | TyBytes
       | TyFn(_, _)
@@ -5658,6 +5936,7 @@ fn Lowerer::lower_layout_registration(
   structs : Array[SubStruct],
   enums : Array[SubEnum],
   tuple_types : Array[ResTy],
+  container_types : Array[ResTy],
 ) -> Unit raise {
   let void_ty : &@IR.Type = (self.void_ty : &@IR.Type)
   let i32_ty : &@IR.Type = (self.i32_ty : &@IR.Type)
@@ -5808,6 +6087,72 @@ fn Lowerer::lower_layout_registration(
     (self.ctx.getConstInt32(view_offsets.length()) : &@IR.Value),
     (view_global : &@IR.Value),
   ])
+  // `HashMap` / `HashSet` layouts: both child fields are counted
+  // arrays, so the collector sees the container -> array edges.
+  // A map registers offsets 0 and 1 of its two-field payload; a
+  // set registers offset 0 of its one-field payload.
+  for container_ty in container_types {
+    match container_ty {
+      ResMap(key, value) => {
+        let payload_ty = self.map_payload_type()
+        let offsets : Array[Int32] = [
+          data_layout.getStructTypeOffset(payload_ty, 0),
+          data_layout.getStructTypeOffset(payload_ty, 1),
+        ]
+        let key_name = map_key(key, value)
+        let table_name = "mb_layout_hashmap_" + key_name
+        let array_ty = self.ctx.getArrayType(i32_ty, offsets.length())
+        let initializer = self.ctx.getConstInt32Array(offsets)
+        let _ = module_.addGlobalVariable(
+          (array_ty : &@IR.Type),
+          table_name,
+          initializer=(initializer : &@IR.Constant),
+          linkage=Private,
+        )
+        let global_value = match module_.globals.get(table_name) {
+          Some(gv) => gv
+          None =>
+            raise FrontendError(
+              "internal lowering error: missing layout table '\{table_name}'",
+            )
+        }
+        let _ = self.builder.createCall(register, [
+          (self.ctx.getConstInt32(self.layout_id_of(key_name)) : &@IR.Value),
+          (self.ctx.getConstInt32(offsets.length()) : &@IR.Value),
+          (global_value : &@IR.Value),
+        ])
+      }
+      ResSet(elem) => {
+        let payload_ty = self.set_payload_type()
+        let offsets : Array[Int32] = [
+          data_layout.getStructTypeOffset(payload_ty, 0),
+        ]
+        let key_name = set_key(elem)
+        let table_name = "mb_layout_hashset_" + key_name
+        let array_ty = self.ctx.getArrayType(i32_ty, offsets.length())
+        let initializer = self.ctx.getConstInt32Array(offsets)
+        let _ = module_.addGlobalVariable(
+          (array_ty : &@IR.Type),
+          table_name,
+          initializer=(initializer : &@IR.Constant),
+          linkage=Private,
+        )
+        let global_value = match module_.globals.get(table_name) {
+          Some(gv) => gv
+          None =>
+            raise FrontendError(
+              "internal lowering error: missing layout table '\{table_name}'",
+            )
+        }
+        let _ = self.builder.createCall(register, [
+          (self.ctx.getConstInt32(self.layout_id_of(key_name)) : &@IR.Value),
+          (self.ctx.getConstInt32(offsets.length()) : &@IR.Value),
+          (global_value : &@IR.Value),
+        ])
+      }
+      _ => ()
+    }
+  }
   // Closure layouts are discovered while lowering function bodies,
   // which happens after this call, so the function is left
   // unterminated: `lower_closure_layout_registration` appends their
@@ -6095,6 +6440,22 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
   // independent (the layout only knows the `buf` child).
   lowerer.layout_ids.set("ArrayView", layout_id)
   layout_id = layout_id + 1
+  // `HashMap[K, V]` / `HashSet[T]` instantiations (collected in
+  // `check_program`) get one layout id each, in first-seen order,
+  // after the built-in `ArrayView` id.
+  for container_ty in program.container_types {
+    match container_ty {
+      ResMap(key, value) => {
+        lowerer.layout_ids.set(map_key(key, value), layout_id)
+        layout_id = layout_id + 1
+      }
+      ResSet(elem) => {
+        lowerer.layout_ids.set(set_key(elem), layout_id)
+        layout_id = layout_id + 1
+      }
+      _ => ()
+    }
+  }
   // Closure environment layout ids start after the largest id
   // actually used: enum variants register under `base + tag`, so
   // the last enum's variants reach `base + variants.length - 1`,
@@ -6119,6 +6480,7 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     program.structs,
     program.enums,
     program.tuple_types,
+    program.container_types,
   )
   lowerer.declare_closure_drop(module_)
   lowerer.lower_layout_registration(
@@ -6126,6 +6488,7 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     program.structs,
     program.enums,
     program.tuple_types,
+    program.container_types,
   )
   for func in program.funcs {
     lowerer.lower_function(func)
@@ -6137,12 +6500,974 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     program.structs,
     program.enums,
     program.tuple_types,
+    program.container_types,
   )
   module_
 }
 
 ///|
-/// Lower a `handle { body } with E { clauses }` expression.
+/// `ResTy` of the key array of a `HashMap[K, V]`: `Array[K]`.
+/// The key array is the container's length source.
+fn map_keys_ty(key_ty : ResTy) -> ResTy {
+  ResArray(key_ty)
+}
+
+///|
+/// Push one value onto a container child array: `mb_array_push_int`
+/// for `Int`/`UInt` (both are `i32` containers; `UInt` pushes its
+/// zero-extended container value verbatim, the same storage `Array`
+/// uses), `mb_array_push_ref` for `String` (ownership of the
+/// caller's fresh owned reference transfers into the new array).
+/// Returns the fresh owned array reference.
+fn Lowerer::container_push(
+  self : Lowerer,
+  elem_ty : ResTy,
+  array : &@IR.Value,
+  value : &@IR.Value,
+) -> &@IR.Value raise {
+  match elem_ty {
+    ResInt | ResUInt =>
+      self.call_runtime_ptr("mb_array_push_int", [array, value])
+    ResString => self.call_runtime_ptr("mb_array_push_ref", [array, value])
+    _ =>
+      raise FrontendError(
+        "internal lowering error: container element type \{res_name(elem_ty)}",
+      )
+  }
+}
+
+///|
+/// Allocate an empty child array of `elem_ty` (the `len = 0` form of
+/// the array constructor the key/value element kinds use).
+fn Lowerer::empty_container_array(
+  self : Lowerer,
+  elem_ty : ResTy,
+) -> &@IR.Value raise {
+  match elem_ty {
+    ResString =>
+      self.call_runtime_ptr("mb_ref_array_make_raw", [
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ])
+    ResInt | ResUInt =>
+      self.call_runtime_ptr("mb_array_make_raw", [
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ])
+    _ =>
+      raise FrontendError(
+        "internal lowering error: container element type \{res_name(elem_ty)}",
+      )
+  }
+}
+
+///|
+/// Build a fresh `HashMap[K, V]` from the seed tuples. Each tuple
+/// is lowered as a `TETupleLit` whose two fields are checked key and
+/// value expressions; duplicate keys keep the last value (the seed
+/// is replayed through the same upsert path as `m.set(k, v)`, so
+/// the parallel arrays always stay consistent). The result is a
+/// fresh owned reference.
+fn Lowerer::lower_hashmap_new(
+  self : Lowerer,
+  elements : Array[TypedExpr],
+  res : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let (key_ty, value_ty) = match res {
+    ResMap(key, value) => (key, value)
+    _ =>
+      raise FrontendError(
+        "internal lowering error: HashMap constructor with non-map type",
+      )
+  }
+  let mut keys = self.empty_container_array(key_ty)
+  let mut values = self.empty_container_array(value_ty)
+  for element in elements {
+    let (key_expr, value_expr) = match element.kind {
+      TETupleLit([key_expr, value_expr]) => (key_expr, value_expr)
+      _ =>
+        raise FrontendError(
+          "internal lowering error: HashMap seed is not a tuple",
+        )
+    }
+    let key_value = self.lower_as_value(
+      key_expr, env, mut_env, loops, "'HashMap(...)' seed key",
+    )
+    let value_value = self.lower_as_value(
+      value_expr, env, mut_env, loops, "'HashMap(...)' seed value",
+    )
+    let slot = self.container_find(keys, key_ty, key_value)
+    let func = self.builder.getInsertFunction()
+    let hit_bb = self.add_block(func, "seed_hit")
+    let miss_bb = self.add_block(func, "seed_miss")
+    let merge_bb = self.add_block(func, "seed_merge")
+    let _ = self.builder.createCondBr(
+      self.container_index_is_found(slot),
+      hit_bb,
+      miss_bb,
+    )
+    self.builder.setInsertPoint(hit_bb)
+    let old = self.builder.createLoad(
+      self.elem_type(value_ty),
+      self.element_ptr(values, self.elem_type(value_ty), slot),
+    )
+    let _ = self.builder.createStore(
+      value_value,
+      self.element_ptr(values, self.elem_type(value_ty), slot),
+    )
+    if is_ref_elem(value_ty) {
+      self.drop_value(value_ty, old)
+    }
+    self.drop_value(key_ty, key_value)
+    let hit_end = self.builder.getInsertBlock()
+    if hit_end.getTerminator() is None {
+      let _ = self.builder.createBr(merge_bb)
+    }
+    self.builder.setInsertPoint(miss_bb)
+    keys = self.container_push(key_ty, keys, key_value)
+    values = self.container_push(value_ty, values, value_value)
+    let miss_end = self.builder.getInsertBlock()
+    if miss_end.getTerminator() is None {
+      let _ = self.builder.createBr(merge_bb)
+    }
+    self.builder.setInsertPoint(merge_bb)
+  }
+  let payload_ty = self.map_payload_type()
+  let ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+    (
+      self.ctx.getConstInt32(self.layout_id_of(map_key(key_ty, value_ty))) :
+      &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((payload_ty : &@IR.Type)),
+    ),
+  ])
+  let _ = self.builder.createStore(keys, self.map_field_ptr(ptr, 0))
+  let _ = self.builder.createStore(values, self.map_field_ptr(ptr, 1))
+  Some(ptr)
+}
+
+///|
+/// Build a fresh `HashSet[T]` from the seed values, deduplicating
+/// through the same membership scan as `s.insert(v)`. The result
+/// is a fresh owned reference.
+fn Lowerer::lower_hashset_new(
+  self : Lowerer,
+  elements : Array[TypedExpr],
+  res : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match res {
+    ResSet(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: HashSet constructor with non-set type",
+      )
+  }
+  let mut elems = self.empty_container_array(elem_ty)
+  for element in elements {
+    let value = self.lower_as_value(
+      element, env, mut_env, loops, "'HashSet(...)' seed element",
+    )
+    let slot = self.container_find(elems, elem_ty, value)
+    let func = self.builder.getInsertFunction()
+    let dup_bb = self.add_block(func, "seed_dup")
+    let fresh_bb = self.add_block(func, "seed_fresh")
+    let merge_bb = self.add_block(func, "seed_merge")
+    let _ = self.builder.createCondBr(
+      self.container_index_is_found(slot),
+      dup_bb,
+      fresh_bb,
+    )
+    self.builder.setInsertPoint(dup_bb)
+    self.drop_value(elem_ty, value)
+    let dup_end = self.builder.getInsertBlock()
+    if dup_end.getTerminator() is None {
+      let _ = self.builder.createBr(merge_bb)
+    }
+    self.builder.setInsertPoint(fresh_bb)
+    elems = self.container_push(elem_ty, elems, value)
+    let fresh_end = self.builder.getInsertBlock()
+    if fresh_end.getTerminator() is None {
+      let _ = self.builder.createBr(merge_bb)
+    }
+    self.builder.setInsertPoint(merge_bb)
+  }
+  let payload_ty = self.set_payload_type()
+  let ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+    (self.ctx.getConstInt32(self.layout_id_of(set_key(elem_ty))) : &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((payload_ty : &@IR.Type)),
+    ),
+  ])
+  let _ = self.builder.createStore(elems, self.set_field_ptr(ptr, 0))
+  Some(ptr)
+}
+
+///|
+/// Linear scan of a container child array `array` for `needle` of
+/// type `elem_ty` (`Int`/`UInt`/`String`). Returns the matching
+/// slot's index as a fresh `i32` value when found, or `-1` when
+/// absent (test with `container_index_is_found`). The scan is
+/// emitted inline at the current insertion point and jumps to a
+/// merge block; callers must only use the returned value after this
+/// call returns (all blocks of the scan dominate the merge block).
+/// `needle` is borrowed: a `String` needle is incref'd before each
+/// `mb_string_range_equal` call and the runtime's ownership
+/// transfer releases it, so the caller keeps its own reference.
+fn Lowerer::container_find(
+  self : Lowerer,
+  array : &@IR.Value,
+  elem_ty : ResTy,
+  needle : &@IR.Value,
+) -> &@IR.Value raise {
+  let func = self.builder.getInsertFunction()
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(array),
+  )
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("find_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "find_cond")
+  let body_bb = self.add_block(func, "find_body")
+  let hit_bb = self.add_block(func, "find_hit")
+  let step_bb = self.add_block(func, "find_step")
+  let miss_bb = self.add_block(func, "find_miss")
+  let merge_bb = self.add_block(func, "find_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    current,
+    length_value,
+  )
+  let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, miss_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let element = self.builder.createLoad(
+    self.elem_type(elem_ty),
+    self.element_ptr(array, self.elem_type(elem_ty), index_value),
+  )
+  let is_match = match elem_ty {
+    ResInt | ResUInt => {
+      let (lhs, rhs) = self.comparison_operands(elem_ty, element, needle)
+      self.builder.createICmpEQ(lhs, rhs)
+    }
+    ResString => {
+      self.incref(ResString, element)
+      self.incref(ResString, needle)
+      self.call_runtime("mb_string_range_equal", [
+        element,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        needle,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        self.builder.createLoad(self.i32_ty, self.header_meta_ptr(needle)),
+      ])
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: container element type \{res_name(elem_ty)}",
+      )
+  }
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(is_match, hit_bb, step_bb)
+  }
+  self.builder.setInsertPoint(hit_bb)
+  let hit_index = self.builder.createLoad(self.i32_ty, index_ptr)
+  let hit_end = self.builder.getInsertBlock()
+  if hit_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(next_value, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    index_ptr,
+  )
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(miss_bb)
+  let miss_end = self.builder.getInsertBlock()
+  if miss_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let phi = self.builder.createPHI(
+    self.i32_ty,
+    name=self.fresh_name("find_result"),
+  )
+  let _ = phi.addIncoming(hit_index, hit_end)
+  let _ = phi.addIncoming((self.ctx.getConstInt32(-1) : &@IR.Value), miss_end)
+  phi
+}
+
+///|
+/// Whether a `container_find` result index is a hit (`>= 0`).
+fn Lowerer::container_index_is_found(
+  self : Lowerer,
+  index : &@IR.Value,
+) -> &@IR.Value raise {
+  self.builder.createICmpSGE(index, (self.ctx.getConstInt32(0) : &@IR.Value))
+}
+
+///|
+/// Lower `m.set(k, v)` for a `let mut` map `m`. A hit replaces the
+/// value in place (the old value is released when ref-typed); a
+/// miss appends the key and the value to the parallel arrays
+/// (ownership of both fresh references transfers) and stores both
+/// new array pointers back into the map. The key's fresh owned
+/// reference is released on a hit.
+fn Lowerer::lower_hashmap_set(
+  self : Lowerer,
+  name : String,
+  key_ty : ResTy,
+  value_ty : ResTy,
+  key_expr : TypedExpr,
+  value_expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let slot = match mut_env.get(name) {
+    Some(slot) => slot
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.set()' on unbound mutable '\{name}'",
+      )
+  }
+  let map_ptr = self.builder.createLoad(self.ptr_ty, slot)
+  let keys = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 0),
+  )
+  let values = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 1),
+  )
+  let key_value = self.lower_as_value(
+    key_expr, env, mut_env, loops, "'.set()' key",
+  )
+  let value_value = self.lower_as_value(
+    value_expr, env, mut_env, loops, "'.set()' value",
+  )
+  let hit = self.container_find(keys, key_ty, key_value)
+  let func = self.builder.getInsertFunction()
+  let hit_bb = self.add_block(func, "map_set_hit")
+  let miss_bb = self.add_block(func, "map_set_miss")
+  let merge_bb = self.add_block(func, "map_set_merge")
+  let _ = self.builder.createCondBr(
+    self.container_index_is_found(hit),
+    hit_bb,
+    miss_bb,
+  )
+  self.builder.setInsertPoint(hit_bb)
+  let elem_ptr = self.element_ptr(values, self.elem_type(value_ty), hit)
+  let old_value : &@IR.Value? = if is_ref_elem(value_ty) {
+    Some(self.builder.createLoad(self.elem_type(value_ty), elem_ptr))
+  } else {
+    None
+  }
+  let _ = self.builder.createStore(value_value, elem_ptr)
+  match old_value {
+    Some(old) => self.drop_value(value_ty, old)
+    None => ()
+  }
+  self.drop_value(key_ty, key_value)
+  let hit_end = self.builder.getInsertBlock()
+  if hit_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(miss_bb)
+  let new_keys = self.container_push(key_ty, keys, key_value)
+  let new_values = self.container_push(value_ty, values, value_value)
+  let _ = self.builder.createStore(new_keys, self.map_field_ptr(map_ptr, 0))
+  let _ = self.builder.createStore(new_values, self.map_field_ptr(map_ptr, 1))
+  let miss_end = self.builder.getInsertBlock()
+  if miss_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  None
+}
+
+///|
+/// Lower `m.get(k)`: `Some(v)` (a fresh owned reference) when the
+/// key is present, else `None`. The map's fresh owned reference and
+/// the key's are released on both paths.
+fn Lowerer::lower_hashmap_get(
+  self : Lowerer,
+  target : TypedExpr,
+  key_expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let (key_ty, value_ty) = match target.ty {
+    ResMap(key, value) => (key, value)
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.get()' target is not a HashMap",
+      )
+  }
+  let map_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.get()' target",
+  )
+  let keys = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 0),
+  )
+  let key_value = self.lower_as_value(
+    key_expr, env, mut_env, loops, "'.get()' key",
+  )
+  let hit = self.container_find(keys, key_ty, key_value)
+  let func = self.builder.getInsertFunction()
+  let some_bb = self.add_block(func, "map_get_some")
+  let none_bb = self.add_block(func, "map_get_none")
+  let merge_bb = self.add_block(func, "map_get_merge")
+  let _ = self.builder.createCondBr(
+    self.container_index_is_found(hit),
+    some_bb,
+    none_bb,
+  )
+  self.builder.setInsertPoint(some_bb)
+  let values = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 1),
+  )
+  let value = self.builder.createLoad(
+    self.elem_type(value_ty),
+    self.element_ptr(values, self.elem_type(value_ty), hit),
+  )
+  self.incref(value_ty, value)
+  let some_payload = self.variant_payload_type([res_to_ty(value_ty)])
+  let some_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
+    (
+      self.ctx.getConstInt32(self.layout_id_of(expr_option_instance(value_ty))) :
+      &@IR.Value),
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((some_payload : &@IR.Type)),
+    ),
+  ])
+  let _ = self.builder.createStore(
+    value,
+    self.struct_field_ptr(some_ptr, some_payload, 0),
+  )
+  self.drop_value(key_ty, key_value)
+  self.drop_value(target.ty, map_ptr)
+  let some_end = self.builder.getInsertBlock()
+  if some_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(none_bb)
+  let none_payload = self.variant_payload_type([])
+  let none_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
+    (
+      self.ctx.getConstInt32(self.layout_id_of(expr_option_instance(value_ty))) :
+      &@IR.Value),
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((none_payload : &@IR.Type)),
+    ),
+  ])
+  self.drop_value(key_ty, key_value)
+  self.drop_value(target.ty, map_ptr)
+  let none_end = self.builder.getInsertBlock()
+  if none_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createPHI(
+    self.ptr_ty,
+    name=self.fresh_name("map_get_result"),
+  )
+  let _ = result.addIncoming(some_ptr, some_end)
+  let _ = result.addIncoming(none_ptr, none_end)
+  Some((result : &@IR.Value))
+}
+
+///|
+/// Lower `m.remove(k)` for a `let mut` map `m`: on a hit, rebuild
+/// both parallel arrays without the hit slot (surviving entries are
+/// incref'd into the fresh arrays), store the new arrays back, and
+/// drop the old ones (which releases the removed value). A miss is
+/// a no-op. The key's fresh owned reference is released either way.
+fn Lowerer::lower_hashmap_remove(
+  self : Lowerer,
+  name : String,
+  key_ty : ResTy,
+  value_ty : ResTy,
+  key_expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let slot = match mut_env.get(name) {
+    Some(slot) => slot
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.remove()' on unbound mutable '\{name}'",
+      )
+  }
+  let map_ptr = self.builder.createLoad(self.ptr_ty, slot)
+  let keys = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 0),
+  )
+  let values = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 1),
+  )
+  let key_value = self.lower_as_value(
+    key_expr, env, mut_env, loops, "'.remove()' key",
+  )
+  let hit = self.container_find(keys, key_ty, key_value)
+  let func = self.builder.getInsertFunction()
+  let remove_bb = self.add_block(func, "map_remove_do")
+  let done_bb = self.add_block(func, "map_remove_done")
+  let merge_bb = self.add_block(func, "map_remove_merge")
+  let _ = self.builder.createCondBr(
+    self.container_index_is_found(hit),
+    remove_bb,
+    done_bb,
+  )
+  self.builder.setInsertPoint(done_bb)
+  self.drop_value(key_ty, key_value)
+  let done_end = self.builder.getInsertBlock()
+  if done_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(remove_bb)
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(keys),
+  )
+  let mut new_keys = self.empty_container_array(key_ty)
+  let mut new_values = self.empty_container_array(value_ty)
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("map_remove_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "map_remove_cond")
+  let body_bb = self.add_block(func, "map_remove_body")
+  let keep_bb = self.add_block(func, "map_remove_keep")
+  let step_bb = self.add_block(func, "map_remove_step")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    current,
+    length_value,
+  )
+  let _ = self.builder.createCondBr(
+    self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
+    body_bb,
+    merge_bb,
+  )
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createCondBr(
+    self.builder.createICmpNE(index_value, hit),
+    keep_bb,
+    step_bb,
+  )
+  self.builder.setInsertPoint(keep_bb)
+  let key_elem = self.builder.createLoad(
+    self.elem_type(key_ty),
+    self.element_ptr(keys, self.elem_type(key_ty), index_value),
+  )
+  self.incref(key_ty, key_elem)
+  let value_elem = self.builder.createLoad(
+    self.elem_type(value_ty),
+    self.element_ptr(values, self.elem_type(value_ty), index_value),
+  )
+  self.incref(value_ty, value_elem)
+  new_keys = self.container_push(key_ty, new_keys, key_elem)
+  new_values = self.container_push(value_ty, new_values, value_elem)
+  let keep_end = self.builder.getInsertBlock()
+  if keep_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(next_value, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    index_ptr,
+  )
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let _ = self.builder.createStore(new_keys, self.map_field_ptr(map_ptr, 0))
+  let _ = self.builder.createStore(new_values, self.map_field_ptr(map_ptr, 1))
+  self.drop_value(ResArray(key_ty), keys)
+  self.drop_value(ResArray(value_ty), values)
+  self.drop_value(key_ty, key_value)
+  None
+}
+
+///|
+/// Lower `m.contains(k)`: a linear scan of the `keys` array; the
+/// map's and key's fresh owned references are released at the end.
+fn Lowerer::lower_hashmap_contains(
+  self : Lowerer,
+  target : TypedExpr,
+  key_expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let (key_ty, _) = match target.ty {
+    ResMap(key, _) => (key, ())
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.contains()' target is not a HashMap",
+      )
+  }
+  let map_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.contains()' target",
+  )
+  let keys = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 0),
+  )
+  let key_value = self.lower_as_value(
+    key_expr, env, mut_env, loops, "'.contains()' key",
+  )
+  let hit = self.container_find(keys, key_ty, key_value)
+  let result = self.container_index_is_found(hit)
+  self.drop_value(key_ty, key_value)
+  self.drop_value(target.ty, map_ptr)
+  Some(result)
+}
+
+///|
+/// Lower `s.insert(v)` for a `let mut` set `s`: a duplicate is a
+/// no-op (the value's fresh owned reference is released); a fresh
+/// value is pushed onto the `elems` array (ownership transfers)
+/// and the new array pointer is stored back.
+fn Lowerer::lower_hashset_insert(
+  self : Lowerer,
+  name : String,
+  elem_ty : ResTy,
+  value_expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let slot = match mut_env.get(name) {
+    Some(slot) => slot
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.insert()' on unbound mutable '\{name}'",
+      )
+  }
+  let set_ptr = self.builder.createLoad(self.ptr_ty, slot)
+  let elems = self.builder.createLoad(
+    self.ptr_ty,
+    self.set_field_ptr(set_ptr, 0),
+  )
+  let value = self.lower_as_value(
+    value_expr, env, mut_env, loops, "'.insert()' value",
+  )
+  let hit = self.container_find(elems, elem_ty, value)
+  let func = self.builder.getInsertFunction()
+  let dup_bb = self.add_block(func, "set_insert_dup")
+  let fresh_bb = self.add_block(func, "set_insert_fresh")
+  let merge_bb = self.add_block(func, "set_insert_merge")
+  let _ = self.builder.createCondBr(
+    self.container_index_is_found(hit),
+    dup_bb,
+    fresh_bb,
+  )
+  self.builder.setInsertPoint(dup_bb)
+  self.drop_value(elem_ty, value)
+  let dup_end = self.builder.getInsertBlock()
+  if dup_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(fresh_bb)
+  let new_elems = self.container_push(elem_ty, elems, value)
+  let _ = self.builder.createStore(new_elems, self.set_field_ptr(set_ptr, 0))
+  let fresh_end = self.builder.getInsertBlock()
+  if fresh_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  None
+}
+
+///|
+/// Lower `s.remove(v)` for a `let mut` set `s`: on a hit, rebuild
+/// the `elems` array without the hit slot (survivors incref'd),
+/// store the new array back, and drop the old one. A miss is a
+/// no-op. The value's fresh owned reference is released either way.
+fn Lowerer::lower_hashset_remove(
+  self : Lowerer,
+  name : String,
+  elem_ty : ResTy,
+  value_expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let slot = match mut_env.get(name) {
+    Some(slot) => slot
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.remove()' on unbound mutable '\{name}'",
+      )
+  }
+  let set_ptr = self.builder.createLoad(self.ptr_ty, slot)
+  let elems = self.builder.createLoad(
+    self.ptr_ty,
+    self.set_field_ptr(set_ptr, 0),
+  )
+  let value = self.lower_as_value(
+    value_expr, env, mut_env, loops, "'.remove()' value",
+  )
+  let hit = self.container_find(elems, elem_ty, value)
+  let func = self.builder.getInsertFunction()
+  let remove_bb = self.add_block(func, "set_remove_do")
+  let done_bb = self.add_block(func, "set_remove_done")
+  let merge_bb = self.add_block(func, "set_remove_merge")
+  let _ = self.builder.createCondBr(
+    self.container_index_is_found(hit),
+    remove_bb,
+    done_bb,
+  )
+  self.builder.setInsertPoint(done_bb)
+  self.drop_value(elem_ty, value)
+  let done_end = self.builder.getInsertBlock()
+  if done_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(remove_bb)
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(elems),
+  )
+  let mut new_elems = self.empty_container_array(elem_ty)
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("set_remove_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "set_remove_cond")
+  let body_bb = self.add_block(func, "set_remove_body")
+  let keep_bb = self.add_block(func, "set_remove_keep")
+  let step_bb = self.add_block(func, "set_remove_step")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    current,
+    length_value,
+  )
+  let _ = self.builder.createCondBr(
+    self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
+    body_bb,
+    merge_bb,
+  )
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createCondBr(
+    self.builder.createICmpNE(index_value, hit),
+    keep_bb,
+    step_bb,
+  )
+  self.builder.setInsertPoint(keep_bb)
+  let elem = self.builder.createLoad(
+    self.elem_type(elem_ty),
+    self.element_ptr(elems, self.elem_type(elem_ty), index_value),
+  )
+  self.incref(elem_ty, elem)
+  new_elems = self.container_push(elem_ty, new_elems, elem)
+  let keep_end = self.builder.getInsertBlock()
+  if keep_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(next_value, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    index_ptr,
+  )
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let _ = self.builder.createStore(new_elems, self.set_field_ptr(set_ptr, 0))
+  self.drop_value(ResArray(elem_ty), elems)
+  self.drop_value(elem_ty, value)
+  None
+}
+
+///|
+/// Lower `s.contains(v)`: a linear scan of the `elems` array; the
+/// set's and value's fresh owned references are released at the end.
+fn Lowerer::lower_hashset_contains(
+  self : Lowerer,
+  target : TypedExpr,
+  value_expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResSet(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.contains()' target is not a HashSet",
+      )
+  }
+  let set_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.contains()' target",
+  )
+  let elems = self.builder.createLoad(
+    self.ptr_ty,
+    self.set_field_ptr(set_ptr, 0),
+  )
+  let value = self.lower_as_value(
+    value_expr, env, mut_env, loops, "'.contains()' value",
+  )
+  let hit = self.container_find(elems, elem_ty, value)
+  let result = self.container_index_is_found(hit)
+  self.drop_value(elem_ty, value)
+  self.drop_value(target.ty, set_ptr)
+  Some(result)
+}
+
+///|
+/// Lower `s.to_array()`: allocate a fresh `Array[T]` of the set's
+/// length and copy the `elems` array in insertion order (reference
+/// elements incref'd); the set's fresh owned reference is dropped
+/// at the end.
+fn Lowerer::lower_hashset_to_array(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResSet(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.to_array()' target is not a HashSet",
+      )
+  }
+  let set_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.to_array()' target",
+  )
+  let elems = self.builder.createLoad(
+    self.ptr_ty,
+    self.set_field_ptr(set_ptr, 0),
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(elems),
+  )
+  let result_ptr = self.alloc_array_payload(elem_ty, length_value)
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("to_array_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "to_array_cond")
+  let body_bb = self.add_block(func, "to_array_body")
+  let step_bb = self.add_block(func, "to_array_step")
+  let merge_bb = self.add_block(func, "to_array_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    current,
+    length_value,
+  )
+  let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let element = self.builder.createLoad(
+    self.elem_type(elem_ty),
+    self.element_ptr(elems, self.elem_type(elem_ty), index_value),
+  )
+  self.incref(elem_ty, element)
+  let _ = self.builder.createStore(
+    element,
+    self.element_ptr(result_ptr, self.elem_type(elem_ty), index_value),
+  )
+  let body_end = self.builder.getInsertBlock()
+  if body_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let incremented = self.builder.createAdd(
+    next_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(incremented, index_ptr)
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(target.ty, set_ptr)
+  Some(result_ptr)
+}
+
+///|
+/// Lower `handle { body } with E { clauses }` expression.
 ///
 /// Each clause is lowered as a closure (via `lower_closure`) and one
 /// handler frame is pushed per clause onto the global handler stack
@@ -8555,6 +9880,8 @@ fn Lowerer::lower_effect_call(
       | ResBool
       | ResArray(_)
       | ResArrayView(_)
+      | ResMap(_, _)
+      | ResSet(_)
       | ResString
       | ResBytes
       | ResFn(_, _)
@@ -8631,6 +9958,8 @@ fn Lowerer::lower_effect_call(
     ResBool => (self.i1_ty : &@IR.Type)
     ResArray(_)
     | ResArrayView(_)
+    | ResMap(_, _)
+    | ResSet(_)
     | ResString
     | ResBytes
     | ResFn(_, _)
@@ -8654,6 +9983,8 @@ fn Lowerer::lower_effect_call(
       ResBool => ir_param_types.push((self.i1_ty : &@IR.Type))
       ResArray(_)
       | ResArrayView(_)
+      | ResMap(_, _)
+      | ResSet(_)
       | ResString
       | ResBytes
       | ResFn(_, _)
@@ -8721,6 +10052,8 @@ fn Lowerer::lower_resume(
           | ResBool
           | ResArray(_)
           | ResArrayView(_)
+          | ResMap(_, _)
+          | ResSet(_)
           | ResString
           | ResBytes
           | ResFn(_, _)

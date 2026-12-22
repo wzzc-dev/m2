@@ -217,7 +217,7 @@ test "byte / bytes typing rejects bad shapes" {
     "fn f(n : Int) -> Bytes { n.to_bytes() }", "'.to_bytes()' is only supported on String",
   )
   expect_failure(
-    "fn f(s : String) -> Array[Byte] { s.to_array() }", "'.to_array()' is only supported on Bytes",
+    "fn f(s : String) -> Array[Byte] { s.to_array() }", "'.to_array()' is only supported on HashSet and Bytes in the subset",
   )
   expect_failure("fn f(bs : Bytes) -> Int { bs + 1 }", "right operand of '+'")
   expect_failure("fn f() -> Byte { b'AB' }", "invalid byte literal: AB")

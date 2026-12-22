@@ -42,6 +42,14 @@ priv enum ResTy {
   ResStruct(String)
   /// An `enum` heap object (named type, see `object-model-design.md`).
   ResEnum(String)
+  /// Association container (core `hashmap.HashMap[K, V]`, spelled
+  /// `HashMap[K, V]` in the subset); a counted heap object holding
+  /// two parallel arrays of keys and values.
+  ResMap(ResTy, ResTy)
+  /// Membership container (core `hashset.HashSet[T]`, spelled
+  /// `HashSet[T]` in the subset); a counted heap object holding one
+  /// array of elements.
+  ResSet(ResTy)
   /// A tuple heap object: one counted payload slot per element,
   /// mirroring struct payloads (see `object-model-design.md`).
   ResTuple(Array[ResTy])
@@ -233,6 +241,31 @@ priv enum TeKind {
   /// `x.method(args...)` trait method call, resolved to the impl
   /// function `impl_<Trait>_<Type>_<method>`.
   TEImplCall(String, TypedExpr, Array[TypedExpr])
+  /// `HashMap([(k, v), ...])` constructor; `elements` are the
+  /// checked seed tuples and `res` the full `ResMap` type (the
+  /// element shapes ride along so lowering picks the right array
+  /// kinds). The seed list is empty for `HashMap([])`.
+  TEHashMapNew(Array[TypedExpr], ResTy)
+  /// `HashSet([...])` constructor; `elements` are the checked seed
+  /// values and `res` the full `ResSet` type.
+  TEHashSetNew(Array[TypedExpr], ResTy)
+  /// `m.set(k, v)` — `let mut` map receiver, upsert; result Unit.
+  /// The key/value types ride along for lowering's array kinds.
+  TEHashMapSet(String, ResTy, ResTy, TypedExpr, TypedExpr)
+  /// `m.get(k)` — `Option[V]` (`Some(value)` / `None`).
+  TEHashMapGet(TypedExpr, TypedExpr)
+  /// `m.remove(k)` — `let mut` map receiver; result Unit.
+  TEHashMapRemove(String, ResTy, ResTy, TypedExpr)
+  /// `m.contains(k)` — result Bool.
+  TEHashMapContains(TypedExpr, TypedExpr)
+  /// `s.insert(v)` — `let mut` set receiver; result Unit.
+  TEHashSetInsert(String, ResTy, TypedExpr)
+  /// `s.remove(v)` — `let mut` set receiver; result Unit.
+  TEHashSetRemove(String, ResTy, TypedExpr)
+  /// `s.contains(v)` — result Bool.
+  TEHashSetContains(TypedExpr, TypedExpr)
+  /// `s.to_array()` — fresh `Array[T]` in insertion order.
+  TEHashSetToArray(TypedExpr)
 }
 
 ///|
@@ -272,6 +305,12 @@ priv struct TypedProgram {
   /// order. Lowering assigns one layout id and one drop helper per
   /// shape, keyed by `encode_ty_key` of the corresponding `Ty`.
   tuple_types : Array[ResTy]
+  /// Distinct `HashMap[K, V]` / `HashSet[T]` instantiations
+  /// (`ResMap` / `ResSet`s) reachable from signatures, declarations
+  /// and checked bodies, in first-seen order. Lowering assigns one
+  /// layout id and one drop helper per instantiation, keyed by
+  /// `encode_ty_key` of the corresponding `Ty`.
+  container_types : Array[ResTy]
 }
 
 ///|
@@ -291,6 +330,8 @@ fn ty_name(ty : Ty) -> String {
     TyUnit => "Unit"
     TyArray(elem) => "Array[\{ty_name(elem)}]"
     TyArrayView(elem) => "ArrayView[\{ty_name(elem)}]"
+    TyMap(key, value) => "HashMap[\{ty_name(key)}, \{ty_name(value)}]"
+    TySet(elem) => "HashSet[\{ty_name(elem)}]"
     TyString => "String"
     TyBytes => "Bytes"
     TyVar(name) => name
@@ -339,6 +380,8 @@ fn res_name(ty : ResTy) -> String {
     ResNever => "Never"
     ResArray(elem) => "Array[\{res_name(elem)}]"
     ResArrayView(elem) => "ArrayView[\{res_name(elem)}]"
+    ResMap(key, value) => "HashMap[\{res_name(key)}, \{res_name(value)}]"
+    ResSet(elem) => "HashSet[\{res_name(elem)}]"
     ResString => "String"
     ResBytes => "Bytes"
     ResStruct(name) => name
@@ -361,6 +404,64 @@ fn res_name(ty : ResTy) -> String {
 }
 
 ///|
+/// Whether `ty` may be a `HashMap` key in the subset: `Int` or
+/// `String` (both implement core's `Hash` and `Eq`).
+fn is_map_key_ty(ty : ResTy) -> Bool {
+  match ty {
+    ResInt | ResString => true
+    _ => false
+  }
+}
+
+///|
+/// Whether `ty` may be a `HashMap` value in the subset: `Int` or
+/// `String` (the only element shapes the lowering's key/value
+/// parallel arrays can store).
+fn is_map_value_ty(ty : ResTy) -> Bool {
+  match ty {
+    ResInt | ResString => true
+    _ => false
+  }
+}
+
+///|
+/// Whether `ty` may be a `HashSet` element in the subset: `Int`,
+/// `UInt` or `String` (all implement core's `Hash` and `Eq`).
+fn is_set_elem_ty(ty : ResTy) -> Bool {
+  match ty {
+    ResInt | ResUInt | ResString => true
+    _ => false
+  }
+}
+
+///|
+/// Validate a resolved `HashMap` instantiation: keys and values
+/// are restricted to the shapes the subset's parallel-array
+/// representation can store (see `is_map_key_ty` / `is_map_value_ty`).
+fn validate_map_shape(key : ResTy, value : ResTy) -> Unit raise FrontendError {
+  if !is_map_key_ty(key) {
+    raise FrontendError(
+      "'HashMap' keys must be Int or String in the subset, found \{res_name(key)}",
+    )
+  }
+  if !is_map_value_ty(value) {
+    raise FrontendError(
+      "'HashMap' values must be Int or String in the subset, found \{res_name(value)}",
+    )
+  }
+}
+
+///|
+/// Validate a resolved `HashSet` instantiation (see `is_set_elem_ty`).
+fn validate_set_shape(elem : ResTy) -> Unit raise FrontendError {
+  if !is_set_elem_ty(elem) {
+    raise FrontendError(
+      "'HashSet' elements must be Int, UInt or String in the subset, found \{res_name(elem)}",
+    )
+  }
+}
+
+///|
 fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
   match ty {
     TyInt => ResInt
@@ -377,6 +478,17 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
     TyUnit => ResUnit
     TyArray(elem) => ResArray(ty_to_res(elem))
     TyArrayView(elem) => ResArrayView(ty_to_res(elem))
+    TyMap(key, value) => {
+      let key_res = ty_to_res(key)
+      let value_res = ty_to_res(value)
+      validate_map_shape(key_res, value_res)
+      ResMap(key_res, value_res)
+    }
+    TySet(elem) => {
+      let elem_res = ty_to_res(elem)
+      validate_set_shape(elem_res)
+      ResSet(elem_res)
+    }
     TyString => ResString
     TyBytes => ResBytes
     TyStruct(name) => ResStruct(name)
@@ -427,6 +539,8 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
     ResUnit => TyUnit
     ResArray(elem) => TyArray(res_to_ty(elem))
     ResArrayView(elem) => TyArrayView(res_to_ty(elem))
+    ResMap(key, value) => TyMap(res_to_ty(key), res_to_ty(value))
+    ResSet(elem) => TySet(res_to_ty(elem))
     ResString => TyString
     ResBytes => TyBytes
     ResStruct(name) => TyStruct(name)
@@ -528,6 +642,17 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
     ResArrayView(elem) =>
       match b {
         ResArrayView(other) => res_eq(elem, other)
+        _ => false
+      }
+    ResMap(key, value) =>
+      match b {
+        ResMap(other_key, other_value) =>
+          res_eq(key, other_key) && res_eq(value, other_value)
+        _ => false
+      }
+    ResSet(elem) =>
+      match b {
+        ResSet(other) => res_eq(elem, other)
         _ => false
       }
     ResString =>
@@ -656,6 +781,17 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
     TyArrayView(elem) =>
       match b {
         TyArrayView(other) => ty_eq(elem, other)
+        _ => false
+      }
+    TyMap(key, value) =>
+      match b {
+        TyMap(other_key, other_value) =>
+          ty_eq(key, other_key) && ty_eq(value, other_value)
+        _ => false
+      }
+    TySet(elem) =>
+      match b {
+        TySet(other) => ty_eq(elem, other)
         _ => false
       }
     TyString =>
@@ -797,6 +933,15 @@ fn resolve_named_ty(
       TyArrayView(
         resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
       )
+    TyMap(key, value) =>
+      TyMap(
+        resolve_named_ty(key, structs, enums, generic_structs, generic_enums),
+        resolve_named_ty(value, structs, enums, generic_structs, generic_enums),
+      )
+    TySet(elem) =>
+      TySet(
+        resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
+      )
     TyFn(params, ret) => {
       let resolved : Array[Ty] = []
       for param in params {
@@ -884,6 +1029,21 @@ fn resolve_named_ty_with_generic(
       )
     TyArrayView(elem) =>
       TyArrayView(
+        resolve_named_ty_with_generic(
+          elem, structs, enums, generic_structs, generic_enums,
+        ),
+      )
+    TyMap(key, value) =>
+      TyMap(
+        resolve_named_ty_with_generic(
+          key, structs, enums, generic_structs, generic_enums,
+        ),
+        resolve_named_ty_with_generic(
+          value, structs, enums, generic_structs, generic_enums,
+        ),
+      )
+    TySet(elem) =>
+      TySet(
         resolve_named_ty_with_generic(
           elem, structs, enums, generic_structs, generic_enums,
         ),
@@ -1219,6 +1379,9 @@ fn resolve_decl_ty(ty : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
     }
     TyArray(elem) => TyArray(resolve_decl_ty(elem, ctx))
     TyArrayView(elem) => TyArrayView(resolve_decl_ty(elem, ctx))
+    TyMap(key, value) =>
+      TyMap(resolve_decl_ty(key, ctx), resolve_decl_ty(value, ctx))
+    TySet(elem) => TySet(resolve_decl_ty(elem, ctx))
     TyFn(params, ret) => {
       let resolved : Array[Ty] = []
       for param in params {
@@ -1262,6 +1425,11 @@ fn ensure_in_ty(ty : Ty, ctx : CheckCtx) -> Unit raise FrontendError {
     }
     TyArray(elem) => ensure_in_ty(elem, ctx)
     TyArrayView(elem) => ensure_in_ty(elem, ctx)
+    TyMap(key, value) => {
+      ensure_in_ty(key, ctx)
+      ensure_in_ty(value, ctx)
+    }
+    TySet(elem) => ensure_in_ty(elem, ctx)
     TyFn(params, ret) => {
       for param in params {
         ensure_in_ty(param, ctx)
@@ -1283,6 +1451,8 @@ fn ty_contains_var(ty : Ty) -> Bool {
     TyVar(_) => true
     TyArray(elem) => ty_contains_var(elem)
     TyArrayView(elem) => ty_contains_var(elem)
+    TyMap(key, value) => ty_contains_var(key) || ty_contains_var(value)
+    TySet(elem) => ty_contains_var(elem)
     TyNamedArgs(_, args) => {
       for arg in args {
         if ty_contains_var(arg) {
@@ -1346,6 +1516,25 @@ fn unify_ty(
     TyArrayView(elem) =>
       match actual {
         TyArrayView(other) => unify_ty(elem, other, bindings, context)
+        _ =>
+          raise FrontendError(
+            "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
+          )
+      }
+    TyMap(key, value) =>
+      match actual {
+        TyMap(other_key, other_value) => {
+          unify_ty(key, other_key, bindings, context)
+          unify_ty(value, other_value, bindings, context)
+        }
+        _ =>
+          raise FrontendError(
+            "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
+          )
+      }
+    TySet(elem) =>
+      match actual {
+        TySet(other) => unify_ty(elem, other, bindings, context)
         _ =>
           raise FrontendError(
             "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
@@ -1566,6 +1755,18 @@ fn check_heap_field_type(
       check_heap_field_type(
         elem, structs, enums, generic_structs, generic_enums, context,
       )
+    TyMap(key, value) => {
+      check_heap_field_type(
+        key, structs, enums, generic_structs, generic_enums, context,
+      )
+      check_heap_field_type(
+        value, structs, enums, generic_structs, generic_enums, context,
+      )
+    }
+    TySet(elem) =>
+      check_heap_field_type(
+        elem, structs, enums, generic_structs, generic_enums, context,
+      )
     TyFn(params, ret) => {
       for param in params {
         check_heap_field_type(
@@ -1654,6 +1855,18 @@ fn check_decl_type_vars(
       }
     }
     TyArray(elem) =>
+      check_decl_type_vars(
+        elem, params, structs, enums, generic_structs, generic_enums, context,
+      )
+    TyMap(key, value) => {
+      check_decl_type_vars(
+        key, params, structs, enums, generic_structs, generic_enums, context,
+      )
+      check_decl_type_vars(
+        value, params, structs, enums, generic_structs, generic_enums, context,
+      )
+    }
+    TySet(elem) =>
       check_decl_type_vars(
         elem, params, structs, enums, generic_structs, generic_enums, context,
       )
@@ -1843,6 +2056,8 @@ fn is_counted_ty(ty : ResTy) -> Bool {
     | ResStruct(_)
     | ResEnum(_)
     | ResTuple(_)
+    | ResMap(_, _)
+    | ResSet(_)
     | ResFn(_, _) => true
     _ => false
   }
@@ -1985,6 +2200,56 @@ fn is_sortable_elem(elem : ResTy) -> Bool {
 /// in-place `push`/`append` methods. `mut_env` only tracks bindings
 /// whose alloca slot exists, so a missing entry means the receiver
 /// is not a `let mut` array variable.
+
+///|
+/// `HashMap` shape of the `let mut` binding `name`, for the
+/// in-place `set`/`remove` methods: returns `(key_ty, value_ty)`.
+fn mut_map_ty(
+  name : String,
+  mut_env : Map[String, Ty],
+  verb : String,
+) -> (ResTy, ResTy) raise FrontendError {
+  match mut_env.get(name) {
+    Some(ty) =>
+      match ty {
+        TyMap(key, value) => (ty_to_res(key), ty_to_res(value))
+        _ =>
+          raise FrontendError(
+            "'.\{verb}()' receiver '\{name}' must be a HashMap in the subset, found \{ty_name(ty)}",
+          )
+      }
+    None =>
+      raise FrontendError(
+        "'.\{verb}()' receiver '\{name}' must be a 'let mut' variable in the subset",
+      )
+  }
+}
+
+///|
+/// `HashSet` element type of the `let mut` binding `name`, for the
+/// in-place `insert`/`remove` methods.
+fn mut_set_ty(
+  name : String,
+  mut_env : Map[String, Ty],
+  verb : String,
+) -> ResTy raise FrontendError {
+  match mut_env.get(name) {
+    Some(ty) =>
+      match ty {
+        TySet(elem) => ty_to_res(elem)
+        _ =>
+          raise FrontendError(
+            "'.\{verb}()' receiver '\{name}' must be a HashSet in the subset, found \{ty_name(ty)}",
+          )
+      }
+    None =>
+      raise FrontendError(
+        "'.\{verb}()' receiver '\{name}' must be a 'let mut' variable in the subset",
+      )
+  }
+}
+
+///|
 fn mut_array_elem_ty(
   name : String,
   mut_env : Map[String, Ty],
@@ -3083,6 +3348,180 @@ fn check_expr_mut(
       }
       mk(TEArrayLit(typed_elements), ResArray(elem_ty))
     }
+    SHashMapNew(seed) => {
+      // The key/value types come from `expected` (a `let mut`
+      // annotation or a function return type); the seed must be an
+      // array literal of `(key, value)` tuples.
+      let (key_ty, value_ty) = match expected {
+        Some(ResMap(key_ty, value_ty)) => (key_ty, value_ty)
+        Some(other) =>
+          raise FrontendError(
+            "'HashMap(...)' expects a HashMap type context, found \{res_name(other)}",
+          )
+        None =>
+          raise FrontendError(
+            "'HashMap(...)' needs a type annotation, e.g. 'let mut m : HashMap[Int, Int] = HashMap([])'",
+          )
+      }
+      let res = ResMap(key_ty, value_ty)
+      let typed_seed = match seed {
+        SArrayLit(elements) => {
+          let typed_elements : Array[TypedExpr] = []
+          for element in elements {
+            let typed = check_expr_mut(
+              element,
+              env,
+              mut_env,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              Some(ResTuple([key_ty, value_ty])),
+            )
+            let pair = match typed.kind {
+              TETupleLit([key_expr, value_expr]) => (key_expr, value_expr)
+              _ =>
+                raise FrontendError(
+                  "'HashMap(...)' seed entries must be (key, value) tuples, found \{res_name(typed.ty)}",
+                )
+            }
+            expect_res(pair.0.ty, key_ty, "'HashMap(...)' seed key")
+            expect_res(pair.1.ty, value_ty, "'HashMap(...)' seed value")
+            typed_elements.push(typed)
+          }
+          typed_elements
+        }
+        _ =>
+          raise FrontendError(
+            "'HashMap(...)' seed must be an array literal of (key, value) tuples in the subset",
+          )
+      }
+      mk(TEHashMapNew(typed_seed, res), res)
+    }
+    SHashSetNew(seed) => {
+      // The element type comes from `expected`; the seed must be an
+      // array literal of element values.
+      let elem_ty = match expected {
+        Some(ResSet(elem_ty)) => elem_ty
+        Some(other) =>
+          raise FrontendError(
+            "'HashSet(...)' expects a HashSet type context, found \{res_name(other)}",
+          )
+        None =>
+          raise FrontendError(
+            "'HashSet(...)' needs a type annotation, e.g. 'let mut s : HashSet[Int] = HashSet([])'",
+          )
+      }
+      let res = ResSet(elem_ty)
+      let typed_seed = match seed {
+        SArrayLit(elements) => {
+          let typed_elements : Array[TypedExpr] = []
+          for element in elements {
+            let typed = check_expr_mut(
+              element,
+              env,
+              mut_env,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              Some(elem_ty),
+            )
+            expect_res(typed.ty, elem_ty, "'HashSet(...)' seed element")
+            typed_elements.push(typed)
+          }
+          typed_elements
+        }
+        _ =>
+          raise FrontendError(
+            "'HashSet(...)' seed must be an array literal of element values in the subset",
+          )
+      }
+      mk(TEHashSetNew(typed_seed, res), res)
+    }
+    // The extractor never produces these: `set`/`get`/`contains`
+    // are extracted as the shared `SSet`/`SGet`/`SContains` forms
+    // and dispatched on the resolved receiver type above.
+    SHashMapSet(_, _, _) =>
+      raise FrontendError(
+        "internal typecheck error: unreachable HashMap set form",
+      )
+    SHashMapGet(_, _) =>
+      raise FrontendError(
+        "internal typecheck error: unreachable HashMap get form",
+      )
+    SHashMapContains(_, _) =>
+      raise FrontendError(
+        "internal typecheck error: unreachable HashMap contains form",
+      )
+    SHashSetContains(_, _) =>
+      raise FrontendError(
+        "internal typecheck error: unreachable HashSet contains form",
+      )
+    SContainerRemove(name, arg) =>
+      match mut_env.get(name) {
+        Some(TyMap(_, _)) => {
+          let (key_ty, value_ty) = mut_map_ty(name, mut_env, "remove")
+          let key_typed = check_expr_mut(
+            arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          expect_res(key_typed.ty, key_ty, "argument of '.remove'")
+          mk(TEHashMapRemove(name, key_ty, value_ty, key_typed), ResUnit)
+        }
+        Some(TySet(_)) => {
+          let elem_ty = mut_set_ty(name, mut_env, "remove")
+          let value_typed = check_expr_mut(
+            arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          expect_res(value_typed.ty, elem_ty, "argument of '.remove'")
+          mk(TEHashSetRemove(name, elem_ty, value_typed), ResUnit)
+        }
+        Some(ty) =>
+          raise FrontendError(
+            "'.remove()' receiver '\{name}' must be a HashMap or HashSet in the subset, found \{ty_name(ty)}",
+          )
+        None =>
+          raise FrontendError(
+            "'.remove()' receiver '\{name}' must be a 'let mut' variable in the subset",
+          )
+      }
+    SHashSetInsert(name, value) => {
+      let elem_ty = mut_set_ty(name, mut_env, "insert")
+      let value_typed = check_expr_mut(
+        value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      expect_res(value_typed.ty, elem_ty, "argument of '.insert'")
+      mk(TEHashSetInsert(name, elem_ty, value_typed), ResUnit)
+    }
+    SHashSetToArray(target) => {
+      let typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match typed.ty {
+        ResSet(elem_ty) => mk(TEHashSetToArray(typed), ResArray(elem_ty))
+        ResBytes => mk(TEBytesToArray(typed), ResArray(ResByte))
+        ResNever =>
+          raise FrontendError("'.to_array()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.to_array()' is only supported on HashSet and Bytes in the subset, found \{res_name(other)}",
+          )
+      }
+    }
     SIndexGet(array, index) => {
       let array_typed = check_expr_mut(
         array, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -3209,11 +3648,15 @@ fn check_expr_mut(
         resume_ty, ctx, expected,
       )
       match typed.ty {
-        ResArray(_) | ResArrayView(_) | ResString | ResBytes =>
-          mk(TELength(typed), ResInt)
+        ResArray(_)
+        | ResArrayView(_)
+        | ResString
+        | ResBytes
+        | ResMap(_, _)
+        | ResSet(_) => mk(TELength(typed), ResInt)
         _ =>
           raise FrontendError(
-            "'.length()' is only supported on Array, ArrayView, String and Bytes in the subset, found \{res_name(typed.ty)}",
+            "'.length()' is only supported on Array, ArrayView, String, Bytes, HashMap and HashSet in the subset, found \{res_name(typed.ty)}",
           )
       }
     }
@@ -3479,21 +3922,6 @@ fn check_expr_mut(
           )
       }
     }
-    SBytesToArray(target) => {
-      let typed = check_expr_mut(
-        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
-      )
-      match typed.ty {
-        ResBytes => mk(TEBytesToArray(typed), ResArray(ResByte))
-        ResNever =>
-          raise FrontendError("'.to_array()' target: expression never returns")
-        other =>
-          raise FrontendError(
-            "'.to_array()' is only supported on Bytes in the subset, found \{res_name(other)}",
-          )
-      }
-    }
     SToString(target) => {
       let typed = check_expr_mut(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -3612,47 +4040,106 @@ fn check_expr_mut(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected,
       )
-      let elem_ty = match target_typed.ty {
-        ResArray(elem) | ResArrayView(elem) => elem
-        // `Bytes::get` yields `Option[Byte]`, same as `Array[Byte]::get`.
-        ResBytes => ResByte
-        ResNever =>
-          raise FrontendError("'.get()' target: expression never returns")
-        other =>
-          raise FrontendError(
-            "'.get()' target: expected an Array, ArrayView or Bytes type, found \{res_name(other)}",
+      match target_typed.ty {
+        ResMap(key_ty, value_ty) => {
+          let key_typed = check_expr_mut(
+            index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
           )
-      }
-      let index_typed = check_expr_mut(
-        index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
-      )
-      match index_typed.ty {
-        ResInt | ResByte => ()
-        _ =>
-          raise FrontendError(
-            "operand of '.get()' index: expected Int, found \{res_name(index_typed.ty)}",
-          )
-      }
-      let instance_name = instance_key("Option", [res_to_ty(elem_ty)])
-      ensure_instance("Option", false, [res_to_ty(elem_ty)], ctx)
-      mk(TEGet(target_typed, index_typed), ResEnum(instance_name))
-    }
-    SSet(target, index, value) =>
-      match target {
-        SVar(name) => {
-          let elem_ty = mut_array_elem_ty(name, mut_env, "set")
+          expect_res(key_typed.ty, key_ty, "argument of '.get'")
+          let instance_name = instance_key("Option", [res_to_ty(value_ty)])
+          ensure_instance("Option", false, [res_to_ty(value_ty)], ctx)
+          mk(TEHashMapGet(target_typed, key_typed), ResEnum(instance_name))
+        }
+        ResArray(elem) | ResArrayView(elem) => {
+          let elem_ty = elem
           let index_typed = check_expr_mut(
             index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected,
           )
-          require_int(index_typed.ty, "'.set()' index")
-          let value_typed = check_expr_mut(
-            value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+          match index_typed.ty {
+            ResInt | ResByte => ()
+            _ =>
+              raise FrontendError(
+                "operand of '.get()' index: expected Int, found \{res_name(index_typed.ty)}",
+              )
+          }
+          let instance_name = instance_key("Option", [res_to_ty(elem_ty)])
+          ensure_instance("Option", false, [res_to_ty(elem_ty)], ctx)
+          mk(TEGet(target_typed, index_typed), ResEnum(instance_name))
+        }
+        ResBytes => {
+          let elem_ty = ResByte
+          let index_typed = check_expr_mut(
+            index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected,
           )
-          expect_res(value_typed.ty, elem_ty, "argument of '.set'")
-          mk(TESet(name, index_typed, value_typed), ResUnit)
+          match index_typed.ty {
+            ResInt | ResByte => ()
+            _ =>
+              raise FrontendError(
+                "operand of '.get()' index: expected Int, found \{res_name(index_typed.ty)}",
+              )
+          }
+          let instance_name = instance_key("Option", [res_to_ty(elem_ty)])
+          ensure_instance("Option", false, [res_to_ty(elem_ty)], ctx)
+          mk(TEGet(target_typed, index_typed), ResEnum(instance_name))
+        }
+        ResNever =>
+          raise FrontendError("'.get()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.get()' target: expected an Array, ArrayView, Bytes or HashMap type, found \{res_name(other)}",
+          )
+      }
+    }
+    SSet(target, index, value) =>
+      match target {
+        SVar(name) => {
+          // Dispatch on the `let mut` binding's type: a `HashMap`
+          // takes a key and a value; an Array takes an index and an
+          // element.
+          let container_ty = match mut_env.get(name) {
+            Some(ty) => ty
+            None =>
+              raise FrontendError(
+                "'.set()' receiver '\{name}' must be a 'let mut' variable in the subset",
+              )
+          }
+          match container_ty {
+            TyMap(key_ty, value_ty) => {
+              let key_res = ty_to_res(key_ty)
+              let value_res = ty_to_res(value_ty)
+              let key_typed = check_expr_mut(
+                index, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected,
+              )
+              expect_res(key_typed.ty, key_res, "argument of '.set'")
+              let value_typed = check_expr_mut(
+                value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected,
+              )
+              expect_res(value_typed.ty, value_res, "argument of '.set'")
+              mk(
+                TEHashMapSet(name, key_res, value_res, key_typed, value_typed),
+                ResUnit,
+              )
+            }
+            _ => {
+              let elem_ty = mut_array_elem_ty(name, mut_env, "set")
+              let index_typed = check_expr_mut(
+                index, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected,
+              )
+              require_int(index_typed.ty, "'.set()' index")
+              let value_typed = check_expr_mut(
+                value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected,
+              )
+              expect_res(value_typed.ty, elem_ty, "argument of '.set'")
+              mk(TESet(name, index_typed, value_typed), ResUnit)
+            }
+          }
         }
         _ =>
           raise FrontendError(
@@ -3660,13 +4147,30 @@ fn check_expr_mut(
           )
       }
     SContains(target, value) => {
-      // `contains` is shared by `Array::contains` and
-      // `String::contains`; dispatch on the receiver type.
+      // `contains` is shared by `Array::contains`,
+      // `String::contains`, `HashMap::contains` and
+      // `HashSet::contains`; dispatch on the receiver type.
       let target_typed = check_expr_mut(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected,
       )
       match target_typed.ty {
+        ResMap(key_ty, _) => {
+          let key_typed = check_expr_mut(
+            value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          expect_res(key_typed.ty, key_ty, "argument of '.contains'")
+          mk(TEHashMapContains(target_typed, key_typed), ResBool)
+        }
+        ResSet(elem_ty) => {
+          let elem_typed = check_expr_mut(
+            value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          expect_res(elem_typed.ty, elem_ty, "argument of '.contains'")
+          mk(TEHashSetContains(target_typed, elem_typed), ResBool)
+        }
         ResString => {
           let sub_typed = check_expr_mut(
             value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -3700,7 +4204,7 @@ fn check_expr_mut(
           raise FrontendError("'.contains()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.contains()' target: expected an Array, ArrayView or String, found \{res_name(other)}",
+            "'.contains()' target: expected an Array, ArrayView, String, HashMap or HashSet, found \{res_name(other)}",
           )
       }
     }
@@ -5881,7 +6385,34 @@ fn collect_free_vars(
     }
     SBytesFromArray(target) => collect_free_vars(target, bound, out)
     SStringToBytes(target) => collect_free_vars(target, bound, out)
-    SBytesToArray(target) => collect_free_vars(target, bound, out)
+    SHashMapNew(seed) => collect_free_vars(seed, bound, out)
+    SHashSetNew(seed) => collect_free_vars(seed, bound, out)
+    SHashMapSet(name, key, value) => {
+      record(name)
+      collect_free_vars(key, bound, out)
+      collect_free_vars(value, bound, out)
+    }
+    SHashMapGet(target, key) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(key, bound, out)
+    }
+    SContainerRemove(name, arg) => {
+      record(name)
+      collect_free_vars(arg, bound, out)
+    }
+    SHashMapContains(target, key) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(key, bound, out)
+    }
+    SHashSetInsert(name, value) => {
+      record(name)
+      collect_free_vars(value, bound, out)
+    }
+    SHashSetContains(target, value) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(value, bound, out)
+    }
+    SHashSetToArray(target) => collect_free_vars(target, bound, out)
     SPrint(target, _) => collect_free_vars(target, bound, out)
     SParseInt(target) => collect_free_vars(target, bound, out)
     SParseInt64(target) => collect_free_vars(target, bound, out)
@@ -6064,6 +6595,9 @@ fn encode_ty_key(ty : Ty) -> String {
     TyBytes => "Bytes"
     TyArray(elem) => "Array__" + encode_ty_key(elem)
     TyArrayView(elem) => "ArrayView__" + encode_ty_key(elem)
+    TyMap(key, value) =>
+      "HashMap__" + encode_ty_key(key) + "_" + encode_ty_key(value)
+    TySet(elem) => "HashSet__" + encode_ty_key(elem)
     TyStruct(name) | TyEnum(name) => name
     TyNamed(name) => name
     TyNamedArgs(name, args) => {
@@ -6662,6 +7196,8 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
           | TyString
           | TyArray(_)
           | TyTuple(_)
+          | TyMap(_, _)
+          | TySet(_)
           | TyNamed(_)
           | TyNamedArgs(_, _)
           | TyVar(_)
@@ -7044,12 +7580,422 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
   let tuple_types = collect_tuple_types(
     concrete_structs, concrete_enums, typed_funcs,
   )
+  let container_types = collect_container_types(
+    concrete_structs, concrete_enums, typed_funcs,
+  )
   {
     funcs: typed_funcs,
     effects: program.effects,
     structs: concrete_structs,
     enums: concrete_enums,
     tuple_types,
+    container_types,
+  }
+}
+
+///|
+/// Collect the distinct `HashMap[K, V]` / `HashSet[T]` instantiations
+/// (`ResMap` / `ResSet`) reachable from struct fields, enum variant
+/// arguments and every checked function body, in first-seen order.
+/// Bodies are walked through the same recursive `add_ty` scan as
+/// `collect_tuple_types`: a container type may occur only inside a
+/// body (e.g. a `let mut` annotation), yet its layout id and drop
+/// helper are still needed. Container shapes are validated by
+/// `ty_to_res`, so a `ResMap`/`ResSet` reaching here is always one
+/// the lowering can represent.
+fn collect_container_types(
+  structs : Array[SubStruct],
+  enums : Array[SubEnum],
+  funcs : Array[TypedFunc],
+) -> Array[ResTy] {
+  let out : Array[ResTy] = []
+  fn add_ty(ty : ResTy) -> Unit {
+    match ty {
+      ResMap(key, value) => {
+        for existing in out {
+          if res_eq(existing, ty) {
+            return
+          }
+        }
+        out.push(ty)
+        add_ty(key)
+        add_ty(value)
+      }
+      ResSet(elem) => {
+        for existing in out {
+          if res_eq(existing, ty) {
+            return
+          }
+        }
+        out.push(ty)
+        add_ty(elem)
+      }
+      ResArray(elem) => add_ty(elem)
+      ResArrayView(elem) => add_ty(elem)
+      ResFn(params, ret) => {
+        for param in params {
+          add_ty(param)
+        }
+        add_ty(ret)
+      }
+      ResTuple(elems) =>
+        for elem in elems {
+          add_ty(elem)
+        }
+      _ => ()
+    }
+  }
+  fn add_ty_decl(ty : Ty) -> Unit {
+    let res = Some(ty_to_res(resolve_decl_ty_safe(ty))) catch {
+      FrontendError(_) => None
+    }
+    match res {
+      Some(res_ty) => add_ty(res_ty)
+      None => ()
+    }
+  }
+  for struct_decl in structs {
+    for field in struct_decl.fields {
+      add_ty_decl(field.ty)
+    }
+  }
+  for enum_decl in enums {
+    for variant in enum_decl.variants {
+      for arg_ty in variant.args {
+        add_ty_decl(arg_ty)
+      }
+    }
+  }
+  for func in funcs {
+    for pair in func.params {
+      add_ty_decl(pair.1)
+    }
+    add_ty_decl(func.ret)
+    fn walk(expr : TypedExpr) -> Unit {
+      add_ty(expr.ty)
+      match expr.kind {
+        TECall(_, args) =>
+          for arg in args {
+            walk(arg)
+          }
+        TEBin(_, lhs, rhs) => {
+          walk(lhs)
+          walk(rhs)
+        }
+        TEUn(_, operand) => walk(operand)
+        TELet(_, rhs, body) => {
+          walk(rhs)
+          walk(body)
+        }
+        TELetDiscard(rhs, body) => {
+          walk(rhs)
+          walk(body)
+        }
+        TEIf(cond, then_expr, else_opt) => {
+          walk(cond)
+          walk(then_expr)
+          match else_opt {
+            Some(else_expr) => walk(else_expr)
+            None => ()
+          }
+        }
+        TEMatch(scrutinee, cases) => {
+          walk(scrutinee)
+          for case_ in cases {
+            match case_.guard_ {
+              Some(guard_expr) => walk(guard_expr)
+              None => ()
+            }
+            walk(case_.body)
+          }
+        }
+        TEReturn(value_opt) =>
+          match value_opt {
+            Some(value) => walk(value)
+            None => ()
+          }
+        TESeq(exprs, last_expr) => {
+          for front in exprs {
+            walk(front)
+          }
+          walk(last_expr)
+        }
+        TEWhile(cond, body, _) => {
+          walk(cond)
+          walk(body)
+        }
+        TEFor(_, init, cond_opt, step, body, _) => {
+          walk(init)
+          match cond_opt {
+            Some(cond) => walk(cond)
+            None => ()
+          }
+          walk(step)
+          walk(body)
+        }
+        TEForEach(_, lo, hi, body, _, _, _) => {
+          walk(lo)
+          walk(hi)
+          walk(body)
+        }
+        TEForEachArray(_, iterable, body, _) => {
+          walk(iterable)
+          walk(body)
+        }
+        TELetMut(_, rhs, body) => {
+          walk(rhs)
+          walk(body)
+        }
+        TEAssign(_, rhs, _) => walk(rhs)
+        TELabelledBlock(_, body) => walk(body)
+        TEArrayLit(elements) =>
+          for element in elements {
+            walk(element)
+          }
+        TEIndexGet(array, index) => {
+          walk(array)
+          walk(index)
+        }
+        TEIndexSet(array, index, value, _) => {
+          walk(array)
+          walk(index)
+          walk(value)
+        }
+        TELength(target) => walk(target)
+        TEPush(_, value) => walk(value)
+        TEAppend(_, other) => walk(other)
+        TEMap(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEFilter(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TETostring(target) => walk(target)
+        TEPrint(target, _) => walk(target)
+        TEParseInt(target) => walk(target)
+        TEParseInt64(target) => walk(target)
+        TEParseUInt(target) => walk(target)
+        TEParseUInt64(target) => walk(target)
+        TEParseDouble(target) => walk(target)
+        TEGet(target, index) => {
+          walk(target)
+          walk(index)
+        }
+        TESet(_, target, value) => {
+          walk(target)
+          walk(value)
+        }
+        TEContains(target, value) => {
+          walk(target)
+          walk(value)
+        }
+        TESlice(target, start, end_opt) => {
+          walk(target)
+          walk(start)
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TERev(target) => walk(target)
+        TECopy(target) => walk(target)
+        TEContainsAll(target, other) => {
+          walk(target)
+          walk(other)
+        }
+        TEConcat(target, other) => {
+          walk(target)
+          walk(other)
+        }
+        TEArrayView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEByteConv(argument) => walk(argument)
+        TELNot(argument) => walk(argument)
+        TECharFromInt(argument) => walk(argument)
+        TECharToInt(argument) => walk(argument)
+        TECharToUInt(argument) => walk(argument)
+        TEBytesMake(len, init) => {
+          walk(len)
+          walk(init)
+        }
+        TEBytesFromArray(target) => walk(target)
+        TEStringToBytes(target) => walk(target)
+        TEBytesToArray(target) => walk(target)
+        TEBytesAdd(lhs, rhs) => {
+          walk(lhs)
+          walk(rhs)
+        }
+        TEStringContains(target, sub) => {
+          walk(target)
+          walk(sub)
+        }
+        TESubstring(target, start, end_opt) => {
+          walk(target)
+          walk(start)
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEStringFind(target, sub) => {
+          walk(target)
+          walk(sub)
+        }
+        TEStringSplit(target, sep) => {
+          walk(target)
+          walk(sep)
+        }
+        TEStringTrim(target, chars_opt) => {
+          walk(target)
+          match chars_opt {
+            Some(chars) => walk(chars)
+            None => ()
+          }
+        }
+        TEStringCase(target, _) => walk(target)
+        TEClosure(_, _, body, _) => walk(body)
+        TECallExpr(callee, args) => {
+          walk(callee)
+          for arg in args {
+            walk(arg)
+          }
+        }
+        TEEffectCall(_, _, args, _) =>
+          for arg in args {
+            walk(arg)
+          }
+        TEHandle(body, _, clauses) => {
+          walk(body)
+          for clause in clauses {
+            walk(clause)
+          }
+        }
+        TEResume(value_opt) =>
+          match value_opt {
+            Some(value) => walk(value)
+            None => ()
+          }
+        TEStructLit(_, fields) =>
+          for (_, field_expr) in fields {
+            walk(field_expr)
+          }
+        TEField(receiver, _, _) => walk(receiver)
+        TEFieldSet(receiver, _, value, _) => {
+          walk(receiver)
+          walk(value)
+        }
+        TEEnumConstr(_, _, args) =>
+          for arg in args {
+            walk(arg)
+          }
+        TETupleLit(elements) =>
+          for element in elements {
+            walk(element)
+          }
+        TETupleField(receiver, _) => walk(receiver)
+        TELetPattern(_, rhs, body) => {
+          walk(rhs)
+          walk(body)
+        }
+        TEImplCall(_, receiver, args) => {
+          walk(receiver)
+          for arg in args {
+            walk(arg)
+          }
+        }
+        TEHashMapNew(elements, _) =>
+          for element in elements {
+            walk(element)
+          }
+        TEHashSetNew(elements, _) =>
+          for element in elements {
+            walk(element)
+          }
+        TEHashMapSet(_, _, _, key, value) => {
+          walk(key)
+          walk(value)
+        }
+        TEHashMapGet(target, key) => {
+          walk(target)
+          walk(key)
+        }
+        TEHashMapRemove(_, _, _, key) => walk(key)
+        TEHashMapContains(target, key) => {
+          walk(target)
+          walk(key)
+        }
+        TEHashSetInsert(_, _, value) => walk(value)
+        TEHashSetRemove(_, _, value) => walk(value)
+        TEHashSetContains(target, value) => {
+          walk(target)
+          walk(value)
+        }
+        TEHashSetToArray(target) => walk(target)
+        TEIntLit(_)
+        | TEInt64Lit(_)
+        | TEUIntLit(_)
+        | TEUInt64Lit(_)
+        | TEFloatLit(_)
+        | TEDoubleLit(_)
+        | TEBoolLit(_)
+        | TEUnitLit
+        | TEVar(_)
+        | TEBreak(_)
+        | TEContinue(_)
+        | TEStringLit(_)
+        | TERevInPlace(_, _)
+        | TESort(_, _)
+        | TEByteLit(_)
+        | TECharLit(_)
+        | TEBytesLit(_) => ()
+      }
+    }
+    walk(func.body)
+  }
+  out
+}
+
+///|
+/// Best-effort resolution of a declaration-level `Ty` for
+/// `collect_container_types`: declaration types still carry
+/// `TyNamed`/`TyNamedArgs` occurrences, which `ty_to_res` rejects;
+/// this local stand-in converts only the shapes the scan cares
+/// about and falls back to the raw type otherwise. Container
+/// occurrences inside bodies are found through `expr.ty`, so this
+/// only matters for struct fields and variant arguments.
+fn resolve_decl_ty_safe(ty : Ty) -> Ty {
+  match ty {
+    TyArray(elem) => TyArray(resolve_decl_ty_safe(elem))
+    TyArrayView(elem) => TyArrayView(resolve_decl_ty_safe(elem))
+    TyMap(key, value) =>
+      TyMap(resolve_decl_ty_safe(key), resolve_decl_ty_safe(value))
+    TySet(elem) => TySet(resolve_decl_ty_safe(elem))
+    TyFn(params, ret) => {
+      let resolved : Array[Ty] = []
+      for param in params {
+        resolved.push(resolve_decl_ty_safe(param))
+      }
+      TyFn(resolved, resolve_decl_ty_safe(ret))
+    }
+    TyTuple(elems) => {
+      let resolved : Array[Ty] = []
+      for elem in elems {
+        resolved.push(resolve_decl_ty_safe(elem))
+      }
+      TyTuple(resolved)
+    }
+    _ => ty
   }
 }
 
@@ -7384,6 +8330,34 @@ fn collect_tuple_types(
             walk(arg)
           }
         }
+        TEHashMapNew(elements, _) =>
+          for element in elements {
+            walk(element)
+          }
+        TEHashSetNew(elements, _) =>
+          for element in elements {
+            walk(element)
+          }
+        TEHashMapSet(_, _, _, key, value) => {
+          walk(key)
+          walk(value)
+        }
+        TEHashMapGet(target, key) => {
+          walk(target)
+          walk(key)
+        }
+        TEHashMapRemove(_, _, _, key) => walk(key)
+        TEHashMapContains(target, key) => {
+          walk(target)
+          walk(key)
+        }
+        TEHashSetInsert(_, _, value) => walk(value)
+        TEHashSetRemove(_, _, value) => walk(value)
+        TEHashSetContains(target, value) => {
+          walk(target)
+          walk(value)
+        }
+        TEHashSetToArray(target) => walk(target)
         TEIntLit(_)
         | TEInt64Lit(_)
         | TEUIntLit(_)
