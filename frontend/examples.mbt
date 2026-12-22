@@ -3452,5 +3452,54 @@ pub fn acceptance_source() -> String {
     #|  }
     #|  y
     #|}
+    #|
+    #|fn grade(x : Int) -> Int {
+    #|  match x {
+    #|    _..<0 => 1
+    #|    0..<=59 => 2
+    #|    60..<80 => 3
+    #|    80..<=100 => 4
+    #|    _ => 5
+    #|  }
+    #|}
+    #|
+    #|fn rev_range(x : Int) -> Int {
+    #|  match x {
+    #|    20>=..10 => 1
+    #|    20>..10 => 2
+    #|    _ => 3
+    #|  }
+    #|}
+    #|
+    #|fn oddish(x : Int) -> Int {
+    #|  match x {
+    #|    1 | 3 | 5 => 10
+    #|    2 | 4 => 20
+    #|    _ => 30
+    #|  }
+    #|}
+    #|
+    #|fn or_range(x : Int) -> Int {
+    #|  match x {
+    #|    1..<5 | 10..<15 => 1
+    #|    _ => 2
+    #|  }
+    #|}
+    #|
+    #|fn range64(x : Int64) -> Int {
+    #|  match x {
+    #|    0L..<10L => 1
+    #|    10L..<=20L => 2
+    #|    _ => 3
+    #|  }
+    #|}
+    #|
+    #|fn greet(s : String) -> Int {
+    #|  match s {
+    #|    "hello" => 1
+    #|    "bye" | "goodbye" => 2
+    #|    _ => 3
+    #|  }
+    #|}
   source
 }

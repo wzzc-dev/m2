@@ -301,24 +301,30 @@ test "errors: unsupported patterns and match guards" {
     #|  }
     #|}
   expect_failure(map_pattern, "map patterns are not supported in the subset")
-  let range_pattern =
+  // Range and or-patterns are supported now (see
+  // match_patterns_test.mbt); only non-literal bounds and
+  // inconsistently-binding or-branches are rejected.
+  let range_bound_var =
     #|fn f(x : Int) -> Int {
+    #|  let lo = 1
     #|  match x {
-    #|    1..<3 => 1
+    #|    lo..<3 => 1
     #|    _ => 2
     #|  }
     #|}
   expect_failure(
-    range_pattern, "range patterns are not supported in the subset",
+    range_bound_var, "range pattern bound 'lo' must be a literal or '_'",
   )
-  let or_pattern =
-    #|fn f(x : Int) -> Int {
+  let or_bind_mismatch =
+    #|fn f(x : Option[Int]) -> Int {
     #|  match x {
-    #|    1 | 2 => 1
-    #|    _ => 2
+    #|    Some(a) | None => a
+    #|    Some(b) => b
     #|  }
     #|}
-  expect_failure(or_pattern, "or-patterns are not supported in the subset")
+  expect_failure(
+    or_bind_mismatch, "or-pattern branches must bind the same names in match",
+  )
   let alias_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -339,6 +345,9 @@ test "errors: unsupported patterns and match guards" {
   expect_failure(
     typed_pattern, "typed patterns are not supported in the subset",
   )
+  // String literal patterns are supported on `String` scrutinees
+  // now (see match_patterns_test.mbt); a string literal against an
+  // `Int` scrutinee is still rejected.
   let string_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -347,7 +356,7 @@ test "errors: unsupported patterns and match guards" {
     #|  }
     #|}
   expect_failure(
-    string_pattern, "only integer, byte, char and boolean literal patterns are supported",
+    string_pattern, "string literal pattern cannot match a Int scrutinee",
   )
   let guarded =
     #|fn f(x : Int) -> Int {
@@ -504,7 +513,7 @@ test "errors: match shape, exhaustiveness and patterns" {
     "fn f(x : Int) -> Int { match x { } }", "match requires at least one case",
   )
   expect_failure(
-    "fn f(u : Unit) -> Int { match u { _ => 1 } }", "match in the subset only supports integer, Bool, enum, tuple and Array scrutinees, found Unit",
+    "fn f(u : Unit) -> Int { match u { _ => 1 } }", "match in the subset only supports integer, Bool, String, enum, tuple and Array scrutinees, found Unit",
   )
   let int_bool_pattern =
     #|fn f(x : Int) -> Int {

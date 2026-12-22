@@ -477,6 +477,12 @@ extern int block_break_mut(void) __asm__("_block_break_mut");
 extern int nested_block_break(void) __asm__("_nested_block_break");
 extern int loop_block_break(int) __asm__("_loop_block_break");
 extern int block_continue_loop(int) __asm__("_block_continue_loop");
+extern int grade(int) __asm__("_grade");
+extern int rev_range(int) __asm__("_rev_range");
+extern int oddish(int) __asm__("_oddish");
+extern int or_range(int) __asm__("_or_range");
+extern int range64(int64_t) __asm__("_range64");
+extern int greet(uint16_t *) __asm__("_greet");
 extern int bytes_lit_length(void) __asm__("_bytes_lit_length");
 extern int bytes_lit_index(void) __asm__("_bytes_lit_index");
 extern int bytes_make_length(void) __asm__("_bytes_make_length");
@@ -1036,6 +1042,12 @@ extern int block_break_mut(void);
 extern int nested_block_break(void);
 extern int loop_block_break(int);
 extern int block_continue_loop(int);
+extern int grade(int);
+extern int rev_range(int);
+extern int oddish(int);
+extern int or_range(int);
+extern int range64(int64_t);
+extern int greet(uint16_t *);
 extern int bytes_lit_length(void);
 extern int bytes_lit_index(void);
 extern int bytes_make_length(void);
@@ -2040,6 +2052,82 @@ int main(void) {
   printf("nested_block_break()=%d\n", nested_block_break());
   printf("loop_block_break(5)=%d\n", loop_block_break(5));
   printf("block_continue_loop(4)=%d\n", block_continue_loop(4));
+  printf("grade(-1)=%d\n", grade(-1));
+  printf("grade(0)=%d\n", grade(0));
+  printf("grade(59)=%d\n", grade(59));
+  printf("grade(60)=%d\n", grade(60));
+  printf("grade(79)=%d\n", grade(79));
+  printf("grade(80)=%d\n", grade(80));
+  printf("grade(100)=%d\n", grade(100));
+  printf("grade(101)=%d\n", grade(101));
+  printf("rev_range(9)=%d\n", rev_range(9));
+  printf("rev_range(10)=%d\n", rev_range(10));
+  printf("rev_range(19)=%d\n", rev_range(19));
+  printf("rev_range(20)=%d\n", rev_range(20));
+  printf("rev_range(21)=%d\n", rev_range(21));
+  printf("oddish(1)=%d\n", oddish(1));
+  printf("oddish(2)=%d\n", oddish(2));
+  printf("oddish(3)=%d\n", oddish(3));
+  printf("oddish(5)=%d\n", oddish(5));
+  printf("oddish(6)=%d\n", oddish(6));
+  printf("or_range(3)=%d\n", or_range(3));
+  printf("or_range(5)=%d\n", or_range(5));
+  printf("or_range(12)=%d\n", or_range(12));
+  printf("or_range(15)=%d\n", or_range(15));
+  printf("range64(9)=%d\n", range64(9));
+  printf("range64(10)=%d\n", range64(10));
+  printf("range64(20)=%d\n", range64(20));
+  printf("range64(21)=%d\n", range64(21));
+  {
+    // Hand-built String objects (payload follows the 8-byte header);
+    // each frontend call drops its parameter once, so grant one
+    // reference per call plus one C-owned reference, as in the
+    // string_cmp_params block above.
+    struct mb_object {
+      int32_t rc;
+      uint32_t len;
+    };
+    uint16_t hello[6] = {'h', 'e', 'l', 'l', 'o', 0};
+    uint16_t hell[5] = {'h', 'e', 'l', 'l', 0};
+    uint16_t bye[4] = {'b', 'y', 'e', 0};
+    uint16_t goodbye[8] = {'g', 'o', 'o', 'd', 'b', 'y', 'e', 0};
+    uint16_t zed[2] = {'z', 0};
+    struct mb_object *o1 = (struct mb_object *)malloc(sizeof(*o1) +
+                                                       sizeof(hello));
+    struct mb_object *o2 = (struct mb_object *)malloc(sizeof(*o2) +
+                                                       sizeof(hell));
+    struct mb_object *o3 = (struct mb_object *)malloc(sizeof(*o3) +
+                                                       sizeof(bye));
+    struct mb_object *o4 = (struct mb_object *)malloc(sizeof(*o4) +
+                                                       sizeof(goodbye));
+    struct mb_object *o5 = (struct mb_object *)malloc(sizeof(*o5) +
+                                                       sizeof(zed));
+    o1->rc = (2 << 5) | 1;
+    o1->len = 5;
+    memcpy(o1 + 1, hello, sizeof(hello));
+    o2->rc = (2 << 5) | 1;
+    o2->len = 4;
+    memcpy(o2 + 1, hell, sizeof(hell));
+    o3->rc = (2 << 5) | 1;
+    o3->len = 3;
+    memcpy(o3 + 1, bye, sizeof(bye));
+    o4->rc = (2 << 5) | 1;
+    o4->len = 7;
+    memcpy(o4 + 1, goodbye, sizeof(goodbye));
+    o5->rc = (2 << 5) | 1;
+    o5->len = 1;
+    memcpy(o5 + 1, zed, sizeof(zed));
+    printf("greet(hello)=%d\n", greet((uint16_t *)(o1 + 1)));
+    printf("greet(hell)=%d\n", greet((uint16_t *)(o2 + 1)));
+    printf("greet(bye)=%d\n", greet((uint16_t *)(o3 + 1)));
+    printf("greet(goodbye)=%d\n", greet((uint16_t *)(o4 + 1)));
+    printf("greet(z)=%d\n", greet((uint16_t *)(o5 + 1)));
+    free(o1);
+    free(o2);
+    free(o3);
+    free(o4);
+    free(o5);
+  }
   // Reclaim any cycle whose last external reference was dropped
   // after the final allocation-triggered collection.
   mb_flush_cycles();

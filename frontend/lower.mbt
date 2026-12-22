@@ -1593,6 +1593,40 @@ fn bind_constr_pattern(
 /// must stay sign-extended (Int16) / masked (UInt16) after every op.
 
 ///|
+/// IR constant for a range-pattern bound literal of scrutinee type
+/// `ty`, normalised for `Int16`/`UInt16`/`Byte` the way the
+/// corresponding literal patterns are (`Int16::from_int`, masking
+/// to the container width). Only called for bounds already
+/// validated by `check_range_endpoint`.
+fn Lowerer::range_bound_value(
+  self : Lowerer,
+  bound : SubPattern,
+  ty : ResTy,
+) -> &@IR.Value raise FrontendError {
+  match bound {
+    SPIntLit(value) =>
+      match ty {
+        ResInt16 =>
+          (self.ctx.getConstInt32(Int16::from_int(value).to_int()) : &@IR.Value)
+        ResUInt16 =>
+          (self.ctx.getConstInt32(value.to_uint16().to_int()) : &@IR.Value)
+        ResByte => (self.ctx.getConstInt32(value & 0xFF) : &@IR.Value)
+        _ => (self.ctx.getConstInt32(value) : &@IR.Value)
+      }
+    SPInt64Lit(value) => (self.ctx.getConstInt64(value) : &@IR.Value)
+    SPUIntLit(value) => (self.ctx.getConstInt32(value.to_int()) : &@IR.Value)
+    SPUInt64Lit(value) =>
+      (self.ctx.getConstInt64(value.to_int64()) : &@IR.Value)
+    SPByteLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
+    SPCharLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
+    _ =>
+      raise FrontendError(
+        "internal lowering error: expected a range bound literal",
+      )
+  }
+}
+
+///|
 /// Test one pattern against an already-loaded scrutinee value of
 /// type `ty`. Emits a chain of tests in the current block: on the
 /// first failure, branches to `fail_bb` and returns; on full
@@ -1600,9 +1634,13 @@ fn bind_constr_pattern(
 /// patterns compare with `ICmpEQ`; constructor patterns compare the
 /// header tag; tuple patterns load each element once and recurse;
 /// array patterns check the length and load fixed prefix/suffix
-/// elements. Binding/wildcard sub-patterns always pass. The caller
-/// must `setInsertPoint` to the case's body block after this returns
-/// (success falls through; failure has terminated the block).
+/// elements. Range patterns test `lo <= x` and `x <= hi` / `x < hi`
+/// (the appropriate signed/unsigned predicate for the scrutinee
+/// width); string patterns test `mb_string_compare` against 0;
+/// or-patterns try each branch in turn. Binding/wildcard
+/// sub-patterns always pass. The caller must `setInsertPoint` to
+/// the case's body block after this returns (success falls through;
+/// failure has terminated the block).
 fn Lowerer::test_pattern(
   self : Lowerer,
   pattern : SubPattern,
@@ -1612,6 +1650,146 @@ fn Lowerer::test_pattern(
 ) -> Unit raise {
   match pattern {
     SPWild | SPBind(_) => ()
+    SPStringLit(units) =>
+      match ty {
+        ResString => {
+          // Exact code-unit equality via the same `mb_string_compare`
+          // `==` path as string expressions: build a fresh literal
+          // string, compare, then release both operands (the
+          // scrutinee's fresh reference is dropped by the match
+          // caller, the literal's by us here).
+          let len_value = (self.ctx.getConstInt32(units.length()) : &@IR.Value)
+          let literal_ptr = self.call_runtime_ptr("mb_string_make_raw", [
+            len_value,
+          ])
+          let i16_as_type = (self.i16_ty : &@IR.Type)
+          for i, unit in units {
+            let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
+            let elem_ptr = self.element_ptr(
+              literal_ptr, i16_as_type, index_value,
+            )
+            let _ = self.builder.createStore(
+              (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+              elem_ptr,
+            )
+          }
+          self.incref(ResString, value)
+          let cmp = self.call_runtime("mb_string_compare", [value, literal_ptr])
+          let _ = self.builder.createCall(self.runtime_func("mb_decref"), [
+            value,
+          ])
+          let _ = self.builder.createCall(self.runtime_func("mb_decref"), [
+            literal_ptr,
+          ])
+          let is_equal = self.builder.createICmpEQ(
+            self.sign_extend_i32(cmp),
+            (self.ctx.getConstInt64(0) : &@IR.Value),
+          )
+          let func = self.builder.getInsertFunction()
+          let ok_bb = self.add_block(func, "pat_test_ok")
+          if !self.block_terminated() {
+            let _ = self.builder.createCondBr(is_equal, ok_bb, fail_bb)
+          }
+          self.builder.setInsertPoint(ok_bb)
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: string pattern against non-String value",
+          )
+      }
+    SPRanged(lo, hi, inclusive_hi) =>
+      match ty {
+        ResInt
+        | ResInt64
+        | ResUInt
+        | ResUInt64
+        | ResInt16
+        | ResUInt16
+        | ResByte
+        | ResChar => {
+          let func = self.builder.getInsertFunction()
+          let mut ok_bb = self.add_block(func, "pat_test_ok")
+          match lo {
+            SPWild => ()
+            _ => {
+              let lo_value = self.range_bound_value(lo, ty)
+              let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+                ty, value, lo_value,
+              )
+              let ge = match ty {
+                ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar =>
+                  self.builder.createICmpUGE(cmp_lhs, cmp_rhs)
+                _ => self.builder.createICmpSGE(cmp_lhs, cmp_rhs)
+              }
+              if !self.block_terminated() {
+                let _ = self.builder.createCondBr(ge, ok_bb, fail_bb)
+              }
+              self.builder.setInsertPoint(ok_bb)
+              ok_bb = self.add_block(func, "pat_test_ok")
+            }
+          }
+          match hi {
+            SPWild => {
+              let _ = ok_bb
+            }
+            _ => {
+              let hi_value = self.range_bound_value(hi, ty)
+              let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+                ty, value, hi_value,
+              )
+              let le = match ty {
+                ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar =>
+                  if inclusive_hi {
+                    self.builder.createICmpULE(cmp_lhs, cmp_rhs)
+                  } else {
+                    self.builder.createICmpULT(cmp_lhs, cmp_rhs)
+                  }
+                _ =>
+                  if inclusive_hi {
+                    self.builder.createICmpSLE(cmp_lhs, cmp_rhs)
+                  } else {
+                    self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+                  }
+              }
+              if !self.block_terminated() {
+                let _ = self.builder.createCondBr(le, ok_bb, fail_bb)
+              }
+              self.builder.setInsertPoint(ok_bb)
+            }
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: range pattern against non-integer value",
+          )
+      }
+    SPOr(branches) => {
+      // Try each branch in order: a branch that fails falls
+      // through to the next branch's test; only the last branch
+      // fails into `fail_bb`. On success every branch lands in
+      // the shared `ok_bb`, and the caller binds from the first
+      // branch, which typecheck verified binds the same names as
+      // every other branch.
+      let func = self.builder.getInsertFunction()
+      let ok_bb = self.add_block(func, "pat_or_ok")
+      let mut i = 0
+      while i < branches.length() {
+        let branch_fail = if i + 1 < branches.length() {
+          self.add_block(func, "pat_or_next")
+        } else {
+          fail_bb
+        }
+        self.test_pattern(branches[i], ty, value, branch_fail)
+        if !self.block_terminated() {
+          let _ = self.builder.createBr(ok_bb)
+        }
+        if i + 1 < branches.length() {
+          self.builder.setInsertPoint(branch_fail)
+        }
+        i = i + 1
+      }
+      self.builder.setInsertPoint(ok_bb)
+    }
     SPIntLit(_)
     | SPInt64Lit(_)
     | SPUIntLit(_)
@@ -1788,6 +1966,12 @@ fn Lowerer::bind_pattern(
       env.set(name, value)
     }
     SPWild => ()
+    SPStringLit(_) | SPRanged(_, _, _) => ()
+    SPOr(branches) =>
+      // The successful branch binds exactly the names of the
+      // first branch (verified at typecheck), so binding from the
+      // first branch is correct for every successful branch.
+      self.bind_pattern(branches[0], ty, value, env, scope, loops)
     SPIntLit(_)
     | SPInt64Lit(_)
     | SPUIntLit(_)

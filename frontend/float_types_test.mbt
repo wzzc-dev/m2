@@ -161,10 +161,10 @@ test "floats reject mixed types, integers, shifts and bitwise ops" {
 ///|
 test "match on Float and Double scrutinees is rejected" {
   expect_failure(
-    "fn f(x : Float) -> Int { match x { _ => 0 } }", "match in the subset only supports integer, Bool, enum, tuple and Array scrutinees, found Float",
+    "fn f(x : Float) -> Int { match x { _ => 0 } }", "match in the subset only supports integer, Bool, String, enum, tuple and Array scrutinees, found Float",
   )
   expect_failure(
-    "fn f(x : Double) -> Int { match x { _ => 0 } }", "match in the subset only supports integer, Bool, enum, tuple and Array scrutinees, found Double",
+    "fn f(x : Double) -> Int { match x { _ => 0 } }", "match in the subset only supports integer, Bool, String, enum, tuple and Array scrutinees, found Double",
   )
 }
 

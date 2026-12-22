@@ -169,6 +169,25 @@ priv enum SubPattern {
   /// `[p0, ..rest, pn]` / `[p0, .., pn]` when `rest` is `Some` /
   /// `None` (see `SPArray` below).
   SPArray(Array[SubPattern], Array[SubPattern], String?)
+  /// String literal pattern (`"..."`); matches a `String` scrutinee
+  /// by exact code-unit equality. Value is the decoded UTF-16 code
+  /// units, mirroring `SStringLit`.
+  SPStringLit(Array[Int32])
+  /// Range pattern, normalised so `lo` is always the lower bound and
+  /// `hi` the upper bound: matches when `lo <= x` and `x <= hi`
+  /// (`inclusive_hi`) or `x < hi` (otherwise). Endpoints are integer,
+  /// char or byte literal patterns, or `SPWild` (unbounded on that
+  /// side). Parser `RangeKind::Inclusive` (`lo..=hi`, `lo..<hi` maps
+  /// via `Exclusive`) and `InclusiveReverse` (`hi>=..lo`) both set
+  /// `inclusive_hi`; `Exclusive` (`lo..<hi`) and `ExclusiveReverse`
+  /// (`hi>..lo`) clear it; the reverse kinds swap the parser's
+  /// operand order during extraction.
+  SPRanged(SubPattern, SubPattern, Bool)
+  /// Or-pattern `p1 | p2 | ...` (parser `Pattern::Or`, flattened
+  /// right-associatively). Every branch must bind the same set of
+  /// names (checked by typecheck); lowering tries the branches in
+  /// order and binds from the first branch on success.
+  SPOr(Array[SubPattern])
 }
 
 ///|
@@ -2063,9 +2082,10 @@ fn extract_pattern_constant(
       SPCharLit(value)
     }
     Bool(value) => SPBoolLit(value)
+    String(text) => SPStringLit(decode_string_literal(text, loc))
     _ =>
       raise error_at(
-        loc, "only integer, byte, char and boolean literal patterns are supported",
+        loc, "only integer, byte, char, boolean and string literal patterns are supported",
       )
   }
 }
@@ -2158,8 +2178,12 @@ fn extract_pattern(pattern : @syntax.Pattern) -> SubPattern raise FrontendError 
       raise error_at(
         loc, "constructor patterns are not supported in the subset",
       )
-    Or(loc~, ..) =>
-      raise error_at(loc, "or-patterns are not supported in the subset")
+    Or(pat1~, pat2~, loc~) => {
+      let _ = loc
+      let branches = [extract_pattern(pat1)]
+      collect_or_branches(pat2, branches)
+      SPOr(branches)
+    }
     Tuple(pats~, loc~) => {
       let extracted : Array[SubPattern] = []
       for pat in pats.to_array() {
@@ -2177,8 +2201,25 @@ fn extract_pattern(pattern : @syntax.Pattern) -> SubPattern raise FrontendError 
       raise error_at(loc, "record patterns are not supported in the subset")
     Map(loc~, ..) =>
       raise error_at(loc, "map patterns are not supported in the subset")
-    Range(loc~, ..) =>
-      raise error_at(loc, "range patterns are not supported in the subset")
+    Range(lhs~, rhs~, kind~, loc~) => {
+      // Normalise to (lower, upper, inclusive_hi). The parser gives
+      // `a..=b` / `a..<b` as (a, b) with Inclusive / Exclusive, and
+      // the reverse spellings `b>=..a` / `b>..a` as (b, a) with
+      // InclusiveReverse / ExclusiveReverse; core's range patterns
+      // are undirected intervals, so both forms denote the same set.
+      let (lo_pat, hi_pat, inclusive_hi) = match kind {
+        Inclusive => (extract_pattern(lhs), extract_pattern(rhs), true)
+        InclusiveMissingEqual =>
+          // Legacy spelling only reachable through the untyped-CST
+          // lowering (the handrolled parser never emits it); fmt
+          // prints it as `..<=`, i.e. inclusive on both ends.
+          (extract_pattern(lhs), extract_pattern(rhs), true)
+        Exclusive => (extract_pattern(lhs), extract_pattern(rhs), false)
+        InclusiveReverse => (extract_pattern(rhs), extract_pattern(lhs), true)
+        ExclusiveReverse => (extract_pattern(rhs), extract_pattern(lhs), false)
+      }
+      SPRanged(lo_pat, hi_pat, inclusive_hi)
+    }
     With(loc~, ..) =>
       raise error_at(
         loc, "pattern-with clauses are not supported in the subset",
@@ -2187,6 +2228,23 @@ fn extract_pattern(pattern : @syntax.Pattern) -> SubPattern raise FrontendError 
       raise error_at(
         loc, "constructor patterns are not supported in the subset",
       )
+  }
+}
+
+///|
+/// Flatten a right-associative parser `Or` chain into `branches`,
+/// extracting each leaf pattern in source order. A non-`Or` pattern
+/// terminates the chain with itself.
+fn collect_or_branches(
+  pattern : @syntax.Pattern,
+  branches : Array[SubPattern],
+) -> Unit raise FrontendError {
+  match pattern {
+    Or(pat1~, pat2~, ..) => {
+      branches.push(extract_pattern(pat1))
+      collect_or_branches(pat2, branches)
+    }
+    _ => branches.push(extract_pattern(pattern))
   }
 }
 

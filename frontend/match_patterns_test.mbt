@@ -1,0 +1,254 @@
+///|
+test "range patterns: inclusive and exclusive bounds, hit and miss" {
+  let source =
+    #|fn grade(x : Int) -> Int {
+    #|  match x {
+    #|    _..<0 => 1
+    #|    0..<=59 => 2
+    #|    60..<80 => 3
+    #|    80..<=100 => 4
+    #|    _ => 5
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "icmp sge i64")
+  assert_has(ir, "icmp sle i64")
+  assert_has(ir, "icmp slt i64")
+  // Boundary behaviour is exercised end-to-end via verify_cross.sh
+  // (grade(-1)=1, grade(0)=2, grade(59)=2, grade(60)=3, grade(79)=3,
+  // grade(80)=4, grade(100)=4, grade(101)=5).
+}
+
+///|
+test "range patterns: reverse spellings normalise to the same interval" {
+  // `20>=..10` is `10..=20` and `20>..10` is `10..<20` (verified
+  // against core 0.1.20261126: the low end is inclusive, the high
+  // end inclusive for `>=..` and exclusive for `>..`).
+  let inc_source =
+    #|fn f(x : Int) -> Int {
+    #|  match x {
+    #|    20>=..10 => 1
+    #|    _ => 0
+    #|  }
+    #|}
+  let inc = ir_of(inc_source)
+  assert_has(inc, "icmp sge i64")
+  assert_has(inc, "icmp sle i64")
+  let exc_source =
+    #|fn f(x : Int) -> Int {
+    #|  match x {
+    #|    20>..10 => 1
+    #|    _ => 0
+    #|  }
+    #|}
+  let exc = ir_of(exc_source)
+  assert_has(exc, "icmp sge i64")
+  assert_has(exc, "icmp slt i64")
+}
+
+///|
+test "range patterns: unsigned, 64-bit and char widths" {
+  let u_source =
+    #|fn u(x : UInt) -> Int {
+    #|  match x {
+    #|    0U..<10U => 1
+    #|    10U..<=20U => 2
+    #|    _ => 3
+    #|  }
+    #|}
+  let _ = ir_of(u_source)
+  let w_source =
+    #|fn w(x : Int64) -> Int {
+    #|  match x {
+    #|    0L..<10L => 1
+    #|    10L..<=20L => 2
+    #|    _ => 3
+    #|  }
+    #|}
+  let _ = ir_of(w_source)
+  let c_source =
+    #|fn c(ch : Char) -> Int {
+    #|  match ch {
+    #|    'a'..<'e' => 1
+    #|    'e'..='z' => 2
+    #|    _ => 3
+    #|  }
+    #|}
+  let _ = ir_of(c_source)
+}
+
+///|
+test "range patterns: rejected shapes" {
+  // Non-constant bound.
+  let var_bound =
+    #|fn f(x : Int) -> Int {
+    #|  let lo = 5
+    #|  match x {
+    #|    lo..<10 => 1
+    #|    _ => 2
+    #|  }
+    #|}
+  expect_failure(var_bound, "range pattern bound 'lo' must be a literal or '_'")
+  // Wrong width: `Int` literal bound against an `Int64` scrutinee.
+  let wrong_width =
+    #|fn f(x : Int64) -> Int {
+    #|  match x {
+    #|    1..<10 => 1
+    #|    _ => 2
+    #|  }
+    #|}
+  expect_failure(
+    wrong_width, "integer range bound cannot match a Int64 scrutinee",
+  )
+  // Float scrutinees cannot take range patterns (core agrees).
+  let float_source =
+    #|fn f(x : Float) -> Int {
+    #|  match x {
+    #|    0.0F..<1.0F => 1
+    #|    _ => 2
+    #|  }
+    #|}
+  // Rejected while extracting the float literal bound (float
+  // literal patterns are not part of the subset at all).
+  expect_failure(
+    float_source, "only integer, byte, char, boolean and string literal patterns are supported",
+  )
+  // A range case still needs an explicit catch-all.
+  let no_catch_all =
+    #|fn f(x : Int) -> Int {
+    #|  match x {
+    #|    1..<5 => 1
+    #|    5..<=10 => 2
+    #|  }
+    #|}
+  expect_failure(
+    no_catch_all, "must end with a wildcard '_' or binding catch-all pattern",
+  )
+}
+
+///|
+test "or patterns: literals, constructors and nested branches" {
+  let oddish_source =
+    #|fn oddish(x : Int) -> Int {
+    #|  match x {
+    #|    1 | 3 | 5 => 10
+    #|    2 | 4 => 20
+    #|    _ => 30
+    #|  }
+    #|}
+  let _ = ir_of(oddish_source)
+  let opt_source =
+    #|fn opt(o : Option[Int]) -> Int {
+    #|  match o {
+    #|    Some(1) | Some(2) => 10
+    #|    Some(n) => n
+    #|    None => 0
+    #|  }
+    #|}
+  let _ = ir_of(opt_source)
+  let pair_source =
+    #|fn pair(p : (Int, Int)) -> Int {
+    #|  match p {
+    #|    (1, _) | (2, _) => 1
+    #|    (x, y) => x + y
+    #|    _ => 0
+    #|  }
+    #|}
+  let _ = ir_of(pair_source)
+  // Or-patterns compose with ranges.
+  let mix_source =
+    #|fn mix(x : Int) -> Int {
+    #|  match x {
+    #|    1..<5 | 10..<15 => 1
+    #|    _ => 2
+    #|  }
+    #|}
+  let _ = ir_of(mix_source)
+}
+
+///|
+test "or patterns: branches must bind the same names" {
+  let opt_mismatch =
+    #|fn f(o : Option[Int]) -> Int {
+    #|  match o {
+    #|    Some(a) | None => a
+    #|    Some(b) => b
+    #|  }
+    #|}
+  expect_failure(
+    opt_mismatch, "or-pattern branches must bind the same names in match",
+  )
+  let pair_mismatch =
+    #|fn f(p : (Int, Int)) -> Int {
+    #|  match p {
+    #|    (a, _) | (b, c) => a
+    #|    _ => 0
+    #|  }
+    #|}
+  expect_failure(
+    pair_mismatch, "or-pattern branches must bind the same names in match",
+  )
+}
+
+///|
+test "string literal patterns: exact match, fall-through, or-branches" {
+  let source =
+    #|fn greet(s : String) -> Int {
+    #|  match s {
+    #|    "hello" => 1
+    #|    "bye" | "goodbye" => 2
+    #|    _ => 3
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  // Equality through the `mb_string_compare` == path, not a prefix
+  // test: the literal is built with `mb_string_make_raw` and the
+  // comparison is an `icmp` against 0.
+  assert_has(ir, "mb_string_make_raw")
+  assert_has(ir, "mb_string_compare")
+  assert_has(ir, "icmp eq i64")
+}
+
+///|
+test "string literal patterns: rejected shapes" {
+  // String scrutinee still needs an explicit catch-all.
+  let no_catch_all =
+    #|fn f(s : String) -> Int {
+    #|  match s {
+    #|    "a" => 1
+    #|    "b" => 2
+    #|  }
+    #|}
+  expect_failure(
+    no_catch_all, "match on String must end with a wildcard '_' or binding catch-all pattern",
+  )
+  // Duplicate string literal.
+  let duplicate =
+    #|fn f(s : String) -> Int {
+    #|  match s {
+    #|    "a" => 1
+    #|    "a" => 2
+    #|    _ => 3
+    #|  }
+    #|}
+  expect_failure(duplicate, "duplicate string literal pattern in match")
+  // String literal against a non-String scrutinee.
+  let wrong_type =
+    #|fn f(x : Int) -> Int {
+    #|  match x {
+    #|    "a" => 1
+    #|    _ => 2
+    #|  }
+    #|}
+  expect_failure(
+    wrong_type, "string literal pattern cannot match a Int scrutinee",
+  )
+  // Bytes scrutinee is not supported at all.
+  let bytes_source =
+    #|fn f(b : Bytes) -> Int {
+    #|  match b {
+    #|    _ => 1
+    #|  }
+    #|}
+  expect_failure(bytes_source, "found Bytes")
+}

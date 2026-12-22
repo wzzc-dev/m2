@@ -3131,6 +3131,119 @@ fn resolve_pat_ty(expected : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
 /// elements against `T`. Wildcard and binding patterns match any
 /// type. This is the single validation entry for both top-level
 /// match cases and nested positions.
+/// Whether two patterns bind the same set of names, order-insensitively.
+fn same_pattern_bindings(a : SubPattern, b : SubPattern) -> Bool {
+  let names_a : Array[String] = []
+  let names_b : Array[String] = []
+  collect_pattern_bindings(a, names_a)
+  collect_pattern_bindings(b, names_b)
+  if names_a.length() != names_b.length() {
+    return false
+  }
+  for name in names_a {
+    if !names_b.contains(name) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Whether `units` (decoded UTF-16 code units) already occurs in
+/// `seen`, comparing element-wise.
+fn string_units_seen(seen : Array[Array[Int32]], units : Array[Int32]) -> Bool {
+  for candidate in seen {
+    if candidate.length() == units.length() {
+      let mut equal = true
+      let mut i = 0
+      while i < units.length() {
+        if candidate[i] != units[i] {
+          equal = false
+          break
+        }
+        i = i + 1
+      }
+      if equal {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+/// Validate one endpoint of a range pattern: a wildcard (unbounded)
+/// or a literal of the same scalar family as the scrutinee (`Int`
+/// literals for `Int`/`Int16`/`UInt16`/`Byte`, suffixed literals for
+/// the 64-bit / `UInt` widths, `Char` literals for `Char`). Mirrors
+/// core, which requires constant bounds ("Bounds of range pattern
+/// must be constant, named constant or wildcard").
+fn check_range_endpoint(
+  pat : SubPattern,
+  expected : Ty,
+) -> Unit raise FrontendError {
+  match pat {
+    SPWild => ()
+    SPIntLit(_) =>
+      match expected {
+        TyInt | TyInt16 | TyUInt16 | TyByte => ()
+        _ =>
+          raise FrontendError(
+            "integer range bound cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPInt64Lit(_) =>
+      match expected {
+        TyInt64 => ()
+        _ =>
+          raise FrontendError(
+            "Int64 range bound cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPUIntLit(_) =>
+      match expected {
+        TyUInt => ()
+        _ =>
+          raise FrontendError(
+            "UInt range bound cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPUInt64Lit(_) =>
+      match expected {
+        TyUInt64 => ()
+        _ =>
+          raise FrontendError(
+            "UInt64 range bound cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPByteLit(_) =>
+      match expected {
+        TyByte => ()
+        _ =>
+          raise FrontendError(
+            "byte range bound cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPCharLit(_) =>
+      match expected {
+        TyChar => ()
+        _ =>
+          raise FrontendError(
+            "char range bound cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPBind(name) =>
+      raise FrontendError(
+        "range pattern bound '\{name}' must be a literal or '_' (named constants are not supported in the subset)",
+      )
+    _ =>
+      raise FrontendError(
+        "range pattern bounds must be integer, byte or char literals or '_'",
+      )
+  }
+}
+
+///|
 fn check_pattern(
   pat : SubPattern,
   expected : Ty,
@@ -3138,6 +3251,36 @@ fn check_pattern(
 ) -> Unit raise FrontendError {
   match pat {
     SPWild | SPBind(_) => ()
+    SPStringLit(_) =>
+      match expected {
+        TyString => ()
+        _ =>
+          raise FrontendError(
+            "string literal pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPRanged(lo, hi, _) =>
+      match expected {
+        TyInt
+        | TyInt64
+        | TyUInt
+        | TyUInt64
+        | TyInt16
+        | TyUInt16
+        | TyByte
+        | TyChar => {
+          check_range_endpoint(lo, expected)
+          check_range_endpoint(hi, expected)
+        }
+        _ =>
+          raise FrontendError(
+            "range pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPOr(branches) =>
+      for branch in branches {
+        check_pattern(branch, expected, ctx)
+      }
     SPIntLit(value) =>
       match expected {
         TyInt | TyInt16 | TyUInt16 | TyByte => ()
@@ -3348,6 +3491,10 @@ fn bind_pattern(
             "internal typecheck error: array pattern against non-array type",
           )
       }
+    SPOr(branches) =>
+      // Typecheck verified every branch binds the same names, so
+      // binding from the first branch fixes the environment.
+      bind_pattern(branches[0], expected, env, ctx)
     _ => ()
   }
 }
@@ -3391,6 +3538,11 @@ fn pattern_binds_name(pat : SubPattern) -> Bool {
           false
         }
       }
+    SPOr(branches) =>
+      // All branches bind the same names (validated at check
+      // time), so the first branch decides whether the pattern
+      // binds anything.
+      pattern_binds_name(branches[0])
     _ => false
   }
 }
@@ -6441,19 +6593,23 @@ fn check_expr_mut(
       let scrutinee_ty = match scrutinee_typed.ty {
         ResFloat =>
           raise FrontendError(
-            "match in the subset only supports integer, Bool, enum, tuple and Array scrutinees, found Float",
+            "match in the subset only supports integer, Bool, String, enum, tuple and Array scrutinees, found Float",
           )
         ResDouble =>
           raise FrontendError(
-            "match in the subset only supports integer, Bool, enum, tuple and Array scrutinees, found Double",
+            "match in the subset only supports integer, Bool, String, enum, tuple and Array scrutinees, found Double",
           )
         ResUnit =>
           raise FrontendError(
-            "match in the subset only supports integer, Bool, enum, tuple and Array scrutinees, found Unit",
+            "match in the subset only supports integer, Bool, String, enum, tuple and Array scrutinees, found Unit",
+          )
+        ResBytes =>
+          raise FrontendError(
+            "match in the subset only supports integer, Bool, String, enum, tuple and Array scrutinees, found Bytes",
           )
         ResFn(_, _) =>
           raise FrontendError(
-            "match in the subset only supports integer, Bool, enum, tuple and Array scrutinees, found a function type",
+            "match in the subset only supports integer, Bool, String, enum, tuple and Array scrutinees, found a function type",
           )
         _ => res_to_ty(scrutinee_typed.ty)
       }
@@ -6466,6 +6622,7 @@ fn check_expr_mut(
       let seen_uints : Array[UInt32] = []
       let seen_uint64s : Array[UInt64] = []
       let seen_bools : Array[Bool] = []
+      let seen_strings : Array[Array[Int32]] = []
       let mut saw_true = false
       let mut saw_false = false
       let last_index = cases.length() - 1
@@ -6473,6 +6630,21 @@ fn check_expr_mut(
       for i, case_ in cases {
         let pattern = case_.pattern
         check_pattern(pattern, scrutinee_ty, ctx)
+        // Or-pattern branches must bind exactly the same names
+        // (core: "Variable a is not bound in all patterns"), so the
+        // body environment is well defined for whichever branch
+        // matched. Range patterns bind nothing.
+        match pattern {
+          SPOr(branches) =>
+            for branch in branches {
+              if !same_pattern_bindings(branches[0], branch) {
+                raise FrontendError(
+                  "or-pattern branches must bind the same names in match",
+                )
+              }
+            }
+          _ => ()
+        }
         // Duplicate / coverage bookkeeping only counts unguarded
         // cases: a guarded case may fail its guard and fall through,
         // so it neither duplicates nor covers anything.
@@ -6554,6 +6726,14 @@ fn check_expr_mut(
                   saw_false = true
                 }
               }
+              SPStringLit(units) =>
+                if string_units_seen(seen_strings, units) {
+                  raise FrontendError(
+                    "duplicate string literal pattern in match",
+                  )
+                } else {
+                  seen_strings.push(units)
+                }
               SPWild | SPBind(_) => {
                 if i != last_index {
                   raise FrontendError(
@@ -6666,6 +6846,14 @@ fn check_expr_mut(
           TyArray(_) =>
             raise FrontendError(
               "match on an Array must end with a wildcard '_' or binding catch-all pattern",
+            )
+          TyByte | TyChar =>
+            raise FrontendError(
+              "match on \{ty_name(scrutinee_ty)} must end with a wildcard '_' or binding catch-all pattern",
+            )
+          TyString =>
+            raise FrontendError(
+              "match on String must end with a wildcard '_' or binding catch-all pattern",
             )
           _ => ()
         }
@@ -7874,6 +8062,11 @@ fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
         None => ()
       }
     }
+    SPOr(branches) =>
+      // Every branch binds the same names; collect from the
+      // first branch only, or each name would be recorded once
+      // per branch.
+      collect_pattern_bindings(branches[0], bound)
     _ => ()
   }
 }
