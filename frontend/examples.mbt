@@ -2265,5 +2265,169 @@ pub fn acceptance_source() -> String {
     #|  xs.set(1, 'é')
     #|  xs[1].to_int()
     #|}
+    #|
+    #|fn array_rev_empty() -> Int {
+    #|  let mut xs : Array[Int] = []
+    #|  xs.rev().length()
+    #|}
+    #|
+    #|fn array_rev_single() -> Int {
+    #|  [7].rev()[0]
+    #|}
+    #|
+    #|fn array_rev_multi() -> Int {
+    #|  let r = [1, 2, 3, 4].rev()
+    #|  r[0] * 100 + r[1] * 10 + r[2] + r[3] * 1000
+    #|}
+    #|
+    #|fn array_rev_keeps_source() -> Int {
+    #|  let xs = [1, 2, 3]
+    #|  let _ = xs.rev()
+    #|  xs[0] + xs[2]
+    #|}
+    #|
+    #|fn array_rev_string() -> Int {
+    #|  ["a", "bb", "ccc"].rev()[0].length()
+    #|}
+    #|
+    #|fn array_rev_in_place() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  xs.rev_in_place()
+    #|  xs[0] * 100 + xs[4]
+    #|}
+    #|
+    #|fn array_rev_in_place_empty() -> Int {
+    #|  let mut xs : Array[Int] = []
+    #|  xs.rev_in_place()
+    #|  xs.length()
+    #|}
+    #|
+    #|fn array_rev_in_place_single() -> Int {
+    #|  let mut xs = [9]
+    #|  xs.rev_in_place()
+    #|  xs[0]
+    #|}
+    #|
+    #|fn array_sort_sorted() -> Int {
+    #|  let mut xs = [1, 2, 3, 4]
+    #|  xs.sort()
+    #|  xs[0] + xs[3]
+    #|}
+    #|
+    #|fn array_sort_descending() -> Int {
+    #|  let mut xs = [5, 4, 3, 2, 1]
+    #|  xs.sort()
+    #|  xs[0] * 10 + xs[4]
+    #|}
+    #|
+    #|fn array_sort_duplicates() -> Int {
+    #|  let mut xs = [3, 1, 3, 2, 1]
+    #|  xs.sort()
+    #|  xs[0] * 100 + xs[2] * 10 + xs[4]
+    #|}
+    #|
+    #|fn array_sort_float() -> Int {
+    #|  let mut xs : Array[Float] = [3.5F, 1.25F, 2.0F]
+    #|  xs.sort()
+    #|  if xs[0] < xs[1] && xs[1] < xs[2] { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_sort_double() -> Int {
+    #|  let mut xs = [2.5, 0.5, 1.5]
+    #|  xs.sort()
+    #|  if xs[0] < xs[1] && xs[1] < xs[2] { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_sort_uint() -> Int {
+    #|  let mut xs = [4294967295U, 1U, 42U]
+    #|  xs.sort()
+    #|  if xs[0] == 1U && xs[1] == 42U { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_sort_int64() -> Int64 {
+    #|  let mut xs = [30L, 10L, 20L]
+    #|  xs.sort()
+    #|  xs[0] + xs[2]
+    #|}
+    #|
+    #|fn array_sort_byte() -> Byte {
+    #|  let mut xs = [b'\x64', b'\x01', b'\x32']
+    #|  xs.sort()
+    #|  xs[0] + xs[2]
+    #|}
+    #|
+    #|fn array_contains_all_true() -> Int {
+    #|  if [1, 2, 3].contains_all([3, 1]) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_contains_all_missing() -> Int {
+    #|  if [1, 2, 3].contains_all([1, 9]) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_contains_all_empty_needles() -> Int {
+    #|  let mut xs : Array[Int] = []
+    #|  if [1, 2].contains_all(xs) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_contains_all_string() -> Int {
+    #|  if ["aa", "bb", "cc"].contains_all(["cc", "aa"]) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_contains_all_duplicate_needle() -> Int {
+    #|  if [1, 2].contains_all([2, 2]) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_concat_int() -> Int {
+    #|  let c = [1, 2].concat([3, 4])
+    #|  c[0] + c[1] + c[2] + c[3]
+    #|}
+    #|
+    #|fn array_concat_with_empty_left() -> Int {
+    #|  let mut xs : Array[Int] = []
+    #|  let c = xs.concat([5, 6])
+    #|  c[0] + c[1]
+    #|}
+    #|
+    #|fn array_concat_with_empty_right() -> Int {
+    #|  let mut xs : Array[Int] = []
+    #|  let c = [7, 8].concat(xs)
+    #|  c.length() * 10 + c[1]
+    #|}
+    #|
+    #|fn array_concat_string() -> Int {
+    #|  let c = ["a"].concat(["bb", "ccc"])
+    #|  c[1].length() + c[2].length()
+    #|}
+    #|
+    #|fn array_concat_keeps_sources() -> Int {
+    #|  let a = [1, 2]
+    #|  let b = [3]
+    #|  let _ = a.concat(b)
+    #|  a[1] + b[0]
+    #|}
+    #|
+    #|fn array_copy_int() -> Int {
+    #|  let xs = [4, 5, 6]
+    #|  let c = xs.copy()
+    #|  c[0] + c[2]
+    #|}
+    #|
+    #|fn array_copy_empty() -> Int {
+    #|  let mut xs : Array[Int] = []
+    #|  xs.copy().length()
+    #|}
+    #|
+    #|fn array_copy_independent() -> Int {
+    #|  let mut xs = [1, 2, 3]
+    #|  let c = xs.copy()
+    #|  xs.set(0, 99)
+    #|  c[0] + xs[0]
+    #|}
+    #|
+    #|fn array_copy_string() -> Int {
+    #|  let xs = ["aa", "bb"]
+    #|  let c = xs.copy()
+    #|  c[1].length() + xs[0].length()
+    #|}
   source
 }

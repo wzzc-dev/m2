@@ -3363,6 +3363,15 @@ fn Lowerer::lower_expr(
       self.lower_array_contains(target, value, env, mut_env, loops)
     TESlice(target, start, end_opt) =>
       self.lower_slice(target, start, end_opt, env, mut_env, loops)
+    TERev(target) => self.lower_rev(target, env, mut_env, loops)
+    TERevInPlace(name, elem_ty) =>
+      self.lower_rev_in_place(name, elem_ty, env, mut_env, loops)
+    TESort(name, elem_ty) => self.lower_sort(name, elem_ty, env, mut_env, loops)
+    TECopy(target) => self.lower_copy(target, env, mut_env, loops)
+    TEContainsAll(target, other) =>
+      self.lower_contains_all(target, other, env, mut_env, loops)
+    TEConcat(target, other) =>
+      self.lower_concat(target, other, env, mut_env, loops)
     TEStringContains(target, sub) =>
       self.lower_string_contains(target, sub, env, mut_env, loops)
     TESubstring(target, start, end_opt) =>
@@ -5977,6 +5986,795 @@ fn Lowerer::lower_slice(
   self.builder.setInsertPoint(merge_bb)
   self.drop_value(target.ty, array_ptr)
   Some(result_ptr)
+}
+
+///|
+/// Allocate a fresh `Array[T]` payload of `count` elements with the
+/// right runtime constructor for the element type (shared by `rev`,
+/// `copy` and `concat`).
+fn Lowerer::alloc_array_payload(
+  self : Lowerer,
+  elem_ty : ResTy,
+  count : &@IR.Value,
+) -> &@IR.Value raise {
+  match elem_ty {
+    ResInt64 | ResUInt64 =>
+      self.call_runtime_ptr("mb_array_make_raw64", [count])
+    ResFloat => self.call_runtime_ptr("mb_array_make_raw_float", [count])
+    ResDouble => self.call_runtime_ptr("mb_array_make_raw_double", [count])
+    _ =>
+      if is_ref_elem(elem_ty) {
+        self.call_runtime_ptr("mb_ref_array_make_raw", [count])
+      } else {
+        self.call_runtime_ptr("mb_array_make_raw", [count])
+      }
+  }
+}
+
+///|
+/// Lower `xs.rev()`: allocate a fresh `Array[T]` and fill it with the
+/// source elements in reverse order. Reference elements are incref'd
+/// (the source keeps its own references); the source's fresh owned
+/// reference is dropped at the end. The source array is unchanged.
+fn Lowerer::lower_rev(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResArray(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.rev()' target is not an Array",
+      )
+  }
+  let array_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.rev()' target",
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(array_ptr),
+  )
+  let result_ptr = self.alloc_array_payload(elem_ty, length_value)
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("rev_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "rev_cond")
+  let body_bb = self.add_block(func, "rev_body")
+  let step_bb = self.add_block(func, "rev_step")
+  let merge_bb = self.add_block(func, "rev_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    current,
+    length_value,
+  )
+  let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let src_index = self.builder.createSub(
+    self.builder.createSub(
+      length_value,
+      (self.ctx.getConstInt32(1) : &@IR.Value),
+    ),
+    index_value,
+  )
+  let element = self.builder.createLoad(
+    self.elem_type(elem_ty),
+    self.element_ptr(array_ptr, self.elem_type(elem_ty), src_index),
+  )
+  self.incref(elem_ty, element)
+  let _ = self.builder.createStore(
+    element,
+    self.element_ptr(result_ptr, self.elem_type(elem_ty), index_value),
+  )
+  let body_end = self.builder.getInsertBlock()
+  if body_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let incremented = self.builder.createAdd(
+    next_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(incremented, index_ptr)
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(target.ty, array_ptr)
+  Some(result_ptr)
+}
+
+///|
+/// Lower `xs.rev_in_place()` for a `let mut` array `xs`: swap the
+/// pairs `(i, length - 1 - i)` for `i < length / 2` directly through
+/// the slot's array. Reference elements transfer their stored
+/// references between slots (no incref/decref: each slot keeps one
+/// reference, just at a different index).
+fn Lowerer::lower_rev_in_place(
+  self : Lowerer,
+  name : String,
+  elem_ty : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let _ = (env, loops)
+  let slot = match mut_env.get(name) {
+    Some(slot) => slot
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.rev_in_place()' on unbound mutable '\{name}'",
+      )
+  }
+  let array_ptr = self.builder.createLoad(self.ptr_ty, slot)
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(array_ptr),
+  )
+  let half = self.builder.createSDiv(
+    length_value,
+    (self.ctx.getConstInt32(2) : &@IR.Value),
+  )
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("rev_in_place_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "rev_in_place_cond")
+  let body_bb = self.add_block(func, "rev_in_place_body")
+  let step_bb = self.add_block(func, "rev_in_place_step")
+  let merge_bb = self.add_block(func, "rev_in_place_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, half)
+  let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let other_index = self.builder.createSub(
+    self.builder.createSub(
+      length_value,
+      (self.ctx.getConstInt32(1) : &@IR.Value),
+    ),
+    index_value,
+  )
+  let first_ptr = self.element_ptr(
+    array_ptr,
+    self.elem_type(elem_ty),
+    index_value,
+  )
+  let second_ptr = self.element_ptr(
+    array_ptr,
+    self.elem_type(elem_ty),
+    other_index,
+  )
+  let first = self.builder.createLoad(self.elem_type(elem_ty), first_ptr)
+  let second = self.builder.createLoad(self.elem_type(elem_ty), second_ptr)
+  let _ = self.builder.createStore(second, first_ptr)
+  let _ = self.builder.createStore(first, second_ptr)
+  let body_end = self.builder.getInsertBlock()
+  if body_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let incremented = self.builder.createAdd(
+    next_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(incremented, index_ptr)
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  None
+}
+
+///|
+/// Lower `xs.copy()`: allocate a fresh `Array[T]` and copy every
+/// element, incref'ing reference elements (the source keeps its own
+/// references). The source's fresh owned reference is dropped at the
+/// end. `copy` of an empty array yields an empty array.
+fn Lowerer::lower_copy(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResArray(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.copy()' target is not an Array",
+      )
+  }
+  let array_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.copy()' target",
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(array_ptr),
+  )
+  let result_ptr = self.alloc_array_payload(elem_ty, length_value)
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("copy_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "copy_cond")
+  let body_bb = self.add_block(func, "copy_body")
+  let step_bb = self.add_block(func, "copy_step")
+  let merge_bb = self.add_block(func, "copy_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    current,
+    length_value,
+  )
+  let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let element = self.builder.createLoad(
+    self.elem_type(elem_ty),
+    self.element_ptr(array_ptr, self.elem_type(elem_ty), index_value),
+  )
+  self.incref(elem_ty, element)
+  let _ = self.builder.createStore(
+    element,
+    self.element_ptr(result_ptr, self.elem_type(elem_ty), index_value),
+  )
+  let body_end = self.builder.getInsertBlock()
+  if body_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let incremented = self.builder.createAdd(
+    next_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(incremented, index_ptr)
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(target.ty, array_ptr)
+  Some(result_ptr)
+}
+
+///|
+/// Copy `src_count` elements of `src_ptr` into `dst_ptr` starting at
+/// `*offset_ptr`, advancing `*offset_ptr` by `src_count`. The caller
+/// must have set `*offset_ptr` to the destination base. `index_ptr`
+/// is reused as the source index and must be zeroed before the call.
+/// Reference elements are incref'd.
+fn Lowerer::concat_copy_pass(
+  self : Lowerer,
+  src_ptr : &@IR.Value,
+  src_count : &@IR.Value,
+  dst_ptr : &@IR.Value,
+  elem_ty : ResTy,
+  index_ptr : &@IR.Value,
+  offset_ptr : &@IR.Value,
+  tag : String,
+) -> Unit raise {
+  let func = self.builder.getInsertFunction()
+  let cond_bb = self.add_block(func, tag + "_cond")
+  let body_bb = self.add_block(func, tag + "_body")
+  let step_bb = self.add_block(func, tag + "_step")
+  let merge_bb = self.add_block(func, tag + "_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    self.builder.createLoad(self.i32_ty, index_ptr),
+    src_count,
+  )
+  let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let element = self.builder.createLoad(
+    self.elem_type(elem_ty),
+    self.element_ptr(src_ptr, self.elem_type(elem_ty), index_value),
+  )
+  self.incref(elem_ty, element)
+  let offset = self.builder.createLoad(self.i32_ty, offset_ptr)
+  let _ = self.builder.createStore(
+    element,
+    self.element_ptr(dst_ptr, self.elem_type(elem_ty), offset),
+  )
+  let _ = self.builder.createStore(
+    self.builder.createAdd(offset, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    offset_ptr,
+  )
+  let body_end = self.builder.getInsertBlock()
+  if body_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(next_value, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    index_ptr,
+  )
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+}
+
+///|
+/// Lower `a.concat(b)`: allocate a fresh `Array[T]` of
+/// `a.length() + b.length()` and copy `a`'s elements then `b`'s
+/// (incref'ing reference elements; both sources keep their own
+/// references). Both sources' fresh owned references are dropped at
+/// the end. Either side may be empty.
+fn Lowerer::lower_concat(
+  self : Lowerer,
+  target : TypedExpr,
+  other : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResArray(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.concat()' target is not an Array",
+      )
+  }
+  let first_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.concat()' target",
+  )
+  let second_ptr = self.lower_as_value(
+    other, env, mut_env, loops, "'.concat()' argument",
+  )
+  let first_len = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(first_ptr),
+  )
+  let second_len = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(second_ptr),
+  )
+  let total = self.builder.createAdd(first_len, second_len)
+  let result_ptr = self.alloc_array_payload(elem_ty, total)
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("concat_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let offset_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("concat_offset"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    offset_ptr,
+  )
+  self.concat_copy_pass(
+    first_ptr, first_len, result_ptr, elem_ty, index_ptr, offset_ptr, "concat_first",
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  self.concat_copy_pass(
+    second_ptr, second_len, result_ptr, elem_ty, index_ptr, offset_ptr, "concat_second",
+  )
+  self.drop_value(target.ty, first_ptr)
+  self.drop_value(other.ty, second_ptr)
+  Some(result_ptr)
+}
+
+///|
+/// Lower `xs.contains_all(other)`: `true` iff every element of
+/// `other` occurs in `xs` (multiplicity ignored). Both sources are
+/// lowered once to fresh owned references held for the whole check;
+/// the outer loop walks `other`, and for each needle a fresh inner
+/// scan walks `xs` (mirroring `lower_array_contains`, including the
+/// String `mb_string_range_equal` path). The first missing needle
+/// jumps to a `miss` block that drops both references and yields
+/// `false`; exhausting `other` yields `true`. Both sources may be
+/// arrays or views.
+fn Lowerer::lower_contains_all(
+  self : Lowerer,
+  target : TypedExpr,
+  other : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResArray(elem) | ResArrayView(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.contains_all()' target is not an Array or ArrayView",
+      )
+  }
+  let target_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.contains_all()' target",
+  )
+  let other_ptr = self.lower_as_value(
+    other, env, mut_env, loops, "'.contains_all()' argument",
+  )
+  let target_len = match target.ty {
+    ResArrayView(_) =>
+      self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target_ptr, 2, self.i32_ty),
+      )
+    _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(target_ptr))
+  }
+  let other_len = match other.ty {
+    ResArrayView(_) =>
+      self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(other_ptr, 2, self.i32_ty),
+      )
+    _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(other_ptr))
+  }
+  let func = self.builder.getInsertFunction()
+  let outer_index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("contains_all_outer_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    outer_index_ptr,
+  )
+  let outer_cond_bb = self.add_block(func, "contains_all_outer_cond")
+  let outer_body_bb = self.add_block(func, "contains_all_outer_body")
+  let outer_step_bb = self.add_block(func, "contains_all_outer_step")
+  let miss_bb = self.add_block(func, "contains_all_miss")
+  let done_bb = self.add_block(func, "contains_all_done")
+  let merge_bb = self.add_block(func, "contains_all_merge")
+  let _ = self.builder.createBr(outer_cond_bb)
+  self.builder.setInsertPoint(outer_cond_bb)
+  let (outer_lhs, outer_rhs) = self.comparison_operands(
+    ResInt,
+    self.builder.createLoad(self.i32_ty, outer_index_ptr),
+    other_len,
+  )
+  let has_needle = self.builder.createICmpSLT(outer_lhs, outer_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(has_needle, outer_body_bb, done_bb)
+  }
+  let outer_cond_end = self.builder.getInsertBlock()
+  self.builder.setInsertPoint(outer_body_bb)
+  let needle_index = self.builder.createLoad(self.i32_ty, outer_index_ptr)
+  let needle = match other.ty {
+    ResArrayView(_) =>
+      self.builder.createLoad(
+        self.elem_type(elem_ty),
+        self.view_element_ptr(other_ptr, self.elem_type(elem_ty), needle_index),
+      )
+    _ =>
+      self.builder.createLoad(
+        self.elem_type(elem_ty),
+        self.element_ptr(other_ptr, self.elem_type(elem_ty), needle_index),
+      )
+  }
+  self.incref(elem_ty, needle)
+  let inner_index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("contains_all_inner_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    inner_index_ptr,
+  )
+  let inner_cond_bb = self.add_block(func, "contains_all_inner_cond")
+  let inner_body_bb = self.add_block(func, "contains_all_inner_body")
+  let inner_found_bb = self.add_block(func, "contains_all_inner_found")
+  let inner_step_bb = self.add_block(func, "contains_all_inner_step")
+  let inner_miss_bb = self.add_block(func, "contains_all_inner_miss")
+  let _ = self.builder.createBr(inner_cond_bb)
+  self.builder.setInsertPoint(inner_cond_bb)
+  let (inner_lhs, inner_rhs) = self.comparison_operands(
+    ResInt,
+    self.builder.createLoad(self.i32_ty, inner_index_ptr),
+    target_len,
+  )
+  let in_range = self.builder.createICmpSLT(inner_lhs, inner_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, inner_body_bb, inner_miss_bb)
+  }
+  self.builder.setInsertPoint(inner_body_bb)
+  let inner_index = self.builder.createLoad(self.i32_ty, inner_index_ptr)
+  let element = match target.ty {
+    ResArrayView(_) =>
+      self.builder.createLoad(
+        self.elem_type(elem_ty),
+        self.view_element_ptr(target_ptr, self.elem_type(elem_ty), inner_index),
+      )
+    _ =>
+      self.builder.createLoad(
+        self.elem_type(elem_ty),
+        self.element_ptr(target_ptr, self.elem_type(elem_ty), inner_index),
+      )
+  }
+  let is_match = match elem_ty {
+    ResInt
+    | ResInt64
+    | ResUInt
+    | ResUInt64
+    | ResInt16
+    | ResUInt16
+    | ResByte
+    | ResChar => {
+      let (lhs, rhs) = self.comparison_operands(elem_ty, element, needle)
+      self.builder.createICmpEQ(lhs, rhs)
+    }
+    ResFloat | ResDouble => self.builder.createFCmpOEQ(element, needle)
+    ResBool => self.builder.createICmpEQ(element, needle)
+    ResString => {
+      self.incref(ResString, element)
+      self.incref(ResString, needle)
+      self.call_runtime("mb_string_range_equal", [
+        element,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        needle,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        self.builder.createLoad(self.i32_ty, self.header_meta_ptr(needle)),
+      ])
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.contains_all()' element type \{res_name(elem_ty)}",
+      )
+  }
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(is_match, inner_found_bb, inner_step_bb)
+  }
+  self.builder.setInsertPoint(inner_found_bb)
+  let found_end = self.builder.getInsertBlock()
+  if found_end.getTerminator() is None {
+    let _ = self.builder.createBr(outer_step_bb)
+  }
+  self.builder.setInsertPoint(inner_step_bb)
+  let inner_next = self.builder.createLoad(self.i32_ty, inner_index_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(inner_next, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    inner_index_ptr,
+  )
+  let inner_step_end = self.builder.getInsertBlock()
+  if inner_step_end.getTerminator() is None {
+    let _ = self.builder.createBr(inner_cond_bb)
+  }
+  self.builder.setInsertPoint(inner_miss_bb)
+  let inner_miss_end = self.builder.getInsertBlock()
+  if inner_miss_end.getTerminator() is None {
+    let _ = self.builder.createBr(miss_bb)
+  }
+  self.builder.setInsertPoint(outer_step_bb)
+  self.drop_value(elem_ty, needle)
+  let outer_next = self.builder.createLoad(self.i32_ty, outer_index_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(outer_next, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    outer_index_ptr,
+  )
+  let outer_step_end = self.builder.getInsertBlock()
+  if outer_step_end.getTerminator() is None {
+    let _ = self.builder.createBr(outer_cond_bb)
+  }
+  self.builder.setInsertPoint(miss_bb)
+  self.drop_value(elem_ty, needle)
+  self.drop_value(target.ty, target_ptr)
+  self.drop_value(other.ty, other_ptr)
+  let miss_end = self.builder.getInsertBlock()
+  if miss_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  // The `true` path: every needle matched, so release both
+  // references here (the `miss` path dropped its own above).
+  self.builder.setInsertPoint(done_bb)
+  self.drop_value(target.ty, target_ptr)
+  self.drop_value(other.ty, other_ptr)
+  let done_end = self.builder.getInsertBlock()
+  if done_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createPHI(
+    self.i1_ty,
+    name=self.fresh_name("contains_all_result"),
+  )
+  let _ = result.addIncoming((self.ctx.getConstTrue() : &@IR.Value), done_end)
+  let _ = result.addIncoming((self.ctx.getConstFalse() : &@IR.Value), miss_end)
+  let _ = outer_cond_end
+  Some((result : &@IR.Value))
+}
+
+///|
+fn Lowerer::lower_sort(
+  self : Lowerer,
+  name : String,
+  elem_ty : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let _ = (env, loops)
+  let slot = match mut_env.get(name) {
+    Some(slot) => slot
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.sort()' on unbound mutable '\{name}'",
+      )
+  }
+  let array_ptr = self.builder.createLoad(self.ptr_ty, slot)
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(array_ptr),
+  )
+  let func = self.builder.getInsertFunction()
+  let outer_index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("sort_outer_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+    outer_index_ptr,
+  )
+  let tmp_ptr = self.builder.createAlloca(
+    self.elem_type(elem_ty),
+    name=self.fresh_name("sort_tmp"),
+  )
+  let inner_index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("sort_inner_idx"),
+  )
+  let outer_cond_bb = self.add_block(func, "sort_outer_cond")
+  let outer_body_bb = self.add_block(func, "sort_outer_body")
+  let outer_step_bb = self.add_block(func, "sort_outer_step")
+  let merge_bb = self.add_block(func, "sort_merge")
+  let _ = self.builder.createBr(outer_cond_bb)
+  self.builder.setInsertPoint(outer_cond_bb)
+  let (outer_lhs, outer_rhs) = self.comparison_operands(
+    ResInt,
+    self.builder.createLoad(self.i32_ty, outer_index_ptr),
+    length_value,
+  )
+  let has_more = self.builder.createICmpSLT(outer_lhs, outer_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(has_more, outer_body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(outer_body_bb)
+  let i_value = self.builder.createLoad(self.i32_ty, outer_index_ptr)
+  let _ = self.builder.createStore(i_value, inner_index_ptr)
+  let key = self.builder.createLoad(
+    self.elem_type(elem_ty),
+    self.element_ptr(array_ptr, self.elem_type(elem_ty), i_value),
+  )
+  let _ = self.builder.createStore(key, tmp_ptr)
+  let inner_cond_bb = self.add_block(func, "sort_inner_cond")
+  let inner_check_bb = self.add_block(func, "sort_inner_check")
+  let inner_body_bb = self.add_block(func, "sort_inner_body")
+  let inner_done_bb = self.add_block(func, "sort_inner_done")
+  let _ = self.builder.createBr(inner_cond_bb)
+  self.builder.setInsertPoint(inner_cond_bb)
+  let j_value = self.builder.createLoad(self.i32_ty, inner_index_ptr)
+  let (j_lhs, j_rhs) = self.comparison_operands(
+    ResInt,
+    j_value,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+  )
+  let j_positive = self.builder.createICmpSGT(j_lhs, j_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(j_positive, inner_check_bb, inner_done_bb)
+  }
+  self.builder.setInsertPoint(inner_check_bb)
+  let prev_index = self.builder.createSub(
+    j_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let prev = self.builder.createLoad(
+    self.elem_type(elem_ty),
+    self.element_ptr(array_ptr, self.elem_type(elem_ty), prev_index),
+  )
+  let key_now = self.builder.createLoad(self.elem_type(elem_ty), tmp_ptr)
+  let should_shift = match elem_ty {
+    ResFloat | ResDouble => self.builder.createFCmpOLT(key_now, prev)
+    _ => {
+      let (lhs, rhs) = self.comparison_operands(elem_ty, key_now, prev)
+      self.builder.createICmpSLT(lhs, rhs)
+    }
+  }
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      should_shift, inner_body_bb, inner_done_bb,
+    )
+  }
+  self.builder.setInsertPoint(inner_body_bb)
+  let j_now = self.builder.createLoad(self.i32_ty, inner_index_ptr)
+  let prev_index2 = self.builder.createSub(
+    j_now,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let prev2 = self.builder.createLoad(
+    self.elem_type(elem_ty),
+    self.element_ptr(array_ptr, self.elem_type(elem_ty), prev_index2),
+  )
+  let _ = self.builder.createStore(
+    prev2,
+    self.element_ptr(array_ptr, self.elem_type(elem_ty), j_now),
+  )
+  let _ = self.builder.createStore(
+    self.builder.createSub(j_now, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    inner_index_ptr,
+  )
+  let body_end = self.builder.getInsertBlock()
+  if body_end.getTerminator() is None {
+    let _ = self.builder.createBr(inner_cond_bb)
+  }
+  self.builder.setInsertPoint(inner_done_bb)
+  let j_final = self.builder.createLoad(self.i32_ty, inner_index_ptr)
+  let key_final = self.builder.createLoad(self.elem_type(elem_ty), tmp_ptr)
+  let _ = self.builder.createStore(
+    key_final,
+    self.element_ptr(array_ptr, self.elem_type(elem_ty), j_final),
+  )
+  let done_end = self.builder.getInsertBlock()
+  if done_end.getTerminator() is None {
+    let _ = self.builder.createBr(outer_step_bb)
+  }
+  self.builder.setInsertPoint(outer_step_bb)
+  let outer_next = self.builder.createLoad(self.i32_ty, outer_index_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(outer_next, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    outer_index_ptr,
+  )
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(outer_cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  None
 }
 
 ///|

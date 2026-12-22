@@ -120,6 +120,24 @@ priv enum TeKind {
   TEContains(TypedExpr, TypedExpr)
   /// `xs.slice(start, end?)` — fresh `Array[T]` copy; result Array[T].
   TESlice(TypedExpr, TypedExpr, TypedExpr?)
+  /// `xs.rev()` — fresh `Array[T]` in reverse order; result Array[T].
+  TERev(TypedExpr)
+  /// `xs.rev_in_place()` — `let mut` array receiver; result Unit.
+  /// The element type rides along (the lowering needs it to pick
+  /// the payload kind).
+  TERevInPlace(String, ResTy)
+  /// `xs.sort()` — `let mut` array receiver of `Compare` scalars;
+  /// result Unit. The element type rides along.
+  TESort(String, ResTy)
+  /// `xs.copy()` — fresh `Array[T]` copy of every element; result
+  /// Array[T].
+  TECopy(TypedExpr)
+  /// `xs.contains_all(other)` — every element of `other` occurs in
+  /// `xs` (multiplicity ignored); result Bool.
+  TEContainsAll(TypedExpr, TypedExpr)
+  /// `a.concat(b)` — fresh `Array[T]` with `a`'s then `b`'s elements;
+  /// result Array[T].
+  TEConcat(TypedExpr, TypedExpr)
   /// `xs[start:end]` — read-only `ArrayView[T]`; start/end are
   /// `None` for the defaults 0 / length.
   TEArrayView(TypedExpr, TypedExpr?, TypedExpr?)
@@ -1774,6 +1792,29 @@ fn trunc8_literal(value : Int32, expected : ResTy?) -> Int32? {
 }
 
 ///|
+/// Whether `elem` is an ordered scalar type whose elements the subset
+/// can compare for `sort`: the integer widths, `Byte`, `Char`,
+/// `Float` and `Double`. These are exactly the core `Compare`
+/// implementations the frontend can order without a user comparator
+/// (`Float` has no `Compare` in core — see the `sort` check — but
+/// its `f32` container orders the same way as `Double`).
+fn is_sortable_elem(elem : ResTy) -> Bool {
+  match elem {
+    ResInt
+    | ResInt64
+    | ResUInt
+    | ResUInt64
+    | ResInt16
+    | ResUInt16
+    | ResByte
+    | ResChar
+    | ResFloat
+    | ResDouble => true
+    _ => false
+  }
+}
+
+///|
 /// Element type of the `let mut` array binding `name`, for the
 /// in-place `push`/`append` methods. `mut_env` only tracks bindings
 /// whose alloca slot exists, so a missing entry means the receiver
@@ -3324,6 +3365,117 @@ fn check_expr_mut(
         None => None
       }
       mk(TESlice(target_typed, start_typed, end_typed), ResArray(elem_ty))
+    }
+    SRev(target) => {
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      let elem_ty = match target_typed.ty {
+        ResArray(elem) => elem
+        ResNever =>
+          raise FrontendError("'.rev()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.rev()' target: expected an Array type, found \{res_name(other)}",
+          )
+      }
+      mk(TERev(target_typed), ResArray(elem_ty))
+    }
+    SRevInPlace(name) => {
+      let elem_ty = mut_array_elem_ty(name, mut_env, "rev_in_place")
+      mk(TERevInPlace(name, elem_ty), ResUnit)
+    }
+    SSort(name) => {
+      let elem_ty = mut_array_elem_ty(name, mut_env, "sort")
+      if !is_sortable_elem(elem_ty) {
+        raise FrontendError(
+          "'.sort()' is only supported on Int, Int64, UInt, UInt64, Int16, UInt16, Byte, Char, Float and Double arrays in the subset, found Array[\{res_name(elem_ty)}]",
+        )
+      }
+      mk(TESort(name, elem_ty), ResUnit)
+    }
+    SCopy(target) => {
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      let elem_ty = match target_typed.ty {
+        ResArray(elem) => elem
+        ResNever =>
+          raise FrontendError("'.copy()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.copy()' target: expected an Array type, found \{res_name(other)}",
+          )
+      }
+      mk(TECopy(target_typed), ResArray(elem_ty))
+    }
+    SContainsAll(target, other) => {
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      let elem_ty = match target_typed.ty {
+        ResArray(elem) | ResArrayView(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "'.contains_all()' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.contains_all()' target: expected an Array or ArrayView type, found \{res_name(other)}",
+          )
+      }
+      match elem_ty {
+        ResInt | ResBool | ResString | ResChar => ()
+        _ =>
+          raise FrontendError(
+            "'.contains_all()' is only supported on Array[Int], Array[Bool], Array[String] and the corresponding ArrayView types in the subset, found \{res_name(target_typed.ty)}",
+          )
+      }
+      let other_typed = check_expr_mut(
+        other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match other_typed.ty {
+        ResArray(elem2) | ResArrayView(elem2) =>
+          if !res_eq(elem2, elem_ty) {
+            raise FrontendError(
+              "'.contains_all()' argument must be an Array[\{res_name(elem_ty)}], found \{res_name(other_typed.ty)}",
+            )
+          }
+        ResNever =>
+          raise FrontendError(
+            "'.contains_all()' argument: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.contains_all()' argument: expected an Array type, found \{res_name(other)}",
+          )
+      }
+      mk(TEContainsAll(target_typed, other_typed), ResBool)
+    }
+    SConcat(target, other) => {
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      let elem_ty = match target_typed.ty {
+        ResArray(elem) => elem
+        ResNever =>
+          raise FrontendError("'.concat()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.concat()' target: expected an Array type, found \{res_name(other)}",
+          )
+      }
+      let other_typed = check_expr_mut(
+        other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      expect_res(other_typed.ty, ResArray(elem_ty), "argument of '.concat'")
+      mk(TEConcat(target_typed, other_typed), ResArray(elem_ty))
     }
     SArrayView(target, start_opt, end_opt) => {
       let target_typed = check_expr_mut(
@@ -5395,6 +5547,18 @@ fn collect_free_vars(
         Some(end) => collect_free_vars(end, bound, out)
         None => ()
       }
+    }
+    SRev(target) => collect_free_vars(target, bound, out)
+    SRevInPlace(name) => record(name)
+    SSort(name) => record(name)
+    SCopy(target) => collect_free_vars(target, bound, out)
+    SContainsAll(target, other) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(other, bound, out)
+    }
+    SConcat(target, other) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(other, bound, out)
     }
     SArrayView(target, start_opt, end_opt) => {
       collect_free_vars(target, bound, out)

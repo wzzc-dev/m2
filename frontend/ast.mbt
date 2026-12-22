@@ -247,6 +247,29 @@ priv enum SubExpr {
   /// `xs.slice(start, end?)` — a fresh `Array[T]` copy of `xs[start..end]`
   /// (out-of-bounds traps via `mb_abort`)
   SSlice(SubExpr, SubExpr, SubExpr?)
+  /// `xs.rev()` (core `Array::rev`) — a fresh `Array[T]` in reverse
+  /// order; the receiver is unchanged.
+  SRev(SubExpr)
+  /// `xs.rev_in_place()` (core `Array::rev_in_place`; receiver must be
+  /// `let mut`) — reverse in place, result `Unit`.
+  SRevInPlace(String)
+  /// `xs.sort()` (core `Array::sort`; receiver must be `let mut`) —
+  /// in-place ascending sort of `Compare` scalar elements, result
+  /// `Unit`. (Frontend extension names `reverse`/`sort` are rejected;
+  /// core has no such methods.)
+  SSort(String)
+  /// `xs.copy()` (core `Array::copy`) — a fresh `Array[T]` holding a
+  /// copy of every element; reference elements are incref'd, not
+  /// transferred.
+  SCopy(SubExpr)
+  /// `xs.contains_all(other)` — frontend extension (core has no such
+  /// method): `true` when every element of `other` occurs in `xs`
+  /// (multiplicity ignored, like a set membership check).
+  SContainsAll(SubExpr, SubExpr)
+  /// `a.concat(b)` — frontend extension (core has no `Array::concat`;
+  /// the nearest core spelling is `a + b` via `Add` / `a.append(b)`)
+  /// returning a fresh `Array[T]` with the elements of `a` then `b`.
+  SConcat(SubExpr, SubExpr)
   /// `xs[start:end]` / `xs[start:]` / `xs[:end]` / `xs[:]` — a read-only
   /// `ArrayView[T]` into `xs[start..end]` (defaults: start 0, end the
   /// length; out-of-bounds traps via `mb_abort`)
@@ -2349,6 +2372,72 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               1 => SSlice(extract_expr(self), positional[0], None)
               _ =>
                 SSlice(extract_expr(self), positional[0], Some(positional[1]))
+            }
+          } else if method_name.name == "rev" ||
+            method_name.name == "rev_in_place" {
+            if args.length() != 0 {
+              raise error_at(
+                loc,
+                "'.\{method_name.name}' takes no arguments in the subset",
+              )
+            }
+            let receiver = extract_expr(self)
+            if method_name.name == "rev_in_place" {
+              match receiver {
+                SVar(name) => SRevInPlace(name)
+                _ =>
+                  raise error_at(
+                    loc, "'.rev_in_place()' receiver must be a 'let mut' variable in the subset",
+                  )
+              }
+            } else {
+              SRev(receiver)
+            }
+          } else if method_name.name == "sort" {
+            if args.length() != 0 {
+              raise error_at(loc, "'.sort()' takes no arguments in the subset")
+            }
+            match extract_expr(self) {
+              SVar(name) => SSort(name)
+              _ =>
+                raise error_at(
+                  loc, "'.sort()' receiver must be a 'let mut' variable in the subset",
+                )
+            }
+          } else if method_name.name == "copy" {
+            if args.length() != 0 {
+              raise error_at(loc, "'.copy()' takes no arguments in the subset")
+            }
+            SCopy(extract_expr(self))
+          } else if method_name.name == "contains_all" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.contains_all()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                SContainsAll(extract_expr(self), extract_expr(only.value))
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "concat" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.concat()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                SConcat(extract_expr(self), extract_expr(only.value))
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
             }
           } else if method_name.name == "substring" {
             if args.length() != 1 && args.length() != 2 {
