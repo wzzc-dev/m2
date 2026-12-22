@@ -15,20 +15,21 @@
 ///     calls inside handler bodies become `SResume`.
 ///   * `raise E.op(args)` and bare `E.op(args)` are left alone: the
 ///     parser already produces `Raise(DotApply(...))` / `DotApply(...)`.
-
 fn is_word_start(c : Int32) -> Bool {
   (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
 }
 
+///|
 fn is_word_char(c : Int32) -> Bool {
   is_word_start(c) || (c >= 48 && c <= 57)
 }
 
+///|
 fn is_space(c : Int32) -> Bool {
   c == 32 || c == 9 || c == 10 || c == 13
 }
 
-
+///|
 /// Slice `s[start..end]` (code-unit indices) as a new String.
 fn sub_str(s : String, start : Int32, end : Int32) -> String {
   let mut out = ""
@@ -40,6 +41,7 @@ fn sub_str(s : String, start : Int32, end : Int32) -> String {
   out
 }
 
+///|
 /// First index of `needle` in `s`, or -1.
 fn index_of(s : String, needle : String) -> Int32 {
   let mut i = 0
@@ -60,6 +62,7 @@ fn index_of(s : String, needle : String) -> Int32 {
   -1
 }
 
+///|
 /// Trim leading/trailing whitespace (space, tab, LF, CR) from a String.
 fn trim_str(s : String) -> String {
   let mut start = 0
@@ -73,6 +76,7 @@ fn trim_str(s : String) -> String {
   sub_str(s, start, end)
 }
 
+///|
 /// Join `parts` with `sep`.
 fn join_str(parts : Array[String], sep : String) -> String {
   let mut out = ""
@@ -87,6 +91,7 @@ fn join_str(parts : Array[String], sep : String) -> String {
   out
 }
 
+///|
 /// Skip whitespace and line comments starting at `i`.
 fn skip_ws(source : String, start_i : Int32) -> Int32 {
   let mut i = start_i
@@ -94,17 +99,17 @@ fn skip_ws(source : String, start_i : Int32) -> Int32 {
   while i < n {
     match source.get(i) {
       Some(c) if is_space(c.to_int()) => i = i + 1
-      Some(47) if source.get(i + 1) is Some(47) => {
+      Some(47) if source.get(i + 1) is Some(47) =>
         while i < n && source.get(i) != Some(10) {
           i = i + 1
         }
-      }
       _ => break
     }
   }
   i
 }
 
+///|
 /// Read a word at `i` (after skipping whitespace); returns (word, next).
 fn read_word(source : String, i : Int32) -> (String, Int32) {
   let start = skip_ws(source, i)
@@ -115,6 +120,7 @@ fn read_word(source : String, i : Int32) -> (String, Int32) {
   (sub_str(source, start, j), j)
 }
 
+///|
 /// Find the index just past the matching closing brace for the opening
 /// `{` at `open`. String and comment aware.
 fn match_brace(source : String, open : Int32) -> Int32 raise FrontendError {
@@ -137,11 +143,10 @@ fn match_brace(source : String, open : Int32) -> Int32 raise FrontendError {
           }
         }
       }
-      Some(47) if source.get(i + 1) is Some(47) => {
+      Some(47) if source.get(i + 1) is Some(47) =>
         while i < n && source.get(i) != Some(10) {
           i = i + 1
         }
-      }
       Some(123) => {
         depth = depth + 1
         i = i + 1
@@ -160,6 +165,7 @@ fn match_brace(source : String, open : Int32) -> Int32 raise FrontendError {
   raise FrontendError("unbalanced braces in effect/handle syntax")
 }
 
+///|
 /// Index just past the balanced `(...)` call starting at the `(` at
 /// `open` (string/comment aware), or `open` itself if not a `(`.
 fn match_paren(source : String, open : Int32) -> Int32 raise FrontendError {
@@ -185,11 +191,10 @@ fn match_paren(source : String, open : Int32) -> Int32 raise FrontendError {
           }
         }
       }
-      Some(47) if source.get(i + 1) is Some(47) => {
+      Some(47) if source.get(i + 1) is Some(47) =>
         while i < n && source.get(i) != Some(10) {
           i = i + 1
         }
-      }
       Some(40) => {
         depth = depth + 1
         i = i + 1
@@ -208,6 +213,7 @@ fn match_paren(source : String, open : Int32) -> Int32 raise FrontendError {
   raise FrontendError("unbalanced parentheses in effect raise")
 }
 
+///|
 /// Split `text` on top-level commas (paren/bracket/brace depth 0).
 fn split_top_commas(text : String) -> Array[String] {
   let parts : Array[String] = []
@@ -236,6 +242,7 @@ fn split_top_commas(text : String) -> Array[String] {
   parts
 }
 
+///|
 /// Parse a type name token (`Int`, `Bool`, `Unit`, `String`) into `Ty`.
 fn parse_simple_type(text : String) -> Ty raise FrontendError {
   match text {
@@ -243,20 +250,31 @@ fn parse_simple_type(text : String) -> Ty raise FrontendError {
     "Bool" => TyBool
     "Unit" => TyUnit
     "String" => TyString
-    _ => raise FrontendError("unsupported effect type '\{text}'; only Int, Bool, Unit and String are supported")
+    _ =>
+      raise FrontendError(
+        "unsupported effect type '\{text}'; only Int, Bool, Unit and String are supported",
+      )
   }
 }
 
+///|
 /// Parse one `op(params) -> Ret` (or `op(params) : Ret`) declaration line.
-fn parse_effect_op(text : String, effect_name : String) -> SubEffectOp raise FrontendError {
+fn parse_effect_op(
+  text : String,
+  effect_name : String,
+) -> SubEffectOp raise FrontendError {
   let open = index_of(text, "(")
   let close = index_of(text, ")")
   if open < 0 || close < 0 || close < open {
-    raise FrontendError("malformed effect operation '\{text}' in effect '\{effect_name}'")
+    raise FrontendError(
+      "malformed effect operation '\{text}' in effect '\{effect_name}'",
+    )
   }
   let name = trim_str(sub_str(text, 0, open))
   if name == "" {
-    raise FrontendError("effect operation without a name in effect '\{effect_name}'")
+    raise FrontendError(
+      "effect operation without a name in effect '\{effect_name}'",
+    )
   }
   let params_text = trim_str(sub_str(text, open + 1, close))
   let params : Array[(String, Ty)] = []
@@ -269,11 +287,15 @@ fn parse_effect_op(text : String, effect_name : String) -> SubEffectOp raise Fro
       let colon = index_of(trimmed, ":")
       if colon >= 0 {
         let pname = trim_str(sub_str(trimmed, 0, colon))
-        let pty = parse_simple_type(trim_str(sub_str(trimmed, colon + 1, trimmed.length())))
+        let pty = parse_simple_type(
+          trim_str(sub_str(trimmed, colon + 1, trimmed.length())),
+        )
         params.push((pname, pty))
       } else {
         // Bare type (e.g. `println(String)`): unnamed parameter.
-        params.push(("__arg_" + params.length().to_string(), parse_simple_type(trimmed)))
+        params.push(
+          ("__arg_" + params.length().to_string(), parse_simple_type(trimmed)),
+        )
       }
     }
   }
@@ -285,11 +307,14 @@ fn parse_effect_op(text : String, effect_name : String) -> SubEffectOp raise Fro
   } else if rest.starts_with(":") {
     parse_simple_type(trim_str(sub_str(rest, 1, rest.length())))
   } else {
-    raise FrontendError("malformed effect operation return type '\{rest}' in effect '\{effect_name}'")
+    raise FrontendError(
+      "malformed effect operation return type '\{rest}' in effect '\{effect_name}'",
+    )
   }
-  { name, params, ret }
+  { name, params, ret, }
 }
 
+///|
 /// Parse `effect Name { ... }` starting at keyword `kw_start`; the
 /// opening brace is at `brace`. Returns (effect, index past `}`).
 fn parse_effect_decl(
@@ -328,14 +353,17 @@ fn parse_effect_decl(
     let op = parse_effect_op(trim_str(cleaned), name)
     for existing in ops {
       if existing.name == op.name {
-        raise FrontendError("duplicate operation '\{op.name}' in effect '\{name}'")
+        raise FrontendError(
+          "duplicate operation '\{op.name}' in effect '\{name}'",
+        )
       }
     }
     ops.push(op)
   }
-  ({ name, ops }, close)
+  ({ name, ops, }, close)
 }
 
+///|
 /// Parse one handler clause line of the form `op(bind0, bind1, ...) => body`
 /// (body may span the rest of the clause block). Returns (op, binders, body,
 /// next_index). The clause block is scanned from `start` up to the first
@@ -392,9 +420,15 @@ fn parse_handler_clause(
   // 0, or the end of the clause block. Since clauses are split by the
   // caller on `}` boundaries, here the body is the remainder of the
   // clause text (callers split clauses first).
-  (op, binders, trim_str(sub_str(text, arrow + 2, text.length())), text.length())
+  (
+    op,
+    binders,
+    trim_str(sub_str(text, arrow + 2, text.length())),
+    text.length(),
+  )
 }
 
+///|
 /// Split a handler clause block into individual clause texts at top-level
 /// boundaries: a new clause begins when, at brace depth 0, a line starts
 /// with an identifier followed by `(` ... `)` `=>`.
@@ -443,6 +477,7 @@ fn split_handler_clauses(block : String) -> Array[String] {
   clauses
 }
 
+///|
 /// Rewrite `handle { body } with Effect { clauses }` starting at keyword
 /// `kw_start` (index of `handle`). Returns (rewritten_call, next_index).
 /// The call shape is `__mb_handle(body, fn(bind0, ..., __cont_idx, __cont_val) => clause_body, ...)`
@@ -453,7 +488,10 @@ fn split_handler_clauses(block : String) -> Array[String] {
 /// is not possible (the op is not a value), so instead the clause
 /// function takes the op binders first and the continuation pair last;
 /// the op name is recovered from the `__mb_clause_<op>` wrapper name.
-fn rewrite_handle(source : String, kw_start : Int32) -> (String, Int32) raise FrontendError {
+fn rewrite_handle(
+  source : String,
+  kw_start : Int32,
+) -> (String, Int32) raise FrontendError {
   let open_body = skip_ws(source, kw_start + 6)
   if source.get(open_body) != Some(123) {
     raise FrontendError("expected '{' after 'handle'")
@@ -468,7 +506,9 @@ fn rewrite_handle(source : String, kw_start : Int32) -> (String, Int32) raise Fr
   }
   let (with_kw, after_with) = read_word(source, close_body)
   if with_kw != "with" {
-    raise FrontendError("expected 'with' after 'handle { ... }', got '\{with_kw}'")
+    raise FrontendError(
+      "expected 'with' after 'handle { ... }', got '\{with_kw}'",
+    )
   }
   let (effect_name, after_effect) = read_word(source, after_with)
   if effect_name == "" {
@@ -476,7 +516,9 @@ fn rewrite_handle(source : String, kw_start : Int32) -> (String, Int32) raise Fr
   }
   let open_clauses = skip_ws(source, after_effect)
   if source.get(open_clauses) != Some(123) {
-    raise FrontendError("expected '{' after effect name '\{effect_name}' in 'handle ... with'")
+    raise FrontendError(
+      "expected '{' after effect name '\{effect_name}' in 'handle ... with'",
+    )
   }
   let close_clauses = match_brace(source, open_clauses)
   let clauses_block = sub_str(source, open_clauses + 1, close_clauses - 1)
@@ -487,7 +529,9 @@ fn rewrite_handle(source : String, kw_start : Int32) -> (String, Int32) raise Fr
   let parts : Array[String] = ["{" + body + "}"]
   for clause_text in clause_texts {
     let (op, binders, raw_clause_body, _) = parse_handler_clause(clause_text, 0)
-    let (nested_effects, clause_body) = parse_effect_declarations(raw_clause_body)
+    let (nested_effects, clause_body) = parse_effect_declarations(
+      raw_clause_body,
+    )
     if nested_effects.length() != 0 {
       raise FrontendError("effect declarations are only allowed at top level")
     }
@@ -500,14 +544,19 @@ fn rewrite_handle(source : String, kw_start : Int32) -> (String, Int32) raise Fr
     let fn_params = join_str(params, ", ")
     parts.push("__mb_clause(\"\{op}\", fn(\{fn_params}) { \{clause_body} })")
   }
-  ("__mb_handle(\"\{effect_name}\", " + join_str(parts, ", ") + ")", close_clauses)
+  (
+    "__mb_handle(\"\{effect_name}\", " + join_str(parts, ", ") + ")",
+    close_clauses,
+  )
 }
 
 ///|
 /// Main prepass driver: strip `effect` declarations (recording their
 /// signatures) and rewrite `handle { ... } with E { ... }` into
 /// `__mb_handle` calls. Returns (effects, rewritten_source).
-fn parse_effect_declarations(source : String) -> (Array[SubEffect], String) raise FrontendError {
+fn parse_effect_declarations(
+  source : String,
+) -> (Array[SubEffect], String) raise FrontendError {
   let effects : Array[SubEffect] = []
   let out : Array[String] = []
   let mut i = 0
@@ -539,7 +588,8 @@ fn parse_effect_declarations(source : String) -> (Array[SubEffect], String) rais
         out.push(sub_str(source, i, j))
         i = j
       }
-      Some(c) if is_word_start(c.to_int()) && (i == 0 || !is_word_char(source.get(i - 1).unwrap_or(0).to_int())) => {
+      Some(c) if is_word_start(c.to_int()) &&
+        (i == 0 || !is_word_char(source.get(i - 1).unwrap_or(0).to_int())) => {
         let mut j = i
         while j < n && is_word_char(source.get(j).unwrap_or(0).to_int()) {
           j = j + 1
@@ -549,7 +599,9 @@ fn parse_effect_declarations(source : String) -> (Array[SubEffect], String) rais
           let (effect, next) = parse_effect_decl(source, i, j)
           for existing in effects {
             if existing.name == effect.name {
-              raise FrontendError("duplicate effect declaration '\{effect.name}'")
+              raise FrontendError(
+                "duplicate effect declaration '\{effect.name}'",
+              )
             }
           }
           effects.push(effect)
@@ -573,14 +625,19 @@ fn parse_effect_declarations(source : String) -> (Array[SubEffect], String) rais
           while prev >= 0 && is_space(source.get(prev).unwrap_or(0).to_int()) {
             prev = prev - 1
           }
-          let at_statement = prev < 0 || source.get(prev) is Some(123) || source.get(prev) is Some(59) || source.get(prev) is Some(10)
+          let at_statement = prev < 0 ||
+            source.get(prev) is Some(123) ||
+            source.get(prev) is Some(59) ||
+            source.get(prev) is Some(10)
           // Only rewrite qualified `E.op(...)` calls; a bare `raise X`
           // is left for the extractor's diagnostic.
           let mut dot_scan = skip_ws(source, j)
-          while dot_scan < source.length() && is_word_char(source.get(dot_scan).unwrap_or(0).to_int()) {
+          while dot_scan < source.length() &&
+                is_word_char(source.get(dot_scan).unwrap_or(0).to_int()) {
             dot_scan = dot_scan + 1
           }
-          let is_qualified = dot_scan < source.length() && source.get(dot_scan) is Some(46)
+          let is_qualified = dot_scan < source.length() &&
+            source.get(dot_scan) is Some(46)
           if at_statement && is_qualified {
             // A raise that is the last expression of its block (next
             // non-space char after the call is `}`) keeps the `raise`
@@ -588,17 +645,20 @@ fn parse_effect_declarations(source : String) -> (Array[SubEffect], String) rais
             // expression, and wrapping it in `let _` would discard
             // the operation's value and type the block as Unit.
             let mut after_op = skip_ws(source, dot_scan + 1)
-            while after_op < source.length() && is_word_char(source.get(after_op).unwrap_or(0).to_int()) {
+            while after_op < source.length() &&
+                  is_word_char(source.get(after_op).unwrap_or(0).to_int()) {
               after_op = after_op + 1
             }
             let mut after_call = skip_ws(source, after_op)
-            if after_call < source.length() && source.get(after_call) is Some(40) {
+            if after_call < source.length() &&
+              source.get(after_call) is Some(40) {
               after_call = match_paren(source, after_call)
             }
             let after_raise = skip_ws(source, after_call)
             // End of string counts as last: `rewrite_handle` strips the
             // body braces before recursing into the body text.
-            let is_last = after_raise >= source.length() || source.get(after_raise) is Some(125)
+            let is_last = after_raise >= source.length() ||
+              source.get(after_raise) is Some(125)
             if is_last {
               out.push(word)
               i = j

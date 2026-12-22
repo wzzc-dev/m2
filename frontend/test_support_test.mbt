@@ -24,27 +24,21 @@ fn assert_not_has(text : String, needle : String) -> Unit raise Failure {
 
 ///|
 fn ir_of(source : String) -> String raise Failure {
-  try {
-    @frontend.compile_ir(source).to_string()
-  } catch {
+  @frontend.compile_ir(source).to_string() catch {
     FrontendError(message) => fail("unexpected FrontendError: " + message)
   }
 }
 
 ///|
 fn riscv_of(source : String) -> String raise Failure {
-  try {
-    @frontend.riscv64_assembly(source)
-  } catch {
+  @frontend.riscv64_assembly(source) catch {
     FrontendError(message) => fail("unexpected FrontendError: " + message)
   }
 }
 
 ///|
 fn aarch64_of(source : String) -> String raise Failure {
-  try {
-    @frontend.aarch64_assembly(source)
-  } catch {
+  @frontend.aarch64_assembly(source) catch {
     FrontendError(message) => fail("unexpected FrontendError: " + message)
   }
 }

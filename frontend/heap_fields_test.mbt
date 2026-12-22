@@ -82,11 +82,7 @@ test "nested struct field assignment drops the old heap value" {
 ///|
 test "unknown nested field types are rejected" {
   expect_failure(
-    "struct Holder { label : Missing }\nfn f() -> Int { 0 }",
-    "unknown type 'Missing'",
+    "struct Holder { label : Missing }\nfn f() -> Int { 0 }", "unknown type 'Missing'",
   )
-  expect_failure(
-    "enum E { A(Missing) }",
-    "unknown type 'Missing'",
-  )
+  expect_failure("enum E { A(Missing) }", "unknown type 'Missing'")
 }

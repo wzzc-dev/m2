@@ -45,10 +45,7 @@ test "trait constraint rejects a type with no impl" {
     #|fn bad() -> Int {
     #|  greet_of(Other::{ x: 1 })
     #|}
-  expect_failure(
-    source,
-    "type 'Other' does not implement trait 'Greeter'",
-  )
+  expect_failure(source, "type 'Other' does not implement trait 'Greeter'")
 }
 
 ///|
@@ -70,8 +67,12 @@ test "generic trait method monomorphizes per argument type" {
     #|  Point::{ x: 5 }.double(3)
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "define i32 @impl_Doubler_Point_double__Bool(ptr %self, i1 %v)")
-  assert_has(ir, "define i32 @impl_Doubler_Point_double__Int(ptr %self, i32 %v)")
+  assert_has(
+    ir, "define i32 @impl_Doubler_Point_double__Bool(ptr %self, i1 %v)",
+  )
+  assert_has(
+    ir, "define i32 @impl_Doubler_Point_double__Int(ptr %self, i32 %v)",
+  )
   assert_has(ir, "define i32 @double_bool()")
   assert_has(ir, "define i32 @double_int()")
   assert_has(ir, "call i32 @impl_Doubler_Point_double__Bool(ptr %0, i1 true)")
@@ -101,10 +102,7 @@ test "generic trait method with constraint rejects non-implementing type" {
     #|fn echo_int() -> Int {
     #|  Point::{ x: 1 }.echo(3)
     #|}
-  expect_failure(
-    source,
-    "type 'Int' does not implement trait 'Greeter'",
-  )
+  expect_failure(source, "type 'Int' does not implement trait 'Greeter'")
 }
 
 ///|
@@ -122,8 +120,5 @@ test "generic trait method call with uninferable type parameter is rejected" {
     #|fn f() -> Int {
     #|  Point::{ x: 1 }.echo()
     #|}
-  expect_failure(
-    source,
-    "cannot infer type parameter 'A' of function 'echo'",
-  )
+  expect_failure(source, "cannot infer type parameter 'A' of function 'echo'")
 }

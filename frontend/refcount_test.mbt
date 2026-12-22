@@ -24,6 +24,7 @@ test "Array[String] literal lowers to mb_ref_array_make_raw with incref/decref" 
   assert_has(ir, "load ptr, ptr")
 }
 
+///|
 test "Array[Array[Int]] literal and nested index lower with ref-array calls" {
   let source =
     #|fn nested_sum() -> Int {
@@ -43,6 +44,7 @@ test "Array[Array[Int]] literal and nested index lower with ref-array calls" {
   assert_has(ir, "call void @mb_incref(ptr")
 }
 
+///|
 test "index write on a reference array stores then decrefs the old element" {
   let source =
     #|fn replace_first() -> Int {
@@ -55,20 +57,19 @@ test "index write on a reference array stores then decrefs the old element" {
   assert_has(ir, "call ptr @mb_string_make_raw(i32 3)")
   // Old element decref comes after the store of the new value.
   match ir.find("store ptr %") {
-    Some(store_at) => {
+    Some(store_at) =>
       match ir.find("call void @mb_decref") {
-        Some(decref_at) => {
+        Some(decref_at) =>
           if decref_at < store_at {
             fail("expected a decref of the replaced element after its store")
           }
-        }
         None => fail("expected an mb_decref call after the ptr store")
       }
-    }
     None => fail("expected a ptr store in the IR")
   }
 }
 
+///|
 test "let mut reassignment decrefs the previous value before storing the new one" {
   let source =
     #|fn reassign() -> Int {
@@ -83,6 +84,7 @@ test "let mut reassignment decrefs the previous value before storing the new one
   assert_has(ir, "call void @mb_incref(ptr")
 }
 
+///|
 test "for x in Array[String] drops each element reference per iteration" {
   let source =
     #|fn total_length(xs : Array[String]) -> Int {
@@ -98,21 +100,18 @@ test "for x in Array[String] drops each element reference per iteration" {
   assert_has(ir, "call void @mb_decref(ptr")
 }
 
+///|
 test "errors: reference array element type rules" {
   expect_failure(
-    "fn f() -> Int { let xs = [\"a\", 1]; xs.length() }",
-    "array literal element: expected String, found Int",
+    "fn f() -> Int { let xs = [\"a\", 1]; xs.length() }", "array literal element: expected String, found Int",
   )
   expect_failure(
-    "fn f(xs : Array[String]) -> Unit { xs[0] = 1; () }",
-    "assigned array element: expected String, found Int",
+    "fn f(xs : Array[String]) -> Unit { xs[0] = 1; () }", "assigned array element: expected String, found Int",
   )
   expect_failure(
-    "fn f(xs : Array[String]) -> Unit { xs[0] += 1; () }",
-    "augmented index assignment '+=' is only supported for Array[Int]",
+    "fn f(xs : Array[String]) -> Unit { xs[0] += 1; () }", "augmented index assignment '+=' is only supported for Array[Int]",
   )
   expect_failure(
-    "fn f(xs : Array[String]) -> Int { xs[0] + xs[1] }",
-    "body of function 'f': expected Int, found String",
+    "fn f(xs : Array[String]) -> Int { xs[0] + xs[1] }", "body of function 'f': expected Int, found String",
   )
 }

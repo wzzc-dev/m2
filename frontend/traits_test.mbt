@@ -25,7 +25,9 @@ test "trait impl method calls lower to static impl functions" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define i32 @impl_Greeter_Point_greet(ptr %self)")
-  assert_has(ir, "define i32 @impl_Greeter_Point_greet_extra(ptr %self, i32 %extra)")
+  assert_has(
+    ir, "define i32 @impl_Greeter_Point_greet_extra(ptr %self, i32 %extra)",
+  )
   assert_has(ir, "call i32 @impl_Greeter_Point_greet(ptr %0)")
   assert_has(ir, "call i32 @impl_Greeter_Point_greet_extra(ptr %0, i32 10)")
   let riscv = riscv_of(source)
@@ -79,7 +81,8 @@ test "trait impls reject unknown traits, methods and duplicate impls" {
     "trait 'Greeter' has no method 'wave'",
   )
   expect_failure(
-    decl + "\nimpl Greeter for Point with greet(self) { self.x }\nimpl Greeter for Point with greet(self) { self.y }",
+    decl +
+    "\nimpl Greeter for Point with greet(self) { self.x }\nimpl Greeter for Point with greet(self) { self.y }",
     "duplicate impl of method 'greet' for type 'Point'",
   )
   expect_failure(
@@ -107,7 +110,8 @@ test "method calls require an impl for the receiver type" {
     "method call '.greet()' on a non-struct/non-enum value of type Int",
   )
   expect_failure(
-    decl + "\nimpl Greeter for Point with greet(self) { self.x }\nfn f() -> Int { let p = Point::{ x: 1, y: 2 }\n  p.greet(3) }",
+    decl +
+    "\nimpl Greeter for Point with greet(self) { self.x }\nfn f() -> Int { let p = Point::{ x: 1, y: 2 }\n  p.greet(3) }",
     "method 'greet' of 'Point' expects 0 argument(s), got 1",
   )
 }
@@ -115,12 +119,10 @@ test "method calls require an impl for the receiver type" {
 ///|
 test "trait methods must take self : Self first and impls must match arity" {
   expect_failure(
-    "trait T { m(self : Int) -> Int }",
-    "first parameter of trait method 'm' must be 'self : Self'",
+    "trait T { m(self : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
   )
   expect_failure(
-    "trait T { m(x : Int) -> Int }",
-    "first parameter of trait method 'm' must be 'self : Self'",
+    "trait T { m(x : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
   )
   let decl =
     #|struct Point {
