@@ -52,6 +52,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <math.h>
 
 struct moonbit_object {
   int32_t rc;
@@ -269,6 +270,24 @@ extern int32_t mb_parse_int(const uint16_t *s) __asm__("_mb_parse_int");
 extern int64_t mb_parse_int64(const uint16_t *s) __asm__("_mb_parse_int64");
 extern int32_t mb_parse_uint(const uint16_t *s) __asm__("_mb_parse_uint");
 extern int64_t mb_parse_uint64(const uint16_t *s) __asm__("_mb_parse_uint64");
+extern double mb_parse_double(const uint16_t *s) __asm__("_mb_parse_double");
+extern float mb_fmod32(float a, float b) __asm__("_mb_fmod32");
+extern double mb_fmod64(double a, double b) __asm__("_mb_fmod64");
+extern uint16_t *mb_float_to_string(float value) __asm__("_mb_float_to_string");
+extern uint16_t *mb_double_to_string(double value)
+    __asm__("_mb_double_to_string");
+extern float *mb_array_make_raw_float(int32_t len)
+    __asm__("_mb_array_make_raw_float");
+extern double *mb_array_make_raw_double(int32_t len)
+    __asm__("_mb_array_make_raw_double");
+extern void *mb_array_push_float(float *payload, float value)
+    __asm__("_mb_array_push_float");
+extern void *mb_array_push_double(double *payload, double value)
+    __asm__("_mb_array_push_double");
+extern void *mb_array_append_float(float *dst, float *src)
+    __asm__("_mb_array_append_float");
+extern void *mb_array_append_double(double *dst, double *src)
+    __asm__("_mb_array_append_double");
 extern int32_t mb_udiv32(int32_t a, int32_t b) __asm__("_mb_udiv32");
 extern int32_t mb_urem32(int32_t a, int32_t b) __asm__("_mb_urem32");
 extern int64_t mb_udiv64(int64_t a, int64_t b) __asm__("_mb_udiv64");
@@ -317,6 +336,24 @@ int64_t *mb_array_make_raw64(int32_t len) {
     abort();
   }
   return (int64_t *)(mb_alloc((size_t)len * sizeof(int64_t), len) + 1);
+}
+
+/* `void *mb_array_make_raw_float(int32_t len)` -> float[len] payload
+ * (Float arrays). */
+float *mb_array_make_raw_float(int32_t len) {
+  if (len < 0) {
+    abort();
+  }
+  return (float *)(mb_alloc((size_t)len * sizeof(float), len) + 1);
+}
+
+/* `void *mb_array_make_raw_double(int32_t len)` -> double[len]
+ * payload (Double arrays). */
+double *mb_array_make_raw_double(int32_t len) {
+  if (len < 0) {
+    abort();
+  }
+  return (double *)(mb_alloc((size_t)len * sizeof(double), len) + 1);
 }
 
 /* `void *mb_ref_array_make_raw(int32_t len)` -> void *[len] payload
@@ -564,6 +601,43 @@ uint16_t *mb_bool_to_string(int32_t value) {
   return payload;
 }
 
+/* Shared: build a fresh owned String from an ASCII buffer. */
+static uint16_t *mb_string_from_ascii(const char *text, int32_t len) {
+  uint16_t *payload = mb_string_make_raw(len);
+  for (int32_t i = 0; i < len; i++) {
+    payload[i] = (uint16_t)(unsigned char)text[i];
+  }
+  return payload;
+}
+
+/* `uint16_t *mb_float_to_string(float value)` — fresh owned String
+ * holding the shortest decimal that reads back as the same Float
+ * (`%.9g` round-trips every Float; core's Ryu formatter may pick a
+ * shorter spelling, e.g. `0.5` prints as `0.5` either way, but
+ * values like `2^31` differ: core prints `2147483600` while `%.9g`
+ * prints `2147483648` — both read back identically). */
+uint16_t *mb_float_to_string(float value) {
+  char buf[32];
+  int n = snprintf(buf, sizeof(buf), "%.9g", (double)value);
+  if (n < 0) {
+    abort();
+  }
+  return mb_string_from_ascii(buf, n);
+}
+
+/* `uint16_t *mb_double_to_string(double value)` — fresh owned
+ * String holding the shortest decimal that reads back as the same
+ * Double (`%.17g` round-trips every Double; same spelling caveat
+ * as `mb_float_to_string`). */
+uint16_t *mb_double_to_string(double value) {
+  char buf[32];
+  int n = snprintf(buf, sizeof(buf), "%.17g", value);
+  if (n < 0) {
+    abort();
+  }
+  return mb_string_from_ascii(buf, n);
+}
+
 /* `int32_t mb_parse_int(uint16_t *s)` — parse a decimal Int from `s`
  * (core `String::parse_int`, radix 10; an optional leading '-' is
  * accepted). The caller hands over its owned reference; `s` is
@@ -717,11 +791,59 @@ int64_t mb_parse_uint64(const uint16_t *s) {
   return (int64_t)acc;
 }
 
+/* `double mb_parse_double(uint16_t *s)` — parse a decimal Double
+ * from `s` (core `String::parse_double`; ASCII subset: optional
+ * sign, digits with an optional fractional part, optional `e`/`E`
+ * exponent). The caller hands over its owned reference; `s` is
+ * decref'd after parsing. Traps via `abort()` on empty input or a
+ * non-decimal character. `strtod` handles overflow/underflow by
+ * returning HUGE_VAL/0, matching core's out-of-range behaviour for
+ * the values this subset accepts. */
+double mb_parse_double(const uint16_t *s) {
+  if (s == NULL) {
+    abort();
+  }
+  int32_t len = mb_length(s);
+  if (len == 0) {
+    mb_decref((void *)s);
+    abort();
+  }
+  char buf[256];
+  if (len >= (int32_t)sizeof(buf)) {
+    mb_decref((void *)s);
+    abort();
+  }
+  for (int32_t i = 0; i < len; i++) {
+    if (s[i] > 0x7F) {
+      mb_decref((void *)s);
+      abort();
+    }
+    buf[i] = (char)s[i];
+  }
+  buf[len] = '\0';
+  char *end = NULL;
+  double value = strtod(buf, &end);
+  if (end != buf + len) {
+    mb_decref((void *)s);
+    abort();
+  }
+  mb_decref((void *)s);
+  return value;
+}
+
 /* Unsigned division / remainder helpers. MoonMIR lowers both
  * `UDiv`/`URem` and `SDiv`/`SRem` to the same signed `Div`/`Rem`,
  * so unsigned division must go through C, where `/` and `%` on
  * `uint32_t` / `uint64_t` are unsigned. A zero divisor traps via
  * `abort()`, matching core's program-error treatment. */
+/* Float remainder helpers. MoonMIR's riscv64 and aarch64 backends
+ * translate `FRem` but emit no `frem` instruction, so Float/Double
+ * `%` goes through C `fmod` (the same result core's `%` produces:
+ * f64 remainder, rounded to Float for the f32 case). */
+float mb_fmod32(float a, float b) { return (float)fmod((double)a, (double)b); }
+
+double mb_fmod64(double a, double b) { return fmod(a, b); }
+
 int32_t mb_udiv32(int32_t a, int32_t b) {
   if (b == 0) {
     abort();
@@ -802,6 +924,26 @@ void *mb_array_push_int64(int64_t *payload, int64_t value) {
   return new_payload;
 }
 
+/* `void *mb_array_push_float(float *payload, float value)` —
+ * Float variant of `mb_array_push_int`. */
+void *mb_array_push_float(float *payload, float value) {
+  int32_t len = mb_length(payload);
+  float *new_payload = (float *)mb_grow_array(
+      payload, len + 1, MB_BLOCK_KIND_VAL_ARRAY, sizeof(float));
+  new_payload[len] = value;
+  return new_payload;
+}
+
+/* `void *mb_array_push_double(double *payload, double value)` —
+ * Double variant of `mb_array_push_int`. */
+void *mb_array_push_double(double *payload, double value) {
+  int32_t len = mb_length(payload);
+  double *new_payload = (double *)mb_grow_array(
+      payload, len + 1, MB_BLOCK_KIND_VAL_ARRAY, sizeof(double));
+  new_payload[len] = value;
+  return new_payload;
+}
+
 /* `void *mb_array_push_bool(uint8_t *payload, int32_t value)` —
  * Bool variant of `mb_array_push_int` (elements stored as one byte,
  * 0/1). */
@@ -853,6 +995,38 @@ void *mb_array_append_int64(int64_t *dst, int64_t *src) {
   new_payload = (int64_t *)((struct moonbit_object *)new_payload + 1);
   memcpy(new_payload, dst, (size_t)dst_len * sizeof(int64_t));
   memcpy(new_payload + dst_len, src, (size_t)src_len * sizeof(int64_t));
+  mb_decref(dst);
+  mb_decref(src);
+  return new_payload;
+}
+
+/* `void *mb_array_append_float(float *dst, float *src)` — Float
+ * variant of `mb_array_append_int`. */
+void *mb_array_append_float(float *dst, float *src) {
+  int32_t dst_len = mb_length(dst);
+  int32_t src_len = mb_length(src);
+  float *new_payload =
+      (float *)mb_alloc(sizeof(float) * (size_t)(dst_len + src_len),
+                        dst_len + src_len);
+  new_payload = (float *)((struct moonbit_object *)new_payload + 1);
+  memcpy(new_payload, dst, (size_t)dst_len * sizeof(float));
+  memcpy(new_payload + dst_len, src, (size_t)src_len * sizeof(float));
+  mb_decref(dst);
+  mb_decref(src);
+  return new_payload;
+}
+
+/* `void *mb_array_append_double(double *dst, double *src)` — Double
+ * variant of `mb_array_append_int`. */
+void *mb_array_append_double(double *dst, double *src) {
+  int32_t dst_len = mb_length(dst);
+  int32_t src_len = mb_length(src);
+  double *new_payload =
+      (double *)mb_alloc(sizeof(double) * (size_t)(dst_len + src_len),
+                         dst_len + src_len);
+  new_payload = (double *)((struct moonbit_object *)new_payload + 1);
+  memcpy(new_payload, dst, (size_t)dst_len * sizeof(double));
+  memcpy(new_payload + dst_len, src, (size_t)src_len * sizeof(double));
   mb_decref(dst);
   mb_decref(src);
   return new_payload;

@@ -164,7 +164,7 @@ test "core calls reject unsupported receivers, arguments and shapes" {
     #|  println([1, 2])
     #|}
   expect_failure(
-    bad_print, "only support integer, Bool and String types in the subset",
+    bad_print, "'println'/'print' only support integer, Float, Double, Bool and String types in the subset, found Array[Int]",
   )
   let bad_parse =
     #|fn bad_parse() -> Int {
@@ -176,7 +176,7 @@ test "core calls reject unsupported receivers, arguments and shapes" {
     #|  [1, 2].to_string().length()
     #|}
   expect_failure(
-    bad_to_string, "'.to_string()' is only supported on integer, Bool and String types in the subset",
+    bad_to_string, "'.to_string()' is only supported on integer, Float, Double, Bool and String types in the subset, found Array[Int]",
   )
   let bad_push_receiver =
     #|fn bad_push_receiver() -> Int {

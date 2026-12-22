@@ -236,6 +236,26 @@ extern int uint16_cmp(void) __asm__("_uint16_cmp");
 extern int64_t big_counter_add(void) __asm__("_big_counter_add");
 extern uint32_t big_counter_count(void) __asm__("_big_counter_count");
 extern int int32_alias(int, int) __asm__("_int32_alias");
+extern float float_add(float, float) __asm__("_float_add");
+extern float float_ops(float, float, float, float, float) __asm__("_float_ops");
+extern float float_rem(float, float) __asm__("_float_rem");
+extern int float_cmp(float, float) __asm__("_float_cmp");
+extern float float_neg(float) __asm__("_float_neg");
+extern float float_const(void) __asm__("_float_const");
+extern float float_aug(void) __asm__("_float_aug");
+extern int float_to_string_len(float) __asm__("_float_to_string_len");
+extern double double_add(double, double) __asm__("_double_add");
+extern double double_ops(double, double, double, double, double)
+    __asm__("_double_ops");
+extern double double_rem(double, double) __asm__("_double_rem");
+extern int double_cmp(double, double) __asm__("_double_cmp");
+extern double double_neg(double) __asm__("_double_neg");
+extern double double_const(void) __asm__("_double_const");
+extern double double_aug(void) __asm__("_double_aug");
+extern int double_to_string_len(double) __asm__("_double_to_string_len");
+extern float float_array_sum(void) __asm__("_float_array_sum");
+extern double double_array_push_sum(void) __asm__("_double_array_push_sum");
+extern double double_parse(uint16_t *) __asm__("_double_parse");
 extern void mb_register_layouts(void) __asm__("_mb_register_layouts");
 extern void mb_flush_cycles(void) __asm__("_mb_flush_cycles");
 extern int64_t mb_live_count(void) __asm__("_mb_live_count");
@@ -468,6 +488,25 @@ extern int uint16_cmp(void);
 extern int64_t big_counter_add(void);
 extern uint32_t big_counter_count(void);
 extern int int32_alias(int, int);
+extern float float_add(float, float);
+extern float float_ops(float, float, float, float, float);
+extern float float_rem(float, float);
+extern int float_cmp(float, float);
+extern float float_neg(float);
+extern float float_const(void);
+extern float float_aug(void);
+extern int float_to_string_len(float);
+extern double double_add(double, double);
+extern double double_ops(double, double, double, double, double);
+extern double double_rem(double, double);
+extern int double_cmp(double, double);
+extern double double_neg(double);
+extern double double_const(void);
+extern double double_aug(void);
+extern int double_to_string_len(double);
+extern float float_array_sum(void);
+extern double double_array_push_sum(void);
+extern double double_parse(uint16_t *);
 extern void mb_register_layouts(void);
 extern void mb_flush_cycles(void);
 extern int64_t mb_live_count(void);
@@ -941,6 +980,30 @@ int main(void) {
   printf("big_counter_add()=%lld\n", (long long)big_counter_add());
   printf("big_counter_count()=%u\n", (unsigned)big_counter_count());
   printf("int32_alias(2147483647,1)=%d\n", int32_alias(2147483647, 1));
+  printf("float_add(1.5,2.25)=%g\n", (double)float_add(1.5F, 2.25F));
+  printf("float_ops(1.5,2.25,4,1,3)=%g\n",
+         (double)float_ops(1.5F, 2.25F, 4.0F, 1.0F, 3.0F));
+  printf("float_rem(5.5,2)=%g\n", (double)float_rem(5.5F, 2.0F));
+  printf("float_cmp(1,2)=%d\n", float_cmp(1.0F, 2.0F));
+  printf("float_cmp(2,1)=%d\n", float_cmp(2.0F, 1.0F));
+  printf("float_cmp(2,2)=%d\n", float_cmp(2.0F, 2.0F));
+  printf("float_neg(1.5)=%g\n", (double)float_neg(1.5F));
+  printf("float_const()=%g\n", (double)float_const());
+  printf("float_aug()=%g\n", (double)float_aug());
+  printf("float_to_string_len(2.25)=%d\n", float_to_string_len(2.25F));
+  printf("double_add(1.5,2.25)=%g\n", double_add(1.5, 2.25));
+  printf("double_ops(1.5,2.25,4,1,3)=%g\n",
+         double_ops(1.5, 2.25, 4.0, 1.0, 3.0));
+  printf("double_rem(5.5,2)=%g\n", double_rem(5.5, 2.0));
+  printf("double_cmp(2,1)=%d\n", double_cmp(2.0, 1.0));
+  printf("double_cmp(1,2)=%d\n", double_cmp(1.0, 2.0));
+  printf("double_cmp(2,2)=%d\n", double_cmp(2.0, 2.0));
+  printf("double_neg(1.5)=%g\n", double_neg(1.5));
+  printf("double_const()=%g\n", double_const());
+  printf("double_aug()=%g\n", double_aug());
+  printf("double_to_string_len(2.25)=%d\n", double_to_string_len(2.25));
+  printf("float_array_sum()=%g\n", (double)float_array_sum());
+  printf("double_array_push_sum()=%g\n", double_array_push_sum());
   {
     // Headed String inputs for the parse bindings; one C-owned
     // reference plus one for the parse call (the runtime decrefs
@@ -977,9 +1040,18 @@ int main(void) {
     memcpy(s3 + 1, u64max, sizeof(u64max));
     printf("uint64_parse_max(\"18446744073709551615\")=%llu\n",
            (unsigned long long)uint64_parse_max((uint16_t *)(s3 + 1)));
+    uint16_t dval[8] = {'2', '.', '2', '5', 0, 0, 0, 0};
+    struct mb_object *s4 = (struct mb_object *)malloc(sizeof(*s4) +
+                                                      sizeof(dval));
+    s4->rc = (2 << 5) | 1;
+    s4->len = 4;
+    memcpy(s4 + 1, dval, sizeof(dval));
+    printf("double_parse(\"2.25\")=%g\n",
+           double_parse((uint16_t *)(s4 + 1)));
     free(s1);
     free(s2);
     free(s3);
+    free(s4);
   }
   // Reclaim any cycle whose last external reference was dropped
   // after the final allocation-triggered collection.

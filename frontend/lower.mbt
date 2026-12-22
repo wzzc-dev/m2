@@ -6,6 +6,8 @@ priv struct Lowerer {
   i64_ty : @IR.Int64Type
   i1_ty : @IR.Int1Type
   i16_ty : @IR.Int16Type
+  f32_ty : @IR.FloatType
+  f64_ty : @IR.DoubleType
   ptr_ty : @IR.PointerType
   void_ty : @IR.VoidType
   funcs : Map[String, @IR.Function]
@@ -121,6 +123,8 @@ fn Lowerer::return_type_for_ty(
   match ty {
     TyInt | TyUInt | TyInt16 | TyUInt16 => (self.i32_ty : &@IR.Type)
     TyInt64 | TyUInt64 => (self.i64_ty : &@IR.Type)
+    TyFloat => (self.f32_ty : &@IR.Type)
+    TyDouble => (self.f64_ty : &@IR.Type)
     TyBool => (self.i1_ty : &@IR.Type)
     TyUnit => (self.void_ty : &@IR.Type)
     TyArray(_) | TyString | TyFn(_, _) | TyStruct(_) | TyEnum(_) =>
@@ -148,6 +152,8 @@ fn Lowerer::param_type_for_ty(
   match ty {
     TyInt | TyUInt | TyInt16 | TyUInt16 => (self.i32_ty : &@IR.Type)
     TyInt64 | TyUInt64 => (self.i64_ty : &@IR.Type)
+    TyFloat => (self.f32_ty : &@IR.Type)
+    TyDouble => (self.f64_ty : &@IR.Type)
     TyBool => (self.i1_ty : &@IR.Type)
     TyUnit => (self.ptr_ty : &@IR.Type)
     TyArray(_) | TyString | TyFn(_, _) | TyStruct(_) | TyEnum(_) =>
@@ -175,6 +181,8 @@ fn Lowerer::phi_type(
   match ty {
     ResInt | ResUInt | ResInt16 | ResUInt16 => (self.i32_ty : &@IR.Type)
     ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
+    ResFloat => (self.f32_ty : &@IR.Type)
+    ResDouble => (self.f64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
     ResArray(_) | ResString | ResFn(_, _) | ResStruct(_) | ResEnum(_) =>
       (self.ptr_ty : &@IR.Type)
@@ -194,6 +202,8 @@ fn Lowerer::value_type(
   match ty {
     ResInt | ResUInt | ResInt16 | ResUInt16 => (self.i32_ty : &@IR.Type)
     ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
+    ResFloat => (self.f32_ty : &@IR.Type)
+    ResDouble => (self.f64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
     ResArray(_) | ResString | ResFn(_, _) | ResStruct(_) | ResEnum(_) =>
       (self.ptr_ty : &@IR.Type)
@@ -213,6 +223,8 @@ fn Lowerer::elem_type(
   match elem {
     ResInt | ResUInt | ResInt16 | ResUInt16 => (self.i32_ty : &@IR.Type)
     ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
+    ResFloat => (self.f32_ty : &@IR.Type)
+    ResDouble => (self.f64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
     ResString | ResArray(_) | ResStruct(_) | ResEnum(_) | ResFn(_, _) =>
       (self.ptr_ty : &@IR.Type)
@@ -681,6 +693,8 @@ fn Lowerer::alloca_type(
   match ty {
     ResInt | ResUInt | ResInt16 | ResUInt16 => (self.i32_ty : &@IR.Type)
     ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
+    ResFloat => (self.f32_ty : &@IR.Type)
+    ResDouble => (self.f64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
     ResArray(_) | ResString | ResFn(_, _) | ResStruct(_) | ResEnum(_) =>
       (self.ptr_ty : &@IR.Type)
@@ -771,6 +785,10 @@ fn Lowerer::join_branches(
     | ResUInt64
     | ResInt16
     | ResUInt16
+    | ResFloat
+    | ResDouble
+    | ResFloat
+    | ResDouble
     | ResBool
     | ResArray(_)
     | ResString
@@ -1174,6 +1192,86 @@ fn Lowerer::lower_integer_binop(
 }
 
 ///|
+/// Lower a floating-point binary operator on already-evaluated
+/// operands. `+`/`-`/`*`/`/` map to `fadd`/`fsub`/`fmul`/`fdiv` and
+/// `%` to `frem` (truncated remainder, sign of the dividend — the
+/// same semantics core's `Float::mod`/`Double` `%` use via `frem`).
+fn Lowerer::lower_float_binop(
+  self : Lowerer,
+  op : String,
+  lhs : &@IR.Value,
+  rhs : &@IR.Value,
+  ty : ResTy,
+) -> &@IR.Value raise {
+  match op {
+    "+" => self.builder.createFAdd(lhs, rhs)
+    "-" => self.builder.createFSub(lhs, rhs)
+    "*" => self.builder.createFMul(lhs, rhs)
+    "/" => self.builder.createFDiv(lhs, rhs)
+    // MoonMIR's riscv64/aarch64 backends have no `frem` instruction,
+    // so float `%` goes through C `fmod` helpers, mirroring how
+    // unsigned division uses runtime helpers.
+    "%" =>
+      match ty {
+        ResFloat => self.call_runtime("mb_fmod32", [lhs, rhs])
+        ResDouble => self.call_runtime("mb_fmod64", [lhs, rhs])
+        _ =>
+          raise FrontendError(
+            "internal lowering error: float operator '%' on non-float type",
+          )
+      }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: unsupported float operator '\{op}'",
+      )
+  }
+}
+
+///|
+/// Lower a floating-point comparison. Ordered predicates (`oeq`,
+/// `one`, `olt`, `ole`, `ogt`, `oge`) match core: a comparison
+/// involving NaN is false for every operator, including `!=`.
+fn Lowerer::lower_float_compare(
+  self : Lowerer,
+  op : String,
+  lhs : &@IR.Value,
+  rhs : &@IR.Value,
+) -> &@IR.Value raise {
+  match op {
+    "==" => self.builder.createFCmpOEQ(lhs, rhs)
+    "!=" => self.builder.createFCmpONE(lhs, rhs)
+    "<" => self.builder.createFCmpOLT(lhs, rhs)
+    "<=" => self.builder.createFCmpOLE(lhs, rhs)
+    ">" => self.builder.createFCmpOGT(lhs, rhs)
+    ">=" => self.builder.createFCmpOGE(lhs, rhs)
+    _ =>
+      raise FrontendError(
+        "internal lowering error: unsupported float comparison '\{op}'",
+      )
+  }
+}
+
+///|
+/// MoonMIR's `ReturnInst` translation hard-codes 64-bit handling for a
+/// bare `FImm` return value, so `ret float <const>` is materialized
+/// with `fmv.d.x` and reads back as a garbage Float. Route a bare
+/// Float constant through `fneg` of its negation so the return
+/// becomes a register move instead of an immediate. (Negation is
+/// exact, so the round trip preserves the constant.)
+fn Lowerer::materialize_float_return(
+  self : Lowerer,
+  value : &@IR.Value,
+) -> &@IR.Value raise {
+  match value.tryAsConstantEnum() {
+    Some(ConstantFP(constant)) if value.getType().asTypeEnum() is FloatType(_) =>
+      self.builder.createFNeg(
+        self.ctx.getConstFloat(-Float::from_double(constant.getValue())),
+      )
+    _ => value
+  }
+}
+
+///|
 fn Lowerer::lower_expr(
   self : Lowerer,
   expr : TypedExpr,
@@ -1191,6 +1289,8 @@ fn Lowerer::lower_expr(
       Some((self.ctx.getConstInt32(value.to_int()) : &@IR.Value))
     TEUInt64Lit(value) =>
       Some((self.ctx.getConstInt64(value.to_int64()) : &@IR.Value))
+    TEFloatLit(value) => Some((self.ctx.getConstFloat(value) : &@IR.Value))
+    TEDoubleLit(value) => Some((self.ctx.getConstDouble(value) : &@IR.Value))
     TEBoolLit(value) => Some((self.ctx.getConstBool(value) : &@IR.Value))
     TEUnitLit => None
     TEVar(name) =>
@@ -1204,6 +1304,8 @@ fn Lowerer::lower_expr(
             | ResUInt64
             | ResInt16
             | ResUInt16
+            | ResFloat
+            | ResDouble
             | ResBool
             | ResArray(_)
             | ResString
@@ -1232,6 +1334,8 @@ fn Lowerer::lower_expr(
             | ResUInt64
             | ResInt16
             | ResUInt16
+            | ResFloat
+            | ResDouble
             | ResBool
             | ResArray(_)
             | ResString
@@ -1278,6 +1382,8 @@ fn Lowerer::lower_expr(
           | ResUInt64
           | ResInt16
           | ResUInt16
+          | ResFloat
+          | ResDouble
           | ResBool
           | ResArray(_)
           | ResString
@@ -1304,6 +1410,8 @@ fn Lowerer::lower_expr(
         | ResUInt64
         | ResInt16
         | ResUInt16
+        | ResFloat
+        | ResDouble
         | ResBool
         | ResArray(_)
         | ResString
@@ -1406,34 +1514,41 @@ fn Lowerer::lower_expr(
         )
         let result = match op {
           "+" | "-" | "*" | "/" | "%" | "<<" | ">>" | "&" | "|" | "^" =>
-            self.lower_integer_binop(op, lhs_value, rhs_value, lhs.ty)
-          "==" | "!=" | "<" | "<=" | ">" | ">=" => {
-            let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-              lhs.ty,
-              lhs_value,
-              rhs_value,
-            )
-            match (op, lhs.ty) {
-              ("==", _) => self.builder.createICmpEQ(cmp_lhs, cmp_rhs)
-              ("!=", _) => self.builder.createICmpNE(cmp_lhs, cmp_rhs)
-              ("<", ResUInt | ResUInt64 | ResUInt16) =>
-                self.builder.createICmpULT(cmp_lhs, cmp_rhs)
-              ("<", _) => self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
-              ("<=", ResUInt | ResUInt64 | ResUInt16) =>
-                self.builder.createICmpULE(cmp_lhs, cmp_rhs)
-              ("<=", _) => self.builder.createICmpSLE(cmp_lhs, cmp_rhs)
-              (">", ResUInt | ResUInt64 | ResUInt16) =>
-                self.builder.createICmpUGT(cmp_lhs, cmp_rhs)
-              (">", _) => self.builder.createICmpSGT(cmp_lhs, cmp_rhs)
-              (">=", ResUInt | ResUInt64 | ResUInt16) =>
-                self.builder.createICmpUGE(cmp_lhs, cmp_rhs)
-              (">=", _) => self.builder.createICmpSGE(cmp_lhs, cmp_rhs)
-              _ =>
-                raise FrontendError(
-                  "internal lowering error: unsupported comparison '\{op}'",
-                )
+            if is_float_ty(lhs.ty) {
+              self.lower_float_binop(op, lhs_value, rhs_value, lhs.ty)
+            } else {
+              self.lower_integer_binop(op, lhs_value, rhs_value, lhs.ty)
             }
-          }
+          "==" | "!=" | "<" | "<=" | ">" | ">=" =>
+            if is_float_ty(lhs.ty) {
+              self.lower_float_compare(op, lhs_value, rhs_value)
+            } else {
+              let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+                lhs.ty,
+                lhs_value,
+                rhs_value,
+              )
+              match (op, lhs.ty) {
+                ("==", _) => self.builder.createICmpEQ(cmp_lhs, cmp_rhs)
+                ("!=", _) => self.builder.createICmpNE(cmp_lhs, cmp_rhs)
+                ("<", ResUInt | ResUInt64 | ResUInt16) =>
+                  self.builder.createICmpULT(cmp_lhs, cmp_rhs)
+                ("<", _) => self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+                ("<=", ResUInt | ResUInt64 | ResUInt16) =>
+                  self.builder.createICmpULE(cmp_lhs, cmp_rhs)
+                ("<=", _) => self.builder.createICmpSLE(cmp_lhs, cmp_rhs)
+                (">", ResUInt | ResUInt64 | ResUInt16) =>
+                  self.builder.createICmpUGT(cmp_lhs, cmp_rhs)
+                (">", _) => self.builder.createICmpSGT(cmp_lhs, cmp_rhs)
+                (">=", ResUInt | ResUInt64 | ResUInt16) =>
+                  self.builder.createICmpUGE(cmp_lhs, cmp_rhs)
+                (">=", _) => self.builder.createICmpSGE(cmp_lhs, cmp_rhs)
+                _ =>
+                  raise FrontendError(
+                    "internal lowering error: unsupported comparison '\{op}'",
+                  )
+              }
+            }
           "&&" | "||" =>
             raise FrontendError(
               "internal lowering error: '\{op}' handled above",
@@ -1470,18 +1585,26 @@ fn Lowerer::lower_expr(
           let result = self.builder.createXor(operand_value, true_value)
           Some(result)
         }
-        "-" => {
-          let zero_value = match operand.ty {
-            ResInt64 | ResUInt64 => (self.ctx.getConstInt64(0) : &@IR.Value)
-            _ => (self.ctx.getConstInt32(0) : &@IR.Value)
+        "-" =>
+          match operand.ty {
+            ResFloat | ResDouble => Some(self.builder.createFNeg(operand_value))
+            _ => {
+              let zero_value = match operand.ty {
+                ResInt64 | ResUInt64 => (self.ctx.getConstInt64(0) : &@IR.Value)
+                _ => (self.ctx.getConstInt32(0) : &@IR.Value)
+              }
+              let result = self.normalize_int16(
+                self.builder.createSub(zero_value, operand_value),
+                operand.ty,
+              )
+              Some(result)
+            }
           }
-          let result = self.normalize_int16(
-            self.builder.createSub(zero_value, operand_value),
-            operand.ty,
-          )
-          Some(result)
-        }
-        "+" => Some(self.normalize_int16(operand_value, operand.ty))
+        "+" =>
+          match operand.ty {
+            ResFloat | ResDouble => Some(operand_value)
+            _ => Some(self.normalize_int16(operand_value, operand.ty))
+          }
         _ =>
           raise FrontendError(
             "internal lowering error: unsupported unary operator '\{op}'",
@@ -1500,6 +1623,8 @@ fn Lowerer::lower_expr(
         | ResUInt64
         | ResInt16
         | ResUInt16
+        | ResFloat
+        | ResDouble
         | ResBool
         | ResArray(_)
         | ResString
@@ -1822,6 +1947,8 @@ fn Lowerer::lower_expr(
               | ResUInt64
               | ResInt16
               | ResUInt16
+              | ResFloat
+              | ResDouble
               | ResBool
               | ResArray(_)
               | ResString
@@ -1835,7 +1962,9 @@ fn Lowerer::lower_expr(
                       "internal lowering error: return value produced no value",
                     )
                 }
-                let _ = self.builder.createRet(value)
+                let _ = self.builder.createRet(
+                  self.materialize_float_return(value),
+                )
               }
               ResNever =>
                 raise FrontendError(
@@ -2080,6 +2209,10 @@ fn Lowerer::lower_expr(
       let ptr = match elem_res {
         ResInt64 | ResUInt64 =>
           self.call_runtime_ptr("mb_array_make_raw64", [len_value])
+        ResFloat =>
+          self.call_runtime_ptr("mb_array_make_raw_float", [len_value])
+        ResDouble =>
+          self.call_runtime_ptr("mb_array_make_raw_double", [len_value])
         _ =>
           if is_ref_elem(elem_res) {
             self.call_runtime_ptr("mb_ref_array_make_raw", [len_value])
@@ -2346,6 +2479,8 @@ fn Lowerer::lower_expr(
         | ResUInt64
         | ResInt16
         | ResUInt16
+        | ResFloat
+        | ResDouble
         | ResBool
         | ResArray(_)
         | ResString
@@ -2416,9 +2551,11 @@ fn Lowerer::lower_expr(
           let rhs_value = self.lower_as_value(
             value, env, mut_env, loops, "augmented array element",
           )
-          let result = self.lower_integer_binop(
-            op, current, rhs_value, elem_res,
-          )
+          let result = if is_float_ty(elem_res) {
+            self.lower_float_binop(op, current, rhs_value, elem_res)
+          } else {
+            self.lower_integer_binop(op, current, rhs_value, elem_res)
+          }
           let _ = self.builder.createStore(result, elem_ptr)
         }
       }
@@ -2455,6 +2592,8 @@ fn Lowerer::lower_expr(
         ResUInt | ResUInt16 =>
           Some(self.call_runtime_ptr("mb_uint_to_string", [value]))
         ResUInt64 => Some(self.call_runtime_ptr("mb_uint64_to_string", [value]))
+        ResFloat => Some(self.call_runtime_ptr("mb_float_to_string", [value]))
+        ResDouble => Some(self.call_runtime_ptr("mb_double_to_string", [value]))
         ResBool => {
           let int_value = self.builder.createZExt(value, self.i32_ty)
           Some(self.call_runtime_ptr("mb_bool_to_string", [int_value]))
@@ -2481,6 +2620,8 @@ fn Lowerer::lower_expr(
         ResUInt | ResUInt16 =>
           self.call_runtime_ptr("mb_uint_to_string", [value])
         ResUInt64 => self.call_runtime_ptr("mb_uint64_to_string", [value])
+        ResFloat => self.call_runtime_ptr("mb_float_to_string", [value])
+        ResDouble => self.call_runtime_ptr("mb_double_to_string", [value])
         ResBool => {
           let int_value = self.builder.createZExt(value, self.i32_ty)
           self.call_runtime_ptr("mb_bool_to_string", [int_value])
@@ -2528,6 +2669,12 @@ fn Lowerer::lower_expr(
         target, env, mut_env, loops, "'parse_uint64' argument",
       )
       Some(self.call_runtime("mb_parse_uint64", [ptr]))
+    }
+    TEParseDouble(target) => {
+      let ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'parse_double' argument",
+      )
+      Some(self.call_runtime("mb_parse_double", [ptr]))
     }
     TEGet(target, index) => self.lower_get(target, index, env, mut_env, loops)
     TESet(name, index, value) =>
@@ -2637,6 +2784,8 @@ fn Lowerer::lower_expr(
         | ResUInt64
         | ResInt16
         | ResUInt16
+        | ResFloat
+        | ResDouble
         | ResBool
         | ResArray(_)
         | ResString
@@ -2660,6 +2809,8 @@ fn Lowerer::lower_expr(
         | ResUInt64
         | ResInt16
         | ResUInt16
+        | ResFloat
+        | ResDouble
         | ResBool
         | ResArray(_)
         | ResString
@@ -2720,7 +2871,11 @@ fn Lowerer::lower_expr(
           let rhs_value = self.lower_as_value(
             rhs, env, mut_env, loops, "augmented assigned value",
           )
-          let result = self.lower_integer_binop(op, current, rhs_value, rhs.ty)
+          let result = if is_float_ty(rhs.ty) {
+            self.lower_float_binop(op, current, rhs_value, rhs.ty)
+          } else {
+            self.lower_integer_binop(op, current, rhs_value, rhs.ty)
+          }
           let _ = self.builder.createStore(result, ptr)
         }
       }
@@ -2775,6 +2930,8 @@ fn Lowerer::closure_struct_type(
         TyInt | TyUInt | TyInt16 | TyUInt16 =>
           fields.push((self.i32_ty : &@IR.Type))
         TyInt64 | TyUInt64 => fields.push((self.i64_ty : &@IR.Type))
+        TyFloat => fields.push((self.f32_ty : &@IR.Type))
+        TyDouble => fields.push((self.f64_ty : &@IR.Type))
         TyBool => fields.push((self.i1_ty : &@IR.Type))
         TyUnit => fields.push((self.ptr_ty : &@IR.Type))
         TyArray(_)
@@ -2945,6 +3102,8 @@ fn Lowerer::lower_closure(
       | TyUInt64
       | TyInt16
       | TyUInt16
+      | TyFloat
+      | TyDouble
       | TyBool
       | TyArray(_)
       | TyString
@@ -2988,6 +3147,16 @@ fn Lowerer::lower_closure(
           body_env.set(
             capture_name,
             self.builder.createLoad(self.i64_ty, field_ptr),
+          )
+        TyFloat =>
+          body_env.set(
+            capture_name,
+            self.builder.createLoad(self.f32_ty, field_ptr),
+          )
+        TyDouble =>
+          body_env.set(
+            capture_name,
+            self.builder.createLoad(self.f64_ty, field_ptr),
           )
         TyBool =>
           body_env.set(
@@ -3062,6 +3231,8 @@ fn Lowerer::lower_closure(
       | TyUInt64
       | TyInt16
       | TyUInt16
+      | TyFloat
+      | TyDouble
       | TyBool
       | TyArray(_)
       | TyString
@@ -3075,7 +3246,7 @@ fn Lowerer::lower_closure(
               "internal lowering error: closure '\{func_name}' produced no return value",
             )
         }
-        let _ = self.builder.createRet(value)
+        let _ = self.builder.createRet(self.materialize_float_return(value))
       }
       TyNamed(name) =>
         raise FrontendError(
@@ -3132,6 +3303,8 @@ fn Lowerer::call_closure_value(
       | ResUInt64
       | ResInt16
       | ResUInt16
+      | ResFloat
+      | ResDouble
       | ResBool
       | ResArray(_)
       | ResString
@@ -3729,6 +3902,8 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyUInt64
       | TyInt16
       | TyUInt16
+      | TyFloat
+      | TyDouble
       | TyBool
       | TyArray(_)
       | TyString
@@ -3787,6 +3962,8 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyUInt64
       | TyInt16
       | TyUInt16
+      | TyFloat
+      | TyDouble
       | TyBool
       | TyArray(_)
       | TyString
@@ -3800,7 +3977,7 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
               "internal lowering error: function '\{func.name}' produced no return value",
             )
         }
-        let _ = self.builder.createRet(value)
+        let _ = self.builder.createRet(self.materialize_float_return(value))
       }
       TyNamed(name) =>
         raise FrontendError(
@@ -4023,6 +4200,8 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
   let i64_ty = ctx.getInt64Ty()
   let i1_ty = ctx.getInt1Ty()
   let i16_ty = ctx.getInt16Ty()
+  let f32_ty = ctx.getFloatTy()
+  let f64_ty = ctx.getDoubleTy()
   let ptr_ty = ctx.getPtrTy()
   let void_ty = ctx.getVoidTy()
   let funcs : Map[String, @IR.Function] = Map([])
@@ -4034,6 +4213,8 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     i64_ty,
     i1_ty,
     i16_ty,
+    f32_ty,
+    f64_ty,
     ptr_ty,
     void_ty,
     funcs,
@@ -4057,6 +4238,8 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
   let ptr_as_type : &@IR.Type = (ptr_ty : &@IR.Type)
   let i32_as_type : &@IR.Type = (i32_ty : &@IR.Type)
   let i64_as_type : &@IR.Type = (i64_ty : &@IR.Type)
+  let f32_as_type : &@IR.Type = (f32_ty : &@IR.Type)
+  let f64_as_type : &@IR.Type = (f64_ty : &@IR.Type)
   let runtime_decls : Array[(String, &@IR.Type, Array[&@IR.Type])] = [
     ("mb_array_make_raw", ptr_as_type, [i32_as_type]),
     ("mb_ref_array_make_raw", ptr_as_type, [i32_as_type]),
@@ -4092,6 +4275,17 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     ("mb_parse_int64", i64_as_type, [ptr_as_type]),
     ("mb_parse_uint", i32_as_type, [ptr_as_type]),
     ("mb_parse_uint64", i64_as_type, [ptr_as_type]),
+    ("mb_parse_double", f64_as_type, [ptr_as_type]),
+    ("mb_fmod32", f32_as_type, [f32_as_type, f32_as_type]),
+    ("mb_fmod64", f64_as_type, [f64_as_type, f64_as_type]),
+    ("mb_float_to_string", ptr_as_type, [f32_as_type]),
+    ("mb_double_to_string", ptr_as_type, [f64_as_type]),
+    ("mb_array_make_raw_float", ptr_as_type, [i32_as_type]),
+    ("mb_array_make_raw_double", ptr_as_type, [i32_as_type]),
+    ("mb_array_push_float", ptr_as_type, [ptr_as_type, f32_as_type]),
+    ("mb_array_push_double", ptr_as_type, [ptr_as_type, f64_as_type]),
+    ("mb_array_append_float", ptr_as_type, [ptr_as_type, ptr_as_type]),
+    ("mb_array_append_double", ptr_as_type, [ptr_as_type, ptr_as_type]),
     ("mb_udiv32", i32_as_type, [i32_as_type, i32_as_type]),
     ("mb_urem32", i32_as_type, [i32_as_type, i32_as_type]),
     ("mb_udiv64", i64_as_type, [i64_as_type, i64_as_type]),
@@ -4608,6 +4802,7 @@ fn Lowerer::lower_array_contains(
       let (lhs, rhs) = self.comparison_operands(elem_ty, element, needle)
       self.builder.createICmpEQ(lhs, rhs)
     }
+    ResFloat | ResDouble => self.builder.createFCmpOEQ(element, needle)
     ResBool => self.builder.createICmpEQ(element, needle)
     ResString => {
       // Fresh owned references for both operands; the range-equal
@@ -4735,6 +4930,8 @@ fn Lowerer::lower_slice(
   let result_ptr = match elem_ty {
     ResInt64 | ResUInt64 =>
       self.call_runtime_ptr("mb_array_make_raw64", [count])
+    ResFloat => self.call_runtime_ptr("mb_array_make_raw_float", [count])
+    ResDouble => self.call_runtime_ptr("mb_array_make_raw_double", [count])
     _ =>
       if is_ref_elem(elem_ty) {
         self.call_runtime_ptr("mb_ref_array_make_raw", [count])
@@ -5000,6 +5197,10 @@ fn Lowerer::lower_push(
       ])
     ResInt64 | ResUInt64 =>
       self.call_runtime_ptr("mb_array_push_int64", [current, value_value])
+    ResFloat =>
+      self.call_runtime_ptr("mb_array_push_float", [current, value_value])
+    ResDouble =>
+      self.call_runtime_ptr("mb_array_push_double", [current, value_value])
     ResBool => {
       let int_value = self.builder.createZExt(value_value, self.i32_ty)
       self.call_runtime_ptr("mb_array_push_bool", [current, int_value])
@@ -5052,6 +5253,10 @@ fn Lowerer::lower_append(
       self.call_runtime_ptr("mb_array_append_int", [current, other_value])
     ResInt64 | ResUInt64 =>
       self.call_runtime_ptr("mb_array_append_int64", [current, other_value])
+    ResFloat =>
+      self.call_runtime_ptr("mb_array_append_float", [current, other_value])
+    ResDouble =>
+      self.call_runtime_ptr("mb_array_append_double", [current, other_value])
     ResBool =>
       self.call_runtime_ptr("mb_array_append_bool", [current, other_value])
     ResString | ResArray(_) | ResStruct(_) | ResEnum(_) | ResFn(_, _) =>
@@ -5103,6 +5308,9 @@ fn Lowerer::lower_map(
   let result_ptr = match ret_ty {
     ResInt64 | ResUInt64 =>
       self.call_runtime_ptr("mb_array_make_raw64", [length_value])
+    ResFloat => self.call_runtime_ptr("mb_array_make_raw_float", [length_value])
+    ResDouble =>
+      self.call_runtime_ptr("mb_array_make_raw_double", [length_value])
     _ =>
       if is_ref_elem(ret_ty) {
         self.call_runtime_ptr("mb_ref_array_make_raw", [length_value])
@@ -5227,6 +5435,14 @@ fn Lowerer::lower_filter(
   let result_ptr = match elem_ty {
     ResInt64 | ResUInt64 =>
       self.call_runtime_ptr("mb_array_make_raw64", [
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ])
+    ResFloat =>
+      self.call_runtime_ptr("mb_array_make_raw_float", [
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ])
+    ResDouble =>
+      self.call_runtime_ptr("mb_array_make_raw_double", [
         (self.ctx.getConstInt32(0) : &@IR.Value),
       ])
     _ =>
@@ -5419,6 +5635,8 @@ fn Lowerer::lower_effect_call(
       | ResUInt64
       | ResInt16
       | ResUInt16
+      | ResFloat
+      | ResDouble
       | ResBool
       | ResArray(_)
       | ResString
@@ -5489,6 +5707,8 @@ fn Lowerer::lower_effect_call(
     ResUnit => (self.void_ty : &@IR.Type)
     ResInt | ResUInt | ResInt16 | ResUInt16 => (self.i32_ty : &@IR.Type)
     ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
+    ResFloat => (self.f32_ty : &@IR.Type)
+    ResDouble => (self.f64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
     ResArray(_) | ResString | ResFn(_, _) | ResStruct(_) | ResEnum(_) =>
       (self.ptr_ty : &@IR.Type)
@@ -5504,6 +5724,8 @@ fn Lowerer::lower_effect_call(
       ResInt | ResUInt | ResInt16 | ResUInt16 =>
         ir_param_types.push((self.i32_ty : &@IR.Type))
       ResInt64 | ResUInt64 => ir_param_types.push((self.i64_ty : &@IR.Type))
+      ResFloat => ir_param_types.push((self.f32_ty : &@IR.Type))
+      ResDouble => ir_param_types.push((self.f64_ty : &@IR.Type))
       ResBool => ir_param_types.push((self.i1_ty : &@IR.Type))
       ResArray(_) | ResString | ResFn(_, _) | ResStruct(_) | ResEnum(_) =>
         ir_param_types.push((self.ptr_ty : &@IR.Type))
@@ -5561,6 +5783,8 @@ fn Lowerer::lower_resume(
           | ResUInt64
           | ResInt16
           | ResUInt16
+          | ResFloat
+          | ResDouble
           | ResBool
           | ResArray(_)
           | ResString
@@ -5574,7 +5798,7 @@ fn Lowerer::lower_resume(
                   "internal lowering error: resume value produced no value",
                 )
             }
-            let _ = self.builder.createRet(value)
+            let _ = self.builder.createRet(self.materialize_float_return(value))
           }
           ResNever =>
             raise FrontendError(

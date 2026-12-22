@@ -15,6 +15,10 @@ priv enum ResTy {
   ResInt16
   /// Unsigned 16-bit integer (core `UInt16`).
   ResUInt16
+  /// 32-bit floating point (core `Float`).
+  ResFloat
+  /// 64-bit floating point (core `Double`).
+  ResDouble
   ResBool
   ResUnit
   ResNever
@@ -42,6 +46,10 @@ priv enum TeKind {
   TEUIntLit(UInt32)
   /// `UInt64` literal (`42UL`).
   TEUInt64Lit(UInt64)
+  /// `Float` literal (`2.25F`).
+  TEFloatLit(Float)
+  /// `Double` literal (`2.25`).
+  TEDoubleLit(Double)
   TEBoolLit(Bool)
   TEUnitLit
   TEVar(String)
@@ -89,6 +97,8 @@ priv enum TeKind {
   TEParseUInt(TypedExpr)
   /// `parse_uint64(s)` — String -> UInt64.
   TEParseUInt64(TypedExpr)
+  /// `parse_double(s)` — String -> Double.
+  TEParseDouble(TypedExpr)
   /// `xs.get(i)` — `Option[T]` (`Some(elem)` / `None`).
   TEGet(TypedExpr, TypedExpr)
   /// `xs.set(i, v)` — `let mut` array receiver; result Unit.
@@ -177,6 +187,8 @@ fn ty_name(ty : Ty) -> String {
     TyUInt64 => "UInt64"
     TyInt16 => "Int16"
     TyUInt16 => "UInt16"
+    TyFloat => "Float"
+    TyDouble => "Double"
     TyBool => "Bool"
     TyUnit => "Unit"
     TyArray(elem) => "Array[\{ty_name(elem)}]"
@@ -211,6 +223,8 @@ fn res_name(ty : ResTy) -> String {
     ResUInt64 => "UInt64"
     ResInt16 => "Int16"
     ResUInt16 => "UInt16"
+    ResFloat => "Float"
+    ResDouble => "Double"
     ResBool => "Bool"
     ResUnit => "Unit"
     ResNever => "Never"
@@ -237,6 +251,8 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
     TyUInt64 => ResUInt64
     TyInt16 => ResInt16
     TyUInt16 => ResUInt16
+    TyFloat => ResFloat
+    TyDouble => ResDouble
     TyBool => ResBool
     TyUnit => ResUnit
     TyArray(elem) => ResArray(ty_to_res(elem))
@@ -274,6 +290,8 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
     ResUInt64 => TyUInt64
     ResInt16 => TyInt16
     ResUInt16 => TyUInt16
+    ResFloat => TyFloat
+    ResDouble => TyDouble
     ResBool => TyBool
     ResUnit => TyUnit
     ResArray(elem) => TyArray(res_to_ty(elem))
@@ -325,6 +343,16 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
     ResUInt16 =>
       match b {
         ResUInt16 => true
+        _ => false
+      }
+    ResFloat =>
+      match b {
+        ResFloat => true
+        _ => false
+      }
+    ResDouble =>
+      match b {
+        ResDouble => true
         _ => false
       }
     ResBool =>
@@ -412,6 +440,16 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
     TyUInt16 =>
       match b {
         TyUInt16 => true
+        _ => false
+      }
+    TyFloat =>
+      match b {
+        TyFloat => true
+        _ => false
+      }
+    TyDouble =>
+      match b {
+        TyDouble => true
         _ => false
       }
     TyBool =>
@@ -1539,6 +1577,31 @@ fn require_same_integer(
 }
 
 ///|
+/// Whether `ty` is a floating-point type of the subset (`Float`,
+/// `Double`).
+fn is_float_ty(ty : ResTy) -> Bool {
+  match ty {
+    ResFloat | ResDouble => true
+    _ => false
+  }
+}
+
+///|
+/// Require both operands of a binary operator to be the *same*
+/// floating-point type (core performs no implicit numeric conversions).
+fn require_same_float(
+  l : ResTy,
+  r : ResTy,
+  op : String,
+) -> Unit raise FrontendError {
+  if !is_float_ty(l) || !is_float_ty(r) || !res_eq(l, r) {
+    raise FrontendError(
+      "operator '\{op}' requires both operands to have the same floating-point type, found \{res_name(l)} and \{res_name(r)}",
+    )
+  }
+}
+
+///|
 /// Require the shift amount of a `<<`/`>>` to be `Int` (core
 /// specifies the shift amount as `Int32` for all integer types).
 fn require_shift_amount(ty : ResTy, op : String) -> Unit raise FrontendError {
@@ -1903,6 +1966,15 @@ fn check_expr_mut(
     SInt64Lit(value) => mk(TEInt64Lit(value), ResInt64)
     SUIntLit(value) => mk(TEUIntLit(value), ResUInt)
     SUInt64Lit(value) => mk(TEUInt64Lit(value), ResUInt64)
+    SFloatLit(value) => mk(TEFloatLit(value), ResFloat)
+    // A plain decimal literal in a `Float` context is rounded to
+    // `Float` (core has no separate Float literal syntax besides the
+    // `F` suffix); every other context keeps `Double`.
+    SDoubleLit(value) =>
+      match expected {
+        Some(ResFloat) => mk(TEFloatLit(Float::from_double(value)), ResFloat)
+        _ => mk(TEDoubleLit(value), ResDouble)
+      }
     SBoolLit(value) => mk(TEBoolLit(value), ResBool)
     SUnitLit => mk(TEUnitLit, ResUnit)
     SVar(name) =>
@@ -2171,13 +2243,17 @@ fn check_expr_mut(
               expect_strict(rhs_typed.ty, TyString, "right operand of '+'")
               mk(TEBin(op, lhs_typed, rhs_typed), ResString)
             }
+            ResFloat | ResDouble => {
+              require_same_float(lhs_typed.ty, rhs_typed.ty, op)
+              mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
+            }
             _ => {
               require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
               mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
             }
           }
         }
-        "-" | "*" | "/" | "%" => {
+        "-" | "*" | "/" => {
           let lhs_typed = check_expr_mut(
             lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected,
@@ -2186,7 +2262,29 @@ fn check_expr_mut(
             rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected,
           )
-          require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
+          if is_float_ty(lhs_typed.ty) {
+            require_same_float(lhs_typed.ty, rhs_typed.ty, op)
+          } else {
+            require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
+          }
+          mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
+        }
+        "%" => {
+          let lhs_typed = check_expr_mut(
+            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          let rhs_typed = check_expr_mut(
+            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          // `Float`/`Double` `%` is `frem` (truncated remainder,
+          // sign of the dividend); integers keep the existing path.
+          if is_float_ty(lhs_typed.ty) {
+            require_same_float(lhs_typed.ty, rhs_typed.ty, op)
+          } else {
+            require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
+          }
           mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
         }
         "<<" | ">>" => {
@@ -2244,6 +2342,8 @@ fn check_expr_mut(
           match lhs_typed.ty {
             ResBool =>
               expect_strict(rhs_typed.ty, TyBool, "right operand of '\{op}'")
+            ResFloat | ResDouble =>
+              require_same_float(lhs_typed.ty, rhs_typed.ty, op)
             _ => {
               if !is_integer_ty(lhs_typed.ty) {
                 raise FrontendError(
@@ -2273,7 +2373,11 @@ fn check_expr_mut(
             rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected,
           )
-          require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
+          if is_float_ty(lhs_typed.ty) {
+            require_same_float(lhs_typed.ty, rhs_typed.ty, op)
+          } else {
+            require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
+          }
           mk(TEBin(op, lhs_typed, rhs_typed), ResBool)
         }
         "&&" | "||" => {
@@ -2309,7 +2413,7 @@ fn check_expr_mut(
             operand, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected,
           )
-          if !is_integer_ty(typed.ty) {
+          if !is_integer_ty(typed.ty) && !is_float_ty(typed.ty) {
             require_int(typed.ty, "-")
           }
           // Negation of an unsigned value wraps modulo 2^width,
@@ -2321,7 +2425,7 @@ fn check_expr_mut(
             operand, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected,
           )
-          if !is_integer_ty(typed.ty) {
+          if !is_integer_ty(typed.ty) && !is_float_ty(typed.ty) {
             require_int(typed.ty, "+")
           }
           mk(TEUn("+", typed), typed.ty)
@@ -2369,6 +2473,8 @@ fn check_expr_mut(
         | ResUInt64
         | ResInt16
         | ResUInt16
+        | ResFloat
+        | ResDouble
         | ResBool
         | ResString
         | ResArray(_)
@@ -2379,7 +2485,7 @@ fn check_expr_mut(
           raise FrontendError("array literal element: expression never returns")
         other =>
           raise FrontendError(
-            "array literal elements must be an integer, Bool, String, an Array, a struct/enum value or a function value in the subset, found \{res_name(other)}",
+            "array literal elements must be an integer, Float, Double, Bool, String, an Array, a struct/enum value or a function value in the subset, found \{res_name(other)}",
           )
       }
       let typed_elements : Array[TypedExpr] = [first]
@@ -2461,16 +2567,20 @@ fn check_expr_mut(
         Some(op) =>
           match op {
             "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" => {
-              if !is_integer_ty(elem_ty) {
+              if !is_integer_ty(elem_ty) && !is_float_ty(elem_ty) {
                 raise FrontendError(
-                  "augmented index assignment '\{op}=' requires an integer element type in the subset, found Array[\{res_name(elem_ty)}]",
+                  "augmented index assignment '\{op}=' requires an integer or floating-point element type in the subset, found Array[\{res_name(elem_ty)}]",
                 )
               }
               let value_typed = check_expr_mut(
                 value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
                 effects, resume_ty, ctx, expected,
               )
-              require_same_integer(elem_ty, value_typed.ty, op)
+              if is_float_ty(elem_ty) {
+                require_same_float(elem_ty, value_typed.ty, op)
+              } else {
+                require_same_integer(elem_ty, value_typed.ty, op)
+              }
               mk(
                 TEIndexSet(array_typed, index_typed, value_typed, Some(op)),
                 ResUnit,
@@ -2636,11 +2746,13 @@ fn check_expr_mut(
         | ResUInt64
         | ResInt16
         | ResUInt16
+        | ResFloat
+        | ResDouble
         | ResBool
         | ResString => mk(TETostring(typed), ResString)
         _ =>
           raise FrontendError(
-            "'.to_string()' is only supported on integer, Bool and String types in the subset, found \{res_name(typed.ty)}",
+            "'.to_string()' is only supported on integer, Float, Double, Bool and String types in the subset, found \{res_name(typed.ty)}",
           )
       }
     }
@@ -2656,11 +2768,13 @@ fn check_expr_mut(
         | ResUInt64
         | ResInt16
         | ResUInt16
+        | ResFloat
+        | ResDouble
         | ResBool
         | ResString => mk(TEPrint(typed, newline), ResUnit)
         _ =>
           raise FrontendError(
-            "'println'/'print' only support integer, Bool and String types in the subset, found \{res_name(typed.ty)}",
+            "'println'/'print' only support integer, Float, Double, Bool and String types in the subset, found \{res_name(typed.ty)}",
           )
       }
     }
@@ -2713,6 +2827,19 @@ fn check_expr_mut(
         _ =>
           raise FrontendError(
             "'parse_uint64' expects a String argument in the subset, found \{res_name(typed.ty)}",
+          )
+      }
+    }
+    SParseDouble(target) => {
+      let typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match typed.ty {
+        ResString => mk(TEParseDouble(typed), ResDouble)
+        _ =>
+          raise FrontendError(
+            "'parse_double' expects a String argument in the subset, found \{res_name(typed.ty)}",
           )
       }
     }
@@ -2998,6 +3125,14 @@ fn check_expr_mut(
         ResInt16 => TyInt16
         ResUInt16 => TyUInt16
         ResBool => TyBool
+        ResFloat =>
+          raise FrontendError(
+            "match in the subset only supports integer, Bool and enum scrutinees, found Float",
+          )
+        ResDouble =>
+          raise FrontendError(
+            "match in the subset only supports integer, Bool and enum scrutinees, found Double",
+          )
         ResEnum(name) => TyEnum(name)
         ResNever =>
           raise FrontendError(
@@ -3708,16 +3843,20 @@ fn check_expr_mut(
           match op {
             "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" => {
               let target_res = ty_to_res(resolve_decl_ty(target_ty, ctx))
-              if !is_integer_ty(target_res) {
+              if !is_integer_ty(target_res) && !is_float_ty(target_res) {
                 raise FrontendError(
-                  "augmented assignment '\{op}=' requires an integer variable in the subset, got '\{name}' of type \{ty_name(target_ty)}",
+                  "augmented assignment '\{op}=' requires an integer or floating-point variable in the subset, got '\{name}' of type \{ty_name(target_ty)}",
                 )
               }
               let rhs_typed = check_expr_mut(
                 rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
                 resume_ty, ctx, expected,
               )
-              require_same_integer(target_res, rhs_typed.ty, op)
+              if is_float_ty(target_res) {
+                require_same_float(target_res, rhs_typed.ty, op)
+              } else {
+                require_same_integer(target_res, rhs_typed.ty, op)
+              }
               mk(TEAssign(name, rhs_typed, Some(op)), ResUnit)
             }
             "<<" | ">>" => {
@@ -4623,6 +4762,8 @@ fn collect_free_vars(
     | SInt64Lit(_)
     | SUIntLit(_)
     | SUInt64Lit(_)
+    | SFloatLit(_)
+    | SDoubleLit(_)
     | SBoolLit(_)
     | SUnitLit => ()
     SArrayLit(elements) =>
@@ -4661,6 +4802,7 @@ fn collect_free_vars(
     SParseInt64(target) => collect_free_vars(target, bound, out)
     SParseUInt(target) => collect_free_vars(target, bound, out)
     SParseUInt64(target) => collect_free_vars(target, bound, out)
+    SParseDouble(target) => collect_free_vars(target, bound, out)
     SGet(target, index) => {
       collect_free_vars(target, bound, out)
       collect_free_vars(index, bound, out)
@@ -4788,6 +4930,8 @@ fn encode_ty_key(ty : Ty) -> String {
     TyUInt64 => "UInt64"
     TyInt16 => "Int16"
     TyUInt16 => "UInt16"
+    TyFloat => "Float"
+    TyDouble => "Double"
     TyBool => "Bool"
     TyUnit => "Unit"
     TyString => "String"

@@ -109,7 +109,7 @@ test "errors: reference array element type rules" {
     "fn f(xs : Array[String]) -> Unit { xs[0] = 1; () }", "assigned array element: expected String, found Int",
   )
   expect_failure(
-    "fn f(xs : Array[String]) -> Unit { xs[0] += 1; () }", "augmented index assignment '+=' requires an integer element type in the subset",
+    "fn f(xs : Array[String]) -> Unit { xs[0] += 1; () }", "augmented index assignment '+=' requires an integer or floating-point element type in the subset, found Array[String]",
   )
   expect_failure(
     "fn f(xs : Array[String]) -> Int { xs[0] + xs[1] }", "body of function 'f': expected Int, found String",

@@ -48,6 +48,13 @@ pub enum Ty {
   /// exists; plain integer literals in a `UInt16` context are
   /// truncated to 16 bits.
   TyUInt16
+  /// 32-bit floating point (core `Float`). Literals use the `F`
+  /// suffix (`2.25F`); a plain decimal literal (`2.25`) in a
+  /// `Float` context is converted from the decimal text.
+  TyFloat
+  /// 64-bit floating point (core `Double`). Plain decimal literals
+  /// (`2.25`) have type `Double`.
+  TyDouble
   TyArray(Ty)
   TyString
   TyVar(String)
@@ -104,6 +111,10 @@ priv enum SubExpr {
   SUIntLit(UInt32)
   /// `UInt64` literal (`42UL`).
   SUInt64Lit(UInt64)
+  /// `Float` literal (`2.25F`); the parser strips the `F` suffix.
+  SFloatLit(Float)
+  /// `Double` literal (`2.25`).
+  SDoubleLit(Double)
   SBoolLit(Bool)
   SUnitLit
   SVar(String)
@@ -195,6 +206,8 @@ priv enum SubExpr {
   SParseUInt(SubExpr)
   /// `parse_uint64(s)` (core `String::parse_uint64`, radix 10)
   SParseUInt64(SubExpr)
+  /// `parse_double(s)` (core `String::parse_double`)
+  SParseDouble(SubExpr)
   /// `for x in xs { body }` where `xs` is an `Array[Int]` (Unit result)
   SForEachArray(String, SubExpr, SubExpr, String?)
   /// `raise Effect.op(args)` -- an effect operation call.
@@ -429,6 +442,30 @@ fn parse_uint64_literal(text : String) -> UInt64 raise FrontendError {
 }
 
 ///|
+/// Parse a `Float` literal payload (`2.25F`; the parser strips the
+/// `F` suffix). Core has no `parse_float`, so the decimal text is
+/// parsed as a `Double` and rounded to `Float` — the same conversion
+/// the typechecker applies to a plain decimal literal in a `Float`
+/// context.
+fn parse_float_literal(text : String) -> Float raise FrontendError {
+  let value = @string.parse_double(text) catch {
+    e =>
+      raise FrontendError("invalid float literal '\{text}': \{e.to_string()}")
+  }
+  Float::from_double(value)
+}
+
+///|
+/// Parse a `Double` literal payload (`2.25`).
+fn parse_double_literal(text : String) -> Double raise FrontendError {
+  let value = @string.parse_double(text) catch {
+    e =>
+      raise FrontendError("invalid double literal '\{text}': \{e.to_string()}")
+  }
+  value
+}
+
+///|
 fn extract_long_ident(id : @syntax.LongIdent) -> String raise FrontendError {
   match id {
     Ident(name~) => name
@@ -602,7 +639,9 @@ fn extract_type(
         | "UInt32"
         | "UInt64"
         | "Int16"
-        | "UInt16" => {
+        | "UInt16"
+        | "Float"
+        | "Double" => {
           if tys.length() != 0 {
             raise error_at(loc, "generic types are not supported in the subset")
           }
@@ -614,7 +653,9 @@ fn extract_type(
             "UInt" | "UInt32" => TyUInt
             "UInt64" => TyUInt64
             "Int16" => TyInt16
-            _ => TyUInt16
+            "UInt16" => TyUInt16
+            "Float" => TyFloat
+            _ => TyDouble
           }
         }
         "Array" => {
@@ -635,6 +676,8 @@ fn extract_type(
             | TyUInt64
             | TyInt16
             | TyUInt16
+            | TyFloat
+            | TyDouble
             | TyBool
             | TyString
             | TyArray(_)
@@ -1009,6 +1052,18 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
           }
           SUInt64Lit(value)
         }
+        Float(text) => {
+          let value = parse_float_literal(text) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SFloatLit(value)
+        }
+        Double(text) => {
+          let value = parse_double_literal(text) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SDoubleLit(value)
+        }
         Bool(value) => SBoolLit(value)
         String(text) => SStringLit(decode_string_literal(text, loc))
         _ =>
@@ -1093,6 +1148,13 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               )
             }
             SParseUInt64(arguments[0])
+          } else if name == "parse_double" {
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'parse_double' takes exactly one argument in the subset",
+              )
+            }
+            SParseDouble(arguments[0])
           } else {
             SCall(name, arguments)
           }

@@ -1560,5 +1560,90 @@ pub fn acceptance_source() -> String {
     #|fn int32_alias(a : Int32, b : Int32) -> Int32 {
     #|  a + b
     #|}
+    #|
+    #|fn float_add(a : Float, b : Float) -> Float {
+    #|  a + b
+    #|}
+    #|
+    #|fn float_ops(a : Float, b : Float, c : Float, d : Float, e : Float) -> Float {
+    #|  (a + b) * (c - d) / e
+    #|}
+    #|
+    #|fn float_rem(a : Float, b : Float) -> Float {
+    #|  a % b
+    #|}
+    #|
+    #|fn float_cmp(a : Float, b : Float) -> Int {
+    #|  if a < b && a != b { 1 } else { 0 }
+    #|}
+    #|
+    #|fn float_neg(x : Float) -> Float {
+    #|  -x
+    #|}
+    #|
+    #|fn float_const() -> Float {
+    #|  2.25F
+    #|}
+    #|
+    #|fn float_aug() -> Float {
+    #|  let mut x = 1.5F
+    #|  x += 2.25F
+    #|  x *= 2.0F
+    #|  x
+    #|}
+    #|
+    #|fn float_to_string_len(x : Float) -> Int {
+    #|  x.to_string().length()
+    #|}
+    #|
+    #|fn double_add(a : Double, b : Double) -> Double {
+    #|  a + b
+    #|}
+    #|
+    #|fn double_ops(a : Double, b : Double, c : Double, d : Double, e : Double) -> Double {
+    #|  (a + b) * (c - d) / e
+    #|}
+    #|
+    #|fn double_rem(a : Double, b : Double) -> Double {
+    #|  a % b
+    #|}
+    #|
+    #|fn double_cmp(a : Double, b : Double) -> Int {
+    #|  if a >= b || a == b { 1 } else { 0 }
+    #|}
+    #|
+    #|fn double_neg(x : Double) -> Double {
+    #|  -x
+    #|}
+    #|
+    #|fn double_const() -> Double {
+    #|  2.25
+    #|}
+    #|
+    #|fn double_aug() -> Double {
+    #|  let mut x = 1.5
+    #|  x += 2.25
+    #|  x *= 2.0
+    #|  x
+    #|}
+    #|
+    #|fn double_to_string_len(x : Double) -> Int {
+    #|  x.to_string().length()
+    #|}
+    #|
+    #|fn float_array_sum() -> Float {
+    #|  let xs = [0.5F, 1.5F, 2.25F]
+    #|  xs[0] + xs[1] + xs[2]
+    #|}
+    #|
+    #|fn double_array_push_sum() -> Double {
+    #|  let mut xs = [1.5]
+    #|  xs.push(2.25)
+    #|  xs[0] + xs[1]
+    #|}
+    #|
+    #|fn double_parse(s : String) -> Double {
+    #|  parse_double(s)
+    #|}
   source
 }

@@ -133,7 +133,9 @@ test "errors: unsupported expression constructs" {
     "fn f() -> Int { \"hello\" }", "body of function 'f': expected Int, found String",
   )
   expect_failure(
-    "fn f() -> Int { 1.5 }", "only integer, boolean and string literals are supported in the subset",
+    // A bare decimal literal is now a Double literal; returning one from
+    // an Int function is a type error, not an extraction error.
+    "fn f() -> Int { 1.5 }", "body of function 'f': expected Int, found Double",
   )
   // `while`, C-style `for`, `let mut` and assignment are now supported; the
   // shapes below are the remaining unsupported variants.
@@ -196,7 +198,7 @@ test "errors: unsupported expression constructs" {
     "fn f() -> Int { let mut x = 1; x += true; x }", "operand of '+': expected Int, found Bool",
   )
   expect_failure(
-    "fn f() -> Int { let mut b = true; b += 1; b }", "augmented assignment '+=' requires an integer variable in the subset",
+    "fn f() -> Int { let mut b = true; b += 1; b }", "augmented assignment '+=' requires an integer or floating-point variable in the subset, got 'b' of type Bool",
   )
   expect_failure(
     "fn f() -> Int { let mut x = 1; x = true; x }", "assigned value to 'x': expected Int, found Bool",

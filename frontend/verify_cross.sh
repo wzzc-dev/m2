@@ -30,10 +30,10 @@ aarch64-linux-gnu-gcc -c "$asm_dir/acceptance_aarch64.s" \
 # (qemu-user-static has no dynamic library setup).
 riscv64-linux-gnu-gcc -static "$frontend_dir/c/main.c" \
   "$frontend_dir/runtime/runtime.c" \
-  "$out_dir/acceptance_riscv64.o" -o "$out_dir/acceptance_riscv64"
+  "$out_dir/acceptance_riscv64.o" -lm -o "$out_dir/acceptance_riscv64"
 aarch64-linux-gnu-gcc -static "$frontend_dir/c/main.c" \
   "$frontend_dir/runtime/runtime.c" \
-  "$out_dir/acceptance_aarch64.o" -o "$out_dir/acceptance_aarch64"
+  "$out_dir/acceptance_aarch64.o" -lm -o "$out_dir/acceptance_aarch64"
 
 rv_output="$(qemu-riscv64-static "$out_dir/acceptance_riscv64")"
 a64_output="$(qemu-aarch64-static "$out_dir/acceptance_aarch64")"
