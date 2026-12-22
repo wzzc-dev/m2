@@ -1314,6 +1314,67 @@ pub fn acceptance_source() -> String {
     #|  ["a", "bb", "ccc"].slice(1, 3)[1].length()
     #|}
     #|
+    #|fn array_view_middle() -> Int {
+    #|  [1, 2, 3, 4, 5][1:4][0] + [1, 2, 3, 4, 5][1:4][2]
+    #|}
+    #|
+    #|fn array_view_length() -> Int {
+    #|  [1, 2, 3, 4, 5][1:4].length()
+    #|}
+    #|
+    #|fn array_view_to_end() -> Int {
+    #|  [1, 2, 3][1:].length()
+    #|}
+    #|
+    #|fn array_view_from_start() -> Int {
+    #|  [1, 2, 3][:2][1]
+    #|}
+    #|
+    #|fn array_view_empty() -> Int {
+    #|  [1, 2, 3][2:2].length()
+    #|}
+    #|
+    #|fn array_view_get() -> Int {
+    #|  match [1, 2, 3][1:3].get(1) {
+    #|    Some(x) => x
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn array_view_contains() -> Int {
+    #|  if [1, 2, 3, 4][1:3].contains(2) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_view_sees_mutation() -> Int {
+    #|  let mut xs = [1, 2, 3]
+    #|  let v = xs[0:3]
+    #|  xs.set(1, 20)
+    #|  v[1]
+    #|}
+    #|
+    #|fn array_view_of_view() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:4]
+    #|  let w = v[0:2]
+    #|  w[1]
+    #|}
+    #|
+    #|fn array_view_string() -> Int {
+    #|  ["a", "bb", "ccc"][1:3][1].length()
+    #|}
+    #|
+    #|fn array_view_keeps_backing_alive() -> Int {
+    #|  let xs = [1, 2, 3]
+    #|  let v = xs[0:2]
+    #|  v[0] + xs[1]
+    #|}
+    #|
+    #|fn array_view_bool() -> Int {
+    #|  match [true, false][0:2].get(1) {
+    #|    Some(b) => if b { 1 } else { 0 }
+    #|    None => -1
+    #|  }
+    #|}
+    #|
     #|fn string_contains_sub() -> Int {
     #|  if "hello world".contains("world") { 1 } else { 0 }
     #|}

@@ -328,7 +328,9 @@ test "new core calls reject bad receivers, arguments and shapes" {
     #|    None => 0
     #|  }
     #|}
-  expect_failure(bad_get_receiver, "'.get()' target: expected an Array type")
+  expect_failure(
+    bad_get_receiver, "'.get()' target: expected an Array or ArrayView type",
+  )
   let bad_get_index =
     #|fn bad_get_index() -> Int {
     #|  match [1].get(true) {
@@ -363,7 +365,7 @@ test "new core calls reject bad receivers, arguments and shapes" {
     #|  if [[1]].contains([1]) { 1 } else { 0 }
     #|}
   expect_failure(
-    bad_contains_elem, "'.contains()' is only supported on Array[Int], Array[Bool] and Array[String]",
+    bad_contains_elem, "'.contains()' is only supported on Array[Int], Array[Bool], Array[String] and the corresponding ArrayView types in the subset",
   )
   let bad_slice_receiver =
     #|fn bad_slice_receiver() -> Int {

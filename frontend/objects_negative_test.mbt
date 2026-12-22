@@ -10,7 +10,7 @@ test "errors: array literal and indexing type rules" {
     "fn f(xs : Array[Int]) -> Int { xs[true] }", "operand of 'array index': expected Int, found Bool",
   )
   expect_failure(
-    "fn f(n : Int) -> Int { n[0] }", "indexing target: expected an Array type, found Int",
+    "fn f(n : Int) -> Int { n[0] }", "indexing target: expected an Array or ArrayView type, found Int",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Unit { xs[0] = true; () }", "assigned array element: expected Int, found Bool",
@@ -26,7 +26,7 @@ test "errors: array literal and indexing type rules" {
   // wrong type instead (covered above); shift aug-ops stay rejected
   // at the parser level.
   expect_failure(
-    "fn f(s : String) -> Int { s[0] }", "indexing target: expected an Array type, found String",
+    "fn f(s : String) -> Int { s[0] }", "indexing target: expected an Array or ArrayView type, found String",
   )
   expect_failure(
     "fn f() -> Int { [1, 2][true] }", "operand of 'array index': expected Int, found Bool",
@@ -36,10 +36,10 @@ test "errors: array literal and indexing type rules" {
 ///|
 test "errors: length() and string typing rules" {
   expect_failure(
-    "fn f(n : Int) -> Int { n.length() }", "'.length()' is only supported on Array and String",
+    "fn f(n : Int) -> Int { n.length() }", "'.length()' is only supported on Array, ArrayView and String in the subset",
   )
   expect_failure(
-    "fn f(b : Bool) -> Int { b.length() }", "'.length()' is only supported on Array and String",
+    "fn f(b : Bool) -> Int { b.length() }", "'.length()' is only supported on Array, ArrayView and String in the subset",
   )
   expect_failure(
     "fn f(s : String) -> Int { s.length(1) }", "'.length()' takes no arguments in the subset",
@@ -87,9 +87,6 @@ test "errors: array iteration and string literal escapes" {
 test "errors: unsupported array and string constructs" {
   expect_failure(
     "fn f() -> Array[Int] { [..[1, 2]] }", "array spread literals are not supported in the subset",
-  )
-  expect_failure(
-    "fn f(xs : Array[Int]) -> Int { xs[0:2].length() }", "array slices are not supported in the subset",
   )
   expect_failure(
     "fn f() -> Int { [for i in 0..<3 => i].length() }", "list comprehensions are not supported in the subset",

@@ -23,6 +23,10 @@ priv enum ResTy {
   ResUnit
   ResNever
   ResArray(ResTy)
+  /// Read-only view into a section of an `Array[T]` (core
+  /// `ArrayView[T]`); a counted heap object holding the backing
+  /// array plus start/length (see `lower_view_drop`).
+  ResArrayView(ResTy)
   ResString
   ResFn(Array[ResTy], ResTy)
   /// A `struct` heap object (named type, see `object-model-design.md`).
@@ -107,6 +111,9 @@ priv enum TeKind {
   TEContains(TypedExpr, TypedExpr)
   /// `xs.slice(start, end?)` — fresh `Array[T]` copy; result Array[T].
   TESlice(TypedExpr, TypedExpr, TypedExpr?)
+  /// `xs[start:end]` — read-only `ArrayView[T]`; start/end are
+  /// `None` for the defaults 0 / length.
+  TEArrayView(TypedExpr, TypedExpr?, TypedExpr?)
   /// `s.contains(sub)` — result Bool.
   TEStringContains(TypedExpr, TypedExpr)
   /// `s.substring(start, end?)` — UTF-16 code units; result String.
@@ -192,6 +199,7 @@ fn ty_name(ty : Ty) -> String {
     TyBool => "Bool"
     TyUnit => "Unit"
     TyArray(elem) => "Array[\{ty_name(elem)}]"
+    TyArrayView(elem) => "ArrayView[\{ty_name(elem)}]"
     TyString => "String"
     TyVar(name) => name
     TyStruct(name) => name
@@ -229,6 +237,7 @@ fn res_name(ty : ResTy) -> String {
     ResUnit => "Unit"
     ResNever => "Never"
     ResArray(elem) => "Array[\{res_name(elem)}]"
+    ResArrayView(elem) => "ArrayView[\{res_name(elem)}]"
     ResString => "String"
     ResStruct(name) => name
     ResEnum(name) => name
@@ -256,6 +265,7 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
     TyBool => ResBool
     TyUnit => ResUnit
     TyArray(elem) => ResArray(ty_to_res(elem))
+    TyArrayView(elem) => ResArrayView(ty_to_res(elem))
     TyString => ResString
     TyStruct(name) => ResStruct(name)
     TyEnum(name) => ResEnum(name)
@@ -295,6 +305,7 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
     ResBool => TyBool
     ResUnit => TyUnit
     ResArray(elem) => TyArray(res_to_ty(elem))
+    ResArrayView(elem) => TyArrayView(res_to_ty(elem))
     ResString => TyString
     ResStruct(name) => TyStruct(name)
     ResEnum(name) => TyEnum(name)
@@ -373,6 +384,11 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
     ResArray(elem) =>
       match b {
         ResArray(other) => res_eq(elem, other)
+        _ => false
+      }
+    ResArrayView(elem) =>
+      match b {
+        ResArrayView(other) => res_eq(elem, other)
         _ => false
       }
     ResString =>
@@ -465,6 +481,11 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
     TyArray(elem) =>
       match b {
         TyArray(other) => ty_eq(elem, other)
+        _ => false
+      }
+    TyArrayView(elem) =>
+      match b {
+        TyArrayView(other) => ty_eq(elem, other)
         _ => false
       }
     TyString =>
@@ -581,6 +602,10 @@ fn resolve_named_ty(
       TyArray(
         resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
       )
+    TyArrayView(elem) =>
+      TyArrayView(
+        resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
+      )
     TyFn(params, ret) => {
       let resolved : Array[Ty] = []
       for param in params {
@@ -653,6 +678,12 @@ fn resolve_named_ty_with_generic(
     }
     TyArray(elem) =>
       TyArray(
+        resolve_named_ty_with_generic(
+          elem, structs, enums, generic_structs, generic_enums,
+        ),
+      )
+    TyArrayView(elem) =>
+      TyArrayView(
         resolve_named_ty_with_generic(
           elem, structs, enums, generic_structs, generic_enums,
         ),
@@ -964,6 +995,7 @@ fn resolve_decl_ty(ty : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
       }
     }
     TyArray(elem) => TyArray(resolve_decl_ty(elem, ctx))
+    TyArrayView(elem) => TyArrayView(resolve_decl_ty(elem, ctx))
     TyFn(params, ret) => {
       let resolved : Array[Ty] = []
       for param in params {
@@ -999,6 +1031,7 @@ fn ensure_in_ty(ty : Ty, ctx : CheckCtx) -> Unit raise FrontendError {
       ensure_instance(name, ctx.generic_structs.contains(name), resolved, ctx)
     }
     TyArray(elem) => ensure_in_ty(elem, ctx)
+    TyArrayView(elem) => ensure_in_ty(elem, ctx)
     TyFn(params, ret) => {
       for param in params {
         ensure_in_ty(param, ctx)
@@ -1015,6 +1048,7 @@ fn ty_contains_var(ty : Ty) -> Bool {
   match ty {
     TyVar(_) => true
     TyArray(elem) => ty_contains_var(elem)
+    TyArrayView(elem) => ty_contains_var(elem)
     TyNamedArgs(_, args) => {
       for arg in args {
         if ty_contains_var(arg) {
@@ -1062,6 +1096,14 @@ fn unify_ty(
     TyArray(elem) =>
       match actual {
         TyArray(other) => unify_ty(elem, other, bindings, context)
+        _ =>
+          raise FrontendError(
+            "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
+          )
+      }
+    TyArrayView(elem) =>
+      match actual {
+        TyArrayView(other) => unify_ty(elem, other, bindings, context)
         _ =>
           raise FrontendError(
             "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
@@ -1521,7 +1563,12 @@ fn mk(kind : TeKind, ty : ResTy) -> TypedExpr {
 /// dropped through `mb_drop_closure_env` like any other counted type.
 fn is_counted_ty(ty : ResTy) -> Bool {
   match ty {
-    ResString | ResArray(_) | ResStruct(_) | ResEnum(_) | ResFn(_, _) => true
+    ResString
+    | ResArray(_)
+    | ResArrayView(_)
+    | ResStruct(_)
+    | ResEnum(_)
+    | ResFn(_, _) => true
     _ => false
   }
 }
@@ -2519,12 +2566,12 @@ fn check_expr_mut(
         resume_ty, ctx, expected,
       )
       let elem_ty = match array_typed.ty {
-        ResArray(elem) => elem
+        ResArray(elem) | ResArrayView(elem) => elem
         ResNever =>
           raise FrontendError("indexing target: expression never returns")
         other =>
           raise FrontendError(
-            "indexing target: expected an Array type, found \{res_name(other)}",
+            "indexing target: expected an Array or ArrayView type, found \{res_name(other)}",
           )
       }
       let index_typed = check_expr_mut(
@@ -2627,10 +2674,10 @@ fn check_expr_mut(
         resume_ty, ctx, expected,
       )
       match typed.ty {
-        ResArray(_) | ResString => mk(TELength(typed), ResInt)
+        ResArray(_) | ResArrayView(_) | ResString => mk(TELength(typed), ResInt)
         _ =>
           raise FrontendError(
-            "'.length()' is only supported on Array and String in the subset, found \{res_name(typed.ty)}",
+            "'.length()' is only supported on Array, ArrayView and String in the subset, found \{res_name(typed.ty)}",
           )
       }
     }
@@ -2849,12 +2896,12 @@ fn check_expr_mut(
         resume_ty, ctx, expected,
       )
       let elem_ty = match target_typed.ty {
-        ResArray(elem) => elem
+        ResArray(elem) | ResArrayView(elem) => elem
         ResNever =>
           raise FrontendError("'.get()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.get()' target: expected an Array type, found \{res_name(other)}",
+            "'.get()' target: expected an Array or ArrayView type, found \{res_name(other)}",
           )
       }
       let index_typed = check_expr_mut(
@@ -2909,12 +2956,12 @@ fn check_expr_mut(
           }
           mk(TEStringContains(target_typed, sub_typed), ResBool)
         }
-        ResArray(elem_ty) => {
+        ResArray(elem_ty) | ResArrayView(elem_ty) => {
           match elem_ty {
             ResInt | ResBool | ResString => ()
             _ =>
               raise FrontendError(
-                "'.contains()' is only supported on Array[Int], Array[Bool] and Array[String] in the subset, found Array[\{res_name(elem_ty)}]",
+                "'.contains()' is only supported on Array[Int], Array[Bool], Array[String] and the corresponding ArrayView types in the subset, found \{res_name(target_typed.ty)}",
               )
           }
           let value_typed = check_expr_mut(
@@ -2928,7 +2975,7 @@ fn check_expr_mut(
           raise FrontendError("'.contains()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.contains()' target: expected an Array or String, found \{res_name(other)}",
+            "'.contains()' target: expected an Array, ArrayView or String, found \{res_name(other)}",
           )
       }
     }
@@ -2963,6 +3010,48 @@ fn check_expr_mut(
         None => None
       }
       mk(TESlice(target_typed, start_typed, end_typed), ResArray(elem_ty))
+    }
+    SArrayView(target, start_opt, end_opt) => {
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      let elem_ty = match target_typed.ty {
+        ResArray(elem) => elem
+        ResArrayView(elem) => elem
+        ResNever =>
+          raise FrontendError("array view target: expression never returns")
+        other =>
+          raise FrontendError(
+            "array view target: expected an Array or ArrayView type, found \{res_name(other)}",
+          )
+      }
+      let start_typed = match start_opt {
+        Some(start) => {
+          let typed = check_expr_mut(
+            start, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          require_int(typed.ty, "array view start")
+          Some(typed)
+        }
+        None => None
+      }
+      let end_typed = match end_opt {
+        Some(end) => {
+          let typed = check_expr_mut(
+            end, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          require_int(typed.ty, "array view end")
+          Some(typed)
+        }
+        None => None
+      }
+      mk(
+        TEArrayView(target_typed, start_typed, end_typed),
+        ResArrayView(elem_ty),
+      )
     }
     SSubstring(target, start, end_opt) => {
       let target_typed = check_expr_mut(
@@ -3145,6 +3234,10 @@ fn check_expr_mut(
         ResArray(_) =>
           raise FrontendError(
             "match in the subset only supports integer, Bool and enum scrutinees, found Array",
+          )
+        ResArrayView(_) =>
+          raise FrontendError(
+            "match in the subset only supports integer, Bool and enum scrutinees, found ArrayView",
           )
         ResString =>
           raise FrontendError(
@@ -3754,6 +3847,10 @@ fn check_expr_mut(
         ResArray(elem) => elem
         ResNever =>
           raise FrontendError("for x in ... iterable: expression never returns")
+        ResArrayView(_) =>
+          raise FrontendError(
+            "for x in ... over an ArrayView is not supported in the subset (iterate an Array instead)",
+          )
         other =>
           raise FrontendError(
             "for x in ... iterable must be an Array type, found \{res_name(other)}",
@@ -4824,6 +4921,17 @@ fn collect_free_vars(
         None => ()
       }
     }
+    SArrayView(target, start_opt, end_opt) => {
+      collect_free_vars(target, bound, out)
+      match start_opt {
+        Some(start) => collect_free_vars(start, bound, out)
+        None => ()
+      }
+      match end_opt {
+        Some(end) => collect_free_vars(end, bound, out)
+        None => ()
+      }
+    }
     SSubstring(target, start, end_opt) => {
       collect_free_vars(target, bound, out)
       collect_free_vars(start, bound, out)
@@ -4936,6 +5044,7 @@ fn encode_ty_key(ty : Ty) -> String {
     TyUnit => "Unit"
     TyString => "String"
     TyArray(elem) => "Array__" + encode_ty_key(elem)
+    TyArrayView(elem) => "ArrayView__" + encode_ty_key(elem)
     TyStruct(name) | TyEnum(name) => name
     TyNamed(name) => name
     TyNamedArgs(name, args) => {
@@ -5079,7 +5188,12 @@ fn substring(s : String, start : Int32, end : Int32) -> String {
 /// Parse one `encode_ty_key` segment starting at `pos`, returning
 /// the decoded type and the index just past it.
 fn parse_ty_key(s : String, pos : Int32) -> (Ty, Int32)? {
-  if has_prefix_at(s, pos, "Array__") {
+  if has_prefix_at(s, pos, "ArrayView__") {
+    match parse_ty_key(s, pos + 11) {
+      Some((elem, next)) => Some((TyArrayView(elem), next))
+      None => None
+    }
+  } else if has_prefix_at(s, pos, "Array__") {
     match parse_ty_key(s, pos + 7) {
       Some((elem, next)) => Some((TyArray(elem), next))
       None => None

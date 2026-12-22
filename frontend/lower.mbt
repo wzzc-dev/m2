@@ -127,8 +127,12 @@ fn Lowerer::return_type_for_ty(
     TyDouble => (self.f64_ty : &@IR.Type)
     TyBool => (self.i1_ty : &@IR.Type)
     TyUnit => (self.void_ty : &@IR.Type)
-    TyArray(_) | TyString | TyFn(_, _) | TyStruct(_) | TyEnum(_) =>
-      (self.ptr_ty : &@IR.Type)
+    TyArray(_)
+    | TyArrayView(_)
+    | TyString
+    | TyFn(_, _)
+    | TyStruct(_)
+    | TyEnum(_) => (self.ptr_ty : &@IR.Type)
     TyNamed(name) =>
       raise FrontendError(
         "internal lowering error: unresolved named type '\{name}' reached lowering",
@@ -156,8 +160,12 @@ fn Lowerer::param_type_for_ty(
     TyDouble => (self.f64_ty : &@IR.Type)
     TyBool => (self.i1_ty : &@IR.Type)
     TyUnit => (self.ptr_ty : &@IR.Type)
-    TyArray(_) | TyString | TyFn(_, _) | TyStruct(_) | TyEnum(_) =>
-      (self.ptr_ty : &@IR.Type)
+    TyArray(_)
+    | TyArrayView(_)
+    | TyString
+    | TyFn(_, _)
+    | TyStruct(_)
+    | TyEnum(_) => (self.ptr_ty : &@IR.Type)
     TyNamed(name) =>
       raise FrontendError(
         "internal lowering error: unresolved named type '\{name}' reached lowering",
@@ -184,8 +192,12 @@ fn Lowerer::phi_type(
     ResFloat => (self.f32_ty : &@IR.Type)
     ResDouble => (self.f64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
-    ResArray(_) | ResString | ResFn(_, _) | ResStruct(_) | ResEnum(_) =>
-      (self.ptr_ty : &@IR.Type)
+    ResArray(_)
+    | ResArrayView(_)
+    | ResString
+    | ResFn(_, _)
+    | ResStruct(_)
+    | ResEnum(_) => (self.ptr_ty : &@IR.Type)
     _ =>
       raise FrontendError(
         "internal lowering error: no PHI type for \{res_name(ty)}",
@@ -205,8 +217,12 @@ fn Lowerer::value_type(
     ResFloat => (self.f32_ty : &@IR.Type)
     ResDouble => (self.f64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
-    ResArray(_) | ResString | ResFn(_, _) | ResStruct(_) | ResEnum(_) =>
-      (self.ptr_ty : &@IR.Type)
+    ResArray(_)
+    | ResArrayView(_)
+    | ResString
+    | ResFn(_, _)
+    | ResStruct(_)
+    | ResEnum(_) => (self.ptr_ty : &@IR.Type)
     _ =>
       raise FrontendError(
         "internal lowering error: no value type for \{res_name(ty)}",
@@ -226,8 +242,12 @@ fn Lowerer::elem_type(
     ResFloat => (self.f32_ty : &@IR.Type)
     ResDouble => (self.f64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
-    ResString | ResArray(_) | ResStruct(_) | ResEnum(_) | ResFn(_, _) =>
-      (self.ptr_ty : &@IR.Type)
+    ResString
+    | ResArray(_)
+    | ResArrayView(_)
+    | ResStruct(_)
+    | ResEnum(_)
+    | ResFn(_, _) => (self.ptr_ty : &@IR.Type)
     _ =>
       raise FrontendError(
         "internal lowering error: unsupported array element type \{res_name(elem)}",
@@ -311,7 +331,12 @@ fn Lowerer::decref(
 /// `Array[...]`). Value elements (`Int`/`Bool`) are plain values.
 fn is_ref_elem(ty : ResTy) -> Bool {
   match ty {
-    ResString | ResArray(_) | ResStruct(_) | ResEnum(_) | ResFn(_, _) => true
+    ResString
+    | ResArray(_)
+    | ResArrayView(_)
+    | ResStruct(_)
+    | ResEnum(_)
+    | ResFn(_, _) => true
     _ => false
   }
 }
@@ -381,6 +406,16 @@ fn Lowerer::drop_value(
         None =>
           raise FrontendError(
             "internal lowering error: missing drop helper for closure environment",
+          )
+      }
+    ResArrayView(_) =>
+      match self.drop_funcs.get("mb_drop_array_view") {
+        Some(func) => {
+          let _ = self.builder.createCall(func, [value])
+        }
+        None =>
+          raise FrontendError(
+            "internal lowering error: missing drop helper for ArrayView",
           )
       }
     _ => self.decref(ty, value)
@@ -559,6 +594,54 @@ fn Lowerer::element_ptr(
 }
 
 ///|
+/// Payload type of a read-only `ArrayView` object:
+/// `struct { ptr buf, i32 start, i32 length }`. `buf` is the backing
+/// array's payload pointer, owned by the view (incref'd at creation,
+/// dropped by `mb_drop_array_view`).
+fn Lowerer::view_payload_type(self : Lowerer) -> @IR.StructType raise {
+  self.ctx.getStructType([
+    (self.ptr_ty : &@IR.Type),
+    (self.i32_ty : &@IR.Type),
+    (self.i32_ty : &@IR.Type),
+  ])
+}
+
+///|
+/// Address of field `index` of an `ArrayView` object (`0` = `buf`,
+/// `1` = `start`, `2` = `length`).
+fn Lowerer::view_field_ptr(
+  self : Lowerer,
+  view : &@IR.Value,
+  index : Int32,
+  field_ty : &@IR.Type,
+) -> &@IR.Value raise {
+  let _ = field_ty
+  self.struct_field_ptr(view, self.view_payload_type(), index)
+}
+
+///|
+/// Address of element `index` (relative to the view) in the backing
+/// array of view object `view`: `buf[start + index]`. Loads `buf` and
+/// `start` from the view object at the current insertion point.
+fn Lowerer::view_element_ptr(
+  self : Lowerer,
+  view : &@IR.Value,
+  elem_ty : &@IR.Type,
+  index : &@IR.Value,
+) -> &@IR.Value raise {
+  let buf = self.builder.createLoad(
+    self.ptr_ty,
+    self.view_field_ptr(view, 0, self.ptr_ty),
+  )
+  let start = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view, 1, self.i32_ty),
+  )
+  let backing_index = self.builder.createAdd(start, index)
+  self.element_ptr(buf, elem_ty, backing_index)
+}
+
+///|
 /// Normalize an `i32` value to a signed `i64` before a comparison.
 /// MoonMIR's AArch64 backend emits 64-bit compares for standalone ICmp
 /// instructions, and AArch64 C ABI leaves the upper 32 bits of `int` argument
@@ -696,8 +779,12 @@ fn Lowerer::alloca_type(
     ResFloat => (self.f32_ty : &@IR.Type)
     ResDouble => (self.f64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
-    ResArray(_) | ResString | ResFn(_, _) | ResStruct(_) | ResEnum(_) =>
-      (self.ptr_ty : &@IR.Type)
+    ResArray(_)
+    | ResArrayView(_)
+    | ResString
+    | ResFn(_, _)
+    | ResStruct(_)
+    | ResEnum(_) => (self.ptr_ty : &@IR.Type)
     _ =>
       raise FrontendError(
         "internal lowering error: no alloca type for \{res_name(ty)}",
@@ -791,6 +878,7 @@ fn Lowerer::join_branches(
     | ResDouble
     | ResBool
     | ResArray(_)
+    | ResArrayView(_)
     | ResString
     | ResFn(_, _)
     | ResStruct(_)
@@ -1308,6 +1396,7 @@ fn Lowerer::lower_expr(
             | ResDouble
             | ResBool
             | ResArray(_)
+            | ResArrayView(_)
             | ResString
             | ResFn(_, _)
             | ResStruct(_)
@@ -1338,6 +1427,7 @@ fn Lowerer::lower_expr(
             | ResDouble
             | ResBool
             | ResArray(_)
+            | ResArrayView(_)
             | ResString
             | ResFn(_, _)
             | ResStruct(_)
@@ -1386,6 +1476,7 @@ fn Lowerer::lower_expr(
           | ResDouble
           | ResBool
           | ResArray(_)
+          | ResArrayView(_)
           | ResString
           | ResFn(_, _)
           | ResStruct(_)
@@ -1414,6 +1505,7 @@ fn Lowerer::lower_expr(
         | ResDouble
         | ResBool
         | ResArray(_)
+        | ResArrayView(_)
         | ResString
         | ResFn(_, _)
         | ResStruct(_)
@@ -1627,6 +1719,7 @@ fn Lowerer::lower_expr(
         | ResDouble
         | ResBool
         | ResArray(_)
+        | ResArrayView(_)
         | ResString
         | ResFn(_, _)
         | ResStruct(_)
@@ -1951,6 +2044,7 @@ fn Lowerer::lower_expr(
               | ResDouble
               | ResBool
               | ResArray(_)
+              | ResArrayView(_)
               | ResString
               | ResFn(_, _)
               | ResStruct(_)
@@ -2483,6 +2577,7 @@ fn Lowerer::lower_expr(
         | ResDouble
         | ResBool
         | ResArray(_)
+        | ResArrayView(_)
         | ResString
         | ResFn(_, _)
         | ResStruct(_)
@@ -2501,7 +2596,14 @@ fn Lowerer::lower_expr(
         index, env, mut_env, loops, "array index",
       )
       let elem_ty = self.elem_type(expr.ty)
-      let elem_ptr = self.element_ptr(array_ptr, elem_ty, index_value)
+      // A view indexes the backing array at `start + index` (no
+      // bounds check, like `Array::at` on a plain array); the view
+      // object itself is dropped below.
+      let elem_ptr = match array.ty {
+        ResArrayView(_) =>
+          self.view_element_ptr(array_ptr, elem_ty, index_value)
+        _ => self.element_ptr(array_ptr, elem_ty, index_value)
+      }
       let loaded = self.builder.createLoad(elem_ty, elem_ptr)
       // The array owns its elements; reading one yields a fresh owned
       // reference. The indexing target's fresh owned reference is
@@ -2568,10 +2670,16 @@ fn Lowerer::lower_expr(
       let ptr = self.lower_as_value(
         target, env, mut_env, loops, "'.length()' target",
       )
-      let length_value = self.builder.createLoad(
-        self.i32_ty,
-        self.header_meta_ptr(ptr),
-      )
+      // A view's length is its stored `length` field (not the
+      // backing array's `meta`); arrays and strings read `meta`.
+      let length_value = match target.ty {
+        ResArrayView(_) =>
+          self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(ptr, 2, self.i32_ty),
+          )
+        _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(ptr))
+      }
       if !self.block_terminated() {
         self.drop_value(target.ty, ptr)
       }
@@ -2677,6 +2785,8 @@ fn Lowerer::lower_expr(
       Some(self.call_runtime("mb_parse_double", [ptr]))
     }
     TEGet(target, index) => self.lower_get(target, index, env, mut_env, loops)
+    TEArrayView(target, start_opt, end_opt) =>
+      self.lower_array_view(target, start_opt, end_opt, env, mut_env, loops)
     TESet(name, index, value) =>
       self.lower_set(name, index, value, env, mut_env, loops)
     TEContains(target, value) =>
@@ -2788,6 +2898,7 @@ fn Lowerer::lower_expr(
         | ResDouble
         | ResBool
         | ResArray(_)
+        | ResArrayView(_)
         | ResString
         | ResFn(_, _)
         | ResStruct(_)
@@ -2813,6 +2924,7 @@ fn Lowerer::lower_expr(
         | ResDouble
         | ResBool
         | ResArray(_)
+        | ResArrayView(_)
         | ResString
         | ResFn(_, _)
         | ResStruct(_)
@@ -2935,6 +3047,7 @@ fn Lowerer::closure_struct_type(
         TyBool => fields.push((self.i1_ty : &@IR.Type))
         TyUnit => fields.push((self.ptr_ty : &@IR.Type))
         TyArray(_)
+        | TyArrayView(_)
         | TyString
         | TyFn(_, _)
         | TyStruct(_)
@@ -3106,6 +3219,7 @@ fn Lowerer::lower_closure(
       | TyDouble
       | TyBool
       | TyArray(_)
+      | TyArrayView(_)
       | TyString
       | TyFn(_, _)
       | TyStruct(_)
@@ -3165,6 +3279,7 @@ fn Lowerer::lower_closure(
           )
         TyUnit => body_env.set(capture_name, self.unit_value())
         TyArray(_)
+        | TyArrayView(_)
         | TyString
         | TyFn(_, _)
         | TyStruct(_)
@@ -3235,6 +3350,7 @@ fn Lowerer::lower_closure(
       | TyDouble
       | TyBool
       | TyArray(_)
+      | TyArrayView(_)
       | TyString
       | TyFn(_, _)
       | TyStruct(_)
@@ -3307,6 +3423,7 @@ fn Lowerer::call_closure_value(
       | ResDouble
       | ResBool
       | ResArray(_)
+      | ResArrayView(_)
       | ResString
       | ResFn(_, _)
       | ResStruct(_)
@@ -3404,6 +3521,11 @@ fn Lowerer::declare_drop_helpers(
     let helper = module_.addFunction(fn_ty, "mb_drop_array_" + decl.name)
     self.drop_funcs.set("mb_drop_array_" + decl.name, helper)
   }
+  // `ArrayView[T]` is a built-in counted heap type (not a user
+  // struct): one shared helper drops the view's `buf` reference
+  // when the last view reference goes away.
+  let view_helper = module_.addFunction(fn_ty, "mb_drop_array_view")
+  self.drop_funcs.set("mb_drop_array_view", view_helper)
 }
 
 ///|
@@ -3425,6 +3547,55 @@ fn Lowerer::lower_drop_helpers(
   }
   for decl in enums {
     self.lower_array_drop(decl.name, ResEnum(decl.name))
+  }
+  self.lower_view_drop()
+}
+
+///|
+/// Emit the body of `mb_drop_array_view(ptr)`: when the view's
+/// refcount reaches zero (rc >> 5 == 1), decref the backing array
+/// held in field 0 (`buf`), then decref the view shell. While the
+/// view is still shared, only the shell reference is released and
+/// `buf` stays owned by the view object. `mb_decref` to zero on a
+/// kind-0 object would run `mb_drop_object`, which does not know
+/// the view layout, so every view drop goes through this helper
+/// (see `drop_value`).
+fn Lowerer::lower_view_drop(self : Lowerer) -> Unit raise {
+  let helper = match self.drop_funcs.get("mb_drop_array_view") {
+    Some(func) => func
+    None =>
+      raise FrontendError(
+        "internal lowering error: missing drop helper 'mb_drop_array_view'",
+      )
+  }
+  let entry = helper.addBasicBlock(name="entry")
+  self.builder.setInsertPoint(entry)
+  let arg = match helper.getArg(0) {
+    Some(arg) => arg
+    None =>
+      raise FrontendError(
+        "internal lowering error: drop helper 'mb_drop_array_view' has no argument",
+      )
+  }
+  let _ = arg.setName("p")
+  self.emit_rc_guard(arg)
+  let buf = self.builder.createLoad(
+    self.ptr_ty,
+    self.view_field_ptr(arg, 0, self.ptr_ty),
+  )
+  let _ = self.builder.createCall(self.runtime_func("mb_decref"), [buf])
+  match self.drop_shell_block {
+    Some(shell) => {
+      self.drop_shell_block = None
+      let _ = self.builder.createBr(shell)
+      self.builder.setInsertPoint(shell)
+      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
+      let _ = self.builder.createRetVoid()
+    }
+    None => {
+      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
+      let _ = self.builder.createRetVoid()
+    }
   }
 }
 
@@ -3906,6 +4077,7 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyDouble
       | TyBool
       | TyArray(_)
+      | TyArrayView(_)
       | TyString
       | TyFn(_, _)
       | TyStruct(_)
@@ -3966,6 +4138,7 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyDouble
       | TyBool
       | TyArray(_)
+      | TyArrayView(_)
       | TyString
       | TyFn(_, _)
       | TyStruct(_)
@@ -4100,6 +4273,32 @@ fn Lowerer::lower_layout_registration(
       tag = tag + 1
     }
   }
+  // The built-in `ArrayView` layout: one counted child (`buf` at
+  // payload offset 0), registered under its own id so the
+  // trial-deletion collector sees the view -> backing-array edge.
+  let view_payload_ty = self.view_payload_type()
+  let view_offsets = [data_layout.getStructTypeOffset(view_payload_ty, 0)]
+  let view_table_name = "mb_layout_ArrayView"
+  let view_array_ty = self.ctx.getArrayType(i32_ty, view_offsets.length())
+  let view_initializer = self.ctx.getConstInt32Array(view_offsets)
+  let _ = module_.addGlobalVariable(
+    (view_array_ty : &@IR.Type),
+    view_table_name,
+    initializer=(view_initializer : &@IR.Constant),
+    linkage=Private,
+  )
+  let view_global = match module_.globals.get(view_table_name) {
+    Some(gv) => gv
+    None =>
+      raise FrontendError(
+        "internal lowering error: missing layout table '\{view_table_name}'",
+      )
+  }
+  let _ = self.builder.createCall(register, [
+    (self.ctx.getConstInt32(self.layout_id_of("ArrayView")) : &@IR.Value),
+    (self.ctx.getConstInt32(view_offsets.length()) : &@IR.Value),
+    (view_global : &@IR.Value),
+  ])
   // Closure layouts are discovered while lowering function bodies,
   // which happens after this call, so the function is left
   // unterminated: `lower_closure_layout_registration` appends their
@@ -4364,6 +4563,11 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     lowerer.layout_ids.set(decl.name, layout_id)
     layout_id = layout_id + 1
   }
+  // The built-in `ArrayView` type gets one layout id of its own,
+  // right after the user declarations; it is element-type
+  // independent (the layout only knows the `buf` child).
+  lowerer.layout_ids.set("ArrayView", layout_id)
+  layout_id = layout_id + 1
   // Closure environment layout ids start after the largest id
   // actually used: enum variants register under `base + tag`, so
   // the last enum's variants reach `base + variants.length - 1`,
@@ -4550,19 +4754,27 @@ fn Lowerer::lower_get(
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
   let elem_ty = match target.ty {
-    ResArray(elem) => elem
+    ResArray(elem) | ResArrayView(elem) => elem
     _ =>
       raise FrontendError(
-        "internal lowering error: '.get()' target is not an Array",
+        "internal lowering error: '.get()' target is not an Array or ArrayView",
       )
+  }
+  let is_view = match target.ty {
+    ResArrayView(_) => true
+    _ => false
   }
   let array_ptr = self.lower_as_value(
     target, env, mut_env, loops, "'.get()' target",
   )
-  let length_value = self.builder.createLoad(
-    self.i32_ty,
-    self.header_meta_ptr(array_ptr),
-  )
+  let length_value = match target.ty {
+    ResArrayView(_) =>
+      self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(array_ptr, 2, self.i32_ty),
+      )
+    _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(array_ptr))
+  }
   let index_value = self.lower_as_value(
     index, env, mut_env, loops, "'.get()' index",
   )
@@ -4587,11 +4799,11 @@ fn Lowerer::lower_get(
     let _ = self.builder.createCondBr(in_range, some_bb, none_bb)
   }
   self.builder.setInsertPoint(some_bb)
-  let elem_ptr = self.element_ptr(
-    array_ptr,
-    self.elem_type(elem_ty),
-    index_value,
-  )
+  let elem_ptr = if is_view {
+    self.view_element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
+  } else {
+    self.element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
+  }
   let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
   self.incref(elem_ty, element)
   let some_payload = self.variant_payload_type([res_to_ty(elem_ty)])
@@ -4746,19 +4958,27 @@ fn Lowerer::lower_array_contains(
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
   let elem_ty = match target.ty {
-    ResArray(elem) => elem
+    ResArray(elem) | ResArrayView(elem) => elem
     _ =>
       raise FrontendError(
-        "internal lowering error: '.contains()' target is not an Array",
+        "internal lowering error: '.contains()' target is not an Array or ArrayView",
       )
+  }
+  let is_view = match target.ty {
+    ResArrayView(_) => true
+    _ => false
   }
   let array_ptr = self.lower_as_value(
     target, env, mut_env, loops, "'.contains()' target",
   )
-  let length_value = self.builder.createLoad(
-    self.i32_ty,
-    self.header_meta_ptr(array_ptr),
-  )
+  let length_value = match target.ty {
+    ResArrayView(_) =>
+      self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(array_ptr, 2, self.i32_ty),
+      )
+    _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(array_ptr))
+  }
   let needle = self.lower_as_value(
     value, env, mut_env, loops, "'.contains()' value",
   )
@@ -4791,11 +5011,11 @@ fn Lowerer::lower_array_contains(
   }
   self.builder.setInsertPoint(body_bb)
   let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
-  let elem_ptr = self.element_ptr(
-    array_ptr,
-    self.elem_type(elem_ty),
-    index_value,
-  )
+  let elem_ptr = if is_view {
+    self.view_element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
+  } else {
+    self.element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
+  }
   let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
   let is_match = match elem_ty {
     ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 => {
@@ -4860,11 +5080,142 @@ fn Lowerer::lower_array_contains(
 }
 
 ///|
+/// Lower `xs[start:end]` (a read-only `ArrayView[T]`): validate the
+/// range like core's `exact_view` (`0 <= start <= end <= length`,
+/// trap via `mb_abort` otherwise), then allocate a headed
+/// `struct { ptr buf, i32 start, i32 length }` object that incref's
+/// the backing array. Deriving from another view rebases `buf` onto
+/// the original array and adds the offsets. `start` defaults to 0,
+/// `end` to the target's length. The target's fresh owned reference
+/// is consumed: for an `Array` it is transferred to the view (no
+/// extra incref); for a view it is dropped after reading the fields.
+fn Lowerer::lower_array_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start_opt : TypedExpr?,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let is_source_view = match target.ty {
+    ResArrayView(_) => true
+    _ => false
+  }
+  let target_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "array view target",
+  )
+  let length_value = match target.ty {
+    ResArrayView(_) =>
+      self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target_ptr, 2, self.i32_ty),
+      )
+    _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(target_ptr))
+  }
+  let start_value = match start_opt {
+    Some(start_expr) =>
+      self.lower_as_value(start_expr, env, mut_env, loops, "array view start")
+    None => (self.ctx.getConstInt32(0) : &@IR.Value)
+  }
+  let end_value = match end_opt {
+    Some(end_expr) =>
+      self.lower_as_value(end_expr, env, mut_env, loops, "array view end")
+    None => length_value
+  }
+  let (start_lhs, start_rhs) = self.comparison_operands(
+    ResInt,
+    start_value,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+  )
+  let (end_lhs, end_rhs) = self.comparison_operands(
+    ResInt,
+    end_value,
+    length_value,
+  )
+  let range_ok = self.builder.createAnd(
+    self.builder.createICmpSGE(start_lhs, start_rhs),
+    self.builder.createAnd(
+      self.builder.createICmpSLE(start_lhs, end_lhs),
+      self.builder.createICmpSLE(end_lhs, end_rhs),
+    ),
+  )
+  let func = self.builder.getInsertFunction()
+  let ok_bb = self.add_block(func, "view_ok")
+  let trap_bb = self.add_block(func, "view_trap")
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(range_ok, ok_bb, trap_bb)
+  }
+  self.builder.setInsertPoint(trap_bb)
+  let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
+  let _ = self.builder.createRet(self.ctx.getConstInt32(0))
+  self.builder.setInsertPoint(ok_bb)
+  let view_length = self.builder.createSub(end_value, start_value)
+  let payload_ty = self.view_payload_type()
+  let view_ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+    (self.ctx.getConstInt32(self.layout_id_of("ArrayView")) : &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((payload_ty : &@IR.Type)),
+    ),
+  ])
+  if is_source_view {
+    // Rebase onto the original backing array: read `buf`/`start`
+    // from the source view, then release the source view (which
+    // drops its own `buf` reference). The new view incref's `buf`.
+    let buf = self.builder.createLoad(
+      self.ptr_ty,
+      self.view_field_ptr(target_ptr, 0, self.ptr_ty),
+    )
+    let base_start = self.builder.createLoad(
+      self.i32_ty,
+      self.view_field_ptr(target_ptr, 1, self.i32_ty),
+    )
+    let _ = self.builder.createStore(
+      buf,
+      self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+    )
+    let _ = self.builder.createStore(
+      self.builder.createAdd(base_start, start_value),
+      self.view_field_ptr(view_ptr, 1, self.i32_ty),
+    )
+    let _ = self.builder.createStore(
+      view_length,
+      self.view_field_ptr(view_ptr, 2, self.i32_ty),
+    )
+    // `buf` is an `Array[T]` payload pointer: take a fresh owned
+    // reference for the new view (the source view's reference is
+    // released by the drop below).
+    let _ = self.builder.createCall(self.runtime_func("mb_incref"), [buf])
+    self.drop_value(target.ty, target_ptr)
+  } else {
+    // Transfer the target's fresh owned reference into the view.
+    let _ = self.builder.createStore(
+      target_ptr,
+      self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+    )
+    let _ = self.builder.createStore(
+      start_value,
+      self.view_field_ptr(view_ptr, 1, self.i32_ty),
+    )
+    let _ = self.builder.createStore(
+      view_length,
+      self.view_field_ptr(view_ptr, 2, self.i32_ty),
+    )
+  }
+  Some(view_ptr)
+}
+
+///|
 /// Lower `xs.slice(start, end?)`: allocate a fresh `Array[T]` holding
-/// copies of `xs[start..end]` (elements transferred, not shared —
-/// the subset has no `ArrayView`). `end` defaults to the length.
-/// `start < 0`, `start > end`, or `end > length` traps via
-/// `mb_abort`, matching core's `exact_view` `guard`.
+/// copies of `xs[start..end]` (elements transferred, not shared).
+/// `end` defaults to the length. `start < 0`, `start > end`, or
+/// `end > length` traps via `mb_abort`, matching core's
+/// `exact_view` `guard`.
 fn Lowerer::lower_slice(
   self : Lowerer,
   target : TypedExpr,
@@ -5205,7 +5556,12 @@ fn Lowerer::lower_push(
       let int_value = self.builder.createZExt(value_value, self.i32_ty)
       self.call_runtime_ptr("mb_array_push_bool", [current, int_value])
     }
-    ResString | ResArray(_) | ResStruct(_) | ResEnum(_) | ResFn(_, _) =>
+    ResString
+    | ResArray(_)
+    | ResArrayView(_)
+    | ResStruct(_)
+    | ResEnum(_)
+    | ResFn(_, _) =>
       self.call_runtime_ptr("mb_array_push_ref", [current, value_value])
     _ =>
       raise FrontendError(
@@ -5259,7 +5615,12 @@ fn Lowerer::lower_append(
       self.call_runtime_ptr("mb_array_append_double", [current, other_value])
     ResBool =>
       self.call_runtime_ptr("mb_array_append_bool", [current, other_value])
-    ResString | ResArray(_) | ResStruct(_) | ResEnum(_) | ResFn(_, _) =>
+    ResString
+    | ResArray(_)
+    | ResArrayView(_)
+    | ResStruct(_)
+    | ResEnum(_)
+    | ResFn(_, _) =>
       self.call_runtime_ptr("mb_array_append_ref", [current, other_value])
     _ =>
       raise FrontendError(
@@ -5519,7 +5880,12 @@ fn Lowerer::lower_filter(
       let int_value = self.builder.createZExt(element, self.i32_ty)
       self.call_runtime_ptr("mb_array_push_bool", [current_result, int_value])
     }
-    ResString | ResArray(_) | ResStruct(_) | ResEnum(_) | ResFn(_, _) =>
+    ResString
+    | ResArray(_)
+    | ResArrayView(_)
+    | ResStruct(_)
+    | ResEnum(_)
+    | ResFn(_, _) =>
       self.call_runtime_ptr("mb_array_push_ref", [current_result, element])
     _ =>
       raise FrontendError(
@@ -5639,6 +6005,7 @@ fn Lowerer::lower_effect_call(
       | ResDouble
       | ResBool
       | ResArray(_)
+      | ResArrayView(_)
       | ResString
       | ResFn(_, _)
       | ResStruct(_)
@@ -5710,8 +6077,12 @@ fn Lowerer::lower_effect_call(
     ResFloat => (self.f32_ty : &@IR.Type)
     ResDouble => (self.f64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
-    ResArray(_) | ResString | ResFn(_, _) | ResStruct(_) | ResEnum(_) =>
-      (self.ptr_ty : &@IR.Type)
+    ResArray(_)
+    | ResArrayView(_)
+    | ResString
+    | ResFn(_, _)
+    | ResStruct(_)
+    | ResEnum(_) => (self.ptr_ty : &@IR.Type)
     ResNever =>
       raise FrontendError(
         "internal lowering error: effect operation returns Never",
@@ -5727,8 +6098,12 @@ fn Lowerer::lower_effect_call(
       ResFloat => ir_param_types.push((self.f32_ty : &@IR.Type))
       ResDouble => ir_param_types.push((self.f64_ty : &@IR.Type))
       ResBool => ir_param_types.push((self.i1_ty : &@IR.Type))
-      ResArray(_) | ResString | ResFn(_, _) | ResStruct(_) | ResEnum(_) =>
-        ir_param_types.push((self.ptr_ty : &@IR.Type))
+      ResArray(_)
+      | ResArrayView(_)
+      | ResString
+      | ResFn(_, _)
+      | ResStruct(_)
+      | ResEnum(_) => ir_param_types.push((self.ptr_ty : &@IR.Type))
       ResNever =>
         raise FrontendError(
           "internal lowering error: never-returning effect argument",
@@ -5787,6 +6162,7 @@ fn Lowerer::lower_resume(
           | ResDouble
           | ResBool
           | ResArray(_)
+          | ResArrayView(_)
           | ResString
           | ResFn(_, _)
           | ResStruct(_)

@@ -56,6 +56,10 @@ pub enum Ty {
   /// (`2.25`) have type `Double`.
   TyDouble
   TyArray(Ty)
+  /// Read-only view into a section of an `Array[T]` (core
+  /// `ArrayView[T]`). Heap object holding the backing array plus
+  /// start/length; reads pass through to the backing array.
+  TyArrayView(Ty)
   TyString
   TyVar(String)
   TyFn(Array[Ty], Ty)
@@ -188,8 +192,12 @@ priv enum SubExpr {
   /// true) — dispatched on the receiver type at typecheck.
   SContains(SubExpr, SubExpr)
   /// `xs.slice(start, end?)` — a fresh `Array[T]` copy of `xs[start..end]`
-  /// (the subset has no `ArrayView`; out-of-bounds traps via `mb_abort`)
+  /// (out-of-bounds traps via `mb_abort`)
   SSlice(SubExpr, SubExpr, SubExpr?)
+  /// `xs[start:end]` / `xs[start:]` / `xs[:end]` / `xs[:]` — a read-only
+  /// `ArrayView[T]` into `xs[start..end]` (defaults: start 0, end the
+  /// length; out-of-bounds traps via `mb_abort`)
+  SArrayView(SubExpr, SubExpr?, SubExpr?)
   /// `s.substring(start, end?)` (core `String::substring`, UTF-16 code
   /// units; out-of-bounds traps via `mb_abort`)
   SSubstring(SubExpr, SubExpr, SubExpr?)
@@ -681,6 +689,7 @@ fn extract_type(
             | TyBool
             | TyString
             | TyArray(_)
+            | TyArrayView(_)
             | TyVar(_)
             | TyNamed(_)
             | TyNamedArgs(_, _)
@@ -691,6 +700,41 @@ fn extract_type(
               raise error_at(
                 loc,
                 "unsupported array element type in the subset, got Array[\{ty_name(other)}]",
+              )
+          }
+        }
+        "ArrayView" => {
+          let elems = tys.to_array()
+          if elems.length() != 1 {
+            raise error_at(
+              loc,
+              "ArrayView requires exactly one type argument in the subset, got \{elems.length()}",
+            )
+          }
+          let elem = extract_type(elems[0], type_params)
+          match elem {
+            TyInt
+            | TyInt64
+            | TyUInt
+            | TyUInt64
+            | TyInt16
+            | TyUInt16
+            | TyFloat
+            | TyDouble
+            | TyBool
+            | TyString
+            | TyArray(_)
+            | TyArrayView(_)
+            | TyVar(_)
+            | TyNamed(_)
+            | TyNamedArgs(_, _)
+            | TyStruct(_)
+            | TyEnum(_)
+            | TyFn(_, _) => TyArrayView(elem)
+            other =>
+              raise error_at(
+                loc,
+                "unsupported ArrayView element type in the subset, got ArrayView[\{ty_name(other)}]",
               )
           }
         }
@@ -768,6 +812,7 @@ fn subst_ty(ty : Ty, names : Array[String], values : Array[Ty]) -> Ty {
       TyVar(name)
     }
     TyArray(elem) => TyArray(subst_ty(elem, names, values))
+    TyArrayView(elem) => TyArrayView(subst_ty(elem, names, values))
     TyStruct(name) | TyEnum(name) | TyNamed(name) => {
       // A named type whose name is a bound type parameter is replaced
       // by its instantiation (named types are otherwise untouched).
@@ -1311,8 +1356,20 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       let _ = loc
       SIndexGet(extract_expr(array), extract_expr(index))
     }
-    ArrayGetSlice(loc~, ..) =>
-      raise error_at(loc, "array slices are not supported in the subset")
+    ArrayGetSlice(array~, start_index~, end_index~, loc~) => {
+      let _ = loc
+      SArrayView(
+        extract_expr(array),
+        match start_index {
+          Some(start) => Some(extract_expr(start))
+          None => None
+        },
+        match end_index {
+          Some(end) => Some(extract_expr(end))
+          None => None
+        },
+      )
+    }
     ArraySet(array~, index~, value~, loc~) => {
       let _ = loc
       SIndexSet(
