@@ -450,6 +450,29 @@ priv enum SubExpr {
   SHashSetContains(SubExpr, SubExpr)
   /// `s.to_array()` (core `HashSet::to_array`; insertion order).
   SHashSetToArray(SubExpr)
+  /// `m.clear()` / `s.clear()` (core `HashMap::clear` /
+  /// `HashSet::clear`; receiver must be `let mut`; typecheck
+  /// dispatches on the binding type).
+  SClear(String)
+  /// `m.get_or_default(k, default)` (core `HashMap::get_or_default`:
+  /// the default is an eager value, not a closure).
+  SHashMapGetOrDefault(SubExpr, SubExpr, SubExpr)
+  /// `m.update(k, f)` (core `HashMap::update`; `f : (V?) -> V?`,
+  /// receiver must be `let mut`).
+  SHashMapUpdate(String, SubExpr, SubExpr)
+  /// `m.remove_and_get(k)` (core `HashMap::remove_and_get`;
+  /// receiver must be `let mut`; result `Option[V]`).
+  SHashMapRemoveAndGet(String, SubExpr)
+  /// `m.iter()` / `s.iter()` (core `HashMap::iter` /
+  /// `HashSet::iter`): a lazy `Iter[(K, V)]` / `Iter[T]` over the
+  /// container's child array(s). The receiver must be a `let mut`
+  /// variable; typecheck dispatches on its type. Expression-only,
+  /// like `SIter`.
+  SContainerIter(String)
+  /// `m.keys()` (core `HashMap::keys`): a lazy `Iter[K]`.
+  SHashMapKeys(SubExpr)
+  /// `m.values()` (core `HashMap::values`): a lazy `Iter[V]`.
+  SHashMapValues(SubExpr)
   /// `x.method(args...)` trait method call (only when `x`'s type is a
   /// named struct/enum type; `length`/`push`/etc. stay dedicated).
   SMethodCall(SubExpr, String, Array[SubExpr])
@@ -2775,7 +2798,17 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             if args.length() != 0 {
               raise error_at(loc, "'.iter()' takes no arguments in the subset")
             }
-            SIter(extract_expr(self))
+            // `Array::iter` vs `HashMap::iter` / `HashSet::iter`:
+            // the receiver shape decides here. A `let mut` variable
+            // receiver may be a map or a set, so the container forms
+            // carry the variable name and are dispatched on its type
+            // at typecheck; every other receiver is an Array
+            // expression (Iter values can never be bound).
+            let receiver = extract_expr(self)
+            match receiver {
+              SVar(name) => SContainerIter(name)
+              _ => SIter(receiver)
+            }
           } else if method_name.name == "map" || method_name.name == "filter" {
             if args.length() != 1 {
               raise error_at(
@@ -2799,7 +2832,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   SIter(_)
                   | SRange(_, _, _, _)
                   | SIterMap(_, _)
-                  | SIterFilter(_, _) =>
+                  | SIterFilter(_, _)
+                  | SContainerIter(_)
+                  | SHashMapKeys(_)
+                  | SHashMapValues(_) =>
                     match method_name.name {
                       "map" => SIterMap(receiver, extract_expr(only.value))
                       _ => SIterFilter(receiver, extract_expr(only.value))
@@ -3164,7 +3200,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               SIter(_)
               | SRange(_, _, _, _)
               | SIterMap(_, _)
-              | SIterFilter(_, _) => SIterCollect(receiver)
+              | SIterFilter(_, _)
+              | SContainerIter(_)
+              | SHashMapKeys(_)
+              | SHashMapValues(_) => SIterCollect(receiver)
               _ => SHashSetToArray(receiver)
             }
           } else if method_name.name == "remove" {
@@ -3202,6 +3241,94 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   _ =>
                     raise error_at(
                       loc, "'.insert()' receiver must be a 'let mut' variable in the subset",
+                    )
+                }
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "clear" {
+            if args.length() != 0 {
+              raise error_at(loc, "'.clear()' takes no arguments in the subset")
+            }
+            match extract_expr(self) {
+              SVar(name) => SClear(name)
+              _ =>
+                raise error_at(
+                  loc, "'.clear()' receiver must be a 'let mut' variable in the subset",
+                )
+            }
+          } else if method_name.name == "keys" || method_name.name == "values" {
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.{method_name.name}()' takes no arguments in the subset",
+              )
+            }
+            let receiver = extract_expr(self)
+            match method_name.name {
+              "keys" => SHashMapKeys(receiver)
+              _ => SHashMapValues(receiver)
+            }
+          } else if method_name.name == "get_or_default" {
+            if args.length() != 2 {
+              raise error_at(
+                loc, "'.get_or_default()' takes exactly two arguments in the subset",
+              )
+            }
+            let positional : Array[SubExpr] = []
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => positional.push(extract_expr(arg.value))
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            SHashMapGetOrDefault(
+              extract_expr(self),
+              positional[0],
+              positional[1],
+            )
+          } else if method_name.name == "update" {
+            if args.length() != 2 {
+              raise error_at(
+                loc, "'.update()' takes exactly two arguments in the subset",
+              )
+            }
+            let positional : Array[SubExpr] = []
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => positional.push(extract_expr(arg.value))
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            match extract_expr(self) {
+              SVar(name) => SHashMapUpdate(name, positional[0], positional[1])
+              _ =>
+                raise error_at(
+                  loc, "'.update()' receiver must be a 'let mut' variable in the subset",
+                )
+            }
+          } else if method_name.name == "remove_and_get" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.remove_and_get()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                match extract_expr(self) {
+                  SVar(name) =>
+                    SHashMapRemoveAndGet(name, extract_expr(only.value))
+                  _ =>
+                    raise error_at(
+                      loc, "'.remove_and_get()' receiver must be a 'let mut' variable in the subset",
                     )
                 }
               _ =>

@@ -317,3 +317,292 @@ test "HashMap: get on a non-HashMap is rejected" {
     "'.get()' target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes or HashMap type",
   )
 }
+
+///|
+test "HashMap: clear lowers to fresh empty arrays and drops the old ones" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.set(1, 10)
+      #|  m.set(2, 20)
+      #|  m.clear()
+      #|  m.length()
+      #|}
+    ),
+  )
+  assert_has(ir, "mb_array_make_raw")
+  assert_has(ir, "mb_drop_hashmap")
+}
+
+///|
+test "HashMap: is_empty and get_or_default lower" {
+  let empty = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  if m.is_empty() { 1 } else { 0 }
+      #|}
+    ),
+  )
+  assert_has(empty, "mb_drop_hashmap")
+  let god = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.set(1, 10)
+      #|  m.get_or_default(2, -1)
+      #|}
+    ),
+  )
+  assert_has(god, "mb_drop_hashmap")
+}
+
+///|
+test "HashMap: update lowers through the callback call" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.update(1, (v : Option[Int]) => Some(7))
+      #|  m.length()
+      #|}
+    ),
+  )
+  assert_has(ir, "mb_drop_hashmap")
+  assert_has(ir, "__closure_")
+}
+
+///|
+test "HashMap: remove_and_get lowers to an Option result" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.set(1, 10)
+      #|  match m.remove_and_get(1) {
+      #|    Some(v) => v
+      #|    None => -1
+      #|  }
+      #|}
+    ),
+  )
+  assert_has(ir, "mb_drop_hashmap")
+}
+
+///|
+test "HashMap and HashSet: copy lowers to independent child arrays" {
+  let map = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.set(1, 10)
+      #|  let c = m.copy()
+      #|  c.length()
+      #|}
+    ),
+  )
+  assert_has(map, "mb_drop_hashmap")
+  let set = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut s : HashSet[Int] = HashSet([])
+      #|  s.insert(1)
+      #|  let c = s.copy()
+      #|  c.length()
+      #|}
+    ),
+  )
+  assert_has(set, "mb_drop_hashset")
+}
+
+///|
+test "HashMap: iter/keys/values lower through the drain" {
+  let pairs = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.set(1, 10)
+      #|  m.set(2, 20)
+      #|  m.iter().count()
+      #|}
+    ),
+  )
+  assert_has(pairs, "iter_pair_cond")
+  assert_has(pairs, "iter_count_cond")
+  let keys = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.set(1, 10)
+      #|  m.keys().collect().length()
+      #|}
+    ),
+  )
+  assert_has(keys, "iter_array_cond")
+  let values = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.set(1, 10)
+      #|  m.values().collect().length()
+      #|}
+    ),
+  )
+  assert_has(values, "iter_array_cond")
+}
+
+///|
+test "HashSet: iter lowers through the drain" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut s : HashSet[Int] = HashSet([])
+      #|  s.insert(1)
+      #|  s.insert(2)
+      #|  s.iter().count()
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_array_cond")
+  assert_has(ir, "iter_count_cond")
+}
+
+///|
+test "HashMap: keys collect assembles on both architectures" {
+  let riscv = riscv_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.set(1, 10)
+      #|  m.keys().collect().length()
+      #|}
+    ),
+  )
+  assert_has(riscv, "iter_array_cond")
+  let aarch64 = aarch64_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.set(1, 10)
+      #|  m.keys().collect().length()
+      #|}
+    ),
+  )
+  assert_has(aarch64, "iter_array_cond")
+}
+
+///|
+test "HashMap and HashSet: clear/is_empty on a non-container is rejected" {
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut xs = [1, 2]
+      #|  xs.clear()
+      #|  xs.length()
+      #|}
+    ),
+    "'.clear()' receiver 'xs' must be a HashMap or HashSet in the subset",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut n = 1
+      #|  if n.is_empty() { 1 } else { 0 }
+      #|}
+    ),
+    "'.is_empty()' is only supported on Array, FixedArray, ArrayView, MutArrayView, HashMap and HashSet in the subset",
+  )
+}
+
+///|
+test "HashMap: update with a wrong callback shape is rejected" {
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.update(1, (v : Int) => v + 1)
+      #|  m.length()
+      #|}
+    ),
+    "'.update()' function must be a ( Option[Int] ) -> Option[Int] function",
+  )
+  expect_failure(
+    (
+      #|fn f(m : HashMap[Int, Int]) -> Int {
+      #|  m.update(1, (v : Option[Int]) => Some(1))
+      #|  m.length()
+      #|}
+    ),
+    "'.update()' receiver 'm' must be a 'let mut' variable in the subset",
+  )
+}
+
+///|
+test "HashMap: get_or_default on a non-HashMap is rejected" {
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut s : HashSet[Int] = HashSet([])
+      #|  s.get_or_default(1, 0)
+      #|}
+    ),
+    "'.get_or_default()' target: expected a HashMap type",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.get_or_default(1, "x")
+      #|}
+    ),
+    "argument of '.get_or_default'",
+  )
+}
+
+///|
+test "HashMap: keys/values on a non-HashMap are rejected" {
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut s : HashSet[Int] = HashSet([])
+      #|  s.keys().count()
+      #|}
+    ),
+    "'.keys()' target: expected a HashMap type",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let xs = [1, 2]
+      #|  xs.values().count()
+      #|}
+    ),
+    "'.values()' target: expected a HashMap type",
+  )
+}
+
+///|
+test "HashMap and HashSet: remove_and_get and copy on wrong receivers are rejected" {
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut s : HashSet[Int] = HashSet([])
+      #|  match s.remove_and_get(1) {
+      #|    Some(v) => v
+      #|    None => -1
+      #|  }
+      #|}
+    ),
+    "'.remove_and_get()' receiver 's' must be a HashMap in the subset",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let n = 1
+      #|  n.copy()
+      #|}
+    ),
+    "'.copy()' target: expected an Array, HashMap or HashSet type",
+  )
+}

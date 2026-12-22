@@ -308,6 +308,37 @@ priv enum TeKind {
   TEHashSetContains(TypedExpr, TypedExpr)
   /// `s.to_array()` — fresh `Array[T]` in insertion order.
   TEHashSetToArray(TypedExpr)
+  /// `m.clear()` / `s.clear()` — `let mut` container receiver;
+  /// drops the current child array(s) and stores fresh empty ones.
+  TEContainerClear(String, ResTy)
+  /// `m.is_empty()` / `s.is_empty()` — result Bool (child array
+  /// length zero).
+  TEContainerIsEmpty(TypedExpr)
+  /// `m.get_or_default(k, default)` — value when present, else the
+  /// eager default value.
+  TEHashMapGetOrDefault(TypedExpr, TypedExpr, TypedExpr)
+  /// `m.update(k, f)` — `let mut` map receiver; `f : (V?) -> V?`
+  /// decides insert/replace/remove. Result Unit.
+  TEHashMapUpdate(String, ResTy, ResTy, TypedExpr, TypedExpr)
+  /// `m.remove_and_get(k)` — `let mut` map receiver; result
+  /// `Option[V]` (the removed value, or `None` on a miss).
+  TEHashMapRemoveAndGet(String, ResTy, ResTy, TypedExpr)
+  /// `m.copy()` — independent fresh map with the same entries.
+  TEHashMapCopy(TypedExpr)
+  /// `s.copy()` — independent fresh set with the same elements.
+  TEHashSetCopy(TypedExpr)
+  /// `m.iter()` (core `HashMap::iter`): lazy `Iter[(K, V)]` over
+  /// the parallel key/value arrays. The receiver name rides along
+  /// (a `let mut` variable; its current arrays are captured when
+  /// the chain is drained).
+  TEHashMapIter(String)
+  /// `m.keys()` (core `HashMap::keys`): lazy `Iter[K]`.
+  TEHashMapKeys(TypedExpr)
+  /// `m.values()` (core `HashMap::values`): lazy `Iter[V]`.
+  TEHashMapValues(TypedExpr)
+  /// `s.iter()` (core `HashSet::iter`): lazy `Iter[T]` over the
+  /// element array. The receiver name rides along.
+  TEHashSetIter(String)
   /// `xs.iter()` (core `Array::iter`): lazy `Iter[T]` over the array.
   /// The child is `TEArrayIterChild`; lowering holds the array and
   /// walks it by index on demand.
@@ -3171,14 +3202,31 @@ fn check_expr_mut(
       // `return` with a value inside an unannotated closure is then
       // checked against a `Unit` placeholder and rejected unless it is
       // `Unit`-valued, so value-returning closures should annotate.
-      let body_env = env.copy()
+      // Resolve declaration-level type annotations (generic named
+      // types such as `Option[Int]` become materialized `TyEnum`
+      // instances) before the body is checked; `ty_to_res` alone
+      // rejects `TyNamedArgs`.
+      let resolved_params : Array[(String, Ty)] = []
       for pair in params {
+        let (param_name, param_ty) = pair
+        resolved_params.push((param_name, resolve_decl_ty(param_ty, ctx)))
+      }
+      let body_env = env.copy()
+      for pair in resolved_params {
         let (param_name, param_ty) = pair
         body_env.set(param_name, param_ty)
       }
       let annotated_ret = match ret_opt {
-        Some(ty) => Some(ty)
+        Some(ty) => Some(resolve_decl_ty(ty, ctx))
         None => None
+      }
+      // An expected function type (e.g. the callback signature
+      // demanded by `.update()`) projects to the body's expected
+      // result type, so bare `None`/`Some` in the body infer the
+      // `Option[V]` instance.
+      let body_expected = match expected {
+        Some(ResFn(_, ret)) => Some(ret)
+        _ => expected
       }
       let body_typed = check_expr_mut(
         body,
@@ -3198,7 +3246,7 @@ fn check_expr_mut(
         ctx,
         match annotated_ret {
           Some(ty) => Some(ty_to_res(ty))
-          None => expected
+          None => body_expected
         },
       )
       let ret_ty_ = match annotated_ret {
@@ -3236,12 +3284,12 @@ fn check_expr_mut(
         }
       }
       let param_res : Array[ResTy] = []
-      for pair in params {
+      for pair in resolved_params {
         let (_, param_ty) = pair
         param_res.push(ty_to_res(param_ty))
       }
       mk(
-        TEClosure(params, ret_ty_, body_typed, captures),
+        TEClosure(resolved_params, ret_ty_, body_typed, captures),
         ResFn(param_res, ty_to_res(ret_ty_)),
       )
     }
@@ -3719,6 +3767,178 @@ fn check_expr_mut(
       )
       expect_res(value_typed.ty, elem_ty, "argument of '.insert'")
       mk(TEHashSetInsert(name, elem_ty, value_typed), ResUnit)
+    }
+    SClear(name) => {
+      let res = match mut_env.get(name) {
+        Some(TyMap(key, value)) => ResMap(ty_to_res(key), ty_to_res(value))
+        Some(TySet(elem)) => ResSet(ty_to_res(elem))
+        Some(ty) =>
+          raise FrontendError(
+            "'.clear()' receiver '\{name}' must be a HashMap or HashSet in the subset, found \{ty_name(ty)}",
+          )
+        None =>
+          raise FrontendError(
+            "'.clear()' receiver '\{name}' must be a 'let mut' variable in the subset",
+          )
+      }
+      mk(TEContainerClear(name, res), ResUnit)
+    }
+    SHashMapGetOrDefault(target, key, default) => {
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      let (key_ty, value_ty) = match target_typed.ty {
+        ResMap(key, value) => (key, value)
+        ResNever =>
+          raise FrontendError(
+            "'.get_or_default()' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.get_or_default()' target: expected a HashMap type, found \{res_name(other)}",
+          )
+      }
+      let key_typed = check_expr_mut(
+        key, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      expect_res(key_typed.ty, key_ty, "argument of '.get_or_default'")
+      let default_typed = check_expr_mut(
+        default, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      expect_res(default_typed.ty, value_ty, "argument of '.get_or_default'")
+      mk(
+        TEHashMapGetOrDefault(target_typed, key_typed, default_typed),
+        value_ty,
+      )
+    }
+    SHashMapUpdate(name, key, fun) => {
+      let (key_ty, value_ty) = mut_map_ty(name, mut_env, "update")
+      ensure_instance("Option", false, [res_to_ty(value_ty)], ctx)
+      let key_typed = check_expr_mut(
+        key, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      expect_res(key_typed.ty, key_ty, "argument of '.update'")
+      // Give the callback its expected signature up front: an
+      // unannotated closure body that returns only `None` (or a
+      // `match` whose cases all return `None`) cannot infer the
+      // `Option[V]` result type on its own.
+      let option_instance = instance_key("Option", [res_to_ty(value_ty)])
+      let fun_typed = check_expr_mut(
+        fun,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(ResFn([ResEnum(option_instance)], ResEnum(option_instance))),
+      )
+      match fun_typed.ty {
+        ResFn(params, ret) => {
+          // The callback's parameter and result are `Option[V]`;
+          // `instance_key` works on declaration-level `Ty`, so the
+          // expected instances are spelled through `res_to_ty`.
+          let current_instance = option_instance
+          let result_instance = option_instance
+          if params.length() != 1 ||
+            !res_eq(params[0], ResEnum(current_instance)) ||
+            !res_eq(ret, ResEnum(result_instance)) {
+            raise FrontendError(
+              "'.update()' function must be a ( Option[\{res_name(value_ty)}] ) -> Option[\{res_name(value_ty)}] function, found \{res_name(fun_typed.ty)}",
+            )
+          }
+          mk(
+            TEHashMapUpdate(name, key_ty, value_ty, key_typed, fun_typed),
+            ResUnit,
+          )
+        }
+        other =>
+          raise FrontendError(
+            "'.update()' function must be a function value, found \{res_name(other)}",
+          )
+      }
+    }
+    SHashMapRemoveAndGet(name, key) => {
+      let (key_ty, value_ty) = mut_map_ty(name, mut_env, "remove_and_get")
+      let key_typed = check_expr_mut(
+        key, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      expect_res(key_typed.ty, key_ty, "argument of '.remove_and_get'")
+      let instance_name = instance_key("Option", [res_to_ty(value_ty)])
+      ensure_instance("Option", false, [res_to_ty(value_ty)], ctx)
+      mk(
+        TEHashMapRemoveAndGet(name, key_ty, value_ty, key_typed),
+        ResEnum(instance_name),
+      )
+    }
+    SContainerIter(name) =>
+      match mut_env.get(name) {
+        Some(TyMap(key, value)) =>
+          mk(
+            TEHashMapIter(name),
+            ResIter(ResTuple([ty_to_res(key), ty_to_res(value)])),
+          )
+        Some(TySet(elem)) => mk(TEHashSetIter(name), ResIter(ty_to_res(elem)))
+        // Not a `let mut` container: a plain variable receiver is
+        // the ordinary `Array::iter` case (the extractor routes
+        // every `SVar` receiver here; non-`let mut` containers and
+        // arrays land in `env`).
+        _ =>
+          match env.get(name) {
+            Some(TyArray(elem)) =>
+              mk(
+                TEIter(mk(TEVar(name), ty_to_res(TyArray(elem)))),
+                ResIter(ty_to_res(elem)),
+              )
+            Some(ty) =>
+              raise FrontendError(
+                "'.iter()' receiver '\{name}' must be an Array, HashMap or HashSet in the subset, found \{ty_name(ty)}",
+              )
+            None =>
+              raise FrontendError(
+                "'.iter()' receiver '\{name}' must be an Array, HashMap or HashSet in the subset",
+              )
+          }
+      }
+    SHashMapKeys(target) => {
+      let typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match typed.ty {
+        ResMap(key_ty, _) => mk(TEHashMapKeys(typed), ResIter(key_ty))
+        ResNever =>
+          raise FrontendError("'.keys()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.keys()' target: expected a HashMap type, found \{res_name(other)}",
+          )
+      }
+    }
+    SHashMapValues(target) => {
+      let typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match typed.ty {
+        ResMap(_, value_ty) => mk(TEHashMapValues(typed), ResIter(value_ty))
+        ResNever =>
+          raise FrontendError("'.values()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.values()' target: expected a HashMap type, found \{res_name(other)}",
+          )
+      }
     }
     SHashSetToArray(target) => {
       let typed = check_expr_mut(
@@ -4492,11 +4712,12 @@ fn check_expr_mut(
       match typed.ty {
         ResArray(_) | ResFixedArray(_) | ResArrayView(_) | ResMutArrayView(_) =>
           mk(TEIsEmpty(typed), ResBool)
+        ResMap(_, _) | ResSet(_) => mk(TEContainerIsEmpty(typed), ResBool)
         ResNever =>
           raise FrontendError("'.is_empty()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.is_empty()' is only supported on Array, FixedArray, ArrayView and MutArrayView in the subset, found \{res_name(other)}",
+            "'.is_empty()' is only supported on Array, FixedArray, ArrayView, MutArrayView, HashMap and HashSet in the subset, found \{res_name(other)}",
           )
       }
     }
@@ -4902,16 +5123,17 @@ fn check_expr_mut(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected,
       )
-      let elem_ty = match target_typed.ty {
-        ResArray(elem) => elem
+      match target_typed.ty {
+        ResArray(elem) => mk(TECopy(target_typed), ResArray(elem))
+        ResMap(_, _) => mk(TEHashMapCopy(target_typed), target_typed.ty)
+        ResSet(_) => mk(TEHashSetCopy(target_typed), target_typed.ty)
         ResNever =>
           raise FrontendError("'.copy()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.copy()' target: expected an Array type, found \{res_name(other)}",
+            "'.copy()' target: expected an Array, HashMap or HashSet type, found \{res_name(other)}",
           )
       }
-      mk(TECopy(target_typed), ResArray(elem_ty))
     }
     SContainsAll(target, other) => {
       let target_typed = check_expr_mut(
@@ -7166,6 +7388,24 @@ fn collect_free_vars(
       collect_free_vars(value, bound, out)
     }
     SHashSetToArray(target) => collect_free_vars(target, bound, out)
+    SClear(name) => record(name)
+    SHashMapGetOrDefault(target, key, default) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(key, bound, out)
+      collect_free_vars(default, bound, out)
+    }
+    SHashMapUpdate(name, key, fun) => {
+      record(name)
+      collect_free_vars(key, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
+    SHashMapRemoveAndGet(name, key) => {
+      record(name)
+      collect_free_vars(key, bound, out)
+    }
+    SContainerIter(name) => record(name)
+    SHashMapKeys(target) => collect_free_vars(target, bound, out)
+    SHashMapValues(target) => collect_free_vars(target, bound, out)
     SPrint(target, _) => collect_free_vars(target, bound, out)
     SParseInt(target) => collect_free_vars(target, bound, out)
     SParseInt64(target) => collect_free_vars(target, bound, out)
@@ -8761,6 +9001,24 @@ fn collect_container_types(
           walk(value)
         }
         TEHashSetToArray(target) => walk(target)
+        TEContainerClear(_, _) => ()
+        TEContainerIsEmpty(target) => walk(target)
+        TEHashMapGetOrDefault(target, key, default) => {
+          walk(target)
+          walk(key)
+          walk(default)
+        }
+        TEHashMapUpdate(_, _, _, key, fun) => {
+          walk(key)
+          walk(fun)
+        }
+        TEHashMapRemoveAndGet(_, _, _, key) => walk(key)
+        TEHashMapCopy(target) => walk(target)
+        TEHashSetCopy(target) => walk(target)
+        TEHashMapIter(_) => ()
+        TEHashMapKeys(target) => walk(target)
+        TEHashMapValues(target) => walk(target)
+        TEHashSetIter(_) => ()
         TEIter(target) => walk(target)
         TERange(lo, hi, _, _) => {
           walk(lo)
@@ -9230,6 +9488,24 @@ fn collect_tuple_types(
           walk(value)
         }
         TEHashSetToArray(target) => walk(target)
+        TEContainerClear(_, _) => ()
+        TEContainerIsEmpty(target) => walk(target)
+        TEHashMapGetOrDefault(target, key, default) => {
+          walk(target)
+          walk(key)
+          walk(default)
+        }
+        TEHashMapUpdate(_, _, _, key, fun) => {
+          walk(key)
+          walk(fun)
+        }
+        TEHashMapRemoveAndGet(_, _, _, key) => walk(key)
+        TEHashMapCopy(target) => walk(target)
+        TEHashSetCopy(target) => walk(target)
+        TEHashMapIter(_) => ()
+        TEHashMapKeys(target) => walk(target)
+        TEHashMapValues(target) => walk(target)
+        TEHashSetIter(_) => ()
         TEIter(target) => walk(target)
         TERange(lo, hi, _, _) => {
           walk(lo)

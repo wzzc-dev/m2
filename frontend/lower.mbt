@@ -4201,6 +4201,33 @@ fn Lowerer::lower_expr(
       self.lower_hashset_contains(target, value, env, mut_env, loops)
     TEHashSetToArray(target) =>
       self.lower_hashset_to_array(target, env, mut_env, loops)
+    TEContainerClear(name, res) =>
+      self.lower_container_clear(name, res, env, mut_env, loops)
+    TEContainerIsEmpty(target) =>
+      self.lower_container_is_empty(target, env, mut_env, loops)
+    TEHashMapGetOrDefault(target, key, default) =>
+      self.lower_hashmap_get_or_default(
+        target, key, default, env, mut_env, loops,
+      )
+    TEHashMapUpdate(name, key_ty, value_ty, key, fun) =>
+      self.lower_hashmap_update(
+        name, key_ty, value_ty, key, fun, env, mut_env, loops,
+      )
+    TEHashMapRemoveAndGet(name, key_ty, value_ty, key) =>
+      self.lower_hashmap_remove_and_get(
+        name, key_ty, value_ty, key, env, mut_env, loops,
+      )
+    TEHashMapCopy(target) =>
+      self.lower_hashmap_copy(target, env, mut_env, loops)
+    TEHashSetCopy(target) =>
+      self.lower_hashset_copy(target, env, mut_env, loops)
+    TEHashMapIter(_)
+    | TEHashSetIter(_)
+    | TEHashMapKeys(_)
+    | TEHashMapValues(_) =>
+      raise FrontendError(
+        "internal lowering error: container iterator expression reached lowering without a consumer",
+      )
     TEAppend(name, other) => self.lower_append(name, other, env, mut_env, loops)
     TEMap(target, fun) => self.lower_map(target, fun, env, mut_env, loops)
     TEFilter(target, fun) => self.lower_filter(target, fun, env, mut_env, loops)
@@ -10543,10 +10570,43 @@ fn Lowerer::lower_filter(
 }
 
 ///|
+/// Current object pointer of a `let mut` container binding: a load
+/// of the alloca slot (the binding keeps its own reference; this
+/// load is a borrow, not a fresh owned reference).
+fn Lowerer::container_slot_value(
+  self : Lowerer,
+  name : String,
+  mut_env : Map[String, &@IR.Value],
+  context : String,
+) -> &@IR.Value raise {
+  let slot = match mut_env.get(name) {
+    Some(slot) => slot
+    None =>
+      raise FrontendError(
+        "internal lowering error: \{context} on unbound mutable '\{name}'",
+      )
+  }
+  self.builder.createLoad(self.ptr_ty, slot)
+}
+
+///|
 /// `Iter` source state, built once by `setup_iter_source` and driven
 /// by `iter_pull_source`. `len` is the array length cached at setup.
 priv enum IterSource {
+  /// Owned array reference (from `TEIter`): released by the drain.
   IterArray(&@IR.Value, &@IR.Value, &@IR.Value)
+  /// Borrowed child array (`HashSet::iter`, `HashMap::keys`,
+  /// `HashMap::values`): the container owns the array, so the drain
+  /// releases nothing for the array itself. `owner` is the fresh
+  /// container reference taken for the drain (`None` when the
+  /// container is a `let mut` slot the caller keeps alive); the
+  /// drain releases it in `iter_cleanup`, keeping the child array
+  /// alive for the whole pull loop.
+  IterArrayBorrowed(&@IR.Value, &@IR.Value, &@IR.Value, ResTy?, &@IR.Value?)
+  /// `HashMap::iter`: walk the parallel key/value arrays together
+  /// (both borrowed from the map in its `let mut` slot, which the
+  /// caller keeps alive, so no owner reference is taken).
+  IterPair(&@IR.Value, &@IR.Value, &@IR.Value, &@IR.Value)
   IterRange(&@IR.Value, &@IR.Value, Bool, Bool)
 }
 
@@ -10587,6 +10647,147 @@ fn Lowerer::setup_iter_source(
       )
       (IterArray(array_ptr, len_value, idx_slot), elem_ty)
     }
+    TEHashMapIter(name) => {
+      let (key_ty, value_ty) = match source.ty {
+        ResIter(ResTuple([key, value])) => (key, value)
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.iter()' chain root is not a HashMap Iter",
+          )
+      }
+      let map_ptr = self.container_slot_value(
+        name, mut_env, "'.iter()' receiver",
+      )
+      let keys = self.builder.createLoad(
+        self.ptr_ty,
+        self.map_field_ptr(map_ptr, 0),
+      )
+      let values = self.builder.createLoad(
+        self.ptr_ty,
+        self.map_field_ptr(map_ptr, 1),
+      )
+      let len_value = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(keys),
+      )
+      let idx_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_idx"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        idx_slot,
+      )
+      (
+        IterPair(keys, values, len_value, idx_slot),
+        ResTuple([key_ty, value_ty]),
+      )
+    }
+    TEHashMapKeys(target) => {
+      let key_ty = match source.ty {
+        ResIter(key) => key
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.keys()' chain root is not an Iter",
+          )
+      }
+      let map_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'.keys()' target",
+      )
+      let keys = self.builder.createLoad(
+        self.ptr_ty,
+        self.map_field_ptr(map_ptr, 0),
+      )
+      let len_value = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(keys),
+      )
+      let idx_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_idx"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        idx_slot,
+      )
+      (
+        IterArrayBorrowed(
+          keys,
+          len_value,
+          idx_slot,
+          Some(target.ty),
+          Some(map_ptr),
+        ),
+        key_ty,
+      )
+    }
+    TEHashMapValues(target) => {
+      let value_ty = match source.ty {
+        ResIter(value) => value
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.values()' chain root is not an Iter",
+          )
+      }
+      let map_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'.values()' target",
+      )
+      let values = self.builder.createLoad(
+        self.ptr_ty,
+        self.map_field_ptr(map_ptr, 1),
+      )
+      let len_value = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(values),
+      )
+      let idx_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_idx"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        idx_slot,
+      )
+      (
+        IterArrayBorrowed(
+          values,
+          len_value,
+          idx_slot,
+          Some(target.ty),
+          Some(map_ptr),
+        ),
+        value_ty,
+      )
+    }
+    TEHashSetIter(name) => {
+      let elem_ty = match source.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.iter()' chain root is not a HashSet Iter",
+          )
+      }
+      let set_ptr = self.container_slot_value(
+        name, mut_env, "'.iter()' receiver",
+      )
+      let elems = self.builder.createLoad(
+        self.ptr_ty,
+        self.set_field_ptr(set_ptr, 0),
+      )
+      let len_value = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(elems),
+      )
+      let idx_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_idx"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        idx_slot,
+      )
+      (IterArrayBorrowed(elems, len_value, idx_slot, None, None), elem_ty)
+    }
     TERange(lo, hi, inclusive, reverse) => {
       let lo_value = self.lower_as_value(lo, env, mut_env, loops, "range start")
       let hi_value = self.lower_as_value(hi, env, mut_env, loops, "range end")
@@ -10623,7 +10824,8 @@ fn Lowerer::iter_pull_source(
   merge_bb : @IR.BasicBlock,
 ) -> &@IR.Value? raise {
   match source {
-    IterArray(array_ptr, len_value, idx_slot) => {
+    IterArray(array_ptr, len_value, idx_slot)
+    | IterArrayBorrowed(array_ptr, len_value, idx_slot, _, _) => {
       let cond_bb = self.add_block(
         self.builder.getInsertFunction(),
         "iter_array_cond",
@@ -10655,6 +10857,70 @@ fn Lowerer::iter_pull_source(
       let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
       self.incref(elem_ty, element)
       Some(element)
+    }
+    IterPair(keys_ptr, values_ptr, len_value, idx_slot) => {
+      let (key_ty, value_ty) = match elem_ty {
+        ResTuple([key, value]) => (key, value)
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.iter()' pair source has non-tuple type",
+          )
+      }
+      let cond_bb = self.add_block(
+        self.builder.getInsertFunction(),
+        "iter_pair_cond",
+      )
+      let _ = self.builder.createBr(cond_bb)
+      self.builder.setInsertPoint(cond_bb)
+      let current = self.builder.createLoad(self.i32_ty, idx_slot)
+      let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+        ResInt,
+        current,
+        len_value,
+      )
+      let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(in_range, elem_bb, merge_bb)
+      }
+      self.builder.setInsertPoint(elem_bb)
+      let idx_value = self.builder.createLoad(self.i32_ty, idx_slot)
+      let next_idx = self.builder.createAdd(
+        idx_value,
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      )
+      let _ = self.builder.createStore(next_idx, idx_slot)
+      let key_elem = self.builder.createLoad(
+        self.elem_type(key_ty),
+        self.element_ptr(keys_ptr, self.elem_type(key_ty), idx_value),
+      )
+      self.incref(key_ty, key_elem)
+      let value_elem = self.builder.createLoad(
+        self.elem_type(value_ty),
+        self.element_ptr(values_ptr, self.elem_type(value_ty), idx_value),
+      )
+      self.incref(value_ty, value_elem)
+      let pair_ty = self.tuple_payload_type([key_ty, value_ty])
+      let pair_ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+        (
+          self.ctx.getConstInt32(self.tuple_layout_id_of([key_ty, value_ty])) :
+          &@IR.Value),
+        self.ctx.getConstInt32(
+          self.builder
+          .getInsertFunction()
+          .getModule()
+          .getDataLayout()
+          .getTypeAllocSize((pair_ty : &@IR.Type)),
+        ),
+      ])
+      let _ = self.builder.createStore(
+        key_elem,
+        self.struct_field_ptr(pair_ptr, pair_ty, 0),
+      )
+      let _ = self.builder.createStore(
+        value_elem,
+        self.struct_field_ptr(pair_ptr, pair_ty, 1),
+      )
+      Some(pair_ptr)
     }
     IterRange(cur_slot, hi_slot, inclusive, reverse) => {
       let cond_bb = self.add_block(
@@ -10860,7 +11126,12 @@ fn split_iter_chain(chain : TypedExpr) -> (TypedExpr, Array[TypedExpr]) raise {
   let mut done = false
   while !done {
     match current.kind {
-      TEIter(_) | TERange(_, _, _, _) => {
+      TEIter(_)
+      | TERange(_, _, _, _)
+      | TEHashMapIter(_)
+      | TEHashMapKeys(_)
+      | TEHashMapValues(_)
+      | TEHashSetIter(_) => {
         source = Some(current)
         done = true
       }
@@ -11046,6 +11317,17 @@ fn Lowerer::iter_cleanup(
   }
   match source {
     IterArray(ptr, _, _) => self.drop_value(ResArray(source_elem_ty), ptr)
+    // Borrowed child arrays stay owned by the container, so the
+    // drain releases nothing for them. `HashMap::iter`'s pair drain
+    // keeps the map alive in its `let mut` slot; a `keys`/`values`
+    // drain took its own fresh reference to the map and released it
+    // in setup.
+    IterArrayBorrowed(_, _, _, owner_ty, owner) =>
+      match (owner_ty, owner) {
+        (Some(ty), Some(ptr)) => self.drop_value(ty, ptr)
+        _ => ()
+      }
+    IterPair(_, _, _, _) => ()
     IterRange(_, _, _, _) => ()
   }
 }
@@ -11404,4 +11686,807 @@ fn Lowerer::lower_resume(
       None
     }
   }
+}
+
+///|
+/// Lower `m.clear()` / `s.clear()`: store fresh empty child arrays
+/// into the `let mut` container and drop the old ones (which
+/// releases every stored key/value/element).
+fn Lowerer::lower_container_clear(
+  self : Lowerer,
+  name : String,
+  res : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let _ = (env, loops)
+  match res {
+    ResMap(key_ty, value_ty) => {
+      let map_ptr = self.container_slot_value(name, mut_env, "'.clear()'")
+      let old_keys = self.builder.createLoad(
+        self.ptr_ty,
+        self.map_field_ptr(map_ptr, 0),
+      )
+      let old_values = self.builder.createLoad(
+        self.ptr_ty,
+        self.map_field_ptr(map_ptr, 1),
+      )
+      let new_keys = self.empty_container_array(key_ty)
+      let new_values = self.empty_container_array(value_ty)
+      let _ = self.builder.createStore(new_keys, self.map_field_ptr(map_ptr, 0))
+      let _ = self.builder.createStore(
+        new_values,
+        self.map_field_ptr(map_ptr, 1),
+      )
+      self.drop_value(ResArray(key_ty), old_keys)
+      self.drop_value(ResArray(value_ty), old_values)
+      None
+    }
+    ResSet(elem_ty) => {
+      let set_ptr = self.container_slot_value(name, mut_env, "'.clear()'")
+      let old_elems = self.builder.createLoad(
+        self.ptr_ty,
+        self.set_field_ptr(set_ptr, 0),
+      )
+      let new_elems = self.empty_container_array(elem_ty)
+      let _ = self.builder.createStore(
+        new_elems,
+        self.set_field_ptr(set_ptr, 0),
+      )
+      self.drop_value(ResArray(elem_ty), old_elems)
+      None
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.clear()' target is not a HashMap or HashSet",
+      )
+  }
+}
+
+///|
+/// Lower `m.is_empty()` / `s.is_empty()`: the first child array's
+/// length is zero. The target's fresh owned reference is released.
+fn Lowerer::lower_container_is_empty(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.is_empty()' target",
+  )
+  let first_array = match target.ty {
+    ResMap(_, _) =>
+      self.builder.createLoad(self.ptr_ty, self.map_field_ptr(ptr, 0))
+    ResSet(_) =>
+      self.builder.createLoad(self.ptr_ty, self.set_field_ptr(ptr, 0))
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.is_empty()' target is not a HashMap or HashSet",
+      )
+  }
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(first_array),
+  )
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    length_value,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+  )
+  let empty = self.builder.createICmpEQ(cmp_lhs, cmp_rhs)
+  self.drop_value(target.ty, ptr)
+  Some((empty : &@IR.Value))
+}
+
+///|
+/// Lower `m.get_or_default(k, default)`: the stored value when the
+/// key is present, otherwise the eagerly lowered default. The
+/// default's fresh reference is released on a hit. The map's and
+/// key's fresh owned references are released on both paths.
+fn Lowerer::lower_hashmap_get_or_default(
+  self : Lowerer,
+  target : TypedExpr,
+  key_expr : TypedExpr,
+  default_expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let (key_ty, value_ty) = match target.ty {
+    ResMap(key, value) => (key, value)
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.get_or_default()' target is not a HashMap",
+      )
+  }
+  let map_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.get_or_default()' target",
+  )
+  let keys = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 0),
+  )
+  let key_value = self.lower_as_value(
+    key_expr, env, mut_env, loops, "'.get_or_default()' key",
+  )
+  let default_value = self.lower_as_value(
+    default_expr, env, mut_env, loops, "'.get_or_default()' default",
+  )
+  let hit = self.container_find(keys, key_ty, key_value)
+  let func = self.builder.getInsertFunction()
+  let hit_bb = self.add_block(func, "map_get_or_default_hit")
+  let miss_bb = self.add_block(func, "map_get_or_default_miss")
+  let merge_bb = self.add_block(func, "map_get_or_default_merge")
+  let _ = self.builder.createCondBr(
+    self.container_index_is_found(hit),
+    hit_bb,
+    miss_bb,
+  )
+  self.builder.setInsertPoint(hit_bb)
+  let values = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 1),
+  )
+  let value = self.builder.createLoad(
+    self.elem_type(value_ty),
+    self.element_ptr(values, self.elem_type(value_ty), hit),
+  )
+  self.incref(value_ty, value)
+  self.drop_value(value_ty, default_value)
+  self.drop_value(key_ty, key_value)
+  self.drop_value(target.ty, map_ptr)
+  let hit_end = self.builder.getInsertBlock()
+  if hit_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(miss_bb)
+  self.drop_value(key_ty, key_value)
+  self.drop_value(target.ty, map_ptr)
+  let miss_end = self.builder.getInsertBlock()
+  if miss_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createPHI(
+    self.value_type(value_ty),
+    name=self.fresh_name("map_get_or_default_result"),
+  )
+  let _ = result.addIncoming(value, hit_end)
+  let _ = result.addIncoming(default_value, miss_end)
+  Some((result : &@IR.Value))
+}
+
+///|
+/// Make a fresh `Option[V]` value: `Some(v)` (owned `v`) or `None`.
+fn Lowerer::make_option_value(
+  self : Lowerer,
+  value_ty : ResTy,
+  value : &@IR.Value?,
+) -> &@IR.Value raise {
+  match value {
+    Some(v) => {
+      let payload_ty = self.variant_payload_type([res_to_ty(value_ty)])
+      let ptr = self.call_runtime_ptr("mb_enum_make_raw", [
+        (
+          self.ctx.getConstInt32(
+            self.layout_id_of(expr_option_instance(value_ty)),
+          ) : &@IR.Value),
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        self.ctx.getConstInt32(
+          self.builder
+          .getInsertFunction()
+          .getModule()
+          .getDataLayout()
+          .getTypeAllocSize((payload_ty : &@IR.Type)),
+        ),
+      ])
+      let _ = self.builder.createStore(
+        v,
+        self.struct_field_ptr(ptr, payload_ty, 0),
+      )
+      ptr
+    }
+    None => {
+      let payload_ty = self.variant_payload_type([])
+      self.call_runtime_ptr("mb_enum_make_raw", [
+        (
+          self.ctx.getConstInt32(
+            self.layout_id_of(expr_option_instance(value_ty)),
+          ) : &@IR.Value),
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+        self.ctx.getConstInt32(
+          self.builder
+          .getInsertFunction()
+          .getModule()
+          .getDataLayout()
+          .getTypeAllocSize((payload_ty : &@IR.Type)),
+        ),
+      ])
+    }
+  }
+}
+
+///|
+/// Whether an `Option[V]` enum pointer holds `Some` (tag 0).
+fn Lowerer::option_is_some(
+  self : Lowerer,
+  ptr : &@IR.Value,
+) -> &@IR.Value raise {
+  let (lhs, rhs) = self.comparison_operands(
+    ResInt,
+    self.meta_tag_value(ptr),
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+  )
+  self.builder.createICmpEQ(lhs, rhs)
+}
+
+///|
+/// Load the payload value of a `Some` `Option[V]` pointer (caller
+/// must have checked `option_is_some` first).
+fn Lowerer::option_some_value(
+  self : Lowerer,
+  ptr : &@IR.Value,
+  value_ty : ResTy,
+) -> &@IR.Value raise {
+  let payload_ty = self.variant_payload_type([res_to_ty(value_ty)])
+  self.builder.createLoad(
+    self.elem_type(value_ty),
+    self.struct_field_ptr(ptr, payload_ty, 0),
+  )
+}
+
+///|
+/// Lower `m.update(k, f)` for a `let mut` map `m`. The current
+/// value is passed to `f` as `Some(v)` (owned) or `None`; `f`'s
+/// result then replaces the value (`Some`), removes the key
+/// (`None` on a hit), inserts it (`Some` on a miss), or leaves the
+/// map untouched (`None` on a miss). The key's fresh owned
+/// reference is transferred on a miss-insert and released
+/// otherwise; the closure's fresh reference is released once,
+/// after the single `closure_merge` block every path funnels to.
+fn Lowerer::lower_hashmap_update(
+  self : Lowerer,
+  name : String,
+  key_ty : ResTy,
+  value_ty : ResTy,
+  key_expr : TypedExpr,
+  fun_expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let slot = match mut_env.get(name) {
+    Some(slot) => slot
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.update()' on unbound mutable '\{name}'",
+      )
+  }
+  let map_ptr = self.builder.createLoad(self.ptr_ty, slot)
+  let keys = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 0),
+  )
+  let values = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 1),
+  )
+  let key_value = self.lower_as_value(
+    key_expr, env, mut_env, loops, "'.update()' key",
+  )
+  let closure_ptr = self.lower_as_value(
+    fun_expr, env, mut_env, loops, "'.update()' function",
+  )
+  let option_ty = ResEnum(expr_option_instance(value_ty))
+  let hit = self.container_find(keys, key_ty, key_value)
+  let func = self.builder.getInsertFunction()
+  let hit_bb = self.add_block(func, "map_update_hit")
+  let miss_bb = self.add_block(func, "map_update_miss")
+  let closure_merge_bb = self.add_block(func, "map_update_closure_merge")
+  let _ = self.builder.createCondBr(
+    self.container_index_is_found(hit),
+    hit_bb,
+    miss_bb,
+  )
+  // Hit: build `Some(current)` (owned), call `f`, then apply.
+  self.builder.setInsertPoint(hit_bb)
+  let current = self.builder.createLoad(
+    self.elem_type(value_ty),
+    self.element_ptr(values, self.elem_type(value_ty), hit),
+  )
+  self.incref(value_ty, current)
+  let some_arg = self.make_option_value(value_ty, Some(current))
+  let result = match
+    self.call_closure_value_with(
+      closure_ptr,
+      [some_arg],
+      [option_ty],
+      option_ty,
+    ) {
+    Some(v) => v
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.update()' function produced no value",
+      )
+  }
+  // `some_arg` transferred to the closure, which drops it via its
+  // parameter scope (the `lower_map` convention); do not drop it
+  // again here.
+  let hit_some_bb = self.add_block(func, "map_update_hit_some")
+  let hit_none_bb = self.add_block(func, "map_update_hit_none")
+  let _ = self.builder.createCondBr(
+    self.option_is_some(result),
+    hit_some_bb,
+    hit_none_bb,
+  )
+  self.builder.setInsertPoint(hit_some_bb)
+  let new_value = self.option_some_value(result, value_ty)
+  let elem_ptr = self.element_ptr(values, self.elem_type(value_ty), hit)
+  let old_value : &@IR.Value? = if is_ref_elem(value_ty) {
+    Some(self.builder.createLoad(self.elem_type(value_ty), elem_ptr))
+  } else {
+    None
+  }
+  let _ = self.builder.createStore(new_value, elem_ptr)
+  match old_value {
+    Some(old) => self.drop_value(value_ty, old)
+    None => ()
+  }
+  self.drop_value(option_ty, result)
+  self.drop_value(key_ty, key_value)
+  let hit_some_end = self.builder.getInsertBlock()
+  if hit_some_end.getTerminator() is None {
+    let _ = self.builder.createBr(closure_merge_bb)
+  }
+  // Hit + `None`: rebuild both arrays without the hit slot (same
+  // loop as `lower_hashmap_remove`), then store them back.
+  self.builder.setInsertPoint(hit_none_bb)
+  self.drop_value(option_ty, result)
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(keys),
+  )
+  let mut new_keys = self.empty_container_array(key_ty)
+  let mut new_values = self.empty_container_array(value_ty)
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("map_update_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "map_update_cond")
+  let body_bb = self.add_block(func, "map_update_body")
+  let keep_bb = self.add_block(func, "map_update_keep")
+  let step_bb = self.add_block(func, "map_update_step")
+  let remove_merge_bb = self.add_block(func, "map_update_remove_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current_idx = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    current_idx,
+    length_value,
+  )
+  let _ = self.builder.createCondBr(
+    self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
+    body_bb,
+    remove_merge_bb,
+  )
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createCondBr(
+    self.builder.createICmpNE(index_value, hit),
+    keep_bb,
+    step_bb,
+  )
+  self.builder.setInsertPoint(keep_bb)
+  let key_elem = self.builder.createLoad(
+    self.elem_type(key_ty),
+    self.element_ptr(keys, self.elem_type(key_ty), index_value),
+  )
+  self.incref(key_ty, key_elem)
+  let value_elem = self.builder.createLoad(
+    self.elem_type(value_ty),
+    self.element_ptr(values, self.elem_type(value_ty), index_value),
+  )
+  self.incref(value_ty, value_elem)
+  new_keys = self.container_push(key_ty, new_keys, key_elem)
+  new_values = self.container_push(value_ty, new_values, value_elem)
+  let keep_end = self.builder.getInsertBlock()
+  if keep_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(next_value, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    index_ptr,
+  )
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(remove_merge_bb)
+  let _ = self.builder.createStore(new_keys, self.map_field_ptr(map_ptr, 0))
+  let _ = self.builder.createStore(new_values, self.map_field_ptr(map_ptr, 1))
+  self.drop_value(ResArray(key_ty), keys)
+  self.drop_value(ResArray(value_ty), values)
+  self.drop_value(key_ty, key_value)
+  let remove_merge_end = self.builder.getInsertBlock()
+  if remove_merge_end.getTerminator() is None {
+    let _ = self.builder.createBr(closure_merge_bb)
+  }
+  // Miss: call `f(None)`, then insert on `Some` or do nothing.
+  self.builder.setInsertPoint(miss_bb)
+  let none_arg = self.make_option_value(value_ty, None)
+  let miss_result = match
+    self.call_closure_value_with(
+      closure_ptr,
+      [none_arg],
+      [option_ty],
+      option_ty,
+    ) {
+    Some(v) => v
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.update()' function produced no value",
+      )
+  }
+  // `none_arg` transferred to the closure, which drops it via its
+  // parameter scope; do not drop it again here.
+  let miss_some_bb = self.add_block(func, "map_update_miss_some")
+  let miss_none_bb = self.add_block(func, "map_update_miss_none")
+  let _ = self.builder.createCondBr(
+    self.option_is_some(miss_result),
+    miss_some_bb,
+    miss_none_bb,
+  )
+  self.builder.setInsertPoint(miss_some_bb)
+  let miss_new_value = self.option_some_value(miss_result, value_ty)
+  let miss_new_keys = self.container_push(key_ty, keys, key_value)
+  let miss_new_values = self.container_push(value_ty, values, miss_new_value)
+  let _ = self.builder.createStore(
+    miss_new_keys,
+    self.map_field_ptr(map_ptr, 0),
+  )
+  let _ = self.builder.createStore(
+    miss_new_values,
+    self.map_field_ptr(map_ptr, 1),
+  )
+  self.drop_value(option_ty, miss_result)
+  let miss_some_end = self.builder.getInsertBlock()
+  if miss_some_end.getTerminator() is None {
+    let _ = self.builder.createBr(closure_merge_bb)
+  }
+  self.builder.setInsertPoint(miss_none_bb)
+  self.drop_value(option_ty, miss_result)
+  self.drop_value(key_ty, key_value)
+  let miss_none_end = self.builder.getInsertBlock()
+  if miss_none_end.getTerminator() is None {
+    let _ = self.builder.createBr(closure_merge_bb)
+  }
+  self.builder.setInsertPoint(closure_merge_bb)
+  self.drop_value(ResFn([option_ty], option_ty), closure_ptr)
+  None
+}
+
+///|
+/// Lower `m.remove_and_get(k)` for a `let mut` map `m`: on a hit,
+/// return `Some(old)` (an owned copy) and rebuild both parallel
+/// arrays without the hit slot; a miss returns `None` and leaves
+/// the map unchanged. The key's fresh owned reference is released
+/// either way.
+fn Lowerer::lower_hashmap_remove_and_get(
+  self : Lowerer,
+  name : String,
+  key_ty : ResTy,
+  value_ty : ResTy,
+  key_expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let slot = match mut_env.get(name) {
+    Some(slot) => slot
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.remove_and_get()' on unbound mutable '\{name}'",
+      )
+  }
+  let map_ptr = self.builder.createLoad(self.ptr_ty, slot)
+  let keys = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 0),
+  )
+  let values = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 1),
+  )
+  let key_value = self.lower_as_value(
+    key_expr, env, mut_env, loops, "'.remove_and_get()' key",
+  )
+  let hit = self.container_find(keys, key_ty, key_value)
+  let func = self.builder.getInsertFunction()
+  let remove_bb = self.add_block(func, "map_remove_and_get_do")
+  let done_bb = self.add_block(func, "map_remove_and_get_done")
+  let rebuild_bb = self.add_block(func, "map_remove_and_get_rebuild")
+  let merge_bb = self.add_block(func, "map_remove_and_get_merge")
+  let _ = self.builder.createCondBr(
+    self.container_index_is_found(hit),
+    remove_bb,
+    done_bb,
+  )
+  // Miss: return `None` with the map untouched. Only the rebuild
+  // block (hit path, after the loop) stores new arrays and drops
+  // the old ones; the miss path branches straight to the result
+  // merge.
+  self.builder.setInsertPoint(done_bb)
+  let none_ptr = self.make_option_value(value_ty, None)
+  self.drop_value(key_ty, key_value)
+  let done_end = self.builder.getInsertBlock()
+  if done_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(remove_bb)
+  let old_value = self.builder.createLoad(
+    self.elem_type(value_ty),
+    self.element_ptr(values, self.elem_type(value_ty), hit),
+  )
+  self.incref(value_ty, old_value)
+  let some_ptr = self.make_option_value(value_ty, Some(old_value))
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(keys),
+  )
+  let mut new_keys = self.empty_container_array(key_ty)
+  let mut new_values = self.empty_container_array(value_ty)
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("map_remove_and_get_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "map_remove_and_get_cond")
+  let body_bb = self.add_block(func, "map_remove_and_get_body")
+  let keep_bb = self.add_block(func, "map_remove_and_get_keep")
+  let step_bb = self.add_block(func, "map_remove_and_get_step")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    current,
+    length_value,
+  )
+  let _ = self.builder.createCondBr(
+    self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
+    body_bb,
+    rebuild_bb,
+  )
+  // The loop's exit predecessor for the result PHI (it is the
+  // block that branches to `rebuild_bb` once the index reaches the
+  // end, not `rebuild_bb` itself).
+  let cond_exit = self.builder.getInsertBlock()
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createCondBr(
+    self.builder.createICmpNE(index_value, hit),
+    keep_bb,
+    step_bb,
+  )
+  self.builder.setInsertPoint(keep_bb)
+  let key_elem = self.builder.createLoad(
+    self.elem_type(key_ty),
+    self.element_ptr(keys, self.elem_type(key_ty), index_value),
+  )
+  self.incref(key_ty, key_elem)
+  let value_elem = self.builder.createLoad(
+    self.elem_type(value_ty),
+    self.element_ptr(values, self.elem_type(value_ty), index_value),
+  )
+  self.incref(value_ty, value_elem)
+  new_keys = self.container_push(key_ty, new_keys, key_elem)
+  new_values = self.container_push(value_ty, new_values, value_elem)
+  let keep_end = self.builder.getInsertBlock()
+  if keep_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(next_value, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    index_ptr,
+  )
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  // Hit only: install the rebuilt arrays and release the old ones.
+  self.builder.setInsertPoint(rebuild_bb)
+  let _ = self.builder.createStore(new_keys, self.map_field_ptr(map_ptr, 0))
+  let _ = self.builder.createStore(new_values, self.map_field_ptr(map_ptr, 1))
+  self.drop_value(ResArray(key_ty), keys)
+  self.drop_value(ResArray(value_ty), values)
+  self.drop_value(key_ty, key_value)
+  let rebuild_end = self.builder.getInsertBlock()
+  if rebuild_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createPHI(
+    self.ptr_ty,
+    name=self.fresh_name("map_remove_and_get_result"),
+  )
+  let _ = result.addIncoming(some_ptr, rebuild_end)
+  let _ = result.addIncoming(none_ptr, done_end)
+  Some((result : &@IR.Value))
+}
+
+///|
+/// Copy a child array element-by-element into a fresh array of the
+/// same element kind, incref'ing reference elements. Returns the
+/// fresh owned array reference.
+fn Lowerer::container_copy_array(
+  self : Lowerer,
+  array : &@IR.Value,
+  elem_ty : ResTy,
+) -> &@IR.Value raise {
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(array),
+  )
+  let result_ptr = self.alloc_array_payload(elem_ty, length_value)
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("container_copy_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "container_copy_cond")
+  let body_bb = self.add_block(func, "container_copy_body")
+  let step_bb = self.add_block(func, "container_copy_step")
+  let merge_bb = self.add_block(func, "container_copy_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    current,
+    length_value,
+  )
+  let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let element = self.builder.createLoad(
+    self.elem_type(elem_ty),
+    self.element_ptr(array, self.elem_type(elem_ty), index_value),
+  )
+  self.incref(elem_ty, element)
+  let _ = self.builder.createStore(
+    element,
+    self.element_ptr(result_ptr, self.elem_type(elem_ty), index_value),
+  )
+  let body_end = self.builder.getInsertBlock()
+  if body_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let incremented = self.builder.createAdd(
+    next_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(incremented, index_ptr)
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  result_ptr
+}
+
+///|
+/// Lower `m.copy()`: a fresh map whose key/value arrays are
+/// independent copies (reference elements incref'd), so mutating
+/// either map never affects the other. The target's fresh owned
+/// reference is released.
+fn Lowerer::lower_hashmap_copy(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let (key_ty, value_ty) = match target.ty {
+    ResMap(key, value) => (key, value)
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.copy()' target is not a HashMap",
+      )
+  }
+  let map_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.copy()' target",
+  )
+  let keys = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 0),
+  )
+  let values = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 1),
+  )
+  let new_keys = self.container_copy_array(keys, key_ty)
+  let new_values = self.container_copy_array(values, value_ty)
+  let payload_ty = self.map_payload_type()
+  let ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+    (
+      self.ctx.getConstInt32(self.layout_id_of(map_key(key_ty, value_ty))) :
+      &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((payload_ty : &@IR.Type)),
+    ),
+  ])
+  let _ = self.builder.createStore(new_keys, self.map_field_ptr(ptr, 0))
+  let _ = self.builder.createStore(new_values, self.map_field_ptr(ptr, 1))
+  self.drop_value(target.ty, map_ptr)
+  Some(ptr)
+}
+
+///|
+/// Lower `s.copy()`: a fresh set whose element array is an
+/// independent copy (reference elements incref'd). The target's
+/// fresh owned reference is released.
+fn Lowerer::lower_hashset_copy(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResSet(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.copy()' target is not a HashSet",
+      )
+  }
+  let set_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.copy()' target",
+  )
+  let elems = self.builder.createLoad(
+    self.ptr_ty,
+    self.set_field_ptr(set_ptr, 0),
+  )
+  let new_elems = self.container_copy_array(elems, elem_ty)
+  let payload_ty = self.set_payload_type()
+  let ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+    (self.ctx.getConstInt32(self.layout_id_of(set_key(elem_ty))) : &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((payload_ty : &@IR.Type)),
+    ),
+  ])
+  let _ = self.builder.createStore(new_elems, self.set_field_ptr(ptr, 0))
+  self.drop_value(target.ty, set_ptr)
+  Some(ptr)
 }
