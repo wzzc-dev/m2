@@ -5,6 +5,16 @@
 /// a `ptr`. After monomorphization no `ResTy` mentions a type variable.
 priv enum ResTy {
   ResInt
+  /// Signed 64-bit integer (core `Int64`).
+  ResInt64
+  /// Unsigned 32-bit integer (core `UInt`).
+  ResUInt
+  /// Unsigned 64-bit integer (core `UInt64`).
+  ResUInt64
+  /// Signed 16-bit integer (core `Int16`).
+  ResInt16
+  /// Unsigned 16-bit integer (core `UInt16`).
+  ResUInt16
   ResBool
   ResUnit
   ResNever
@@ -26,6 +36,12 @@ priv struct TypedMatchCase {
 ///|
 priv enum TeKind {
   TEIntLit(Int32)
+  /// `Int64` literal (`42L`).
+  TEInt64Lit(Int64)
+  /// `UInt` literal (`42U`).
+  TEUIntLit(UInt32)
+  /// `UInt64` literal (`42UL`).
+  TEUInt64Lit(UInt64)
   TEBoolLit(Bool)
   TEUnitLit
   TEVar(String)
@@ -67,6 +83,12 @@ priv enum TeKind {
   TEPrint(TypedExpr, Bool)
   /// `parse_int(s)` — String -> Int.
   TEParseInt(TypedExpr)
+  /// `parse_int64(s)` — String -> Int64.
+  TEParseInt64(TypedExpr)
+  /// `parse_uint(s)` — String -> UInt.
+  TEParseUInt(TypedExpr)
+  /// `parse_uint64(s)` — String -> UInt64.
+  TEParseUInt64(TypedExpr)
   /// `xs.get(i)` — `Option[T]` (`Some(elem)` / `None`).
   TEGet(TypedExpr, TypedExpr)
   /// `xs.set(i, v)` — `let mut` array receiver; result Unit.
@@ -150,6 +172,11 @@ priv struct TypedProgram {
 fn ty_name(ty : Ty) -> String {
   match ty {
     TyInt => "Int"
+    TyInt64 => "Int64"
+    TyUInt => "UInt"
+    TyUInt64 => "UInt64"
+    TyInt16 => "Int16"
+    TyUInt16 => "UInt16"
     TyBool => "Bool"
     TyUnit => "Unit"
     TyArray(elem) => "Array[\{ty_name(elem)}]"
@@ -179,6 +206,11 @@ fn ty_name(ty : Ty) -> String {
 fn res_name(ty : ResTy) -> String {
   match ty {
     ResInt => "Int"
+    ResInt64 => "Int64"
+    ResUInt => "UInt"
+    ResUInt64 => "UInt64"
+    ResInt16 => "Int16"
+    ResUInt16 => "UInt16"
     ResBool => "Bool"
     ResUnit => "Unit"
     ResNever => "Never"
@@ -200,6 +232,11 @@ fn res_name(ty : ResTy) -> String {
 fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
   match ty {
     TyInt => ResInt
+    TyInt64 => ResInt64
+    TyUInt => ResUInt
+    TyUInt64 => ResUInt64
+    TyInt16 => ResInt16
+    TyUInt16 => ResUInt16
     TyBool => ResBool
     TyUnit => ResUnit
     TyArray(elem) => ResArray(ty_to_res(elem))
@@ -232,6 +269,11 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
 fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
   match ty {
     ResInt => TyInt
+    ResInt64 => TyInt64
+    ResUInt => TyUInt
+    ResUInt64 => TyUInt64
+    ResInt16 => TyInt16
+    ResUInt16 => TyUInt16
     ResBool => TyBool
     ResUnit => TyUnit
     ResArray(elem) => TyArray(res_to_ty(elem))
@@ -258,6 +300,31 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
     ResInt =>
       match b {
         ResInt => true
+        _ => false
+      }
+    ResInt64 =>
+      match b {
+        ResInt64 => true
+        _ => false
+      }
+    ResUInt =>
+      match b {
+        ResUInt => true
+        _ => false
+      }
+    ResUInt64 =>
+      match b {
+        ResUInt64 => true
+        _ => false
+      }
+    ResInt16 =>
+      match b {
+        ResInt16 => true
+        _ => false
+      }
+    ResUInt16 =>
+      match b {
+        ResUInt16 => true
         _ => false
       }
     ResBool =>
@@ -320,6 +387,31 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
     TyInt =>
       match b {
         TyInt => true
+        _ => false
+      }
+    TyInt64 =>
+      match b {
+        TyInt64 => true
+        _ => false
+      }
+    TyUInt =>
+      match b {
+        TyUInt => true
+        _ => false
+      }
+    TyUInt64 =>
+      match b {
+        TyUInt64 => true
+        _ => false
+      }
+    TyInt16 =>
+      match b {
+        TyInt16 => true
+        _ => false
+      }
+    TyUInt16 =>
+      match b {
+        TyUInt16 => true
         _ => false
       }
     TyBool =>
@@ -1402,6 +1494,70 @@ fn require_int(actual : ResTy, op : String) -> Unit raise FrontendError {
 }
 
 ///|
+/// Whether `ty` is any integer type of the subset (`Int`, `Int64`,
+/// `UInt`, `UInt64`, `Int16`, `UInt16`).
+fn is_integer_ty(ty : ResTy) -> Bool {
+  match ty {
+    ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 => true
+    _ => false
+  }
+}
+
+///|
+/// Bit width of an integer type, or `0` for non-integer types.
+fn int_width(ty : ResTy) -> Int32 {
+  match ty {
+    ResInt | ResUInt => 32
+    ResInt64 | ResUInt64 => 64
+    ResInt16 | ResUInt16 => 16
+    _ => 0
+  }
+}
+
+///|
+/// Require both operands of a binary operator to be the *same*
+/// integer type (core performs no implicit numeric conversions).
+/// A non-integer left operand keeps the historical `expect_strict`
+/// phrasing ("operand of '<op>': expected Int, found ...") so
+/// existing error-message tests keep their substrings.
+fn require_same_integer(
+  l : ResTy,
+  r : ResTy,
+  op : String,
+) -> Unit raise FrontendError {
+  if !is_integer_ty(l) {
+    expect_strict(l, TyInt, "operand of '\{op}'")
+  }
+  if !is_integer_ty(r) {
+    expect_strict(r, TyInt, "operand of '\{op}'")
+  }
+  if !res_eq(l, r) {
+    raise FrontendError(
+      "operator '\{op}' requires both operands to have the same integer type, found \{res_name(l)} and \{res_name(r)}",
+    )
+  }
+}
+
+///|
+/// Require the shift amount of a `<<`/`>>` to be `Int` (core
+/// specifies the shift amount as `Int32` for all integer types).
+fn require_shift_amount(ty : ResTy, op : String) -> Unit raise FrontendError {
+  expect_strict(ty, TyInt, "shift amount of '\{op}'")
+}
+
+///|
+/// Truncate a plain `Int` literal value to the 16-bit type of
+/// `expected`, mirroring core's `Int16::from_int` / `UInt16` from-Int
+/// conversions. Returns `None` when `expected` is not a 16-bit type.
+fn trunc16_literal(value : Int32, expected : ResTy?) -> Int32? {
+  match expected {
+    Some(ResInt16) => Some(Int16::from_int(value).to_int())
+    Some(ResUInt16) => Some(value.to_uint16().to_int())
+    _ => None
+  }
+}
+
+///|
 /// Element type of the `let mut` array binding `name`, for the
 /// in-place `push`/`append` methods. `mut_env` only tracks bindings
 /// whose alloca slot exists, so a missing entry means the receiver
@@ -1729,7 +1885,24 @@ fn check_expr_mut(
   expected : ResTy?,
 ) -> TypedExpr raise FrontendError {
   match expr {
-    SIntLit(value) => mk(TEIntLit(value), ResInt)
+    SIntLit(value) =>
+      // A plain literal in an `Int16`/`UInt16` context truncates to
+      // 16 bits (core `Int16::from_int` / `UInt16` from-Int); every
+      // other context keeps the plain `Int` typing.
+      match trunc16_literal(value, expected) {
+        Some(truncated) =>
+          mk(
+            TEIntLit(truncated),
+            match expected {
+              Some(ResInt16) => ResInt16
+              _ => ResUInt16
+            },
+          )
+        None => mk(TEIntLit(value), ResInt)
+      }
+    SInt64Lit(value) => mk(TEInt64Lit(value), ResInt64)
+    SUIntLit(value) => mk(TEUIntLit(value), ResUInt)
+    SUInt64Lit(value) => mk(TEUInt64Lit(value), ResUInt64)
     SBoolLit(value) => mk(TEBoolLit(value), ResBool)
     SUnitLit => mk(TEUnitLit, ResUnit)
     SVar(name) =>
@@ -1933,7 +2106,10 @@ fn check_expr_mut(
         effects,
         resume_ty,
         ctx,
-        expected,
+        match annotated_ret {
+          Some(ty) => Some(ty_to_res(ty))
+          None => expected
+        },
       )
       let ret_ty_ = match annotated_ret {
         Some(ty) => {
@@ -1996,9 +2172,8 @@ fn check_expr_mut(
               mk(TEBin(op, lhs_typed, rhs_typed), ResString)
             }
             _ => {
-              require_int(lhs_typed.ty, op)
-              require_int(rhs_typed.ty, op)
-              mk(TEBin(op, lhs_typed, rhs_typed), ResInt)
+              require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
+              mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
             }
           }
         }
@@ -2011,9 +2186,51 @@ fn check_expr_mut(
             rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected,
           )
-          require_int(lhs_typed.ty, op)
-          require_int(rhs_typed.ty, op)
-          mk(TEBin(op, lhs_typed, rhs_typed), ResInt)
+          require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
+          mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
+        }
+        "<<" | ">>" => {
+          let lhs_typed = check_expr_mut(
+            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          // A shift amount is always an `Int`; it must not inherit
+          // the enclosing type (e.g. a 16-bit LHS would coerce a
+          // plain literal to that width).
+          let rhs_typed = check_expr_mut(
+            rhs,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+          )
+          if !is_integer_ty(lhs_typed.ty) {
+            raise FrontendError(
+              "operator '\{op}' requires an integer left operand, found \{res_name(lhs_typed.ty)}",
+            )
+          }
+          require_shift_amount(rhs_typed.ty, op)
+          mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
+        }
+        "&" | "|" | "^" => {
+          let lhs_typed = check_expr_mut(
+            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          let rhs_typed = check_expr_mut(
+            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
+          mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
         }
         "==" | "!=" => {
           let lhs_typed = check_expr_mut(
@@ -2025,14 +2242,25 @@ fn check_expr_mut(
             resume_ty, ctx, expected,
           )
           match lhs_typed.ty {
-            ResInt =>
-              expect_strict(rhs_typed.ty, TyInt, "right operand of '\{op}'")
             ResBool =>
               expect_strict(rhs_typed.ty, TyBool, "right operand of '\{op}'")
-            _ =>
-              raise FrontendError(
-                "operator '\{op}' requires Int or Bool operands, found \{res_name(lhs_typed.ty)} and \{res_name(rhs_typed.ty)}",
-              )
+            _ => {
+              if !is_integer_ty(lhs_typed.ty) {
+                raise FrontendError(
+                  "operator '\{op}' requires Int or Bool operands, found \{res_name(lhs_typed.ty)} and \{res_name(rhs_typed.ty)}",
+                )
+              }
+              if !is_integer_ty(rhs_typed.ty) {
+                // Keep the historical phrasing for a Bool (or other
+                // non-integer) right operand against an integer left.
+                expect_strict(rhs_typed.ty, TyInt, "right operand of '\{op}'")
+              }
+              if !res_eq(lhs_typed.ty, rhs_typed.ty) {
+                raise FrontendError(
+                  "operator '\{op}' requires both operands to have the same integer type, found \{res_name(lhs_typed.ty)} and \{res_name(rhs_typed.ty)}",
+                )
+              }
+            }
           }
           mk(TEBin(op, lhs_typed, rhs_typed), ResBool)
         }
@@ -2045,8 +2273,7 @@ fn check_expr_mut(
             rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected,
           )
-          require_int(lhs_typed.ty, op)
-          require_int(rhs_typed.ty, op)
+          require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
           mk(TEBin(op, lhs_typed, rhs_typed), ResBool)
         }
         "&&" | "||" => {
@@ -2082,16 +2309,22 @@ fn check_expr_mut(
             operand, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected,
           )
-          require_int(typed.ty, "-")
-          mk(TEUn("-", typed), ResInt)
+          if !is_integer_ty(typed.ty) {
+            require_int(typed.ty, "-")
+          }
+          // Negation of an unsigned value wraps modulo 2^width,
+          // exactly like `0 - x` in the same width.
+          mk(TEUn("-", typed), typed.ty)
         }
         "+" => {
           let typed = check_expr_mut(
             operand, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected,
           )
-          require_int(typed.ty, "+")
-          mk(TEUn("+", typed), ResInt)
+          if !is_integer_ty(typed.ty) {
+            require_int(typed.ty, "+")
+          }
+          mk(TEUn("+", typed), typed.ty)
         }
         _ =>
           raise FrontendError(
@@ -2131,6 +2364,11 @@ fn check_expr_mut(
       )
       let elem_ty = match first.ty {
         ResInt
+        | ResInt64
+        | ResUInt
+        | ResUInt64
+        | ResInt16
+        | ResUInt16
         | ResBool
         | ResString
         | ResArray(_)
@@ -2141,7 +2379,7 @@ fn check_expr_mut(
           raise FrontendError("array literal element: expression never returns")
         other =>
           raise FrontendError(
-            "array literal elements must be Int, Bool, String, an Array, a struct/enum value or a function value in the subset, found \{res_name(other)}",
+            "array literal elements must be an integer, Bool, String, an Array, a struct/enum value or a function value in the subset, found \{res_name(other)}",
           )
       }
       let typed_elements : Array[TypedExpr] = [first]
@@ -2222,19 +2460,45 @@ fn check_expr_mut(
         }
         Some(op) =>
           match op {
-            "+" | "-" | "*" | "/" | "%" => {
-              match elem_ty {
-                ResInt => ()
-                _ =>
-                  raise FrontendError(
-                    "augmented index assignment '\{op}=' is only supported for Array[Int] in the subset, found Array[\{res_name(elem_ty)}]",
-                  )
+            "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" => {
+              if !is_integer_ty(elem_ty) {
+                raise FrontendError(
+                  "augmented index assignment '\{op}=' requires an integer element type in the subset, found Array[\{res_name(elem_ty)}]",
+                )
               }
               let value_typed = check_expr_mut(
                 value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
                 effects, resume_ty, ctx, expected,
               )
-              require_int(value_typed.ty, op)
+              require_same_integer(elem_ty, value_typed.ty, op)
+              mk(
+                TEIndexSet(array_typed, index_typed, value_typed, Some(op)),
+                ResUnit,
+              )
+            }
+            "<<" | ">>" => {
+              if !is_integer_ty(elem_ty) {
+                raise FrontendError(
+                  "augmented index assignment '\{op}=' requires an integer element type in the subset, found Array[\{res_name(elem_ty)}]",
+                )
+              }
+              // Shift amounts are always `Int`.
+              let value_typed = check_expr_mut(
+                value,
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                None,
+              )
+              require_shift_amount(value_typed.ty, op)
               mk(
                 TEIndexSet(array_typed, index_typed, value_typed, Some(op)),
                 ResUnit,
@@ -2366,10 +2630,17 @@ fn check_expr_mut(
         resume_ty, ctx, expected,
       )
       match typed.ty {
-        ResInt | ResBool | ResString => mk(TETostring(typed), ResString)
+        ResInt
+        | ResInt64
+        | ResUInt
+        | ResUInt64
+        | ResInt16
+        | ResUInt16
+        | ResBool
+        | ResString => mk(TETostring(typed), ResString)
         _ =>
           raise FrontendError(
-            "'.to_string()' is only supported on Int, Bool and String in the subset, found \{res_name(typed.ty)}",
+            "'.to_string()' is only supported on integer, Bool and String types in the subset, found \{res_name(typed.ty)}",
           )
       }
     }
@@ -2379,10 +2650,17 @@ fn check_expr_mut(
         resume_ty, ctx, expected,
       )
       match typed.ty {
-        ResInt | ResBool | ResString => mk(TEPrint(typed, newline), ResUnit)
+        ResInt
+        | ResInt64
+        | ResUInt
+        | ResUInt64
+        | ResInt16
+        | ResUInt16
+        | ResBool
+        | ResString => mk(TEPrint(typed, newline), ResUnit)
         _ =>
           raise FrontendError(
-            "'println'/'print' only support Int, Bool and String in the subset, found \{res_name(typed.ty)}",
+            "'println'/'print' only support integer, Bool and String types in the subset, found \{res_name(typed.ty)}",
           )
       }
     }
@@ -2396,6 +2674,45 @@ fn check_expr_mut(
         _ =>
           raise FrontendError(
             "'parse_int' expects a String argument in the subset, found \{res_name(typed.ty)}",
+          )
+      }
+    }
+    SParseInt64(target) => {
+      let typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match typed.ty {
+        ResString => mk(TEParseInt64(typed), ResInt64)
+        _ =>
+          raise FrontendError(
+            "'parse_int64' expects a String argument in the subset, found \{res_name(typed.ty)}",
+          )
+      }
+    }
+    SParseUInt(target) => {
+      let typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match typed.ty {
+        ResString => mk(TEParseUInt(typed), ResUInt)
+        _ =>
+          raise FrontendError(
+            "'parse_uint' expects a String argument in the subset, found \{res_name(typed.ty)}",
+          )
+      }
+    }
+    SParseUInt64(target) => {
+      let typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match typed.ty {
+        ResString => mk(TEParseUInt64(typed), ResUInt64)
+        _ =>
+          raise FrontendError(
+            "'parse_uint64' expects a String argument in the subset, found \{res_name(typed.ty)}",
           )
       }
     }
@@ -2675,6 +2992,11 @@ fn check_expr_mut(
       )
       let scrutinee_ty = match scrutinee_typed.ty {
         ResInt => TyInt
+        ResInt64 => TyInt64
+        ResUInt => TyUInt
+        ResUInt64 => TyUInt64
+        ResInt16 => TyInt16
+        ResUInt16 => TyUInt16
         ResBool => TyBool
         ResEnum(name) => TyEnum(name)
         ResNever =>
@@ -2683,29 +3005,32 @@ fn check_expr_mut(
           )
         ResUnit =>
           raise FrontendError(
-            "match in the subset only supports Int, Bool and enum scrutinees, found Unit",
+            "match in the subset only supports integer, Bool and enum scrutinees, found Unit",
           )
         ResArray(_) =>
           raise FrontendError(
-            "match in the subset only supports Int, Bool and enum scrutinees, found Array",
+            "match in the subset only supports integer, Bool and enum scrutinees, found Array",
           )
         ResString =>
           raise FrontendError(
-            "match in the subset only supports Int, Bool and enum scrutinees, found String",
+            "match in the subset only supports integer, Bool and enum scrutinees, found String",
           )
         ResStruct(name) =>
           raise FrontendError(
-            "match in the subset only supports Int, Bool and enum scrutinees, found struct '\{name}'",
+            "match in the subset only supports integer, Bool and enum scrutinees, found struct '\{name}'",
           )
         ResFn(_, _) =>
           raise FrontendError(
-            "match in the subset only supports Int, Bool and enum scrutinees, found a function type",
+            "match in the subset only supports integer, Bool and enum scrutinees, found a function type",
           )
       }
       let typed_cases : Array[TypedMatchCase] = []
       let mut result_ty : ResTy? = None
       let mut catch_all = false
       let seen_ints : Array[Int32] = []
+      let seen_int64s : Array[Int64] = []
+      let seen_uints : Array[UInt32] = []
+      let seen_uint64s : Array[UInt64] = []
       let seen_bools : Array[Bool] = []
       let mut saw_true = false
       let mut saw_false = false
@@ -2763,17 +3088,72 @@ fn check_expr_mut(
           SPIntLit(value) => {
             match scrutinee_ty {
               TyInt => ()
+              TyInt16 | TyUInt16 =>
+                // A plain literal matching a 16-bit scrutinee is
+                // truncated to the scrutinee's width, mirroring the
+                // literal-context coercion.
+                ()
               _ =>
                 raise FrontendError(
                   "integer literal pattern cannot match a \{ty_name(scrutinee_ty)} scrutinee",
                 )
             }
-            if seen_ints.contains(value) {
+            let normalized = match scrutinee_ty {
+              TyInt16 => Int16::from_int(value).to_int()
+              TyUInt16 => value.to_uint16().to_int()
+              _ => value
+            }
+            if seen_ints.contains(normalized) {
               raise FrontendError(
                 "duplicate integer literal pattern \{value} in match",
               )
             }
-            seen_ints.push(value)
+            seen_ints.push(normalized)
+          }
+          SPInt64Lit(value) => {
+            match scrutinee_ty {
+              TyInt64 => ()
+              _ =>
+                raise FrontendError(
+                  "Int64 literal pattern cannot match a \{ty_name(scrutinee_ty)} scrutinee",
+                )
+            }
+            if seen_int64s.contains(value) {
+              raise FrontendError(
+                "duplicate Int64 literal pattern \{value} in match",
+              )
+            }
+            seen_int64s.push(value)
+          }
+          SPUIntLit(value) => {
+            match scrutinee_ty {
+              TyUInt => ()
+              _ =>
+                raise FrontendError(
+                  "UInt literal pattern cannot match a \{ty_name(scrutinee_ty)} scrutinee",
+                )
+            }
+            if seen_uints.contains(value) {
+              raise FrontendError(
+                "duplicate UInt literal pattern \{value} in match",
+              )
+            }
+            seen_uints.push(value)
+          }
+          SPUInt64Lit(value) => {
+            match scrutinee_ty {
+              TyUInt64 => ()
+              _ =>
+                raise FrontendError(
+                  "UInt64 literal pattern cannot match a \{ty_name(scrutinee_ty)} scrutinee",
+                )
+            }
+            if seen_uint64s.contains(value) {
+              raise FrontendError(
+                "duplicate UInt64 literal pattern \{value} in match",
+              )
+            }
+            seen_uint64s.push(value)
           }
           SPBoolLit(value) => {
             match scrutinee_ty {
@@ -2889,9 +3269,9 @@ fn check_expr_mut(
       }
       if !catch_all {
         match scrutinee_ty {
-          TyInt =>
+          TyInt | TyInt64 | TyUInt | TyUInt64 | TyInt16 | TyUInt16 =>
             raise FrontendError(
-              "match on Int must end with a wildcard '_' or binding catch-all pattern",
+              "match on \{ty_name(scrutinee_ty)} must end with a wildcard '_' or binding catch-all pattern",
             )
           TyBool =>
             if !(saw_true && saw_false) {
@@ -3326,19 +3706,44 @@ fn check_expr_mut(
         }
         Some(op) =>
           match op {
-            "+" | "-" | "*" | "/" | "%" => {
-              match target_ty {
-                TyInt => ()
-                _ =>
-                  raise FrontendError(
-                    "augmented assignment '\{op}=' is only supported for Int variables in the subset, got '\{name}' of type \{ty_name(target_ty)}",
-                  )
+            "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" => {
+              let target_res = ty_to_res(resolve_decl_ty(target_ty, ctx))
+              if !is_integer_ty(target_res) {
+                raise FrontendError(
+                  "augmented assignment '\{op}=' requires an integer variable in the subset, got '\{name}' of type \{ty_name(target_ty)}",
+                )
               }
               let rhs_typed = check_expr_mut(
                 rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
                 resume_ty, ctx, expected,
               )
-              require_int(rhs_typed.ty, op)
+              require_same_integer(target_res, rhs_typed.ty, op)
+              mk(TEAssign(name, rhs_typed, Some(op)), ResUnit)
+            }
+            "<<" | ">>" => {
+              let target_res = ty_to_res(resolve_decl_ty(target_ty, ctx))
+              if !is_integer_ty(target_res) {
+                raise FrontendError(
+                  "augmented assignment '\{op}=' requires an integer variable in the subset, got '\{name}' of type \{ty_name(target_ty)}",
+                )
+              }
+              // Shift amounts are always `Int`.
+              let rhs_typed = check_expr_mut(
+                rhs,
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                None,
+              )
+              require_shift_amount(rhs_typed.ty, op)
               mk(TEAssign(name, rhs_typed, Some(op)), ResUnit)
             }
             _ =>
@@ -3580,19 +3985,51 @@ fn check_expr_mut(
         }
         Some(op) =>
           match op {
-            "+" | "-" | "*" | "/" | "%" => {
-              match field_decl.ty {
-                TyInt => ()
-                _ =>
-                  raise FrontendError(
-                    "augmented field assignment '\{op}=' is only supported for Int fields, got field '\{field_name}' of type \{ty_name(field_decl.ty)}",
-                  )
+            "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" => {
+              let field_res = ty_to_res(resolve_decl_ty(field_decl.ty, ctx))
+              if !is_integer_ty(field_res) {
+                raise FrontendError(
+                  "augmented field assignment '\{op}=' requires an integer field in the subset, got field '\{field_name}' of type \{ty_name(field_decl.ty)}",
+                )
               }
               let value_typed = check_expr_mut(
                 value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
                 effects, resume_ty, ctx, expected,
               )
-              require_int(value_typed.ty, op)
+              require_same_integer(field_res, value_typed.ty, op)
+              let receiver_typed = check_expr_mut(
+                receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected,
+              )
+              mk(
+                TEFieldSet(receiver_typed, field_name, value_typed, Some(op)),
+                ResUnit,
+              )
+            }
+            "<<" | ">>" => {
+              let field_res = ty_to_res(resolve_decl_ty(field_decl.ty, ctx))
+              if !is_integer_ty(field_res) {
+                raise FrontendError(
+                  "augmented field assignment '\{op}=' requires an integer field in the subset, got field '\{field_name}' of type \{ty_name(field_decl.ty)}",
+                )
+              }
+              // Shift amounts are always `Int`.
+              let value_typed = check_expr_mut(
+                value,
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                None,
+              )
+              require_shift_amount(value_typed.ty, op)
               let receiver_typed = check_expr_mut(
                 receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
                 effects, resume_ty, ctx, expected,
@@ -4181,7 +4618,13 @@ fn collect_free_vars(
       collect_free_vars(rhs, bound, out)
     }
     SLabelledBlock(_, body) => collect_free_vars(body, bound, out)
-    SStringLit(_) | SIntLit(_) | SBoolLit(_) | SUnitLit => ()
+    SStringLit(_)
+    | SIntLit(_)
+    | SInt64Lit(_)
+    | SUIntLit(_)
+    | SUInt64Lit(_)
+    | SBoolLit(_)
+    | SUnitLit => ()
     SArrayLit(elements) =>
       for element in elements {
         collect_free_vars(element, bound, out)
@@ -4215,6 +4658,9 @@ fn collect_free_vars(
     SToString(target) => collect_free_vars(target, bound, out)
     SPrint(target, _) => collect_free_vars(target, bound, out)
     SParseInt(target) => collect_free_vars(target, bound, out)
+    SParseInt64(target) => collect_free_vars(target, bound, out)
+    SParseUInt(target) => collect_free_vars(target, bound, out)
+    SParseUInt64(target) => collect_free_vars(target, bound, out)
     SGet(target, index) => {
       collect_free_vars(target, bound, out)
       collect_free_vars(index, bound, out)
@@ -4337,6 +4783,11 @@ fn instance_key(name : String, values : Array[Ty]) -> String {
 fn encode_ty_key(ty : Ty) -> String {
   match ty {
     TyInt => "Int"
+    TyInt64 => "Int64"
+    TyUInt => "UInt"
+    TyUInt64 => "UInt64"
+    TyInt16 => "Int16"
+    TyUInt16 => "UInt16"
     TyBool => "Bool"
     TyUnit => "Unit"
     TyString => "String"
@@ -4607,6 +5058,9 @@ fn check_one_func(
     env.set(param_name, resolve_decl_ty(param_ty, ctx))
   }
   let ret = resolve_decl_ty(func.ret, ctx)
+  // The return type is threaded as `expected` so a bare plain
+  // integer literal in an `Int16`/`UInt16` return position truncates
+  // (mirroring `Int16::from_int`); other expression forms ignore it.
   let body = check_expr_mut(
     func.body,
     env,
@@ -4620,7 +5074,7 @@ fn check_one_func(
     effects,
     None,
     ctx,
-    None,
+    Some(ty_to_res(ret)),
   )
   expect_function_result(body.ty, ret, func.name)
   let resolved_params : Array[(String, Ty)] = []

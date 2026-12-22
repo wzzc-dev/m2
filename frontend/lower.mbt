@@ -119,7 +119,8 @@ fn Lowerer::return_type_for_ty(
   ty : Ty,
 ) -> &@IR.Type raise FrontendError {
   match ty {
-    TyInt => (self.i32_ty : &@IR.Type)
+    TyInt | TyUInt | TyInt16 | TyUInt16 => (self.i32_ty : &@IR.Type)
+    TyInt64 | TyUInt64 => (self.i64_ty : &@IR.Type)
     TyBool => (self.i1_ty : &@IR.Type)
     TyUnit => (self.void_ty : &@IR.Type)
     TyArray(_) | TyString | TyFn(_, _) | TyStruct(_) | TyEnum(_) =>
@@ -145,7 +146,8 @@ fn Lowerer::param_type_for_ty(
   ty : Ty,
 ) -> &@IR.Type raise FrontendError {
   match ty {
-    TyInt => (self.i32_ty : &@IR.Type)
+    TyInt | TyUInt | TyInt16 | TyUInt16 => (self.i32_ty : &@IR.Type)
+    TyInt64 | TyUInt64 => (self.i64_ty : &@IR.Type)
     TyBool => (self.i1_ty : &@IR.Type)
     TyUnit => (self.ptr_ty : &@IR.Type)
     TyArray(_) | TyString | TyFn(_, _) | TyStruct(_) | TyEnum(_) =>
@@ -171,7 +173,8 @@ fn Lowerer::phi_type(
   ty : ResTy,
 ) -> &@IR.Type raise FrontendError {
   match ty {
-    ResInt => (self.i32_ty : &@IR.Type)
+    ResInt | ResUInt | ResInt16 | ResUInt16 => (self.i32_ty : &@IR.Type)
+    ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
     ResArray(_) | ResString | ResFn(_, _) | ResStruct(_) | ResEnum(_) =>
       (self.ptr_ty : &@IR.Type)
@@ -189,7 +192,8 @@ fn Lowerer::value_type(
   ty : ResTy,
 ) -> &@IR.Type raise FrontendError {
   match ty {
-    ResInt => (self.i32_ty : &@IR.Type)
+    ResInt | ResUInt | ResInt16 | ResUInt16 => (self.i32_ty : &@IR.Type)
+    ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
     ResArray(_) | ResString | ResFn(_, _) | ResStruct(_) | ResEnum(_) =>
       (self.ptr_ty : &@IR.Type)
@@ -207,7 +211,8 @@ fn Lowerer::elem_type(
   elem : ResTy,
 ) -> &@IR.Type raise FrontendError {
   match elem {
-    ResInt => (self.i32_ty : &@IR.Type)
+    ResInt | ResUInt | ResInt16 | ResUInt16 => (self.i32_ty : &@IR.Type)
+    ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
     ResString | ResArray(_) | ResStruct(_) | ResEnum(_) | ResFn(_, _) =>
       (self.ptr_ty : &@IR.Type)
@@ -556,6 +561,19 @@ fn Lowerer::sign_extend_i32(
 }
 
 ///|
+/// Zero-extend an `i32` value to `i64`. Unsigned 32-bit values
+/// stored in `i32` containers may have garbage in the upper 32 bits
+/// of their register on AArch64 (C ABI), so unsigned comparisons
+/// normalize the same way signed ones do, only zero-extended.
+fn Lowerer::zero_extend_i32(
+  self : Lowerer,
+  value : &@IR.Value,
+) -> &@IR.Value raise {
+  let i64_as_integer = (self.i64_ty : &@IR.IntegerType)
+  self.builder.createZExt(value, i64_as_integer)
+}
+
+///|
 fn Lowerer::comparison_operands(
   self : Lowerer,
   operand_ty : ResTy,
@@ -563,7 +581,11 @@ fn Lowerer::comparison_operands(
   rhs_value : &@IR.Value,
 ) -> (&@IR.Value, &@IR.Value) raise {
   match operand_ty {
-    ResInt => (self.sign_extend_i32(lhs_value), self.sign_extend_i32(rhs_value))
+    ResInt | ResInt16 =>
+      (self.sign_extend_i32(lhs_value), self.sign_extend_i32(rhs_value))
+    ResUInt | ResUInt16 =>
+      (self.zero_extend_i32(lhs_value), self.zero_extend_i32(rhs_value))
+    ResInt64 | ResUInt64 => (lhs_value, rhs_value)
     ResBool => (lhs_value, rhs_value)
     _ =>
       raise FrontendError(
@@ -600,6 +622,10 @@ fn Lowerer::literal_pattern_value(
 ) -> &@IR.Value raise FrontendError {
   match pattern {
     SPIntLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
+    SPInt64Lit(value) => (self.ctx.getConstInt64(value) : &@IR.Value)
+    SPUIntLit(value) => (self.ctx.getConstInt32(value.to_int()) : &@IR.Value)
+    SPUInt64Lit(value) =>
+      (self.ctx.getConstInt64(value.to_int64()) : &@IR.Value)
     SPBoolLit(value) => (self.ctx.getConstBool(value) : &@IR.Value)
     _ =>
       raise FrontendError("internal lowering error: expected a literal pattern")
@@ -653,7 +679,8 @@ fn Lowerer::alloca_type(
   ty : ResTy,
 ) -> &@IR.Type raise FrontendError {
   match ty {
-    ResInt => (self.i32_ty : &@IR.Type)
+    ResInt | ResUInt | ResInt16 | ResUInt16 => (self.i32_ty : &@IR.Type)
+    ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
     ResArray(_) | ResString | ResFn(_, _) | ResStruct(_) | ResEnum(_) =>
       (self.ptr_ty : &@IR.Type)
@@ -661,6 +688,36 @@ fn Lowerer::alloca_type(
       raise FrontendError(
         "internal lowering error: no alloca type for \{res_name(ty)}",
       )
+  }
+}
+
+///|
+/// Normalize an `i32` container value to its 16-bit type's invariant:
+/// `Int16` values are sign-extended from 16 bits (the low 16 bits
+/// hold the two's-complement pattern, the upper bits replicate the
+/// sign bit), `UInt16` values are masked with `0xFFFF`. Mirrors
+/// core's `Int16::from_int` / `UInt16` from-Int conversions. Any
+/// other type passes through unchanged.
+///
+/// Implemented as a shift pair (`<< 16` then `>> 16`) rather than
+/// trunc/extend: the trunc+sext sequence makes the riscv64 backend
+/// emit `andi a0, a0, 65535`, whose immediate exceeds the 12-bit
+/// `andi` field, while the shift pair assembles on both targets.
+fn Lowerer::normalize_int16(
+  self : Lowerer,
+  value : &@IR.Value,
+  ty : ResTy,
+) -> &@IR.Value raise {
+  match ty {
+    ResInt16 => {
+      let shifted = self.builder.createShl(value, self.ctx.getConstInt32(16))
+      self.builder.createAShr(shifted, self.ctx.getConstInt32(16))
+    }
+    ResUInt16 => {
+      let shifted = self.builder.createShl(value, self.ctx.getConstInt32(16))
+      self.builder.createLShr(shifted, self.ctx.getConstInt32(16))
+    }
+    _ => value
   }
 }
 
@@ -709,6 +766,11 @@ fn Lowerer::join_branches(
         "internal lowering error: never-returning expression has a reachable branch",
       )
     ResInt
+    | ResInt64
+    | ResUInt
+    | ResUInt64
+    | ResInt16
+    | ResUInt16
     | ResBool
     | ResArray(_)
     | ResString
@@ -1037,6 +1099,81 @@ fn bind_constr_pattern(
 }
 
 ///|
+/// Lower an integer binary operator on already-evaluated operands.
+/// Arithmetic wraps (two's complement), matching core. Signed
+/// division/remainder truncates toward zero; division and remainder
+/// by zero and `MIN / -1` / `MIN % -1` trap or return arbitrary
+/// values in core, which the native `sdiv`/`srem` mirrors. Unsigned
+/// division/remainder go through runtime helpers because MoonMIR's
+/// `Div`/`Rem` are signed-only (see `runtime/runtime.c`). Shifts
+/// mask the amount with `& (width - 1)` before shifting; signed
+/// right shift is arithmetic, unsigned right shift logical. The
+/// result is normalized for the 16-bit types, whose `i32` containers
+/// must stay sign-extended (Int16) / masked (UInt16) after every op.
+fn Lowerer::lower_integer_binop(
+  self : Lowerer,
+  op : String,
+  lhs : &@IR.Value,
+  rhs : &@IR.Value,
+  ty : ResTy,
+) -> &@IR.Value raise {
+  let raw = match (op, ty) {
+    ("+", _) => self.builder.createAdd(lhs, rhs)
+    ("-", _) => self.builder.createSub(lhs, rhs)
+    ("*", _) => self.builder.createMul(lhs, rhs)
+    ("/", ResUInt) => self.call_runtime("mb_udiv32", [lhs, rhs])
+    ("/", ResUInt64) => self.call_runtime("mb_udiv64", [lhs, rhs])
+    ("/", _) => self.builder.createSDiv(lhs, rhs)
+    ("%", ResUInt) => self.call_runtime("mb_urem32", [lhs, rhs])
+    ("%", ResUInt64) => self.call_runtime("mb_urem64", [lhs, rhs])
+    ("%", _) => self.builder.createSRem(lhs, rhs)
+    ("&", _) => self.builder.createAnd(lhs, rhs)
+    ("|", _) => self.builder.createOr(lhs, rhs)
+    ("^", _) => self.builder.createXor(lhs, rhs)
+    ("<<", _) => {
+      let (mask, amount) = if int_width(ty) == 64 {
+        // The shift amount arrives as `i32` (Int); widen it to i64.
+        let i64_as_integer = (self.i64_ty : &@IR.IntegerType)
+        (
+          (self.ctx.getConstInt64(63) : &@IR.Value),
+          self.builder.createZExt(rhs, i64_as_integer),
+        )
+      } else {
+        ((self.ctx.getConstInt32(31) : &@IR.Value), rhs)
+      }
+      let masked = self.builder.createAnd(amount, mask)
+      self.builder.createShl(lhs, masked)
+    }
+    (">>", _) => {
+      let (mask, amount) = if int_width(ty) == 64 {
+        let i64_as_integer = (self.i64_ty : &@IR.IntegerType)
+        (
+          (self.ctx.getConstInt64(63) : &@IR.Value),
+          self.builder.createZExt(rhs, i64_as_integer),
+        )
+      } else {
+        ((self.ctx.getConstInt32(31) : &@IR.Value), rhs)
+      }
+      let masked = self.builder.createAnd(amount, mask)
+      let signed_shift = match ty {
+        ResInt | ResInt64 | ResInt16 => true
+        _ => false
+      }
+      if signed_shift {
+        self.builder.createAShr(lhs, masked)
+      } else {
+        self.builder.createLShr(lhs, masked)
+      }
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: unsupported integer operator '\{op}'",
+      )
+  }
+  self.normalize_int16(raw, ty)
+}
+
+///|
 fn Lowerer::lower_expr(
   self : Lowerer,
   expr : TypedExpr,
@@ -1049,6 +1186,11 @@ fn Lowerer::lower_expr(
   }
   match expr.kind {
     TEIntLit(value) => Some((self.ctx.getConstInt32(value) : &@IR.Value))
+    TEInt64Lit(value) => Some((self.ctx.getConstInt64(value) : &@IR.Value))
+    TEUIntLit(value) =>
+      Some((self.ctx.getConstInt32(value.to_int()) : &@IR.Value))
+    TEUInt64Lit(value) =>
+      Some((self.ctx.getConstInt64(value.to_int64()) : &@IR.Value))
     TEBoolLit(value) => Some((self.ctx.getConstBool(value) : &@IR.Value))
     TEUnitLit => None
     TEVar(name) =>
@@ -1057,6 +1199,11 @@ fn Lowerer::lower_expr(
           match expr.ty {
             ResUnit => None
             ResInt
+            | ResInt64
+            | ResUInt
+            | ResUInt64
+            | ResInt16
+            | ResUInt16
             | ResBool
             | ResArray(_)
             | ResString
@@ -1080,6 +1227,11 @@ fn Lowerer::lower_expr(
           match expr.ty {
             ResUnit => None
             ResInt
+            | ResInt64
+            | ResUInt
+            | ResUInt64
+            | ResInt16
+            | ResUInt16
             | ResBool
             | ResArray(_)
             | ResString
@@ -1121,6 +1273,11 @@ fn Lowerer::lower_expr(
             arg_values.push(self.unit_value())
           }
           ResInt
+          | ResInt64
+          | ResUInt
+          | ResUInt64
+          | ResInt16
+          | ResUInt16
           | ResBool
           | ResArray(_)
           | ResString
@@ -1142,6 +1299,11 @@ fn Lowerer::lower_expr(
       match expr.ty {
         ResUnit => None
         ResInt
+        | ResInt64
+        | ResUInt
+        | ResUInt64
+        | ResInt16
+        | ResUInt16
         | ResBool
         | ResArray(_)
         | ResString
@@ -1243,58 +1405,34 @@ fn Lowerer::lower_expr(
           "right operand of '\{op}'",
         )
         let result = match op {
-          "+" => self.builder.createAdd(lhs_value, rhs_value)
-          "-" => self.builder.createSub(lhs_value, rhs_value)
-          "*" => self.builder.createMul(lhs_value, rhs_value)
-          "/" => self.builder.createSDiv(lhs_value, rhs_value)
-          "%" => self.builder.createSRem(lhs_value, rhs_value)
-          "==" => {
+          "+" | "-" | "*" | "/" | "%" | "<<" | ">>" | "&" | "|" | "^" =>
+            self.lower_integer_binop(op, lhs_value, rhs_value, lhs.ty)
+          "==" | "!=" | "<" | "<=" | ">" | ">=" => {
             let (cmp_lhs, cmp_rhs) = self.comparison_operands(
               lhs.ty,
               lhs_value,
               rhs_value,
             )
-            self.builder.createICmpEQ(cmp_lhs, cmp_rhs)
-          }
-          "!=" => {
-            let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-              lhs.ty,
-              lhs_value,
-              rhs_value,
-            )
-            self.builder.createICmpNE(cmp_lhs, cmp_rhs)
-          }
-          "<" => {
-            let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-              lhs.ty,
-              lhs_value,
-              rhs_value,
-            )
-            self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
-          }
-          "<=" => {
-            let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-              lhs.ty,
-              lhs_value,
-              rhs_value,
-            )
-            self.builder.createICmpSLE(cmp_lhs, cmp_rhs)
-          }
-          ">" => {
-            let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-              lhs.ty,
-              lhs_value,
-              rhs_value,
-            )
-            self.builder.createICmpSGT(cmp_lhs, cmp_rhs)
-          }
-          ">=" => {
-            let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-              lhs.ty,
-              lhs_value,
-              rhs_value,
-            )
-            self.builder.createICmpSGE(cmp_lhs, cmp_rhs)
+            match (op, lhs.ty) {
+              ("==", _) => self.builder.createICmpEQ(cmp_lhs, cmp_rhs)
+              ("!=", _) => self.builder.createICmpNE(cmp_lhs, cmp_rhs)
+              ("<", ResUInt | ResUInt64 | ResUInt16) =>
+                self.builder.createICmpULT(cmp_lhs, cmp_rhs)
+              ("<", _) => self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+              ("<=", ResUInt | ResUInt64 | ResUInt16) =>
+                self.builder.createICmpULE(cmp_lhs, cmp_rhs)
+              ("<=", _) => self.builder.createICmpSLE(cmp_lhs, cmp_rhs)
+              (">", ResUInt | ResUInt64 | ResUInt16) =>
+                self.builder.createICmpUGT(cmp_lhs, cmp_rhs)
+              (">", _) => self.builder.createICmpSGT(cmp_lhs, cmp_rhs)
+              (">=", ResUInt | ResUInt64 | ResUInt16) =>
+                self.builder.createICmpUGE(cmp_lhs, cmp_rhs)
+              (">=", _) => self.builder.createICmpSGE(cmp_lhs, cmp_rhs)
+              _ =>
+                raise FrontendError(
+                  "internal lowering error: unsupported comparison '\{op}'",
+                )
+            }
           }
           "&&" | "||" =>
             raise FrontendError(
@@ -1333,11 +1471,17 @@ fn Lowerer::lower_expr(
           Some(result)
         }
         "-" => {
-          let zero_value = (self.ctx.getConstInt32(0) : &@IR.Value)
-          let result = self.builder.createSub(zero_value, operand_value)
+          let zero_value = match operand.ty {
+            ResInt64 | ResUInt64 => (self.ctx.getConstInt64(0) : &@IR.Value)
+            _ => (self.ctx.getConstInt32(0) : &@IR.Value)
+          }
+          let result = self.normalize_int16(
+            self.builder.createSub(zero_value, operand_value),
+            operand.ty,
+          )
           Some(result)
         }
-        "+" => Some(operand_value)
+        "+" => Some(self.normalize_int16(operand_value, operand.ty))
         _ =>
           raise FrontendError(
             "internal lowering error: unsupported unary operator '\{op}'",
@@ -1351,6 +1495,11 @@ fn Lowerer::lower_expr(
           self.unit_value()
         }
         ResInt
+        | ResInt64
+        | ResUInt
+        | ResUInt64
+        | ResInt16
+        | ResUInt16
         | ResBool
         | ResArray(_)
         | ResString
@@ -1668,6 +1817,11 @@ fn Lowerer::lower_expr(
                 let _ = self.builder.createRetVoid()
               }
               ResInt
+              | ResInt64
+              | ResUInt
+              | ResUInt64
+              | ResInt16
+              | ResUInt16
               | ResBool
               | ResArray(_)
               | ResString
@@ -1923,16 +2077,24 @@ fn Lowerer::lower_expr(
           )
       }
       let len_value = (self.ctx.getConstInt32(values.length()) : &@IR.Value)
-      let ptr = if is_ref_elem(elem_res) {
-        self.call_runtime_ptr("mb_ref_array_make_raw", [len_value])
-      } else {
-        self.call_runtime_ptr("mb_array_make_raw", [len_value])
+      let ptr = match elem_res {
+        ResInt64 | ResUInt64 =>
+          self.call_runtime_ptr("mb_array_make_raw64", [len_value])
+        _ =>
+          if is_ref_elem(elem_res) {
+            self.call_runtime_ptr("mb_ref_array_make_raw", [len_value])
+          } else {
+            self.call_runtime_ptr("mb_array_make_raw", [len_value])
+          }
       }
       let elem_ty = self.elem_type(elem_res)
       for i, value in values {
         let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
         let elem_ptr = self.element_ptr(ptr, elem_ty, index_value)
-        let _ = self.builder.createStore(value, elem_ptr)
+        let _ = self.builder.createStore(
+          self.normalize_int16(value, elem_res),
+          elem_ptr,
+        )
       }
       Some(ptr)
     }
@@ -2080,21 +2242,37 @@ fn Lowerer::lower_expr(
           }
         }
         Some(op) => {
-          let current = self.builder.createLoad(self.i32_ty, field_ptr)
+          let field_res = match self.struct_fields.get(type_name) {
+            Some(fields) => {
+              let mut found : SubStructField? = None
+              for field in fields {
+                if field.name == field_name {
+                  found = Some(field)
+                }
+              }
+              match found {
+                Some(field) => self.res_of_decl_ty(field.ty)
+                None =>
+                  raise FrontendError(
+                    "internal lowering error: unknown field '\{field_name}' of struct '\{type_name}'",
+                  )
+              }
+            }
+            None =>
+              raise FrontendError(
+                "internal lowering error: unknown struct '\{type_name}'",
+              )
+          }
+          let current = self.builder.createLoad(
+            self.alloca_type(field_res),
+            field_ptr,
+          )
           let rhs_value = self.lower_as_value(
             value, env, mut_env, loops, "augmented field value",
           )
-          let result = match op {
-            "+" => self.builder.createAdd(current, rhs_value)
-            "-" => self.builder.createSub(current, rhs_value)
-            "*" => self.builder.createMul(current, rhs_value)
-            "/" => self.builder.createSDiv(current, rhs_value)
-            "%" => self.builder.createSRem(current, rhs_value)
-            _ =>
-              raise FrontendError(
-                "internal lowering error: unsupported augmented field assignment '\{op}'",
-              )
-          }
+          let result = self.lower_integer_binop(
+            op, current, rhs_value, field_res,
+          )
           let _ = self.builder.createStore(result, field_ptr)
         }
       }
@@ -2163,6 +2341,11 @@ fn Lowerer::lower_expr(
       match expr.ty {
         ResUnit => None
         ResInt
+        | ResInt64
+        | ResUInt
+        | ResUInt64
+        | ResInt16
+        | ResUInt16
         | ResBool
         | ResArray(_)
         | ResString
@@ -2229,21 +2412,13 @@ fn Lowerer::lower_expr(
           }
         }
         Some(op) => {
-          let current = self.builder.createLoad(self.i32_ty, elem_ptr)
+          let current = self.builder.createLoad(elem_ty, elem_ptr)
           let rhs_value = self.lower_as_value(
             value, env, mut_env, loops, "augmented array element",
           )
-          let result = match op {
-            "+" => self.builder.createAdd(current, rhs_value)
-            "-" => self.builder.createSub(current, rhs_value)
-            "*" => self.builder.createMul(current, rhs_value)
-            "/" => self.builder.createSDiv(current, rhs_value)
-            "%" => self.builder.createSRem(current, rhs_value)
-            _ =>
-              raise FrontendError(
-                "internal lowering error: unsupported augmented index assignment '\{op}'",
-              )
-          }
+          let result = self.lower_integer_binop(
+            op, current, rhs_value, elem_res,
+          )
           let _ = self.builder.createStore(result, elem_ptr)
         }
       }
@@ -2274,7 +2449,12 @@ fn Lowerer::lower_expr(
         target, env, mut_env, loops, "'.to_string()' target",
       )
       match target.ty {
-        ResInt => Some(self.call_runtime_ptr("mb_int_to_string", [value]))
+        ResInt | ResInt16 =>
+          Some(self.call_runtime_ptr("mb_int_to_string", [value]))
+        ResInt64 => Some(self.call_runtime_ptr("mb_int64_to_string", [value]))
+        ResUInt | ResUInt16 =>
+          Some(self.call_runtime_ptr("mb_uint_to_string", [value]))
+        ResUInt64 => Some(self.call_runtime_ptr("mb_uint64_to_string", [value]))
         ResBool => {
           let int_value = self.builder.createZExt(value, self.i32_ty)
           Some(self.call_runtime_ptr("mb_bool_to_string", [int_value]))
@@ -2296,7 +2476,11 @@ fn Lowerer::lower_expr(
         target, env, mut_env, loops, "'println'/'print' argument",
       )
       let string_value = match target.ty {
-        ResInt => self.call_runtime_ptr("mb_int_to_string", [value])
+        ResInt | ResInt16 => self.call_runtime_ptr("mb_int_to_string", [value])
+        ResInt64 => self.call_runtime_ptr("mb_int64_to_string", [value])
+        ResUInt | ResUInt16 =>
+          self.call_runtime_ptr("mb_uint_to_string", [value])
+        ResUInt64 => self.call_runtime_ptr("mb_uint64_to_string", [value])
         ResBool => {
           let int_value = self.builder.createZExt(value, self.i32_ty)
           self.call_runtime_ptr("mb_bool_to_string", [int_value])
@@ -2326,6 +2510,24 @@ fn Lowerer::lower_expr(
       // The runtime takes ownership of the fresh owned reference and
       // decref's it after parsing.
       Some(self.call_runtime("mb_parse_int", [ptr]))
+    }
+    TEParseInt64(target) => {
+      let ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'parse_int64' argument",
+      )
+      Some(self.call_runtime("mb_parse_int64", [ptr]))
+    }
+    TEParseUInt(target) => {
+      let ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'parse_uint' argument",
+      )
+      Some(self.call_runtime("mb_parse_uint", [ptr]))
+    }
+    TEParseUInt64(target) => {
+      let ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'parse_uint64' argument",
+      )
+      Some(self.call_runtime("mb_parse_uint64", [ptr]))
     }
     TEGet(target, index) => self.lower_get(target, index, env, mut_env, loops)
     TESet(name, index, value) =>
@@ -2430,6 +2632,11 @@ fn Lowerer::lower_expr(
           self.unit_value()
         }
         ResInt
+        | ResInt64
+        | ResUInt
+        | ResUInt64
+        | ResInt16
+        | ResUInt16
         | ResBool
         | ResArray(_)
         | ResString
@@ -2448,6 +2655,11 @@ fn Lowerer::lower_expr(
       match rhs.ty {
         ResUnit => body_env.set(name, stored)
         ResInt
+        | ResInt64
+        | ResUInt
+        | ResUInt64
+        | ResInt16
+        | ResUInt16
         | ResBool
         | ResArray(_)
         | ResString
@@ -2508,17 +2720,7 @@ fn Lowerer::lower_expr(
           let rhs_value = self.lower_as_value(
             rhs, env, mut_env, loops, "augmented assigned value",
           )
-          let result = match op {
-            "+" => self.builder.createAdd(current, rhs_value)
-            "-" => self.builder.createSub(current, rhs_value)
-            "*" => self.builder.createMul(current, rhs_value)
-            "/" => self.builder.createSDiv(current, rhs_value)
-            "%" => self.builder.createSRem(current, rhs_value)
-            _ =>
-              raise FrontendError(
-                "internal lowering error: unsupported augmented assignment '\{op}'",
-              )
-          }
+          let result = self.lower_integer_binop(op, current, rhs_value, rhs.ty)
           let _ = self.builder.createStore(result, ptr)
         }
       }
@@ -2570,7 +2772,9 @@ fn Lowerer::closure_struct_type(
       fields.push((self.ptr_ty : &@IR.Type))
     } else {
       match capture_ty {
-        TyInt => fields.push((self.i32_ty : &@IR.Type))
+        TyInt | TyUInt | TyInt16 | TyUInt16 =>
+          fields.push((self.i32_ty : &@IR.Type))
+        TyInt64 | TyUInt64 => fields.push((self.i64_ty : &@IR.Type))
         TyBool => fields.push((self.i1_ty : &@IR.Type))
         TyUnit => fields.push((self.ptr_ty : &@IR.Type))
         TyArray(_)
@@ -2736,6 +2940,11 @@ fn Lowerer::lower_closure(
     match param_ty {
       TyUnit => body_env.set(param_name, self.unit_value())
       TyInt
+      | TyInt64
+      | TyUInt
+      | TyUInt64
+      | TyInt16
+      | TyUInt16
       | TyBool
       | TyArray(_)
       | TyString
@@ -2770,10 +2979,15 @@ fn Lowerer::lower_closure(
       body_mut.set(capture_name, (slot : &@IR.Value))
     } else {
       match capture_ty {
-        TyInt =>
+        TyInt | TyUInt | TyInt16 | TyUInt16 =>
           body_env.set(
             capture_name,
             self.builder.createLoad(self.i32_ty, field_ptr),
+          )
+        TyInt64 | TyUInt64 =>
+          body_env.set(
+            capture_name,
+            self.builder.createLoad(self.i64_ty, field_ptr),
           )
         TyBool =>
           body_env.set(
@@ -2843,6 +3057,11 @@ fn Lowerer::lower_closure(
         let _ = self.builder.createRetVoid()
       }
       TyInt
+      | TyInt64
+      | TyUInt
+      | TyUInt64
+      | TyInt16
+      | TyUInt16
       | TyBool
       | TyArray(_)
       | TyString
@@ -2908,6 +3127,11 @@ fn Lowerer::call_closure_value(
         arg_values.push(self.unit_value())
       }
       ResInt
+      | ResInt64
+      | ResUInt
+      | ResUInt64
+      | ResInt16
+      | ResUInt16
       | ResBool
       | ResArray(_)
       | ResString
@@ -3500,6 +3724,11 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
     match param_ty {
       TyUnit => env.set(param_name, self.unit_value())
       TyInt
+      | TyInt64
+      | TyUInt
+      | TyUInt64
+      | TyInt16
+      | TyUInt16
       | TyBool
       | TyArray(_)
       | TyString
@@ -3553,6 +3782,11 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
         let _ = self.builder.createRetVoid()
       }
       TyInt
+      | TyInt64
+      | TyUInt
+      | TyUInt64
+      | TyInt16
+      | TyUInt16
       | TyBool
       | TyArray(_)
       | TyString
@@ -3822,6 +4056,7 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
   // `object-model-design.md` for the header layout.
   let ptr_as_type : &@IR.Type = (ptr_ty : &@IR.Type)
   let i32_as_type : &@IR.Type = (i32_ty : &@IR.Type)
+  let i64_as_type : &@IR.Type = (i64_ty : &@IR.Type)
   let runtime_decls : Array[(String, &@IR.Type, Array[&@IR.Type])] = [
     ("mb_array_make_raw", ptr_as_type, [i32_as_type]),
     ("mb_ref_array_make_raw", ptr_as_type, [i32_as_type]),
@@ -3849,12 +4084,25 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     ("mb_print_string", (void_ty : &@IR.Type), [ptr_as_type]),
     ("mb_println_string", (void_ty : &@IR.Type), [ptr_as_type]),
     ("mb_int_to_string", ptr_as_type, [i32_as_type]),
+    ("mb_int64_to_string", ptr_as_type, [i64_as_type]),
+    ("mb_uint_to_string", ptr_as_type, [i32_as_type]),
+    ("mb_uint64_to_string", ptr_as_type, [i64_as_type]),
     ("mb_bool_to_string", ptr_as_type, [i32_as_type]),
     ("mb_parse_int", i32_as_type, [ptr_as_type]),
+    ("mb_parse_int64", i64_as_type, [ptr_as_type]),
+    ("mb_parse_uint", i32_as_type, [ptr_as_type]),
+    ("mb_parse_uint64", i64_as_type, [ptr_as_type]),
+    ("mb_udiv32", i32_as_type, [i32_as_type, i32_as_type]),
+    ("mb_urem32", i32_as_type, [i32_as_type, i32_as_type]),
+    ("mb_udiv64", i64_as_type, [i64_as_type, i64_as_type]),
+    ("mb_urem64", i64_as_type, [i64_as_type, i64_as_type]),
+    ("mb_array_make_raw64", ptr_as_type, [i32_as_type]),
     ("mb_array_push_int", ptr_as_type, [ptr_as_type, i32_as_type]),
+    ("mb_array_push_int64", ptr_as_type, [ptr_as_type, i64_as_type]),
     ("mb_array_push_bool", ptr_as_type, [ptr_as_type, i32_as_type]),
     ("mb_array_push_ref", ptr_as_type, [ptr_as_type, ptr_as_type]),
     ("mb_array_append_int", ptr_as_type, [ptr_as_type, ptr_as_type]),
+    ("mb_array_append_int64", ptr_as_type, [ptr_as_type, ptr_as_type]),
     ("mb_array_append_bool", ptr_as_type, [ptr_as_type, ptr_as_type]),
     ("mb_array_append_ref", ptr_as_type, [ptr_as_type, ptr_as_type]),
     (
@@ -4356,8 +4604,8 @@ fn Lowerer::lower_array_contains(
   )
   let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
   let is_match = match elem_ty {
-    ResInt => {
-      let (lhs, rhs) = self.comparison_operands(ResInt, element, needle)
+    ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 => {
+      let (lhs, rhs) = self.comparison_operands(elem_ty, element, needle)
       self.builder.createICmpEQ(lhs, rhs)
     }
     ResBool => self.builder.createICmpEQ(element, needle)
@@ -4484,10 +4732,15 @@ fn Lowerer::lower_slice(
   let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
   let _ = self.builder.createRet(self.ctx.getConstInt32(0))
   self.builder.setInsertPoint(ok_bb)
-  let result_ptr = if is_ref_elem(elem_ty) {
-    self.call_runtime_ptr("mb_ref_array_make_raw", [count])
-  } else {
-    self.call_runtime_ptr("mb_array_make_raw", [count])
+  let result_ptr = match elem_ty {
+    ResInt64 | ResUInt64 =>
+      self.call_runtime_ptr("mb_array_make_raw64", [count])
+    _ =>
+      if is_ref_elem(elem_ty) {
+        self.call_runtime_ptr("mb_ref_array_make_raw", [count])
+      } else {
+        self.call_runtime_ptr("mb_array_make_raw", [count])
+      }
   }
   let index_ptr = self.builder.createAlloca(
     self.i32_ty,
@@ -4740,7 +4993,13 @@ fn Lowerer::lower_push(
     value, env, mut_env, loops, "'.push()' value",
   )
   let new_ptr = match elem_ty {
-    ResInt => self.call_runtime_ptr("mb_array_push_int", [current, value_value])
+    ResInt | ResUInt | ResInt16 | ResUInt16 =>
+      self.call_runtime_ptr("mb_array_push_int", [
+        current,
+        self.normalize_int16(value_value, elem_ty),
+      ])
+    ResInt64 | ResUInt64 =>
+      self.call_runtime_ptr("mb_array_push_int64", [current, value_value])
     ResBool => {
       let int_value = self.builder.createZExt(value_value, self.i32_ty)
       self.call_runtime_ptr("mb_array_push_bool", [current, int_value])
@@ -4789,8 +5048,10 @@ fn Lowerer::lower_append(
     other, env, mut_env, loops, "'.append()' argument",
   )
   let new_ptr = match elem_ty {
-    ResInt =>
+    ResInt | ResUInt | ResInt16 | ResUInt16 =>
       self.call_runtime_ptr("mb_array_append_int", [current, other_value])
+    ResInt64 | ResUInt64 =>
+      self.call_runtime_ptr("mb_array_append_int64", [current, other_value])
     ResBool =>
       self.call_runtime_ptr("mb_array_append_bool", [current, other_value])
     ResString | ResArray(_) | ResStruct(_) | ResEnum(_) | ResFn(_, _) =>
@@ -4839,10 +5100,15 @@ fn Lowerer::lower_map(
     fun, env, mut_env, loops, "'.map()' function",
   )
   let func = self.builder.getInsertFunction()
-  let result_ptr = if is_ref_elem(ret_ty) {
-    self.call_runtime_ptr("mb_ref_array_make_raw", [length_value])
-  } else {
-    self.call_runtime_ptr("mb_array_make_raw", [length_value])
+  let result_ptr = match ret_ty {
+    ResInt64 | ResUInt64 =>
+      self.call_runtime_ptr("mb_array_make_raw64", [length_value])
+    _ =>
+      if is_ref_elem(ret_ty) {
+        self.call_runtime_ptr("mb_ref_array_make_raw", [length_value])
+      } else {
+        self.call_runtime_ptr("mb_array_make_raw", [length_value])
+      }
   }
   let index_ptr = self.builder.createAlloca(
     self.i32_ty,
@@ -4898,7 +5164,10 @@ fn Lowerer::lower_map(
     self.elem_type(ret_ty),
     index_value,
   )
-  let _ = self.builder.createStore(result_value, result_elem_ptr)
+  let _ = self.builder.createStore(
+    self.normalize_int16(result_value, ret_ty),
+    result_elem_ptr,
+  )
   let body_end = self.builder.getInsertBlock()
   if body_end.getTerminator() is None {
     let _ = self.builder.createBr(step_bb)
@@ -4955,14 +5224,21 @@ fn Lowerer::lower_filter(
   let func = self.builder.getInsertFunction()
   // Start from an empty array of the right kind; the push helpers
   // allocate a fresh (one-element) object on the first kept element.
-  let result_ptr = if is_ref_elem(elem_ty) {
-    self.call_runtime_ptr("mb_ref_array_make_raw", [
-      (self.ctx.getConstInt32(0) : &@IR.Value),
-    ])
-  } else {
-    self.call_runtime_ptr("mb_array_make_raw", [
-      (self.ctx.getConstInt32(0) : &@IR.Value),
-    ])
+  let result_ptr = match elem_ty {
+    ResInt64 | ResUInt64 =>
+      self.call_runtime_ptr("mb_array_make_raw64", [
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ])
+    _ =>
+      if is_ref_elem(elem_ty) {
+        self.call_runtime_ptr("mb_ref_array_make_raw", [
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        ])
+      } else {
+        self.call_runtime_ptr("mb_array_make_raw", [
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        ])
+      }
   }
   let result_slot = self.builder.createAlloca(
     self.ptr_ty,
@@ -5138,6 +5414,11 @@ fn Lowerer::lower_effect_call(
         arg_values.push(self.unit_value())
       }
       ResInt
+      | ResInt64
+      | ResUInt
+      | ResUInt64
+      | ResInt16
+      | ResUInt16
       | ResBool
       | ResArray(_)
       | ResString
@@ -5206,7 +5487,8 @@ fn Lowerer::lower_effect_call(
   let fn_ptr = self.builder.createLoad(self.ptr_ty, fn_ptr_slot)
   let call_ret_ty = match ret {
     ResUnit => (self.void_ty : &@IR.Type)
-    ResInt => (self.i32_ty : &@IR.Type)
+    ResInt | ResUInt | ResInt16 | ResUInt16 => (self.i32_ty : &@IR.Type)
+    ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
     ResArray(_) | ResString | ResFn(_, _) | ResStruct(_) | ResEnum(_) =>
       (self.ptr_ty : &@IR.Type)
@@ -5219,7 +5501,9 @@ fn Lowerer::lower_effect_call(
   for arg in args {
     match arg.ty {
       ResUnit => ir_param_types.push((self.ptr_ty : &@IR.Type))
-      ResInt => ir_param_types.push((self.i32_ty : &@IR.Type))
+      ResInt | ResUInt | ResInt16 | ResUInt16 =>
+        ir_param_types.push((self.i32_ty : &@IR.Type))
+      ResInt64 | ResUInt64 => ir_param_types.push((self.i64_ty : &@IR.Type))
       ResBool => ir_param_types.push((self.i1_ty : &@IR.Type))
       ResArray(_) | ResString | ResFn(_, _) | ResStruct(_) | ResEnum(_) =>
         ir_param_types.push((self.ptr_ty : &@IR.Type))
@@ -5272,6 +5556,11 @@ fn Lowerer::lower_resume(
             let _ = self.builder.createRetVoid()
           }
           ResInt
+          | ResInt64
+          | ResUInt
+          | ResUInt64
+          | ResInt16
+          | ResUInt16
           | ResBool
           | ResArray(_)
           | ResString

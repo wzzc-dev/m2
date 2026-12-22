@@ -22,12 +22,12 @@ MoonBit 源码
 | `parse_smoke.mbt` / `parse_smoke_test.mbt` | 验证 `moonbitlang/parser::parse_string` 在当前工具链可编译并解析示例源码（smoke 返回 impl 数量） |
 | `effects_preprocess.mbt` | 源码预处理（parser 0.4.10 无 `effect`/`handle`/`resume` 语法）：剥离 `effect` 声明并记录签名；把 `handle { body } with E { op(...) => body ... }` 重写为 `__mb_handle("E", { body }, __mb_clause("op", fn(bind, __cont_idx, __cont_val) { body }))`；语句位置 `raise E.op(args)` 改写为 `let _ = E.op(args)`（块末表达式保留 `raise`，`let _ = raise ...` 丢弃关键字） |
 | `ast.mbt` | `FrontendError` 公共错误、`Ty`、`SubExpr`/`SubFunc`/`SubProgram`；从 `@syntax` 节点提取子集并给出带源码位置的错误（`parse error at ...`、`unsupported ...`、`... not supported in the subset`）；字符串字面量转义解码（`\n`/`\t`/`\r`/`\\`/`\"`/`\'`/`\0`/`\u{XXXX}`） |
-| `typecheck.mbt` | `ResTy`（`Int`/`Bool`/`Unit`/`Never`/`Array[Int]`/`Array[Bool]`/`String`/函数类型）、`TypedExpr`/`TypedFunc`；预收集函数签名，检查变量、调用、运算符、`if`、`match`、`let`、`return`、序列与函数返回值、数组/字符串操作；泛型调用点单态化（统一类型参数并记录实例）与闭包捕获分析 |
-| `lower.mbt` | `Lowerer`；`Int -> i32`、`Bool -> i1`、`Unit` 返回 `void`/参数 `ptr`；`Array[T]`/`String` 为 `ptr`（堆对象）；生成 entry/then/else/merge、match test/case/merge 基本块与 PHI，处理提前 `return` 后的死块；注册运行时声明 `mb_array_make_raw`/`mb_ref_array_make_raw`/`mb_string_make_raw`/`mb_string_concat`/`mb_closure_make_raw`/`mb_alloc_raw`/`mb_free_raw`/`mb_register_layout_drop`/`mb_incref`/`mb_decref`/`mb_abort`；堆对象所有权转移与 `drop_scopes` 作用域 drop（引用计数回收，见“降级与 ABI 约定”）；闭包环境对象分配（有头 kind-3 RC 对象）与间接调用；effect 处理器栈（全局 `__mb_handler_stack` 链表帧）与同步 dispatch/resume 降级 |
+| `typecheck.mbt` | `ResTy`（整数 `Int`/`Int64`/`UInt`/`UInt64`/`Int16`/`UInt16`、`Bool`/`Unit`/`Never`/`Array[T]`/`String`/函数类型）、`TypedExpr`/`TypedFunc`；预收集函数签名，检查变量、调用、运算符、`if`、`match`、`let`、`return`、序列与函数返回值、数组/字符串操作；泛型调用点单态化（统一类型参数并记录实例）与闭包捕获分析 |
+| `lower.mbt` | `Lowerer`；32/16 位整数 `-> i32`、64 位整数 `-> i64`、`Bool -> i1`、`Unit` 返回 `void`/参数 `ptr`；`Array[T]`/`String` 为 `ptr`（堆对象）；生成 entry/then/else/merge、match test/case/merge 基本块与 PHI，处理提前 `return` 后的死块；注册运行时声明 `mb_array_make_raw`/`mb_array_make_raw64`/`mb_ref_array_make_raw`/`mb_string_make_raw`/`mb_string_concat`/`mb_closure_make_raw`/`mb_alloc_raw`/`mb_free_raw`/`mb_register_layout_drop`/`mb_incref`/`mb_decref`/`mb_abort`、整数 `to_string`/`parse`/`udiv`/`urem` 辅助；堆对象所有权转移与 `drop_scopes` 作用域 drop（引用计数回收，见“降级与 ABI 约定”）；闭包环境对象分配（有头 kind-3 RC 对象）与间接调用；effect 处理器栈（全局 `__mb_handler_stack` 链表帧）与同步 dispatch/resume 降级 |
 | `compile.mbt` | 公共 API：`compile_ir(source)`、`riscv64_assembly(source)`、`aarch64_assembly(source)`，全部 `raise FrontendError` |
-| `examples.mbt` | 端到端验收源程序 `acceptance_source()`（fib、if/else、match、let、算术/比较/逻辑、Unit 参数/返回、Array[Int]/String 对象操作、泛型函数实例化、闭包捕获/高阶调用、effect `handle`/`raise`/`resume`） |
+| `examples.mbt` | 端到端验收源程序 `acceptance_source()`（fib、if/else、match、let、算术/比较/逻辑、Unit 参数/返回、Array[Int]/String 对象操作、泛型函数实例化、闭包捕获/高阶调用、effect `handle`/`raise`/`resume`、整数宽度回绕/移位屏蔽/无符号除法与 16 位截断） |
 | `cmd/main/main.mbt` | CLI：打印 `===== IR =====`、`===== RISCV64 =====`、`===== AARCH64 =====` 三段输出 |
-| `c/main.c` / `c/expected.txt` | C 驱动调用生成的函数并手工计算期望输出（186 行）；含按 `moonbit_object` 头布局手工构造的 `Array[Int]`/`String`/`Array[String]` 参数（按所有权转移给每个被调用函数授予一个引用加一个 C 自有引用），以及 `mb_live_count()` 泄漏检查（所有前端分配对象归零） |
+| `c/main.c` / `c/expected.txt` | C 驱动调用生成的函数并手工计算期望输出（265 行）；含按 `moonbit_object` 头布局手工构造的 `Array[Int]`/`String`/`Array[String]` 参数（按所有权转移给每个被调用函数授予一个引用加一个 C 自有引用），以及 `mb_live_count()` 泄漏检查（所有前端分配对象归零） |
 | `runtime/runtime.c` | 最小堆对象运行时：`mb_array_make_raw`（`VAL_ARRAY`，元素为 `Int`/`Bool`）、`mb_ref_array_make_raw`（`REF_ARRAY`，元素为 `void *` 引用）、`mb_string_make_raw`、`mb_string_concat`（系统 `malloc` + 8 字节头）、`mb_incref`/`mb_decref`（decref 到 0 释放；`REF_ARRAY` 递归释放元素；kind-3 闭包环境归零经 `mb_drop_closure_env`；decref 后仍 > 0 的 cycle-capable 对象登记为 possible root）、`mb_live_count`（已分配未释放堆对象的计数，供验收泄漏检查）、`mb_closure_make_raw`（有头 kind-3 闭包环境对象）、`mb_alloc_raw`/`mb_free_raw`（无头裸内存，仅 handler 帧）、`mb_struct_make_raw`/`mb_enum_make_raw`（kind 0 有头 struct/enum 对象，`meta = (layout_id << 8) \| tag`）、`mb_register_layout`/`mb_register_layout_drop`/`mb_collect_cycles`/`mb_flush_cycles`（trial-deletion 循环回收，候选集哈希表 1024 起翻倍扩容，见 `object-model-design.md` 2.2）、`mb_abort`（无 handler 时 effect raise 的 trap）。**单线程**：全局状态无锁 |
 | `object-model-design.md` | 对象模型调研与设计记录：上游 `moonbit-native-runtime` 头布局、MiniMoonbit 对照、分配/GC 取舍、衔接点 |
 | `verify_cross.sh` | 生成汇编、用 `riscv64-linux-gnu-gcc` / `aarch64-linux-gnu-gcc` 汇编链接（连 `runtime/runtime.c`）、`qemu-riscv64-static` / `qemu-aarch64-static` 运行并 diff 期望输出 |
@@ -40,7 +40,7 @@ MoonBit 源码
 
 ### 类型与函数签名
 
-- 类型只有 `Int`、`Bool`、`Unit`、`Array[T]`、`String`、函数类型 `(T1, ...) -> T` 与已声明的命名 `struct`/`enum` 类型；其他类型（`Int?`、元组、`_`/Any、对象类型、未声明的命名类型）报错。命名类型在 typecheck 时按声明表解析（`TyNamed` → `TyStruct`/`TyEnum`）。`Array[T]` 的元素支持值类型 `Int`/`Bool` 与引用元素 `String`/`Array[...]`（任意嵌套深度）/已声明的命名 `struct`/`enum`/函数类型 `(T1, ...) -> T`；引用元素数组以 `REF_ARRAY` 块存放 `void *` 元素并按所有权转移管理引用计数（函数元素是 kind-3 闭包环境对象，`mb_decref` 归零经 `mb_drop_closure_env` 释放）。`Array[T]` 与 `String` 是堆对象，IR 中为 `ptr`（见对象模型一节）。
+- 类型包括整数 `Int`（`Int32` 别名）、`Int64`、`UInt`（`UInt32` 别名）、`UInt64`、`Int16`、`UInt16`，以及 `Bool`、`Unit`、`Array[T]`、`String`、函数类型 `(T1, ...) -> T` 与已声明的命名 `struct`/`enum` 类型；其他类型（`Int8`/`Byte`、`Int?`、元组、`_`/Any、对象类型、未声明的命名类型）报错。`Int32`/`UInt32` 是 core 中 `Int`/`UInt` 的别名名，按同宽处理。命名类型在 typecheck 时按声明表解析（`TyNamed` → `TyStruct`/`TyEnum`）。`Array[T]` 的元素支持值类型整数（`Int`/`Int64`/`UInt`/`UInt64`/`Int16`/`UInt16`）与 `Bool` 及引用元素 `String`/`Array[...]`（任意嵌套深度）/已声明的命名 `struct`/`enum`/函数类型 `(T1, ...) -> T`；引用元素数组以 `REF_ARRAY` 块存放 `void *` 元素并按所有权转移管理引用计数（函数元素是 kind-3 闭包环境对象，`mb_decref` 归零经 `mb_drop_closure_env` 释放）。`Array[T]` 与 `String` 是堆对象，IR 中为 `ptr`（见对象模型一节）。
 - `fn name(p : Int, q : Bool, u : Unit, xs : Array[Int], s : String) -> Int { body }`
   - 参数必须带显式类型注解，不能是丢弃参数 `_`，不能重复，不支持具名参数（`x~`）或可选参数（`?`/默认值）。
   - 返回类型可省略；省略时按 `-> Unit` 处理。
@@ -52,17 +52,18 @@ MoonBit 源码
 
 | 特性 | 子集语义 | 类型检查/降级摘要 |
 | --- | --- | --- |
-| 整数字面量 | 十进制、带符号/十六进制由 parser 提供，经 `@string.parse_int` 解析 | `i32`；非法字面量报 `invalid integer literal` |
+| 整数字面量 | 十进制、带符号/十六进制由 parser 提供；后缀区分宽度：无后缀 `42`（`Int`）、`42L`（`Int64`）、`42U`（`UInt`）、`42UL`（`UInt64`）；`Int16`/`UInt16` 无后缀，上下文期望类型时按 core 截断规则归一化（`40000` → `-25536`） | `Int`/`UInt`/`Int16`/`UInt16` 存 `i32`，`Int64`/`UInt64` 存 `i64`；`9223372036854775808L` 接受为 INT64_MIN 量值（其否定即 INT64_MIN）；非法字面量报 `invalid integer literal` |
 | 布尔/Unit 字面量 | `true`、`false`、`()` | `i1`、`Unit`（`void` 返回 / `ptr` 参数） |
 | 变量与 `let` | 参数、`let x = e`、`let _ = e`；同名 `let` 可遮蔽 | RHS 不能是 `Never`；`Unit` 可绑定；后续表达式可见 |
-| 运算 `+ - * / %` | `Int -> Int`，`/`、`%` 用 `SDiv`/`SRem`（有符号） | 两边必须严格为 `Int`，不接受 `Never` |
-| 比较 `< <= > >=` | `Int -> Bool`，有符号比较 | 两边严格为 `Int`；降级时先把 i32 操作数 `SExt` 到 i64 再比较（见已知限制） |
-| 相等 `== !=` | `Int` 或 `Bool` 均可，两边类型一致 | 两边严格匹配：`Int`/`Int` 或 `Bool`/`Bool` |
+| 运算 `+ - * / %` | 同宽度整数 `T -> T`，算术溢出按 core 语义**回绕**（两's补码截断，不 trap）；有符号 `/`、`%` 用 `SDiv`/`SRem` 截断朝零 | 两边必须为相同整数类型，不接受 `Never`；无符号 `/`、`%` 走运行时 `mb_udiv32`/`mb_urem32`/`mb_udiv64`/`mb_urem64`（MoonMIR 只有有符号除法） |
+| 位运算 `& \| ^`、`<<`、`>>` | 同宽度整数 `T -> T`；移位量恒为 `Int`，按位宽屏蔽（`& 31` / `& 63`）；有符号 `>>` 算术、无符号 `>>` 逻辑 | `&`/`\|`/`^` 两边须同宽度；`<<`/`>>` 左边须整数、右边须 `Int`；`<<=`/`>>=`/`&=` 等 parser 本身即拒绝（增量赋值只生成 `[+\-*/%]=`） |
+| 比较 `< <= > >=` | 同宽度整数 `T -> Bool`；有符号用 `SLT` 等、无符号用 `ULT` 等 | 两边须同宽度整数；32 位操作数先 `SExt`（有符号）/`ZExt`（无符号）到 i64 再比较（见已知限制）；16 位值按容器不变式直接比较 |
+| 相等 `== !=` | 整数或 `Bool` 均可，两边类型一致 | 两边严格匹配：同宽度整数或 `Bool`/`Bool` |
 | 逻辑 `&& \|\|` | `Bool -> Bool` | 两边严格为 `Bool`；**短路**：先求 LHS，`&&` 为假或 `\|\|` 为真时跳过 RHS（生成 `rhs`/`merge` 基本块 + PHI；RHS 中 `return` 等终止路径不参与 PHI） |
-| 一元 `!`、`-`、`+` | `!Bool -> Bool`、`-Int -> Int`、`+Int -> Int` | `!` 降级为 `xor i1 true`；`-` 降级为 `0 - x`；`+` 为恒等（parser 内部将其变为 `~+` 调用，提取器显式映射为 `SUn("+", ...)`） |
+| 一元 `!`、`-`、`+` | `!Bool -> Bool`、整数 `-x`/`+x`（宽度保持，`-` 回绕；core 的 `~`/`lnot` 不支持：parser 拒绝 `~`，`.lnot()` 方法不在白名单） | `!` 降级为 `xor i1 true`；`-` 降级为 `0 - x`；`+` 为恒等（parser 内部将其变为 `~+` 调用，提取器显式映射为 `SUn("+", ...)`） |
 | `if` 表达式 | `if c { t } else { e }` / `if c { t }` | 条件必须是 `Bool`；带 `else` 分支用 loose-unify（允许 `Never`）；不带 `else` 的 then 分支必须是 `Unit` 或 `Never`，结果 `Unit` |
-| `match` 表达式 | `match x { 0 => e; other => e2 }`；enum scrutinee 可用构造器模式 `Circle(r) => ...` / `Square(w, h) => ...` / `Dot => ...`（可嵌套） | scrutinee 为 `Int`/`Bool` 时模式只允许整数/布尔字面量、`_`、绑定变量；enum scrutinee 允许构造器模式（payload 模式仅 `_`/绑定/嵌套构造器，字面量拒绝）与 catch-all；绑定 catch-all 必须是最后一个 case；guard/区间/或模式/元组/数组/记录/map/别名/类型标注/字符串模式都拒绝 |
-| 捕获完整 match | `Int` 必须以 `_` 或绑定 catch-all 收尾；`Bool` 必须覆盖 `true` 和 `false` 或 catch-all 收尾；enum 必须覆盖全部 variant 或 catch-all 收尾 | 重复字面量/构造器模式报错；case body 用 loose-unify；绑定模式绑定 scrutinee/相应 variant 参数类型 |
+| `match` 表达式 | `match x { 0 => e; other => e2 }`；enum scrutinee 可用构造器模式 `Circle(r) => ...` / `Square(w, h) => ...` / `Dot => ...`（可嵌套） | scrutinee 为整数时模式只允许同宽度整数字面量（`Int`/`Int64`/`UInt`/`UInt64` 用对应后缀，`Int16`/`UInt16` 用无后缀字面量按截断归一化）、`_`、绑定变量；`Bool` 时只允许布尔字面量；enum scrutinee 允许构造器模式（payload 模式仅 `_`/绑定/嵌套构造器，字面量拒绝）与 catch-all；绑定 catch-all 必须是最后一个 case；guard/区间/或模式/元组/数组/记录/map/别名/类型标注/字符串模式都拒绝 |
+| 捕获完整 match | 整数必须以 `_` 或绑定 catch-all 收尾；`Bool` 必须覆盖 `true` 和 `false` 或 catch-all 收尾；enum 必须覆盖全部 variant 或 catch-all 收尾 | 重复字面量/构造器模式报错；case body 用 loose-unify；绑定模式绑定 scrutinee/相应 variant 参数类型 |
 | 函数调用 | 直接调用顶层函数（未限定名、位置参数）或函数值变量 | 签名预收集，允许前向调用与递归；参数数量必须一致、类型严格匹配（不接受 `Never` 参数）；泛型函数调用点按参数模式统一推断类型参数并单态化；不支持具名/可选参数 |
 | 闭包字面量 | `(x : Int) => x + 1`（箭头）与 `fn(x : Int) -> Int { ... }`（`fn` 形式）；参数必须带注解，返回类型可省略（省略时从 body 推断；含带值 `return` 的未注解闭包会被拒绝） | 捕获分析：自由变量按首次使用顺序装入环境对象（`mb_closure_make_raw` 分配有头 kind-3 RC 对象 `{ ptr, 捕获值... }`），不可变捕获按值存入，`let mut` 捕获存其 alloca 的 `ptr` 以共享写；实现函数为独立符号 `<parent>__closure_<id>`，首参为环境指针；调用时 `load` 字段 0 得到函数指针并用 `createCallPtr` 间接调用。无捕获时环境仍为 `{ ptr }`。`return` 退出闭包本身（不影响外层函数）；不支持递归闭包（闭包不能捕获自身） |
 | `return` | `return e` 或 `return` | `return e` 要求 e loose-unify 到声明返回类型；无值 `return` 只允许 `Unit` 返回类型；`return` 表达式类型为 `Never` |
@@ -80,10 +81,10 @@ MoonBit 源码
 | effect 操作调用 | `raise E.op(args)` 或裸 `E.op(args)` | 仅限定调用形式；`raise` 仅在语句位置/块末表达式/`let _ = raise ...` 等可解析位置接受，其余（infix、函数实参、`let` RHS）需用裸 `E.op(...)`；未知 effect/操作、arity/参数类型不符报错；降级为处理器栈 dispatch（见降级约定） |
 | `handle` / handler 子句 | `handle { body } with E { op(bind, ...) => clause_body; ... }` | body 按 enclosing 环境检查；每个子句按操作签名绑参数、检查 body（`resume_ty` = 操作返回类型）；子句重建为捕获自由变量的闭包；无子句/未知操作/绑定 arity 不符报错。`handle` 只能出现在一处表达式（预处理仅在顶层扫描；函数体内亦可） |
 | `resume` | 子句体内 `resume(value)` 或裸 `resume()` | 仅 handler 子句体内合法（否则报错）；值须 loose-unify 到操作返回类型，`resume()` 只允许 `Unit` 返回操作；降级为子句闭包函数的 `return`（同步单次 resume） |
-| core：`println`/`print` | `println(x)` / `print(x)`，`x` 为 `Int`/`Bool`/`String`，结果 `Unit`；`println` 末尾换行，`print` 不换行 | 提取为 `SPrint`；`Int`/`Bool` 先经 `mb_int_to_string`/`mb_bool_to_string` 转为 `String`，再 `call @mb_println_string` / `@mb_print_string`（UTF-16 码元写 UTF-8）；extern 入口读完后 decref 参数，`String` 实参的 `lower_as_value` incref 与之抵消；无 `Show` trait，数组/函数值拒绝 |
-| core：`to_string` | `x.to_string()`，`x` 为 `Int`/`Bool`/`String`，结果 `String` | `Int`/`Bool` 经 `mb_int_to_string`/`mb_bool_to_string`（radix 10 / `"true"`/`"false"`）分配新鲜对象；`String` 恒等（incref 后返回同一指针）；其他类型拒绝 |
-| core：`parse_int` | `parse_int(s)`，`s` 为 `String`，结果 `Int` | `call @mb_parse_int`（十进制、允许前导 `-`，拒绝空串/非数字/越界，trap）；extern 入口解析后 decref 参数 |
-| core：`Array::push`/`append` | `xs.push(v)` / `xs.append(other)`，`xs` 必须是 `let mut` 数组变量，`v`/`other` 元素类型一致，结果 `Unit` | 提取为 `SPush`/`SAppend`；运行时 `mb_array_push_int`/`_bool`/`_ref`、`mb_array_append_int`/`_bool`/`_ref` 接管 alloca load 出的引用与实参新鲜引用，分配新对象拷贝（引用元素转移、不 incref）并返回新鲜所有权，lowering store 回 alloca；每次分配新对象（无容量缓存）；不可变 `let` 接收者拒绝 |
+| core：`println`/`print` | `println(x)` / `print(x)`，`x` 为整数/`Bool`/`String`，结果 `Unit`；`println` 末尾换行，`print` 不换行 | 提取为 `SPrint`；整数/`Bool` 先经各自的 `mb_*_to_string` 转为 `String`，再 `call @mb_println_string` / `@mb_print_string`（UTF-16 码元写 UTF-8）；extern 入口读完后 decref 参数，`String` 实参的 `lower_as_value` incref 与之抵消；无 `Show` trait，数组/函数值拒绝 |
+| core：`to_string` | `x.to_string()`，`x` 为整数/`Bool`/`String`，结果 `String` | `Int`/`Int16` 经 `mb_int_to_string`、`Int64` 经 `mb_int64_to_string`、`UInt`/`UInt16` 经 `mb_uint_to_string`、`UInt64` 经 `mb_uint64_to_string`（十进制）分配新鲜对象；`Bool` 经 `mb_bool_to_string`；`String` 恒等（incref 后返回同一指针）；其他类型拒绝 |
+| core：`parse_int` 等 | `parse_int` → `Int`、`parse_int64` → `Int64`、`parse_uint` → `UInt`、`parse_uint64` → `UInt64` | `call @mb_parse_int`/`@mb_parse_int64`/`@mb_parse_uint`/`@mb_parse_uint64`（十进制；有符号允许前导 `-`、无符号拒绝符号；拒绝空串/非数字/越界，trap）；extern 入口解析后 decref 参数 |
+| core：`Array::push`/`append` | `xs.push(v)` / `xs.append(other)`，`xs` 必须是 `let mut` 数组变量，`v`/`other` 元素类型一致，结果 `Unit` | 提取为 `SPush`/`SAppend`；运行时 `mb_array_push_int`（32/16 位值元素）/`_int64`（64 位）/`_bool`/`_ref`、`mb_array_append_int`/`_int64`/`_bool`/`_ref` 接管 alloca load 出的引用与实参新鲜引用，分配新对象拷贝（引用元素转移、不 incref）并返回新鲜所有权，lowering store 回 alloca；每次分配新对象（无容量缓存）；不可变 `let` 接收者拒绝 |
 | core：`Array::map`/`filter` | `xs.map((x : T) => U)` → `Array[U]`；`xs.filter((x : T) => Bool)` → `Array[T]` | lowering 生成索引循环（`map_cond_`/`map_body_`/`map_step_`/`map_merge_`，`filter_*` 同构）；逐元素 incref 后经 `createCallPtr` 调用闭包（实参新鲜所有权转移给闭包参数作用域）；`map` 预分配结果数组填入，`filter` 逐个 push 增长；回调内 `break`/`continue` 拒绝（循环不在 `LoopCtx` 栈上） |
 | core：`Array::get` | `xs.get(i)` → `Option[T]`（`Some(elem)` 在界内、`None` 越界含负索引；core 现行为 `T?`，不 trap） | 提取为 `SGet`；`0 <= i < length` 有符号范围检查，`Some` 载荷 incref（与下标读同构）；实例化复用内置泛型 `Option[T]` 单态化（`mb_enum_make_raw` tag 0/1，见 `lower_get`） |
 | core：`Array::set` | `xs.set(i, v)`，接收者须 `let mut` 数组变量，结果 `Unit` | 提取为 `TESet`；原地 store（不重分配），越界（`i < 0` 或 `i >= length`）trap `mb_abort`（core `guard!` 语义；前端无 raise 渠道）；引用元素先 load 旧值、store 新值、再 drop 旧值 |
@@ -107,7 +108,7 @@ MoonBit 源码
 
 ### 降级与 ABI 约定
 
-- `Int` 参数/返回/值：`i32`；`Bool`：`i1`；`Unit` 返回：`void`；`Unit` 参数：`ptr`（函数内部映射为 null pointer，不读取 C 传入的寄存器值）。
+- 整数参数/返回/值：`Int`/`UInt`/`Int16`/`UInt16` 存 `i32`，`Int64`/`UInt64` 存 `i64`；`Bool`：`i1`；`Unit` 返回：`void`；`Unit` 参数：`ptr`（函数内部映射为 null pointer，不读取 C 传入的寄存器值）。`Int16` 的 `i32` 容器保持符号扩展不变式、`UInt16` 保持 `& 0xFFFF` 不变式——每次运算后用 `<< 16`/`>> 16` 位移对归一化（不用 trunc/extend：MoonMIR 的 riscv64 后端会把 trunc+sext 发成超 12 位立即数的 `andi`，汇编器拒绝）。`Array[Int64]`/`Array[UInt64]` 用 `mb_array_make_raw64` 等 i64 元素运行时；`Array[Int16]`/`Array[UInt16]` 复用 i32 值数组运行时。
 - `Unit` 运行时值用 `getConstPointerNull` 表示；返回 `Unit` 时生成 `ret void`。
 - `if` 带 `else`：then/else/merge 基本块，可达分支用 PHI 合并（`join_branches`）；分支中提前 `return` 的不参与 PHI。不带 `else`：then/merge 两块，false 直接跳 merge。
 - `&&`/`||`：`rhs`/`merge` 两块 + PHI；LHS 决定结果时直接跳 merge（`&&` 取常量 `false`、 `||` 取常量 `true`），RHS 终止时只剩短路常量参与 PHI。
@@ -166,7 +167,7 @@ bash frontend/verify_cross.sh
 
 - parser 验证：`moon add moonbitlang/parser` 后 `parse_smoke_test` 通过，`parse_string` 返回 1 个 impl、0 个 report；parser 无需适配即可编译、解析子集源码。
 - frontend 包测试：149/149 通过；workspace `moon test` 495/495。
-- 端到端：`verify_cross.sh` 用 gcc 交叉汇编/静态链接（连 `runtime/runtime.c`）并用 qemu 运行 riscv64 与 aarch64，两架构输出均与 `c/expected.txt` 的 186 行手工计算一致（原 172 行不回退；新增泛型 `Option[T]` 用例 `option_some_int`/`option_none_int`/`option_some_string`/`option_none_string`/`option_some_arr`/`option_none_arr`/`option_find_some`/`option_find_none`/`option_nested_some`/`option_nested_inner_none`/`option_nested_outer_none`/`option_holder_value`/`option_array_some`/`option_array_none`，覆盖参数/返回值/`match` 解构/嵌套/字段与 `Array[Option[Int]]`；新增建后即弃闭包环境用例 `discard_closures`/`discard_greeters`/`discard_nested_closures`，验证 kind-3 引用计数回收；`cycle_self`/`cycle_two`/`cycle_chain`/`cycle_array_ring` 循环回收用例；以及泄漏检查 `mb_live_count()=0`）。
+- 端到端：`verify_cross.sh` 用 gcc 交叉汇编/静态链接（连 `runtime/runtime.c`）并用 qemu 运行 riscv64 与 aarch64，两架构输出均与 `c/expected.txt` 的 265 行手工计算一致（原 218 行不回退；新增整数宽度用例 `i64_wrap_add` 等 47 行覆盖 `Int64`/`UInt`/`UInt64`/`Int16`/`UInt16` 回绕、截断朝零除法、无符号除法与移位屏蔽、16 位截断及 `parse_*`/`to_string`；新增泛型 `Option[T]` 用例 `option_some_int`/`option_none_int`/`option_some_string`/`option_none_string`/`option_some_arr`/`option_none_arr`/`option_find_some`/`option_find_none`/`option_nested_some`/`option_nested_inner_none`/`option_nested_outer_none`/`option_holder_value`/`option_array_some`/`option_array_none`，覆盖参数/返回值/`match` 解构/嵌套/字段与 `Array[Option[Int]]`；新增建后即弃闭包环境用例 `discard_closures`/`discard_greeters`/`discard_nested_closures`，验证 kind-3 引用计数回收；`cycle_self`/`cycle_two`/`cycle_chain`/`cycle_array_ring` 循环回收用例；以及泄漏检查 `mb_live_count()=0`）。
 - 测试覆盖对照：
 
 | 子集特性 | IR/诊断测试 | 汇编测试 | E2E |
@@ -186,6 +187,7 @@ bash frontend/verify_cross.sh
 | 闭包与高阶调用 | `closures_test.mbt`（环境对象 `mb_closure_make_raw`、字段 0 函数指针存取、`createCallPtr` 间接调用、按值/按 alloca 指针捕获、返回函数值、计数捕获 RC 释放、类型错误诊断） | `closures_test.mbt`（riscv64 `jalr` / aarch64 `blr`） | `adder_result`, `adder_twice`, `apply_twice_*`, `mutable_counter`, `counter_with_param`, `curried`, `discard_closures`, `discard_greeters`, `discard_nested_closures` |
 | effect 声明 / `handle` / `raise` / `resume` | `effects_test.mbt`（handler 帧与 `__mb_handler_stack`、带返回值 resume、未知 effect/操作与子句外 `resume` 诊断） | `effects_test.mbt`（riscv64/aarch64 `__mb_handler_stack`） | `ask_once`, `ask_twice`, `ask_fallback`, `ask_nested` |
 | 失败诊断与边界拒绝 | `negative_test.mbt`（parser/extraction/typecheck） | — | — |
+| 整数宽度 `Int64`/`UInt`/`UInt64`/`Int16`/`UInt16`（含 `Int32`/`UInt32` 别名） | `int_types_test.mbt`（i64/i32 容器 IR、回绕/截断朝零/无符号除法运行时调用、移位屏蔽、16 位归一化、混宽度与 `Int8` 拒绝、整数 match 字面量） | `int_types_test.mbt`（riscv64/aarch64 `mb_udiv32` 符号） | `i64_*`, `uint_*`, `uint64_*`, `int16_*`, `uint16_*`, `big_counter_*`, `int32_alias`, `mb_live_count()=0` |
 | core 兼容：`println`/`print`、`to_string`、`parse_int`、`Array::push`/`append`/`map`/`filter`、`Array::get`/`set`/`contains`/`slice`、`String::contains`/`substring` | `core_test.mbt`（extern 调用 `mb_print_*`/`mb_int_to_string`/`mb_parse_int`/`mb_array_push_*`/`mb_array_append_*`、map/filter 索引循环与间接调用、get/set/contains/slice/substring 循环与 trap、接收者/实参/回调形状拒绝） | `core_test.mbt`（riscv64 `call mb_*` / aarch64 `bl _mb_*`、`jalr`/`blr`） | `int_to_string_*`, `bool_to_string_len`, `string_to_string_len`, `parse_int_*`, `push_*`, `append_*`, `map_*`, `filter_*`, `println_*`, `print_int`, `array_get_*`, `array_set_*`, `array_contains_*`, `array_slice_*`, `string_contains_*`, `string_substring_*`, `mb_live_count()=0` |
 | MoonMIR 两后端符号/ABI | — | `assembly_test.mbt`（riscv64 与 aarch64） | `verify_cross.sh` 交叉运行 |
 

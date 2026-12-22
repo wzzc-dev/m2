@@ -66,12 +66,22 @@
 
 ### 1.3 MoonMIR / MoonLLVM 约定（已验证）
 
-- `Int -> i32`，`Bool -> i1`，`Unit` 返回 `void`、参数 `ptr`（null）。
+- 整数：`Int`/`UInt`/`Int16`/`UInt16` `-> i32`（16 位值在 `i32` 容器中
+  保持符号扩展/`& 0xFFFF` 不变式），`Int64`/`UInt64` `-> i64`；`Bool -> i1`，
+  `Unit` 返回 `void`、参数 `ptr`（null）。
 - aarch64 符号带前导 `_`，riscv64 不带；C 驱动用
   `extern ... __asm__("_name")` 适配。
 - 独立 i32 `ICmp` 在 aarch64 后端按 64 位比较，负参数会错；现有规避是
   比较前 `SExt` 到 i64。**新代码涉及的比较（包括数组下标/长度比较）
-  一律复用 `comparison_operands` 的 SExt 规避**。
+  一律复用 `comparison_operands` 的 SExt 规避**（无符号 32 位用
+  `ZExt` 到 i64 + 无符号谓词；64 位直接在 `i64` 上比较）。
+- MoonMIR 只有有符号 `Div`/`Rem`（无符号也映射到同一 `Div`/`Rem`），
+  故无符号 `/`、`%` 降级为运行时 `mb_udiv32`/`mb_urem32`/
+  `mb_udiv64`/`mb_urem64`；16 位归一化用 `<< 16`/`>> 16` 位移对
+  而非 trunc/extend（riscv64 后端的 `andi` 立即数限 12 位，
+  `andi a0, a0, 65535` 汇编器拒绝）。`Array[Int64]`/`Array[UInt64]`
+  元素为 `i64`，用 `mb_array_make_raw64`/`mb_array_push_int64`/
+  `mb_array_append_int64`；16 位数组复用 i32 值数组运行时。
 - `Module::addFunction` 在无基本块时是 declaration；MoonMIR
   `translate_llvm_module` 把 `isDeclaration()` 的函数登记到
   `external_functions` 并跳过，不生成汇编；对它的 `createCall` 发射

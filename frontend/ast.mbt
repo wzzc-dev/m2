@@ -22,11 +22,32 @@ pub impl Show for FrontendError with fn output(self, logger) {
 /// instantiation (monomorphization) and is substituted away before
 /// typechecking. `TyFn(params, ret)` is a function type
 /// `(P1, P2) -> R`; function values are represented as heap closure
-/// objects (see `object-model-design.md`).
+/// objects (see `object-model-design.md`). The integer variants
+/// `TyInt`/`TyInt64`/`TyUInt`/`TyUInt64`/`TyInt16`/`TyUInt16` map to
+/// core `Int`/`Int32`, `Int64`, `UInt`/`UInt32`, `UInt64`, `Int16`
+/// and `UInt16` (no `Int8` type exists in core); see the per-variant
+/// notes below.
 pub enum Ty {
   TyInt
   TyBool
   TyUnit
+  /// Signed 64-bit integer (core `Int64`); `Int64` literals use the
+  /// `L` suffix (`42L`).
+  TyInt64
+  /// Unsigned 32-bit integer (core `UInt`, the same type as `UInt32`);
+  /// `UInt` literals use the `U` suffix (`42U`).
+  TyUInt
+  /// Unsigned 64-bit integer (core `UInt64`); literals use the `UL`
+  /// suffix (`42UL`).
+  TyUInt64
+  /// Signed 16-bit integer (core `Int16`). No literal suffix exists;
+  /// plain integer literals in an `Int16` context are truncated to
+  /// 16 bits, mirroring `Int16::from_int`.
+  TyInt16
+  /// Unsigned 16-bit integer (core `UInt16`). No literal suffix
+  /// exists; plain integer literals in a `UInt16` context are
+  /// truncated to 16 bits.
+  TyUInt16
   TyArray(Ty)
   TyString
   TyVar(String)
@@ -50,6 +71,15 @@ pub enum Ty {
 /// Patterns supported by `match` in the v1 subset.
 priv enum SubPattern {
   SPIntLit(Int32)
+  /// `Int64` literal pattern (`42L`); matches only an `Int64`
+  /// scrutinee.
+  SPInt64Lit(Int64)
+  /// `UInt` literal pattern (`42U`); matches only a `UInt`
+  /// scrutinee.
+  SPUIntLit(UInt32)
+  /// `UInt64` literal pattern (`42UL`); matches only a `UInt64`
+  /// scrutinee.
+  SPUInt64Lit(UInt64)
   SPBoolLit(Bool)
   SPWild
   SPBind(String)
@@ -68,6 +98,12 @@ priv struct SubMatchCase {
 /// Untyped subset AST, extracted from `moonbitlang/parser` syntax nodes.
 priv enum SubExpr {
   SIntLit(Int32)
+  /// `Int64` literal (`42L`).
+  SInt64Lit(Int64)
+  /// `UInt` literal (`42U`).
+  SUIntLit(UInt32)
+  /// `UInt64` literal (`42UL`).
+  SUInt64Lit(UInt64)
   SBoolLit(Bool)
   SUnitLit
   SVar(String)
@@ -153,6 +189,12 @@ priv enum SubExpr {
   SPrint(SubExpr, Bool)
   /// `parse_int(s)` (core `String::parse_int`, radix 10)
   SParseInt(SubExpr)
+  /// `parse_int64(s)` (core `String::parse_int64`, radix 10)
+  SParseInt64(SubExpr)
+  /// `parse_uint(s)` (core `String::parse_uint`, radix 10)
+  SParseUInt(SubExpr)
+  /// `parse_uint64(s)` (core `String::parse_uint64`, radix 10)
+  SParseUInt64(SubExpr)
   /// `for x in xs { body }` where `xs` is an `Array[Int]` (Unit result)
   SForEachArray(String, SubExpr, SubExpr, String?)
   /// `raise Effect.op(args)` -- an effect operation call.
@@ -345,6 +387,48 @@ fn parse_int_literal(text : String) -> Int32 raise FrontendError {
 }
 
 ///|
+/// Parse an `Int64` literal payload (`42L` / `-42L`; the parser
+/// strips the suffix and folds the sign into the payload).
+fn parse_int64_literal(text : String) -> Int64 raise FrontendError {
+  let value = @string.parse_int64(text) catch {
+    e =>
+      // INT64_MIN's magnitude overflows Int64, so the parser may
+      // hand over a bare `9223372036854775808L` whose negation
+      // (written `--9223372036854775808L`) still yields INT64_MIN.
+      // Accept exactly that magnitude and let the typechecker
+      // rewrite it as the negation of the smallest value.
+      if text == "9223372036854775808" {
+        Int64(0) - 9223372036854775807L - 1L
+      } else {
+        raise FrontendError(
+          "invalid integer literal '\{text}': \{e.to_string()}",
+        )
+      }
+  }
+  value
+}
+
+///|
+/// Parse a `UInt` literal payload (`42U`).
+fn parse_uint_literal(text : String) -> UInt32 raise FrontendError {
+  let value = @string.parse_uint(text) catch {
+    e =>
+      raise FrontendError("invalid integer literal '\{text}': \{e.to_string()}")
+  }
+  value
+}
+
+///|
+/// Parse a `UInt64` literal payload (`42UL`).
+fn parse_uint64_literal(text : String) -> UInt64 raise FrontendError {
+  let value = @string.parse_uint64(text) catch {
+    e =>
+      raise FrontendError("invalid integer literal '\{text}': \{e.to_string()}")
+  }
+  value
+}
+
+///|
 fn extract_long_ident(id : @syntax.LongIdent) -> String raise FrontendError {
   match id {
     Ident(name~) => name
@@ -509,14 +593,28 @@ fn extract_type(
         return TyVar(name)
       }
       match name {
-        "Int" | "Bool" | "Unit" => {
+        "Int"
+        | "Int32"
+        | "Bool"
+        | "Unit"
+        | "Int64"
+        | "UInt"
+        | "UInt32"
+        | "UInt64"
+        | "Int16"
+        | "UInt16" => {
           if tys.length() != 0 {
             raise error_at(loc, "generic types are not supported in the subset")
           }
           match name {
-            "Int" => TyInt
+            "Int" | "Int32" => TyInt
             "Bool" => TyBool
-            _ => TyUnit
+            "Unit" => TyUnit
+            "Int64" => TyInt64
+            "UInt" | "UInt32" => TyUInt
+            "UInt64" => TyUInt64
+            "Int16" => TyInt16
+            _ => TyUInt16
           }
         }
         "Array" => {
@@ -532,6 +630,11 @@ fn extract_type(
             // Function values are headed kind-3 RC objects, so they
             // store as reference-array elements like String/Array.
             TyInt
+            | TyInt64
+            | TyUInt
+            | TyUInt64
+            | TyInt16
+            | TyUInt16
             | TyBool
             | TyString
             | TyArray(_)
@@ -772,6 +875,24 @@ fn extract_pattern_constant(
       }
       SPIntLit(value)
     }
+    Int64(text) => {
+      let value = parse_int64_literal(text) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      SPInt64Lit(value)
+    }
+    UInt(text) => {
+      let value = parse_uint_literal(text) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      SPUIntLit(value)
+    }
+    UInt64(text) => {
+      let value = parse_uint64_literal(text) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      SPUInt64Lit(value)
+    }
     Bool(value) => SPBoolLit(value)
     _ =>
       raise error_at(
@@ -870,6 +991,24 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
           }
           SIntLit(value)
         }
+        Int64(text) => {
+          let value = parse_int64_literal(text) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SInt64Lit(value)
+        }
+        UInt(text) => {
+          let value = parse_uint_literal(text) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SUIntLit(value)
+        }
+        UInt64(text) => {
+          let value = parse_uint64_literal(text) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SUInt64Lit(value)
+        }
         Bool(value) => SBoolLit(value)
         String(text) => SStringLit(decode_string_literal(text, loc))
         _ =>
@@ -933,6 +1072,27 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               )
             }
             SParseInt(arguments[0])
+          } else if name == "parse_int64" {
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'parse_int64' takes exactly one argument in the subset",
+              )
+            }
+            SParseInt64(arguments[0])
+          } else if name == "parse_uint" {
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'parse_uint' takes exactly one argument in the subset",
+              )
+            }
+            SParseUInt(arguments[0])
+          } else if name == "parse_uint64" {
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'parse_uint64' takes exactly one argument in the subset",
+              )
+            }
+            SParseUInt64(arguments[0])
           } else {
             SCall(name, arguments)
           }

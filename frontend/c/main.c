@@ -188,6 +188,54 @@ extern int string_substring_to_end(void) __asm__("_string_substring_to_end");
 extern int string_substring_empty(void) __asm__("_string_substring_empty");
 extern int string_substring_first(void) __asm__("_string_substring_first");
 extern int string_substring_full(void) __asm__("_string_substring_full");
+extern int64_t i64_wrap_add(void) __asm__("_i64_wrap_add");
+extern int64_t i64_wrap_mul(void) __asm__("_i64_wrap_mul");
+extern int64_t i64_div_trunc(void) __asm__("_i64_div_trunc");
+extern int64_t i64_rem_sign(void) __asm__("_i64_rem_sign");
+extern int64_t i64_shl_mask(void) __asm__("_i64_shl_mask");
+extern int64_t i64_shr_arith(void) __asm__("_i64_shr_arith");
+extern int64_t i64_neg_min(void) __asm__("_i64_neg_min");
+extern int64_t i64_bitwise(void) __asm__("_i64_bitwise");
+extern int i64_match(void) __asm__("_i64_match");
+extern int64_t i64_aug_add(void) __asm__("_i64_aug_add");
+extern int64_t i64_array_sum(void) __asm__("_i64_array_sum");
+extern int64_t i64_array_push(void) __asm__("_i64_array_push");
+extern int i64_to_string_len(void) __asm__("_i64_to_string_len");
+extern int64_t i64_parse_min(uint16_t *) __asm__("_i64_parse_min");
+extern uint32_t uint_wrap_add(void) __asm__("_uint_wrap_add");
+extern uint32_t uint_wrap_sub(void) __asm__("_uint_wrap_sub");
+extern uint32_t uint_div_high(void) __asm__("_uint_div_high");
+extern uint32_t uint_rem_high(void) __asm__("_uint_rem_high");
+extern int uint_cmp_high(void) __asm__("_uint_cmp_high");
+extern uint32_t uint_shr_logical(void) __asm__("_uint_shr_logical");
+extern uint32_t uint_shl_mask(void) __asm__("_uint_shl_mask");
+extern uint32_t uint_neg(void) __asm__("_uint_neg");
+extern int uint_to_string_len(void) __asm__("_uint_to_string_len");
+extern uint32_t uint_parse_max(uint16_t *) __asm__("_uint_parse_max");
+extern uint32_t uint32_alias_add(uint32_t, uint32_t)
+    __asm__("_uint32_alias_add");
+extern uint64_t uint64_wrap_add(void) __asm__("_uint64_wrap_add");
+extern uint64_t uint64_div_high(void) __asm__("_uint64_div_high");
+extern uint64_t uint64_rem_high(void) __asm__("_uint64_rem_high");
+extern uint64_t uint64_shr_logical(void) __asm__("_uint64_shr_logical");
+extern uint64_t uint64_shl_mask(void) __asm__("_uint64_shl_mask");
+extern int uint64_cmp_high(void) __asm__("_uint64_cmp_high");
+extern int uint64_to_string_len(void) __asm__("_uint64_to_string_len");
+extern uint64_t uint64_parse_max(uint16_t *) __asm__("_uint64_parse_max");
+extern int int16_wrap_add(void) __asm__("_int16_wrap_add");
+extern int int16_wrap_mul(void) __asm__("_int16_wrap_mul");
+extern int int16_lit_trunc(void) __asm__("_int16_lit_trunc");
+extern int int16_div(void) __asm__("_int16_div");
+extern int int16_shr_arith(void) __asm__("_int16_shr_arith");
+extern int int16_to_string_len(void) __asm__("_int16_to_string_len");
+extern int uint16_wrap_add(void) __asm__("_uint16_wrap_add");
+extern int uint16_wrap_sub(void) __asm__("_uint16_wrap_sub");
+extern int uint16_lit_trunc(void) __asm__("_uint16_lit_trunc");
+extern int uint16_shr_logical(void) __asm__("_uint16_shr_logical");
+extern int uint16_cmp(void) __asm__("_uint16_cmp");
+extern int64_t big_counter_add(void) __asm__("_big_counter_add");
+extern uint32_t big_counter_count(void) __asm__("_big_counter_count");
+extern int int32_alias(int, int) __asm__("_int32_alias");
 extern void mb_register_layouts(void) __asm__("_mb_register_layouts");
 extern void mb_flush_cycles(void) __asm__("_mb_flush_cycles");
 extern int64_t mb_live_count(void) __asm__("_mb_live_count");
@@ -373,6 +421,53 @@ extern int string_substring_to_end(void);
 extern int string_substring_empty(void);
 extern int string_substring_first(void);
 extern int string_substring_full(void);
+extern int64_t i64_wrap_add(void);
+extern int64_t i64_wrap_mul(void);
+extern int64_t i64_div_trunc(void);
+extern int64_t i64_rem_sign(void);
+extern int64_t i64_shl_mask(void);
+extern int64_t i64_shr_arith(void);
+extern int64_t i64_neg_min(void);
+extern int64_t i64_bitwise(void);
+extern int i64_match(void);
+extern int64_t i64_aug_add(void);
+extern int64_t i64_array_sum(void);
+extern int64_t i64_array_push(void);
+extern int i64_to_string_len(void);
+extern int64_t i64_parse_min(uint16_t *);
+extern uint32_t uint_wrap_add(void);
+extern uint32_t uint_wrap_sub(void);
+extern uint32_t uint_div_high(void);
+extern uint32_t uint_rem_high(void);
+extern int uint_cmp_high(void);
+extern uint32_t uint_shr_logical(void);
+extern uint32_t uint_shl_mask(void);
+extern uint32_t uint_neg(void);
+extern int uint_to_string_len(void);
+extern uint32_t uint_parse_max(uint16_t *);
+extern uint32_t uint32_alias_add(uint32_t, uint32_t);
+extern uint64_t uint64_wrap_add(void);
+extern uint64_t uint64_div_high(void);
+extern uint64_t uint64_rem_high(void);
+extern uint64_t uint64_shr_logical(void);
+extern uint64_t uint64_shl_mask(void);
+extern int uint64_cmp_high(void);
+extern int uint64_to_string_len(void);
+extern uint64_t uint64_parse_max(uint16_t *);
+extern int int16_wrap_add(void);
+extern int int16_wrap_mul(void);
+extern int int16_lit_trunc(void);
+extern int int16_div(void);
+extern int int16_shr_arith(void);
+extern int int16_to_string_len(void);
+extern int uint16_wrap_add(void);
+extern int uint16_wrap_sub(void);
+extern int uint16_lit_trunc(void);
+extern int uint16_shr_logical(void);
+extern int uint16_cmp(void);
+extern int64_t big_counter_add(void);
+extern uint32_t big_counter_count(void);
+extern int int32_alias(int, int);
 extern void mb_register_layouts(void);
 extern void mb_flush_cycles(void);
 extern int64_t mb_live_count(void);
@@ -794,6 +889,98 @@ int main(void) {
   printf("string_substring_empty()=%d\n", string_substring_empty());
   printf("string_substring_first()=%d\n", string_substring_first());
   printf("string_substring_full()=%d\n", string_substring_full());
+  // Integer widths: wrapping two's-complement arithmetic, shift-count
+  // masking, signed division truncating toward zero, unsigned division
+  // and comparison through the runtime helpers.
+  printf("i64_wrap_add()=%lld\n", (long long)i64_wrap_add());
+  printf("i64_wrap_mul()=%lld\n", (long long)i64_wrap_mul());
+  printf("i64_div_trunc()=%lld\n", (long long)i64_div_trunc());
+  printf("i64_rem_sign()=%lld\n", (long long)i64_rem_sign());
+  printf("i64_shl_mask()=%lld\n", (long long)i64_shl_mask());
+  printf("i64_shr_arith()=%lld\n", (long long)i64_shr_arith());
+  printf("i64_neg_min()=%lld\n", (long long)i64_neg_min());
+  printf("i64_bitwise()=%lld\n", (long long)i64_bitwise());
+  printf("i64_match()=%d\n", i64_match());
+  printf("i64_aug_add()=%lld\n", (long long)i64_aug_add());
+  printf("i64_array_sum()=%lld\n", (long long)i64_array_sum());
+  printf("i64_array_push()=%lld\n", (long long)i64_array_push());
+  printf("i64_to_string_len()=%d\n", i64_to_string_len());
+  printf("uint_wrap_add()=%u\n", (unsigned)uint_wrap_add());
+  printf("uint_wrap_sub()=%u\n", (unsigned)uint_wrap_sub());
+  printf("uint_div_high()=%u\n", (unsigned)uint_div_high());
+  printf("uint_rem_high()=%u\n", (unsigned)uint_rem_high());
+  printf("uint_cmp_high()=%d\n", uint_cmp_high());
+  printf("uint_shr_logical()=%u\n", (unsigned)uint_shr_logical());
+  printf("uint_shl_mask()=%u\n", (unsigned)uint_shl_mask());
+  printf("uint_neg()=%u\n", (unsigned)uint_neg());
+  printf("uint_to_string_len()=%d\n", uint_to_string_len());
+  printf("uint32_alias_add(4294967295U,1U)=%u\n",
+         (unsigned)uint32_alias_add(4294967295U, 1U));
+  printf("uint64_wrap_add()=%llu\n", (unsigned long long)uint64_wrap_add());
+  printf("uint64_div_high()=%llu\n",
+         (unsigned long long)uint64_div_high());
+  printf("uint64_rem_high()=%llu\n",
+         (unsigned long long)uint64_rem_high());
+  printf("uint64_shr_logical()=%llu\n",
+         (unsigned long long)uint64_shr_logical());
+  printf("uint64_shl_mask()=%llu\n",
+         (unsigned long long)uint64_shl_mask());
+  printf("uint64_cmp_high()=%d\n", uint64_cmp_high());
+  printf("uint64_to_string_len()=%d\n", uint64_to_string_len());
+  printf("int16_wrap_add()=%d\n", int16_wrap_add());
+  printf("int16_wrap_mul()=%d\n", int16_wrap_mul());
+  printf("int16_lit_trunc()=%d\n", int16_lit_trunc());
+  printf("int16_div()=%d\n", int16_div());
+  printf("int16_shr_arith()=%d\n", int16_shr_arith());
+  printf("int16_to_string_len()=%d\n", int16_to_string_len());
+  printf("uint16_wrap_add()=%d\n", uint16_wrap_add());
+  printf("uint16_wrap_sub()=%d\n", uint16_wrap_sub());
+  printf("uint16_lit_trunc()=%d\n", uint16_lit_trunc());
+  printf("uint16_shr_logical()=%d\n", uint16_shr_logical());
+  printf("uint16_cmp()=%d\n", uint16_cmp());
+  printf("big_counter_add()=%lld\n", (long long)big_counter_add());
+  printf("big_counter_count()=%u\n", (unsigned)big_counter_count());
+  printf("int32_alias(2147483647,1)=%d\n", int32_alias(2147483647, 1));
+  {
+    // Headed String inputs for the parse bindings; one C-owned
+    // reference plus one for the parse call (the runtime decrefs
+    // the call's fresh owned reference itself).
+    struct mb_object {
+      int32_t rc;
+      uint32_t len;
+    };
+    uint16_t i64min[21] = {'-', '9', '2', '2', '3', '3', '7', '2',
+                           '0', '3', '6', '8', '5', '4', '7', '7',
+                           '5', '8', '0', '8', 0};
+    struct mb_object *s1 = (struct mb_object *)malloc(sizeof(*s1) +
+                                                      sizeof(i64min));
+    s1->rc = (2 << 5) | 1;
+    s1->len = 20;
+    memcpy(s1 + 1, i64min, sizeof(i64min));
+    printf("i64_parse_min(\"-9223372036854775808\")=%lld\n",
+           (long long)i64_parse_min((uint16_t *)(s1 + 1)));
+    uint16_t umax[11] = {'4', '2', '9', '4', '9', '6', '7', '2', '9', '5', 0};
+    struct mb_object *s2 = (struct mb_object *)malloc(sizeof(*s2) +
+                                                      sizeof(umax));
+    s2->rc = (2 << 5) | 1;
+    s2->len = 10;
+    memcpy(s2 + 1, umax, sizeof(umax));
+    printf("uint_parse_max(\"4294967295\")=%u\n",
+           (unsigned)uint_parse_max((uint16_t *)(s2 + 1)));
+    uint16_t u64max[21] = {'1', '8', '4', '4', '6', '7', '4', '4', '0',
+                           '7', '3', '7', '0', '9', '5', '5', '1', '6',
+                           '1', '5', 0};
+    struct mb_object *s3 = (struct mb_object *)malloc(sizeof(*s3) +
+                                                      sizeof(u64max));
+    s3->rc = (2 << 5) | 1;
+    s3->len = 20;
+    memcpy(s3 + 1, u64max, sizeof(u64max));
+    printf("uint64_parse_max(\"18446744073709551615\")=%llu\n",
+           (unsigned long long)uint64_parse_max((uint16_t *)(s3 + 1)));
+    free(s1);
+    free(s2);
+    free(s3);
+  }
   // Reclaim any cycle whose last external reference was dropped
   // after the final allocation-triggered collection.
   mb_flush_cycles();

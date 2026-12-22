@@ -51,6 +51,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 
 struct moonbit_object {
   int32_t rc;
@@ -258,17 +259,36 @@ extern void mb_println_string(const uint16_t *s)
     __asm__("_mb_println_string");
 extern uint16_t *mb_int_to_string(int32_t value)
     __asm__("_mb_int_to_string");
+extern uint16_t *mb_int64_to_string(int64_t value)
+    __asm__("_mb_int64_to_string");
+extern uint16_t *mb_uint_to_string(int32_t value)
+    __asm__("_mb_uint_to_string");
+extern uint16_t *mb_uint64_to_string(int64_t value)
+    __asm__("_mb_uint64_to_string");
 extern int32_t mb_parse_int(const uint16_t *s) __asm__("_mb_parse_int");
+extern int64_t mb_parse_int64(const uint16_t *s) __asm__("_mb_parse_int64");
+extern int32_t mb_parse_uint(const uint16_t *s) __asm__("_mb_parse_uint");
+extern int64_t mb_parse_uint64(const uint16_t *s) __asm__("_mb_parse_uint64");
+extern int32_t mb_udiv32(int32_t a, int32_t b) __asm__("_mb_udiv32");
+extern int32_t mb_urem32(int32_t a, int32_t b) __asm__("_mb_urem32");
+extern int64_t mb_udiv64(int64_t a, int64_t b) __asm__("_mb_udiv64");
+extern int64_t mb_urem64(int64_t a, int64_t b) __asm__("_mb_urem64");
+extern int64_t *mb_array_make_raw64(int32_t len)
+    __asm__("_mb_array_make_raw64");
 extern uint16_t *mb_bool_to_string(int32_t value)
     __asm__("_mb_bool_to_string");
 extern void *mb_array_push_int(int32_t *payload, int32_t value)
     __asm__("_mb_array_push_int");
+extern void *mb_array_push_int64(int64_t *payload, int64_t value)
+    __asm__("_mb_array_push_int64");
 extern void *mb_array_push_bool(uint8_t *payload, int32_t value)
     __asm__("_mb_array_push_bool");
 extern void *mb_array_push_ref(void **payload, void *value)
     __asm__("_mb_array_push_ref");
 extern void *mb_array_append_int(int32_t *dst, int32_t *src)
     __asm__("_mb_array_append_int");
+extern void *mb_array_append_int64(int64_t *dst, int64_t *src)
+    __asm__("_mb_array_append_int64");
 extern void *mb_array_append_bool(uint8_t *dst, uint8_t *src)
     __asm__("_mb_array_append_bool");
 extern void *mb_array_append_ref(void **dst, void **src)
@@ -288,6 +308,15 @@ int32_t *mb_array_make_raw(int32_t len) {
     abort();
   }
   return (int32_t *)(mb_alloc((size_t)len * sizeof(int32_t), len) + 1);
+}
+
+/* `void *mb_array_make_raw64(int32_t len)` -> int64_t[len] payload
+ * (Int64 / UInt64 arrays). */
+int64_t *mb_array_make_raw64(int32_t len) {
+  if (len < 0) {
+    abort();
+  }
+  return (int64_t *)(mb_alloc((size_t)len * sizeof(int64_t), len) + 1);
 }
 
 /* `void *mb_ref_array_make_raw(int32_t len)` -> void *[len] payload
@@ -475,6 +504,54 @@ uint16_t *mb_int_to_string(int32_t value) {
   return payload;
 }
 
+/* `uint16_t *mb_int64_to_string(int64_t value)` — fresh owned
+ * String holding the decimal representation of `value` (core
+ * `Int64::to_string`, radix 10 only). */
+uint16_t *mb_int64_to_string(int64_t value) {
+  char buf[24];
+  int n = snprintf(buf, sizeof(buf), "%lld", (long long)value);
+  if (n < 0) {
+    abort();
+  }
+  uint16_t *payload = mb_string_make_raw(n);
+  for (int i = 0; i < n; i++) {
+    payload[i] = (uint16_t)(unsigned char)buf[i];
+  }
+  return payload;
+}
+
+/* `uint16_t *mb_uint_to_string(int32_t value)` — fresh owned String
+ * holding the unsigned decimal representation of `value` (core
+ * `UInt::to_string`, radix 10 only). */
+uint16_t *mb_uint_to_string(int32_t value) {
+  char buf[16];
+  int n = snprintf(buf, sizeof(buf), "%llu", (unsigned long long)(uint32_t)value);
+  if (n < 0) {
+    abort();
+  }
+  uint16_t *payload = mb_string_make_raw(n);
+  for (int i = 0; i < n; i++) {
+    payload[i] = (uint16_t)(unsigned char)buf[i];
+  }
+  return payload;
+}
+
+/* `uint16_t *mb_uint64_to_string(int64_t value)` — fresh owned
+ * String holding the unsigned decimal representation of `value`
+ * (core `UInt64::to_string`, radix 10 only). */
+uint16_t *mb_uint64_to_string(int64_t value) {
+  char buf[24];
+  int n = snprintf(buf, sizeof(buf), "%llu", (unsigned long long)(uint64_t)value);
+  if (n < 0) {
+    abort();
+  }
+  uint16_t *payload = mb_string_make_raw(n);
+  for (int i = 0; i < n; i++) {
+    payload[i] = (uint16_t)(unsigned char)buf[i];
+  }
+  return payload;
+}
+
 /* `uint16_t *mb_bool_to_string(int32_t value)` — fresh owned String
  * holding "true" or "false" (core `Bool::to_string`). */
 uint16_t *mb_bool_to_string(int32_t value) {
@@ -528,6 +605,151 @@ int32_t mb_parse_int(const uint16_t *s) {
   return (int32_t)value;
 }
 
+/* `int64_t mb_parse_int64(uint16_t *s)` — parse a decimal Int64
+ * from `s` (core `String::parse_int64`, radix 10; an optional
+ * leading '-' is accepted). The caller hands over its owned
+ * reference; `s` is decref'd after parsing. Traps via `abort()` on
+ * empty input, a non-digit character, or a value outside the i64
+ * range. */
+int64_t mb_parse_int64(const uint16_t *s) {
+  if (s == NULL) {
+    abort();
+  }
+  int32_t len = mb_length(s);
+  int32_t i = 0;
+  int neg = 0;
+  if (len > 0 && s[0] == '-') {
+    neg = 1;
+    i = 1;
+  }
+  if (i >= len) {
+    mb_decref((void *)s);
+    abort();
+  }
+  uint64_t acc = 0;
+  for (; i < len; i++) {
+    if (s[i] < '0' || s[i] > '9') {
+      mb_decref((void *)s);
+      abort();
+    }
+    uint64_t digit = (uint64_t)(s[i] - '0');
+    if (acc > (UINT64_MAX - digit) / 10U) {
+      mb_decref((void *)s);
+      abort();
+    }
+    acc = acc * 10U + digit;
+  }
+  uint64_t limit = neg ? (uint64_t)INT64_MAX + 1U : (uint64_t)INT64_MAX;
+  if (acc > limit) {
+    mb_decref((void *)s);
+    abort();
+  }
+  mb_decref((void *)s);
+  if (neg) {
+    if (acc == (uint64_t)INT64_MAX + 1U) {
+      return INT64_MIN;
+    }
+    return -(int64_t)acc;
+  }
+  return (int64_t)acc;
+}
+
+/* `int32_t mb_parse_uint(uint16_t *s)` — parse a decimal UInt from
+ * `s` (core `String::parse_uint`, radix 10; no sign accepted). The
+ * caller hands over its owned reference; `s` is decref'd after
+ * parsing. Traps via `abort()` on empty input, a non-digit
+ * character, or a value outside the u32 range. */
+int32_t mb_parse_uint(const uint16_t *s) {
+  if (s == NULL) {
+    abort();
+  }
+  int32_t len = mb_length(s);
+  int32_t i = 0;
+  if (len == 0) {
+    mb_decref((void *)s);
+    abort();
+  }
+  uint64_t acc = 0;
+  for (; i < len; i++) {
+    if (s[i] < '0' || s[i] > '9') {
+      mb_decref((void *)s);
+      abort();
+    }
+    acc = acc * 10U + (uint64_t)(s[i] - '0');
+    if (acc > UINT32_MAX) {
+      mb_decref((void *)s);
+      abort();
+    }
+  }
+  mb_decref((void *)s);
+  return (int32_t)(uint32_t)acc;
+}
+
+/* `int64_t mb_parse_uint64(uint16_t *s)` — parse a decimal UInt64
+ * from `s` (core `String::parse_uint64`, radix 10; no sign
+ * accepted). The caller hands over its owned reference; `s` is
+ * decref'd after parsing. Traps via `abort()` on empty input, a
+ * non-digit character, or a value outside the u64 range. */
+int64_t mb_parse_uint64(const uint16_t *s) {
+  if (s == NULL) {
+    abort();
+  }
+  int32_t len = mb_length(s);
+  int32_t i = 0;
+  if (len == 0) {
+    mb_decref((void *)s);
+    abort();
+  }
+  uint64_t acc = 0;
+  for (; i < len; i++) {
+    if (s[i] < '0' || s[i] > '9') {
+      mb_decref((void *)s);
+      abort();
+    }
+    uint64_t digit = (uint64_t)(s[i] - '0');
+    if (acc > (UINT64_MAX - digit) / 10U) {
+      mb_decref((void *)s);
+      abort();
+    }
+    acc = acc * 10U + digit;
+  }
+  mb_decref((void *)s);
+  return (int64_t)acc;
+}
+
+/* Unsigned division / remainder helpers. MoonMIR lowers both
+ * `UDiv`/`URem` and `SDiv`/`SRem` to the same signed `Div`/`Rem`,
+ * so unsigned division must go through C, where `/` and `%` on
+ * `uint32_t` / `uint64_t` are unsigned. A zero divisor traps via
+ * `abort()`, matching core's program-error treatment. */
+int32_t mb_udiv32(int32_t a, int32_t b) {
+  if (b == 0) {
+    abort();
+  }
+  return (int32_t)((uint32_t)a / (uint32_t)b);
+}
+
+int32_t mb_urem32(int32_t a, int32_t b) {
+  if (b == 0) {
+    abort();
+  }
+  return (int32_t)((uint32_t)a % (uint32_t)b);
+}
+
+int64_t mb_udiv64(int64_t a, int64_t b) {
+  if (b == 0) {
+    abort();
+  }
+  return (int64_t)((uint64_t)a / (uint64_t)b);
+}
+
+int64_t mb_urem64(int64_t a, int64_t b) {
+  if (b == 0) {
+    abort();
+  }
+  return (int64_t)((uint64_t)a % (uint64_t)b);
+}
+
 /* Grow a headed object to hold `new_len` elements of `elem_size`
  * bytes, copying the existing payload into a fresh object. The old
  * object is dropped (for REF_ARRAY its elements are decref'd first,
@@ -570,6 +792,16 @@ void *mb_array_push_int(int32_t *payload, int32_t value) {
   return new_payload;
 }
 
+/* `void *mb_array_push_int64(int64_t *payload, int64_t value)` —
+ * 64-bit variant of `mb_array_push_int` (Int64 / UInt64 arrays). */
+void *mb_array_push_int64(int64_t *payload, int64_t value) {
+  int32_t len = mb_length(payload);
+  int64_t *new_payload = (int64_t *)mb_grow_array(
+      payload, len + 1, MB_BLOCK_KIND_VAL_ARRAY, sizeof(int64_t));
+  new_payload[len] = value;
+  return new_payload;
+}
+
 /* `void *mb_array_push_bool(uint8_t *payload, int32_t value)` —
  * Bool variant of `mb_array_push_int` (elements stored as one byte,
  * 0/1). */
@@ -605,6 +837,22 @@ void *mb_array_append_int(int32_t *dst, int32_t *src) {
   new_payload = (int32_t *)((struct moonbit_object *)new_payload + 1);
   memcpy(new_payload, dst, (size_t)dst_len * sizeof(int32_t));
   memcpy(new_payload + dst_len, src, (size_t)src_len * sizeof(int32_t));
+  mb_decref(dst);
+  mb_decref(src);
+  return new_payload;
+}
+
+/* `void *mb_array_append_int64(int64_t *dst, int64_t *src)` — 64-bit
+ * variant of `mb_array_append_int` (Int64 / UInt64 arrays). */
+void *mb_array_append_int64(int64_t *dst, int64_t *src) {
+  int32_t dst_len = mb_length(dst);
+  int32_t src_len = mb_length(src);
+  int64_t *new_payload =
+      (int64_t *)mb_alloc(sizeof(int64_t) * (size_t)(dst_len + src_len),
+                          dst_len + src_len);
+  new_payload = (int64_t *)((struct moonbit_object *)new_payload + 1);
+  memcpy(new_payload, dst, (size_t)dst_len * sizeof(int64_t));
+  memcpy(new_payload + dst_len, src, (size_t)src_len * sizeof(int64_t));
   mb_decref(dst);
   mb_decref(src);
   return new_payload;

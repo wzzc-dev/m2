@@ -1353,5 +1353,212 @@ pub fn acceptance_source() -> String {
     #|fn string_substring_full() -> Int {
     #|  "hello".substring(0, 5).length()
     #|}
+    #|
+    #|fn i64_wrap_add() -> Int64 {
+    #|  9223372036854775807L + 1L
+    #|}
+    #|
+    #|fn i64_wrap_mul() -> Int64 {
+    #|  4611686018427387904L * 4L
+    #|}
+    #|
+    #|fn i64_div_trunc() -> Int64 {
+    #|  -7L / 2L
+    #|}
+    #|
+    #|fn i64_rem_sign() -> Int64 {
+    #|  -7L % 2L
+    #|}
+    #|
+    #|fn i64_shl_mask() -> Int64 {
+    #|  1L << 65
+    #|}
+    #|
+    #|fn i64_shr_arith() -> Int64 {
+    #|  -16L >> 2
+    #|}
+    #|
+    #|fn i64_neg_min() -> Int64 {
+    #|  --9223372036854775808L
+    #|}
+    #|
+    #|fn i64_bitwise() -> Int64 {
+    #|  (12L & 10L) | (1L ^ 2L)
+    #|}
+    #|
+    #|fn i64_match() -> Int {
+    #|  match 42L {
+    #|    0L => 1
+    #|    42L => 2
+    #|    _ => 3
+    #|  }
+    #|}
+    #|
+    #|fn i64_aug_add() -> Int64 {
+    #|  let mut v = 9223372036854775807L
+    #|  v += 2L
+    #|  v
+    #|}
+    #|
+    #|fn i64_array_sum() -> Int64 {
+    #|  let xs = [1L, 2L, 3L]
+    #|  xs[0] + xs[1] + xs[2]
+    #|}
+    #|
+    #|fn i64_array_push() -> Int64 {
+    #|  let mut xs = [10L]
+    #|  xs.push(20L)
+    #|  xs[1]
+    #|}
+    #|
+    #|fn i64_to_string_len() -> Int {
+    #|  (-9223372036854775808L).to_string().length()
+    #|}
+    #|
+    #|fn i64_parse_min(s : String) -> Int64 {
+    #|  parse_int64(s)
+    #|}
+    #|
+    #|fn uint_wrap_add() -> UInt {
+    #|  4294967295U + 1U
+    #|}
+    #|
+    #|fn uint_wrap_sub() -> UInt {
+    #|  3U - 5U
+    #|}
+    #|
+    #|fn uint_div_high() -> UInt {
+    #|  4294967295U / 2U
+    #|}
+    #|
+    #|fn uint_rem_high() -> UInt {
+    #|  4294967295U % 10U
+    #|}
+    #|
+    #|fn uint_cmp_high() -> Int {
+    #|  if 4294967295U > 1U { 1 } else { 0 }
+    #|}
+    #|
+    #|fn uint_shr_logical() -> UInt {
+    #|  4294967295U >> 4
+    #|}
+    #|
+    #|fn uint_shl_mask() -> UInt {
+    #|  1U << 33
+    #|}
+    #|
+    #|fn uint_neg() -> UInt {
+    #|  -1U
+    #|}
+    #|
+    #|fn uint_to_string_len() -> Int {
+    #|  (4294967295U).to_string().length()
+    #|}
+    #|
+    #|fn uint_parse_max(s : String) -> UInt {
+    #|  parse_uint(s)
+    #|}
+    #|
+    #|fn uint32_alias_add(a : UInt32, b : UInt32) -> UInt32 {
+    #|  a + b
+    #|}
+    #|
+    #|fn uint64_wrap_add() -> UInt64 {
+    #|  18446744073709551615UL + 1UL
+    #|}
+    #|
+    #|fn uint64_div_high() -> UInt64 {
+    #|  18446744073709551615UL / 2UL
+    #|}
+    #|
+    #|fn uint64_rem_high() -> UInt64 {
+    #|  18446744073709551615UL % 10UL
+    #|}
+    #|
+    #|fn uint64_shr_logical() -> UInt64 {
+    #|  18446744073709551615UL >> 4
+    #|}
+    #|
+    #|fn uint64_shl_mask() -> UInt64 {
+    #|  1UL << 65
+    #|}
+    #|
+    #|fn uint64_cmp_high() -> Int {
+    #|  if 18446744073709551615UL > 1UL { 1 } else { 0 }
+    #|}
+    #|
+    #|fn uint64_to_string_len() -> Int {
+    #|  (18446744073709551615UL).to_string().length()
+    #|}
+    #|
+    #|fn uint64_parse_max(s : String) -> UInt64 {
+    #|  parse_uint64(s)
+    #|}
+    #|
+    #|fn int16_wrap_add() -> Int16 {
+    #|  32767 + 1
+    #|}
+    #|
+    #|fn int16_wrap_mul() -> Int16 {
+    #|  20000 * 2
+    #|}
+    #|
+    #|fn int16_lit_trunc() -> Int16 {
+    #|  40000
+    #|}
+    #|
+    #|fn int16_div() -> Int16 {
+    #|  -7 / 2
+    #|}
+    #|
+    #|fn int16_shr_arith() -> Int16 {
+    #|  -16 >> 2
+    #|}
+    #|
+    #|fn int16_to_string_len() -> Int {
+    #|  (-32768).to_string().length()
+    #|}
+    #|
+    #|fn uint16_wrap_add() -> UInt16 {
+    #|  65535 + 1
+    #|}
+    #|
+    #|fn uint16_wrap_sub() -> UInt16 {
+    #|  3 - 5
+    #|}
+    #|
+    #|fn uint16_lit_trunc() -> UInt16 {
+    #|  70000
+    #|}
+    #|
+    #|fn uint16_shr_logical() -> UInt16 {
+    #|  65535 >> 4
+    #|}
+    #|
+    #|fn uint16_cmp() -> Int {
+    #|  if 65535 > 1 { 1 } else { 0 }
+    #|}
+    #|
+    #|struct BigCounter {
+    #|  mut total : Int64
+    #|  mut count : UInt
+    #|}
+    #|
+    #|fn big_counter_add() -> Int64 {
+    #|  let mut c = BigCounter::{ total: 9223372036854775807L, count: 0U }
+    #|  c.total += 1L
+    #|  c.count += 4294967295U
+    #|  c.total
+    #|}
+    #|
+    #|fn big_counter_count() -> UInt {
+    #|  let mut c = BigCounter::{ total: 0L, count: 4294967295U }
+    #|  c.count += 1U
+    #|  c.count
+    #|}
+    #|
+    #|fn int32_alias(a : Int32, b : Int32) -> Int32 {
+    #|  a + b
+    #|}
   source
 }

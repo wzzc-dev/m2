@@ -196,7 +196,7 @@ test "errors: unsupported expression constructs" {
     "fn f() -> Int { let mut x = 1; x += true; x }", "operand of '+': expected Int, found Bool",
   )
   expect_failure(
-    "fn f() -> Int { let mut b = true; b += 1; b }", "augmented assignment '+=' is only supported for Int variables",
+    "fn f() -> Int { let mut b = true; b += 1; b }", "augmented assignment '+=' requires an integer variable in the subset",
   )
   expect_failure(
     "fn f() -> Int { let mut x = 1; x = true; x }", "assigned value to 'x': expected Int, found Bool",
@@ -239,11 +239,17 @@ test "errors: unsupported expression constructs" {
 
 ///|
 test "errors: unsupported operators" {
+  // `&` and `<<` are now supported for integer operands; a
+  // non-integer operand or a mixed integer pair is rejected.
   expect_failure(
-    "fn f(a : Int, b : Int) -> Int { a & b }", "unsupported binary operator '&' in the subset",
+    "fn f(a : Int, b : Bool) -> Int { a & b }", "operand of '&': expected Int, found Bool",
   )
   expect_failure(
-    "fn f(a : Int, b : Int) -> Int { a << b }", "unsupported binary operator '<<' in the subset",
+    "fn f(a : Int, b : Int64) -> Int { a & b }", "operator '&' requires both operands to have the same integer type",
+  )
+  // The shift amount must be `Int`, even for 64-bit shifts.
+  expect_failure(
+    "fn f(a : Int64, b : Int64) -> Int64 { a << b }", "shift amount of '<<': expected Int, found Int64",
   )
 }
 
@@ -482,7 +488,7 @@ test "errors: match shape, exhaustiveness and patterns" {
     "fn f(x : Int) -> Int { match x { } }", "match requires at least one case",
   )
   expect_failure(
-    "fn f(u : Unit) -> Int { match u { _ => 1 } }", "match in the subset only supports Int, Bool and enum scrutinees, found Unit",
+    "fn f(u : Unit) -> Int { match u { _ => 1 } }", "match in the subset only supports integer, Bool and enum scrutinees, found Unit",
   )
   let int_bool_pattern =
     #|fn f(x : Int) -> Int {
