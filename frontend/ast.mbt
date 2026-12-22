@@ -70,6 +70,12 @@ pub enum Ty {
   /// `ArrayView[T]`). Heap object holding the backing array plus
   /// start/length; reads pass through to the backing array.
   TyArrayView(Ty)
+  /// Writable view into a section of an `Array[T]` (core
+  /// `MutArrayView[T]`). Same heap object shape as `TyArrayView`
+  /// (`{ buf, start, length }`) but writes pass through to the
+  /// backing array; a distinct type so read-only views stay
+  /// write-free.
+  TyMutArrayView(Ty)
   /// Association container (core `moonbitlang/core` `hashmap.HashMap[K, V]`,
   /// spelled `HashMap[K, V]` in the subset). Heap object holding two
   /// parallel arrays (keys and values); keys are restricted to `Int`
@@ -316,6 +322,14 @@ priv enum SubExpr {
   /// `ArrayView[T]` into `xs[start..end]` (defaults: start 0, end the
   /// length; out-of-bounds traps via `mb_abort`)
   SArrayView(SubExpr, SubExpr?, SubExpr?)
+  /// `xs.mut_view(start~, end?)` — a writable `MutArrayView[T]` into
+  /// `xs[start..end]` (defaults: start 0, end the length;
+  /// out-of-bounds traps via `mb_abort`)
+  SMutArrayView(SubExpr, SubExpr?, SubExpr?)
+  /// `v.exact_view(start~, end?)` — a read-only `ArrayView[T]` into a
+  /// sub-range of a `MutArrayView[T]` (defaults: start 0, end the
+  /// view length; out-of-bounds traps via `mb_abort`)
+  SExactView(SubExpr, SubExpr?, SubExpr?)
   /// `s.substring(start, end?)` (core `String::substring`, UTF-16 code
   /// units; out-of-bounds traps via `mb_abort`)
   SSubstring(SubExpr, SubExpr, SubExpr?)
@@ -1511,6 +1525,7 @@ fn extract_type(
             | TyString
             | TyArray(_)
             | TyArrayView(_)
+            | TyMutArrayView(_)
             | TyVar(_)
             | TyNamed(_)
             | TyNamedArgs(_, _)
@@ -1549,6 +1564,7 @@ fn extract_type(
             | TyString
             | TyArray(_)
             | TyArrayView(_)
+            | TyMutArrayView(_)
             | TyVar(_)
             | TyNamed(_)
             | TyNamedArgs(_, _)
@@ -1559,6 +1575,44 @@ fn extract_type(
               raise error_at(
                 loc,
                 "unsupported ArrayView element type in the subset, got ArrayView[\{ty_name(other)}]",
+              )
+          }
+        }
+        "MutArrayView" => {
+          let elems = tys.to_array()
+          if elems.length() != 1 {
+            raise error_at(
+              loc,
+              "MutArrayView requires exactly one type argument in the subset, got \{elems.length()}",
+            )
+          }
+          let elem = extract_type(elems[0], type_params)
+          match elem {
+            TyInt
+            | TyInt64
+            | TyUInt
+            | TyUInt64
+            | TyInt16
+            | TyUInt16
+            | TyByte
+            | TyChar
+            | TyFloat
+            | TyDouble
+            | TyBool
+            | TyString
+            | TyArray(_)
+            | TyArrayView(_)
+            | TyMutArrayView(_)
+            | TyVar(_)
+            | TyNamed(_)
+            | TyNamedArgs(_, _)
+            | TyStruct(_)
+            | TyEnum(_)
+            | TyFn(_, _) => TyMutArrayView(elem)
+            other =>
+              raise error_at(
+                loc,
+                "unsupported MutArrayView element type in the subset, got MutArrayView[\{ty_name(other)}]",
               )
           }
         }
@@ -1691,6 +1745,7 @@ fn subst_ty(ty : Ty, names : Array[String], values : Array[Ty]) -> Ty {
     }
     TyArray(elem) => TyArray(subst_ty(elem, names, values))
     TyArrayView(elem) => TyArrayView(subst_ty(elem, names, values))
+    TyMutArrayView(elem) => TyMutArrayView(subst_ty(elem, names, values))
     TyMap(key, value) =>
       TyMap(subst_ty(key, names, values), subst_ty(value, names, values))
     TySet(elem) => TySet(subst_ty(elem, names, values))
@@ -2684,6 +2739,96 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               }
             }
             SSet(extract_expr(self), positional[0], positional[1])
+          } else if method_name.name == "mut_view" ||
+            method_name.name == "exact_view" {
+            // core: `mut_view(start~ : Int32 = 0, end? : Int32)` /
+            // `exact_view(start~ : Int32 = 0, end? : Int32)`. Accept
+            // the labelled `start~`/`end?` spelling (the only core
+            // spelling) and positional arguments in `start`, `end`
+            // order; both defaults are represented as `None`.
+            let mut start : SubExpr? = None
+            let mut end : SubExpr? = None
+            let positional : Array[SubExpr] = []
+            fn set_bound(
+              name : String,
+              value : SubExpr,
+            ) -> Unit raise FrontendError {
+              if name == "start" {
+                if start is Some(_) {
+                  raise error_at(
+                    loc,
+                    "duplicate 'start~' argument for '.\{method_name.name}' in the subset",
+                  )
+                } else {
+                  start = Some(value)
+                }
+              } else if end is Some(_) {
+                raise error_at(
+                  loc,
+                  "duplicate 'end?' argument for '.\{method_name.name}' in the subset",
+                )
+              } else {
+                end = Some(value)
+              }
+            }
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => positional.push(extract_expr(arg.value))
+                Labelled(label, ..) =>
+                  match label.name {
+                    "start" | "end" =>
+                      set_bound(label.name, extract_expr(arg.value))
+                    _ =>
+                      raise error_at(
+                        loc,
+                        "'.{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}~'",
+                      )
+                  }
+                LabelledOption(label~, ..) =>
+                  match label.name {
+                    "start" | "end" =>
+                      set_bound(label.name, extract_expr(arg.value))
+                    _ =>
+                      raise error_at(
+                        loc,
+                        "'.{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}?'",
+                      )
+                  }
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            if positional.length() > 2 {
+              raise error_at(
+                loc, "'.{method_name.name}' takes at most two arguments in the subset",
+              )
+            }
+            match positional.length() {
+              1 =>
+                if start is Some(_) {
+                  raise error_at(
+                    loc, "'.{method_name.name}' takes both labelled 'start~' and positional arguments in the subset",
+                  )
+                } else {
+                  start = Some(positional[0])
+                }
+              2 =>
+                if start is Some(_) || end is Some(_) {
+                  raise error_at(
+                    loc, "'.{method_name.name}' takes both labelled 'start~'/'end?' and positional arguments in the subset",
+                  )
+                } else {
+                  start = Some(positional[0])
+                  end = Some(positional[1])
+                }
+              _ => ()
+            }
+            match method_name.name {
+              "mut_view" => SMutArrayView(extract_expr(self), start, end)
+              _ => SExactView(extract_expr(self), start, end)
+            }
           } else if method_name.name == "slice" {
             if args.length() != 1 && args.length() != 2 {
               raise error_at(

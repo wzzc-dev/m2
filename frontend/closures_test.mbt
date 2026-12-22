@@ -10,9 +10,9 @@ test "closure literals allocate an environment object and indirect-call" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define ptr @make_adder(i32 %base)")
-  // Headed kind-3 environment: layout 1 (first closure signature; 0 is the built-in ArrayView),
+  // Headed kind-3 environment: layout 2 (first closure signature; 0 is ArrayView, 1 is MutArrayView),
   // 16 bytes ({ ptr, i32 }), reference counted.
-  assert_has(ir, "call ptr @mb_closure_make_raw(i32 1, i32 16)")
+  assert_has(ir, "call ptr @mb_closure_make_raw(i32 2, i32 16)")
   assert_has(ir, "store ptr @make_adder__closure_")
   assert_has(ir, "store i32 %base, ptr")
   assert_has(ir, "define i32 @make_adder__closure_")
@@ -22,10 +22,10 @@ test "closure literals allocate an environment object and indirect-call" {
   assert_has(ir, "getelementptr { ptr, i32 }")
   assert_has(ir, "define void @mb_drop_closure_env(ptr")
   assert_has(
-    ir, "call void @mb_register_layout(i32 1, i32 0, ptr @mb_layout_closure_1)",
+    ir, "call void @mb_register_layout(i32 2, i32 0, ptr @mb_layout_closure_2)",
   )
   assert_has(
-    ir, "call void @mb_register_layout_drop(i32 1, ptr @mb_drop_closure_env)",
+    ir, "call void @mb_register_layout_drop(i32 2, ptr @mb_drop_closure_env)",
   )
 }
 
@@ -45,8 +45,8 @@ test "higher-order function takes and applies a function value" {
   assert_has(ir, "call void @mb_incref(ptr %f)")
   assert_has(ir, "call i32 %3(ptr %f, i32 %x)")
   assert_has(ir, "call void @mb_drop_closure_env(ptr %f)")
-  assert_has(ir, "call ptr @mb_closure_make_raw(i32 1, i32 8)")
-  assert_has(ir, "call ptr @mb_closure_make_raw(i32 2, i32 16)")
+  assert_has(ir, "call ptr @mb_closure_make_raw(i32 2, i32 8)")
+  assert_has(ir, "call ptr @mb_closure_make_raw(i32 3, i32 16)")
   assert_has(ir, "call i32 @apply_twice(ptr")
 }
 
@@ -120,14 +120,14 @@ test "closure environments with counted captures are reference counted" {
   // The environment's counted capture (the String) is incref'd on
   // store, and the shared helper drops it when the environment's
   // last reference goes away.
-  assert_has(ir, "call ptr @mb_closure_make_raw(i32 1, i32 16)")
+  assert_has(ir, "call ptr @mb_closure_make_raw(i32 2, i32 16)")
   assert_has(ir, "call void @mb_incref(ptr %name)")
   assert_has(ir, "call void @mb_drop_closure_env(ptr")
   assert_has(
-    ir, "call void @mb_register_layout(i32 1, i32 1, ptr @mb_layout_closure_1)",
+    ir, "call void @mb_register_layout(i32 2, i32 1, ptr @mb_layout_closure_2)",
   )
   assert_has(
-    ir, "call void @mb_register_layout_drop(i32 1, ptr @mb_drop_closure_env)",
+    ir, "call void @mb_register_layout_drop(i32 2, ptr @mb_drop_closure_env)",
   )
   let riscv = riscv_of(source)
   assert_has(riscv, "call mb_drop_closure_env")
@@ -147,7 +147,7 @@ test "discarded closures drop through the environment helper" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "call void @mb_drop_closure_env(ptr")
-  assert_has(ir, "call ptr @mb_closure_make_raw(i32 1, i32 16)")
+  assert_has(ir, "call ptr @mb_closure_make_raw(i32 2, i32 16)")
 }
 
 ///|

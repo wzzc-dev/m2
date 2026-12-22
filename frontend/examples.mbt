@@ -1375,6 +1375,79 @@ pub fn acceptance_source() -> String {
     #|  }
     #|}
     #|
+    #|fn mut_array_view_set() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  v.set(0, 20)
+    #|  xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn mut_array_view_index() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  v[2] = 40
+    #|  xs[3] * 10 + xs[0]
+    #|}
+    #|
+    #|fn mut_array_view_boundaries() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=3)
+    #|  v[0] = 10
+    #|  v[1] = 30
+    #|  xs[1] * 100 + xs[2] * 10 + xs[3]
+    #|}
+    #|
+    #|fn mut_array_view_read_back() -> Int {
+    #|  let mut xs = [10, 20, 30, 40, 50]
+    #|  let mut v = xs.mut_view(start=2, end=5)
+    #|  v.set(1, 99)
+    #|  v[1] * 10 + v[2]
+    #|}
+    #|
+    #|fn mut_array_view_of_view() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=5)
+    #|  let mut w = v.mut_view(start=1, end=3)
+    #|  w.set(0, 99)
+    #|  xs[2] * 10 + xs[4]
+    #|}
+    #|
+    #|fn mut_array_view_exact_view() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=5)
+    #|  let r = v.exact_view(start=1, end=3)
+    #|  r[1] * 10 + r.length()
+    #|}
+    #|
+    #|fn mut_array_view_length() -> Int {
+    #|  let xs = [1, 2, 3, 4, 5]
+    #|  xs.mut_view(start=1, end=4).length()
+    #|}
+    #|
+    #|fn mut_array_view_get() -> Int {
+    #|  let mut xs = [1, 2, 3, 4]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  match v.get(2) {
+    #|    Some(x) => x
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn mut_array_view_get_none() -> Int {
+    #|  let mut xs = [1, 2, 3, 4]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  match v.get(3) {
+    #|    Some(x) => x
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn mut_array_view_contains() -> Int {
+    #|  let mut xs = [1, 2, 3, 4]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  if v.contains(3) { 1 } else { 0 }
+    #|}
+    #|
     #|fn string_contains_sub() -> Int {
     #|  if "hello world".contains("world") { 1 } else { 0 }
     #|}
