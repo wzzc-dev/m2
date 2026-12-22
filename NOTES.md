@@ -225,3 +225,23 @@ fork HEAD `3795d9d Fix MoonBit RC1 warnings`，与 upstream master 一致，无�
 ### 剩余限制
 
 - 树形引用计数：纯引用环泄漏，循环回收（trial deletion）未实现（见 `object-model-design.md` 2.2 TODO）；闭包 `return` 提前退出时捕获 decref 跳过（泄漏一个计数，无 UB）；`mb_alloc_raw` 裸内存（闭包环境/handler 帧）仍泄漏；函数类型元素、切片、`String` 迭代/索引/比较继续拒绝。
+
+## 阶段 9 frontend 扩展：带值 break 与 nobreak（wzzc-dev/frontend）
+
+### 查证
+
+- parser 0.4.10：`Break(arg~ : Expr?, label~ : Label?, loc~)`——值与 label 是两个独立字段，`break label~ v` / `break v` / `break label~` 三种写法均可解析（grammar `POST_LABEL option(expr)`）。
+- core 语义（官方编译器 probe 实测）：普通块结果统一块末值与全部 `break label~` 值（不统一报 4014，无值 break 计 `Unit`）；循环带值 `break` 必须有 `nobreak`（否则 4110/4108），`nobreak` 值与 `break` 值统一；`Never` 落体/`nobreak` 允许，类型由 break 侧决定；`Unit` 目标接受无值 break 与 `break ()`。
+
+### 实现
+
+- `ast.mbt`：`SBreak(SubExpr?, String?)` 提取 `arg`；四种循环提取 `nobreak`（`while_else`/`for_else`/`else_block`）并去掉旧的 `else` 拒绝。
+- `typecheck.mbt`：`collect_break_types` 遍历已检查的 `TypedExpr` 收集目标全部 break 值类型（跳过同名遮蔽与闭包/handle 边界）；`unify_break_types` 与块末/`nobreak` 值统一（无 `nobreak` 时非 `Unit` break 拒绝）。`C` 风格 `for` 额外收集 step 内的 break。
+- `lower.mbt`：`LoopTarget.break_vals` 共享数组记录每个 break 前驱的（块, 值）；`TEBreak` 先求值再 `unwind_scopes`/`unwind_handles`；带 `nobreak` 的循环 cond-false 边改入 `*_nobreak` 块，`join_break_merge` 在 merge 建 PHI；`for x in` 数组的可迭代对象在 merge 的 PHI 合并后释放一次（break 前驱不漏）。
+
+### 测试与端到端结果
+
+- `moon test --target native`（workspace）：703/703（基线 688，新增 `valued_break_test.mbt` 15 个用例，更新 `control2_negative_test.mbt` / `labelled_block_test.mbt` 两处陈旧负例）。
+- `frontend/verify_cross.sh`：riscv64 与 aarch64 两架构输出均与 `c/expected.txt` 的 645 行手工计算一致（原 627 行不回退；新增 18 行：普通块多 break 点、块末值混合、String/Array 堆值、while/for/范围/数组 `nobreak`、String 循环值，末尾 `mb_live_count()=0`）。
+- `moon fmt --check` 干净；`moon check --target native` 0 errors。
+- 未改 MoonLLVM/MoonMIR/either 代码；未 commit/push。
