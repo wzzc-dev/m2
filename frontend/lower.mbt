@@ -2031,6 +2031,26 @@ fn Lowerer::lower_expr(
       )
       Some(self.normalize_int16(value, ResByte))
     }
+    TELNot(argument) => {
+      // `x.lnot()`: bitwise NOT within the operand's width. `xor`
+      // with the all-ones constant of the container width, then
+      // restore the narrow-integer invariant (Int16 sign-extension,
+      // UInt16/Byte masking) — exactly like `x ^ -1` in the same
+      // width, which `lower_integer_binop` already normalizes.
+      let value = self.lower_as_value(
+        argument, env, mut_env, loops, "'.lnot()' argument",
+      )
+      let all_ones = match argument.ty {
+        ResInt64 | ResUInt64 => (self.ctx.getConstInt64(-1) : &@IR.Value)
+        _ => (self.ctx.getConstInt32(-1) : &@IR.Value)
+      }
+      Some(
+        self.normalize_int16(
+          self.builder.createXor(value, all_ones),
+          argument.ty,
+        ),
+      )
+    }
     TECharToInt(argument) =>
       // `c.to_int()` (core `Char::to_int`): identity on the code
       // point container.
@@ -2601,6 +2621,73 @@ fn Lowerer::lower_expr(
         let result = self.call_runtime_ptr("mb_string_concat", [
           lhs_value, rhs_value,
         ])
+        self.drop_value(lhs.ty, lhs_value)
+        self.drop_value(rhs.ty, rhs_value)
+        Some(result)
+      } else if res_eq(lhs.ty, ResString) {
+        // `String` comparisons: `==`/`!=` are code-unit equality;
+        // the ordered operators use core's shortlex order on UTF-16
+        // code units (shorter string first, then first differing
+        // code unit), computed by `mb_string_compare` and tested
+        // with an `icmp` against 0. Operands are fresh owned
+        // references, so they are released after the call.
+        let lhs_value = self.lower_as_value(
+          lhs,
+          env,
+          mut_env,
+          loops,
+          "left operand of '\{op}'",
+        )
+        let rhs_value = self.lower_as_value(
+          rhs,
+          env,
+          mut_env,
+          loops,
+          "right operand of '\{op}'",
+        )
+        let cmp = self.call_runtime("mb_string_compare", [lhs_value, rhs_value])
+        // `mb_string_compare` returns an i32 whose sign carries the
+        // result; sign-extend it before the `icmp` so a backend that
+        // widens i32 operands without preserving sign (the aarch64
+        // backend materializes `icmp` on raw 64-bit registers) still
+        // sees -1 as negative.
+        let cmp = self.sign_extend_i32(cmp)
+        let result = match op {
+          "==" =>
+            self.builder.createICmpEQ(
+              cmp,
+              (self.ctx.getConstInt64(0) : &@IR.Value),
+            )
+          "!=" =>
+            self.builder.createICmpNE(
+              cmp,
+              (self.ctx.getConstInt64(0) : &@IR.Value),
+            )
+          "<" =>
+            self.builder.createICmpSLT(
+              cmp,
+              (self.ctx.getConstInt64(0) : &@IR.Value),
+            )
+          "<=" =>
+            self.builder.createICmpSLE(
+              cmp,
+              (self.ctx.getConstInt64(0) : &@IR.Value),
+            )
+          ">" =>
+            self.builder.createICmpSGT(
+              cmp,
+              (self.ctx.getConstInt64(0) : &@IR.Value),
+            )
+          ">=" =>
+            self.builder.createICmpSGE(
+              cmp,
+              (self.ctx.getConstInt64(0) : &@IR.Value),
+            )
+          _ =>
+            raise FrontendError(
+              "internal lowering error: unsupported String operator '\{op}'",
+            )
+        }
         self.drop_value(lhs.ty, lhs_value)
         self.drop_value(rhs.ty, rhs_value)
         Some(result)
@@ -5866,6 +5953,7 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     ("mb_ref_array_make_raw", ptr_as_type, [i32_as_type]),
     ("mb_string_make_raw", ptr_as_type, [i32_as_type]),
     ("mb_string_concat", ptr_as_type, [ptr_as_type, ptr_as_type]),
+    ("mb_string_compare", i32_as_type, [ptr_as_type, ptr_as_type]),
     ("mb_bytes_make_raw", ptr_as_type, [i32_as_type]),
     ("mb_bytes_concat", ptr_as_type, [ptr_as_type, ptr_as_type]),
     ("mb_alloc_raw", ptr_as_type, [i32_as_type]),

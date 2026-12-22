@@ -120,3 +120,68 @@ test "comparisons feed logical operators" {
   assert_not_has(ir, "and i1")
   assert_has(ir, "ret i1 %")
 }
+
+///|
+test ".lnot() lowers to xor with the all-ones constant of the operand width" {
+  let source =
+    #|fn int_lnot(x : Int) -> Int {
+    #|  x.lnot()
+    #|}
+    #|fn int64_lnot(x : Int64) -> Int64 {
+    #|  x.lnot()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @int_lnot(i32 %x)")
+  assert_has(ir, "xor i32 %x, -1")
+  assert_has(ir, "define i64 @int64_lnot(i64 %x)")
+  assert_has(ir, "xor i64 %x, -1")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "bitwise ops lower to and/or/xor/shl with shift masking" {
+  let source =
+    #|fn bitwise(a : Int, b : Int) -> Int {
+    #|  (a & b) | (a ^ b)
+    #|}
+    #|fn shift_masked(a : Int, b : Int) -> Int {
+    #|  (a << b) + (a >> b)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "and i32 %a, %b")
+  assert_has(ir, "xor i32 %a, %b")
+  assert_has(ir, "or i32 %")
+  // Shift amounts are masked with `& 31` before the shift.
+  assert_has(ir, "and i32 %b, 31")
+  assert_has(ir, "shl i32 %a, %")
+  assert_has(ir, "ashr i32 %a, %")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "comparison chains nest as Bool compared with Int and are rejected" {
+  // The parser is left-associative for INFIX1, so `1 < 2 < 3` parses
+  // as `(1 < 2) < 3` (Bool vs Int) and typecheck rejects it; the
+  // subset has no chain desugaring.
+  expect_failure(
+    "fn f() -> Bool { 1 < 2 < 3 }", "operand of '<': expected Int, found Bool",
+  )
+  expect_failure(
+    "fn f() -> Bool { \"a\" < \"b\" < \"c\" }", "operand of '<': expected Int, found Bool",
+  )
+}
+
+///|
+test ".lnot() rejects non-integer operands and arguments" {
+  expect_failure(
+    "fn f(a : Bool) -> Bool { a.lnot() }", "'.lnot()' only supports integer arguments in the subset, found Bool",
+  )
+  expect_failure(
+    "fn f() -> Int { (1).lnot(2) }", "'.lnot()' takes no arguments in the subset",
+  )
+  // There is no `~` prefix token in parser 0.4.10: `~x` is a parse
+  // error, not a frontend type error.
+  let _ = failure_of("fn f(x : Int) -> Int { ~x }")
+}

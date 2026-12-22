@@ -156,6 +156,9 @@ priv enum TeKind {
   TEBytesLit(Array[Int32])
   /// `Byte(x)` / `x.to_byte()` — `Int`/`Byte` -> `Byte`.
   TEByteConv(TypedExpr)
+  /// `x.lnot()` — bitwise NOT within the operand's width; result
+  /// has the operand's integer type.
+  TELNot(TypedExpr)
   /// `x.to_char()` — `Int`/`UInt`/`Byte` code point -> `Char?`
   /// (`Some` when the value is a valid Unicode scalar).
   TECharFromInt(TypedExpr)
@@ -2891,6 +2894,10 @@ fn check_expr_mut(
           match lhs_typed.ty {
             ResBool =>
               expect_strict(rhs_typed.ty, TyBool, "right operand of '\{op}'")
+            ResString =>
+              // `String` equality is code-unit equality (core `Eq`
+              // for `String`); both operands must be `String`.
+              expect_strict(rhs_typed.ty, TyString, "right operand of '\{op}'")
             ResFloat | ResDouble =>
               require_same_float(lhs_typed.ty, rhs_typed.ty, op)
             ResChar =>
@@ -2928,6 +2935,10 @@ fn check_expr_mut(
           )
           if is_float_ty(lhs_typed.ty) {
             require_same_float(lhs_typed.ty, rhs_typed.ty, op)
+          } else if res_eq(lhs_typed.ty, ResString) {
+            // `String` ordering is core's shortlex order on UTF-16
+            // code units (see `mb_string_compare`).
+            expect_strict(rhs_typed.ty, TyString, "right operand of '\{op}'")
           } else if res_eq(lhs_typed.ty, ResChar) {
             // Ordered `Char` comparison by code point.
             expect_strict(rhs_typed.ty, TyChar, "right operand of '\{op}'")
@@ -3321,6 +3332,22 @@ fn check_expr_mut(
             "'Byte(...)' / '.to_byte()' only supports Int or Byte arguments in the subset, found \{res_name(typed.ty)}",
           )
       }
+    }
+    SLNot(argument) => {
+      // `x.lnot()` (core's bitwise NOT, e.g. `Int32::lnot`,
+      // `Int16::lnot`): flips every bit within the operand's width
+      // and keeps the operand's integer type. parser 0.4.10 has no
+      // `~` prefix token, so this method is the only spelling.
+      let typed = check_expr_mut(
+        argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      if !is_integer_ty(typed.ty) {
+        raise FrontendError(
+          "'.lnot()' only supports integer arguments in the subset, found \{res_name(typed.ty)}",
+        )
+      }
+      mk(TELNot(typed), typed.ty)
     }
     SCharFromInt(argument) => {
       // `x.to_char()` (core `Int32::to_char` / `UInt16::to_char` /
@@ -5844,6 +5871,7 @@ fn collect_free_vars(
     }
     SToString(target) => collect_free_vars(target, bound, out)
     SByteConv(target) => collect_free_vars(target, bound, out)
+    SLNot(target) => collect_free_vars(target, bound, out)
     SCharFromInt(target) => collect_free_vars(target, bound, out)
     SCharToInt(target) => collect_free_vars(target, bound, out)
     SCharToUInt(target) => collect_free_vars(target, bound, out)
@@ -7263,6 +7291,7 @@ fn collect_tuple_types(
           }
         }
         TEByteConv(argument) => walk(argument)
+        TELNot(argument) => walk(argument)
         TECharFromInt(argument) => walk(argument)
         TECharToInt(argument) => walk(argument)
         TECharToUInt(argument) => walk(argument)

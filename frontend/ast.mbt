@@ -238,6 +238,10 @@ priv enum SubExpr {
   /// `Int32::to_byte`: low 8 bits). Argument must be `Int` or
   /// `Byte`; result `Byte`.
   SByteConv(SubExpr)
+  /// `x.lnot()` (core's bitwise NOT on every integer type): flips
+  /// all bits within the operand's width. parser 0.4.10 has no `~`
+  /// prefix token, so `.lnot()` is the only spelling.
+  SLNot(SubExpr)
   /// `x.to_char()` (core `Int32::to_char` / `UInt16::to_char` /
   /// `Byte::to_char`): `Int`/`UInt`/`Byte` code point -> `Char?`
   /// (`Some` when the value is a valid Unicode scalar).
@@ -2681,6 +2685,11 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               )
             }
             SByteConv(extract_expr(self))
+          } else if method_name.name == "lnot" {
+            if args.length() != 0 {
+              raise error_at(loc, "'.lnot()' takes no arguments in the subset")
+            }
+            SLNot(extract_expr(self))
           } else if method_name.name == "to_char" {
             if args.length() != 0 {
               raise error_at(

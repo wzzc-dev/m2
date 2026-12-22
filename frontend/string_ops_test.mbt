@@ -136,3 +136,44 @@ test "new string operations reject bad receivers, arguments and shapes" {
     #|}
   expect_failure(bad_case_arg, "'.to_upper' takes no arguments")
 }
+
+///|
+test "String comparisons lower through mb_string_compare" {
+  let source =
+    #|fn cmp_all(a : String, b : String) -> Int {
+    #|  let eq = a == b
+    #|  let ne = a != b
+    #|  let lt = a < b
+    #|  let le = a <= b
+    #|  let gt = a > b
+    #|  let ge = a >= b
+    #|  if eq && ne && lt && le && gt && ge { 1 } else { 0 }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call i32 @mb_string_compare(ptr")
+  // The i32 result is sign-extended before the icmp so the aarch64
+  // backend (which widens i32 operands to 64-bit registers without
+  // preserving sign) still sees -1 as negative.
+  assert_has(ir, "sext i32 %")
+  assert_has(ir, "icmp eq i64")
+  assert_has(ir, "icmp ne i64")
+  assert_has(ir, "icmp slt i64")
+  assert_has(ir, "icmp sle i64")
+  assert_has(ir, "icmp sgt i64")
+  assert_has(ir, "icmp sge i64")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "String comparisons reject non-String operands" {
+  expect_failure(
+    "fn f(a : String, b : Int) -> Bool { a < b }", "right operand of '<': expected String, found Int",
+  )
+  expect_failure(
+    "fn f(a : Int, b : String) -> Bool { a < b }", "operand of '<': expected Int, found String",
+  )
+  expect_failure(
+    "fn f(a : String, b : Int) -> Bool { a == b }", "right operand of '==': expected String, found Int",
+  )
+}

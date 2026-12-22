@@ -2552,5 +2552,95 @@ pub fn acceptance_source() -> String {
     #|  let (x, y) = t.1
     #|  t.0.0 + t.0.1 * 10 + x * 100 + y * 1000
     #|}
+    #|
+    #|fn int_lnot() -> Int {
+    #|  (42).lnot()
+    #|}
+    #|
+    #|fn int_lnot_var(x : Int) -> Int {
+    #|  x.lnot()
+    #|}
+    #|
+    #|fn uint_lnot() -> UInt {
+    #|  (42U).lnot()
+    #|}
+    #|
+    #|fn int64_lnot() -> Int64 {
+    #|  (42L).lnot()
+    #|}
+    #|
+    #|fn uint64_lnot() -> UInt64 {
+    #|  (42UL).lnot()
+    #|}
+    #|
+    #|fn int16_lnot() -> Int16 {
+    #|  (42).lnot()
+    #|}
+    #|
+    #|fn uint16_lnot() -> UInt16 {
+    #|  (42).lnot()
+    #|}
+    #|
+    #|fn byte_lnot() -> Byte {
+    #|  b'\x2A'.lnot()
+    #|}
+    #|
+    #|fn int_shl_mask() -> Int {
+    #|  1 << 33
+    #|}
+    #|
+    #|fn int_shr_arith() -> Int {
+    #|  -256 >> 4
+    #|}
+    #|
+    #|fn uint_shr_mask() -> UInt {
+    #|  4294967295U >> 32
+    #|}
+    #|
+    #|fn int_bitwise() -> Int {
+    #|  (12 & 10) | (5 ^ 3)
+    #|}
+    #|
+    #|fn string_cmp_shortlex() -> Int {
+    #|  if "ab" < "abc" && "abc" > "ab" && "z" < "aa" && "a" < "z" { 1 } else { 0 }
+    #|}
+    #|
+    #|fn string_cmp_prefix() -> Int {
+    #|  if "abc" <= "abc" && "abc" >= "abc" && "abc" < "abd" && "abd" > "abc" { 1 } else { 0 }
+    #|}
+    #|
+    #|fn string_cmp_empty() -> Int {
+    #|  if "" < "a" && "" <= "" && "" == "" && "" != "a" { 1 } else { 0 }
+    #|}
+    #|
+    #|fn string_cmp_unicode() -> Int {
+    #|  if "\u{D83D}\u{DE00}" < "\u{D83D}\u{DE01}" { 1 } else { 0 }
+    #|}
+    #|
+    #|fn string_cmp_params(a : String, b : String) -> Int {
+    #|  if a < b {
+    #|    1
+    #|  } else if a > b {
+    #|    -1
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|
+    #|fn string_concat_empty() -> Int {
+    #|  ("a" + "" + "b" + "").length()
+    #|}
+    #|
+    #|fn string_concat_params(a : String, b : String) -> Int {
+    #|  (a + b).length()
+    #|}
+    #|
+    #|fn string_eq_unicode() -> Int {
+    #|  if "\u{4E2D}" == "\u{4E2D}" && "\u{4E2D}" != "\u{4E28}" { 1 } else { 0 }
+    #|}
+    #|
+    #|fn chain_nested() -> Int {
+    #|  if 1 < 2 && 2 < 3 && 3 < 4 { 1 } else { 0 }
+    #|}
   source
 }

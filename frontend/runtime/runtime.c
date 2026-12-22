@@ -242,6 +242,8 @@ extern void **mb_ref_array_make_raw(int32_t len)
 extern uint16_t *mb_string_make_raw(int32_t len) __asm__("_mb_string_make_raw");
 extern uint16_t *mb_string_concat(const uint16_t *a, const uint16_t *b)
     __asm__("_mb_string_concat");
+extern int32_t mb_string_compare(const uint16_t *a, const uint16_t *b)
+    __asm__("_mb_string_compare");
 extern uint8_t *mb_bytes_make_raw(int32_t len) __asm__("_mb_bytes_make_raw");
 extern uint8_t *mb_bytes_concat(const uint8_t *a, const uint8_t *b)
     __asm__("_mb_bytes_concat");
@@ -475,6 +477,26 @@ uint16_t *mb_string_concat(const uint16_t *a, const uint16_t *b) {
   memcpy(payload, a, (size_t)len_a * sizeof(uint16_t));
   memcpy(payload + len_a, b, (size_t)len_b * sizeof(uint16_t));
   return payload;
+}
+
+/* `int32_t mb_string_compare(void *a, void *b)` -> -1/0/1 by core's
+ * `Compare` for `String` (builtin/string.mbt): shortlex order on
+ * UTF-16 code units — the shorter string is smaller first, then
+ * the first differing code unit decides. (Not `lexical_compare`,
+ * which compares code units up to the shorter length and only
+ * then falls back to length.) */
+int32_t mb_string_compare(const uint16_t *a, const uint16_t *b) {
+  int32_t len_a = mb_length(a);
+  int32_t len_b = mb_length(b);
+  if (len_a != len_b) {
+    return len_a < len_b ? -1 : 1;
+  }
+  for (int32_t i = 0; i < len_a; i++) {
+    if (a[i] != b[i]) {
+      return a[i] < b[i] ? -1 : 1;
+    }
+  }
+  return 0;
 }
 
 /* `uint8_t *mb_bytes_make_raw(int32_t len)` -> uint8_t[len] payload

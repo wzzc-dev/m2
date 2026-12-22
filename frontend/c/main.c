@@ -335,6 +335,29 @@ extern int byte_array_push(void) __asm__("_byte_array_push");
 extern int byte_array_push_sum(void) __asm__("_byte_array_push_sum");
 extern int byte_array_append(void) __asm__("_byte_array_append");
 extern int byte_match(void) __asm__("_byte_match");
+extern int int_lnot(void) __asm__("_int_lnot");
+extern int int_lnot_var(int) __asm__("_int_lnot_var");
+extern uint32_t uint_lnot(void) __asm__("_uint_lnot");
+extern int64_t int64_lnot(void) __asm__("_int64_lnot");
+extern uint64_t uint64_lnot(void) __asm__("_uint64_lnot");
+extern int int16_lnot(void) __asm__("_int16_lnot");
+extern int uint16_lnot(void) __asm__("_uint16_lnot");
+extern int byte_lnot(void) __asm__("_byte_lnot");
+extern int int_shl_mask(void) __asm__("_int_shl_mask");
+extern int int_shr_arith(void) __asm__("_int_shr_arith");
+extern uint32_t uint_shr_mask(void) __asm__("_uint_shr_mask");
+extern int int_bitwise(void) __asm__("_int_bitwise");
+extern int string_cmp_shortlex(void) __asm__("_string_cmp_shortlex");
+extern int string_cmp_prefix(void) __asm__("_string_cmp_prefix");
+extern int string_cmp_empty(void) __asm__("_string_cmp_empty");
+extern int string_cmp_unicode(void) __asm__("_string_cmp_unicode");
+extern int string_cmp_params(uint16_t *, uint16_t *)
+    __asm__("_string_cmp_params");
+extern int string_concat_empty(void) __asm__("_string_concat_empty");
+extern int string_concat_params(uint16_t *, uint16_t *)
+    __asm__("_string_concat_params");
+extern int string_eq_unicode(void) __asm__("_string_eq_unicode");
+extern int chain_nested(void) __asm__("_chain_nested");
 extern int bytes_lit_length(void) __asm__("_bytes_lit_length");
 extern int bytes_lit_index(void) __asm__("_bytes_lit_index");
 extern int bytes_make_length(void) __asm__("_bytes_make_length");
@@ -761,6 +784,27 @@ extern int byte_array_push(void);
 extern int byte_array_push_sum(void);
 extern int byte_array_append(void);
 extern int byte_match(void);
+extern int int_lnot(void);
+extern int int_lnot_var(int);
+extern uint32_t uint_lnot(void);
+extern int64_t int64_lnot(void);
+extern uint64_t uint64_lnot(void);
+extern int int16_lnot(void);
+extern int uint16_lnot(void);
+extern int byte_lnot(void);
+extern int int_shl_mask(void);
+extern int int_shr_arith(void);
+extern uint32_t uint_shr_mask(void);
+extern int int_bitwise(void);
+extern int string_cmp_shortlex(void);
+extern int string_cmp_prefix(void);
+extern int string_cmp_empty(void);
+extern int string_cmp_unicode(void);
+extern int string_cmp_params(uint16_t *, uint16_t *);
+extern int string_concat_empty(void);
+extern int string_concat_params(uint16_t *, uint16_t *);
+extern int string_eq_unicode(void);
+extern int chain_nested(void);
 extern int bytes_lit_length(void);
 extern int bytes_lit_index(void);
 extern int bytes_make_length(void);
@@ -1577,6 +1621,81 @@ int main(void) {
   printf("tuple_in_struct()=%d\n", tuple_in_struct());
   printf("tuple_in_enum()=%d\n", tuple_in_enum());
   printf("tuple_of_tuples()=%d\n", tuple_of_tuples());
+
+  // Bitwise NOT via `.lnot()` (parser 0.4.10 has no `~` prefix):
+  // full-width flip, then narrow-width truncation.
+  printf("int_lnot()=%d\n", int_lnot());
+  printf("int_lnot_var(0)=%d\n", int_lnot_var(0));
+  printf("uint_lnot()=%u\n", uint_lnot());
+  printf("int64_lnot()=%lld\n", (long long)int64_lnot());
+  printf("uint64_lnot()=%llu\n", (unsigned long long)uint64_lnot());
+  printf("int16_lnot()=%d\n", int16_lnot());
+  printf("uint16_lnot()=%d\n", uint16_lnot());
+  printf("byte_lnot()=%d\n", byte_lnot());
+  // Shift masking and signed/unsigned right shifts.
+  printf("int_shl_mask()=%d\n", int_shl_mask());
+  printf("int_shr_arith()=%d\n", int_shr_arith());
+  printf("uint_shr_mask()=%u\n", uint_shr_mask());
+  printf("int_bitwise()=%d\n", int_bitwise());
+  // String comparisons: core shortlex order on UTF-16 code units.
+  printf("string_cmp_shortlex()=%d\n", string_cmp_shortlex());
+  printf("string_cmp_prefix()=%d\n", string_cmp_prefix());
+  printf("string_cmp_empty()=%d\n", string_cmp_empty());
+  printf("string_cmp_unicode()=%d\n", string_cmp_unicode());
+  printf("string_concat_empty()=%d\n", string_concat_empty());
+  printf("string_eq_unicode()=%d\n", string_eq_unicode());
+  printf("chain_nested()=%d\n", chain_nested());
+  {
+    // Hand-built String objects (payload follows the 8-byte header);
+    // each frontend call drops its parameters, so grant one
+    // reference per call plus one C-owned reference.
+    struct mb_object {
+      int32_t rc;
+      uint32_t len;
+    };
+    uint16_t aa[3] = {'a', 'a', 0};
+    uint16_t ab[3] = {'a', 'b', 0};
+    uint16_t aaa[4] = {'a', 'a', 'a', 0};
+    uint16_t b[2] = {'b', 0};
+    struct mb_object *o1 = (struct mb_object *)malloc(sizeof(*o1) +
+                                                       sizeof(aa));
+    struct mb_object *o2 = (struct mb_object *)malloc(sizeof(*o2) +
+                                                       sizeof(ab));
+    struct mb_object *o3 = (struct mb_object *)malloc(sizeof(*o3) +
+                                                       sizeof(aaa));
+    struct mb_object *o4 = (struct mb_object *)malloc(sizeof(*o4) +
+                                                       sizeof(b));
+    // o1 is passed to four calls (three comparisons + one concat),
+    // o2 to two, o3/o4 to one each; grant one reference per call
+    // plus one C-owned reference (each frontend call drops its
+    // parameters once, as in the string_length block above).
+    o1->rc = (5 << 5) | 1;
+    o1->len = 2;
+    memcpy(o1 + 1, aa, sizeof(aa));
+    o2->rc = (3 << 5) | 1;
+    o2->len = 2;
+    memcpy(o2 + 1, ab, sizeof(ab));
+    o3->rc = (2 << 5) | 1;
+    o3->len = 3;
+    memcpy(o3 + 1, aaa, sizeof(aaa));
+    o4->rc = (2 << 5) | 1;
+    o4->len = 1;
+    memcpy(o4 + 1, b, sizeof(b));
+    // Shortlex: "aa" < "ab" (same length, second unit decides);
+    // "aa" < "aaa" (shorter first); "aa" > "b" (shorter first).
+    printf("string_cmp_params(aa,ab)=%d\n",
+           string_cmp_params((uint16_t *)(o1 + 1), (uint16_t *)(o2 + 1)));
+    printf("string_cmp_params(aa,aaa)=%d\n",
+           string_cmp_params((uint16_t *)(o1 + 1), (uint16_t *)(o3 + 1)));
+    printf("string_cmp_params(aa,b)=%d\n",
+           string_cmp_params((uint16_t *)(o1 + 1), (uint16_t *)(o4 + 1)));
+    printf("string_concat_params(aa,ab)=%d\n",
+           string_concat_params((uint16_t *)(o1 + 1), (uint16_t *)(o2 + 1)));
+    free(o1);
+    free(o2);
+    free(o3);
+    free(o4);
+  }
 
   // Reclaim any cycle whose last external reference was dropped
   // after the final allocation-triggered collection.
