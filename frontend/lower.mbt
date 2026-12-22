@@ -10623,6 +10623,11 @@ priv enum IterSource {
   /// caller keeps alive, so no owner reference is taken).
   IterPair(&@IR.Value, &@IR.Value, &@IR.Value, &@IR.Value)
   IterRange(&@IR.Value, &@IR.Value, Bool, Bool)
+  /// Owned String reference (from `TEIter` on a String): released
+  /// by the drain. `len_value` is the UTF-16 code-unit length cached
+  /// at setup; `idx_slot` walks code units, advancing by 2 when a
+  /// surrogate pair is merged into one `Char`.
+  IterString(&@IR.Value, &@IR.Value, &@IR.Value)
 }
 
 ///|
@@ -10660,7 +10665,15 @@ fn Lowerer::setup_iter_source(
         (self.ctx.getConstInt32(0) : &@IR.Value),
         idx_slot,
       )
-      (IterArray(array_ptr, len_value, idx_slot), elem_ty)
+      // `String::iter` (core `builtin/string.mbt`): the element is a
+      // `Char` (Unicode code point), not a UTF-16 code unit; the
+      // drain merges surrogate pairs (see `iter_pull_source`). The
+      // receiver type decides, not the element type (`Array[Char]`
+      // also yields `Char` but walks one code unit per element).
+      match target.ty {
+        ResString => (IterString(array_ptr, len_value, idx_slot), elem_ty)
+        _ => (IterArray(array_ptr, len_value, idx_slot), elem_ty)
+      }
     }
     TEHashMapIter(name) => {
       let (key_ty, value_ty) = match source.ty {
@@ -10969,6 +10982,152 @@ fn Lowerer::iter_pull_source(
       let _ = self.builder.createStore(next_value, cur_slot)
       Some(current_value)
     }
+    IterString(string_ptr, len_value, idx_slot) => {
+      // `String::iter` (core `builtin/string.mbt`): yield Unicode
+      // code points, merging a leading+trailing surrogate pair into
+      // one `Char` and advancing the code-unit cursor by 2. A lone
+      // leading surrogate (no trailing half) falls through to the
+      // single-unit path, like core's `TODO: handle garbage input`.
+      // `Char` is the `i32` code-point container, so a plain unit
+      // yields its zero-extended code-unit value; a pair yields
+      // `(lead - 0xD800) * 0x400 + trail - 0xDC00 + 0x10000`.
+      // `elem_ty` is `ResChar` by construction (see `setup_iter_source`).
+      let func = self.builder.getInsertFunction()
+      // Zero-extend an `i16` code unit to the `i32` `Char` container
+      // with a shift pair (`slli 16; srli 16`), not `zext`: MoonMIR's
+      // riscv64 `ZExt(16, 32)` emits `andi …, 65535`, which GAS
+      // rejects (12-bit immediate range). The shift pair is legal on
+      // both backends and clears the garbage high bits of the load.
+      fn zero_extend_unit(index : &@IR.Value) -> &@IR.Value raise {
+        let raw = self.builder.createLoad(
+          (self.i16_ty : &@IR.Type),
+          self.element_ptr(string_ptr, (self.i16_ty : &@IR.Type), index),
+        )
+        // Widen the loaded `i16` to `i32` and keep only the low
+        // 16 bits. A `zext`/`and 0xFFFF` here would hit MoonMIR's
+        // riscv64 bug: both lower to `andi …, 65535`, which GAS
+        // rejects (12-bit immediate range). Splitting into two
+        // byte masks uses only `and 255` (a legal immediate) and
+        // byte shifts, which are legal on both backends.
+        let widened = self.builder.createSExt(
+          raw,
+          (self.i32_ty : &@IR.IntegerType),
+        )
+        let lo = self.builder.createAnd(
+          widened,
+          (self.ctx.getConstInt32(0xFF) : &@IR.Value),
+        )
+        let hi = self.builder.createShl(
+          self.builder.createAnd(
+            self.builder.createLShr(
+              widened,
+              (self.ctx.getConstInt32(8) : &@IR.Value),
+            ),
+            (self.ctx.getConstInt32(0xFF) : &@IR.Value),
+          ),
+          (self.ctx.getConstInt32(8) : &@IR.Value),
+        )
+        self.builder.createOr(lo, hi)
+      }
+      // Converge the pair and single-unit paths through a value slot
+      // (not a PHI): `count`/`drop` pulls discard the `Char`, and
+      // MoonMIR skips user-less instructions when binding values, so
+      // a PHI here would never be registered in `value_map`.
+      let value_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_string_value"),
+      )
+      let cond_bb = self.add_block(func, "iter_string_cond")
+      let _ = self.builder.createBr(cond_bb)
+      self.builder.setInsertPoint(cond_bb)
+      let current = self.builder.createLoad(self.i32_ty, idx_slot)
+      let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+        ResInt,
+        current,
+        len_value,
+      )
+      let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+      let first_bb = self.add_block(func, "iter_string_first")
+      let _ = self.builder.createCondBr(in_range, first_bb, merge_bb)
+      self.builder.setInsertPoint(first_bb)
+      let idx_value = self.builder.createLoad(self.i32_ty, idx_slot)
+      let unit = zero_extend_unit(idx_value)
+      // Leading surrogate (`0xD800..=0xDBFF`)?
+      let is_lead = self.builder.createAnd(
+        self.builder.createICmpSGE(
+          unit,
+          (self.ctx.getConstInt32(0xD800) : &@IR.Value),
+        ),
+        self.builder.createICmpSLE(
+          unit,
+          (self.ctx.getConstInt32(0xDBFF) : &@IR.Value),
+        ),
+      )
+      let next_idx = self.builder.createAdd(
+        idx_value,
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      )
+      let has_next = self.builder.createICmpSLT(next_idx, len_value)
+      let second_bb = self.add_block(func, "iter_string_second")
+      let single_bb = self.add_block(func, "iter_string_single")
+      let _ = self.builder.createCondBr(
+        self.builder.createAnd(is_lead, has_next),
+        second_bb,
+        single_bb,
+      )
+      // Look at the next code unit: a trailing surrogate merges.
+      self.builder.setInsertPoint(second_bb)
+      let second_unit = zero_extend_unit(next_idx)
+      let is_trail = self.builder.createAnd(
+        self.builder.createICmpSGE(
+          second_unit,
+          (self.ctx.getConstInt32(0xDC00) : &@IR.Value),
+        ),
+        self.builder.createICmpSLE(
+          second_unit,
+          (self.ctx.getConstInt32(0xDFFF) : &@IR.Value),
+        ),
+      )
+      let pair_bb = self.add_block(func, "iter_string_pair")
+      let _ = self.builder.createCondBr(is_trail, pair_bb, single_bb)
+      self.builder.setInsertPoint(pair_bb)
+      let _ = self.builder.createStore(
+        self.builder.createAdd(
+          next_idx,
+          (self.ctx.getConstInt32(1) : &@IR.Value),
+        ),
+        idx_slot,
+      )
+      let code_point = self.builder.createAdd(
+        self.builder.createAdd(
+          self.builder.createMul(
+            self.builder.createSub(
+              unit,
+              (self.ctx.getConstInt32(0xD800) : &@IR.Value),
+            ),
+            (self.ctx.getConstInt32(0x400) : &@IR.Value),
+          ),
+          self.builder.createSub(
+            second_unit,
+            (self.ctx.getConstInt32(0xDC00) : &@IR.Value),
+          ),
+        ),
+        (self.ctx.getConstInt32(0x10000) : &@IR.Value),
+      )
+      let _ = self.builder.createStore(code_point, value_slot)
+      let _ = self.builder.createBr(elem_bb)
+      // Single-unit path: reached from `first_bb` (plain unit, no
+      // pair to merge) or from `second_bb` (leading surrogate not
+      // followed by a trailing one); advance by one unit either way.
+      self.builder.setInsertPoint(single_bb)
+      let _ = self.builder.createStore(next_idx, idx_slot)
+      let _ = self.builder.createStore(unit, value_slot)
+      if !self.block_terminated() {
+        let _ = self.builder.createBr(elem_bb)
+      }
+      self.builder.setInsertPoint(elem_bb)
+      Some(self.builder.createLoad(self.i32_ty, value_slot))
+    }
   }
 }
 
@@ -11163,6 +11322,10 @@ fn Lowerer::iter_cursor_cleanup(
             _ => ()
           }
         IterPair(_, _, _, _) | IterRange(_, _, _, _) => ()
+        // The `TEIter` String drain holds its own fresh reference
+        // to the string (taken by `lower_as_value` in setup);
+        // release it here, like `IterArray`.
+        IterString(ptr, _, _) => self.drop_value(ResString, ptr)
       }
     IterTakeCursor(_, inner) => self.iter_cursor_cleanup(inner)
     IterDropCursor(_, _, inner, _) => self.iter_cursor_cleanup(inner)

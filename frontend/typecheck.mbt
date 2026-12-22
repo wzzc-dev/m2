@@ -3994,13 +3994,21 @@ fn check_expr_mut(
                 TEIter(mk(TEVar(name), ty_to_res(TyArray(elem)))),
                 ResIter(ty_to_res(elem)),
               )
+            // `String::iter` (core `builtin/string.mbt`): a lazy
+            // `Iter[Char]` over Unicode code points, merging UTF-16
+            // surrogate pairs into one `Char` (see `IterString` in
+            // lowering). The receiver is a fresh owned reference from
+            // `lower_as_value`, held by the drain for the whole pull
+            // loop (the `let mut` slot itself is never written).
+            Some(TyString) =>
+              mk(TEIter(mk(TEVar(name), ResString)), ResIter(ResChar))
             Some(ty) =>
               raise FrontendError(
-                "'.iter()' receiver '\{name}' must be an Array, HashMap or HashSet in the subset, found \{ty_name(ty)}",
+                "'.iter()' receiver '\{name}' must be an Array, HashMap, HashSet or String in the subset, found \{ty_name(ty)}",
               )
             None =>
               raise FrontendError(
-                "'.iter()' receiver '\{name}' must be an Array, HashMap or HashSet in the subset",
+                "'.iter()' receiver '\{name}' must be an Array, HashMap, HashSet or String in the subset",
               )
           }
       }
@@ -4339,11 +4347,14 @@ fn check_expr_mut(
       )
       match target_typed.ty {
         ResArray(elem) => mk(TEIter(target_typed), ResIter(elem))
+        // `String::iter` (core `builtin/string.mbt`): lazy
+        // `Iter[Char]` over Unicode code points.
+        ResString => mk(TEIter(target_typed), ResIter(ResChar))
         ResNever =>
           raise FrontendError("'.iter()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.iter()' target: expected an Array type, found \{res_name(other)}",
+            "'.iter()' target: expected an Array or String type, found \{res_name(other)}",
           )
       }
     }

@@ -368,3 +368,113 @@ test "iter any with a non-Bool predicate is rejected" {
   )
   assert_has(message, "'.any()' predicate")
 }
+
+///|
+test "string iter collect lowers through the string cursor" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  "abc".iter().collect().length()
+      #|}
+    ),
+  )
+  assert_has(ir, "define i32 @f()")
+  assert_has(ir, "iter_string_cond")
+  assert_has(ir, "iter_collect_cond")
+  assert_has(ir, "mb_array_push_int")
+  assert_has(ir, "mb_decref")
+}
+
+///|
+test "string iter count merges surrogate pairs into one Char" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  "a😀b".iter().count()
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_string_cond")
+  assert_has(ir, "iter_string_first")
+  assert_has(ir, "iter_string_second")
+  assert_has(ir, "iter_string_pair")
+  assert_has(ir, "iter_string_single")
+  assert_has(ir, "iter_count_cond")
+}
+
+///|
+test "string iter map and filter chain lowers nested stages" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  "abc".iter()
+      #|    .map((c : Char) => c.to_int())
+      #|    .filter((x : Int) => x >= 98)
+      #|    .collect().length()
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_string_cond")
+  assert_has(ir, "iter_map")
+  assert_has(ir, "iter_filter_skip")
+}
+
+///|
+test "string iter assembles on both architectures" {
+  let riscv = riscv_of(
+    (
+      #|fn f() -> Int {
+      #|  "aé😀".iter().collect().length()
+      #|}
+    ),
+  )
+  assert_has(riscv, "iter_string_cond")
+  assert_has(riscv, "iter_string_pair")
+  let aarch64 = aarch64_of(
+    (
+      #|fn f() -> Int {
+      #|  "aé😀".iter().collect().length()
+      #|}
+    ),
+  )
+  assert_has(aarch64, "iter_string_cond")
+  assert_has(aarch64, "iter_string_pair")
+}
+
+///|
+test "string iter on a let mut variable lowers through the owned source" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let mut s = "ab"
+      #|  s.iter().collect().length()
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_string_cond")
+  assert_has(ir, "mb_decref")
+}
+
+///|
+test "string iter with an Int predicate is rejected" {
+  let message = failure_of(
+    (
+      #|fn f() -> Int {
+      #|  if "abc".iter().any((c : Char) => c.to_int()) { 1 } else { 0 }
+      #|}
+    ),
+  )
+  assert_has(message, "'.any()' predicate")
+}
+
+///|
+test "string iter map with an Int argument is rejected" {
+  let message = failure_of(
+    (
+      #|fn f() -> Int {
+      #|  "abc".iter().map((x : Int) => x).collect().length()
+      #|}
+    ),
+  )
+  assert_has(message, "'.map()' function must take one Char argument")
+}

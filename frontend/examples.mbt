@@ -3230,6 +3230,79 @@ pub fn acceptance_source() -> String {
     #|  pairs[0].0 * 1000 + pairs[0].1 * 100 + pairs[1].0 * 10 + pairs[1].1
     #|}
     #|
+    #|fn string_iter_ascii_collect() -> Int {
+    #|  let xs = "abc".iter().collect()
+    #|  xs[0].to_int() * 10000 + xs[1].to_int() * 100 + xs[2].to_int()
+    #|}
+    #|
+    #|fn string_iter_count_multibyte() -> Int {
+    #|  // 'é' and '中' are single BMP code units; the count is the
+    #|  // code-point count, not the UTF-16 length (4 units here).
+    #|  "aé中b".iter().count()
+    #|}
+    #|
+    #|fn string_iter_emoji_count() -> Int {
+    #|  // U+1F600 is one surrogate pair (two UTF-16 units) but one
+    #|  // Char, so "a😀b" iterates three characters.
+    #|  "a😀b".iter().count()
+    #|}
+    #|
+    #|fn string_iter_emoji_codepoint() -> Int {
+    #|  let xs = "😀".iter().collect()
+    #|  xs.length() * 1000000 + xs[0].to_int()
+    #|}
+    #|
+    #|fn string_iter_multibyte_codepoints() -> Int {
+    #|  // 'é' = U+00E9 = 233, '中' = U+4E2D = 20013.
+    #|  let xs = "é中".iter().collect()
+    #|  xs[0].to_int() * 100000 + xs[1].to_int()
+    #|}
+    #|
+    #|fn string_iter_filter() -> Int {
+    #|  let xs = "a1b2c3".iter().filter((c : Char) => c.to_int() < 58).collect()
+    #|  xs.length() * 1000000 + xs[0].to_int() * 10000 + xs[1].to_int() * 100 + xs[2].to_int()
+    #|}
+    #|
+    #|fn string_iter_map_ints() -> Int {
+    #|  let xs = "ab".iter().map((c : Char) => c.to_int() * 2).collect()
+    #|  xs[0] * 100 + xs[1]
+    #|}
+    #|
+    #|fn string_iter_take() -> Int {
+    #|  let xs = "😀ab".iter().take(2).collect()
+    #|  xs.length() * 1000000 + xs[0].to_int() * 100 + xs[1].to_int()
+    #|}
+    #|
+    #|fn string_iter_drop() -> Int {
+    #|  let xs = "é😀x".iter().drop(1).collect()
+    #|  xs.length() * 1000000 + xs[0].to_int() * 100 + xs[1].to_int()
+    #|}
+    #|
+    #|fn string_iter_fold() -> Int {
+    #|  "abc".iter().fold(init=0, (acc : Int, c : Char) => acc + c.to_int())
+    #|}
+    #|
+    #|fn string_iter_find_first() -> Int {
+    #|  match "abé".iter().find_first((c : Char) => c.to_int() > 200) {
+    #|    Some(c) => c.to_int()
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn string_iter_empty() -> Int {
+    #|  "".iter().collect().length()
+    #|}
+    #|
+    #|fn string_iter_let_mut() -> Int {
+    #|  let mut s = "ab"
+    #|  s.iter().collect().length()
+    #|}
+    #|
+    #|fn string_iter_concat() -> Int {
+    #|  let xs = "ab".iter().concat("c😀".iter()).collect()
+    #|  xs.length() * 1000000 + xs[0].to_int() * 10000 + xs[1].to_int() * 100 + xs[2].to_int()
+    #|}
+    #|
     #|fn fixedarray_int_literal() -> Int {
     #|  let mut xs : FixedArray[Int] = [1, 2, 3]
     #|  xs[1] = 20
