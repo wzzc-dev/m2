@@ -148,29 +148,29 @@ test "generic struct fields monomorphize per instantiation" {
 test "generic enum variants monomorphize per instantiation" {
   let source =
     #|enum Wrapper[T] {
-    #|  Some(T)
-    #|  None
+    #|  Wrap(T)
+    #|  NoWrap
     #|}
     #|fn unwrap_int(w : Wrapper[Int]) -> Int {
     #|  match w {
-    #|    Some(v) => v
-    #|    None => -1
+    #|    Wrap(v) => v
+    #|    NoWrap => -1
     #|  }
     #|}
     #|fn unwrap_string(w : Wrapper[String]) -> Int {
     #|  match w {
-    #|    Some(v) => v.length()
-    #|    None => 0
+    #|    Wrap(v) => v.length()
+    #|    NoWrap => 0
     #|  }
     #|}
     #|fn make_some_int() -> Int {
-    #|  unwrap_int(Some(7))
+    #|  unwrap_int(Wrap(7))
     #|}
     #|fn make_some_string() -> Int {
-    #|  unwrap_string(Some("abc"))
+    #|  unwrap_string(Wrap("abc"))
     #|}
     #|fn make_none_int() -> Int {
-    #|  unwrap_int(None)
+    #|  unwrap_int(NoWrap)
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define i32 @unwrap_int(ptr %w)")
@@ -193,28 +193,28 @@ test "generic struct and enum nest inside each other" {
     #|  mut v : T
     #|}
     #|enum Wrapper[T] {
-    #|  Some(T)
-    #|  None
+    #|  Wrap(T)
+    #|  NoWrap
     #|}
     #|fn box_in_wrapper() -> Int {
-    #|  let w = Some(Box::{ v: 9 })
+    #|  let w = Wrap(Box::{ v: 9 })
     #|  match w {
-    #|    Some(b) => b.v
-    #|    None => -1
+    #|    Wrap(b) => b.v
+    #|    NoWrap => -1
     #|  }
     #|}
     #|fn wrapper_in_box() -> Int {
-    #|  let b = Box::{ v: Some(3) }
+    #|  let b = Box::{ v: Wrap(3) }
     #|  match b.v {
-    #|    Some(n) => n
-    #|    None => 0
+    #|    Wrap(n) => n
+    #|    NoWrap => 0
     #|  }
     #|}
     #|fn array_of_wrappers() -> Int {
-    #|  let ws = [Some(1), None, Some(2)]
+    #|  let ws = [Wrap(1), NoWrap, Wrap(2)]
     #|  match ws[2] {
-    #|    Some(n) => n
-    #|    None => -1
+    #|    Wrap(n) => n
+    #|    NoWrap => -1
     #|  }
     #|}
   let ir = ir_of(source)
@@ -238,7 +238,7 @@ test "generic struct and enum inference errors" {
   )
   // A variant argument of the wrong type is rejected.
   expect_failure(
-    "enum Wrapper[T] { Some(T); None }\nfn f() -> Int { match Some(1) { Some(v) => v + true; None => 0 } }",
+    "enum Wrapper[T] { Wrap(T); NoWrap }\nfn f() -> Int { match Wrap(1) { Wrap(v) => v + true; NoWrap => 0 } }",
     "expected Int, found Bool",
   )
   // A generic struct used with type arguments in a function
@@ -254,7 +254,7 @@ test "generic struct and enum inference errors" {
     "struct Box[T] { mut v : U }\nfn f() -> Int { 1 }", "mentions type parameter 'U'",
   )
   expect_failure(
-    "enum Wrapper[T] { Some(U) }\nfn f() -> Int { 1 }", "mentions type parameter 'U'",
+    "enum Wrapper[T] { Wrap(U) }\nfn f() -> Int { 1 }", "mentions type parameter 'U'",
   )
   // A generic declaration that is never instantiated is dropped.
   let ir = ir_of("struct Box[T] { mut v : T }\nfn f() -> Int { 1 }")

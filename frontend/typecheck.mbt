@@ -1069,6 +1069,8 @@ fn check_heap_field_type(
   ty : Ty,
   structs : Map[String, SubStruct],
   enums : Map[String, SubEnum],
+  generic_structs : Map[String, SubStruct],
+  generic_enums : Map[String, SubEnum],
   context : String,
 ) -> Unit raise FrontendError {
   match ty {
@@ -1083,15 +1085,25 @@ fn check_heap_field_type(
         )
       }
     TyNamedArgs(name, args) => {
-      let decl_params = match structs.get(name) {
+      // Generic declarations (including the built-in `Option[T]`)
+      // live in the generic tables, not in `structs`/`enums`.
+      let decl_params = match generic_structs.get(name) {
         Some(decl) => decl.type_params
         _ =>
-          match enums.get(name) {
+          match generic_enums.get(name) {
             Some(decl) => decl.type_params
             _ =>
-              raise FrontendError(
-                "unknown type '\{name}' (no struct or enum declaration)",
-              )
+              match structs.get(name) {
+                Some(decl) => decl.type_params
+                _ =>
+                  match enums.get(name) {
+                    Some(decl) => decl.type_params
+                    _ =>
+                      raise FrontendError(
+                        "unknown type '\{name}' (no struct or enum declaration)",
+                      )
+                  }
+              }
           }
       }
       if decl_params.length() != args.length() {
@@ -1100,15 +1112,24 @@ fn check_heap_field_type(
         )
       }
       for arg in args {
-        check_heap_field_type(arg, structs, enums, context)
+        check_heap_field_type(
+          arg, structs, enums, generic_structs, generic_enums, context,
+        )
       }
     }
-    TyArray(elem) => check_heap_field_type(elem, structs, enums, context)
+    TyArray(elem) =>
+      check_heap_field_type(
+        elem, structs, enums, generic_structs, generic_enums, context,
+      )
     TyFn(params, ret) => {
       for param in params {
-        check_heap_field_type(param, structs, enums, context)
+        check_heap_field_type(
+          param, structs, enums, generic_structs, generic_enums, context,
+        )
       }
-      check_heap_field_type(ret, structs, enums, context)
+      check_heap_field_type(
+        ret, structs, enums, generic_structs, generic_enums, context,
+      )
     }
     _ => ()
   }
@@ -2402,24 +2423,71 @@ fn check_expr_mut(
         resume_ty, ctx, expected,
       )
       require_bool(cond_typed.ty, "if condition")
-      let then_typed = check_expr_mut(
-        then_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
-      )
       match else_opt {
         Some(else_expr) => {
-          let else_typed = check_expr_mut(
-            else_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-            effects, resume_ty, ctx, expected,
-          )
-          let result_ty = loose_unify(
-            then_typed.ty,
-            else_typed.ty,
-            "if branches",
-          )
-          mk(TEIf(cond_typed, then_typed, Some(else_typed)), result_ty)
+          // When the enclosing context gave no expectation, a
+          // parameterless variant in either branch (`if c { None }
+          // else { Some(x) }`) needs the other branch's type to
+          // infer its generic instantiation. Try the then-branch
+          // first; if that fails, check the else-branch and retry
+          // the then-branch guided by its type (the mirror image
+          // guides the else-branch when the then-branch succeeded).
+          let then_attempt : TypedExpr? = Some(
+            check_expr_mut(
+              then_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+              effects, resume_ty, ctx, expected,
+            ),
+          ) catch {
+            FrontendError(_) => None
+          }
+          match then_attempt {
+            Some(then_typed) => {
+              let else_expected = match expected {
+                Some(_) => expected
+                None =>
+                  match then_typed.ty {
+                    ResNever => None
+                    _ => Some(then_typed.ty)
+                  }
+              }
+              let else_typed = check_expr_mut(
+                else_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, else_expected,
+              )
+              let result_ty = loose_unify(
+                then_typed.ty,
+                else_typed.ty,
+                "if branches",
+              )
+              mk(TEIf(cond_typed, then_typed, Some(else_typed)), result_ty)
+            }
+            None => {
+              let else_typed = check_expr_mut(
+                else_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected,
+              )
+              let then_expected = match else_typed.ty {
+                ResNever => None
+                _ => Some(else_typed.ty)
+              }
+              let then_typed = check_expr_mut(
+                then_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, then_expected,
+              )
+              let result_ty = loose_unify(
+                then_typed.ty,
+                else_typed.ty,
+                "if branches",
+              )
+              mk(TEIf(cond_typed, then_typed, Some(else_typed)), result_ty)
+            }
+          }
         }
         None => {
+          let then_typed = check_expr_mut(
+            then_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected,
+          )
           match then_typed.ty {
             ResUnit => ()
             ResNever => ()
@@ -2615,6 +2683,22 @@ fn check_expr_mut(
             }
           _ => env
         }
+        // The first case body establishes the result type when the
+        // enclosing context gave no expectation, so a later case
+        // whose body is a parameterless variant (`None => ...` in a
+        // nested `match inner { ... }`) infers from it.
+        let case_expected = match expected {
+          Some(_) => expected
+          None =>
+            match result_ty {
+              Some(prev) =>
+                match prev {
+                  ResNever => None
+                  _ => Some(prev)
+                }
+              None => None
+            }
+        }
         let body_typed = check_expr_mut(
           case_.body,
           body_env,
@@ -2628,7 +2712,7 @@ fn check_expr_mut(
           effects,
           resume_ty,
           ctx,
-          expected,
+          case_expected,
         )
         let next_ty = match result_ty {
           Some(prev) =>
@@ -3386,9 +3470,55 @@ fn check_expr_mut(
           let typed_args : Array[TypedExpr] = []
           let mut index = 0
           for arg in arguments {
+            // Guide a nested generic constructor (`Some(Some(12))`)
+            // by the corresponding type argument of the expected
+            // instance: the outer `Some` expects `Option__Option__Int`,
+            // so the inner `Some` expects `Option__Int`, not the
+            // whole outer instance.
+            let arg_expected = match (expected, generic_variant.args[index]) {
+              (Some(ResEnum(instance_name)), TyVar(param_name)) =>
+                match decode_instance_key(instance_name) {
+                  Some((base, values)) if base == generic_name => {
+                    let generic_decl = ctx.generic_enums
+                      .get(generic_name)
+                      .unwrap()
+                    let mut slot : Int32? = None
+                    let mut k = 0
+                    for candidate in generic_decl.type_params {
+                      if candidate == param_name {
+                        slot = Some(k)
+                      }
+                      k = k + 1
+                    }
+                    match slot {
+                      Some(s) if s < values.length() =>
+                        // `decode_instance_key` yields declaration-level
+                        // types (`TyNamedArgs` for nested generics);
+                        // resolve to a concrete `TyEnum`/`TyStruct`
+                        // before converting to `ResTy`.
+                        Some(
+                          ty_to_res(
+                            resolve_named_ty_with_generic(
+                              values[s],
+                              ctx.structs,
+                              ctx.enums,
+                              ctx.generic_structs,
+                              ctx.generic_enums,
+                            ),
+                          ),
+                        ) catch {
+                          FrontendError(_) => None
+                        }
+                      _ => None
+                    }
+                  }
+                  _ => None
+                }
+              _ => None
+            }
             let typed = check_expr_mut(
               arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-              resume_ty, ctx, expected,
+              resume_ty, ctx, arg_expected,
             )
             match typed.ty {
               ResNever =>
@@ -4444,6 +4574,30 @@ fn impl_func_name(impl_decl : SubImpl) -> String raise FrontendError {
 /// record further instantiations (recursion, nested generics). A
 /// generic function with no call sites is dropped. Instances are
 /// named `name__T1_T2` (e.g. `id__Int`, `head__Bool`).
+
+///|
+/// Built-in generic enum `Option[T]`: `Some(T)` / `None`, the same
+/// shape as a user-declared `enum Wrapper[T]`. It is registered in
+/// `generic_enums` by `check_program` before any declaration tables
+/// are built, so `Option[T]` spellings flow through the ordinary
+/// `TyNamedArgs` / monomorphization path (`Option__Int`,
+/// `Option__String`, `Option__Array__Int`, ...) with no parser or
+/// extractor change: the parser already reports `Option[T]` as
+/// `Type::Name` with a `tys` argument list, identical to `Box[T]`.
+/// User declarations named `Option`, or variants named `Some`/`None`,
+/// are rejected as duplicates against this builtin.
+fn builtin_option_decl() -> SubEnum {
+  {
+    name: "Option",
+    type_params: ["T"],
+    variants: [
+      { name: "Some", args: [TyVar("T")], },
+      { name: "None", args: [], },
+    ],
+  }
+}
+
+///|
 fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
   let effects : Map[String, SubEffect] = Map([])
   for effect in program.effects {
@@ -4477,7 +4631,13 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
   }
   let enums : Map[String, SubEnum] = Map([])
   let generic_enums : Map[String, SubEnum] = Map([])
+  // Built-in `Option[T]` (see `builtin_option_decl`): registered
+  // before user declarations so a user `Option` / `Some` / `None`
+  // collides with it in the duplicate checks below.
+  generic_enums.set("Option", builtin_option_decl())
   let variant_owners : Map[String, String] = Map([])
+  variant_owners.set("Some", "Option")
+  variant_owners.set("None", "Option")
   for decl in program.enums {
     if enums.contains(decl.name) ||
       generic_enums.contains(decl.name) ||
@@ -4600,6 +4760,8 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
         field.ty,
         structs,
         enums,
+        generic_structs,
+        generic_enums,
         "struct '\{decl.name}' field '\{field.name}'",
       )
     }
@@ -4614,6 +4776,8 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
           arg_ty,
           structs,
           enums,
+          generic_structs,
+          generic_enums,
           "enum '\{decl.name}' variant '\{variant.name}' argument",
         )
       }
@@ -4640,6 +4804,8 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
         field.ty,
         structs,
         enums,
+        generic_structs,
+        generic_enums,
         "struct '\{decl.name}' field '\{field.name}'",
       )
     }
@@ -4654,6 +4820,8 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
           arg_ty,
           structs,
           enums,
+          generic_structs,
+          generic_enums,
           "enum '\{decl.name}' variant '\{variant.name}' argument",
         )
       }

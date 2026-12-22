@@ -883,7 +883,7 @@ pub fn acceptance_source() -> String {
     #|
     #|enum Link {
     #|  Ref(CycleNode)
-    #|  None
+    #|  Nil
     #|}
     #|
     #|struct CycleNode {
@@ -892,23 +892,23 @@ pub fn acceptance_source() -> String {
     #|}
     #|
     #|fn cycle_self() -> Int {
-    #|  let mut n = CycleNode::{ next: None, v: 7 }
+    #|  let mut n = CycleNode::{ next: Nil, v: 7 }
     #|  n.next = Ref(n)
     #|  n.v
     #|}
     #|
     #|fn cycle_two() -> Int {
-    #|  let mut a = CycleNode::{ next: None, v: 11 }
-    #|  let mut b = CycleNode::{ next: None, v: 22 }
+    #|  let mut a = CycleNode::{ next: Nil, v: 11 }
+    #|  let mut b = CycleNode::{ next: Nil, v: 22 }
     #|  a.next = Ref(b)
     #|  b.next = Ref(a)
     #|  a.v + b.v
     #|}
     #|
     #|fn cycle_chain() -> Int {
-    #|  let mut a = CycleNode::{ next: None, v: 1 }
-    #|  let mut b = CycleNode::{ next: None, v: 2 }
-    #|  let mut c = CycleNode::{ next: None, v: 3 }
+    #|  let mut a = CycleNode::{ next: Nil, v: 1 }
+    #|  let mut b = CycleNode::{ next: Nil, v: 2 }
+    #|  let mut c = CycleNode::{ next: Nil, v: 3 }
     #|  a.next = Ref(b)
     #|  b.next = Ref(c)
     #|  c.next = Ref(a)
@@ -916,8 +916,8 @@ pub fn acceptance_source() -> String {
     #|}
     #|
     #|fn cycle_array_ring() -> Int {
-    #|  let mut a = CycleNode::{ next: None, v: 1 }
-    #|  let mut b = CycleNode::{ next: None, v: 2 }
+    #|  let mut a = CycleNode::{ next: Nil, v: 1 }
+    #|  let mut b = CycleNode::{ next: Nil, v: 2 }
     #|  a.next = Ref(b)
     #|  b.next = Ref(a)
     #|  let arr = [a, b]
@@ -1088,6 +1088,119 @@ pub fn acceptance_source() -> String {
     #|    total = total + b.v
     #|  }
     #|  total
+    #|}
+    #|
+    #|fn option_unwrap_or(x : Option[Int], fallback : Int) -> Int {
+    #|  match x {
+    #|    Some(v) => v
+    #|    None => fallback
+    #|  }
+    #|}
+    #|
+    #|fn option_some_int() -> Int {
+    #|  option_unwrap_or(Some(41), 0)
+    #|}
+    #|
+    #|fn option_none_int() -> Int {
+    #|  option_unwrap_or(None, 7)
+    #|}
+    #|
+    #|fn option_first_len(x : Option[String]) -> Int {
+    #|  match x {
+    #|    Some(s) => s.length()
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn option_some_string() -> Int {
+    #|  option_first_len(Some("hello"))
+    #|}
+    #|
+    #|fn option_none_string() -> Int {
+    #|  option_first_len(None)
+    #|}
+    #|
+    #|fn option_first_of_arr(x : Option[Array[Int]]) -> Int {
+    #|  match x {
+    #|    Some(xs) => xs[0]
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn option_some_arr() -> Int {
+    #|  option_first_of_arr(Some([9, 8]))
+    #|}
+    #|
+    #|fn option_none_arr() -> Int {
+    #|  option_first_of_arr(None)
+    #|}
+    #|
+    #|fn option_find(x : Int) -> Option[Int] {
+    #|  if x > 0 { Some(x) } else { None }
+    #|}
+    #|
+    #|fn option_find_some() -> Int {
+    #|  match option_find(33) {
+    #|    Some(v) => v
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn option_find_none() -> Int {
+    #|  match option_find(-1) {
+    #|    Some(v) => v
+    #|    None => -9
+    #|  }
+    #|}
+    #|
+    #|fn option_nested(x : Option[Option[Int]]) -> Int {
+    #|  match x {
+    #|    Some(inner) =>
+    #|      match inner {
+    #|        Some(v) => v
+    #|        None => -1
+    #|      }
+    #|    None => -2
+    #|  }
+    #|}
+    #|
+    #|fn option_nested_some() -> Int {
+    #|  option_nested(Some(Some(12)))
+    #|}
+    #|
+    #|fn option_nested_inner_none() -> Int {
+    #|  option_nested(Some(None))
+    #|}
+    #|
+    #|fn option_nested_outer_none() -> Int {
+    #|  option_nested(None)
+    #|}
+    #|
+    #|struct OptionHolder {
+    #|  maybe : Option[Int]
+    #|}
+    #|
+    #|fn option_holder_value() -> Int {
+    #|  let h = OptionHolder::{ maybe: Some(17) }
+    #|  match h.maybe {
+    #|    Some(v) => v
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn option_array_first(xs : Array[Option[Int]]) -> Int {
+    #|  match xs[0] {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn option_array_some() -> Int {
+    #|  option_array_first([Some(3), None])
+    #|}
+    #|
+    #|fn option_array_none() -> Int {
+    #|  option_array_first([None, Some(4)])
     #|}
   source
 }

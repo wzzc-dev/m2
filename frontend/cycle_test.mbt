@@ -3,14 +3,14 @@ test "cycle-capable struct/enum stamps layout ids and registers offsets" {
   let source =
     #|enum Link {
     #|  Ref(CycleNode)
-    #|  None
+    #|  Nil
     #|}
     #|struct CycleNode {
     #|  mut next : Link
     #|  v : Int
     #|}
     #|fn cycle_self() -> Int {
-    #|  let mut n = CycleNode::{ next: None, v: 7 }
+    #|  let mut n = CycleNode::{ next: Nil, v: 7 }
     #|  n.next = Ref(n)
     #|  n.v
     #|}
@@ -24,12 +24,12 @@ test "cycle-capable struct/enum stamps layout ids and registers offsets" {
   assert_has(
     ir, "call void @mb_register_layout(i32 0, i32 1, ptr @mb_layout_CycleNode)",
   )
-  // Enum variants register under base_id + tag: Ref = 1, None = 2.
+  // Enum variants register under base_id + tag: Ref = 1, Nil = 2.
   assert_has(
     ir, "call void @mb_register_layout(i32 1, i32 1, ptr @mb_layout_Link_Ref)",
   )
   assert_has(
-    ir, "call void @mb_register_layout(i32 2, i32 0, ptr @mb_layout_Link_None)",
+    ir, "call void @mb_register_layout(i32 2, i32 0, ptr @mb_layout_Link_Nil)",
   )
   let riscv = riscv_of(source)
   assert_has(riscv, ".global mb_register_layouts")
