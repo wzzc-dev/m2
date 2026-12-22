@@ -1844,6 +1844,29 @@ pub fn acceptance_source() -> String {
     #|fn i64_parse_min(s : String) -> Int64 {
     #|  parse_int64(s)
     #|}
+    #|fn parse_int_hex(s : String) -> Int {
+    #|  parse_int(s)
+    #|}
+    #|
+    #|fn parse_int_underscore(s : String) -> Int {
+    #|  parse_int(s)
+    #|}
+    #|
+    #|fn parse_int64_hex(s : String) -> Int64 {
+    #|  parse_int64(s)
+    #|}
+    #|
+    #|fn parse_uint_hex(s : String) -> UInt {
+    #|  parse_uint(s)
+    #|}
+    #|
+    #|fn parse_uint64_hex(s : String) -> UInt64 {
+    #|  parse_uint64(s)
+    #|}
+    #|
+    #|fn double_parse_underscore(s : String) -> Double {
+    #|  parse_double(s)
+    #|}
     #|
     #|fn uint_wrap_add() -> UInt {
     #|  4294967295U + 1U

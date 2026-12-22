@@ -288,6 +288,12 @@ extern int64_t i64_array_sum(void) __asm__("_i64_array_sum");
 extern int64_t i64_array_push(void) __asm__("_i64_array_push");
 extern int i64_to_string_len(void) __asm__("_i64_to_string_len");
 extern int64_t i64_parse_min(uint16_t *) __asm__("_i64_parse_min");
+extern int parse_int_hex(uint16_t *) __asm__("_parse_int_hex");
+extern int parse_int_underscore(uint16_t *) __asm__("_parse_int_underscore");
+extern int64_t parse_int64_hex(uint16_t *) __asm__("_parse_int64_hex");
+extern uint32_t parse_uint_hex(uint16_t *) __asm__("_parse_uint_hex");
+extern uint64_t parse_uint64_hex(uint16_t *) __asm__("_parse_uint64_hex");
+extern double double_parse_underscore(uint16_t *) __asm__("_double_parse_underscore");
 extern uint32_t uint_wrap_add(void) __asm__("_uint_wrap_add");
 extern uint32_t uint_wrap_sub(void) __asm__("_uint_wrap_sub");
 extern uint32_t uint_div_high(void) __asm__("_uint_div_high");
@@ -903,6 +909,12 @@ extern int64_t i64_array_sum(void);
 extern int64_t i64_array_push(void);
 extern int i64_to_string_len(void);
 extern int64_t i64_parse_min(uint16_t *);
+extern int parse_int_hex(uint16_t *);
+extern int parse_int_underscore(uint16_t *);
+extern int64_t parse_int64_hex(uint16_t *);
+extern uint32_t parse_uint_hex(uint16_t *);
+extern uint64_t parse_uint64_hex(uint16_t *);
+extern double double_parse_underscore(uint16_t *);
 extern uint32_t uint_wrap_add(void);
 extern uint32_t uint_wrap_sub(void);
 extern uint32_t uint_div_high(void);
@@ -1849,6 +1861,62 @@ int main(void) {
     memcpy(s4 + 1, dval, sizeof(dval));
     printf("double_parse(\"2.25\")=%g\n",
            double_parse((uint16_t *)(s4 + 1)));
+    uint16_t hexval[8] = {'0', 'x', 'f', 'f', 0, 0, 0, 0};
+    struct mb_object *s5 = (struct mb_object *)malloc(sizeof(*s5) +
+                                                      sizeof(hexval));
+    s5->rc = (2 << 5) | 1;
+    s5->len = 4;
+    memcpy(s5 + 1, hexval, sizeof(hexval));
+    printf("parse_int_hex(\"0xff\")=%d\n",
+           parse_int_hex((uint16_t *)(s5 + 1)));
+    uint16_t uscore[8] = {'1', '_', '2', '3', '4', 0, 0, 0};
+    struct mb_object *s6 = (struct mb_object *)malloc(sizeof(*s6) +
+                                                      sizeof(uscore));
+    s6->rc = (2 << 5) | 1;
+    s6->len = 5;
+    memcpy(s6 + 1, uscore, sizeof(uscore));
+    printf("parse_int_underscore(\"1_234\")=%d\n",
+           parse_int_underscore((uint16_t *)(s6 + 1)));
+    uint16_t hex64[19] = {'0', 'x', '7', 'f', 'f', 'f', 'f', 'f', 'f',
+                          'f', 'f', 'f', 'f', 'f', 'f', 'f', 'f', 'f', 0};
+    struct mb_object *s7 = (struct mb_object *)malloc(sizeof(*s7) +
+                                                      sizeof(hex64));
+    s7->rc = (2 << 5) | 1;
+    s7->len = 18;
+    memcpy(s7 + 1, hex64, sizeof(hex64));
+    printf("parse_int64_hex(\"0x7fffffffffffffff\")=%lld\n",
+           (long long)parse_int64_hex((uint16_t *)(s7 + 1)));
+    uint16_t uhex[8] = {'0', 'x', 'f', 'f', 0, 0, 0, 0};
+    struct mb_object *s8 = (struct mb_object *)malloc(sizeof(*s8) +
+                                                      sizeof(uhex));
+    s8->rc = (2 << 5) | 1;
+    s8->len = 4;
+    memcpy(s8 + 1, uhex, sizeof(uhex));
+    printf("parse_uint_hex(\"0xff\")=%u\n",
+           (unsigned)parse_uint_hex((uint16_t *)(s8 + 1)));
+    uint16_t u64hex[19] = {'0', 'x', 'f', 'f', 'f', 'f', 'f', 'f', 'f',
+                           'f', 'f', 'f', 'f', 'f', 'f', 'f', 'f', 'f', 0};
+    struct mb_object *s9 = (struct mb_object *)malloc(sizeof(*s9) +
+                                                      sizeof(u64hex));
+    s9->rc = (2 << 5) | 1;
+    s9->len = 18;
+    memcpy(s9 + 1, u64hex, sizeof(u64hex));
+    printf("parse_uint64_hex(\"0xffffffffffffffff\")=%llu\n",
+           (unsigned long long)parse_uint64_hex((uint16_t *)(s9 + 1)));
+    uint16_t dsc[10] = {'1', '_', '2', '3', '4', '.', '5', 0, 0, 0};
+    struct mb_object *s10 = (struct mb_object *)malloc(sizeof(*s10) +
+                                                       sizeof(dsc));
+    s10->rc = (2 << 5) | 1;
+    s10->len = 7;
+    memcpy(s10 + 1, dsc, sizeof(dsc));
+    printf("double_parse_underscore(\"1_234.5\")=%g\n",
+           double_parse_underscore((uint16_t *)(s10 + 1)));
+    free(s5);
+    free(s6);
+    free(s7);
+    free(s8);
+    free(s9);
+    free(s10);
   printf("byte_wrap_add()=%d\n", byte_wrap_add());
   printf("byte_wrap_mul()=%d\n", byte_wrap_mul());
   printf("byte_wrap_sub()=%d\n", byte_wrap_sub());

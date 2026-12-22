@@ -257,3 +257,22 @@ test "riscv64 and aarch64 assembly emit for 64-bit and unsigned programs" {
   assert_has(arm, "_i64_add:")
   assert_has(arm, "_mb_udiv32")
 }
+
+///|
+test "parse_int family bindings reject non-String and arity errors" {
+  let bad =
+    #|fn f(x : Int) -> Int { parse_int(x) }
+  expect_failure(bad, "'parse_int' expects a String argument")
+  let bad64 =
+    #|fn f(s : String) -> Int64 { parse_int64(s, s) }
+  expect_failure(bad64, "'parse_int64' takes exactly one argument")
+  let badu =
+    #|fn f(x : Int) -> UInt { parse_uint(x) }
+  expect_failure(badu, "'parse_uint' expects a String argument")
+  let badu64 =
+    #|fn f(x : Int) -> UInt64 { parse_uint64(x) }
+  expect_failure(badu64, "'parse_uint64' expects a String argument")
+  let badd =
+    #|fn f(x : Int) -> Double { parse_double(x) }
+  expect_failure(badd, "'parse_double' expects a String argument")
+}

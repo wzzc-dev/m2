@@ -699,83 +699,133 @@ uint16_t *mb_double_to_string(double value) {
   return mb_string_from_ascii(buf, n);
 }
 
-/* `int32_t mb_parse_int(uint16_t *s)` — parse a decimal Int from `s`
- * (core `String::parse_int`, radix 10; an optional leading '-' is
- * accepted). The caller hands over its owned reference; `s` is
- * decref'd after parsing. Traps via `abort()` on empty input, a
- * non-digit character, or a value outside the i32 range. */
-int32_t mb_parse_int(const uint16_t *s) {
+/* Shared radix-0 integer parsing for the `mb_parse_*` entry points
+ * below, mirroring core `internal/strconv` `parse_int` /
+ * `parse_int64` / `parse_uint` / `parse_uint64` with the default
+ * `radix~ = 0`: an optional leading '+'/'-' for the signed forms
+ * (the unsigned forms reject any sign), a `0x`/`0X` (base 16),
+ * `0o`/`0O` (base 8) or `0b`/`0B` (base 2) prefix inferred from the
+ * text, otherwise base 10, and single '_' separators between digits
+ * or between a base prefix and the first digit (never leading,
+ * trailing, doubled, or before a sign/prefix). The magnitude is
+ * accumulated as a `uint64_t` and checked against the target range
+ * on every step; on any syntax or range error the owned reference
+ * is decref'd and the process traps via `abort()` — core raises
+ * `Failure` ("invalid syntax" / "value out of range"), but the
+ * frontend has no user-level `raise` / `try` to catch it (see
+ * README 4.6), so the trap is the subset's approximation of core's
+ * unhandled-error behaviour. The caller hands over its owned
+ * reference; `s` is decref'd after parsing. */
+static int mb_parse_digit_value(uint16_t c) {
+  if (c >= '0' && c <= '9') {
+    return (int)(c - '0');
+  }
+  if (c >= 'a' && c <= 'z') {
+    return (int)(c - 'a') + 10;
+  }
+  if (c >= 'A' && c <= 'Z') {
+    return (int)(c - 'A') + 10;
+  }
+  return -1;
+}
+
+/* Parse the magnitude of `s` in the radix-0 form described above.
+ * `signed_form` accepts a leading '+' or '-'; the unsigned forms
+ * reject any sign. `limit` is the maximum magnitude: for signed
+ * forms `INT64_MAX + 1` when negative and `INT64_MAX` otherwise;
+ * for unsigned forms `UINT64_MAX`. On success returns 0 and stores
+ * the magnitude in `*out` and the sign in `*out_neg`; on any syntax
+ * or range error returns -1. The caller decrefs `s` and traps. */
+static int mb_parse_int_radix0(const uint16_t *s, int32_t len,
+                               int signed_form, uint64_t limit,
+                               uint64_t *out, int *out_neg) {
+  int32_t i = 0;
+  int neg = 0;
+  if (len > 0 && (s[0] == '+' || s[0] == '-')) {
+    if (!signed_form) {
+      return -1;
+    }
+    neg = (s[0] == '-');
+    i = 1;
+  }
+  int base = 10;
+  int allow_underscore = 0;
+  if (i + 1 < len && s[i] == '0' &&
+      (s[i + 1] == 'x' || s[i + 1] == 'X' || s[i + 1] == 'o' ||
+       s[i + 1] == 'O' || s[i + 1] == 'b' || s[i + 1] == 'B')) {
+    base = (s[i + 1] == 'x' || s[i + 1] == 'X') ? 16
+            : (s[i + 1] == 'o' || s[i + 1] == 'O') ? 8
+            : 2;
+    i += 2;
+    allow_underscore = 1;
+  }
+  if (i >= len) {
+    return -1;
+  }
+  uint64_t acc = 0;
+  for (; i < len; i++) {
+    uint16_t c = s[i];
+    if (c == '_') {
+      if (!allow_underscore || i + 1 >= len) {
+        return -1;
+      }
+      allow_underscore = 0;
+      continue;
+    }
+    int digit = mb_parse_digit_value(c);
+    if (digit < 0 || digit >= base) {
+      return -1;
+    }
+    if (acc > (limit - (uint64_t)digit) / (uint64_t)base) {
+      return -1;
+    }
+    acc = acc * (uint64_t)base + (uint64_t)digit;
+    allow_underscore = 1;
+  }
+  *out = acc;
+  *out_neg = neg;
+  return 0;
+}
+
+/* The `mb_parse_int` family through the shared radix-0 parser:
+ * the signed forms accept a leading '+'/'-' and use the i32/i64
+ * magnitude limit, the unsigned forms reject any sign and use the
+ * u32/u64 limit. */
+static int32_t mb_parse_int32_radix0(const uint16_t *s) {
   if (s == NULL) {
     abort();
   }
   int32_t len = mb_length(s);
-  int32_t i = 0;
-  int32_t neg = 0;
-  if (len > 0 && s[0] == '-') {
-    neg = 1;
-    i = 1;
-  }
-  if (i >= len) {
-    mb_decref((void *)s);
-    abort();
-  }
-  int64_t acc = 0;
-  for (; i < len; i++) {
-    if (s[i] < '0' || s[i] > '9') {
-      mb_decref((void *)s);
-      abort();
-    }
-    acc = acc * 10 + (int64_t)(s[i] - '0');
-    if (acc > 2147483648LL) {
-      mb_decref((void *)s);
-      abort();
-    }
-  }
-  int64_t value = neg ? -acc : acc;
-  if (value > INT32_MAX || value < INT32_MIN) {
+  uint64_t acc = 0;
+  int neg = 0;
+  uint64_t limit = (len > 0 && s[0] == '-')
+                       ? (uint64_t)INT32_MAX + 1U
+                       : (uint64_t)INT32_MAX;
+  if (mb_parse_int_radix0(s, len, 1, limit, &acc, &neg) != 0) {
     mb_decref((void *)s);
     abort();
   }
   mb_decref((void *)s);
-  return (int32_t)value;
+  if (neg) {
+    if (acc == (uint64_t)INT32_MAX + 1U) {
+      return INT32_MIN;
+    }
+    return -(int32_t)acc;
+  }
+  return (int32_t)acc;
 }
 
-/* `int64_t mb_parse_int64(uint16_t *s)` — parse a decimal Int64
- * from `s` (core `String::parse_int64`, radix 10; an optional
- * leading '-' is accepted). The caller hands over its owned
- * reference; `s` is decref'd after parsing. Traps via `abort()` on
- * empty input, a non-digit character, or a value outside the i64
- * range. */
-int64_t mb_parse_int64(const uint16_t *s) {
+static int64_t mb_parse_int64_radix0(const uint16_t *s) {
   if (s == NULL) {
     abort();
   }
   int32_t len = mb_length(s);
-  int32_t i = 0;
-  int neg = 0;
-  if (len > 0 && s[0] == '-') {
-    neg = 1;
-    i = 1;
-  }
-  if (i >= len) {
-    mb_decref((void *)s);
-    abort();
-  }
   uint64_t acc = 0;
-  for (; i < len; i++) {
-    if (s[i] < '0' || s[i] > '9') {
-      mb_decref((void *)s);
-      abort();
-    }
-    uint64_t digit = (uint64_t)(s[i] - '0');
-    if (acc > (UINT64_MAX - digit) / 10U) {
-      mb_decref((void *)s);
-      abort();
-    }
-    acc = acc * 10U + digit;
-  }
-  uint64_t limit = neg ? (uint64_t)INT64_MAX + 1U : (uint64_t)INT64_MAX;
-  if (acc > limit) {
+  int neg = 0;
+  uint64_t limit = (len > 0 && s[0] == '-')
+                       ? (uint64_t)INT64_MAX + 1U
+                       : (uint64_t)INT64_MAX;
+  if (mb_parse_int_radix0(s, len, 1, limit, &acc, &neg) != 0) {
     mb_decref((void *)s);
     abort();
   }
@@ -789,77 +839,84 @@ int64_t mb_parse_int64(const uint16_t *s) {
   return (int64_t)acc;
 }
 
-/* `int32_t mb_parse_uint(uint16_t *s)` — parse a decimal UInt from
- * `s` (core `String::parse_uint`, radix 10; no sign accepted). The
- * caller hands over its owned reference; `s` is decref'd after
- * parsing. Traps via `abort()` on empty input, a non-digit
- * character, or a value outside the u32 range. */
-int32_t mb_parse_uint(const uint16_t *s) {
+static int32_t mb_parse_uint32_radix0(const uint16_t *s) {
   if (s == NULL) {
     abort();
   }
   int32_t len = mb_length(s);
-  int32_t i = 0;
-  if (len == 0) {
+  uint64_t acc = 0;
+  int neg = 0;
+  if (mb_parse_int_radix0(s, len, 0, (uint64_t)UINT32_MAX, &acc, &neg) != 0) {
     mb_decref((void *)s);
     abort();
-  }
-  uint64_t acc = 0;
-  for (; i < len; i++) {
-    if (s[i] < '0' || s[i] > '9') {
-      mb_decref((void *)s);
-      abort();
-    }
-    acc = acc * 10U + (uint64_t)(s[i] - '0');
-    if (acc > UINT32_MAX) {
-      mb_decref((void *)s);
-      abort();
-    }
   }
   mb_decref((void *)s);
   return (int32_t)(uint32_t)acc;
 }
 
-/* `int64_t mb_parse_uint64(uint16_t *s)` — parse a decimal UInt64
- * from `s` (core `String::parse_uint64`, radix 10; no sign
- * accepted). The caller hands over its owned reference; `s` is
- * decref'd after parsing. Traps via `abort()` on empty input, a
- * non-digit character, or a value outside the u64 range. */
-int64_t mb_parse_uint64(const uint16_t *s) {
+static int64_t mb_parse_uint64_radix0(const uint16_t *s) {
   if (s == NULL) {
     abort();
   }
   int32_t len = mb_length(s);
-  int32_t i = 0;
-  if (len == 0) {
+  uint64_t acc = 0;
+  int neg = 0;
+  if (mb_parse_int_radix0(s, len, 0, UINT64_MAX, &acc, &neg) != 0) {
     mb_decref((void *)s);
     abort();
-  }
-  uint64_t acc = 0;
-  for (; i < len; i++) {
-    if (s[i] < '0' || s[i] > '9') {
-      mb_decref((void *)s);
-      abort();
-    }
-    uint64_t digit = (uint64_t)(s[i] - '0');
-    if (acc > (UINT64_MAX - digit) / 10U) {
-      mb_decref((void *)s);
-      abort();
-    }
-    acc = acc * 10U + digit;
   }
   mb_decref((void *)s);
   return (int64_t)acc;
 }
 
+/* `int32_t mb_parse_int(uint16_t *s)` — parse an Int from `s`
+ * (core `String::parse_int`, default `radix~ = 0`: `0x`/`0o`/`0b`
+ * prefix inference, single '_' separators between digits or after
+ * a prefix, optional leading '+'/'-'). Traps via `abort()` on
+ * empty input, a bad digit/prefix/underscore, or a value outside
+ * the i32 range (core raises `Failure`; see the shared parser). */
+int32_t mb_parse_int(const uint16_t *s) {
+  return mb_parse_int32_radix0(s);
+}
+
+/* `int64_t mb_parse_int64(uint16_t *s)` — parse an Int64 from `s`
+ * (core `String::parse_int64`, default `radix~ = 0`, same grammar
+ * as `mb_parse_int`). Traps via `abort()` on bad input or a value
+ * outside the i64 range. */
+int64_t mb_parse_int64(const uint16_t *s) {
+  return mb_parse_int64_radix0(s);
+}
+
+/* `int32_t mb_parse_uint(uint16_t *s)` — parse a UInt from `s`
+ * (core `String::parse_uint`, default `radix~ = 0`: `0x`/`0o`/`0b`
+ * prefix inference and '_' separators, no sign accepted). Traps
+ * via `abort()` on empty input, a sign, a bad digit/prefix, or a
+ * value outside the u32 range. */
+int32_t mb_parse_uint(const uint16_t *s) {
+  return mb_parse_uint32_radix0(s);
+}
+
+/* `int64_t mb_parse_uint64(uint16_t *s)` — parse a UInt64 from `s`
+ * (core `String::parse_uint64`, default `radix~ = 0`, same grammar
+ * as `mb_parse_uint`). Traps via `abort()` on bad input or a value
+ * outside the u64 range. */
+int64_t mb_parse_uint64(const uint16_t *s) {
+  return mb_parse_uint64_radix0(s);
+}
+
 /* `double mb_parse_double(uint16_t *s)` — parse a decimal Double
  * from `s` (core `String::parse_double`; ASCII subset: optional
  * sign, digits with an optional fractional part, optional `e`/`E`
- * exponent). The caller hands over its owned reference; `s` is
- * decref'd after parsing. Traps via `abort()` on empty input or a
+ * exponent, single '_' separators between digits, and the
+ * case-insensitive digit-free `inf`/`infinity`/`nan` spellings).
+ * The caller hands over its owned reference; `s` is decref'd
+ * after parsing. Traps via `abort()` on empty input or a
  * non-decimal character. `strtod` handles overflow/underflow by
  * returning HUGE_VAL/0, matching core's out-of-range behaviour for
- * the values this subset accepts. */
+ * the values this subset accepts. Underscores are stripped before
+ * `strtod` (core allows them only between digits); a `+`/`-` sign
+ * before `inf`/`infinity`/`nan` is passed through, and `strtod`
+ * consumes the whole buffer for those spellings. */
 double mb_parse_double(const uint16_t *s) {
   if (s == NULL) {
     abort();
@@ -874,17 +931,30 @@ double mb_parse_double(const uint16_t *s) {
     mb_decref((void *)s);
     abort();
   }
+  int32_t out = 0;
+  int32_t prev_is_digit = 0;
   for (int32_t i = 0; i < len; i++) {
     if (s[i] > 0x7F) {
       mb_decref((void *)s);
       abort();
     }
-    buf[i] = (char)s[i];
+    if (s[i] == '_') {
+      /* core: underscores only between digits (after a sign or
+       * before an inf/nan spelling they are a syntax error). */
+      if (!prev_is_digit || i + 1 >= len ||
+          s[i + 1] < '0' || s[i + 1] > '9') {
+        mb_decref((void *)s);
+        abort();
+      }
+      continue;
+    }
+    buf[out++] = (char)s[i];
+    prev_is_digit = (s[i] >= '0' && s[i] <= '9');
   }
-  buf[len] = '\0';
+  buf[out] = '\0';
   char *end = NULL;
   double value = strtod(buf, &end);
-  if (end != buf + len) {
+  if (end != buf + out) {
     mb_decref((void *)s);
     abort();
   }
