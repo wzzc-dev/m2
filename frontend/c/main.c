@@ -1,0 +1,536 @@
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// MoonMIR prefixes AArch64 function symbols with '_' on this target.
+#if defined(__aarch64__)
+extern int fib(int) __asm__("_fib");
+extern int classify(int, int) __asm__("_classify");
+extern int bool_match(int) __asm__("_bool_match");
+extern int bool_same(int, int) __asm__("_bool_same");
+extern int arithmetic(int, int) __asm__("_arithmetic");
+extern int negate(int) __asm__("_negate");
+extern int compare(int, int) __asm__("_compare");
+extern int different_only(int, int) __asm__("_different_only");
+extern int is_positive(int) __asm__("_is_positive");
+extern int maybe_bump(int, int) __asm__("_maybe_bump");
+extern void echo_unit(int) __asm__("_echo_unit");
+extern int unit_arg(void *, int) __asm__("_unit_arg");
+extern int sum_to(int) __asm__("_sum_to");
+extern int sum_range(int) __asm__("_sum_range");
+extern int count_down(int) __asm__("_count_down");
+extern int short_circuit_probe(int) __asm__("_short_circuit_probe");
+extern int recursive_rhs(int) __asm__("_recursive_rhs");
+extern int range_sum(int) __asm__("_range_sum");
+extern int range_sum_inclusive(int) __asm__("_range_sum_inclusive");
+extern int range_count(int) __asm__("_range_count");
+extern int capped_sum(int) __asm__("_capped_sum");
+extern int outer_break(int) __asm__("_outer_break");
+extern int outer_continue(int) __asm__("_outer_continue");
+extern int range_down(int) __asm__("_range_down");
+extern int range_down_exclusive(int) __asm__("_range_down_exclusive");
+extern int unary_plus(int) __asm__("_unary_plus");
+extern int array_literal_sum(void) __asm__("_array_literal_sum");
+extern int array_index_assign(int) __asm__("_array_index_assign");
+extern int array_length(int32_t *) __asm__("_array_length");
+extern int array_for_in_sum(int32_t *) __asm__("_array_for_in_sum");
+extern int array_make_and_sum(int) __asm__("_array_make_and_sum");
+extern int string_length(uint16_t *) __asm__("_string_length");
+extern int string_concat_length(uint16_t *, uint16_t *)
+    __asm__("_string_concat_length");
+extern int string_literal_length(void) __asm__("_string_literal_length");
+extern int identity_int(void) __asm__("_identity_int");
+extern int identity_bool(void) __asm__("_identity_bool");
+extern int first_int(void) __asm__("_first_int");
+extern int first_bool(void) __asm__("_first_bool");
+extern int pair_head_int(void) __asm__("_pair_head_int");
+extern int pair_head_bool(void) __asm__("_pair_head_bool");
+extern int first_of_or(int32_t *, int) __asm__("_first_of_or");
+extern int adder_result(void) __asm__("_adder_result");
+extern int adder_twice(int, int) __asm__("_adder_twice");
+extern int apply_twice_literal(int) __asm__("_apply_twice_literal");
+extern int apply_twice_adder(void) __asm__("_apply_twice_adder");
+extern int mutable_counter(void) __asm__("_mutable_counter");
+extern int counter_with_param(int) __asm__("_counter_with_param");
+extern int curried(void) __asm__("_curried");
+extern int ask_once(void) __asm__("_ask_once");
+extern int ask_twice(void) __asm__("_ask_twice");
+extern int ask_fallback(void) __asm__("_ask_fallback");
+extern int ask_nested(void) __asm__("_ask_nested");
+extern int string_array_total_length(void) __asm__("_string_array_total_length");
+extern int nested_array_sum(void) __asm__("_nested_array_sum");
+extern int deep_array_sum(void) __asm__("_deep_array_sum");
+extern int string_array_first_length(uint16_t **) __asm__("_string_array_first_length");
+extern int string_array_replace_first(void) __asm__("_string_array_replace_first");
+extern int string_concat_drop(void) __asm__("_string_concat_drop");
+extern int make_string_array_drop(void) __asm__("_make_string_array_drop");
+extern int nested_drop(void) __asm__("_nested_drop");
+extern int return_and_drop(void) __asm__("_return_and_drop");
+extern int int_to_string_len(int) __asm__("_int_to_string_len");
+extern int int_to_string_value(int) __asm__("_int_to_string_value");
+extern int bool_to_string_len(int) __asm__("_bool_to_string_len");
+extern int string_to_string_len(uint16_t *) __asm__("_string_to_string_len");
+extern int parse_int_value(uint16_t *) __asm__("_parse_int_value");
+extern int parse_int_negative(uint16_t *) __asm__("_parse_int_negative");
+extern int push_int(void) __asm__("_push_int");
+extern int push_bool(void) __asm__("_push_bool");
+extern int push_string(void) __asm__("_push_string");
+extern int append_int(void) __asm__("_append_int");
+extern int append_bool(void) __asm__("_append_bool");
+extern int append_string(void) __asm__("_append_string");
+extern int map_int_sum(void) __asm__("_map_int_sum");
+extern int map_int_to_string(void) __asm__("_map_int_to_string");
+extern int filter_even_length(void) __asm__("_filter_even_length");
+extern int filter_string_length(void) __asm__("_filter_string_length");
+extern int println_int(void) __asm__("_println_int");
+extern int println_string(void) __asm__("_println_string");
+extern int println_bool(void) __asm__("_println_bool");
+extern int print_int(void) __asm__("_print_int");
+extern int point_sum(void) __asm__("_point_sum");
+extern int point_move(void) __asm__("_point_move");
+extern int point_make_and_sum(void) __asm__("_point_make_and_sum");
+extern int shape_make_circle(void) __asm__("_shape_make_circle");
+extern int shape_make_square(void) __asm__("_shape_make_square");
+extern int shape_make_dot(void) __asm__("_shape_make_dot");
+extern int greet_point(void) __asm__("_greet_point");
+extern int greet_point_extra(void) __asm__("_greet_point_extra");
+extern int greet_shape(void) __asm__("_greet_shape");
+extern int greet_shape_extra(void) __asm__("_greet_shape_extra");
+extern int labeled_label_len(void) __asm__("_labeled_label_len");
+extern int labeled_replace_label(void) __asm__("_labeled_replace_label");
+extern int labeled_tag_len(void) __asm__("_labeled_tag_len");
+extern int vec_array_sum(void) __asm__("_vec_array_sum");
+extern int vec_array_second(void) __asm__("_vec_array_second");
+extern int vec_array_replace(void) __asm__("_vec_array_replace");
+extern int vec_push(void) __asm__("_vec_push");
+extern int msg_array_sum(void) __asm__("_msg_array_sum");
+extern int msg_array_first(void) __asm__("_msg_array_first");
+extern int vec_sized_int(void) __asm__("_vec_sized_int");
+extern int vec_sized_bool(void) __asm__("_vec_sized_bool");
+extern int greet_point_constrained(void) __asm__("_greet_point_constrained");
+extern int greet_shape_constrained(void) __asm__("_greet_shape_constrained");
+extern int64_t mb_live_count(void) __asm__("_mb_live_count");
+#else
+extern int fib(int);
+extern int classify(int, int);
+extern int bool_match(int);
+extern int bool_same(int, int);
+extern int arithmetic(int, int);
+extern int negate(int);
+extern int compare(int, int);
+extern int different_only(int, int);
+extern int is_positive(int);
+extern int maybe_bump(int, int);
+extern void echo_unit(int);
+extern int unit_arg(void *, int);
+extern int sum_to(int);
+extern int sum_range(int);
+extern int count_down(int);
+extern int short_circuit_probe(int);
+extern int recursive_rhs(int);
+extern int range_sum(int);
+extern int range_sum_inclusive(int);
+extern int range_count(int);
+extern int capped_sum(int);
+extern int outer_break(int);
+extern int outer_continue(int);
+extern int range_down(int);
+extern int range_down_exclusive(int);
+extern int unary_plus(int);
+extern int array_literal_sum(void);
+extern int array_index_assign(int);
+extern int array_length(int32_t *);
+extern int array_for_in_sum(int32_t *);
+extern int array_make_and_sum(int);
+extern int string_length(uint16_t *);
+extern int string_concat_length(uint16_t *, uint16_t *);
+extern int string_literal_length(void);
+extern int identity_int(void);
+extern int identity_bool(void);
+extern int first_int(void);
+extern int first_bool(void);
+extern int pair_head_int(void);
+extern int pair_head_bool(void);
+extern int first_of_or(int32_t *, int);
+extern int adder_result(void);
+extern int adder_twice(int, int);
+extern int apply_twice_literal(int);
+extern int apply_twice_adder(void);
+extern int mutable_counter(void);
+extern int counter_with_param(int);
+extern int curried(void);
+extern int ask_once(void);
+extern int ask_twice(void);
+extern int ask_fallback(void);
+extern int ask_nested(void);
+extern int string_array_total_length(void);
+extern int nested_array_sum(void);
+extern int deep_array_sum(void);
+extern int string_array_first_length(uint16_t **);
+extern int string_array_replace_first(void);
+extern int string_concat_drop(void);
+extern int make_string_array_drop(void);
+extern int nested_drop(void);
+extern int return_and_drop(void);
+extern int int_to_string_len(int);
+extern int int_to_string_value(int);
+extern int bool_to_string_len(int);
+extern int string_to_string_len(uint16_t *);
+extern int parse_int_value(uint16_t *);
+extern int parse_int_negative(uint16_t *);
+extern int push_int(void);
+extern int push_bool(void);
+extern int push_string(void);
+extern int append_int(void);
+extern int append_bool(void);
+extern int append_string(void);
+extern int map_int_sum(void);
+extern int map_int_to_string(void);
+extern int filter_even_length(void);
+extern int filter_string_length(void);
+extern int println_int(void);
+extern int println_string(void);
+extern int println_bool(void);
+extern int print_int(void);
+extern int point_sum(void);
+extern int point_move(void);
+extern int point_make_and_sum(void);
+extern int shape_make_circle(void);
+extern int shape_make_square(void);
+extern int shape_make_dot(void);
+extern int greet_point(void);
+extern int greet_point_extra(void);
+extern int greet_shape(void);
+extern int greet_shape_extra(void);
+extern int labeled_label_len(void);
+extern int labeled_replace_label(void);
+extern int labeled_tag_len(void);
+extern int vec_array_sum(void);
+extern int vec_array_second(void);
+extern int vec_array_replace(void);
+extern int vec_push(void);
+extern int msg_array_sum(void);
+extern int msg_array_first(void);
+extern int vec_sized_int(void);
+extern int vec_sized_bool(void);
+extern int greet_point_constrained(void);
+extern int greet_shape_constrained(void);
+extern int64_t mb_live_count(void);
+#endif
+
+int main(void) {
+  printf("fib(10)=%d\n", fib(10));
+  printf("fib(12)=%d\n", fib(12));
+
+  printf("classify(0,true)=%d\n", classify(0, 1));
+  printf("classify(1,true)=%d\n", classify(1, 1));
+  printf("classify(5,true)=%d\n", classify(5, 1));
+  printf("classify(3,false)=%d\n", classify(3, 0));
+  printf("classify(4,false)=%d\n", classify(4, 0));
+  printf("classify(7,false)=%d\n", classify(7, 0));
+
+  printf("bool_match(true)=%d\n", bool_match(1));
+  printf("bool_match(false)=%d\n", bool_match(0));
+  printf("bool_same(true,true)=%d\n", bool_same(1, 1));
+  printf("bool_same(true,false)=%d\n", bool_same(1, 0));
+
+  printf("arithmetic(9,2)=%d\n", arithmetic(9, 2));
+  printf("arithmetic(20,6)=%d\n", arithmetic(20, 6));
+
+  printf("negate(7)=%d\n", negate(7));
+  printf("negate(-5)=%d\n", negate(-5));
+
+  printf("compare(1,2)=%d\n", compare(1, 2));
+  printf("compare(-5,2)=%d\n", compare(-5, 2));
+  printf("compare(5,3)=%d\n", compare(5, 3));
+  printf("compare(-1,-1)=%d\n", compare(-1, -1));
+
+  printf("different_only(3,4)=%d\n", different_only(3, 4));
+  printf("different_only(3,3)=%d\n", different_only(3, 3));
+
+  printf("is_positive(5)=%d\n", is_positive(5));
+  printf("is_positive(-3)=%d\n", is_positive(-3));
+
+  printf("maybe_bump(5,true)=%d\n", maybe_bump(5, 1));
+  printf("maybe_bump(5,false)=%d\n", maybe_bump(5, 0));
+
+  echo_unit(42);
+  printf("unit_arg(NULL,9)=%d\n", unit_arg(NULL, 9));
+
+  printf("sum_to(10)=%d\n", sum_to(10));
+  printf("sum_to(0)=%d\n", sum_to(0));
+  printf("sum_to(100)=%d\n", sum_to(100));
+  printf("sum_range(10)=%d\n", sum_range(10));
+  printf("sum_range(5)=%d\n", sum_range(5));
+  printf("count_down(7)=%d\n", count_down(7));
+  printf("count_down(0)=%d\n", count_down(0));
+  // n > 0 short-circuits bump for n <= 0 (hits stay 0); for n > 0 the RHS
+  // runs once per iteration: 4 hits. n < 0 short-circuits the || RHS, so
+  // hits += 10 four times for n < 0; for n >= 0 the RHS bump(n) > 100 is
+  // false, adding nothing.
+  printf("short_circuit_probe(2)=%d\n", short_circuit_probe(2));
+  printf("short_circuit_probe(0)=%d\n", short_circuit_probe(0));
+  printf("short_circuit_probe(-1)=%d\n", short_circuit_probe(-1));
+  printf("recursive_rhs(3)=%d\n", recursive_rhs(3));
+  printf("recursive_rhs(101)=%d\n", recursive_rhs(101));
+  printf("recursive_rhs(-5)=%d\n", recursive_rhs(-5));
+  // 0..<n sums 0..n-1; 0..=n sums 0..n; range_count counts 0..n.
+  printf("range_sum(10)=%d\n", range_sum(10));
+  printf("range_sum(0)=%d\n", range_sum(0));
+  printf("range_sum_inclusive(10)=%d\n", range_sum_inclusive(10));
+  printf("range_sum_inclusive(0)=%d\n", range_sum_inclusive(0));
+  printf("range_count(5)=%d\n", range_count(5));
+  // capped_sum: i=1,2 added; i=3 skipped (continue); i=4,5,6 added;
+  // i=7 breaks before adding. Total 1+2+4+5+6 = 18, regardless of n >= 7.
+  printf("capped_sum(10)=%d\n", capped_sum(10));
+  printf("capped_sum(3)=%d\n", capped_sum(3));
+  // outer_break exits the outer loop on the first inner iteration.
+  printf("outer_break(5)=%d\n", outer_break(5));
+  // outer_continue jumps back to the outer condition every iteration, so
+  // the `hits = hits + 100` line never runs.
+  printf("outer_continue(5)=%d\n", outer_continue(5));
+  // n>=..0 sums n..0; n>..0 sums n..1 (5+4+3+2+1 = 15 for n=5).
+  printf("range_down(5)=%d\n", range_down(5));
+  printf("range_down_exclusive(5)=%d\n", range_down_exclusive(5));
+  printf("unary_plus(7)=%d\n", unary_plus(7));
+  printf("unary_plus(-3)=%d\n", unary_plus(-3));
+
+  printf("array_literal_sum()=%d\n", array_literal_sum());
+  // n=10: xs becomes [10, 12, 30, 4] -> 56. n=0: [0, 2, 0, 4] -> 6.
+  printf("array_index_assign(10)=%d\n", array_index_assign(10));
+  printf("array_index_assign(0)=%d\n", array_index_assign(0));
+
+  // Build Array[Int] / String objects in the moonbit_object header
+  // layout (rc in the low word, len in meta) to pass to the frontend
+  // functions; payload follows the 8-byte header.
+  {
+    struct mb_object {
+      int32_t rc;
+      uint32_t len;
+    };
+    int32_t data[5] = {5, 10, 15, 20, 25};
+    struct mb_object *arr = (struct mb_object *)malloc(sizeof(*arr) +
+                                                       sizeof(data));
+    // Ownership transfer: each frontend call drops the parameter, so
+    // grant one reference per call plus one C-owned reference.
+    arr->rc = (3 << 5) | 1;
+    arr->len = 5;
+    memcpy(arr + 1, data, sizeof(data));
+    printf("array_length(5 elems)=%d\n", array_length((int32_t *)(arr + 1)));
+    printf("array_for_in_sum(5 elems)=%d\n",
+           array_for_in_sum((int32_t *)(arr + 1)));
+    free(arr);
+  }
+  // [n, n+1, n+2] summed: 3n + 3.
+  printf("array_make_and_sum(10)=%d\n", array_make_and_sum(10));
+  printf("array_make_and_sum(-1)=%d\n", array_make_and_sum(-1));
+  {
+    struct mb_object {
+      int32_t rc;
+      uint32_t len;
+    };
+    uint16_t hello[6] = {'h', 'e', 'l', 'l', 'o', 0};
+    uint16_t world[6] = {'w', 'o', 'r', 'l', 'd', 0};
+    struct mb_object *s1 = (struct mb_object *)malloc(sizeof(*s1) +
+                                                      sizeof(hello));
+    // s1 is passed to two calls, each of which drops its parameter;
+    // grant one reference per call plus one C-owned reference.
+    s1->rc = (3 << 5) | 1;
+    s1->len = 5;
+    memcpy(s1 + 1, hello, sizeof(hello));
+    struct mb_object *s2 = (struct mb_object *)malloc(sizeof(*s2) +
+                                                      sizeof(world));
+    s2->rc = (2 << 5) | 1;
+    s2->len = 5;
+    memcpy(s2 + 1, world, sizeof(world));
+    printf("string_length(hello)=%d\n", string_length((uint16_t *)(s1 + 1)));
+    printf("string_concat_length(hello,world)=%d\n",
+           string_concat_length((uint16_t *)(s1 + 1), (uint16_t *)(s2 + 1)));
+    free(s1);
+    free(s2);
+  }
+  printf("string_literal_length()=%d\n", string_literal_length());
+
+  // Generics: monomorphized instances identity__Int / identity__Bool /
+  // first_of__Int / first_of__Bool / pair_head__Int / pair_head__Bool.
+  printf("identity_int()=%d\n", identity_int());
+  printf("identity_bool()=%d\n", identity_bool());
+  printf("first_int()=%d\n", first_int());
+  printf("first_bool()=%d\n", first_bool());
+  printf("pair_head_int()=%d\n", pair_head_int());
+  printf("pair_head_bool()=%d\n", pair_head_bool());
+  {
+    // first_of_or([9, 8], 42): the length > 0 branch reads xs[0] = 9.
+    struct mb_object {
+      int32_t rc;
+      uint32_t len;
+    };
+    int32_t data[2] = {9, 8};
+    struct mb_object *arr = (struct mb_object *)malloc(sizeof(*arr) +
+                                                       sizeof(data));
+    arr->rc = (2 << 5) | 1;
+    arr->len = 2;
+    memcpy(arr + 1, data, sizeof(data));
+    printf("first_of_or([9,8],42)=%d\n", first_of_or((int32_t *)(arr + 1), 42));
+    free(arr);
+  }
+  // Closures: environment capture by value and by alloca pointer,
+  // higher-order parameters and returned function values.
+  printf("adder_result()=%d\n", adder_result());
+  printf("adder_twice(10,5)=%d\n", adder_twice(10, 5));
+  printf("apply_twice_literal(3)=%d\n", apply_twice_literal(3));
+  printf("apply_twice_adder()=%d\n", apply_twice_adder());
+  printf("mutable_counter()=%d\n", mutable_counter());
+  printf("counter_with_param(10)=%d\n", counter_with_param(10));
+  printf("curried()=%d\n", curried());
+  // Effects: handlers resume with a value, a handler returning without
+  // resuming substitutes the operation result, and the innermost
+  // handler wins.
+  printf("ask_once()=%d\n", ask_once());
+  printf("ask_twice()=%d\n", ask_twice());
+  printf("ask_fallback()=%d\n", ask_fallback());
+  printf("ask_nested()=%d\n", ask_nested());
+
+  // Reference-element arrays (Array[String] / Array[Array[Int]]):
+  // for-in sums element lengths, nested indexing walks ref-arrays.
+  printf("string_array_total_length()=%d\n", string_array_total_length());
+  printf("nested_array_sum()=%d\n", nested_array_sum());
+  printf("deep_array_sum()=%d\n", deep_array_sum());
+  {
+    // Build an Array[String] by hand in the moonbit_object layout:
+    // REF_ARRAY header (kind 2) + two String payload pointers.
+    struct mb_object {
+      int32_t rc;
+      uint32_t len;
+    };
+    uint16_t hello[6] = {'h', 'e', 'l', 'l', 'o', 0};
+    uint16_t world[6] = {'w', 'o', 'r', 'l', 'd', 0};
+    struct mb_object *s1 = (struct mb_object *)malloc(sizeof(*s1) +
+                                                      sizeof(hello));
+    s1->rc = (2 << 5) | 1;
+    s1->len = 5;
+    memcpy(s1 + 1, hello, sizeof(hello));
+    struct mb_object *s2 = (struct mb_object *)malloc(sizeof(*s2) +
+                                                      sizeof(world));
+    s2->rc = (2 << 5) | 1;
+    s2->len = 5;
+    memcpy(s2 + 1, world, sizeof(world));
+    void *elems[2] = {(void *)(s1 + 1), (void *)(s2 + 1)};
+    struct mb_object *arr = (struct mb_object *)malloc(sizeof(*arr) +
+                                                       sizeof(elems));
+    arr->rc = (1 << 5) | 2;
+    arr->len = 2;
+    memcpy(arr + 1, elems, sizeof(elems));
+    // string_array_first_length drops its borrowed xs, but the caller
+    // still owns the array and both strings: bump each count so the
+    // frontend's decrefs only cancel its own borrows.
+    arr->rc += 1 << 5;
+    s1->rc += 1 << 5;
+    s2->rc += 1 << 5;
+    printf("string_array_first_length(hello,world)=%d\n",
+           string_array_first_length((uint16_t **)(arr + 1)));
+    arr->rc -= 1 << 5;
+    s1->rc -= 1 << 5;
+    s2->rc -= 1 << 5;
+    free(arr);
+    free(s1);
+    free(s2);
+  }
+  printf("string_array_replace_first()=%d\n", string_array_replace_first());
+  printf("string_concat_drop()=%d\n", string_concat_drop());
+  printf("make_string_array_drop()=%d\n", make_string_array_drop());
+  printf("nested_drop()=%d\n", nested_drop());
+  printf("return_and_drop()=%d\n", return_and_drop());
+  // Reference-count release check: after all the frontend functions
+  // above return, every headed object they allocated must have been
+  // dropped to zero (the C driver only frees its own allocations).
+  // Core-compatibility first step: extern C bindings for
+  // println/print, Int/Bool/String to_string, parse_int, and
+  // Array push/append/map/filter.
+  printf("int_to_string_len(42)=%d\n", int_to_string_len(42));
+  printf("int_to_string_len(-7)=%d\n", int_to_string_len(-7));
+  printf("int_to_string_len(0)=%d\n", int_to_string_len(0));
+  printf("int_to_string_value(123)=%d\n", int_to_string_value(123));
+  printf("int_to_string_value(-45)=%d\n", int_to_string_value(-45));
+  printf("bool_to_string_len(true)=%d\n", bool_to_string_len(1));
+  printf("bool_to_string_len(false)=%d\n", bool_to_string_len(0));
+  {
+    struct mb_object {
+      int32_t rc;
+      uint32_t len;
+    };
+    uint16_t hello[6] = {'h', 'e', 'l', 'l', 'o', 0};
+    struct mb_object *s1 = (struct mb_object *)malloc(sizeof(*s1) +
+                                                      sizeof(hello));
+    // Each call decrefs its String argument once (parse_int) or
+    // takes a fresh owned reference (to_string), so grant one
+    // reference per call plus one C-owned reference.
+    s1->rc = (3 << 5) | 1;
+    s1->len = 5;
+    memcpy(s1 + 1, hello, sizeof(hello));
+    printf("string_to_string_len(hello)=%d\n",
+           string_to_string_len((uint16_t *)(s1 + 1)));
+    uint16_t digits[5] = {'4', '2', 0, 0, 0};
+    struct mb_object *s2 = (struct mb_object *)malloc(sizeof(*s2) +
+                                                      sizeof(digits));
+    // One C-owned reference plus one for the parse_int call (the
+    // runtime decrefs the call's fresh owned reference itself).
+    s2->rc = (2 << 5) | 1;
+    s2->len = 2;
+    memcpy(s2 + 1, digits, sizeof(digits));
+    printf("parse_int_value(\"42\")=%d\n", parse_int_value((uint16_t *)(s2 + 1)));
+    uint16_t neg[5] = {'-', '7', 0, 0, 0};
+    struct mb_object *s3 = (struct mb_object *)malloc(sizeof(*s3) +
+                                                      sizeof(neg));
+    // One C-owned reference plus one for the parse_int call.
+    s3->rc = (2 << 5) | 1;
+    s3->len = 2;
+    memcpy(s3 + 1, neg, sizeof(neg));
+    printf("parse_int_negative(\"-7\")=%d\n",
+           parse_int_negative((uint16_t *)(s3 + 1)));
+    free(s1);
+    free(s2);
+    free(s3);
+  }
+  printf("push_int()=%d\n", push_int());
+  printf("push_bool()=%d\n", push_bool());
+  printf("push_string()=%d\n", push_string());
+  printf("append_int()=%d\n", append_int());
+  printf("append_bool()=%d\n", append_bool());
+  printf("append_string()=%d\n", append_string());
+  printf("map_int_sum()=%d\n", map_int_sum());
+  printf("map_int_to_string()=%d\n", map_int_to_string());
+  printf("filter_even_length()=%d\n", filter_even_length());
+  printf("filter_string_length()=%d\n", filter_string_length());
+  printf("println_int()=%d\n", println_int());
+  printf("println_string()=%d\n", println_string());
+  printf("println_bool()=%d\n", println_bool());
+  printf("print_int()=%d\n", print_int());
+  printf("point_sum()=%d\n", point_sum());
+  printf("point_move()=%d\n", point_move());
+  printf("point_make_and_sum()=%d\n", point_make_and_sum());
+  printf("shape_make_circle()=%d\n", shape_make_circle());
+  printf("shape_make_square()=%d\n", shape_make_square());
+  printf("shape_make_dot()=%d\n", shape_make_dot());
+  printf("greet_point()=%d\n", greet_point());
+  printf("greet_point_extra()=%d\n", greet_point_extra());
+  printf("greet_shape()=%d\n", greet_shape());
+  printf("greet_shape_extra()=%d\n", greet_shape_extra());
+  printf("labeled_label_len()=%d\n", labeled_label_len());
+  printf("labeled_replace_label()=%d\n", labeled_replace_label());
+  printf("labeled_tag_len()=%d\n", labeled_tag_len());
+  printf("vec_array_sum()=%d\n", vec_array_sum());
+  printf("vec_array_second()=%d\n", vec_array_second());
+  printf("vec_array_replace()=%d\n", vec_array_replace());
+  printf("vec_push()=%d\n", vec_push());
+  printf("msg_array_sum()=%d\n", msg_array_sum());
+  printf("msg_array_first()=%d\n", msg_array_first());
+  printf("vec_sized_int()=%d\n", vec_sized_int());
+  printf("vec_sized_bool()=%d\n", vec_sized_bool());
+  printf("greet_point_constrained()=%d\n", greet_point_constrained());
+  printf("greet_shape_constrained()=%d\n", greet_shape_constrained());
+  printf("mb_live_count()=%lld\n", (long long)mb_live_count());
+  return 0;
+}

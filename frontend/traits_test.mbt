@@ -1,0 +1,137 @@
+///|
+test "trait impl method calls lower to static impl functions" {
+  let source =
+    #|struct Point {
+    #|  x : Int
+    #|  mut y : Int
+    #|}
+    #|trait Greeter {
+    #|  greet(self : Self) -> Int
+    #|  greet_extra(self : Self, extra : Int) -> Int
+    #|}
+    #|impl Greeter for Point with greet(self) {
+    #|  self.x + self.y
+    #|}
+    #|impl Greeter for Point with greet_extra(self, extra : Int) {
+    #|  self.x + self.y + extra
+    #|}
+    #|fn greet_point() -> Int {
+    #|  let p = Point::{ x: 4, y: 6 }
+    #|  p.greet()
+    #|}
+    #|fn greet_point_extra() -> Int {
+    #|  let p = Point::{ x: 4, y: 6 }
+    #|  p.greet_extra(10)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @impl_Greeter_Point_greet(ptr %self)")
+  assert_has(ir, "define i32 @impl_Greeter_Point_greet_extra(ptr %self, i32 %extra)")
+  assert_has(ir, "call i32 @impl_Greeter_Point_greet(ptr %0)")
+  assert_has(ir, "call i32 @impl_Greeter_Point_greet_extra(ptr %0, i32 10)")
+  let riscv = riscv_of(source)
+  assert_has(riscv, ".global impl_Greeter_Point_greet")
+  assert_has(riscv, "call impl_Greeter_Point_greet")
+  let aarch64 = aarch64_of(source)
+  assert_has(aarch64, ".global _impl_Greeter_Point_greet")
+  assert_has(aarch64, "bl _impl_Greeter_Point_greet")
+}
+
+///|
+test "enum types can implement traits and call methods through enum values" {
+  let source =
+    #|enum Shape {
+    #|  Circle(Int)
+    #|  Dot
+    #|}
+    #|trait Sizer {
+    #|  size(self : Self) -> Int
+    #|}
+    #|impl Sizer for Shape with size(self) {
+    #|  match self {
+    #|    Circle(r) => r * 2
+    #|    Dot => 0
+    #|  }
+    #|}
+    #|fn shape_size() -> Int {
+    #|  Shape::Circle(21).size()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @impl_Sizer_Shape_size(ptr %self)")
+  assert_has(ir, "define i32 @shape_size()")
+}
+
+///|
+test "trait impls reject unknown traits, methods and duplicate impls" {
+  let decl =
+    #|struct Point {
+    #|  x : Int
+    #|  mut y : Int
+    #|}
+    #|trait Greeter {
+    #|  greet(self : Self) -> Int
+    #|}
+  expect_failure(
+    decl + "\nimpl Missing for Point with greet(self) { self.x }",
+    "impl for unknown trait 'Missing'",
+  )
+  expect_failure(
+    decl + "\nimpl Greeter for Point with wave(self) { self.x }",
+    "trait 'Greeter' has no method 'wave'",
+  )
+  expect_failure(
+    decl + "\nimpl Greeter for Point with greet(self) { self.x }\nimpl Greeter for Point with greet(self) { self.y }",
+    "duplicate impl of method 'greet' for type 'Point'",
+  )
+  expect_failure(
+    decl + "\nimpl Greeter for Int with greet(self) { 0 }",
+    "impl type must be a named struct/enum type in the subset",
+  )
+}
+
+///|
+test "method calls require an impl for the receiver type" {
+  let decl =
+    #|struct Point {
+    #|  x : Int
+    #|  mut y : Int
+    #|}
+    #|trait Greeter {
+    #|  greet(self : Self) -> Int
+    #|}
+  expect_failure(
+    decl + "\nfn f() -> Int { let p = Point::{ x: 1, y: 2 }\n  p.greet() }",
+    "no impl of method 'greet' for type 'Point'",
+  )
+  expect_failure(
+    decl + "\nfn f() -> Int { let x = 1\n  x.greet() }",
+    "method call '.greet()' on a non-struct/non-enum value of type Int",
+  )
+  expect_failure(
+    decl + "\nimpl Greeter for Point with greet(self) { self.x }\nfn f() -> Int { let p = Point::{ x: 1, y: 2 }\n  p.greet(3) }",
+    "method 'greet' of 'Point' expects 0 argument(s), got 1",
+  )
+}
+
+///|
+test "trait methods must take self : Self first and impls must match arity" {
+  expect_failure(
+    "trait T { m(self : Int) -> Int }",
+    "first parameter of trait method 'm' must be 'self : Self'",
+  )
+  expect_failure(
+    "trait T { m(x : Int) -> Int }",
+    "first parameter of trait method 'm' must be 'self : Self'",
+  )
+  let decl =
+    #|struct Point {
+    #|  x : Int
+    #|  mut y : Int
+    #|}
+    #|trait Greeter {
+    #|  greet(self : Self, extra : Int) -> Int
+    #|}
+  expect_failure(
+    decl + "\nimpl Greeter for Point with greet(self) { self.x }",
+    "has 0 parameter(s), but the trait declares 1",
+  )
+}

@@ -1,0 +1,104 @@
+///|
+test "errors: break/continue outside loops and with unknown labels" {
+  expect_failure("fn f() -> Int { break }", "'break' outside a loop")
+  expect_failure("fn f() -> Int { continue }", "'continue' outside a loop")
+  let bad_label =
+    #|fn f() -> Int {
+    #|  while true {
+    #|    break missing~
+    #|  }
+    #|  0
+    #|}
+  expect_failure(bad_label, "'break' label 'missing' does not match any enclosing loop")
+  let bad_continue_label =
+    #|fn f() -> Int {
+    #|  while true {
+    #|    continue missing~
+    #|  }
+    #|  0
+    #|}
+  expect_failure(bad_continue_label, "'continue' label 'missing' does not match any enclosing loop")
+  let labelled_block_break =
+    #|fn f() -> Int {
+    #|  outer~: {
+    #|    break outer~
+    #|  }
+    #|  0
+    #|}
+  expect_failure(labelled_block_break, "'break' label 'outer' does not match any enclosing loop")
+}
+
+///|
+test "errors: break/continue with value arguments" {
+  let break_arg =
+    #|fn f() -> Int {
+    #|  while true {
+    #|    break 42
+    #|  }
+    #|  0
+    #|}
+  expect_failure(break_arg, "break with a value argument is not supported")
+  let continue_args =
+    #|fn f() -> Int {
+    #|  while true {
+    #|    continue 1, 2
+    #|  }
+    #|  0
+    #|}
+  expect_failure(continue_args, "continue with value arguments is not supported")
+}
+
+///|
+test "errors: for x in ... shape restrictions" {
+  let multi_pattern =
+    #|fn f(n : Int) -> Int {
+    #|  for i, j in 0..<n { i }
+    #|  0
+    #|}
+  expect_failure(multi_pattern, "for x in ... supports exactly one loop variable")
+  let tuple_pattern =
+    #|fn f(n : Int) -> Int {
+    #|  for (i, j) in 0..<n { i }
+    #|  0
+    #|}
+  expect_failure(tuple_pattern, "for x in ... only supports a single variable pattern")
+  let with_init =
+    #|fn f(n : Int) -> Int {
+    #|  let mut t = 0
+    #|  for i in 0..<n; t = 0 { t }
+    #|  t
+    #|}
+  expect_failure(with_init, "for x in ... with init or continue blocks is not supported")
+  let with_continue =
+    #|fn f(n : Int) -> Int {
+    #|  let mut t = 0
+    #|  for i in 0..<n; t = 0; i = i + 1 { t }
+    #|  t
+    #|}
+  expect_failure(with_continue, "for x in ... with init or continue blocks is not supported")
+  let dotdot =
+    #|fn f(n : Int) -> Int {
+    #|  for i in 0..n { i }
+    #|  0
+    #|}
+  expect_failure(dotdot, "parse error at")
+  // Non-range `for x in ...` now iterates `Array[Int]`; a non-array
+  // iterable is rejected by the type checker.
+  let non_array_iterable =
+    #|fn f(n : Int) -> Int {
+    #|  for i in 42 { i }
+    #|  0
+    #|}
+  expect_failure(non_array_iterable, "for x in ... iterable must be an Array type")
+  let bool_bound =
+    #|fn f(n : Int) -> Int {
+    #|  for i in true..<n { i }
+    #|  0
+    #|}
+  expect_failure(bool_bound, "operand of 'for x in ... range start': expected Int, found Bool")
+}
+
+///|
+test "errors: unary plus on non-Int" {
+  expect_failure("fn f(x : Bool) -> Int { +x }", "operand of '+': expected Int, found Bool")
+}

@@ -1,0 +1,5 @@
+import {
+  "wzzc-dev/demo",
+}
+
+pkgtype(kind: "executable")
