@@ -150,6 +150,10 @@ fn Lowerer::return_type_for_ty(
       raise FrontendError(
         "internal lowering error: uninstantiated type parameter '\{name}' reached lowering",
       )
+    TyIter(_) =>
+      raise FrontendError(
+        "internal lowering error: Iter type reached lowering as a value type",
+      )
   }
 }
 
@@ -187,6 +191,10 @@ fn Lowerer::param_type_for_ty(
     TyVar(name) =>
       raise FrontendError(
         "internal lowering error: uninstantiated type parameter '\{name}' reached lowering",
+      )
+    TyIter(_) =>
+      raise FrontendError(
+        "internal lowering error: Iter type reached lowering as a value type",
       )
   }
 }
@@ -1153,6 +1161,10 @@ fn Lowerer::join_branches(
     ResNever =>
       raise FrontendError(
         "internal lowering error: never-returning expression has a reachable branch",
+      )
+    ResIter(_) =>
+      raise FrontendError(
+        "internal lowering error: Iter value reached lowering as a materialized value",
       )
     ResInt
     | ResInt64
@@ -2525,6 +2537,10 @@ fn Lowerer::lower_expr(
               raise FrontendError(
                 "internal lowering error: mutable variable '\{name}' has type Never",
               )
+            ResIter(_) =>
+              raise FrontendError(
+                "internal lowering error: Iter value reached lowering as a materialized value",
+              )
           }
         None =>
           match expr.ty {
@@ -2566,6 +2582,10 @@ fn Lowerer::lower_expr(
             ResNever =>
               raise FrontendError(
                 "internal lowering error: variable '\{name}' has type Never",
+              )
+            ResIter(_) =>
+              raise FrontendError(
+                "internal lowering error: Iter value reached lowering as a materialized value",
               )
           }
       }
@@ -2614,6 +2634,10 @@ fn Lowerer::lower_expr(
             raise FrontendError(
               "internal lowering error: call argument never returns",
             )
+          ResIter(_) =>
+            raise FrontendError(
+              "internal lowering error: Iter value reached lowering as a materialized value",
+            )
         }
       }
       let call = self.builder.createCall(func, arg_values)
@@ -2642,6 +2666,10 @@ fn Lowerer::lower_expr(
         | ResTuple(_) => Some((call : &@IR.Value))
         ResNever =>
           raise FrontendError("internal lowering error: call has type Never")
+        ResIter(_) =>
+          raise FrontendError(
+            "internal lowering error: Iter value reached lowering as a materialized value",
+          )
       }
     }
     TEBin(op, lhs, rhs) =>
@@ -2931,6 +2959,10 @@ fn Lowerer::lower_expr(
         ResNever =>
           raise FrontendError(
             "internal lowering error: let binding value never returns",
+          )
+        ResIter(_) =>
+          raise FrontendError(
+            "internal lowering error: Iter value reached lowering as a materialized value",
           )
       }
       let body_env = env.copy()
@@ -3298,6 +3330,10 @@ fn Lowerer::lower_expr(
               ResNever =>
                 raise FrontendError(
                   "internal lowering error: never-returning return value left a live block",
+                )
+              ResIter(_) =>
+                raise FrontendError(
+                  "internal lowering error: Iter value reached lowering as a materialized value",
                 )
             }
           }
@@ -3889,6 +3925,10 @@ fn Lowerer::lower_expr(
           raise FrontendError(
             "internal lowering error: impl call has type Never",
           )
+        ResIter(_) =>
+          raise FrontendError(
+            "internal lowering error: Iter value reached lowering as a materialized value",
+          )
       }
     }
     TEIndexGet(array, index) => {
@@ -4049,6 +4089,13 @@ fn Lowerer::lower_expr(
     TEAppend(name, other) => self.lower_append(name, other, env, mut_env, loops)
     TEMap(target, fun) => self.lower_map(target, fun, env, mut_env, loops)
     TEFilter(target, fun) => self.lower_filter(target, fun, env, mut_env, loops)
+    TEIter(_) | TERange(_, _, _, _) | TEIterMap(_, _) | TEIterFilter(_, _) =>
+      raise FrontendError(
+        "internal lowering error: iterator expression reached lowering without a consumer",
+      )
+    TEIterCollect(target) =>
+      self.lower_iter_collect(target, env, mut_env, loops)
+    TEIterCount(target) => self.lower_iter_count(target, env, mut_env, loops)
     TETostring(target) => {
       let value = self.lower_as_value(
         target, env, mut_env, loops, "'.to_string()' target",
@@ -4300,6 +4347,10 @@ fn Lowerer::lower_expr(
           raise FrontendError(
             "internal lowering error: let mut binding value never returns",
           )
+        ResIter(_) =>
+          raise FrontendError(
+            "internal lowering error: Iter value reached lowering as a materialized value",
+          )
       }
       let body_env = env.copy()
       let body_mut = mut_env.copy()
@@ -4336,6 +4387,7 @@ fn Lowerer::lower_expr(
           slot = Some(ptr)
         }
         ResNever => ()
+        ResIter(_) => ()
       }
       let scope : Array[OwnedBinding] = []
       if is_counted_ty(rhs.ty) {
@@ -4459,6 +4511,10 @@ fn Lowerer::closure_struct_type(
         TyVar(name) =>
           raise FrontendError(
             "internal lowering error: closure captures uninstantiated type parameter '\{name}'",
+          )
+        TyIter(_) =>
+          raise FrontendError(
+            "internal lowering error: Iter type reached lowering as a value type",
           )
       }
     }
@@ -4644,6 +4700,10 @@ fn Lowerer::lower_closure(
         raise FrontendError(
           "internal lowering error: closure parameter has uninstantiated type parameter '\{name}'",
         )
+      TyIter(_) =>
+        raise FrontendError(
+          "internal lowering error: Iter type reached lowering as a value type",
+        )
     }
     arg_index = arg_index + 1
   }
@@ -4704,6 +4764,10 @@ fn Lowerer::lower_closure(
         TyVar(name) =>
           raise FrontendError(
             "internal lowering error: closure capture has uninstantiated type parameter '\{name}'",
+          )
+        TyIter(_) =>
+          raise FrontendError(
+            "internal lowering error: Iter type reached lowering as a value type",
           )
       }
     }
@@ -4794,6 +4858,10 @@ fn Lowerer::lower_closure(
         raise FrontendError(
           "internal lowering error: closure return type has uninstantiated type parameter '\{name}'",
         )
+      TyIter(_) =>
+        raise FrontendError(
+          "internal lowering error: Iter type reached lowering as a value type",
+        )
     }
   }
   self.drop_scopes = saved_scopes
@@ -4860,6 +4928,10 @@ fn Lowerer::call_closure_value(
       ResNever =>
         raise FrontendError(
           "internal lowering error: closure call argument never returns",
+        )
+      ResIter(_) =>
+        raise FrontendError(
+          "internal lowering error: Iter value reached lowering as a materialized value",
         )
     }
   }
@@ -5833,6 +5905,10 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
         raise FrontendError(
           "internal lowering error: parameter '\{param_name}' of '\{func.name}' has uninstantiated type parameter '\{name}'",
         )
+      TyIter(_) =>
+        raise FrontendError(
+          "internal lowering error: Iter type reached lowering as a value type",
+        )
     }
     index = index + 1
   }
@@ -5908,6 +5984,10 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       TyVar(name) =>
         raise FrontendError(
           "internal lowering error: return type of '\{func.name}' has uninstantiated type parameter '\{name}'",
+        )
+      TyIter(_) =>
+        raise FrontendError(
+          "internal lowering error: Iter type reached lowering as a value type",
         )
     }
   }
@@ -9789,6 +9869,552 @@ fn Lowerer::lower_filter(
 }
 
 ///|
+/// `Iter` source state, built once by `setup_iter_source` and driven
+/// by `iter_pull_source`. `len` is the array length cached at setup.
+priv enum IterSource {
+  IterArray(&@IR.Value, &@IR.Value, &@IR.Value)
+  IterRange(&@IR.Value, &@IR.Value, Bool, Bool)
+}
+
+///|
+/// Build the iterator state for a chain root (`TEIter` or
+/// `TERange`), evaluating the source expression (array / bounds)
+/// exactly once. Returns the state and the element type.
+fn Lowerer::setup_iter_source(
+  self : Lowerer,
+  source : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> (IterSource, ResTy) raise {
+  match source.kind {
+    TEIter(target) => {
+      let elem_ty = match source.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.iter()' chain root is not an Iter",
+          )
+      }
+      let array_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'.iter()' target",
+      )
+      let len_value = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(array_ptr),
+      )
+      let idx_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_idx"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        idx_slot,
+      )
+      (IterArray(array_ptr, len_value, idx_slot), elem_ty)
+    }
+    TERange(lo, hi, inclusive, reverse) => {
+      let lo_value = self.lower_as_value(lo, env, mut_env, loops, "range start")
+      let hi_value = self.lower_as_value(hi, env, mut_env, loops, "range end")
+      let cur_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("range_cur"),
+      )
+      let hi_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("range_hi"),
+      )
+      let _ = self.builder.createStore(lo_value, cur_slot)
+      let _ = self.builder.createStore(hi_value, hi_slot)
+      (IterRange(cur_slot, hi_slot, inclusive, reverse), ResInt)
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: iterator chain has no source",
+      )
+  }
+}
+
+///|
+/// Pull one element from a source cursor. Branches to `elem_bb` on
+/// success (leaving the insertion point in `elem_bb` with the cursor
+/// advanced and a fresh owned reference for counted types) or to
+/// `merge_bb` on exhaustion. Returns `Some(element)` on success,
+/// `None` on exhaustion.
+fn Lowerer::iter_pull_source(
+  self : Lowerer,
+  source : IterSource,
+  elem_ty : ResTy,
+  elem_bb : @IR.BasicBlock,
+  merge_bb : @IR.BasicBlock,
+) -> &@IR.Value? raise {
+  match source {
+    IterArray(array_ptr, len_value, idx_slot) => {
+      let cond_bb = self.add_block(
+        self.builder.getInsertFunction(),
+        "iter_array_cond",
+      )
+      let _ = self.builder.createBr(cond_bb)
+      self.builder.setInsertPoint(cond_bb)
+      let current = self.builder.createLoad(self.i32_ty, idx_slot)
+      let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+        ResInt,
+        current,
+        len_value,
+      )
+      let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(in_range, elem_bb, merge_bb)
+      }
+      self.builder.setInsertPoint(elem_bb)
+      let idx_value = self.builder.createLoad(self.i32_ty, idx_slot)
+      let next_idx = self.builder.createAdd(
+        idx_value,
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      )
+      let _ = self.builder.createStore(next_idx, idx_slot)
+      let elem_ptr = self.element_ptr(
+        array_ptr,
+        self.elem_type(elem_ty),
+        idx_value,
+      )
+      let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
+      self.incref(elem_ty, element)
+      Some(element)
+    }
+    IterRange(cur_slot, hi_slot, inclusive, reverse) => {
+      let cond_bb = self.add_block(
+        self.builder.getInsertFunction(),
+        "iter_range_cond",
+      )
+      let _ = self.builder.createBr(cond_bb)
+      self.builder.setInsertPoint(cond_bb)
+      let current = self.builder.createLoad(self.i32_ty, cur_slot)
+      let hi_value = self.builder.createLoad(self.i32_ty, hi_slot)
+      let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+        ResInt,
+        current,
+        hi_value,
+      )
+      let in_range = match (reverse, inclusive) {
+        (false, false) => self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+        (false, true) => self.builder.createICmpSLE(cmp_lhs, cmp_rhs)
+        (true, false) => self.builder.createICmpSGT(cmp_lhs, cmp_rhs)
+        (true, true) => self.builder.createICmpSGE(cmp_lhs, cmp_rhs)
+      }
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(in_range, elem_bb, merge_bb)
+      }
+      self.builder.setInsertPoint(elem_bb)
+      let current_value = self.builder.createLoad(self.i32_ty, cur_slot)
+      let next_value = self.builder.createAdd(
+        current_value,
+        (self.ctx.getConstInt32(if reverse { -1 } else { 1 }) : &@IR.Value),
+      )
+      let _ = self.builder.createStore(next_value, cur_slot)
+      Some(current_value)
+    }
+  }
+}
+
+///|
+/// Pull one value through the iterator chain `source` + `stages`
+/// (innermost stage first, so `stages[0]` is the first adapter
+/// applied to the source). `stage_closures` is parallel to `stages`.
+/// On success the insertion point is left in `elem_bb` with the
+/// produced value returned (`Some`, a fresh owned reference for
+/// counted types). On exhaustion the insertion point is left in
+/// `merge_bb` and `None` is returned. `map` stages apply their
+/// closure to one pulled element; `filter` stages loop (via a
+/// `skip_bb` re-entry) until the predicate keeps one element. Both
+/// are lazy: a closure runs only when the drain loop pulls.
+fn Lowerer::iter_pull(
+  self : Lowerer,
+  source : IterSource,
+  source_elem_ty : ResTy,
+  stages : Array[TypedExpr],
+  stage_closures : Array[&@IR.Value],
+  elem_bb : @IR.BasicBlock,
+  merge_bb : @IR.BasicBlock,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  match stages {
+    [] => self.iter_pull_source(source, source_elem_ty, elem_bb, merge_bb)
+    [stage, .. tail] => {
+      let inner_ty = match stage.kind {
+        TEIterMap(inner, _) | TEIterFilter(inner, _) =>
+          match inner.ty {
+            ResIter(e) => e
+            _ =>
+              raise FrontendError(
+                "internal lowering error: iterator stage has no Iter source",
+              )
+          }
+        _ =>
+          raise FrontendError("internal lowering error: unknown iterator stage")
+      }
+      let closure_ptr = stage_closures[0]
+      // `[stage, ..tail]` binds `tail` as an ArrayView; materialize it.
+      let rest : Array[TypedExpr] = []
+      for inner_stage in tail {
+        rest.push(inner_stage)
+      }
+      let rest_closures : Array[&@IR.Value] = []
+      for i in 1..<stage_closures.length() {
+        rest_closures.push(stage_closures[i])
+      }
+      match stage.kind {
+        TEIterMap(_, _) => {
+          let ret_ty = match stage.ty {
+            ResIter(ret) => ret
+            _ =>
+              raise FrontendError(
+                "internal lowering error: iterator stage has no result type",
+              )
+          }
+          // Pull the inner chain's value in `mapped_bb`, apply the
+          // closure there, and hand the result on in `elem_bb`. The
+          // closure's argument is the inner chain's produced value
+          // (already transformed by `rest` stages).
+          let mapped_bb = self.add_block(
+            self.builder.getInsertFunction(),
+            "iter_map",
+          )
+          let inner = self.iter_pull(
+            source, source_elem_ty, rest, rest_closures, mapped_bb, merge_bb, env,
+            mut_env, loops,
+          )
+          match inner {
+            Some(value) => {
+              self.builder.setInsertPoint(mapped_bb)
+              let mapped = match
+                self.call_closure_value_with(
+                  closure_ptr,
+                  [value],
+                  [inner_ty],
+                  ret_ty,
+                ) {
+                Some(v) => v
+                None =>
+                  raise FrontendError(
+                    "internal lowering error: iterator '.map()' produced no value",
+                  )
+              }
+              self.drop_value(inner_ty, value)
+              if !self.block_terminated() {
+                let _ = self.builder.createBr(elem_bb)
+              }
+              self.builder.setInsertPoint(elem_bb)
+              Some(self.normalize_int16(mapped, ret_ty))
+            }
+            None => None
+          }
+        }
+        TEIterFilter(_, _) => {
+          // Pull elements in a skip loop until one is kept. The inner
+          // pull lands in `kept_bb`; the predicate decides whether to
+          // fall through to `elem_bb` (kept) or `reject_bb` (dropped,
+          // then loop back to `skip_bb`).
+          let skip_bb = self.add_block(
+            self.builder.getInsertFunction(),
+            "iter_filter_skip",
+          )
+          let kept_bb = self.add_block(
+            self.builder.getInsertFunction(),
+            "iter_filter_kept",
+          )
+          let reject_bb = self.add_block(
+            self.builder.getInsertFunction(),
+            "iter_filter_reject",
+          )
+          let _ = self.builder.createBr(skip_bb)
+          self.builder.setInsertPoint(skip_bb)
+          let inner = self.iter_pull(
+            source, source_elem_ty, rest, rest_closures, kept_bb, merge_bb, env,
+            mut_env, loops,
+          )
+          match inner {
+            Some(value) => {
+              self.builder.setInsertPoint(kept_bb)
+              let keep = match
+                self.call_closure_value_with(
+                  closure_ptr,
+                  [value],
+                  [inner_ty],
+                  ResBool,
+                ) {
+                Some(v) => v
+                None =>
+                  raise FrontendError(
+                    "internal lowering error: iterator '.filter()' produced no value",
+                  )
+              }
+              if !self.block_terminated() {
+                let _ = self.builder.createCondBr(keep, elem_bb, reject_bb)
+              }
+              self.builder.setInsertPoint(reject_bb)
+              // Rejected: drop the element and pull the next one.
+              self.drop_value(inner_ty, value)
+              let _ = self.builder.createBr(skip_bb)
+              self.builder.setInsertPoint(elem_bb)
+              // The predicate consumed its argument reference; re-incref
+              // for the caller.
+              self.incref(inner_ty, value)
+              Some(value)
+            }
+            None => None
+          }
+        }
+        _ =>
+          raise FrontendError("internal lowering error: unknown iterator stage")
+      }
+    }
+  }
+}
+
+///|
+/// Split an iterator chain into its source (`TEIter`/`TERange`) and
+/// the `TEIterMap`/`TEIterFilter` stages, innermost stage first.
+/// Typecheck guarantees a `ResIter` chain, so the walk always ends
+/// at a source.
+fn split_iter_chain(chain : TypedExpr) -> (TypedExpr, Array[TypedExpr]) raise {
+  let mut source : TypedExpr? = None
+  let stages : Array[TypedExpr] = []
+  let mut current = chain
+  let mut done = false
+  while !done {
+    match current.kind {
+      TEIter(_) | TERange(_, _, _, _) => {
+        source = Some(current)
+        done = true
+      }
+      TEIterMap(inner, _) | TEIterFilter(inner, _) => {
+        stages.push(current)
+        current = inner
+      }
+      _ =>
+        raise FrontendError(
+          "internal lowering error: iterator chain has no source",
+        )
+    }
+  }
+  match source {
+    Some(s) => (s, stages)
+    None =>
+      raise FrontendError(
+        "internal lowering error: iterator chain has no source",
+      )
+  }
+}
+
+///|
+/// Lower `it.collect()` / `it.to_array()`: drain the chain into a
+/// fresh `Array[T]` via the `mb_array_push_*` runtime helpers.
+fn Lowerer::lower_iter_collect(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResIter(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.collect()' target is not an Iter",
+      )
+  }
+  let (source_expr, stages) = split_iter_chain(target)
+  let (source, source_elem_ty) = self.setup_iter_source(
+    source_expr, env, mut_env, loops,
+  )
+  let stage_closures : Array[&@IR.Value] = []
+  for stage in stages {
+    match stage.kind {
+      TEIterMap(_, fun) | TEIterFilter(_, fun) =>
+        stage_closures.push(
+          self.lower_as_value(
+            fun, env, mut_env, loops, "iterator stage function",
+          ),
+        )
+      _ =>
+        raise FrontendError("internal lowering error: unknown iterator stage")
+    }
+  }
+  let func = self.builder.getInsertFunction()
+  let result_ptr = self.alloc_array_payload(
+    elem_ty,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+  )
+  let result_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("iter_collect_result"),
+  )
+  let _ = self.builder.createStore(result_ptr, result_slot)
+  let cond_bb = self.add_block(func, "iter_collect_cond")
+  let body_bb = self.add_block(func, "iter_collect_body")
+  let merge_bb = self.add_block(func, "iter_collect_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let pulled = self.iter_pull(
+    source, source_elem_ty, stages, stage_closures, body_bb, merge_bb, env, mut_env,
+    loops,
+  )
+  match pulled {
+    Some(value) => {
+      self.builder.setInsertPoint(body_bb)
+      let current = self.builder.createLoad(self.ptr_ty, result_slot)
+      let new_result = self.iter_push_element(elem_ty, current, value)
+      let _ = self.builder.createStore(new_result, result_slot)
+      let _ = self.builder.createBr(cond_bb)
+    }
+    None => ()
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.iter_cleanup(source, source_elem_ty, stages, stage_closures)
+  Some(self.builder.createLoad(self.ptr_ty, result_slot))
+}
+
+///|
+/// Lower `it.count()` / `it.length()`: drain the chain counting
+/// elements.
+fn Lowerer::lower_iter_count(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResIter(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.count()' target is not an Iter",
+      )
+  }
+  let (source_expr, stages) = split_iter_chain(target)
+  let (source, source_elem_ty) = self.setup_iter_source(
+    source_expr, env, mut_env, loops,
+  )
+  let stage_closures : Array[&@IR.Value] = []
+  for stage in stages {
+    match stage.kind {
+      TEIterMap(_, fun) | TEIterFilter(_, fun) =>
+        stage_closures.push(
+          self.lower_as_value(
+            fun, env, mut_env, loops, "iterator stage function",
+          ),
+        )
+      _ =>
+        raise FrontendError("internal lowering error: unknown iterator stage")
+    }
+  }
+  let func = self.builder.getInsertFunction()
+  let count_slot = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("iter_count"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    count_slot,
+  )
+  let cond_bb = self.add_block(func, "iter_count_cond")
+  let body_bb = self.add_block(func, "iter_count_body")
+  let merge_bb = self.add_block(func, "iter_count_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let pulled = self.iter_pull(
+    source, source_elem_ty, stages, stage_closures, body_bb, merge_bb, env, mut_env,
+    loops,
+  )
+  match pulled {
+    Some(value) => {
+      self.builder.setInsertPoint(body_bb)
+      let current = self.builder.createLoad(self.i32_ty, count_slot)
+      let _ = self.builder.createStore(
+        self.builder.createAdd(
+          current,
+          (self.ctx.getConstInt32(1) : &@IR.Value),
+        ),
+        count_slot,
+      )
+      self.drop_value(elem_ty, value)
+      let _ = self.builder.createBr(cond_bb)
+    }
+    None => ()
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.iter_cleanup(source, source_elem_ty, stages, stage_closures)
+  Some(self.builder.createLoad(self.i32_ty, count_slot))
+}
+
+///|
+/// Release the owned values held by an iterator drain: the source
+/// array (for `TEIter`) and each stage closure. The collect result
+/// is the drain's return value and is *not* dropped here.
+fn Lowerer::iter_cleanup(
+  self : Lowerer,
+  source : IterSource,
+  source_elem_ty : ResTy,
+  stages : Array[TypedExpr],
+  stage_closures : Array[&@IR.Value],
+) -> Unit raise {
+  let mut i = 0
+  while i < stages.length() {
+    match stages[i].kind {
+      TEIterMap(_, fun) | TEIterFilter(_, fun) =>
+        self.drop_value(fun.ty, stage_closures[i])
+      _ => ()
+    }
+    i = i + 1
+  }
+  match source {
+    IterArray(ptr, _, _) => self.drop_value(ResArray(source_elem_ty), ptr)
+    IterRange(_, _, _, _) => ()
+  }
+}
+
+///|
+/// Push one drained element onto an `Array[T]`, taking ownership of
+/// `value` (mirrors `lower_push`).
+fn Lowerer::iter_push_element(
+  self : Lowerer,
+  elem_ty : ResTy,
+  current : &@IR.Value,
+  value : &@IR.Value,
+) -> &@IR.Value raise {
+  match elem_ty {
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
+      self.call_runtime_ptr("mb_array_push_int", [
+        current,
+        self.normalize_int16(value, elem_ty),
+      ])
+    ResInt64 | ResUInt64 =>
+      self.call_runtime_ptr("mb_array_push_int64", [current, value])
+    ResFloat => self.call_runtime_ptr("mb_array_push_float", [current, value])
+    ResDouble => self.call_runtime_ptr("mb_array_push_double", [current, value])
+    ResBool => {
+      let int_value = self.builder.createZExt(value, self.i32_ty)
+      self.call_runtime_ptr("mb_array_push_bool", [current, int_value])
+    }
+    ResString
+    | ResArray(_)
+    | ResArrayView(_)
+    | ResStruct(_)
+    | ResEnum(_)
+    | ResTuple(_)
+    | ResFn(_, _) =>
+      self.call_runtime_ptr("mb_array_push_ref", [current, value])
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.collect()' element type \{res_name(elem_ty)}",
+      )
+  }
+}
+
+///|
 /// Call an already-lowered closure value with pre-lowered argument
 /// values. Mirrors `call_closure_value` but takes the callee pointer
 /// and argument SSA values directly, for the `map`/`filter` loops.
@@ -9895,6 +10521,10 @@ fn Lowerer::lower_effect_call(
         raise FrontendError(
           "internal lowering error: effect argument never returns",
         )
+      ResIter(_) =>
+        raise FrontendError(
+          "internal lowering error: Iter value reached lowering as a materialized value",
+        )
     }
   }
   let head = self.builder.createLoad(self.ptr_ty, (stack_var : &@IR.Value))
@@ -9970,6 +10600,10 @@ fn Lowerer::lower_effect_call(
       raise FrontendError(
         "internal lowering error: effect operation returns Never",
       )
+    ResIter(_) =>
+      raise FrontendError(
+        "internal lowering error: Iter value reached lowering as a materialized value",
+      )
   }
   let ir_param_types : Array[&@IR.Type] = [(self.ptr_ty : &@IR.Type)]
   for arg in args {
@@ -9994,6 +10628,10 @@ fn Lowerer::lower_effect_call(
       ResNever =>
         raise FrontendError(
           "internal lowering error: never-returning effect argument",
+        )
+      ResIter(_) =>
+        raise FrontendError(
+          "internal lowering error: Iter value reached lowering as a materialized value",
         )
     }
   }
@@ -10072,6 +10710,10 @@ fn Lowerer::lower_resume(
           ResNever =>
             raise FrontendError(
               "internal lowering error: never-returning resume value",
+            )
+          ResIter(_) =>
+            raise FrontendError(
+              "internal lowering error: Iter value reached lowering as a materialized value",
             )
         }
       }

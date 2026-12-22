@@ -94,6 +94,12 @@ pub enum Ty {
   TyStruct(String)
   /// A named `enum` type (heap object, see `object-model-design.md`).
   TyEnum(String)
+  /// Single-pass iterator (core `Iter[T]`). Never appears in a
+  /// signature: Iter values exist only as intermediate expressions
+  /// (`xs.iter()`, `lo..<hi`, `.map`/`.filter` chains) and are consumed
+  /// exactly once by `.collect()`/`.to_array()`/`.count()`/`.length()`
+  /// (see `SIter*`).
+  TyIter(Ty)
   /// A named type whose kind (struct or enum) is resolved against the
   /// program's declarations at typecheck time.
   TyNamed(String)
@@ -402,6 +408,27 @@ priv enum SubExpr {
   /// `x.method(args...)` trait method call (only when `x`'s type is a
   /// named struct/enum type; `length`/`push`/etc. stay dedicated).
   SMethodCall(SubExpr, String, Array[SubExpr])
+  /// `xs.iter()` (core `Array::iter`): a lazy single-pass `Iter[T]`
+  /// over the array. Never bound or returned; consumed by
+  /// `.map`/`.filter`/`.collect()`/`.count()`.
+  SIter(SubExpr)
+  /// `lo..<hi` / `lo..=hi` / `lo>=..hi` / `lo>..hi` as a value (core
+  /// `Int32::until` shape, unit step, `hi` exclusive unless
+  /// `inclusive`): a lazy `Iter[Int]`. Bounds are evaluated once.
+  SRange(SubExpr, SubExpr, Bool, Bool)
+  /// `it.map(f)` on an `Iter[T]` (core `Iter::map`, lazy): returns
+  /// `Iter[U]`. The receiver must be a chain expression, not a
+  /// variable, so each iterator is consumed exactly once.
+  SIterMap(SubExpr, SubExpr)
+  /// `it.filter(f)` on an `Iter[T]` (core `Iter::filter`, lazy).
+  SIterFilter(SubExpr, SubExpr)
+  /// `it.collect()` / `it.to_array()` on an `Iter[T]` (core
+  /// `Iter::to_array`, alias `collect`): consumes the iterator and
+  /// returns a fresh `Array[T]`.
+  SIterCollect(SubExpr)
+  /// `it.count()` / `it.length()` on an `Iter[T]` (core `Iter::count`,
+  /// alias `length`): consumes the iterator and returns `Int`.
+  SIterCount(SubExpr)
 }
 
 ///|
@@ -1562,6 +1589,14 @@ fn extract_type(
           }
           TySet(extract_type(elems[0], type_params))
         }
+        "Iter" =>
+          // `Iter[T]` never appears in a signature (iterators are
+          // single-pass expression values only, see `TyIter`); reject
+          // it here with a clear diagnostic instead of resolving it
+          // as a named type.
+          raise error_at(
+            loc, "Iter[...] cannot appear in a type annotation in the subset; iterators are single-pass expression values consumed by '.collect()' or '.count()'",
+          )
         "String" => {
           if tys.length() != 0 {
             raise error_at(
@@ -1692,6 +1727,7 @@ fn subst_ty(ty : Ty, names : Array[String], values : Array[Ty]) -> Ty {
       }
       TyTuple(substituted)
     }
+    TyIter(elem) => TyIter(subst_ty(elem, names, values))
     _ => ty
   }
 }
@@ -2247,7 +2283,23 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       let op_name = extract_long_ident(op.name) catch {
         FrontendError(message) => raise error_at(op.loc, message)
       }
-      SBin(op_name, extract_expr(lhs), extract_expr(rhs))
+      match op_name {
+        // Range operators as a *value* (core `Int32::until` shape):
+        // `lo..<hi` etc. produce a lazy `Iter[Int]`. The `for x in`
+        // path handles the same operators separately (see `For`).
+        "..<" | "..=" | "..<=" | ">=.." | ">.." => {
+          let inclusive = match op_name {
+            "..=" | "..<=" | ">=.." => true
+            _ => false
+          }
+          let reverse = match op_name {
+            ">=.." | ">.." => true
+            _ => false
+          }
+          SRange(extract_expr(lhs), extract_expr(rhs), inclusive, reverse)
+        }
+        _ => SBin(op_name, extract_expr(lhs), extract_expr(rhs))
+      }
     }
     Unary(op~, expr~, ..) => {
       let op_name = extract_long_ident(op.name) catch {
@@ -2497,7 +2549,32 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                 loc, "'.length()' takes no arguments in the subset",
               )
             }
-            SLength(extract_expr(self))
+            let receiver = extract_expr(self)
+            // `Iter::length` (alias of `count`, consumes the iterator)
+            // vs the container `.length()` of Array/String/... The
+            // receiver shape decides, as for `map`/`filter` above.
+            match receiver {
+              SIter(_)
+              | SRange(_, _, _, _)
+              | SIterMap(_, _)
+              | SIterFilter(_, _) => SIterCount(receiver)
+              _ => SLength(receiver)
+            }
+          } else if method_name.name == "collect" {
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.collect()' takes no arguments in the subset",
+              )
+            }
+            // `Iter::collect` (alias of `to_array`): consumes the
+            // iterator into a fresh Array. Only meaningful on an
+            // Iter chain; anything else is a typecheck error.
+            SIterCollect(extract_expr(self))
+          } else if method_name.name == "count" {
+            if args.length() != 0 {
+              raise error_at(loc, "'.count()' takes no arguments in the subset")
+            }
+            SIterCount(extract_expr(self))
           } else if method_name.name == "push" || method_name.name == "append" {
             if args.length() != 1 {
               raise error_at(
@@ -2516,6 +2593,11 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
+          } else if method_name.name == "iter" {
+            if args.length() != 0 {
+              raise error_at(loc, "'.iter()' takes no arguments in the subset")
+            }
+            SIter(extract_expr(self))
           } else if method_name.name == "map" || method_name.name == "filter" {
             if args.length() != 1 {
               raise error_at(
@@ -2524,11 +2606,33 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             }
             let only = args.to_array()[0]
             match only.kind {
-              Positional =>
-                match method_name.name {
-                  "map" => SMap(extract_expr(self), extract_expr(only.value))
-                  _ => SFilter(extract_expr(self), extract_expr(only.value))
+              Positional => {
+                let receiver = extract_expr(self)
+                // `Array::map`/`filter` (eager, immediate Array) vs
+                // `Iter::map`/`filter` (lazy, returns an Iter): the
+                // receiver *shape* decides here. A chain receiver
+                // (`xs.iter()`, `(0..<n)`, `it.map(...)`) produces an
+                // Iter; anything else (a variable, a literal, a
+                // call) is an Array expression. Checking the untyped
+                // shape is exact: Iter values can never be bound to
+                // a variable (typecheck rejects it), so no `SVar`
+                // receiver can be an Iter.
+                match receiver {
+                  SIter(_)
+                  | SRange(_, _, _, _)
+                  | SIterMap(_, _)
+                  | SIterFilter(_, _) =>
+                    match method_name.name {
+                      "map" => SIterMap(receiver, extract_expr(only.value))
+                      _ => SIterFilter(receiver, extract_expr(only.value))
+                    }
+                  _ =>
+                    match method_name.name {
+                      "map" => SMap(receiver, extract_expr(only.value))
+                      _ => SFilter(receiver, extract_expr(only.value))
+                    }
                 }
+              }
               _ =>
                 raise error_at(
                   loc, "labelled/optional arguments are not supported in the subset",
@@ -2783,9 +2887,18 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                 loc, "'.to_array()' takes no arguments in the subset",
               )
             }
-            // `HashSet::to_array` vs `Bytes::to_array`: the receiver
-            // type decides at typecheck (see `SHashSetToArray`).
-            SHashSetToArray(extract_expr(self))
+            let receiver = extract_expr(self)
+            // `Iter::to_array` (consumes the iterator) vs
+            // `HashSet::to_array` / `Bytes::to_array`: the receiver
+            // shape decides for Iter chains; the rest is dispatched
+            // on the receiver type at typecheck.
+            match receiver {
+              SIter(_)
+              | SRange(_, _, _, _)
+              | SIterMap(_, _)
+              | SIterFilter(_, _) => SIterCollect(receiver)
+              _ => SHashSetToArray(receiver)
+            }
           } else if method_name.name == "remove" {
             if args.length() != 1 {
               raise error_at(

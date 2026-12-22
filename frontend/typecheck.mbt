@@ -53,6 +53,11 @@ priv enum ResTy {
   /// A tuple heap object: one counted payload slot per element,
   /// mirroring struct payloads (see `object-model-design.md`).
   ResTuple(Array[ResTy])
+  /// Single-pass iterator (core `Iter[T]`). Expression-only: it can
+  /// never be bound to a variable, passed, or returned (see
+  /// `require_consumable_iter`), so every iterator is consumed
+  /// exactly once by construction.
+  ResIter(ResTy)
 }
 
 ///|
@@ -266,6 +271,24 @@ priv enum TeKind {
   TEHashSetContains(TypedExpr, TypedExpr)
   /// `s.to_array()` — fresh `Array[T]` in insertion order.
   TEHashSetToArray(TypedExpr)
+  /// `xs.iter()` (core `Array::iter`): lazy `Iter[T]` over the array.
+  /// The child is `TEArrayIterChild`; lowering holds the array and
+  /// walks it by index on demand.
+  TEIter(TypedExpr)
+  /// `lo op hi` as a value (core `Int32::until` shape, unit step):
+  /// lazy `Iter[Int]`; bounds evaluated once, `hi` exclusive unless
+  /// `inclusive`, descending when `reverse`.
+  TERange(TypedExpr, TypedExpr, Bool, Bool)
+  /// `it.map(f)` (core `Iter::map`, lazy): `Iter[U]`.
+  TEIterMap(TypedExpr, TypedExpr)
+  /// `it.filter(f)` (core `Iter::filter`, lazy): `Iter[T]`.
+  TEIterFilter(TypedExpr, TypedExpr)
+  /// `it.collect()` / `it.to_array()` (core `Iter::to_array`, alias
+  /// `collect`): consume the iterator into a fresh `Array[T]`.
+  TEIterCollect(TypedExpr)
+  /// `it.count()` / `it.length()` (core `Iter::count`, alias
+  /// `length`): consume the iterator, result `Int`.
+  TEIterCount(TypedExpr)
 }
 
 ///|
@@ -359,6 +382,7 @@ fn ty_name(ty : Ty) -> String {
       }
       "(\{names.join(", ")})"
     }
+    TyIter(elem) => "Iter[\{ty_name(elem)}]"
   }
 }
 
@@ -400,6 +424,7 @@ fn res_name(ty : ResTy) -> String {
       }
       "(\{names.join(", ")})"
     }
+    ResIter(elem) => "Iter[\{res_name(elem)}]"
   }
 }
 
@@ -519,6 +544,7 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
       }
       ResTuple(converted)
     }
+    TyIter(elem) => ResIter(ty_to_res(elem))
   }
 }
 
@@ -559,6 +585,7 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
       }
       TyTuple(converted)
     }
+    ResIter(elem) => TyIter(res_to_ty(elem))
     ResNever =>
       raise FrontendError(
         "internal typecheck error: Never cannot be bound as a value",
@@ -707,6 +734,11 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
           }
         _ => false
       }
+    ResIter(elem) =>
+      match b {
+        ResIter(other) => res_eq(elem, other)
+        _ => false
+      }
   }
 }
 
@@ -792,6 +824,11 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
     TySet(elem) =>
       match b {
         TySet(other) => ty_eq(elem, other)
+        _ => false
+      }
+    TyIter(elem) =>
+      match b {
+        TyIter(other) => ty_eq(elem, other)
         _ => false
       }
     TyString =>
@@ -965,6 +1002,10 @@ fn resolve_named_ty(
       }
       TyTuple(resolved)
     }
+    TyIter(elem) =>
+      TyIter(
+        resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
+      )
     _ => ty
   }
 }
@@ -1075,6 +1116,12 @@ fn resolve_named_ty_with_generic(
       }
       TyTuple(resolved)
     }
+    TyIter(elem) =>
+      TyIter(
+        resolve_named_ty_with_generic(
+          elem, structs, enums, generic_structs, generic_enums,
+        ),
+      )
     _ => resolve_named_ty(ty, structs, enums, generic_structs, generic_enums)
   }
 }
@@ -1396,6 +1443,7 @@ fn resolve_decl_ty(ty : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
       }
       TyTuple(resolved)
     }
+    TyIter(elem) => TyIter(resolve_decl_ty(elem, ctx))
     _ =>
       resolve_named_ty(
         ty,
@@ -1440,6 +1488,7 @@ fn ensure_in_ty(ty : Ty, ctx : CheckCtx) -> Unit raise FrontendError {
       for elem in elems {
         ensure_in_ty(elem, ctx)
       }
+    TyIter(elem) => ensure_in_ty(elem, ctx)
     _ => ()
   }
 }
@@ -1480,6 +1529,7 @@ fn ty_contains_var(ty : Ty) -> Bool {
       }
       false
     }
+    TyIter(elem) => ty_contains_var(elem)
     _ => false
   }
 }
@@ -1886,6 +1936,10 @@ fn check_decl_type_vars(
           elem, params, structs, enums, generic_structs, generic_enums, context,
         )
       }
+    TyIter(elem) =>
+      check_decl_type_vars(
+        elem, params, structs, enums, generic_structs, generic_enums, context,
+      )
     _ => ()
   }
 }
@@ -1948,6 +2002,7 @@ fn expect_strict(
   expected : Ty,
   context : String,
 ) -> Unit raise FrontendError {
+  require_not_iter(actual, context)
   match actual {
     ResNever =>
       raise FrontendError(
@@ -1968,6 +2023,7 @@ fn expect_res(
   expected : ResTy,
   context : String,
 ) -> Unit raise FrontendError {
+  require_not_iter(actual, context)
   match actual {
     ResNever =>
       raise FrontendError(
@@ -1994,6 +2050,10 @@ fn expect_bindable(
       )
     _ => ()
   }
+  // Iterators are single-pass expression values: binding (or
+  // discarding) one would allow it to be consumed twice, silently
+  // exhausting the second use. Consume it in place instead.
+  require_not_iter(actual, context)
 }
 
 ///|
@@ -2004,12 +2064,14 @@ fn expect_loose(
 ) -> Unit raise FrontendError {
   match actual {
     ResNever => ()
-    _ =>
+    _ => {
+      require_not_iter(actual, context)
       if !res_eq(actual, ty_to_res(expected)) {
         raise FrontendError(
           "\{context}: expected \{ty_name(expected)}, found \{res_name(actual)}",
         )
       }
+    }
   }
 }
 
@@ -2020,12 +2082,21 @@ fn loose_unify(
   context : String,
 ) -> ResTy raise FrontendError {
   match a {
-    ResNever => b
+    ResNever => {
+      require_not_iter(b, context)
+      b
+    }
     _ =>
       match b {
-        ResNever => a
+        ResNever => {
+          require_not_iter(a, context)
+          a
+        }
         _ =>
           if res_eq(a, b) {
+            // An Iter branch is an unconsumed iterator: it would have
+            // to escape through the branch merge, which is forbidden.
+            require_not_iter(a, context)
             a
           } else {
             raise FrontendError(
@@ -2039,6 +2110,25 @@ fn loose_unify(
 ///|
 fn mk(kind : TeKind, ty : ResTy) -> TypedExpr {
   { kind, ty, }
+}
+
+///|
+/// Reject an `Iter` value where it would escape the expression that
+/// produced it. Core `Iter[T]` is a mutable, single-pass type: once
+/// consumed it is exhausted, so a bound iterator could be used twice
+/// (silently yielding the second use empty). The subset forbids
+/// binding, discarding, passing and returning iterators, which makes
+/// single consumption structural: every iterator is consumed exactly
+/// once by the `.collect()`/`.to_array()`/`.count()`/`.length()`
+/// chain that terminates it.
+fn require_not_iter(ty : ResTy, context : String) -> Unit raise FrontendError {
+  match ty {
+    ResIter(_) =>
+      raise FrontendError(
+        "\{context}: Iter values are single-pass and cannot be bound, passed or returned in the subset; consume the iterator with '.collect()' or '.count()' instead",
+      )
+    _ => ()
+  }
 }
 
 ///|
@@ -3757,6 +3847,152 @@ fn check_expr_mut(
         other =>
           raise FrontendError(
             "'.filter()' predicate must be a function value, found \{res_name(other)}",
+          )
+      }
+    }
+    SIter(target) => {
+      // `xs.iter()` (core `Array::iter`): a lazy `Iter[T]` over the
+      // array. The iterator is an expression-only value: it may not
+      // be bound, passed or returned, so it is consumed exactly
+      // once by construction (see `require_not_iter`).
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match target_typed.ty {
+        ResArray(elem) => mk(TEIter(target_typed), ResIter(elem))
+        ResNever =>
+          raise FrontendError("'.iter()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.iter()' target: expected an Array type, found \{res_name(other)}",
+          )
+      }
+    }
+    SRange(lo, hi, inclusive, reverse) => {
+      // `lo..<hi` etc. as a value (core `Int32::until` shape): a
+      // lazy `Iter[Int]` with a unit step; bounds are `Int` and are
+      // evaluated once by lowering.
+      let lo_typed = check_expr_mut(
+        lo, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty,
+        ctx, expected,
+      )
+      require_int(lo_typed.ty, "range start")
+      let hi_typed = check_expr_mut(
+        hi, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty,
+        ctx, expected,
+      )
+      require_int(hi_typed.ty, "range end")
+      mk(TERange(lo_typed, hi_typed, inclusive, reverse), ResIter(ResInt))
+    }
+    SIterMap(target, fun) => {
+      // `it.map(f)` (core `Iter::map`): lazy adapter. The extractor
+      // only routes chain receivers here; a non-Iter receiver is a
+      // typecheck error, which also catches `xs.map` on an Array
+      // reached through a non-chain expression.
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      let elem_ty = match target_typed.ty {
+        ResIter(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "'.map()' on an iterator: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.map()' on an iterator: expected an Iter type, found \{res_name(other)}",
+          )
+      }
+      let fun_typed = check_expr_mut(
+        fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match fun_typed.ty {
+        ResFn(params, ret) => {
+          if params.length() != 1 || !res_eq(params[0], elem_ty) {
+            raise FrontendError(
+              "'.map()' function must take one \{res_name(elem_ty)} argument, found \{res_name(fun_typed.ty)}",
+            )
+          }
+          mk(TEIterMap(target_typed, fun_typed), ResIter(ret))
+        }
+        other =>
+          raise FrontendError(
+            "'.map()' function must be a function value, found \{res_name(other)}",
+          )
+      }
+    }
+    SIterFilter(target, fun) => {
+      // `it.filter(f)` (core `Iter::filter`): lazy adapter.
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      let elem_ty = match target_typed.ty {
+        ResIter(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "'.filter()' on an iterator: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.filter()' on an iterator: expected an Iter type, found \{res_name(other)}",
+          )
+      }
+      let fun_typed = check_expr_mut(
+        fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match fun_typed.ty {
+        ResFn(params, ret) => {
+          if params.length() != 1 ||
+            !res_eq(params[0], elem_ty) ||
+            !res_eq(ret, ResBool) {
+            raise FrontendError(
+              "'.filter()' predicate must be a ( \{res_name(elem_ty)} ) -> Bool function, found \{res_name(fun_typed.ty)}",
+            )
+          }
+          mk(TEIterFilter(target_typed, fun_typed), ResIter(elem_ty))
+        }
+        other =>
+          raise FrontendError(
+            "'.filter()' predicate must be a function value, found \{res_name(other)}",
+          )
+      }
+    }
+    SIterCollect(target) => {
+      // `it.collect()` / `it.to_array()` (core `Iter::to_array`,
+      // alias `collect`): consume the iterator into a fresh Array.
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match target_typed.ty {
+        ResIter(elem) => mk(TEIterCollect(target_typed), ResArray(elem))
+        ResNever =>
+          raise FrontendError("'.collect()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.collect()' target: expected an Iter type, found \{res_name(other)}",
+          )
+      }
+    }
+    SIterCount(target) => {
+      // `it.count()` / `it.length()` (core `Iter::count`, alias
+      // `length`): consume the iterator and count its elements.
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match target_typed.ty {
+        ResIter(_) => mk(TEIterCount(target_typed), ResInt)
+        ResNever =>
+          raise FrontendError("'.count()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.count()' target: expected an Iter type, found \{res_name(other)}",
           )
       }
     }
@@ -6127,7 +6363,10 @@ fn expect_function_result(
 ) -> Unit raise FrontendError {
   match actual {
     ResNever => ()
-    _ => expect_loose(actual, declared, "body of function '\{name}'")
+    _ => {
+      require_not_iter(actual, "body of function '\{name}'")
+      expect_loose(actual, declared, "body of function '\{name}'")
+    }
   }
 }
 
@@ -6373,6 +6612,21 @@ fn collect_free_vars(
       collect_free_vars(target, bound, out)
       collect_free_vars(fun, bound, out)
     }
+    SIter(target) => collect_free_vars(target, bound, out)
+    SRange(lo, hi, _, _) => {
+      collect_free_vars(lo, bound, out)
+      collect_free_vars(hi, bound, out)
+    }
+    SIterMap(target, fun) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
+    SIterFilter(target, fun) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
+    SIterCollect(target) => collect_free_vars(target, bound, out)
+    SIterCount(target) => collect_free_vars(target, bound, out)
     SToString(target) => collect_free_vars(target, bound, out)
     SByteConv(target) => collect_free_vars(target, bound, out)
     SLNot(target) => collect_free_vars(target, bound, out)
@@ -6648,6 +6902,7 @@ fn encode_ty_key(ty : Ty) -> String {
       result
     }
     TyVar(name) => name
+    TyIter(elem) => "Iter__" + encode_ty_key(elem)
   }
 }
 
@@ -7642,6 +7897,7 @@ fn collect_container_types(
         for elem in elems {
           add_ty(elem)
         }
+      ResIter(elem) => add_ty(elem)
       _ => ()
     }
   }
@@ -7942,6 +8198,21 @@ fn collect_container_types(
           walk(value)
         }
         TEHashSetToArray(target) => walk(target)
+        TEIter(target) => walk(target)
+        TERange(lo, hi, _, _) => {
+          walk(lo)
+          walk(hi)
+        }
+        TEIterMap(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEIterFilter(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEIterCollect(target) => walk(target)
+        TEIterCount(target) => walk(target)
         TEIntLit(_)
         | TEInt64Lit(_)
         | TEUIntLit(_)
@@ -7995,6 +8266,7 @@ fn resolve_decl_ty_safe(ty : Ty) -> Ty {
       }
       TyTuple(resolved)
     }
+    TyIter(elem) => TyIter(resolve_decl_ty_safe(elem))
     _ => ty
   }
 }
@@ -8031,6 +8303,7 @@ fn collect_tuple_types(
         }
         add_ty(ret)
       }
+      ResIter(elem) => add_ty(elem)
       _ => ()
     }
   }
@@ -8358,6 +8631,21 @@ fn collect_tuple_types(
           walk(value)
         }
         TEHashSetToArray(target) => walk(target)
+        TEIter(target) => walk(target)
+        TERange(lo, hi, _, _) => {
+          walk(lo)
+          walk(hi)
+        }
+        TEIterMap(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEIterFilter(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEIterCollect(target) => walk(target)
+        TEIterCount(target) => walk(target)
         TEIntLit(_)
         | TEInt64Lit(_)
         | TEUIntLit(_)

@@ -2793,5 +2793,46 @@ pub fn acceptance_source() -> String {
     #|  s.insert("a")
     #|  s.length()
     #|}
+    #|
+    #|fn iter_map_collect() -> Int {
+    #|  let xs = [1, 2, 3, 4]
+    #|  let doubled = xs.iter().map((x : Int) => x * 2).collect()
+    #|  doubled[0] * 1000 + doubled[1] * 100 + doubled[2] * 10 + doubled[3]
+    #|}
+    #|
+    #|fn iter_filter_length() -> Int {
+    #|  let xs = [1, 2, 3, 4, 5, 6]
+    #|  xs.iter().filter((x : Int) => x % 2 == 0).length()
+    #|}
+    #|
+    #|fn iter_range_collect() -> Int {
+    #|  let xs = (0..<5).collect()
+    #|  xs[0] * 1000 + xs[1] * 100 + xs[2] * 10 + xs[3] * 1
+    #|}
+    #|
+    #|fn iter_chain_map_filter() -> Int {
+    #|  let xs = [1, 2, 3, 4, 5, 6]
+    #|  let kept = xs.iter()
+    #|    .map((x : Int) => x * 10)
+    #|    .filter((x : Int) => x >= 30)
+    #|    .collect()
+    #|  kept[0] * 1000 + kept[1] * 100 + kept[2] * 10 + kept[3]
+    #|}
+    #|
+    #|fn iter_range_inclusive_collect() -> Int {
+    #|  let xs = (2..=5).collect()
+    #|  xs[0] * 1000 + xs[1] * 100 + xs[2] * 10 + xs[3]
+    #|}
+    #|
+    #|fn iter_range_reverse_collect() -> Int {
+    #|  let xs = (5>..1).collect()
+    #|  xs[0] * 1000 + xs[1] * 100 + xs[2] * 10 + xs[3]
+    #|}
+    #|
+    #|fn iter_empty_collect() -> Int {
+    #|  let mut empty : Array[Int] = []
+    #|  let xs = empty.iter().collect()
+    #|  xs.length()
+    #|}
   source
 }
