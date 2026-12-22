@@ -155,6 +155,17 @@ priv enum TeKind {
   TEStringContains(TypedExpr, TypedExpr)
   /// `s.substring(start, end?)` — UTF-16 code units; result String.
   TESubstring(TypedExpr, TypedExpr, TypedExpr?)
+  /// `s.find(sub)` / `s.index_of(sub)` — first UTF-16 code-unit
+  /// offset or `None`; result `Option[Int]`.
+  TEStringFind(TypedExpr, TypedExpr)
+  /// `s.split(sep)` — pieces collected into a fresh `Array[String]`.
+  TEStringSplit(TypedExpr, TypedExpr)
+  /// `s.trim(chars~?)` — fresh `String` with leading/trailing `chars`
+  /// removed (default `chars` is `"\t\n\r "`); `None` = default.
+  TEStringTrim(TypedExpr, TypedExpr?)
+  /// `s.to_lower()` / `s.to_upper()` — ASCII-only case fold; result
+  /// a fresh `String`.
+  TEStringCase(TypedExpr, Bool)
   TEForEachArray(String, TypedExpr, TypedExpr, String?)
   /// A closure literal with its captured variables already resolved
   /// (name + type + mutable flag, in first-use order).
@@ -3388,6 +3399,115 @@ fn check_expr_mut(
       }
       mk(TESubstring(target_typed, start_typed, end_typed), ResString)
     }
+    SStringFind(target, sub) => {
+      // `find` is core's name; `index_of` is accepted as an alias
+      // spelling in extraction. Both return `Option[Int]`.
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match target_typed.ty {
+        ResString => ()
+        ResNever =>
+          raise FrontendError("'.find()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.find()' target: expected a String, found \{res_name(other)}",
+          )
+      }
+      let sub_typed = check_expr_mut(
+        sub, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match sub_typed.ty {
+        ResString => ()
+        _ =>
+          raise FrontendError(
+            "'.find()' argument must be a String in the subset, found \{res_name(sub_typed.ty)}",
+          )
+      }
+      let instance_name = instance_key("Option", [TyInt])
+      ensure_instance("Option", false, [TyInt], ctx)
+      mk(TEStringFind(target_typed, sub_typed), ResEnum(instance_name))
+    }
+    SStringSplit(target, sep) => {
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match target_typed.ty {
+        ResString => ()
+        ResNever =>
+          raise FrontendError("'.split()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.split()' target: expected a String, found \{res_name(other)}",
+          )
+      }
+      let sep_typed = check_expr_mut(
+        sep, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match sep_typed.ty {
+        ResString => ()
+        _ =>
+          raise FrontendError(
+            "'.split()' argument must be a String in the subset, found \{res_name(sep_typed.ty)}",
+          )
+      }
+      mk(TEStringSplit(target_typed, sep_typed), ResArray(ResString))
+    }
+    SStringTrim(target, chars_opt) => {
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match target_typed.ty {
+        ResString => ()
+        ResNever =>
+          raise FrontendError("'.trim()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.trim()' target: expected a String, found \{res_name(other)}",
+          )
+      }
+      let chars_typed = match chars_opt {
+        Some(chars) => {
+          let typed = check_expr_mut(
+            chars, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected,
+          )
+          match typed.ty {
+            ResString => ()
+            _ =>
+              raise FrontendError(
+                "'.trim()' 'chars~' argument must be a String in the subset, found \{res_name(typed.ty)}",
+              )
+          }
+          Some(typed)
+        }
+        None => None
+      }
+      mk(TEStringTrim(target_typed, chars_typed), ResString)
+    }
+    SStringCase(target, to_lower) => {
+      let target_typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match target_typed.ty {
+        ResString => ()
+        ResNever =>
+          raise FrontendError(
+            "'.\{if to_lower { "to_lower" } else { "to_upper" }}()' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.\{if to_lower { "to_lower" } else { "to_upper" }}()' target: expected a String, found \{res_name(other)}",
+          )
+      }
+      mk(TEStringCase(target_typed, to_lower), ResString)
+    }
     SLet(name, rhs, body) => {
       let rhs_typed = check_expr_mut(
         rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -5295,6 +5415,22 @@ fn collect_free_vars(
         None => ()
       }
     }
+    SStringFind(target, sub) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(sub, bound, out)
+    }
+    SStringSplit(target, sep) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(sep, bound, out)
+    }
+    SStringTrim(target, chars_opt) => {
+      collect_free_vars(target, bound, out)
+      match chars_opt {
+        Some(chars) => collect_free_vars(chars, bound, out)
+        None => ()
+      }
+    }
+    SStringCase(target, _) => collect_free_vars(target, bound, out)
     SClosure(params, _, body) => {
       let extended = bound.copy()
       for pair in params {

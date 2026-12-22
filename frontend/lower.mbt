@@ -3367,6 +3367,14 @@ fn Lowerer::lower_expr(
       self.lower_string_contains(target, sub, env, mut_env, loops)
     TESubstring(target, start, end_opt) =>
       self.lower_substring(target, start, end_opt, env, mut_env, loops)
+    TEStringFind(target, sub) =>
+      self.lower_string_find(target, sub, env, mut_env, loops)
+    TEStringSplit(target, sep) =>
+      self.lower_string_split(target, sep, env, mut_env, loops)
+    TEStringTrim(target, chars_opt) =>
+      self.lower_string_trim(target, chars_opt, env, mut_env, loops)
+    TEStringCase(target, to_lower) =>
+      self.lower_string_case(target, to_lower, env, mut_env, loops)
     TEForEachArray(name, iterable, body, label) => {
       // `for x in xs`: index `i` walks 0..length-1 against a cached
       // length read once up front (bounds are fixed at loop entry).
@@ -5103,6 +5111,10 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
       ptr_as_type,
       [ptr_as_type, i32_as_type, i32_as_type],
     ),
+    ("mb_string_index_of", i32_as_type, [ptr_as_type, ptr_as_type]),
+    ("mb_string_split", ptr_as_type, [ptr_as_type, ptr_as_type, ptr_as_type]),
+    ("mb_string_trim", ptr_as_type, [ptr_as_type, ptr_as_type, i32_as_type]),
+    ("mb_string_case_fold", ptr_as_type, [ptr_as_type, i32_as_type]),
     ("mb_struct_make_raw", ptr_as_type, [i32_as_type, i32_as_type]),
     ("mb_enum_make_raw", ptr_as_type, [i32_as_type, i32_as_type, i32_as_type]),
   ]
@@ -6135,6 +6147,194 @@ fn Lowerer::lower_substring(
   ])
   // The runtime takes ownership of `source` and returns a fresh
   // owned String.
+  Some(result)
+}
+
+///|
+/// Lower `s.find(sub)` / `s.index_of(sub)` (core `String::find`):
+/// the first UTF-16 code-unit offset, or `None` when the needle is
+/// absent. The runtime search reports -1 for "not found" (an empty
+/// needle matches at 0); the result is an `Option[Int]` enum object
+/// (tag 0 = `Some`, tag 1 = `None`, mirroring `lower_get`).
+fn Lowerer::lower_string_find(
+  self : Lowerer,
+  target : TypedExpr,
+  sub : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let haystack = self.lower_as_value(
+    target, env, mut_env, loops, "'.find()' target",
+  )
+  let needle = self.lower_as_value(
+    sub, env, mut_env, loops, "'.find()' argument",
+  )
+  let index_value = self.call_runtime("mb_string_index_of", [haystack, needle])
+  // The runtime takes ownership of both operands and returns a
+  // plain i32 offset (-1 when absent).
+  let instance_name = expr_option_instance(ResInt)
+  let payload_ty = self.variant_payload_type([TyInt])
+  let size = self.ctx.getConstInt32(
+    self.builder
+    .getInsertFunction()
+    .getModule()
+    .getDataLayout()
+    .getTypeAllocSize((payload_ty : &@IR.Type)),
+  )
+  let func = self.builder.getInsertFunction()
+  let some_bb = self.add_block(func, "string_find_some")
+  let none_bb = self.add_block(func, "string_find_none")
+  let merge_bb = self.add_block(func, "string_find_merge")
+  let entry_block = self.builder.getInsertBlock()
+  let found = self.builder.createICmpSGE(
+    index_value,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+  )
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(found, some_bb, none_bb)
+  }
+  self.builder.setInsertPoint(some_bb)
+  let some_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
+    (self.ctx.getConstInt32(self.layout_id_of(instance_name)) : &@IR.Value),
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    size,
+  ])
+  let _ = self.builder.createStore(
+    index_value,
+    self.struct_field_ptr(some_ptr, payload_ty, 0),
+  )
+  let some_end = self.builder.getInsertBlock()
+  if some_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(none_bb)
+  let none_payload = self.variant_payload_type([])
+  let none_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
+    (self.ctx.getConstInt32(self.layout_id_of(instance_name)) : &@IR.Value),
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((none_payload : &@IR.Type)),
+    ),
+  ])
+  let none_end = self.builder.getInsertBlock()
+  if none_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createPHI(
+    self.ptr_ty,
+    name=self.fresh_name("string_find_result"),
+  )
+  let _ = result.addIncoming(some_ptr, some_end)
+  let _ = result.addIncoming(none_ptr, none_end)
+  Some((result : &@IR.Value))
+}
+
+///|
+/// Lower `s.split(sep)` (core `String::split`): collect the
+/// separator-delimited pieces into a fresh `Array[String]` via the
+/// runtime's `mb_string_split`. The runtime takes ownership of both
+/// operands and returns a fresh owned REF_ARRAY.
+fn Lowerer::lower_string_split(
+  self : Lowerer,
+  target : TypedExpr,
+  sep : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let source = self.lower_as_value(
+    target, env, mut_env, loops, "'.split()' target",
+  )
+  let separator = self.lower_as_value(
+    sep, env, mut_env, loops, "'.split()' argument",
+  )
+  let count_slot = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("string_split_count"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    count_slot,
+  )
+  let result = self.call_runtime_ptr("mb_string_split", [
+    source, separator, count_slot,
+  ])
+  Some(result)
+}
+
+///|
+/// Lower `s.trim(chars~?)` (core `String::trim`): a fresh `String`
+/// with leading/trailing `chars` code units removed. `chars` defaults
+/// to `"\t\n\r "` (code units 9, 10, 13, 32); a supplied `chars` is
+/// used verbatim, and the runtime takes ownership of both operands.
+fn Lowerer::lower_string_trim(
+  self : Lowerer,
+  target : TypedExpr,
+  chars_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let source = self.lower_as_value(
+    target, env, mut_env, loops, "'.trim()' target",
+  )
+  let (chars_value, chars_len) = match chars_opt {
+    Some(chars_expr) => {
+      let chars = self.lower_as_value(
+        chars_expr, env, mut_env, loops, "'.trim()' 'chars~' argument",
+      )
+      (chars, self.builder.createLoad(self.i32_ty, self.header_meta_ptr(chars)))
+    }
+    None => {
+      let chars_ptr = self.call_runtime_ptr("mb_string_make_raw", [
+        (self.ctx.getConstInt32(4) : &@IR.Value),
+      ])
+      let i16_as_type = (self.i16_ty : &@IR.Type)
+      for i, unit in [9, 10, 13, 32] {
+        let _ = self.builder.createStore(
+          (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+          self.element_ptr(
+            chars_ptr,
+            i16_as_type,
+            (self.ctx.getConstInt32(i) : &@IR.Value),
+          ),
+        )
+      }
+      (chars_ptr, (self.ctx.getConstInt32(4) : &@IR.Value))
+    }
+  }
+  let result = self.call_runtime_ptr("mb_string_trim", [
+    source, chars_value, chars_len,
+  ])
+  Some(result)
+}
+
+///|
+/// Lower `s.to_lower()` / `s.to_upper()` (core ASCII-only case fold):
+/// a fresh `String` with 'A'..'Z' lowered or 'a'..'z' raised, every
+/// other code unit copied verbatim. The runtime takes ownership of
+/// the source reference.
+fn Lowerer::lower_string_case(
+  self : Lowerer,
+  target : TypedExpr,
+  to_lower : Bool,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let source = self.lower_as_value(
+    target, env, mut_env, loops, "'.to_lower()' / '.to_upper()' target",
+  )
+  let result = self.call_runtime_ptr("mb_string_case_fold", [
+    source,
+    (self.ctx.getConstInt32(if to_lower { 1 } else { 0 }) : &@IR.Value),
+  ])
   Some(result)
 }
 

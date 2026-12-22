@@ -1,0 +1,138 @@
+///|
+/// String `find`/`index_of`, `split`, `trim`, `to_lower`/`to_upper`
+/// lowering tests. The dual-arch acceptance rows in `c/expected.txt`
+/// carry the hand-computed numeric expectations; these tests pin the
+/// IR shape (runtime helper calls, `Option[Int]` materialization for
+/// `find`) and the rejection rules. Core semantics were checked
+/// against `moonbitlang/core` HEAD: `find` returns `Int?` (UTF-16
+/// code units, empty needle matches at 0), `split` returns
+/// `Iter[StringView]` here collected into `Array[String]`, `trim`
+/// takes a labelled `chars~` (default `"\t\n\r "`) and returns a
+/// `StringView` here materialized as a fresh `String`, and
+/// `to_lower`/`to_upper` fold ASCII letters only.
+test "String::find and index_of lower through mb_string_index_of" {
+  let source =
+    #|fn find_world() -> Int {
+    #|  match "hello world".find("world") {
+    #|    Some(i) => i
+    #|    None => -1
+    #|  }
+    #|}
+    #|fn find_missing() -> Int {
+    #|  match "hello".index_of("z") {
+    #|    Some(i) => i
+    #|    None => -1
+    #|  }
+    #|}
+    #|fn find_empty() -> Int {
+    #|  match "hello".find("") {
+    #|    Some(i) => i
+    #|    None => -1
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call i32 @mb_string_index_of(ptr")
+  assert_has(ir, "call ptr @mb_enum_make_raw")
+  assert_has(ir, "string_find_some")
+  assert_has(ir, "string_find_none")
+  assert_has(ir, "string_find_merge")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "String::split lowers through mb_string_split" {
+  let source =
+    #|fn split_csv() -> Int {
+    #|  let parts = "a,b,c".split(",")
+    #|  parts.length()
+    #|}
+    #|fn split_first() -> Int {
+    #|  let parts = "a,b,c".split(",")
+    #|  parts[0].length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call ptr @mb_string_split(ptr")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "String::trim lowers through mb_string_trim with default and labelled chars" {
+  let source =
+    #|fn trim_default() -> Int {
+    #|  "  hello  ".trim().length()
+    #|}
+    #|fn trim_chars() -> Int {
+    #|  "xyhelloxy".trim(chars="xy").length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call ptr @mb_string_trim(ptr")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "String::to_lower and to_upper lower through mb_string_case_fold" {
+  let source =
+    #|fn lower_len() -> Int {
+    #|  "HeLLo".to_lower().length()
+    #|}
+    #|fn upper_len() -> Int {
+    #|  "HeLLo".to_upper().length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call ptr @mb_string_case_fold(ptr")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "new string operations reject bad receivers, arguments and shapes" {
+  let bad_find_receiver =
+    #|fn bad_find_receiver() -> Int {
+    #|  match [1].find(1) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+  expect_failure(bad_find_receiver, "'.find()' target: expected a String")
+  let bad_find_arg =
+    #|fn bad_find_arg() -> Int {
+    #|  match "hello".find(42) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+  expect_failure(bad_find_arg, "'.find()' argument must be a String")
+  let bad_split_receiver =
+    #|fn bad_split_receiver() -> Int {
+    #|  [1].split(",").length()
+    #|}
+  expect_failure(bad_split_receiver, "'.split()' target: expected a String")
+  let bad_split_arg =
+    #|fn bad_split_arg() -> Int {
+    #|  "hello".split(42).length()
+    #|}
+  expect_failure(bad_split_arg, "'.split()' argument must be a String")
+  let bad_trim_receiver =
+    #|fn bad_trim_receiver() -> Int {
+    #|  [1].trim().length()
+    #|}
+  expect_failure(bad_trim_receiver, "'.trim()' target: expected a String")
+  let bad_trim_arg =
+    #|fn bad_trim_arg() -> Int {
+    #|  "hello".trim(chars=42).length()
+    #|}
+  expect_failure(bad_trim_arg, "'.trim()' 'chars~' argument must be a String")
+  let bad_case_receiver =
+    #|fn bad_case_receiver() -> Int {
+    #|  [1].to_lower().length()
+    #|}
+  expect_failure(bad_case_receiver, "'.to_lower()' target: expected a String")
+  let bad_case_arg =
+    #|fn bad_case_arg() -> Int {
+    #|  "hello".to_upper(1).length()
+    #|}
+  expect_failure(bad_case_arg, "'.to_upper' takes no arguments")
+}

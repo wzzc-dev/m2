@@ -1415,6 +1415,231 @@ pub fn acceptance_source() -> String {
     #|  "hello".substring(0, 5).length()
     #|}
     #|
+    #|fn string_find_world() -> Int {
+    #|  match "hello world".find("world") {
+    #|    Some(i) => i
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn string_find_missing() -> Int {
+    #|  match "hello".find("z") {
+    #|    Some(i) => i
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn string_find_empty_needle() -> Int {
+    #|  match "hello".find("") {
+    #|    Some(i) => i
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn string_find_longer_needle() -> Int {
+    #|  match "hi".find("hello") {
+    #|    Some(i) => i
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn string_find_empty() -> Int {
+    #|  match "".find("") {
+    #|    Some(i) => i
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn string_find_first() -> Int {
+    #|  match "banana".find("ana") {
+    #|    Some(i) => i
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn string_index_of_alias() -> Int {
+    #|  match "hello".index_of("l") {
+    #|    Some(i) => i
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn string_split_length() -> Int {
+    #|  "a,b,c".split(",").length()
+    #|}
+    #|
+    #|fn string_split_first_len() -> Int {
+    #|  "a,bb,ccc".split(",")[0].length()
+    #|}
+    #|
+    #|fn string_split_second_len() -> Int {
+    #|  "a,bb,ccc".split(",")[1].length()
+    #|}
+    #|
+    #|fn string_split_last_len() -> Int {
+    #|  "a,bb,ccc".split(",")[2].length()
+    #|}
+    #|
+    #|fn string_split_missing() -> Int {
+    #|  "abcde".split("x").length()
+    #|}
+    #|
+    #|fn string_split_missing_first_len() -> Int {
+    #|  "abcde".split("x")[0].length()
+    #|}
+    #|
+    #|fn string_split_consecutive() -> Int {
+    #|  "a,,b,,c".split(",").length()
+    #|}
+    #|
+    #|fn string_split_consecutive_empty() -> Int {
+    #|  "a,,b,,c".split(",")[1].length()
+    #|}
+    #|
+    #|fn string_split_leading() -> Int {
+    #|  ",a,b".split(",")[0].length()
+    #|}
+    #|
+    #|fn string_split_trailing() -> Int {
+    #|  "a,b,".split(",")[2].length()
+    #|}
+    #|
+    #|fn string_split_multi_sep() -> Int {
+    #|  "apple::orange::banana".split("::").length()
+    #|}
+    #|
+    #|fn string_split_multi_sep_piece() -> Int {
+    #|  "apple::orange::banana".split("::")[1].length()
+    #|}
+    #|
+    #|fn string_split_empty_sep() -> Int {
+    #|  "abcde".split("").length()
+    #|}
+    #|
+    #|fn string_split_empty_sep_first() -> Int {
+    #|  "a,b,c".split("")[0].length()
+    #|}
+    #|
+    #|fn string_split_empty_sep_second() -> Int {
+    #|  "a,b,c".split("")[1].length()
+    #|}
+    #|
+    #|fn string_split_empty_string() -> Int {
+    #|  "".split("").length()
+    #|}
+    #|
+    #|fn string_split_empty_no_sep() -> Int {
+    #|  "".split(",").length()
+    #|}
+    #|
+    #|fn string_split_empty_no_sep_first() -> Int {
+    #|  "".split(",")[0].length()
+    #|}
+    #|
+    #|fn string_split_astral_piece() -> Int {
+    #|  "😀,😃,😄".split(",")[1].length()
+    #|}
+    #|
+    #|fn string_trim_default() -> Int {
+    #|  "  hello  ".trim().length()
+    #|}
+    #|
+    #|fn string_trim_whitespace() -> Int {
+    #|  "\t\nhello\r\n".trim().length()
+    #|}
+    #|
+    #|fn string_trim_chars() -> Int {
+    #|  "xyhelloxy".trim(chars="xy").length()
+    #|}
+    #|
+    #|fn string_trim_all() -> Int {
+    #|  "aaaa".trim(chars="a").length()
+    #|}
+    #|
+    #|fn string_trim_empty() -> Int {
+    #|  "".trim().length()
+    #|}
+    #|
+    #|fn string_trim_noop() -> Int {
+    #|  "hello".trim().length()
+    #|}
+    #|
+    #|fn string_trim_mixed() -> Int {
+    #|  "  hello world  ".trim().length()
+    #|}
+    #|
+    #|fn string_trim_interior() -> Int {
+    #|  "  hello\nworld\t".trim().length()
+    #|}
+    #|
+    #|fn string_trim_chars_empty() -> Int {
+    #|  "hello".trim(chars="").length()
+    #|}
+    #|
+    #|fn string_to_lower_len() -> Int {
+    #|  "HeLLo".to_lower().length()
+    #|}
+    #|
+    #|fn string_to_lower_contains() -> Int {
+    #|  if "HeLLo".to_lower().contains("hello") { 1 } else { 0 }
+    #|}
+    #|
+    #|fn string_to_lower_mixed() -> Int {
+    #|  if "Hello, World!".to_lower().contains("hello, world!") {
+    #|    1
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|
+    #|fn string_to_lower_noop() -> Int {
+    #|  if "hello".to_lower().contains("hello") { 1 } else { 0 }
+    #|}
+    #|
+    #|fn string_to_lower_astral() -> Int {
+    #|  if "😀X".to_lower().contains("x") { 1 } else { 0 }
+    #|}
+    #|
+    #|fn string_to_lower_astral_len() -> Int {
+    #|  "😀X".to_lower().length()
+    #|}
+    #|
+    #|fn string_to_lower_empty() -> Int {
+    #|  "".to_lower().length()
+    #|}
+    #|
+    #|fn string_to_upper_len() -> Int {
+    #|  "HeLLo".to_upper().length()
+    #|}
+    #|
+    #|fn string_to_upper_contains() -> Int {
+    #|  if "HeLLo".to_upper().contains("HELLO") { 1 } else { 0 }
+    #|}
+    #|
+    #|fn string_to_upper_mixed() -> Int {
+    #|  if "Hello, World!".to_upper().contains("HELLO, WORLD!") {
+    #|    1
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|
+    #|fn string_to_upper_noop() -> Int {
+    #|  if "HELLO".to_upper().contains("HELLO") { 1 } else { 0 }
+    #|}
+    #|
+    #|fn string_to_upper_astral() -> Int {
+    #|  if "😀x".to_upper().contains("X") { 1 } else { 0 }
+    #|}
+    #|
+    #|fn string_to_upper_astral_len() -> Int {
+    #|  "😀x".to_upper().length()
+    #|}
+    #|
+    #|fn string_to_upper_empty() -> Int {
+    #|  "".to_upper().length()
+    #|}
+    #|
     #|fn i64_wrap_add() -> Int64 {
     #|  9223372036854775807L + 1L
     #|}

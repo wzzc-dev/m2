@@ -254,6 +254,18 @@ priv enum SubExpr {
   /// `s.substring(start, end?)` (core `String::substring`, UTF-16 code
   /// units; out-of-bounds traps via `mb_abort`)
   SSubstring(SubExpr, SubExpr, SubExpr?)
+  /// `s.find(sub)` / `s.index_of(sub)` (core `String::find` -> `Int?`,
+  /// UTF-16 code units; `index_of` is the pre-rename alias spelling)
+  SStringFind(SubExpr, SubExpr)
+  /// `s.split(sep)` (core `String::split` -> `Iter[StringView]`, here
+  /// collected into an `Array[String]`; empty separator splits into
+  /// single UTF-16 code units)
+  SStringSplit(SubExpr, SubExpr)
+  /// `s.trim(chars~?)` (core `String::trim` -> `StringView`; here a
+  /// fresh `String`, default `chars` is `"\t\n\r "`)
+  SStringTrim(SubExpr, SubExpr?)
+  /// `s.to_lower()` / `s.to_upper()` (core ASCII-only case fold)
+  SStringCase(SubExpr, Bool)
   /// `x.to_string()` for `Int`/`Bool`/`String` (core `Show::to_string`)
   SToString(SubExpr)
   /// `println(x)` / `print(x)` for `Int`/`Bool`/`String` (core
@@ -2363,6 +2375,77 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   Some(positional[1]),
                 )
             }
+          } else if method_name.name == "find" || method_name.name == "index_of" {
+            // `find` is core's current name; `index_of` is accepted as
+            // an alias spelling (see `SStringFind`).
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                SStringFind(extract_expr(self), extract_expr(only.value))
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "split" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.split()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                SStringSplit(extract_expr(self), extract_expr(only.value))
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "trim" {
+            // `chars~` is a labelled argument in core; an unlabelled
+            // positional argument is rejected, mirroring `contains`.
+            if args.length() > 1 {
+              raise error_at(
+                loc, "'.trim()' takes at most one labelled 'chars~' argument in the subset",
+              )
+            }
+            let mut chars : SubExpr? = None
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional =>
+                  raise error_at(
+                    loc, "'.trim()' argument must be labelled 'chars~' in the subset",
+                  )
+                Labelled(label) =>
+                  if label.name != "chars" {
+                    raise error_at(
+                      loc, "'.trim()' argument must be labelled 'chars~' in the subset",
+                    )
+                  } else {
+                    chars = Some(extract_expr(arg.value))
+                  }
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            SStringTrim(extract_expr(self), chars)
+          } else if method_name.name == "to_lower" ||
+            method_name.name == "to_upper" {
+            if args.length() != 0 {
+              raise error_at(
+                loc,
+                "'.\{method_name.name}' takes no arguments in the subset",
+              )
+            }
+            SStringCase(extract_expr(self), method_name.name == "to_lower")
           } else if method_name.name == "to_string" {
             if args.length() != 0 {
               raise error_at(

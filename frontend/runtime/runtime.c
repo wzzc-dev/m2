@@ -322,6 +322,17 @@ extern int mb_string_range_equal(const uint16_t *a, int32_t a_start,
 extern uint16_t *mb_string_substring(const uint16_t *s, int32_t start,
                                      int32_t len)
     __asm__("_mb_string_substring");
+extern int32_t mb_string_index_of(const uint16_t *haystack,
+                                  const uint16_t *needle)
+    __asm__("_mb_string_index_of");
+extern void **mb_string_split(const uint16_t *s, const uint16_t *sep,
+                              int32_t *count_out)
+    __asm__("_mb_string_split");
+extern uint16_t *mb_string_trim(const uint16_t *s, const uint16_t *chars,
+                                int32_t chars_len)
+    __asm__("_mb_string_trim");
+extern uint16_t *mb_string_case_fold(const uint16_t *s, int32_t to_lower)
+    __asm__("_mb_string_case_fold");
 #endif
 
 /* `void *mb_array_make_raw(int32_t len)` -> int32_t[len] payload. */
@@ -1128,6 +1139,178 @@ uint16_t *mb_string_substring(const uint16_t *s, int32_t start,
   }
   uint16_t *payload = mb_string_make_raw(len);
   memcpy(payload, s + start, (size_t)len * sizeof(uint16_t));
+  mb_decref((void *)s);
+  return payload;
+}
+
+/* `int32_t mb_string_index_of(const uint16_t *haystack,
+ *     const uint16_t *needle)` — UTF-16 code-unit offset of the first
+ * occurrence of `needle` in `haystack`, or -1 when absent (core
+ * `String::find` -> `Option[Int]`, with the empty needle matching at
+ * 0). Takes ownership of both owned references and decref's them
+ * after searching. */
+int32_t mb_string_index_of(const uint16_t *haystack,
+                           const uint16_t *needle) {
+  int32_t haystack_len = mb_length(haystack);
+  int32_t needle_len = mb_length(needle);
+  int32_t found = -1;
+  if (needle_len == 0) {
+    found = 0;
+  } else if (needle_len <= haystack_len) {
+    for (int32_t i = 0; i + needle_len <= haystack_len; i++) {
+      int32_t j = 0;
+      while (j < needle_len && haystack[i + j] == needle[j]) {
+        j++;
+      }
+      if (j == needle_len) {
+        found = i;
+        break;
+      }
+    }
+  }
+  mb_decref((void *)haystack);
+  mb_decref((void *)needle);
+  return found;
+}
+
+/* `void **mb_string_split(const uint16_t *s, const uint16_t *sep,
+ *     int32_t *count_out)` — fresh `Array[String]` (REF_ARRAY) holding
+ * the pieces of `s` split on `sep`, following core `String::split`:
+ * the separator is searched from the start of each remaining view,
+ * consecutive separators yield empty pieces, a leading/trailing
+ * separator yields an empty first/last piece, a missing separator
+ * yields a single piece equal to `s`, and an empty separator splits
+ * `s` into single UTF-16 code units (an empty `s` then yields an
+ * empty array). Each piece is a fresh owned String. Takes ownership
+ * of both owned references and decref's them after splitting. */
+void **mb_string_split(const uint16_t *s, const uint16_t *sep,
+                       int32_t *count_out) {
+  int32_t len = mb_length(s);
+  int32_t sep_len = mb_length(sep);
+  int32_t count = 0;
+  if (sep_len == 0) {
+    count = len;
+  } else {
+    int32_t pos = 0;
+    for (;;) {
+      int32_t found = -1;
+      for (int32_t i = pos; i + sep_len <= len; i++) {
+        int32_t j = 0;
+        while (j < sep_len && s[i + j] == sep[j]) {
+          j++;
+        }
+        if (j == sep_len) {
+          found = i;
+          break;
+        }
+      }
+      count++;
+      if (found < 0) {
+        break;
+      }
+      pos = found + sep_len;
+    }
+  }
+  void **result = mb_ref_array_make_raw(count);
+  int32_t out = 0;
+  if (sep_len == 0) {
+    for (int32_t i = 0; i < len; i++) {
+      uint16_t *piece = mb_string_make_raw(1);
+      piece[0] = s[i];
+      result[out++] = piece;
+    }
+  } else {
+    int32_t start = 0;
+    for (;;) {
+      int32_t found = -1;
+      for (int32_t i = start; i + sep_len <= len; i++) {
+        int32_t j = 0;
+        while (j < sep_len && s[i + j] == sep[j]) {
+          j++;
+        }
+        if (j == sep_len) {
+          found = i;
+          break;
+        }
+      }
+      int32_t piece_len = found < 0 ? len - start : found - start;
+      uint16_t *piece = mb_string_make_raw(piece_len);
+      memcpy(piece, s + start, (size_t)piece_len * sizeof(uint16_t));
+      result[out++] = piece;
+      if (found < 0) {
+        break;
+      }
+      start = found + sep_len;
+    }
+  }
+  *count_out = count;
+  mb_decref((void *)s);
+  mb_decref((void *)sep);
+  return result;
+}
+
+/* `uint16_t *mb_string_trim(const uint16_t *s, const uint16_t *chars,
+ *     int32_t chars_len)` — fresh owned String holding `s` without the
+ * leading/trailing code units that occur in `chars` (core
+ * `String::trim`: the default `chars` is `"\t\n\r "`; the check is
+ * per UTF-16 code unit, so a surrogate pair is trimmed only when both
+ * halves are in the set). Takes ownership of both owned references
+ * and decref's them after copying. */
+uint16_t *mb_string_trim(const uint16_t *s, const uint16_t *chars,
+                         int32_t chars_len) {
+  int32_t len = mb_length(s);
+  int32_t start = 0;
+  while (start < len) {
+    int32_t j = 0;
+    while (j < chars_len && chars[j] != s[start]) {
+      j++;
+    }
+    if (j == chars_len) {
+      break;
+    }
+    start++;
+  }
+  int32_t end = len;
+  while (end > start) {
+    int32_t j = 0;
+    while (j < chars_len && chars[j] != s[end - 1]) {
+      j++;
+    }
+    if (j == chars_len) {
+      break;
+    }
+    end--;
+  }
+  uint16_t *payload = mb_string_make_raw(end - start);
+  memcpy(payload, s + start, (size_t)(end - start) * sizeof(uint16_t));
+  mb_decref((void *)s);
+  mb_decref((void *)chars);
+  return payload;
+}
+
+/* `uint16_t *mb_string_case_fold(const uint16_t *s, int32_t to_lower)`
+ * — fresh owned String with ASCII letters folded: 'A'..'Z' + 32 when
+ * `to_lower`, 'a'..'z' - 32 otherwise (core `String::to_lower` /
+ * `to_upper`, ASCII-only: every other code unit, including non-ASCII
+ * letters and surrogate halves, is copied verbatim). Takes ownership
+ * of the caller's owned reference to `s` and decref's it after
+ * copying. */
+uint16_t *mb_string_case_fold(const uint16_t *s, int32_t to_lower) {
+  int32_t len = mb_length(s);
+  uint16_t *payload = mb_string_make_raw(len);
+  for (int32_t i = 0; i < len; i++) {
+    uint16_t unit = s[i];
+    if (to_lower) {
+      if (unit >= 'A' && unit <= 'Z') {
+        unit = (uint16_t)(unit + 32);
+      }
+    } else {
+      if (unit >= 'a' && unit <= 'z') {
+        unit = (uint16_t)(unit - 32);
+      }
+    }
+    payload[i] = unit;
+  }
   mb_decref((void *)s);
   return payload;
 }
