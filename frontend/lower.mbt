@@ -129,6 +129,7 @@ fn Lowerer::return_type_for_ty(
     TyBool => (self.i1_ty : &@IR.Type)
     TyUnit => (self.void_ty : &@IR.Type)
     TyArray(_)
+    | TyFixedArray(_)
     | TyArrayView(_)
     | TyMutArrayView(_)
     | TyMap(_, _)
@@ -172,6 +173,7 @@ fn Lowerer::param_type_for_ty(
     TyBool => (self.i1_ty : &@IR.Type)
     TyUnit => (self.ptr_ty : &@IR.Type)
     TyArray(_)
+    | TyFixedArray(_)
     | TyArrayView(_)
     | TyMutArrayView(_)
     | TyMap(_, _)
@@ -214,6 +216,7 @@ fn Lowerer::phi_type(
     ResDouble => (self.f64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
     ResArray(_)
+    | ResFixedArray(_)
     | ResArrayView(_)
     | ResMutArrayView(_)
     | ResMap(_, _)
@@ -245,6 +248,7 @@ fn Lowerer::value_type(
     ResDouble => (self.f64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
     ResArray(_)
+    | ResFixedArray(_)
     | ResArrayView(_)
     | ResMutArrayView(_)
     | ResMap(_, _)
@@ -371,6 +375,7 @@ fn is_ref_elem(ty : ResTy) -> Bool {
   match ty {
     ResString
     | ResArray(_)
+    | ResFixedArray(_)
     | ResArrayView(_)
     | ResMutArrayView(_)
     | ResStruct(_)
@@ -418,24 +423,24 @@ fn Lowerer::drop_value(
             "internal lowering error: missing drop helper for enum '\{name}'",
           )
       }
-    ResArray(ResStruct(name)) =>
+    ResArray(ResStruct(name)) | ResFixedArray(ResStruct(name)) =>
       match self.drop_funcs.get("mb_drop_array_" + name) {
         Some(func) => {
           let _ = self.builder.createCall(func, [value])
         }
         None =>
           raise FrontendError(
-            "internal lowering error: missing drop helper for Array[struct '\{name}']",
+            "internal lowering error: missing drop helper for Array/FixedArray[struct '\{name}']",
           )
       }
-    ResArray(ResEnum(name)) =>
+    ResArray(ResEnum(name)) | ResFixedArray(ResEnum(name)) =>
       match self.drop_funcs.get("mb_drop_array_" + name) {
         Some(func) => {
           let _ = self.builder.createCall(func, [value])
         }
         None =>
           raise FrontendError(
-            "internal lowering error: missing drop helper for Array[enum '\{name}']",
+            "internal lowering error: missing drop helper for Array/FixedArray[enum '\{name}']",
           )
       }
     ResTuple(elems) =>
@@ -448,14 +453,14 @@ fn Lowerer::drop_value(
             "internal lowering error: missing drop helper for tuple '\{tuple_key(elems)}'",
           )
       }
-    ResArray(ResTuple(elems)) =>
+    ResArray(ResTuple(elems)) | ResFixedArray(ResTuple(elems)) =>
       match self.drop_funcs.get("mb_drop_array_tuple_" + tuple_key(elems)) {
         Some(func) => {
           let _ = self.builder.createCall(func, [value])
         }
         None =>
           raise FrontendError(
-            "internal lowering error: missing drop helper for Array[tuple '\{tuple_key(elems)}']",
+            "internal lowering error: missing drop helper for Array/FixedArray[tuple '\{tuple_key(elems)}']",
           )
       }
     ResFn(_, _) =>
@@ -1067,6 +1072,7 @@ fn Lowerer::alloca_type(
     ResDouble => (self.f64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
     ResArray(_)
+    | ResFixedArray(_)
     | ResArrayView(_)
     | ResMutArrayView(_)
     | ResMap(_, _)
@@ -1195,6 +1201,7 @@ fn Lowerer::join_branches(
     | ResDouble
     | ResBool
     | ResArray(_)
+    | ResFixedArray(_)
     | ResArrayView(_)
     | ResMutArrayView(_)
     | ResMap(_, _)
@@ -2534,6 +2541,7 @@ fn Lowerer::lower_expr(
             | ResDouble
             | ResBool
             | ResArray(_)
+            | ResFixedArray(_)
             | ResArrayView(_)
             | ResMutArrayView(_)
             | ResMap(_, _)
@@ -2576,6 +2584,7 @@ fn Lowerer::lower_expr(
             | ResDouble
             | ResBool
             | ResArray(_)
+            | ResFixedArray(_)
             | ResArrayView(_)
             | ResMutArrayView(_)
             | ResMap(_, _)
@@ -2636,6 +2645,7 @@ fn Lowerer::lower_expr(
           | ResDouble
           | ResBool
           | ResArray(_)
+          | ResFixedArray(_)
           | ResArrayView(_)
           | ResMutArrayView(_)
           | ResMap(_, _)
@@ -2676,6 +2686,7 @@ fn Lowerer::lower_expr(
         | ResDouble
         | ResBool
         | ResArray(_)
+        | ResFixedArray(_)
         | ResArrayView(_)
         | ResMutArrayView(_)
         | ResMap(_, _)
@@ -2968,6 +2979,7 @@ fn Lowerer::lower_expr(
         | ResDouble
         | ResBool
         | ResArray(_)
+        | ResFixedArray(_)
         | ResArrayView(_)
         | ResMutArrayView(_)
         | ResMap(_, _)
@@ -3330,6 +3342,7 @@ fn Lowerer::lower_expr(
               | ResDouble
               | ResBool
               | ResArray(_)
+              | ResFixedArray(_)
               | ResArrayView(_)
               | ResMutArrayView(_)
               | ResMap(_, _)
@@ -3588,10 +3601,10 @@ fn Lowerer::lower_expr(
         )
       }
       let elem_res = match expr.ty {
-        ResArray(elem) => elem
+        ResArray(elem) | ResFixedArray(elem) => elem
         _ =>
           raise FrontendError(
-            "internal lowering error: array literal has non-array type",
+            "internal lowering error: array literal has non-array/FixedArray type",
           )
       }
       let len_value = (self.ctx.getConstInt32(values.length()) : &@IR.Value)
@@ -3936,6 +3949,7 @@ fn Lowerer::lower_expr(
         | ResDouble
         | ResBool
         | ResArray(_)
+        | ResFixedArray(_)
         | ResArrayView(_)
         | ResMutArrayView(_)
         | ResMap(_, _)
@@ -4011,17 +4025,19 @@ fn Lowerer::lower_expr(
         index, env, mut_env, loops, "array index",
       )
       let elem_res = match array.ty {
-        ResArray(elem) | ResMutArrayView(elem) => elem
+        ResArray(elem) | ResFixedArray(elem) | ResMutArrayView(elem) => elem
         _ =>
           raise FrontendError(
-            "internal lowering error: index assignment target is not an Array or MutArrayView",
+            "internal lowering error: index assignment target is not an Array, FixedArray or MutArrayView",
           )
       }
       let elem_ty = self.elem_type(elem_res)
       // A `MutArrayView` write is bounds-checked against the view's
       // `length` field (like `Array::set`) and passes through
-      // `buf[start + index]`; a plain `Array` write stays unchecked
-      // (core `Array::at` semantics, as before).
+      // `buf[start + index]`; a `FixedArray` write is bounds-checked
+      // against the header `meta` (core `FixedArray` panics out of
+      // range); a plain `Array` write stays unchecked (core
+      // `Array::at` semantics, as before).
       let elem_ptr = if is_mut_view {
         let length_value = self.builder.createLoad(
           self.i32_ty,
@@ -4051,6 +4067,41 @@ fn Lowerer::lower_expr(
         let _ = self.builder.createRet(self.ctx.getConstInt32(0))
         self.builder.setInsertPoint(ok_bb)
         self.view_element_ptr(array_ptr, elem_ty, index_value)
+      } else if (match array.ty {
+          ResFixedArray(_) => true
+          _ => false
+        }) {
+        // Bounds-check against the header `meta` (the FixedArray
+        // length), trapping out of range; the element address is
+        // the plain payload offset, like `Array`.
+        let length_value = self.builder.createLoad(
+          self.i32_ty,
+          self.header_meta_ptr(array_ptr),
+        )
+        let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+          ResInt,
+          index_value,
+          length_value,
+        )
+        let in_range = self.builder.createAnd(
+          self.builder.createICmpSGE(
+            cmp_lhs,
+            self.sign_extend_i32((self.ctx.getConstInt32(0) : &@IR.Value)),
+          ),
+          self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
+        )
+        let func = self.builder.getInsertFunction()
+        let ok_bb = self.add_block(func, "index_set_ok")
+        let trap_bb = self.add_block(func, "index_set_trap")
+        let entry_block = self.builder.getInsertBlock()
+        if entry_block.getTerminator() is None {
+          let _ = self.builder.createCondBr(in_range, ok_bb, trap_bb)
+        }
+        self.builder.setInsertPoint(trap_bb)
+        let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
+        let _ = self.builder.createRet(self.ctx.getConstInt32(0))
+        self.builder.setInsertPoint(ok_bb)
+        self.element_ptr(array_ptr, elem_ty, index_value)
       } else {
         self.element_ptr(array_ptr, elem_ty, index_value)
       }
@@ -4265,6 +4316,15 @@ fn Lowerer::lower_expr(
       Some(self.call_runtime("mb_parse_double", [ptr]))
     }
     TEGet(target, index) => self.lower_get(target, index, env, mut_env, loops)
+    TEFixedArrayMake(len, init, elem_ty) =>
+      self.lower_fixed_array_make(len, init, elem_ty, env, mut_env, loops)
+    TEFixedArrayMakei(len, fun, elem_ty) =>
+      self.lower_fixed_array_makei(len, fun, elem_ty, env, mut_env, loops)
+    TEFixedArrayFromArray(target, elem_ty) =>
+      self.lower_fixed_array_from_array(target, elem_ty, env, mut_env, loops)
+    TEArrayFromFixedArray(target, elem_ty) =>
+      self.lower_array_from_fixed_array(target, elem_ty, env, mut_env, loops)
+    TEIsEmpty(target) => self.lower_is_empty(target, env, mut_env, loops)
     TEArrayView(target, start_opt, end_opt) =>
       self.lower_array_view(target, start_opt, end_opt, env, mut_env, loops)
     TEMutArrayView(target, start_opt, end_opt) =>
@@ -4401,6 +4461,7 @@ fn Lowerer::lower_expr(
         | ResDouble
         | ResBool
         | ResArray(_)
+        | ResFixedArray(_)
         | ResArrayView(_)
         | ResMutArrayView(_)
         | ResMap(_, _)
@@ -4438,6 +4499,7 @@ fn Lowerer::lower_expr(
         | ResDouble
         | ResBool
         | ResArray(_)
+        | ResFixedArray(_)
         | ResArrayView(_)
         | ResMutArrayView(_)
         | ResMap(_, _)
@@ -4567,6 +4629,7 @@ fn Lowerer::closure_struct_type(
         TyBool => fields.push((self.i1_ty : &@IR.Type))
         TyUnit => fields.push((self.ptr_ty : &@IR.Type))
         TyArray(_)
+        | TyFixedArray(_)
         | TyArrayView(_)
         | TyMutArrayView(_)
         | TyMap(_, _)
@@ -4750,6 +4813,7 @@ fn Lowerer::lower_closure(
       | TyDouble
       | TyBool
       | TyArray(_)
+      | TyFixedArray(_)
       | TyArrayView(_)
       | TyMutArrayView(_)
       | TyMap(_, _)
@@ -4819,6 +4883,7 @@ fn Lowerer::lower_closure(
           )
         TyUnit => body_env.set(capture_name, self.unit_value())
         TyArray(_)
+        | TyFixedArray(_)
         | TyArrayView(_)
         | TyMutArrayView(_)
         | TyMap(_, _)
@@ -4901,6 +4966,7 @@ fn Lowerer::lower_closure(
       | TyDouble
       | TyBool
       | TyArray(_)
+      | TyFixedArray(_)
       | TyArrayView(_)
       | TyMutArrayView(_)
       | TyMap(_, _)
@@ -4985,6 +5051,7 @@ fn Lowerer::call_closure_value(
       | ResDouble
       | ResBool
       | ResArray(_)
+      | ResFixedArray(_)
       | ResArrayView(_)
       | ResMutArrayView(_)
       | ResMap(_, _)
@@ -6008,6 +6075,7 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyDouble
       | TyBool
       | TyArray(_)
+      | TyFixedArray(_)
       | TyArrayView(_)
       | TyMutArrayView(_)
       | TyMap(_, _)
@@ -6080,6 +6148,7 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyDouble
       | TyBool
       | TyArray(_)
+      | TyFixedArray(_)
       | TyArrayView(_)
       | TyMutArrayView(_)
       | TyMap(_, _)
@@ -7857,11 +7926,14 @@ fn Lowerer::lower_get(
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
   let elem_ty = match target.ty {
-    ResArray(elem) | ResArrayView(elem) | ResMutArrayView(elem) => elem
+    ResArray(elem)
+    | ResFixedArray(elem)
+    | ResArrayView(elem)
+    | ResMutArrayView(elem) => elem
     ResBytes => ResByte
     _ =>
       raise FrontendError(
-        "internal lowering error: '.get()' target is not an Array, ArrayView, MutArrayView or Bytes",
+        "internal lowering error: '.get()' target is not an Array, FixedArray, ArrayView, MutArrayView or Bytes",
       )
   }
   let is_view = match target.ty {
@@ -8097,10 +8169,13 @@ fn Lowerer::lower_array_contains(
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
   let elem_ty = match target.ty {
-    ResArray(elem) | ResArrayView(elem) | ResMutArrayView(elem) => elem
+    ResArray(elem)
+    | ResFixedArray(elem)
+    | ResArrayView(elem)
+    | ResMutArrayView(elem) => elem
     _ =>
       raise FrontendError(
-        "internal lowering error: '.contains()' target is not an Array, ArrayView or MutArrayView",
+        "internal lowering error: '.contains()' target is not an Array, FixedArray, ArrayView or MutArrayView",
       )
   }
   let is_view = match target.ty {
@@ -8580,6 +8655,359 @@ fn Lowerer::alloc_array_payload(
 }
 
 ///|
+/// Clamp a `FixedArray` length argument to a non-negative count:
+/// core `FixedArray::make`/`makei` treat `length <= 0` as an empty
+/// array. Emits a two-way branch on `len > 0` and returns the clamped
+/// count.
+fn Lowerer::clamp_fixed_array_length(
+  self : Lowerer,
+  len_value : &@IR.Value,
+) -> &@IR.Value raise {
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    len_value,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+  )
+  let positive = self.builder.createICmpSGT(cmp_lhs, cmp_rhs)
+  let func = self.builder.getInsertFunction()
+  let pos_bb = self.add_block(func, "fa_len_pos")
+  let nonpos_bb = self.add_block(func, "fa_len_nonpos")
+  let merge_bb = self.add_block(func, "fa_len_merge")
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(positive, pos_bb, nonpos_bb)
+  }
+  self.builder.setInsertPoint(pos_bb)
+  let pos_result = len_value
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(nonpos_bb)
+  let nonpos_result = (self.ctx.getConstInt32(0) : &@IR.Value)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let phi = self.builder.createPHI(self.i32_ty, name=self.fresh_name("fa_len"))
+  let _ = phi.addIncoming(pos_result, pos_bb)
+  let _ = phi.addIncoming(nonpos_result, nonpos_bb)
+  (phi : &@IR.Value)
+}
+
+///|
+/// Lower `FixedArray::make(length, init)`: allocate a fresh payload
+/// and fill every slot with `init`, incref'ing a reference `init`
+/// once per slot. The initial value's own reference is released at
+/// the end (each stored slot holds an independent incref'd copy).
+fn Lowerer::lower_fixed_array_make(
+  self : Lowerer,
+  len : TypedExpr,
+  init : TypedExpr,
+  elem_ty : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let len_value = self.lower_as_value(
+    len, env, mut_env, loops, "'FixedArray::make' length",
+  )
+  let count = self.clamp_fixed_array_length(len_value)
+  let init_value = self.lower_as_value(
+    init, env, mut_env, loops, "'FixedArray::make' initial value",
+  )
+  let result_ptr = self.alloc_array_payload(elem_ty, count)
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("fa_make_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "fa_make_cond")
+  let body_bb = self.add_block(func, "fa_make_body")
+  let step_bb = self.add_block(func, "fa_make_step")
+  let merge_bb = self.add_block(func, "fa_make_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, count)
+  let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  self.incref(elem_ty, init_value)
+  let _ = self.builder.createStore(
+    self.normalize_int16(init_value, elem_ty),
+    self.element_ptr(result_ptr, self.elem_type(elem_ty), index_value),
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let incremented = self.builder.createAdd(
+    next_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(incremented, index_ptr)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(elem_ty, init_value)
+  Some(result_ptr)
+}
+
+///|
+/// Lower `FixedArray::makei(length, f)`: allocate a fresh payload
+/// and fill slot `i` with `f(i)`, calling the closure once per slot
+/// and storing the returned value directly (it is already a fresh
+/// owned reference).
+fn Lowerer::lower_fixed_array_makei(
+  self : Lowerer,
+  len : TypedExpr,
+  fun : TypedExpr,
+  elem_ty : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let len_value = self.lower_as_value(
+    len, env, mut_env, loops, "'FixedArray::makei' length",
+  )
+  let count = self.clamp_fixed_array_length(len_value)
+  let closure_ptr = self.lower_as_value(
+    fun, env, mut_env, loops, "'FixedArray::makei' function",
+  )
+  let result_ptr = self.alloc_array_payload(elem_ty, count)
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("fa_makei_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "fa_makei_cond")
+  let body_bb = self.add_block(func, "fa_makei_body")
+  let step_bb = self.add_block(func, "fa_makei_step")
+  let merge_bb = self.add_block(func, "fa_makei_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, count)
+  let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let result_value = match
+    self.call_closure_value_with(closure_ptr, [index_value], [ResInt], elem_ty) {
+    Some(value) => value
+    None =>
+      raise FrontendError(
+        "internal lowering error: 'FixedArray::makei' function produced no value",
+      )
+  }
+  let _ = self.builder.createStore(
+    self.normalize_int16(result_value, elem_ty),
+    self.element_ptr(result_ptr, self.elem_type(elem_ty), index_value),
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let incremented = self.builder.createAdd(
+    next_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(incremented, index_ptr)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(fun.ty, closure_ptr)
+  Some(result_ptr)
+}
+
+///|
+/// Copy `src_ptr` (an `Array`, `FixedArray`, `ArrayView` or
+/// `MutArrayView`) element-for-element into a freshly allocated
+/// payload of the same length, incref'ing reference elements. The
+/// source's fresh owned reference is dropped at the end. Returns the
+/// new payload. `src_kind` selects the source length/element access
+/// path (header `meta` vs view `length` field).
+fn Lowerer::copy_container_to_fresh_payload(
+  self : Lowerer,
+  src_ptr : &@IR.Value,
+  src_kind : ResTy,
+  elem_ty : ResTy,
+  block_prefix : String,
+) -> &@IR.Value raise {
+  let is_view = match src_kind {
+    ResArrayView(_) | ResMutArrayView(_) => true
+    _ => false
+  }
+  let length_value = if is_view {
+    self.builder.createLoad(
+      self.i32_ty,
+      self.view_field_ptr(src_ptr, 2, self.i32_ty),
+    )
+  } else {
+    self.builder.createLoad(self.i32_ty, self.header_meta_ptr(src_ptr))
+  }
+  let result_ptr = self.alloc_array_payload(elem_ty, length_value)
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name(block_prefix + "_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, block_prefix + "_cond")
+  let body_bb = self.add_block(func, block_prefix + "_body")
+  let step_bb = self.add_block(func, block_prefix + "_step")
+  let merge_bb = self.add_block(func, block_prefix + "_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    current,
+    length_value,
+  )
+  let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let elem_ptr = if is_view {
+    self.view_element_ptr(src_ptr, self.elem_type(elem_ty), index_value)
+  } else {
+    self.element_ptr(src_ptr, self.elem_type(elem_ty), index_value)
+  }
+  let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
+  self.incref(elem_ty, element)
+  let _ = self.builder.createStore(
+    self.normalize_int16(element, elem_ty),
+    self.element_ptr(result_ptr, self.elem_type(elem_ty), index_value),
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let incremented = self.builder.createAdd(
+    next_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(incremented, index_ptr)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(src_kind, src_ptr)
+  result_ptr
+}
+
+///|
+/// Lower `FixedArray::from_array(xs)`: copy the source container's
+/// elements into a fresh `FixedArray` payload (same heap layout as
+/// `Array`; the distinct `ResFixedArray` type is what distinguishes
+/// them at the type level).
+fn Lowerer::lower_fixed_array_from_array(
+  self : Lowerer,
+  target : TypedExpr,
+  elem_ty : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let src_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'FixedArray::from_array' argument",
+  )
+  Some(
+    self.copy_container_to_fresh_payload(
+      src_ptr,
+      target.ty,
+      elem_ty,
+      "fa_from_array",
+    ),
+  )
+}
+
+///|
+/// Lower `Array::from_fixed_array(xs)`: copy the `FixedArray`
+/// elements into a fresh `Array` payload.
+fn Lowerer::lower_array_from_fixed_array(
+  self : Lowerer,
+  target : TypedExpr,
+  elem_ty : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let src_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'Array::from_fixed_array' argument",
+  )
+  Some(
+    self.copy_container_to_fresh_payload(
+      src_ptr,
+      target.ty,
+      elem_ty,
+      "arr_from_fa",
+    ),
+  )
+}
+
+///|
+/// Lower `xs.is_empty()`: `length == 0` for an `Array`, `FixedArray`
+/// (header `meta`) or a view (`length` field); drops the target's
+/// fresh owned reference.
+fn Lowerer::lower_is_empty(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.is_empty()' target",
+  )
+  let length_value = match target.ty {
+    ResArrayView(_) | ResMutArrayView(_) =>
+      self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(ptr, 2, self.i32_ty),
+      )
+    ResArray(_) | ResFixedArray(_) =>
+      self.builder.createLoad(self.i32_ty, self.header_meta_ptr(ptr))
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.is_empty()' target is not an Array, FixedArray, ArrayView or MutArrayView",
+      )
+  }
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    length_value,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+  )
+  let empty = self.builder.createICmpEQ(cmp_lhs, cmp_rhs)
+  self.drop_value(target.ty, ptr)
+  Some((empty : &@IR.Value))
+}
+
+///|
 /// Lower `xs.rev()`: allocate a fresh `Array[T]` and fill it with the
 /// source elements in reverse order. Reference elements are incref'd
 /// (the source keeps its own references); the source's fresh owned
@@ -8998,10 +9426,13 @@ fn Lowerer::lower_contains_all(
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
   let elem_ty = match target.ty {
-    ResArray(elem) | ResArrayView(elem) | ResMutArrayView(elem) => elem
+    ResArray(elem)
+    | ResFixedArray(elem)
+    | ResArrayView(elem)
+    | ResMutArrayView(elem) => elem
     _ =>
       raise FrontendError(
-        "internal lowering error: '.contains_all()' target is not an Array, ArrayView or MutArrayView",
+        "internal lowering error: '.contains_all()' target is not an Array, FixedArray, ArrayView or MutArrayView",
       )
   }
   let target_ptr = self.lower_as_value(
@@ -9744,6 +10175,7 @@ fn Lowerer::lower_push(
     }
     ResString
     | ResArray(_)
+    | ResFixedArray(_)
     | ResArrayView(_)
     | ResMutArrayView(_)
     | ResStruct(_)
@@ -9805,6 +10237,7 @@ fn Lowerer::lower_append(
       self.call_runtime_ptr("mb_array_append_bool", [current, other_value])
     ResString
     | ResArray(_)
+    | ResFixedArray(_)
     | ResArrayView(_)
     | ResMutArrayView(_)
     | ResStruct(_)
@@ -10072,6 +10505,7 @@ fn Lowerer::lower_filter(
     }
     ResString
     | ResArray(_)
+    | ResFixedArray(_)
     | ResArrayView(_)
     | ResMutArrayView(_)
     | ResStruct(_)
@@ -10641,6 +11075,7 @@ fn Lowerer::iter_push_element(
     }
     ResString
     | ResArray(_)
+    | ResFixedArray(_)
     | ResArrayView(_)
     | ResMutArrayView(_)
     | ResStruct(_)
@@ -10746,6 +11181,7 @@ fn Lowerer::lower_effect_call(
       | ResDouble
       | ResBool
       | ResArray(_)
+      | ResFixedArray(_)
       | ResArrayView(_)
       | ResMutArrayView(_)
       | ResMap(_, _)
@@ -10829,6 +11265,7 @@ fn Lowerer::lower_effect_call(
     ResDouble => (self.f64_ty : &@IR.Type)
     ResBool => (self.i1_ty : &@IR.Type)
     ResArray(_)
+    | ResFixedArray(_)
     | ResArrayView(_)
     | ResMutArrayView(_)
     | ResMap(_, _)
@@ -10859,6 +11296,7 @@ fn Lowerer::lower_effect_call(
       ResDouble => ir_param_types.push((self.f64_ty : &@IR.Type))
       ResBool => ir_param_types.push((self.i1_ty : &@IR.Type))
       ResArray(_)
+      | ResFixedArray(_)
       | ResArrayView(_)
       | ResMutArrayView(_)
       | ResMap(_, _)
@@ -10933,6 +11371,7 @@ fn Lowerer::lower_resume(
           | ResDouble
           | ResBool
           | ResArray(_)
+          | ResFixedArray(_)
           | ResArrayView(_)
           | ResMutArrayView(_)
           | ResMap(_, _)

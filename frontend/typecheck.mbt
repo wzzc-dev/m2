@@ -29,6 +29,12 @@ priv enum ResTy {
   ResUnit
   ResNever
   ResArray(ResTy)
+  /// Fixed-length array (core `FixedArray[T]`); same heap layout as
+  /// `ResArray` (header `meta` = length) but a distinct type, so
+  /// `Array[T]` and `FixedArray[T]` never unify. Index reads are
+  /// bounds-checked against `meta`; writes go through `let mut`
+  /// bindings only.
+  ResFixedArray(ResTy)
   /// Read-only view into a section of an `Array[T]` (core
   /// `ArrayView[T]`); a counted heap object holding the backing
   /// array plus start/length (see `lower_view_drop`).
@@ -161,6 +167,22 @@ priv enum TeKind {
   /// `xs.contains_all(other)` — every element of `other` occurs in
   /// `xs` (multiplicity ignored); result Bool.
   TEContainsAll(TypedExpr, TypedExpr)
+  /// `FixedArray::make(len, init)` — `len` copies of `init`;
+  /// `len <= 0` yields the empty array. The element type rides
+  /// along (the lowering needs it to pick the payload kind).
+  TEFixedArrayMake(TypedExpr, TypedExpr, ResTy)
+  /// `FixedArray::makei(len, f)` — element `i` is `f(i)` for
+  /// `i` in `0..<len`; `len <= 0` yields the empty array. The
+  /// element type rides along.
+  TEFixedArrayMakei(TypedExpr, TypedExpr, ResTy)
+  /// `FixedArray::from_array(xs)` — independent copy of an
+  /// `Array`/`ArrayView`/`MutArrayView`/`FixedArray` source.
+  TEFixedArrayFromArray(TypedExpr, ResTy)
+  /// `Array::from_fixed_array(xs)` — independent `Array[T]` copy of
+  /// a `FixedArray[T]`.
+  TEArrayFromFixedArray(TypedExpr, ResTy)
+  /// `xs.is_empty()` — `length() == 0` (Array / FixedArray / views).
+  TEIsEmpty(TypedExpr)
   /// `a.concat(b)` — fresh `Array[T]` with `a`'s then `b`'s elements;
   /// result Array[T].
   TEConcat(TypedExpr, TypedExpr)
@@ -367,6 +389,7 @@ fn ty_name(ty : Ty) -> String {
     TyBool => "Bool"
     TyUnit => "Unit"
     TyArray(elem) => "Array[\{ty_name(elem)}]"
+    TyFixedArray(elem) => "FixedArray[\{ty_name(elem)}]"
     TyArrayView(elem) => "ArrayView[\{ty_name(elem)}]"
     TyMutArrayView(elem) => "MutArrayView[\{ty_name(elem)}]"
     TyMap(key, value) => "HashMap[\{ty_name(key)}, \{ty_name(value)}]"
@@ -419,6 +442,7 @@ fn res_name(ty : ResTy) -> String {
     ResUnit => "Unit"
     ResNever => "Never"
     ResArray(elem) => "Array[\{res_name(elem)}]"
+    ResFixedArray(elem) => "FixedArray[\{res_name(elem)}]"
     ResArrayView(elem) => "ArrayView[\{res_name(elem)}]"
     ResMutArrayView(elem) => "MutArrayView[\{res_name(elem)}]"
     ResMap(key, value) => "HashMap[\{res_name(key)}, \{res_name(value)}]"
@@ -519,6 +543,7 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
     TyBool => ResBool
     TyUnit => ResUnit
     TyArray(elem) => ResArray(ty_to_res(elem))
+    TyFixedArray(elem) => ResFixedArray(ty_to_res(elem))
     TyArrayView(elem) => ResArrayView(ty_to_res(elem))
     TyMutArrayView(elem) => ResMutArrayView(ty_to_res(elem))
     TyMap(key, value) => {
@@ -582,6 +607,7 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
     ResBool => TyBool
     ResUnit => TyUnit
     ResArray(elem) => TyArray(res_to_ty(elem))
+    ResFixedArray(elem) => TyFixedArray(res_to_ty(elem))
     ResArrayView(elem) => TyArrayView(res_to_ty(elem))
     ResMutArrayView(elem) => TyMutArrayView(res_to_ty(elem))
     ResMap(key, value) => TyMap(res_to_ty(key), res_to_ty(value))
@@ -683,6 +709,11 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
     ResArray(elem) =>
       match b {
         ResArray(other) => res_eq(elem, other)
+        _ => false
+      }
+    ResFixedArray(elem) =>
+      match b {
+        ResFixedArray(other) => res_eq(elem, other)
         _ => false
       }
     ResArrayView(elem) =>
@@ -832,6 +863,11 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
     TyArray(elem) =>
       match b {
         TyArray(other) => ty_eq(elem, other)
+        _ => false
+      }
+    TyFixedArray(elem) =>
+      match b {
+        TyFixedArray(other) => ty_eq(elem, other)
         _ => false
       }
     TyArrayView(elem) =>
@@ -995,6 +1031,10 @@ fn resolve_named_ty(
       TyArray(
         resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
       )
+    TyFixedArray(elem) =>
+      TyFixedArray(
+        resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
+      )
     TyArrayView(elem) =>
       TyArrayView(
         resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
@@ -1097,6 +1137,12 @@ fn resolve_named_ty_with_generic(
     }
     TyArray(elem) =>
       TyArray(
+        resolve_named_ty_with_generic(
+          elem, structs, enums, generic_structs, generic_enums,
+        ),
+      )
+    TyFixedArray(elem) =>
+      TyFixedArray(
         resolve_named_ty_with_generic(
           elem, structs, enums, generic_structs, generic_enums,
         ),
@@ -1278,6 +1324,9 @@ fn materialize_type_instances(
         }
       }
       TyArray(elem) => scan_ty(elem)
+      TyFixedArray(elem) => scan_ty(elem)
+      TyArrayView(elem) => scan_ty(elem)
+      TyMutArrayView(elem) => scan_ty(elem)
       TyFn(params, ret) => {
         for param in params {
           scan_ty(param)
@@ -1381,6 +1430,7 @@ fn ensure_instance(
           ensure_instance(n, ctx.generic_structs.contains(n), resolved, ctx)
         }
         TyArray(elem) => ensure_in_ty(elem, ctx)
+        TyFixedArray(elem) => ensure_in_ty(elem, ctx)
         TyFn(params, ret) => {
           for param in params {
             ensure_in_ty(param, ctx)
@@ -1420,6 +1470,7 @@ fn ensure_instance(
             ensure_instance(n, ctx.generic_structs.contains(n), resolved, ctx)
           }
           TyArray(elem) => ensure_in_ty(elem, ctx)
+          TyFixedArray(elem) => ensure_in_ty(elem, ctx)
           TyFn(params, ret) => {
             for param in params {
               ensure_in_ty(param, ctx)
@@ -1464,6 +1515,7 @@ fn resolve_decl_ty(ty : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
       }
     }
     TyArray(elem) => TyArray(resolve_decl_ty(elem, ctx))
+    TyFixedArray(elem) => TyFixedArray(resolve_decl_ty(elem, ctx))
     TyArrayView(elem) => TyArrayView(resolve_decl_ty(elem, ctx))
     TyMutArrayView(elem) => TyMutArrayView(resolve_decl_ty(elem, ctx))
     TyMap(key, value) =>
@@ -1512,6 +1564,7 @@ fn ensure_in_ty(ty : Ty, ctx : CheckCtx) -> Unit raise FrontendError {
       ensure_instance(name, ctx.generic_structs.contains(name), resolved, ctx)
     }
     TyArray(elem) => ensure_in_ty(elem, ctx)
+    TyFixedArray(elem) => ensure_in_ty(elem, ctx)
     TyArrayView(elem) => ensure_in_ty(elem, ctx)
     TyMutArrayView(elem) => ensure_in_ty(elem, ctx)
     TyMap(key, value) => {
@@ -1540,6 +1593,7 @@ fn ty_contains_var(ty : Ty) -> Bool {
   match ty {
     TyVar(_) => true
     TyArray(elem) => ty_contains_var(elem)
+    TyFixedArray(elem) => ty_contains_var(elem)
     TyArrayView(elem) => ty_contains_var(elem)
     TyMutArrayView(elem) => ty_contains_var(elem)
     TyMap(key, value) => ty_contains_var(key) || ty_contains_var(value)
@@ -1600,6 +1654,14 @@ fn unify_ty(
     TyArray(elem) =>
       match actual {
         TyArray(other) => unify_ty(elem, other, bindings, context)
+        _ =>
+          raise FrontendError(
+            "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
+          )
+      }
+    TyFixedArray(elem) =>
+      match actual {
+        TyFixedArray(other) => unify_ty(elem, other, bindings, context)
         _ =>
           raise FrontendError(
             "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
@@ -2192,6 +2254,7 @@ fn is_counted_ty(ty : ResTy) -> Bool {
     ResString
     | ResBytes
     | ResArray(_)
+    | ResFixedArray(_)
     | ResArrayView(_)
     | ResMutArrayView(_)
     | ResStruct(_)
@@ -2868,6 +2931,8 @@ fn check_expr_mut_with_expected(
   match (expr, expected) {
     (SArrayLit(elements), Some(ResArray(elem))) if elements.length() == 0 =>
       mk(TEArrayLit([]), ResArray(elem))
+    (SArrayLit(elements), Some(ResFixedArray(elem))) if elements.length() == 0 =>
+      mk(TEArrayLit([]), ResFixedArray(elem))
     _ =>
       check_expr_mut(
         expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -3421,7 +3486,7 @@ fn check_expr_mut(
       // instantiation from `elem`, then the remaining elements are
       // checked against the established element type.
       let first_expected = match expected {
-        Some(ResArray(elem)) => Some(elem)
+        Some(ResArray(elem)) | Some(ResFixedArray(elem)) => Some(elem)
         _ => None
       }
       let first = check_expr_mut(
@@ -3453,6 +3518,7 @@ fn check_expr_mut(
         | ResBool
         | ResString
         | ResArray(_)
+        | ResFixedArray(_)
         | ResStruct(_)
         | ResEnum(_)
         | ResTuple(_)
@@ -3461,7 +3527,7 @@ fn check_expr_mut(
           raise FrontendError("array literal element: expression never returns")
         other =>
           raise FrontendError(
-            "array literal elements must be an integer, Float, Double, Bool, String, an Array, a struct/enum value, a tuple or a function value in the subset, found \{res_name(other)}",
+            "array literal elements must be an integer, Float, Double, Bool, String, an Array, a FixedArray, a struct/enum value, a tuple or a function value in the subset, found \{res_name(other)}",
           )
       }
       let typed_elements : Array[TypedExpr] = [first]
@@ -3487,7 +3553,14 @@ fn check_expr_mut(
         typed_elements.push(typed)
         element_index = element_index + 1
       }
-      mk(TEArrayLit(typed_elements), ResArray(elem_ty))
+      // An annotated `let mut xs : FixedArray[T] = [...]` makes the
+      // literal a `FixedArray`; every other context keeps `Array`.
+      // The heap layout is identical, so lowering is shared.
+      match expected {
+        Some(ResFixedArray(_)) =>
+          mk(TEArrayLit(typed_elements), ResFixedArray(elem_ty))
+        _ => mk(TEArrayLit(typed_elements), ResArray(elem_ty))
+      }
     }
     SHashMapNew(seed) => {
       // The key/value types come from `expected` (a `let mut`
@@ -3669,7 +3742,10 @@ fn check_expr_mut(
         resume_ty, ctx, expected,
       )
       let elem_ty = match array_typed.ty {
-        ResArray(elem) | ResArrayView(elem) | ResMutArrayView(elem) => elem
+        ResArray(elem)
+        | ResFixedArray(elem)
+        | ResArrayView(elem)
+        | ResMutArrayView(elem) => elem
         // `Bytes[i]` (core `Bytes::at`) yields a `Byte`; the lowering
         // reads the same `i8` payload as an array element.
         ResBytes => ResByte
@@ -3677,7 +3753,7 @@ fn check_expr_mut(
           raise FrontendError("indexing target: expression never returns")
         other =>
           raise FrontendError(
-            "indexing target: expected an Array, ArrayView, MutArrayView or Bytes type, found \{res_name(other)}",
+            "indexing target: expected an Array, FixedArray, ArrayView, MutArrayView or Bytes type, found \{res_name(other)}",
           )
       }
       let index_typed = check_expr_mut(
@@ -3702,19 +3778,22 @@ fn check_expr_mut(
         resume_ty, ctx, expected,
       )
       let elem_ty = match array_typed.ty {
-        ResArray(elem) | ResMutArrayView(elem) => elem
+        ResArray(elem) | ResFixedArray(elem) | ResMutArrayView(elem) => elem
         ResNever =>
           raise FrontendError(
             "index assignment target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "index assignment target: expected an Array or MutArrayView type, found \{res_name(other)}",
+            "index assignment target: expected an Array, FixedArray or MutArrayView type, found \{res_name(other)}",
           )
       }
       // A writable view is written through a `let mut` binding only
       // (mirroring `Array::set`); a read-only `ArrayView` is rejected
       // above. Augmented writes (`v[i] += ...`) follow the same rule.
+      // A `FixedArray` write is likewise restricted to a `let mut`
+      // binding (core `FixedArray` is immutable by value; the subset
+      // allows writes through a mutable binding, bounds-checked).
       match array_typed.ty {
         ResMutArrayView(_) =>
           match array {
@@ -3727,6 +3806,19 @@ fn check_expr_mut(
             _ =>
               raise FrontendError(
                 "index assignment target: MutArrayView receiver must be a 'let mut' variable in the subset",
+              )
+          }
+        ResFixedArray(_) =>
+          match array {
+            SVar(name) =>
+              if !mut_env.contains(name) {
+                raise FrontendError(
+                  "index assignment target: FixedArray '\{name}' must be a 'let mut' variable in the subset",
+                )
+              }
+            _ =>
+              raise FrontendError(
+                "index assignment target: FixedArray receiver must be a 'let mut' variable in the subset",
               )
           }
         _ => ()
@@ -3809,6 +3901,7 @@ fn check_expr_mut(
       )
       match typed.ty {
         ResArray(_)
+        | ResFixedArray(_)
         | ResArrayView(_)
         | ResMutArrayView(_)
         | ResString
@@ -3817,7 +3910,7 @@ fn check_expr_mut(
         | ResSet(_) => mk(TELength(typed), ResInt)
         _ =>
           raise FrontendError(
-            "'.length()' is only supported on Array, ArrayView, MutArrayView, String, Bytes, HashMap and HashSet in the subset, found \{res_name(typed.ty)}",
+            "'.length()' is only supported on Array, FixedArray, ArrayView, MutArrayView, String, Bytes, HashMap and HashSet in the subset, found \{res_name(typed.ty)}",
           )
       }
     }
@@ -4229,6 +4322,184 @@ fn check_expr_mut(
           )
       }
     }
+    SFixedArrayMake(len, init) => {
+      // `FixedArray::make(len, init)`: `len` copies of `init`. The
+      // element type comes from the `expected` `FixedArray[T]`
+      // context (annotation / return type); without one it is
+      // inferred from the initializer.
+      let elem_ty = match expected {
+        Some(ResFixedArray(elem)) => Some(elem)
+        Some(other) =>
+          raise FrontendError(
+            "'FixedArray::make' expects a FixedArray type context, found \{res_name(other)}",
+          )
+        None => None
+      }
+      let len_typed = check_expr_mut(
+        len,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+      )
+      require_int(len_typed.ty, "'FixedArray::make' length")
+      let init_typed = check_expr_mut(
+        init, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, elem_ty,
+      )
+      let elem_res = match elem_ty {
+        Some(elem) => elem
+        None => init_typed.ty
+      }
+      expect_res(init_typed.ty, elem_res, "initial value of 'FixedArray::make'")
+      mk(
+        TEFixedArrayMake(len_typed, init_typed, elem_res),
+        ResFixedArray(elem_res),
+      )
+    }
+    SFixedArrayMakei(len, fun) => {
+      // `FixedArray::makei(len, f)`: element `i` is `f(i)`. The
+      // element type comes from the `expected` `FixedArray[T]`
+      // context or from the function's own return type.
+      let elem_ty = match expected {
+        Some(ResFixedArray(elem)) => Some(elem)
+        Some(other) =>
+          raise FrontendError(
+            "'FixedArray::makei' expects a FixedArray type context, found \{res_name(other)}",
+          )
+        None => None
+      }
+      let len_typed = check_expr_mut(
+        len,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+      )
+      require_int(len_typed.ty, "'FixedArray::makei' length")
+      let fun_typed = check_expr_mut(
+        fun,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+      )
+      let (param_ty, ret_ty_) = match fun_typed.ty {
+        ResFn(params, ret) =>
+          if params.length() == 1 {
+            (params[0], ret)
+          } else {
+            raise FrontendError(
+              "'FixedArray::makei' function must take exactly one argument, found \{res_name(fun_typed.ty)}",
+            )
+          }
+        ResNever =>
+          raise FrontendError(
+            "'FixedArray::makei' function: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'FixedArray::makei' second argument must be a function value, found \{res_name(other)}",
+          )
+      }
+      match param_ty {
+        ResInt => ()
+        _ =>
+          raise FrontendError(
+            "'FixedArray::makei' function must take an Int index, found \{res_name(param_ty)}",
+          )
+      }
+      match elem_ty {
+        Some(elem) =>
+          expect_res(
+            ret_ty_, elem, "return type of 'FixedArray::makei' function",
+          )
+        None => ()
+      }
+      mk(
+        TEFixedArrayMakei(len_typed, fun_typed, ret_ty_),
+        ResFixedArray(ret_ty_),
+      )
+    }
+    SFixedArrayFromArray(argument) => {
+      let typed = check_expr_mut(
+        argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match typed.ty {
+        ResArray(elem)
+        | ResFixedArray(elem)
+        | ResArrayView(elem)
+        | ResMutArrayView(elem) =>
+          mk(TEFixedArrayFromArray(typed, elem), ResFixedArray(elem))
+        ResNever =>
+          raise FrontendError(
+            "'FixedArray::from_array' argument: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'FixedArray::from_array' requires an Array, FixedArray, ArrayView or MutArrayView in the subset, found \{res_name(other)}",
+          )
+      }
+    }
+    SArrayFromFixedArray(argument) => {
+      let typed = check_expr_mut(
+        argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match typed.ty {
+        ResFixedArray(elem) =>
+          mk(TEArrayFromFixedArray(typed, elem), ResArray(elem))
+        ResNever =>
+          raise FrontendError(
+            "'Array::from_fixed_array' argument: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'Array::from_fixed_array' requires a FixedArray in the subset, found \{res_name(other)}",
+          )
+      }
+    }
+    SIsEmpty(target) => {
+      let typed = check_expr_mut(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match typed.ty {
+        ResArray(_) | ResFixedArray(_) | ResArrayView(_) | ResMutArrayView(_) =>
+          mk(TEIsEmpty(typed), ResBool)
+        ResNever =>
+          raise FrontendError("'.is_empty()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.is_empty()' is only supported on Array, FixedArray, ArrayView and MutArrayView in the subset, found \{res_name(other)}",
+          )
+      }
+    }
     SToString(target) => {
       let typed = check_expr_mut(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -4358,7 +4629,10 @@ fn check_expr_mut(
           ensure_instance("Option", false, [res_to_ty(value_ty)], ctx)
           mk(TEHashMapGet(target_typed, key_typed), ResEnum(instance_name))
         }
-        ResArray(elem) | ResArrayView(elem) | ResMutArrayView(elem) => {
+        ResArray(elem)
+        | ResFixedArray(elem)
+        | ResArrayView(elem)
+        | ResMutArrayView(elem) => {
           let elem_ty = elem
           let index_typed = check_expr_mut(
             index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -4396,7 +4670,7 @@ fn check_expr_mut(
           raise FrontendError("'.get()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.get()' target: expected an Array, ArrayView, MutArrayView, Bytes or HashMap type, found \{res_name(other)}",
+            "'.get()' target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes or HashMap type, found \{res_name(other)}",
           )
       }
     }
@@ -4450,6 +4724,26 @@ fn check_expr_mut(
               expect_res(value_typed.ty, elem_res, "argument of '.set'")
               mk(
                 TESet(name, ResMutArrayView(elem_res), index_typed, value_typed),
+                ResUnit,
+              )
+            }
+            TyFixedArray(elem) => {
+              // Core `FixedArray::set`: same shape as the Array
+              // case, but the write is bounds-checked against the
+              // header `meta` (the lowering traps out of range).
+              let elem_res = ty_to_res(elem)
+              let index_typed = check_expr_mut(
+                index, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected,
+              )
+              require_int(index_typed.ty, "'.set()' index")
+              let value_typed = check_expr_mut(
+                value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected,
+              )
+              expect_res(value_typed.ty, elem_res, "argument of '.set'")
+              mk(
+                TESet(name, ResFixedArray(elem_res), index_typed, value_typed),
                 ResUnit,
               )
             }
@@ -4516,12 +4810,15 @@ fn check_expr_mut(
           }
           mk(TEStringContains(target_typed, sub_typed), ResBool)
         }
-        ResArray(elem_ty) | ResArrayView(elem_ty) | ResMutArrayView(elem_ty) => {
+        ResArray(elem_ty)
+        | ResFixedArray(elem_ty)
+        | ResArrayView(elem_ty)
+        | ResMutArrayView(elem_ty) => {
           match elem_ty {
             ResInt | ResBool | ResString | ResChar => ()
             _ =>
               raise FrontendError(
-                "'.contains()' is only supported on Array[Int], Array[Bool], Array[String] and the corresponding ArrayView/MutArrayView types in the subset, found \{res_name(target_typed.ty)}",
+                "'.contains()' is only supported on Array[Int], Array[Bool], Array[String], FixedArray[Int], FixedArray[Bool], FixedArray[String] and the corresponding ArrayView/MutArrayView types in the subset, found \{res_name(target_typed.ty)}",
               )
           }
           let value_typed = check_expr_mut(
@@ -4535,7 +4832,7 @@ fn check_expr_mut(
           raise FrontendError("'.contains()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.contains()' target: expected an Array, ArrayView, String, HashMap or HashSet, found \{res_name(other)}",
+            "'.contains()' target: expected an Array, FixedArray, ArrayView, String, HashMap or HashSet, found \{res_name(other)}",
           )
       }
     }
@@ -4689,12 +4986,13 @@ fn check_expr_mut(
       )
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
+        ResFixedArray(elem) => elem
         ResArrayView(elem) => elem
         ResNever =>
           raise FrontendError("array view target: expression never returns")
         other =>
           raise FrontendError(
-            "array view target: expected an Array or ArrayView type, found \{res_name(other)}",
+            "array view target: expected an Array, FixedArray or ArrayView type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {
@@ -6828,6 +7126,17 @@ fn collect_free_vars(
       collect_free_vars(init, bound, out)
     }
     SBytesFromArray(target) => collect_free_vars(target, bound, out)
+    SFixedArrayMake(len, init) => {
+      collect_free_vars(len, bound, out)
+      collect_free_vars(init, bound, out)
+    }
+    SFixedArrayMakei(len, fun) => {
+      collect_free_vars(len, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
+    SFixedArrayFromArray(target) => collect_free_vars(target, bound, out)
+    SArrayFromFixedArray(target) => collect_free_vars(target, bound, out)
+    SIsEmpty(target) => collect_free_vars(target, bound, out)
     SStringToBytes(target) => collect_free_vars(target, bound, out)
     SHashMapNew(seed) => collect_free_vars(seed, bound, out)
     SHashSetNew(seed) => collect_free_vars(seed, bound, out)
@@ -7060,6 +7369,7 @@ fn encode_ty_key(ty : Ty) -> String {
     TyString => "String"
     TyBytes => "Bytes"
     TyArray(elem) => "Array__" + encode_ty_key(elem)
+    TyFixedArray(elem) => "FixedArray__" + encode_ty_key(elem)
     TyArrayView(elem) => "ArrayView__" + encode_ty_key(elem)
     TyMutArrayView(elem) => "MutArrayView__" + encode_ty_key(elem)
     TyMap(key, value) =>
@@ -8104,6 +8414,7 @@ fn collect_container_types(
         add_ty(elem)
       }
       ResArray(elem) => add_ty(elem)
+      ResFixedArray(elem) => add_ty(elem)
       ResArrayView(elem) => add_ty(elem)
       ResMutArrayView(elem) => add_ty(elem)
       ResFn(params, ret) => {
@@ -8327,6 +8638,17 @@ fn collect_container_types(
           walk(init)
         }
         TEBytesFromArray(target) => walk(target)
+        TEFixedArrayMake(len, init, _) => {
+          walk(len)
+          walk(init)
+        }
+        TEFixedArrayMakei(len, fun, _) => {
+          walk(len)
+          walk(fun)
+        }
+        TEFixedArrayFromArray(target, _) => walk(target)
+        TEArrayFromFixedArray(target, _) => walk(target)
+        TEIsEmpty(target) => walk(target)
         TEStringToBytes(target) => walk(target)
         TEBytesToArray(target) => walk(target)
         TEBytesAdd(lhs, rhs) => {
@@ -8489,6 +8811,7 @@ fn collect_container_types(
 fn resolve_decl_ty_safe(ty : Ty) -> Ty {
   match ty {
     TyArray(elem) => TyArray(resolve_decl_ty_safe(elem))
+    TyFixedArray(elem) => TyFixedArray(resolve_decl_ty_safe(elem))
     TyArrayView(elem) => TyArrayView(resolve_decl_ty_safe(elem))
     TyMutArrayView(elem) => TyMutArrayView(resolve_decl_ty_safe(elem))
     TyMap(key, value) =>
@@ -8539,6 +8862,7 @@ fn collect_tuple_types(
         }
       }
       ResArray(elem) => add_ty(elem)
+      ResFixedArray(elem) => add_ty(elem)
       ResFn(params, ret) => {
         for param in params {
           add_ty(param)
@@ -8783,6 +9107,17 @@ fn collect_tuple_types(
           walk(init)
         }
         TEBytesFromArray(target) => walk(target)
+        TEFixedArrayMake(len, init, _) => {
+          walk(len)
+          walk(init)
+        }
+        TEFixedArrayMakei(len, fun, _) => {
+          walk(len)
+          walk(fun)
+        }
+        TEFixedArrayFromArray(target, _) => walk(target)
+        TEArrayFromFixedArray(target, _) => walk(target)
+        TEIsEmpty(target) => walk(target)
         TEStringToBytes(target) => walk(target)
         TEBytesToArray(target) => walk(target)
         TEBytesAdd(lhs, rhs) => {

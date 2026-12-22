@@ -10,7 +10,7 @@ test "errors: array literal and indexing type rules" {
     "fn f(xs : Array[Int]) -> Int { xs[true] }", "operand of 'array index': expected Int, found Bool",
   )
   expect_failure(
-    "fn f(n : Int) -> Int { n[0] }", "indexing target: expected an Array, ArrayView, MutArrayView or Bytes type, found Int",
+    "fn f(n : Int) -> Int { n[0] }", "indexing target: expected an Array, FixedArray, ArrayView, MutArrayView or Bytes type, found Int",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Unit { xs[0] = true; () }", "assigned array element: expected Int, found Bool",
@@ -26,7 +26,7 @@ test "errors: array literal and indexing type rules" {
   // wrong type instead (covered above); shift aug-ops stay rejected
   // at the parser level.
   expect_failure(
-    "fn f(s : String) -> Int { s[0] }", "indexing target: expected an Array, ArrayView, MutArrayView or Bytes type, found String",
+    "fn f(s : String) -> Int { s[0] }", "indexing target: expected an Array, FixedArray, ArrayView, MutArrayView or Bytes type, found String",
   )
   expect_failure(
     "fn f() -> Int { [1, 2][true] }", "operand of 'array index': expected Int, found Bool",
@@ -36,10 +36,10 @@ test "errors: array literal and indexing type rules" {
 ///|
 test "errors: length() and string typing rules" {
   expect_failure(
-    "fn f(n : Int) -> Int { n.length() }", "'.length()' is only supported on Array, ArrayView, MutArrayView, String, Bytes, HashMap and HashSet in the subset",
+    "fn f(n : Int) -> Int { n.length() }", "'.length()' is only supported on Array, FixedArray, ArrayView, MutArrayView, String, Bytes, HashMap and HashSet in the subset",
   )
   expect_failure(
-    "fn f(b : Bool) -> Int { b.length() }", "'.length()' is only supported on Array, ArrayView, MutArrayView, String, Bytes, HashMap and HashSet in the subset",
+    "fn f(b : Bool) -> Int { b.length() }", "'.length()' is only supported on Array, FixedArray, ArrayView, MutArrayView, String, Bytes, HashMap and HashSet in the subset",
   )
   expect_failure(
     "fn f(s : String) -> Int { s.length(1) }", "'.length()' takes no arguments in the subset",

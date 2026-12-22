@@ -1,0 +1,223 @@
+///|
+/// `FixedArray[T]` subset: core's single-type-parameter,
+/// runtime-length fixed array (no compile-time `N`; the parser has
+/// no value parameters, so `FixedArray[T, N]` is rejected at
+/// extraction). Heap layout is identical to `Array[T]` — same
+/// `mb_array_make_raw` family and header `meta` — but the type stays
+/// distinct from `Array[T]` (no unification). Writes through a
+/// `let mut` binding are bounds-checked and trap out of range.
+test "FixedArray[Int] literal reads and writes through a let mut binding" {
+  let source =
+    #|fn fa_int_lit() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3]
+    #|  xs[1] = 20
+    #|  xs[0] + xs[1] + xs[2]
+    #|}
+  let ir = ir_of(source)
+  // Plain scalar payload, like an `Array[Int]` literal.
+  assert_has(ir, "call ptr @mb_array_make_raw(i32 3)")
+  // The write is bounds-checked against the header `meta` and traps.
+  assert_has(ir, "call void @mb_abort()")
+  let riscv = riscv_of(source)
+  assert_has(riscv, "call mb_array_make_raw")
+  let aarch64 = aarch64_of(source)
+  assert_has(aarch64, "bl _mb_array_make_raw")
+}
+
+///|
+test "FixedArray[String] literal uses the ref-array allocator" {
+  let source =
+    #|fn fa_string_lit() -> Int {
+    #|  let mut xs : FixedArray[String] = ["aa", "bb"]
+    #|  xs.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call ptr @mb_ref_array_make_raw(i32 2)")
+  // Reads the header `meta` for `length()`.
+  assert_has(ir, "getelementptr { i32, i32 }, ptr")
+}
+
+///|
+test "FixedArray::make fills every slot with the initial value" {
+  let source =
+    #|fn fa_make() -> Int {
+    #|  let mut xs : FixedArray[Int] = FixedArray::make(3, 7)
+    #|  xs[0] + xs[1] + xs[2]
+    #|}
+  let ir = ir_of(source)
+  // Length is clamped (`len <= 0` -> empty) via a phi merge.
+  assert_has(ir, "fa_len")
+  assert_has(ir, "call ptr @mb_array_make_raw(")
+  let riscv = riscv_of(source)
+  assert_has(riscv, "call mb_array_make_raw")
+}
+
+///|
+test "FixedArray::make with String initial value increfs per slot" {
+  let source =
+    #|fn fa_make_string() -> Int {
+    #|  let mut xs : FixedArray[String] = FixedArray::make(2, "x")
+    #|  xs.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call ptr @mb_ref_array_make_raw(")
+  // Each filled slot gets an independent reference.
+  assert_has(ir, "call void @mb_incref(ptr")
+}
+
+///|
+test "FixedArray::makei calls the closure per index" {
+  let source =
+    #|fn fa_makei() -> Int {
+    #|  let mut xs : FixedArray[Int] = FixedArray::makei(4, fn(i : Int) -> Int { i * i })
+    #|  xs[0] + xs[1] + xs[2] + xs[3]
+    #|}
+  let ir = ir_of(source)
+  // The closure is invoked once per slot in the fill loop.
+  assert_has(ir, "call ptr @")
+  let riscv = riscv_of(source)
+  assert_has(riscv, "call mb_array_make_raw")
+}
+
+///|
+test "FixedArray::from_array copies an Array" {
+  let source =
+    #|fn fa_from_array() -> Int {
+    #|  let mut xs : FixedArray[Int] = FixedArray::from_array([1, 2, 3])
+    #|  xs[2]
+    #|}
+  let ir = ir_of(source)
+  // Source and destination are both plain scalar payloads.
+  let parts = ir.split("call ptr @mb_array_make_raw(i32 ")
+  if parts.count() != 3 {
+    fail("expected 2 mb_array_make_raw allocations, got \{parts.count() - 1}")
+  }
+  // The source is released after the copy.
+  assert_has(ir, "call void @mb_decref(ptr")
+}
+
+///|
+test "FixedArray::from_array copies from an ArrayView" {
+  let source =
+    #|fn fa_from_view() -> Int {
+    #|  let v = [1, 2, 3, 4][1:3]
+    #|  let mut xs : FixedArray[Int] = FixedArray::from_array(v)
+    #|  xs[0] + xs[1]
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  let riscv = riscv_of(source)
+  assert_has(riscv, "call mb_array_make_raw")
+}
+
+///|
+test "Array::from_fixed_array copies back to an Array" {
+  let source =
+    #|fn arr_from_fa() -> Int {
+    #|  let mut fa : FixedArray[Int] = [1, 2, 3]
+    #|  let mut xs : Array[Int] = Array::from_fixed_array(fa)
+    #|  xs[1]
+    #|}
+  let ir = ir_of(source)
+  let riscv = riscv_of(source)
+  assert_has(riscv, "call mb_array_make_raw")
+  let aarch64 = aarch64_of(source)
+  assert_has(aarch64, "bl _mb_array_make_raw")
+}
+
+///|
+test "FixedArray get, contains and is_empty lower" {
+  let source =
+    #|fn fa_get() -> Int {
+    #|  let mut xs : FixedArray[Int] = [4, 5, 6]
+    #|  match xs.get(1) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  // `.get()` builds the `Option` through the enum allocator.
+  assert_has(ir, "call ptr @mb_enum_make_raw(i32 ")
+
+  let contains_source =
+    #|fn fa_contains() -> Bool {
+    #|  let mut xs : FixedArray[String] = ["aa", "bb"]
+    #|  xs.contains("bb")
+    #|}
+  let contains_ir = ir_of(contains_source)
+  assert_has(contains_ir, "@mb_string_range_equal(")
+
+  let empty_source =
+    #|fn fa_is_empty() -> Bool {
+    #|  let mut xs : FixedArray[Int] = []
+    #|  xs.is_empty()
+    #|}
+  let empty_ir = ir_of(empty_source)
+  assert_has(empty_ir, "icmp eq i64")
+}
+
+///|
+test "FixedArray slicing produces an ArrayView" {
+  let source =
+    #|fn fa_slice() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3, 4]
+    #|  let v = xs[1:3]
+    #|  v[0] + v[1]
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  let riscv = riscv_of(source)
+  assert_has(riscv, "call mb_struct_make_raw")
+}
+
+///|
+test "FixedArray rejects writes through immutable bindings" {
+  expect_failure(
+    "fn f(xs : FixedArray[Int]) -> Int { xs[0] = 9; xs[0] }", "index assignment target: FixedArray 'xs' must be a 'let mut' variable in the subset",
+  )
+  // `.set()` on a FixedArray is allowed only through a `let mut`
+  // binding (its lowering bounds-checks, unlike plain `Array::set`).
+  expect_failure(
+    "fn f(xs : FixedArray[Int]) -> Int { xs.set(0, 9); xs[0] }", "'.set()' receiver 'xs' must be a 'let mut' variable in the subset",
+  )
+  expect_failure(
+    "fn f() -> Int { let mut xs : FixedArray[Int] = [1, 2]; xs.set(0, true); xs[0] }",
+    "argument of '.set': expected Int, found Bool",
+  )
+}
+
+///|
+test "FixedArray rejects two type arguments and Array-only operations" {
+  // No value parameters exist in the parser grammar, so a length
+  // parameter `N` is not even parseable (`FixedArray[Int, 3]` is a
+  // syntax error before the extractor ever sees it); the extractor
+  // additionally rejects any arity other than one.
+  expect_failure(
+    "fn f() -> Int { let mut xs : FixedArray[Int, 3] = [1, 2, 3]; xs[0] }", "Unexpected token",
+  )
+  expect_failure(
+    "fn f() -> Int { let mut xs : FixedArray[Int, Int] = [1, 2, 3]; xs[0] }", "FixedArray requires exactly one type argument in the subset, got 2",
+  )
+  expect_failure(
+    "fn f() -> Int { let mut xs : FixedArray[Int] = [1, 2]; xs.push(3); xs.length() }",
+    "'.push()' receiver 'xs' must be an Array in the subset, found FixedArray[Int]",
+  )
+  expect_failure(
+    "fn f() -> Int { let mut xs : FixedArray[Int] = [1, 2]; xs.rev()[0] }", "'.rev()' target: expected an Array type, found FixedArray[Int]",
+  )
+}
+
+///|
+test "FixedArray does not unify with Array" {
+  // A FixedArray value cannot be passed where an Array is expected.
+  expect_failure(
+    "fn takes_array(xs : Array[Int]) -> Int {\n  xs.length()\n}\nfn f() -> Int {\n  let mut xs : FixedArray[Int] = [1, 2]\n  takes_array(xs)\n}",
+    "argument 1 of call to 'takes_array': expected Array[Int], found FixedArray[Int]",
+  )
+  // And the reverse direction is rejected too (a bare literal would
+  // adapt to the expected type, so use a pre-bound Array value).
+  expect_failure(
+    "fn takes_fixed(xs : FixedArray[Int]) -> Int {\n  xs.length()\n}\nfn f() -> Int {\n  let mut xs : Array[Int] = [1, 2]\n  takes_fixed(xs)\n}",
+    "argument 1 of call to 'takes_fixed': expected FixedArray[Int], found Array[Int]",
+  )
+}

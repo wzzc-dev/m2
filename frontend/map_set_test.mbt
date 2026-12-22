@@ -314,6 +314,6 @@ test "HashMap: get on a non-HashMap is rejected" {
       #|  }
       #|}
     ),
-    "'.get()' target: expected an Array, ArrayView, MutArrayView, Bytes or HashMap type",
+    "'.get()' target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes or HashMap type",
   )
 }

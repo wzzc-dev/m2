@@ -2907,5 +2907,86 @@ pub fn acceptance_source() -> String {
     #|  let xs = empty.iter().collect()
     #|  xs.length()
     #|}
+    #|
+    #|fn fixedarray_int_literal() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3]
+    #|  xs[1] = 20
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn fixedarray_string_length() -> Int {
+    #|  let mut xs : FixedArray[String] = ["aa", "bb", "cc"]
+    #|  xs.length()
+    #|}
+    #|
+    #|fn fixedarray_make() -> Int {
+    #|  let mut xs : FixedArray[Int] = FixedArray::make(4, 7)
+    #|  xs[0] * 1000 + xs[1] * 100 + xs[2] * 10 + xs[3]
+    #|}
+    #|
+    #|fn fixedarray_makei() -> Int {
+    #|  let mut xs : FixedArray[Int] = FixedArray::makei(4, fn(i : Int) -> Int { i * i })
+    #|  xs[0] * 1000 + xs[1] * 100 + xs[2] * 10 + xs[3]
+    #|}
+    #|
+    #|fn fixedarray_make_empty() -> Int {
+    #|  let mut xs : FixedArray[Int] = FixedArray::make(0, 7)
+    #|  xs.length()
+    #|}
+    #|
+    #|fn fixedarray_from_array() -> Int {
+    #|  let mut xs : FixedArray[Int] = FixedArray::from_array([10, 20, 30])
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn fixedarray_from_view() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:4]
+    #|  let mut xs : FixedArray[Int] = FixedArray::from_array(v)
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn fixedarray_from_fixed_array() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3]
+    #|  let mut ys : Array[Int] = Array::from_fixed_array(xs)
+    #|  ys[0] * 100 + ys[1] * 10 + ys[2]
+    #|}
+    #|
+    #|fn fixedarray_get() -> Int {
+    #|  let mut xs : FixedArray[Int] = [4, 5, 6]
+    #|  match xs.get(1) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn fixedarray_get_none() -> Int {
+    #|  let mut xs : FixedArray[Int] = [4, 5, 6]
+    #|  match xs.get(9) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn fixedarray_contains() -> Int {
+    #|  let mut xs : FixedArray[String] = ["aa", "bb"]
+    #|  if xs.contains("bb") { 1 } else { 0 }
+    #|}
+    #|
+    #|fn fixedarray_is_empty() -> Int {
+    #|  let mut xs : FixedArray[Int] = []
+    #|  if xs.is_empty() { 1 } else { 0 }
+    #|}
+    #|
+    #|fn fixedarray_view() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3, 4]
+    #|  let v = xs[1:3]
+    #|  v[0] * 10 + v[1]
+    #|}
+    #|
+    #|fn fixedarray_set() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3]
+    #|  xs.set(2, 30)
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
   source
 }

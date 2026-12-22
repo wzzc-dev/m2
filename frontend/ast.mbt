@@ -66,6 +66,17 @@ pub enum Ty {
   /// (`2.25`) have type `Double`.
   TyDouble
   TyArray(Ty)
+  /// Fixed-length array (core `FixedArray[T]`). Core spells it with
+  /// a single type parameter and a runtime length (no `N` value
+  /// parameter exists in core or in parser 0.4.10), so it shares
+  /// `Array[T]`'s heap layout exactly (`meta` = length) and is a
+  /// distinct type only for identity: `Array[T]` and `FixedArray[T]`
+  /// never unify, and `FixedArray` has no `push`/`append`. Index
+  /// reads/writes and `length` work on any binding (core
+  /// `FixedArray` is immutable by value, but the subset treats it
+  /// like `Array` for writes through `let mut` bindings only — see
+  /// `SIndexSet`).
+  TyFixedArray(Ty)
   /// Read-only view into a section of an `Array[T]` (core
   /// `ArrayView[T]`). Heap object holding the backing array plus
   /// start/length; reads pass through to the backing array.
@@ -401,6 +412,26 @@ priv enum SubExpr {
   /// `from_array`): the element type comes from `expected`; a
   /// non-empty array literal is seeded through the same path.
   SHashSetNew(SubExpr)
+  /// `FixedArray::make(len, init)` (core): a `FixedArray[T]` of
+  /// `len` copies of `init`; `len <= 0` yields the empty array.
+  /// The element type comes from `expected` (annotation or call
+  /// context), falling back to the initializer's type.
+  SFixedArrayMake(SubExpr, SubExpr)
+  /// `FixedArray::makei(len, f)` (core): element `i` is `f(i)` for
+  /// `i` in `0..<len`; `len <= 0` yields the empty array. The
+  /// function type comes from `expected` or from `f`'s own
+  /// annotation.
+  SFixedArrayMakei(SubExpr, SubExpr)
+  /// `FixedArray::from_array(xs)` (core): an independent
+  /// `FixedArray[T]` copy of an `Array[T]` (or `ArrayView` /
+  /// `MutArrayView` / `FixedArray` source).
+  SFixedArrayFromArray(SubExpr)
+  /// `Array::from_fixed_array(xs)` (core): an independent
+  /// `Array[T]` copy of a `FixedArray[T]`.
+  SArrayFromFixedArray(SubExpr)
+  /// `xs.is_empty()` (core `FixedArray::is_empty` / `Array::is_empty`):
+  /// `length() == 0`.
+  SIsEmpty(SubExpr)
   /// `m.set(k, v)` (core `HashMap::set`; receiver must be `let mut`,
   /// upsert semantics: an existing key replaces its value).
   SHashMapSet(String, SubExpr, SubExpr)
@@ -1524,6 +1555,7 @@ fn extract_type(
             | TyBool
             | TyString
             | TyArray(_)
+            | TyFixedArray(_)
             | TyArrayView(_)
             | TyMutArrayView(_)
             | TyVar(_)
@@ -1537,6 +1569,46 @@ fn extract_type(
               raise error_at(
                 loc,
                 "unsupported array element type in the subset, got Array[\{ty_name(other)}]",
+              )
+          }
+        }
+        "FixedArray" => {
+          let elems = tys.to_array()
+          if elems.length() != 1 {
+            raise error_at(
+              loc,
+              "FixedArray requires exactly one type argument in the subset, got \{elems.length()}",
+            )
+          }
+          let elem = extract_type(elems[0], type_params)
+          match elem {
+            TyInt
+            | TyInt64
+            | TyUInt
+            | TyUInt64
+            | TyInt16
+            | TyUInt16
+            | TyByte
+            | TyChar
+            | TyFloat
+            | TyDouble
+            | TyBool
+            | TyString
+            | TyArray(_)
+            | TyFixedArray(_)
+            | TyArrayView(_)
+            | TyMutArrayView(_)
+            | TyVar(_)
+            | TyNamed(_)
+            | TyNamedArgs(_, _)
+            | TyStruct(_)
+            | TyEnum(_)
+            | TyTuple(_)
+            | TyFn(_, _) => TyFixedArray(elem)
+            other =>
+              raise error_at(
+                loc,
+                "unsupported FixedArray element type in the subset, got FixedArray[\{ty_name(other)}]",
               )
           }
         }
@@ -1563,6 +1635,7 @@ fn extract_type(
             | TyBool
             | TyString
             | TyArray(_)
+            | TyFixedArray(_)
             | TyArrayView(_)
             | TyMutArrayView(_)
             | TyVar(_)
@@ -1601,6 +1674,7 @@ fn extract_type(
             | TyBool
             | TyString
             | TyArray(_)
+            | TyFixedArray(_)
             | TyArrayView(_)
             | TyMutArrayView(_)
             | TyVar(_)
@@ -1744,6 +1818,7 @@ fn subst_ty(ty : Ty, names : Array[String], values : Array[Ty]) -> Ty {
       TyVar(name)
     }
     TyArray(elem) => TyArray(subst_ty(elem, names, values))
+    TyFixedArray(elem) => TyFixedArray(subst_ty(elem, names, values))
     TyArrayView(elem) => TyArrayView(subst_ty(elem, names, values))
     TyMutArrayView(elem) => TyMutArrayView(subst_ty(elem, names, values))
     TyMap(key, value) =>
@@ -2310,6 +2385,54 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                     raise error_at(
                       loc,
                       "unsupported 'Bytes::\{method_name.name}' in the subset",
+                    )
+                }
+              } else if type_name == "FixedArray" {
+                match method_name.name {
+                  "make" => {
+                    if arguments.length() != 2 {
+                      raise error_at(
+                        loc, "'FixedArray::make' takes exactly two arguments in the subset",
+                      )
+                    }
+                    SFixedArrayMake(arguments[0], arguments[1])
+                  }
+                  "makei" => {
+                    if arguments.length() != 2 {
+                      raise error_at(
+                        loc, "'FixedArray::makei' takes exactly two arguments in the subset",
+                      )
+                    }
+                    SFixedArrayMakei(arguments[0], arguments[1])
+                  }
+                  "from_array" => {
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'FixedArray::from_array' takes exactly one argument in the subset",
+                      )
+                    }
+                    SFixedArrayFromArray(arguments[0])
+                  }
+                  _ =>
+                    raise error_at(
+                      loc,
+                      "unsupported 'FixedArray::\{method_name.name}' in the subset",
+                    )
+                }
+              } else if type_name == "Array" {
+                match method_name.name {
+                  "from_fixed_array" => {
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'Array::from_fixed_array' takes exactly one argument in the subset",
+                      )
+                    }
+                    SArrayFromFixedArray(arguments[0])
+                  }
+                  _ =>
+                    raise error_at(
+                      loc,
+                      "unsupported 'Array::\{method_name.name}' in the subset",
                     )
                 }
               } else {
@@ -3086,6 +3209,13 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
+          } else if method_name.name == "is_empty" {
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.is_empty()' takes no arguments in the subset",
+              )
+            }
+            SIsEmpty(extract_expr(self))
           } else if method_name.name == "to_byte" {
             if args.length() != 0 {
               raise error_at(

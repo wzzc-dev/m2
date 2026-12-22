@@ -114,14 +114,14 @@ test "array view rejects writes, mutation and iteration" {
     "fn f(xs : Array[Int]) -> Int { let mut v = xs[0:1]; v.set(0, 9); v[0] }", "'.set()' receiver 'v' must be an Array in the subset, found ArrayView[Int]",
   )
   expect_failure(
-    "fn f(xs : Array[Int]) -> Int { let mut v = xs[0:1]; v[0] = 9; v[0] }", "index assignment target: expected an Array or MutArrayView type, found ArrayView[Int]",
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs[0:1]; v[0] = 9; v[0] }", "index assignment target: expected an Array, FixedArray or MutArrayView type, found ArrayView[Int]",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let mut n = 0; for x in xs[0:1] { n = n + x }; n }",
     "for x in ... over an ArrayView or MutArrayView is not supported in the subset",
   )
   expect_failure(
-    "fn f(xs : Int) -> Int { xs[0:1].length() }", "array view target: expected an Array or ArrayView type",
+    "fn f(xs : Int) -> Int { xs[0:1].length() }", "array view target: expected an Array, FixedArray or ArrayView type",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs[true:1].length() }", "operand of 'array view start': expected Int, found Bool",
@@ -258,7 +258,7 @@ test "mut array view rejects wrong sources, immutable writes and iteration" {
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=1); xs[0:1][0] = 9; v[0] }",
-    "index assignment target: expected an Array or MutArrayView type, found ArrayView[Int]",
+    "index assignment target: expected an Array, FixedArray or MutArrayView type, found ArrayView[Int]",
   )
   // No iteration over a writable view either.
   expect_failure(
