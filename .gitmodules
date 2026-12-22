@@ -1,0 +1,9 @@
+[submodule "either"]
+	path = either
+	url = https://github.com/wzzc-dev/either.git
+[submodule "MoonLLVM"]
+	path = MoonLLVM
+	url = https://github.com/wzzc-dev/MoonLLVM.git
+[submodule "MoonMIR"]
+	path = MoonMIR
+	url = https://github.com/wzzc-dev/MoonMIR.git

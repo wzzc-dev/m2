@@ -1,0 +1,14 @@
+# Build artifacts
+_build/
+.mooncakes/
+frontend/_build/
+demo/_build/
+MoonMIR/_build/
+MoonLLVM/_build/
+either/_build/
+
+# Temporarily untracked pending integration (see NOTES.md):
+# frontend/ is being developed by a separate worker (#337);
+# demo/ has untracked files not yet committed.
+frontend/
+demo/

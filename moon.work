@@ -1,0 +1,7 @@
+members = [
+  "./MoonMIR",
+  "./MoonLLVM",
+  "./either",
+  "./demo",
+  "./frontend",
+]
