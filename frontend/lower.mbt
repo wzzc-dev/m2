@@ -4231,13 +4231,28 @@ fn Lowerer::lower_expr(
     TEAppend(name, other) => self.lower_append(name, other, env, mut_env, loops)
     TEMap(target, fun) => self.lower_map(target, fun, env, mut_env, loops)
     TEFilter(target, fun) => self.lower_filter(target, fun, env, mut_env, loops)
-    TEIter(_) | TERange(_, _, _, _) | TEIterMap(_, _) | TEIterFilter(_, _) =>
+    TEIter(_)
+    | TERange(_, _, _, _)
+    | TEIterMap(_, _)
+    | TEIterFilter(_, _)
+    | TEIterTake(_, _)
+    | TEIterDrop(_, _)
+    | TEIterZip(_, _)
+    | TEIterConcat(_, _) =>
       raise FrontendError(
         "internal lowering error: iterator expression reached lowering without a consumer",
       )
     TEIterCollect(target) =>
       self.lower_iter_collect(target, env, mut_env, loops)
     TEIterCount(target) => self.lower_iter_count(target, env, mut_env, loops)
+    TEIterFindFirst(target, fun) =>
+      self.lower_iter_find_first(target, fun, env, mut_env, loops)
+    TEIterAny(target, fun) =>
+      self.lower_iter_any(target, fun, env, mut_env, loops)
+    TEIterAll(target, fun) =>
+      self.lower_iter_all(target, fun, env, mut_env, loops)
+    TEIterFold(target, init, fun) =>
+      self.lower_iter_fold(target, init, fun, env, mut_env, loops)
     TETostring(target) => {
       let value = self.lower_as_value(
         target, env, mut_env, loops, "'.to_string()' target",
@@ -10958,196 +10973,167 @@ fn Lowerer::iter_pull_source(
 }
 
 ///|
-/// Pull one value through the iterator chain `source` + `stages`
-/// (innermost stage first, so `stages[0]` is the first adapter
-/// applied to the source). `stage_closures` is parallel to `stages`.
-/// On success the insertion point is left in `elem_bb` with the
-/// produced value returned (`Some`, a fresh owned reference for
-/// counted types). On exhaustion the insertion point is left in
-/// `merge_bb` and `None` is returned. `map` stages apply their
-/// closure to one pulled element; `filter` stages loop (via a
-/// `skip_bb` re-entry) until the predicate keeps one element. Both
-/// are lazy: a closure runs only when the drain loop pulls.
-fn Lowerer::iter_pull(
-  self : Lowerer,
-  source : IterSource,
-  source_elem_ty : ResTy,
-  stages : Array[TypedExpr],
-  stage_closures : Array[&@IR.Value],
-  elem_bb : @IR.BasicBlock,
-  merge_bb : @IR.BasicBlock,
-  env : Map[String, &@IR.Value],
-  mut_env : Map[String, &@IR.Value],
-  loops : Array[LoopTarget],
-) -> &@IR.Value? raise {
-  match stages {
-    [] => self.iter_pull_source(source, source_elem_ty, elem_bb, merge_bb)
-    [stage, .. tail] => {
-      let inner_ty = match stage.kind {
-        TEIterMap(inner, _) | TEIterFilter(inner, _) =>
-          match inner.ty {
-            ResIter(e) => e
-            _ =>
-              raise FrontendError(
-                "internal lowering error: iterator stage has no Iter source",
-              )
-          }
-        _ =>
-          raise FrontendError("internal lowering error: unknown iterator stage")
-      }
-      let closure_ptr = stage_closures[0]
-      // `[stage, ..tail]` binds `tail` as an ArrayView; materialize it.
-      let rest : Array[TypedExpr] = []
-      for inner_stage in tail {
-        rest.push(inner_stage)
-      }
-      let rest_closures : Array[&@IR.Value] = []
-      for i in 1..<stage_closures.length() {
-        rest_closures.push(stage_closures[i])
-      }
-      match stage.kind {
-        TEIterMap(_, _) => {
-          let ret_ty = match stage.ty {
-            ResIter(ret) => ret
-            _ =>
-              raise FrontendError(
-                "internal lowering error: iterator stage has no result type",
-              )
-          }
-          // Pull the inner chain's value in `mapped_bb`, apply the
-          // closure there, and hand the result on in `elem_bb`. The
-          // closure's argument is the inner chain's produced value
-          // (already transformed by `rest` stages).
-          let mapped_bb = self.add_block(
-            self.builder.getInsertFunction(),
-            "iter_map",
-          )
-          let inner = self.iter_pull(
-            source, source_elem_ty, rest, rest_closures, mapped_bb, merge_bb, env,
-            mut_env, loops,
-          )
-          match inner {
-            Some(value) => {
-              self.builder.setInsertPoint(mapped_bb)
-              let mapped = match
-                self.call_closure_value_with(
-                  closure_ptr,
-                  [value],
-                  [inner_ty],
-                  ret_ty,
-                ) {
-                Some(v) => v
-                None =>
-                  raise FrontendError(
-                    "internal lowering error: iterator '.map()' produced no value",
-                  )
-              }
-              self.drop_value(inner_ty, value)
-              if !self.block_terminated() {
-                let _ = self.builder.createBr(elem_bb)
-              }
-              self.builder.setInsertPoint(elem_bb)
-              Some(self.normalize_int16(mapped, ret_ty))
-            }
-            None => None
-          }
-        }
-        TEIterFilter(_, _) => {
-          // Pull elements in a skip loop until one is kept. The inner
-          // pull lands in `kept_bb`; the predicate decides whether to
-          // fall through to `elem_bb` (kept) or `reject_bb` (dropped,
-          // then loop back to `skip_bb`).
-          let skip_bb = self.add_block(
-            self.builder.getInsertFunction(),
-            "iter_filter_skip",
-          )
-          let kept_bb = self.add_block(
-            self.builder.getInsertFunction(),
-            "iter_filter_kept",
-          )
-          let reject_bb = self.add_block(
-            self.builder.getInsertFunction(),
-            "iter_filter_reject",
-          )
-          let _ = self.builder.createBr(skip_bb)
-          self.builder.setInsertPoint(skip_bb)
-          let inner = self.iter_pull(
-            source, source_elem_ty, rest, rest_closures, kept_bb, merge_bb, env,
-            mut_env, loops,
-          )
-          match inner {
-            Some(value) => {
-              self.builder.setInsertPoint(kept_bb)
-              let keep = match
-                self.call_closure_value_with(
-                  closure_ptr,
-                  [value],
-                  [inner_ty],
-                  ResBool,
-                ) {
-                Some(v) => v
-                None =>
-                  raise FrontendError(
-                    "internal lowering error: iterator '.filter()' produced no value",
-                  )
-              }
-              if !self.block_terminated() {
-                let _ = self.builder.createCondBr(keep, elem_bb, reject_bb)
-              }
-              self.builder.setInsertPoint(reject_bb)
-              // Rejected: drop the element and pull the next one.
-              self.drop_value(inner_ty, value)
-              let _ = self.builder.createBr(skip_bb)
-              self.builder.setInsertPoint(elem_bb)
-              // The predicate consumed its argument reference; re-incref
-              // for the caller.
-              self.incref(inner_ty, value)
-              Some(value)
-            }
-            None => None
-          }
-        }
-        _ =>
-          raise FrontendError("internal lowering error: unknown iterator stage")
-      }
-    }
-  }
+/// Iterator chain cursor state. The pull-based lowering first splits
+/// a chain into a flat list of *source trees* (one per `TEIter` /
+/// `TERange` / container source) and stages, then walks the stages
+/// outermost-first, building one cursor per source. `iter_pull_state`
+/// pulls one element through a cursor, returning `Some(value)` with
+/// the insertion point in `elem_bb` or `None` with it in `merge_bb`.
+priv enum IterCursor {
+  /// A single source with no stages.
+  IterSourceCursor(IterSource, ResTy)
+  /// `take(n)`: pull through `inner` while the remaining slot is `> 0`.
+  IterTakeCursor(&@IR.Value, IterCursor)
+  /// `drop(n)`: on the first pull, skip `remaining` elements of
+  /// `inner` (the `done` slot flips to 1 once the skip is done).
+  IterDropCursor(&@IR.Value, &@IR.Value, IterCursor, ResTy)
+  /// `zip`: pull both cursors; stop when either is exhausted.
+  IterZipCursor(IterCursor, IterCursor, ResTy, ResTy)
+  /// `concat`: pull from `first` while the `in_second` slot is 0,
+  /// then from `second`. The element type rides along so the
+  /// converging success paths can share one value slot.
+  IterConcatCursor(IterCursor, IterCursor, &@IR.Value, ResTy)
+  /// `map(f)` stage on a cursor; the closure's `ResTy` rides along
+  /// for cleanup.
+  IterMapCursor(IterCursor, ResTy, ResTy, &@IR.Value, ResTy)
+  /// `filter(f)` stage on a cursor; the closure's `ResTy` rides
+  /// along for cleanup.
+  IterFilterCursor(IterCursor, ResTy, &@IR.Value, ResTy)
 }
 
 ///|
-/// Split an iterator chain into its source (`TEIter`/`TERange`) and
-/// the `TEIterMap`/`TEIterFilter` stages, innermost stage first.
-/// Typecheck guarantees a `ResIter` chain, so the walk always ends
-/// at a source.
-fn split_iter_chain(chain : TypedExpr) -> (TypedExpr, Array[TypedExpr]) raise {
-  let mut source : TypedExpr? = None
-  let stages : Array[TypedExpr] = []
-  let mut current = chain
-  let mut done = false
-  while !done {
-    match current.kind {
-      TEIter(_)
-      | TERange(_, _, _, _)
-      | TEHashMapIter(_)
-      | TEHashMapKeys(_)
-      | TEHashMapValues(_)
-      | TEHashSetIter(_) => {
-        source = Some(current)
-        done = true
-      }
-      TEIterMap(inner, _) | TEIterFilter(inner, _) => {
-        stages.push(current)
-        current = inner
-      }
-      _ =>
-        raise FrontendError(
-          "internal lowering error: iterator chain has no source",
-        )
+/// Build the `IterCursor` for a chain, evaluating sources and
+/// closures exactly once, in source order (innermost first).
+/// `take`/`drop` counts are evaluated here, at chain setup, and
+/// stored in fresh slots; `zip`/`concat` recurse into their second
+/// chain so nested chains compose.
+fn Lowerer::build_iter_cursor(
+  self : Lowerer,
+  chain : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> IterCursor raise {
+  match chain.kind {
+    TEIter(_)
+    | TERange(_, _, _, _)
+    | TEHashMapIter(_)
+    | TEHashMapKeys(_)
+    | TEHashMapValues(_)
+    | TEHashSetIter(_) => {
+      let (source, elem_ty) = self.setup_iter_source(chain, env, mut_env, loops)
+      IterSourceCursor(source, elem_ty)
     }
-  }
-  match source {
-    Some(s) => (s, stages)
-    None =>
+    TEIterMap(inner, fun) => {
+      let child = self.build_iter_cursor(inner, env, mut_env, loops)
+      let inner_elem = match inner.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.map()' receiver is not an Iter",
+          )
+      }
+      let ret = match chain.ty {
+        ResIter(ret) => ret
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.map()' result is not an Iter",
+          )
+      }
+      let closure = self.lower_as_value(
+        fun, env, mut_env, loops, "iterator stage function",
+      )
+      IterMapCursor(child, inner_elem, ret, closure, fun.ty)
+    }
+    TEIterFilter(inner, fun) => {
+      let child = self.build_iter_cursor(inner, env, mut_env, loops)
+      let inner_elem = match inner.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.filter()' receiver is not an Iter",
+          )
+      }
+      let closure = self.lower_as_value(
+        fun, env, mut_env, loops, "iterator stage function",
+      )
+      IterFilterCursor(child, inner_elem, closure, fun.ty)
+    }
+    TEIterTake(inner, count) => {
+      let child = self.build_iter_cursor(inner, env, mut_env, loops)
+      let n = self.lower_as_value(count, env, mut_env, loops, "'.take()' count")
+      let slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_take_remaining"),
+      )
+      let _ = self.builder.createStore(n, slot)
+      IterTakeCursor(slot, child)
+    }
+    TEIterDrop(inner, count) => {
+      let child = self.build_iter_cursor(inner, env, mut_env, loops)
+      let inner_elem = match inner.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.drop()' receiver is not an Iter",
+          )
+      }
+      let n = self.lower_as_value(count, env, mut_env, loops, "'.drop()' count")
+      let slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_drop_remaining"),
+      )
+      let _ = self.builder.createStore(n, slot)
+      let done_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_drop_done"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        done_slot,
+      )
+      IterDropCursor(slot, done_slot, child, inner_elem)
+    }
+    TEIterZip(first, second) => {
+      let left = self.build_iter_cursor(first, env, mut_env, loops)
+      let right = self.build_iter_cursor(second, env, mut_env, loops)
+      let left_elem = match first.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.zip()' receiver is not an Iter",
+          )
+      }
+      let right_elem = match second.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.zip()' argument is not an Iter",
+          )
+      }
+      IterZipCursor(left, right, left_elem, right_elem)
+    }
+    TEIterConcat(first, second) => {
+      let left = self.build_iter_cursor(first, env, mut_env, loops)
+      let right = self.build_iter_cursor(second, env, mut_env, loops)
+      let flag_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_concat_in_second"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        flag_slot,
+      )
+      let elem = match first.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.concat()' receiver is not an Iter",
+          )
+      }
+      IterConcatCursor(left, right, flag_slot, elem)
+    }
+    _ =>
       raise FrontendError(
         "internal lowering error: iterator chain has no source",
       )
@@ -11155,7 +11141,388 @@ fn split_iter_chain(chain : TypedExpr) -> (TypedExpr, Array[TypedExpr]) raise {
 }
 
 ///|
-/// Lower `it.collect()` / `it.to_array()`: drain the chain into a
+/// Release the owned values held by a cursor drain: every source
+/// array (for `TEIter`) and each stage closure. Terminals drop
+/// everything in one pass at the merge block.
+fn Lowerer::iter_cursor_cleanup(
+  self : Lowerer,
+  cursor : IterCursor,
+) -> Unit raise {
+  match cursor {
+    IterSourceCursor(source, elem_ty) =>
+      match source {
+        IterArray(ptr, _, _) => self.drop_value(ResArray(elem_ty), ptr)
+        // Borrowed child arrays stay owned by the container, so the
+        // drain releases nothing for them. `HashMap::iter`'s pair
+        // drain keeps the map alive in its `let mut` slot; a
+        // `keys`/`values` drain took its own fresh reference to the
+        // map and released it in setup.
+        IterArrayBorrowed(_, _, _, owner_ty, owner) =>
+          match (owner_ty, owner) {
+            (Some(ty), Some(ptr)) => self.drop_value(ty, ptr)
+            _ => ()
+          }
+        IterPair(_, _, _, _) | IterRange(_, _, _, _) => ()
+      }
+    IterTakeCursor(_, inner) => self.iter_cursor_cleanup(inner)
+    IterDropCursor(_, _, inner, _) => self.iter_cursor_cleanup(inner)
+    IterZipCursor(left, right, _, _) => {
+      self.iter_cursor_cleanup(left)
+      self.iter_cursor_cleanup(right)
+    }
+    IterConcatCursor(first, second, _, _) => {
+      self.iter_cursor_cleanup(first)
+      self.iter_cursor_cleanup(second)
+    }
+    IterMapCursor(inner, _, _, closure, closure_ty) => {
+      self.drop_value(closure_ty, closure)
+      self.iter_cursor_cleanup(inner)
+    }
+    IterFilterCursor(inner, _, closure, closure_ty) => {
+      self.drop_value(closure_ty, closure)
+      self.iter_cursor_cleanup(inner)
+    }
+  }
+}
+
+///|
+/// Pull one value through a cursor. On success the insertion point
+/// is left in `elem_bb` with a fresh owned reference returned as
+/// `Some`; on exhaustion it is left in `merge_bb` and `None` is
+/// returned. `map`/`filter` stages are lazy: their closures run
+/// only when the drain pulls. `take`/`drop`/`zip`/`concat` state
+/// lives in the cursor slots.
+fn Lowerer::iter_pull_cursor(
+  self : Lowerer,
+  cursor : IterCursor,
+  elem_bb : @IR.BasicBlock,
+  merge_bb : @IR.BasicBlock,
+) -> &@IR.Value? raise {
+  match cursor {
+    IterSourceCursor(source, elem_ty) =>
+      self.iter_pull_source(source, elem_ty, elem_bb, merge_bb)
+    IterTakeCursor(slot, inner) => {
+      let func = self.builder.getInsertFunction()
+      let cond_bb = self.add_block(func, "iter_take_cond")
+      let _ = self.builder.createBr(cond_bb)
+      self.builder.setInsertPoint(cond_bb)
+      let remaining = self.builder.createLoad(self.i32_ty, slot)
+      let has_more = self.builder.createICmpSGT(
+        remaining,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+      let take_bb = self.add_block(func, "iter_take_body")
+      let _ = self.builder.createCondBr(has_more, take_bb, merge_bb)
+      self.builder.setInsertPoint(take_bb)
+      let pulled = self.iter_pull_cursor(inner, elem_bb, merge_bb)
+      match pulled {
+        Some(value) => {
+          self.builder.setInsertPoint(elem_bb)
+          let cur = self.builder.createLoad(self.i32_ty, slot)
+          let _ = self.builder.createStore(
+            self.builder.createSub(
+              cur,
+              (self.ctx.getConstInt32(1) : &@IR.Value),
+            ),
+            slot,
+          )
+          Some(value)
+        }
+        None => None
+      }
+    }
+    IterDropCursor(slot, done_slot, inner, inner_elem) => {
+      // First pull: skip `remaining` elements (looping on
+      // `skip_bb` until the counter hits zero or `inner` runs
+      // dry), then fall through to a plain pull. Later pulls go
+      // straight to `inner`. The kept pull and the plain pull
+      // converge on `elem_bb` through `kept_slot`.
+      let func = self.builder.getInsertFunction()
+      let kept_slot = self.builder.createAlloca(
+        self.value_type(inner_elem),
+        name=self.fresh_name("iter_drop_kept"),
+      )
+      let check_bb = self.add_block(func, "iter_drop_check")
+      let _ = self.builder.createBr(check_bb)
+      self.builder.setInsertPoint(check_bb)
+      let done = self.builder.createLoad(self.i32_ty, done_slot)
+      let done_flag = self.builder.createICmpSGT(
+        done,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+      let skip_bb = self.add_block(func, "iter_drop_skip")
+      let plain_bb = self.add_block(func, "iter_drop_plain")
+      let _ = self.builder.createCondBr(done_flag, plain_bb, skip_bb)
+      // Skip loop: pull one element, decrement, re-enter.
+      self.builder.setInsertPoint(skip_bb)
+      let cond_bb = self.add_block(func, "iter_drop_cond")
+      let _ = self.builder.createBr(cond_bb)
+      self.builder.setInsertPoint(cond_bb)
+      let cur = self.builder.createLoad(self.i32_ty, slot)
+      let has = self.builder.createICmpSGT(
+        cur,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+      let drop_one_bb = self.add_block(func, "iter_drop_one")
+      let again_bb = self.add_block(func, "iter_drop_again")
+      let skipped_bb = self.add_block(func, "iter_drop_skipped")
+      let _ = self.builder.createCondBr(has, drop_one_bb, skipped_bb)
+      self.builder.setInsertPoint(drop_one_bb)
+      let pulled = self.iter_pull_cursor(inner, again_bb, merge_bb)
+      match pulled {
+        Some(value) => {
+          self.builder.setInsertPoint(again_bb)
+          let after = self.builder.createLoad(self.i32_ty, slot)
+          let _ = self.builder.createStore(
+            self.builder.createSub(
+              after,
+              (self.ctx.getConstInt32(1) : &@IR.Value),
+            ),
+            slot,
+          )
+          self.drop_value(inner_elem, value)
+          let _ = self.builder.createBr(cond_bb)
+        }
+        None => ()
+      }
+      // Skip finished: mark done, then pull the first kept element.
+      self.builder.setInsertPoint(skipped_bb)
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+        done_slot,
+      )
+      let kept_elem_bb = self.add_block(func, "iter_drop_kept_elem")
+      let kept = self.iter_pull_cursor(inner, kept_elem_bb, merge_bb)
+      match kept {
+        Some(value) => {
+          self.builder.setInsertPoint(kept_elem_bb)
+          let _ = self.builder.createStore(value, kept_slot)
+          let _ = self.builder.createBr(elem_bb)
+        }
+        None => ()
+      }
+      // Later pulls go straight to `inner`. `plain_bb` is reached
+      // at runtime when the done flag is set; emit its body
+      // unconditionally (the recursive pull above only describes
+      // the first-pull path at lowering time).
+      self.builder.setInsertPoint(plain_bb)
+      let plain_elem_bb = self.add_block(func, "iter_drop_plain_elem")
+      let plain = self.iter_pull_cursor(inner, plain_elem_bb, merge_bb)
+      match plain {
+        Some(value) => {
+          self.builder.setInsertPoint(plain_elem_bb)
+          let _ = self.builder.createStore(value, kept_slot)
+          let _ = self.builder.createBr(elem_bb)
+        }
+        None => ()
+      }
+      self.builder.setInsertPoint(elem_bb)
+      Some(self.builder.createLoad(self.value_type(inner_elem), kept_slot))
+    }
+    IterZipCursor(left, right, left_ty, right_ty) => {
+      // Runtime exhaustion branches straight to the done blocks
+      // inside the recursive pulls, so the done blocks are
+      // terminated here unconditionally: the compile-time
+      // `Some`/`None` result of a recursive call only describes
+      // the success path at lowering time. The pair is built in
+      // its own block and converged into `elem_bb`.
+      let func = self.builder.getInsertFunction()
+      let left_bb = self.add_block(func, "iter_zip_left")
+      let right_bb = self.add_block(func, "iter_zip_right")
+      let left_done_bb = self.add_block(func, "iter_zip_left_done")
+      let right_done_bb = self.add_block(func, "iter_zip_right_done")
+      let pair_bb = self.add_block(func, "iter_zip_pair")
+      let pair_slot = self.builder.createAlloca(
+        self.ptr_ty,
+        name=self.fresh_name("iter_zip_pair"),
+      )
+      let first = self.iter_pull_cursor(left, left_bb, left_done_bb)
+      match first {
+        Some(x) => {
+          self.builder.setInsertPoint(left_bb)
+          let second = self.iter_pull_cursor(right, right_bb, right_done_bb)
+          match second {
+            Some(y) => {
+              self.builder.setInsertPoint(right_bb)
+              let pair_ty = self.tuple_payload_type([left_ty, right_ty])
+              let pair_ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+                (
+                  self.ctx.getConstInt32(
+                    self.tuple_layout_id_of([left_ty, right_ty]),
+                  ) : &@IR.Value),
+                self.ctx.getConstInt32(
+                  self.builder
+                  .getInsertFunction()
+                  .getModule()
+                  .getDataLayout()
+                  .getTypeAllocSize((pair_ty : &@IR.Type)),
+                ),
+              ])
+              let _ = self.builder.createStore(
+                x,
+                self.struct_field_ptr(pair_ptr, pair_ty, 0),
+              )
+              let _ = self.builder.createStore(
+                y,
+                self.struct_field_ptr(pair_ptr, pair_ty, 1),
+              )
+              let _ = self.builder.createStore(pair_ptr, pair_slot)
+              let _ = self.builder.createBr(pair_bb)
+            }
+            None => ()
+          }
+          // `right_done_bb` is reached at runtime whenever the
+          // right pull exhausts; terminate it unconditionally. The
+          // left element was already pulled, so drop it here
+          // before reporting exhaustion through `merge_bb`.
+          self.builder.setInsertPoint(right_done_bb)
+          self.drop_value(left_ty, x)
+          if !self.block_terminated() {
+            let _ = self.builder.createBr(merge_bb)
+          }
+        }
+        None => ()
+      }
+      // `left_done_bb` is reached at runtime whenever the left
+      // pull exhausts; terminate it unconditionally.
+      self.builder.setInsertPoint(left_done_bb)
+      if !self.block_terminated() {
+        let _ = self.builder.createBr(merge_bb)
+      }
+      self.builder.setInsertPoint(pair_bb)
+      let pair_ptr = self.builder.createLoad(self.ptr_ty, pair_slot)
+      let _ = self.builder.createBr(elem_bb)
+      self.builder.setInsertPoint(elem_bb)
+      Some(pair_ptr)
+    }
+    IterConcatCursor(first, second, flag_slot, elem_ty) => {
+      // Pull from `first` until it is exhausted (flipping the flag
+      // slot), then from `second`. Both success paths converge on
+      // `elem_bb` through `value_slot`: the recursive pulls emit
+      // into their own blocks, so the value cannot be returned
+      // directly from both arms.
+      let func = self.builder.getInsertFunction()
+      let value_slot = self.builder.createAlloca(
+        self.value_type(elem_ty),
+        name=self.fresh_name("iter_concat_value"),
+      )
+      let check_bb = self.add_block(func, "iter_concat_check")
+      let _ = self.builder.createBr(check_bb)
+      self.builder.setInsertPoint(check_bb)
+      let flag = self.builder.createLoad(self.i32_ty, flag_slot)
+      let in_second = self.builder.createICmpSGT(
+        flag,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+      let first_bb = self.add_block(func, "iter_concat_first")
+      let second_bb = self.add_block(func, "iter_concat_second")
+      let _ = self.builder.createCondBr(in_second, second_bb, first_bb)
+      let first_elem_bb = self.add_block(func, "iter_concat_first_elem")
+      self.builder.setInsertPoint(first_bb)
+      let pulled = self.iter_pull_cursor(first, first_elem_bb, second_bb)
+      match pulled {
+        Some(value) => {
+          self.builder.setInsertPoint(first_elem_bb)
+          let _ = self.builder.createStore(value, value_slot)
+          let _ = self.builder.createBr(elem_bb)
+        }
+        None => ()
+      }
+      // `second_bb` is reached at runtime both when the flag says
+      // "already in second" and when the `first` pull exhausts.
+      self.builder.setInsertPoint(second_bb)
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+        flag_slot,
+      )
+      let second_elem_bb = self.add_block(func, "iter_concat_second_elem")
+      let next = self.iter_pull_cursor(second, second_elem_bb, merge_bb)
+      match next {
+        Some(value) => {
+          self.builder.setInsertPoint(second_elem_bb)
+          let _ = self.builder.createStore(value, value_slot)
+          let _ = self.builder.createBr(elem_bb)
+        }
+        None => ()
+      }
+      self.builder.setInsertPoint(elem_bb)
+      Some(self.builder.createLoad(self.value_type(elem_ty), value_slot))
+    }
+    IterMapCursor(inner, inner_ty, ret_ty, closure, _) => {
+      let mapped_bb = self.add_block(
+        self.builder.getInsertFunction(),
+        "iter_map",
+      )
+      let pulled = self.iter_pull_cursor(inner, mapped_bb, merge_bb)
+      match pulled {
+        Some(value) => {
+          self.builder.setInsertPoint(mapped_bb)
+          let mapped = match
+            self.call_closure_value_with(closure, [value], [inner_ty], ret_ty) {
+            Some(v) => v
+            None =>
+              raise FrontendError(
+                "internal lowering error: iterator '.map()' produced no value",
+              )
+          }
+          // The closure's parameter scope already dropped `value`.
+          if !self.block_terminated() {
+            let _ = self.builder.createBr(elem_bb)
+          }
+          self.builder.setInsertPoint(elem_bb)
+          Some(self.normalize_int16(mapped, ret_ty))
+        }
+        None => None
+      }
+    }
+    IterFilterCursor(inner, inner_ty, closure, _) => {
+      let skip_bb = self.add_block(
+        self.builder.getInsertFunction(),
+        "iter_filter_skip",
+      )
+      let kept_bb = self.add_block(
+        self.builder.getInsertFunction(),
+        "iter_filter_kept",
+      )
+      let reject_bb = self.add_block(
+        self.builder.getInsertFunction(),
+        "iter_filter_reject",
+      )
+      let _ = self.builder.createBr(skip_bb)
+      self.builder.setInsertPoint(skip_bb)
+      let pulled = self.iter_pull_cursor(inner, kept_bb, merge_bb)
+      match pulled {
+        Some(value) => {
+          self.builder.setInsertPoint(kept_bb)
+          let keep = match
+            self.call_closure_value_with(closure, [value], [inner_ty], ResBool) {
+            Some(v) => v
+            None =>
+              raise FrontendError(
+                "internal lowering error: iterator '.filter()' produced no value",
+              )
+          }
+          if !self.block_terminated() {
+            let _ = self.builder.createCondBr(keep, elem_bb, reject_bb)
+          }
+          self.builder.setInsertPoint(reject_bb)
+          // Rejected: the predicate's parameter scope already
+          // dropped the element; pull the next one.
+          let _ = self.builder.createBr(skip_bb)
+          self.builder.setInsertPoint(elem_bb)
+          // The predicate consumed its argument reference; re-incref
+          // for the caller.
+          self.incref(inner_ty, value)
+          Some(value)
+        }
+        None => None
+      }
+    }
+  }
+}
+
+///|
+/// Lower `it.collect()` / `it.to_array()`: drain the cursor into a
 /// fresh `Array[T]` via the `mb_array_push_*` runtime helpers.
 fn Lowerer::lower_iter_collect(
   self : Lowerer,
@@ -11171,23 +11538,7 @@ fn Lowerer::lower_iter_collect(
         "internal lowering error: '.collect()' target is not an Iter",
       )
   }
-  let (source_expr, stages) = split_iter_chain(target)
-  let (source, source_elem_ty) = self.setup_iter_source(
-    source_expr, env, mut_env, loops,
-  )
-  let stage_closures : Array[&@IR.Value] = []
-  for stage in stages {
-    match stage.kind {
-      TEIterMap(_, fun) | TEIterFilter(_, fun) =>
-        stage_closures.push(
-          self.lower_as_value(
-            fun, env, mut_env, loops, "iterator stage function",
-          ),
-        )
-      _ =>
-        raise FrontendError("internal lowering error: unknown iterator stage")
-    }
-  }
+  let cursor = self.build_iter_cursor(target, env, mut_env, loops)
   let func = self.builder.getInsertFunction()
   let result_ptr = self.alloc_array_payload(
     elem_ty,
@@ -11203,10 +11554,7 @@ fn Lowerer::lower_iter_collect(
   let merge_bb = self.add_block(func, "iter_collect_merge")
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
-  let pulled = self.iter_pull(
-    source, source_elem_ty, stages, stage_closures, body_bb, merge_bb, env, mut_env,
-    loops,
-  )
+  let pulled = self.iter_pull_cursor(cursor, body_bb, merge_bb)
   match pulled {
     Some(value) => {
       self.builder.setInsertPoint(body_bb)
@@ -11218,12 +11566,12 @@ fn Lowerer::lower_iter_collect(
     None => ()
   }
   self.builder.setInsertPoint(merge_bb)
-  self.iter_cleanup(source, source_elem_ty, stages, stage_closures)
+  self.iter_cursor_cleanup(cursor)
   Some(self.builder.createLoad(self.ptr_ty, result_slot))
 }
 
 ///|
-/// Lower `it.count()` / `it.length()`: drain the chain counting
+/// Lower `it.count()` / `it.length()`: drain the cursor counting
 /// elements.
 fn Lowerer::lower_iter_count(
   self : Lowerer,
@@ -11239,23 +11587,7 @@ fn Lowerer::lower_iter_count(
         "internal lowering error: '.count()' target is not an Iter",
       )
   }
-  let (source_expr, stages) = split_iter_chain(target)
-  let (source, source_elem_ty) = self.setup_iter_source(
-    source_expr, env, mut_env, loops,
-  )
-  let stage_closures : Array[&@IR.Value] = []
-  for stage in stages {
-    match stage.kind {
-      TEIterMap(_, fun) | TEIterFilter(_, fun) =>
-        stage_closures.push(
-          self.lower_as_value(
-            fun, env, mut_env, loops, "iterator stage function",
-          ),
-        )
-      _ =>
-        raise FrontendError("internal lowering error: unknown iterator stage")
-    }
-  }
+  let cursor = self.build_iter_cursor(target, env, mut_env, loops)
   let func = self.builder.getInsertFunction()
   let count_slot = self.builder.createAlloca(
     self.i32_ty,
@@ -11270,10 +11602,7 @@ fn Lowerer::lower_iter_count(
   let merge_bb = self.add_block(func, "iter_count_merge")
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
-  let pulled = self.iter_pull(
-    source, source_elem_ty, stages, stage_closures, body_bb, merge_bb, env, mut_env,
-    loops,
-  )
+  let pulled = self.iter_pull_cursor(cursor, body_bb, merge_bb)
   match pulled {
     Some(value) => {
       self.builder.setInsertPoint(body_bb)
@@ -11291,45 +11620,268 @@ fn Lowerer::lower_iter_count(
     None => ()
   }
   self.builder.setInsertPoint(merge_bb)
-  self.iter_cleanup(source, source_elem_ty, stages, stage_closures)
+  self.iter_cursor_cleanup(cursor)
   Some(self.builder.createLoad(self.i32_ty, count_slot))
 }
 
 ///|
-/// Release the owned values held by an iterator drain: the source
-/// array (for `TEIter`) and each stage closure. The collect result
-/// is the drain's return value and is *not* dropped here.
-fn Lowerer::iter_cleanup(
+/// Lower `it.find_first(f)`: pull until the predicate keeps one
+/// element (returning `Some(value)`) or the cursor runs dry
+/// (`None`). Pulling stops at the first hit, like core.
+fn Lowerer::lower_iter_find_first(
   self : Lowerer,
-  source : IterSource,
-  source_elem_ty : ResTy,
-  stages : Array[TypedExpr],
-  stage_closures : Array[&@IR.Value],
-) -> Unit raise {
-  let mut i = 0
-  while i < stages.length() {
-    match stages[i].kind {
-      TEIterMap(_, fun) | TEIterFilter(_, fun) =>
-        self.drop_value(fun.ty, stage_closures[i])
-      _ => ()
-    }
-    i = i + 1
+  target : TypedExpr,
+  fun : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResIter(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.find_first()' target is not an Iter",
+      )
   }
-  match source {
-    IterArray(ptr, _, _) => self.drop_value(ResArray(source_elem_ty), ptr)
-    // Borrowed child arrays stay owned by the container, so the
-    // drain releases nothing for them. `HashMap::iter`'s pair drain
-    // keeps the map alive in its `let mut` slot; a `keys`/`values`
-    // drain took its own fresh reference to the map and released it
-    // in setup.
-    IterArrayBorrowed(_, _, _, owner_ty, owner) =>
-      match (owner_ty, owner) {
-        (Some(ty), Some(ptr)) => self.drop_value(ty, ptr)
-        _ => ()
+  let cursor = self.build_iter_cursor(target, env, mut_env, loops)
+  let closure = self.lower_as_value(
+    fun, env, mut_env, loops, "'.find_first()' predicate",
+  )
+  let func = self.builder.getInsertFunction()
+  let cond_bb = self.add_block(func, "iter_find_cond")
+  let hit_bb = self.add_block(func, "iter_find_hit")
+  let miss_bb = self.add_block(func, "iter_find_miss")
+  let merge_bb = self.add_block(func, "iter_find_merge")
+  let result_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("iter_find_result"),
+  )
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let pulled = self.iter_pull_cursor(cursor, hit_bb, miss_bb)
+  match pulled {
+    Some(value) => {
+      self.builder.setInsertPoint(hit_bb)
+      let keep = match
+        self.call_closure_value_with(closure, [value], [elem_ty], ResBool) {
+        Some(v) => v
+        None =>
+          raise FrontendError(
+            "internal lowering error: '.find_first()' predicate produced no value",
+          )
       }
-    IterPair(_, _, _, _) => ()
-    IterRange(_, _, _, _) => ()
+      let next_bb = self.add_block(func, "iter_find_next")
+      let found_bb = self.add_block(func, "iter_find_found")
+      let _ = self.builder.createCondBr(keep, found_bb, next_bb)
+      self.builder.setInsertPoint(next_bb)
+      self.drop_value(elem_ty, value)
+      let _ = self.builder.createBr(cond_bb)
+      // The predicate consumed its argument reference, so the hit
+      // re-increfs it before materializing `Some`.
+      self.builder.setInsertPoint(found_bb)
+      self.incref(elem_ty, value)
+      let _ = self.builder.createStore(
+        self.make_option_value(elem_ty, Some(value)),
+        result_slot,
+      )
+      let _ = self.builder.createBr(merge_bb)
+    }
+    None => ()
   }
+  self.builder.setInsertPoint(miss_bb)
+  let _ = self.builder.createStore(
+    self.make_option_value(elem_ty, None),
+    result_slot,
+  )
+  if !self.block_terminated() {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(fun.ty, closure)
+  self.iter_cursor_cleanup(cursor)
+  Some(self.builder.createLoad(self.ptr_ty, result_slot))
+}
+
+///|
+/// `it.any(f)`: true at the first satisfying element.
+fn Lowerer::lower_iter_any(
+  self : Lowerer,
+  target : TypedExpr,
+  fun : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  self.lower_iter_any_all(target, fun, true, env, mut_env, loops)
+}
+
+///|
+/// `it.all(f)`: true when every element satisfies `f`.
+fn Lowerer::lower_iter_all(
+  self : Lowerer,
+  target : TypedExpr,
+  fun : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  self.lower_iter_any_all(target, fun, false, env, mut_env, loops)
+}
+
+///|
+/// Shared drain for `it.any(f)` / `it.all(f)`: pull until the
+/// predicate decides (any: first `true`; all: first `false`) or
+/// the cursor runs dry. The closure runs once per pulled element
+/// and pulling stops at the decision, so short-circuiting is
+/// structural. `any_mode` picks which outcome is the "decision"
+/// (predicate true) and which default the exhaustion path yields.
+fn Lowerer::lower_iter_any_all(
+  self : Lowerer,
+  target : TypedExpr,
+  fun : TypedExpr,
+  any_mode : Bool,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResIter(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.any()'/'.all()' target is not an Iter",
+      )
+  }
+  let cursor = self.build_iter_cursor(target, env, mut_env, loops)
+  let closure = self.lower_as_value(
+    fun, env, mut_env, loops, "'.any()'/'.all()' predicate",
+  )
+  let func = self.builder.getInsertFunction()
+  let cond_bb = self.add_block(func, "iter_any_all_cond")
+  let hit_bb = self.add_block(func, "iter_any_all_hit")
+  let miss_bb = self.add_block(func, "iter_any_all_miss")
+  let merge_bb = self.add_block(func, "iter_any_all_merge")
+  let result_slot = self.builder.createAlloca(
+    self.i1_ty,
+    name=self.fresh_name("iter_any_all_result"),
+  )
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let pulled = self.iter_pull_cursor(cursor, hit_bb, miss_bb)
+  match pulled {
+    Some(value) => {
+      self.builder.setInsertPoint(hit_bb)
+      let keep = match
+        self.call_closure_value_with(closure, [value], [elem_ty], ResBool) {
+        Some(v) => v
+        None =>
+          raise FrontendError(
+            "internal lowering error: '.any()'/'.all()' predicate produced no value",
+          )
+      }
+      self.drop_value(elem_ty, value)
+      let next_bb = self.add_block(func, "iter_any_all_next")
+      let decided_bb = self.add_block(func, "iter_any_all_decided")
+      // `any`: a `true` decides; `all`: a `false` decides.
+      if any_mode {
+        let _ = self.builder.createCondBr(keep, decided_bb, next_bb)
+      } else {
+        let _ = self.builder.createCondBr(keep, next_bb, decided_bb)
+      }
+      self.builder.setInsertPoint(next_bb)
+      let _ = self.builder.createBr(cond_bb)
+      self.builder.setInsertPoint(decided_bb)
+      let _ = self.builder.createStore(
+        (self.ctx.getConstBool(any_mode) : &@IR.Value),
+        result_slot,
+      )
+      let _ = self.builder.createBr(merge_bb)
+    }
+    None => ()
+  }
+  self.builder.setInsertPoint(miss_bb)
+  let _ = self.builder.createStore(
+    (self.ctx.getConstBool(!any_mode) : &@IR.Value),
+    result_slot,
+  )
+  if !self.block_terminated() {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(fun.ty, closure)
+  self.iter_cursor_cleanup(cursor)
+  Some(self.builder.createLoad(self.i1_ty, result_slot))
+}
+
+///|
+/// Lower `it.fold(init~, f)`: left fold over the cursor. The
+/// accumulator starts at `init` and each pulled element updates
+/// it through `f : (R, X) -> R`; an empty cursor returns `init`
+/// untouched. Counted accumulators/elements are handed to `f`
+/// owned, and the closure's parameter scope drops them when `f`
+/// returns, so the loop does not drop them again.
+fn Lowerer::lower_iter_fold(
+  self : Lowerer,
+  target : TypedExpr,
+  init : TypedExpr,
+  fun : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResIter(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.fold()' target is not an Iter",
+      )
+  }
+  let acc_ty = init.ty
+  let cursor = self.build_iter_cursor(target, env, mut_env, loops)
+  let closure = self.lower_as_value(
+    fun, env, mut_env, loops, "'.fold()' function",
+  )
+  let func = self.builder.getInsertFunction()
+  let acc_slot = self.builder.createAlloca(
+    self.value_type(acc_ty),
+    name=self.fresh_name("iter_fold_acc"),
+  )
+  let init_value = self.lower_as_value(
+    init, env, mut_env, loops, "'.fold()' init",
+  )
+  let _ = self.builder.createStore(init_value, acc_slot)
+  let cond_bb = self.add_block(func, "iter_fold_cond")
+  let body_bb = self.add_block(func, "iter_fold_body")
+  let merge_bb = self.add_block(func, "iter_fold_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let pulled = self.iter_pull_cursor(cursor, body_bb, merge_bb)
+  match pulled {
+    Some(value) => {
+      self.builder.setInsertPoint(body_bb)
+      let acc = self.builder.createLoad(self.value_type(acc_ty), acc_slot)
+      let next_acc = match
+        self.call_closure_value_with(
+          closure,
+          [acc, value],
+          [acc_ty, elem_ty],
+          acc_ty,
+        ) {
+        Some(v) => v
+        None =>
+          raise FrontendError(
+            "internal lowering error: '.fold()' function produced no value",
+          )
+      }
+      // `f`'s parameter scope already dropped `acc` and `value`.
+      let _ = self.builder.createStore(next_acc, acc_slot)
+      let _ = self.builder.createBr(cond_bb)
+    }
+    None => ()
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(fun.ty, closure)
+  self.iter_cursor_cleanup(cursor)
+  Some(self.builder.createLoad(self.value_type(acc_ty), acc_slot))
 }
 
 ///|

@@ -3092,6 +3092,144 @@ pub fn acceptance_source() -> String {
     #|  xs.length()
     #|}
     #|
+    #|fn iter_take_collect() -> Int {
+    #|  let xs = [1, 2, 3, 4, 5].iter().take(3).collect()
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn iter_take_over_length() -> Int {
+    #|  let xs = [1, 2].iter().take(10).collect()
+    #|  xs.length()
+    #|}
+    #|
+    #|fn iter_take_zero() -> Int {
+    #|  let xs = [1, 2, 3].iter().take(0).collect()
+    #|  xs.length()
+    #|}
+    #|
+    #|fn iter_drop_collect() -> Int {
+    #|  let xs = [1, 2, 3, 4, 5].iter().drop(2).collect()
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn iter_drop_over_length() -> Int {
+    #|  let xs = [1, 2].iter().drop(10).collect()
+    #|  xs.length()
+    #|}
+    #|
+    #|fn iter_drop_zero() -> Int {
+    #|  let xs = [1, 2, 3].iter().drop(0).collect()
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn iter_zip_shorter() -> Int {
+    #|  let pairs = [1, 2, 3].iter().zip([10, 20].iter()).collect()
+    #|  pairs[0].0 * 1000 + pairs[0].1 * 100 + pairs[1].0 * 10 + pairs[1].1
+    #|}
+    #|
+    #|fn iter_zip_length() -> Int {
+    #|  let pairs = [1, 2, 3].iter().zip([10, 20].iter()).collect()
+    #|  pairs.length()
+    #|}
+    #|
+    #|fn iter_zip_range_string() -> Int {
+    #|  let pairs = (0..<3).zip(["a", "bb", "ccc"].iter()).collect()
+    #|  pairs[0].1.length() + pairs[1].1.length() + pairs[2].1.length()
+    #|}
+    #|
+    #|fn iter_concat_collect() -> Int {
+    #|  let xs = [1, 2].iter().concat([3, 4].iter()).collect()
+    #|  xs[0] * 1000 + xs[1] * 100 + xs[2] * 10 + xs[3]
+    #|}
+    #|
+    #|fn iter_concat_empty_first() -> Int {
+    #|  let mut empty : Array[Int] = []
+    #|  let xs = empty.iter().concat([5, 6].iter()).collect()
+    #|  xs[0] * 10 + xs[1]
+    #|}
+    #|
+    #|fn iter_concat_empty_second() -> Int {
+    #|  let mut empty : Array[Int] = []
+    #|  let xs = [5, 6].iter().concat(empty.iter()).collect()
+    #|  xs[0] * 10 + xs[1]
+    #|}
+    #|
+    #|fn iter_find_first_hit() -> Int {
+    #|  match [1, 2, 3, 4].iter().find_first((x : Int) => x > 2) {
+    #|    Some(v) => v
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn iter_find_first_miss() -> Int {
+    #|  match [1, 2, 3].iter().find_first((x : Int) => x > 10) {
+    #|    Some(v) => v
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn iter_any_true() -> Int {
+    #|  if [1, 2, 3].iter().any((x : Int) => x == 2) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn iter_any_false() -> Int {
+    #|  if [1, 2, 3].iter().any((x : Int) => x == 9) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn iter_any_short_circuit() -> Int {
+    #|  let mut seen = 0
+    #|  let hit = [1, 2, 3, 4].iter().any((x : Int) => {
+    #|    seen = seen + 1
+    #|    x == 2
+    #|  })
+    #|  if hit { seen * 10 + 1 } else { seen * 10 }
+    #|}
+    #|
+    #|fn iter_all_true() -> Int {
+    #|  if [2, 4, 6].iter().all((x : Int) => x % 2 == 0) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn iter_all_short_circuit() -> Int {
+    #|  let mut seen = 0
+    #|  let ok = [2, 4, 5, 6].iter().all((x : Int) => {
+    #|    seen = seen + 1
+    #|    x % 2 == 0
+    #|  })
+    #|  if ok { seen * 10 + 1 } else { seen * 10 }
+    #|}
+    #|
+    #|fn iter_fold_sum() -> Int {
+    #|  [1, 2, 3, 4].iter().fold(init=0, (acc : Int, x : Int) => acc + x)
+    #|}
+    #|
+    #|fn iter_fold_empty_init() -> Int {
+    #|  let mut empty : Array[Int] = []
+    #|  empty.iter().fold(init=42, (acc : Int, x : Int) => acc + x)
+    #|}
+    #|
+    #|fn iter_fold_product() -> Int {
+    #|  [2, 3, 4].iter().fold(init=1, (acc : Int, x : Int) => acc * x)
+    #|}
+    #|
+    #|fn iter_fold_string_concat() -> Int {
+    #|  ["a", "bb"].iter().fold(init="", (acc : String, s : String) => acc + s).length()
+    #|}
+    #|
+    #|fn iter_take_map_chain() -> Int {
+    #|  let xs = [1, 2, 3, 4, 5].iter().take(3).map((x : Int) => x * 10).collect()
+    #|  xs[0] * 1000 + xs[1] * 100 + xs[2]
+    #|}
+    #|
+    #|fn iter_drop_filter_chain() -> Int {
+    #|  let xs = [1, 2, 3, 4, 5, 6].iter().drop(2).filter((x : Int) => x % 2 == 0).collect()
+    #|  xs[0] * 10 + xs[1]
+    #|}
+    #|
+    #|fn iter_zip_take_chain() -> Int {
+    #|  let pairs = [1, 2, 3].iter().zip([10, 20, 30].iter()).take(2).collect()
+    #|  pairs[0].0 * 1000 + pairs[0].1 * 100 + pairs[1].0 * 10 + pairs[1].1
+    #|}
+    #|
     #|fn fixedarray_int_literal() -> Int {
     #|  let mut xs : FixedArray[Int] = [1, 2, 3]
     #|  xs[1] = 20

@@ -490,6 +490,33 @@ priv enum SubExpr {
   SIterMap(SubExpr, SubExpr)
   /// `it.filter(f)` on an `Iter[T]` (core `Iter::filter`, lazy).
   SIterFilter(SubExpr, SubExpr)
+  /// `it.take(n)` on an `Iter[T]` (core `Iter::take`, lazy): the
+  /// first `n` elements (`n <= 0` yields none).
+  SIterTake(SubExpr, SubExpr)
+  /// `it.drop(n)` on an `Iter[T]` (core `Iter::drop`, lazy): skip
+  /// the first `n` elements (`n <= 0` skips none).
+  SIterDrop(SubExpr, SubExpr)
+  /// `it.zip(other)` on an `Iter[T]` (core `Iter::zip`, lazy):
+  /// element-wise pairs, stopping when either side is exhausted.
+  SIterZip(SubExpr, SubExpr)
+  /// `it.concat(other)` on an `Iter[T]` (core `Iter::concat`,
+  /// lazy): `self`'s elements followed by `other`'s.
+  SIterConcat(SubExpr, SubExpr)
+  /// `it.find_first(f)` on an `Iter[T]` (core `Iter::find_first`):
+  /// first element satisfying `f`, or `None`; stops pulling at the
+  /// hit. (core has no `Iter::find`; the `find` spelling stays
+  /// `String::find`.)
+  SIterFindFirst(SubExpr, SubExpr)
+  /// `it.any(f)` on an `Iter[T]` (core `Iter::any`): short-circuits
+  /// at the first satisfying element.
+  SIterAny(SubExpr, SubExpr)
+  /// `it.all(f)` on an `Iter[T]` (core `Iter::all`): short-circuits
+  /// at the first failing element.
+  SIterAll(SubExpr, SubExpr)
+  /// `it.fold(init~, f)` on an `Iter[T]` (core `Iter::fold`): left
+  /// fold with `f : (R, X) -> R`; the initial value is a named
+  /// `init~` argument in core.
+  SIterFold(SubExpr, SubExpr, SubExpr)
   /// `it.collect()` / `it.to_array()` on an `Iter[T]` (core
   /// `Iter::to_array`, alias `collect`): consumes the iterator and
   /// returns a fresh `Array[T]`.
@@ -2758,7 +2785,14 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               SIter(_)
               | SRange(_, _, _, _)
               | SIterMap(_, _)
-              | SIterFilter(_, _) => SIterCount(receiver)
+              | SIterFilter(_, _)
+              | SIterTake(_, _)
+              | SIterDrop(_, _)
+              | SIterZip(_, _)
+              | SIterConcat(_, _)
+              | SContainerIter(_)
+              | SHashMapKeys(_)
+              | SHashMapValues(_) => SIterCount(receiver)
               _ => SLength(receiver)
             }
           } else if method_name.name == "collect" {
@@ -2776,6 +2810,234 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               raise error_at(loc, "'.count()' takes no arguments in the subset")
             }
             SIterCount(extract_expr(self))
+          } else if method_name.name == "take" || method_name.name == "drop" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional => {
+                let receiver = extract_expr(self)
+                match receiver {
+                  SIter(_)
+                  | SRange(_, _, _, _)
+                  | SIterMap(_, _)
+                  | SIterFilter(_, _)
+                  | SIterTake(_, _)
+                  | SIterDrop(_, _)
+                  | SIterZip(_, _)
+                  | SIterConcat(_, _)
+                  | SContainerIter(_)
+                  | SHashMapKeys(_)
+                  | SHashMapValues(_) =>
+                    match method_name.name {
+                      "take" => SIterTake(receiver, extract_expr(only.value))
+                      _ => SIterDrop(receiver, extract_expr(only.value))
+                    }
+                  _ =>
+                    raise error_at(
+                      loc, "'.{method_name.name}' on a non-iterator receiver is not supported in the subset",
+                    )
+                }
+              }
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "zip" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.zip()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional => {
+                let receiver = extract_expr(self)
+                match receiver {
+                  SIter(_)
+                  | SRange(_, _, _, _)
+                  | SIterMap(_, _)
+                  | SIterFilter(_, _)
+                  | SIterTake(_, _)
+                  | SIterDrop(_, _)
+                  | SIterZip(_, _)
+                  | SIterConcat(_, _)
+                  | SContainerIter(_)
+                  | SHashMapKeys(_)
+                  | SHashMapValues(_) =>
+                    SIterZip(receiver, extract_expr(only.value))
+                  _ =>
+                    raise error_at(
+                      loc, "'.zip()' on a non-iterator receiver is not supported in the subset",
+                    )
+                }
+              }
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "concat" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.concat()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional => {
+                let receiver = extract_expr(self)
+                match receiver {
+                  SIter(_)
+                  | SRange(_, _, _, _)
+                  | SIterMap(_, _)
+                  | SIterFilter(_, _)
+                  | SIterTake(_, _)
+                  | SIterDrop(_, _)
+                  | SIterZip(_, _)
+                  | SIterConcat(_, _)
+                  | SContainerIter(_)
+                  | SHashMapKeys(_)
+                  | SHashMapValues(_) =>
+                    SIterConcat(receiver, extract_expr(only.value))
+                  _ =>
+                    // `Array::concat` (frontend extension, see
+                    // `SConcat`): the array form.
+                    SConcat(receiver, extract_expr(only.value))
+                }
+              }
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "find_first" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.find_first()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional => {
+                let receiver = extract_expr(self)
+                match receiver {
+                  SIter(_)
+                  | SRange(_, _, _, _)
+                  | SIterMap(_, _)
+                  | SIterFilter(_, _)
+                  | SIterTake(_, _)
+                  | SIterDrop(_, _)
+                  | SIterZip(_, _)
+                  | SIterConcat(_, _)
+                  | SContainerIter(_)
+                  | SHashMapKeys(_)
+                  | SHashMapValues(_) =>
+                    SIterFindFirst(receiver, extract_expr(only.value))
+                  _ =>
+                    raise error_at(
+                      loc, "'.find_first()' on a non-iterator receiver is not supported in the subset",
+                    )
+                }
+              }
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "any" || method_name.name == "all" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional => {
+                let receiver = extract_expr(self)
+                match receiver {
+                  SIter(_)
+                  | SRange(_, _, _, _)
+                  | SIterMap(_, _)
+                  | SIterFilter(_, _)
+                  | SIterTake(_, _)
+                  | SIterDrop(_, _)
+                  | SIterZip(_, _)
+                  | SIterConcat(_, _)
+                  | SContainerIter(_)
+                  | SHashMapKeys(_)
+                  | SHashMapValues(_) =>
+                    match method_name.name {
+                      "any" => SIterAny(receiver, extract_expr(only.value))
+                      _ => SIterAll(receiver, extract_expr(only.value))
+                    }
+                  _ =>
+                    raise error_at(
+                      loc, "'.{method_name.name}' on a non-iterator receiver is not supported in the subset",
+                    )
+                }
+              }
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "fold" {
+            // core `Iter::fold(self, init~, f)`: the initial value
+            // is a named `init~` argument and `f` the only
+            // positional one. Accept `init=` spelling plus the
+            // positional `fold(init, f)` spelling.
+            let mut init_arg : SubExpr? = None
+            let mut fun_arg : SubExpr? = None
+            for arg in args.to_array() {
+              match arg.kind {
+                Labelled(label, ..) if label.name == "init" =>
+                  init_arg = Some(extract_expr(arg.value))
+                Positional =>
+                  match fun_arg {
+                    None => fun_arg = Some(extract_expr(arg.value))
+                    _ =>
+                      raise error_at(
+                        loc, "'.fold()' takes at most one positional argument in the subset",
+                      )
+                  }
+                _ =>
+                  raise error_at(
+                    loc, "'.fold()' takes an 'init~' argument and one function argument in the subset",
+                  )
+              }
+            }
+            match (init_arg, fun_arg) {
+              (Some(init_expr), Some(fun_expr)) => {
+                let receiver = extract_expr(self)
+                match receiver {
+                  SIter(_)
+                  | SRange(_, _, _, _)
+                  | SIterMap(_, _)
+                  | SIterFilter(_, _)
+                  | SIterTake(_, _)
+                  | SIterDrop(_, _)
+                  | SIterZip(_, _)
+                  | SIterConcat(_, _)
+                  | SContainerIter(_)
+                  | SHashMapKeys(_)
+                  | SHashMapValues(_) =>
+                    SIterFold(receiver, init_expr, fun_expr)
+                  _ =>
+                    raise error_at(
+                      loc, "'.fold()' on a non-iterator receiver is not supported in the subset",
+                    )
+                }
+              }
+              _ =>
+                raise error_at(
+                  loc, "'.fold()' needs an 'init~' argument and one function argument in the subset",
+                )
+            }
           } else if method_name.name == "push" || method_name.name == "append" {
             if args.length() != 1 {
               raise error_at(
@@ -2833,6 +3095,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   | SRange(_, _, _, _)
                   | SIterMap(_, _)
                   | SIterFilter(_, _)
+                  | SIterTake(_, _)
+                  | SIterDrop(_, _)
+                  | SIterZip(_, _)
+                  | SIterConcat(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
@@ -3060,21 +3326,6 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
-          } else if method_name.name == "concat" {
-            if args.length() != 1 {
-              raise error_at(
-                loc, "'.concat()' takes exactly one argument in the subset",
-              )
-            }
-            let only = args.to_array()[0]
-            match only.kind {
-              Positional =>
-                SConcat(extract_expr(self), extract_expr(only.value))
-              _ =>
-                raise error_at(
-                  loc, "labelled/optional arguments are not supported in the subset",
-                )
-            }
           } else if method_name.name == "substring" {
             if args.length() != 1 && args.length() != 2 {
               raise error_at(
@@ -3201,6 +3452,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               | SRange(_, _, _, _)
               | SIterMap(_, _)
               | SIterFilter(_, _)
+              | SIterTake(_, _)
+              | SIterDrop(_, _)
+              | SIterZip(_, _)
+              | SIterConcat(_, _)
               | SContainerIter(_)
               | SHashMapKeys(_)
               | SHashMapValues(_) => SIterCollect(receiver)

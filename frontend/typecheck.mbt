@@ -351,6 +351,26 @@ priv enum TeKind {
   TEIterMap(TypedExpr, TypedExpr)
   /// `it.filter(f)` (core `Iter::filter`, lazy): `Iter[T]`.
   TEIterFilter(TypedExpr, TypedExpr)
+  /// `it.take(n)` (core `Iter::take`, lazy): `Iter[T]`; `n` is an
+  /// `Int` expression lowered into a remaining-count slot.
+  TEIterTake(TypedExpr, TypedExpr)
+  /// `it.drop(n)` (core `Iter::drop`, lazy): `Iter[T]`; `n` is an
+  /// `Int` expression lowered into a remaining-skip slot.
+  TEIterDrop(TypedExpr, TypedExpr)
+  /// `it.zip(other)` (core `Iter::zip`, lazy): `Iter[(X, Y)]`.
+  TEIterZip(TypedExpr, TypedExpr)
+  /// `it.concat(other)` (core `Iter::concat`, lazy): `Iter[T]`.
+  TEIterConcat(TypedExpr, TypedExpr)
+  /// `it.find_first(f)` (core `Iter::find_first`): `X?`, stops at
+  /// the first satisfying element.
+  TEIterFindFirst(TypedExpr, TypedExpr)
+  /// `it.any(f)` (core `Iter::any`): `Bool`, short-circuits.
+  TEIterAny(TypedExpr, TypedExpr)
+  /// `it.all(f)` (core `Iter::all`): `Bool`, short-circuits.
+  TEIterAll(TypedExpr, TypedExpr)
+  /// `it.fold(init, f)` (core `Iter::fold`): left fold, `f :
+  /// (R, X) -> R`; result type `R`.
+  TEIterFold(TypedExpr, TypedExpr, TypedExpr)
   /// `it.collect()` / `it.to_array()` (core `Iter::to_array`, alias
   /// `collect`): consume the iterator into a fresh `Array[T]`.
   TEIterCollect(TypedExpr)
@@ -2973,6 +2993,80 @@ fn check_expr_mut_with_expected(
 }
 
 ///|
+/// Check an iterator-chain receiver: must be an `Iter[T]` (or
+/// `ResNever` when the expression never returns).
+fn check_iter_receiver(
+  expr : SubExpr,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[LoopCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  context : String,
+) -> TypedExpr raise FrontendError {
+  let typed = check_expr_mut(
+    expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty,
+    ctx, expected,
+  )
+  match typed.ty {
+    ResIter(_) => typed
+    ResNever => raise FrontendError("\{context}: expression never returns")
+    other =>
+      raise FrontendError(
+        "\{context}: expected an Iter type, found \{res_name(other)}",
+      )
+  }
+}
+
+///|
+/// Check an `Iter` predicate closure: `(X) -> Bool`.
+fn check_iter_predicate(
+  expr : SubExpr,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[LoopCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  context : String,
+  elem_ty : ResTy,
+) -> TypedExpr raise FrontendError {
+  let typed = check_expr_mut(
+    expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty,
+    ctx, expected,
+  )
+  match typed.ty {
+    ResFn(params, ret) => {
+      if params.length() != 1 ||
+        !res_eq(params[0], elem_ty) ||
+        !res_eq(ret, ResBool) {
+        raise FrontendError(
+          "\{context} must be a ( \{res_name(elem_ty)} ) -> Bool function, found \{res_name(typed.ty)}",
+        )
+      }
+      typed
+    }
+    other =>
+      raise FrontendError(
+        "\{context} must be a function value, found \{res_name(other)}",
+      )
+  }
+}
+
+///|
 fn check_expr_mut(
   expr : SubExpr,
   env : Map[String, Ty],
@@ -4274,19 +4368,15 @@ fn check_expr_mut(
       // only routes chain receivers here; a non-Iter receiver is a
       // typecheck error, which also catches `xs.map` on an Array
       // reached through a non-chain expression.
-      let target_typed = check_expr_mut(
+      let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, "'.map()' on an iterator",
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
-        ResNever =>
+        _ =>
           raise FrontendError(
-            "'.map()' on an iterator: expression never returns",
-          )
-        other =>
-          raise FrontendError(
-            "'.map()' on an iterator: expected an Iter type, found \{res_name(other)}",
+            "internal typecheck error: '.map()' receiver is not an Iter",
           )
       }
       let fun_typed = check_expr_mut(
@@ -4310,19 +4400,15 @@ fn check_expr_mut(
     }
     SIterFilter(target, fun) => {
       // `it.filter(f)` (core `Iter::filter`): lazy adapter.
-      let target_typed = check_expr_mut(
+      let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected,
+        resume_ty, ctx, expected, "'.filter()' on an iterator",
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
-        ResNever =>
+        _ =>
           raise FrontendError(
-            "'.filter()' on an iterator: expression never returns",
-          )
-        other =>
-          raise FrontendError(
-            "'.filter()' on an iterator: expected an Iter type, found \{res_name(other)}",
+            "internal typecheck error: '.filter()' receiver is not an Iter",
           )
       }
       let fun_typed = check_expr_mut(
@@ -4343,6 +4429,214 @@ fn check_expr_mut(
         other =>
           raise FrontendError(
             "'.filter()' predicate must be a function value, found \{res_name(other)}",
+          )
+      }
+    }
+    SIterTake(target, count) => {
+      // `it.take(n)` (core `Iter::take`, lazy): first `n` elements.
+      let target_typed = check_iter_receiver(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.take()' on an iterator",
+      )
+      let elem_ty = match target_typed.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: '.take()' receiver is not an Iter",
+          )
+      }
+      let count_typed = check_expr_mut(
+        count, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      require_int(count_typed.ty, "'.take()' count")
+      mk(TEIterTake(target_typed, count_typed), ResIter(elem_ty))
+    }
+    SIterDrop(target, count) => {
+      // `it.drop(n)` (core `Iter::drop`, lazy): skip first `n`.
+      let target_typed = check_iter_receiver(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.drop()' on an iterator",
+      )
+      let elem_ty = match target_typed.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: '.drop()' receiver is not an Iter",
+          )
+      }
+      let count_typed = check_expr_mut(
+        count, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      require_int(count_typed.ty, "'.drop()' count")
+      mk(TEIterDrop(target_typed, count_typed), ResIter(elem_ty))
+    }
+    SIterZip(target, other) => {
+      // `it.zip(other)` (core `Iter::zip`, lazy): element-wise pairs
+      // until either side is exhausted.
+      let target_typed = check_iter_receiver(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.zip()' on an iterator",
+      )
+      let elem_ty = match target_typed.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: '.zip()' receiver is not an Iter",
+          )
+      }
+      let other_typed = check_iter_receiver(
+        other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.zip()' argument",
+      )
+      let other_elem_ty = match other_typed.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: '.zip()' argument is not an Iter",
+          )
+      }
+      mk(
+        TEIterZip(target_typed, other_typed),
+        ResIter(ResTuple([elem_ty, other_elem_ty])),
+      )
+    }
+    SIterConcat(target, other) => {
+      // `it.concat(other)` (core `Iter::concat`, lazy): `self` then
+      // `other`, both of the same element type.
+      let target_typed = check_iter_receiver(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.concat()' on an iterator",
+      )
+      let elem_ty = match target_typed.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: '.concat()' receiver is not an Iter",
+          )
+      }
+      let other_typed = check_iter_receiver(
+        other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.concat()' argument",
+      )
+      match other_typed.ty {
+        ResIter(other_elem) =>
+          if res_eq(other_elem, elem_ty) {
+            mk(TEIterConcat(target_typed, other_typed), ResIter(elem_ty))
+          } else {
+            raise FrontendError(
+              "'.concat()' argument element type \{res_name(other_elem)} does not match the receiver element type \{res_name(elem_ty)}",
+            )
+          }
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: '.concat()' argument is not an Iter",
+          )
+      }
+    }
+    SIterFindFirst(target, fun) => {
+      // `it.find_first(f)` (core `Iter::find_first`): first element
+      // satisfying `f`, or `None`. Stops pulling at the hit.
+      let target_typed = check_iter_receiver(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.find_first()' on an iterator",
+      )
+      let elem_ty = match target_typed.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: '.find_first()' receiver is not an Iter",
+          )
+      }
+      let fun_typed = check_iter_predicate(
+        fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.find_first()' predicate", elem_ty,
+      )
+      ensure_instance("Option", false, [res_to_ty(elem_ty)], ctx)
+      mk(
+        TEIterFindFirst(target_typed, fun_typed),
+        ResEnum("Option__" + encode_ty_key(res_to_ty(elem_ty))),
+      )
+    }
+    SIterAny(target, fun) => {
+      // `it.any(f)` (core `Iter::any`): short-circuits at the first
+      // satisfying element.
+      let target_typed = check_iter_receiver(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.any()' on an iterator",
+      )
+      let elem_ty = match target_typed.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: '.any()' receiver is not an Iter",
+          )
+      }
+      let fun_typed = check_iter_predicate(
+        fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.any()' predicate", elem_ty,
+      )
+      mk(TEIterAny(target_typed, fun_typed), ResBool)
+    }
+    SIterAll(target, fun) => {
+      // `it.all(f)` (core `Iter::all`): short-circuits at the first
+      // failing element.
+      let target_typed = check_iter_receiver(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.all()' on an iterator",
+      )
+      let elem_ty = match target_typed.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: '.all()' receiver is not an Iter",
+          )
+      }
+      let fun_typed = check_iter_predicate(
+        fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.all()' predicate", elem_ty,
+      )
+      mk(TEIterAll(target_typed, fun_typed), ResBool)
+    }
+    SIterFold(target, init, fun) => {
+      // `it.fold(init~, f)` (core `Iter::fold`): left fold with
+      // `f : (R, X) -> R`, starting from `init`; result type `R`.
+      let target_typed = check_iter_receiver(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.fold()' on an iterator",
+      )
+      let elem_ty = match target_typed.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: '.fold()' receiver is not an Iter",
+          )
+      }
+      let init_typed = check_expr_mut(
+        init, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      let acc_ty = init_typed.ty
+      let fun_typed = check_expr_mut(
+        fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      match fun_typed.ty {
+        ResFn(params, ret) => {
+          if params.length() != 2 ||
+            !res_eq(params[0], acc_ty) ||
+            !res_eq(params[1], elem_ty) ||
+            !res_eq(ret, acc_ty) {
+            raise FrontendError(
+              "'.fold()' function must take ( \{res_name(acc_ty)}, \{res_name(elem_ty)} ) and return \{res_name(acc_ty)}, found \{res_name(fun_typed.ty)}",
+            )
+          }
+          mk(TEIterFold(target_typed, init_typed, fun_typed), acc_ty)
+        }
+        other =>
+          raise FrontendError(
+            "'.fold()' function must be a function value, found \{res_name(other)}",
           )
       }
     }
@@ -7335,6 +7629,39 @@ fn collect_free_vars(
       collect_free_vars(target, bound, out)
       collect_free_vars(fun, bound, out)
     }
+    SIterTake(target, count) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(count, bound, out)
+    }
+    SIterDrop(target, count) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(count, bound, out)
+    }
+    SIterZip(target, other) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(other, bound, out)
+    }
+    SIterConcat(target, other) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(other, bound, out)
+    }
+    SIterFindFirst(target, fun) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
+    SIterAny(target, fun) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
+    SIterAll(target, fun) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
+    SIterFold(target, init, fun) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(init, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
     SIterCollect(target) => collect_free_vars(target, bound, out)
     SIterCount(target) => collect_free_vars(target, bound, out)
     SToString(target) => collect_free_vars(target, bound, out)
@@ -9032,6 +9359,39 @@ fn collect_container_types(
           walk(target)
           walk(fun)
         }
+        TEIterTake(target, count) => {
+          walk(target)
+          walk(count)
+        }
+        TEIterDrop(target, count) => {
+          walk(target)
+          walk(count)
+        }
+        TEIterZip(target, other) => {
+          walk(target)
+          walk(other)
+        }
+        TEIterConcat(target, other) => {
+          walk(target)
+          walk(other)
+        }
+        TEIterFindFirst(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEIterAny(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEIterAll(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEIterFold(target, init, fun) => {
+          walk(target)
+          walk(init)
+          walk(fun)
+        }
         TEIterCollect(target) => walk(target)
         TEIterCount(target) => walk(target)
         TEIntLit(_)
@@ -9517,6 +9877,39 @@ fn collect_tuple_types(
         }
         TEIterFilter(target, fun) => {
           walk(target)
+          walk(fun)
+        }
+        TEIterTake(target, count) => {
+          walk(target)
+          walk(count)
+        }
+        TEIterDrop(target, count) => {
+          walk(target)
+          walk(count)
+        }
+        TEIterZip(target, other) => {
+          walk(target)
+          walk(other)
+        }
+        TEIterConcat(target, other) => {
+          walk(target)
+          walk(other)
+        }
+        TEIterFindFirst(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEIterAny(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEIterAll(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEIterFold(target, init, fun) => {
+          walk(target)
+          walk(init)
           walk(fun)
         }
         TEIterCollect(target) => walk(target)
