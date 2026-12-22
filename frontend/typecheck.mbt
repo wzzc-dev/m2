@@ -42,11 +42,17 @@ priv enum ResTy {
   ResStruct(String)
   /// An `enum` heap object (named type, see `object-model-design.md`).
   ResEnum(String)
+  /// A tuple heap object: one counted payload slot per element,
+  /// mirroring struct payloads (see `object-model-design.md`).
+  ResTuple(Array[ResTy])
 }
 
 ///|
 priv struct TypedMatchCase {
   pattern : SubPattern
+  /// Checked `if <expr>` guard (`None` for unguarded cases);
+  /// `ResBool`, evaluated after the pattern binds.
+  guard_ : TypedExpr?
   body : TypedExpr
 }
 
@@ -212,6 +218,15 @@ priv enum TeKind {
   /// `Variant(args...)` enum construction; the enum type name is
   /// resolved at typecheck from the variant table.
   TEEnumConstr(String, String, Array[TypedExpr])
+  /// `(e0, e1, ...)` tuple literal (arity >= 2).
+  TETupleLit(Array[TypedExpr])
+  /// `t.i` tuple field read.
+  TETupleField(TypedExpr, Int32)
+  /// `let pattern = rhs; body` with a destructuring pattern. The
+  /// pattern is checked against `rhs`'s type and its bindings are
+  /// in scope for `body`; the scrutinee value is dropped after the
+  /// body (the pattern's owned bindings are dropped with it).
+  TELetPattern(SubPattern, TypedExpr, TypedExpr)
   /// `x.method(args...)` trait method call, resolved to the impl
   /// function `impl_<Trait>_<Type>_<method>`.
   TEImplCall(String, TypedExpr, Array[TypedExpr])
@@ -249,6 +264,11 @@ priv struct TypedProgram {
   effects : Array[SubEffect]
   structs : Array[SubStruct]
   enums : Array[SubEnum]
+  /// Distinct tuple element shapes (`ResTuple`s) reachable from
+  /// signatures, declarations and checked bodies, in first-seen
+  /// order. Lowering assigns one layout id and one drop helper per
+  /// shape, keyed by `encode_ty_key` of the corresponding `Ty`.
+  tuple_types : Array[ResTy]
 }
 
 ///|
@@ -288,6 +308,13 @@ fn ty_name(ty : Ty) -> String {
       }
       "(\{names}) -> \{ty_name(ret)}"
     }
+    TyTuple(elems) => {
+      let names : Array[String] = []
+      for elem in elems {
+        names.push(ty_name(elem))
+      }
+      "(\{names.join(", ")})"
+    }
   }
 }
 
@@ -319,6 +346,13 @@ fn res_name(ty : ResTy) -> String {
         names.push(res_name(param))
       }
       "(\{names}) -> \{res_name(ret)}"
+    }
+    ResTuple(elems) => {
+      let names : Array[String] = []
+      for elem in elems {
+        names.push(res_name(elem))
+      }
+      "(\{names.join(", ")})"
     }
   }
 }
@@ -363,6 +397,13 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
       }
       ResFn(converted, ty_to_res(ret))
     }
+    TyTuple(elems) => {
+      let converted : Array[ResTy] = []
+      for elem in elems {
+        converted.push(ty_to_res(elem))
+      }
+      ResTuple(converted)
+    }
   }
 }
 
@@ -393,6 +434,13 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
         converted.push(res_to_ty(param))
       }
       TyFn(converted, res_to_ty(ret))
+    }
+    ResTuple(elems) => {
+      let converted : Array[Ty] = []
+      for elem in elems {
+        converted.push(res_to_ty(elem))
+      }
+      TyTuple(converted)
     }
     ResNever =>
       raise FrontendError(
@@ -497,6 +545,22 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
     ResEnum(name) =>
       match b {
         ResEnum(other) => name == other
+        _ => false
+      }
+    ResTuple(elems) =>
+      match b {
+        ResTuple(other) =>
+          if elems.length() != other.length() {
+            false
+          } else {
+            let mut equal = true
+            let mut i = 0
+            while i < elems.length() && equal {
+              equal = res_eq(elems[i], other[i])
+              i = i + 1
+            }
+            equal
+          }
         _ => false
       }
     ResFn(params, ret) =>
@@ -653,6 +717,22 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
           }
         _ => false
       }
+    TyTuple(elems) =>
+      match b {
+        TyTuple(other) =>
+          if elems.length() != other.length() {
+            false
+          } else {
+            let mut equal = true
+            let mut i = 0
+            while i < elems.length() && equal {
+              equal = ty_eq(elems[i], other[i])
+              i = i + 1
+            }
+            equal
+          }
+        _ => false
+      }
   }
 }
 
@@ -727,6 +807,15 @@ fn resolve_named_ty(
         resolved,
         resolve_named_ty(ret, structs, enums, generic_structs, generic_enums),
       )
+    }
+    TyTuple(elems) => {
+      let resolved : Array[Ty] = []
+      for elem in elems {
+        resolved.push(
+          resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
+        )
+      }
+      TyTuple(resolved)
     }
     _ => ty
   }
@@ -811,6 +900,17 @@ fn resolve_named_ty_with_generic(
           ret, structs, enums, generic_structs, generic_enums,
         ),
       )
+    }
+    TyTuple(elems) => {
+      let resolved : Array[Ty] = []
+      for elem in elems {
+        resolved.push(
+          resolve_named_ty_with_generic(
+            elem, structs, enums, generic_structs, generic_enums,
+          ),
+        )
+      }
+      TyTuple(resolved)
     }
     _ => resolve_named_ty(ty, structs, enums, generic_structs, generic_enums)
   }
@@ -935,6 +1035,10 @@ fn materialize_type_instances(
         }
         scan_ty(ret)
       }
+      TyTuple(elems) =>
+        for elem in elems {
+          scan_ty(elem)
+        }
       _ => ()
     }
   }
@@ -1034,6 +1138,10 @@ fn ensure_instance(
           }
           ensure_in_ty(ret, ctx)
         }
+        TyTuple(elems) =>
+          for elem in elems {
+            ensure_in_ty(elem, ctx)
+          }
         _ => ()
       }
     }
@@ -1069,6 +1177,10 @@ fn ensure_instance(
             }
             ensure_in_ty(ret, ctx)
           }
+          TyTuple(elems) =>
+            for elem in elems {
+              ensure_in_ty(elem, ctx)
+            }
           _ => ()
         }
       }
@@ -1111,6 +1223,13 @@ fn resolve_decl_ty(ty : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
       }
       TyFn(resolved, resolve_decl_ty(ret, ctx))
     }
+    TyTuple(elems) => {
+      let resolved : Array[Ty] = []
+      for elem in elems {
+        resolved.push(resolve_decl_ty(elem, ctx))
+      }
+      TyTuple(resolved)
+    }
     _ =>
       resolve_named_ty(
         ty,
@@ -1146,6 +1265,10 @@ fn ensure_in_ty(ty : Ty, ctx : CheckCtx) -> Unit raise FrontendError {
       }
       ensure_in_ty(ret, ctx)
     }
+    TyTuple(elems) =>
+      for elem in elems {
+        ensure_in_ty(elem, ctx)
+      }
     _ => ()
   }
 }
@@ -1176,6 +1299,14 @@ fn ty_contains_var(ty : Ty) -> Bool {
         }
         false
       }
+    TyTuple(elems) => {
+      for elem in elems {
+        if ty_contains_var(elem) {
+          return true
+        }
+      }
+      false
+    }
     _ => false
   }
 }
@@ -1258,6 +1389,25 @@ fn unify_ty(
             i = i + 1
           }
           unify_ty(ret, other_ret, bindings, context)
+        }
+        _ =>
+          raise FrontendError(
+            "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
+          )
+      }
+    TyTuple(elems) =>
+      match actual {
+        TyTuple(other) => {
+          if elems.length() != other.length() {
+            raise FrontendError(
+              "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
+            )
+          }
+          let mut i = 0
+          while i < elems.length() {
+            unify_ty(elems[i], other[i], bindings, context)
+            i = i + 1
+          }
         }
         _ =>
           raise FrontendError(
@@ -1423,6 +1573,12 @@ fn check_heap_field_type(
         ret, structs, enums, generic_structs, generic_enums, context,
       )
     }
+    TyTuple(elems) =>
+      for elem in elems {
+        check_heap_field_type(
+          elem, structs, enums, generic_structs, generic_enums, context,
+        )
+      }
     _ => ()
   }
 }
@@ -1508,6 +1664,12 @@ fn check_decl_type_vars(
         ret, params, structs, enums, generic_structs, generic_enums, context,
       )
     }
+    TyTuple(elems) =>
+      for elem in elems {
+        check_decl_type_vars(
+          elem, params, structs, enums, generic_structs, generic_enums, context,
+        )
+      }
     _ => ()
   }
 }
@@ -1677,6 +1839,7 @@ fn is_counted_ty(ty : ResTy) -> Bool {
     | ResArrayView(_)
     | ResStruct(_)
     | ResEnum(_)
+    | ResTuple(_)
     | ResFn(_, _) => true
     _ => false
   }
@@ -1987,23 +2150,90 @@ fn find_trait_method(trait_decl : SubTrait, name : String) -> SubTraitMethod? {
 }
 
 ///|
-/// Validate one argument pattern of a constructor pattern against
-/// the corresponding variant argument type. Only wildcard, binding
-/// and nested constructor patterns are supported; literal patterns
-/// are rejected (enum variant payloads are Int/Bool in this subset,
-/// so a literal test would need an equality branch per argument).
-fn check_constr_arg_pattern(
+/// Resolve `expected` (a declaration-level type, possibly
+/// `TyNamedArgs` for a generic enum/struct occurrence) to the
+/// concrete type used by pattern checking. Delegates to
+/// `resolve_decl_ty`; kept as a named helper so the recursive
+/// pattern checkers read uniformly.
+fn resolve_pat_ty(expected : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
+  resolve_decl_ty(expected, ctx)
+}
+
+///|
+/// Validate `pat` against `expected` (a concrete `Ty`: `TyInt`,
+/// `TyBool`, `TyEnum`, `TyTuple`, `TyArray`, ...). Literal patterns
+/// are only allowed against the matching scalar scrutinee type;
+/// constructor patterns require an enum scrutinee of the right
+/// variant; tuple patterns require a tuple of matching arity; array
+/// patterns require an `Array[T]` and check the fixed prefix/suffix
+/// elements against `T`. Wildcard and binding patterns match any
+/// type. This is the single validation entry for both top-level
+/// match cases and nested positions.
+fn check_pattern(
   pat : SubPattern,
   expected : Ty,
   ctx : CheckCtx,
 ) -> Unit raise FrontendError {
   match pat {
     SPWild | SPBind(_) => ()
+    SPIntLit(value) =>
+      match expected {
+        TyInt | TyInt16 | TyUInt16 | TyByte => ()
+        _ =>
+          raise FrontendError(
+            "integer literal pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPInt64Lit(_) =>
+      match expected {
+        TyInt64 => ()
+        _ =>
+          raise FrontendError(
+            "Int64 literal pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPUIntLit(_) =>
+      match expected {
+        TyUInt => ()
+        _ =>
+          raise FrontendError(
+            "UInt literal pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPUInt64Lit(_) =>
+      match expected {
+        TyUInt64 => ()
+        _ =>
+          raise FrontendError(
+            "UInt64 literal pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPByteLit(_) =>
+      match expected {
+        TyByte => ()
+        _ =>
+          raise FrontendError(
+            "byte literal pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPCharLit(_) =>
+      match expected {
+        TyChar => ()
+        _ =>
+          raise FrontendError(
+            "char literal pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPBoolLit(_) =>
+      match expected {
+        TyBool => ()
+        _ =>
+          raise FrontendError(
+            "boolean literal pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
     SPConstr(variant, arg_pats) =>
-      // `expected` is a declaration-level type (may be `TyNamedArgs`
-      // for a nested generic enum); resolve it to the concrete
-      // instance first, then descend into the instance's variant.
-      match resolve_decl_ty(expected, ctx) {
+      match expected {
         TyEnum(enum_name) => {
           let decl = match ctx.enums.get(enum_name) {
             Some(decl) => decl
@@ -2026,41 +2256,72 @@ fn check_constr_arg_pattern(
           }
           let mut j = 0
           for arg_pat in arg_pats {
-            check_constr_arg_pattern(arg_pat, variant_decl.args[j], ctx)
+            check_pattern(
+              arg_pat,
+              resolve_pat_ty(variant_decl.args[j], ctx),
+              ctx,
+            )
             j = j + 1
           }
         }
         _ =>
           raise FrontendError(
-            "constructor pattern '\{variant}(...)' cannot match an argument of type \{ty_name(expected)}",
+            "constructor pattern '\{variant}(...)' cannot match a \{ty_name(expected)} scrutinee",
           )
       }
-    SPIntLit(_) | SPBoolLit(_) =>
-      raise FrontendError(
-        "literal patterns inside constructor patterns are not supported in the subset",
-      )
-    _ =>
-      raise FrontendError("unsupported pattern in constructor pattern argument")
+    SPTuple(subpats) =>
+      match expected {
+        TyTuple(elems) => {
+          if subpats.length() != elems.length() {
+            raise FrontendError(
+              "tuple pattern with \{subpats.length()} element(s) cannot match a \{ty_name(expected)} scrutinee",
+            )
+          }
+          let mut i = 0
+          for subpat in subpats {
+            check_pattern(subpat, elems[i], ctx)
+            i = i + 1
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "tuple pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPArray(prefix, suffix, rest_name) =>
+      match expected {
+        TyArray(elem) => {
+          let _ = rest_name
+          for subpat in prefix {
+            check_pattern(subpat, elem, ctx)
+          }
+          for subpat in suffix {
+            check_pattern(subpat, elem, ctx)
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "array pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
   }
 }
 
 ///|
-/// Bind the names introduced by a constructor argument pattern into
-/// `env`, resolving nested constructor patterns against the enum
-/// declaration of the argument type.
-fn bind_constr_arg_pattern(
+/// Bind the names introduced by `pat` into `env`, resolving nested
+/// constructor/tuple/array patterns against `expected`. The pattern
+/// must already have passed `check_pattern`; unexpected shapes are
+/// internal errors.
+fn bind_pattern(
   pat : SubPattern,
-  ty : Ty,
+  expected : Ty,
   env : Map[String, Ty],
   ctx : CheckCtx,
 ) -> Unit raise FrontendError {
   match pat {
-    SPBind(name) => env.set(name, resolve_decl_ty(ty, ctx))
+    SPBind(name) => env.set(name, expected)
     SPConstr(variant, arg_pats) =>
-      // `ty` is a declaration-level type (may be `TyNamedArgs` for a
-      // nested generic enum); resolve it to the concrete instance
-      // first, then descend into the instance's variant.
-      match resolve_decl_ty(ty, ctx) {
+      match expected {
         TyEnum(enum_name) => {
           let decl = match ctx.enums.get(enum_name) {
             Some(decl) => decl
@@ -2073,21 +2334,102 @@ fn bind_constr_arg_pattern(
             Some(decl) => decl
             None =>
               raise FrontendError(
-                "unknown variant '\{variant}' of enum '\{enum_name}'",
+                "internal typecheck error: unknown variant '\{variant}' of enum '\{enum_name}'",
               )
           }
           let mut j = 0
           for arg_pat in arg_pats {
-            bind_constr_arg_pattern(arg_pat, variant_decl.args[j], env, ctx)
+            bind_pattern(
+              arg_pat,
+              resolve_pat_ty(variant_decl.args[j], ctx),
+              env,
+              ctx,
+            )
             j = j + 1
           }
         }
         _ =>
           raise FrontendError(
-            "constructor pattern cannot match a non-enum argument",
+            "internal typecheck error: constructor pattern against non-enum type",
+          )
+      }
+    SPTuple(subpats) =>
+      match expected {
+        TyTuple(elems) => {
+          let mut i = 0
+          for subpat in subpats {
+            bind_pattern(subpat, elems[i], env, ctx)
+            i = i + 1
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: tuple pattern against non-tuple type",
+          )
+      }
+    SPArray(prefix, suffix, rest_name) =>
+      match expected {
+        TyArray(elem) => {
+          for subpat in prefix {
+            bind_pattern(subpat, elem, env, ctx)
+          }
+          for subpat in suffix {
+            bind_pattern(subpat, elem, env, ctx)
+          }
+          match rest_name {
+            Some(name) => env.set(name, expected)
+            None => ()
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: array pattern against non-array type",
           )
       }
     _ => ()
+  }
+}
+
+///|
+/// Whether `pat` binds any name (used for exhaustiveness reasoning
+/// in match typechecking).
+fn pattern_binds_name(pat : SubPattern) -> Bool {
+  match pat {
+    SPBind(_) => true
+    SPConstr(_, arg_pats) => {
+      for arg_pat in arg_pats {
+        if pattern_binds_name(arg_pat) {
+          return true
+        }
+      }
+      false
+    }
+    SPTuple(subpats) => {
+      for subpat in subpats {
+        if pattern_binds_name(subpat) {
+          return true
+        }
+      }
+      false
+    }
+    SPArray(prefix, suffix, rest_name) =>
+      match rest_name {
+        Some(_) => true
+        None => {
+          for subpat in prefix {
+            if pattern_binds_name(subpat) {
+              return true
+            }
+          }
+          for subpat in suffix {
+            if pattern_binds_name(subpat) {
+              return true
+            }
+          }
+          false
+        }
+      }
+    _ => false
   }
 }
 
@@ -2696,12 +3038,13 @@ fn check_expr_mut(
         | ResArray(_)
         | ResStruct(_)
         | ResEnum(_)
+        | ResTuple(_)
         | ResFn(_, _) => first.ty
         ResNever =>
           raise FrontendError("array literal element: expression never returns")
         other =>
           raise FrontendError(
-            "array literal elements must be an integer, Float, Double, Bool, String, an Array, a struct/enum value or a function value in the subset, found \{res_name(other)}",
+            "array literal elements must be an integer, Float, Double, Bool, String, an Array, a struct/enum value, a tuple or a function value in the subset, found \{res_name(other)}",
           )
       }
       let typed_elements : Array[TypedExpr] = [first]
@@ -3678,6 +4021,95 @@ fn check_expr_mut(
       )
       mk(TELet(name, rhs_typed, body_typed), body_typed.ty)
     }
+    SLetPattern(pattern, rhs, body) => {
+      let rhs_typed = check_expr_mut(
+        rhs,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+      )
+      let rhs_ty = res_to_ty(rhs_typed.ty)
+      check_pattern(pattern, rhs_ty, ctx)
+      // Destructuring binds only immutable names, so shadow every
+      // name the pattern binds in `mut_env`.
+      let body_env = env.copy()
+      bind_pattern(pattern, rhs_ty, body_env, ctx)
+      let body_mut = mut_env.copy()
+      let bound_names : Array[String] = []
+      collect_pattern_bindings(pattern, bound_names)
+      for bound_name in bound_names {
+        body_mut.remove(bound_name)
+      }
+      let body_typed = check_expr_mut(
+        body, body_env, body_mut, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected,
+      )
+      mk(TELetPattern(pattern, rhs_typed, body_typed), body_typed.ty)
+    }
+    STupleLit(elements) => {
+      let typed_elems : Array[TypedExpr] = []
+      let res_elems : Array[ResTy] = []
+      for element in elements {
+        let typed = check_expr_mut(
+          element,
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          None,
+        )
+        typed_elems.push(typed)
+        res_elems.push(typed.ty)
+      }
+      mk(TETupleLit(typed_elems), ResTuple(res_elems))
+    }
+    STupleField(receiver, index) => {
+      let receiver_typed = check_expr_mut(
+        receiver,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+      )
+      match receiver_typed.ty {
+        ResTuple(elems) =>
+          if index < 0 || index >= elems.length() {
+            raise FrontendError(
+              "tuple field index \{index} out of bounds for tuple of length \{elems.length()}",
+            )
+          } else {
+            mk(TETupleField(receiver_typed, index), elems[index])
+          }
+        _ =>
+          raise FrontendError(
+            "tuple field access '\{index}' requires a tuple scrutinee, found \{res_name(receiver_typed.ty)}",
+          )
+      }
+    }
     SLetDiscard(rhs, body) => {
       let rhs_typed = check_expr_mut(
         rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -3781,57 +4213,28 @@ fn check_expr_mut(
         scrutinee, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected,
       )
+      // Convert the resolved scrutinee type back to a declaration-level
+      // type so `check_pattern` validates every case uniformly.
+      // Kinds with no testable pattern (Float/Double/Unit/function)
+      // are rejected here.
       let scrutinee_ty = match scrutinee_typed.ty {
-        ResInt => TyInt
-        ResInt64 => TyInt64
-        ResUInt => TyUInt
-        ResUInt64 => TyUInt64
-        ResInt16 => TyInt16
-        ResUInt16 => TyUInt16
-        ResByte => TyByte
-        ResChar => TyChar
-        ResBool => TyBool
         ResFloat =>
           raise FrontendError(
-            "match in the subset only supports integer, Bool and enum scrutinees, found Float",
+            "match in the subset only supports integer, Bool, enum, tuple and Array scrutinees, found Float",
           )
         ResDouble =>
           raise FrontendError(
-            "match in the subset only supports integer, Bool and enum scrutinees, found Double",
-          )
-        ResEnum(name) => TyEnum(name)
-        ResNever =>
-          raise FrontendError(
-            "match scrutinee never returns; cannot match on it",
+            "match in the subset only supports integer, Bool, enum, tuple and Array scrutinees, found Double",
           )
         ResUnit =>
           raise FrontendError(
-            "match in the subset only supports integer, Bool and enum scrutinees, found Unit",
-          )
-        ResArray(_) =>
-          raise FrontendError(
-            "match in the subset only supports integer, Bool and enum scrutinees, found Array",
-          )
-        ResArrayView(_) =>
-          raise FrontendError(
-            "match in the subset only supports integer, Bool and enum scrutinees, found ArrayView",
-          )
-        ResString =>
-          raise FrontendError(
-            "match in the subset only supports integer, Bool and enum scrutinees, found String",
-          )
-        ResBytes =>
-          raise FrontendError(
-            "match in the subset only supports integer, Bool and enum scrutinees, found Bytes",
-          )
-        ResStruct(name) =>
-          raise FrontendError(
-            "match in the subset only supports integer, Bool and enum scrutinees, found struct '\{name}'",
+            "match in the subset only supports integer, Bool, enum, tuple and Array scrutinees, found Unit",
           )
         ResFn(_, _) =>
           raise FrontendError(
-            "match in the subset only supports integer, Bool and enum scrutinees, found a function type",
+            "match in the subset only supports integer, Bool, enum, tuple and Array scrutinees, found a function type",
           )
+        _ => res_to_ty(scrutinee_typed.ty)
       }
       let typed_cases : Array[TypedMatchCase] = []
       let mut result_ty : ResTy? = None
@@ -3848,226 +4251,125 @@ fn check_expr_mut(
       let seen_variants : Array[String] = []
       for i, case_ in cases {
         let pattern = case_.pattern
-        match pattern {
-          SPConstr(variant, arg_pats) =>
-            match scrutinee_ty {
-              TyEnum(enum_name) => {
-                let decl = match ctx.enums.get(enum_name) {
-                  Some(decl) => decl
-                  None =>
-                    raise FrontendError(
-                      "internal typecheck error: unknown enum '\{enum_name}'",
-                    )
-                }
-                let variant_decl = match find_variant(decl, variant) {
-                  Some(decl) => decl
-                  None =>
-                    raise FrontendError(
-                      "unknown variant '\{variant}' of enum '\{enum_name}'",
-                    )
-                }
+        check_pattern(pattern, scrutinee_ty, ctx)
+        // Duplicate / coverage bookkeeping only counts unguarded
+        // cases: a guarded case may fail its guard and fall through,
+        // so it neither duplicates nor covers anything.
+        match case_.guard_ {
+          None =>
+            match pattern {
+              SPConstr(variant, _) =>
                 if seen_variants.contains(variant) {
                   raise FrontendError(
                     "duplicate pattern for variant '\{variant}' in match",
                   )
+                } else {
+                  seen_variants.push(variant)
                 }
-                seen_variants.push(variant)
-                if arg_pats.length() != variant_decl.args.length() {
+              SPIntLit(value) => {
+                let normalized = match scrutinee_ty {
+                  TyInt16 => Int16::from_int(value).to_int()
+                  TyUInt16 => value.to_uint16().to_int()
+                  TyByte => value & 0xFF
+                  _ => value
+                }
+                if seen_ints.contains(normalized) {
                   raise FrontendError(
-                    "variant '\{variant}' expects \{variant_decl.args.length()} argument pattern(s), got \{arg_pats.length()}",
+                    "duplicate integer literal pattern \{value} in match",
                   )
                 }
-                let mut j = 0
-                for arg_pat in arg_pats {
-                  check_constr_arg_pattern(
-                    arg_pat,
-                    resolve_decl_ty(variant_decl.args[j], ctx),
-                    ctx,
+                seen_ints.push(normalized)
+              }
+              SPByteLit(value) => {
+                if seen_ints.contains(value) {
+                  raise FrontendError(
+                    "duplicate byte literal pattern \{value} in match",
                   )
-                  j = j + 1
                 }
-                if i != last_index && false {
-                  // Non-catch-all constructor patterns may appear in any position.
+                seen_ints.push(value)
+              }
+              SPCharLit(value) => {
+                if seen_chars.contains(value) {
+                  raise FrontendError(
+                    "duplicate char literal pattern \{value} in match",
+                  )
+                }
+                seen_chars.push(value)
+              }
+              SPInt64Lit(value) => {
+                if seen_int64s.contains(value) {
+                  raise FrontendError(
+                    "duplicate Int64 literal pattern \{value} in match",
+                  )
+                }
+                seen_int64s.push(value)
+              }
+              SPUIntLit(value) => {
+                if seen_uints.contains(value) {
+                  raise FrontendError(
+                    "duplicate UInt literal pattern \{value} in match",
+                  )
+                }
+                seen_uints.push(value)
+              }
+              SPUInt64Lit(value) => {
+                if seen_uint64s.contains(value) {
+                  raise FrontendError(
+                    "duplicate UInt64 literal pattern \{value} in match",
+                  )
+                }
+                seen_uint64s.push(value)
+              }
+              SPBoolLit(value) => {
+                if seen_bools.contains(value) {
+                  raise FrontendError(
+                    "duplicate boolean literal pattern in match",
+                  )
+                }
+                seen_bools.push(value)
+                if value {
+                  saw_true = true
+                } else {
+                  saw_false = true
                 }
               }
-              _ =>
-                raise FrontendError(
-                  "constructor pattern '\{variant}(...)' cannot match a \{ty_name(scrutinee_ty)} scrutinee",
-                )
+              SPWild | SPBind(_) => {
+                if i != last_index {
+                  raise FrontendError(
+                    "unguarded wildcard/binding catch-all pattern must be the last case in match",
+                  )
+                }
+                catch_all = true
+              }
+              _ => ()
             }
-          SPIntLit(value) => {
-            match scrutinee_ty {
-              TyInt => ()
-              TyInt16 | TyUInt16 | TyByte =>
-                // A plain literal matching a 16/8-bit scrutinee is
-                // truncated to the scrutinee's width, mirroring the
-                // literal-context coercion.
-                ()
-              _ =>
-                raise FrontendError(
-                  "integer literal pattern cannot match a \{ty_name(scrutinee_ty)} scrutinee",
-                )
-            }
-            let normalized = match scrutinee_ty {
-              TyInt16 => Int16::from_int(value).to_int()
-              TyUInt16 => value.to_uint16().to_int()
-              TyByte => value & 0xFF
-              _ => value
-            }
-            if seen_ints.contains(normalized) {
-              raise FrontendError(
-                "duplicate integer literal pattern \{value} in match",
-              )
-            }
-            seen_ints.push(normalized)
-          }
-          SPByteLit(value) => {
-            match scrutinee_ty {
-              TyByte => ()
-              _ =>
-                raise FrontendError(
-                  "byte literal pattern cannot match a \{ty_name(scrutinee_ty)} scrutinee",
-                )
-            }
-            if seen_ints.contains(value) {
-              raise FrontendError(
-                "duplicate byte literal pattern \{value} in match",
-              )
-            }
-            seen_ints.push(value)
-          }
-          SPCharLit(value) => {
-            match scrutinee_ty {
-              TyChar => ()
-              _ =>
-                raise FrontendError(
-                  "char literal pattern cannot match a \{ty_name(scrutinee_ty)} scrutinee",
-                )
-            }
-            if seen_chars.contains(value) {
-              raise FrontendError(
-                "duplicate char literal pattern \{value} in match",
-              )
-            }
-            seen_chars.push(value)
-          }
-          SPInt64Lit(value) => {
-            match scrutinee_ty {
-              TyInt64 => ()
-              _ =>
-                raise FrontendError(
-                  "Int64 literal pattern cannot match a \{ty_name(scrutinee_ty)} scrutinee",
-                )
-            }
-            if seen_int64s.contains(value) {
-              raise FrontendError(
-                "duplicate Int64 literal pattern \{value} in match",
-              )
-            }
-            seen_int64s.push(value)
-          }
-          SPUIntLit(value) => {
-            match scrutinee_ty {
-              TyUInt => ()
-              _ =>
-                raise FrontendError(
-                  "UInt literal pattern cannot match a \{ty_name(scrutinee_ty)} scrutinee",
-                )
-            }
-            if seen_uints.contains(value) {
-              raise FrontendError(
-                "duplicate UInt literal pattern \{value} in match",
-              )
-            }
-            seen_uints.push(value)
-          }
-          SPUInt64Lit(value) => {
-            match scrutinee_ty {
-              TyUInt64 => ()
-              _ =>
-                raise FrontendError(
-                  "UInt64 literal pattern cannot match a \{ty_name(scrutinee_ty)} scrutinee",
-                )
-            }
-            if seen_uint64s.contains(value) {
-              raise FrontendError(
-                "duplicate UInt64 literal pattern \{value} in match",
-              )
-            }
-            seen_uint64s.push(value)
-          }
-          SPBoolLit(value) => {
-            match scrutinee_ty {
-              TyBool => ()
-              _ =>
-                raise FrontendError(
-                  "boolean literal pattern cannot match a \{ty_name(scrutinee_ty)} scrutinee",
-                )
-            }
-            if seen_bools.contains(value) {
-              raise FrontendError("duplicate boolean literal pattern in match")
-            }
-            seen_bools.push(value)
-            if value {
-              saw_true = true
-            } else {
-              saw_false = true
-            }
-          }
-          SPWild => {
-            if i != last_index {
-              raise FrontendError(
-                "wildcard pattern '_' must be the last case in match",
-              )
-            }
-            catch_all = true
-          }
-          SPBind(name) => {
-            if i != last_index {
-              raise FrontendError(
-                "binding catch-all pattern '\{name}' must be the last case in match",
-              )
-            }
-            catch_all = true
-          }
+          Some(_) => ()
         }
-        let body_env = match pattern {
-          SPBind(name) => {
-            let bound_env = env.copy()
-            bound_env.set(name, scrutinee_ty)
-            bound_env
+        // Bind the pattern's names, then check the guard (if any)
+        // and the body in the extended environment.
+        let body_env = env.copy()
+        bind_pattern(pattern, scrutinee_ty, body_env, ctx)
+        let guard_typed = match case_.guard_ {
+          Some(guard_expr) => {
+            let typed = check_expr_mut(
+              guard_expr,
+              body_env,
+              mut_env,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              None,
+            )
+            require_bool(typed.ty, "match guard")
+            Some(typed)
           }
-          SPConstr(variant, arg_pats) =>
-            match scrutinee_ty {
-              TyEnum(enum_name) => {
-                let decl = match ctx.enums.get(enum_name) {
-                  Some(decl) => decl
-                  None =>
-                    raise FrontendError(
-                      "internal typecheck error: unknown enum '\{enum_name}'",
-                    )
-                }
-                match find_variant(decl, variant) {
-                  Some(variant_decl) => {
-                    let bound_env = env.copy()
-                    let mut j = 0
-                    for arg_pat in arg_pats {
-                      bind_constr_arg_pattern(
-                        arg_pat,
-                        variant_decl.args[j],
-                        bound_env,
-                        ctx,
-                      )
-                      j = j + 1
-                    }
-                    bound_env
-                  }
-                  None => env
-                }
-              }
-              _ => env
-            }
-          _ => env
+          None => None
         }
         // The first case body establishes the result type when the
         // enclosing context gave no expectation, so a later case
@@ -4106,7 +4408,7 @@ fn check_expr_mut(
           None => Some(body_typed.ty)
         }
         result_ty = next_ty
-        typed_cases.push({ pattern, body: body_typed, })
+        typed_cases.push({ pattern, guard_: guard_typed, body: body_typed, })
       }
       if !catch_all {
         match scrutinee_ty {
@@ -4136,6 +4438,14 @@ fn check_expr_mut(
               }
             }
           }
+          TyTuple(_) =>
+            raise FrontendError(
+              "match on a tuple must end with a wildcard '_' or binding catch-all pattern",
+            )
+          TyArray(_) =>
+            raise FrontendError(
+              "match on an Array must end with a wildcard '_' or binding catch-all pattern",
+            )
           _ => ()
         }
       }
@@ -5306,6 +5616,22 @@ fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
       for arg_pat in arg_pats {
         collect_pattern_bindings(arg_pat, bound)
       }
+    SPTuple(subpats) =>
+      for subpat in subpats {
+        collect_pattern_bindings(subpat, bound)
+      }
+    SPArray(prefix, suffix, rest_name) => {
+      for subpat in prefix {
+        collect_pattern_bindings(subpat, bound)
+      }
+      for subpat in suffix {
+        collect_pattern_bindings(subpat, bound)
+      }
+      match rest_name {
+        Some(name) => bound.push(name)
+        None => ()
+      }
+    }
     _ => ()
   }
 }
@@ -5380,19 +5706,26 @@ fn collect_free_vars(
     SMatch(scrutinee, cases) => {
       collect_free_vars(scrutinee, bound, out)
       for case_ in cases {
-        match case_.pattern {
-          SPBind(name) => with_bound(name, case_.body)
-          SPConstr(_, arg_pats) => {
-            let extended = bound.copy()
-            for arg_pat in arg_pats {
-              collect_pattern_bindings(arg_pat, extended)
-            }
-            collect_free_vars(case_.body, extended, out)
-          }
-          _ => collect_free_vars(case_.body, bound, out)
+        let extended = bound.copy()
+        collect_pattern_bindings(case_.pattern, extended)
+        match case_.guard_ {
+          Some(guard_expr) => collect_free_vars(guard_expr, extended, out)
+          None => ()
         }
+        collect_free_vars(case_.body, extended, out)
       }
     }
+    SLetPattern(pattern, rhs, body) => {
+      collect_free_vars(rhs, bound, out)
+      let extended = bound.copy()
+      collect_pattern_bindings(pattern, extended)
+      collect_free_vars(body, extended, out)
+    }
+    STupleLit(elements) =>
+      for element in elements {
+        collect_free_vars(element, bound, out)
+      }
+    STupleField(receiver, _) => collect_free_vars(receiver, bound, out)
     SStructLit(_, fields) =>
       for (_, field_expr) in fields {
         collect_free_vars(field_expr, bound, out)
@@ -5736,6 +6069,22 @@ fn encode_ty_key(ty : Ty) -> String {
         }
         result + "__" + encode_ty_key(ret)
       }
+    TyTuple(elems) => {
+      // `Tuple<n>_<elem>_<elem>` with the arity prefix so the
+      // encoding stays injective under nesting
+      // (`Tuple2_Tuple2_Int_Int_Int` for `((Int, Int), Int)`):
+      // parsing knows exactly how many elements to consume.
+      let mut result = "Tuple" + elems.length().to_string() + "_"
+      let mut first = true
+      for elem in elems {
+        if !first {
+          result = result + "_"
+        }
+        first = false
+        result = result + encode_ty_key(elem)
+      }
+      result
+    }
     TyVar(name) => name
   }
 }
@@ -5846,7 +6195,54 @@ fn substring(s : String, start : Int32, end : Int32) -> String {
 /// Parse one `encode_ty_key` segment starting at `pos`, returning
 /// the decoded type and the index just past it.
 fn parse_ty_key(s : String, pos : Int32) -> (Ty, Int32)? {
-  if has_prefix_at(s, pos, "ArrayView__") {
+  if has_prefix_at(s, pos, "Tuple") &&
+    pos + 5 < s.length() &&
+    code_at(s, pos + 5) >= 48 &&
+    code_at(s, pos + 5) <= 57 {
+    // `Tuple<n>_<elem>_...` (n >= 2); the arity prefix tells
+    // how many elements to consume, so nested tuples parse back
+    // unambiguously.
+    let mut digits_end = pos + 5
+    while digits_end < s.length() &&
+          code_at(s, digits_end) >= 48 &&
+          code_at(s, digits_end) <= 57 {
+      digits_end = digits_end + 1
+    }
+    if digits_end == pos + 5 ||
+      digits_end >= s.length() ||
+      code_at(s, digits_end) != 95 {
+      return None
+    }
+    let arity_str = substring(s, pos + 5, digits_end)
+    let mut arity = 0
+    for ch in arity_str.to_array() {
+      arity = arity * 10 + (ch.to_int() - 48)
+    }
+    if arity < 2 {
+      return None
+    }
+    let elems : Array[Ty] = []
+    let mut next = digits_end + 1
+    let mut i = 0
+    while i < arity {
+      match parse_ty_key(s, next) {
+        Some((parsed, after)) => {
+          elems.push(parsed)
+          next = after
+          i = i + 1
+          if i < arity {
+            if next < s.length() && code_at(s, next) == 95 {
+              next = next + 1
+            } else {
+              return None
+            }
+          }
+        }
+        None => return None
+      }
+    }
+    Some((TyTuple(elems), next))
+  } else if has_prefix_at(s, pos, "ArrayView__") {
     match parse_ty_key(s, pos + 11) {
       Some((elem, next)) => Some((TyArrayView(elem), next))
       None => None
@@ -6237,13 +6633,14 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
           | TyBool
           | TyString
           | TyArray(_)
+          | TyTuple(_)
           | TyNamed(_)
           | TyNamedArgs(_, _)
           | TyVar(_)
           | TyFn(_, _) => ()
           _ =>
             raise FrontendError(
-              "enum '\{decl.name}' variant '\{variant.name}' has unsupported argument type \{ty_name(arg_ty)}; enum variant arguments must be Int, Bool, String, Array[...], a function type or a named struct/enum type in the subset",
+              "enum '\{decl.name}' variant '\{variant.name}' has unsupported argument type \{ty_name(arg_ty)}; enum variant arguments must be Int, Bool, String, Array[...], a tuple type, a function type or a named struct/enum type in the subset",
             )
         }
       }
@@ -6616,10 +7013,368 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
   // `enum_decls` (used by variant-name lookups) must list concrete
   // declarations only; rebuild it from the same set.
   ctx.enum_decls = concrete_enums
+  let tuple_types = collect_tuple_types(
+    concrete_structs, concrete_enums, typed_funcs,
+  )
   {
     funcs: typed_funcs,
     effects: program.effects,
     structs: concrete_structs,
     enums: concrete_enums,
+    tuple_types,
   }
+}
+
+///|
+/// Collect the distinct `ResTuple` shapes reachable from struct
+/// fields, enum variant arguments and every checked function body
+/// (recursively through arrays, functions and nested tuples), in
+/// first-seen order. Signatures alone are not enough: a tuple built
+/// by a literal in a body may have no other declaration occurrence.
+fn collect_tuple_types(
+  structs : Array[SubStruct],
+  enums : Array[SubEnum],
+  funcs : Array[TypedFunc],
+) -> Array[ResTy] {
+  let out : Array[ResTy] = []
+  fn add_ty(ty : ResTy) -> Unit {
+    match ty {
+      ResTuple(elems) => {
+        for existing in out {
+          if res_eq(existing, ty) {
+            return
+          }
+        }
+        out.push(ty)
+        for elem in elems {
+          add_ty(elem)
+        }
+      }
+      ResArray(elem) => add_ty(elem)
+      ResFn(params, ret) => {
+        for param in params {
+          add_ty(param)
+        }
+        add_ty(ret)
+      }
+      _ => ()
+    }
+  }
+  // Struct fields and enum variant arguments must be scanned too:
+  // a tuple type may occur only in a declaration (e.g. a struct
+  // field built through a parameter), never as a `TETupleLit`
+  // node in a body, yet its drop helper is still needed.
+  fn add_ty_decl(ty : Ty) -> Unit {
+    match ty {
+      TyTuple(elems) => {
+        let res_elems : Array[ResTy] = []
+        let mut ok = true
+        for elem in elems {
+          let res_elem : ResTy? = Some(ty_to_res(elem)) catch {
+            FrontendError(_) => None
+          }
+          match res_elem {
+            Some(res_ty) => res_elems.push(res_ty)
+            None => ok = false
+          }
+        }
+        if ok {
+          add_ty(ResTuple(res_elems))
+        }
+      }
+      TyArray(elem) => add_ty_decl(elem)
+      TyNamedArgs(_, args) =>
+        for arg in args {
+          add_ty_decl(arg)
+        }
+      TyFn(params, ret) => {
+        for param in params {
+          add_ty_decl(param)
+        }
+        add_ty_decl(ret)
+      }
+      _ => ()
+    }
+  }
+  for struct_decl in structs {
+    for field in struct_decl.fields {
+      add_ty_decl(field.ty)
+    }
+  }
+  for enum_decl in enums {
+    for variant in enum_decl.variants {
+      for arg_ty in variant.args {
+        add_ty_decl(arg_ty)
+      }
+    }
+  }
+  for func in funcs {
+    for pair in func.params {
+      add_ty_decl(pair.1)
+    }
+    add_ty_decl(func.ret)
+    fn walk(expr : TypedExpr) -> Unit {
+      add_ty(expr.ty)
+      match expr.kind {
+        TECall(_, args) =>
+          for arg in args {
+            walk(arg)
+          }
+        TEBin(_, lhs, rhs) => {
+          walk(lhs)
+          walk(rhs)
+        }
+        TEUn(_, operand) => walk(operand)
+        TELet(_, rhs, body) => {
+          walk(rhs)
+          walk(body)
+        }
+        TELetDiscard(rhs, body) => {
+          walk(rhs)
+          walk(body)
+        }
+        TEIf(cond, then_expr, else_opt) => {
+          walk(cond)
+          walk(then_expr)
+          match else_opt {
+            Some(else_expr) => walk(else_expr)
+            None => ()
+          }
+        }
+        TEMatch(scrutinee, cases) => {
+          walk(scrutinee)
+          for case_ in cases {
+            match case_.guard_ {
+              Some(guard_expr) => walk(guard_expr)
+              None => ()
+            }
+            walk(case_.body)
+          }
+        }
+        TEReturn(value_opt) =>
+          match value_opt {
+            Some(value) => walk(value)
+            None => ()
+          }
+        TESeq(exprs, last_expr) => {
+          for front in exprs {
+            walk(front)
+          }
+          walk(last_expr)
+        }
+        TEWhile(cond, body, _) => {
+          walk(cond)
+          walk(body)
+        }
+        TEFor(_, init, cond_opt, step, body, _) => {
+          walk(init)
+          match cond_opt {
+            Some(cond) => walk(cond)
+            None => ()
+          }
+          walk(step)
+          walk(body)
+        }
+        TEForEach(_, lo, hi, body, _, _, _) => {
+          walk(lo)
+          walk(hi)
+          walk(body)
+        }
+        TEForEachArray(_, iterable, body, _) => {
+          walk(iterable)
+          walk(body)
+        }
+        TELetMut(_, rhs, body) => {
+          walk(rhs)
+          walk(body)
+        }
+        TEAssign(_, rhs, _) => walk(rhs)
+        TELabelledBlock(_, body) => walk(body)
+        TEArrayLit(elements) =>
+          for element in elements {
+            walk(element)
+          }
+        TEIndexGet(array, index) => {
+          walk(array)
+          walk(index)
+        }
+        TEIndexSet(array, index, value, _) => {
+          walk(array)
+          walk(index)
+          walk(value)
+        }
+        TELength(target) => walk(target)
+        TEPush(_, value) => walk(value)
+        TEAppend(_, other) => walk(other)
+        TEMap(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEFilter(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TETostring(target) => walk(target)
+        TEPrint(target, _) => walk(target)
+        TEParseInt(target) => walk(target)
+        TEParseInt64(target) => walk(target)
+        TEParseUInt(target) => walk(target)
+        TEParseUInt64(target) => walk(target)
+        TEParseDouble(target) => walk(target)
+        TEGet(target, index) => {
+          walk(target)
+          walk(index)
+        }
+        TESet(_, target, value) => {
+          walk(target)
+          walk(value)
+        }
+        TEContains(target, value) => {
+          walk(target)
+          walk(value)
+        }
+        TESlice(target, start, end_opt) => {
+          walk(target)
+          walk(start)
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TERev(target) => walk(target)
+        TECopy(target) => walk(target)
+        TEContainsAll(target, other) => {
+          walk(target)
+          walk(other)
+        }
+        TEConcat(target, other) => {
+          walk(target)
+          walk(other)
+        }
+        TEArrayView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEByteConv(argument) => walk(argument)
+        TECharFromInt(argument) => walk(argument)
+        TECharToInt(argument) => walk(argument)
+        TECharToUInt(argument) => walk(argument)
+        TEBytesMake(len, init) => {
+          walk(len)
+          walk(init)
+        }
+        TEBytesFromArray(target) => walk(target)
+        TEStringToBytes(target) => walk(target)
+        TEBytesToArray(target) => walk(target)
+        TEBytesAdd(lhs, rhs) => {
+          walk(lhs)
+          walk(rhs)
+        }
+        TEStringContains(target, sub) => {
+          walk(target)
+          walk(sub)
+        }
+        TESubstring(target, start, end_opt) => {
+          walk(target)
+          walk(start)
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEStringFind(target, sub) => {
+          walk(target)
+          walk(sub)
+        }
+        TEStringSplit(target, sep) => {
+          walk(target)
+          walk(sep)
+        }
+        TEStringTrim(target, chars_opt) => {
+          walk(target)
+          match chars_opt {
+            Some(chars) => walk(chars)
+            None => ()
+          }
+        }
+        TEStringCase(target, _) => walk(target)
+        TEClosure(_, _, body, _) => walk(body)
+        TECallExpr(callee, args) => {
+          walk(callee)
+          for arg in args {
+            walk(arg)
+          }
+        }
+        TEEffectCall(_, _, args, _) =>
+          for arg in args {
+            walk(arg)
+          }
+        TEHandle(body, _, clauses) => {
+          walk(body)
+          for clause in clauses {
+            walk(clause)
+          }
+        }
+        TEResume(value_opt) =>
+          match value_opt {
+            Some(value) => walk(value)
+            None => ()
+          }
+        TEStructLit(_, fields) =>
+          for (_, field_expr) in fields {
+            walk(field_expr)
+          }
+        TEField(receiver, _, _) => walk(receiver)
+        TEFieldSet(receiver, _, value, _) => {
+          walk(receiver)
+          walk(value)
+        }
+        TEEnumConstr(_, _, args) =>
+          for arg in args {
+            walk(arg)
+          }
+        TETupleLit(elements) =>
+          for element in elements {
+            walk(element)
+          }
+        TETupleField(receiver, _) => walk(receiver)
+        TELetPattern(_, rhs, body) => {
+          walk(rhs)
+          walk(body)
+        }
+        TEImplCall(_, receiver, args) => {
+          walk(receiver)
+          for arg in args {
+            walk(arg)
+          }
+        }
+        TEIntLit(_)
+        | TEInt64Lit(_)
+        | TEUIntLit(_)
+        | TEUInt64Lit(_)
+        | TEFloatLit(_)
+        | TEDoubleLit(_)
+        | TEBoolLit(_)
+        | TEUnitLit
+        | TEVar(_)
+        | TEBreak(_)
+        | TEContinue(_)
+        | TEStringLit(_)
+        | TERevInPlace(_, _)
+        | TESort(_, _)
+        | TEByteLit(_)
+        | TECharLit(_)
+        | TEBytesLit(_) => ()
+      }
+    }
+    walk(func.body)
+  }
+  out
 }

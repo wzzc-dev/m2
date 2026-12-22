@@ -89,10 +89,19 @@ pub enum Ty {
   /// resolves it to `TyStruct`/`TyEnum` of a monomorphized instance
   /// name (`Box__Int`) once the arguments are concrete.
   TyNamedArgs(String, Array[Ty])
+  /// Tuple type `(T0, T1, ...)` with two or more elements (the
+  /// parser gives `(T,)` as a bare `T`, so arity 1 never occurs).
+  /// Represented at runtime as a counted heap object whose payload
+  /// is one slot per element, mirroring struct payloads.
+  TyTuple(Array[Ty])
 }
 
 ///|
-/// Patterns supported by `match` in the v1 subset.
+/// Patterns supported by `match` in the v1 subset. Nested patterns
+/// (`SPTuple`, `SPArray`, `SPConstr` arguments) are recursive: a
+/// literal, binding, wildcard, constructor, tuple or array pattern
+/// may appear inside any of them, subject to the per-position rules
+/// enforced by typecheck (see `check_pattern`).
 priv enum SubPattern {
   SPIntLit(Int32)
   /// `Int64` literal pattern (`42L`); matches only an `Int64`
@@ -114,13 +123,24 @@ priv enum SubPattern {
   SPWild
   SPBind(String)
   /// `Variant(args...)` constructor pattern for an `enum` scrutinee.
-  /// Argument patterns are only `SPWild`, `SPBind` or nested `SPConstr`.
+  /// Argument patterns are arbitrary nested patterns.
   SPConstr(String, Array[SubPattern])
+  /// `(p0, p1, ...)` tuple pattern (arity >= 2; the parser gives a
+  /// single-element `(p,)` as a plain `Var`/`Constant` pattern).
+  SPTuple(Array[SubPattern])
+  /// `[p0, p1, ...]` closed array pattern, or an open pattern
+  /// `[p0, ..rest, pn]` / `[p0, .., pn]` when `rest` is `Some` /
+  /// `None` (see `SPArray` below).
+  SPArray(Array[SubPattern], Array[SubPattern], String?)
 }
 
 ///|
 priv struct SubMatchCase {
   pattern : SubPattern
+  /// `if <expr>` guard, evaluated (with the pattern's bindings in
+  /// scope) only after the pattern matches; a false guard falls
+  /// through to the next case. `None` for unguarded cases.
+  guard_ : SubExpr?
   body : SubExpr
 }
 
@@ -325,6 +345,16 @@ priv enum SubExpr {
   /// `Variant(args...)` / `Variant` enum construction. The enum type
   /// name is recovered at typecheck from the variant table.
   SEnumConstr(String, Array[SubExpr])
+  /// `(e0, e1, ...)` tuple literal with two or more elements. The
+  /// parser represents a single-element `(e,)` as a plain `Group`,
+  /// so only arity >= 2 reaches here (see `extract_expr`).
+  STupleLit(Array[SubExpr])
+  /// `t.i` tuple field read (parser `Accessor::Index`).
+  STupleField(SubExpr, Int32)
+  /// `let pattern = rhs; body` where `pattern` is a destructuring
+  /// pattern (tuple / constructor / array); a variable or `_`
+  /// pattern keeps the dedicated `SLet` / `SLetDiscard` forms.
+  SLetPattern(SubPattern, SubExpr, SubExpr)
   /// `x.method(args...)` trait method call (only when `x`'s type is a
   /// named struct/enum type; `length`/`push`/etc. stay dedicated).
   SMethodCall(SubExpr, String, Array[SubExpr])
@@ -1415,6 +1445,7 @@ fn extract_type(
             | TyNamedArgs(_, _)
             | TyStruct(_)
             | TyEnum(_)
+            | TyTuple(_)
             | TyFn(_, _) => TyArray(elem)
             other =>
               raise error_at(
@@ -1517,8 +1548,19 @@ fn extract_type(
       }
       TyFn(param_tys, extract_type(res, type_params))
     }
-    Tuple(loc~, ..) =>
-      raise error_at(loc, "tuple types are not supported in the subset")
+    Tuple(tys~, loc~) => {
+      let elems : Array[Ty] = []
+      for ty in tys.to_array() {
+        elems.push(extract_type(ty, type_params))
+      }
+      if elems.length() < 2 {
+        raise error_at(
+          loc,
+          "tuple types need at least two elements in the subset, got \{elems.length()}",
+        )
+      }
+      TyTuple(elems)
+    }
     Option(loc~, ..) =>
       raise error_at(loc, "option types are not supported in the subset")
     Object(_) =>
@@ -1568,6 +1610,13 @@ fn subst_ty(ty : Ty, names : Array[String], values : Array[Ty]) -> Ty {
         substituted.push(subst_ty(param, names, values))
       }
       TyFn(substituted, subst_ty(ret, names, values))
+    }
+    TyTuple(elems) => {
+      let substituted : Array[Ty] = []
+      for elem in elems {
+        substituted.push(subst_ty(elem, names, values))
+      }
+      TyTuple(substituted)
     }
     _ => ty
   }
@@ -1742,8 +1791,50 @@ fn extract_pattern(pattern : @syntax.Pattern) -> SubPattern raise FrontendError 
     Var(binder) => SPBind(binder.name)
     Alias(loc~, ..) =>
       raise error_at(loc, "aliased patterns are not supported in the subset")
-    Array(loc~, ..) =>
-      raise error_at(loc, "array patterns are not supported in the subset")
+    Array(pats~, loc~) =>
+      match pats {
+        Closed(items) => {
+          let extracted : Array[SubPattern] = []
+          for item in items.to_array() {
+            match item {
+              Pattern(pat) => extracted.push(extract_pattern(pat))
+              StringSpread(..) | BytesSpread(..) | ConstSpread(..) =>
+                raise error_at(
+                  loc, "spread elements in array patterns are not supported in the subset",
+                )
+            }
+          }
+          SPArray(extracted, [], None)
+        }
+        Open(prefix, suffix, binder) => {
+          let head : Array[SubPattern] = []
+          for item in prefix.to_array() {
+            match item {
+              Pattern(pat) => head.push(extract_pattern(pat))
+              StringSpread(..) | BytesSpread(..) | ConstSpread(..) =>
+                raise error_at(
+                  loc, "spread elements in array patterns are not supported in the subset",
+                )
+            }
+          }
+          let tail : Array[SubPattern] = []
+          for item in suffix.to_array() {
+            match item {
+              Pattern(pat) => tail.push(extract_pattern(pat))
+              StringSpread(..) | BytesSpread(..) | ConstSpread(..) =>
+                raise error_at(
+                  loc, "spread elements in array patterns are not supported in the subset",
+                )
+            }
+          }
+          let rest_name = match binder {
+            Binder(b) => Some(b.name)
+            BinderAs(b) => Some(b.name)
+            Underscore | NoBinder => None
+          }
+          SPArray(head, tail, rest_name)
+        }
+      }
     Constraint(loc~, ..) =>
       raise error_at(loc, "typed patterns are not supported in the subset")
     Constr(constr~, args~, is_open~, loc~) => {
@@ -1779,8 +1870,19 @@ fn extract_pattern(pattern : @syntax.Pattern) -> SubPattern raise FrontendError 
       )
     Or(loc~, ..) =>
       raise error_at(loc, "or-patterns are not supported in the subset")
-    Tuple(loc~, ..) =>
-      raise error_at(loc, "tuple patterns are not supported in the subset")
+    Tuple(pats~, loc~) => {
+      let extracted : Array[SubPattern] = []
+      for pat in pats.to_array() {
+        extracted.push(extract_pattern(pat))
+      }
+      if extracted.length() < 2 {
+        raise error_at(
+          loc,
+          "tuple patterns need at least two elements in the subset, got \{extracted.length()}",
+        )
+      }
+      SPTuple(extracted)
+    }
     Record(loc~, ..) =>
       raise error_at(loc, "record patterns are not supported in the subset")
     Map(loc~, ..) =>
@@ -1800,14 +1902,15 @@ fn extract_pattern(pattern : @syntax.Pattern) -> SubPattern raise FrontendError 
 
 ///|
 fn extract_case(case_ : @syntax.Case) -> SubMatchCase raise FrontendError {
-  match case_.guard_ {
-    Some(guard_expr) => {
-      let loc = @syntax.loc_of_expression(guard_expr)
-      raise error_at(loc, "match guards are not supported in the subset")
-    }
-    None => ()
+  let guard_ = match case_.guard_ {
+    Some(guard_expr) => Some(extract_expr(guard_expr))
+    None => None
   }
-  { pattern: extract_pattern(case_.pattern), body: extract_expr(case_.body), }
+  {
+    pattern: extract_pattern(case_.pattern),
+    guard_,
+    body: extract_expr(case_.body),
+  }
 }
 
 ///|
@@ -2066,8 +2169,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
         Var(binder) => SLet(binder.name, extract_expr(expr), extract_expr(body))
         Any(..) => SLetDiscard(extract_expr(expr), extract_expr(body))
         _ =>
-          raise error_at(
-            loc, "let bindings only support a variable or wildcard pattern in the subset",
+          SLetPattern(
+            extract_pattern(pattern),
+            extract_expr(expr),
+            extract_expr(body),
           )
       }
     Sequence(exprs~, last_expr~, loc~) => {
@@ -2150,6 +2255,19 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
         elements.push(extract_expr(e))
       }
       SArrayLit(elements)
+    }
+    Tuple(exprs~, loc~) => {
+      let elements : Array[SubExpr] = []
+      for e in exprs.to_array() {
+        elements.push(extract_expr(e))
+      }
+      if elements.length() < 2 {
+        raise error_at(
+          loc,
+          "tuple literals need at least two elements in the subset, got \{elements.length()}",
+        )
+      }
+      STupleLit(elements)
     }
     ArraySpread(loc~, ..) =>
       raise error_at(
@@ -2663,10 +2781,15 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
     Field(record~, accessor~, loc~) =>
       match accessor {
         Label(label) => SField(extract_expr(record), label.name)
-        Index(..) =>
-          raise error_at(
-            loc, "tuple field access is not supported in the subset",
-          )
+        Index(tuple_index~, ..) => {
+          if tuple_index < 0 {
+            raise error_at(
+              loc,
+              "negative tuple field index '\{tuple_index}' is not supported in the subset",
+            )
+          }
+          STupleField(extract_expr(record), tuple_index)
+        }
         Newtype(..) =>
           raise error_at(
             loc, "newtype field access is not supported in the subset",
@@ -2691,10 +2814,12 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             aug_op,
           )
         }
-        Index(..) =>
+        Index(tuple_index~, ..) => {
+          let _ = tuple_index
           raise error_at(
             loc, "tuple field assignment is not supported in the subset",
           )
+        }
         Newtype(..) =>
           raise error_at(
             loc, "newtype field assignment is not supported in the subset",

@@ -195,7 +195,7 @@ test "match Bool with both literals needs no catch-all" {
   assert_has(ir, "match_merge_")
   assert_has(ir, "phi i32 [ 1, %match_case_")
   assert_has(ir, "[ 2, %match_case_")
-  assert_not_has(ir, "match_test_")
+  assert_has(ir, "match_test_")
   assert_has(ir, "define i32 @bool_int_rev(i1 %b)")
   assert_has(ir, "icmp eq i1 %b, false")
   assert_has(ir, "phi i32 [ 3, %match_case_")

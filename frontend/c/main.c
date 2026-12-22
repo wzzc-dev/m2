@@ -415,6 +415,21 @@ extern int array_copy_int(void) __asm__("_array_copy_int");
 extern int array_copy_empty(void) __asm__("_array_copy_empty");
 extern int array_copy_independent(void) __asm__("_array_copy_independent");
 extern int array_copy_string(void) __asm__("_array_copy_string");
+extern int tuple_make_sum(void) __asm__("_tuple_make_sum");
+extern int tuple_field_mixed(void) __asm__("_tuple_field_mixed");
+extern int tuple_destructure(void) __asm__("_tuple_destructure");
+extern int tuple_nested_destructure(void) __asm__("_tuple_nested_destructure");
+extern int tuple_param_and_return(void) __asm__("_tuple_param_and_return");
+extern int tuple_nested_option_guard(void) __asm__("_tuple_nested_option_guard");
+extern int tuple_guard_multi(void) __asm__("_tuple_guard_multi");
+extern int tuple_nested_pattern(void) __asm__("_tuple_nested_pattern");
+extern int tuple_array_pattern_rest(void) __asm__("_tuple_array_pattern_rest");
+extern int tuple_array_pattern_tail(void) __asm__("_tuple_array_pattern_tail");
+extern int tuple_array_pattern_fixed(void) __asm__("_tuple_array_pattern_fixed");
+extern int tuple_array_pattern_mismatch(void) __asm__("_tuple_array_pattern_mismatch");
+extern int tuple_in_struct(void) __asm__("_tuple_in_struct");
+extern int tuple_in_enum(void) __asm__("_tuple_in_enum");
+extern int tuple_of_tuples(void) __asm__("_tuple_of_tuples");
 
 extern void mb_register_layouts(void) __asm__("_mb_register_layouts");
 extern void mb_flush_cycles(void) __asm__("_mb_flush_cycles");
@@ -826,6 +841,21 @@ extern int array_copy_int(void);
 extern int array_copy_empty(void);
 extern int array_copy_independent(void);
 extern int array_copy_string(void);
+extern int tuple_make_sum(void);
+extern int tuple_field_mixed(void);
+extern int tuple_destructure(void);
+extern int tuple_nested_destructure(void);
+extern int tuple_param_and_return(void);
+extern int tuple_nested_option_guard(void);
+extern int tuple_guard_multi(void);
+extern int tuple_nested_pattern(void);
+extern int tuple_array_pattern_rest(void);
+extern int tuple_array_pattern_tail(void);
+extern int tuple_array_pattern_fixed(void);
+extern int tuple_array_pattern_mismatch(void);
+extern int tuple_in_struct(void);
+extern int tuple_in_enum(void);
+extern int tuple_of_tuples(void);
 
 extern void mb_register_layouts(void);
 extern void mb_flush_cycles(void);
@@ -1532,6 +1562,21 @@ int main(void) {
   printf("array_copy_empty()=%d\n", array_copy_empty());
   printf("array_copy_independent()=%d\n", array_copy_independent());
   printf("array_copy_string()=%d\n", array_copy_string());
+  printf("tuple_make_sum()=%d\n", tuple_make_sum());
+  printf("tuple_field_mixed()=%d\n", tuple_field_mixed());
+  printf("tuple_destructure()=%d\n", tuple_destructure());
+  printf("tuple_nested_destructure()=%d\n", tuple_nested_destructure());
+  printf("tuple_param_and_return()=%d\n", tuple_param_and_return());
+  printf("tuple_nested_option_guard()=%d\n", tuple_nested_option_guard());
+  printf("tuple_guard_multi()=%d\n", tuple_guard_multi());
+  printf("tuple_nested_pattern()=%d\n", tuple_nested_pattern());
+  printf("tuple_array_pattern_rest()=%d\n", tuple_array_pattern_rest());
+  printf("tuple_array_pattern_tail()=%d\n", tuple_array_pattern_tail());
+  printf("tuple_array_pattern_fixed()=%d\n", tuple_array_pattern_fixed());
+  printf("tuple_array_pattern_mismatch()=%d\n", tuple_array_pattern_mismatch());
+  printf("tuple_in_struct()=%d\n", tuple_in_struct());
+  printf("tuple_in_enum()=%d\n", tuple_in_enum());
+  printf("tuple_of_tuples()=%d\n", tuple_of_tuples());
 
   // Reclaim any cycle whose last external reference was dropped
   // after the final allocation-triggered collection.

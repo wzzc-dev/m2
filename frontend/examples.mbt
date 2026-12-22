@@ -2429,5 +2429,128 @@ pub fn acceptance_source() -> String {
     #|  let c = xs.copy()
     #|  c[1].length() + xs[0].length()
     #|}
+    #|
+    #|fn tuple_make_sum() -> Int {
+    #|  let p = (20, 22)
+    #|  p.0 + p.1
+    #|}
+    #|
+    #|fn tuple_field_mixed() -> Int {
+    #|  let t = ("hello", 7)
+    #|  t.0.length() * 10 + t.1
+    #|}
+    #|
+    #|fn tuple_destructure() -> Int {
+    #|  let (a, b) = (40, 2)
+    #|  a + b
+    #|}
+    #|
+    #|fn tuple_nested_destructure() -> Int {
+    #|  let (Some(x), y) = (Some(10), 5)
+    #|  x + y
+    #|}
+    #|
+    #|fn tuple_swap(p : (Int, Int)) -> (Int, Int) { (p.1, p.0) }
+    #|
+    #|fn tuple_param_and_return() -> Int {
+    #|  let q = tuple_swap((3, 4))
+    #|  q.0 * 10 + q.1
+    #|}
+    #|
+    #|fn tuple_pick(x : Option[(Int, Int)]) -> Int {
+    #|  match x {
+    #|    Some((a, b)) if a > b => a * 10 + b
+    #|    Some((a, b)) => b * 10 + a
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn tuple_nested_option_guard() -> Int {
+    #|  tuple_pick(Some((3, 1))) + tuple_pick(Some((1, 3))) + tuple_pick(None)
+    #|}
+    #|
+    #|fn tuple_classify(x : Int) -> Int {
+    #|  match x {
+    #|    n if n < 0 => -1
+    #|    n if n < 10 => 0
+    #|    n if n < 100 => 1
+    #|    _ => 2
+    #|  }
+    #|}
+    #|
+    #|fn tuple_guard_multi() -> Int {
+    #|  tuple_classify(-5) + tuple_classify(5) * 10 +
+    #|  tuple_classify(50) * 100 + tuple_classify(500) * 1000
+    #|}
+    #|
+    #|fn tuple_first_of(xs : Array[(Int, Int)]) -> Int {
+    #|  match xs {
+    #|    [(a, b), ..] => a + b
+    #|    [] => -1
+    #|    _ => -2
+    #|  }
+    #|}
+    #|
+    #|fn tuple_nested_pattern() -> Int {
+    #|  let mut empty : Array[(Int, Int)] = []
+    #|  tuple_first_of([(3, 4), (5, 6)]) + tuple_first_of(empty) * 10 +
+    #|  tuple_first_of([(7, 8)])
+    #|}
+    #|
+    #|fn tuple_array_pattern_rest() -> Int {
+    #|  match [1, 2, 3] {
+    #|    [head, ..rest] => head * 100 + rest.length()
+    #|    [] => -1
+    #|    _ => -2
+    #|  }
+    #|}
+    #|
+    #|fn tuple_array_pattern_tail() -> Int {
+    #|  match [1, 2, 3] {
+    #|    [.., last] => last
+    #|    _ => -1
+    #|  }
+    #|}
+    #|
+    #|fn tuple_array_pattern_fixed() -> Int {
+    #|  match [7, 8] {
+    #|    [a, b] => a * 10 + b
+    #|    _ => -1
+    #|  }
+    #|}
+    #|
+    #|fn tuple_array_pattern_mismatch() -> Int {
+    #|  match [7] {
+    #|    [a, b] => a * 10 + b
+    #|    _ => -1
+    #|  }
+    #|}
+    #|
+    #|struct TupleHolder {
+    #|  mut p : (Int, Bool)
+    #|}
+    #|
+    #|fn tuple_in_struct() -> Int {
+    #|  let h = TupleHolder::{ p: (9, true) }
+    #|  if h.p.1 { h.p.0 } else { -h.p.0 }
+    #|}
+    #|
+    #|enum TupleWrap {
+    #|  Wrapped((Int, Int))
+    #|  Bare
+    #|}
+    #|
+    #|fn tuple_in_enum() -> Int {
+    #|  match Wrapped((11, 22)) {
+    #|    Wrapped((a, b)) => a + b
+    #|    Bare => 0
+    #|  }
+    #|}
+    #|
+    #|fn tuple_of_tuples() -> Int {
+    #|  let t = ((1, 2), (3, 4))
+    #|  let (x, y) = t.1
+    #|  t.0.0 + t.0.1 * 10 + x * 100 + y * 1000
+    #|}
   source
 }

@@ -110,9 +110,12 @@ test "enum match rejects non-exhaustive and duplicate patterns" {
     "\nfn f(s : Shape) -> Int { match s { Circle(r, q) => r\n  _ => 0 } }",
     "variant 'Circle' expects 1 argument pattern(s), got 2",
   )
+  // Literal patterns inside constructor patterns are supported
+  // (see tuple_test.mbt); only a shape mismatch is rejected.
   expect_failure(
-    decl + "\nfn f(s : Shape) -> Int { match s { Circle(3) => 1\n  _ => 0 } }",
-    "literal patterns inside constructor patterns are not supported in the subset",
+    decl +
+    "\nfn f(s : Shape) -> Int { match s { Circle(true) => 1\n  _ => 0 } }",
+    "boolean literal pattern cannot match a Int scrutinee",
   )
 }
 

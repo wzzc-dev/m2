@@ -103,6 +103,6 @@ test "errors: unsupported array and string constructs" {
     "fn f() -> String { \"a\\{1}\" }", "interpolated strings are not supported in the subset",
   )
   expect_failure(
-    "fn f() -> Int { match [1] { _ => 0 } }", "match in the subset only supports integer, Bool and enum scrutinees, found Array",
+    "fn f() -> Int { match [1] { [a, b] => 0 } }", "match on an Array must end with a wildcard '_' or binding catch-all pattern",
   )
 }

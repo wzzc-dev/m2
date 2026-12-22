@@ -110,9 +110,9 @@ test "errors: unsupported types in signatures" {
   expect_failure(
     "fn f(x : Array[Int, Int]) -> Int { 0 }", "Array requires exactly one type argument in the subset",
   )
-  expect_failure(
-    "fn f(x : (Int, Bool)) -> Int { 0 }", "tuple types are not supported in the subset",
-  )
+  // Tuple types are supported (see tuple_test.mbt); a single-element
+  // tuple type is a parse error (grouped type with trailing comma).
+  expect_failure("fn f(x : (Int,)) -> Int { 0 }", "parse error at")
   expect_failure(
     "fn f(x : Int?) -> Int { 0 }", "option types are not supported in the subset",
   )
@@ -207,7 +207,7 @@ test "errors: unsupported expression constructs" {
     "fn f() -> Int { let mut x = 1; while 1 { x = 2 }; x }", "operand of 'while condition': expected Bool, found Int",
   )
   expect_failure(
-    "fn f() -> Int { (1, 2) }", "unsupported expression construct in the subset",
+    "fn f() -> Int { (1, 2) }", "body of function 'f': expected Int, found (Int, Int)",
   )
   expect_failure(
     "fn f() -> Int { [1, 2] }", "body of function 'f': expected Int, found Array[Int]",
@@ -274,9 +274,7 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(
-    tuple_pattern, "tuple patterns are not supported in the subset",
-  )
+  expect_failure(tuple_pattern, "tuple pattern cannot match a Int scrutinee")
   let array_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -284,9 +282,7 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(
-    array_pattern, "array patterns are not supported in the subset",
-  )
+  expect_failure(array_pattern, "array pattern cannot match a Int scrutinee")
   let record_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -360,14 +356,32 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(guarded, "match guards are not supported in the subset")
+  // Guards are supported (see tuple_test.mbt); a non-Bool guard is
+  // rejected.
+  let non_bool_guard =
+    #|fn f(x : Int) -> Int {
+    #|  match x {
+    #|    0 if x => 1
+    #|    _ => 2
+    #|  }
+    #|}
+  expect_failure(
+    non_bool_guard, "operand of 'match guard': expected Bool, found Int",
+  )
   let tuple_let =
     #|fn f() -> Int {
     #|  let (a, b) = (1, 2)
     #|  0
     #|}
+  // Destructuring `let` is supported; a pattern/RHS shape mismatch
+  // is rejected instead.
+  let tuple_let_bad =
+    #|fn f() -> Int {
+    #|  let (a, b, c) = (1, 2)
+    #|  0
+    #|}
   expect_failure(
-    tuple_let, "let bindings only support a variable or wildcard pattern in the subset",
+    tuple_let_bad, "tuple pattern with 3 element(s) cannot match a (Int, Int) scrutinee",
   )
 }
 
@@ -490,7 +504,7 @@ test "errors: match shape, exhaustiveness and patterns" {
     "fn f(x : Int) -> Int { match x { } }", "match requires at least one case",
   )
   expect_failure(
-    "fn f(u : Unit) -> Int { match u { _ => 1 } }", "match in the subset only supports integer, Bool and enum scrutinees, found Unit",
+    "fn f(u : Unit) -> Int { match u { _ => 1 } }", "match in the subset only supports integer, Bool, enum, tuple and Array scrutinees, found Unit",
   )
   let int_bool_pattern =
     #|fn f(x : Int) -> Int {
@@ -538,7 +552,7 @@ test "errors: match shape, exhaustiveness and patterns" {
     #|  }
     #|}
   expect_failure(
-    wild_not_last, "wildcard pattern '_' must be the last case in match",
+    wild_not_last, "unguarded wildcard/binding catch-all pattern must be the last case in match",
   )
   let binding_not_last =
     #|fn f(x : Int) -> Int {
@@ -548,7 +562,7 @@ test "errors: match shape, exhaustiveness and patterns" {
     #|  }
     #|}
   expect_failure(
-    binding_not_last, "binding catch-all pattern 'y' must be the last case in match",
+    binding_not_last, "unguarded wildcard/binding catch-all pattern must be the last case in match",
   )
   let int_non_exhaustive =
     #|fn f(x : Int) -> Int {
