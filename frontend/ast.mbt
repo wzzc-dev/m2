@@ -586,6 +586,22 @@ priv enum SubExpr {
   /// fold with `f : (R, X) -> R`; the initial value is a named
   /// `init~` argument in core.
   SIterFold(SubExpr, SubExpr, SubExpr)
+  /// `it.take_while(f)` on an `Iter[T]` (core `Iter::take_while`,
+  /// lazy): take elements while `f` holds; the first failing element
+  /// is consumed and iteration stops.
+  SIterTakeWhile(SubExpr, SubExpr)
+  /// `it.drop_while(f)` on an `Iter[T]` (core `Iter::drop_while`,
+  /// lazy): drop elements while `f` holds; the first failing
+  /// element is yielded, later elements are yielded untested.
+  SIterDropWhile(SubExpr, SubExpr)
+  /// `it.filter_map(f)` on an `Iter[T]` (core `Iter::filter_map`,
+  /// lazy): `f : (X) -> Y?`; `Some` values are yielded, `None`s
+  /// skipped.
+  SIterFilterMap(SubExpr, SubExpr)
+  /// `it.flat_map(f)` on an `Iter[T]` (core `Iter::flat_map`, lazy):
+  /// `f : (X) -> Iter[Y]`; each element's iterator is drained in
+  /// turn before the outer iterator advances.
+  SIterFlatMap(SubExpr, SubExpr)
   /// `it.collect()` / `it.to_array()` on an `Iter[T]` (core
   /// `Iter::to_array`, alias `collect`): consumes the iterator and
   /// returns a fresh `Array[T]`.
@@ -2933,6 +2949,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               | SIterDrop(_, _)
               | SIterZip(_, _)
               | SIterConcat(_, _)
+              | SIterTakeWhile(_, _)
+              | SIterDropWhile(_, _)
+              | SIterFilterMap(_, _)
+              | SIterFlatMap(_, _)
               | SContainerIter(_)
               | SHashMapKeys(_)
               | SHashMapValues(_) => SIterCount(receiver)
@@ -2972,6 +2992,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   | SIterDrop(_, _)
                   | SIterZip(_, _)
                   | SIterConcat(_, _)
+                  | SIterTakeWhile(_, _)
+                  | SIterDropWhile(_, _)
+                  | SIterFilterMap(_, _)
+                  | SIterFlatMap(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
@@ -3009,6 +3033,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   | SIterDrop(_, _)
                   | SIterZip(_, _)
                   | SIterConcat(_, _)
+                  | SIterTakeWhile(_, _)
+                  | SIterDropWhile(_, _)
+                  | SIterFilterMap(_, _)
+                  | SIterFlatMap(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
@@ -3043,6 +3071,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   | SIterDrop(_, _)
                   | SIterZip(_, _)
                   | SIterConcat(_, _)
+                  | SIterTakeWhile(_, _)
+                  | SIterDropWhile(_, _)
+                  | SIterFilterMap(_, _)
+                  | SIterFlatMap(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
@@ -3077,6 +3109,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   | SIterDrop(_, _)
                   | SIterZip(_, _)
                   | SIterConcat(_, _)
+                  | SIterTakeWhile(_, _)
+                  | SIterDropWhile(_, _)
+                  | SIterFilterMap(_, _)
+                  | SIterFlatMap(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
@@ -3111,6 +3147,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   | SIterDrop(_, _)
                   | SIterZip(_, _)
                   | SIterConcat(_, _)
+                  | SIterTakeWhile(_, _)
+                  | SIterDropWhile(_, _)
+                  | SIterFilterMap(_, _)
+                  | SIterFlatMap(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
@@ -3166,6 +3206,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   | SIterDrop(_, _)
                   | SIterZip(_, _)
                   | SIterConcat(_, _)
+                  | SIterTakeWhile(_, _)
+                  | SIterDropWhile(_, _)
+                  | SIterFilterMap(_, _)
+                  | SIterFlatMap(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
@@ -3179,6 +3223,55 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               _ =>
                 raise error_at(
                   loc, "'.fold()' needs an 'init~' argument and one function argument in the subset",
+                )
+            }
+          } else if method_name.name == "take_while" ||
+            method_name.name == "drop_while" ||
+            method_name.name == "filter_map" ||
+            method_name.name == "flat_map" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional => {
+                let receiver = extract_expr(self)
+                match receiver {
+                  SIter(_)
+                  | SRange(_, _, _, _)
+                  | SIterMap(_, _)
+                  | SIterFilter(_, _)
+                  | SIterTake(_, _)
+                  | SIterDrop(_, _)
+                  | SIterZip(_, _)
+                  | SIterConcat(_, _)
+                  | SIterTakeWhile(_, _)
+                  | SIterDropWhile(_, _)
+                  | SIterFilterMap(_, _)
+                  | SIterFlatMap(_, _)
+                  | SContainerIter(_)
+                  | SHashMapKeys(_)
+                  | SHashMapValues(_) =>
+                    match method_name.name {
+                      "take_while" =>
+                        SIterTakeWhile(receiver, extract_expr(only.value))
+                      "drop_while" =>
+                        SIterDropWhile(receiver, extract_expr(only.value))
+                      "filter_map" =>
+                        SIterFilterMap(receiver, extract_expr(only.value))
+                      _ => SIterFlatMap(receiver, extract_expr(only.value))
+                    }
+                  _ =>
+                    raise error_at(
+                      loc, "'.{method_name.name}' on a non-iterator receiver is not supported in the subset",
+                    )
+                }
+              }
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
           } else if method_name.name == "push" || method_name.name == "append" {
@@ -3242,6 +3335,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   | SIterDrop(_, _)
                   | SIterZip(_, _)
                   | SIterConcat(_, _)
+                  | SIterTakeWhile(_, _)
+                  | SIterDropWhile(_, _)
+                  | SIterFilterMap(_, _)
+                  | SIterFlatMap(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
@@ -3710,6 +3807,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               | SIterDrop(_, _)
               | SIterZip(_, _)
               | SIterConcat(_, _)
+              | SIterTakeWhile(_, _)
+              | SIterDropWhile(_, _)
+              | SIterFilterMap(_, _)
+              | SIterFlatMap(_, _)
               | SContainerIter(_)
               | SHashMapKeys(_)
               | SHashMapValues(_) => SIterCollect(receiver)

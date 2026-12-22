@@ -468,6 +468,136 @@ test "string iter with an Int predicate is rejected" {
 }
 
 ///|
+
+///|
+test "iter take_while lowers through the done gate" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let xs = [1, 2, 3, 4, 5].iter().take_while((x : Int) => x < 4).collect()
+      #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_take_while_check")
+  assert_has(ir, "iter_take_while_pull")
+  assert_has(ir, "iter_take_while_fail")
+}
+
+///|
+test "iter drop_while lowers through the skip loop" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let xs = [1, 2, 3, 4, 5].iter().drop_while((x : Int) => x < 3).collect()
+      #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_drop_while_check")
+  assert_has(ir, "iter_drop_while_cond")
+  assert_has(ir, "iter_drop_while_plain")
+}
+
+///|
+test "iter filter_map lowers through the Some/None test" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let f = fn(x : Int) -> Option[Int] { if x % 2 == 0 { Some(x * 10) } else { None } }
+      #|  let xs = [1, 2, 3, 4].iter().filter_map(f).collect()
+      #|  xs[0] * 100 + xs[1]
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_filter_map_skip")
+  assert_has(ir, "iter_filter_map_some")
+  assert_has(ir, "iter_filter_map_none")
+}
+
+///|
+test "iter flat_map lowers through the inner-array cursor" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let xs = [1, 2, 3].iter().flat_map((x : Int) => [x, x * 10].iter()).collect()
+      #|  xs[0] * 100000 + xs[1] * 10000 + xs[2] * 1000 + xs[3] * 100 + xs[4] * 10 + xs[5]
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_flat_map_check")
+  assert_has(ir, "iter_flat_map_advance")
+  assert_has(ir, "iter_flat_map_outer")
+  assert_has(ir, "iter_collect_cond")
+}
+
+///|
+test "Int64 range collect lowers through the i64 range cursor" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let xs = (1L..<5L).collect()
+      #|  let mut total : Int64 = 0L
+      #|  for v in xs {
+      #|    total = total + v
+      #|  }
+      #|  total.to_string().length() * 100 + xs.length()
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_range_cond")
+  assert_has(ir, "i64")
+}
+
+///|
+test "iter take_while with a non-Bool predicate is rejected" {
+  let message = failure_of(
+    (
+      #|fn f() -> Int {
+      #|  [1, 2, 3].iter().take_while((x : Int) => x + 1).collect().length()
+      #|}
+    ),
+  )
+  assert_has(message, "'.take_while()' function must take one")
+}
+
+///|
+test "iter filter_map with a non-Option return is rejected" {
+  let message = failure_of(
+    (
+      #|fn f() -> Int {
+      #|  [1, 2, 3].iter().filter_map((x : Int) => x * 2).collect().length()
+      #|}
+    ),
+  )
+  assert_has(message, "'.filter_map()' function must return an Option type")
+}
+
+///|
+test "iter flat_map with a non-Iter return is rejected" {
+  let message = failure_of(
+    (
+      #|fn f() -> Int {
+      #|  [1, 2, 3].iter().flat_map((x : Int) => [x]).collect().length()
+      #|}
+    ),
+  )
+  assert_has(message, "'.flat_map()' function must return an Iter type")
+}
+
+///|
+test "range with mixed Int and Int64 bounds is rejected" {
+  let message = failure_of(
+    (
+      #|fn f() -> Int {
+      #|  (0L..<5).collect().length()
+      #|}
+    ),
+  )
+  assert_has(message, "range start and end must both be Int or both be Int64")
+}
+
+///|
 test "string iter map with an Int argument is rejected" {
   let message = failure_of(
     (

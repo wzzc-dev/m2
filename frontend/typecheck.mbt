@@ -409,10 +409,12 @@ priv enum TeKind {
   /// The child is `TEArrayIterChild`; lowering holds the array and
   /// walks it by index on demand.
   TEIter(TypedExpr)
-  /// `lo op hi` as a value (core `Int32::until` shape, unit step):
-  /// lazy `Iter[Int]`; bounds evaluated once, `hi` exclusive unless
-  /// `inclusive`, descending when `reverse`.
-  TERange(TypedExpr, TypedExpr, Bool, Bool)
+  /// `lo op hi` as a value (core `Int32::until` / `Int64::until`
+  /// shape, unit step): lazy `Iter[Int]` or `Iter[Int64]`; the
+  /// element type rides along so lowering picks the cursor width.
+  /// Bounds evaluated once, `hi` exclusive unless `inclusive`,
+  /// descending when `reverse`.
+  TERange(TypedExpr, TypedExpr, Bool, Bool, ResTy)
   /// `it.map(f)` (core `Iter::map`, lazy): `Iter[U]`.
   TEIterMap(TypedExpr, TypedExpr)
   /// `it.filter(f)` (core `Iter::filter`, lazy): `Iter[T]`.
@@ -437,6 +439,21 @@ priv enum TeKind {
   /// `it.fold(init, f)` (core `Iter::fold`): left fold, `f :
   /// (R, X) -> R`; result type `R`.
   TEIterFold(TypedExpr, TypedExpr, TypedExpr)
+  /// `it.take_while(f)` (core `Iter::take_while`, lazy): `f :
+  /// (X) -> Bool`; the first failing element is consumed and
+  /// iteration stops.
+  TEIterTakeWhile(TypedExpr, TypedExpr)
+  /// `it.drop_while(f)` (core `Iter::drop_while`, lazy): `f :
+  /// (X) -> Bool`; the first failing element is yielded, later
+  /// elements are yielded untested.
+  TEIterDropWhile(TypedExpr, TypedExpr)
+  /// `it.filter_map(f)` (core `Iter::filter_map`, lazy): `f :
+  /// (X) -> Y?`; `Some` values are yielded, `None`s skipped.
+  TEIterFilterMap(TypedExpr, TypedExpr)
+  /// `it.flat_map(f)` (core `Iter::flat_map`, lazy): `f :
+  /// (X) -> Iter[Y]`; each element's iterator is drained in turn
+  /// before the outer iterator advances.
+  TEIterFlatMap(TypedExpr, TypedExpr)
   /// `it.collect()` / `it.to_array()` (core `Iter::to_array`, alias
   /// `collect`): consume the iterator into a fresh `Array[T]`.
   TEIterCollect(TypedExpr)
@@ -3039,7 +3056,7 @@ fn collect_break_types(
     TEHashMapValues(target_expr) => sub(target_expr)
     TEHashSetIter(_) => ()
     TEIter(target_expr) => sub(target_expr)
-    TERange(lo, hi, _, _) => {
+    TERange(lo, hi, _, _, _) => {
       sub(lo)
       sub(hi)
     }
@@ -3082,6 +3099,22 @@ fn collect_break_types(
     TEIterFold(target_expr, init, fun) => {
       sub(target_expr)
       sub(init)
+      sub(fun)
+    }
+    TEIterTakeWhile(target_expr, fun) => {
+      sub(target_expr)
+      sub(fun)
+    }
+    TEIterDropWhile(target_expr, fun) => {
+      sub(target_expr)
+      sub(fun)
+    }
+    TEIterFilterMap(target_expr, fun) => {
+      sub(target_expr)
+      sub(fun)
+    }
+    TEIterFlatMap(target_expr, fun) => {
+      sub(target_expr)
       sub(fun)
     }
     TEIterCollect(target_expr) => sub(target_expr)
@@ -3440,6 +3473,18 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SIterFold(target_expr, init, fun) =>
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(init, target) ||
+      expr_contains_break_to(fun, target)
+    SIterTakeWhile(target_expr, fun) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(fun, target)
+    SIterDropWhile(target_expr, fun) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(fun, target)
+    SIterFilterMap(target_expr, fun) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(fun, target)
+    SIterFlatMap(target_expr, fun) =>
+      expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(fun, target)
     SIterCollect(target_expr) => expr_contains_break_to(target_expr, target)
     SIterCount(target_expr) => expr_contains_break_to(target_expr, target)
@@ -5848,20 +5893,34 @@ fn check_expr_mut_try(
       }
     }
     SRange(lo, hi, inclusive, reverse) => {
-      // `lo..<hi` etc. as a value (core `Int32::until` shape): a
-      // lazy `Iter[Int]` with a unit step; bounds are `Int` and are
-      // evaluated once by lowering.
+      // `lo..<hi` etc. as a value (core `Int32::until` /
+      // `Int64::until` shape): a lazy `Iter[Int]` / `Iter[Int64]`
+      // with a unit step; both bounds must have the same integer
+      // type (`Int` or `Int64`) and are evaluated once by lowering.
       let lo_typed = check_expr_mut_try(
         lo, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty,
         ctx, expected, in_try,
       )
-      require_int(lo_typed.ty, "range start")
       let hi_typed = check_expr_mut_try(
         hi, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty,
         ctx, expected, in_try,
       )
-      require_int(hi_typed.ty, "range end")
-      mk(TERange(lo_typed, hi_typed, inclusive, reverse), ResIter(ResInt))
+      match (lo_typed.ty, hi_typed.ty) {
+        (ResInt, ResInt) =>
+          mk(
+            TERange(lo_typed, hi_typed, inclusive, reverse, ResInt),
+            ResIter(ResInt),
+          )
+        (ResInt64, ResInt64) =>
+          mk(
+            TERange(lo_typed, hi_typed, inclusive, reverse, ResInt64),
+            ResIter(ResInt64),
+          )
+        _ =>
+          raise FrontendError(
+            "range start and end must both be Int or both be Int64, found \{res_name(lo_typed.ty)} and \{res_name(hi_typed.ty)}",
+          )
+      }
     }
     SIterMap(target, fun) => {
       // `it.map(f)` (core `Iter::map`): lazy adapter. The extractor
@@ -6137,6 +6196,182 @@ fn check_expr_mut_try(
         other =>
           raise FrontendError(
             "'.fold()' function must be a function value, found \{res_name(other)}",
+          )
+      }
+    }
+    SIterTakeWhile(target, fun) => {
+      // `it.take_while(f)` (core `Iter::take_while`): lazy adapter;
+      // `f : (X) -> Bool`, keeps elements while `f` holds.
+      let target_typed = check_iter_receiver(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.take_while()' on an iterator",
+      )
+      let elem_ty = match target_typed.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: '.take_while()' receiver is not an Iter",
+          )
+      }
+      let fun_typed = check_expr_mut_try(
+        fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match fun_typed.ty {
+        ResFn(params, ret) => {
+          if params.length() != 1 ||
+            !res_eq(params[0], elem_ty) ||
+            !res_eq(ret, ResBool) {
+            raise FrontendError(
+              "'.take_while()' function must take one \{res_name(elem_ty)} argument and return Bool, found \{res_name(fun_typed.ty)}",
+            )
+          }
+          mk(TEIterTakeWhile(target_typed, fun_typed), ResIter(elem_ty))
+        }
+        other =>
+          raise FrontendError(
+            "'.take_while()' function must be a function value, found \{res_name(other)}",
+          )
+      }
+    }
+    SIterDropWhile(target, fun) => {
+      // `it.drop_while(f)` (core `Iter::drop_while`): lazy adapter;
+      // `f : (X) -> Bool`, skips elements while `f` holds.
+      let target_typed = check_iter_receiver(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.drop_while()' on an iterator",
+      )
+      let elem_ty = match target_typed.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: '.drop_while()' receiver is not an Iter",
+          )
+      }
+      let fun_typed = check_expr_mut_try(
+        fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match fun_typed.ty {
+        ResFn(params, ret) => {
+          if params.length() != 1 ||
+            !res_eq(params[0], elem_ty) ||
+            !res_eq(ret, ResBool) {
+            raise FrontendError(
+              "'.drop_while()' function must take one \{res_name(elem_ty)} argument and return Bool, found \{res_name(fun_typed.ty)}",
+            )
+          }
+          mk(TEIterDropWhile(target_typed, fun_typed), ResIter(elem_ty))
+        }
+        other =>
+          raise FrontendError(
+            "'.drop_while()' function must be a function value, found \{res_name(other)}",
+          )
+      }
+    }
+    SIterFilterMap(target, fun) => {
+      // `it.filter_map(f)` (core `Iter::filter_map`): lazy adapter;
+      // `f : (X) -> Y?` (`ResEnum("Option__" + encode_ty_key(Y))`),
+      // `Some` values are yielded and `None`s skipped.
+      let target_typed = check_iter_receiver(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.filter_map()' on an iterator",
+      )
+      let elem_ty = match target_typed.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: '.filter_map()' receiver is not an Iter",
+          )
+      }
+      let fun_typed = check_expr_mut_try(
+        fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match fun_typed.ty {
+        ResFn(params, ret) => {
+          if params.length() != 1 || !res_eq(params[0], elem_ty) {
+            raise FrontendError(
+              "'.filter_map()' function must take one \{res_name(elem_ty)} argument, found \{res_name(fun_typed.ty)}",
+            )
+          }
+          let out_elem = match ret {
+            ResEnum(name) =>
+              if name.length() >= 8 && substring(name, 0, 8) == "Option__" {
+                match substring(name, 8, name.length()) {
+                  "Int" => Some(ResInt)
+                  "Int64" => Some(ResInt64)
+                  "UInt" => Some(ResUInt)
+                  "UInt64" => Some(ResUInt64)
+                  "Int16" => Some(ResInt16)
+                  "UInt16" => Some(ResUInt16)
+                  "Byte" => Some(ResByte)
+                  "Char" => Some(ResChar)
+                  "Float" => Some(ResFloat)
+                  "Double" => Some(ResDouble)
+                  "Bool" => Some(ResBool)
+                  "String" => Some(ResString)
+                  "Bytes" => Some(ResBytes)
+                  _ => None
+                }
+              } else {
+                None
+              }
+            _ => None
+          }
+          match out_elem {
+            Some(y) => mk(TEIterFilterMap(target_typed, fun_typed), ResIter(y))
+            None =>
+              raise FrontendError(
+                "'.filter_map()' function must return an Option type, found \{res_name(fun_typed.ty)}",
+              )
+          }
+        }
+        other =>
+          raise FrontendError(
+            "'.filter_map()' function must be a function value, found \{res_name(other)}",
+          )
+      }
+    }
+    SIterFlatMap(target, fun) => {
+      // `it.flat_map(f)` (core `Iter::flat_map`): lazy adapter;
+      // `f : (X) -> Iter[Y]`, each element's iterator is drained in
+      // turn before the outer iterator advances. The closure body
+      // must return an Iter chain expression (checked here; the
+      // closure's `ResFn` result must be `ResIter`).
+      let target_typed = check_iter_receiver(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.flat_map()' on an iterator",
+      )
+      let elem_ty = match target_typed.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: '.flat_map()' receiver is not an Iter",
+          )
+      }
+      let fun_typed = check_expr_mut_try(
+        fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match fun_typed.ty {
+        ResFn(params, ret) => {
+          if params.length() != 1 || !res_eq(params[0], elem_ty) {
+            raise FrontendError(
+              "'.flat_map()' function must take one \{res_name(elem_ty)} argument, found \{res_name(fun_typed.ty)}",
+            )
+          }
+          match ret {
+            ResIter(y) => mk(TEIterFlatMap(target_typed, fun_typed), ResIter(y))
+            _ =>
+              raise FrontendError(
+                "'.flat_map()' function must return an Iter type, found \{res_name(fun_typed.ty)}",
+              )
+          }
+        }
+        other =>
+          raise FrontendError(
+            "'.flat_map()' function must be a function value, found \{res_name(other)}",
           )
       }
     }
@@ -9834,6 +10069,22 @@ fn collect_free_vars(
       collect_free_vars(init, bound, out)
       collect_free_vars(fun, bound, out)
     }
+    SIterTakeWhile(target, fun) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
+    SIterDropWhile(target, fun) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
+    SIterFilterMap(target, fun) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
+    SIterFlatMap(target, fun) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
     SIterCollect(target) => collect_free_vars(target, bound, out)
     SIterCount(target) => collect_free_vars(target, bound, out)
     SToString(target) => collect_free_vars(target, bound, out)
@@ -11687,7 +11938,7 @@ fn collect_container_types(
         TEHashMapValues(target) => walk(target)
         TEHashSetIter(_) => ()
         TEIter(target) => walk(target)
-        TERange(lo, hi, _, _) => {
+        TERange(lo, hi, _, _, _) => {
           walk(lo)
           walk(hi)
         }
@@ -11730,6 +11981,22 @@ fn collect_container_types(
         TEIterFold(target, init, fun) => {
           walk(target)
           walk(init)
+          walk(fun)
+        }
+        TEIterTakeWhile(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEIterDropWhile(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEIterFilterMap(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEIterFlatMap(target, fun) => {
+          walk(target)
           walk(fun)
         }
         TEIterCollect(target) => walk(target)
@@ -12276,7 +12543,7 @@ fn collect_tuple_types(
         TEHashMapValues(target) => walk(target)
         TEHashSetIter(_) => ()
         TEIter(target) => walk(target)
-        TERange(lo, hi, _, _) => {
+        TERange(lo, hi, _, _, _) => {
           walk(lo)
           walk(hi)
         }
@@ -12319,6 +12586,22 @@ fn collect_tuple_types(
         TEIterFold(target, init, fun) => {
           walk(target)
           walk(init)
+          walk(fun)
+        }
+        TEIterTakeWhile(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEIterDropWhile(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEIterFilterMap(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEIterFlatMap(target, fun) => {
+          walk(target)
           walk(fun)
         }
         TEIterCollect(target) => walk(target)

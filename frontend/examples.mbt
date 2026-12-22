@@ -3812,6 +3812,78 @@ pub fn acceptance_source() -> String {
     #|  xs.length() * 1000000 + xs[0].to_int() * 10000 + xs[1].to_int() * 100 + xs[2].to_int()
     #|}
     #|
+    #|fn iter_take_while_collect() -> Int {
+    #|  let xs = [1, 2, 3, 4, 5].iter().take_while((x : Int) => x < 4).collect()
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn iter_take_while_all() -> Int {
+    #|  [1, 2, 3].iter().take_while((x : Int) => x < 10).count()
+    #|}
+    #|
+    #|fn iter_take_while_none() -> Int {
+    #|  [5, 6, 7].iter().take_while((x : Int) => x < 4).count()
+    #|}
+    #|
+    #|fn iter_drop_while_collect() -> Int {
+    #|  let xs = [1, 2, 3, 4, 5].iter().drop_while((x : Int) => x < 3).collect()
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn iter_drop_while_all() -> Int {
+    #|  [1, 2, 3].iter().drop_while((x : Int) => x < 10).count()
+    #|}
+    #|
+    #|fn iter_drop_while_none() -> Int {
+    #|  let xs = [5, 6, 7].iter().drop_while((x : Int) => x < 4).collect()
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn iter_filter_map_collect() -> Int {
+    #|  let f = fn(x : Int) -> Option[Int] { if x % 2 == 0 { Some(x * 10) } else { None } }
+    #|  let xs = [1, 2, 3, 4, 5, 6].iter().filter_map(f).collect()
+    #|  xs[0] * 1000 + xs[1] * 100 + xs[2]
+    #|}
+    #|
+    #|fn iter_filter_map_empty() -> Int {
+    #|  let f = fn(x : Int) -> Option[Int] { None }
+    #|  [1, 2, 3].iter().filter_map(f).count()
+    #|}
+    #|
+    #|fn iter_flat_map_pairs() -> Int {
+    #|  let xs = [1, 2, 3].iter().flat_map((x : Int) => [x, x * 10].iter()).collect()
+    #|  xs[0] * 100000 + xs[1] * 10000 + xs[2] * 1000 + xs[3] * 100 + xs[4] * 10 + xs[5]
+    #|}
+    #|
+    #|fn iter_flat_map_ranges() -> Int {
+    #|  let xs = [2, 3].iter().flat_map((x : Int) => (0..<x)).collect()
+    #|  xs.length() * 1000 + xs[0] * 100 + xs[1] * 10 + xs[2] * 1
+    #|}
+    #|
+    #|fn iter_flat_map_empty_inner() -> Int {
+    #|  let xs = [1, 2, 3].iter().flat_map((x : Int) => (0..<(x % 2)).map((y : Int) => 9)).collect()
+    #|  xs.length() * 100 + xs[0]
+    #|}
+    #|
+    #|fn iter_int64_range_collect() -> Int {
+    #|  let xs = (1L..<5L).collect()
+    #|  let mut total : Int64 = 0L
+    #|  for v in xs {
+    #|    total = total + v
+    #|  }
+    #|  xs.length() * 1000 + xs[0].to_string().length() * 100 + total.to_string().length()
+    #|}
+    #|
+    #|fn iter_int64_range_inclusive() -> Int {
+    #|  let xs = (10L..=12L).collect()
+    #|  xs.length() * 1000 + xs[2].to_string().length()
+    #|}
+    #|
+    #|fn iter_int64_range_reverse() -> Int {
+    #|  let xs = (5L>..1L).collect()
+    #|  xs.length() * 1000 + xs[0].to_string().length() + xs[3].to_string().length()
+    #|}
+    #|
     #|fn fixedarray_int_literal() -> Int {
     #|  let mut xs : FixedArray[Int] = [1, 2, 3]
     #|  xs[1] = 20

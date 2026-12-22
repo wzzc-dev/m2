@@ -5367,13 +5367,17 @@ fn Lowerer::lower_expr(
     TEMap(target, fun) => self.lower_map(target, fun, env, mut_env, loops)
     TEFilter(target, fun) => self.lower_filter(target, fun, env, mut_env, loops)
     TEIter(_)
-    | TERange(_, _, _, _)
+    | TERange(_, _, _, _, _)
     | TEIterMap(_, _)
     | TEIterFilter(_, _)
     | TEIterTake(_, _)
     | TEIterDrop(_, _)
     | TEIterZip(_, _)
-    | TEIterConcat(_, _) =>
+    | TEIterConcat(_, _)
+    | TEIterTakeWhile(_, _)
+    | TEIterDropWhile(_, _)
+    | TEIterFilterMap(_, _)
+    | TEIterFlatMap(_, _) =>
       raise FrontendError(
         "internal lowering error: iterator expression reached lowering without a consumer",
       )
@@ -13763,7 +13767,7 @@ priv enum IterSource {
   /// (both borrowed from the map in its `let mut` slot, which the
   /// caller keeps alive, so no owner reference is taken).
   IterPair(&@IR.Value, &@IR.Value, &@IR.Value, &@IR.Value)
-  IterRange(&@IR.Value, &@IR.Value, Bool, Bool)
+  IterRange(&@IR.Value, &@IR.Value, Bool, Bool, ResTy)
   /// Owned String reference (from `TEIter` on a String): released
   /// by the drain. `len_value` is the UTF-16 code-unit length cached
   /// at setup; `idx_slot` walks code units, advancing by 2 when a
@@ -13957,20 +13961,21 @@ fn Lowerer::setup_iter_source(
       )
       (IterArrayBorrowed(elems, len_value, idx_slot, None, None), elem_ty)
     }
-    TERange(lo, hi, inclusive, reverse) => {
+    TERange(lo, hi, inclusive, reverse, elem_ty) => {
       let lo_value = self.lower_as_value(lo, env, mut_env, loops, "range start")
       let hi_value = self.lower_as_value(hi, env, mut_env, loops, "range end")
+      let value_ty = self.value_type(elem_ty)
       let cur_slot = self.builder.createAlloca(
-        self.i32_ty,
+        value_ty,
         name=self.fresh_name("range_cur"),
       )
       let hi_slot = self.builder.createAlloca(
-        self.i32_ty,
+        value_ty,
         name=self.fresh_name("range_hi"),
       )
       let _ = self.builder.createStore(lo_value, cur_slot)
       let _ = self.builder.createStore(hi_value, hi_slot)
-      (IterRange(cur_slot, hi_slot, inclusive, reverse), ResInt)
+      (IterRange(cur_slot, hi_slot, inclusive, reverse, elem_ty), elem_ty)
     }
     _ =>
       raise FrontendError(
@@ -14091,19 +14096,18 @@ fn Lowerer::iter_pull_source(
       )
       Some(pair_ptr)
     }
-    IterRange(cur_slot, hi_slot, inclusive, reverse) => {
+    IterRange(cur_slot, hi_slot, inclusive, reverse, range_ty) => {
+      let value_ty = self.value_type(range_ty)
       let cond_bb = self.add_block(
         self.builder.getInsertFunction(),
         "iter_range_cond",
       )
       let _ = self.builder.createBr(cond_bb)
       self.builder.setInsertPoint(cond_bb)
-      let current = self.builder.createLoad(self.i32_ty, cur_slot)
-      let hi_value = self.builder.createLoad(self.i32_ty, hi_slot)
+      let current = self.builder.createLoad(value_ty, cur_slot)
+      let hi_value = self.builder.createLoad(value_ty, hi_slot)
       let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-        ResInt,
-        current,
-        hi_value,
+        range_ty, current, hi_value,
       )
       let in_range = match (reverse, inclusive) {
         (false, false) => self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
@@ -14115,11 +14119,13 @@ fn Lowerer::iter_pull_source(
         let _ = self.builder.createCondBr(in_range, elem_bb, merge_bb)
       }
       self.builder.setInsertPoint(elem_bb)
-      let current_value = self.builder.createLoad(self.i32_ty, cur_slot)
-      let next_value = self.builder.createAdd(
-        current_value,
-        (self.ctx.getConstInt32(if reverse { -1 } else { 1 }) : &@IR.Value),
-      )
+      let current_value = self.builder.createLoad(value_ty, cur_slot)
+      let step = match range_ty {
+        ResInt64 =>
+          (self.ctx.getConstInt64(if reverse { -1L } else { 1L }) : &@IR.Value)
+        _ => (self.ctx.getConstInt32(if reverse { -1 } else { 1 }) : &@IR.Value)
+      }
+      let next_value = self.builder.createAdd(current_value, step)
       let _ = self.builder.createStore(next_value, cur_slot)
       Some(current_value)
     }
@@ -14299,6 +14305,33 @@ priv enum IterCursor {
   /// `filter(f)` stage on a cursor; the closure's `ResTy` rides
   /// along for cleanup.
   IterFilterCursor(IterCursor, ResTy, &@IR.Value, ResTy)
+  /// `take_while(f)` stage on a cursor: pull through `inner` while
+  /// the predicate holds; the first failing element is consumed
+  /// and the `done` slot flips so later pulls exhaust immediately.
+  IterTakeWhileCursor(IterCursor, ResTy, &@IR.Value, ResTy, &@IR.Value)
+  /// `drop_while(f)` stage on a cursor: on the first pull, skip
+  /// elements while the predicate holds, then yield the first
+  /// failing element; the `done` slot flips so later pulls go
+  /// straight to `inner`.
+  IterDropWhileCursor(IterCursor, ResTy, &@IR.Value, ResTy, &@IR.Value)
+  /// `filter_map(f)` stage on a cursor: pull through `inner`,
+  /// calling `f` per element and yielding its `Some` payload;
+  /// `None` results are skipped by looping.
+  IterFilterMapCursor(IterCursor, ResTy, ResTy, &@IR.Value, ResTy)
+  /// `flat_map(f)` stage on a cursor: per outer element, inline
+  /// `f` to materialize the inner iterator chain into a fresh
+  /// Array (`inner_array` slot), then yield from that array; when
+  /// the inner array is exhausted, advance the outer cursor.
+  IterFlatMapCursor(
+    IterCursor,
+    ResTy,
+    ResTy,
+    TypedExpr,
+    ResTy,
+    &@IR.Value,
+    &@IR.Value,
+    &@IR.Value,
+  )
 }
 
 ///|
@@ -14316,7 +14349,7 @@ fn Lowerer::build_iter_cursor(
 ) -> IterCursor raise {
   match chain.kind {
     TEIter(_)
-    | TERange(_, _, _, _)
+    | TERange(_, _, _, _, _)
     | TEHashMapIter(_)
     | TEHashMapKeys(_)
     | TEHashMapValues(_)
@@ -14433,6 +14466,128 @@ fn Lowerer::build_iter_cursor(
       }
       IterConcatCursor(left, right, flag_slot, elem)
     }
+    TEIterTakeWhile(inner, fun) => {
+      let child = self.build_iter_cursor(inner, env, mut_env, loops)
+      let inner_elem = match inner.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.take_while()' receiver is not an Iter",
+          )
+      }
+      let closure = self.lower_as_value(
+        fun, env, mut_env, loops, "iterator stage function",
+      )
+      let done_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_take_while_done"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        done_slot,
+      )
+      IterTakeWhileCursor(child, inner_elem, closure, fun.ty, done_slot)
+    }
+    TEIterDropWhile(inner, fun) => {
+      let child = self.build_iter_cursor(inner, env, mut_env, loops)
+      let inner_elem = match inner.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.drop_while()' receiver is not an Iter",
+          )
+      }
+      let closure = self.lower_as_value(
+        fun, env, mut_env, loops, "iterator stage function",
+      )
+      let done_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_drop_while_done"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        done_slot,
+      )
+      IterDropWhileCursor(child, inner_elem, closure, fun.ty, done_slot)
+    }
+    TEIterFilterMap(inner, fun) => {
+      let child = self.build_iter_cursor(inner, env, mut_env, loops)
+      let inner_elem = match inner.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.filter_map()' receiver is not an Iter",
+          )
+      }
+      let out_elem = match chain.ty {
+        ResIter(out) => out
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.filter_map()' result is not an Iter",
+          )
+      }
+      let closure = self.lower_as_value(
+        fun, env, mut_env, loops, "iterator stage function",
+      )
+      IterFilterMapCursor(child, inner_elem, out_elem, closure, fun.ty)
+    }
+    TEIterFlatMap(inner, fun) => {
+      let child = self.build_iter_cursor(inner, env, mut_env, loops)
+      let inner_elem = match inner.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.flat_map()' receiver is not an Iter",
+          )
+      }
+      let out_elem = match chain.ty {
+        ResIter(out) => out
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.flat_map()' result is not an Iter",
+          )
+      }
+      let closure_ty = match fun.ty {
+        ResFn(_, _) => fun.ty
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.flat_map()' function is not a function value",
+          )
+      }
+      let array_slot = self.builder.createAlloca(
+        self.ptr_ty,
+        name=self.fresh_name("iter_flat_map_inner_array"),
+      )
+      // Start with a fresh empty Array so `has_inner` is never the
+      // only guard: the pull checks `has_inner` first, and the
+      // empty placeholder is dropped when the first real inner
+      // array replaces it.
+      let placeholder = self.alloc_array_payload(
+        out_elem,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+      let _ = self.builder.createStore(placeholder, array_slot)
+      let has_inner_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_flat_map_has_inner"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        has_inner_slot,
+      )
+      let idx_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_flat_map_inner_idx"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        idx_slot,
+      )
+      IterFlatMapCursor(
+        child, inner_elem, out_elem, fun, closure_ty, array_slot, has_inner_slot,
+        idx_slot,
+      )
+    }
     _ =>
       raise FrontendError(
         "internal lowering error: iterator chain has no source",
@@ -14462,7 +14617,7 @@ fn Lowerer::iter_cursor_cleanup(
             (Some(ty), Some(ptr)) => self.drop_value(ty, ptr)
             _ => ()
           }
-        IterPair(_, _, _, _) | IterRange(_, _, _, _) => ()
+        IterPair(_, _, _, _) | IterRange(_, _, _, _, _) => ()
         // The `TEIter` String drain holds its own fresh reference
         // to the string (taken by `lower_as_value` in setup);
         // release it here, like `IterArray`.
@@ -14486,6 +14641,26 @@ fn Lowerer::iter_cursor_cleanup(
       self.drop_value(closure_ty, closure)
       self.iter_cursor_cleanup(inner)
     }
+    IterTakeWhileCursor(inner, _, closure, closure_ty, _) => {
+      self.drop_value(closure_ty, closure)
+      self.iter_cursor_cleanup(inner)
+    }
+    IterDropWhileCursor(inner, _, closure, closure_ty, _) => {
+      self.drop_value(closure_ty, closure)
+      self.iter_cursor_cleanup(inner)
+    }
+    IterFilterMapCursor(inner, _, _, closure, closure_ty) => {
+      self.drop_value(closure_ty, closure)
+      self.iter_cursor_cleanup(inner)
+    }
+    IterFlatMapCursor(inner, _, out_elem, _, _, array_slot, _, _) => {
+      // Release the current inner array (placeholder or last
+      // materialized one); the closure itself is inlined, so
+      // there is no closure environment to drop.
+      let current = self.builder.createLoad(self.ptr_ty, array_slot)
+      self.drop_value(ResArray(out_elem), current)
+      self.iter_cursor_cleanup(inner)
+    }
   }
 }
 
@@ -14501,6 +14676,9 @@ fn Lowerer::iter_pull_cursor(
   cursor : IterCursor,
   elem_bb : @IR.BasicBlock,
   merge_bb : @IR.BasicBlock,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
   match cursor {
     IterSourceCursor(source, elem_ty) =>
@@ -14518,7 +14696,9 @@ fn Lowerer::iter_pull_cursor(
       let take_bb = self.add_block(func, "iter_take_body")
       let _ = self.builder.createCondBr(has_more, take_bb, merge_bb)
       self.builder.setInsertPoint(take_bb)
-      let pulled = self.iter_pull_cursor(inner, elem_bb, merge_bb)
+      let pulled = self.iter_pull_cursor(
+        inner, elem_bb, merge_bb, env, mut_env, loops,
+      )
       match pulled {
         Some(value) => {
           self.builder.setInsertPoint(elem_bb)
@@ -14572,7 +14752,9 @@ fn Lowerer::iter_pull_cursor(
       let skipped_bb = self.add_block(func, "iter_drop_skipped")
       let _ = self.builder.createCondBr(has, drop_one_bb, skipped_bb)
       self.builder.setInsertPoint(drop_one_bb)
-      let pulled = self.iter_pull_cursor(inner, again_bb, merge_bb)
+      let pulled = self.iter_pull_cursor(
+        inner, again_bb, merge_bb, env, mut_env, loops,
+      )
       match pulled {
         Some(value) => {
           self.builder.setInsertPoint(again_bb)
@@ -14596,7 +14778,9 @@ fn Lowerer::iter_pull_cursor(
         done_slot,
       )
       let kept_elem_bb = self.add_block(func, "iter_drop_kept_elem")
-      let kept = self.iter_pull_cursor(inner, kept_elem_bb, merge_bb)
+      let kept = self.iter_pull_cursor(
+        inner, kept_elem_bb, merge_bb, env, mut_env, loops,
+      )
       match kept {
         Some(value) => {
           self.builder.setInsertPoint(kept_elem_bb)
@@ -14611,7 +14795,9 @@ fn Lowerer::iter_pull_cursor(
       // the first-pull path at lowering time).
       self.builder.setInsertPoint(plain_bb)
       let plain_elem_bb = self.add_block(func, "iter_drop_plain_elem")
-      let plain = self.iter_pull_cursor(inner, plain_elem_bb, merge_bb)
+      let plain = self.iter_pull_cursor(
+        inner, plain_elem_bb, merge_bb, env, mut_env, loops,
+      )
       match plain {
         Some(value) => {
           self.builder.setInsertPoint(plain_elem_bb)
@@ -14640,11 +14826,15 @@ fn Lowerer::iter_pull_cursor(
         self.ptr_ty,
         name=self.fresh_name("iter_zip_pair"),
       )
-      let first = self.iter_pull_cursor(left, left_bb, left_done_bb)
+      let first = self.iter_pull_cursor(
+        left, left_bb, left_done_bb, env, mut_env, loops,
+      )
       match first {
         Some(x) => {
           self.builder.setInsertPoint(left_bb)
-          let second = self.iter_pull_cursor(right, right_bb, right_done_bb)
+          let second = self.iter_pull_cursor(
+            right, right_bb, right_done_bb, env, mut_env, loops,
+          )
           match second {
             Some(y) => {
               self.builder.setInsertPoint(right_bb)
@@ -14723,7 +14913,9 @@ fn Lowerer::iter_pull_cursor(
       let _ = self.builder.createCondBr(in_second, second_bb, first_bb)
       let first_elem_bb = self.add_block(func, "iter_concat_first_elem")
       self.builder.setInsertPoint(first_bb)
-      let pulled = self.iter_pull_cursor(first, first_elem_bb, second_bb)
+      let pulled = self.iter_pull_cursor(
+        first, first_elem_bb, second_bb, env, mut_env, loops,
+      )
       match pulled {
         Some(value) => {
           self.builder.setInsertPoint(first_elem_bb)
@@ -14740,7 +14932,9 @@ fn Lowerer::iter_pull_cursor(
         flag_slot,
       )
       let second_elem_bb = self.add_block(func, "iter_concat_second_elem")
-      let next = self.iter_pull_cursor(second, second_elem_bb, merge_bb)
+      let next = self.iter_pull_cursor(
+        second, second_elem_bb, merge_bb, env, mut_env, loops,
+      )
       match next {
         Some(value) => {
           self.builder.setInsertPoint(second_elem_bb)
@@ -14757,7 +14951,9 @@ fn Lowerer::iter_pull_cursor(
         self.builder.getInsertFunction(),
         "iter_map",
       )
-      let pulled = self.iter_pull_cursor(inner, mapped_bb, merge_bb)
+      let pulled = self.iter_pull_cursor(
+        inner, mapped_bb, merge_bb, env, mut_env, loops,
+      )
       match pulled {
         Some(value) => {
           self.builder.setInsertPoint(mapped_bb)
@@ -14794,7 +14990,9 @@ fn Lowerer::iter_pull_cursor(
       )
       let _ = self.builder.createBr(skip_bb)
       self.builder.setInsertPoint(skip_bb)
-      let pulled = self.iter_pull_cursor(inner, kept_bb, merge_bb)
+      let pulled = self.iter_pull_cursor(
+        inner, kept_bb, merge_bb, env, mut_env, loops,
+      )
       match pulled {
         Some(value) => {
           self.builder.setInsertPoint(kept_bb)
@@ -14822,6 +15020,360 @@ fn Lowerer::iter_pull_cursor(
         None => None
       }
     }
+    IterTakeWhileCursor(inner, inner_ty, closure, _, done_slot) => {
+      // First pull after a failure goes straight to `merge_bb`
+      // (the `done` slot is set). Otherwise pull one element,
+      // test it, and either yield it or mark done and exhaust.
+      let func = self.builder.getInsertFunction()
+      let check_bb = self.add_block(func, "iter_take_while_check")
+      let _ = self.builder.createBr(check_bb)
+      self.builder.setInsertPoint(check_bb)
+      let done = self.builder.createLoad(self.i32_ty, done_slot)
+      let is_done = self.builder.createICmpSGT(
+        done,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+      let pull_bb = self.add_block(func, "iter_take_while_pull")
+      let _ = self.builder.createCondBr(is_done, merge_bb, pull_bb)
+      self.builder.setInsertPoint(pull_bb)
+      let elem_test_bb = self.add_block(func, "iter_take_while_test")
+      let pulled = self.iter_pull_cursor(
+        inner, elem_test_bb, merge_bb, env, mut_env, loops,
+      )
+      match pulled {
+        Some(value) => {
+          self.builder.setInsertPoint(elem_test_bb)
+          let keep = match
+            self.call_closure_value_with(closure, [value], [inner_ty], ResBool) {
+            Some(v) => v
+            None =>
+              raise FrontendError(
+                "internal lowering error: iterator '.take_while()' produced no value",
+              )
+          }
+          let fail_bb = self.add_block(func, "iter_take_while_fail")
+          if !self.block_terminated() {
+            let _ = self.builder.createCondBr(keep, elem_bb, fail_bb)
+          }
+          self.builder.setInsertPoint(fail_bb)
+          // First failing element: consumed by the predicate's
+          // parameter scope, iteration stops permanently.
+          let _ = self.builder.createStore(
+            (self.ctx.getConstInt32(1) : &@IR.Value),
+            done_slot,
+          )
+          if !self.block_terminated() {
+            let _ = self.builder.createBr(merge_bb)
+          }
+          self.builder.setInsertPoint(elem_bb)
+          self.incref(inner_ty, value)
+          Some(value)
+        }
+        None => None
+      }
+    }
+    IterDropWhileCursor(inner, inner_ty, closure, _, done_slot) => {
+      // First pull: skip while the predicate holds, then yield the
+      // first failing element (consumed by the predicate; re-incref
+      // for the caller). Later pulls go straight to `inner`.
+      let func = self.builder.getInsertFunction()
+      let kept_slot = self.builder.createAlloca(
+        self.value_type(inner_ty),
+        name=self.fresh_name("iter_drop_while_kept"),
+      )
+      let check_bb = self.add_block(func, "iter_drop_while_check")
+      let _ = self.builder.createBr(check_bb)
+      self.builder.setInsertPoint(check_bb)
+      let done = self.builder.createLoad(self.i32_ty, done_slot)
+      let is_done = self.builder.createICmpSGT(
+        done,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+      let skip_bb = self.add_block(func, "iter_drop_while_skip")
+      let plain_bb = self.add_block(func, "iter_drop_while_plain")
+      let _ = self.builder.createCondBr(is_done, plain_bb, skip_bb)
+      self.builder.setInsertPoint(skip_bb)
+      let cond_bb = self.add_block(func, "iter_drop_while_cond")
+      let _ = self.builder.createBr(cond_bb)
+      self.builder.setInsertPoint(cond_bb)
+      let test_bb = self.add_block(func, "iter_drop_while_test")
+      let pulled = self.iter_pull_cursor(
+        inner, test_bb, merge_bb, env, mut_env, loops,
+      )
+      match pulled {
+        Some(value) => {
+          self.builder.setInsertPoint(test_bb)
+          let drop_it = match
+            self.call_closure_value_with(closure, [value], [inner_ty], ResBool) {
+            Some(v) => v
+            None =>
+              raise FrontendError(
+                "internal lowering error: iterator '.drop_while()' produced no value",
+              )
+          }
+          let again_bb = self.add_block(func, "iter_drop_while_again")
+          let kept_bb = self.add_block(func, "iter_drop_while_kept")
+          if !self.block_terminated() {
+            let _ = self.builder.createCondBr(drop_it, again_bb, kept_bb)
+          }
+          self.builder.setInsertPoint(again_bb)
+          if !self.block_terminated() {
+            let _ = self.builder.createBr(cond_bb)
+          }
+          self.builder.setInsertPoint(kept_bb)
+          let _ = self.builder.createStore(
+            (self.ctx.getConstInt32(1) : &@IR.Value),
+            done_slot,
+          )
+          self.incref(inner_ty, value)
+          let _ = self.builder.createStore(value, kept_slot)
+          if !self.block_terminated() {
+            let _ = self.builder.createBr(elem_bb)
+          }
+        }
+        None => ()
+      }
+      self.builder.setInsertPoint(plain_bb)
+      let plain_elem_bb = self.add_block(func, "iter_drop_while_plain_elem")
+      let plain = self.iter_pull_cursor(
+        inner, plain_elem_bb, merge_bb, env, mut_env, loops,
+      )
+      match plain {
+        Some(value) => {
+          self.builder.setInsertPoint(plain_elem_bb)
+          let _ = self.builder.createStore(value, kept_slot)
+          if !self.block_terminated() {
+            let _ = self.builder.createBr(elem_bb)
+          }
+        }
+        None => ()
+      }
+      self.builder.setInsertPoint(elem_bb)
+      Some(self.builder.createLoad(self.value_type(inner_ty), kept_slot))
+    }
+    IterFilterMapCursor(inner, inner_ty, out_ty, closure, _) => {
+      // Loop over `inner`: call `f`, yield the `Some` payload,
+      // skip `None` results. The `Some`/`None` test reads the
+      // header tag (0 = `Some`, 1 = `None`, mirroring
+      // `TECharFromInt` materialization); the enum object is
+      // dropped after its payload is extracted.
+      let func = self.builder.getInsertFunction()
+      let skip_bb = self.add_block(func, "iter_filter_map_skip")
+      let _ = self.builder.createBr(skip_bb)
+      self.builder.setInsertPoint(skip_bb)
+      let call_bb = self.add_block(func, "iter_filter_map_call")
+      let pulled = self.iter_pull_cursor(
+        inner, call_bb, merge_bb, env, mut_env, loops,
+      )
+      match pulled {
+        Some(value) => {
+          self.builder.setInsertPoint(call_bb)
+          let option_ty = ResEnum("Option__" + encode_ty_key(res_to_ty(out_ty)))
+          let result = match
+            self.call_closure_value_with(
+              closure,
+              [value],
+              [inner_ty],
+              option_ty,
+            ) {
+            Some(v) => v
+            None =>
+              raise FrontendError(
+                "internal lowering error: iterator '.filter_map()' produced no value",
+              )
+          }
+          let tag = self.meta_tag_value(result)
+          let is_some = self.builder.createICmpEQ(
+            tag,
+            (self.ctx.getConstInt32(0) : &@IR.Value),
+          )
+          let some_bb = self.add_block(func, "iter_filter_map_some")
+          let none_bb = self.add_block(func, "iter_filter_map_none")
+          if !self.block_terminated() {
+            let _ = self.builder.createCondBr(is_some, some_bb, none_bb)
+          }
+          self.builder.setInsertPoint(some_bb)
+          let payload_ty = self.variant_payload_type([res_to_ty(out_ty)])
+          let payload = self.builder.createLoad(
+            self.value_type(out_ty),
+            self.struct_field_ptr(result, payload_ty, 0),
+          )
+          self.drop_value(option_ty, result)
+          if !self.block_terminated() {
+            let _ = self.builder.createBr(elem_bb)
+          }
+          self.builder.setInsertPoint(none_bb)
+          self.drop_value(option_ty, result)
+          if !self.block_terminated() {
+            let _ = self.builder.createBr(skip_bb)
+          }
+          self.builder.setInsertPoint(elem_bb)
+          Some(payload)
+        }
+        None => None
+      }
+    }
+    IterFlatMapCursor(
+      inner,
+      inner_ty,
+      out_ty,
+      fun,
+      _,
+      array_slot,
+      has_inner_slot,
+      idx_slot,
+    ) => {
+      // Yield from the current inner array while it has elements.
+      // When exhausted (or on the first pull), advance the outer
+      // cursor, inline `f` to materialize the next inner chain
+      // into a fresh Array, and start yielding from it. An empty
+      // inner array loops back to advance the outer cursor again.
+      let func = self.builder.getInsertFunction()
+      let value_slot = self.builder.createAlloca(
+        self.value_type(out_ty),
+        name=self.fresh_name("iter_flat_map_value"),
+      )
+      let check_bb = self.add_block(func, "iter_flat_map_check")
+      let _ = self.builder.createBr(check_bb)
+      self.builder.setInsertPoint(check_bb)
+      let has_inner = self.builder.createLoad(self.i32_ty, has_inner_slot)
+      let has_flag = self.builder.createICmpSGT(
+        has_inner,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+      let yield_bb = self.add_block(func, "iter_flat_map_yield")
+      let advance_bb = self.add_block(func, "iter_flat_map_advance")
+      let _ = self.builder.createCondBr(has_flag, yield_bb, advance_bb)
+      // Yield path: idx < length of the current inner array?
+      self.builder.setInsertPoint(yield_bb)
+      let array_ptr = self.builder.createLoad(self.ptr_ty, array_slot)
+      let len_value = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(array_ptr),
+      )
+      let idx_value = self.builder.createLoad(self.i32_ty, idx_slot)
+      let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+        ResInt,
+        idx_value,
+        len_value,
+      )
+      let has_elem = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
+      let elem_bb2 = self.add_block(func, "iter_flat_map_elem")
+      let _ = self.builder.createCondBr(has_elem, elem_bb2, advance_bb)
+      self.builder.setInsertPoint(elem_bb2)
+      let next_idx = self.builder.createAdd(
+        idx_value,
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      )
+      let _ = self.builder.createStore(next_idx, idx_slot)
+      let element = self.builder.createLoad(
+        self.elem_type(out_ty),
+        self.element_ptr(array_ptr, self.elem_type(out_ty), idx_value),
+      )
+      self.incref(out_ty, element)
+      let _ = self.builder.createStore(element, value_slot)
+      if !self.block_terminated() {
+        let _ = self.builder.createBr(elem_bb)
+      }
+      // Advance path: pull the next outer element and materialize
+      // its inner chain. The previous inner array is dropped here
+      // (it is exhausted, so dropping only the array shell is
+      // safe: elements were incref'd out of it on yield).
+      self.builder.setInsertPoint(advance_bb)
+      let outer_elem_bb = self.add_block(func, "iter_flat_map_outer")
+      let outer = self.iter_pull_cursor(
+        inner, outer_elem_bb, merge_bb, env, mut_env, loops,
+      )
+      match outer {
+        Some(outer_value) => {
+          self.builder.setInsertPoint(outer_elem_bb)
+          let materialized = self.materialize_flat_map_inner(
+            fun, outer_value, inner_ty, out_ty, env, mut_env, loops,
+          )
+          let old_array = self.builder.createLoad(self.ptr_ty, array_slot)
+          self.drop_value(ResArray(out_ty), old_array)
+          let _ = self.builder.createStore(materialized, array_slot)
+          let _ = self.builder.createStore(
+            (self.ctx.getConstInt32(1) : &@IR.Value),
+            has_inner_slot,
+          )
+          let _ = self.builder.createStore(
+            (self.ctx.getConstInt32(0) : &@IR.Value),
+            idx_slot,
+          )
+          if !self.block_terminated() {
+            let _ = self.builder.createBr(check_bb)
+          }
+        }
+        None => ()
+      }
+      self.builder.setInsertPoint(elem_bb)
+      Some(self.builder.createLoad(self.value_type(out_ty), value_slot))
+    }
+  }
+}
+
+///|
+/// Inline a `flat_map` closure body for one outer element: bind the
+/// parameter to `outer_value`, lower the body (which must produce an
+/// Iter chain — see the typecheck of `SIterFlatMap`), then drain
+/// that chain into a fresh `Array[out_ty]` and return it. The
+/// outer element's fresh reference is consumed by the parameter
+/// scope (dropped on exit, mirroring `lower_closure`'s parameter
+/// scope). The inner chain is materialized eagerly for this outer
+/// element: the drain yields every inner element before the outer
+/// cursor advances, exactly as core's `flat_map` does, only the
+/// timing of inner-chain evaluation is earlier than core's
+/// pull-on-demand (observable only through side effects in inner
+/// chains, which the subset's pure stage closures do not have).
+fn Lowerer::materialize_flat_map_inner(
+  self : Lowerer,
+  fun : TypedExpr,
+  outer_value : &@IR.Value,
+  inner_ty : ResTy,
+  out_ty : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value raise {
+  let (params, body) = match fun.kind {
+    TEClosure(params, _, body, _) => (params, body)
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.flat_map()' function is not a closure literal",
+      )
+  }
+  if params.length() != 1 {
+    raise FrontendError(
+      "internal lowering error: '.flat_map()' function must take one argument",
+    )
+  }
+  let (param_name, param_ty) = params[0]
+  let body_env = env.copy()
+  body_env.set(param_name, outer_value)
+  let param_scope : Array[OwnedBinding] = []
+  if is_counted_ty(inner_ty) {
+    param_scope.push({ ty: inner_ty, value: Some(outer_value), slot: None, })
+  }
+  let depth_before = self.drop_scopes.length()
+  self.drop_scopes.push(param_scope)
+  // The body is an Iter chain (typecheck guarantees `ResIter`):
+  // drain it through the collect terminal, which builds its own
+  // cursor and returns a fresh Array. The parameter scope is
+  // dropped after the drain, mirroring `lower_closure`.
+  let collected = self.lower_iter_collect(body, body_env, mut_env, loops)
+  if !self.block_terminated() {
+    self.drop_scope(param_scope)
+    if self.drop_scopes.length() > depth_before {
+      let _ = self.pop_scope()
+    }
+  }
+  match collected {
+    Some(array) => array
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.flat_map()' closure body produced no array",
+      )
   }
 }
 
@@ -14858,7 +15410,9 @@ fn Lowerer::lower_iter_collect(
   let merge_bb = self.add_block(func, "iter_collect_merge")
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
-  let pulled = self.iter_pull_cursor(cursor, body_bb, merge_bb)
+  let pulled = self.iter_pull_cursor(
+    cursor, body_bb, merge_bb, env, mut_env, loops,
+  )
   match pulled {
     Some(value) => {
       self.builder.setInsertPoint(body_bb)
@@ -14906,7 +15460,9 @@ fn Lowerer::lower_iter_count(
   let merge_bb = self.add_block(func, "iter_count_merge")
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
-  let pulled = self.iter_pull_cursor(cursor, body_bb, merge_bb)
+  let pulled = self.iter_pull_cursor(
+    cursor, body_bb, merge_bb, env, mut_env, loops,
+  )
   match pulled {
     Some(value) => {
       self.builder.setInsertPoint(body_bb)
@@ -14962,7 +15518,9 @@ fn Lowerer::lower_iter_find_first(
   )
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
-  let pulled = self.iter_pull_cursor(cursor, hit_bb, miss_bb)
+  let pulled = self.iter_pull_cursor(
+    cursor, hit_bb, miss_bb, env, mut_env, loops,
+  )
   match pulled {
     Some(value) => {
       self.builder.setInsertPoint(hit_bb)
@@ -15070,7 +15628,9 @@ fn Lowerer::lower_iter_any_all(
   )
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
-  let pulled = self.iter_pull_cursor(cursor, hit_bb, miss_bb)
+  let pulled = self.iter_pull_cursor(
+    cursor, hit_bb, miss_bb, env, mut_env, loops,
+  )
   match pulled {
     Some(value) => {
       self.builder.setInsertPoint(hit_bb)
@@ -15158,7 +15718,9 @@ fn Lowerer::lower_iter_fold(
   let merge_bb = self.add_block(func, "iter_fold_merge")
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
-  let pulled = self.iter_pull_cursor(cursor, body_bb, merge_bb)
+  let pulled = self.iter_pull_cursor(
+    cursor, body_bb, merge_bb, env, mut_env, loops,
+  )
   match pulled {
     Some(value) => {
       self.builder.setInsertPoint(body_bb)
