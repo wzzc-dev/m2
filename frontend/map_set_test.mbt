@@ -606,3 +606,310 @@ test "HashMap and HashSet: remove_and_get and copy on wrong receivers are reject
     "'.copy()' target: expected an Array, HashMap or HashSet type",
   )
 }
+
+///|
+test "HashSet: union lowers to a fresh set scan" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut a : HashSet[Int] = HashSet([])
+      #|  a.insert(1)
+      #|  a.insert(2)
+      #|  let mut b : HashSet[Int] = HashSet([])
+      #|  b.insert(2)
+      #|  b.insert(3)
+      #|  let u = a.union(b)
+      #|  u.length()
+      #|}
+    ),
+  )
+  assert_has(ir, "set_algebra_cond")
+  assert_has(ir, "mb_drop_hashset")
+}
+
+///|
+test "HashSet: intersection lowers to a filtered self scan" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut a : HashSet[Int] = HashSet([])
+      #|  a.insert(1)
+      #|  a.insert(2)
+      #|  let mut b : HashSet[Int] = HashSet([])
+      #|  b.insert(2)
+      #|  b.insert(3)
+      #|  let i = a.intersection(b)
+      #|  i.length()
+      #|}
+    ),
+  )
+  assert_has(ir, "set_algebra_cond")
+  assert_has(ir, "set_algebra_keep")
+}
+
+///|
+test "HashSet: difference lowers to a filtered self scan" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut a : HashSet[Int] = HashSet([])
+      #|  a.insert(1)
+      #|  a.insert(2)
+      #|  let mut b : HashSet[Int] = HashSet([])
+      #|  b.insert(2)
+      #|  b.insert(3)
+      #|  let d = a.difference(b)
+      #|  d.length()
+      #|}
+    ),
+  )
+  assert_has(ir, "set_algebra_cond")
+  assert_has(ir, "set_algebra_drop")
+}
+
+///|
+test "HashSet: symmetric_difference lowers to two scans" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut a : HashSet[Int] = HashSet([])
+      #|  a.insert(1)
+      #|  a.insert(2)
+      #|  let mut b : HashSet[Int] = HashSet([])
+      #|  b.insert(2)
+      #|  b.insert(3)
+      #|  let s = a.symmetric_difference(b)
+      #|  s.length()
+      #|}
+    ),
+  )
+  assert_has(ir, "set_algebra_cond")
+  assert_has(ir, "set_algebra_other_cond")
+}
+
+///|
+test "HashSet: is_disjoint/is_subset/is_superset lower to a scan" {
+  for
+    src in [
+      (
+        #|fn main() -> Int {
+        #|  let mut a : HashSet[Int] = HashSet([])
+        #|  a.insert(1)
+        #|  let mut b : HashSet[Int] = HashSet([])
+        #|  b.insert(2)
+        #|  if a.is_disjoint(b) { 1 } else { 0 }
+        #|}
+      ),
+      (
+        #|fn main() -> Int {
+        #|  let mut a : HashSet[Int] = HashSet([])
+        #|  a.insert(1)
+        #|  let mut b : HashSet[Int] = HashSet([])
+        #|  b.insert(1)
+        #|  b.insert(2)
+        #|  if a.is_subset(b) { 1 } else { 0 }
+        #|}
+      ),
+      (
+        #|fn main() -> Int {
+        #|  let mut a : HashSet[Int] = HashSet([])
+        #|  a.insert(1)
+        #|  a.insert(2)
+        #|  let mut b : HashSet[Int] = HashSet([])
+        #|  b.insert(1)
+        #|  if a.is_superset(b) { 1 } else { 0 }
+        #|}
+      ),
+    ] {
+    assert_has(ir_of(src), "set_predicate_cond")
+  }
+}
+
+///|
+test "HashSet: set-algebra predicates and operations on mismatched types are rejected" {
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut a : HashSet[Int] = HashSet([])
+      #|  let mut b : HashSet[String] = HashSet([])
+      #|  a.union(b).length()
+      #|}
+    ),
+    "'.union()' argument: expected HashSet[Int], found HashSet[String]",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut a : HashSet[Int] = HashSet([])
+      #|  let mut b : HashMap[Int, Int] = HashMap([])
+      #|  a.union(b).length()
+      #|}
+    ),
+    "'.union()' argument: expected a HashSet type",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut a : HashSet[Int] = HashSet([])
+      #|  let mut b : HashSet[String] = HashSet([])
+      #|  if a.is_subset(b) { 1 } else { 0 }
+      #|}
+    ),
+    "'.is_subset()' argument: expected HashSet[Int], found HashSet[String]",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let xs = [1, 2]
+      #|  let mut b : HashSet[Int] = HashSet([])
+      #|  xs.union(b).length()
+      #|}
+    ),
+    "'.union()' target: expected a HashSet type",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut a : HashSet[Int] = HashSet([])
+      #|  let mut b : HashSet[Int] = HashSet([])
+      #|  let u = a.union(1)
+      #|  u.length()
+      #|}
+    ),
+    "'.union()' argument: expected a HashSet type",
+  )
+}
+
+///|
+test "HashMap: merge lowers to a copy plus upsert scan" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut a : HashMap[Int, Int] = HashMap([])
+      #|  a.set(1, 10)
+      #|  let mut b : HashMap[Int, Int] = HashMap([])
+      #|  b.set(1, 99)
+      #|  b.set(2, 20)
+      #|  let m = a.merge(b)
+      #|  m.length()
+      #|}
+    ),
+  )
+  assert_has(ir, "map_merge_cond")
+  assert_has(ir, "map_merge_hit")
+  assert_has(ir, "map_merge_miss")
+  assert_has(ir, "mb_drop_hashmap")
+}
+
+///|
+test "HashMap: merge on mismatched types is rejected" {
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut a : HashMap[Int, Int] = HashMap([])
+      #|  let mut b : HashMap[String, Int] = HashMap([])
+      #|  a.merge(b).length()
+      #|}
+    ),
+    "'.merge()' argument: expected HashMap[Int, Int], found HashMap[String, Int]",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut a : HashMap[Int, Int] = HashMap([])
+      #|  let mut s : HashSet[Int] = HashSet([])
+      #|  a.merge(s).length()
+      #|}
+    ),
+    "'.merge()' argument: expected a HashMap type",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let xs = [1, 2]
+      #|  let mut b : HashMap[Int, Int] = HashMap([])
+      #|  xs.merge(b).length()
+      #|}
+    ),
+    "'.merge()' target: expected a HashMap type",
+  )
+}
+
+///|
+test "HashMap: retain lowers through the predicate call" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.set(1, 10)
+      #|  m.set(2, 20)
+      #|  m.retain((k : Int, v : Int) => v > 10)
+      #|  m.length()
+      #|}
+    ),
+  )
+  assert_has(ir, "map_retain_cond")
+  assert_has(ir, "__closure_")
+  assert_has(ir, "mb_drop_hashmap")
+}
+
+///|
+test "HashSet: retain lowers through the predicate call" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut s : HashSet[Int] = HashSet([])
+      #|  s.insert(1)
+      #|  s.insert(2)
+      #|  s.retain((x : Int) => x > 1)
+      #|  s.length()
+      #|}
+    ),
+  )
+  assert_has(ir, "set_retain_cond")
+  assert_has(ir, "__closure_")
+  assert_has(ir, "mb_drop_hashset")
+}
+
+///|
+test "HashMap and HashSet: retain on a non-container or with a wrong predicate is rejected" {
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut n = 1
+      #|  n.retain((x : Int) => true)
+      #|  n
+      #|}
+    ),
+    "'.retain()' receiver 'n' must be a HashMap or HashSet in the subset",
+  )
+  expect_failure(
+    (
+      #|fn f(m : HashMap[Int, Int]) -> Int {
+      #|  m.retain((k : Int, v : Int) => true)
+      #|  m.length()
+      #|}
+    ),
+    "'.retain()' receiver 'm' must be a 'let mut' variable in the subset",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.retain((v : Int) => true)
+      #|  m.length()
+      #|}
+    ),
+    "'.retain()' predicate must be a ( Int, Int ) -> Bool function",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut s : HashSet[Int] = HashSet([])
+      #|  s.retain((x : Int) => 1)
+      #|  s.length()
+      #|}
+    ),
+    "'.retain()' predicate must be a ( Int ) -> Bool function",
+  )
+}

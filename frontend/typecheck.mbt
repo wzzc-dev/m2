@@ -357,6 +357,23 @@ priv enum TeKind {
   TEHashSetContains(TypedExpr, TypedExpr)
   /// `s.to_array()` — fresh `Array[T]` in insertion order.
   TEHashSetToArray(TypedExpr)
+  /// `a.union(b)` / `a.intersection(b)` / `a.difference(b)` /
+  /// `a.symmetric_difference(b)` — a fresh `HashSet[T]` (the first
+  /// field is the operation name). Both operands are fresh-owned
+  /// set references, released after the scan.
+  TEHashSetAlgebra(String, TypedExpr, TypedExpr)
+  /// `a.is_disjoint(b)` / `a.is_subset(b)` / `a.is_superset(b)` —
+  /// result Bool (the first field is the predicate name).
+  TEHashSetPredicate(String, TypedExpr, TypedExpr)
+  /// `m.merge(other)` — a fresh map holding all entries of both
+  /// maps, `other` winning on duplicate keys.
+  TEHashMapMerge(TypedExpr, TypedExpr)
+  /// `m.retain(f)` — `let mut` map receiver; `f : (K, V) -> Bool`
+  /// decides keep/remove in place. Result Unit.
+  TEHashMapRetain(String, ResTy, ResTy, TypedExpr)
+  /// `s.retain(f)` — `let mut` set receiver; `f : (T) -> Bool`
+  /// decides keep/remove in place. Result Unit.
+  TEHashSetRetain(String, ResTy, TypedExpr)
   /// `m.clear()` / `s.clear()` — `let mut` container receiver;
   /// drops the current child array(s) and stores fresh empty ones.
   TEContainerClear(String, ResTy)
@@ -2989,6 +3006,20 @@ fn collect_break_types(
       sub(value)
     }
     TEHashSetToArray(target_expr) => sub(target_expr)
+    TEHashSetAlgebra(_, target_expr, other_expr) => {
+      sub(target_expr)
+      sub(other_expr)
+    }
+    TEHashSetPredicate(_, target_expr, other_expr) => {
+      sub(target_expr)
+      sub(other_expr)
+    }
+    TEHashMapMerge(target_expr, other_expr) => {
+      sub(target_expr)
+      sub(other_expr)
+    }
+    TEHashMapRetain(_, _, _, fun) => sub(fun)
+    TEHashSetRetain(_, _, fun) => sub(fun)
     TEContainerClear(_, _) => ()
     TEContainerIsEmpty(target_expr) => sub(target_expr)
     TEHashMapGetOrDefault(target_expr, key, default) => {
@@ -3473,6 +3504,16 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(value, target)
     SHashSetToArray(target_expr) => expr_contains_break_to(target_expr, target)
+    SHashSetAlgebra(_, target_expr, other_expr) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(other_expr, target)
+    SHashSetPredicate(_, target_expr, other_expr) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(other_expr, target)
+    SHashMapMerge(target_expr, other_expr) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(other_expr, target)
+    SContainerRetain(_, fun) => expr_contains_break_to(fun, target)
     SHashMapGetOrDefault(target_expr, key, default) =>
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(key, target) ||
@@ -5312,6 +5353,197 @@ fn check_expr_mut_try(
           )
       }
     }
+    SHashSetAlgebra(op, target, other) => {
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let elem_ty = match target_typed.ty {
+        ResSet(elem) => elem
+        ResNever =>
+          raise FrontendError("'.\{op}()' target: expression never returns")
+        other_ty =>
+          raise FrontendError(
+            "'.\{op}()' target: expected a HashSet type, found \{res_name(other_ty)}",
+          )
+      }
+      let other_typed = check_expr_mut_try(
+        other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match other_typed.ty {
+        ResSet(other_elem) =>
+          if res_eq(other_elem, elem_ty) {
+            mk(TEHashSetAlgebra(op, target_typed, other_typed), target_typed.ty)
+          } else {
+            raise FrontendError(
+              "'.\{op}()' argument: expected HashSet[\{res_name(elem_ty)}], found \{res_name(other_typed.ty)}",
+            )
+          }
+        ResNever =>
+          raise FrontendError("'.\{op}()' argument: expression never returns")
+        other_ty =>
+          raise FrontendError(
+            "'.\{op}()' argument: expected a HashSet type, found \{res_name(other_ty)}",
+          )
+      }
+    }
+    SHashSetPredicate(op, target, other) => {
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let elem_ty = match target_typed.ty {
+        ResSet(elem) => elem
+        ResNever =>
+          raise FrontendError("'.\{op}()' target: expression never returns")
+        other_ty =>
+          raise FrontendError(
+            "'.\{op}()' target: expected a HashSet type, found \{res_name(other_ty)}",
+          )
+      }
+      let other_typed = check_expr_mut_try(
+        other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match other_typed.ty {
+        ResSet(other_elem) =>
+          if res_eq(other_elem, elem_ty) {
+            mk(TEHashSetPredicate(op, target_typed, other_typed), ResBool)
+          } else {
+            raise FrontendError(
+              "'.\{op}()' argument: expected HashSet[\{res_name(elem_ty)}], found \{res_name(other_typed.ty)}",
+            )
+          }
+        ResNever =>
+          raise FrontendError("'.\{op}()' argument: expression never returns")
+        other_ty =>
+          raise FrontendError(
+            "'.\{op}()' argument: expected a HashSet type, found \{res_name(other_ty)}",
+          )
+      }
+    }
+    SHashMapMerge(target, other) => {
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let (key_ty, value_ty) = match target_typed.ty {
+        ResMap(key, value) => (key, value)
+        ResNever =>
+          raise FrontendError("'.merge()' target: expression never returns")
+        other_ty =>
+          raise FrontendError(
+            "'.merge()' target: expected a HashMap type, found \{res_name(other_ty)}",
+          )
+      }
+      let other_typed = check_expr_mut_try(
+        other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match other_typed.ty {
+        ResMap(other_key, other_value) =>
+          if res_eq(other_key, key_ty) && res_eq(other_value, value_ty) {
+            mk(TEHashMapMerge(target_typed, other_typed), target_typed.ty)
+          } else {
+            raise FrontendError(
+              "'.merge()' argument: expected HashMap[\{res_name(key_ty)}, \{res_name(value_ty)}], found \{res_name(other_typed.ty)}",
+            )
+          }
+        ResNever =>
+          raise FrontendError("'.merge()' argument: expression never returns")
+        other_ty =>
+          raise FrontendError(
+            "'.merge()' argument: expected a HashMap type, found \{res_name(other_ty)}",
+          )
+      }
+    }
+    SContainerRetain(name, fun) =>
+      match mut_env.get(name) {
+        Some(TyMap(key, value)) => {
+          let key_res = ty_to_res(key)
+          let value_res = ty_to_res(value)
+          let fun_typed = check_expr_mut_try(
+            fun,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            Some(ResFn([key_res, value_res], ResBool)),
+            in_try,
+          )
+          match fun_typed.ty {
+            ResFn(params, ret) =>
+              if params.length() == 2 &&
+                res_eq(params[0], key_res) &&
+                res_eq(params[1], value_res) &&
+                res_eq(ret, ResBool) {
+                mk(
+                  TEHashMapRetain(name, key_res, value_res, fun_typed),
+                  ResUnit,
+                )
+              } else {
+                raise FrontendError(
+                  "'.retain()' predicate must be a ( \{res_name(key_res)}, \{res_name(value_res)} ) -> Bool function, found \{res_name(fun_typed.ty)}",
+                )
+              }
+            other =>
+              raise FrontendError(
+                "'.retain()' predicate must be a function value, found \{res_name(other)}",
+              )
+          }
+        }
+        Some(TySet(elem)) => {
+          let elem_res = ty_to_res(elem)
+          let fun_typed = check_expr_mut_try(
+            fun,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            Some(ResFn([elem_res], ResBool)),
+            in_try,
+          )
+          match fun_typed.ty {
+            ResFn(params, ret) =>
+              if params.length() == 1 &&
+                res_eq(params[0], elem_res) &&
+                res_eq(ret, ResBool) {
+                mk(TEHashSetRetain(name, elem_res, fun_typed), ResUnit)
+              } else {
+                raise FrontendError(
+                  "'.retain()' predicate must be a ( \{res_name(elem_res)} ) -> Bool function, found \{res_name(fun_typed.ty)}",
+                )
+              }
+            other =>
+              raise FrontendError(
+                "'.retain()' predicate must be a function value, found \{res_name(other)}",
+              )
+          }
+        }
+        Some(ty) =>
+          raise FrontendError(
+            "'.retain()' receiver '\{name}' must be a HashMap or HashSet in the subset, found \{ty_name(ty)}",
+          )
+        None =>
+          raise FrontendError(
+            "'.retain()' receiver '\{name}' must be a 'let mut' variable in the subset",
+          )
+      }
     SIndexGet(array, index) => {
       let array_typed = check_expr_mut_try(
         array, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -9678,6 +9910,22 @@ fn collect_free_vars(
       collect_free_vars(value, bound, out)
     }
     SHashSetToArray(target) => collect_free_vars(target, bound, out)
+    SHashSetAlgebra(_, target, other) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(other, bound, out)
+    }
+    SHashSetPredicate(_, target, other) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(other, bound, out)
+    }
+    SHashMapMerge(target, other) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(other, bound, out)
+    }
+    SContainerRetain(name, fun) => {
+      record(name)
+      collect_free_vars(fun, bound, out)
+    }
     SClear(name) => record(name)
     SHashMapGetOrDefault(target, key, default) => {
       collect_free_vars(target, bound, out)
@@ -11406,6 +11654,20 @@ fn collect_container_types(
           walk(value)
         }
         TEHashSetToArray(target) => walk(target)
+        TEHashSetAlgebra(_, target, other) => {
+          walk(target)
+          walk(other)
+        }
+        TEHashSetPredicate(_, target, other) => {
+          walk(target)
+          walk(other)
+        }
+        TEHashMapMerge(target, other) => {
+          walk(target)
+          walk(other)
+        }
+        TEHashMapRetain(_, _, _, fun) => walk(fun)
+        TEHashSetRetain(_, _, fun) => walk(fun)
         TEContainerClear(_, _) => ()
         TEContainerIsEmpty(target) => walk(target)
         TEHashMapGetOrDefault(target, key, default) => {
@@ -11981,6 +12243,20 @@ fn collect_tuple_types(
           walk(value)
         }
         TEHashSetToArray(target) => walk(target)
+        TEHashSetAlgebra(_, target, other) => {
+          walk(target)
+          walk(other)
+        }
+        TEHashSetPredicate(_, target, other) => {
+          walk(target)
+          walk(other)
+        }
+        TEHashMapMerge(target, other) => {
+          walk(target)
+          walk(other)
+        }
+        TEHashMapRetain(_, _, _, fun) => walk(fun)
+        TEHashSetRetain(_, _, fun) => walk(fun)
         TEContainerClear(_, _) => ()
         TEContainerIsEmpty(target) => walk(target)
         TEHashMapGetOrDefault(target, key, default) => {

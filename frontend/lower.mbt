@@ -5324,6 +5324,18 @@ fn Lowerer::lower_expr(
       self.lower_hashset_contains(target, value, env, mut_env, loops)
     TEHashSetToArray(target) =>
       self.lower_hashset_to_array(target, env, mut_env, loops)
+    TEHashSetAlgebra(op, target, other) =>
+      self.lower_hashset_algebra(op, target, other, env, mut_env, loops)
+    TEHashSetPredicate(op, target, other) =>
+      self.lower_hashset_predicate(op, target, other, env, mut_env, loops)
+    TEHashMapMerge(target, other) =>
+      self.lower_hashmap_merge(target, other, env, mut_env, loops)
+    TEHashMapRetain(name, key_ty, value_ty, fun) =>
+      self.lower_hashmap_retain(
+        name, key_ty, value_ty, fun, env, mut_env, loops,
+      )
+    TEHashSetRetain(name, elem_ty, fun) =>
+      self.lower_hashset_retain(name, elem_ty, fun, env, mut_env, loops)
     TEContainerClear(name, res) =>
       self.lower_container_clear(name, res, env, mut_env, loops)
     TEContainerIsEmpty(target) =>
@@ -8416,6 +8428,9 @@ fn Lowerer::lower_hashset_new(
 /// `needle` is borrowed: a `String` needle is incref'd before each
 /// `mb_string_range_equal` call and the runtime's ownership
 /// transfer releases it, so the caller keeps its own reference.
+/// String candidates of a different length are a miss, not a
+/// `range_equal` range error: the compare runs only on a length
+/// match (see the `ResString` branch below).
 fn Lowerer::container_find(
   self : Lowerer,
   array : &@IR.Value,
@@ -8459,29 +8474,52 @@ fn Lowerer::container_find(
     self.elem_type(elem_ty),
     self.element_ptr(array, self.elem_type(elem_ty), index_value),
   )
-  let is_match = match elem_ty {
+  match elem_ty {
     ResInt | ResUInt => {
       let (lhs, rhs) = self.comparison_operands(elem_ty, element, needle)
-      self.builder.createICmpEQ(lhs, rhs)
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(
+          self.builder.createICmpEQ(lhs, rhs),
+          hit_bb,
+          step_bb,
+        )
+      }
     }
     ResString => {
+      let elem_len = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(element),
+      )
+      let needle_len = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(needle),
+      )
+      // `mb_string_range_equal` aborts when the compared range
+      // exceeds either string, so a length mismatch is a miss
+      // decided before the compare (no range error). The compare
+      // itself runs in a dedicated block, branched to only on a
+      // length match.
+      let len_ok = self.builder.createICmpEQ(elem_len, needle_len)
+      let cmp_bb = self.add_block(func, "find_cmp")
+      let _ = self.builder.createCondBr(len_ok, cmp_bb, step_bb)
+      self.builder.setInsertPoint(cmp_bb)
       self.incref(ResString, element)
       self.incref(ResString, needle)
-      self.call_runtime("mb_string_range_equal", [
+      let same = self.call_runtime("mb_string_range_equal", [
         element,
         (self.ctx.getConstInt32(0) : &@IR.Value),
         needle,
         (self.ctx.getConstInt32(0) : &@IR.Value),
-        self.builder.createLoad(self.i32_ty, self.header_meta_ptr(needle)),
+        needle_len,
       ])
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(same, hit_bb, step_bb)
+      }
     }
     _ =>
       raise FrontendError(
         "internal lowering error: container element type \{res_name(elem_ty)}",
       )
-  }
-  if self.builder.getInsertBlock().getTerminator() is None {
-    let _ = self.builder.createCondBr(is_match, hit_bb, step_bb)
   }
   self.builder.setInsertPoint(hit_bb)
   let hit_index = self.builder.createLoad(self.i32_ty, index_ptr)
@@ -8746,6 +8784,7 @@ fn Lowerer::lower_hashmap_remove(
   let func = self.builder.getInsertFunction()
   let remove_bb = self.add_block(func, "map_remove_do")
   let done_bb = self.add_block(func, "map_remove_done")
+  let rebuild_bb = self.add_block(func, "map_remove_rebuild")
   let merge_bb = self.add_block(func, "map_remove_merge")
   let _ = self.builder.createCondBr(
     self.container_index_is_found(hit),
@@ -8763,8 +8802,25 @@ fn Lowerer::lower_hashmap_remove(
     self.i32_ty,
     self.header_meta_ptr(keys),
   )
-  let mut new_keys = self.empty_container_array(key_ty)
-  let mut new_values = self.empty_container_array(value_ty)
+  // Accumulate the rebuilt arrays in alloca slots: `container_push`
+  // returns a fresh array each time, and the loop's back-edge must
+  // see the *current* accumulator, not the initial empty array.
+  let new_keys_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("map_remove_new_keys"),
+  )
+  let _ = self.builder.createStore(
+    self.empty_container_array(key_ty),
+    new_keys_slot,
+  )
+  let new_values_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("map_remove_new_values"),
+  )
+  let _ = self.builder.createStore(
+    self.empty_container_array(value_ty),
+    new_values_slot,
+  )
   let index_ptr = self.builder.createAlloca(
     self.i32_ty,
     name=self.fresh_name("map_remove_idx"),
@@ -8788,7 +8844,7 @@ fn Lowerer::lower_hashmap_remove(
   let _ = self.builder.createCondBr(
     self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
     body_bb,
-    merge_bb,
+    rebuild_bb,
   )
   self.builder.setInsertPoint(body_bb)
   let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
@@ -8808,8 +8864,16 @@ fn Lowerer::lower_hashmap_remove(
     self.element_ptr(values, self.elem_type(value_ty), index_value),
   )
   self.incref(value_ty, value_elem)
-  new_keys = self.container_push(key_ty, new_keys, key_elem)
-  new_values = self.container_push(value_ty, new_values, value_elem)
+  let current_keys = self.builder.createLoad(self.ptr_ty, new_keys_slot)
+  let _ = self.builder.createStore(
+    self.container_push(key_ty, current_keys, key_elem),
+    new_keys_slot,
+  )
+  let current_values = self.builder.createLoad(self.ptr_ty, new_values_slot)
+  let _ = self.builder.createStore(
+    self.container_push(value_ty, current_values, value_elem),
+    new_values_slot,
+  )
   let keep_end = self.builder.getInsertBlock()
   if keep_end.getTerminator() is None {
     let _ = self.builder.createBr(step_bb)
@@ -8824,11 +8888,22 @@ fn Lowerer::lower_hashmap_remove(
   if step_end.getTerminator() is None {
     let _ = self.builder.createBr(cond_bb)
   }
-  self.builder.setInsertPoint(merge_bb)
-  let _ = self.builder.createStore(new_keys, self.map_field_ptr(map_ptr, 0))
-  let _ = self.builder.createStore(new_values, self.map_field_ptr(map_ptr, 1))
+  self.builder.setInsertPoint(rebuild_bb)
+  let _ = self.builder.createStore(
+    self.builder.createLoad(self.ptr_ty, new_keys_slot),
+    self.map_field_ptr(map_ptr, 0),
+  )
+  let _ = self.builder.createStore(
+    self.builder.createLoad(self.ptr_ty, new_values_slot),
+    self.map_field_ptr(map_ptr, 1),
+  )
   self.drop_value(ResArray(key_ty), keys)
   self.drop_value(ResArray(value_ty), values)
+  let rebuild_end = self.builder.getInsertBlock()
+  if rebuild_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
   self.drop_value(key_ty, key_value)
   None
 }
@@ -8957,6 +9032,7 @@ fn Lowerer::lower_hashset_remove(
   let func = self.builder.getInsertFunction()
   let remove_bb = self.add_block(func, "set_remove_do")
   let done_bb = self.add_block(func, "set_remove_done")
+  let rebuild_bb = self.add_block(func, "set_remove_rebuild")
   let merge_bb = self.add_block(func, "set_remove_merge")
   let _ = self.builder.createCondBr(
     self.container_index_is_found(hit),
@@ -8974,7 +9050,16 @@ fn Lowerer::lower_hashset_remove(
     self.i32_ty,
     self.header_meta_ptr(elems),
   )
-  let mut new_elems = self.empty_container_array(elem_ty)
+  // Alloca accumulator: the loop's back-edge must see the current
+  // array, not the initial empty one (see `lower_hashmap_remove`).
+  let new_elems_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("set_remove_new_elems"),
+  )
+  let _ = self.builder.createStore(
+    self.empty_container_array(elem_ty),
+    new_elems_slot,
+  )
   let index_ptr = self.builder.createAlloca(
     self.i32_ty,
     name=self.fresh_name("set_remove_idx"),
@@ -8998,7 +9083,7 @@ fn Lowerer::lower_hashset_remove(
   let _ = self.builder.createCondBr(
     self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
     body_bb,
-    merge_bb,
+    rebuild_bb,
   )
   self.builder.setInsertPoint(body_bb)
   let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
@@ -9013,7 +9098,14 @@ fn Lowerer::lower_hashset_remove(
     self.element_ptr(elems, self.elem_type(elem_ty), index_value),
   )
   self.incref(elem_ty, elem)
-  new_elems = self.container_push(elem_ty, new_elems, elem)
+  let _ = self.builder.createStore(
+    self.container_push(
+      elem_ty,
+      self.builder.createLoad(self.ptr_ty, new_elems_slot),
+      elem,
+    ),
+    new_elems_slot,
+  )
   let keep_end = self.builder.getInsertBlock()
   if keep_end.getTerminator() is None {
     let _ = self.builder.createBr(step_bb)
@@ -9028,9 +9120,17 @@ fn Lowerer::lower_hashset_remove(
   if step_end.getTerminator() is None {
     let _ = self.builder.createBr(cond_bb)
   }
-  self.builder.setInsertPoint(merge_bb)
-  let _ = self.builder.createStore(new_elems, self.set_field_ptr(set_ptr, 0))
+  self.builder.setInsertPoint(rebuild_bb)
+  let _ = self.builder.createStore(
+    self.builder.createLoad(self.ptr_ty, new_elems_slot),
+    self.set_field_ptr(set_ptr, 0),
+  )
   self.drop_value(ResArray(elem_ty), elems)
+  let rebuild_end = self.builder.getInsertBlock()
+  if rebuild_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
   self.drop_value(elem_ty, value)
   None
 }
@@ -9155,6 +9255,967 @@ fn Lowerer::lower_hashset_to_array(
   self.builder.setInsertPoint(merge_bb)
   self.drop_value(target.ty, set_ptr)
   Some(result_ptr)
+}
+
+///|
+/// Allocate a fresh, empty `HashSet[elem_ty]` heap object wrapping
+/// `elems` (the caller owns the array reference).
+fn Lowerer::make_hashset(
+  self : Lowerer,
+  elem_ty : ResTy,
+  elems : &@IR.Value,
+) -> &@IR.Value raise {
+  let payload_ty = self.set_payload_type()
+  let ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+    (self.ctx.getConstInt32(self.layout_id_of(set_key(elem_ty))) : &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((payload_ty : &@IR.Type)),
+    ),
+  ])
+  let _ = self.builder.createStore(elems, self.set_field_ptr(ptr, 0))
+  ptr
+}
+
+///|
+/// Allocate a fresh, empty `HashMap[key_ty, value_ty]` heap object
+/// wrapping the parallel arrays `keys` / `values` (the caller owns
+/// both array references).
+fn Lowerer::make_hashmap(
+  self : Lowerer,
+  key_ty : ResTy,
+  value_ty : ResTy,
+  keys : &@IR.Value,
+  values : &@IR.Value,
+) -> &@IR.Value raise {
+  let payload_ty = self.map_payload_type()
+  let ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+    (
+      self.ctx.getConstInt32(self.layout_id_of(map_key(key_ty, value_ty))) :
+      &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((payload_ty : &@IR.Type)),
+    ),
+  ])
+  let _ = self.builder.createStore(keys, self.map_field_ptr(ptr, 0))
+  let _ = self.builder.createStore(values, self.map_field_ptr(ptr, 1))
+  ptr
+}
+
+///|
+/// Whether `needle` (borrowed, type `elem_ty`) occurs in the
+/// container child array `array`: a `container_find` scan tested
+/// for a hit. The caller keeps its own reference; the scan borrows
+/// the needle for `mb_string_range_equal`.
+fn Lowerer::array_contains(
+  self : Lowerer,
+  array : &@IR.Value,
+  elem_ty : ResTy,
+  needle : &@IR.Value,
+) -> &@IR.Value raise {
+  let hit = self.container_find(array, elem_ty, needle)
+  self.container_index_is_found(hit)
+}
+
+///|
+/// Lower the set-algebra operation `op` on two `HashSet[T]`
+/// expressions, returning a fresh set (core semantics: `union`,
+/// `intersection`, `difference` and `symmetric_difference` all
+/// return new sets). `self`'s elements keep their order; union
+/// appends `other`'s fresh elements, difference keeps `self`
+/// elements absent from `other`, intersection keeps `self`
+/// elements present in `other`, and symmetric_difference adds
+/// `other`'s elements absent from `self` after the difference.
+/// Each result element is incref'd into the fresh array. Both
+/// operands' fresh owned references are released at the end.
+fn Lowerer::lower_hashset_algebra(
+  self : Lowerer,
+  op : String,
+  target : TypedExpr,
+  other : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResSet(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.{op}()' target is not a HashSet",
+      )
+  }
+  let set_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.{op}()' target",
+  )
+  let other_ptr = self.lower_as_value(
+    other, env, mut_env, loops, "'.{op}()' argument",
+  )
+  let elems = self.builder.createLoad(
+    self.ptr_ty,
+    self.set_field_ptr(set_ptr, 0),
+  )
+  let other_elems = self.builder.createLoad(
+    self.ptr_ty,
+    self.set_field_ptr(other_ptr, 0),
+  )
+  let result_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("set_algebra_result"),
+  )
+  let _ = self.builder.createStore(
+    self.empty_container_array(elem_ty),
+    result_slot,
+  )
+  let func = self.builder.getInsertFunction()
+  // Scan `elems` (keeping an element when `keep_self` accepts it),
+  // then, for `union` and `symmetric_difference`, scan `other_elems`
+  // keeping elements absent from `self`. A dedicated branch per
+  // operation keeps each keep-test's shape explicit.
+  let self_len = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(elems),
+  )
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("set_algebra_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "set_algebra_cond")
+  let body_bb = self.add_block(func, "set_algebra_body")
+  let keep_bb = self.add_block(func, "set_algebra_keep")
+  let drop_bb = self.add_block(func, "set_algebra_drop")
+  let step_bb = self.add_block(func, "set_algebra_step")
+  let other_setup_bb = self.add_block(func, "set_algebra_other_setup")
+  let other_cond_bb = self.add_block(func, "set_algebra_other_cond")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, self_len)
+  let _ = self.builder.createCondBr(
+    self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
+    body_bb,
+    other_setup_bb,
+  )
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let element = self.builder.createLoad(
+    self.elem_type(elem_ty),
+    self.element_ptr(elems, self.elem_type(elem_ty), index_value),
+  )
+  match op {
+    "union" => {
+      self.incref(elem_ty, element)
+      let _ = self.builder.createStore(
+        self.container_push(
+          elem_ty,
+          self.builder.createLoad(self.ptr_ty, result_slot),
+          element,
+        ),
+        result_slot,
+      )
+      let body_end = self.builder.getInsertBlock()
+      if body_end.getTerminator() is None {
+        let _ = self.builder.createBr(step_bb)
+      }
+    }
+    "difference" | "intersection" | "symmetric_difference" => {
+      let present = self.array_contains(other_elems, elem_ty, element)
+      let keep_when = match op {
+        "difference" | "symmetric_difference" => self.builder.createNot(present)
+        _ => present
+      }
+      let _ = self.builder.createCondBr(keep_when, keep_bb, drop_bb)
+      self.builder.setInsertPoint(keep_bb)
+      self.incref(elem_ty, element)
+      let _ = self.builder.createStore(
+        self.container_push(
+          elem_ty,
+          self.builder.createLoad(self.ptr_ty, result_slot),
+          element,
+        ),
+        result_slot,
+      )
+      let keep_end = self.builder.getInsertBlock()
+      if keep_end.getTerminator() is None {
+        let _ = self.builder.createBr(step_bb)
+      }
+      self.builder.setInsertPoint(drop_bb)
+      let drop_end = self.builder.getInsertBlock()
+      if drop_end.getTerminator() is None {
+        let _ = self.builder.createBr(step_bb)
+      }
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: unknown set-algebra operation '\{op}'",
+      )
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(next_value, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    index_ptr,
+  )
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  // Second scan (union / symmetric_difference only): append
+  // `other`'s elements absent from `self`, in `other`'s order.
+  // The counter's alloca and zero-store live in `other_setup_bb`,
+  // entered exactly once from the first scan's exit: placing them
+  // in the loop header would re-zero the counter on every
+  // back-edge and spin forever.
+  self.builder.setInsertPoint(other_setup_bb)
+  match op {
+    "union" | "symmetric_difference" => {
+      let other_len = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(other_elems),
+      )
+      let other_index_ptr = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("set_algebra_other_idx"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        other_index_ptr,
+      )
+      let other_body_bb = self.add_block(func, "set_algebra_other_body")
+      let other_keep_bb = self.add_block(func, "set_algebra_other_keep")
+      let other_drop_bb = self.add_block(func, "set_algebra_other_drop")
+      let other_step_bb = self.add_block(func, "set_algebra_other_step")
+      let merge_bb = self.add_block(func, "set_algebra_merge")
+      let _ = self.builder.createBr(other_cond_bb)
+      self.builder.setInsertPoint(other_cond_bb)
+      let other_current = self.builder.createLoad(self.i32_ty, other_index_ptr)
+      let (other_cmp_lhs, other_cmp_rhs) = self.comparison_operands(
+        ResInt,
+        other_current,
+        other_len,
+      )
+      let _ = self.builder.createCondBr(
+        self.builder.createICmpSLT(other_cmp_lhs, other_cmp_rhs),
+        other_body_bb,
+        merge_bb,
+      )
+      self.builder.setInsertPoint(other_body_bb)
+      let other_index_value = self.builder.createLoad(
+        self.i32_ty,
+        other_index_ptr,
+      )
+      let other_element = self.builder.createLoad(
+        self.elem_type(elem_ty),
+        self.element_ptr(
+          other_elems,
+          self.elem_type(elem_ty),
+          other_index_value,
+        ),
+      )
+      let _ = self.builder.createCondBr(
+        self.builder.createNot(
+          self.array_contains(elems, elem_ty, other_element),
+        ),
+        other_keep_bb,
+        other_drop_bb,
+      )
+      self.builder.setInsertPoint(other_keep_bb)
+      self.incref(elem_ty, other_element)
+      let _ = self.builder.createStore(
+        self.container_push(
+          elem_ty,
+          self.builder.createLoad(self.ptr_ty, result_slot),
+          other_element,
+        ),
+        result_slot,
+      )
+      let other_keep_end = self.builder.getInsertBlock()
+      if other_keep_end.getTerminator() is None {
+        let _ = self.builder.createBr(other_step_bb)
+      }
+      self.builder.setInsertPoint(other_drop_bb)
+      let other_drop_end = self.builder.getInsertBlock()
+      if other_drop_end.getTerminator() is None {
+        let _ = self.builder.createBr(other_step_bb)
+      }
+      self.builder.setInsertPoint(other_step_bb)
+      let other_next = self.builder.createLoad(self.i32_ty, other_index_ptr)
+      let _ = self.builder.createStore(
+        self.builder.createAdd(
+          other_next,
+          (self.ctx.getConstInt32(1) : &@IR.Value),
+        ),
+        other_index_ptr,
+      )
+      let other_step_end = self.builder.getInsertBlock()
+      if other_step_end.getTerminator() is None {
+        let _ = self.builder.createBr(other_cond_bb)
+      }
+      self.builder.setInsertPoint(merge_bb)
+    }
+    _ => ()
+  }
+  self.drop_value(target.ty, set_ptr)
+  self.drop_value(other.ty, other_ptr)
+  Some(
+    self.make_hashset(
+      elem_ty,
+      self.builder.createLoad(self.ptr_ty, result_slot),
+    ),
+  )
+}
+
+///|
+/// Lower `a.is_disjoint(b)` / `a.is_subset(b)` / `a.is_superset(b)`
+/// (core predicates, result Bool). `is_subset` scans `self` for an
+/// element absent from `other` (with the cheap length guard);
+/// `is_superset` is the mirror; `is_disjoint` scans `self` for any
+/// element present in `other`. Both operands' fresh owned
+/// references are released at the end.
+fn Lowerer::lower_hashset_predicate(
+  self : Lowerer,
+  op : String,
+  target : TypedExpr,
+  other : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResSet(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.{op}()' target is not a HashSet",
+      )
+  }
+  let set_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.{op}()' target",
+  )
+  let other_ptr = self.lower_as_value(
+    other, env, mut_env, loops, "'.{op}()' argument",
+  )
+  let elems = self.builder.createLoad(
+    self.ptr_ty,
+    self.set_field_ptr(set_ptr, 0),
+  )
+  let other_elems = self.builder.createLoad(
+    self.ptr_ty,
+    self.set_field_ptr(other_ptr, 0),
+  )
+  // `is_subset` scans `self` for an element absent from `other`;
+  // `is_superset` is the mirror — it scans `other` for an element
+  // absent from `self`. `is_disjoint` scans `self` for any element
+  // present in `other`. The length guard rejects the impossible
+  // cases up front; the scan then decides.
+  let self_len = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(elems),
+  )
+  let other_len = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(other_elems),
+  )
+  let (scan_array, probe_array, scan_len) = match op {
+    "is_subset" | "is_disjoint" => (elems, other_elems, self_len)
+    "is_superset" => (other_elems, elems, other_len)
+    _ =>
+      raise FrontendError(
+        "internal lowering error: unknown set predicate '\{op}'",
+      )
+  }
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("set_predicate_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let found_slot = self.builder.createAlloca(
+    self.i1_ty,
+    name=self.fresh_name("set_predicate_found"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstBool(false) : &@IR.Value),
+    found_slot,
+  )
+  let cond_bb = self.add_block(func, "set_predicate_cond")
+  let body_bb = self.add_block(func, "set_predicate_body")
+  let step_bb = self.add_block(func, "set_predicate_step")
+  let merge_bb = self.add_block(func, "set_predicate_merge")
+  let guard_fail_bb = self.add_block(func, "set_predicate_guard_fail")
+  // Length guard: a set longer than the probe set cannot be its
+  // subset (nor a superset of it, with the operands swapped). A
+  // guard failure is a definite `false`, so it routes through
+  // `guard_fail_bb`, which records a violation in `found_slot`
+  // before joining `merge_bb` (the scan-exit path leaves `found`
+  // as the scan's own verdict).
+  match op {
+    "is_subset" | "is_superset" => {
+      let (guard_lhs, guard_rhs) = self.comparison_operands(
+        ResInt,
+        match op {
+          "is_subset" => self_len
+          _ => other_len
+        },
+        match op {
+          "is_subset" => other_len
+          _ => self_len
+        },
+      )
+      let _ = self.builder.createCondBr(
+        self.builder.createICmpSLE(guard_lhs, guard_rhs),
+        cond_bb,
+        guard_fail_bb,
+      )
+      self.builder.setInsertPoint(guard_fail_bb)
+      let _ = self.builder.createStore(
+        (self.ctx.getConstBool(true) : &@IR.Value),
+        found_slot,
+      )
+      let fail_end = self.builder.getInsertBlock()
+      if fail_end.getTerminator() is None {
+        let _ = self.builder.createBr(merge_bb)
+      }
+    }
+    "is_disjoint" => {
+      let _ = self.builder.createBr(cond_bb)
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: unknown set predicate '\{op}'",
+      )
+  }
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, scan_len)
+  let _ = self.builder.createCondBr(
+    self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
+    body_bb,
+    merge_bb,
+  )
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let element = self.builder.createLoad(
+    self.elem_type(elem_ty),
+    self.element_ptr(scan_array, self.elem_type(elem_ty), index_value),
+  )
+  // Accumulate with OR: any violating element anywhere settles the
+  // predicate, not just the last one scanned. `found` records a
+  // *violation* for `is_subset`/`is_superset` (an element missing
+  // from the probe) and a *hit* for `is_disjoint` (an element
+  // present in the probe); the merge inverts it either way.
+  let present = self.array_contains(probe_array, elem_ty, element)
+  let _ = self.builder.createStore(
+    self.builder.createOr(
+      self.builder.createLoad(self.i1_ty, found_slot),
+      match op {
+        "is_disjoint" => present
+        _ => self.builder.createNot(present)
+      },
+    ),
+    found_slot,
+  )
+  let body_end = self.builder.getInsertBlock()
+  if body_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(next_value, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    index_ptr,
+  )
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let found = self.builder.createLoad(self.i1_ty, found_slot)
+  self.drop_value(target.ty, set_ptr)
+  self.drop_value(other.ty, other_ptr)
+  Some(self.builder.createNot(found))
+}
+
+///|
+/// Lower `m.merge(other)` (core `HashMap::merge`): a fresh map
+/// holding all entries of both maps, `other` winning on duplicate
+/// keys. `self`'s entries are copied first (incref'd), then each
+/// `other` entry is upserted into the fresh parallel arrays —
+/// replacing the value in place on a hit, appending on a miss.
+/// Both operands' fresh owned references are released at the end.
+fn Lowerer::lower_hashmap_merge(
+  self : Lowerer,
+  target : TypedExpr,
+  other : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let (key_ty, value_ty) = match target.ty {
+    ResMap(key, value) => (key, value)
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.merge()' target is not a HashMap",
+      )
+  }
+  let map_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.merge()' target",
+  )
+  let other_ptr = self.lower_as_value(
+    other, env, mut_env, loops, "'.merge()' argument",
+  )
+  let keys = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 0),
+  )
+  let values = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 1),
+  )
+  let other_keys = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(other_ptr, 0),
+  )
+  let other_values = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(other_ptr, 1),
+  )
+  // Copy `self`'s parallel arrays into fresh accumulators.
+  let keys_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("map_merge_keys"),
+  )
+  let _ = self.builder.createStore(
+    self.container_copy_array(keys, key_ty),
+    keys_slot,
+  )
+  let values_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("map_merge_values"),
+  )
+  let _ = self.builder.createStore(
+    self.container_copy_array(values, value_ty),
+    values_slot,
+  )
+  // Upsert every `other` entry into the accumulators.
+  let other_len = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(other_keys),
+  )
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("map_merge_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "map_merge_cond")
+  let body_bb = self.add_block(func, "map_merge_body")
+  let hit_bb = self.add_block(func, "map_merge_hit")
+  let miss_bb = self.add_block(func, "map_merge_miss")
+  let step_bb = self.add_block(func, "map_merge_step")
+  let merge_bb = self.add_block(func, "map_merge_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, other_len)
+  let _ = self.builder.createCondBr(
+    self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
+    body_bb,
+    merge_bb,
+  )
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let key_elem = self.builder.createLoad(
+    self.elem_type(key_ty),
+    self.element_ptr(other_keys, self.elem_type(key_ty), index_value),
+  )
+  let value_elem = self.builder.createLoad(
+    self.elem_type(value_ty),
+    self.element_ptr(other_values, self.elem_type(value_ty), index_value),
+  )
+  let hit = self.container_find(
+    self.builder.createLoad(self.ptr_ty, keys_slot),
+    key_ty,
+    key_elem,
+  )
+  let _ = self.builder.createCondBr(
+    self.container_index_is_found(hit),
+    hit_bb,
+    miss_bb,
+  )
+  self.builder.setInsertPoint(hit_bb)
+  // Load the replaced value *before* storing the new one, so the
+  // drop releases the old reference rather than the new one.
+  let old_value : &@IR.Value? = if is_ref_elem(value_ty) {
+    Some(
+      self.builder.createLoad(
+        self.elem_type(value_ty),
+        self.element_ptr(
+          self.builder.createLoad(self.ptr_ty, values_slot),
+          self.elem_type(value_ty),
+          hit,
+        ),
+      ),
+    )
+  } else {
+    None
+  }
+  self.incref(value_ty, value_elem)
+  let current_values = self.builder.createLoad(self.ptr_ty, values_slot)
+  let _ = self.builder.createStore(
+    value_elem,
+    self.element_ptr(current_values, self.elem_type(value_ty), hit),
+  )
+  match old_value {
+    Some(old) => self.drop_value(value_ty, old)
+    None => ()
+  }
+  let hit_end = self.builder.getInsertBlock()
+  if hit_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(miss_bb)
+  self.incref(key_ty, key_elem)
+  self.incref(value_ty, value_elem)
+  let _ = self.builder.createStore(
+    self.container_push(
+      key_ty,
+      self.builder.createLoad(self.ptr_ty, keys_slot),
+      key_elem,
+    ),
+    keys_slot,
+  )
+  let _ = self.builder.createStore(
+    self.container_push(
+      value_ty,
+      self.builder.createLoad(self.ptr_ty, values_slot),
+      value_elem,
+    ),
+    values_slot,
+  )
+  let miss_end = self.builder.getInsertBlock()
+  if miss_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(next_value, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    index_ptr,
+  )
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(target.ty, map_ptr)
+  self.drop_value(other.ty, other_ptr)
+  Some(
+    self.make_hashmap(
+      key_ty,
+      value_ty,
+      self.builder.createLoad(self.ptr_ty, keys_slot),
+      self.builder.createLoad(self.ptr_ty, values_slot),
+    ),
+  )
+}
+
+///|
+/// Lower `m.retain(f)` for a `let mut` map `m` (core
+/// `HashMap::retain`): rebuild both parallel arrays keeping only
+/// entries for which `f(key, value)` returns `true`. The predicate
+/// is called once per entry with incref'd (owned) copies, which it
+/// drops through its parameter scope. The fresh arrays are stored
+/// back and the old ones dropped, so removed values are released.
+/// The closure's fresh reference is released once at the end.
+fn Lowerer::lower_hashmap_retain(
+  self : Lowerer,
+  name : String,
+  key_ty : ResTy,
+  value_ty : ResTy,
+  fun_expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let slot = match mut_env.get(name) {
+    Some(slot) => slot
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.retain()' on unbound mutable '\{name}'",
+      )
+  }
+  let map_ptr = self.builder.createLoad(self.ptr_ty, slot)
+  let keys = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 0),
+  )
+  let values = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(map_ptr, 1),
+  )
+  let closure_ptr = self.lower_as_value(
+    fun_expr, env, mut_env, loops, "'.retain()' predicate",
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(keys),
+  )
+  let keys_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("map_retain_keys"),
+  )
+  let _ = self.builder.createStore(
+    self.empty_container_array(key_ty),
+    keys_slot,
+  )
+  let values_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("map_retain_values"),
+  )
+  let _ = self.builder.createStore(
+    self.empty_container_array(value_ty),
+    values_slot,
+  )
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("map_retain_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "map_retain_cond")
+  let body_bb = self.add_block(func, "map_retain_body")
+  let keep_bb = self.add_block(func, "map_retain_keep")
+  let step_bb = self.add_block(func, "map_retain_step")
+  let merge_bb = self.add_block(func, "map_retain_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    current,
+    length_value,
+  )
+  let _ = self.builder.createCondBr(
+    self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
+    body_bb,
+    merge_bb,
+  )
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let key_elem = self.builder.createLoad(
+    self.elem_type(key_ty),
+    self.element_ptr(keys, self.elem_type(key_ty), index_value),
+  )
+  self.incref(key_ty, key_elem)
+  let value_elem = self.builder.createLoad(
+    self.elem_type(value_ty),
+    self.element_ptr(values, self.elem_type(value_ty), index_value),
+  )
+  self.incref(value_ty, value_elem)
+  let keep = match
+    self.call_closure_value_with(
+      closure_ptr,
+      [key_elem, value_elem],
+      [key_ty, value_ty],
+      ResBool,
+    ) {
+    Some(value) => value
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.retain()' predicate produced no value",
+      )
+  }
+  // The predicate consumed (and dropped) both parameter copies, so
+  // kept entries need fresh references for the rebuilt arrays.
+  let _ = self.builder.createCondBr(keep, keep_bb, step_bb)
+  self.builder.setInsertPoint(keep_bb)
+  self.incref(key_ty, key_elem)
+  self.incref(value_ty, value_elem)
+  let _ = self.builder.createStore(
+    self.container_push(
+      key_ty,
+      self.builder.createLoad(self.ptr_ty, keys_slot),
+      key_elem,
+    ),
+    keys_slot,
+  )
+  let _ = self.builder.createStore(
+    self.container_push(
+      value_ty,
+      self.builder.createLoad(self.ptr_ty, values_slot),
+      value_elem,
+    ),
+    values_slot,
+  )
+  let keep_end = self.builder.getInsertBlock()
+  if keep_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(next_value, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    index_ptr,
+  )
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let _ = self.builder.createStore(
+    self.builder.createLoad(self.ptr_ty, keys_slot),
+    self.map_field_ptr(map_ptr, 0),
+  )
+  let _ = self.builder.createStore(
+    self.builder.createLoad(self.ptr_ty, values_slot),
+    self.map_field_ptr(map_ptr, 1),
+  )
+  self.drop_value(ResArray(key_ty), keys)
+  self.drop_value(ResArray(value_ty), values)
+  self.drop_value(fun_expr.ty, closure_ptr)
+  None
+}
+
+///|
+/// Lower `s.retain(f)` for a `let mut` set `s` (core
+/// `HashSet::retain`): rebuild the element array keeping only
+/// elements for which `f(elem)` returns `true`. The predicate is
+/// called once per element with an incref'd (owned) copy, which it
+/// drops through its parameter scope. The fresh array is stored
+/// back and the old one dropped, so removed elements are released.
+/// The closure's fresh reference is released once at the end.
+fn Lowerer::lower_hashset_retain(
+  self : Lowerer,
+  name : String,
+  elem_ty : ResTy,
+  fun_expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let slot = match mut_env.get(name) {
+    Some(slot) => slot
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.retain()' on unbound mutable '\{name}'",
+      )
+  }
+  let set_ptr = self.builder.createLoad(self.ptr_ty, slot)
+  let elems = self.builder.createLoad(
+    self.ptr_ty,
+    self.set_field_ptr(set_ptr, 0),
+  )
+  let closure_ptr = self.lower_as_value(
+    fun_expr, env, mut_env, loops, "'.retain()' predicate",
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(elems),
+  )
+  let new_elems_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("set_retain_elems"),
+  )
+  let _ = self.builder.createStore(
+    self.empty_container_array(elem_ty),
+    new_elems_slot,
+  )
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("set_retain_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "set_retain_cond")
+  let body_bb = self.add_block(func, "set_retain_body")
+  let keep_bb = self.add_block(func, "set_retain_keep")
+  let step_bb = self.add_block(func, "set_retain_step")
+  let merge_bb = self.add_block(func, "set_retain_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+    ResInt,
+    current,
+    length_value,
+  )
+  let _ = self.builder.createCondBr(
+    self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
+    body_bb,
+    merge_bb,
+  )
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let element = self.builder.createLoad(
+    self.elem_type(elem_ty),
+    self.element_ptr(elems, self.elem_type(elem_ty), index_value),
+  )
+  self.incref(elem_ty, element)
+  let keep = match
+    self.call_closure_value_with(closure_ptr, [element], [elem_ty], ResBool) {
+    Some(value) => value
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.retain()' predicate produced no value",
+      )
+  }
+  // The predicate consumed (and dropped) its parameter copy, so a
+  // kept element needs a fresh reference for the rebuilt array.
+  let _ = self.builder.createCondBr(keep, keep_bb, step_bb)
+  self.builder.setInsertPoint(keep_bb)
+  self.incref(elem_ty, element)
+  let _ = self.builder.createStore(
+    self.container_push(
+      elem_ty,
+      self.builder.createLoad(self.ptr_ty, new_elems_slot),
+      element,
+    ),
+    new_elems_slot,
+  )
+  let keep_end = self.builder.getInsertBlock()
+  if keep_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(next_value, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    index_ptr,
+  )
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let _ = self.builder.createStore(
+    self.builder.createLoad(self.ptr_ty, new_elems_slot),
+    self.set_field_ptr(set_ptr, 0),
+  )
+  self.drop_value(ResArray(elem_ty), elems)
+  self.drop_value(fun_expr.ty, closure_ptr)
+  None
 }
 
 ///|
@@ -14849,8 +15910,22 @@ fn Lowerer::lower_hashmap_update(
     self.i32_ty,
     self.header_meta_ptr(keys),
   )
-  let mut new_keys = self.empty_container_array(key_ty)
-  let mut new_values = self.empty_container_array(value_ty)
+  let new_keys_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("map_update_new_keys"),
+  )
+  let _ = self.builder.createStore(
+    self.empty_container_array(key_ty),
+    new_keys_slot,
+  )
+  let new_values_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("map_update_new_values"),
+  )
+  let _ = self.builder.createStore(
+    self.empty_container_array(value_ty),
+    new_values_slot,
+  )
   let index_ptr = self.builder.createAlloca(
     self.i32_ty,
     name=self.fresh_name("map_update_idx"),
@@ -14895,8 +15970,22 @@ fn Lowerer::lower_hashmap_update(
     self.element_ptr(values, self.elem_type(value_ty), index_value),
   )
   self.incref(value_ty, value_elem)
-  new_keys = self.container_push(key_ty, new_keys, key_elem)
-  new_values = self.container_push(value_ty, new_values, value_elem)
+  let _ = self.builder.createStore(
+    self.container_push(
+      key_ty,
+      self.builder.createLoad(self.ptr_ty, new_keys_slot),
+      key_elem,
+    ),
+    new_keys_slot,
+  )
+  let _ = self.builder.createStore(
+    self.container_push(
+      value_ty,
+      self.builder.createLoad(self.ptr_ty, new_values_slot),
+      value_elem,
+    ),
+    new_values_slot,
+  )
   let keep_end = self.builder.getInsertBlock()
   if keep_end.getTerminator() is None {
     let _ = self.builder.createBr(step_bb)
@@ -14912,8 +16001,14 @@ fn Lowerer::lower_hashmap_update(
     let _ = self.builder.createBr(cond_bb)
   }
   self.builder.setInsertPoint(remove_merge_bb)
-  let _ = self.builder.createStore(new_keys, self.map_field_ptr(map_ptr, 0))
-  let _ = self.builder.createStore(new_values, self.map_field_ptr(map_ptr, 1))
+  let _ = self.builder.createStore(
+    self.builder.createLoad(self.ptr_ty, new_keys_slot),
+    self.map_field_ptr(map_ptr, 0),
+  )
+  let _ = self.builder.createStore(
+    self.builder.createLoad(self.ptr_ty, new_values_slot),
+    self.map_field_ptr(map_ptr, 1),
+  )
   self.drop_value(ResArray(key_ty), keys)
   self.drop_value(ResArray(value_ty), values)
   self.drop_value(key_ty, key_value)
@@ -15043,8 +16138,22 @@ fn Lowerer::lower_hashmap_remove_and_get(
     self.i32_ty,
     self.header_meta_ptr(keys),
   )
-  let mut new_keys = self.empty_container_array(key_ty)
-  let mut new_values = self.empty_container_array(value_ty)
+  let new_keys_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("map_remove_and_get_new_keys"),
+  )
+  let _ = self.builder.createStore(
+    self.empty_container_array(key_ty),
+    new_keys_slot,
+  )
+  let new_values_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("map_remove_and_get_new_values"),
+  )
+  let _ = self.builder.createStore(
+    self.empty_container_array(value_ty),
+    new_values_slot,
+  )
   let index_ptr = self.builder.createAlloca(
     self.i32_ty,
     name=self.fresh_name("map_remove_and_get_idx"),
@@ -15092,8 +16201,22 @@ fn Lowerer::lower_hashmap_remove_and_get(
     self.element_ptr(values, self.elem_type(value_ty), index_value),
   )
   self.incref(value_ty, value_elem)
-  new_keys = self.container_push(key_ty, new_keys, key_elem)
-  new_values = self.container_push(value_ty, new_values, value_elem)
+  let _ = self.builder.createStore(
+    self.container_push(
+      key_ty,
+      self.builder.createLoad(self.ptr_ty, new_keys_slot),
+      key_elem,
+    ),
+    new_keys_slot,
+  )
+  let _ = self.builder.createStore(
+    self.container_push(
+      value_ty,
+      self.builder.createLoad(self.ptr_ty, new_values_slot),
+      value_elem,
+    ),
+    new_values_slot,
+  )
   let keep_end = self.builder.getInsertBlock()
   if keep_end.getTerminator() is None {
     let _ = self.builder.createBr(step_bb)
@@ -15110,8 +16233,14 @@ fn Lowerer::lower_hashmap_remove_and_get(
   }
   // Hit only: install the rebuilt arrays and release the old ones.
   self.builder.setInsertPoint(rebuild_bb)
-  let _ = self.builder.createStore(new_keys, self.map_field_ptr(map_ptr, 0))
-  let _ = self.builder.createStore(new_values, self.map_field_ptr(map_ptr, 1))
+  let _ = self.builder.createStore(
+    self.builder.createLoad(self.ptr_ty, new_keys_slot),
+    self.map_field_ptr(map_ptr, 0),
+  )
+  let _ = self.builder.createStore(
+    self.builder.createLoad(self.ptr_ty, new_values_slot),
+    self.map_field_ptr(map_ptr, 1),
+  )
   self.drop_value(ResArray(key_ty), keys)
   self.drop_value(ResArray(value_ty), values)
   self.drop_value(key_ty, key_value)

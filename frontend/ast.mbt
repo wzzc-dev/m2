@@ -503,6 +503,22 @@ priv enum SubExpr {
   SHashSetContains(SubExpr, SubExpr)
   /// `s.to_array()` (core `HashSet::to_array`; insertion order).
   SHashSetToArray(SubExpr)
+  /// `a.union(b)` / `a.intersection(b)` / `a.difference(b)` /
+  /// `a.symmetric_difference(b)` (core `HashSet` set algebra; the
+  /// argument is a `HashSet[T]` expression, the result a fresh
+  /// `HashSet[T]`). The first field is the operation name.
+  SHashSetAlgebra(String, SubExpr, SubExpr)
+  /// `a.is_disjoint(b)` / `a.is_subset(b)` / `a.is_superset(b)`
+  /// (core `HashSet` predicates; result `Bool`). The first field is
+  /// the predicate name.
+  SHashSetPredicate(String, SubExpr, SubExpr)
+  /// `m.merge(other)` (core `HashMap::merge`): a fresh map holding
+  /// all entries of both maps, `other` winning on duplicate keys.
+  SHashMapMerge(SubExpr, SubExpr)
+  /// `c.retain(f)` (core `HashMap::retain` / `HashSet::retain`;
+  /// receiver must be `let mut`; the binding type decides at
+  /// typecheck. `true` keeps, `false` removes in place).
+  SContainerRetain(String, SubExpr)
   /// `m.clear()` / `s.clear()` (core `HashMap::clear` /
   /// `HashSet::clear`; receiver must be `let mut`; typecheck
   /// dispatches on the binding type).
@@ -3822,6 +3838,85 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   _ =>
                     raise error_at(
                       loc, "'.remove_and_get()' receiver must be a 'let mut' variable in the subset",
+                    )
+                }
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "union" ||
+            method_name.name == "intersection" ||
+            method_name.name == "difference" ||
+            method_name.name == "symmetric_difference" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.{method_name.name}()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                SHashSetAlgebra(
+                  method_name.name,
+                  extract_expr(self),
+                  extract_expr(only.value),
+                )
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "is_disjoint" ||
+            method_name.name == "is_subset" ||
+            method_name.name == "is_superset" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.{method_name.name}()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                SHashSetPredicate(
+                  method_name.name,
+                  extract_expr(self),
+                  extract_expr(only.value),
+                )
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "merge" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.merge()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                SHashMapMerge(extract_expr(self), extract_expr(only.value))
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "retain" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.retain()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                match extract_expr(self) {
+                  SVar(name) => SContainerRetain(name, extract_expr(only.value))
+                  _ =>
+                    raise error_at(
+                      loc, "'.retain()' receiver must be a 'let mut' variable in the subset",
                     )
                 }
               _ =>

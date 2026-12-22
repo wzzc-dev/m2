@@ -3217,6 +3217,349 @@ pub fn acceptance_source() -> String {
     #|  total[0] + total[1]
     #|}
     #|
+    #|fn hashset_union_length() -> Int {
+    #|  let mut a : HashSet[Int] = HashSet([])
+    #|  a.insert(1)
+    #|  a.insert(2)
+    #|  a.insert(3)
+    #|  let mut b : HashSet[Int] = HashSet([])
+    #|  b.insert(3)
+    #|  b.insert(4)
+    #|  a.union(b).length()
+    #|}
+    #|
+    #|fn hashset_union_contains() -> Int {
+    #|  let mut a : HashSet[Int] = HashSet([])
+    #|  a.insert(1)
+    #|  a.insert(2)
+    #|  let mut b : HashSet[Int] = HashSet([])
+    #|  b.insert(2)
+    #|  b.insert(3)
+    #|  let u = a.union(b)
+    #|  if u.contains(1) && u.contains(2) && u.contains(3) && !u.contains(4) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashset_union_keeps_operands() -> Int {
+    #|  let mut a : HashSet[Int] = HashSet([])
+    #|  a.insert(1)
+    #|  let mut b : HashSet[Int] = HashSet([])
+    #|  b.insert(2)
+    #|  let u = a.union(b)
+    #|  if a.length() == 1 && b.length() == 1 && u.length() == 2 { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashset_intersection_length() -> Int {
+    #|  let mut a : HashSet[Int] = HashSet([])
+    #|  a.insert(1)
+    #|  a.insert(2)
+    #|  a.insert(3)
+    #|  let mut b : HashSet[Int] = HashSet([])
+    #|  b.insert(2)
+    #|  b.insert(4)
+    #|  a.intersection(b).length()
+    #|}
+    #|
+    #|fn hashset_intersection_contains() -> Int {
+    #|  let mut a : HashSet[Int] = HashSet([])
+    #|  a.insert(1)
+    #|  a.insert(2)
+    #|  a.insert(3)
+    #|  let mut b : HashSet[Int] = HashSet([])
+    #|  b.insert(2)
+    #|  b.insert(4)
+    #|  let i = a.intersection(b)
+    #|  if i.contains(2) && !i.contains(1) && !i.contains(4) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashset_difference_length() -> Int {
+    #|  let mut a : HashSet[Int] = HashSet([])
+    #|  a.insert(1)
+    #|  a.insert(2)
+    #|  a.insert(3)
+    #|  let mut b : HashSet[Int] = HashSet([])
+    #|  b.insert(2)
+    #|  b.insert(4)
+    #|  a.difference(b).length()
+    #|}
+    #|
+    #|fn hashset_difference_contains() -> Int {
+    #|  let mut a : HashSet[Int] = HashSet([])
+    #|  a.insert(1)
+    #|  a.insert(2)
+    #|  a.insert(3)
+    #|  let mut b : HashSet[Int] = HashSet([])
+    #|  b.insert(2)
+    #|  b.insert(4)
+    #|  let d = a.difference(b)
+    #|  if d.contains(1) && d.contains(3) && !d.contains(2) && !d.contains(4) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashset_symmetric_difference_length() -> Int {
+    #|  let mut a : HashSet[Int] = HashSet([])
+    #|  a.insert(1)
+    #|  a.insert(2)
+    #|  a.insert(3)
+    #|  let mut b : HashSet[Int] = HashSet([])
+    #|  b.insert(2)
+    #|  b.insert(4)
+    #|  a.symmetric_difference(b).length()
+    #|}
+    #|
+    #|fn hashset_symmetric_difference_contains() -> Int {
+    #|  let mut a : HashSet[Int] = HashSet([])
+    #|  a.insert(1)
+    #|  a.insert(2)
+    #|  a.insert(3)
+    #|  let mut b : HashSet[Int] = HashSet([])
+    #|  b.insert(2)
+    #|  b.insert(4)
+    #|  let s = a.symmetric_difference(b)
+    #|  if s.contains(1) && s.contains(3) && s.contains(4) && !s.contains(2) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashset_is_disjoint_true() -> Int {
+    #|  let mut a : HashSet[Int] = HashSet([])
+    #|  a.insert(1)
+    #|  a.insert(2)
+    #|  let mut b : HashSet[Int] = HashSet([])
+    #|  b.insert(3)
+    #|  b.insert(4)
+    #|  if a.is_disjoint(b) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashset_is_disjoint_false() -> Int {
+    #|  let mut a : HashSet[Int] = HashSet([])
+    #|  a.insert(1)
+    #|  a.insert(2)
+    #|  let mut b : HashSet[Int] = HashSet([])
+    #|  b.insert(2)
+    #|  b.insert(4)
+    #|  if a.is_disjoint(b) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashset_is_subset_true() -> Int {
+    #|  let mut a : HashSet[Int] = HashSet([])
+    #|  a.insert(1)
+    #|  a.insert(2)
+    #|  let mut b : HashSet[Int] = HashSet([])
+    #|  b.insert(1)
+    #|  b.insert(2)
+    #|  b.insert(3)
+    #|  if a.is_subset(b) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashset_is_subset_false() -> Int {
+    #|  let mut a : HashSet[Int] = HashSet([])
+    #|  a.insert(1)
+    #|  a.insert(5)
+    #|  let mut b : HashSet[Int] = HashSet([])
+    #|  b.insert(1)
+    #|  b.insert(2)
+    #|  b.insert(3)
+    #|  if a.is_subset(b) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashset_is_superset_true() -> Int {
+    #|  let mut a : HashSet[Int] = HashSet([])
+    #|  a.insert(1)
+    #|  a.insert(2)
+    #|  a.insert(3)
+    #|  let mut b : HashSet[Int] = HashSet([])
+    #|  b.insert(1)
+    #|  b.insert(2)
+    #|  if a.is_superset(b) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashset_is_superset_false() -> Int {
+    #|  let mut a : HashSet[Int] = HashSet([])
+    #|  a.insert(1)
+    #|  let mut b : HashSet[Int] = HashSet([])
+    #|  b.insert(1)
+    #|  b.insert(2)
+    #|  b.insert(3)
+    #|  if a.is_superset(b) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashset_union_string() -> Int {
+    #|  let mut a : HashSet[String] = HashSet([])
+    #|  a.insert("a")
+    #|  a.insert("b")
+    #|  let mut b : HashSet[String] = HashSet([])
+    #|  b.insert("b")
+    #|  b.insert("c")
+    #|  let u = a.union(b)
+    #|  if u.length() == 3 && u.contains("a") && u.contains("b") && u.contains("c") { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashset_difference_string() -> Int {
+    #|  let mut a : HashSet[String] = HashSet([])
+    #|  a.insert("a")
+    #|  a.insert("b")
+    #|  let mut b : HashSet[String] = HashSet([])
+    #|  b.insert("b")
+    #|  let d = a.difference(b)
+    #|  if d.length() == 1 && d.contains("a") && !d.contains("b") { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashmap_merge_length() -> Int {
+    #|  let mut a : HashMap[Int, Int] = HashMap([])
+    #|  a.set(1, 10)
+    #|  a.set(2, 20)
+    #|  let mut b : HashMap[Int, Int] = HashMap([])
+    #|  b.set(2, 99)
+    #|  b.set(3, 30)
+    #|  a.merge(b).length()
+    #|}
+    #|
+    #|fn hashmap_merge_conflict() -> Int {
+    #|  let mut a : HashMap[Int, Int] = HashMap([])
+    #|  a.set(1, 10)
+    #|  a.set(2, 20)
+    #|  let mut b : HashMap[Int, Int] = HashMap([])
+    #|  b.set(2, 99)
+    #|  b.set(3, 30)
+    #|  let m = a.merge(b)
+    #|  let v2 = match m.get(2) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|  let v1 = match m.get(1) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|  let v3 = match m.get(3) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|  v2 * 100 + v1 * 10 + v3
+    #|}
+    #|
+    #|fn hashmap_merge_keeps_operands() -> Int {
+    #|  let mut a : HashMap[Int, Int] = HashMap([])
+    #|  a.set(1, 10)
+    #|  let mut b : HashMap[Int, Int] = HashMap([])
+    #|  b.set(2, 20)
+    #|  let m = a.merge(b)
+    #|  if a.length() == 1 && b.length() == 1 && m.length() == 2 { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashmap_merge_string() -> Int {
+    #|  let mut a : HashMap[String, Int] = HashMap([])
+    #|  a.set("a", 1)
+    #|  let mut b : HashMap[String, Int] = HashMap([])
+    #|  b.set("a", 2)
+    #|  b.set("b", 3)
+    #|  let m = a.merge(b)
+    #|  match m.get("a") {
+    #|    Some(v) => v * 10 + m.length()
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn hashmap_retain_value() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.set(2, 20)
+    #|  m.set(3, 30)
+    #|  m.retain((k : Int, v : Int) => v > 10)
+    #|  m.length()
+    #|}
+    #|
+    #|fn hashmap_retain_get() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.set(2, 20)
+    #|  m.set(3, 30)
+    #|  m.retain((k : Int, v : Int) => v > 10)
+    #|  let a = match m.get(1) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|  let b = match m.get(2) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|  let c = match m.get(3) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|  a * 100 + b * 10 + c
+    #|}
+    #|
+    #|fn hashmap_retain_key() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.set(2, 20)
+    #|  m.set(3, 30)
+    #|  m.retain((k : Int, v : Int) => k % 2 == 1)
+    #|  m.length()
+    #|}
+    #|
+    #|fn hashmap_retain_string() -> Int {
+    #|  let mut m : HashMap[String, Int] = HashMap([])
+    #|  m.set("a", 1)
+    #|  m.set("b", 2)
+    #|  m.set("c", 3)
+    #|  m.retain((k : String, v : Int) => v > 1)
+    #|  match m.get("b") {
+    #|    Some(v) => v * 10 + m.length()
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn hashset_retain_length() -> Int {
+    #|  let mut s : HashSet[Int] = HashSet([])
+    #|  s.insert(1)
+    #|  s.insert(2)
+    #|  s.insert(3)
+    #|  s.retain((x : Int) => x % 2 == 1)
+    #|  s.length()
+    #|}
+    #|
+    #|fn hashset_retain_contains() -> Int {
+    #|  let mut s : HashSet[Int] = HashSet([])
+    #|  s.insert(1)
+    #|  s.insert(2)
+    #|  s.insert(3)
+    #|  s.retain((x : Int) => x % 2 == 1)
+    #|  if s.contains(1) && s.contains(3) && !s.contains(2) { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashset_retain_string() -> Int {
+    #|  let mut s : HashSet[String] = HashSet([])
+    #|  s.insert("a")
+    #|  s.insert("bb")
+    #|  s.insert("ccc")
+    #|  s.retain((x : String) => x.length() > 1)
+    #|  s.length()
+    #|}
+    #|
+    #|fn hashmap_remove_two_survivors() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.set(2, 20)
+    #|  m.set(3, 30)
+    #|  m.remove(1)
+    #|  let a = match m.get(2) {
+    #|    Some(v) => v / 10
+    #|    None => -1
+    #|  }
+    #|  let b = match m.get(3) {
+    #|    Some(v) => v / 10
+    #|    None => -1
+    #|  }
+    #|  m.length() * 100 + a * 10 + b
+    #|}
+    #|
+    #|fn hashset_remove_two_survivors() -> Int {
+    #|  let mut s : HashSet[Int] = HashSet([])
+    #|  s.insert(1)
+    #|  s.insert(2)
+    #|  s.insert(3)
+    #|  s.remove(1)
+    #|  if s.length() == 2 && s.contains(2) && s.contains(3) && !s.contains(1) { 1 } else { 0 }
+    #|}
+    #|
     #|fn iter_map_collect() -> Int {
     #|  let xs = [1, 2, 3, 4]
     #|  let doubled = xs.iter().map((x : Int) => x * 2).collect()
