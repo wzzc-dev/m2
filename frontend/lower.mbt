@@ -5798,8 +5798,14 @@ fn Lowerer::lower_expr(
       self.lower_array_view_get_view(
         target, start_opt, end_opt, env, mut_env, loops,
       )
+    TEArrayGetView(target, start_opt, end_opt) =>
+      self.lower_array_get_view(target, start_opt, end_opt, env, mut_env, loops)
     TEClampedView(target, start_opt, end_opt) =>
       self.lower_clamped_view(target, start_opt, end_opt, env, mut_env, loops)
+    TEArrayClampedView(target, start_opt, end_opt) =>
+      self.lower_array_clamped_view(
+        target, start_opt, end_opt, env, mut_env, loops,
+      )
     TEStartOffset(target) =>
       self.lower_start_offset(target, env, mut_env, loops)
     TEToOwned(target) =>
@@ -12152,6 +12158,183 @@ fn Lowerer::lower_array_view_get_view(
   let _ = result.addIncoming(some_result, some_end)
   let _ = result.addIncoming(none_result, none_end)
   Some((result : &@IR.Value))
+}
+
+///|
+/// Lower `xs.get_view(start?, end?)` (core `Array::get_view`):
+/// `Some(sub-view)` when `0 <= start <= end <= length`, else `None`
+/// — never traps. The `Some` arm transfers the array's fresh owned
+/// reference into the view via the shared `construct_view` helper;
+/// the `None` arm drops the array and builds `None`. `start`
+/// defaults to 0, `end` to the array length (header meta). Mirrors
+/// `lower_array_view_get_view`'s sequential short-circuit checks:
+/// no `createAnd` chain (constant out-of-range folds into an illegal
+/// aarch64 `and w0, w0, #0`).
+fn Lowerer::lower_array_get_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start_opt : TypedExpr?,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResArray(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.get_view()' target is not an Array",
+      )
+  }
+  let array_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.get_view()' target",
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(array_ptr),
+  )
+  let start_value = match start_opt {
+    Some(start_expr) =>
+      self.lower_as_value(
+        start_expr, env, mut_env, loops, "'.get_view()' start",
+      )
+    None => (self.ctx.getConstInt32(0) : &@IR.Value)
+  }
+  let end_value = match end_opt {
+    Some(end_expr) =>
+      self.lower_as_value(end_expr, env, mut_env, loops, "'.get_view()' end")
+    None => length_value
+  }
+  // Sequential range checks landing in the shared `none` block.
+  let func = self.builder.getInsertFunction()
+  let some_bb = self.add_block(func, "array_get_view_some")
+  let none_bb = self.add_block(func, "array_get_view_none")
+  let merge_bb = self.add_block(func, "array_get_view_merge")
+  let check_start_bb = self.add_block(func, "array_get_view_check_start")
+  let check_end_bb = self.add_block(func, "array_get_view_check_end")
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSGE(
+        start_value,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ),
+      check_start_bb,
+      none_bb,
+    )
+  }
+  self.builder.setInsertPoint(check_start_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSLE(start_value, end_value),
+      check_end_bb,
+      none_bb,
+    )
+  }
+  self.builder.setInsertPoint(check_end_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSLE(end_value, length_value),
+      some_bb,
+      none_bb,
+    )
+  }
+  self.builder.setInsertPoint(some_bb)
+  let view_length = self.builder.createSub(end_value, start_value)
+  let sub_view = self.construct_view(
+    "ArrayView", array_ptr, start_value, view_length,
+  )
+  let some_result = self.make_option_value(
+    ResArrayView(elem_ty),
+    Some(sub_view),
+  )
+  let some_end = self.builder.getInsertBlock()
+  if some_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(none_bb)
+  self.drop_value(target.ty, array_ptr)
+  let none_result = self.make_option_value(ResArrayView(elem_ty), None)
+  let none_end = self.builder.getInsertBlock()
+  if none_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createPHI(
+    self.ptr_ty,
+    name=self.fresh_name("array_get_view_result"),
+  )
+  let _ = result.addIncoming(some_result, some_end)
+  let _ = result.addIncoming(none_result, none_end)
+  Some((result : &@IR.Value))
+}
+
+///|
+/// Lower `xs.clamped_view(start?, end?)` (core `Array::clamped_view`):
+/// `start` and `end` are each clamped into `[0, length]` (end
+/// defaults to the length), then `hi = max(hi, lo)` so an inverted
+/// range yields an empty view at `lo`. Never traps. The sub-view is
+/// built with `construct_view`, transferring the array's fresh owned
+/// reference; mirrors `lower_clamped_view`'s branch+PHI clamping.
+fn Lowerer::lower_array_clamped_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start_opt : TypedExpr?,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let array_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.clamped_view()' target",
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(array_ptr),
+  )
+  let start_value = match start_opt {
+    Some(start_expr) =>
+      self.lower_as_value(
+        start_expr, env, mut_env, loops, "'.clamped_view()' start",
+      )
+    None => (self.ctx.getConstInt32(0) : &@IR.Value)
+  }
+  let end_value = match end_opt {
+    Some(end_expr) =>
+      self.lower_as_value(
+        end_expr, env, mut_env, loops, "'.clamped_view()' end",
+      )
+    None => length_value
+  }
+  let lo = self.clamp_to_range(start_value, length_value, "array_clamped_lo")
+  let hi_raw = self.clamp_to_range(end_value, length_value, "array_clamped_hi")
+  // hi = max(hi, lo): inverted ranges collapse to an empty view at lo.
+  let func = self.builder.getInsertFunction()
+  let hi_bb = self.add_block(func, "array_clamped_hi_ok")
+  let lo_bb = self.add_block(func, "array_clamped_hi_empty")
+  let merge_bb = self.add_block(func, "array_clamped_hi_merge")
+  let hi_ok = self.builder.createICmpSGT(hi_raw, lo)
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(hi_ok, hi_bb, lo_bb)
+  }
+  self.builder.setInsertPoint(hi_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(lo_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let hi = self.builder.createPHI(
+    self.i32_ty,
+    name=self.fresh_name("array_clamped_hi"),
+  )
+  let _ = hi.addIncoming(hi_raw, hi_bb)
+  let _ = hi.addIncoming(lo, lo_bb)
+  let view_length = self.builder.createSub(hi, lo)
+  Some(self.construct_view("ArrayView", array_ptr, lo, view_length))
 }
 
 ///|

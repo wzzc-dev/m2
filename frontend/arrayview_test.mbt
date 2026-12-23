@@ -294,6 +294,64 @@ test "array view get_view is option-returning and never traps" {
 }
 
 ///|
+test "array get_view is option-returning and never traps" {
+  let source =
+    #|fn array_get_view_ok(xs : Array[Int]) -> Int {
+    #|  match xs.get_view(start=1, end=3) {
+    #|    Some(sv) => sv[1]
+    #|    None => -1
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  // Array source: the fresh owned reference transfers into the
+  // view (the `Some` arm does not incref `buf` again).
+  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "@mb_layout_Option__ArrayView__Int")
+  assert_has(ir, "array_get_view_some")
+  assert_has(ir, "array_get_view_none")
+  assert_not_has(ir, "view_trap")
+  // Defaults: `get_view()` and `get_view(start=1)`.
+  let defaults =
+    #|fn array_get_view_defaults() -> Int {
+    #|  let a = match [1, 2, 3].get_view() {
+    #|    Some(sv) => sv.length()
+    #|    None => -1
+    #|  }
+    #|  let b = match [1, 2, 3].get_view(start=1) {
+    #|    Some(sv) => sv.length()
+    #|    None => -1
+    #|  }
+    #|  a * 10 + b
+    #|}
+  let dir = ir_of(defaults)
+  assert_has(dir, "@mb_layout_Option__ArrayView__Int")
+  assert_has(dir, "array_get_view_some")
+}
+
+///|
+test "array clamped_view never traps and clamps both bounds" {
+  let source =
+    #|fn array_clamped(xs : Array[Int]) -> Int {
+    #|  let c = xs.clamped_view(start=-3, end=99)
+    #|  c.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "array_clamped_lo")
+  assert_has(ir, "array_clamped_hi")
+  assert_not_has(ir, "view_trap")
+  assert_not_has(ir, "call void @mb_abort()")
+  // Inverted range collapses to an empty view at `lo`.
+  let inverted =
+    #|fn array_clamped_inverted(xs : Array[Int]) -> Int {
+    #|  xs.clamped_view(start=3, end=1).length()
+    #|}
+  let iir = ir_of(inverted)
+  assert_has(iir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_not_has(iir, "call void @mb_abort()")
+}
+
+///|
 test "array view clamped_view never traps and clamps both bounds" {
   let source =
     #|fn view_clamped(v : ArrayView[Int]) -> Int {
@@ -344,24 +402,25 @@ test "array view methods reject wrong receivers and bad arguments" {
   // `to_owned` (`start_offset` accepts both view kinds now).
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); match v.get_view() { Some(_) => 1\n      None => 0 } }",
-    "'.get_view()' target: expected a Bytes, BytesView or ArrayView type, found MutArrayView[Int]",
+    "'.get_view()' target: expected a Bytes, BytesView, Array or ArrayView type, found MutArrayView[Int]",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); v.clamped_view().length() }",
-    "'.clamped_view()' target: expected an ArrayView type, found MutArrayView[Int]",
+    "'.clamped_view()' target: expected an Array or ArrayView type, found MutArrayView[Int]",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); v.to_owned().length() }",
     "'.to_owned()' target: expected an ArrayView type, found MutArrayView[Int]",
   )
-  // `Array` receivers are rejected for `get_view`/`clamped_view`
-  // (core `Array::get_view`/`Array::clamped_view` are out of batch).
+  // `Array` receivers are now accepted for `get_view`/`clamped_view`
+  // (core `Array::get_view` / `Array::clamped_view`); `Array` is
+  // still rejected for `start_offset` / `to_owned`.
   expect_failure(
-    "fn f(xs : Array[Int]) -> Int { match xs.get_view() { Some(_) => 1\n      None => 0 } }",
-    "'.get_view()' target: expected a Bytes, BytesView or ArrayView type, found Array[Int]",
+    "fn f(xs : Array[Int]) -> Int { match xs.get_view(start=true) { Some(_) => 1\n      None => 0 } }",
+    "operand of ''.get_view()' start': expected Int, found Bool",
   )
   expect_failure(
-    "fn f(xs : Array[Int]) -> Int { xs.clamped_view().length() }", "'.clamped_view()' target: expected an ArrayView type, found Array[Int]",
+    "fn f(xs : Array[Int]) -> Int { xs.clamped_view(end=\"x\").length() }", "operand of ''.clamped_view()' end': expected Int, found String",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs.start_offset() }", "'.start_offset()' target: expected an ArrayView or MutArrayView type, found Array[Int]",

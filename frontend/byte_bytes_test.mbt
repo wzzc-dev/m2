@@ -382,7 +382,7 @@ test "bytes expansion typing rejects bad shapes" {
   )
   expect_failure(
     "fn f(s : String) -> Int { match s.get_view(0) { Some(v) => 0\n    None => 1 } }",
-    "'.get_view()' target: expected a Bytes, BytesView or ArrayView type",
+    "'.get_view()' target: expected a Bytes, BytesView, Array or ArrayView type",
   )
   expect_failure(
     "fn f() -> Bytes { Bytes::makei(3, (i : Int) => i) }", "'Bytes::makei' function must return a Byte",

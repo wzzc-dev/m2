@@ -340,13 +340,13 @@ priv enum SubExpr {
   /// an empty `Bytes`, otherwise element `i` is `f(i)`).
   SBytesMakei(SubExpr, SubExpr)
   /// `get_view(start~, end?)` (core `Bytes::get_view` /
-  /// `BytesView::get_view` / `ArrayView::get_view`): an
-  /// option-returning window; `None` when `0 <= start <= end <=
-  /// length` fails (unlike `exact_view`, never traps). `end`
-  /// defaults to the length, `start` to 0. The receiver type
-  /// decides at typecheck: Bytes/BytesView yield `BytesView?`,
-  /// `ArrayView[T]` yields `ArrayView[T]?`; `Array` and
-  /// `MutArrayView` receivers are rejected.
+  /// `BytesView::get_view` / `ArrayView::get_view` /
+  /// `Array::get_view`): an option-returning window; `None` when
+  /// `0 <= start <= end <= length` fails (unlike `exact_view`,
+  /// never traps). `end` defaults to the length, `start` to 0.
+  /// The receiver type decides at typecheck: Bytes/BytesView yield
+  /// `BytesView?`, `Array[T]` / `ArrayView[T]` yield
+  /// `ArrayView[T]?`; `MutArrayView` receivers are rejected.
   SGetView(SubExpr, SubExpr?, SubExpr?)
   /// `bs.subbytes(start, end?)` (frontend extension — core has no
   /// `subbytes`): a fresh owned `Bytes` copy of `bs[start..end]`
@@ -410,9 +410,11 @@ priv enum SubExpr {
   /// `MutArrayView[T]` (`Array` rejected at typecheck).
   SStartOffset(SubExpr)
   /// `v.clamped_view(start~, end?)` (core `ArrayView::clamped_view`)
+  /// / `xs.clamped_view(start~, end?)` (core `Array::clamped_view`)
   /// — a sub-view with `start`/`end` each clamped to `[0, length]`
   /// and `hi = max(hi, lo)`; never traps. Receiver must be
-  /// `ArrayView[T]` (`Array`/`MutArrayView` rejected at typecheck).
+  /// `ArrayView[T]` or `Array[T]` (`MutArrayView` rejected at
+  /// typecheck).
   SClampedView(SubExpr, SubExpr?, SubExpr?)
   /// `v.to_owned()` (core `ArrayView::to_owned`) — a fresh owned
   /// `Array[T]` holding the view's elements (reference elements
