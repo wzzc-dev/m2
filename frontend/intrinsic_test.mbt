@@ -337,3 +337,192 @@ test "malformed #intrinsic without string payload is rejected" {
     src, "#intrinsic attribute must carry exactly one string payload",
   )
 }
+
+///|
+test "intrinsic %stringview.get, %stringview.length and %stringview.unsafe_get" {
+  let source =
+    #|#intrinsic("%stringview.get")
+    #|pub fn StringView::at(self : StringView, index : Int32) -> UInt16 {
+    #|  0
+    #|}
+    #|#intrinsic("%stringview.length")
+    #|pub fn StringView::length(self : StringView) -> Int32 {
+    #|  0
+    #|}
+    #|#intrinsic("%stringview.unsafe_get")
+    #|pub fn StringView::unsafe_get(self : StringView, index : Int32) -> UInt16 {
+    #|  0
+    #|}
+    #|#intrinsic("%string.view_opt")
+    #|pub fn String::get_view(self : String, start~ : Int32 = 0, end? : Int32) -> StringView? {
+    #|  None
+    #|}
+    #|fn unit_of(s : String) -> String {
+    #|  match s.get_view(start=1, end=3) {
+    #|    Some(view) => view.at(0).to_string()
+    #|    None => "none"
+    #|  }
+    #|}
+    #|fn len_of(s : String) -> Int {
+    #|  match s.get_view(start=1, end=3) {
+    #|    Some(view) => view.length()
+    #|    None => 0
+    #|  }
+    #|}
+    #|fn unsafe_of(s : String) -> String {
+    #|  match s.get_view(start=1, end=3) {
+    #|    Some(view) => view.unsafe_get(0).to_string()
+    #|    None => "none"
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @StringView__at(ptr %self, i32 %index)")
+  assert_has(ir, "define i32 @StringView__length(ptr %self)")
+  assert_has(ir, "define i32 @StringView__unsafe_get(ptr %self, i32 %index)")
+  assert_has(
+    ir, "define ptr @String__get_view(ptr %self, i32 %start, i32 %end)",
+  )
+}
+
+///|
+test "intrinsic %string.get_opt and %stringview.get_opt return Option[UInt16]" {
+  let source =
+    #|#intrinsic("%string.get_opt")
+    #|pub fn String::get(self : String, idx : Int32) -> UInt16? {
+    #|  None
+    #|}
+    #|#intrinsic("%stringview.get_opt")
+    #|pub fn StringView::get(self : StringView, idx : Int32) -> UInt16? {
+    #|  None
+    #|}
+    #|fn unit_of(s : String) -> String {
+    #|  match s.get(1) {
+    #|    Some(v) => v.to_string()
+    #|    None => "none"
+    #|  }
+    #|}
+    #|fn view_unit_of(s : String) -> String {
+    #|  match s.get_view(start=1) {
+    #|    Some(view) => match view.get(0) {
+    #|      Some(v) => v.to_string()
+    #|      None => "none"
+    #|    }
+    #|    None => "no-view"
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @String__get(ptr %self, i32 %idx)")
+  assert_has(ir, "define ptr @StringView__get(ptr %self, i32 %idx)")
+}
+
+///|
+test "intrinsic %string.code_units and %stringview.code_units view a materialized array" {
+  let source =
+    #|#intrinsic("%string.code_units")
+    #|pub fn String::code_units(self : String) -> ArrayView[UInt16] {
+    #|  self
+    #|}
+    #|#intrinsic("%stringview.code_units")
+    #|pub fn StringView::code_units(self : StringView) -> ArrayView[UInt16] {
+    #|  self
+    #|}
+    #|fn first_unit(s : String) -> String {
+    #|  s.code_units()[0].to_string()
+    #|}
+    #|fn view_unit(s : String) -> String {
+    #|  match s.get_view(start=1, end=3) {
+    #|    Some(view) => view.code_units()[0].to_string()
+    #|    None => "no-view"
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @String__code_units(ptr %self)")
+  assert_has(ir, "define ptr @StringView__code_units(ptr %self)")
+}
+
+///|
+test "intrinsic %readonlyarray.get_opt, view, view_opt and clamped_view" {
+  let source =
+    #|#intrinsic("%readonlyarray.get_opt")
+    #|pub fn[T] ReadOnlyArray::get(self : ReadOnlyArray[T], index : Int32) -> T? {
+    #|  None
+    #|}
+    #|#intrinsic("%readonlyarray.view")
+    #|pub fn[T] ReadOnlyArray::exact_view(self : ReadOnlyArray[T], start~ : Int32 = 0, end? : Int32) -> ArrayView[T] {
+    #|  self
+    #|}
+    #|#intrinsic("%readonlyarray.view_opt")
+    #|pub fn[T] ReadOnlyArray::get_view(self : ReadOnlyArray[T], start~ : Int32 = 0, end? : Int32) -> ArrayView[T]? {
+    #|  None
+    #|}
+    #|#intrinsic("%readonlyarray.clamped_view")
+    #|pub fn[T] ReadOnlyArray::clamped_view(self : ReadOnlyArray[T], start~ : Int32 = 0, end? : Int32) -> ArrayView[T] {
+    #|  self
+    #|}
+    #|fn read_opt(ro : ReadOnlyArray[Int]) -> Int {
+    #|  match ro.get(1) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|fn exact_len(ro : ReadOnlyArray[Int]) -> Int {
+    #|  ro.exact_view(start=1, end=3).length()
+    #|}
+    #|fn view_opt_len(ro : ReadOnlyArray[Int]) -> Int {
+    #|  match ro.get_view(start=1, end=2) {
+    #|    Some(view) => view.length()
+    #|    None => -1
+    #|  }
+    #|}
+    #|fn clamped_len(ro : ReadOnlyArray[Int]) -> Int {
+    #|  ro.clamped_view(start=2, end=99).length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @ReadOnlyArray__get__Int(ptr %self, i32 %index)")
+  assert_has(
+    ir, "define ptr @ReadOnlyArray__exact_view__Int(ptr %self, i32 %start, i32 %end)",
+  )
+  assert_has(
+    ir, "define ptr @ReadOnlyArray__get_view__Int(ptr %self, i32 %start, i32 %end)",
+  )
+  assert_has(
+    ir, "define ptr @ReadOnlyArray__clamped_view__Int(ptr %self, i32 %start, i32 %end)",
+  )
+}
+
+///|
+test "annotated ReadOnlyArray literal builds a FixedArray-shaped payload" {
+  let source =
+    #|fn first_of() -> Int {
+    #|  let mut ro : ReadOnlyArray[Int32] = [10, 20, 30]
+    #|  ro.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "moonbit_make_int32_array_raw")
+}
+
+///|
+test "wrong receiver for %stringview.get is rejected" {
+  let src =
+    #|#intrinsic("%stringview.get")
+    #|pub fn String::at(self : String, index : Int32) -> UInt16 {
+    #|  0
+    #|}
+    #|fn main() -> Int { 0 }
+  expect_failure(
+    src, "intrinsic '%stringview.get' is only defined on StringView",
+  )
+}
+
+///|
+test "wrong receiver for %readonlyarray.get_opt is rejected" {
+  let src =
+    #|#intrinsic("%readonlyarray.get_opt")
+    #|pub fn[T] Array::get(self : Array[T], index : Int32) -> T? {
+    #|  None
+    #|}
+    #|fn main() -> Int { 0 }
+  expect_failure(
+    src, "intrinsic '%readonlyarray.get_opt' is only defined on ReadOnlyArray",
+  )
+}

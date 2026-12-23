@@ -52,6 +52,16 @@ priv enum ResTy {
   /// a counted heap object `{ buf, start, length }` where `buf` is
   /// the backing `Bytes` (see `lower_bytes_get_view`).
   ResBytesView
+  /// Read-only view into a section of a `String` (core `StringView`);
+  /// a counted heap object `{ ptr str, i32 start, i32 end }` where
+  /// `start`/`end` are UTF-16 code-unit offsets into the backing
+  /// `String` (see `lower_string_get_view`).
+  ResStringView
+  /// Fixed-length immutable array (core `ReadOnlyArray[T]`); same
+  /// heap layout as `ResFixedArray` (header `meta` = length) but a
+  /// distinct type. Reinterprets to `FixedArray[T]` in core, so the
+  /// view lowerings are shared with `ResFixedArray` / `ResArray`.
+  ResReadOnlyArray(ResTy)
   ResFn(Array[ResTy], ResTy)
   /// A `struct` heap object (named type, see `object-model-design.md`).
   ResStruct(String)
@@ -339,6 +349,19 @@ priv enum TeKind {
   /// `bs.get_view(start?, end?)` — `BytesView?` window; `None` when
   /// `0 <= start <= end <= length` fails.
   TEBytesGetView(TypedExpr, TypedExpr?, TypedExpr?)
+  /// `s.get_view(start?, end?)` (core `String::get_view`) —
+  /// `StringView?` window over absolute UTF-16 code-unit offsets;
+  /// `None` when the range is invalid or splits a surrogate pair.
+  TEStringGetView(TypedExpr, TypedExpr?, TypedExpr?)
+  /// `v.get_view(start?, end?)` (core `StringView::get_view`) —
+  /// `StringView?` sub-window; `start`/`end` are relative to the
+  /// receiver's window. `None` when invalid or splitting a pair.
+  TEStringViewGetView(TypedExpr, TypedExpr?, TypedExpr?)
+  /// `s.code_units()` / `v.code_units()` (core `String::code_units`
+  /// / `StringView::code_units`) — `ArrayView[UInt16]` of the
+  /// receiver's UTF-16 code units, materialized into a fresh
+  /// `i32`-slot array (see `lower_string_code_units`).
+  TEStringCodeUnits(TypedExpr)
   /// `bs.subbytes(start, end?)` (frontend extension — core has no
   /// `subbytes`) — a fresh owned `Bytes` copy of `bs[start..end]`;
   /// out-of-bounds traps.
@@ -707,6 +730,10 @@ fn ty_name(ty : Ty) -> String {
     TyString => "String"
     TyBytes => "Bytes"
     TyBytesView => "BytesView"
+    TyStringView => "StringView"
+    TyReadOnlyArray(elem) => "ReadOnlyArray__" + encode_ty_key(elem)
+    TyStringView => "StringView"
+    TyReadOnlyArray(elem) => "ReadOnlyArray[\{ty_name(elem)}]"
     TyVar(name) => name
     TyStruct(name) => name
     TyEnum(name) => name
@@ -761,6 +788,8 @@ fn res_name(ty : ResTy) -> String {
     ResString => "String"
     ResBytes => "Bytes"
     ResBytesView => "BytesView"
+    ResStringView => "StringView"
+    ResReadOnlyArray(elem) => "ReadOnlyArray[\{res_name(elem)}]"
     ResStruct(name) => name
     ResEnum(name) => name
     ResFn(params, ret) => {
@@ -902,6 +931,8 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
     TyString => ResString
     TyBytes => ResBytes
     TyBytesView => ResBytesView
+    TyStringView => ResStringView
+    TyReadOnlyArray(elem) => ResReadOnlyArray(ty_to_res(elem))
     TyStruct(name) => ResStruct(name)
     TyEnum(name) => ResEnum(name)
     TyNamed(name) =>
@@ -958,6 +989,8 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
     ResString => TyString
     ResBytes => TyBytes
     ResBytesView => TyBytesView
+    ResStringView => TyStringView
+    ResReadOnlyArray(elem) => TyReadOnlyArray(res_to_ty(elem))
     ResStruct(name) => TyStruct(name)
     ResEnum(name) => TyEnum(name)
     ResFn(params, ret) => {
@@ -1094,6 +1127,16 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
     ResBytesView =>
       match b {
         ResBytesView => true
+        _ => false
+      }
+    ResStringView =>
+      match b {
+        ResStringView => true
+        _ => false
+      }
+    ResReadOnlyArray(elem) =>
+      match b {
+        ResReadOnlyArray(other) => res_eq(elem, other)
         _ => false
       }
     ResStruct(name) =>
@@ -1260,6 +1303,16 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
         TyBytesView => true
         _ => false
       }
+    TyStringView =>
+      match b {
+        TyStringView => true
+        _ => false
+      }
+    TyReadOnlyArray(elem) =>
+      match b {
+        TyReadOnlyArray(other) => ty_eq(elem, other)
+        _ => false
+      }
     TyStruct(name) =>
       match b {
         TyStruct(other) => name == other
@@ -1398,6 +1451,11 @@ fn resolve_named_ty(
         resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
       )
     TyBytesView => TyBytesView
+    TyStringView => TyStringView
+    TyReadOnlyArray(elem) =>
+      TyReadOnlyArray(
+        resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
+      )
     TyMap(key, value) =>
       TyMap(
         resolve_named_ty(key, structs, enums, generic_structs, generic_enums),
@@ -1529,6 +1587,13 @@ fn resolve_named_ty_with_generic(
         ),
       )
     TyBytesView => TyBytesView
+    TyStringView => TyStringView
+    TyReadOnlyArray(elem) =>
+      TyReadOnlyArray(
+        resolve_named_ty_with_generic(
+          elem, structs, enums, generic_structs, generic_enums,
+        ),
+      )
     TyMap(key, value) =>
       TyMap(
         resolve_named_ty_with_generic(
@@ -1708,6 +1773,8 @@ fn materialize_type_instances(
       TyArrayView(elem) => scan_ty(elem)
       TyMutArrayView(elem) => scan_ty(elem)
       TyBytesView => ()
+      TyStringView => ()
+      TyReadOnlyArray(elem) => scan_ty(elem)
       TyFn(params, ret) => {
         for param in params {
           scan_ty(param)
@@ -1900,6 +1967,8 @@ fn resolve_decl_ty(ty : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
     TyArrayView(elem) => TyArrayView(resolve_decl_ty(elem, ctx))
     TyMutArrayView(elem) => TyMutArrayView(resolve_decl_ty(elem, ctx))
     TyBytesView => TyBytesView
+    TyStringView => TyStringView
+    TyReadOnlyArray(elem) => TyReadOnlyArray(resolve_decl_ty(elem, ctx))
     TyMap(key, value) =>
       TyMap(resolve_decl_ty(key, ctx), resolve_decl_ty(value, ctx))
     TySet(elem) => TySet(resolve_decl_ty(elem, ctx))
@@ -1950,6 +2019,8 @@ fn ensure_in_ty(ty : Ty, ctx : CheckCtx) -> Unit raise FrontendError {
     TyArrayView(elem) => ensure_in_ty(elem, ctx)
     TyMutArrayView(elem) => ensure_in_ty(elem, ctx)
     TyBytesView => ()
+    TyStringView => ()
+    TyReadOnlyArray(elem) => ensure_in_ty(elem, ctx)
     TyMap(key, value) => {
       ensure_in_ty(key, ctx)
       ensure_in_ty(value, ctx)
@@ -1979,6 +2050,7 @@ fn ty_mentions_var(ty : Ty, name : String) -> Bool {
     TyFixedArray(elem) => ty_mentions_var(elem, name)
     TyArrayView(elem) => ty_mentions_var(elem, name)
     TyMutArrayView(elem) => ty_mentions_var(elem, name)
+    TyReadOnlyArray(elem) => ty_mentions_var(elem, name)
     TyMap(key, value) =>
       ty_mentions_var(key, name) || ty_mentions_var(value, name)
     TySet(elem) => ty_mentions_var(elem, name)
@@ -2024,6 +2096,8 @@ fn ty_contains_var(ty : Ty) -> Bool {
     TyArrayView(elem) => ty_contains_var(elem)
     TyMutArrayView(elem) => ty_contains_var(elem)
     TyBytesView => false
+    TyStringView => false
+    TyReadOnlyArray(elem) => ty_contains_var(elem)
     TyMap(key, value) => ty_contains_var(key) || ty_contains_var(value)
     TySet(elem) => ty_contains_var(elem)
     TyNamedArgs(_, args) => {
@@ -2114,6 +2188,22 @@ fn unify_ty(
     TyBytesView =>
       match actual {
         TyBytesView => ()
+        _ =>
+          raise FrontendError(
+            "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
+          )
+      }
+    TyStringView =>
+      match actual {
+        TyStringView => ()
+        _ =>
+          raise FrontendError(
+            "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
+          )
+      }
+    TyReadOnlyArray(elem) =>
+      match actual {
+        TyReadOnlyArray(other) => unify_ty(elem, other, bindings, context)
         _ =>
           raise FrontendError(
             "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
@@ -2762,6 +2852,8 @@ fn is_counted_ty(ty : ResTy) -> Bool {
     | ResArrayView(_)
     | ResMutArrayView(_)
     | ResBytesView
+    | ResStringView
+    | ResReadOnlyArray(_)
     | ResStruct(_)
     | ResEnum(_)
     | ResTuple(_)
@@ -3389,6 +3481,17 @@ fn collect_break_types(
       sub(other_start)
       sub(len)
     }
+    TEStringGetView(target, start_opt, end_opt) => {
+      sub(target)
+      opt(start_opt)
+      opt(end_opt)
+    }
+    TEStringViewGetView(target, start_opt, end_opt) => {
+      sub(target)
+      opt(start_opt)
+      opt(end_opt)
+    }
+    TEStringCodeUnits(target_expr) => sub(target_expr)
     TEStringFind(target_expr, sub_expr) => {
       sub(target_expr)
       sub(sub_expr)
@@ -4160,6 +4263,7 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       found
     }
     SStringCase(target_expr, _) => expr_contains_break_to(target_expr, target)
+    SStringCodeUnits(target_expr) => expr_contains_break_to(target_expr, target)
     SStringRangeEqual(s, start, other, other_start, len) => {
       let mut found = expr_contains_break_to(s, target)
       found = found || expr_contains_break_to(start, target)
@@ -4872,6 +4976,8 @@ fn check_expr_mut_with_expected(
       mk(TEArrayLit([]), ResArray(elem))
     (SArrayLit(elements), Some(ResFixedArray(elem))) if elements.length() == 0 =>
       mk(TEArrayLit([]), ResFixedArray(elem))
+    (SArrayLit(elements), Some(ResReadOnlyArray(elem))) if elements.length() ==
+      0 => mk(TEArrayLit([]), ResReadOnlyArray(elem))
     _ =>
       check_expr_mut(
         expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -5610,7 +5716,9 @@ fn check_expr_mut_try(
       // instantiation from `elem`, then the remaining elements are
       // checked against the established element type.
       let first_expected = match expected {
-        Some(ResArray(elem)) | Some(ResFixedArray(elem)) => Some(elem)
+        Some(ResArray(elem))
+        | Some(ResFixedArray(elem))
+        | Some(ResReadOnlyArray(elem)) => Some(elem)
         _ => None
       }
       let first = check_expr_mut_try(
@@ -5680,11 +5788,16 @@ fn check_expr_mut_try(
         element_index = element_index + 1
       }
       // An annotated `let mut xs : FixedArray[T] = [...]` makes the
-      // literal a `FixedArray`; every other context keeps `Array`.
-      // The heap layout is identical, so lowering is shared.
+      // literal a `FixedArray`; an annotated
+      // `let ro : ReadOnlyArray[T] = [...]` makes it a `ReadOnlyArray`
+      // (the value source core normally reaches via reinterpret);
+      // every other context keeps `Array`. The heap layout is
+      // identical, so lowering is shared.
       match expected {
         Some(ResFixedArray(_)) =>
           mk(TEArrayLit(typed_elements), ResFixedArray(elem_ty))
+        Some(ResReadOnlyArray(_)) =>
+          mk(TEArrayLit(typed_elements), ResReadOnlyArray(elem_ty))
         _ => mk(TEArrayLit(typed_elements), ResArray(elem_ty))
       }
     }
@@ -6474,11 +6587,14 @@ fn check_expr_mut_try(
         // reads the same `i8` payload as an array element. A
         // `BytesView` indexes the backing `Bytes` at `start + i`.
         ResBytes | ResBytesView => ResByte
+        // `StringView[i]` (core `StringView::at`) yields the UTF-16
+        // code unit at `start + i`; bounds-checked at lowering.
+        ResStringView => ResUInt16
         ResNever =>
           raise FrontendError("indexing target: expression never returns")
         other =>
           raise FrontendError(
-            "indexing target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes or BytesView type, found \{res_name(other)}",
+            "indexing target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes, BytesView or StringView type, found \{res_name(other)}",
           )
       }
       let index_typed = check_expr_mut_try(
@@ -6634,14 +6750,16 @@ fn check_expr_mut_try(
         | ResFixedArray(_)
         | ResArrayView(_)
         | ResMutArrayView(_)
+        | ResReadOnlyArray(_)
         | ResString
         | ResBytes
         | ResBytesView
+        | ResStringView
         | ResMap(_, _)
         | ResSet(_) => mk(TELength(typed), ResInt)
         _ =>
           raise FrontendError(
-            "'.length()' is only supported on Array, FixedArray, ArrayView, MutArrayView, String, Bytes, BytesView, HashMap and HashSet in the subset, found \{res_name(typed.ty)}",
+            "'.length()' is only supported on Array, FixedArray, ArrayView, MutArrayView, ReadOnlyArray, String, Bytes, BytesView, StringView, HashMap and HashSet in the subset, found \{res_name(typed.ty)}",
           )
       }
     }
@@ -7768,12 +7886,13 @@ fn check_expr_mut_try(
       )
       let is_bytes = match target_typed.ty {
         ResBytes | ResBytesView => true
-        ResArray(_) | ResArrayView(_) => false
+        ResArray(_) | ResArrayView(_) | ResReadOnlyArray(_) => false
+        ResString | ResStringView => false
         ResNever =>
           raise FrontendError("'.get_view()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.get_view()' target: expected a Bytes, BytesView, Array or ArrayView type, found \{res_name(other)}",
+            "'.get_view()' target: expected a Bytes, BytesView, Array, ArrayView, ReadOnlyArray, String or StringView type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {
@@ -7827,21 +7946,40 @@ fn check_expr_mut_try(
         ensure_instance("Option", false, [TyBytesView], ctx)
         (name, TEBytesGetView(target_typed, start_typed, end_typed))
       } else {
-        let (elem, from_array) = match target_typed.ty {
-          ResArray(elem) => (elem, true)
-          ResArrayView(elem) => (elem, false)
-          _ =>
-            raise FrontendError(
-              "'.get_view()' target: expected a Bytes, BytesView, Array or ArrayView type, found \{res_name(target_typed.ty)}",
-            )
-        }
-        let ty = TyArrayView(res_to_ty(elem))
-        let name = instance_key("Option", [ty])
-        ensure_instance("Option", false, [ty], ctx)
-        if from_array {
-          (name, TEArrayGetView(target_typed, start_typed, end_typed))
-        } else {
-          (name, TEArrayViewGetView(target_typed, start_typed, end_typed))
+        match target_typed.ty {
+          ResString => {
+            // Core `String::get_view`: `StringView?` over absolute
+            // code-unit offsets.
+            let name = instance_key("Option", [TyStringView])
+            ensure_instance("Option", false, [TyStringView], ctx)
+            (name, TEStringGetView(target_typed, start_typed, end_typed))
+          }
+          ResStringView => {
+            // Core `StringView::get_view`: `StringView?` sub-window,
+            // bounds relative to the receiver's window.
+            let name = instance_key("Option", [TyStringView])
+            ensure_instance("Option", false, [TyStringView], ctx)
+            (name, TEStringViewGetView(target_typed, start_typed, end_typed))
+          }
+          _ => {
+            let (elem, from_array) = match target_typed.ty {
+              ResArray(elem) => (elem, true)
+              ResReadOnlyArray(elem) => (elem, true)
+              ResArrayView(elem) => (elem, false)
+              _ =>
+                raise FrontendError(
+                  "'.get_view()' target: expected a Bytes, BytesView, Array, ArrayView, ReadOnlyArray, String or StringView type, found \{res_name(target_typed.ty)}",
+                )
+            }
+            let ty = TyArrayView(res_to_ty(elem))
+            let name = instance_key("Option", [ty])
+            ensure_instance("Option", false, [ty], ctx)
+            if from_array {
+              (name, TEArrayGetView(target_typed, start_typed, end_typed))
+            } else {
+              (name, TEArrayViewGetView(target_typed, start_typed, end_typed))
+            }
+          }
         }
       }
       mk(typed_expr, ResEnum(instance_name))
@@ -8426,11 +8564,46 @@ fn check_expr_mut_try(
           ensure_instance("Option", false, [res_to_ty(elem_ty)], ctx)
           mk(TEGet(target_typed, index_typed), ResEnum(instance_name))
         }
+        // `String::get` / `StringView::get` (core `%string.get_opt`
+        // / `%stringview.get_opt`): the UTF-16 code unit, `None`
+        // out of range.
+        ResString | ResStringView => {
+          let index_typed = check_expr_mut_try(
+            index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          match index_typed.ty {
+            ResInt | ResByte => ()
+            _ =>
+              raise FrontendError(
+                "operand of '.get()' index: expected Int, found \{res_name(index_typed.ty)}",
+              )
+          }
+          let instance_name = instance_key("Option", [TyUInt16])
+          ensure_instance("Option", false, [TyUInt16], ctx)
+          mk(TEGet(target_typed, index_typed), ResEnum(instance_name))
+        }
+        ResReadOnlyArray(elem) => {
+          let index_typed = check_expr_mut_try(
+            index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          match index_typed.ty {
+            ResInt | ResByte => ()
+            _ =>
+              raise FrontendError(
+                "operand of '.get()' index: expected Int, found \{res_name(index_typed.ty)}",
+              )
+          }
+          let instance_name = instance_key("Option", [res_to_ty(elem)])
+          ensure_instance("Option", false, [res_to_ty(elem)], ctx)
+          mk(TEGet(target_typed, index_typed), ResEnum(instance_name))
+        }
         ResNever =>
           raise FrontendError("'.get()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.get()' target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes or HashMap type, found \{res_name(other)}",
+            "'.get()' target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes, String, StringView, ReadOnlyArray or HashMap type, found \{res_name(other)}",
           )
       }
     }
@@ -8966,6 +9139,7 @@ fn check_expr_mut_try(
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
         ResFixedArray(elem) => elem
+        ResReadOnlyArray(elem) => elem
         ResArrayView(elem) => elem
         ResMutArrayView(elem) => elem
         ResNever =>
@@ -8974,7 +9148,7 @@ fn check_expr_mut_try(
           )
         other =>
           raise FrontendError(
-            "'.exact_view()' target: expected an Array, FixedArray, ArrayView or MutArrayView type, found \{res_name(other)}",
+            "'.exact_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView or ReadOnlyArray type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {
@@ -9018,11 +9192,13 @@ fn check_expr_mut_try(
       )
       let (elem_ty, from_array, from_mut) = match target_typed.ty {
         ResArray(elem) => (elem, true, false)
-        // FixedArray shares Array's headed layout, so it routes to
-        // the same TEArrayClampedView node: `lower_array_clamped_view`
-        // reads the length via `header_meta_ptr` and transfers the
-        // fresh owned reference into the view.
+        // FixedArray / ReadOnlyArray share Array's headed layout, so
+        // they route to the same TEArrayClampedView node:
+        // `lower_array_clamped_view` reads the length via
+        // `header_meta_ptr` and transfers the fresh owned reference
+        // into the view.
         ResFixedArray(elem) => (elem, true, false)
+        ResReadOnlyArray(elem) => (elem, true, false)
         ResArrayView(elem) => (elem, false, false)
         ResMutArrayView(elem) => (elem, false, true)
         ResNever =>
@@ -9031,7 +9207,7 @@ fn check_expr_mut_try(
           )
         other =>
           raise FrontendError(
-            "'.clamped_view()' target: expected an Array, FixedArray, ArrayView or MutArrayView type, found \{res_name(other)}",
+            "'.clamped_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView or ReadOnlyArray type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {
@@ -9097,13 +9273,14 @@ fn check_expr_mut_try(
       let elem_ty = match target_typed.ty {
         ResArrayView(elem) | ResMutArrayView(elem) => elem
         ResBytesView => ResByte
+        ResStringView => ResUInt16
         ResNever =>
           raise FrontendError(
             "'.unsafe_get()' target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'.unsafe_get()' target: expected an ArrayView, MutArrayView or BytesView type, found \{res_name(other)}",
+            "'.unsafe_get()' target: expected an ArrayView, MutArrayView, BytesView or StringView type, found \{res_name(other)}",
           )
       }
       let index_typed = check_expr_mut_try(
@@ -9455,6 +9632,28 @@ fn check_expr_mut_try(
         ),
         ResBool,
       )
+    }
+    SStringCodeUnits(target) => {
+      // Synthesized only for `#intrinsic("%string.code_units")` /
+      // `#intrinsic("%stringview.code_units")`: a fresh `ArrayView[UInt16]`
+      // over the code units of the whole backing string (materialized
+      // into an `i32`-slot array at lowering, then viewed).
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match target_typed.ty {
+        ResString | ResStringView => ()
+        ResNever =>
+          raise FrontendError(
+            "'.code_units()' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.code_units()' target: expected a String or StringView, found \{res_name(other)}",
+          )
+      }
+      mk(TEStringCodeUnits(target_typed), ResArrayView(ResUInt16))
     }
     SLet(name, rhs, body) => {
       let rhs_typed = check_expr_mut_try(
@@ -12198,6 +12397,7 @@ fn collect_free_vars(
       }
     }
     SStringCase(target, _) => collect_free_vars(target, bound, out)
+    SStringCodeUnits(target) => collect_free_vars(target, bound, out)
     SStringRangeEqual(s, start, other, other_start, len) => {
       collect_free_vars(s, bound, out)
       collect_free_vars(start, bound, out)
@@ -12334,6 +12534,8 @@ fn encode_ty_key(ty : Ty) -> String {
     TyString => "String"
     TyBytes => "Bytes"
     TyBytesView => "BytesView"
+    TyStringView => "StringView"
+    TyReadOnlyArray(elem) => "ReadOnlyArray__" + encode_ty_key(elem)
     TyArray(elem) => "Array__" + encode_ty_key(elem)
     TyFixedArray(elem) => "FixedArray__" + encode_ty_key(elem)
     TyArrayView(elem) => "ArrayView__" + encode_ty_key(elem)
@@ -12558,6 +12760,11 @@ fn parse_ty_key(s : String, pos : Int32) -> (Ty, Int32)? {
       Some((elem, next)) => Some((TyArrayView(elem), next))
       None => None
     }
+  } else if has_prefix_at(s, pos, "ReadOnlyArray__") {
+    match parse_ty_key(s, pos + 16) {
+      Some((elem, next)) => Some((TyReadOnlyArray(elem), next))
+      None => None
+    }
   } else if has_prefix_at(s, pos, "Array__") {
     match parse_ty_key(s, pos + 7) {
       Some((elem, next)) => Some((TyArray(elem), next))
@@ -12620,6 +12827,7 @@ fn parse_ty_key(s : String, pos : Int32) -> (Ty, Int32)? {
       "String" => Some((TyString, end))
       "Bytes" => Some((TyBytes, end))
       "BytesView" => Some((TyBytesView, end))
+      "StringView" => Some((TyStringView, end))
       "Unit" => Some((TyUnit, end))
       _ => Some((TyNamed(word), end))
     }
@@ -14319,6 +14527,7 @@ fn collect_name_refs(
       }
     }
     SStringCase(target, _) => collect_name_refs(target, bound, out)
+    SStringCodeUnits(target) => collect_name_refs(target, bound, out)
     SStringRangeEqual(s, start, other, other_start, len) => {
       collect_name_refs(s, bound, out)
       collect_name_refs(start, bound, out)
@@ -15584,6 +15793,8 @@ fn rewrite_reexport_refs(
       )
     SStringCase(target, flag) =>
       SStringCase(rewrite_reexport_refs(target, bound, table), flag)
+    SStringCodeUnits(target) =>
+      SStringCodeUnits(rewrite_reexport_refs(target, bound, table))
     SStringRangeEqual(s, start, other, other_start, len) =>
       SStringRangeEqual(
         rewrite_reexport_refs(s, bound, table),
@@ -16719,6 +16930,12 @@ fn rewrite_variant_refs(
         ),
         rewrite_variant_refs(
           len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SStringCodeUnits(target) =>
+      SStringCodeUnits(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
     SToString(target) =>
@@ -18326,6 +18543,29 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(other_start)
         walk(len)
       }
+      TEStringGetView(target, start_opt, end_opt) => {
+        walk(target)
+        match start_opt {
+          Some(start) => walk(start)
+          None => ()
+        }
+        match end_opt {
+          Some(end) => walk(end)
+          None => ()
+        }
+      }
+      TEStringViewGetView(target, start_opt, end_opt) => {
+        walk(target)
+        match start_opt {
+          Some(start) => walk(start)
+          None => ()
+        }
+        match end_opt {
+          Some(end) => walk(end)
+          None => ()
+        }
+      }
+      TEStringCodeUnits(target) => walk(target)
       TEStringFind(target, sub) => {
         walk(target)
         walk(sub)
@@ -19717,6 +19957,29 @@ fn collect_container_types(
           walk(other_start)
           walk(len)
         }
+        TEStringGetView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEStringViewGetView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEStringCodeUnits(target) => walk(target)
         TEStringFind(target, sub) => {
           walk(target)
           walk(sub)
@@ -19990,6 +20253,8 @@ fn resolve_decl_ty_safe(ty : Ty) -> Ty {
     TyArrayView(elem) => TyArrayView(resolve_decl_ty_safe(elem))
     TyMutArrayView(elem) => TyMutArrayView(resolve_decl_ty_safe(elem))
     TyBytesView => TyBytesView
+    TyStringView => TyStringView
+    TyReadOnlyArray(elem) => TyReadOnlyArray(resolve_decl_ty_safe(elem))
     TyMap(key, value) =>
       TyMap(resolve_decl_ty_safe(key), resolve_decl_ty_safe(value))
     TySet(elem) => TySet(resolve_decl_ty_safe(elem))
@@ -20455,6 +20720,29 @@ fn collect_tuple_types(
           walk(other_start)
           walk(len)
         }
+        TEStringGetView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEStringViewGetView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEStringCodeUnits(target) => walk(target)
         TEStringFind(target, sub) => {
           walk(target)
           walk(sub)

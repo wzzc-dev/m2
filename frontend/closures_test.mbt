@@ -10,9 +10,9 @@ test "closure literals allocate an environment object and indirect-call" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define ptr @make_adder(i32 %base)")
-  // Headed environment: word offset 9 (the three built-in views
+  // Headed environment: word offset 12 (the four built-in views
   // take 3 words each), 16 bytes ({ ptr, i32 }), reference counted.
-  assert_has(ir, "call ptr @mb_regular_make_raw(i32 9, i32 16)")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 12, i32 16)")
   assert_has(ir, "store ptr @make_adder__closure_")
   assert_has(ir, "store i32 %base, ptr")
   assert_has(ir, "define i32 @make_adder__closure_")
@@ -41,11 +41,11 @@ test "higher-order function takes and applies a function value" {
   assert_has(ir, "call void @moonbit_incref(ptr %f)")
   assert_has(ir, "call i32 %3(ptr %f, i32 %x)")
   assert_has(ir, "call void @moonbit_decref(ptr %f)")
-  // First closure signature at word offset 9 (3 views x 3 words);
+  // First closure signature at word offset 12 (4 views x 3 words);
   // the second signature follows after the first entry (2 words,
   // no counted captures).
-  assert_has(ir, "call ptr @mb_regular_make_raw(i32 9, i32 8)")
-  assert_has(ir, "call ptr @mb_regular_make_raw(i32 11, i32 16)")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 12, i32 8)")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 14, i32 16)")
   assert_has(ir, "call i32 @apply_twice(ptr")
 }
 
@@ -120,7 +120,7 @@ test "closure environments with counted captures are reference counted" {
   // store, and the shared helper drops it when the environment's
   // last reference goes away. Word offset 9: after the three
   // built-in view entries (3 words each).
-  assert_has(ir, "call ptr @mb_regular_make_raw(i32 9, i32 16)")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 12, i32 16)")
   assert_has(ir, "call void @moonbit_incref(ptr %name)")
   assert_has(ir, "call void @moonbit_decref(ptr")
   assert_has(ir, "define void @mb_init_layouts_entry()")
@@ -143,8 +143,8 @@ test "discarded closures drop through the environment helper" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "call void @moonbit_decref(ptr")
-  // Word offset 9: after the three built-in view entries.
-  assert_has(ir, "call ptr @mb_regular_make_raw(i32 9, i32 16)")
+  // Word offset 12: after the four built-in view entries.
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 12, i32 16)")
 }
 
 ///|

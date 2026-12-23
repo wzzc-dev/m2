@@ -109,6 +109,20 @@ pub enum Ty {
   /// `{ ptr buf, i32 start, i32 length }` like `TyArrayView` but
   /// the payload is the backing `Bytes`' `i8` buffer.
   TyBytesView
+  /// Read-only view into a section of a `String` (core `StringView`);
+  /// `{ ptr str, i32 start, i32 end }` — `start`/`end` are UTF-16
+  /// code-unit offsets into the backing `String` (whose payload is
+  /// `uint16`), so the view's length is `end - start`, not a stored
+  /// length field. `#valtype` in core: the view owns one reference
+  /// to the string.
+  TyStringView
+  /// Fixed-length immutable array (core `ReadOnlyArray[T]`). Shares
+  /// `FixedArray[T]`'s heap layout exactly (header `meta` = length,
+  /// same payload constructors); distinct type only for identity,
+  /// mirroring `TyFixedArray` vs `TyArray`. Reinterprets to
+  /// `FixedArray[T]` in core (`%identity`), so the view intrinsics
+  /// route through the same lowerings.
+  TyReadOnlyArray(Ty)
   TyVar(String)
   TyFn(Array[Ty], Ty)
   /// A named `struct` type (heap object, see `object-model-design.md`).
@@ -474,6 +488,15 @@ priv enum SubExpr {
   /// only for `#intrinsic("%string.unsafe_range_equal")` declarations;
   /// lowers to `mb_string_range_equal`.
   SStringRangeEqual(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
+  /// `s.code_units()` (core `String::code_units`) / `v.code_units()`
+  /// (core `StringView::code_units`): an `ArrayView[UInt16]` of the
+  /// receiver's UTF-16 code units. Materialized by copying the
+  /// backing string's `uint16` payload into a fresh `i32`-slot
+  /// `Array[UInt16]` (the subset's `Array[UInt16]` storage), then
+  /// viewing the `[start, end)` window — a `String` receiver views
+  /// `[0, length)`, a `StringView` receiver views its own window.
+  /// Synthesized only for the two `#intrinsic` declarations.
+  SStringCodeUnits(SubExpr)
   /// `x.to_string()` for `Int`/`Bool`/`String` (core `Show::to_string`)
   SToString(SubExpr)
   /// `println(x)` / `print(x)` for `Int`/`Bool`/`String` (core
@@ -2195,6 +2218,7 @@ fn extract_type(
             | TyFixedArray(_)
             | TyArrayView(_)
             | TyMutArrayView(_)
+            | TyReadOnlyArray(_)
             | TyVar(_)
             | TyNamed(_)
             | TyNamedArgs(_, _)
@@ -2235,6 +2259,7 @@ fn extract_type(
             | TyFixedArray(_)
             | TyArrayView(_)
             | TyMutArrayView(_)
+            | TyReadOnlyArray(_)
             | TyVar(_)
             | TyNamed(_)
             | TyNamedArgs(_, _)
@@ -2275,11 +2300,13 @@ fn extract_type(
             | TyFixedArray(_)
             | TyArrayView(_)
             | TyMutArrayView(_)
+            | TyReadOnlyArray(_)
             | TyVar(_)
             | TyNamed(_)
             | TyNamedArgs(_, _)
             | TyStruct(_)
             | TyEnum(_)
+            | TyTuple(_)
             | TyFn(_, _) => TyArrayView(elem)
             other =>
               raise error_at(
@@ -2314,6 +2341,7 @@ fn extract_type(
             | TyFixedArray(_)
             | TyArrayView(_)
             | TyMutArrayView(_)
+            | TyReadOnlyArray(_)
             | TyVar(_)
             | TyNamed(_)
             | TyNamedArgs(_, _)
@@ -2385,6 +2413,55 @@ fn extract_type(
             )
           }
           TyBytesView
+        }
+        "StringView" => {
+          if tys.length() != 0 {
+            raise error_at(
+              loc, "StringView does not take type arguments in the subset",
+            )
+          }
+          TyStringView
+        }
+        "ReadOnlyArray" => {
+          let elems = tys.to_array()
+          if elems.length() != 1 {
+            raise error_at(
+              loc,
+              "ReadOnlyArray requires exactly one type argument in the subset, got \{elems.length()}",
+            )
+          }
+          let elem = extract_type(elems[0], type_params, ctx)
+          match elem {
+            TyInt
+            | TyInt64
+            | TyUInt
+            | TyUInt64
+            | TyInt16
+            | TyUInt16
+            | TyByte
+            | TyChar
+            | TyFloat
+            | TyDouble
+            | TyBool
+            | TyString
+            | TyArray(_)
+            | TyFixedArray(_)
+            | TyArrayView(_)
+            | TyMutArrayView(_)
+            | TyReadOnlyArray(_)
+            | TyVar(_)
+            | TyNamed(_)
+            | TyNamedArgs(_, _)
+            | TyStruct(_)
+            | TyEnum(_)
+            | TyTuple(_)
+            | TyFn(_, _) => TyReadOnlyArray(elem)
+            other =>
+              raise error_at(
+                loc,
+                "unsupported ReadOnlyArray element type in the subset, got ReadOnlyArray[\{ty_name(other)}]",
+              )
+          }
         }
         _ =>
           // Named struct/enum types are resolved against the program's
@@ -2468,7 +2545,9 @@ fn subst_ty(ty : Ty, names : Array[String], values : Array[Ty]) -> Ty {
     TyFixedArray(elem) => TyFixedArray(subst_ty(elem, names, values))
     TyArrayView(elem) => TyArrayView(subst_ty(elem, names, values))
     TyMutArrayView(elem) => TyMutArrayView(subst_ty(elem, names, values))
+    TyReadOnlyArray(elem) => TyReadOnlyArray(subst_ty(elem, names, values))
     TyBytesView => TyBytesView
+    TyStringView => TyStringView
     TyMap(key, value) =>
       TyMap(subst_ty(key, names, values), subst_ty(value, names, values))
     TySet(elem) => TySet(subst_ty(elem, names, values))
@@ -5228,6 +5307,37 @@ fn extract_expr(
               )
             }
             SStartOffset(extract_expr(self, ctx))
+          } else if method_name.name == "at" {
+            // core `StringView::at(index : Int32)` (the `%stringview.get`
+            // intrinsic): exactly one positional argument, bounds
+            // checked at lowering; desugars to indexing, like
+            // `Array::at` / `Bytes::at`.
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.at()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                SIndexGet(
+                  extract_expr(self, ctx),
+                  extract_expr(only.value, ctx),
+                )
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "code_units" {
+            // core `String::code_units` / `StringView::code_units`:
+            // no arguments; materialized at lowering.
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.code_units()' takes no arguments in the subset",
+              )
+            }
+            SStringCodeUnits(extract_expr(self, ctx))
           } else if method_name.name == "unsafe_get" {
             // core `ArrayView::unsafe_get(index : Int32)` /
             // `MutArrayView::unsafe_get`: exactly one positional
@@ -7952,7 +8062,7 @@ fn intrinsic_body(
     None =>
       raise error_at(
         loc,
-        "unsupported intrinsic '\{intrinsic}': only the 36 A-class and 2 B-class intrinsics are supported in the subset",
+        "unsupported intrinsic '\{intrinsic}': only the 36 A-class, 2 B-class and 13 C-class intrinsics are supported in the subset",
       )
   }
   let is_receiver = (name : String) => receiver_name == name
@@ -8154,10 +8264,133 @@ fn intrinsic_body(
         SVar(params[4].0),
       )
     }
+    "%stringview.get" => {
+      // Core `StringView::at`: bounds-checked code-unit read.
+      if !is_receiver("StringView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SIndexGet(SVar(params[0].0), SVar(params[1].0))
+    }
+    "%stringview.length" => {
+      if !is_receiver("StringView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SLength(SVar(params[0].0))
+    }
+    "%stringview.unsafe_get" => {
+      if !is_receiver("StringView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SUnsafeGet(SVar(params[0].0), SVar(params[1].0))
+    }
+    "%string.get_opt" | "%stringview.get_opt" => {
+      // Core `String::get` / `StringView::get`: `UInt16?` code-unit
+      // read, `None` out of bounds.
+      if !is_receiver("String") && !is_receiver("StringView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String or StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SGet(SVar(params[0].0), SVar(params[1].0))
+    }
+    "%string.view_opt" | "%stringview.view_opt" => {
+      // Core `String::get_view` / `StringView::get_view`: `StringView?`
+      // sub-window with trailing-surrogate rejection at the cut.
+      if !is_receiver("String") && !is_receiver("StringView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String or StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SGetView(
+        SVar(params[0].0),
+        Some(SVar(params[1].0)),
+        match params.length() {
+          3 => Some(SVar(params[2].0))
+          _ => None
+        },
+      )
+    }
+    "%string.code_units" | "%stringview.code_units" => {
+      if !is_receiver("String") && !is_receiver("StringView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String or StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SStringCodeUnits(SVar(params[0].0))
+    }
+    "%readonlyarray.get_opt" => {
+      if !is_receiver("ReadOnlyArray") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on ReadOnlyArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SGet(SVar(params[0].0), SVar(params[1].0))
+    }
+    "%readonlyarray.view" => {
+      if !is_receiver("ReadOnlyArray") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on ReadOnlyArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SExactView(
+        SVar(params[0].0),
+        Some(SVar(params[1].0)),
+        match params.length() {
+          3 => Some(SVar(params[2].0))
+          _ => None
+        },
+      )
+    }
+    "%readonlyarray.view_opt" => {
+      if !is_receiver("ReadOnlyArray") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on ReadOnlyArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SGetView(
+        SVar(params[0].0),
+        Some(SVar(params[1].0)),
+        match params.length() {
+          3 => Some(SVar(params[2].0))
+          _ => None
+        },
+      )
+    }
+    "%readonlyarray.clamped_view" => {
+      if !is_receiver("ReadOnlyArray") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on ReadOnlyArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SClampedView(
+        SVar(params[0].0),
+        Some(SVar(params[1].0)),
+        match params.length() {
+          3 => Some(SVar(params[2].0))
+          _ => None
+        },
+      )
+    }
     _ =>
       raise error_at(
         loc,
-        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class and 2 B-class intrinsics are supported in the subset",
+        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class and 13 C-class intrinsics are supported in the subset",
       )
   }
 }
@@ -8253,11 +8486,16 @@ fn intrinsic_return_type(
       )
   }
   // Element / view type of the generic receiver (`Array[T]`,
-  // `FixedArray[T]`, `ArrayView[T]`, `MutArrayView[T]`); `kind`
-  // selects the element itself, `ArrayView[T]`, or `MutArrayView[T]`.
+  // `FixedArray[T]`, `ArrayView[T]`, `MutArrayView[T]`,
+  // `ReadOnlyArray[T]`); `kind` selects the element itself,
+  // `ArrayView[T]`, or `MutArrayView[T]`.
   fn elem_of(kind : String) -> Ty raise FrontendError {
     match params[0].1 {
-      TyArray(t) | TyFixedArray(t) | TyArrayView(t) | TyMutArrayView(t) =>
+      TyArray(t)
+      | TyFixedArray(t)
+      | TyArrayView(t)
+      | TyMutArrayView(t)
+      | TyReadOnlyArray(t) =>
         if kind == "view" {
           TyArrayView(t)
         } else if kind == "mut_view" {
@@ -8328,6 +8566,78 @@ fn intrinsic_return_type(
           "intrinsic '\{intrinsic}' is only defined on String in the subset, found receiver '\{receiver_name}'",
         )
       }
+    "%stringview.get" | "%stringview.unsafe_get" =>
+      if receiver_name == "StringView" {
+        TyUInt16
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%stringview.length" =>
+      if receiver_name == "StringView" {
+        TyInt
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%string.get_opt" | "%stringview.get_opt" =>
+      if receiver_name == "String" || receiver_name == "StringView" {
+        TyNamedArgs("Option", [TyUInt16])
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String or StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%string.view_opt" | "%stringview.view_opt" =>
+      if receiver_name == "String" || receiver_name == "StringView" {
+        TyNamedArgs("Option", [TyStringView])
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String or StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%string.code_units" | "%stringview.code_units" =>
+      if receiver_name == "String" || receiver_name == "StringView" {
+        TyArrayView(TyUInt16)
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String or StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%readonlyarray.get_opt" =>
+      if receiver_name == "ReadOnlyArray" {
+        TyNamedArgs("Option", [elem_of("elem")])
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on ReadOnlyArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%readonlyarray.view" | "%readonlyarray.clamped_view" =>
+      if receiver_name == "ReadOnlyArray" {
+        elem_of("view")
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on ReadOnlyArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%readonlyarray.view_opt" =>
+      if receiver_name == "ReadOnlyArray" {
+        TyNamedArgs("Option", [elem_of("view")])
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on ReadOnlyArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
     "%char.to_string" =>
       match receiver {
         None => TyString
@@ -8340,7 +8650,7 @@ fn intrinsic_return_type(
     _ =>
       raise error_at(
         loc,
-        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class and 2 B-class intrinsics are supported in the subset",
+        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class and 13 C-class intrinsics are supported in the subset",
       )
   }
 }

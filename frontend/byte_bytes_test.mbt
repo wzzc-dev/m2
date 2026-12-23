@@ -386,8 +386,8 @@ test "bytes expansion typing rejects bad shapes" {
     "fn f(s : String) -> Bytes { s.subbytes(0) }", "'.subbytes()' target: expected a Bytes type",
   )
   expect_failure(
-    "fn f(s : String) -> Int { match s.get_view(0) { Some(v) => 0\n    None => 1 } }",
-    "'.get_view()' target: expected a Bytes, BytesView, Array or ArrayView type",
+    "fn f(xs : Array[Int]) -> Int { let v = xs.mut_view(start=0)\n  match v.get_view(0) { Some(w) => 0\n    None => 1 } }",
+    "'.get_view()' target: expected a Bytes, BytesView, Array, ArrayView, ReadOnlyArray, String or StringView type",
   )
   expect_failure(
     "fn f() -> Bytes { Bytes::makei(3, (i : Int) => i) }", "'Bytes::makei' function must return a Byte",

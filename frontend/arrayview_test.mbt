@@ -355,10 +355,10 @@ test "view/sub aliases extract to exact_view" {
   assert_has(vir, "call void @moonbit_decref(ptr")
   // Non-array receivers are still rejected through the alias.
   expect_failure(
-    "fn f(s : String) -> Int { s.view(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView or MutArrayView type, found String",
+    "fn f(s : String) -> Int { s.view(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView or ReadOnlyArray type, found String",
   )
   expect_failure(
-    "fn f(n : Int) -> Int { n.sub(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView or MutArrayView type, found Int",
+    "fn f(n : Int) -> Int { n.sub(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView or ReadOnlyArray type, found Int",
   )
 }
 
@@ -618,7 +618,7 @@ test "array view methods reject wrong receivers and bad arguments" {
   // (`start_offset` and `clamped_view` accept both view kinds now).
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); match v.get_view() { Some(_) => 1\n      None => 0 } }",
-    "'.get_view()' target: expected a Bytes, BytesView, Array or ArrayView type, found MutArrayView[Int]",
+    "'.get_view()' target: expected a Bytes, BytesView, Array, ArrayView, ReadOnlyArray, String or StringView type, found MutArrayView[Int]",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); v.to_owned().length() }",
@@ -626,10 +626,10 @@ test "array view methods reject wrong receivers and bad arguments" {
   )
   // Non-array receivers are rejected by `clamped_view`.
   expect_failure(
-    "fn f(s : String) -> Int { s.clamped_view().length() }", "'.clamped_view()' target: expected an Array, FixedArray, ArrayView or MutArrayView type, found String",
+    "fn f(s : String) -> Int { s.clamped_view().length() }", "'.clamped_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView or ReadOnlyArray type, found String",
   )
   expect_failure(
-    "fn f(n : Int) -> Int { n.clamped_view().length() }", "'.clamped_view()' target: expected an Array, FixedArray, ArrayView or MutArrayView type, found Int",
+    "fn f(n : Int) -> Int { n.clamped_view().length() }", "'.clamped_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView or ReadOnlyArray type, found Int",
   )
   // `Array` receivers are now accepted for `get_view`/`clamped_view`
   // (core `Array::get_view` / `Array::clamped_view`); `Array` is
@@ -920,10 +920,10 @@ test "mut array view rejects wrong sources, immutable writes and iteration" {
   // `exact_view` accepts `Array`, `FixedArray`, `ArrayView` and
   // `MutArrayView` receivers; other kinds are rejected.
   expect_failure(
-    "fn f(s : String) -> Int { s.exact_view(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView or MutArrayView type, found String",
+    "fn f(s : String) -> Int { s.exact_view(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView or ReadOnlyArray type, found String",
   )
   expect_failure(
-    "fn f(n : Int) -> Int { n.exact_view(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView or MutArrayView type, found Int",
+    "fn f(n : Int) -> Int { n.exact_view(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView or ReadOnlyArray type, found Int",
   )
   // Bounds must be Int for every receiver kind.
   expect_failure(
@@ -1179,14 +1179,14 @@ test "unsafe_view lowers without checks, rebasing view sources" {
 test "unsafe_get/unsafe_set/unsafe_view reject bad receivers and arguments" {
   // unsafe_get only accepts the two view kinds.
   expect_failure(
-    "fn f(xs : Array[Int]) -> Int { xs.unsafe_get(0) }", "'.unsafe_get()' target: expected an ArrayView, MutArrayView or BytesView type, found Array[Int]",
+    "fn f(xs : Array[Int]) -> Int { xs.unsafe_get(0) }", "'.unsafe_get()' target: expected an ArrayView, MutArrayView, BytesView or StringView type, found Array[Int]",
   )
   expect_failure(
     "fn f() -> Int { let mut xs : FixedArray[Int] = [1, 2]; xs.unsafe_get(0) }",
-    "'.unsafe_get()' target: expected an ArrayView, MutArrayView or BytesView type, found FixedArray[Int]",
+    "'.unsafe_get()' target: expected an ArrayView, MutArrayView, BytesView or StringView type, found FixedArray[Int]",
   )
   expect_failure(
-    "fn f(s : String) -> Int { s.unsafe_get(0) }", "'.unsafe_get()' target: expected an ArrayView, MutArrayView or BytesView type, found String",
+    "fn f(s : String) -> Int { s.unsafe_get(0) }", "'.unsafe_get()' target: expected an ArrayView, MutArrayView, BytesView or StringView type, found String",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs[0:1].unsafe_get(\"x\") }", "operand of ''.unsafe_get()' index': expected Int, found String",
