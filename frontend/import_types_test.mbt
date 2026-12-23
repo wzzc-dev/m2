@@ -25,6 +25,19 @@ let types_testpkg_source : String =
   #|  Disk(Coord)
   #|  Blank
   #|}
+  #|pub enum Shape {
+  #|  Circle(Int)
+  #|  Square(Int, Int)
+  #|}
+  #|pub trait Area {
+  #|  area(self : Self) -> Int
+  #|}
+  #|impl Area for Shape with area(self) {
+  #|  match self {
+  #|    Circle(r) => r * 10
+  #|    Square(w, h) => w + h
+  #|  }
+  #|}
   #|
   #|pub trait Sizable {
   #|  size(self : Self) -> Int
@@ -267,4 +280,176 @@ test "import: enum variant of an imported type in a local enum" {
   let ir = types_import_ir(source)
   assert_has(ir, "define i32 @wrap_sum(ptr %w)")
   assert_has(ir, "define void @mb_drop_Wrap(ptr")
+}
+
+///|
+test "import: same-named enum and variants coexist across packages" {
+  let source =
+    #|import { "wzzc-dev/testpkg" }
+    #|enum Shape {
+    #|  Circle(Int)
+    #|  Triangle(Int, Int)
+    #|}
+    #|fn local_area(s : Shape) -> Int {
+    #|  match s {
+    #|    Circle(r) => r * r
+    #|    Triangle(w, h) => w * h
+    #|  }
+    #|}
+    #|fn imported_area(s : @testpkg.Shape) -> Int {
+    #|  match s {
+    #|    @testpkg.Shape::Circle(r) => r * 10
+    #|    @testpkg.Shape::Square(w, h) => w + h
+    #|  }
+    #|}
+    #|fn local_make(r : Int) -> Int {
+    #|  local_area(Circle(r))
+    #|}
+    #|fn imported_make(r : Int) -> Int {
+    #|  imported_area(@testpkg.Shape::Circle(r))
+    #|}
+  let ir = types_import_ir(source)
+  assert_has(ir, "define i32 @local_area(ptr %s)")
+  assert_has(ir, "define i32 @imported_area(ptr %s)")
+  assert_has(ir, "define i32 @local_make(i32 %r)")
+  assert_has(ir, "define i32 @imported_make(i32 %r)")
+  assert_has(ir, "define void @mb_drop_Shape(ptr")
+  assert_has(ir, "define void @mb_drop_testpkg__Shape(ptr")
+}
+
+///|
+test "import: qualified variant construction by package name" {
+  let source =
+    #|import { "wzzc-dev/testpkg" }
+    #|fn qualified_circle(r : Int) -> Int {
+    #|  match @testpkg.Circle(r) {
+    #|    @testpkg.Shape::Circle(v) => v + 1
+    #|    @testpkg.Shape::Square(_, _) => -1
+    #|  }
+    #|}
+  let ir = types_import_ir(source)
+  assert_has(ir, "define i32 @qualified_circle(i32 %r)")
+  assert_has(ir, "define void @mb_drop_testpkg__Shape(ptr")
+}
+
+///|
+test "import: using a variant brings the bare spelling into scope" {
+  let source =
+    #|import { "wzzc-dev/testpkg" }
+    #|using @testpkg { Circle as ImportedCircle }
+    #|enum Shape {
+    #|  Circle(Int)
+    #|  Triangle(Int, Int)
+    #|}
+    #|fn via_using(r : Int) -> Int {
+    #|  match ImportedCircle(r) {
+    #|    ImportedCircle(v) => v * 2
+    #|    _ => -1
+    #|  }
+    #|}
+    #|fn local_still_works(r : Int) -> Int {
+    #|  match Circle(r) {
+    #|    Circle(v) => v + 1
+    #|    _ => -1
+    #|  }
+    #|}
+  let ir = types_import_ir(source)
+  assert_has(ir, "define i32 @via_using(i32 %r)")
+  assert_has(ir, "define i32 @local_still_works(i32 %r)")
+  assert_has(ir, "define void @mb_drop_testpkg__Shape(ptr")
+  assert_has(ir, "define void @mb_drop_Shape(ptr")
+}
+
+///|
+test "import: using the imported enum type qualifies its variants" {
+  let source =
+    #|import { "wzzc-dev/testpkg" }
+    #|using @testpkg { type Shape as ImportedShape }
+    #|fn via_type_using(r : Int) -> Int {
+    #|  match ImportedShape::Circle(r) {
+    #|    ImportedShape::Circle(v) => v * 3
+    #|    _ => -1
+    #|  }
+    #|}
+  let ir = types_import_ir(source)
+  assert_has(ir, "define i32 @via_type_using(i32 %r)")
+  assert_has(ir, "define void @mb_drop_testpkg__Shape(ptr")
+}
+
+///|
+test "import: imported trait impl on a same-named enum is distinct" {
+  let source =
+    #|import { "wzzc-dev/testpkg" }
+    #|trait Area {
+    #|  area(self : Self) -> Int
+    #|}
+    #|enum Shape {
+    #|  Circle(Int)
+    #|  Triangle(Int, Int)
+    #|}
+    #|impl Area for Shape with area(self) {
+    #|  match self {
+    #|    Circle(r) => r * r
+    #|    Triangle(w, h) => w * h
+    #|  }
+    #|}
+    #|fn local_area(r : Int) -> Int {
+    #|  Circle(r).area()
+    #|}
+    #|fn imported_area(r : Int) -> Int {
+    #|  @testpkg.Shape::Circle(r).area()
+    #|}
+  let ir = types_import_ir(source)
+  assert_has(ir, "define i32 @impl_Area_Shape_area(ptr %self)")
+  assert_has(
+    ir, "define i32 @impl_testpkg__Area_testpkg__Shape_area(ptr %self)",
+  )
+  assert_has(ir, "define i32 @local_area(i32 %r)")
+  assert_has(ir, "define i32 @imported_area(i32 %r)")
+}
+
+///|
+test "import: bare variant with no local declaration is rejected" {
+  let source =
+    #|import { "wzzc-dev/testpkg" }
+    #|fn no_local(r : Int) -> Int {
+    #|  Circle(r)
+    #|}
+  let message = types_import_failure(source)
+  assert_true(
+    message.contains("unknown enum variant 'Circle'".to_string_view()),
+  )
+}
+
+///|
+test "import: qualified variant of an unimported package is rejected" {
+  let source =
+    #|import { "wzzc-dev/testpkg" }
+    #|fn unimported(r : Int) -> Int {
+    #|  match @other.Circle(r) {
+    #|    _ => -1
+    #|  }
+    #|}
+  let message = types_import_failure(source)
+  assert_true(
+    message.contains("uses unimported package 'other'".to_string_view()),
+  )
+}
+
+///|
+test "import: using a name that is no variant of the package is rejected" {
+  let message = types_import_failure(
+    (
+      #|import { "wzzc-dev/testpkg" }
+      #|using @testpkg { NoVariant }
+      #|fn via_using() -> Int {
+      #|  -1
+      #|}
+    ),
+  )
+  assert_true(
+    message.contains(
+      "using 'NoVariant' names unknown function, constant or variant 'NoVariant'".to_string_view(),
+    ),
+  )
 }

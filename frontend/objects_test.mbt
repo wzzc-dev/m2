@@ -67,8 +67,7 @@ test "for x in xs lowers to an index loop over the header length" {
   assert_has(ir, "for_each_array_body_")
   assert_has(ir, "for_each_array_step_")
   assert_has(ir, "for_each_array_merge_")
-  assert_has(ir, "sext i32")
-  assert_has(ir, "icmp slt i64")
+  assert_has(ir, "icmp slt i32")
 }
 
 ///|

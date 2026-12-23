@@ -628,6 +628,14 @@ extern int imported_box_rank_string(uint16_t*) __asm__("_imported_box_rank_strin
 extern int imported_box_describe_int(int) __asm__("_imported_box_describe_int");
 extern int top_const_sum(int) __asm__("_top_const_sum");
 extern int top_let_sum(int) __asm__("_top_let_sum");
+extern int dual_local_circle(int) __asm__("_dual_local_circle");
+extern int dual_imported_circle(int) __asm__("_dual_imported_circle");
+extern int dual_imported_pkg_circle(int) __asm__("_dual_imported_pkg_circle");
+extern int dual_local_method(int) __asm__("_dual_local_method");
+extern int dual_imported_method(int) __asm__("_dual_imported_method");
+extern int dual_using_circle(int) __asm__("_dual_using_circle");
+extern int dual_using_square(int, int) __asm__("_dual_using_square");
+extern int dual_type_using_circle(int) __asm__("_dual_type_using_circle");
 extern int getenv_hit_len(void) __asm__("_getenv_hit_len");
 extern int getenv_miss_len(void) __asm__("_getenv_miss_len");
 extern int getenv_set_roundtrip(void) __asm__("_getenv_set_roundtrip");
@@ -1361,6 +1369,14 @@ extern int imported_box_rank_string(uint16_t*);
 extern int imported_box_describe_int(int);
 extern int top_const_sum(int);
 extern int top_let_sum(int);
+extern int dual_local_circle(int);
+extern int dual_imported_circle(int);
+extern int dual_imported_pkg_circle(int);
+extern int dual_local_method(int);
+extern int dual_imported_method(int);
+extern int dual_using_circle(int);
+extern int dual_using_square(int, int);
+extern int dual_type_using_circle(int);
 extern int getenv_hit_len(void);
 extern int getenv_miss_len(void);
 extern int getenv_set_roundtrip(void);
@@ -2787,6 +2803,14 @@ int main(void) {
   printf("top_const_sum(1)=%d\n", top_const_sum(1));
   printf("top_let_sum(0)=%d\n", top_let_sum(0));
   printf("top_let_sum(1)=%d\n", top_let_sum(1));
+  printf("dual_local_circle(3)=%d\n", dual_local_circle(3));
+  printf("dual_imported_circle(3)=%d\n", dual_imported_circle(3));
+  printf("dual_imported_pkg_circle(3)=%d\n", dual_imported_pkg_circle(3));
+  printf("dual_local_method(4)=%d\n", dual_local_method(4));
+  printf("dual_imported_method(4)=%d\n", dual_imported_method(4));
+  printf("dual_using_circle(5)=%d\n", dual_using_circle(5));
+  printf("dual_using_square(2, 3)=%d\n", dual_using_square(2, 3));
+  printf("dual_type_using_circle(2)=%d\n", dual_type_using_circle(2));
   // Environment / file-system subset probes: seed the environment
   // variable and the on-disk file first, then exercise the
   // frontend's getenv / setenv / unsetenv / file_* builtins.

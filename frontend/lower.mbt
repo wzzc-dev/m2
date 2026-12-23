@@ -958,26 +958,12 @@ fn Lowerer::view_element_ptr(
 /// instructions, and AArch64 C ABI leaves the upper 32 bits of `int` argument
 /// registers unspecified. Sign-extending in IR keeps signed comparisons correct
 /// on both backends without changing MoonMIR.
-fn Lowerer::sign_extend_i32(
-  self : Lowerer,
-  value : &@IR.Value,
-) -> &@IR.Value raise {
-  let i64_as_integer = (self.i64_ty : &@IR.IntegerType)
-  self.builder.createSExt(value, i64_as_integer)
-}
 
 ///|
 /// Zero-extend an `i32` value to `i64`. Unsigned 32-bit values
 /// stored in `i32` containers may have garbage in the upper 32 bits
 /// of their register on AArch64 (C ABI), so unsigned comparisons
 /// normalize the same way signed ones do, only zero-extended.
-fn Lowerer::zero_extend_i32(
-  self : Lowerer,
-  value : &@IR.Value,
-) -> &@IR.Value raise {
-  let i64_as_integer = (self.i64_ty : &@IR.IntegerType)
-  self.builder.createZExt(value, i64_as_integer)
-}
 
 ///|
 /// Test whether an `i32` code point is a valid Unicode scalar
@@ -1284,7 +1270,8 @@ fn Lowerer::show_bytes_value(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, length)
+  let cmp_lhs = current
+  let cmp_rhs = length
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
@@ -1426,7 +1413,8 @@ fn Lowerer::show_array_value(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, length)
+  let cmp_lhs = current
+  let cmp_rhs = length
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
@@ -1532,27 +1520,6 @@ fn Lowerer::show_value(
     _ =>
       raise FrontendError(
         "internal lowering error: Show formatting on unsupported type \{res_name(ty)}",
-      )
-  }
-}
-
-///|
-fn Lowerer::comparison_operands(
-  self : Lowerer,
-  operand_ty : ResTy,
-  lhs_value : &@IR.Value,
-  rhs_value : &@IR.Value,
-) -> (&@IR.Value, &@IR.Value) raise {
-  match operand_ty {
-    ResInt | ResInt16 =>
-      (self.sign_extend_i32(lhs_value), self.sign_extend_i32(rhs_value))
-    ResUInt | ResUInt16 | ResByte | ResChar =>
-      (self.zero_extend_i32(lhs_value), self.zero_extend_i32(rhs_value))
-    ResInt64 | ResUInt64 => (lhs_value, rhs_value)
-    ResBool => (lhs_value, rhs_value)
-    _ =>
-      raise FrontendError(
-        "internal lowering error: comparison operand type \{res_name(operand_ty)}",
       )
   }
 }
@@ -2407,7 +2374,7 @@ fn Lowerer::test_pattern(
             literal_ptr,
           ])
           let is_equal = self.builder.createICmpEQ(
-            self.sign_extend_i32(cmp),
+            self.builder.createSExt(cmp, (self.i64_ty : &@IR.IntegerType)),
             (self.ctx.getConstInt64(0) : &@IR.Value),
           )
           let func = self.builder.getInsertFunction()
@@ -2438,9 +2405,8 @@ fn Lowerer::test_pattern(
             SPWild => ()
             _ => {
               let lo_value = self.range_bound_value(lo, ty)
-              let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-                ty, value, lo_value,
-              )
+              let cmp_lhs = value
+              let cmp_rhs = lo_value
               let ge = match ty {
                 ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar =>
                   self.builder.createICmpUGE(cmp_lhs, cmp_rhs)
@@ -2459,9 +2425,8 @@ fn Lowerer::test_pattern(
             }
             _ => {
               let hi_value = self.range_bound_value(hi, ty)
-              let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-                ty, value, hi_value,
-              )
+              let cmp_lhs = value
+              let cmp_rhs = hi_value
               let le = match ty {
                 ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar =>
                   if inclusive_hi {
@@ -3339,10 +3304,7 @@ fn Lowerer::lower_expr(
       let done_bb = self.add_block(func, "bytes_make_done")
       let zero_value = (self.ctx.getConstInt32(0) : &@IR.Value)
       let _ = self.builder.createCondBr(
-        self.builder.createICmpSGE(
-          self.sign_extend_i32(len_value),
-          self.sign_extend_i32(zero_value),
-        ),
+        self.builder.createICmpSGE(len_value, zero_value),
         fill_bb,
         neg_bb,
       )
@@ -3362,10 +3324,7 @@ fn Lowerer::lower_expr(
         name=self.fresh_name("make_i"),
       )
       let _ = self.builder.createCondBr(
-        self.builder.createICmpSLT(
-          self.sign_extend_i32((i_phi : &@IR.Value)),
-          self.sign_extend_i32(len_value),
-        ),
+        self.builder.createICmpSLT((i_phi : &@IR.Value), len_value),
         body_bb,
         done_bb,
       )
@@ -3420,10 +3379,7 @@ fn Lowerer::lower_expr(
         name=self.fresh_name("from_array_i"),
       )
       let _ = self.builder.createCondBr(
-        self.builder.createICmpSLT(
-          self.sign_extend_i32((i_phi : &@IR.Value)),
-          self.sign_extend_i32(len_value),
-        ),
+        self.builder.createICmpSLT((i_phi : &@IR.Value), len_value),
         body_bb,
         done_bb,
       )
@@ -3486,10 +3442,7 @@ fn Lowerer::lower_expr(
         name=self.fresh_name("to_bytes_i"),
       )
       let _ = self.builder.createCondBr(
-        self.builder.createICmpSLT(
-          self.sign_extend_i32((i_phi : &@IR.Value)),
-          self.sign_extend_i32(byte_len),
-        ),
+        self.builder.createICmpSLT((i_phi : &@IR.Value), byte_len),
         body_bb,
         done_bb,
       )
@@ -3543,10 +3496,7 @@ fn Lowerer::lower_expr(
         name=self.fresh_name("to_array_i"),
       )
       let _ = self.builder.createCondBr(
-        self.builder.createICmpSLT(
-          self.sign_extend_i32((i_phi : &@IR.Value)),
-          self.sign_extend_i32(len_value),
-        ),
+        self.builder.createICmpSLT((i_phi : &@IR.Value), len_value),
         body_bb,
         done_bb,
       )
@@ -3931,11 +3881,9 @@ fn Lowerer::lower_expr(
         )
         let cmp = self.call_runtime("mb_string_compare", [lhs_value, rhs_value])
         // `mb_string_compare` returns an i32 whose sign carries the
-        // result; sign-extend it before the `icmp` so a backend that
-        // widens i32 operands without preserving sign (the aarch64
-        // backend materializes `icmp` on raw 64-bit registers) still
-        // sees -1 as negative.
-        let cmp = self.sign_extend_i32(cmp)
+        // result; sign-extend it before the `icmp` so -1 is seen as
+        // negative when comparing against the i64 zero.
+        let cmp = self.builder.createSExt(cmp, (self.i64_ty : &@IR.IntegerType))
         let result = match op {
           "==" =>
             self.builder.createICmpEQ(
@@ -4001,11 +3949,8 @@ fn Lowerer::lower_expr(
             if is_float_ty(lhs.ty) {
               self.lower_float_compare(op, lhs_value, rhs_value)
             } else {
-              let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-                lhs.ty,
-                lhs_value,
-                rhs_value,
-              )
+              let cmp_lhs = lhs_value
+              let cmp_rhs = rhs_value
               match (op, lhs.ty) {
                 ("==", _) => self.builder.createICmpEQ(cmp_lhs, cmp_rhs)
                 ("!=", _) => self.builder.createICmpNE(cmp_lhs, cmp_rhs)
@@ -4723,11 +4668,8 @@ fn Lowerer::lower_expr(
       let _ = self.builder.createBr(cond_bb)
       self.builder.setInsertPoint(cond_bb)
       let current = self.builder.createLoad(self.alloca_type(lo.ty), ptr)
-      let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-        lo.ty,
-        current,
-        hi_value,
-      )
+      let cmp_lhs = current
+      let cmp_rhs = hi_value
       let in_range = match (reverse, inclusive) {
         (false, false) => self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
         (false, true) => self.builder.createICmpSLE(cmp_lhs, cmp_rhs)
@@ -5402,15 +5344,12 @@ fn Lowerer::lower_expr(
           self.i32_ty,
           self.view_field_ptr(array_ptr, 2, self.i32_ty),
         )
-        let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-          ResInt,
-          index_value,
-          length_value,
-        )
+        let cmp_lhs = index_value
+        let cmp_rhs = length_value
         let in_range = self.builder.createAnd(
           self.builder.createICmpSGE(
             cmp_lhs,
-            self.sign_extend_i32((self.ctx.getConstInt32(0) : &@IR.Value)),
+            (self.ctx.getConstInt32(0) : &@IR.Value),
           ),
           self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
         )
@@ -5437,15 +5376,12 @@ fn Lowerer::lower_expr(
           self.i32_ty,
           self.header_meta_ptr(array_ptr),
         )
-        let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-          ResInt,
-          index_value,
-          length_value,
-        )
+        let cmp_lhs = index_value
+        let cmp_rhs = length_value
         let in_range = self.builder.createAnd(
           self.builder.createICmpSGE(
             cmp_lhs,
-            self.sign_extend_i32((self.ctx.getConstInt32(0) : &@IR.Value)),
+            (self.ctx.getConstInt32(0) : &@IR.Value),
           ),
           self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
         )
@@ -5877,11 +5813,8 @@ fn Lowerer::lower_expr(
       let _ = self.builder.createBr(cond_bb)
       self.builder.setInsertPoint(cond_bb)
       let current = self.builder.createLoad(self.i32_ty, index_ptr)
-      let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-        ResInt,
-        current,
-        length_value,
-      )
+      let cmp_lhs = current
+      let cmp_rhs = length_value
       let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
       let cond_end = self.builder.getInsertBlock()
       if cond_end.getTerminator() is None {
@@ -7873,15 +7806,14 @@ fn Lowerer::lower_assert_equal(
     ResString => {
       let cmp = self.call_runtime("mb_string_compare", [lhs_value, rhs_value])
       self.builder.createICmpEQ(
-        self.sign_extend_i32(cmp),
+        self.builder.createSExt(cmp, (self.i64_ty : &@IR.IntegerType)),
         (self.ctx.getConstInt64(0) : &@IR.Value),
       )
     }
     ResFloat | ResDouble => self.builder.createFCmpOEQ(lhs_value, rhs_value)
     _ => {
-      let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-        ty, lhs_value, rhs_value,
-      )
+      let cmp_lhs = lhs_value
+      let cmp_rhs = rhs_value
       self.builder.createICmpEQ(cmp_lhs, cmp_rhs)
     }
   }
@@ -8994,11 +8926,8 @@ fn Lowerer::container_find(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current,
-    length_value,
-  )
+  let cmp_lhs = current
+  let cmp_rhs = length_value
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, miss_bb)
@@ -9011,7 +8940,8 @@ fn Lowerer::container_find(
   )
   match elem_ty {
     ResInt | ResUInt => {
-      let (lhs, rhs) = self.comparison_operands(elem_ty, element, needle)
+      let lhs = element
+      let rhs = needle
       if self.builder.getInsertBlock().getTerminator() is None {
         let _ = self.builder.createCondBr(
           self.builder.createICmpEQ(lhs, rhs),
@@ -9371,11 +9301,8 @@ fn Lowerer::lower_hashmap_remove(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current,
-    length_value,
-  )
+  let cmp_lhs = current
+  let cmp_rhs = length_value
   let _ = self.builder.createCondBr(
     self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
     body_bb,
@@ -9610,11 +9537,8 @@ fn Lowerer::lower_hashset_remove(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current,
-    length_value,
-  )
+  let cmp_lhs = current
+  let cmp_rhs = length_value
   let _ = self.builder.createCondBr(
     self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
     body_bb,
@@ -9752,11 +9676,8 @@ fn Lowerer::lower_hashset_to_array(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current,
-    length_value,
-  )
+  let cmp_lhs = current
+  let cmp_rhs = length_value
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
@@ -9935,7 +9856,8 @@ fn Lowerer::lower_hashset_algebra(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, self_len)
+  let cmp_lhs = current
+  let cmp_rhs = self_len
   let _ = self.builder.createCondBr(
     self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
     body_bb,
@@ -10034,11 +9956,8 @@ fn Lowerer::lower_hashset_algebra(
       let _ = self.builder.createBr(other_cond_bb)
       self.builder.setInsertPoint(other_cond_bb)
       let other_current = self.builder.createLoad(self.i32_ty, other_index_ptr)
-      let (other_cmp_lhs, other_cmp_rhs) = self.comparison_operands(
-        ResInt,
-        other_current,
-        other_len,
-      )
+      let other_cmp_lhs = other_current
+      let other_cmp_rhs = other_len
       let _ = self.builder.createCondBr(
         self.builder.createICmpSLT(other_cmp_lhs, other_cmp_rhs),
         other_body_bb,
@@ -10198,17 +10117,14 @@ fn Lowerer::lower_hashset_predicate(
   // as the scan's own verdict).
   match op {
     "is_subset" | "is_superset" => {
-      let (guard_lhs, guard_rhs) = self.comparison_operands(
-        ResInt,
-        match op {
-          "is_subset" => self_len
-          _ => other_len
-        },
-        match op {
-          "is_subset" => other_len
-          _ => self_len
-        },
-      )
+      let guard_lhs = match op {
+        "is_subset" => self_len
+        _ => other_len
+      }
+      let guard_rhs = match op {
+        "is_subset" => other_len
+        _ => self_len
+      }
       let _ = self.builder.createCondBr(
         self.builder.createICmpSLE(guard_lhs, guard_rhs),
         cond_bb,
@@ -10234,7 +10150,8 @@ fn Lowerer::lower_hashset_predicate(
   }
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, scan_len)
+  let cmp_lhs = current
+  let cmp_rhs = scan_len
   let _ = self.builder.createCondBr(
     self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
     body_bb,
@@ -10367,7 +10284,8 @@ fn Lowerer::lower_hashmap_merge(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, other_len)
+  let cmp_lhs = current
+  let cmp_rhs = other_len
   let _ = self.builder.createCondBr(
     self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
     body_bb,
@@ -10544,11 +10462,8 @@ fn Lowerer::lower_hashmap_retain(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current,
-    length_value,
-  )
+  let cmp_lhs = current
+  let cmp_rhs = length_value
   let _ = self.builder.createCondBr(
     self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
     body_bb,
@@ -10691,11 +10606,8 @@ fn Lowerer::lower_hashset_retain(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current,
-    length_value,
-  )
+  let cmp_lhs = current
+  let cmp_rhs = length_value
   let _ = self.builder.createCondBr(
     self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
     body_bb,
@@ -11461,15 +11373,12 @@ fn Lowerer::lower_get(
   let index_value = self.lower_as_value(
     index, env, mut_env, loops, "'.get()' index",
   )
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    index_value,
-    length_value,
-  )
+  let cmp_lhs = index_value
+  let cmp_rhs = length_value
   let in_range = self.builder.createAnd(
     self.builder.createICmpSGE(
       cmp_lhs,
-      self.sign_extend_i32((self.ctx.getConstInt32(0) : &@IR.Value)),
+      (self.ctx.getConstInt32(0) : &@IR.Value),
     ),
     self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
   )
@@ -11623,15 +11532,12 @@ fn Lowerer::lower_set(
   let index_value = self.lower_as_value(
     index, env, mut_env, loops, "'.set()' index",
   )
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    index_value,
-    length_value,
-  )
+  let cmp_lhs = index_value
+  let cmp_rhs = length_value
   let in_range = self.builder.createAnd(
     self.builder.createICmpSGE(
       cmp_lhs,
-      self.sign_extend_i32((self.ctx.getConstInt32(0) : &@IR.Value)),
+      (self.ctx.getConstInt32(0) : &@IR.Value),
     ),
     self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
   )
@@ -11750,11 +11656,8 @@ fn Lowerer::lower_array_contains(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current,
-    length_value,
-  )
+  let cmp_lhs = current
+  let cmp_rhs = length_value
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, miss_bb)
@@ -11776,7 +11679,8 @@ fn Lowerer::lower_array_contains(
     | ResUInt16
     | ResByte
     | ResChar => {
-      let (lhs, rhs) = self.comparison_operands(elem_ty, element, needle)
+      let lhs = element
+      let rhs = needle
       self.builder.createICmpEQ(lhs, rhs)
     }
     ResFloat | ResDouble => self.builder.createFCmpOEQ(element, needle)
@@ -11943,16 +11847,10 @@ fn Lowerer::lower_view(
       self.lower_as_value(end_expr, env, mut_env, loops, "view end")
     None => length_value
   }
-  let (start_lhs, start_rhs) = self.comparison_operands(
-    ResInt,
-    start_value,
-    (self.ctx.getConstInt32(0) : &@IR.Value),
-  )
-  let (end_lhs, end_rhs) = self.comparison_operands(
-    ResInt,
-    end_value,
-    length_value,
-  )
+  let start_lhs = start_value
+  let start_rhs = (self.ctx.getConstInt32(0) : &@IR.Value)
+  let end_lhs = end_value
+  let end_rhs = length_value
   let range_ok = self.builder.createAnd(
     self.builder.createICmpSGE(start_lhs, start_rhs),
     self.builder.createAnd(
@@ -12068,17 +11966,11 @@ fn Lowerer::lower_slice(
     None => length_value
   }
   let count = self.builder.createSub(end_value, start_value)
-  let (start_lhs, start_rhs) = self.comparison_operands(
-    ResInt,
-    start_value,
-    (self.ctx.getConstInt32(0) : &@IR.Value),
-  )
+  let start_lhs = start_value
+  let start_rhs = (self.ctx.getConstInt32(0) : &@IR.Value)
   let start_ok = self.builder.createICmpSGE(start_lhs, start_rhs)
-  let (end_lhs, end_rhs) = self.comparison_operands(
-    ResInt,
-    end_value,
-    length_value,
-  )
+  let end_lhs = end_value
+  let end_rhs = length_value
   let end_ok = self.builder.createICmpSLE(end_lhs, end_rhs)
   let range_ok = self.builder.createAnd(
     start_ok,
@@ -12125,7 +12017,8 @@ fn Lowerer::lower_slice(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, count)
+  let cmp_lhs = current
+  let cmp_rhs = count
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
@@ -12199,11 +12092,8 @@ fn Lowerer::clamp_fixed_array_length(
   self : Lowerer,
   len_value : &@IR.Value,
 ) -> &@IR.Value raise {
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    len_value,
-    (self.ctx.getConstInt32(0) : &@IR.Value),
-  )
+  let cmp_lhs = len_value
+  let cmp_rhs = (self.ctx.getConstInt32(0) : &@IR.Value)
   let positive = self.builder.createICmpSGT(cmp_lhs, cmp_rhs)
   let func = self.builder.getInsertFunction()
   let pos_bb = self.add_block(func, "fa_len_pos")
@@ -12268,7 +12158,8 @@ fn Lowerer::lower_fixed_array_make(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, count)
+  let cmp_lhs = current
+  let cmp_rhs = count
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
@@ -12380,7 +12271,8 @@ fn Lowerer::lower_bytes_makei(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, count)
+  let cmp_lhs = current
+  let cmp_rhs = count
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
@@ -12468,16 +12360,10 @@ fn Lowerer::lower_bytes_get_view(
       self.lower_as_value(end_expr, env, mut_env, loops, "'.get_view()' end")
     None => length_value
   }
-  let (start_lhs, start_rhs) = self.comparison_operands(
-    ResInt,
-    start_value,
-    (self.ctx.getConstInt32(0) : &@IR.Value),
-  )
-  let (end_lhs, end_rhs) = self.comparison_operands(
-    ResInt,
-    end_value,
-    length_value,
-  )
+  let start_lhs = start_value
+  let start_rhs = (self.ctx.getConstInt32(0) : &@IR.Value)
+  let end_lhs = end_value
+  let end_rhs = length_value
   let range_ok = self.builder.createAnd(
     self.builder.createICmpSGE(start_lhs, start_rhs),
     self.builder.createAnd(
@@ -12628,17 +12514,11 @@ fn Lowerer::lower_bytes_subbytes(
     None => length_value
   }
   let count = self.builder.createSub(end_value, start_value)
-  let (start_lhs, start_rhs) = self.comparison_operands(
-    ResInt,
-    start_value,
-    (self.ctx.getConstInt32(0) : &@IR.Value),
-  )
+  let start_lhs = start_value
+  let start_rhs = (self.ctx.getConstInt32(0) : &@IR.Value)
   let start_ok = self.builder.createICmpSGE(start_lhs, start_rhs)
-  let (end_lhs, end_rhs) = self.comparison_operands(
-    ResInt,
-    end_value,
-    length_value,
-  )
+  let end_lhs = end_value
+  let end_rhs = length_value
   let range_ok = self.builder.createAnd(
     start_ok,
     self.builder.createAnd(
@@ -12668,10 +12548,7 @@ fn Lowerer::lower_bytes_subbytes(
     name=self.fresh_name("subbytes_i"),
   )
   let _ = self.builder.createCondBr(
-    self.builder.createICmpSLT(
-      self.sign_extend_i32((i_phi : &@IR.Value)),
-      self.sign_extend_i32(count),
-    ),
+    self.builder.createICmpSLT((i_phi : &@IR.Value), count),
     body_bb,
     done_bb,
   )
@@ -12738,7 +12615,8 @@ fn Lowerer::lower_fixed_array_makei(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, count)
+  let cmp_lhs = current
+  let cmp_rhs = count
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
@@ -12818,11 +12696,8 @@ fn Lowerer::copy_container_to_fresh_payload(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current,
-    length_value,
-  )
+  let cmp_lhs = current
+  let cmp_rhs = length_value
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
@@ -12935,11 +12810,8 @@ fn Lowerer::lower_is_empty(
         "internal lowering error: '.is_empty()' target is not an Array, FixedArray, ArrayView, MutArrayView, Bytes or BytesView",
       )
   }
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    length_value,
-    (self.ctx.getConstInt32(0) : &@IR.Value),
-  )
+  let cmp_lhs = length_value
+  let cmp_rhs = (self.ctx.getConstInt32(0) : &@IR.Value)
   let empty = self.builder.createICmpEQ(cmp_lhs, cmp_rhs)
   self.drop_value(target.ty, ptr)
   Some((empty : &@IR.Value))
@@ -12988,11 +12860,8 @@ fn Lowerer::lower_rev(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current,
-    length_value,
-  )
+  let cmp_lhs = current
+  let cmp_rhs = length_value
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
@@ -13082,7 +12951,8 @@ fn Lowerer::lower_rev_in_place(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, half)
+  let cmp_lhs = current
+  let cmp_rhs = half
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
@@ -13172,11 +13042,8 @@ fn Lowerer::lower_copy(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current,
-    length_value,
-  )
+  let cmp_lhs = current
+  let cmp_rhs = length_value
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
@@ -13235,11 +13102,8 @@ fn Lowerer::concat_copy_pass(
   let merge_bb = self.add_block(func, tag + "_merge")
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    self.builder.createLoad(self.i32_ty, index_ptr),
-    src_count,
-  )
+  let cmp_lhs = self.builder.createLoad(self.i32_ty, index_ptr)
+  let cmp_rhs = src_count
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
@@ -13412,11 +13276,8 @@ fn Lowerer::lower_contains_all(
   let merge_bb = self.add_block(func, "contains_all_merge")
   let _ = self.builder.createBr(outer_cond_bb)
   self.builder.setInsertPoint(outer_cond_bb)
-  let (outer_lhs, outer_rhs) = self.comparison_operands(
-    ResInt,
-    self.builder.createLoad(self.i32_ty, outer_index_ptr),
-    other_len,
-  )
+  let outer_lhs = self.builder.createLoad(self.i32_ty, outer_index_ptr)
+  let outer_rhs = other_len
   let has_needle = self.builder.createICmpSLT(outer_lhs, outer_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(has_needle, outer_body_bb, done_bb)
@@ -13452,11 +13313,8 @@ fn Lowerer::lower_contains_all(
   let inner_miss_bb = self.add_block(func, "contains_all_inner_miss")
   let _ = self.builder.createBr(inner_cond_bb)
   self.builder.setInsertPoint(inner_cond_bb)
-  let (inner_lhs, inner_rhs) = self.comparison_operands(
-    ResInt,
-    self.builder.createLoad(self.i32_ty, inner_index_ptr),
-    target_len,
-  )
+  let inner_lhs = self.builder.createLoad(self.i32_ty, inner_index_ptr)
+  let inner_rhs = target_len
   let in_range = self.builder.createICmpSLT(inner_lhs, inner_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, inner_body_bb, inner_miss_bb)
@@ -13484,7 +13342,8 @@ fn Lowerer::lower_contains_all(
     | ResUInt16
     | ResByte
     | ResChar => {
-      let (lhs, rhs) = self.comparison_operands(elem_ty, element, needle)
+      let lhs = element
+      let rhs = needle
       self.builder.createICmpEQ(lhs, rhs)
     }
     ResFloat | ResDouble => self.builder.createFCmpOEQ(element, needle)
@@ -13612,11 +13471,8 @@ fn Lowerer::lower_sort(
   let merge_bb = self.add_block(func, "sort_merge")
   let _ = self.builder.createBr(outer_cond_bb)
   self.builder.setInsertPoint(outer_cond_bb)
-  let (outer_lhs, outer_rhs) = self.comparison_operands(
-    ResInt,
-    self.builder.createLoad(self.i32_ty, outer_index_ptr),
-    length_value,
-  )
+  let outer_lhs = self.builder.createLoad(self.i32_ty, outer_index_ptr)
+  let outer_rhs = length_value
   let has_more = self.builder.createICmpSLT(outer_lhs, outer_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(has_more, outer_body_bb, merge_bb)
@@ -13636,11 +13492,8 @@ fn Lowerer::lower_sort(
   let _ = self.builder.createBr(inner_cond_bb)
   self.builder.setInsertPoint(inner_cond_bb)
   let j_value = self.builder.createLoad(self.i32_ty, inner_index_ptr)
-  let (j_lhs, j_rhs) = self.comparison_operands(
-    ResInt,
-    j_value,
-    (self.ctx.getConstInt32(0) : &@IR.Value),
-  )
+  let j_lhs = j_value
+  let j_rhs = (self.ctx.getConstInt32(0) : &@IR.Value)
   let j_positive = self.builder.createICmpSGT(j_lhs, j_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(j_positive, inner_check_bb, inner_done_bb)
@@ -13657,10 +13510,9 @@ fn Lowerer::lower_sort(
   let key_now = self.builder.createLoad(self.elem_type(elem_ty), tmp_ptr)
   let should_shift = match elem_ty {
     ResFloat | ResDouble => self.builder.createFCmpOLT(key_now, prev)
-    _ => {
-      let (lhs, rhs) = self.comparison_operands(elem_ty, key_now, prev)
-      self.builder.createICmpSLT(lhs, rhs)
-    }
+    ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar =>
+      self.builder.createICmpULT(key_now, prev)
+    _ => self.builder.createICmpSLT(key_now, prev)
   }
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(
@@ -13760,7 +13612,8 @@ fn Lowerer::lower_string_contains(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(ResInt, current, last_start)
+  let cmp_lhs = current
+  let cmp_rhs = last_start
   // `last_start < 0` (needle longer than haystack) skips straight to
   // the miss; the empty-needle case (needle_len == 0) matches at 0
   // via the range-equal call with length 0.
@@ -13848,17 +13701,11 @@ fn Lowerer::lower_substring(
     None => length_value
   }
   let count = self.builder.createSub(end_value, start_value)
-  let (start_lhs, start_rhs) = self.comparison_operands(
-    ResInt,
-    start_value,
-    (self.ctx.getConstInt32(0) : &@IR.Value),
-  )
+  let start_lhs = start_value
+  let start_rhs = (self.ctx.getConstInt32(0) : &@IR.Value)
   let start_ok = self.builder.createICmpSGE(start_lhs, start_rhs)
-  let (end_lhs, end_rhs) = self.comparison_operands(
-    ResInt,
-    end_value,
-    length_value,
-  )
+  let end_lhs = end_value
+  let end_rhs = length_value
   let range_ok = self.builder.createAnd(
     start_ok,
     self.builder.createAnd(
@@ -14257,11 +14104,8 @@ fn Lowerer::lower_map(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current,
-    length_value,
-  )
+  let cmp_lhs = current
+  let cmp_rhs = length_value
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
@@ -14401,11 +14245,8 @@ fn Lowerer::lower_filter(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current,
-    length_value,
-  )
+  let cmp_lhs = current
+  let cmp_rhs = length_value
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
@@ -14761,11 +14602,8 @@ fn Lowerer::iter_pull_source(
       let _ = self.builder.createBr(cond_bb)
       self.builder.setInsertPoint(cond_bb)
       let current = self.builder.createLoad(self.i32_ty, idx_slot)
-      let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-        ResInt,
-        current,
-        len_value,
-      )
+      let cmp_lhs = current
+      let cmp_rhs = len_value
       let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
       if self.builder.getInsertBlock().getTerminator() is None {
         let _ = self.builder.createCondBr(in_range, elem_bb, merge_bb)
@@ -14801,11 +14639,8 @@ fn Lowerer::iter_pull_source(
       let _ = self.builder.createBr(cond_bb)
       self.builder.setInsertPoint(cond_bb)
       let current = self.builder.createLoad(self.i32_ty, idx_slot)
-      let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-        ResInt,
-        current,
-        len_value,
-      )
+      let cmp_lhs = current
+      let cmp_rhs = len_value
       let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
       if self.builder.getInsertBlock().getTerminator() is None {
         let _ = self.builder.createCondBr(in_range, elem_bb, merge_bb)
@@ -14860,9 +14695,8 @@ fn Lowerer::iter_pull_source(
       self.builder.setInsertPoint(cond_bb)
       let current = self.builder.createLoad(value_ty, cur_slot)
       let hi_value = self.builder.createLoad(value_ty, hi_slot)
-      let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-        range_ty, current, hi_value,
-      )
+      let cmp_lhs = current
+      let cmp_rhs = hi_value
       let in_range = match (reverse, inclusive) {
         (false, false) => self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
         (false, true) => self.builder.createICmpSLE(cmp_lhs, cmp_rhs)
@@ -14942,11 +14776,8 @@ fn Lowerer::iter_pull_source(
       let _ = self.builder.createBr(cond_bb)
       self.builder.setInsertPoint(cond_bb)
       let current = self.builder.createLoad(self.i32_ty, idx_slot)
-      let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-        ResInt,
-        current,
-        len_value,
-      )
+      let cmp_lhs = current
+      let cmp_rhs = len_value
       let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
       let first_bb = self.add_block(func, "iter_string_first")
       let _ = self.builder.createCondBr(in_range, first_bb, merge_bb)
@@ -16006,11 +15837,8 @@ fn Lowerer::iter_pull_cursor(
         self.header_meta_ptr(array_ptr),
       )
       let idx_value = self.builder.createLoad(self.i32_ty, idx_slot)
-      let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-        ResInt,
-        idx_value,
-        len_value,
-      )
+      let cmp_lhs = idx_value
+      let cmp_rhs = len_value
       let has_elem = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
       let elem_bb2 = self.add_block(func, "iter_flat_map_elem")
       let _ = self.builder.createCondBr(has_elem, elem_bb2, advance_bb)
@@ -16948,11 +16776,8 @@ fn Lowerer::lower_container_is_empty(
     self.i32_ty,
     self.header_meta_ptr(first_array),
   )
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    length_value,
-    (self.ctx.getConstInt32(0) : &@IR.Value),
-  )
+  let cmp_lhs = length_value
+  let cmp_rhs = (self.ctx.getConstInt32(0) : &@IR.Value)
   let empty = self.builder.createICmpEQ(cmp_lhs, cmp_rhs)
   self.drop_value(target.ty, ptr)
   Some((empty : &@IR.Value))
@@ -17092,11 +16917,8 @@ fn Lowerer::option_is_some(
   self : Lowerer,
   ptr : &@IR.Value,
 ) -> &@IR.Value raise {
-  let (lhs, rhs) = self.comparison_operands(
-    ResInt,
-    self.meta_tag_value(ptr),
-    (self.ctx.getConstInt32(0) : &@IR.Value),
-  )
+  let lhs = self.meta_tag_value(ptr)
+  let rhs = (self.ctx.getConstInt32(0) : &@IR.Value)
   self.builder.createICmpEQ(lhs, rhs)
 }
 
@@ -17258,11 +17080,8 @@ fn Lowerer::lower_hashmap_update(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current_idx = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current_idx,
-    length_value,
-  )
+  let cmp_lhs = current_idx
+  let cmp_rhs = length_value
   let _ = self.builder.createCondBr(
     self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
     body_bb,
@@ -17632,11 +17451,8 @@ fn Lowerer::lower_hashmap_each(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current,
-    length_value,
-  )
+  let cmp_lhs = current
+  let cmp_rhs = length_value
   let _ = self.builder.createCondBr(
     self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
     body_bb,
@@ -17747,11 +17563,8 @@ fn Lowerer::lower_hashmap_filter(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current,
-    length_value,
-  )
+  let cmp_lhs = current
+  let cmp_rhs = length_value
   let _ = self.builder.createCondBr(
     self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
     body_bb,
@@ -17881,11 +17694,8 @@ fn Lowerer::lower_hashmap_to_array(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current,
-    length_value,
-  )
+  let cmp_lhs = current
+  let cmp_rhs = length_value
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
@@ -18191,11 +18001,8 @@ fn Lowerer::lower_hashmap_remove_and_get(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current,
-    length_value,
-  )
+  let cmp_lhs = current
+  let cmp_rhs = length_value
   let _ = self.builder.createCondBr(
     self.builder.createICmpSLT(cmp_lhs, cmp_rhs),
     body_bb,
@@ -18310,11 +18117,8 @@ fn Lowerer::container_copy_array(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(cond_bb)
   let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let (cmp_lhs, cmp_rhs) = self.comparison_operands(
-    ResInt,
-    current,
-    length_value,
-  )
+  let cmp_lhs = current
+  let cmp_rhs = length_value
   let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)

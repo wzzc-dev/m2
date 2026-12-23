@@ -59,16 +59,15 @@ test "UInt arithmetic stays in i32 and division goes through runtime helpers" {
 }
 
 ///|
-test "UInt comparisons zero-extend to i64 and use unsigned predicates" {
+test "UInt comparisons use i32 unsigned predicates" {
   let source =
     #|fn u_gt(a : UInt, b : UInt) -> Bool { a > b }
     #|fn u_le(a : UInt, b : UInt) -> Bool { a <= b }
     #|fn u_shr(a : UInt, n : Int) -> UInt { a >> n }
   let ir = ir_of(source)
-  assert_has(ir, "zext i32 %a to i64")
-  assert_has(ir, "zext i32 %b to i64")
-  assert_has(ir, "icmp ugt i64")
-  assert_has(ir, "icmp ule i64")
+  assert_has(ir, "icmp ugt i32 %a, %b")
+  assert_has(ir, "icmp ule i32 %a, %b")
+  assert_not_has(ir, "zext i32")
   assert_has(ir, "and i32 %n, 31")
   assert_has(ir, "lshr i32 %a, %")
   assert_not_has(ir, "ashr")

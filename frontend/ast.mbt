@@ -1919,6 +1919,84 @@ fn prefix_named_type(name : String, ctx : ExtractCtx) -> String {
 }
 
 ///|
+/// Whether `name` is one of the built-in enum variants that live in
+/// the global built-in table regardless of package: `Some`/`None`
+/// (`Option`) and `Failure`. User declarations of these names are
+/// rejected as duplicates at typecheck, so they are never renamed
+/// by any namespace mangling.
+fn is_builtin_variant(name : String) -> Bool {
+  name == "Some" || name == "None" || name == "Failure"
+}
+
+///|
+/// Prefix a variant name when extracting an imported package: the
+/// variant becomes `<alias>__<Variant>` so imported variants
+/// coexist with same-spelled local variants (variant names are no
+/// longer globally unique; the qualified name `alias__Variant`
+/// identifies the declaration). Built-in variants (`Some`/`None`/
+/// `Failure`) keep their bare name, and names already carrying a
+/// `__` prefix (a `using` rewrite or a qualified spelling) are not
+/// prefixed twice.
+fn prefix_variant_name(name : String, ctx : ExtractCtx) -> String {
+  if is_builtin_variant(name) || name.contains("__") {
+    return name
+  }
+  match ctx.name_prefix {
+    Some(_) => decl_type_prefix(ctx) + name
+    None => name
+  }
+}
+
+///|
+/// Resolve a variant name qualified by a type spelling
+/// (`Enum::Variant` / `@alias.Enum::Variant` / `Shape::Circle`
+/// after `using @alias { type Shape }`): the resolved type name
+/// determines the namespace. A mangled imported type
+/// (`alias__Enum`) maps to `alias__Variant`; a bare local type maps
+/// to the bare variant. Built-in variants are never prefixed.
+fn variant_name_for_type(type_name : String, variant : String) -> String {
+  if is_builtin_variant(variant) {
+    return variant
+  }
+  let pos = index_of(type_name, "__")
+  if pos >= 0 {
+    type_name.substring(start=0, end=pos + 2) + variant
+  } else {
+    variant
+  }
+}
+
+///|
+/// Resolve a `@pkg.Variant` constructor spelling (`Package(pkg)`
+/// extra info) to its mangled variant name. The package must be
+/// imported; an unimported alias is rejected like every other
+/// qualified spelling. Built-in variants are never prefixed.
+fn resolve_qualified_variant(
+  ctx : ExtractCtx,
+  pkg : String,
+  variant : String,
+  loc : @basic.Location,
+) -> String raise FrontendError {
+  let mut found = false
+  for imp in ctx.imports {
+    if imp.alias_ == pkg {
+      found = true
+    }
+  }
+  if !found {
+    raise error_at(
+      loc,
+      "qualified constructor '\{pkg}::\{variant}' uses unimported package '\{pkg}' in the subset",
+    )
+  }
+  if is_builtin_variant(variant) {
+    variant
+  } else {
+    imported_name(pkg, variant)
+  }
+}
+
+///|
 fn extract_type(
   ty : @syntax.Type,
   type_params : Array[String],
@@ -2552,27 +2630,33 @@ fn extract_pattern(
       // `extra_info`: `TypeName(@alias.Enum)` (local variant
       // spelling) or `TypeNameWithConstrPackage(type_name, pkg)`
       // (`@alias.Enum::Variant` / `@alias.Enum::@pkg.Variant`).
-      // Variant names are globally unique in the subset, so the
-      // variant name alone identifies the enum; only the type-name
-      // package form is accepted and checked against the import
-      // context, the constructor-package form is rejected (the
-      // qualified type already names the package).
-      match constr.extra_info {
+      // The variant is resolved by the enum it qualifies: a
+      // qualified type spelling (`@alias.Enum::Variant`, or a bare
+      // `Enum::Variant` after `using @alias { type Enum }`) picks
+      // the namespace of the resolved type name; `@pkg.Variant`
+      // names the package directly. A bare `Variant` keeps the
+      // spelling it was written with (a `using @pkg { Variant }`
+      // binding is rewritten to the mangled name later, once the
+      // imported surface is known; an unbound bare name resolves
+      // against the local namespace at typecheck).
+      let name = match constr.extra_info {
         TypeName(type_name) => {
-          let _ = resolve_type_name(type_name.name, ctx, type_name.loc)
+          let resolved = resolve_type_name(type_name.name, ctx, type_name.loc)
+          variant_name_for_type(resolved, constr.name.name)
         }
         TypeNameWithConstrPackage(type_name~, pkg~) => {
-          let _ = resolve_type_name(type_name.name, ctx, type_name.loc)
+          let resolved = resolve_type_name(type_name.name, ctx, type_name.loc)
           let _ = pkg
+          variant_name_for_type(resolved, constr.name.name)
         }
-        NoExtraInfo => ()
-        Package(_) =>
-          raise error_at(
-            loc, "qualified constructor patterns '@pkg.Variant' are not supported in the subset; write the qualified type, e.g. '@alias.Enum::Variant'",
-          )
-        _ => ()
+        Package(pkg) =>
+          resolve_qualified_variant(ctx, pkg, constr.name.name, loc)
+        // A bare variant pattern: inside an imported package it is
+        // the package's own variant, prefixed like the declaration;
+        // in the importing package it keeps its spelling for the
+        // surface-aware `using` rewrite.
+        _ => prefix_variant_name(constr.name.name, ctx)
       }
-      let name = constr.name.name
       let arg_pats : Array[SubPattern] = []
       match args {
         Some(arg_list) =>
@@ -3052,22 +3136,31 @@ fn extract_expr(
           match func {
             Constr(constr~, ..) => {
               // `TypeName::Variant(args)` / `@alias.Enum::Variant(args)`
-              // carry the enum type in `extra_info`; the variant
-              // name is globally unique, so validate the qualified
-              // type against the import context and keep the bare
-              // variant name (as before).
-              let _ = match constr.extra_info {
+              // carry the enum type in `extra_info`: the variant
+              // resolves in the namespace of the resolved type name
+              // (`@alias.Enum` -> `alias__Variant`). A bare
+              // `Variant(args)` keeps its spelling: inside an
+              // imported package it is prefixed like the declaration;
+              // in the importing package a `using @pkg { Variant }`
+              // binding is rewritten to the mangled name later, once
+              // the imported surface is known, and an unbound bare
+              // name resolves against the local namespace.
+              let variant_name = match constr.extra_info {
                 TypeName(type_name) =>
-                  resolve_type_name(type_name.name, ctx, type_name.loc)
+                  variant_name_for_type(
+                    resolve_type_name(type_name.name, ctx, type_name.loc),
+                    constr.name.name,
+                  )
                 TypeNameWithConstrPackage(type_name~, pkg~) => {
                   let _ = pkg
-                  resolve_type_name(type_name.name, ctx, type_name.loc)
-                }
-                Package(_) =>
-                  raise error_at(
-                    loc, "qualified constructor '@pkg.Variant' is not supported in the subset; write the qualified type, e.g. '@alias.Enum::Variant'",
+                  variant_name_for_type(
+                    resolve_type_name(type_name.name, ctx, type_name.loc),
+                    constr.name.name,
                   )
-                _ => ""
+                }
+                Package(pkg) =>
+                  resolve_qualified_variant(ctx, pkg, constr.name.name, loc)
+                _ => prefix_variant_name(constr.name.name, ctx)
               }
               if constr.name.name == "HashMap" || constr.name.name == "HashSet" {
                 // `HashMap([...])` / `HashSet([...])` constructors
@@ -3088,7 +3181,7 @@ fn extract_expr(
               } else {
                 // `Variant(args...)` or `TypeName::Variant(args...)`
                 // enum construction.
-                SEnumConstr(constr.name.name, arguments)
+                SEnumConstr(variant_name, arguments)
               }
             }
             Method(type_name~, method_name~, ..) => {
@@ -3453,27 +3546,44 @@ fn extract_expr(
           // The parser reports `Enum::Variant` as a `Constr` whose
           // `extra_info` names the enum type, so it is not an effect
           // operation. (Variants with arguments go through `Apply`,
-          // not `DotApply`.) Validate the qualified type the same way
-          // the bare-`Constr` arm does, then keep the bare variant
-          // name as the receiver of a method call.
+          // not `DotApply`.) The variant resolves in the namespace
+          // of the resolved type name, like the bare-`Constr` arm.
           match constr.extra_info {
-            TypeName(type_name) => {
-              let _ = resolve_type_name(type_name.name, ctx, type_name.loc)
+            TypeName(type_name) =>
               return SMethodCall(
-                SEnumConstr(constr.name.name, []),
+                SEnumConstr(
+                  variant_name_for_type(
+                    resolve_type_name(type_name.name, ctx, type_name.loc),
+                    constr.name.name,
+                  ),
+                  [],
+                ),
                 method_name.name,
                 extract_call_args(args, loc, ctx),
               )
-            }
             TypeNameWithConstrPackage(type_name~, pkg~) => {
               let _ = pkg
-              let _ = resolve_type_name(type_name.name, ctx, type_name.loc)
               return SMethodCall(
-                SEnumConstr(constr.name.name, []),
+                SEnumConstr(
+                  variant_name_for_type(
+                    resolve_type_name(type_name.name, ctx, type_name.loc),
+                    constr.name.name,
+                  ),
+                  [],
+                ),
                 method_name.name,
                 extract_call_args(args, loc, ctx),
               )
             }
+            Package(pkg) =>
+              return SMethodCall(
+                SEnumConstr(
+                  resolve_qualified_variant(ctx, pkg, constr.name.name, loc),
+                  [],
+                ),
+                method_name.name,
+                extract_call_args(args, loc, ctx),
+              )
             _ => ()
           }
           // `Bytes::make` / `Bytes::from_array` -- core constructors
@@ -4872,19 +4982,39 @@ fn extract_expr(
               SVar(resolved)
             }
           } else {
-            SEnumConstr(name, [])
+            // Zero-argument variant: inside an imported package the
+            // bare name is prefixed like the declaration; a
+            // `using`-bound name keeps its bare spelling for the
+            // surface-aware rewrite in `check_program_with_imports`.
+            SEnumConstr(prefix_variant_name(name, ctx), [])
           }
         }
         Package(pkg) =>
+          // `@alias.Variant` / `@alias.CONST`: a variant when the
+          // name is a `pub` enum variant of the imported package,
+          // else a qualified constant reference. The decision needs
+          // the imported surface, so the reference is kept as a
+          // mangled `SVar` and rewritten by
+          // `check_program_with_imports` (which rejects the name
+          // when it is neither a variant nor a constant).
           SVar(resolve_qualified_name(ctx, pkg, constr.name.name, loc))
-        TypeName(type_name) => {
-          let _ = resolve_type_name(type_name.name, ctx, type_name.loc)
-          SEnumConstr(constr.name.name, [])
-        }
+        TypeName(type_name) =>
+          SEnumConstr(
+            variant_name_for_type(
+              resolve_type_name(type_name.name, ctx, type_name.loc),
+              constr.name.name,
+            ),
+            [],
+          )
         TypeNameWithConstrPackage(type_name~, pkg~) => {
           let _ = pkg
-          let _ = resolve_type_name(type_name.name, ctx, type_name.loc)
-          SEnumConstr(constr.name.name, [])
+          SEnumConstr(
+            variant_name_for_type(
+              resolve_type_name(type_name.name, ctx, type_name.loc),
+              constr.name.name,
+            ),
+            [],
+          )
         }
       }
     Method(type_name~, method_name~, loc~) => {
@@ -5585,7 +5715,16 @@ fn extract_enum_decl(
               args.push(extract_type(arg.ty, type_params, ctx))
             }
         }
-        variants.push({ name: constr.name.name, args, })
+        // Variant names are namespaced by package: extracting an
+        // imported package prefixes each variant with the package
+        // alias (`testpkg__Circle`), so a local `Circle` and an
+        // imported `Circle` coexist. Built-in variants keep their
+        // bare name. References inside the package are prefixed
+        // the same way (`prefix_variant_name`).
+        variants.push({
+          name: prefix_variant_name(constr.name.name, ctx),
+          args,
+        })
       }
       {
         name: decl_type_prefix(ctx) + decl.tycon,

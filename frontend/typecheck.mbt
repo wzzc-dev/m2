@@ -4017,6 +4017,11 @@ fn find_variant(enum_decl : SubEnum, name : String) -> SubVariant? {
 }
 
 ///|
+fn enum_declares_variant(enum_decl : SubEnum, name : String) -> Bool {
+  find_variant(enum_decl, name).is_some()
+}
+
+///|
 fn find_struct_field(decl : SubStruct, name : String) -> SubStructField? {
   for field in decl.fields {
     if field.name == name {
@@ -10132,7 +10137,9 @@ fn check_expr_mut_try(
       // argument types against the generic declaration's pattern
       // types, materialize the instance, then re-check against it.
       // A variant name in a generic declaration wins over a
-      // materialized instance (variant names are globally unique).
+      // materialized instance; the prefixed name (`alias__Wrap`
+      // vs `Wrap`) keeps an imported generic enum distinct from a
+      // local one with the same variant spelling.
       let mut generic_found : (String, SubVariant)? = None
       for enum_decl in ctx.generic_enums.values() {
         match find_variant(enum_decl, variant) {
@@ -10598,6 +10605,42 @@ fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
       // first branch only, or each name would be recorded once
       // per branch.
       collect_pattern_bindings(branches[0], bound)
+    _ => ()
+  }
+}
+
+///|
+/// Collect the variant names a pattern refers to (`SPConstr` heads,
+/// recursively), for `merge_dependencies`: a mangled
+/// `alias__Variant` head in a merged body signals a dependency on
+/// the enum that declares it (see the `SEnumConstr` arm of
+/// `collect_name_refs`).
+fn collect_pattern_variant_refs(pat : SubPattern, out : Array[String]) -> Unit {
+  match pat {
+    SPConstr(variant, arg_pats) => {
+      if !out.contains(variant) {
+        out.push(variant)
+      }
+      for arg_pat in arg_pats {
+        collect_pattern_variant_refs(arg_pat, out)
+      }
+    }
+    SPTuple(subpats) =>
+      for subpat in subpats {
+        collect_pattern_variant_refs(subpat, out)
+      }
+    SPArray(prefix, suffix, _) => {
+      for subpat in prefix {
+        collect_pattern_variant_refs(subpat, out)
+      }
+      for subpat in suffix {
+        collect_pattern_variant_refs(subpat, out)
+      }
+    }
+    SPOr(branches) =>
+      for branch in branches {
+        collect_pattern_variant_refs(branch, out)
+      }
     _ => ()
   }
 }
@@ -12104,6 +12147,13 @@ priv struct ImportedSurface {
   /// Re-exported types: `(local_name, mangled_name)` for each
   /// `pub using @inner { type T }` / `{ trait Tr }`.
   reexported_types : Array[(String, String)]
+  /// Re-exported enum variants: `(local_name, mangled_name)` for
+  /// each `pub using @inner { Variant }` / `{ Variant as local }`,
+  /// where `mangled_name` is the nested package's variant name
+  /// (`inner__Variant`). The owning enum is merged by the top-level
+  /// caller through `merge_reexports`; the importer reaches the
+  /// variant through its direct alias.
+  reexported_variants : Array[(String, String)]
   /// Nested import surfaces, keyed by the nested import's alias.
   /// Kept so the top-level caller can merge declarations behind
   /// re-exports; never merged directly otherwise.
@@ -12190,8 +12240,24 @@ fn resolve_imported_package(
       }
     }
     if !found {
+      // A `pub` enum variant of the nested package: a value `using`
+      // may name a variant, not only a function/constant.
+      for decl in surface.enums {
+        if enum_declares_variant(decl, mangled) {
+          found = true
+        }
+      }
+    }
+    if !found {
+      for (local_name, _) in surface.reexported_variants {
+        if local_name == using_.target_name {
+          found = true
+        }
+      }
+    }
+    if !found {
       raise FrontendError(
-        "using '\{using_.local_name}' names unknown function or constant '\{using_.target_name}' in package '\{using_.pkg_alias}'",
+        "using '\{using_.local_name}' names unknown function, constant or variant '\{using_.target_name}' in package '\{using_.pkg_alias}'",
       )
     }
   }
@@ -12307,6 +12373,7 @@ fn resolve_imported_package(
   let reexported_funcs : Array[(String, String)] = []
   let reexported_consts : Array[(String, String)] = []
   let reexported_types : Array[(String, String)] = []
+  let reexported_variants : Array[(String, String)] = []
   // Every value `using` binding of this package, for
   // `merge_dependencies`: bodies extracted with a plain
   // `using @inner { f }` reference the mangled `inner__f`, and
@@ -12323,11 +12390,27 @@ fn resolve_imported_package(
       continue
     }
     let mangled = imported_name(using_.pkg_alias, using_.target_name)
-    // A `Value` binding may name a function or a constant; record
-    // it in the matching re-export list so `merge_reexports` can
-    // find the declaration. The lookup checks both lists anyway.
-    let mut is_constant = false
+    // A `Value` binding may name a function, a constant or an enum
+    // variant; record it in the matching re-export list so
+    // `merge_reexports` can find the declaration. The lookup
+    // checks the lists anyway.
     let surface = nested.get(using_.pkg_alias).unwrap()
+    let mut is_variant = false
+    for decl in surface.enums {
+      if enum_declares_variant(decl, mangled) {
+        is_variant = true
+      }
+    }
+    for (local_name, _) in surface.reexported_variants {
+      if local_name == using_.target_name {
+        is_variant = true
+      }
+    }
+    if is_variant {
+      reexported_variants.push((using_.local_name, mangled))
+      continue
+    }
+    let mut is_constant = false
     for decl in surface.consts {
       if decl.name == mangled {
         is_constant = true
@@ -12366,6 +12449,7 @@ fn resolve_imported_package(
     reexported_funcs,
     reexported_consts,
     reexported_types,
+    reexported_variants,
     nested,
     usings: all_usings,
   }
@@ -12474,6 +12558,15 @@ fn merge_reexports(
         return true
       }
     }
+    // A re-exported variant name resolves to the `pub` enum that
+    // declares it (the declaration itself is merged, exactly like
+    // a type re-export).
+    for decl in surface.enums {
+      if enum_declares_variant(decl, mangled) {
+        merge_enum(decl)
+        return true
+      }
+    }
     for decl in surface.traits {
       if decl.name == mangled {
         merge_trait(decl)
@@ -12491,6 +12584,11 @@ fn merge_reexports(
       }
     }
     for (local_name, target) in surface.reexported_types {
+      if local_name == mangled {
+        return resolve_in_surface(surface, target)
+      }
+    }
+    for (local_name, target) in surface.reexported_variants {
       if local_name == mangled {
         return resolve_in_surface(surface, target)
       }
@@ -12533,6 +12631,19 @@ fn merge_reexports(
     if !resolved {
       raise FrontendError(
         "internal error: re-exported type '\{mangled}' not found in nested imports",
+      )
+    }
+  }
+  for (_, mangled) in surface.reexported_variants {
+    let mut resolved = false
+    for nested_surface in surface.nested.values() {
+      if resolve_in_surface(nested_surface, mangled) {
+        resolved = true
+      }
+    }
+    if !resolved {
+      raise FrontendError(
+        "internal error: re-exported variant '\{mangled}' not found in nested imports",
       )
     }
   }
@@ -12652,6 +12763,7 @@ fn collect_name_refs(
     SMatch(scrutinee, cases) => {
       collect_name_refs(scrutinee, bound, out)
       for case_ in cases {
+        collect_pattern_variant_refs(case_.pattern, out)
         let extended = bound.copy()
         collect_pattern_bindings(case_.pattern, extended)
         match case_.guard_ {
@@ -12662,6 +12774,7 @@ fn collect_name_refs(
       }
     }
     SLetPattern(pattern, rhs, body) => {
+      collect_pattern_variant_refs(pattern, out)
       collect_name_refs(rhs, bound, out)
       let extended = bound.copy()
       collect_pattern_bindings(pattern, extended)
@@ -12683,10 +12796,12 @@ fn collect_name_refs(
       collect_name_refs(receiver, bound, out)
       collect_name_refs(value, bound, out)
     }
-    SEnumConstr(_, arguments) =>
+    SEnumConstr(variant, arguments) => {
+      record(variant)
       for arg in arguments {
         collect_name_refs(arg, bound, out)
       }
+    }
     SMethodCall(receiver, _, arguments) => {
       collect_name_refs(receiver, bound, out)
       for arg in arguments {
@@ -13463,6 +13578,21 @@ fn merge_dependencies(
     for decl in surface.private_structs {
       if decl.name == name {
         let _ = merge_struct(decl)
+        return true
+      }
+    }
+    // A variant head (`alias__Variant` from an `SEnumConstr` /
+    // `SPConstr` in a merged body) names the enum that declares it,
+    // under the same on-demand rule as a type name.
+    for decl in surface.enums {
+      if enum_declares_variant(decl, name) {
+        let _ = merge_enum(decl)
+        return true
+      }
+    }
+    for decl in surface.private_enums {
+      if enum_declares_variant(decl, name) {
+        let _ = merge_enum(decl)
         return true
       }
     }
@@ -14306,6 +14436,1374 @@ fn rewrite_reexport_refs(
 /// `using @alias { type T }` and `@alias.T` produces
 /// `<alias>__T`; a `pub using` re-export merges the declaration under
 /// the nested mangled name instead.
+
+///|
+/// Rewrite the variant spellings extraction left bare for the
+/// importing package into the mangled variant names of the
+/// imported packages. `variant_aliases` maps a local alias — a
+/// `using @pkg { Variant as Alias }` binding's local name, or the
+/// bare target name when the `using` was unrenamed — to the
+/// mangled `pkg__Variant`; `qualified_variants` is the set of
+/// mangled names (`pkg__Variant`) that are `pub` enum variants of
+/// an imported package, so a `@pkg.Variant` reference extracted
+/// as `SVar(pkg__Variant)` (a zero-argument constructor kept
+/// ambiguous with a qualified constant until the surface was
+/// known) becomes an `SEnumConstr`. `reexported_variant_forms`
+/// maps a direct alias form (`mid__Variant`, from a `pub using`
+/// re-export of a nested package) to the nested mangled name.
+/// Construction with arguments extracted as `SEnumConstr(local, ...)`
+/// / `SCall(local, ...)` (the `Constr` arms keep the written
+/// spelling for a bare `using`-bound name) and `SPConstr` heads in
+/// `match` / `try` / `let`-pattern positions all follow the same
+/// tables. Bound variables shadow variant names, exactly as for
+/// function names.
+fn rewrite_variant_refs(
+  expr : SubExpr,
+  bound : Array[String],
+  variant_aliases : Map[String, String],
+  qualified_variants : Map[String, Bool],
+  reexported_variant_forms : Map[String, String],
+) -> SubExpr {
+  fn resolve_variant_name(name : String) -> String {
+    if bound.contains(name) {
+      name
+    } else {
+      match reexported_variant_forms.get(name) {
+        Some(target) => target
+        None => variant_aliases.get(name).unwrap_or(name)
+      }
+    }
+  }
+  fn is_qualified_variant(name : String) -> Bool {
+    qualified_variants.contains(name) && !bound.contains(name)
+  }
+  fn rewrite_each(exprs : Array[SubExpr]) -> Array[SubExpr] {
+    let out : Array[SubExpr] = []
+    for element in exprs {
+      out.push(
+        rewrite_variant_refs(
+          element, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    }
+    out
+  }
+  fn with_bound(name : String, body : SubExpr) -> SubExpr {
+    let extended = bound.copy()
+    extended.push(name)
+    rewrite_variant_refs(
+      body, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+    )
+  }
+  fn with_bounds(names : Array[String], body : SubExpr) -> SubExpr {
+    let extended = bound.copy()
+    for name in names {
+      extended.push(name)
+    }
+    rewrite_variant_refs(
+      body, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+    )
+  }
+  fn rewrite_pattern(pat : SubPattern) -> SubPattern {
+    match pat {
+      SPConstr(name, arg_pats) => {
+        let new_args : Array[SubPattern] = []
+        for arg_pat in arg_pats {
+          new_args.push(rewrite_pattern(arg_pat))
+        }
+        SPConstr(resolve_variant_name(name), new_args)
+      }
+      SPTuple(subpats) => {
+        let new_pats : Array[SubPattern] = []
+        for subpat in subpats {
+          new_pats.push(rewrite_pattern(subpat))
+        }
+        SPTuple(new_pats)
+      }
+      SPArray(prefix, suffix, rest_name) => {
+        let new_prefix : Array[SubPattern] = []
+        for subpat in prefix {
+          new_prefix.push(rewrite_pattern(subpat))
+        }
+        let new_suffix : Array[SubPattern] = []
+        for subpat in suffix {
+          new_suffix.push(rewrite_pattern(subpat))
+        }
+        SPArray(new_prefix, new_suffix, rest_name)
+      }
+      SPOr(branches) => {
+        let new_branches : Array[SubPattern] = []
+        for branch in branches {
+          new_branches.push(rewrite_pattern(branch))
+        }
+        SPOr(new_branches)
+      }
+      SPRanged(lo, hi, inclusive_hi) =>
+        SPRanged(rewrite_pattern(lo), rewrite_pattern(hi), inclusive_hi)
+      _ => pat
+    }
+  }
+  fn rewrite_case(case_ : SubMatchCase) -> SubMatchCase {
+    let extended = bound.copy()
+    collect_pattern_bindings(case_.pattern, extended)
+    {
+      pattern: rewrite_pattern(case_.pattern),
+      guard_: match case_.guard_ {
+        Some(g) =>
+          Some(
+            rewrite_variant_refs(
+              g, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+            ),
+          )
+        None => None
+      },
+      body: rewrite_variant_refs(
+        case_.body,
+        extended,
+        variant_aliases,
+        qualified_variants,
+        reexported_variant_forms,
+      ),
+    }
+  }
+  fn rewrite_cases(cases : Array[SubMatchCase]) -> Array[SubMatchCase] {
+    let out : Array[SubMatchCase] = []
+    for case_ in cases {
+      out.push(rewrite_case(case_))
+    }
+    out
+  }
+  match expr {
+    SVar(name) =>
+      if is_qualified_variant(name) {
+        SEnumConstr(name, [])
+      } else {
+        SVar(name)
+      }
+    SCall(name, arguments) => {
+      let resolved = resolve_variant_name(name)
+      if resolved != name ||
+        variant_aliases.contains(name) ||
+        reexported_variant_forms.contains(name) {
+        SEnumConstr(resolved, rewrite_each(arguments))
+      } else {
+        SCall(name, rewrite_each(arguments))
+      }
+    }
+    SCallExpr(callee, arguments) =>
+      SCallExpr(
+        rewrite_variant_refs(
+          callee, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_each(arguments),
+      )
+    SBin(op, lhs, rhs) =>
+      SBin(
+        op,
+        rewrite_variant_refs(
+          lhs, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          rhs, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SUn(op, operand) =>
+      SUn(
+        op,
+        rewrite_variant_refs(
+          operand, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SLet(name, rhs, body) =>
+      SLet(
+        name,
+        rewrite_variant_refs(
+          rhs, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        with_bound(name, body),
+      )
+    SLetMut(name, ty, rhs, body) =>
+      SLetMut(
+        name,
+        ty,
+        rewrite_variant_refs(
+          rhs, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        with_bound(name, body),
+      )
+    SLetDiscard(rhs, body) =>
+      SLetDiscard(
+        rewrite_variant_refs(
+          rhs, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          body, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SLetPattern(pattern, rhs, body) => {
+      let extended = bound.copy()
+      collect_pattern_bindings(pattern, extended)
+      SLetPattern(
+        rewrite_pattern(pattern),
+        rewrite_variant_refs(
+          rhs, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          body, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    }
+    SIf(cond, then_expr, else_opt) =>
+      SIf(
+        rewrite_variant_refs(
+          cond, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          then_expr, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match else_opt {
+          Some(else_expr) =>
+            Some(
+              rewrite_variant_refs(
+                else_expr, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+      )
+    SMatch(scrutinee, cases) =>
+      SMatch(
+        rewrite_variant_refs(
+          scrutinee, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_cases(cases),
+      )
+    SReturn(value_opt) =>
+      SReturn(
+        match value_opt {
+          Some(value) =>
+            Some(
+              rewrite_variant_refs(
+                value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+      )
+    SSeq(exprs, last_expr) =>
+      SSeq(
+        rewrite_each(exprs),
+        rewrite_variant_refs(
+          last_expr, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SWhile(cond, body, else_opt, label) =>
+      SWhile(
+        rewrite_variant_refs(
+          cond, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          body, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match else_opt {
+          Some(else_expr) =>
+            Some(
+              rewrite_variant_refs(
+                else_expr, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+        label,
+      )
+    SFor(name, init, cond_opt, step, body, else_opt, label) => {
+      let extended = bound.copy()
+      extended.push(name)
+      SFor(
+        name,
+        rewrite_variant_refs(
+          init, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match cond_opt {
+          Some(cond) =>
+            Some(
+              rewrite_variant_refs(
+                cond, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+        rewrite_variant_refs(
+          step, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          body, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match else_opt {
+          Some(else_expr) =>
+            Some(
+              rewrite_variant_refs(
+                else_expr, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+        label,
+      )
+    }
+    SForEach(name, lo, hi, body, else_opt, label, inclusive, reverse) => {
+      let extended = bound.copy()
+      extended.push(name)
+      SForEach(
+        name,
+        rewrite_variant_refs(
+          lo, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          hi, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          body, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match else_opt {
+          Some(else_expr) =>
+            Some(
+              rewrite_variant_refs(
+                else_expr, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+        label,
+        inclusive,
+        reverse,
+      )
+    }
+    SForEachArray(name, iterable, body, else_opt, label) => {
+      let extended = bound.copy()
+      extended.push(name)
+      SForEachArray(
+        name,
+        rewrite_variant_refs(
+          iterable, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          body, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match else_opt {
+          Some(else_expr) =>
+            Some(
+              rewrite_variant_refs(
+                else_expr, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+        label,
+      )
+    }
+    SAssign(name, rhs, aug) =>
+      SAssign(
+        name,
+        rewrite_variant_refs(
+          rhs, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        aug,
+      )
+    SLabelledBlock(label, body) =>
+      SLabelledBlock(
+        label,
+        rewrite_variant_refs(
+          body, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SBreak(value_opt, label) =>
+      SBreak(
+        match value_opt {
+          Some(value) =>
+            Some(
+              rewrite_variant_refs(
+                value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+        label,
+      )
+    SContinue(label) => SContinue(label)
+    SClosure(params, ret, body) => {
+      let names : Array[String] = []
+      for (param_name, _) in params {
+        names.push(param_name)
+      }
+      SClosure(params, ret, with_bounds(names, body))
+    }
+    SArrayLit(elements) => SArrayLit(rewrite_each(elements))
+    SIndexGet(array, index) =>
+      SIndexGet(
+        rewrite_variant_refs(
+          array, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          index, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIndexSet(array, index, value, aug) =>
+      SIndexSet(
+        rewrite_variant_refs(
+          array, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          index, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        aug,
+      )
+    SLength(target) =>
+      SLength(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SPush(target, value) =>
+      SPush(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SAppend(target, other) =>
+      SAppend(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          other, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SMap(target, fun) =>
+      SMap(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SGet(target, index) =>
+      SGet(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          index, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SByteConv(target) =>
+      SByteConv(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SLNot(target) =>
+      SLNot(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SCharFromInt(target) =>
+      SCharFromInt(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SCharToInt(target) =>
+      SCharToInt(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SCharToUInt(target) =>
+      SCharToUInt(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SBytesMake(len, init) =>
+      SBytesMake(
+        rewrite_variant_refs(
+          len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          init, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SBytesFromArray(target) =>
+      SBytesFromArray(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SBytesMakei(len, fun) =>
+      SBytesMakei(
+        rewrite_variant_refs(
+          len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SBytesGetView(target, start_opt, end_opt) =>
+      SBytesGetView(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match start_opt {
+          Some(s) =>
+            Some(
+              rewrite_variant_refs(
+                s, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+        match end_opt {
+          Some(e) =>
+            Some(
+              rewrite_variant_refs(
+                e, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+      )
+    SBytesSubbytes(target, start, end_opt) =>
+      SBytesSubbytes(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          start, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match end_opt {
+          Some(e) =>
+            Some(
+              rewrite_variant_refs(
+                e, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+      )
+    SFixedArrayMake(len, init) =>
+      SFixedArrayMake(
+        rewrite_variant_refs(
+          len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          init, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SFixedArrayMakei(len, fun) =>
+      SFixedArrayMakei(
+        rewrite_variant_refs(
+          len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SFixedArrayFromArray(target) =>
+      SFixedArrayFromArray(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SArrayFromFixedArray(target) =>
+      SArrayFromFixedArray(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIsEmpty(target) =>
+      SIsEmpty(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SStringToBytes(target) =>
+      SStringToBytes(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashMapNew(seed) =>
+      SHashMapNew(
+        rewrite_variant_refs(
+          seed, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashSetNew(seed) =>
+      SHashSetNew(
+        rewrite_variant_refs(
+          seed, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashMapSet(name, key, value) =>
+      SHashMapSet(
+        name,
+        rewrite_variant_refs(
+          key, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashMapGet(target, key) =>
+      SHashMapGet(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          key, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SContainerRemove(name, arg) =>
+      SContainerRemove(
+        name,
+        rewrite_variant_refs(
+          arg, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashMapContains(target, key) =>
+      SHashMapContains(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          key, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashSetInsert(name, value) =>
+      SHashSetInsert(
+        name,
+        rewrite_variant_refs(
+          value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashSetContains(target, value) =>
+      SHashSetContains(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashSetAlgebra(op, target, other) =>
+      SHashSetAlgebra(
+        op,
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          other, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashSetPredicate(op, target, other) =>
+      SHashSetPredicate(
+        op,
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          other, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashMapMerge(target, other) =>
+      SHashMapMerge(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          other, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SContainerRetain(name, fun) =>
+      SContainerRetain(
+        name,
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashMapUpdate(name, key, fun) =>
+      SHashMapUpdate(
+        name,
+        rewrite_variant_refs(
+          key, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashMapGetOrInit(name, key, fun) =>
+      SHashMapGetOrInit(
+        name,
+        rewrite_variant_refs(
+          key, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashMapUpdateOrDefault(name, key, default, fun) =>
+      SHashMapUpdateOrDefault(
+        name,
+        rewrite_variant_refs(
+          key, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          default, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SClear(name) => SClear(name)
+    SHashMapGetOrDefault(target, key, default) =>
+      SHashMapGetOrDefault(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          key, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          default, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashMapRemoveAndGet(name, key) =>
+      SHashMapRemoveAndGet(
+        name,
+        rewrite_variant_refs(
+          key, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SContainerIter(name) => SContainerIter(name)
+    SHashMapKeys(target) =>
+      SHashMapKeys(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashMapValues(target) =>
+      SHashMapValues(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashMapToArray(target) =>
+      SHashMapToArray(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashMapFromIter(target) =>
+      SHashMapFromIter(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashMapEach(name, fun) =>
+      SHashMapEach(
+        name,
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SHashMapFilter(target, fun) =>
+      SHashMapFilter(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SSet(target, index, value) =>
+      SSet(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          index, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SContains(target, value) =>
+      SContains(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SSlice(target, start, end_opt) =>
+      SSlice(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          start, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match end_opt {
+          Some(e) =>
+            Some(
+              rewrite_variant_refs(
+                e, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+      )
+    SRev(target) =>
+      SRev(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SRevInPlace(name) => SRevInPlace(name)
+    SSort(name) => SSort(name)
+    SCopy(target) =>
+      SCopy(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SContainsAll(target, other) =>
+      SContainsAll(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          other, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SConcat(target, other) =>
+      SConcat(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          other, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SArrayView(target, start_opt, end_opt) =>
+      SArrayView(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match start_opt {
+          Some(s) =>
+            Some(
+              rewrite_variant_refs(
+                s, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+        match end_opt {
+          Some(e) =>
+            Some(
+              rewrite_variant_refs(
+                e, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+      )
+    SMutArrayView(target, start_opt, end_opt) =>
+      SMutArrayView(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match start_opt {
+          Some(s) =>
+            Some(
+              rewrite_variant_refs(
+                s, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+        match end_opt {
+          Some(e) =>
+            Some(
+              rewrite_variant_refs(
+                e, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+      )
+    SExactView(target, start_opt, end_opt) =>
+      SExactView(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match start_opt {
+          Some(s) =>
+            Some(
+              rewrite_variant_refs(
+                s, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+        match end_opt {
+          Some(e) =>
+            Some(
+              rewrite_variant_refs(
+                e, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+      )
+    SSubstring(target, start, end_opt) =>
+      SSubstring(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          start, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match end_opt {
+          Some(e) =>
+            Some(
+              rewrite_variant_refs(
+                e, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+      )
+    SStringFind(target, needle) =>
+      SStringFind(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          needle, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SStringSplit(target, sep) =>
+      SStringSplit(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          sep, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SStringTrim(target, chars_opt) =>
+      SStringTrim(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match chars_opt {
+          Some(c) =>
+            Some(
+              rewrite_variant_refs(
+                c, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+      )
+    SStringCase(target, upper) =>
+      SStringCase(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        upper,
+      )
+    SToString(target) =>
+      SToString(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SPrint(target, is_println) =>
+      SPrint(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        is_println,
+      )
+    SAssertEq(lhs, rhs) =>
+      SAssertEq(
+        rewrite_variant_refs(
+          lhs, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          rhs, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SAssertTrue(target) =>
+      SAssertTrue(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SAssertFalse(target) =>
+      SAssertFalse(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SParseInt(target) =>
+      SParseInt(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SParseInt64(target) =>
+      SParseInt64(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SParseUInt(target) =>
+      SParseUInt(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SParseUInt64(target) =>
+      SParseUInt64(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SParseDouble(target) =>
+      SParseDouble(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SGetenv(target) =>
+      SGetenv(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SSetenv(target, value) =>
+      SSetenv(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SUnsetenv(target) =>
+      SUnsetenv(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SFileRead(target) =>
+      SFileRead(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SFileWrite(target, data) =>
+      SFileWrite(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          data, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SFileExists(target) =>
+      SFileExists(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SMethodCall(receiver, method, arguments) =>
+      SMethodCall(
+        rewrite_variant_refs(
+          receiver, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        method,
+        rewrite_each(arguments),
+      )
+    SStructLit(name, fields) => {
+      let new_fields : Array[(String, SubExpr)] = []
+      for (field_name, field_expr) in fields {
+        new_fields.push(
+          (
+            field_name,
+            rewrite_variant_refs(
+              field_expr, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+            ),
+          ),
+        )
+      }
+      SStructLit(name, new_fields)
+    }
+    SField(receiver, field) =>
+      SField(
+        rewrite_variant_refs(
+          receiver, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        field,
+      )
+    SFieldSet(receiver, field, value, aug) =>
+      SFieldSet(
+        rewrite_variant_refs(
+          receiver, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        field,
+        rewrite_variant_refs(
+          value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        aug,
+      )
+    SEnumConstr(name, arguments) =>
+      SEnumConstr(resolve_variant_name(name), rewrite_each(arguments))
+    STupleLit(elements) => STupleLit(rewrite_each(elements))
+    STupleField(receiver, index) =>
+      STupleField(
+        rewrite_variant_refs(
+          receiver, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        index,
+      )
+    SRaise(effect, op, args) => SRaise(effect, op, rewrite_each(args))
+    SHandle(body, effect, clauses) => {
+      let new_clauses : Array[SubHandlerClause] = []
+      for clause in clauses {
+        new_clauses.push({
+          op: clause.op,
+          binders: clause.binders,
+          body: rewrite_variant_refs(
+            clause.body,
+            bound,
+            variant_aliases,
+            qualified_variants,
+            reexported_variant_forms,
+          ),
+        })
+      }
+      SHandle(
+        rewrite_variant_refs(
+          body, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        effect,
+        new_clauses,
+      )
+    }
+    SUserRaise(value) =>
+      SUserRaise(
+        rewrite_variant_refs(
+          value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    STry(body, cases) =>
+      STry(
+        rewrite_variant_refs(
+          body, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_cases(cases),
+      )
+    SResume(value_opt) =>
+      SResume(
+        match value_opt {
+          Some(value) =>
+            Some(
+              rewrite_variant_refs(
+                value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+      )
+    SIter(target) =>
+      SIter(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SRange(lo, hi, inclusive, reverse) =>
+      SRange(
+        rewrite_variant_refs(
+          lo, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          hi, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        inclusive,
+        reverse,
+      )
+    SIterMap(target, fun) =>
+      SIterMap(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIterFilter(target, fun) =>
+      SIterFilter(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIterTake(target, n) =>
+      SIterTake(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          n, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIterDrop(target, n) =>
+      SIterDrop(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          n, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIterZip(target, other) =>
+      SIterZip(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          other, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIterConcat(target, other) =>
+      SIterConcat(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          other, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIterFindFirst(target, fun) =>
+      SIterFindFirst(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIterAny(target, fun) =>
+      SIterAny(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIterAll(target, fun) =>
+      SIterAll(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIterFold(target, init, fun) =>
+      SIterFold(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          init, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIterTakeWhile(target, fun) =>
+      SIterTakeWhile(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIterDropWhile(target, fun) =>
+      SIterDropWhile(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIterFilterMap(target, fun) =>
+      SIterFilterMap(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIterFlatMap(target, fun) =>
+      SIterFlatMap(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIterCollect(target) =>
+      SIterCollect(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIterCount(target) =>
+      SIterCount(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    // Literals (and `SContinue`, handled above) carry no sub-expressions.
+    _ => expr
+  }
+}
+
+///|
 fn rewrite_ty_reexports(ty : Ty, table : Map[String, String]) -> Ty {
   match ty {
     TyNamed(name) => TyNamed(table.get(name).unwrap_or(name))
@@ -14373,6 +15871,11 @@ fn check_program_with_imports(
   // `using`/`@alias.name` references to the alias form before the
   // surfaces existed; `rewrite_reexport_refs` fixes them up below.
   let reexport_aliases : Map[String, String] = Map([])
+  // Direct alias forms of re-exported variants: `@alias.Variant`
+  // extracted as `SVar(alias__Variant)` (and `alias__Variant(...)`
+  // as `SCall`) when the direct import re-exports the variant
+  // through `pub using` from a nested package.
+  let reexported_variant_forms : Map[String, String] = Map([])
   let resolved_surfaces : Map[String, ImportedSurface] = Map([])
   for imp in ctx.imports {
     let surface = resolve_imported_package(
@@ -14396,6 +15899,12 @@ fn check_program_with_imports(
     }
     for (local_name, target) in surface.reexported_types {
       let _ = reexport_aliases.set(
+        imported_name(imp.alias_, local_name),
+        target,
+      )
+    }
+    for (local_name, target) in surface.reexported_variants {
+      let _ = reexported_variant_forms.set(
         imported_name(imp.alias_, local_name),
         target,
       )
@@ -14464,6 +15973,30 @@ fn check_program_with_imports(
   // the declaration itself is merged by `merge_reexports` under its
   // nested mangled name, and the alias form is rewritten to it by
   // `rewrite_reexport_refs` below.
+  // Local `using` aliases for imported enum variants: a
+  // `using @pkg { Variant }` / `{ Variant as Alias }` binding is a
+  // value binding (parser `UsingKind::Value`) whose target is a
+  // variant of a `pub` enum of the imported package, not a function
+  // or constant. Extraction keeps the written spelling in the body
+  // (a bare `Variant(args)` stays `SEnumConstr(Variant, ...)`, a
+  // zero-argument `Variant` may stay `SEnumConstr` or fall back to
+  // `SVar`); `rewrite_variant_refs` maps the local alias to the
+  // mangled `pkg__Variant` once the surfaces are known.
+  let variant_aliases : Map[String, String] = Map([])
+  // Mangled names of every `pub` enum variant of every direct
+  // import: a `@pkg.Variant` reference extracted as `SVar(pkg__Variant)`
+  // (kept ambiguous with a qualified constant) is a variant when
+  // the name is in this set. Variants of a `pub using`-re-exported
+  // enum resolve through the enum's mangled name, which is already
+  // in the set (the re-export target is a nested `pub` enum).
+  let qualified_variants : Map[String, Bool] = Map([])
+  for surface in resolved_surfaces.values() {
+    for decl in surface.enums {
+      for variant in decl.variants {
+        qualified_variants.set(variant.name, true)
+      }
+    }
+  }
   for using_ in ctx.usings {
     let surface = match resolved_surfaces.get(using_.pkg_alias) {
       Some(s) => s
@@ -14493,8 +16026,18 @@ fn check_program_with_imports(
       }
     }
     if !found {
+      // A `pub` enum variant of the imported package: a value
+      // `using` may name a variant, not only a function/constant.
+      for decl in surface.enums {
+        if enum_declares_variant(decl, mangled) {
+          found = true
+          let _ = variant_aliases.set(using_.local_name, mangled)
+        }
+      }
+    }
+    if !found {
       raise FrontendError(
-        "using '\{using_.local_name}' names unknown function or constant '\{using_.target_name}' in package '\{using_.pkg_alias}'",
+        "using '\{using_.local_name}' names unknown function, constant or variant '\{using_.target_name}' in package '\{using_.pkg_alias}'",
       )
     }
   }
@@ -14636,8 +16179,10 @@ fn check_program_with_imports(
   }
   // Rewrite re-export alias names in the importing package's own
   // functions (and impls) to the nested mangled declaration names
-  // they re-export. Merged declarations from imported packages are
-  // left untouched: they were extracted under their own aliases.
+  // they re-export, then rewrite `using`-bound / qualified variant
+  // spellings to the mangled variant names. Merged declarations
+  // from imported packages are left untouched: they were extracted
+  // under their own aliases.
   let rewritten_funcs : Array[SubFunc] = []
   for func in program.funcs {
     let params : Array[(String, Ty)] = []
@@ -14658,7 +16203,13 @@ fn check_program_with_imports(
         Some(ty) => Some(rewrite_ty_reexports(ty, reexport_aliases))
         None => None
       },
-      body: rewrite_reexport_refs(func.body, param_names, reexport_aliases),
+      body: rewrite_variant_refs(
+        rewrite_reexport_refs(func.body, param_names, reexport_aliases),
+        param_names,
+        variant_aliases,
+        qualified_variants,
+        reexported_variant_forms,
+      ),
       is_pub: func.is_pub,
     })
   }
@@ -14682,7 +16233,49 @@ fn check_program_with_imports(
       impl_constraints: decl.impl_constraints,
       params,
       ret: rewrite_ty_reexports(decl.ret, reexport_aliases),
-      body: rewrite_reexport_refs(decl.body, param_names, reexport_aliases),
+      body: rewrite_variant_refs(
+        rewrite_reexport_refs(decl.body, param_names, reexport_aliases),
+        param_names,
+        variant_aliases,
+        qualified_variants,
+        reexported_variant_forms,
+      ),
+    })
+  }
+  let rewritten_consts : Array[SubConstDecl] = []
+  for decl in program.consts {
+    rewritten_consts.push({
+      name: decl.name,
+      ty: rewrite_ty_reexports(decl.ty, reexport_aliases),
+      value: decl.value,
+      init: match decl.init {
+        Some(init) =>
+          Some(
+            rewrite_variant_refs(
+              rewrite_reexport_refs(init, [], reexport_aliases),
+              [],
+              variant_aliases,
+              qualified_variants,
+              reexported_variant_forms,
+            ),
+          )
+        None => None
+      },
+      is_pub: decl.is_pub,
+      is_constant: decl.is_constant,
+    })
+  }
+  let rewritten_tests : Array[SubTest] = []
+  for test_decl in program.tests {
+    rewritten_tests.push({
+      name: test_decl.name,
+      body: rewrite_variant_refs(
+        rewrite_reexport_refs(test_decl.body, [], reexport_aliases),
+        [],
+        variant_aliases,
+        qualified_variants,
+        reexported_variant_forms,
+      ),
     })
   }
   // Imported packages' own `test` blocks are not part of the
@@ -14695,8 +16288,8 @@ fn check_program_with_imports(
     enums: program.enums + merged_enums,
     traits: program.traits + merged_traits,
     impls: rewritten_impls + merged_impls,
-    consts: program.consts + merged_consts,
-    tests: program.tests,
+    consts: rewritten_consts + merged_consts,
+    tests: rewritten_tests,
   }
   check_program(combined, check_tests)
 }
@@ -15386,6 +16979,15 @@ fn check_program(
       raise FrontendError("duplicate type definition '\{decl.name}'")
     }
     for variant in decl.variants {
+      // Variant names are namespaced by package: imported
+      // declarations arrive prefixed (`alias__Variant`), so two
+      // packages may each declare `Circle` and the merged program
+      // still sees distinct keys. The built-in variants
+      // (`Some`/`None`/`Failure`) stay bare, so a user declaration
+      // of one of them still collides here. Within one package the
+      // names are unchanged, so a duplicate inside one declaration
+      // (or across two declarations of the same package) still
+      // errors, with the name as it appears in the merged program.
       if variant_owners.contains(variant.name) {
         raise FrontendError(
           "duplicate variant name '\{variant.name}' (already declared in enum '\{variant_owners.get(variant.name).unwrap_or("")}')",

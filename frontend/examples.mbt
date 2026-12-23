@@ -772,30 +772,30 @@ pub fn acceptance_source() -> String {
     #|  point_return(Point::{ x: 2, y: 3 })
     #|}
     #|
-    #|enum Shape {
-    #|  Circle(Int)
-    #|  Square(Int, Int)
-    #|  Dot
+    #|enum LegacyShape {
+    #|  LegacyCircle(Int)
+    #|  LegacySquare(Int, Int)
+    #|  LegacyDot
     #|}
     #|
-    #|fn shape_area(s : Shape) -> Int {
+    #|fn shape_area(s : LegacyShape) -> Int {
     #|  match s {
-    #|    Circle(r) => r * r
-    #|    Square(w, h) => w * h
-    #|    Dot => 1
+    #|    LegacyCircle(r) => r * r
+    #|    LegacySquare(w, h) => w * h
+    #|    LegacyDot => 1
     #|  }
     #|}
     #|
     #|fn shape_make_circle() -> Int {
-    #|  shape_area(Shape::Circle(3))
+    #|  shape_area(LegacyShape::LegacyCircle(3))
     #|}
     #|
     #|fn shape_make_square() -> Int {
-    #|  shape_area(Square(2, 5))
+    #|  shape_area(LegacySquare(2, 5))
     #|}
     #|
     #|fn shape_make_dot() -> Int {
-    #|  shape_area(Dot)
+    #|  shape_area(LegacyDot)
     #|}
     #|
     #|trait Greeter {
@@ -811,11 +811,11 @@ pub fn acceptance_source() -> String {
     #|  self.x + self.y + extra
     #|}
     #|
-    #|impl Greeter for Shape with greet(self) {
+    #|impl Greeter for LegacyShape with greet(self) {
     #|  shape_area(self)
     #|}
     #|
-    #|impl Greeter for Shape with greet_extra(self, extra : Int) {
+    #|impl Greeter for LegacyShape with greet_extra(self, extra : Int) {
     #|  shape_area(self) + extra
     #|}
     #|
@@ -830,12 +830,12 @@ pub fn acceptance_source() -> String {
     #|}
     #|
     #|fn greet_shape() -> Int {
-    #|  let s = Shape::Square(3, 4)
+    #|  let s = LegacyShape::LegacySquare(3, 4)
     #|  s.greet()
     #|}
     #|
     #|fn greet_shape_extra() -> Int {
-    #|  let s = Shape::Circle(2)
+    #|  let s = LegacyShape::LegacyCircle(2)
     #|  s.greet_extra(100)
     #|}
     #|
@@ -945,7 +945,7 @@ pub fn acceptance_source() -> String {
     #|}
     #|
     #|fn greet_shape_constrained() -> Int {
-    #|  greet_via_constraint(Shape::Square(2, 3))
+    #|  greet_via_constraint(LegacyShape::LegacySquare(2, 3))
     #|}
     #|
     #|enum Link {
@@ -4733,6 +4733,71 @@ pub fn acceptance_source_with_imports() -> String {
     #|  assert_eq(top_let_sum(1), 154)
     #|}
     #|
+    #|// Same-named enum/variant namespace isolation: the main
+    #|// package declares its own `Shape { Circle | Triangle }`
+    #|// (area `r * r` / `w * h`) while `testpkg` exports a
+    #|// `Shape { Circle | Square }` (area `r * 10` / `w + h`).
+    #|// Variants are namespaced per package (`testpkg__Circle`,
+    #|// ...), so construction, `match` and trait methods on the
+    #|// two enums never interfere.
+    #|enum Shape {
+    #|  Circle(Int)
+    #|  Triangle(Int, Int)
+    #|}
+    #|trait Area {
+    #|  area(self : Self) -> Int
+    #|}
+    #|impl Area for Shape with area(self) {
+    #|  match self {
+    #|    Circle(r) => r * r
+    #|    Triangle(w, h) => w * h
+    #|  }
+    #|}
+    #|fn dual_local_area(s : Shape) -> Int {
+    #|  match s {
+    #|    Circle(r) => r * r
+    #|    Triangle(w, h) => w * h
+    #|  }
+    #|}
+    #|fn dual_imported_area(s : @testpkg.Shape) -> Int {
+    #|  match s {
+    #|    @testpkg.Shape::Circle(r) => r * 10
+    #|    @testpkg.Shape::Square(w, h) => w + h
+    #|  }
+    #|}
+    #|fn dual_local_circle(r : Int) -> Int {
+    #|  dual_local_area(Circle(r))
+    #|}
+    #|fn dual_imported_circle(r : Int) -> Int {
+    #|  dual_imported_area(@testpkg.Shape::Circle(r))
+    #|}
+    #|fn dual_imported_pkg_circle(r : Int) -> Int {
+    #|  dual_imported_area(@testpkg.Circle(r))
+    #|}
+    #|fn dual_local_method(r : Int) -> Int {
+    #|  Circle(r).area()
+    #|}
+    #|fn dual_imported_method(r : Int) -> Int {
+    #|  @testpkg.Shape::Circle(r).area()
+    #|}
+    #|using @testpkg { Circle as ImportedCircle, Square as ImportedSquare }
+    #|fn dual_using_circle(r : Int) -> Int {
+    #|  match ImportedCircle(r) {
+    #|    ImportedCircle(v) => v * 2
+    #|    _ => -1
+    #|  }
+    #|}
+    #|fn dual_using_square(w : Int, h : Int) -> Int {
+    #|  dual_imported_area(ImportedSquare(w, h))
+    #|}
+    #|using @testpkg { type Shape as ImportedShape }
+    #|fn dual_type_using_circle(r : Int) -> Int {
+    #|  match ImportedShape::Circle(r) {
+    #|    ImportedShape::Circle(v) => v * 3
+    #|    _ => -1
+    #|  }
+    #|}
+    #|
     #|// Environment / file-system subset (vendored
     #|// `moonbit-native-runtime` env.c via `runtime/upstream_shim.c`,
     #|// synchronous `mb_fs_*` layer in `runtime/runtime.c`; see
@@ -4909,6 +4974,22 @@ pub fn testpkg_source() -> String {
     #|pub enum Figure {
     #|  Disk(Coord)
     #|  Blank
+    #|}
+    #|
+    #|pub enum Shape {
+    #|  Circle(Int)
+    #|  Square(Int, Int)
+    #|}
+    #|
+    #|pub trait Area {
+    #|  area(self : Self) -> Int
+    #|}
+    #|
+    #|impl Area for Shape with area(self) {
+    #|  match self {
+    #|    Circle(r) => r * 10
+    #|    Square(w, h) => w + h
+    #|  }
     #|}
     #|
     #|pub trait Sizable {

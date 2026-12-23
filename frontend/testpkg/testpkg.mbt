@@ -43,6 +43,30 @@ pub enum Figure {
 }
 
 ///|
+/// A `pub` enum whose `Circle` / `Square` variant names collide
+/// with the importing package's own `Shape`: variant names are
+/// namespaced per package (`testpkg__Circle`, ...), so both can
+/// coexist.
+pub enum Shape {
+  Circle(Int32)
+  Square(Int32, Int32)
+}
+
+///|
+/// A `pub` trait implemented for `Shape` in this package.
+pub trait Area {
+  fn area(self : Self) -> Int32
+}
+
+///|
+impl Area for Shape with fn area(self) {
+  match self {
+    Circle(r) => r * 10
+    Square(w, h) => w + h
+  }
+}
+
+///|
 /// A `pub` trait implemented for `Coord` in this package.
 pub trait Sizable {
   fn size(self : Self) -> Int32

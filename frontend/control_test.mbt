@@ -38,8 +38,7 @@ test "if without else has Unit result and no PHI" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define void @maybe_inc(i32 %x)")
-  assert_has(ir, "sext i32 %x to i64")
-  assert_has(ir, "icmp sgt i64")
+  assert_has(ir, "icmp sgt i32 %x, 0")
   assert_has(ir, "br i1")
   assert_has(ir, "then_")
   assert_has(ir, "merge_")
@@ -60,7 +59,7 @@ test "if with both branches returning removes unreachable merge" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define i32 @abs_early(i32 %x)")
-  assert_has(ir, "icmp sge i64")
+  assert_has(ir, "icmp sge i32 %x, 0")
   assert_has(ir, "br i1")
   assert_has(ir, "ret i32 %x")
   assert_has(ir, "sub i32 0, %x")
@@ -81,7 +80,7 @@ test "if with one returning branch passes the other value through" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define i32 @choose_early(i32 %x)")
-  assert_has(ir, "icmp sgt i64")
+  assert_has(ir, "icmp sgt i32 %x, 0")
   assert_has(ir, "br i1")
   assert_has(ir, "then_")
   assert_has(ir, "else_")
@@ -102,7 +101,7 @@ test "conditional return inside a sequence continues in merge block" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define i32 @positive_or_zero(i32 %x)")
-  assert_has(ir, "icmp slt i64")
+  assert_has(ir, "icmp slt i32 %x, 0")
   assert_has(ir, "br i1")
   assert_has(ir, "then_")
   assert_has(ir, "merge_")

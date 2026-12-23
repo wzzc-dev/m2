@@ -420,7 +420,7 @@ test "import: using unknown function is rejected" {
   let message = import_failure(source)
   assert_true(
     message.contains(
-      "using 'nosuch' names unknown function or constant 'nosuch'".to_string_view(),
+      "using 'nosuch' names unknown function, constant or variant 'nosuch'".to_string_view(),
     ),
   )
 }

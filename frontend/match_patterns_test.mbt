@@ -11,9 +11,9 @@ test "range patterns: inclusive and exclusive bounds, hit and miss" {
     #|  }
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "icmp sge i64")
-  assert_has(ir, "icmp sle i64")
-  assert_has(ir, "icmp slt i64")
+  assert_has(ir, "icmp sge i32")
+  assert_has(ir, "icmp sle i32")
+  assert_has(ir, "icmp slt i32")
   // Boundary behaviour is exercised end-to-end via verify_cross.sh
   // (grade(-1)=1, grade(0)=2, grade(59)=2, grade(60)=3, grade(79)=3,
   // grade(80)=4, grade(100)=4, grade(101)=5).
@@ -32,8 +32,8 @@ test "range patterns: reverse spellings normalise to the same interval" {
     #|  }
     #|}
   let inc = ir_of(inc_source)
-  assert_has(inc, "icmp sge i64")
-  assert_has(inc, "icmp sle i64")
+  assert_has(inc, "icmp sge i32")
+  assert_has(inc, "icmp sle i32")
   let exc_source =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -42,8 +42,8 @@ test "range patterns: reverse spellings normalise to the same interval" {
     #|  }
     #|}
   let exc = ir_of(exc_source)
-  assert_has(exc, "icmp sge i64")
-  assert_has(exc, "icmp slt i64")
+  assert_has(exc, "icmp sge i32")
+  assert_has(exc, "icmp slt i32")
 }
 
 ///|

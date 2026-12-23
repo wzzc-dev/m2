@@ -28,8 +28,7 @@ test "recursive call lowering" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define i32 @fib(i32 %n)")
-  assert_has(ir, "sext i32 %n to i64")
-  assert_has(ir, "icmp sle i64")
+  assert_has(ir, "icmp sle i32 %n, 1")
   assert_has(ir, "sub i32 %n, 1")
   assert_has(ir, "call i32 @fib(i32 %")
   assert_has(ir, "sub i32 %n, 2")
@@ -51,10 +50,10 @@ test "multi-argument calls mix Int and Bool" {
   assert_has(ir, "define i1 @mix(i32 %a, i1 %b)")
   assert_has(ir, "call i1 @helper(i32 %")
   assert_has(ir, "define i1 @helper(i32 %v, i1 %flag)")
-  assert_has(ir, "icmp sgt i64")
+  assert_has(ir, "icmp sgt i32 %v, 0")
   // `v > 0 && flag` short-circuits: the flag read only happens in the rhs
   // block, merged by a PHI.
-  assert_has(ir, "br i1 %1, label %rhs_1, label %merge_2")
+  assert_has(ir, "br i1 %0, label %rhs_1, label %merge_2")
   assert_has(ir, "phi i1 [ false, %entry ], [ %flag, %rhs_1 ]")
   assert_not_has(ir, "and i1")
   assert_has(ir, "ret i1 %")

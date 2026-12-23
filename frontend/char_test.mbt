@@ -48,7 +48,7 @@ test "char literals lower to i32 code point constants" {
 }
 
 ///|
-test "char comparison zero-extends (unsigned code point)" {
+test "char comparison uses unsigned i32 predicate" {
   let ir = ir_of(
     (
       #|fn f(a : Char, b : Char) -> Bool {
@@ -56,8 +56,8 @@ test "char comparison zero-extends (unsigned code point)" {
       #|}
     ),
   )
-  assert_has(ir, "zext")
-  assert_has(ir, "icmp ult")
+  assert_has(ir, "icmp ult i32")
+  assert_not_has(ir, "zext")
   let ir_eq = ir_of(
     (
       #|fn f(a : Char, b : Char) -> Bool {

@@ -38,7 +38,7 @@ test "unary minus and operator precedence" {
 }
 
 ///|
-test "all six Int comparisons sign-extend to i64 before icmp" {
+test "all six Int comparisons use i32 icmp" {
   let source =
     #|fn cmp_all(a : Int, b : Int) -> Int {
     #|  let eq = a == b
@@ -50,14 +50,13 @@ test "all six Int comparisons sign-extend to i64 before icmp" {
     #|  if eq && ne && lt && le && gt && ge { 1 } else { 0 }
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "sext i32 %a to i64")
-  assert_has(ir, "sext i32 %b to i64")
-  assert_has(ir, "icmp eq i64")
-  assert_has(ir, "icmp ne i64")
-  assert_has(ir, "icmp slt i64")
-  assert_has(ir, "icmp sle i64")
-  assert_has(ir, "icmp sgt i64")
-  assert_has(ir, "icmp sge i64")
+  assert_has(ir, "icmp eq i32 %a, %b")
+  assert_has(ir, "icmp ne i32 %a, %b")
+  assert_has(ir, "icmp slt i32 %a, %b")
+  assert_has(ir, "icmp sle i32 %a, %b")
+  assert_has(ir, "icmp sgt i32 %a, %b")
+  assert_has(ir, "icmp sge i32 %a, %b")
+  assert_not_has(ir, "sext i32")
   assert_has(ir, "ret i32")
 }
 
@@ -113,10 +112,10 @@ test "comparisons feed logical operators" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define i1 @both_positive(i32 %a, i32 %b)")
-  assert_has(ir, "icmp sgt i64")
+  assert_has(ir, "icmp sgt i32")
   // Short-circuit: the second comparison only runs in the rhs block.
-  assert_has(ir, "br i1 %1, label %rhs_1, label %merge_2")
-  assert_has(ir, "phi i1 [ false, %entry ], [ %4, %rhs_1 ]")
+  assert_has(ir, "br i1 %0, label %rhs_1, label %merge_2")
+  assert_has(ir, "phi i1 [ false, %entry ], [ %2, %rhs_1 ]")
   assert_not_has(ir, "and i1")
   assert_has(ir, "ret i1 %")
 }

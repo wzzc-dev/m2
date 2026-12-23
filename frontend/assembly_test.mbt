@@ -44,7 +44,7 @@ test "riscv64 and aarch64 assembly: exported symbols and arithmetic ops" {
 }
 
 ///|
-test "riscv64 and aarch64 assembly: recursive call and signed comparison" {
+test "riscv64 and aarch64 assembly: recursive call and i32 comparison" {
   let source =
     #|fn fib(n : Int) -> Int {
     #|  if n <= 1 {
@@ -56,8 +56,7 @@ test "riscv64 and aarch64 assembly: recursive call and signed comparison" {
   let riscv = riscv_of(source)
   assert_has(riscv, ".global fib")
   assert_has(riscv, "fib:")
-  assert_has(riscv, "sext.w a0, a1")
-  assert_has(riscv, "bge t5, a0, then_")
+  assert_has(riscv, "bge t5, a1, then_")
   assert_has(riscv, "addiw a0, a1, -1")
   assert_has(riscv, "addiw a0, a1, -2")
   assert_has(riscv, "call fib")
@@ -68,9 +67,7 @@ test "riscv64 and aarch64 assembly: recursive call and signed comparison" {
   assert_has(aarch64, ".global _fib")
   assert_has(aarch64, "_fib:")
   assert_has(aarch64, "sxtw x1, w1")
-  assert_has(aarch64, "lsl x0, x1, #32")
-  assert_has(aarch64, "asr x0, x0, #32")
-  assert_has(aarch64, "cmp x0, x15")
+  assert_has(aarch64, "cmp w1, w15")
   assert_has(aarch64, "b.le then_")
   assert_has(aarch64, "sub w0, w1, #1")
   assert_has(aarch64, "sub w0, w1, #2")
@@ -80,7 +77,7 @@ test "riscv64 and aarch64 assembly: recursive call and signed comparison" {
 }
 
 ///|
-test "riscv64 and aarch64 assembly: signed Int comparisons sign-extend to i64" {
+test "riscv64 and aarch64 assembly: signed Int comparisons use i32 cmp" {
   let source =
     #|fn is_positive(x : Int) -> Bool {
     #|  x > 0
@@ -94,34 +91,25 @@ test "riscv64 and aarch64 assembly: signed Int comparisons sign-extend to i64" {
   let riscv = riscv_of(source)
   assert_has(riscv, ".global is_positive")
   assert_has(riscv, "is_positive:")
-  assert_has(riscv, "sext.w a0, a0")
   assert_has(riscv, "li a1, 0")
   assert_has(riscv, "slt a0, a1, a0")
   assert_has(riscv, "less:")
-  assert_has(riscv, "sext.w a0, a0")
-  assert_has(riscv, "sext.w a1, a1")
   assert_has(riscv, "slt a0, a1, a0")
   assert_has(riscv, "xori a0, a0, 1")
   assert_has(riscv, "compare:")
-  assert_has(riscv, "sext.w a0, a0")
-  assert_has(riscv, "sext.w a1, a1")
   assert_has(riscv, "bge a1, a0, then_")
 
   let aarch64 = aarch64_of(source)
   assert_has(aarch64, ".global _is_positive")
   assert_has(aarch64, "_is_positive:")
-  assert_has(aarch64, "lsl x0, x0, #32")
-  assert_has(aarch64, "asr x0, x0, #32")
-  assert_has(aarch64, "mov x1, #0")
-  assert_has(aarch64, "cmp x0, x1")
+  assert_has(aarch64, "mov w1, #0")
+  assert_has(aarch64, "cmp w0, w1")
   assert_has(aarch64, "cset x0, gt")
   assert_has(aarch64, "_less:")
-  assert_has(aarch64, "lsl x0, x0, #32")
-  assert_has(aarch64, "lsl x1, x1, #32")
-  assert_has(aarch64, "cmp x0, x1")
+  assert_has(aarch64, "cmp w0, w1")
   assert_has(aarch64, "cset x0, le")
   assert_has(aarch64, "_compare:")
-  assert_has(aarch64, "cmp x0, x1")
+  assert_has(aarch64, "cmp w0, w1")
   assert_has(aarch64, "b.le then_")
 }
 
@@ -327,4 +315,25 @@ test "riscv64 and aarch64 assembly: for x in range and break/continue" {
   assert_has(aarch64, "_capped:")
   assert_has(aarch64, "b while_merge_")
   assert_has(aarch64, "b while_cond_")
+}
+
+///|
+test "riscv64 and aarch64 assembly: negative Int and high-bit UInt i32 comparisons" {
+  let source =
+    #|fn is_negative(x : Int) -> Bool { x < 0 }
+    #|fn is_positive(x : Int) -> Bool { x > 0 }
+    #|fn high_bit(u : UInt) -> Bool { u > 2147483647U }
+  let ir = ir_of(source)
+  assert_has(ir, "icmp slt i32 %x, 0")
+  assert_has(ir, "icmp sgt i32 %x, 0")
+  assert_has(ir, "icmp ugt i32 %u, 2147483647")
+  assert_not_has(ir, "sext i32")
+  assert_not_has(ir, "zext i32")
+  let aarch64 = aarch64_of(source)
+  assert_has(aarch64, "_is_negative:")
+  assert_has(aarch64, "cmp w0, w1")
+  assert_has(aarch64, "cset x0, lt")
+  assert_has(aarch64, "_high_bit:")
+  assert_has(aarch64, "cmp w0, w1")
+  assert_has(aarch64, "cset x0, hi")
 }

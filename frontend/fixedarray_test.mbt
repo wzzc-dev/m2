@@ -153,7 +153,7 @@ test "FixedArray get, contains and is_empty lower" {
     #|  xs.is_empty()
     #|}
   let empty_ir = ir_of(empty_source)
-  assert_has(empty_ir, "icmp eq i64")
+  assert_has(empty_ir, "icmp eq i32")
 }
 
 ///|

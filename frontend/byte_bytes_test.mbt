@@ -47,7 +47,7 @@ test "byte literal and conversion lower to i32 constants" {
 }
 
 ///|
-test "byte comparison zero-extends (unsigned)" {
+test "byte comparison uses unsigned i32 predicate" {
   let ir = ir_of(
     (
       #|fn f(a : Byte, b : Byte) -> Bool {
@@ -55,8 +55,8 @@ test "byte comparison zero-extends (unsigned)" {
       #|}
     ),
   )
-  assert_has(ir, "zext")
-  assert_has(ir, "icmp ult")
+  assert_has(ir, "icmp ult i32")
+  assert_not_has(ir, "zext")
 }
 
 ///|
