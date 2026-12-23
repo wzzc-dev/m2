@@ -380,6 +380,12 @@ priv enum SubExpr {
   /// `cmp : (T, T) -> Int` (negative/zero/positive means `<`/`=`/`>`),
   /// result `Unit`.
   SSortBy(String, SubExpr)
+  /// `xs.sort_by_key(map)` (core `Array::sort_by_key` /
+  /// `FixedArray::sort_by_key`; receiver must be `let mut`) — in-place
+  /// unstable sort ordered by the key `map : (T) -> K` (the element
+  /// type is unrestricted; the key type is narrowed to ordered
+  /// scalars in the subset), result `Unit`.
+  SSortByKey(String, SubExpr)
   /// `xs.copy()` (core `Array::copy`) — a fresh `Array[T]` holding a
   /// copy of every element; reference elements are incref'd, not
   /// transferred.
@@ -4621,6 +4627,28 @@ fn extract_expr(
               _ =>
                 raise error_at(
                   loc, "'.sort_by()' receiver must be a 'let mut' variable in the subset",
+                )
+            }
+          } else if method_name.name == "sort_by_key" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.sort_by_key()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            let map = match only.kind {
+              Positional => extract_expr(only.value, ctx)
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+            match extract_expr(self, ctx) {
+              SVar(name) => SSortByKey(name, map)
+              _ =>
+                raise error_at(
+                  loc,
+                  "'.sort_by_key()' receiver must be a 'let mut' variable in the subset",
                 )
             }
           } else if method_name.name == "copy" {

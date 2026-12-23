@@ -5837,6 +5837,8 @@ fn Lowerer::lower_expr(
     TESort(name, elem_ty) => self.lower_sort(name, elem_ty, env, mut_env, loops)
     TESortBy(name, elem_ty, cmp) =>
       self.lower_sort_by(name, elem_ty, cmp, env, mut_env, loops)
+    TESortByKey(name, elem_ty, key_ty, map) =>
+      self.lower_sort_by_key(name, elem_ty, key_ty, map, env, mut_env, loops)
     TECopy(target) => self.lower_copy(target, env, mut_env, loops)
     TEContainsAll(target, other) =>
       self.lower_contains_all(target, other, env, mut_env, loops)
@@ -14572,7 +14574,9 @@ fn Lowerer::lower_sort(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
-  self.lower_insertion_sort(name, elem_ty, None, env, mut_env, loops, "sort")
+  self.lower_insertion_sort(
+    name, elem_ty, SortBuiltin, env, mut_env, loops, "sort",
+  )
 }
 
 ///|
@@ -14592,7 +14596,7 @@ fn Lowerer::lower_sort_by(
   self.lower_insertion_sort(
     name,
     elem_ty,
-    Some(cmp),
+    SortCmp(cmp),
     env,
     mut_env,
     loops,
@@ -14601,23 +14605,70 @@ fn Lowerer::lower_sort_by(
 }
 
 ///|
-/// Shared insertion-sort skeleton for `sort` (`cmp_expr == None`,
-/// built-in scalar ordering) and `sort_by` (`cmp_expr == Some(cmp)`,
-/// comparator call returning `Int`). `verb` selects the IR block and
-/// alloca names (`sort_*` / `sort_by_*`). The comparator, when
-/// present, is materialized once before the loops and dropped after
-/// them, like `.retain()`'s predicate; the call happens in
-/// `inner_check_bb`, before the shift decision. Elements are scalars
-/// in the subset, so the `incref`/`drop_value` calls around the
-/// comparator call are no-ops today, but they keep the call's
-/// ownership contract intact (the comparator consumes its arguments
-/// via its parameter scope) if a counted element type is ever
-/// admitted.
+/// Ordering source for `lower_insertion_sort`: the built-in scalar
+/// ordering of `sort`, a comparator call for `sort_by`, or a key
+/// extraction call for `sort_by_key`.
+priv enum SortMode {
+  /// Built-in scalar ordering on the elements themselves.
+  SortBuiltin
+  /// Comparator call returning `Int`; carries the checked expression.
+  SortCmp(TypedExpr)
+  /// Key function call returning an ordered-scalar key; carries the
+  /// checked expression and the key type.
+  SortKey(TypedExpr, ResTy)
+}
+
+///|
+/// Lower `xs.sort_by_key(map)` (insertion sort ordered by the key
+/// function): the same loop skeleton as `sort`/`sort_by`, but the
+/// shift test calls `map(key_now)` and `map(prev)` once each in
+/// `inner_check_bb` and shifts when the keys compare `<` in natural
+/// order. Elements are unrestricted (structs/tuples included — their
+/// payload moves are raw `ptr` loads/stores, like `rev_in_place`);
+/// the key type is an ordered scalar, so keys need no refcounting.
+fn Lowerer::lower_sort_by_key(
+  self : Lowerer,
+  name : String,
+  elem_ty : ResTy,
+  key_ty : ResTy,
+  map : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  self.lower_insertion_sort(
+    name,
+    elem_ty,
+    SortKey(map, key_ty),
+    env,
+    mut_env,
+    loops,
+    "sort_by_key",
+  )
+}
+
+///|
+/// Shared insertion-sort skeleton for `sort` (`mode == SortBuiltin`,
+/// built-in scalar ordering), `sort_by` (`mode == SortCmp(cmp)`,
+/// comparator call returning `Int`) and `sort_by_key`
+/// (`mode == SortKey(map, key_ty)`, key function call returning an
+/// ordered-scalar key). `verb` selects the IR block and alloca names
+/// (`sort_*` / `sort_by_*` / `sort_by_key_*`). The comparator or key
+/// function, when present, is materialized once before the loops and
+/// dropped after them, like `.retain()`'s predicate; the call(s)
+/// happen in `inner_check_bb`, before the shift decision. The
+/// `incref` calls around the calls keep the call's ownership
+/// contract intact (the callee consumes its arguments via its
+/// parameter scope): no-ops for scalar elements, a real incref for
+/// counted (struct/tuple) elements. The element payload
+/// itself moves by raw load/store — the shift chain is a pure move
+/// (each slot's old value is shifted right before being overwritten),
+/// so no incref/decref is needed for the moves.
 fn Lowerer::lower_insertion_sort(
   self : Lowerer,
   name : String,
   elem_ty : ResTy,
-  cmp_expr : TypedExpr?,
+  mode : SortMode,
   env : Map[String, &@IR.Value],
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
@@ -14635,10 +14686,20 @@ fn Lowerer::lower_insertion_sort(
     self.i32_ty,
     self.header_meta_ptr(array_ptr),
   )
-  let closure_ptr = match cmp_expr {
+  let closure_expr : TypedExpr? = match mode {
+    SortCmp(cmp) | SortKey(cmp, _) => Some(cmp)
+    SortBuiltin => None
+  }
+  let closure_ptr = match closure_expr {
     Some(cmp) =>
       Some(
-        self.lower_as_value(cmp, env, mut_env, loops, "'.sort_by()' comparator"),
+        self.lower_as_value(
+          cmp,
+          env,
+          mut_env,
+          loops,
+          "'.\{verb}()' function",
+        ),
       )
     None => None
   }
@@ -14702,32 +14763,81 @@ fn Lowerer::lower_insertion_sort(
     self.element_ptr(array_ptr, self.elem_type(elem_ty), prev_index),
   )
   let key_now = self.builder.createLoad(self.elem_type(elem_ty), tmp_ptr)
-  let should_shift = match closure_ptr {
-    Some(closure_ptr) => {
-      // The comparator takes ownership of both element copies and
-      // drops them via its parameter scope; scalars need no
-      // refcounting, so the incref is a no-op for the subset types.
-      self.incref(elem_ty, key_now)
-      self.incref(elem_ty, prev)
-      let result = match
-        self.call_closure_value_with(
-          closure_ptr,
-          [key_now, prev],
-          [elem_ty, elem_ty],
-          ResInt,
-        ) {
-        Some(value) => value
+  let should_shift = match mode {
+    SortCmp(_) =>
+      match closure_ptr {
+        Some(closure_ptr) => {
+          // The comparator takes ownership of both element copies and
+          // drops them via its parameter scope; scalars need no
+          // refcounting, so the incref is a no-op for the subset types.
+          self.incref(elem_ty, key_now)
+          self.incref(elem_ty, prev)
+          let result = match
+            self.call_closure_value_with(
+              closure_ptr,
+              [key_now, prev],
+              [elem_ty, elem_ty],
+              ResInt,
+            ) {
+            Some(value) => value
+            None =>
+              raise FrontendError(
+                "internal lowering error: '.sort_by()' comparator produced no value",
+              )
+          }
+          self.builder.createICmpSLT(
+            result,
+            (self.ctx.getConstInt32(0) : &@IR.Value),
+          )
+        }
         None =>
           raise FrontendError(
-            "internal lowering error: '.sort_by()' comparator produced no value",
+            "internal lowering error: '.sort_by()' comparator was not materialized",
           )
       }
-      self.builder.createICmpSLT(
-        result,
-        (self.ctx.getConstInt32(0) : &@IR.Value),
-      )
-    }
-    None =>
+    SortKey(_, key_ty) =>
+      match closure_ptr {
+        Some(closure_ptr) => {
+          // Each key is computed exactly once per comparison: the
+          // key function takes ownership of its element copy (dropped
+          // via its parameter scope), so incref first — a no-op for
+          // scalar elements, a real incref for counted ones. Keys
+          // are ordered scalars, so they need no refcounting.
+          self.incref(elem_ty, key_now)
+          let now_key = match
+            self.call_closure_value_with(
+              closure_ptr, [key_now], [elem_ty], key_ty,
+            ) {
+            Some(value) => value
+            None =>
+              raise FrontendError(
+                "internal lowering error: '.sort_by_key()' key function produced no value",
+              )
+          }
+          self.incref(elem_ty, prev)
+          let prev_key = match
+            self.call_closure_value_with(
+              closure_ptr, [prev], [elem_ty], key_ty,
+            ) {
+            Some(value) => value
+            None =>
+              raise FrontendError(
+                "internal lowering error: '.sort_by_key()' key function produced no value",
+              )
+          }
+          match key_ty {
+            ResFloat | ResDouble => self.builder.createFCmpOLT(now_key, prev_key)
+            ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar =>
+              self.builder.createICmpULT(now_key, prev_key)
+            _ => self.builder.createICmpSLT(now_key, prev_key)
+          }
+        }
+        None =>
+          raise FrontendError(
+            "internal lowering error: '.sort_by_key()' key function was not materialized",
+          )
+      }
+    SortBuiltin =>
       match elem_ty {
         ResFloat | ResDouble => self.builder.createFCmpOLT(key_now, prev)
         ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar =>
@@ -14784,7 +14894,7 @@ fn Lowerer::lower_insertion_sort(
     let _ = self.builder.createBr(outer_cond_bb)
   }
   self.builder.setInsertPoint(merge_bb)
-  match cmp_expr {
+  match closure_expr {
     Some(cmp) =>
       match closure_ptr {
         Some(closure_ptr) => self.drop_value(cmp.ty, closure_ptr)

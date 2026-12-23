@@ -3438,6 +3438,97 @@ pub fn acceptance_source() -> String {
     #|  xs[0] * 10 + xs[2]
     #|}
     #|
+    #|fn array_sort_by_key_neg() -> Int {
+    #|  let mut xs = [3, 1, 2]
+    #|  xs.sort_by_key((x : Int) => -x)
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn array_sort_by_key_identity() -> Int {
+    #|  let mut xs = [4, 1, 3, 2]
+    #|  xs.sort_by_key((x : Int) => x)
+    #|  xs[0] * 1000 + xs[1] * 100 + xs[2] * 10 + xs[3]
+    #|}
+    #|
+    #|fn array_sort_by_key_uint16() -> Int {
+    #|  let mut xs : Array[UInt16] = [65535, 1, 42]
+    #|  xs.sort_by_key((x : UInt16) => x)
+    #|  if xs[2] > xs[1] && xs[1] > xs[0] { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_sort_by_key_double() -> Int {
+    #|  let mut xs = [2.5, 0.5, 1.5]
+    #|  xs.sort_by_key((x : Double) => x)
+    #|  if xs[0] < xs[1] && xs[1] < xs[2] { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_sort_by_key_tuple_first() -> Int {
+    #|  let mut xs = [(3, "c"), (1, "a"), (2, "b")]
+    #|  xs.sort_by_key((t : (Int, String)) => t.0)
+    #|  xs[0].0 * 100 + xs[1].0 * 10 + xs[2].0
+    #|}
+    #|
+    #|fn array_sort_by_key_empty() -> Int {
+    #|  let mut xs : Array[Int] = []
+    #|  xs.sort_by_key((x : Int) => -x)
+    #|  xs.length()
+    #|}
+    #|
+    #|fn array_sort_by_key_single() -> Int {
+    #|  let mut xs = [7]
+    #|  xs.sort_by_key((x : Int) => -x)
+    #|  xs[0]
+    #|}
+    #|
+    #|fn array_sort_by_key_named_key() -> Int {
+    #|  let neg = fn(x : Int) -> Int { -x }
+    #|  let mut xs = [1, 3, 2]
+    #|  xs.sort_by_key(neg)
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn array_sort_by_key_uint_high() -> Int {
+    #|  let mut xs = [4294967295U, 1U, 42U]
+    #|  xs.sort_by_key((x : UInt) => x)
+    #|  if xs[0] == 1U && xs[2] == 4294967295U { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_sort_by_key_int64() -> Int64 {
+    #|  let mut xs = [30L, 10L, 20L]
+    #|  xs.sort_by_key((x : Int64) => x)
+    #|  xs[0] + xs[2]
+    #|}
+    #|
+    #|fn fixedarray_sort_basic() -> Int {
+    #|  let mut xs : FixedArray[Int] = [5, 1, 4, 2, 3]
+    #|  xs.sort()
+    #|  xs[0] * 1000 + xs[1] * 100 + xs[2] * 10 + xs[3]
+    #|}
+    #|
+    #|fn fixedarray_sort_by_desc() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 4, 2, 5, 3]
+    #|  xs.sort_by((a : Int, b : Int) => b - a)
+    #|  xs[0] * 100 + xs[4]
+    #|}
+    #|
+    #|fn fixedarray_sort_by_key_neg() -> Int {
+    #|  let mut xs : FixedArray[Int] = [3, 1, 2]
+    #|  xs.sort_by_key((x : Int) => -x)
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn fixedarray_sort_by_key_tuple_first() -> Int {
+    #|  let mut xs : FixedArray[(Int, String)] = [(2, "b"), (3, "c"), (1, "a")]
+    #|  xs.sort_by_key((t : (Int, String)) => t.0)
+    #|  xs[0].0 * 100 + xs[1].0 * 10 + xs[2].0
+    #|}
+    #|
+    #|fn fixedarray_sort_empty() -> Int {
+    #|  let mut xs : FixedArray[Int] = []
+    #|  xs.sort()
+    #|  xs.length()
+    #|}
+    #|
     #|fn array_contains_all_true() -> Int {
     #|  if [1, 2, 3].contains_all([3, 1]) { 1 } else { 0 }
     #|}

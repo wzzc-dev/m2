@@ -210,6 +210,11 @@ priv enum TeKind {
   /// result Unit. The element type and the checked comparator
   /// (`(T, T) -> Int`, core's `Int32`) ride along.
   TESortBy(String, ResTy, TypedExpr)
+  /// `xs.sort_by_key(map)` — `let mut` Array or FixedArray receiver of
+  /// arbitrary element type; result Unit. The element type, the
+  /// ordered-scalar key type and the checked key function
+  /// (`(T) -> K`) ride along.
+  TESortByKey(String, ResTy, ResTy, TypedExpr)
   /// `xs.copy()` — fresh `Array[T]` copy of every element; result
   /// Array[T].
   TECopy(TypedExpr)
@@ -2928,6 +2933,33 @@ fn mut_array_elem_ty(
 }
 
 ///|
+/// Element type of the `let mut` array binding `name`, for the
+/// in-place `sort`/`sort_by`/`sort_by_key` methods: `Array` and
+/// `FixedArray` receivers are both accepted (their heap layout is
+/// identical, so the lowering is shared). The other `mut_array_elem_ty`
+/// callers stay `Array`-only.
+fn mut_sort_elem_ty(
+  name : String,
+  mut_env : Map[String, Ty],
+  verb : String,
+) -> ResTy raise FrontendError {
+  match mut_env.get(name) {
+    Some(ty) =>
+      match ty {
+        TyArray(elem) | TyFixedArray(elem) => ty_to_res(elem)
+        _ =>
+          raise FrontendError(
+            "'.\{verb}()' receiver '\{name}' must be an Array or FixedArray in the subset, found \{ty_name(ty)}",
+          )
+      }
+    None =>
+      raise FrontendError(
+        "'.\{verb}()' receiver '\{name}' must be a 'let mut' variable in the subset",
+      )
+  }
+}
+
+///|
 fn require_bool(actual : ResTy, op : String) -> Unit raise FrontendError {
   expect_strict(actual, TyBool, "operand of '\{op}'")
 }
@@ -3178,6 +3210,7 @@ fn collect_break_types(
     TERevInPlace(_, _) => ()
     TESort(_, _) => ()
     TESortBy(_, _, cmp) => sub(cmp)
+    TESortByKey(_, _, _, map) => sub(map)
     TECopy(target_expr) => sub(target_expr)
     TEContainsAll(target_expr, other) => {
       sub(target_expr)
@@ -3676,6 +3709,7 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     | SClear(_)
     | SContainerIter(_) => false
     SSortBy(_, cmp) => expr_contains_break_to(cmp, target)
+    SSortByKey(_, map) => expr_contains_break_to(map, target)
     SCall(_, arguments) => subexprs_contain_break_to(arguments, target)
     SCallExpr(callee, arguments) =>
       expr_contains_break_to(callee, target) ||
@@ -8483,7 +8517,7 @@ fn check_expr_mut_try(
       mk(TERevInPlace(name, elem_ty), ResUnit)
     }
     SSort(name) => {
-      let elem_ty = mut_array_elem_ty(name, mut_env, "sort")
+      let elem_ty = mut_sort_elem_ty(name, mut_env, "sort")
       if !is_sortable_elem(elem_ty) {
         raise FrontendError(
           "'.sort()' is only supported on Int, Int64, UInt, UInt64, Int16, UInt16, Byte, Char, Float and Double arrays in the subset, found Array[\{res_name(elem_ty)}]",
@@ -8492,7 +8526,7 @@ fn check_expr_mut_try(
       mk(TESort(name, elem_ty), ResUnit)
     }
     SSortBy(name, cmp) => {
-      let elem_ty = mut_array_elem_ty(name, mut_env, "sort_by")
+      let elem_ty = mut_sort_elem_ty(name, mut_env, "sort_by")
       if !is_sortable_elem(elem_ty) {
         raise FrontendError(
           "'.sort_by()' is only supported on Int, Int64, UInt, UInt64, Int16, UInt16, Byte, Char, Float and Double arrays in the subset, found Array[\{res_name(elem_ty)}]",
@@ -8534,6 +8568,52 @@ fn check_expr_mut_try(
         other =>
           raise FrontendError(
             "'.sort_by()' comparator must be a function value, found \{res_name(other)}",
+          )
+      }
+    }
+    SSortByKey(name, map) => {
+      let elem_ty = mut_sort_elem_ty(name, mut_env, "sort_by_key")
+      // The element type is unrestricted: the key function maps each
+      // element to an ordered-scalar key. The key type cannot be
+      // projected into the expected signature up front (it is
+      // inferred from the checked function), so `expected` is None —
+      // the same rationale as `sort_by`'s comparator check, minus the
+      // return projection. Inline closure parameters are annotated
+      // mandatorily, so the shape is checked from the result type.
+      let map_typed = check_expr_mut_try(
+        map,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      match map_typed.ty {
+        ResFn(params, ret) =>
+          if params.length() == 1 && res_eq(params[0], elem_ty) {
+            if is_sortable_elem(ret) {
+              mk(TESortByKey(name, elem_ty, ret, map_typed), ResUnit)
+            } else {
+              raise FrontendError(
+                "'.sort_by_key()' key type must be Int, Int64, UInt, UInt64, Int16, UInt16, Byte, Char, Float or Double in the subset, found \{res_name(ret)}",
+              )
+            }
+          } else {
+            raise FrontendError(
+              "'.sort_by_key()' key function must be a ( \{res_name(elem_ty)} ) -> Int, Int64, UInt, UInt64, Int16, UInt16, Byte, Char, Float or Double function, found \{res_name(map_typed.ty)}",
+            )
+          }
+        other =>
+          raise FrontendError(
+            "'.sort_by_key()' key function must be a function value, found \{res_name(other)}",
           )
       }
     }
@@ -11826,6 +11906,10 @@ fn collect_free_vars(
       record(name)
       collect_free_vars(cmp, bound, out)
     }
+    SSortByKey(name, map) => {
+      record(name)
+      collect_free_vars(map, bound, out)
+    }
     SCopy(target) => collect_free_vars(target, bound, out)
     SContainsAll(target, other) => {
       collect_free_vars(target, bound, out)
@@ -13888,6 +13972,10 @@ fn collect_name_refs(
       record(name)
       collect_name_refs(cmp, bound, out)
     }
+    SSortByKey(name, map) => {
+      record(name)
+      collect_name_refs(map, bound, out)
+    }
     SCopy(target) => collect_name_refs(target, bound, out)
     SContainsAll(target, other) => {
       collect_name_refs(target, bound, out)
@@ -14953,6 +15041,8 @@ fn rewrite_reexport_refs(
     SSort(name) => SSort(rewrite_name(name))
     SSortBy(name, cmp) =>
       SSortBy(rewrite_name(name), rewrite_reexport_refs(cmp, bound, table))
+    SSortByKey(name, map) =>
+      SSortByKey(rewrite_name(name), rewrite_reexport_refs(map, bound, table))
     SCopy(target) => SCopy(rewrite_reexport_refs(target, bound, table))
     SContainsAll(target, other) =>
       SContainsAll(
@@ -16176,6 +16266,13 @@ fn rewrite_variant_refs(
         name,
         rewrite_variant_refs(
           cmp, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SSortByKey(name, map) =>
+      SSortByKey(
+        name,
+        rewrite_variant_refs(
+          map, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
     SCopy(target) =>
@@ -18154,6 +18251,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       | TECharLit(_)
       | TEBytesLit(_) => ()
       TESortBy(_, _, cmp) => walk(cmp)
+      TESortByKey(_, _, _, map) => walk(map)
       TEBreak(value_opt, _) =>
         match value_opt {
           Some(value) => walk(value)
@@ -19515,6 +19613,7 @@ fn collect_container_types(
         | TECharLit(_)
         | TEBytesLit(_) => ()
         TESortBy(_, _, cmp) => walk(cmp)
+        TESortByKey(_, _, _, map) => walk(map)
         TEBreak(value_opt, _) =>
           match value_opt {
             Some(value) => walk(value)
@@ -20240,6 +20339,7 @@ fn collect_tuple_types(
         | TECharLit(_)
         | TEBytesLit(_) => ()
         TESortBy(_, _, cmp) => walk(cmp)
+        TESortByKey(_, _, _, map) => walk(map)
         TEBreak(value_opt, _) =>
           match value_opt {
             Some(value) => walk(value)

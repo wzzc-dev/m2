@@ -130,7 +130,7 @@ test "sort rejects non-scalar element types" {
 }
 
 ///|
-test "core spellings reverse and sort_by_key are rejected" {
+test "core spelling reverse is rejected" {
   expect_failure(
     (
       #|fn f() -> Array[Int] {
@@ -139,12 +139,85 @@ test "core spellings reverse and sort_by_key are rejected" {
     ),
     "reverse",
   )
-  expect_failure(
+}
+
+///|
+test "sort_by_key lowers to nested insertion-sort loops with a key call" {
+  let ir = ir_of(
     (
       #|fn f() -> Int {
       #|  let mut xs = [3, 1, 2]
       #|  xs.sort_by_key((x : Int) => -x)
       #|  xs[0]
+      #|}
+    ),
+  )
+  assert_has(ir, "sort_by_key_outer_cond")
+  assert_has(ir, "sort_by_key_inner_cond")
+  assert_has(ir, "sort_by_key_inner_check")
+  assert_has(ir, "mb_closure_make_raw")
+  assert_has(ir, "call")
+}
+
+///|
+test "sort_by_key accepts a FixedArray receiver" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let mut xs : FixedArray[Int] = [3, 1, 2]
+      #|  xs.sort_by_key((x : Int) => -x)
+      #|  xs[0]
+      #|}
+    ),
+  )
+  assert_has(ir, "sort_by_key_outer_cond")
+  assert_has(ir, "sort_by_key_inner_check")
+}
+
+///|
+test "sort and sort_by accept a FixedArray receiver" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let mut xs : FixedArray[Int] = [3, 1, 2]
+      #|  xs.sort()
+      #|  xs[0]
+      #|}
+    ),
+  )
+  assert_has(ir, "sort_outer_cond")
+  assert_has(ir, "sort_inner_check")
+  let ir_by = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let mut xs : FixedArray[Int] = [3, 1, 2]
+      #|  xs.sort_by((a : Int, b : Int) => a - b)
+      #|  xs[0]
+      #|}
+    ),
+  )
+  assert_has(ir_by, "sort_by_outer_cond")
+  assert_has(ir_by, "sort_by_inner_check")
+}
+
+///|
+test "sort_by_key rejects a non-scalar key type" {
+  expect_failure(
+    (
+      #|fn f() -> Int {
+      #|  let mut xs = [3, 1, 2]
+      #|  xs.sort_by_key((x : Int) => "k")
+      #|  xs[0]
+      #|}
+    ),
+    "sort_by_key",
+  )
+  expect_failure(
+    (
+      #|fn f() -> Int {
+      #|  let mut xs = [(3, "a"), (1, "b")]
+      #|  xs.sort_by_key((t : (Int, String)) => t.1)
+      #|  xs[0].0
       #|}
     ),
     "sort_by_key",
