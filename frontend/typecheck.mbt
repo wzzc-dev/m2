@@ -526,8 +526,24 @@ priv struct TypedFunc {
 }
 
 ///|
+
+///|
+/// A degraded top-level `let` (non-foldable initializer): its
+/// declared type and checked initializer, in dependency order.
+/// Lowering emits one global variable per entry and initializes
+/// them from `mb_init_top_lets()`.
+priv struct TopLet {
+  name : String
+  ty : ResTy
+  init : TypedExpr
+}
+
+///|
 priv struct TypedProgram {
   funcs : Array[TypedFunc]
+  /// Degraded top-level `let`s in dependency order (empty when all
+  /// top-level bindings fold to literals).
+  top_lets : Array[TopLet]
   effects : Array[SubEffect]
   structs : Array[SubStruct]
   enums : Array[SubEnum]
@@ -4554,34 +4570,44 @@ fn check_expr_mut_try(
         Some(ty) => mk(TEVar(name), ty_to_res(ty))
         None =>
           match ctx.consts.get(name) {
-            Some(decl) => {
-              // Top-level constant: fold to its initializer literal.
-              // The initializer was folded to a literal SubExpr at
-              // extraction time and its declared type was validated
-              // in `check_program`; here we simply re-check the
-              // literal against the declared type.
-              let folded = check_expr_mut_try(
-                decl.value,
-                env,
-                mut_env,
-                loops,
-                sigs,
-                ret_ty,
-                generic,
-                records,
-                seen,
-                effects,
-                resume_ty,
-                ctx,
-                Some(ty_to_res(resolve_decl_ty(decl.ty, ctx))),
-                in_try,
-              )
-              match folded.ty {
-                ResNever =>
-                  raise FrontendError("constant '\{name}' has type Never")
-                _ => folded
+            Some(decl) =>
+              match decl.init {
+                Some(_) =>
+                  // Degraded top-level `let`: a read loads the
+                  // global variable initialized once by
+                  // `mb_init_top_lets()` (see `lower_top_lets`).
+                  // The initializer was checked in `check_program`;
+                  // here the read takes the declared type.
+                  mk(TEVar(name), ty_to_res(resolve_decl_ty(decl.ty, ctx)))
+                None => {
+                  // Top-level constant: fold to its initializer
+                  // literal. The initializer was folded to a literal
+                  // SubExpr at extraction time and its declared type
+                  // was validated in `check_program`; here we simply
+                  // re-check the literal against the declared type.
+                  let folded = check_expr_mut_try(
+                    decl.value,
+                    env,
+                    mut_env,
+                    loops,
+                    sigs,
+                    ret_ty,
+                    generic,
+                    records,
+                    seen,
+                    effects,
+                    resume_ty,
+                    ctx,
+                    Some(ty_to_res(resolve_decl_ty(decl.ty, ctx))),
+                    in_try,
+                  )
+                  match folded.ty {
+                    ResNever =>
+                      raise FrontendError("constant '\{name}' has type Never")
+                    _ => folded
+                  }
+                }
               }
-            }
             None => {
               if sigs.contains(name) {
                 raise FrontendError(
@@ -9388,7 +9414,10 @@ fn check_expr_mut_try(
       let target_ty = match mut_env.get(name) {
         Some(ty) => ty
         None => {
-          if env.contains(name) {
+          if env.contains(name) || ctx.consts.contains(name) {
+            // Top-level `const` / `let` bindings are read-only: the
+            // global slot of a degraded `let` is written only by
+            // `mb_init_top_lets()`, never by user code.
             raise FrontendError(
               "cannot assign to immutable variable '\{name}' in the subset; use 'let mut' to declare it",
             )
@@ -13819,6 +13848,615 @@ fn check_program_with_imports(
 }
 
 ///|
+
+///|
+/// Check the initializers of degraded top-level `let`s (non-foldable
+/// initializers) in an empty environment, against their declared
+/// types, and return them in dependency order. A dependency is a
+/// direct `TEVar` reference to another degraded `let` in the
+/// initializer; folded constants and functions are not
+/// dependencies. Cycles among degraded `let`s are rejected. A
+/// degraded `let` of a reference-counted type (`String`, `Array`,
+/// struct, enum, tuple, container, function value, ...) is rejected:
+/// the global slot holding it has no runtime root registration, so
+/// the cycle collector (`mb_collect_cycles`) could reclaim an object
+/// still reachable only through the global. Scalar types only for
+/// now (see `mb_init_top_lets` in lower.mbt).
+fn check_top_lets(
+  program : SubProgram,
+  sigs : Map[String, FuncSig],
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  ctx : CheckCtx,
+) -> Array[TopLet] raise FrontendError {
+  let degraded : Array[SubConstDecl] = []
+  for decl in program.consts {
+    match decl.init {
+      Some(_) => degraded.push(decl)
+      None => ()
+    }
+  }
+  if degraded.length() == 0 {
+    return []
+  }
+  let checked : Map[String, TopLet] = Map([])
+  for decl in degraded {
+    let raw_init = match decl.init {
+      Some(init) => init
+      None =>
+        raise FrontendError(
+          "internal typecheck error: degraded constant '\{decl.name}' without an initializer",
+        )
+    }
+    let res_ty = ty_to_res(resolve_decl_ty(decl.ty, ctx))
+    if is_counted_ty(res_ty) {
+      raise FrontendError(
+        "top-level let '\{decl.name}' of reference-counted type \{res_name(res_ty)} is not supported in the subset; global variables holding counted objects have no runtime root registration",
+      )
+    }
+    let init = check_expr_mut_try(
+      raw_init,
+      Map([]),
+      Map([]),
+      [],
+      sigs,
+      resolve_decl_ty(decl.ty, ctx),
+      generic,
+      records,
+      seen,
+      effects,
+      None,
+      ctx,
+      Some(res_ty),
+      false,
+    )
+    expect_strict(
+      init.ty,
+      decl.ty,
+      "initializer of top-level let '\{decl.name}'",
+    )
+    checked.set(decl.name, { name: decl.name, ty: res_ty, init, })
+  }
+  // Dependency order: a `let` is emitted after every degraded `let`
+  // its initializer directly reads. A cycle (or a self-reference)
+  // leaves declarations unplaced and is rejected.
+  let ordered : Array[TopLet] = []
+  let placed : Map[String, Bool] = Map([])
+  let remaining = degraded.copy()
+  while remaining.length() > 0 {
+    let mut progress = false
+    let mut i = 0
+    while i < remaining.length() {
+      let decl = remaining[i]
+      let top_let = checked.get(decl.name).unwrap()
+      let mut ready = true
+      for dep in top_let_dependencies(top_let.init) {
+        if checked.contains(dep) && !placed.contains(dep) {
+          ready = false
+        }
+      }
+      if ready {
+        ordered.push(top_let)
+        placed.set(decl.name, true)
+        let _ = remaining.remove(i)
+        progress = true
+      } else {
+        i = i + 1
+      }
+    }
+    if !progress {
+      raise FrontendError(
+        "top-level let '\{remaining[0].name}' has a dependency cycle in its initializer",
+      )
+    }
+  }
+  ordered
+}
+
+///|
+/// The names of degraded `let`s directly read by a checked
+/// initializer: every `TEVar` in the initializer tree. Folded
+/// constants never reach this walk (they fold to literals at the
+/// use site); local bindings introduced inside the initializer are
+/// filtered out by the caller, which only treats names present in
+/// the degraded-`let` table as dependencies.
+fn top_let_dependencies(init : TypedExpr) -> Array[String] {
+  let out : Array[String] = []
+  fn walk(expr : TypedExpr) -> Unit {
+    match expr.kind {
+      TECall(_, args) =>
+        for arg in args {
+          walk(arg)
+        }
+      TEBin(_, lhs, rhs) => {
+        walk(lhs)
+        walk(rhs)
+      }
+      TEUn(_, operand) => walk(operand)
+      TELet(_, rhs, body) => {
+        walk(rhs)
+        walk(body)
+      }
+      TELetDiscard(rhs, body) => {
+        walk(rhs)
+        walk(body)
+      }
+      TEIf(cond, then_expr, else_opt) => {
+        walk(cond)
+        walk(then_expr)
+        match else_opt {
+          Some(else_expr) => walk(else_expr)
+          None => ()
+        }
+      }
+      TEMatch(scrutinee, cases) => {
+        walk(scrutinee)
+        for case_ in cases {
+          match case_.guard_ {
+            Some(guard_expr) => walk(guard_expr)
+            None => ()
+          }
+          walk(case_.body)
+        }
+      }
+      TEReturn(value_opt) =>
+        match value_opt {
+          Some(value) => walk(value)
+          None => ()
+        }
+      TESeq(exprs, last_expr) => {
+        for front in exprs {
+          walk(front)
+        }
+        walk(last_expr)
+      }
+      TEWhile(cond, body, else_opt, _) => {
+        walk(cond)
+        walk(body)
+        match else_opt {
+          Some(else_expr) => walk(else_expr)
+          None => ()
+        }
+      }
+      TEFor(_, init, cond_opt, step, body, else_opt, _) => {
+        walk(init)
+        match cond_opt {
+          Some(cond) => walk(cond)
+          None => ()
+        }
+        walk(step)
+        walk(body)
+        match else_opt {
+          Some(else_expr) => walk(else_expr)
+          None => ()
+        }
+      }
+      TEForEach(_, lo, hi, body, else_opt, _, _, _) => {
+        walk(lo)
+        walk(hi)
+        walk(body)
+        match else_opt {
+          Some(else_expr) => walk(else_expr)
+          None => ()
+        }
+      }
+      TEForEachArray(_, iterable, body, else_opt, _) => {
+        walk(iterable)
+        walk(body)
+        match else_opt {
+          Some(else_expr) => walk(else_expr)
+          None => ()
+        }
+      }
+      TELetMut(_, rhs, body) => {
+        walk(rhs)
+        walk(body)
+      }
+      TEAssign(_, rhs, _) => walk(rhs)
+      TELabelledBlock(_, body) => walk(body)
+      TEArrayLit(elements) =>
+        for element in elements {
+          walk(element)
+        }
+      TEIndexGet(array, index) => {
+        walk(array)
+        walk(index)
+      }
+      TEIndexSet(array, index, value, _) => {
+        walk(array)
+        walk(index)
+        walk(value)
+      }
+      TELength(target) => walk(target)
+      TEPush(_, value) => walk(value)
+      TEAppend(_, other) => walk(other)
+      TEMap(target, fun) => {
+        walk(target)
+        walk(fun)
+      }
+      TEFilter(target, fun) => {
+        walk(target)
+        walk(fun)
+      }
+      TETostring(target) => walk(target)
+      TEPrint(target, _) => walk(target)
+      TEParseInt(target) => walk(target)
+      TEParseInt64(target) => walk(target)
+      TEParseUInt(target) => walk(target)
+      TEParseUInt64(target) => walk(target)
+      TEParseDouble(target) => walk(target)
+      TEGet(target, index) => {
+        walk(target)
+        walk(index)
+      }
+      TESet(_, _, target, value) => {
+        walk(target)
+        walk(value)
+      }
+      TEContains(target, value) => {
+        walk(target)
+        walk(value)
+      }
+      TESlice(target, start, end_opt) => {
+        walk(target)
+        walk(start)
+        match end_opt {
+          Some(end) => walk(end)
+          None => ()
+        }
+      }
+      TERev(target) => walk(target)
+      TECopy(target) => walk(target)
+      TEContainsAll(target, other) => {
+        walk(target)
+        walk(other)
+      }
+      TEConcat(target, other) => {
+        walk(target)
+        walk(other)
+      }
+      TEArrayView(target, start_opt, end_opt) => {
+        walk(target)
+        match start_opt {
+          Some(start) => walk(start)
+          None => ()
+        }
+        match end_opt {
+          Some(end) => walk(end)
+          None => ()
+        }
+      }
+      TEMutArrayView(target, start_opt, end_opt) => {
+        walk(target)
+        match start_opt {
+          Some(start) => walk(start)
+          None => ()
+        }
+        match end_opt {
+          Some(end) => walk(end)
+          None => ()
+        }
+      }
+      TEExactView(target, start_opt, end_opt) => {
+        walk(target)
+        match start_opt {
+          Some(start) => walk(start)
+          None => ()
+        }
+        match end_opt {
+          Some(end) => walk(end)
+          None => ()
+        }
+      }
+      TEByteConv(argument) => walk(argument)
+      TELNot(argument) => walk(argument)
+      TECharFromInt(argument) => walk(argument)
+      TECharToInt(argument) => walk(argument)
+      TECharToUInt(argument) => walk(argument)
+      TEBytesMake(len, init) => {
+        walk(len)
+        walk(init)
+      }
+      TEBytesFromArray(target) => walk(target)
+      TEFixedArrayMake(len, init, _) => {
+        walk(len)
+        walk(init)
+      }
+      TEFixedArrayMakei(len, fun, _) => {
+        walk(len)
+        walk(fun)
+      }
+      TEFixedArrayFromArray(target, _) => walk(target)
+      TEArrayFromFixedArray(target, _) => walk(target)
+      TEIsEmpty(target) => walk(target)
+      TEStringToBytes(target) => walk(target)
+      TEBytesToArray(target) => walk(target)
+      TEBytesAdd(lhs, rhs) => {
+        walk(lhs)
+        walk(rhs)
+      }
+      TEBytesMakei(len, fun) => {
+        walk(len)
+        walk(fun)
+      }
+      TEBytesGetView(target, start_opt, end_opt) => {
+        walk(target)
+        match start_opt {
+          Some(start) => walk(start)
+          None => ()
+        }
+        match end_opt {
+          Some(end) => walk(end)
+          None => ()
+        }
+      }
+      TEBytesSubbytes(target, start, end_opt) => {
+        walk(target)
+        walk(start)
+        match end_opt {
+          Some(end) => walk(end)
+          None => ()
+        }
+      }
+      TEStringContains(target, sub) => {
+        walk(target)
+        walk(sub)
+      }
+      TESubstring(target, start, end_opt) => {
+        walk(target)
+        walk(start)
+        match end_opt {
+          Some(end) => walk(end)
+          None => ()
+        }
+      }
+      TEStringFind(target, sub) => {
+        walk(target)
+        walk(sub)
+      }
+      TEStringSplit(target, sep) => {
+        walk(target)
+        walk(sep)
+      }
+      TEStringTrim(target, chars_opt) => {
+        walk(target)
+        match chars_opt {
+          Some(chars) => walk(chars)
+          None => ()
+        }
+      }
+      TEStringCase(target, _) => walk(target)
+      TEClosure(_, _, body, _) => walk(body)
+      TECallExpr(callee, args) => {
+        walk(callee)
+        for arg in args {
+          walk(arg)
+        }
+      }
+      TEEffectCall(_, _, args, _) =>
+        for arg in args {
+          walk(arg)
+        }
+      TEHandle(body, _, clauses) => {
+        walk(body)
+        for clause in clauses {
+          walk(clause)
+        }
+      }
+      TETry(body, cases) => {
+        walk(body)
+        for case_ in cases {
+          match case_.guard_ {
+            Some(g) => walk(g)
+            None => ()
+          }
+          walk(case_.body)
+        }
+      }
+      TERaise(value) => walk(value)
+      TEResume(value_opt) =>
+        match value_opt {
+          Some(value) => walk(value)
+          None => ()
+        }
+      TEStructLit(_, fields) =>
+        for (_, field_expr) in fields {
+          walk(field_expr)
+        }
+      TEField(receiver, _, _) => walk(receiver)
+      TEFieldSet(receiver, _, value, _) => {
+        walk(receiver)
+        walk(value)
+      }
+      TEEnumConstr(_, _, args) =>
+        for arg in args {
+          walk(arg)
+        }
+      TETupleLit(elements) =>
+        for element in elements {
+          walk(element)
+        }
+      TETupleField(receiver, _) => walk(receiver)
+      TELetPattern(_, rhs, body) => {
+        walk(rhs)
+        walk(body)
+      }
+      TEImplCall(_, receiver, args) => {
+        walk(receiver)
+        for arg in args {
+          walk(arg)
+        }
+      }
+      TEHashMapNew(elements, _) =>
+        for element in elements {
+          walk(element)
+        }
+      TEHashSetNew(elements, _) =>
+        for element in elements {
+          walk(element)
+        }
+      TEHashMapSet(_, _, _, key, value) => {
+        walk(key)
+        walk(value)
+      }
+      TEHashMapGet(target, key) => {
+        walk(target)
+        walk(key)
+      }
+      TEHashMapRemove(_, _, _, key) => walk(key)
+      TEHashMapContains(target, key) => {
+        walk(target)
+        walk(key)
+      }
+      TEHashSetInsert(_, _, value) => walk(value)
+      TEHashSetRemove(_, _, value) => walk(value)
+      TEHashSetContains(target, value) => {
+        walk(target)
+        walk(value)
+      }
+      TEHashSetToArray(target) => walk(target)
+      TEHashSetAlgebra(_, target, other) => {
+        walk(target)
+        walk(other)
+      }
+      TEHashSetPredicate(_, target, other) => {
+        walk(target)
+        walk(other)
+      }
+      TEHashMapMerge(target, other) => {
+        walk(target)
+        walk(other)
+      }
+      TEHashMapRetain(_, _, _, fun) => walk(fun)
+      TEHashSetRetain(_, _, fun) => walk(fun)
+      TEContainerClear(_, _) => ()
+      TEContainerIsEmpty(target) => walk(target)
+      TEHashMapGetOrDefault(target, key, default) => {
+        walk(target)
+        walk(key)
+        walk(default)
+      }
+      TEHashMapUpdate(_, _, _, key, fun) => {
+        walk(key)
+        walk(fun)
+      }
+      TEHashMapRemoveAndGet(_, _, _, key) => walk(key)
+      TEHashMapGetOrInit(_, _, _, key, fun) => {
+        walk(key)
+        walk(fun)
+      }
+      TEHashMapUpdateOrDefault(_, _, _, key, default, fun) => {
+        walk(key)
+        walk(default)
+        walk(fun)
+      }
+      TEHashMapEach(_, _, _, fun) => walk(fun)
+      TEHashMapFilter(target, _, _, fun) => {
+        walk(target)
+        walk(fun)
+      }
+      TEHashMapToArray(target, _, _) => walk(target)
+      TEHashMapFromIter(target, _, _) => walk(target)
+      TEHashMapCopy(target) => walk(target)
+      TEHashSetCopy(target) => walk(target)
+      TEHashMapIter(_) => ()
+      TEHashMapKeys(target) => walk(target)
+      TEHashMapValues(target) => walk(target)
+      TEHashSetIter(_) => ()
+      TEIter(target) => walk(target)
+      TERange(lo, hi, _, _, _) => {
+        walk(lo)
+        walk(hi)
+      }
+      TEIterMap(target, fun) => {
+        walk(target)
+        walk(fun)
+      }
+      TEIterFilter(target, fun) => {
+        walk(target)
+        walk(fun)
+      }
+      TEIterTake(target, count) => {
+        walk(target)
+        walk(count)
+      }
+      TEIterDrop(target, count) => {
+        walk(target)
+        walk(count)
+      }
+      TEIterZip(target, other) => {
+        walk(target)
+        walk(other)
+      }
+      TEIterConcat(target, other) => {
+        walk(target)
+        walk(other)
+      }
+      TEIterFindFirst(target, fun) => {
+        walk(target)
+        walk(fun)
+      }
+      TEIterAny(target, fun) => {
+        walk(target)
+        walk(fun)
+      }
+      TEIterAll(target, fun) => {
+        walk(target)
+        walk(fun)
+      }
+      TEIterFold(target, init, fun) => {
+        walk(target)
+        walk(init)
+        walk(fun)
+      }
+      TEIterTakeWhile(target, fun) => {
+        walk(target)
+        walk(fun)
+      }
+      TEIterDropWhile(target, fun) => {
+        walk(target)
+        walk(fun)
+      }
+      TEIterFilterMap(target, fun) => {
+        walk(target)
+        walk(fun)
+      }
+      TEIterFlatMap(target, fun) => {
+        walk(target)
+        walk(fun)
+      }
+      TEIterCollect(target) => walk(target)
+      TEIterCount(target) => walk(target)
+      TEVar(name) => out.push(name)
+      TEIntLit(_)
+      | TEInt64Lit(_)
+      | TEUIntLit(_)
+      | TEUInt64Lit(_)
+      | TEFloatLit(_)
+      | TEDoubleLit(_)
+      | TEBoolLit(_)
+      | TEUnitLit
+      | TEContinue(_)
+      | TEStringLit(_)
+      | TERevInPlace(_, _)
+      | TESort(_, _)
+      | TEByteLit(_)
+      | TECharLit(_)
+      | TEBytesLit(_) => ()
+      TEBreak(value_opt, _) =>
+        match value_opt {
+          Some(value) => walk(value)
+          None => ()
+        }
+    }
+  }
+  walk(init)
+  out
+}
+
+///|
 fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
   let effects : Map[String, SubEffect] = Map([])
   for effect in program.effects {
@@ -14222,6 +14860,18 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
   }
   let records : Array[(String, String, Array[Ty])] = []
   let seen : Map[String, Bool] = Map([])
+  // Check the initializers of degraded top-level `let`s (non-foldable
+  // initializers lowered to global variables) in an empty
+  // environment, against their declared types, and order them by
+  // dependency on other degraded `let`s. Function bodies are checked
+  // afterwards, so generic instantiations discovered by initializers
+  // flow through the same `records` worklist. A degraded `let` of a
+  // reference-counted type is rejected: the global slot has no
+  // runtime root registration, so the cycle collector could reclaim
+  // a still-live object (see `mb_collect_cycles`).
+  let top_lets = check_top_lets(
+    program, sigs, generic, records, seen, effects, ctx,
+  )
   let typed_funcs : Array[TypedFunc] = []
   for func in plain {
     typed_funcs.push(
@@ -14328,6 +14978,7 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
   )
   {
     funcs: typed_funcs,
+    top_lets,
     effects: program.effects,
     structs: concrete_structs,
     enums: concrete_enums,

@@ -4691,6 +4691,22 @@ pub fn acceptance_source_with_imports() -> String {
     #|  assert_eq(top_const_sum(0), 126)
     #|  assert_eq(top_const_sum(1), 127)
     #|}
+    #|fn top_let_base() -> Int {
+    #|  @testpkg.double(5)
+    #|}
+    #|let top_let_via_call : Int = top_let_base() + 3
+    #|let top_let_via_const : Int = TOP_TOTAL + top_let_via_call - 40
+    #|let top_let_chain_c : Int = top_let_chain_b + top_let_via_call
+    #|let top_let_chain_a : Int = top_let_via_const + 1
+    #|let top_let_chain_b : Int = top_let_chain_a * 3
+    #|fn top_let_sum(x : Int) -> Int {
+    #|  top_let_via_call + top_let_via_const + top_let_chain_a +
+    #|    top_let_chain_b + top_let_chain_c + x
+    #|}
+    #|test "top_let_sum degrades to globals" {
+    #|  assert_eq(top_let_sum(0), 153)
+    #|  assert_eq(top_let_sum(1), 154)
+    #|}
     #|
   prefix + acceptance_source()
 }

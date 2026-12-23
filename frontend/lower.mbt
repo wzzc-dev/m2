@@ -35,6 +35,11 @@ priv struct Lowerer {
   /// `try` catch block (see `lower_function` / `TECall`).
   mut raise_flag : @IR.GlobalVariable?
   mut raise_msg : @IR.GlobalVariable?
+  /// Global variables backing degraded top-level `let`s
+  /// (non-foldable initializers): mangled declaration name ->
+  /// storage. Reads load the slot; `mb_init_top_lets()` stores the
+  /// initializer values once, in dependency order.
+  top_let_globals : Map[String, @IR.GlobalVariable]
   /// Effect name -> index (declaration order).
   effect_ids : Map[String, Int32]
   /// Open `let`/`let mut` scopes of counted bindings (see `OwnedBinding`).
@@ -3633,53 +3638,73 @@ fn Lowerer::lower_expr(
               )
           }
         None =>
-          match expr.ty {
-            ResUnit => None
-            ResInt
-            | ResInt64
-            | ResUInt
-            | ResUInt64
-            | ResInt16
-            | ResUInt16
-            | ResByte
-            | ResChar
-            | ResFloat
-            | ResDouble
-            | ResBool
-            | ResArray(_)
-            | ResFixedArray(_)
-            | ResArrayView(_)
-            | ResMutArrayView(_)
-            | ResMap(_, _)
-            | ResSet(_)
-            | ResString
-            | ResBytes
-            | ResBytesView
-            | ResFn(_, _)
-            | ResStruct(_)
-            | ResEnum(_)
-            | ResTuple(_) =>
-              match env.get(name) {
-                Some(value) => {
-                  // `env` values are owned by their binding (let RHS
-                  // transfer) or by the callee (parameters); a read
-                  // takes a fresh owned reference.
+          match self.top_let_globals.get(name) {
+            Some(global) =>
+              // Degraded top-level `let`: load the global slot
+              // initialized once by `mb_init_top_lets()`. The slot
+              // keeps its own reference; a read of a counted value
+              // takes a fresh owned reference (typecheck currently
+              // admits only scalar types, so this is a no-op there).
+              match expr.ty {
+                ResUnit => None
+                _ => {
+                  let value = self.builder.createLoad(
+                    self.value_type(expr.ty),
+                    (global : &@IR.Value),
+                  )
                   self.incref(expr.ty, value)
                   Some(value)
                 }
-                None =>
+              }
+            None =>
+              match expr.ty {
+                ResUnit => None
+                ResInt
+                | ResInt64
+                | ResUInt
+                | ResUInt64
+                | ResInt16
+                | ResUInt16
+                | ResByte
+                | ResChar
+                | ResFloat
+                | ResDouble
+                | ResBool
+                | ResArray(_)
+                | ResFixedArray(_)
+                | ResArrayView(_)
+                | ResMutArrayView(_)
+                | ResMap(_, _)
+                | ResSet(_)
+                | ResString
+                | ResBytes
+                | ResBytesView
+                | ResFn(_, _)
+                | ResStruct(_)
+                | ResEnum(_)
+                | ResTuple(_) =>
+                  match env.get(name) {
+                    Some(value) => {
+                      // `env` values are owned by their binding (let RHS
+                      // transfer) or by the callee (parameters); a read
+                      // takes a fresh owned reference.
+                      self.incref(expr.ty, value)
+                      Some(value)
+                    }
+                    None =>
+                      raise FrontendError(
+                        "internal lowering error: unbound variable '\{name}'",
+                      )
+                  }
+                ResNever =>
                   raise FrontendError(
-                    "internal lowering error: unbound variable '\{name}'",
+                    "internal lowering error: variable '\{name}' has type Never",
+                  )
+                ResIter(_) =>
+                  raise FrontendError(
+                    "internal lowering error: Iter value reached lowering as a materialized value",
                   )
               }
-            ResNever =>
-              raise FrontendError(
-                "internal lowering error: variable '\{name}' has type Never",
-              )
-            ResIter(_) =>
-              raise FrontendError(
-                "internal lowering error: Iter value reached lowering as a materialized value",
-              )
           }
       }
     TECall(name, args) => {
@@ -7774,6 +7799,61 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
 /// function; the closure part is appended by
 /// `lower_closure_layout_registration`, which runs after the
 /// function bodies (the only place closure layouts are known).
+
+///|
+/// Generate `mb_init_top_lets()`: evaluate each degraded top-level
+/// `let`'s initializer once, in dependency order (typecheck sorted
+/// them), and store the result into its global slot. The entry
+/// point mirrors core's eager initialization of reachable top-level
+/// `let`s before `main` (verified against `moon 0.1.20261126`):
+/// initializers run even for `let`s only read by other initializers,
+/// and each runs exactly once. Unlike core, the subset initializes
+/// *every* degraded `let`, including ones no function reads (core
+/// dead-code-eliminates those, suppressing their side effects).
+/// Reads of a `let` from an initializer or a function body load the
+/// slot (see `TEVar` in `lower_expr`); assignments are rejected by
+/// typecheck, so the slot is written only here. The driver calls
+/// `mb_init_top_lets()` after `mb_register_layouts()` and before any
+/// user function. Initializers may call user functions and read
+/// folded constants and earlier `let`s; they may not `return` or
+/// `raise` (no enclosing function context), which typecheck's
+/// empty-environment check enforces indirectly.
+fn Lowerer::lower_top_lets(
+  self : Lowerer,
+  module_ : @IR.Module,
+  top_lets : Array[TopLet],
+) -> Unit raise {
+  let void_ty : &@IR.Type = (self.void_ty : &@IR.Type)
+  let fn_ty = self.ctx.getFunctionType(void_ty, [])
+  let init_fn = module_.addFunction(fn_ty, "mb_init_top_lets")
+  let entry = init_fn.addBasicBlock(name="entry")
+  self.builder.setInsertPoint(entry)
+  self.drop_scopes = []
+  self.handle_frames = []
+  self.try_handlers = []
+  for top_let in top_lets {
+    let value = match self.lower_expr(top_let.init, Map([]), Map([]), []) {
+      Some(v) => v
+      None =>
+        raise FrontendError(
+          "internal lowering error: initializer of top-level let '\{top_let.name}' produced no value",
+        )
+    }
+    let global = match self.top_let_globals.get(top_let.name) {
+      Some(global) => global
+      None =>
+        raise FrontendError(
+          "internal lowering error: missing global for top-level let '\{top_let.name}'",
+        )
+    }
+    let _ = self.builder.createStore(value, (global : &@IR.Value))
+  }
+  if !self.block_terminated() {
+    let _ = self.builder.createRetVoid()
+  }
+}
+
+///|
 fn Lowerer::lower_layout_registration(
   self : Lowerer,
   module_ : @IR.Module,
@@ -8169,6 +8249,7 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     handler_stack: None,
     raise_flag: None,
     raise_msg: None,
+    top_let_globals: Map([]),
     effect_ids: Map([]),
     drop_scopes: [],
     handle_frames: [],
@@ -8428,6 +8509,24 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     program.tuple_types,
     program.container_types,
   )
+  // Degraded top-level `let`s: one zero-initialized global variable
+  // per declaration, initialized once by `mb_init_top_lets()` in
+  // dependency order (typecheck already sorted them). The slots are
+  // created before any function is lowered so function bodies can
+  // load them; the initializer function is emitted after the
+  // function signatures exist so it may call user functions.
+  for top_let in program.top_lets {
+    let global_name = "__mb_top_let_" + top_let.name
+    let global = module_.addGlobalVariable(
+      lowerer.value_type(top_let.ty),
+      global_name,
+      linkage=Internal,
+    )
+    lowerer.top_let_globals.set(top_let.name, global)
+  }
+  if program.top_lets.length() > 0 {
+    lowerer.lower_top_lets(module_, program.top_lets)
+  }
   for func in program.funcs {
     lowerer.lower_function(func)
   }

@@ -228,6 +228,144 @@ test "top_const: imported const referencing another imported const folds" {
 }
 
 ///|
+test "top_let: non-foldable initializer degrades to a global variable" {
+  let source =
+    #|fn bump(x : Int) -> Int {
+    #|  x + 1
+    #|}
+    #|let derived : Int = bump(41) * 2
+    #|fn use_derived() -> Int {
+    #|  derived
+    #|}
+  let ir = ir_of(source)
+  // The initializer is evaluated once by `mb_init_top_lets()` and
+  // stored into a zero-initialized global; reads load the slot.
+  assert_has(ir, "@__mb_top_let_derived = internal global i32 zeroinitializer")
+  assert_has(ir, "define void @mb_init_top_lets()")
+  assert_has(ir, "store i32 %")
+  assert_has(ir, "load i32, ptr @__mb_top_let_derived")
+}
+
+///|
+test "top_let: initializer referencing a const and another let initializes in dependency order" {
+  let source =
+    #|fn bump(x : Int) -> Int {
+    #|  x + 1
+    #|}
+    #|const BASE : Int = 40
+    #|let first : Int = bump(BASE)
+    #|let second : Int = first * 2
+    #|fn use_second() -> Int {
+    #|  second
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "@__mb_top_let_first = internal global i32 zeroinitializer")
+  assert_has(ir, "@__mb_top_let_second = internal global i32 zeroinitializer")
+  // `first` is stored before `second` reads it.
+  assert_has(ir, "define void @mb_init_top_lets()")
+  assert_has(ir, "store i32 %")
+  assert_has(ir, "load i32, ptr @__mb_top_let_first")
+}
+
+///|
+test "top_let: a let depending on a later let initializes in dependency order" {
+  let source =
+    #|fn bump(x : Int) -> Int {
+    #|  x + 1
+    #|}
+    #|let later : Int = earlier + 1
+    #|let earlier : Int = bump(41)
+    #|fn use_later() -> Int {
+    #|  later
+    #|}
+  let ir = ir_of(source)
+  // Both degrade; `earlier` must be stored before `later` reads it.
+  assert_has(ir, "@__mb_top_let_later = internal global i32 zeroinitializer")
+  assert_has(ir, "@__mb_top_let_earlier = internal global i32 zeroinitializer")
+  assert_has(ir, "define void @mb_init_top_lets()")
+  assert_has(ir, "load i32, ptr @__mb_top_let_earlier")
+}
+
+///|
+test "top_let: assignment to a degraded let is rejected" {
+  expect_failure(
+    "fn bump(x : Int) -> Int { x + 1 }\nlet derived : Int = bump(1)\nfn use_derived() -> Int { derived = 2; derived }",
+    "cannot assign to immutable variable 'derived'",
+  )
+}
+
+///|
+test "top_let: assignment to a folded let is rejected" {
+  expect_failure(
+    "let x : Int = 1\nfn use_x() -> Int { x = 2; x }", "cannot assign to immutable variable 'x'",
+  )
+}
+
+///|
+test "top_let: reference-counted let initializer is rejected" {
+  // `"a" + "b"` folds to a literal; a call initializer degrades and
+  // hits the counted-type restriction (no runtime root for the
+  // global slot).
+  expect_failure(
+    "fn mk() -> String { \"a\" }\nlet s : String = mk()\nfn use_s() -> String { s }",
+    "reference-counted type",
+  )
+}
+
+///|
+test "top_let: dependency cycle between degraded lets is rejected" {
+  expect_failure(
+    "let a : Int = b + 1\nlet b : Int = a + 1\nfn use_a() -> Int { a }", "dependency cycle",
+  )
+}
+
+///|
+test "top_let: unknown name in a degraded initializer is rejected" {
+  expect_failure(
+    "let a : Int = missing + 1\nfn use_a() -> Int { a }", "unknown variable 'missing'",
+  )
+}
+
+///|
+test "top_let: foldable let still folds (no global emitted)" {
+  let source =
+    #|let folded : Int = 40 + 2
+    #|fn use_folded() -> Int {
+    #|  folded
+    #|}
+  let ir = ir_of(source)
+  assert_not_has(ir, "@__mb_top_let_folded")
+  assert_not_has(ir, "@mb_init_top_lets")
+  assert_has(ir, "i32 42")
+}
+
+///|
+test "top_let: imported pub let with a non-foldable initializer degrades under the alias" {
+  // Division is not constant-foldable, so `derived` degrades to a
+  // global initialized by `mb_init_top_lets()`; the importer reads
+  // it through the qualified `@pkg.derived` reference, which
+  // resolves to the mangled `pkg__derived` constant entry.
+  let imported =
+    #|pub let derived : Int = 5 / 2 + 2
+  let ir = @frontend.compile_ir_with_imports(
+    (
+      #|import { "pkg" @pkg }
+      #|fn main_use() -> Int {
+      #|  @pkg.derived
+      #|}
+    ),
+    Map([("pkg", imported)]),
+  ).to_string() catch {
+    FrontendError(message) => fail("unexpected FrontendError: " + message)
+  }
+  assert_has(
+    ir, "@__mb_top_let_pkg__derived = internal global i32 zeroinitializer",
+  )
+  assert_has(ir, "define void @mb_init_top_lets()")
+  assert_has(ir, "load i32, ptr @__mb_top_let_pkg__derived")
+}
+
+///|
 test "top_const: non-pub const referencing a const stays package-local" {
   let imported =
     #|const BASE : Int = 40

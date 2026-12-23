@@ -622,6 +622,8 @@ extern int imported_origin_sum(int, int) __asm__("_imported_origin_sum");
 extern int imported_box_make(int) __asm__("_imported_box_make");
 extern int imported_const_sum(int) __asm__("_imported_const_sum");
 extern int top_const_sum(int) __asm__("_top_const_sum");
+extern int top_let_sum(int) __asm__("_top_let_sum");
+extern void mb_init_top_lets(void) __asm__("_mb_init_top_lets");
 extern int bytes_lit_length(void) __asm__("_bytes_lit_length");
 extern int bytes_lit_index(void) __asm__("_bytes_lit_index");
 extern int bytes_make_length(void) __asm__("_bytes_make_length");
@@ -1336,6 +1338,8 @@ extern int imported_origin_sum(int, int);
 extern int imported_box_make(int);
 extern int imported_const_sum(int);
 extern int top_const_sum(int);
+extern int top_let_sum(int);
+extern void mb_init_top_lets(void);
 extern int bytes_lit_length(void);
 extern int bytes_lit_index(void);
 extern int bytes_make_length(void);
@@ -1456,6 +1460,9 @@ int main(void) {
   // Register cycle-collection child-offset layouts before any
   // generated function allocates a struct/enum object.
   mb_register_layouts();
+  // Initialize degraded top-level `let` globals (non-foldable
+  // initializers) before any user function reads them.
+  mb_init_top_lets();
   printf("fib(10)=%d\n", fib(10));
   printf("fib(12)=%d\n", fib(12));
 
@@ -2722,6 +2729,8 @@ int main(void) {
   printf("imported_const_sum(58)=%d\n", imported_const_sum(58));
   printf("top_const_sum(0)=%d\n", top_const_sum(0));
   printf("top_const_sum(1)=%d\n", top_const_sum(1));
+  printf("top_let_sum(0)=%d\n", top_let_sum(0));
+  printf("top_let_sum(1)=%d\n", top_let_sum(1));
   // Reclaim any cycle whose last external reference was dropped
   // after the final allocation-triggered collection.
   mb_flush_cycles();

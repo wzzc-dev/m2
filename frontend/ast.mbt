@@ -784,19 +784,32 @@ priv struct SubImpl {
 
 ///|
 /// One top-level `const NAME : T = expr` / `let name : T = expr`
-/// declaration. Only constant-foldable initializers are accepted
+/// declaration. `const` initializers are always constant-foldable
 /// (literals, negated literals, `+`/`-`/`*` on integers, `!` on
-/// booleans); the folded value is stored in `value` as a SubExpr
-/// literal (see `extract_const_decl` / `fold_const_expr`). `is_pub`
-/// gates cross-package visibility: only `pub` constants of an
-/// imported package are merged into the importing package's table
-/// (under the `<alias>__<name>` mangling), mirroring `pub fn` /
-/// `pub struct`. `is_constant` records the `const` spelling versus
-/// the `let` spelling; both fold identically in the subset.
+/// booleans, string `+`, and references to other `const`s); the
+/// folded value is stored in `value` as a SubExpr literal. A `let`
+/// whose initializer folds the same way is stored identically.
+/// A `let` whose initializer is not foldable (function calls,
+/// division, float arithmetic, references to other non-folded
+/// `let`s, ...) degrades to a global variable instead: `init`
+/// holds the extracted initializer `SubExpr` (with `using` /
+/// `@alias` / prefix rewriting applied) and `value` is a
+/// placeholder `SUnitLit`. Typecheck checks `init` in an empty
+/// environment and lowering initializes the global once, in
+/// dependency order, from `mb_init_top_lets()`; reads load the
+/// global. `is_pub` gates cross-package visibility: only `pub`
+/// constants of an imported package are merged into the importing
+/// package's table (under the `<alias>__<name>` mangling), mirroring
+/// `pub fn` / `pub struct`. `is_constant` records the `const`
+/// spelling versus the `let` spelling; `init` is `None` for `const`
+/// declarations and for folded `let`s.
 priv struct SubConstDecl {
   name : String
   ty : Ty
   value : SubExpr
+  /// Extracted, non-foldable initializer of a degraded `let`.
+  /// `None` for `const` declarations and folded `let`s.
+  init : SubExpr?
   is_pub : Bool
   is_constant : Bool
 }
@@ -5781,12 +5794,14 @@ fn extract_program_with_prefix(
       _ => ()
     }
   }
-  let const_decls = fold_const_decls(raw_consts, ctx)
+  let folded_pairs = fold_const_decls(raw_consts, ctx)
   // The constant table maps each constant's effective internal name
   // (`<alias>__NAME` when extracted under a prefix, else the bare
   // name) to its declaration. `extract_expr` consults it to rewrite
   // bare and `@alias.NAME` references inside this package.
-  for decl in const_decls {
+  let const_decls : Array[SubConstDecl] = []
+  for (decl, _) in folded_pairs {
+    const_decls.push(decl)
     ctx.const_table.set(decl.name, decl)
     // Bare source references use the declared (unprefixed) spelling;
     // record that key too so `extract_expr` finds the constant when
@@ -5801,6 +5816,23 @@ fn extract_program_with_prefix(
       None => ()
     }
   }
+  // Extract the initializers of degraded (non-foldable) `let`s now
+  // that `const_table` is filled: `extract_expr` rewrites bare and
+  // `@alias.NAME` references and resolves `using` bindings, and the
+  // initializer may reference folded constants and other degraded
+  // `let`s of this package (both are in the table by name).
+  let extracted_consts : Array[SubConstDecl] = []
+  for (decl, raw_init) in folded_pairs {
+    match raw_init {
+      Some(raw_expr) =>
+        extracted_consts.push({
+          ..decl,
+          init: Some(extract_expr(raw_expr, ctx)),
+        })
+      None => extracted_consts.push(decl)
+    }
+  }
+  let const_decls = extracted_consts
   let funcs : Array[SubFunc] = []
   let structs : Array[SubStruct] = []
   let enums : Array[SubEnum] = []
@@ -5946,6 +5978,10 @@ fn extract_const_decl_header(
     name,
     ty,
     value: SUnitLit,
+    // Filled by `fold_const_decls` for a `let` whose initializer is
+    // not constant-foldable; stays `None` for `const`s and folded
+    // `let`s.
+    init: None,
     is_pub: match vis {
       Pub(..) => true
       _ => false
@@ -5961,23 +5997,29 @@ fn extract_const_decl_header(
 /// (see `fold_const_expr_with_consts`), so typecheck/lowering never
 /// see a computation. A declaration whose initializer references a
 /// sibling constant is folded only after that sibling has been
-/// folded, so forward references work; a cycle (or a reference to an
-/// unknown name) is rejected. Core requires `const` initializers to
-/// be constant expressions, and a `let` is not a constant, so a
-/// `const` may only reference other `const`s — `let` declarations
-/// are folded into a separate table visible only to `let`
-/// initializers. A constant referencing itself is a cycle; the
-/// diagnostic names the cycle. Folded values are keyed by the bare
-/// (unprefixed) source name, since initializers always spell sibling
-/// references with the bare name regardless of `name_prefix`.
+/// folded, so forward references work. Core requires `const`
+/// initializers to be constant expressions, and a `let` is not a
+/// constant, so a `const` may only reference other `const`s — `let`
+/// declarations are folded into a separate table visible only to
+/// `let` initializers. A `const` whose initializer cannot be folded
+/// (a cycle, an unknown name, a call, division, float arithmetic)
+/// is rejected. A `let` whose initializer is not constant-foldable
+/// degrades to a global variable instead: its raw initializer is
+/// kept in `init` for `extract_expr` (which runs after the constant
+/// table is filled, so references rewrite correctly) and
+/// typecheck/lowering initialize it once from `mb_init_top_lets()`.
+/// Folded values are keyed by the bare (unprefixed) source name,
+/// since initializers always spell sibling references with the bare
+/// name regardless of `name_prefix`.
 fn fold_const_decls(
   raw : Array[(SubConstDecl, @syntax.Expr)],
   ctx : ExtractCtx,
-) -> Array[SubConstDecl] raise FrontendError {
+) -> Array[(SubConstDecl, @syntax.Expr?)] raise FrontendError {
   let folded : Map[String, SubExpr] = Map([])
   let folded_consts : Map[String, SubExpr] = Map([])
-  // Folded declarations in source order; filled as each declaration
-  // is folded. `remaining` holds the not-yet-folded entries.
+  // `degraded` holds the raw initializers of `let`s that could not
+  // be folded, keyed by bare name, in declaration order.
+  let degraded : Map[String, @syntax.Expr] = Map([])
   let remaining = raw.copy()
   while remaining.length() > 0 {
     let mut progress = false
@@ -5985,16 +6027,9 @@ fn fold_const_decls(
     while i < remaining.length() {
       let (decl, expr) = remaining[i]
       let visible = if decl.is_constant { folded_consts } else { folded }
-      let value : SubExpr? = Some(
-        fold_const_expr_with_consts(expr, ctx, visible),
-      ) catch {
-        FrontendError(message) if message.has_prefix(
-            "unresolved constant reference",
-          ) => None
-        e => raise e
-      }
-      match value {
-        Some(folded_value) => {
+      let outcome = fold_const_expr_with_consts(expr, ctx, visible)
+      match outcome {
+        Folded(folded_value) => {
           folded.set(const_bare_name(decl.name, ctx), folded_value)
           if decl.is_constant {
             folded_consts.set(const_bare_name(decl.name, ctx), folded_value)
@@ -6002,16 +6037,37 @@ fn fold_const_decls(
           let _ = remaining.remove(i)
           progress = true
         }
-        None => i = i + 1
+        NotFoldable => {
+          // A `const` with a non-foldable initializer is rejected;
+          // a `let` degrades to a global variable.
+          if decl.is_constant {
+            raise error_at(
+              const_init_loc(expr),
+              const_not_foldable_message(expr),
+            )
+          }
+          degraded.set(const_bare_name(decl.name, ctx), expr)
+          let _ = remaining.remove(i)
+          progress = true
+        }
+        UnresolvedRef => i = i + 1
       }
     }
     if !progress {
       // No declaration could be folded: every remaining declaration
       // depends on an unknown name or on another remaining
       // declaration, i.e. a reference cycle (or a dangling
-      // reference). Report the first remaining declaration.
+      // reference). A remaining `let` degrades to a global variable
+      // (its initializer is checked and initialized at runtime, so
+      // an unknown name or a cycle surfaces there); a remaining
+      // `const` is rejected.
       let (decl, expr) = remaining[0]
-      let visible = if decl.is_constant { folded_consts } else { folded }
+      if !decl.is_constant {
+        degraded.set(const_bare_name(decl.name, ctx), expr)
+        let _ = remaining.remove(0)
+        continue
+      }
+      let visible = folded_consts
       match first_unresolved_const_ref(expr, visible) {
         Some(name) =>
           raise FrontendError(
@@ -6024,12 +6080,24 @@ fn fold_const_decls(
       }
     }
   }
-  let result : Array[SubConstDecl] = []
+  let result : Array[(SubConstDecl, @syntax.Expr?)] = []
   for (decl, _) in raw {
-    result.push({
-      ..decl,
-      value: folded.get(const_bare_name(decl.name, ctx)).unwrap_or(SUnitLit),
-    })
+    match degraded.get(const_bare_name(decl.name, ctx)) {
+      Some(raw_expr) =>
+        result.push(({ ..decl, value: SUnitLit, }, Some(raw_expr)))
+      None =>
+        result.push(
+          (
+            {
+              ..decl,
+              value: folded
+              .get(const_bare_name(decl.name, ctx))
+              .unwrap_or(SUnitLit),
+            },
+            None,
+          ),
+        )
+    }
   }
   result
 }
@@ -6038,11 +6106,115 @@ fn fold_const_decls(
 /// The bare source spelling of a constant's effective internal name:
 /// strips the `<alias>__` prefix applied when extracting an imported
 /// package, returning the name as written in the source.
+
+///|
+/// The diagnostic for a `const` initializer that is not
+/// constant-foldable, preserving the historical wording: a
+/// top-level `+`/`-`/`*` shape reports the supported operator set,
+/// anything else reports the literal requirement.
+fn const_not_foldable_message(expr : @syntax.Expr) -> String {
+  match expr {
+    Infix(..) =>
+      "constant initializer supports only '+', '-' and '*' on integer literals and '+' on string literals in the subset"
+    _ =>
+      "top-level constant initializer must be a literal, a negated literal, an integer '+', '-' or '*' expression, a string '+' expression, or a reference to another constant in the subset"
+  }
+}
+
+///|
+/// The source location of a top-level initializer expression, for
+/// the `const` non-foldable diagnostic. Every `@syntax.Expr`
+/// variant carries a `loc~` field.
+fn const_init_loc(expr : @syntax.Expr) -> @basic.Location {
+  match expr {
+    Infix(loc~, ..) => loc
+    Unary(loc~, ..) => loc
+    Group(loc~, ..) => loc
+    Ident(loc~, ..) => loc
+    Constr(loc~, ..) => loc
+    Constant(loc~, ..) => loc
+    Apply(loc~, ..) => loc
+    DotApply(loc~, ..) => loc
+    Array(loc~, ..) => loc
+    Tuple(loc~, ..) => loc
+    If(loc~, ..) => loc
+    While(loc~, ..) => loc
+    For(loc~, ..) => loc
+    Function(loc~, ..) => loc
+    Let(loc~, ..) => loc
+    LetFn(loc~, ..) => loc
+    LetAnd(loc~, ..) => loc
+    Sequence(loc~, ..) => loc
+    Match(loc~, ..) => loc
+    Record(loc~, ..) => loc
+    RecordUpdate(loc~, ..) => loc
+    Field(loc~, ..) => loc
+    ArrayGet(loc~, ..) => loc
+    ArrayGetSlice(loc~, ..) => loc
+    ArraySet(loc~, ..) => loc
+    ArrayAugmentedSet(loc~, ..) => loc
+    ArraySpread(loc~, ..) => loc
+    ListComprehension(loc~, ..) => loc
+    MultilineString(loc~, ..) => loc
+    Interp(loc~, ..) => loc
+    BytesInterp(loc~, ..) => loc
+    Constraint(loc~, ..) => loc
+    LabelledBlock(loc~, ..) => loc
+    Is(loc~, ..) => loc
+    RegexMatch(loc~, ..) => loc
+    Defer(loc~, ..) => loc
+    ErrDefer(loc~, ..) => loc
+    Guard(loc~, ..) => loc
+    As(loc~, ..) => loc
+    Mutate(loc~, ..) => loc
+    LexScan(loc~, ..) => loc
+    Pipe(loc~, ..) => loc
+    RevPipe(loc~, ..) => loc
+    Assign(loc~, ..) => loc
+    Return(loc~, ..) => loc
+    Raise(loc~, ..) => loc
+    Break(loc~, ..) => loc
+    Continue(loc~, ..) => loc
+    ForEach(loc~, ..) => loc
+    Try(loc~, ..) => loc
+    TryOperator(loc~, ..) => loc
+    Map(loc~, ..) => loc
+    LetMut(loc~, ..) => loc
+    Quantifier(loc~, ..) => loc
+    Implies(loc~, ..) => loc
+    ProofAssert(loc~, ..) => loc
+    ProofLet(loc~, ..) => loc
+    Unit(loc~, ..) => loc
+    _ =>
+      // Remaining variants (`Hole`, `Method`, ...) do not reach
+      // this diagnostic in practice; fall back to a synthetic
+      // location at the start of the file.
+      {
+        start: { fname: "", lnum: 1, bol: 0, cnum: 1, },
+        end: { fname: "", lnum: 1, bol: 0, cnum: 1, },
+      }
+  }
+}
+
+///|
 fn const_bare_name(name : String, ctx : ExtractCtx) -> String {
   match ctx.name_prefix {
     Some(alias_) => name.substring(start=alias_.length() + 2)
     None => name
   }
+}
+
+///|
+/// Outcome of trying to fold a constant initializer. `UnresolvedRef`
+/// means a sibling constant has not been folded yet (retry in
+/// dependency order); `NotFoldable` means the initializer is not a
+/// constant expression at all (a call, division, float arithmetic,
+/// ...), which `fold_const_decls` rejects for `const` and degrades
+/// to a global variable for `let`.
+priv enum ConstFoldOutcome {
+  Folded(SubExpr)
+  UnresolvedRef
+  NotFoldable
 }
 
 ///|
@@ -6056,18 +6228,18 @@ fn const_bare_name(name : String, ctx : ExtractCtx) -> String {
 /// sibling constant already present in `folded` (its folded literal
 /// is substituted, so `const B : Int = A + 2` folds to a single
 /// literal once `A` has been folded). Anything else — function
-/// calls, references to other constants not yet folded (reported as
-/// `unresolved constant reference` so `fold_const_decls` can retry
-/// in dependency order), division, float arithmetic — is rejected
-/// so the folded value is always a compile-time constant the
-/// typechecker can validate and lowering can emit as an immediate.
-/// `folded` is keyed by effective internal name (`<alias>__NAME`
-/// when extracted under an import alias, else the bare name).
+/// calls, references to other constants not yet folded (`UnresolvedRef`
+/// so `fold_const_decls` can retry in dependency order), division,
+/// float arithmetic — is `NotFoldable`, so the folded value is always
+/// a compile-time constant the typechecker can validate and lowering
+/// can emit as an immediate. `folded` is keyed by the bare source
+/// name, since initializers always spell sibling references with the
+/// bare name regardless of `name_prefix`.
 fn fold_const_expr_with_consts(
   expr : @syntax.Expr,
   ctx : ExtractCtx,
   folded : Map[String, SubExpr],
-) -> SubExpr raise FrontendError {
+) -> ConstFoldOutcome raise FrontendError {
   match expr {
     Constant(c~, loc~) =>
       match c {
@@ -6075,133 +6247,127 @@ fn fold_const_expr_with_consts(
           let value = parse_int_literal(text) catch {
             FrontendError(message) => raise error_at(loc, message)
           }
-          SIntLit(value)
+          Folded(SIntLit(value))
         }
         Int64(text) => {
           let value = parse_int64_literal(text) catch {
             FrontendError(message) => raise error_at(loc, message)
           }
-          SInt64Lit(value)
+          Folded(SInt64Lit(value))
         }
         UInt(text) => {
           let value = parse_uint_literal(text) catch {
             FrontendError(message) => raise error_at(loc, message)
           }
-          SUIntLit(value)
+          Folded(SUIntLit(value))
         }
         UInt64(text) => {
           let value = parse_uint64_literal(text) catch {
             FrontendError(message) => raise error_at(loc, message)
           }
-          SUInt64Lit(value)
+          Folded(SUInt64Lit(value))
         }
         Float(text) => {
           let value = parse_float_literal(text) catch {
             FrontendError(message) => raise error_at(loc, message)
           }
-          SFloatLit(value)
+          Folded(SFloatLit(value))
         }
         Double(text) => {
           let value = parse_double_literal(text) catch {
             FrontendError(message) => raise error_at(loc, message)
           }
-          SDoubleLit(value)
+          Folded(SDoubleLit(value))
         }
-        Bool(value) => SBoolLit(value)
-        String(text) => SStringLit(decode_string_literal(text, loc))
+        Bool(value) => Folded(SBoolLit(value))
+        String(text) => Folded(SStringLit(decode_string_literal(text, loc)))
         Byte(text) => {
           let value = decode_byte_literal(text, loc) catch {
             FrontendError(message) => raise error_at(loc, message)
           }
-          SByteLit(value)
+          Folded(SByteLit(value))
         }
         Char(text) => {
           let value = decode_char_literal(text, loc) catch {
             FrontendError(message) => raise error_at(loc, message)
           }
-          SCharLit(value)
+          Folded(SCharLit(value))
         }
         Bytes(text) => {
           let bytes = decode_bytes_literal(text, loc) catch {
             FrontendError(message) => raise error_at(loc, message)
           }
-          SBytesLit(bytes)
+          Folded(SBytesLit(bytes))
         }
-        _ => raise error_at(loc, "unsupported constant literal in the subset")
+        _ => NotFoldable
       }
-    Unary(op~, expr~, loc~) => {
+    Unary(op~, expr~, ..) => {
       let op_name = extract_long_ident(op.name) catch {
         FrontendError(message) => raise error_at(op.loc, message)
       }
-      let folded = fold_const_expr_with_consts(expr, ctx, folded)
-      match (op_name, folded) {
-        ("-", SIntLit(value)) => SIntLit(-value)
-        ("-", SInt64Lit(value)) => SInt64Lit(-value)
-        ("-", SUIntLit(value)) => SUIntLit(value)
-        ("-", SUInt64Lit(value)) => SUInt64Lit(value)
-        ("-", SFloatLit(value)) => SFloatLit(-value)
-        ("-", SDoubleLit(value)) => SDoubleLit(-value)
-        ("!", SBoolLit(value)) => SBoolLit(!value)
-        _ =>
-          raise error_at(
-            loc, "constant initializer may only negate a numeric literal or negate a boolean with '!' in the subset",
-          )
+      match fold_const_expr_with_consts(expr, ctx, folded) {
+        UnresolvedRef => UnresolvedRef
+        NotFoldable => NotFoldable
+        Folded(inner) =>
+          match (op_name, inner) {
+            ("-", SIntLit(value)) => Folded(SIntLit(-value))
+            ("-", SInt64Lit(value)) => Folded(SInt64Lit(-value))
+            ("-", SUIntLit(value)) => Folded(SUIntLit(value))
+            ("-", SUInt64Lit(value)) => Folded(SUInt64Lit(value))
+            ("-", SFloatLit(value)) => Folded(SFloatLit(-value))
+            ("-", SDoubleLit(value)) => Folded(SDoubleLit(-value))
+            ("!", SBoolLit(value)) => Folded(SBoolLit(!value))
+            _ => NotFoldable
+          }
       }
     }
-    Infix(op~, lhs~, rhs~, loc~) => {
+    Infix(op~, lhs~, rhs~, ..) => {
       let op_name = extract_long_ident(op.name) catch {
         FrontendError(message) => raise error_at(op.loc, message)
       }
-      let left = fold_const_expr_with_consts(lhs, ctx, folded)
-      let right = fold_const_expr_with_consts(rhs, ctx, folded)
-      match (op_name, left, right) {
-        ("+", SIntLit(a), SIntLit(b)) => SIntLit(a + b)
-        ("-", SIntLit(a), SIntLit(b)) => SIntLit(a - b)
-        ("*", SIntLit(a), SIntLit(b)) => SIntLit(a * b)
-        ("+", SInt64Lit(a), SInt64Lit(b)) => SInt64Lit(a + b)
-        ("-", SInt64Lit(a), SInt64Lit(b)) => SInt64Lit(a - b)
-        ("*", SInt64Lit(a), SInt64Lit(b)) => SInt64Lit(a * b)
-        ("+", SUIntLit(a), SUIntLit(b)) => SUIntLit(a + b)
-        ("-", SUIntLit(a), SUIntLit(b)) => SUIntLit(a - b)
-        ("*", SUIntLit(a), SUIntLit(b)) => SUIntLit(a * b)
-        ("+", SUInt64Lit(a), SUInt64Lit(b)) => SUInt64Lit(a + b)
-        ("-", SUInt64Lit(a), SUInt64Lit(b)) => SUInt64Lit(a - b)
-        ("*", SUInt64Lit(a), SUInt64Lit(b)) => SUInt64Lit(a * b)
-        ("+", SStringLit(a), SStringLit(b)) => SStringLit(a + b)
-        _ =>
-          raise error_at(
-            loc, "constant initializer supports only '+', '-' and '*' on integer literals and '+' on string literals in the subset",
-          )
+      match fold_const_expr_with_consts(lhs, ctx, folded) {
+        UnresolvedRef => UnresolvedRef
+        NotFoldable => NotFoldable
+        Folded(left) =>
+          match fold_const_expr_with_consts(rhs, ctx, folded) {
+            UnresolvedRef => UnresolvedRef
+            NotFoldable => NotFoldable
+            Folded(right) =>
+              match (op_name, left, right) {
+                ("+", SIntLit(a), SIntLit(b)) => Folded(SIntLit(a + b))
+                ("-", SIntLit(a), SIntLit(b)) => Folded(SIntLit(a - b))
+                ("*", SIntLit(a), SIntLit(b)) => Folded(SIntLit(a * b))
+                ("+", SInt64Lit(a), SInt64Lit(b)) => Folded(SInt64Lit(a + b))
+                ("-", SInt64Lit(a), SInt64Lit(b)) => Folded(SInt64Lit(a - b))
+                ("*", SInt64Lit(a), SInt64Lit(b)) => Folded(SInt64Lit(a * b))
+                ("+", SUIntLit(a), SUIntLit(b)) => Folded(SUIntLit(a + b))
+                ("-", SUIntLit(a), SUIntLit(b)) => Folded(SUIntLit(a - b))
+                ("*", SUIntLit(a), SUIntLit(b)) => Folded(SUIntLit(a * b))
+                ("+", SUInt64Lit(a), SUInt64Lit(b)) => Folded(SUInt64Lit(a + b))
+                ("-", SUInt64Lit(a), SUInt64Lit(b)) => Folded(SUInt64Lit(a - b))
+                ("*", SUInt64Lit(a), SUInt64Lit(b)) => Folded(SUInt64Lit(a * b))
+                ("+", SStringLit(a), SStringLit(b)) => Folded(SStringLit(a + b))
+                _ => NotFoldable
+              }
+          }
       }
     }
     Group(expr~, ..) => fold_const_expr_with_consts(expr, ctx, folded)
-    Ident(id~, loc~) =>
+    Ident(id~, ..) =>
       match id.name {
         Ident(name~) =>
           match fold_const_ref(name, folded) {
-            Some(value) => value
-            None =>
-              raise FrontendError(
-                "unresolved constant reference in constant initializer at \{loc.start.lnum}:\{loc.start.column()}",
-              )
+            Some(value) => Folded(value)
+            None => UnresolvedRef
           }
-        _ =>
-          raise FrontendError(
-            "unresolved constant reference in constant initializer at \{loc.start.lnum}:\{loc.start.column()}",
-          )
+        _ => UnresolvedRef
       }
-    Constr(constr~, loc~) =>
+    Constr(constr~, ..) =>
       match fold_const_ref(constr.name.name, folded) {
-        Some(value) => value
-        None =>
-          raise FrontendError(
-            "unresolved constant reference in constant initializer at \{loc.start.lnum}:\{loc.start.column()}",
-          )
+        Some(value) => Folded(value)
+        None => UnresolvedRef
       }
-    _ =>
-      raise FrontendError(
-        "top-level constant initializer must be a literal, a negated literal, an integer '+', '-' or '*' expression, a string '+' expression, or a reference to another constant in the subset",
-      )
+    _ => NotFoldable
   }
 }
 
