@@ -5618,6 +5618,9 @@ fn Lowerer::lower_expr(
     TEIterCollect(target) =>
       self.lower_iter_collect(target, env, mut_env, loops)
     TEIterCount(target) => self.lower_iter_count(target, env, mut_env, loops)
+    TEIterNext(target) => self.lower_iter_next(target, env, mut_env, loops)
+    TEIterEach(target, fun) =>
+      self.lower_iter_each(target, fun, env, mut_env, loops)
     TEIterFindFirst(target, fun) =>
       self.lower_iter_find_first(target, fun, env, mut_env, loops)
     TEIterAny(target, fun) =>
@@ -17934,6 +17937,132 @@ fn Lowerer::lower_iter_count(
   self.builder.setInsertPoint(merge_bb)
   self.iter_cursor_cleanup(cursor)
   Some(self.builder.createLoad(self.i32_ty, count_slot))
+}
+
+///|
+/// Lower `it.next()` (core `Iter::next` / `Iter2::next`): a single
+/// pull. On success the pulled element is wrapped in `Some`, on
+/// exhaustion the result is `None`; the two arms converge on the
+/// merge block through a result slot and the cursor is cleaned up
+/// there. No cursor state is retained after this call, matching the
+/// chain-expression model (Iter values cannot be bound).
+fn Lowerer::lower_iter_next(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResIter(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.next()' target is not an Iter",
+      )
+  }
+  let cursor = self.build_iter_cursor(target, env, mut_env, loops)
+  let func = self.builder.getInsertFunction()
+  let cond_bb = self.add_block(func, "iter_next_cond")
+  let some_bb = self.add_block(func, "iter_next_some")
+  let none_bb = self.add_block(func, "iter_next_none")
+  let merge_bb = self.add_block(func, "iter_next_merge")
+  let result_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("iter_next_result"),
+  )
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let pulled = self.iter_pull_cursor(
+    cursor, some_bb, none_bb, env, mut_env, loops,
+  )
+  match pulled {
+    Some(value) => {
+      self.builder.setInsertPoint(some_bb)
+      let _ = self.builder.createStore(
+        self.make_option_value(elem_ty, Some(value)),
+        result_slot,
+      )
+      let _ = self.builder.createBr(merge_bb)
+    }
+    None => ()
+  }
+  self.builder.setInsertPoint(none_bb)
+  let _ = self.builder.createStore(
+    self.make_option_value(elem_ty, None),
+    result_slot,
+  )
+  if !self.block_terminated() {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.iter_cursor_cleanup(cursor)
+  Some(self.builder.createLoad(self.ptr_ty, result_slot))
+}
+
+///|
+/// Lower `it.each(f)` on an `Iter[(X, Y)]` (core `Iter2::each`): a
+/// pull loop like `lower_iter_collect`, but each pulled pair is split
+/// into its two fields and handed to the callback. The pair's field
+/// 1 is incref'd before the call so the callee's parameter scope owns
+/// a fresh reference; the pair shell itself is dropped after the
+/// call, which releases its own field reference.
+fn Lowerer::lower_iter_each(
+  self : Lowerer,
+  target : TypedExpr,
+  fun : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let (first_ty, second_ty) = match target.ty {
+    ResIter(ResTuple([first, second])) => (first, second)
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.each()' target is not an Iter of pairs",
+      )
+  }
+  let elem_ty = ResTuple([first_ty, second_ty])
+  let cursor = self.build_iter_cursor(target, env, mut_env, loops)
+  let closure = self.lower_as_value(
+    fun, env, mut_env, loops, "'.each()' function",
+  )
+  let func = self.builder.getInsertFunction()
+  let cond_bb = self.add_block(func, "iter_each_cond")
+  let body_bb = self.add_block(func, "iter_each_body")
+  let merge_bb = self.add_block(func, "iter_each_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let pulled = self.iter_pull_cursor(
+    cursor, body_bb, merge_bb, env, mut_env, loops,
+  )
+  match pulled {
+    Some(pair) => {
+      self.builder.setInsertPoint(body_bb)
+      let payload_ty = self.tuple_payload_type([first_ty, second_ty])
+      let first_value = self.builder.createLoad(
+        self.value_type(first_ty),
+        self.struct_field_ptr(pair, payload_ty, 0),
+      )
+      let second_value = self.builder.createLoad(
+        self.value_type(second_ty),
+        self.struct_field_ptr(pair, payload_ty, 1),
+      )
+      self.incref(second_ty, second_value)
+      let _ = self.call_closure_value_with(
+        closure,
+        [first_value, second_value],
+        [first_ty, second_ty],
+        ResUnit,
+      )
+      self.drop_value(elem_ty, pair)
+      let _ = self.builder.createBr(cond_bb)
+    }
+    None => ()
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(fun.ty, closure)
+  self.iter_cursor_cleanup(cursor)
+  None
 }
 
 ///|

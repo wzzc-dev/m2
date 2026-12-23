@@ -1910,6 +1910,62 @@ pub fn acceptance_source() -> String {
     #|  [1, 2, 3].iter2().count() * 10 + [1, 2, 3][1:1].iter2().count()
     #|}
     #|
+    #|fn array_iter2_next_first() -> Int {
+    #|  match [10, 20, 30].iter2().next() {
+    #|    Some(p) => p.0 * 1000 + p.1
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn array_iter2_next_empty() -> Int {
+    #|  match [1, 2, 3][1:1].iter2().next() {
+    #|    Some(p) => p.1
+    #|    None => 42
+    #|  }
+    #|}
+    #|
+    #|fn array_iter2_next_take() -> Int {
+    #|  match [10, 20, 30].iter2().take(1).next() {
+    #|    Some(p) => p.0 * 100 + p.1
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn array_iter2_each_sum() -> Int {
+    #|  let mut total = 0
+    #|  [10, 20, 30].iter2().each((i : Int, x : Int) => {
+    #|    total = total + i * 100 + x
+    #|  })
+    #|  total
+    #|}
+    #|
+    #|fn array_iter2_each_count() -> Int {
+    #|  let mut count = 0
+    #|  let mut last = 0
+    #|  ["a", "bb", "ccc"].iter2().each((i : Int, s : String) => {
+    #|    count = count + 1
+    #|    last = i * 10 + s.length()
+    #|  })
+    #|  count * 100 + last
+    #|}
+    #|
+    #|fn array_iter2_concat_collect() -> Int {
+    #|  let xs = [10, 20, 30].iter2().concat([1, 2].iter2()).collect()
+    #|  xs[0].0 * 1000 + xs[1].0 * 100 + xs[2].0 * 10 + xs[3].0 + xs[4].1
+    #|}
+    #|
+    #|fn array_iter2_concat_empty_first() -> Int {
+    #|  let xs = [1, 2, 3][1:1].iter2().concat([10, 20].iter2()).collect()
+    #|  xs[0].0 * 1000 + xs[0].1 * 10 + xs[1].0 + xs[1].1
+    #|}
+    #|
+    #|fn array_iter2_concat_next() -> Int {
+    #|  match [1, 2, 3][1:1].iter2().concat([10, 20].iter2()).next() {
+    #|    Some(p) => p.0 * 100 + p.1
+    #|    None => -1
+    #|  }
+    #|}
+    #|
     #|fn mut_array_view_set() -> Int {
     #|  let mut xs = [1, 2, 3, 4, 5]
     #|  let mut v = xs.mut_view(start=1, end=4)

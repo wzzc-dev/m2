@@ -749,7 +749,7 @@ test "iter2 ArrayView collect lowers through the indexed view pull" {
   assert_has(ir, "iter_indexed_view_cond")
   assert_has(ir, "iter_collect_cond")
   assert_has(ir, "mb_struct_make_raw")
-  assert_has(ir, "mb_drop_array_view")
+  assert_has(ir, "mb_decref")
 }
 
 ///|
@@ -765,7 +765,7 @@ test "iter2 MutArrayView collect lowers through the indexed view pull" {
     ),
   )
   assert_has(ir, "iter_indexed_view_cond")
-  assert_has(ir, "mb_drop_mut_array_view")
+  assert_has(ir, "mb_decref")
 }
 
 ///|
@@ -798,7 +798,7 @@ test "iter2 BytesView collect lowers through the indexed view byte pull" {
   )
   assert_has(ir, "iter_indexed_view_cond")
   assert_has(ir, "iter_collect_cond")
-  assert_has(ir, "mb_drop_bytes_view")
+  assert_has(ir, "mb_decref")
 }
 
 ///|
@@ -865,4 +865,189 @@ test "iter2 with an argument is rejected" {
   expect_failure(
     "fn f() -> Int { [1, 2, 3].iter2(1).count() }", "'.iter2()' takes no arguments",
   )
+}
+
+///|
+test "iter2 next lowers through a single pull" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  match [10, 20, 30].iter2().next() {
+      #|    Some(p) => p.0 * 1000 + p.1
+      #|    None => -1
+      #|  }
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_indexed_cond")
+  assert_has(ir, "iter_next_cond")
+  assert_has(ir, "mb_enum_make_raw")
+}
+
+///|
+test "iter2 next on an empty source lowers through the pull" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  match [1, 2, 3][1:1].iter2().next() {
+      #|    Some(p) => p.1
+      #|    None => 42
+      #|  }
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_indexed_view_cond")
+  assert_has(ir, "iter_next_cond")
+}
+
+///|
+test "iter2 next on a chain lowers through the cursor" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  match [10, 20, 30].iter2().take(1).next() {
+      #|    Some(p) => p.1
+      #|    None => -1
+      #|  }
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_take_cond")
+  assert_has(ir, "iter_next_cond")
+}
+
+///|
+test "iter2 next with an argument is rejected" {
+  expect_failure(
+    "fn f() -> Int { [1, 2, 3].iter2().next(1) }", "'.next()' takes no arguments",
+  )
+}
+
+///|
+test "next on a non-iterator receiver is rejected" {
+  expect_failure(
+    "fn f() -> Int { let xs = [1, 2, 3]\n xs.next() }", "'.next()' on a non-iterator receiver",
+  )
+}
+
+///|
+test "iter2 each lowers through a pull loop" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let mut total = 0
+      #|  [10, 20, 30].iter2().each((i : Int, x : Int) => {
+      #|    total = total + i * 100 + x
+      #|  })
+      #|  total
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_indexed_cond")
+  assert_has(ir, "iter_each_cond")
+  assert_has(ir, "mb_decref")
+}
+
+///|
+test "iter2 each on a String element type lowers through the pull" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let mut total = 0
+      #|  ["a", "bb"].iter2().each((i : Int, s : String) => {
+      #|    total = total + i * 10 + s.length()
+      #|  })
+      #|  total
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_each_cond")
+}
+
+///|
+test "iter2 each with a tuple callback is rejected" {
+  let message = failure_of(
+    (
+      #|fn f() -> Int {
+      #|  [10, 20, 30].iter2().each((p : (Int, Int)) => ())
+      #|  0
+      #|}
+    ),
+  )
+  assert_has(
+    message, "'.each()' function must be a ( Int, Int ) -> Unit function",
+  )
+}
+
+///|
+test "iter2 each with a wrong return type is rejected" {
+  let message = failure_of(
+    (
+      #|fn f() -> Int {
+      #|  [10, 20, 30].iter2().each((i : Int, x : Int) => x)
+      #|  0
+      #|}
+    ),
+  )
+  assert_has(
+    message, "'.each()' function must be a ( Int, Int ) -> Unit function",
+  )
+}
+
+///|
+test "iter2 each with a raise in the callback is rejected" {
+  expect_failure(
+    (
+      #|fn f() -> Int {
+      #|  [10, 20, 30].iter2().each((i : Int, x : Int) => {
+      #|    raise Failure("boom")
+      #|  })
+      #|  0
+      #|}
+    ),
+    "'raise' requires an enclosing 'try'",
+  )
+}
+
+///|
+test "iter2 each on a non-pair iterator is rejected" {
+  expect_failure(
+    (
+      #|fn f() -> Int {
+      #|  [10, 20, 30].iter().each((x : Int) => ())
+      #|  0
+      #|}
+    ),
+    "'.each()' requires an iterator of pairs",
+  )
+}
+
+///|
+test "iter2 concat collect lowers through the concat cursor" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let xs = [10, 20, 30].iter2().concat([1, 2].iter2()).collect()
+      #|  xs[0].0 * 1000 + xs[1].0 * 100 + xs[2].0 * 10 + xs[3].0 + xs[4].1
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_concat_check")
+  assert_has(ir, "iter_collect_cond")
+}
+
+///|
+test "iter2 concat next lowers through the concat cursor" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  match [1, 2, 3][1:1].iter2().concat([10, 20].iter2()).next() {
+      #|    Some(p) => p.0 * 100 + p.1
+      #|    None => -1
+      #|  }
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_concat_check")
+  assert_has(ir, "iter_next_cond")
 }

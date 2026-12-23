@@ -590,6 +590,14 @@ priv enum TeKind {
   /// `it.count()` / `it.length()` (core `Iter::count`, alias
   /// `length`): consume the iterator, result `Int`.
   TEIterCount(TypedExpr)
+  /// `it.next()` (core `Iter::next`, also `Iter2::next`): pull one
+  /// element, result `Option[elem]`. Single pull, no cursor state
+  /// retained: the chain expression is consumed in place.
+  TEIterNext(TypedExpr)
+  /// `it.each(f)` on an `Iter[(X, Y)]` (core `Iter2::each`): call
+  /// `f : (X, Y) -> Unit` once per pair, splitting the pair into two
+  /// arguments. Result `Unit`.
+  TEIterEach(TypedExpr, TypedExpr)
 }
 
 ///|
@@ -3487,6 +3495,11 @@ fn collect_break_types(
     }
     TEIterCollect(target_expr) => sub(target_expr)
     TEIterCount(target_expr) => sub(target_expr)
+    TEIterNext(target_expr) => sub(target_expr)
+    TEIterEach(target_expr, fun) => {
+      sub(target_expr)
+      sub(fun)
+    }
     TECallExpr(callee, args) => {
       sub(callee)
       subs(args)
@@ -3863,6 +3876,10 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(fun, target)
     SIterCollect(target_expr) => expr_contains_break_to(target_expr, target)
     SIterCount(target_expr) => expr_contains_break_to(target_expr, target)
+    SIterNext(target_expr) => expr_contains_break_to(target_expr, target)
+    SIterEach(target_expr, fun) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(fun, target)
     SToString(target_expr) => expr_contains_break_to(target_expr, target)
     SByteConv(target_expr) => expr_contains_break_to(target_expr, target)
     SLNot(target_expr) => expr_contains_break_to(target_expr, target)
@@ -7377,6 +7394,86 @@ fn check_expr_mut_try(
         other =>
           raise FrontendError(
             "'.count()' target: expected an Iter type, found \{res_name(other)}",
+          )
+      }
+    }
+    SIterNext(target) => {
+      // `it.next()` (core `Iter::next` / `Iter2::next`): pull exactly
+      // one element. The chain is consumed in place and no cursor
+      // state is retained, so the result is an `Option[elem]`.
+      let target_typed = check_iter_receiver(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.next()' on an iterator",
+      )
+      let elem_ty = match target_typed.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: '.next()' receiver is not an Iter",
+          )
+      }
+      ensure_instance("Option", false, [res_to_ty(elem_ty)], ctx)
+      mk(
+        TEIterNext(target_typed),
+        ResEnum("Option__" + encode_ty_key(res_to_ty(elem_ty))),
+      )
+    }
+    SIterEach(target, fun) => {
+      // `it.each(f)` (core `Iter2::each`, delegating to `Iter::each`
+      // over the pair): `f : (X, Y) -> Unit` is called once per pair,
+      // with the pair split into its two components. The element must
+      // be a 2-tuple (the degraded `Iter2` element shape); the
+      // callback is checked with an expected `(X, Y) -> Unit`
+      // signature so unannotated parameter types infer. `raise?`
+      // callbacks are not supported: closures have no `raise`
+      // declaration in the subset and a `raise` in the body is
+      // rejected by the closure boundary (`in_try = false`).
+      let target_typed = check_iter_receiver(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.each()' on an iterator",
+      )
+      let (first_ty, second_ty) = match target_typed.ty {
+        ResIter(ResTuple([first, second])) => (first, second)
+        ResIter(other) =>
+          raise FrontendError(
+            "'.each()' requires an iterator of pairs, found \{res_name(other)}",
+          )
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: '.each()' receiver is not an Iter",
+          )
+      }
+      let fun_typed = check_expr_mut_try(
+        fun,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(ResFn([first_ty, second_ty], ResUnit)),
+        in_try,
+      )
+      match fun_typed.ty {
+        ResFn(params, ret) =>
+          if params.length() == 2 &&
+            res_eq(params[0], first_ty) &&
+            res_eq(params[1], second_ty) &&
+            res_eq(ret, ResUnit) {
+            mk(TEIterEach(target_typed, fun_typed), ResUnit)
+          } else {
+            raise FrontendError(
+              "'.each()' function must be a ( \{res_name(first_ty)}, \{res_name(second_ty)} ) -> Unit function, found \{res_name(fun_typed.ty)}",
+            )
+          }
+        other =>
+          raise FrontendError(
+            "'.each()' function must be a function value, found \{res_name(other)}",
           )
       }
     }
@@ -11691,6 +11788,11 @@ fn collect_free_vars(
     }
     SIterCollect(target) => collect_free_vars(target, bound, out)
     SIterCount(target) => collect_free_vars(target, bound, out)
+    SIterNext(target) => collect_free_vars(target, bound, out)
+    SIterEach(target, fun) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
     SToString(target) => collect_free_vars(target, bound, out)
     SByteConv(target) => collect_free_vars(target, bound, out)
     SLNot(target) => collect_free_vars(target, bound, out)
@@ -13794,6 +13896,11 @@ fn collect_name_refs(
     }
     SIterCollect(target) => collect_name_refs(target, bound, out)
     SIterCount(target) => collect_name_refs(target, bound, out)
+    SIterNext(target) => collect_name_refs(target, bound, out)
+    SIterEach(target, fun) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
     SToString(target) => collect_name_refs(target, bound, out)
     SByteConv(target) => collect_name_refs(target, bound, out)
     SLNot(target) => collect_name_refs(target, bound, out)
@@ -15205,6 +15312,12 @@ fn rewrite_reexport_refs(
       SIterCollect(rewrite_reexport_refs(target, bound, table))
     SIterCount(target) =>
       SIterCount(rewrite_reexport_refs(target, bound, table))
+    SIterNext(target) => SIterNext(rewrite_reexport_refs(target, bound, table))
+    SIterEach(target, fun) =>
+      SIterEach(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
     SMethodCall(receiver, method, arguments) =>
       SMethodCall(
         rewrite_reexport_refs(receiver, bound, table),
@@ -16813,6 +16926,21 @@ fn rewrite_variant_refs(
           target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
+    SIterNext(target) =>
+      SIterNext(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIterEach(target, fun) =>
+      SIterEach(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
     // Literals (and `SContinue`, handled above) carry no sub-expressions.
     _ => expr
   }
@@ -18234,6 +18362,11 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       }
       TEIterCollect(target) => walk(target)
       TEIterCount(target) => walk(target)
+      TEIterNext(target) => walk(target)
+      TEIterEach(target, fun) => {
+        walk(target)
+        walk(fun)
+      }
       TEVar(name) => out.push(name)
       TEIntLit(_)
       | TEInt64Lit(_)
@@ -19596,6 +19729,11 @@ fn collect_container_types(
         }
         TEIterCollect(target) => walk(target)
         TEIterCount(target) => walk(target)
+        TEIterNext(target) => walk(target)
+        TEIterEach(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
         TEIntLit(_)
         | TEInt64Lit(_)
         | TEUIntLit(_)
@@ -20322,6 +20460,11 @@ fn collect_tuple_types(
         }
         TEIterCollect(target) => walk(target)
         TEIterCount(target) => walk(target)
+        TEIterNext(target) => walk(target)
+        TEIterEach(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
         TEIntLit(_)
         | TEInt64Lit(_)
         | TEUIntLit(_)

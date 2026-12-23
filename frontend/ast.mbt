@@ -747,6 +747,17 @@ priv enum SubExpr {
   /// `it.count()` / `it.length()` on an `Iter[T]` (core `Iter::count`,
   /// alias `length`): consumes the iterator and returns `Int`.
   SIterCount(SubExpr)
+  /// `it.next()` on an `Iter[T]` (core `Iter::next`, also
+  /// `Iter2::next`): pulls exactly one element, or `None` when the
+  /// iterator is exhausted. The chain is consumed in place (no
+  /// cursor state is retained), so this is a terminal: it may not
+  /// be chained into another `Iter` operation.
+  SIterNext(SubExpr)
+  /// `it.each(f)` on an `Iter[(X, Y)]` (core `Iter2::each`, which
+  /// delegates to `Iter::each` over the pair): calls `f` once per
+  /// pair with the two components split, `f : (X, Y) -> Unit`.
+  /// Terminal: consumes the iterator.
+  SIterEach(SubExpr, SubExpr)
 }
 
 ///|
@@ -3798,6 +3809,39 @@ fn extract_expr(
               raise error_at(loc, "'.count()' takes no arguments in the subset")
             }
             SIterCount(extract_expr(self, ctx))
+          } else if method_name.name == "next" {
+            if args.length() != 0 {
+              raise error_at(loc, "'.next()' takes no arguments in the subset")
+            }
+            let receiver = extract_expr(self, ctx)
+            // `Iter::next` / `Iter2::next` only make sense on an Iter
+            // chain expression; a variable receiver is never an Iter
+            // (Iter values cannot be bound), so anything else is a
+            // parse-time rejection.
+            match receiver {
+              SIter(_)
+              | SIterRev(_)
+              | SIter2(_)
+              | SRange(_, _, _, _)
+              | SIterMap(_, _)
+              | SIterFilter(_, _)
+              | SIterTake(_, _)
+              | SIterDrop(_, _)
+              | SIterZip(_, _)
+              | SIterConcat(_, _)
+              | SIterTakeWhile(_, _)
+              | SIterDropWhile(_, _)
+              | SIterFilterMap(_, _)
+              | SIterFlatMap(_, _)
+              | SIterMapWhile(_, _)
+              | SContainerIter(_)
+              | SHashMapKeys(_)
+              | SHashMapValues(_) => SIterNext(receiver)
+              _ =>
+                raise error_at(
+                  loc, "'.next()' on a non-iterator receiver is not supported in the subset",
+                )
+            }
           } else if method_name.name == "take" || method_name.name == "drop" {
             if args.length() != 1 {
               raise error_at(
@@ -4647,8 +4691,7 @@ fn extract_expr(
               SVar(name) => SSortByKey(name, map)
               _ =>
                 raise error_at(
-                  loc,
-                  "'.sort_by_key()' receiver must be a 'let mut' variable in the subset",
+                  loc, "'.sort_by_key()' receiver must be a 'let mut' variable in the subset",
                 )
             }
           } else if method_name.name == "copy" {
@@ -5016,15 +5059,41 @@ fn extract_expr(
             }
             let only = args.to_array()[0]
             match only.kind {
-              Positional =>
-                match extract_expr(self, ctx) {
+              Positional => {
+                let receiver = extract_expr(self, ctx)
+                // `Iter2::each` (via the degraded `Iter[(Int, T)]`
+                // chain) vs `HashMap::each` (a `let mut` variable):
+                // the receiver *shape* decides, as for `map`/`filter`.
+                // Iter values can never be bound, so an `SVar`
+                // receiver is never an Iter.
+                match receiver {
+                  SIter(_)
+                  | SIterRev(_)
+                  | SIter2(_)
+                  | SRange(_, _, _, _)
+                  | SIterMap(_, _)
+                  | SIterFilter(_, _)
+                  | SIterTake(_, _)
+                  | SIterDrop(_, _)
+                  | SIterZip(_, _)
+                  | SIterConcat(_, _)
+                  | SIterTakeWhile(_, _)
+                  | SIterDropWhile(_, _)
+                  | SIterFilterMap(_, _)
+                  | SIterFlatMap(_, _)
+                  | SIterMapWhile(_, _)
+                  | SContainerIter(_)
+                  | SHashMapKeys(_)
+                  | SHashMapValues(_) =>
+                    SIterEach(receiver, extract_expr(only.value, ctx))
                   SVar(name) =>
                     SHashMapEach(name, extract_expr(only.value, ctx))
                   _ =>
                     raise error_at(
-                      loc, "'.each()' receiver must be a 'let mut' variable in the subset",
+                      loc, "'.each()' receiver must be an iterator chain or a 'let mut' variable in the subset",
                     )
                 }
+              }
               _ =>
                 raise error_at(
                   loc, "labelled/optional arguments are not supported in the subset",
