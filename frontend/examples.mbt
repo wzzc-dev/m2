@@ -4710,6 +4710,36 @@ pub fn acceptance_source_with_imports() -> String {
     #|  assert_eq(top_const_sum(0), 126)
     #|  assert_eq(top_const_sum(1), 127)
     #|}
+    #|
+    #|// Cross-package constant folding: main-package `const`
+    #|// initializers reference imported `pub const`s (`@testpkg.BASE`,
+    #|// `@testpkg.DERIVED` and `using`-bound `MAX_VALUE`) and fold
+    #|// against the imported packages' folded literals, in
+    #|// dependency order with local constants (including forward
+    #|// references to a deferred `const`).
+    #|const CROSS_ANSWER : Int = @testpkg.BASE + 2
+    #|const CROSS_DOUBLE : Int = @testpkg.DERIVED * 2
+    #|const CROSS_GREETING : String = "hi" + "!"
+    #|const CROSS_FLAG : Bool = !false
+    #|const CROSS_LATER : Int = CROSS_EARLIER + 1
+    #|const CROSS_EARLIER : Int = @testpkg.BASE + 1
+    #|fn cross_const_sum(x : Int) -> Int {
+    #|  CROSS_ANSWER + CROSS_DOUBLE + CROSS_LATER + x
+    #|}
+    #|fn cross_greeting_len() -> Int {
+    #|  if CROSS_GREETING == "hi!" {
+    #|    3
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|fn cross_flag_is() -> Int {
+    #|  if CROSS_FLAG {
+    #|    1
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
     #|fn imported_use_base(x : Int) -> Int {
     #|  @testpkg.use_base(x)
     #|}
@@ -5025,6 +5055,10 @@ pub fn testpkg_source() -> String {
     #|}
     #|
     #|pub const MAX_VALUE : Int = 100
+    #|
+    #|pub const BASE : Int = 40
+    #|
+    #|pub const DERIVED : Int = BASE + 2
     #|
     #|pub let base_offset : Int = 6 * 7
     #|

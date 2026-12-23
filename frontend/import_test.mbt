@@ -504,6 +504,10 @@ test "import: acceptance testpkg_source stays in sync with the member package" {
   assert_true(
     acceptance.contains("pub const MAX_VALUE : Int = 100".to_string_view()),
   )
+  assert_true(acceptance.contains("pub const BASE : Int = 40".to_string_view()))
+  assert_true(
+    acceptance.contains("pub const DERIVED : Int = BASE + 2".to_string_view()),
+  )
   assert_true(
     acceptance.contains("pub let base_offset : Int = 6 * 7".to_string_view()),
   )

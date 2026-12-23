@@ -843,6 +843,16 @@ priv struct SubConstDecl {
   /// Extracted, non-foldable initializer of a degraded `let`.
   /// `None` for `const` declarations and folded `let`s.
   init : SubExpr?
+  /// Raw (unextracted) initializer of a declaration deferred for
+  /// cross-package folding: the initializer mentions an imported
+  /// package's constant (`@alias.NAME`), whose folded literal is
+  /// only known once the import is resolved in
+  /// `check_program_with_imports`. `None` once folded (or for
+  /// declarations that never needed deferral); `Some` only on
+  /// declarations returned by `extract_program_with_prefix` for the
+  /// importing package itself, resolved by
+  /// `fold_deferred_consts` before the merged program is checked.
+  raw_init : @syntax.Expr?
   is_pub : Bool
   is_constant : Bool
 }
@@ -6225,6 +6235,29 @@ fn extract_program_with_prefix(
       None => ()
     }
   }
+  // A declaration deferred for cross-package folding (its initializer
+  // mentions an imported package's constant) carries its raw
+  // initializer in `raw_init` and a placeholder value; record it in
+  // the constant table too, so body references rewrite to the bare
+  // name and fold against the deferred declaration once
+  // `fold_deferred_consts` replaces it in the merged program.
+  for decl in const_decls {
+    match decl.raw_init {
+      Some(_) => {
+        ctx.const_table.set(decl.name, decl)
+        match ctx.name_prefix {
+          Some(alias_) => {
+            let _ = ctx.const_table.set(
+              decl.name.substring(start=alias_.length() + 2),
+              decl,
+            )
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+  }
   // Extract the initializers of degraded (non-foldable) `let`s now
   // that `const_table` is filled: `extract_expr` rewrites bare and
   // `@alias.NAME` references and resolves `using` bindings, and the
@@ -6234,10 +6267,17 @@ fn extract_program_with_prefix(
   for (decl, raw_init) in folded_pairs {
     match raw_init {
       Some(raw_expr) =>
-        extracted_consts.push({
-          ..decl,
-          init: Some(extract_expr(raw_expr, ctx)),
-        })
+        match decl.raw_init {
+          // Deferred for cross-package folding: the raw initializer
+          // is kept for `fold_deferred_consts`; its value stays a
+          // placeholder until then.
+          Some(_) => extracted_consts.push(decl)
+          None =>
+            extracted_consts.push({
+              ..decl,
+              init: Some(extract_expr(raw_expr, ctx)),
+            })
+        }
       None => extracted_consts.push(decl)
     }
   }
@@ -6419,6 +6459,7 @@ fn extract_const_decl_header(
     // not constant-foldable; stays `None` for `const`s and folded
     // `let`s.
     init: None,
+    raw_init: None,
     is_pub: match vis {
       Pub(..) => true
       _ => false
@@ -6447,7 +6488,17 @@ fn extract_const_decl_header(
 /// typecheck/lowering initialize it once from `mb_init_top_lets()`.
 /// Folded values are keyed by the bare (unprefixed) source name,
 /// since initializers always spell sibling references with the bare
-/// name regardless of `name_prefix`.
+/// name regardless of `name_prefix`. For the importing package
+/// itself (`name_prefix = None`), a declaration whose initializer
+/// mentions a qualified or `using`-bound constant of an imported
+/// package is deferred (returned with `raw_init` set) instead of
+/// rejected or degraded: the imported package's folded literal is
+/// only known after import resolution, and `fold_deferred_consts`
+/// folds it then. Imported packages extracted under a prefix do
+/// not defer: their own imports are resolved only after extraction
+/// (bottom-up in `resolve_imported_package`), so a qualified
+/// constant reference inside an imported package's initializer is
+/// still rejected as an unresolved constant reference.
 fn fold_const_decls(
   raw : Array[(SubConstDecl, @syntax.Expr)],
   ctx : ExtractCtx,
@@ -6457,6 +6508,13 @@ fn fold_const_decls(
   // `degraded` holds the raw initializers of `let`s that could not
   // be folded, keyed by bare name, in declaration order.
   let degraded : Map[String, @syntax.Expr] = Map([])
+  // `deferred` holds the raw initializers of declarations (only
+  // for the importing package itself) whose initializer mentions
+  // an imported package's constant: folding needs the imported
+  // package's folded literal, which is only known once the import
+  // is resolved. They are returned with `raw_init` set so
+  // `fold_deferred_consts` can fold them after import resolution.
+  let deferred : Map[String, @syntax.Expr] = Map([])
   let remaining = raw.copy()
   while remaining.length() > 0 {
     let mut progress = false
@@ -6474,19 +6532,28 @@ fn fold_const_decls(
           let _ = remaining.remove(i)
           progress = true
         }
-        NotFoldable => {
+        NotFoldable =>
           // A `const` with a non-foldable initializer is rejected;
-          // a `let` degrades to a global variable.
-          if decl.is_constant {
+          // a `let` degrades to a global variable. An initializer
+          // that mentions a qualified (`@alias.NAME`) or
+          // `using`-bound constant reference of the importing
+          // package is deferred instead: the imported literal is
+          // not known yet.
+          if ctx.name_prefix is None &&
+            expr_has_cross_package_const_ref(expr, ctx) {
+            deferred.set(const_bare_name(decl.name, ctx), expr)
+            let _ = remaining.remove(i)
+            progress = true
+          } else if decl.is_constant {
             raise error_at(
               const_init_loc(expr),
               const_not_foldable_message(expr),
             )
+          } else {
+            degraded.set(const_bare_name(decl.name, ctx), expr)
+            let _ = remaining.remove(i)
+            progress = true
           }
-          degraded.set(const_bare_name(decl.name, ctx), expr)
-          let _ = remaining.remove(i)
-          progress = true
-        }
         UnresolvedRef => i = i + 1
       }
     }
@@ -6497,8 +6564,26 @@ fn fold_const_decls(
       // reference). A remaining `let` degrades to a global variable
       // (its initializer is checked and initialized at runtime, so
       // an unknown name or a cycle surfaces there); a remaining
-      // `const` is rejected.
+      // `const` is rejected. An initializer that mentions a
+      // qualified or `using`-bound constant reference of the
+      // importing package is deferred instead: the reference may
+      // resolve once the imported package is folded. A declaration
+      // that only waits on a deferred sibling is deferred too
+      // (the second pass re-checks dependency order, and a cycle
+      // among the deferred declarations is still rejected there).
+      // Without imports, nothing is deferred: a pure sibling cycle
+      // keeps the historical diagnostic.
       let (decl, expr) = remaining[0]
+      if ctx.name_prefix is None &&
+        ctx.imports.length() > 0 &&
+        (
+          expr_has_cross_package_const_ref(expr, ctx) ||
+          expr_mentions_deferred(remaining, expr, ctx)
+        ) {
+        deferred.set(const_bare_name(decl.name, ctx), expr)
+        let _ = remaining.remove(0)
+        continue
+      }
       if !decl.is_constant {
         degraded.set(const_bare_name(decl.name, ctx), expr)
         let _ = remaining.remove(0)
@@ -6523,17 +6608,24 @@ fn fold_const_decls(
       Some(raw_expr) =>
         result.push(({ ..decl, value: SUnitLit, }, Some(raw_expr)))
       None =>
-        result.push(
-          (
-            {
-              ..decl,
-              value: folded
-              .get(const_bare_name(decl.name, ctx))
-              .unwrap_or(SUnitLit),
-            },
-            None,
-          ),
-        )
+        match deferred.get(const_bare_name(decl.name, ctx)) {
+          Some(raw_expr) =>
+            result.push(
+              ({ ..decl, value: SUnitLit, raw_init: Some(raw_expr), }, None),
+            )
+          None =>
+            result.push(
+              (
+                {
+                  ..decl,
+                  value: folded
+                  .get(const_bare_name(decl.name, ctx))
+                  .unwrap_or(SUnitLit),
+                },
+                None,
+              ),
+            )
+        }
     }
   }
   result
@@ -6793,18 +6885,173 @@ fn fold_const_expr_with_consts(
     Ident(id~, ..) =>
       match id.name {
         Ident(name~) =>
-          match fold_const_ref(name, folded) {
+          // A `using @pkg { NAME }` binding takes priority over a
+          // local constant of the same spelling (as in
+          // `resolve_value_name`): resolve it to the imported
+          // package's mangled name, present in `folded` only once
+          // the imported literal is seeded by
+          // `fold_deferred_consts`; at extraction time the lookup
+          // misses and the declaration defers.
+          match using_bound_const_value(ctx, name, folded) {
+            Some(value) => Folded(value)
+            None =>
+              match fold_const_ref(name, folded) {
+                Some(value) => Folded(value)
+                None => UnresolvedRef
+              }
+          }
+        Dot(pkg~, id~) =>
+          match fold_const_qualified_ref(pkg, id, folded) {
             Some(value) => Folded(value)
             None => UnresolvedRef
           }
         _ => UnresolvedRef
       }
     Constr(constr~, ..) =>
-      match fold_const_ref(constr.name.name, folded) {
-        Some(value) => Folded(value)
-        None => UnresolvedRef
+      match constr.extra_info {
+        Package(pkg) =>
+          match fold_const_qualified_ref(pkg, constr.name.name, folded) {
+            Some(value) => Folded(value)
+            None => UnresolvedRef
+          }
+        _ =>
+          match using_bound_const_value(ctx, constr.name.name, folded) {
+            Some(value) => Folded(value)
+            None =>
+              match fold_const_ref(constr.name.name, folded) {
+                Some(value) => Folded(value)
+                None => UnresolvedRef
+              }
+          }
       }
     _ => NotFoldable
+  }
+}
+
+///|
+/// Resolve a qualified constant reference (`@alias.NAME`) in a
+/// constant initializer to the folded literal recorded under
+/// `<alias>__<NAME>` in `folded`, or `None` when no such entry is
+/// present (the imported package has not been resolved yet, or the
+/// name is not a folded constant of that package). `folded` is
+/// keyed by mangled name for imported constants (see
+/// `fold_deferred_consts`), so this helper looks the reference up
+/// by its mangled spelling regardless of the current package's
+/// own prefix.
+fn fold_const_qualified_ref(
+  alias_ : String,
+  name : String,
+  folded : Map[String, SubExpr],
+) -> SubExpr? {
+  folded.get(imported_name(alias_, name))
+}
+
+///|
+/// Resolve a bare name bound by a `using @pkg { NAME }` binding
+/// (`NAME` or `NAME as NAME`) in a constant initializer to the
+/// folded literal of the imported constant, keyed by mangled name
+/// in `folded`; `None` when the name is not `using`-bound or the
+/// imported literal is not (yet) in `folded`. Mirrors the using
+/// priority of `resolve_value_name`: a binding naming a function
+/// or variant is not a constant and stays unresolved here, so a
+/// deferred initializer referencing it is rejected by
+/// `fold_deferred_consts` rather than silently folded.
+fn using_bound_const_value(
+  ctx : ExtractCtx,
+  name : String,
+  folded : Map[String, SubExpr],
+) -> SubExpr? {
+  for using_ in ctx.usings {
+    if using_.local_name == name {
+      return folded.get(imported_name(using_.pkg_alias, using_.target_name))
+    }
+  }
+  None
+}
+
+///|
+/// Whether `expr` mentions a bare constant reference naming a
+/// declaration in `remaining` (the not-yet-folded declarations of
+/// `fold_const_decls`), i.e. a sibling constant that is itself
+/// waiting on an imported package's literal. Only the bare
+/// `Ident`/`Constr` spellings count: a sibling spelled through a
+/// `using` binding is already covered by
+/// `expr_has_cross_package_const_ref`.
+fn expr_mentions_deferred(
+  remaining : Array[(SubConstDecl, @syntax.Expr)],
+  expr : @syntax.Expr,
+  ctx : ExtractCtx,
+) -> Bool {
+  fn is_remaining(name : String) -> Bool {
+    for (decl, _) in remaining {
+      if const_bare_name(decl.name, ctx) == name {
+        return true
+      }
+    }
+    false
+  }
+  match expr {
+    Ident(id~, ..) =>
+      match id.name {
+        Ident(name~) => is_remaining(name)
+        _ => false
+      }
+    Constr(constr~, ..) => is_remaining(constr.name.name)
+    Unary(expr~, ..) => expr_mentions_deferred(remaining, expr, ctx)
+    Infix(lhs~, rhs~, ..) =>
+      expr_mentions_deferred(remaining, lhs, ctx) ||
+      expr_mentions_deferred(remaining, rhs, ctx)
+    Group(expr~, ..) => expr_mentions_deferred(remaining, expr, ctx)
+    _ => false
+  }
+}
+
+///|
+/// Whether `expr` mentions a constant reference that only becomes
+/// resolvable after import resolution: a qualified `@alias.NAME`
+/// reference (lowercase `Ident` `Dot` or uppercase `Constr`
+/// `Package`) naming one of `ctx`'s imports, or a bare name bound
+/// by a `using @pkg { NAME }` binding of `ctx`. Used by
+/// `fold_const_decls` to defer a declaration (instead of rejecting
+/// or degrading it) when its initializer depends on an imported
+/// package's folded literal; `fold_deferred_consts` re-folds such
+/// initializers once the imported surfaces are known. A
+/// `@alias.NAME` naming an unimported package, or a `using` binding
+/// that turns out to name a function or variant rather than a
+/// constant, is not deferred here: it surfaces as the usual
+/// `unknown` error when the deferred initializer is re-folded.
+fn expr_has_cross_package_const_ref(
+  expr : @syntax.Expr,
+  ctx : ExtractCtx,
+) -> Bool {
+  fn is_imported_alias(alias_ : String) -> Bool {
+    for imp in ctx.imports {
+      if imp.alias_ == alias_ {
+        return true
+      }
+    }
+    false
+  }
+  match expr {
+    Ident(id~, ..) =>
+      match id.name {
+        Dot(pkg~, ..) => is_imported_alias(pkg)
+        Ident(name~) => using_binds_value(ctx, name)
+        _ => false
+      }
+    Constr(constr~, ..) =>
+      match constr.extra_info {
+        Package(pkg) => is_imported_alias(pkg)
+        // A bare uppercase name parses as `Constr`, not `Ident`:
+        // a `using`-bound constant of an imported package.
+        _ => using_binds_value(ctx, constr.name.name)
+      }
+    Unary(expr~, ..) => expr_has_cross_package_const_ref(expr, ctx)
+    Infix(lhs~, rhs~, ..) =>
+      expr_has_cross_package_const_ref(lhs, ctx) ||
+      expr_has_cross_package_const_ref(rhs, ctx)
+    Group(expr~, ..) => expr_has_cross_package_const_ref(expr, ctx)
+    _ => false
   }
 }
 
@@ -6833,13 +7080,28 @@ fn first_unresolved_const_ref(
     Ident(id~, ..) =>
       match id.name {
         Ident(name~) => if folded.contains(name) { None } else { Some(name) }
+        Dot(pkg~, id~) =>
+          if folded.contains(imported_name(pkg, id)) {
+            None
+          } else {
+            Some(imported_name(pkg, id))
+          }
         _ => None
       }
     Constr(constr~, ..) =>
-      if folded.contains(constr.name.name) {
-        None
-      } else {
-        Some(constr.name.name)
+      match constr.extra_info {
+        Package(pkg) =>
+          if folded.contains(imported_name(pkg, constr.name.name)) {
+            None
+          } else {
+            Some(imported_name(pkg, constr.name.name))
+          }
+        _ =>
+          if folded.contains(constr.name.name) {
+            None
+          } else {
+            Some(constr.name.name)
+          }
       }
     Unary(expr~, ..) => first_unresolved_const_ref(expr, folded)
     Infix(lhs~, rhs~, ..) =>

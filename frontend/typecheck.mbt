@@ -16261,6 +16261,7 @@ fn check_program_with_imports(
           )
         None => None
       },
+      raw_init: decl.raw_init,
       is_pub: decl.is_pub,
       is_constant: decl.is_constant,
     })
@@ -16278,6 +16279,18 @@ fn check_program_with_imports(
       ),
     })
   }
+  // Fold the importing package's deferred constants now that the
+  // imported surfaces are known: a `const`/`let` whose initializer
+  // mentions an imported package's constant (`@alias.NAME`) was
+  // deferred at extraction (`raw_init` set) and is folded here
+  // against the imported packages' folded literals plus the
+  // importing package's own already-folded constants, in
+  // dependency order. The folded literal replaces the placeholder
+  // value, so use sites re-lookup the folded value through the
+  // merged constant table exactly as for local constants.
+  let folded_consts = fold_deferred_consts(
+    rewritten_consts, resolved_surfaces, ctx,
+  )
   // Imported packages' own `test` blocks are not part of the
   // imported surface (extraction drops them under a prefix), so the
   // combined program carries only the importing package's tests.
@@ -16288,10 +16301,237 @@ fn check_program_with_imports(
     enums: program.enums + merged_enums,
     traits: program.traits + merged_traits,
     impls: rewritten_impls + merged_impls,
-    consts: rewritten_consts + merged_consts,
+    consts: folded_consts + merged_consts,
     tests: rewritten_tests,
   }
   check_program(combined, check_tests)
+}
+
+///|
+/// Fold the importing package's deferred top-level constants (see
+/// `raw_init` on `SubConstDecl` and `fold_const_decls`): declarations
+/// whose initializer mentions an imported package's constant were
+/// deferred at extraction, because the imported package's folded
+/// literal is only known after import resolution. `resolved_surfaces`
+/// holds every direct import's visible surface; its `consts` are
+/// already folded literals (each imported package is extracted with
+/// `fold_const_decls` before its own imports are resolved, and a
+/// `pub const`/`pub let` whose initializer is foldable is stored as
+/// a single literal `SubExpr`). A deferred initializer is re-folded
+/// here with `fold_const_expr_with_consts`, seeded with:
+/// - every folded literal of a direct import's `pub` constants,
+///   keyed by mangled name (`<alias>__<NAME>`) so qualified
+///   references resolve through `fold_const_qualified_ref`;
+/// - the folded values of the importing package's already-folded
+///   declarations, keyed by bare name, so a deferred initializer
+///   may reference a local constant (including one declared after
+///   it) and a deferred declaration may reference an earlier
+///   deferred one.
+///
+/// Visibility is enforced by construction: only `pub` constants of a
+/// direct import are in the seed table, so a reference to a non-`pub`
+/// constant, to a degraded `pub let` (whose `init` is `Some`, i.e. it
+/// has no folded literal), to a constant of an unimported package, or
+/// to a name the package does not export leaves the reference
+/// unresolved and the declaration is rejected. A cycle between
+/// deferred declarations, or between a deferred declaration and one
+/// of its own dependencies, never makes progress and is likewise
+/// rejected. A deferred `const` whose initializer turns out not to
+/// be foldable (a call, division, float arithmetic, ...) is
+/// rejected; a deferred `let` degrades to a global variable whose
+/// initializer is extracted here, so `@alias.NAME` reads resolve
+/// against the merged constant table at typecheck time.
+fn fold_deferred_consts(
+  consts : Array[SubConstDecl],
+  resolved_surfaces : Map[String, ImportedSurface],
+  ctx : ExtractCtx,
+) -> Array[SubConstDecl] raise FrontendError {
+  fn has_deferred(decls : Array[SubConstDecl]) -> Bool {
+    for decl in decls {
+      match decl.raw_init {
+        Some(_) => return true
+        None => ()
+      }
+    }
+    false
+  }
+  if !has_deferred(consts) {
+    return consts
+  }
+  // Seed: imported `pub` constants' folded literals, by mangled
+  // name. Degraded `let`s (`init` is `Some`) have no folded literal
+  // and are not seeded: a deferred initializer referencing one is
+  // unresolved, hence rejected. `imported_consts` is the subset
+  // visible to a `const` initializer: a `const` may only reference
+  // other `const`s, never a `let` (imported or local).
+  let imported : Map[String, SubExpr] = Map([])
+  let imported_consts : Map[String, SubExpr] = Map([])
+  for surface in resolved_surfaces.values() {
+    for decl in surface.consts {
+      match decl.init {
+        None => {
+          imported.set(decl.name, decl.value)
+          if decl.is_constant {
+            imported_consts.set(decl.name, decl.value)
+          }
+        }
+        Some(_) => ()
+      }
+    }
+  }
+  let remaining : Array[(SubConstDecl, @syntax.Expr)] = []
+  for decl in consts {
+    match decl.raw_init {
+      Some(raw_expr) => remaining.push((decl, raw_expr))
+      None => ()
+    }
+  }
+  // Folded values of the importing package's own declarations,
+  // keyed by bare name. Pre-seeded with the declarations already
+  // folded at extraction (they never carried `raw_init`), so a
+  // deferred initializer can reference a local constant declared
+  // anywhere in the package; deferred declarations are added as
+  // they fold, so deferred-to-deferred references resolve in
+  // dependency order. A deferred `let` that degrades is not added
+  // (its value is not a literal).
+  let local : Map[String, SubExpr] = Map([])
+  let local_consts : Map[String, SubExpr] = Map([])
+  for decl in consts {
+    match decl.raw_init {
+      None =>
+        if decl.is_constant {
+          local_consts.set(decl.name, decl.value)
+        } else {
+          match decl.init {
+            None => local.set(decl.name, decl.value)
+            Some(_) => ()
+          }
+        }
+      Some(_) => ()
+    }
+  }
+  let folded_values : Map[String, SubExpr] = Map([])
+  // Folded deferred `const`s only (subset of `folded_values`):
+  // a `const` may reference deferred `const`s but never a deferred
+  // `let`, mirroring the local `folded_consts` table.
+  let folded_const_values : Map[String, SubExpr] = Map([])
+  let degraded : Map[String, @syntax.Expr] = Map([])
+  while remaining.length() > 0 {
+    let mut progress = false
+    let mut i = 0
+    while i < remaining.length() {
+      let (decl, raw_expr) = remaining[i]
+      // Visible table: imported literals under mangled names plus
+      // local folded literals under bare names. A `const` may only
+      // reference other `const`s (local and imported), a `let` may
+      // reference any folded constant. Folded deferred declarations
+      // are tracked separately for `const` vs `let` so a deferred
+      // `const` never sees a deferred `let`'s value.
+      let visible : Map[String, SubExpr] = Map([])
+      if decl.is_constant {
+        for (name, value) in imported_consts.to_array() {
+          visible.set(name, value)
+        }
+        for (name, value) in local_consts.to_array() {
+          visible.set(name, value)
+        }
+        for (name, value) in folded_const_values.to_array() {
+          visible.set(name, value)
+        }
+      } else {
+        for (name, value) in imported.to_array() {
+          visible.set(name, value)
+        }
+        for (name, value) in local.to_array() {
+          visible.set(name, value)
+        }
+        for (name, value) in folded_values.to_array() {
+          visible.set(name, value)
+        }
+      }
+      let outcome = fold_const_expr_with_consts(raw_expr, ctx, visible)
+      match outcome {
+        Folded(folded_value) => {
+          folded_values.set(decl.name, folded_value)
+          if decl.is_constant {
+            folded_const_values.set(decl.name, folded_value)
+          }
+          let _ = remaining.remove(i)
+          progress = true
+        }
+        NotFoldable => {
+          // A `const` whose initializer is not foldable is
+          // rejected; a `let` degrades to a global variable.
+          if decl.is_constant {
+            raise error_at(
+              const_init_loc(raw_expr),
+              const_not_foldable_message(raw_expr),
+            )
+          }
+          degraded.set(decl.name, raw_expr)
+          let _ = remaining.remove(i)
+          progress = true
+        }
+        UnresolvedRef => i = i + 1
+      }
+    }
+    if !progress {
+      // No declaration could be folded: a cycle among the deferred
+      // declarations, a reference to a non-`pub` / degraded /
+      // unimported / unknown constant. A remaining `let` degrades
+      // to a global variable (its initializer is checked and
+      // initialized at runtime); a remaining `const` is rejected.
+      let (decl, raw_expr) = remaining[0]
+      if !decl.is_constant {
+        degraded.set(decl.name, raw_expr)
+        let _ = remaining.remove(0)
+        continue
+      }
+      let visible : Map[String, SubExpr] = Map([])
+      for (name, value) in imported_consts.to_array() {
+        visible.set(name, value)
+      }
+      for (name, value) in local_consts.to_array() {
+        visible.set(name, value)
+      }
+      for (name, value) in folded_const_values.to_array() {
+        visible.set(name, value)
+      }
+      match first_unresolved_const_ref(raw_expr, visible) {
+        Some(name) =>
+          raise FrontendError(
+            "constant '\{decl.name}' has an unresolved constant reference '\{name}' (cycle or unknown constant)",
+          )
+        None =>
+          raise FrontendError(
+            "constant '\{decl.name}' has an unresolved constant reference (cycle or unknown constant)",
+          )
+      }
+    }
+  }
+  let result : Array[SubConstDecl] = []
+  for decl in consts {
+    match decl.raw_init {
+      Some(_) =>
+        match degraded.get(decl.name) {
+          Some(raw_expr) =>
+            result.push({
+              ..decl,
+              value: SUnitLit,
+              init: Some(extract_expr(raw_expr, ctx)),
+              raw_init: None,
+            })
+          None =>
+            result.push({
+              ..decl,
+              value: folded_values.get(decl.name).unwrap_or(SUnitLit),
+              raw_init: None,
+            })
+        }
+      None => result.push(decl)
+    }
+  }
+  result
 }
 
 ///|

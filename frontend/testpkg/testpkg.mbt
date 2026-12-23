@@ -143,6 +143,17 @@ struct SecretStruct {
 pub const MAX_VALUE : Int32 = 100
 
 ///|
+/// A `pub` compile-time constant used as the base of a derived
+/// constant and of importing packages' own `const` initializers.
+pub const BASE : Int32 = 40
+
+///|
+/// A `pub` compile-time constant derived from another constant of
+/// this package (`BASE + 2`): importing packages may reference it
+/// from their own `const` initializers and get the folded literal.
+pub const DERIVED : Int32 = BASE + 2
+
+///|
 /// A `pub` top-level `let` (lowercase, like every `let` binder):
 /// treated like a constant in the subset — folded at each use
 /// site, read-only in the importer.
