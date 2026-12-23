@@ -1,0 +1,11 @@
+import {
+  "wzzc-dev/frontend",
+  "moonbitlang/core/env",
+  "moonbitlang/core/string",
+}
+
+pkgtype(kind: "executable")
+
+options(
+  "native-stub": [ "stub.c" ],
+)
