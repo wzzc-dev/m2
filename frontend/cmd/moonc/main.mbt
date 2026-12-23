@@ -15,13 +15,22 @@
 ///   concatenated sources through the frontend and writes a
 ///   self-describing text `.core` (magic `MBMOONC-CORE1`) plus a
 ///   placeholder `.mi` sibling. Official `MCORE240123` binary
-///   cores are never produced or consumed here.
+///   cores are never produced or consumed here. Local dependencies
+///   are resolved from `-i DEP:ALIAS` (the dep's `.mi` path names
+///   its package dir) plus `-pkg-sources` / `-all-pkgs`:
+///   `import_sources` is built recursively (cycle-checked), so a
+///   package may import local packages that import local packages.
+///   Only the importing package's own sources are recorded as
+///   `source` lines in the `.core`; dependency sources are merged
+///   into the assembly under mangled names by the frontend.
 /// - `gen-test-info -json <src>... [-doctest-only FILE]...
 ///   -target native [-include-doctests]` — prints the official
 ///   test-info JSON schema (six groups keyed by file basename).
 /// - `build-interface INPUT.mbti -o OUT.mi ...` — writes an empty
-///   placeholder `.mi` (moon does not parse `.mi` contents in the
-///   probed flows).
+///   placeholder `.mi` (moon never invoked it in the probed
+///   build/test flows, and replacing a generated `.mi` with an
+///   empty file, garbage, or deleting it did not disturb
+///   rebuilds; see `frontend/moonc_demo3/REPORT.md`).
 /// - `link-core DEP.core... -main PKG -o OUT.c [-test-mode]
 ///   [-exported_functions A,B] ...` — reads own-format cores
 ///   (skipping official binary cores), and emits a single
@@ -34,12 +43,16 @@
 ///   (moon links only pull in archive members for still-undefined
 ///   symbols, so no duplicates occur).
 ///
-/// Stage-1 scope: single-package projects written in the frontend
+/// Stage-3 scope: multi-package projects written in the frontend
 /// subset (no `#intrinsic`, prelude generics, async, or FFI);
-/// `import` of other packages is rejected by the frontend. The
-/// architecture is detected from `MOON_CC` (riscv64 default).
-/// The runtime root is taken from `MOONC_RUNTIME_ROOT`, falling
-/// back to walking up from the current directory looking for
+/// `import` of local packages is supported through the frontend's
+/// `*_with_imports` API (see `build-package` above). Imports of
+/// `moonbitlang/core/*` packages are skipped — those prebuilt
+/// `.core`s are never decoded, and the shim's runtime supplies
+/// what the subset needs. The architecture is detected from
+/// `MOON_CC` (riscv64 default). The runtime root is taken from
+/// `MOONC_RUNTIME_ROOT`, falling back to walking up from the
+/// current directory looking for
 /// `moonbit-native-runtime/include/moonbit.h`.
 #borrow(path)
 extern "C" fn mbmoonc_read_file(path : String, path_len : Int32) -> String = "mbmoonc_read_file"
@@ -112,6 +125,13 @@ priv struct Parsed {
   exported_functions : String?
   pkg_sources : Map[String, String]
   imports : Array[(String, String)]
+  /// Values of `-all-pkgs FILE` (JSON mapping package roots to
+  /// `.mi` artifact paths; used to locate local dep sources).
+  all_pkgs : String?
+  /// Values of `-workspace-path DIR`.
+  workspace_path : String?
+  /// Value of `-pkg-config-path FILE` (link-core only).
+  pkg_config_path : String?
 }
 
 ///|
@@ -172,6 +192,9 @@ fn parse_args(args : Array[String]) -> Parsed raise {
   let mut exported_functions : String? = None
   let pkg_sources : Map[String, String] = Map([])
   let imports : Array[(String, String)] = []
+  let mut all_pkgs : String? = None
+  let mut workspace_path : String? = None
+  let mut pkg_config_path : String? = None
   let mut i = 0
   while i < args.length() {
     let arg = args[i]
@@ -189,6 +212,9 @@ fn parse_args(args : Array[String]) -> Parsed raise {
         "-doctest-only" => doctest_only.push(value)
         "-pkg-sources" => record_pkg_source(pkg_sources, value)
         "-i" => record_import(imports, value)
+        "-all-pkgs" => all_pkgs = Some(value)
+        "-workspace-path" => workspace_path = Some(value)
+        "-pkg-config-path" => pkg_config_path = Some(value)
         _ => ()
       }
       i = i + 2
@@ -221,6 +247,9 @@ fn parse_args(args : Array[String]) -> Parsed raise {
     exported_functions,
     pkg_sources,
     imports,
+    all_pkgs,
+    workspace_path,
+    pkg_config_path,
   }
 }
 
@@ -419,22 +448,333 @@ fn runtime_root() -> String raise {
 
 ///|
 /// Compile `source` through the frontend for `arch`, using the
-/// test entry point when `test_mode` is set.
+/// test entry point when `test_mode` is set. `import_sources`
+/// maps local dependency module paths (e.g.
+/// `"wzzc-dev/moonc_demo3/lib"`) to their concatenated source
+/// text; the frontend merges their `pub` declarations under
+/// mangled `<alias>__<name>` names, so the resulting assembly
+/// already contains the dependency code and `link-core` only
+/// needs the importing package's own `.core`.
 fn compile_assembly(
   source : String,
   arch : String,
   test_mode : Bool,
+  import_sources : Map[String, String],
 ) -> String raise {
   try {
     match (arch, test_mode) {
-      ("aarch64", true) => @frontend.test_aarch64_assembly(source)
-      ("aarch64", false) => @frontend.aarch64_assembly(source)
-      (_, true) => @frontend.test_riscv64_assembly(source)
-      (_, false) => @frontend.riscv64_assembly(source)
+      ("aarch64", true) =>
+        @frontend.test_aarch64_assembly_with_imports(source, import_sources)
+      ("aarch64", false) =>
+        @frontend.aarch64_assembly_with_imports(source, import_sources)
+      (_, true) =>
+        @frontend.test_riscv64_assembly_with_imports(source, import_sources)
+      (_, false) =>
+        @frontend.riscv64_assembly_with_imports(source, import_sources)
     }
   } catch {
     @frontend.FrontendError(message) =>
       raise ShimError("frontend error: " + message)
+  }
+}
+
+///|
+/// Scan `source` for `import { "path", ... }` declarations and
+/// return the quoted module paths in order. Only the declaration
+/// header is scanned (lines up to the closing `}`); the subset
+/// uses one `import` block per file in practice, and any quoted
+/// string inside it is a module path.
+fn scan_import_paths(source : String) -> Array[String] {
+  let paths : Array[String] = []
+  let lines = source.split("\n").to_array()
+  let mut in_import = false
+  for line_v in lines {
+    let line = line_v.to_owned().trim()
+    if !in_import {
+      if line.starts_with("import") {
+        in_import = true
+        // Fall through: the opening line may also carry a path.
+      } else {
+        continue
+      }
+    }
+    let mut j = 0
+    while j < line.length() {
+      let c = Char::from_int(line[j].to_int())
+      if c == '"' {
+        let mut k = j + 1
+        let mut path = ""
+        while k < line.length() && line[k].to_int() != '"'.to_int() {
+          path += Char::from_int(line[k].to_int()).to_string()
+          k = k + 1
+        }
+        paths.push(path)
+        j = k + 1
+      } else {
+        j = j + 1
+      }
+    }
+    if line.contains("}") {
+      in_import = false
+    }
+  }
+  paths
+}
+
+///|
+/// Whether `path` names a prebuilt `moonbitlang/core/*` package.
+/// Those are always supplied as prebuilt `.core` artifacts and
+/// are never compiled from source by the shim.
+fn is_core_package(path : String) -> Bool {
+  path.starts_with("moonbitlang/core/")
+}
+
+///|
+/// Map a package's module path (e.g. `"wzzc-dev/moonc_demo3/lib"`)
+/// to its source directory using the `-all-pkgs` JSON file moon
+/// writes before invoking `build-package`: entries carry
+/// `root` (module name), `rel` (package path under the root) and
+/// `artifact` (the package's `.mi` path). The source dir is the
+/// workspace root plus `rel`; the workspace root is the
+/// `-workspace-path` value when present, otherwise recovered
+/// from the first `artifact` path by truncating at its
+/// `_build` segment (the `.mi` lives under
+/// `<root>/_build/<target>/<mode>/build/<rel>/<basename>.mi`).
+/// Returns `None` when the package is not listed.
+fn dep_dir_from_all_pkgs(
+  path : String,
+  all_pkgs_path : String,
+  workspace_path : String?,
+) -> String? raise {
+  let text = read_file(all_pkgs_path)
+  // Minimal JSON scan: find each `"root": ... "rel": ...`
+  // pair in order. The file is machine-generated and stable;
+  // a full JSON parser is overkill for this lookup.
+  let roots = extract_json_strings(text, "\"root\"")
+  let rels = extract_json_strings(text, "\"rel\"")
+  let root_dir = match workspace_path {
+    Some(dir) => dir
+    None => derive_project_root(text)
+  }
+  for idx in 0..<roots.length() {
+    if idx < rels.length() && roots[idx] + "/" + rels[idx] == path {
+      if rels[idx] == "" {
+        return Some(root_dir)
+      } else {
+        return Some(root_dir + "/" + rels[idx])
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Extract the string values that follow each occurrence of
+/// `key` (e.g. `"root"`) in a JSON document, in document order.
+/// Handles the simple `"key" : "value"` shape moon writes.
+fn extract_json_strings(text : String, key : String) -> Array[String] {
+  let values : Array[String] = []
+  let mut pos = 0
+  while pos < text.length() {
+    // Find `key` at or after `pos`.
+    let mut found = -1
+    let mut j = pos
+    while j + key.length() <= text.length() {
+      if text[j:j + key.length()].to_owned() == key {
+        found = j
+        break
+      }
+      j = j + 1
+    }
+    if found < 0 {
+      break
+    }
+    // Skip to the opening quote of the value.
+    let mut k = found + key.length()
+    while k < text.length() && text[k].to_int() != '"'.to_int() {
+      k = k + 1
+    }
+    if k >= text.length() {
+      break
+    }
+    k = k + 1
+    let mut value = ""
+    while k < text.length() && text[k].to_int() != '"'.to_int() {
+      value += Char::from_int(text[k].to_int()).to_string()
+      k = k + 1
+    }
+    values.push(value)
+    pos = k + 1
+  }
+  values
+}
+
+///|
+/// Recover the project root from an `-all-pkgs` JSON document:
+/// the first `artifact` value, truncated at its `_build`
+/// segment.
+fn derive_project_root(text : String) -> String {
+  let artifacts = extract_json_strings(text, "\"artifact\"")
+  if artifacts.length() == 0 {
+    return "."
+  }
+  let parts = artifacts[0].split("/").to_array()
+  let dir_parts : Array[String] = []
+  for part in parts {
+    if part == "_build" {
+      break
+    }
+    dir_parts.push(part.to_owned())
+  }
+  dir_parts.join("/")
+}
+
+///|
+/// List the entry names in `dir` (sorted), or `None` when the
+/// directory cannot be opened. Backed by `readdir` in `stub.c`.
+#borrow(dir)
+extern "C" fn mbmoonc_list_dir(dir : String, dir_len : Int32) -> String = "mbmoonc_list_dir"
+
+///|
+/// Read every `.mbt` source file directly inside `dir`
+/// (excluding generated test drivers and markdown files) and
+/// concatenate them in sorted order. Returns `None` when the
+/// directory cannot be listed or has no usable sources.
+fn read_package_sources(dir : String) -> String? raise {
+  let listing = mbmoonc_list_dir(dir, dir.length())
+  if listing == "" {
+    return None
+  }
+  let mut combined = ""
+  for name_v in listing.split("\n") {
+    let name = name_v.to_owned()
+    // `*_test.mbt` files are test-only: they are not part of the
+    // library surface, and a blackbox `*_test.mbt` may import
+    // the package it tests, which would look like a self-cycle
+    // when the dependency is merged.
+    if name.ends_with(".mbt") &&
+      !name.starts_with("__generated_driver") &&
+      !name.ends_with("_test.mbt") {
+      let text = read_file(dir + "/" + name)
+      if combined != "" {
+        combined += "\n\n"
+      }
+      combined += text
+    }
+  }
+  if combined == "" {
+    None
+  } else {
+    Some(combined)
+  }
+}
+
+///|
+/// Resolve the source directory for a local dependency named
+/// `path`: prefer an explicit `-pkg-sources` entry, then the
+/// `-all-pkgs` mapping, then (as a last resort) the directory
+/// named by the `-i DEP:ALIAS` `.mi` path's package segment
+/// under the workspace root. Returns `None` when no mapping
+/// exists.
+fn resolve_dep_dir(
+  p : Parsed,
+  path : String,
+  mi_path : String?,
+) -> String? raise {
+  match p.pkg_sources.get(path) {
+    Some(dir) => return Some(dir)
+    None => ()
+  }
+  match p.all_pkgs {
+    Some(file) =>
+      match dep_dir_from_all_pkgs(path, file, p.workspace_path) {
+        Some(dir) => return Some(dir)
+        None => ()
+      }
+    None => ()
+  }
+  match mi_path {
+    Some(mi) => {
+      // `<root>/_build/<target>/<mode>/build/<rel>/<basename>.mi`
+      // -> `<root>/<rel>`.
+      let parts = mi.split("/").to_array()
+      let rel_parts : Array[String] = []
+      let mut seen_build = false
+      for part in parts {
+        if part == "_build" {
+          seen_build = true
+          continue
+        }
+        if seen_build {
+          rel_parts.push(part.to_owned())
+        }
+      }
+      if rel_parts.length() > 1 {
+        let source_rel = rel_parts[0:rel_parts.length() - 1].join("/")
+        match p.workspace_path {
+          Some(root) => return Some(root + "/" + source_rel)
+          None => return Some(source_rel)
+        }
+      }
+    }
+    None => ()
+  }
+  None
+}
+
+///|
+/// Recursively collect `import_sources` for the dependency
+/// graph rooted at `source` (the importing package's own
+/// concatenated sources). `mi_for` maps an imported module
+/// path to its `-i DEP:ALIAS` `.mi` path when moon passed one.
+/// `stack` is the DFS path for cycle detection; `seen` records
+/// packages already collected. Prebuilt `moonbitlang/core/*`
+/// imports are skipped. Raises `ShimError` on a cycle or an
+/// unresolvable local dependency.
+fn collect_import_sources(
+  p : Parsed,
+  source : String,
+  mi_for : Map[String, String],
+  stack : Array[String],
+  seen : Map[String, Bool],
+  out : Map[String, String],
+  collected : Array[String],
+) -> Unit raise {
+  for path in scan_import_paths(source) {
+    if is_core_package(path) || seen.get(path) is Some(true) {
+      continue
+    }
+    if stack.contains(path) {
+      raise ShimError(
+        "import cycle detected: package '" +
+        path +
+        "' imports itself (via " +
+        stack.join(" -> ") +
+        ")",
+      )
+    }
+    let dir = match resolve_dep_dir(p, path, mi_for.get(path)) {
+      Some(d) => d
+      None =>
+        raise ShimError(
+          "cannot locate source directory for imported package '" +
+          path +
+          "' (no -pkg-sources / -all-pkgs entry)",
+        )
+    }
+    let dep_source = match read_package_sources(dir) {
+      Some(s) => s
+      None =>
+        raise ShimError(
+          "no .mbt sources found for imported package '" + path + "' in " + dir,
+        )
+    }
+    out.set(path, dep_source)
+    collected.push(path)
+    seen.set(path, true)
+    stack.push(path)
+    collect_import_sources(p, dep_source, mi_for, stack, seen, out, collected)
+    let _ = stack.pop()
   }
 }
 
@@ -450,9 +790,13 @@ fn do_gen_test_info(p : Parsed) -> Unit raise {
     if !order.contains(key) {
       order.push(key)
     }
+    // `-doctest-only` excludes a file's ordinary `test` blocks
+    // from the blackbox info (measured: `math.mbt` reports `[]`
+    // while `math_test.mbt` still reports its tests), so the
+    // filter applies only to non-`*_test.mbt` files.
     let entries = if is_generated_driver(path) ||
       is_markdown(path) ||
-      p.doctest_only.contains(path) {
+      (p.doctest_only.contains(path) && !key.ends_with("_test.mbt")) {
       []
     } else {
       scan_tests(key, read_file(path))
@@ -506,30 +850,62 @@ fn do_build_package(p : Parsed) -> Unit raise {
   let mut combined = ""
   let tests : Array[TestEntry] = []
   let mut global = 0
+  // Blackbox builds test the package as an external consumer:
+  // only `*_test.mbt` files contribute `test` blocks (measured:
+  // the official `__blackbox_test_info.json` lists `math_test.mbt`
+  // but `[]` for `math.mbt`, and the blackbox driver registers
+  // only the former). Non-blackbox builds record tests from every
+  // source file. The sources are still compiled either way (the
+  // generated driver calls into them).
   for path in sources {
     let text = read_file(path)
     if combined != "" {
       combined += "\n\n"
     }
     combined += text
-    for entry in scan_tests(basename(path), text) {
-      tests.push({
-        file: entry.file,
-        local_index: entry.local_index,
-        global_index: global,
-        name: entry.name,
-        line: entry.line,
-      })
-      global = global + 1
+    if !p.blackbox_test || basename(path).ends_with("_test.mbt") {
+      for entry in scan_tests(basename(path), text) {
+        tests.push({
+          file: entry.file,
+          local_index: entry.local_index,
+          global_index: global,
+          name: entry.name,
+          line: entry.line,
+        })
+        global = global + 1
+      }
     }
   }
-  let assembly = compile_assembly(combined, arch, p.test_mode)
+  // Resolve local dependencies recursively: `-i DEP:ALIAS`
+  // gives the dep's `.mi` path (hence its package dir), and
+  // `-pkg-sources` / `-all-pkgs` locate dep source dirs. The
+  // frontend merges dependency declarations into the assembly
+  // under mangled names, so the `.core` stays self-contained.
+  let mi_for : Map[String, String] = Map([])
+  for (mi, alias_) in p.imports {
+    mi_for.set(alias_, mi)
+  }
+  let import_sources : Map[String, String] = Map([])
+  let import_source_paths : Array[String] = []
+  collect_import_sources(
+    p,
+    combined,
+    mi_for,
+    [],
+    Map([]),
+    import_sources,
+    import_source_paths,
+  )
+  let assembly = compile_assembly(combined, arch, p.test_mode, import_sources)
   let mut core = "MBMOONC-CORE1\n"
   core += "pkg " + pkg + "\n"
   core += "target " + arch + "\n"
   core += "test-mode " + (if p.test_mode { "1" } else { "0" }) + "\n"
   for path in sources {
     core += "source " + basename(path) + "\n"
+  }
+  for path in import_source_paths {
+    core += "dep " + path + "\n"
   }
   for t in tests {
     let name_field = match t.name {
@@ -579,6 +955,9 @@ priv struct CoreFile {
   test_mode : Bool
   tests : Array[TestEntry]
   assembly : String
+  /// Local dependency module paths merged into `assembly`
+  /// (informational; the assembly is self-contained).
+  deps : Array[String]
 }
 
 ///|
@@ -596,6 +975,7 @@ fn read_own_core(path : String) -> CoreFile? {
   let mut target = "riscv64"
   let mut test_mode = false
   let tests : Array[TestEntry] = []
+  let deps : Array[String] = []
   let mut assembly = ""
   let mut in_asm = false
   for line_v in text.split("\n") {
@@ -610,6 +990,8 @@ fn read_own_core(path : String) -> CoreFile? {
       target = line[7:].to_owned()
     } else if line.starts_with("test-mode ") {
       test_mode = line[10:].to_owned() == "1"
+    } else if line.starts_with("dep ") {
+      deps.push(line[4:].to_owned())
     } else if line.starts_with("test ") {
       let parts = line[5:].to_owned().split("\t").to_array()
       match parts {
@@ -629,7 +1011,7 @@ fn read_own_core(path : String) -> CoreFile? {
       }
     }
   }
-  Some({ pkg, target, test_mode, tests, assembly, })
+  Some({ pkg, target, test_mode, tests, assembly, deps, })
 }
 
 ///|
@@ -664,46 +1046,6 @@ fn rename_main(assembly : String, arch : String) -> String {
     } else {
       out += line + "\n"
     }
-  }
-  out
-}
-
-///|
-/// Strip the `mb_init_layouts_entry` and `mb_init_top_lets`
-/// function bodies (and their `.global` lines) from assembly, so
-/// only the first embedded core provides them.
-fn strip_init_functions(assembly : String, arch : String) -> String {
-  let init_labels = match arch {
-    "aarch64" => ["_mb_init_layouts_entry:", "_mb_init_top_lets:"]
-    _ => ["mb_init_layouts_entry:", "mb_init_top_lets:"]
-  }
-  let init_globals = match arch {
-    "aarch64" => [".global _mb_init_layouts_entry", ".global _mb_init_top_lets"]
-    _ => [".global mb_init_layouts_entry", ".global mb_init_top_lets"]
-  }
-  let mut out = ""
-  let mut skipping = false
-  for line_v in assembly.split("\n") {
-    let line = line_v.to_owned()
-    if init_globals.contains(line) {
-      continue
-    }
-    if init_labels.contains(line) {
-      skipping = true
-      continue
-    }
-    if skipping {
-      // Function bodies are indented; a column-0 label ends them.
-      if line != "" &&
-        !line.starts_with(" ") &&
-        !line.starts_with("\t") &&
-        line.ends_with(":") {
-        skipping = false
-      } else {
-        continue
-      }
-    }
-    out += line + "\n"
   }
   out
 }
@@ -837,15 +1179,34 @@ fn do_link_core(p : Parsed) -> Unit raise {
   if cores.length() == 0 {
     raise ShimError("link-core: no shim-produced .core files among inputs")
   }
-  // In test mode prefer test-mode cores (moon passes both a
-  // normal core and a test-mode core for the same package);
-  // embedding only the test-mode core avoids duplicate init
-  // symbols.
-  let test_cores = cores.filter(c => c.test_mode)
-  let selected = if p.test_mode && test_cores.length() > 0 {
-    test_cores
-  } else {
-    cores
+  // Pick the single core for `-main`: the frontend merges every
+  // local dependency into the importing package's assembly at
+  // `build-package` time, so the main package's `.core` is
+  // self-contained and embedding any other own-format core
+  // would duplicate `mb_init_layouts_entry` / layout tables.
+  // In test mode moon passes both a normal and a test-mode core
+  // for the same package (and, for a package's tests, its
+  // dependencies' normal cores); prefer the test-mode variant
+  // whose `pkg` matches `-main` exactly — `apppkg` and
+  // `apppkg_blackbox_test` are distinct packages.
+  let main_pkg = match p.main_pkg {
+    Some(m) => m
+    None => raise ShimError("link-core: missing -main")
+  }
+  let mut selected : Array[CoreFile] = []
+  for core in cores {
+    if core.pkg == main_pkg {
+      selected.push(core)
+    }
+  }
+  if p.test_mode {
+    let test_main = selected.filter(c => c.test_mode)
+    if test_main.length() > 0 {
+      selected = test_main
+    }
+  }
+  if selected.length() == 0 {
+    raise ShimError("link-core: no shim-produced .core for -main " + main_pkg)
   }
   let root = runtime_root()
   let mut ctext = "#define MOONBIT_TRIAL_DELETION 1\n"
@@ -868,21 +1229,17 @@ fn do_link_core(p : Parsed) -> Unit raise {
   // compiler's next function would be emitted into the
   // previous section and the assembler rejects the
   // cross-section `.uleb128` differences in debug info.
-  let mut first = true
+  // Exactly one core is selected (see above), so no init
+  // stripping is needed.
   for core in selected {
-    let mut asm = core.assembly
-    if !first {
-      asm = strip_init_functions(asm, arch)
-    }
-    asm = rename_main(asm, arch)
+    let asm = rename_main(core.assembly, arch)
     ctext += "__asm__(\n    \".text\\n\"\n"
     ctext += asm_to_c_literals(asm)
     ctext += "    \".text\\n\"\n);\n"
-    first = false
   }
   if p.test_mode {
-    // Test metadata comes from the first selected (test-mode)
-    // core; the demo has exactly one.
+    // Test metadata comes from the selected (test-mode) core;
+    // there is exactly one by construction.
     ctext += test_driver_c(arch, selected[0].tests)
   } else {
     let prefix = if arch == "aarch64" { "_" } else { "" }

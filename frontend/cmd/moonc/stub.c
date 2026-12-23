@@ -6,6 +6,7 @@
  * explicitly); the C side converts to/from UTF-8 bytes.
  */
 #include <moonbit.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -154,4 +155,54 @@ MOONBIT_FFI_EXPORT int32_t mbmoonc_file_exists(
   free(utf8);
   if (f) { fclose(f); return 1; }
   return 0;
+}
+
+/* List the entry names directly inside `dir` (excluding "." and
+ * ".."), sorted byte-wise, joined by '\n'. Returns an empty
+ * string when the directory cannot be opened. Sorting is done
+ * by the MoonBit side via the '\n'-joined order here (a simple
+ * insertion sort; package dirs hold a handful of files). */
+MOONBIT_FFI_EXPORT moonbit_string_t mbmoonc_list_dir(
+    moonbit_string_t dir, int32_t dir_len) {
+  size_t len;
+  char *utf8 = utf16_to_utf8(dir, dir_len, &len);
+  DIR *d = opendir(utf8);
+  free(utf8);
+  if (!d) return moonbit_make_string_raw(0);
+  char **names = NULL;
+  size_t count = 0, cap = 0;
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+    if (count == cap) {
+      cap = cap ? cap * 2 : 16;
+      names = realloc(names, cap * sizeof(char *));
+    }
+    names[count++] = strdup(ent->d_name);
+  }
+  closedir(d);
+  for (size_t i = 1; i < count; i++) {
+    char *key = names[i];
+    size_t j = i;
+    while (j > 0 && strcmp(names[j - 1], key) > 0) {
+      names[j] = names[j - 1];
+      j--;
+    }
+    names[j] = key;
+  }
+  size_t total = 0;
+  for (size_t i = 0; i < count; i++) total += strlen(names[i]) + 1;
+  char *joined = malloc(total ? total : 1);
+  size_t n = 0;
+  for (size_t i = 0; i < count; i++) {
+    size_t l = strlen(names[i]);
+    memcpy(joined + n, names[i], l);
+    n += l;
+    if (i + 1 < count) joined[n++] = '\n';
+    free(names[i]);
+  }
+  free(names);
+  moonbit_string_t result = utf8_to_utf16((const unsigned char *)joined, n);
+  free(joined);
+  return result;
 }

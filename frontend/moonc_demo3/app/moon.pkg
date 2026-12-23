@@ -1,0 +1,5 @@
+import {
+  "wzzc-dev/moonc_demo3/mid",
+}
+
+pkgtype(kind: "executable")
