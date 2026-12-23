@@ -411,6 +411,23 @@ priv enum SubExpr {
   /// in the backing array. Receiver must be `ArrayView[T]` or
   /// `MutArrayView[T]` (`Array` rejected at typecheck).
   SStartOffset(SubExpr)
+  /// `v.unsafe_get(index)` (core `ArrayView::unsafe_get` /
+  /// `MutArrayView::unsafe_get`, `#unsafe`) — unchecked read at
+  /// `buf[start + index]`; out-of-bounds is UB (no trap branch).
+  /// Receiver must be `ArrayView[T]` or `MutArrayView[T]`.
+  SUnsafeGet(SubExpr, SubExpr)
+  /// `v.unsafe_set(index, value)` (core `MutArrayView::unsafe_set`,
+  /// `#unsafe`) — unchecked write at `buf[start + index]`;
+  /// out-of-bounds is UB (no trap branch). Receiver must be
+  /// `MutArrayView[T]`; expression-level (no `let mut` slot needed).
+  SUnsafeSet(SubExpr, SubExpr, SubExpr)
+  /// `v.unsafe_view(start~, end~)` (core `ArrayView::unsafe_view` /
+  /// `MutArrayView::unsafe_view` / `FixedArray::unsafe_view`,
+  /// `#unsafe`) — unchecked sub-view; `start~`/`end~` are both
+  /// required labelled arguments (positionals rejected at extraction).
+  /// Bounds are relative to the current view window (view receivers)
+  /// or the FixedArray start (FixedArray receiver).
+  SUnsafeView(SubExpr, SubExpr, SubExpr)
   /// `v.blit_from_array(source, dst_offset~?)` (core
   /// `MutArrayView::blit_from_array`) — copy every element of the
   /// read-only `ArrayView` `source` into the writable receiver at
@@ -5070,6 +5087,97 @@ fn extract_expr(
               )
             }
             SStartOffset(extract_expr(self, ctx))
+          } else if method_name.name == "unsafe_get" {
+            // core `ArrayView::unsafe_get(index : Int32)` /
+            // `MutArrayView::unsafe_get`: exactly one positional
+            // argument, no bounds check at lowering.
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.unsafe_get()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                SUnsafeGet(
+                  extract_expr(self, ctx),
+                  extract_expr(only.value, ctx),
+                )
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "unsafe_set" {
+            // core `MutArrayView::unsafe_set(index : Int32, value : T)`:
+            // exactly two positional arguments, no bounds check.
+            if args.length() != 2 {
+              raise error_at(
+                loc, "'.unsafe_set()' takes exactly two arguments in the subset",
+              )
+            }
+            let positional : Array[SubExpr] = []
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => positional.push(extract_expr(arg.value, ctx))
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            SUnsafeSet(extract_expr(self, ctx), positional[0], positional[1])
+          } else if method_name.name == "unsafe_view" {
+            // core `ArrayView::unsafe_view(start~ : Int32, end~ : Int32)`
+            // / `MutArrayView::unsafe_view` / `FixedArray::unsafe_view`:
+            // both bounds are required labelled arguments (core has
+            // no defaults, unlike `exact_view`); positional, unknown
+            // or duplicate labels are rejected.
+            let mut start : SubExpr? = None
+            let mut end : SubExpr? = None
+            for arg in args.to_array() {
+              match arg.kind {
+                Labelled(label, ..) =>
+                  match label.name {
+                    "start" =>
+                      if start is Some(_) {
+                        raise error_at(
+                          loc, "duplicate 'start~' argument for '.unsafe_view()' in the subset",
+                        )
+                      } else {
+                        start = Some(extract_expr(arg.value, ctx))
+                      }
+                    "end" =>
+                      if end is Some(_) {
+                        raise error_at(
+                          loc, "duplicate 'end~' argument for '.unsafe_view()' in the subset",
+                        )
+                      } else {
+                        end = Some(extract_expr(arg.value, ctx))
+                      }
+                    _ =>
+                      raise error_at(
+                        loc,
+                        "'.unsafe_view()' only takes 'start~' and 'end~' labelled arguments in the subset, got '\{label.name}~'",
+                      )
+                  }
+                Positional =>
+                  raise error_at(
+                    loc, "'.unsafe_view()' takes only labelled 'start~'/'end~' arguments in the subset",
+                  )
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            match (start, end) {
+              (Some(s), Some(e)) => SUnsafeView(extract_expr(self, ctx), s, e)
+              _ =>
+                raise error_at(
+                  loc, "'.unsafe_view()' requires both 'start~' and 'end~' in the subset",
+                )
+            }
           } else if method_name.name == "to_owned" {
             if args.length() != 0 {
               raise error_at(

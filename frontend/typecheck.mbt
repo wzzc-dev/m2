@@ -276,6 +276,19 @@ priv enum TeKind {
   /// `MutArrayView::start_offset`) — the view's absolute start index
   /// in the backing array.
   TEStartOffset(TypedExpr)
+  /// `v.unsafe_get(index)` (core `ArrayView::unsafe_get` /
+  /// `MutArrayView::unsafe_get`) — unchecked `buf[start + index]`
+  /// load; no bounds check (out-of-bounds is UB).
+  TEUnsafeGet(TypedExpr, TypedExpr)
+  /// `v.unsafe_set(index, value)` (core `MutArrayView::unsafe_set`) —
+  /// unchecked store at `buf[start + index]`; no bounds check.
+  TEUnsafeSet(TypedExpr, TypedExpr, TypedExpr)
+  /// `v.unsafe_view(start, end)` (core `ArrayView::unsafe_view` /
+  /// `MutArrayView::unsafe_view` / `FixedArray::unsafe_view`) — an
+  /// unchecked sub-view of length `end - start`; bounds are relative
+  /// to the current view window (view receivers) or the FixedArray
+  /// start. No bounds check.
+  TEUnsafeView(TypedExpr, TypedExpr, TypedExpr)
   /// `v.blit_from_array(source, dst_offset?)` (core
   /// `MutArrayView::blit_from_array`) — copy every element of the
   /// `ArrayView` `source` into the `MutArrayView` receiver at
@@ -3251,6 +3264,20 @@ fn collect_break_types(
       opt(end_opt)
     }
     TEStartOffset(target) => sub(target)
+    TEUnsafeGet(target, index) => {
+      sub(target)
+      sub(index)
+    }
+    TEUnsafeSet(target, index, value) => {
+      sub(target)
+      sub(index)
+      sub(value)
+    }
+    TEUnsafeView(target, start, end) => {
+      sub(target)
+      sub(start)
+      sub(end)
+    }
     TEBlitFromArray(target, source, dst_offset_opt) => {
       sub(target)
       sub(source)
@@ -3839,6 +3866,17 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       found
     }
     SStartOffset(target_expr) => expr_contains_break_to(target_expr, target)
+    SUnsafeGet(target_expr, index_expr) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(index_expr, target)
+    SUnsafeSet(target_expr, index_expr, value_expr) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(index_expr, target) ||
+      expr_contains_break_to(value_expr, target)
+    SUnsafeView(target_expr, start_expr, end_expr) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(start_expr, target) ||
+      expr_contains_break_to(end_expr, target)
     SBlitFromArray(target_expr, source, dst_offset_opt) => {
       let mut found = expr_contains_break_to(target_expr, target) ||
         expr_contains_break_to(source, target)
@@ -8798,6 +8836,101 @@ fn check_expr_mut_try(
       }
       mk(TEStartOffset(target_typed), ResInt)
     }
+    SUnsafeGet(target, index) => {
+      // Core `ArrayView::unsafe_get(index : Int32)` /
+      // `MutArrayView::unsafe_get`: unchecked `buf[start + index]`
+      // load, no bounds check (out-of-bounds is UB).
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let elem_ty = match target_typed.ty {
+        ResArrayView(elem) | ResMutArrayView(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "'.unsafe_get()' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.unsafe_get()' target: expected an ArrayView or MutArrayView type, found \{res_name(other)}",
+          )
+      }
+      let index_typed = check_expr_mut_try(
+        index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(index_typed.ty, "'.unsafe_get()' index")
+      mk(TEUnsafeGet(target_typed, index_typed), elem_ty)
+    }
+    SUnsafeSet(target, index, value) => {
+      // Core `MutArrayView::unsafe_set(index : Int32, value : T)`:
+      // unchecked store at `buf[start + index]`, no bounds check.
+      // Expression-level like `v[i] = x` — any `MutArrayView[T]`
+      // expression is a valid receiver, no `let mut` slot needed.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let elem_ty = match target_typed.ty {
+        ResMutArrayView(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "'.unsafe_set()' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.unsafe_set()' target: expected a MutArrayView type, found \{res_name(other)}",
+          )
+      }
+      let index_typed = check_expr_mut_try(
+        index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(index_typed.ty, "'.unsafe_set()' index")
+      let value_typed = check_expr_mut_try(
+        value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      expect_res(value_typed.ty, elem_ty, "argument of '.unsafe_set'")
+      mk(TEUnsafeSet(target_typed, index_typed, value_typed), ResUnit)
+    }
+    SUnsafeView(target, start, end) => {
+      // Core `ArrayView::unsafe_view(start~ : Int32, end~ : Int32)` /
+      // `MutArrayView::unsafe_view` / `FixedArray::unsafe_view`:
+      // unchecked sub-view (both bounds required labelled, enforced
+      // at extraction). Bounds are relative to the current view
+      // window for view receivers, to the FixedArray start for a
+      // `FixedArray` receiver. No bounds check at lowering.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let elem_ty = match target_typed.ty {
+        ResArrayView(elem) | ResMutArrayView(elem) | ResFixedArray(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "'.unsafe_view()' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.unsafe_view()' target: expected an ArrayView, MutArrayView or FixedArray type, found \{res_name(other)}",
+          )
+      }
+      let start_typed = check_expr_mut_try(
+        start, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(start_typed.ty, "'.unsafe_view()' start")
+      let end_typed = check_expr_mut_try(
+        end, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(end_typed.ty, "'.unsafe_view()' end")
+      mk(
+        TEUnsafeView(target_typed, start_typed, end_typed),
+        ResArrayView(elem_ty),
+      )
+    }
     SBlitFromArray(target, source, dst_offset_opt) => {
       // Core `MutArrayView::blit_from_array(source, dst_offset~)`:
       // copies every element of the read-only `source` view into the
@@ -11503,6 +11636,20 @@ fn collect_free_vars(
       }
     }
     SStartOffset(target) => collect_free_vars(target, bound, out)
+    SUnsafeGet(target, index) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(index, bound, out)
+    }
+    SUnsafeSet(target, index, value) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(index, bound, out)
+      collect_free_vars(value, bound, out)
+    }
+    SUnsafeView(target, start, end) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(start, bound, out)
+      collect_free_vars(end, bound, out)
+    }
     SBlitFromArray(target, source, dst_offset_opt) => {
       collect_free_vars(target, bound, out)
       collect_free_vars(source, bound, out)
@@ -13588,6 +13735,20 @@ fn collect_name_refs(
       }
     }
     SStartOffset(target) => collect_name_refs(target, bound, out)
+    SUnsafeGet(target, index) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(index, bound, out)
+    }
+    SUnsafeSet(target, index, value) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(index, bound, out)
+      collect_name_refs(value, bound, out)
+    }
+    SUnsafeView(target, start, end) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(start, bound, out)
+      collect_name_refs(end, bound, out)
+    }
     SBlitFromArray(target, source, dst_offset_opt) => {
       collect_name_refs(target, bound, out)
       collect_name_refs(source, bound, out)
@@ -14605,6 +14766,23 @@ fn rewrite_reexport_refs(
       )
     SStartOffset(target) =>
       SStartOffset(rewrite_reexport_refs(target, bound, table))
+    SUnsafeGet(target, index) =>
+      SUnsafeGet(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(index, bound, table),
+      )
+    SUnsafeSet(target, index, value) =>
+      SUnsafeSet(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(index, bound, table),
+        rewrite_reexport_refs(value, bound, table),
+      )
+    SUnsafeView(target, start, end) =>
+      SUnsafeView(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(start, bound, table),
+        rewrite_reexport_refs(end, bound, table),
+      )
     SBlitFromArray(target, source, dst_offset_opt) =>
       SBlitFromArray(
         rewrite_reexport_refs(target, bound, table),
@@ -15621,6 +15799,39 @@ fn rewrite_variant_refs(
       SStartOffset(
         rewrite_variant_refs(
           target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SUnsafeGet(target, index) =>
+      SUnsafeGet(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          index, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SUnsafeSet(target, index, value) =>
+      SUnsafeSet(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          index, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SUnsafeView(target, start, end) =>
+      SUnsafeView(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          start, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          end, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
     SBlitFromArray(target, source, dst_offset_opt) =>
@@ -17647,6 +17858,20 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         }
       }
       TEStartOffset(target) => walk(target)
+      TEUnsafeGet(target, index) => {
+        walk(target)
+        walk(index)
+      }
+      TEUnsafeSet(target, index, value) => {
+        walk(target)
+        walk(index)
+        walk(value)
+      }
+      TEUnsafeView(target, start, end) => {
+        walk(target)
+        walk(start)
+        walk(end)
+      }
       TEBlitFromArray(target, source, dst_offset_opt) => {
         walk(target)
         walk(source)
@@ -18994,6 +19219,20 @@ fn collect_container_types(
           }
         }
         TEStartOffset(target) => walk(target)
+        TEUnsafeGet(target, index) => {
+          walk(target)
+          walk(index)
+        }
+        TEUnsafeSet(target, index, value) => {
+          walk(target)
+          walk(index)
+          walk(value)
+        }
+        TEUnsafeView(target, start, end) => {
+          walk(target)
+          walk(start)
+          walk(end)
+        }
         TEBlitFromArray(target, source, dst_offset_opt) => {
           walk(target)
           walk(source)
@@ -19705,6 +19944,20 @@ fn collect_tuple_types(
           }
         }
         TEStartOffset(target) => walk(target)
+        TEUnsafeGet(target, index) => {
+          walk(target)
+          walk(index)
+        }
+        TEUnsafeSet(target, index, value) => {
+          walk(target)
+          walk(index)
+          walk(value)
+        }
+        TEUnsafeView(target, start, end) => {
+          walk(target)
+          walk(start)
+          walk(end)
+        }
         TEBlitFromArray(target, source, dst_offset_opt) => {
           walk(target)
           walk(source)

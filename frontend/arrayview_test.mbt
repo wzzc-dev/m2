@@ -944,3 +944,201 @@ test "mut array view blit_from_array rejects bad receivers, sources and argument
     "'.blit_from_array()' takes exactly one positional source argument in the subset",
   )
 }
+
+///|
+test "unsafe_get lowers as an unchecked buf[start + index] load" {
+  // Parameter receivers isolate the `unsafe_get` lowering: a literal
+  // `xs[1:4]` slice would add its own (checked) trap branch.
+  let source =
+    #|fn unsafe_get_view(v : ArrayView[Int]) -> Int {
+    #|  v.unsafe_get(1) * 10 + v.unsafe_get(0)
+    #|}
+  let ir = ir_of(source)
+  // No bounds check / trap branch: a plain load through
+  // `view_element_ptr` (field 0 `buf`, field 1 `start`), then the
+  // view is dropped once.
+  assert_not_has(ir, "call void @mb_abort()")
+  assert_not_has(ir, "icmp sge i32")
+  assert_not_has(ir, "icmp slt i32")
+  assert_has(ir, "getelementptr { ptr, i32, i32 }, ptr")
+  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  let riscv = riscv_of(source)
+  assert_not_has(riscv, "call mb_abort")
+  let a64 = aarch64_of(source)
+  assert_not_has(a64, "bl _mb_abort")
+  // MutArrayView receiver: same unchecked shape, mut drop helper.
+  let mut_source =
+    #|fn unsafe_get_mut(v : MutArrayView[Int]) -> Int {
+    #|  v.unsafe_get(2)
+    #|}
+  let mir = ir_of(mut_source)
+  assert_not_has(mir, "call void @mb_abort()")
+  assert_has(mir, "call void @mb_drop_mut_array_view(ptr")
+  // String elements: the loaded value is incref'd before the view
+  // is released, so the count balances at scope end.
+  let string_source =
+    #|fn unsafe_get_string(v : ArrayView[String]) -> Int {
+    #|  v.unsafe_get(1).length()
+    #|}
+  let sir = ir_of(string_source)
+  assert_has(sir, "call void @mb_incref(ptr")
+  assert_not_has(sir, "call void @mb_abort()")
+}
+
+///|
+test "unsafe_set lowers as an unchecked store through buf[start + index]" {
+  let source =
+    #|fn unsafe_set_view(v : MutArrayView[Int]) -> Int {
+    #|  v.unsafe_set(1, 99)
+    #|  v.unsafe_get(1)
+    #|}
+  let ir = ir_of(source)
+  assert_not_has(ir, "call void @mb_abort()")
+  assert_not_has(ir, "icmp sge i32")
+  assert_not_has(ir, "icmp slt i32")
+  assert_has(ir, "call void @mb_drop_mut_array_view(ptr")
+  // Expression-level receiver (not a `let mut` slot) is accepted.
+  let expr_source =
+    #|fn unsafe_set_expr() -> Int {
+    #|  let mut xs = [1, 2, 3]
+    #|  xs.mut_view().unsafe_set(0, 7)
+    #|  xs[0]
+    #|}
+  assert_has(ir_of(expr_source), "call void @mb_drop_mut_array_view(ptr")
+  // String elements: the old slot value is dropped after the store.
+  let string_source =
+    #|fn unsafe_set_string(v : MutArrayView[String]) -> Int {
+    #|  v.unsafe_set(1, "ccc")
+    #|  v.unsafe_get(1).length()
+    #|}
+  let sir = ir_of(string_source)
+  assert_has(sir, "call void @mb_decref(ptr")
+  assert_not_has(sir, "call void @mb_abort()")
+  let riscv = riscv_of(source)
+  assert_not_has(riscv, "call mb_abort")
+  let a64 = aarch64_of(source)
+  assert_not_has(a64, "bl _mb_abort")
+}
+
+///|
+test "unsafe_view lowers without checks, rebasing view sources" {
+  let source =
+    #|fn unsafe_view_view(v : ArrayView[Int]) -> Int {
+    #|  let w = v.unsafe_view(start=1, end=3)
+    #|  w.length() * 10 + w.unsafe_get(1)
+    #|}
+  let ir = ir_of(source)
+  assert_not_has(ir, "call void @mb_abort()")
+  assert_not_has(ir, "icmp sge i32")
+  assert_not_has(ir, "icmp slt i32")
+  assert_not_has(ir, "icmp sle i32")
+  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "@mb_layout_ArrayView")
+  // Rebased onto the source view's backing `buf`: incref then drop
+  // the source view.
+  assert_has(ir, "call void @mb_incref(ptr")
+  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  // MutArrayView source drops through its own helper.
+  let mut_source =
+    #|fn unsafe_view_mut(v : MutArrayView[Int]) -> Int {
+    #|  let w = v.unsafe_view(start=1, end=3)
+    #|  w.unsafe_get(1)
+    #|}
+  let mir = ir_of(mut_source)
+  assert_not_has(mir, "call void @mb_abort()")
+  assert_has(mir, "call void @mb_incref(ptr")
+  assert_has(mir, "call void @mb_drop_mut_array_view(ptr")
+  let riscv = riscv_of(source)
+  assert_not_has(riscv, "call mb_abort")
+  let a64 = aarch64_of(source)
+  assert_not_has(a64, "bl _mb_abort")
+}
+
+///|
+test "unsafe_get/unsafe_set/unsafe_view reject bad receivers and arguments" {
+  // unsafe_get only accepts the two view kinds.
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs.unsafe_get(0) }", "'.unsafe_get()' target: expected an ArrayView or MutArrayView type, found Array[Int]",
+  )
+  expect_failure(
+    "fn f() -> Int { let mut xs : FixedArray[Int] = [1, 2]; xs.unsafe_get(0) }",
+    "'.unsafe_get()' target: expected an ArrayView or MutArrayView type, found FixedArray[Int]",
+  )
+  expect_failure(
+    "fn f(s : String) -> Int { s.unsafe_get(0) }", "'.unsafe_get()' target: expected an ArrayView or MutArrayView type, found String",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs[0:1].unsafe_get(\"x\") }", "operand of ''.unsafe_get()' index': expected Int, found String",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs[0:1].unsafe_get(0, 1) }", "'.unsafe_get()' takes exactly one argument in the subset",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs[0:1].unsafe_get(index=0) }", "labelled/optional arguments are not supported in the subset",
+  )
+  // unsafe_set only accepts MutArrayView.
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let v = xs[0:2]; v.unsafe_set(0, 9); v.length() }",
+    "'.unsafe_set()' target: expected a MutArrayView type, found ArrayView[Int]",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs.unsafe_set(0, 9) }", "'.unsafe_set()' target: expected a MutArrayView type, found Array[Int]",
+  )
+  expect_failure(
+    "fn f() -> Int { let mut xs : FixedArray[Int] = [1, 2]; xs.unsafe_set(0, 9); xs[0] }",
+    "'.unsafe_set()' target: expected a MutArrayView type, found FixedArray[Int]",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(); v.unsafe_set(0, true); v.length() }",
+    "argument of '.unsafe_set': expected Int, found Bool",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(); v.unsafe_set(\"x\", 1); v.length() }",
+    "operand of ''.unsafe_set()' index': expected Int, found String",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(); v.unsafe_set(0); v.length() }",
+    "'.unsafe_set()' takes exactly two arguments in the subset",
+  )
+  // unsafe_view rejects Array and other non-view/non-FixedArray
+  // receivers.
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs.unsafe_view(start=0, end=1).length() }", "'.unsafe_view()' target: expected an ArrayView, MutArrayView or FixedArray type, found Array[Int]",
+  )
+  expect_failure(
+    "fn f(s : String) -> Int { s.unsafe_view(start=0, end=1).length() }", "'.unsafe_view()' target: expected an ArrayView, MutArrayView or FixedArray type, found String",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs[0:2].unsafe_view(start=\"x\", end=1).length() }",
+    "operand of ''.unsafe_view()' start': expected Int, found String",
+  )
+  // Both bounds are required labelled arguments.
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs[0:2].unsafe_view(start=0).length() }", "'.unsafe_view()' requires both 'start~' and 'end~' in the subset",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs[0:2].unsafe_view(end=1).length() }", "'.unsafe_view()' requires both 'start~' and 'end~' in the subset",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs[0:2].unsafe_view().length() }", "'.unsafe_view()' requires both 'start~' and 'end~' in the subset",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs[0:2].unsafe_view(0, 1).length() }", "'.unsafe_view()' takes only labelled 'start~'/'end~' arguments in the subset",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs[0:2].unsafe_view(start=0, start=1, end=2).length() }",
+    "duplicate 'start~' argument for '.unsafe_view()' in the subset",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs[0:2].unsafe_view(start=0, end=1, end=2).length() }",
+    "duplicate 'end~' argument for '.unsafe_view()' in the subset",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs[0:2].unsafe_view(start=0, end=1, lo=0).length() }",
+    "'.unsafe_view()' only takes 'start~' and 'end~' labelled arguments in the subset, got 'lo~'",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs[0:2].unsafe_view(start?=0, end=1).length() }",
+    "labelled/optional arguments are not supported in the subset",
+  )
+}

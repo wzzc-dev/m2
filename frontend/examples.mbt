@@ -2033,6 +2033,54 @@ pub fn acceptance_source() -> String {
     #|  let ys = v.iter2().collect()
     #|  ys[0].0 * 1000 + ys[1].0 * 100 + ys[2].0 * 10 + ys[2].1
     #|}
+    #|fn array_view_unsafe_get_offset() -> Int {
+    #|  let v = [10, 20, 30, 40, 50][1:5]
+    #|  v.unsafe_get(1) * 10 + v.unsafe_get(0)
+    #|}
+    #|
+    #|fn array_view_unsafe_get_string() -> Int {
+    #|  let v = ["a", "bb", "ccc"][1:3]
+    #|  v.unsafe_get(1).length()
+    #|}
+    #|
+    #|fn mut_array_view_unsafe_get() -> Int {
+    #|  let mut xs = [1, 2, 3, 4]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  v.unsafe_get(2) * 10 + v.unsafe_get(0)
+    #|}
+    #|
+    #|fn mut_array_view_unsafe_set() -> Int {
+    #|  let mut xs = [1, 2, 3, 4]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  v.unsafe_set(1, 99)
+    #|  xs[2] * 10 + v.unsafe_get(1)
+    #|}
+    #|
+    #|fn mut_array_view_unsafe_set_string() -> Int {
+    #|  let mut xs = ["a", "bb", "ccc"]
+    #|  let mut v = xs.mut_view(start=1)
+    #|  v.unsafe_set(1, "dddd")
+    #|  xs[2].length() * 10 + xs[1].length()
+    #|}
+    #|
+    #|fn array_view_unsafe_view_nested() -> Int {
+    #|  let v = [1, 2, 3, 4, 5, 6][1:6]
+    #|  let w = v.unsafe_view(start=1, end=4)
+    #|  w.unsafe_get(0) * 100 + w.unsafe_get(2) * 10 + w.length()
+    #|}
+    #|
+    #|fn mut_array_view_unsafe_view() -> Int {
+    #|  let mut xs = [10, 20, 30, 40]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  let w = v.unsafe_view(start=1, end=3)
+    #|  w.length() * 100 + w.unsafe_get(0) * 10 + w.unsafe_get(1)
+    #|}
+    #|
+    #|fn fixed_array_unsafe_view() -> Int {
+    #|  let mut xs : FixedArray[Int] = [10, 20, 30, 40]
+    #|  let v = xs.unsafe_view(start=1, end=3)
+    #|  v.unsafe_get(0) * 10 + v.unsafe_get(1)
+    #|}
     #|
     #|fn string_contains_sub() -> Int {
     #|  if "hello world".contains("world") { 1 } else { 0 }

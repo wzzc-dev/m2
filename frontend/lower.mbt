@@ -5813,6 +5813,12 @@ fn Lowerer::lower_expr(
       )
     TEStartOffset(target) =>
       self.lower_start_offset(target, env, mut_env, loops)
+    TEUnsafeGet(target, index) =>
+      self.lower_unsafe_get(target, index, env, mut_env, loops)
+    TEUnsafeSet(target, index, value) =>
+      self.lower_unsafe_set(target, index, value, env, mut_env, loops)
+    TEUnsafeView(target, start, end) =>
+      self.lower_unsafe_view(target, start, end, env, mut_env, loops)
     TEBlitFromArray(target, source, dst_offset_opt) =>
       self.lower_blit_from_array(
         target, source, dst_offset_opt, env, mut_env, loops,
@@ -11995,6 +12001,177 @@ fn Lowerer::lower_start_offset(
     self.drop_value(target.ty, view_ptr)
   }
   Some(offset)
+}
+
+///|
+/// Lower `v.unsafe_get(index)` (core `ArrayView::unsafe_get` /
+/// `MutArrayView::unsafe_get`): unchecked `buf[start + index]`
+/// load — no bounds check, no trap branch (out-of-bounds is UB).
+/// The loaded element takes a fresh owned reference (counted
+/// element types) and the view's fresh owned reference is released
+/// via `drop_value`, which dispatches on `target.ty`.
+fn Lowerer::lower_unsafe_get(
+  self : Lowerer,
+  target : TypedExpr,
+  index : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResArrayView(elem) | ResMutArrayView(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.unsafe_get()' target is not an ArrayView or MutArrayView",
+      )
+  }
+  let view_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.unsafe_get()' target",
+  )
+  let index_value = self.lower_as_value(
+    index, env, mut_env, loops, "'.unsafe_get()' index",
+  )
+  let element = self.builder.createLoad(
+    self.elem_type(elem_ty),
+    self.view_element_ptr(view_ptr, self.elem_type(elem_ty), index_value),
+  )
+  self.incref(elem_ty, element)
+  if !self.block_terminated() {
+    self.drop_value(target.ty, view_ptr)
+  }
+  Some(element)
+}
+
+///|
+/// Lower `v.unsafe_set(index, value)` (core
+/// `MutArrayView::unsafe_set`): unchecked store at
+/// `buf[start + index]` — no bounds check, no trap branch
+/// (out-of-bounds is UB). The value's fresh owned reference is
+/// transferred into the slot; for counted element types the old
+/// slot value is loaded first and dropped after the store. The
+/// mut view's fresh owned reference is released at the end.
+fn Lowerer::lower_unsafe_set(
+  self : Lowerer,
+  target : TypedExpr,
+  index : TypedExpr,
+  value : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResMutArrayView(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.unsafe_set()' target is not a MutArrayView",
+      )
+  }
+  let view_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.unsafe_set()' target",
+  )
+  let index_value = self.lower_as_value(
+    index, env, mut_env, loops, "'.unsafe_set()' index",
+  )
+  let elem_ptr = self.view_element_ptr(
+    view_ptr,
+    self.elem_type(elem_ty),
+    index_value,
+  )
+  let value_value = self.lower_as_value(
+    value, env, mut_env, loops, "'.unsafe_set()' value",
+  )
+  let old_value : &@IR.Value? = if is_ref_elem(elem_ty) {
+    Some(self.builder.createLoad(self.elem_type(elem_ty), elem_ptr))
+  } else {
+    None
+  }
+  let _ = self.builder.createStore(value_value, elem_ptr)
+  match old_value {
+    Some(old) => self.drop_value(elem_ty, old)
+    None => ()
+  }
+  if !self.block_terminated() {
+    self.drop_value(target.ty, view_ptr)
+  }
+  None
+}
+
+///|
+/// Lower `v.unsafe_view(start~, end~)` (core
+/// `ArrayView::unsafe_view` / `MutArrayView::unsafe_view` /
+/// `FixedArray::unsafe_view`): unchecked sub-view of length
+/// `end - start`, built with `construct_view` — no range check, no
+/// trap branch (invalid bounds are UB). For view receivers the
+/// bounds are relative to the current window: rebase onto the
+/// source view's backing `buf` (`base_start + start`), `mb_incref`
+/// `buf`, and drop the source view via `drop_value` (dispatches to
+/// `mb_drop_array_view` / `mb_drop_mut_array_view`). For a
+/// `FixedArray` receiver the bounds are relative to the array
+/// start: `FixedArray[T]` shares `Array[T]`'s heap layout (header
+/// `meta` length, payload pointer), so the fresh owned reference
+/// transfers into the view exactly like an `Array` source, with no
+/// incref. Both `start` and `end` are required (enforced at
+/// extraction/typecheck).
+fn Lowerer::lower_unsafe_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start : TypedExpr,
+  end : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResArrayView(elem) | ResMutArrayView(elem) | ResFixedArray(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.unsafe_view()' target is not an ArrayView, MutArrayView or FixedArray",
+      )
+  }
+  let _ = elem_ty
+  let target_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.unsafe_view()' target",
+  )
+  let start_value = self.lower_as_value(
+    start, env, mut_env, loops, "'.unsafe_view()' start",
+  )
+  let end_value = self.lower_as_value(
+    end, env, mut_env, loops, "'.unsafe_view()' end",
+  )
+  let view_length = self.builder.createSub(end_value, start_value)
+  match target.ty {
+    ResArrayView(_) | ResMutArrayView(_) => {
+      let buf = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(target_ptr, 0, self.ptr_ty),
+      )
+      let base_start = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target_ptr, 1, self.i32_ty),
+      )
+      let view_ptr = self.construct_view(
+        "ArrayView",
+        buf,
+        self.builder.createAdd(base_start, start_value),
+        view_length,
+      )
+      let _ = self.builder.createCall(self.runtime_func("mb_incref"), [buf])
+      if !self.block_terminated() {
+        self.drop_value(target.ty, target_ptr)
+      }
+      Some(view_ptr)
+    }
+    ResFixedArray(_) =>
+      // Transfer the FixedArray's fresh owned reference into the
+      // view, like an Array source in `lower_view`.
+      Some(
+        self.construct_view("ArrayView", target_ptr, start_value, view_length),
+      )
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.unsafe_view()' target is not an ArrayView, MutArrayView or FixedArray",
+      )
+  }
 }
 
 ///|

@@ -221,3 +221,48 @@ test "FixedArray does not unify with Array" {
     "argument 1 of call to 'takes_fixed': expected FixedArray[Int], found Array[Int]",
   )
 }
+
+///|
+test "FixedArray unsafe_view lowers as an owned-reference transfer" {
+  // `FixedArray[T]` shares `Array[T]`'s heap layout (header `meta`
+  // length + payload), so `unsafe_view` transfers the fresh owned
+  // reference into the `ArrayView` via `construct_view` — no
+  // incref, no bounds check, no trap branch.
+  let source =
+    #|fn fa_unsafe_view(xs : FixedArray[Int]) -> Int {
+    #|  let v = xs.unsafe_view(start=1, end=3)
+    #|  v.length() * 10 + v.unsafe_get(1)
+    #|}
+  let ir = ir_of(source)
+  assert_not_has(ir, "call void @mb_abort()")
+  assert_not_has(ir, "icmp sge i32")
+  assert_not_has(ir, "icmp slt i32")
+  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "@mb_layout_ArrayView")
+  // The FixedArray parameter is incref'd on entry and the
+  // `unsafe_get` load increfs the (scalar) element a no-op — count
+  // exactly the 3 incref sites the module template emits for a
+  // parameter-only program; the view transfer itself adds none.
+  let incref_parts = ir.split("call void @mb_incref(ptr")
+  if incref_parts.length() != 4 {
+    fail("unexpected mb_incref count for a transfer-only unsafe_view")
+  }
+  let riscv = riscv_of(source)
+  assert_not_has(riscv, "call mb_abort")
+  let a64 = aarch64_of(source)
+  assert_not_has(a64, "bl _mb_abort")
+  // String elements read through the sub-view.
+  let string_source =
+    #|fn fa_unsafe_view_string(xs : FixedArray[String]) -> Int {
+    #|  let v = xs.unsafe_view(start=0, end=2)
+    #|  v.unsafe_get(1).length()
+    #|}
+  let sir = ir_of(string_source)
+  assert_has(sir, "call void @mb_incref(ptr")
+  assert_not_has(sir, "call void @mb_abort()")
+  // Non-FixedArray receivers are rejected (see arrayview_test.mbt
+  // for the Array/String cases).
+  expect_failure(
+    "fn f(xs : FixedArray[Int]) -> Int { xs.unsafe_view(start=0).length() }", "'.unsafe_view()' requires both 'start~' and 'end~' in the subset",
+  )
+}
