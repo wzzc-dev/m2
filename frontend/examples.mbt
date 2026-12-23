@@ -4676,6 +4676,10 @@ pub fn acceptance_source_with_imports() -> String {
     #|fn imported_box_make(v : Int) -> Int {
     #|  imported_box_get(@testpkg.Crate::{ v: v })
     #|}
+    #|using @testpkg { MAX_VALUE, base_offset }
+    #|fn imported_const_sum(x : Int) -> Int {
+    #|  @testpkg.MAX_VALUE + base_offset + MAX_VALUE + x
+    #|}
     #|
   prefix + acceptance_source()
 }
@@ -4732,5 +4736,11 @@ pub fn testpkg_source() -> String {
     #|struct SecretStruct {
     #|  x : Int
     #|}
+    #|
+    #|pub const MAX_VALUE : Int = 100
+    #|
+    #|pub let base_offset : Int = 6 * 7
+    #|
+    #|const HIDDEN : Int = 999
   source
 }

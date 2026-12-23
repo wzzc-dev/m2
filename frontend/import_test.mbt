@@ -194,6 +194,40 @@ test "import: non-pub imported function is rejected at the call site" {
 }
 
 ///|
+test "import: non-pub imported constant is rejected at the use site" {
+  // `HIDDEN` is not `pub`, so it is not merged into the importing
+  // package's constant table; the qualified read resolves to an
+  // unknown mangled name. (The member `testpkg` declares it; the
+  // inline `testpkg_source` above does not, so a separate source
+  // with a non-`pub` constant is used here.)
+  let with_hidden =
+    #|pub const MAX_VALUE : Int = 100
+    #|
+    #|const HIDDEN : Int = 999
+  let source =
+    #|import { "wzzc-dev/testpkg" }
+    #|fn use_hidden() -> Int {
+    #|  @testpkg.HIDDEN
+    #|}
+  let extracted : String? = try {
+    let _ = @frontend.compile_ir_with_imports(
+      source,
+      Map([("wzzc-dev/testpkg", with_hidden)]),
+    )
+    None
+  } catch {
+    FrontendError(message) => Some(message)
+  }
+  match extracted {
+    Some(message) =>
+      assert_true(
+        message.contains("unknown variable 'testpkg__HIDDEN'".to_string_view()),
+      )
+    None => fail("expected FrontendError for non-pub constant read")
+  }
+}
+
+///|
 test "import: unimported package qualification is rejected" {
   let source =
     #|fn use_other(x : Int) -> Int {
@@ -226,7 +260,12 @@ test "import: using of an unknown type name is rejected" {
     #|  1
     #|}
   let message = import_failure(source)
-  assert_true(message.contains("unknown type 'testpkg__Nope'".to_string_view()))
+  // The using binding is validated against the import surface at
+  // merge time, before typecheck (the mangled `testpkg__Nope`
+  // would otherwise surface as an unknown type).
+  assert_true(
+    message.contains("using 'Nope' names unknown type 'Nope'".to_string_view()),
+  )
 }
 
 ///|
@@ -238,7 +277,11 @@ test "import: using unknown function is rejected" {
     #|  nosuch(1)
     #|}
   let message = import_failure(source)
-  assert_true(message.contains("unknown function 'nosuch'".to_string_view()))
+  assert_true(
+    message.contains(
+      "using 'nosuch' names unknown function or constant 'nosuch'".to_string_view(),
+    ),
+  )
 }
 
 ///|
@@ -317,4 +360,12 @@ test "import: acceptance testpkg_source stays in sync with the member package" {
   assert_true(acceptance.contains("pub fn [T] id(x : T) -> T".to_string_view()))
   assert_true(acceptance.contains("fn secret(x : Int) -> Int".to_string_view()))
   assert_true(!acceptance.contains("pub fn secret".to_string_view()))
+  assert_true(
+    acceptance.contains("pub const MAX_VALUE : Int = 100".to_string_view()),
+  )
+  assert_true(
+    acceptance.contains("pub let base_offset : Int = 6 * 7".to_string_view()),
+  )
+  assert_true(acceptance.contains("const HIDDEN : Int = 999".to_string_view()))
+  assert_true(!acceptance.contains("pub const HIDDEN".to_string_view()))
 }

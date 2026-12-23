@@ -92,3 +92,19 @@ pub fn[T] replace_box(b : Crate[T], v : T) -> Unit {
 struct SecretStruct {
   x : Int32
 }
+
+///|
+/// A `pub` compile-time constant: importing packages read it
+/// through `@testpkg.MAX_VALUE` / `using @testpkg { MAX_VALUE }`,
+/// folded to the literal at each use site.
+pub const MAX_VALUE : Int32 = 100
+
+///|
+/// A `pub` top-level `let` (lowercase, like every `let` binder):
+/// treated like a constant in the subset — folded at each use
+/// site, read-only in the importer.
+pub let base_offset : Int32 = 6 * 7
+
+///|
+/// A private constant: not visible across packages.
+const HIDDEN : Int32 = 999

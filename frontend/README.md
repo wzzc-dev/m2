@@ -46,7 +46,7 @@ MoonBit 源码
   - 返回类型可省略；省略时按 `-> Unit` 处理。
   - 不支持方法/类型前缀（`Foo::bar`）、`async`、`nocancel`、属性、`where` 子句、`extern`/`declare` 无函数体声明。`noraise` 接受为无错误声明；错误类型仅支持 `Failure`（裸 `raise` 与 `raise Failure` 等价，`raise E` / `raise E?` 拒绝）——见 4.5 的 `raise`/`try` 降级模型。
 - 泛型函数：`fn [T] id(x : T) -> T { ... }`。类型参数只能出现在签名（参数/返回）与 `Array[T]` 元素位置，未被使用的类型参数（调用点无法推断报错）。单约束 trait 约束 `fn [T : Trait] f(...)` 支持：调用点统一推断出具体类型后检查该类型是否有对应的 trait impl（无 impl 时报 `... does not implement trait ...`）；每个类型参数最多一个约束、约束须为未限定的 trait 名、多个约束须写成 `T : A, U : B`（逗号分隔的两个 binder）。调用点按参数模式统一推断（`unify`），每个不同的类型实参组合单态化为一个具体函数，命名为 `name__T1_T2`（如 `id__Int`、`head__Bool`）；未被调用的泛型函数不生成任何代码。实例化在工作列表上做不动点求解，递归与嵌套泛型调用（实例体内再调泛型函数）均可。
-- 顶层其他声明（`test`、`let`/`const`、`type` 别名/元组 `struct`/`enum`）一律报错。命名 `struct`/`enum`（含泛型 `struct Box[T]`/`enum Wrapper[T]`，见下）、`trait` 与 `impl` 已支持（见下）。`import`/`using` 已支持单层跨包 `pub fn` 与 `pub struct`/`pub enum`/`pub trait`/`impl` 子集（见“跨包 import/using”一节）。
+- 顶层其他声明（`test`、`type` 别名/元组 `struct`/`enum`）一律报错。顶层 `const NAME : T = <literal>` 与 `let name : T = <literal>` 常量（字面量初值折叠，见“跨包 import/using”一节）、命名 `struct`/`enum`（含泛型 `struct Box[T]`/`enum Wrapper[T]`，见下）、`trait` 与 `impl` 已支持（见下）。`import`/`using` 已支持跨包 `pub fn`、`pub struct`/`pub enum`/`pub trait`/`impl`、嵌套导入与 `pub using` 转出、顶层常量子集（见“跨包 import/using”一节）。
 
 ### 表达式
 
@@ -150,17 +150,18 @@ MoonBit 源码
 - 函数返回类型为 `Unit` 且 body 未以 `return` 结束时补 `ret void`；`Int`/`Bool` 补 `ret`。
 - 汇编由 MoonMIR 生成：riscv64 符号不带前缀（如 `fib:`、`.global fib`）；aarch64 符号带前导下划线（`_fib:`、`.global _fib`），C 驱动用 `extern ... __asm__("_name")` 做 ELF 别名。
 
-### 跨包 `import`/`using`（单层：`pub fn` + `pub struct`/`pub enum`/`pub trait` 与 `impl`）
+### 跨包 `import`/`using`（`pub fn` + `pub struct`/`pub enum`/`pub trait` + `impl` + 常量；嵌套导入支持）
 
 前端通过 `compile_ir_with_imports(source, import_sources)` / `*_assembly_with_imports` 编译带 `import`/`using` 的程序；`import_sources` 是模块路径 → 源码文本的映射（包解析模型见下）。`compile_ir` / `riscv64_assembly` / `aarch64_assembly` 是 `import_sources = Map([])` 的特例，行为不变。
 
 - 声明形态：`import { "wzzc-dev/testpkg" }`（别名缺省为路径最后一段 `testpkg`）、`import { "wzzc-dev/testpkg" @tp }`（显式别名，`@` 前缀由 lexer 的 `PACKAGE_NAME` token 提供）、`using @testpkg { add }`、`using @testpkg { add as my_add }`。parser 0.4.10 AST：`Impl::TopImport(kind, packages)`（`ImportPackage { path, alias_ }`，`alias_` 为 `Some("*x")` 表示星导入）与 `Impl::TopUsing(pkg: Label, names: [(AliasTarget, UsingKind)])`；限定调用 `@alias.name(...)` 解析为 `Expr::Apply(Ident(Dot(alias, name)), args)`。
 - 调用形态：限定调用 `@alias.name(...)` 与 `using` 绑定后的裸名调用 `name(...)` / `local(...)`。提取阶段（`collect_import_ctx` 先收集声明，再由 `extract_expr` 重写）把两者统一改写为内部 mangled 名 `<alias>__<name>`（如 `testpkg__add`），与本地函数名空间隔离：本地 `add` 与导入的 `testpkg__add` 可共存，调用按写法区分。
-- 可见性与并入：导入包的非 `pub` 声明不并入主包（函数报 `unknown function '<alias>__<name>'`，类型报 `unknown type '<alias>__<Name>'`）；`pub fn`（含泛型）、`pub struct`/`pub enum`/`pub trait` 才可见。导入包不能再 `import`/`using`（单层）、不能声明 `effect`；星导入、`for "kind"` 导入、`pub using`、重复别名/using 名、using 未导入包、using 未知函数均拒绝。
+- 可见性与并入：导入包的非 `pub` 声明不并入主包（函数报 `unknown function '<alias>__<name>'`，类型报 `unknown type '<alias>__<Name>'`）；`pub fn`（含泛型）、`pub struct`/`pub enum`/`pub trait` 才可见。导入包不能声明 `effect`；星导入、`for "kind"` 导入、重复别名/using 名、using 未导入包、using 未知函数均拒绝。嵌套导入（导入包再 `import`）自底向上解析：中间包可用自己的导入（限定 `@inner.name` 或 `using` 绑定），但嵌套符号**不传递可见**——主包直接引用嵌套包符号报未知名；中间包用 `pub using @inner { f }` 转出才可见，且主包中引用改写为嵌套包的 mangled 名（`inner__f`，提取后 typecheck 阶段 `rewrite_reexport_refs` 修复）。导入/被导入环（`import` cycle）报错。
 - 单态化：导入的泛型函数走同一工作列表单态化，实例名保留别名前缀（`testpkg__id__Int`）；未调用的泛型不生成代码，与本地行为一致。
 - 包解析模型：`moon.work` 的成员由各自 `moon.mod` 的 `name` 标识（`frontend` = `wzzc-dev/frontend`，`MoonMIR` = `Kaida-Amethyst/MoonMIR` 等），`moon tree` 显示本地成员覆盖同名 registry 包。前端本身不做文件系统解析：`import_sources` 由调用方提供（`cmd/main` 用 `examples.mbt` 内联的 `testpkg_source()`，与 `frontend/testpkg/` 成员源码保持同步，由 `import_test.mbt` 锁定）。新增导入包时：建 `frontend/<pkg>/` 成员并在 `moon.work` 注册、把其源码注入 `import_sources`、在 `acceptance_source_with_imports` 里加包装函数与 `c/main.c`/`c/expected.txt` 行。
 - 跨包类型与 impl：导入包以 `name_prefix = Some(alias)` 提取，`pub struct`/`pub enum`/`pub trait` 声明与包内对它们的引用统一改名 `<alias>__<Name>`（`alias__Coord` 等），并入主包的单一声明表后走既有 typecheck/lower 命名空间（布局 id、`mb_drop_<name>`、实例名 `alias__Crate__Int` 均自然派生）；`impl` 仅当其 self 类型与 trait 都被并入时才并入。主包可用 `@alias.T` 类型注解、`@alias.T::{ ... }` 构造、字段访问、字段类型为导入类型、导入 enum 构造 `@alias.Enum::Variant(...)` 与 `match` 模式 `@alias.Enum::Variant(p)`（variant 裸名亦可）、调用导入包 impl 方法与写 `impl` for 导入类型。`using @alias { type T }` / `{ trait Tr }` 把裸名 `T`/`Tr` 映射到 `<alias>__T`/`Tr`（仅作用于类型书写位置）。导入 struct 的 `priv` 字段在提取时丢弃；非 `pub` 类型及其 impl 不可见。导入的泛型 `impl`（self 带类型实参，如 `impl[T] Tr for Box[T]`）与泛型实例的 impl 均不支持。导入函数体内调用同一包的其他 `pub fn` 需以裸名写（导入包内部按本地名解析，提取时同样走 `name_prefix` 改名）。
-- 限制：跨包 `let` 常量、嵌套导入、星导入不支持；导入包的 `pub` 声明若与主包声明的 variant 名相同（如都叫 `Circle`）会撞全局 variant 名空间并报错——导入包须用不冲突的 variant 名。
+- 顶层常量跨包：`pub const NAME : T = <literal>` 与 `pub let name : T = <literal>`（`let` 须小写，`const` 须大写，parser 强制）只接受常量折叠的字面量初值（整数/浮点/布尔/字符串/Byte/Char/Bytes 字面量、整数 `+`/`-`/`*`、`-`/`!` 取反与括号；调用、除法、变量引用拒绝），提取时折叠为字面量 `SubExpr` 并入主包常量表，`@alias.NAME` / `using @alias { NAME }` / 包内裸名在每个使用点重查折叠值，`lower` 无需改动。非 `pub` 常量不并入；`pub let` 是只读常量（子集不建全局变量，赋值/变异拒绝）。
+- 限制：星导入不支持；导入包的 `pub` 声明若与主包声明的 variant 名相同（如都叫 `Circle`）会撞全局 variant 名空间并报错——导入包须用不冲突的 variant 名。导入包体内声明 `pub using` 转出嵌套符号时，转出的嵌套符号若本身再依赖更深层导入，依赖闭包（`merge_dependencies`）只链接 `pub` 声明，私有嵌套声明保持不可达。
 
 ## 已知限制与偏差
 
@@ -202,8 +203,8 @@ bash frontend/verify_cross.sh
 当前基线（本机工具链 `moon 0.1.20261126`）：
 
 - parser 验证：`moon add moonbitlang/parser` 后 `parse_smoke_test` 通过，`parse_string` 返回 1 个 impl、0 个 report；parser 无需适配即可编译、解析子集源码。
-- frontend 包测试：438/438 通过（workspace 全量 784/784；`import`/`using` 子集新增 `import_test.mbt` 17 个用例（限定调用/`using` 别名/显式 `@alias`、命名空间隔离、泛型单态化 `testpkg__id__Int`、双架构汇编符号、非 `pub`/未导入包/星导入/重复别名等拒绝、`type` using 未知类型拒绝）与 `import_types_test.mbt` 11 个用例（跨包 `pub struct` 构造/字段访问、`pub enum` 构造与 `match`、`using { type }`、导入包 impl 方法调用、主包 `impl` for 导入类型、泛型导入 struct 单态化、非 `pub` 类型与 `priv` 字段拒绝、同名本地类型共存、本地 enum 含导入类型 variant）；`testpkg` 成员包 0 个测试）。
-- 端到端：`verify_cross.sh` 用 gcc 交叉汇编/静态链接（连 `runtime/runtime.c`）并用 qemu 运行 riscv64 与 aarch64，两架构输出均与 `c/expected.txt` 的 879 行手工计算一致（原 873 行不回退；新增 6 行覆盖跨包类型与 impl：`imported_point_sum`（`@testpkg.Coord` 构造与字段访问）、`imported_point_size`（导入包 `impl Sizable` 方法）、`imported_shape_circle`/`imported_shape_dot`（`@testpkg.Figure` 构造与 `match`）、`imported_origin_sum`（导入 `pub fn` 收导入 struct）、`imported_box_make`（泛型 `@testpkg.Crate[Int]` 实例化），末尾 `mb_live_count()=0`）。
+- frontend 包测试：808/808 通过（workspace 全量 808/808；`import`/`using` 子集新增 `import_test.mbt` 18 个用例（限定调用/`using` 别名/显式 `@alias`、命名空间隔离、泛型单态化 `testpkg__id__Int`、双架构汇编符号、非 `pub` 函数与非 `pub` 常量/未导入包/星导入/重复别名等拒绝、`type` using 未知类型拒绝）与 `import_types_test.mbt` 11 个用例（跨包 `pub struct` 构造/字段访问、`pub enum` 构造与 `match`、`using { type }`、导入包 impl 方法调用、主包 `impl` for 导入类型、泛型导入 struct 单态化、非 `pub` 类型与 `priv` 字段拒绝、同名本地类型共存、本地 enum 含导入类型 variant）；`import_const_test.mbt` 23 个用例（本地 `const`/`let` 常量折叠与类型拒绝、嵌套导入：中间包可用其导入、直接引用嵌套符号拒绝、`pub using` 转出可见、普通 `using` 不转出、缺失嵌套源与 import 环拒绝）；`testpkg` 成员包 0 个测试）。
+- 端到端：`verify_cross.sh` 用 gcc 交叉汇编/静态链接（连 `runtime/runtime.c`）并用 qemu 运行 riscv64 与 aarch64，两架构输出均与 `c/expected.txt` 的 881 行手工计算一致（原 879 行不回退；新增 2 行覆盖跨包常量：`imported_const_sum`（`@testpkg.MAX_VALUE` + `using @testpkg { MAX_VALUE, base_offset }` 折叠 `100 + 42 + 100 + x`），末尾 `mb_live_count()=0`）。
 - 测试覆盖对照：
 
 | 子集特性 | IR/诊断测试 | 汇编测试 | E2E |
@@ -265,4 +266,4 @@ bash frontend/verify_cross.sh
 2. 已完成：普通块 `label~: { ... }` 的带值 `break label~ v` 与循环 `nobreak`（块结果/循环结果经 merge PHI 合并 break 值与落体/nobreak 值）。
 3. 轻量聚合/对象特性（如元组/Option/小 struct）需要先定内存布局与 ABI，再逐项扩展，不与当前标量+`Array[Int]`/`String` 管线混在一起。
 4. 向上游 MoonMIR 报告并跟踪 aarch64 独立 i32 ICmp 比较问题；修复落地后可评审是否移除前端 i64 符号扩展规避。
-5. import/using 扩展：导入包嵌套导入与 `let` 常量、跨包泛型 `impl`（self 带类型实参）。
+5. import/using 扩展：已完成嵌套导入（`pub using` 转出）与跨包 `pub const`/`pub let` 常量折叠；剩余跨包泛型 `impl`（self 带类型实参）。

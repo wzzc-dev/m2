@@ -14,8 +14,12 @@ pub fn compile_ir(source : String) -> @IR.Module raise FrontendError {
 /// (`<alias>__<name>`), so the caller can invoke them via qualified
 /// `@alias.name(...)` calls or `using`-bound bare names; imported
 /// functions must be declared `pub`, and importing a non-`pub`
-/// function is rejected. Imported packages may not themselves
-/// import (single-level import in the subset).
+/// function is rejected. Imported packages may themselves import
+/// (nested imports are resolved bottom-up); nested symbols are not
+/// transitively visible unless the intermediate package re-exports
+/// them with `pub using`. Imported `pub` top-level constants are
+/// merged the same way and fold to their initializer literal at
+/// each use site.
 pub fn compile_ir_with_imports(
   source : String,
   import_sources : Map[String, String],

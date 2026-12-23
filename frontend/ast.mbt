@@ -781,6 +781,27 @@ priv struct SubImpl {
 }
 
 ///|
+
+///|
+/// One top-level `const NAME : T = expr` / `let name : T = expr`
+/// declaration. Only constant-foldable initializers are accepted
+/// (literals, negated literals, `+`/`-`/`*` on integers, `!` on
+/// booleans); the folded value is stored in `value` as a SubExpr
+/// literal (see `extract_const_decl` / `fold_const_expr`). `is_pub`
+/// gates cross-package visibility: only `pub` constants of an
+/// imported package are merged into the importing package's table
+/// (under the `<alias>__<name>` mangling), mirroring `pub fn` /
+/// `pub struct`. `is_constant` records the `const` spelling versus
+/// the `let` spelling; both fold identically in the subset.
+priv struct SubConstDecl {
+  name : String
+  ty : Ty
+  value : SubExpr
+  is_pub : Bool
+  is_constant : Bool
+}
+
+///|
 priv struct SubProgram {
   funcs : Array[SubFunc]
   effects : Array[SubEffect]
@@ -788,6 +809,7 @@ priv struct SubProgram {
   enums : Array[SubEnum]
   traits : Array[SubTrait]
   impls : Array[SubImpl]
+  consts : Array[SubConstDecl]
 }
 
 ///|
@@ -804,12 +826,19 @@ priv struct SubImport {
 ///|
 /// One `using @pkg { name }` / `using @pkg { name as alias }`
 /// binding: the local name under which the imported symbol is
-/// visible and the original name in the source package. Only
-/// `Value` (function) bindings are supported in the subset.
+/// visible and the original name in the source package. `Value`
+/// bindings name either a function (rewritten at call heads) or a
+/// top-level constant (rewritten at bare value references);
+/// `Type`/`Trait` bindings live in `type_usings`.
 priv struct SubUsing {
   pkg_alias : String
   local_name : String
   target_name : String
+  /// `true` when the `using` is declared `pub using`: the binding
+  /// is re-exported through this package, so an importing package
+  /// can see it under this package's alias (e.g. `@mid.DeepConst`).
+  /// A plain (non-`pub`) using is private to this package.
+  is_pub_using : Bool
 }
 
 ///|
@@ -832,9 +861,28 @@ priv struct ExtractCtx {
   /// package: every type declaration of the imported package is
   /// renamed to `<alias>__<Name>` so it cannot collide with a local
   /// declaration. `None` for the importing package itself (bare
-  /// names). Nested imports are rejected before extraction reaches
-  /// here, so a prefix is only ever set once.
+  /// names). Nested imports are allowed (each import is extracted
+  /// under its own alias prefix), so a prefix is only ever set once
+  /// per package: a nested import's own declarations keep their own
+  /// prefix and never leak into the outer package's namespace.
   name_prefix : String?
+  /// Names of local variables currently in scope at the extraction
+  /// site (function parameters, `let`/`let mut` bindings, loop
+  /// variables, closure parameters, match bindings). A bare
+  /// identifier that matches one of these is a local reference and
+  /// is never rewritten to a `using`-bound constant or a top-level
+  /// constant name; only an unbound bare name resolves against the
+  /// constant table. Maintained by `extract_expr` / `extract_case`
+  /// / `extract_closure` as a stack with push/pop discipline.
+  bound_names : Array[String]
+  /// Top-level constants of this package, keyed by effective
+  /// internal name (`<alias>__NAME` when extracted under a prefix,
+  /// else the bare name). Consulted by `resolve_value_name` so a
+  /// bare constant reference inside the package folds to its
+  /// initializer instead of an unknown variable. Filled by
+  /// `extract_program_with_prefix` before any function is
+  /// extracted; empty for packages without top-level constants.
+  const_table : Map[String, SubConstDecl]
 }
 
 ///|
@@ -2544,19 +2592,104 @@ fn collect_or_branches(
 }
 
 ///|
+
+///|
+/// Names bound by a parser pattern, in source order. Used to
+/// maintain `ExtractCtx.bound_names` while extracting a `let`
+/// pattern or a `match` case body, so a bare constant reference
+/// shadowed by a pattern binder is not rewritten.
+
+///|
+/// Append `more` onto `names` in place.
+fn push_all_names(names : Array[String], more : Array[String]) -> Unit {
+  for name in more {
+    names.push(name)
+  }
+}
+
+///|
+fn pattern_bound_names(pattern : @syntax.Pattern) -> Array[String] {
+  match pattern {
+    Var(binder) => [binder.name]
+    Array(pats~, ..) =>
+      match pats {
+        Closed(items) => {
+          let names : Array[String] = []
+          for item in items.to_array() {
+            match item {
+              Pattern(pat) => push_all_names(names, pattern_bound_names(pat))
+              _ => ()
+            }
+          }
+          names
+        }
+        Open(prefix, suffix, binder) => {
+          let names : Array[String] = []
+          for item in prefix.to_array() {
+            match item {
+              Pattern(pat) => push_all_names(names, pattern_bound_names(pat))
+              _ => ()
+            }
+          }
+          for item in suffix.to_array() {
+            match item {
+              Pattern(pat) => push_all_names(names, pattern_bound_names(pat))
+              _ => ()
+            }
+          }
+          match binder {
+            Binder(b) => names.push(b.name)
+            BinderAs(b) => names.push(b.name)
+            _ => ()
+          }
+          names
+        }
+      }
+    Constr(args~, ..) => {
+      let names : Array[String] = []
+      match args {
+        Some(arg_list) =>
+          for arg in arg_list.to_array() {
+            push_all_names(names, pattern_bound_names(arg.pat))
+          }
+        None => ()
+      }
+      names
+    }
+    Or(pat1~, pat2~, ..) =>
+      pattern_bound_names(pat1) + pattern_bound_names(pat2)
+    Tuple(pats~, ..) => {
+      let names : Array[String] = []
+      for pat in pats.to_array() {
+        push_all_names(names, pattern_bound_names(pat))
+      }
+      names
+    }
+    _ => []
+  }
+}
+
+///|
 fn extract_case(
   case_ : @syntax.Case,
   ctx : ExtractCtx,
 ) -> SubMatchCase raise FrontendError {
+  let pattern = extract_pattern(case_.pattern, ctx)
+  let bound = pattern_bound_names(case_.pattern)
+  for name in bound {
+    ctx.bound_names.push(name)
+  }
   let guard_ = match case_.guard_ {
     Some(guard_expr) => Some(extract_expr(guard_expr, ctx))
     None => None
   }
-  {
-    pattern: extract_pattern(case_.pattern, ctx),
-    guard_,
-    body: extract_expr(case_.body, ctx),
+  let body = extract_expr(case_.body, ctx)
+  let mut i = 0
+  while i < bound.length() {
+    let _ = ctx.bound_names.pop()
+    i = i + 1
   }
+  { pattern, guard_, body, }
 }
 
 ///|
@@ -2629,11 +2762,16 @@ fn extract_expr(
           )
       }
     Ident(id~, loc~) => {
-      let name = extract_long_ident(id.name) catch {
-        FrontendError(message) => raise error_at(id.loc, message)
-      }
       let _ = loc
-      SVar(name)
+      match id.name {
+        Ident(name~) => SVar(resolve_value_name(ctx, name))
+        Dot(pkg~, id~) => SVar(resolve_qualified_name(ctx, pkg, id, loc))
+        _ =>
+          raise error_at(
+            id.loc,
+            "qualified identifiers are not supported in the subset",
+          )
+      }
     }
     Apply(func~, args~, loc~) => {
       let arguments : Array[SubExpr] = []
@@ -2983,15 +3121,28 @@ fn extract_expr(
     }
     Let(pattern~, expr~, body~, loc~) =>
       match pattern {
-        Var(binder) =>
-          SLet(binder.name, extract_expr(expr, ctx), extract_expr(body, ctx))
+        Var(binder) => {
+          let rhs = extract_expr(expr, ctx)
+          ctx.bound_names.push(binder.name)
+          let body_expr = extract_expr(body, ctx)
+          let _ = ctx.bound_names.pop()
+          SLet(binder.name, rhs, body_expr)
+        }
         Any(..) => SLetDiscard(extract_expr(expr, ctx), extract_expr(body, ctx))
-        _ =>
-          SLetPattern(
-            extract_pattern(pattern, ctx),
-            extract_expr(expr, ctx),
-            extract_expr(body, ctx),
-          )
+        _ => {
+          let rhs = extract_expr(expr, ctx)
+          let pat = extract_pattern(pattern, ctx)
+          for bound in pattern_bound_names(pattern) {
+            ctx.bound_names.push(bound)
+          }
+          let body_expr = extract_expr(body, ctx)
+          let mut i = 0
+          while i < pattern_bound_names(pattern).length() {
+            let _ = ctx.bound_names.pop()
+            i = i + 1
+          }
+          SLetPattern(pat, rhs, body_expr)
+        }
       }
     Sequence(exprs~, last_expr~, loc~) => {
       let _ = loc
@@ -3036,22 +3187,15 @@ fn extract_expr(
           )
         _ => ()
       }
-      match ty {
-        Some(ann) =>
-          SLetMut(
-            binder.name,
-            Some(extract_type(ann, [], ctx)),
-            extract_expr(expr, ctx),
-            extract_expr(body, ctx),
-          )
-        None =>
-          SLetMut(
-            binder.name,
-            None,
-            extract_expr(expr, ctx),
-            extract_expr(body, ctx),
-          )
+      let rhs = extract_expr(expr, ctx)
+      let ann = match ty {
+        Some(a) => Some(extract_type(a, [], ctx))
+        None => None
       }
+      ctx.bound_names.push(binder.name)
+      let body_expr = extract_expr(body, ctx)
+      let _ = ctx.bound_names.pop()
+      SLetMut(binder.name, ann, rhs, body_expr)
     }
     Assign(var_~, expr~, augmented_by~, loc~) => {
       let _ = loc
@@ -4504,25 +4648,58 @@ fn extract_expr(
       raise error_at(loc, "interpolated bytes are not supported in the subset")
     Constraint(loc~, ..) =>
       raise error_at(loc, "type constraints are not supported in the subset")
-    Constr(constr~, loc~) => {
-      // Zero-argument enum variant: `Variant` or `TypeName::Variant`
-      // (qualified forms validated against the import context, as in
-      // the `Apply` arm above).
-      let _ = match constr.extra_info {
-        TypeName(type_name) =>
-          resolve_type_name(type_name.name, ctx, type_name.loc)
+    Constr(constr~, loc~) =>
+      // A bare uppercase identifier parses as `Constr` with
+      // `NoExtraInfo`, not `Ident` — that is either a zero-argument
+      // enum variant (`None`) or a top-level constant (`MAX_VALUE`).
+      // Constants are told apart by the extraction-time table built
+      // from this package's own `TopLetDef` declarations: a name in
+      // `const_table` (this package's constants, already prefixed
+      // when extracted under an import alias) or bound by a
+      // `using @pkg { NAME }` is a constant reference, folded by
+      // typecheck through `ctx.consts`. Everything else stays an
+      // enum variant. `@alias.NAME` (`Package`) is a qualified
+      // constant reference; `@alias.Enum::Variant` forms validate
+      // the type against the import context, as in the `Apply` arm.
+      match constr.extra_info {
+        NoExtraInfo => {
+          let name = constr.name.name
+          if is_bound(ctx, name) ||
+            ctx.const_table.contains(name) ||
+            using_binds_value(ctx, name) {
+            // `resolve_value_name` rewrites a `using`-bound name to
+            // the imported package's mangled form. A local constant
+            // keeps the spelling it was declared under: the bare
+            // name when extracted without a prefix, or
+            // `<alias>__NAME` when this package is extracted under
+            // an import alias (the same mangling
+            // `extract_const_decl` applied to the declaration, so
+            // the reference matches the entry in `const_table`).
+            let resolved = resolve_value_name(ctx, name)
+            if resolved == name {
+              match ctx.name_prefix {
+                Some(alias_) => SVar(imported_name(alias_, name))
+                None => SVar(name)
+              }
+            } else {
+              SVar(resolved)
+            }
+          } else {
+            SEnumConstr(name, [])
+          }
+        }
+        Package(pkg) =>
+          SVar(resolve_qualified_name(ctx, pkg, constr.name.name, loc))
+        TypeName(type_name) => {
+          let _ = resolve_type_name(type_name.name, ctx, type_name.loc)
+          SEnumConstr(constr.name.name, [])
+        }
         TypeNameWithConstrPackage(type_name~, pkg~) => {
           let _ = pkg
-          resolve_type_name(type_name.name, ctx, type_name.loc)
+          let _ = resolve_type_name(type_name.name, ctx, type_name.loc)
+          SEnumConstr(constr.name.name, [])
         }
-        Package(_) =>
-          raise error_at(
-            loc, "qualified constructor '@pkg.Variant' is not supported in the subset; write the qualified type, e.g. '@alias.Enum::Variant'",
-          )
-        _ => ""
       }
-      SEnumConstr(constr.name.name, [])
-    }
     Method(type_name~, method_name~, loc~) => {
       // A bare `TypeName::method` reference (no call): the
       // `Bytes::make` / `Bytes::from_array` constructors are only
@@ -4665,21 +4842,26 @@ fn extract_expr(
           loc, "discarded for loop variable '_' is not supported in the subset",
         )
       }
-      // The step is an assignment of the loop variable (parser gives it as
-      // a plain `(binder, expr)` pair), so wrap it in SAssign.
+      let init_expr_ = extract_expr(init_expr, ctx)
+      let cond_expr = match condition {
+        Some(c) => Some(extract_expr(c, ctx))
+        None => None
+      }
+      let step_expr_ = extract_expr(step_expr, ctx)
+      ctx.bound_names.push(init_binder.name)
+      let body_expr = extract_expr(body, ctx)
+      let else_expr = match for_else {
+        Some(e) => Some(extract_expr(e, ctx))
+        None => None
+      }
+      let _ = ctx.bound_names.pop()
       SFor(
         init_binder.name,
-        extract_expr(init_expr, ctx),
-        match condition {
-          Some(c) => Some(extract_expr(c, ctx))
-          None => None
-        },
-        SAssign(init_binder.name, extract_expr(step_expr, ctx), None),
-        extract_expr(body, ctx),
-        match for_else {
-          Some(else_expr) => Some(extract_expr(else_expr, ctx))
-          None => None
-        },
+        init_expr_,
+        cond_expr,
+        SAssign(init_binder.name, step_expr_, None),
+        body_expr,
+        else_expr,
         match label {
           Some(l) => Some(l.name)
           None => None
@@ -4745,15 +4927,21 @@ fn extract_expr(
                 ">=.." | ">.." => true
                 _ => false
               }
+              let lo_expr = extract_expr(lhs, ctx)
+              let hi_expr = extract_expr(rhs, ctx)
+              ctx.bound_names.push(binder.name)
+              let body_expr = extract_expr(body, ctx)
+              let else_expr = match else_block {
+                Some(e) => Some(extract_expr(e, ctx))
+                None => None
+              }
+              let _ = ctx.bound_names.pop()
               SForEach(
                 binder.name,
-                extract_expr(lhs, ctx),
-                extract_expr(rhs, ctx),
-                extract_expr(body, ctx),
-                match else_block {
-                  Some(else_expr) => Some(extract_expr(else_expr, ctx))
-                  None => None
-                },
+                lo_expr,
+                hi_expr,
+                body_expr,
+                else_expr,
                 match label {
                   Some(l) => Some(l.name)
                   None => None
@@ -4769,22 +4957,28 @@ fn extract_expr(
               )
           }
         }
-        _ =>
+        _ => {
           // Non-range `for x in expr`: only `Array[Int]` iteration is
           // supported; typecheck rejects other iterable types.
+          let iter_expr = extract_expr(expr, ctx)
+          ctx.bound_names.push(binder.name)
+          let body_expr = extract_expr(body, ctx)
+          let else_expr = match else_block {
+            Some(e) => Some(extract_expr(e, ctx))
+            None => None
+          }
+          let _ = ctx.bound_names.pop()
           SForEachArray(
             binder.name,
-            extract_expr(expr, ctx),
-            extract_expr(body, ctx),
-            match else_block {
-              Some(else_expr) => Some(extract_expr(else_expr, ctx))
-              None => None
-            },
+            iter_expr,
+            body_expr,
+            else_expr,
             match label {
               Some(l) => Some(l.name)
               None => None
             },
           )
+        }
       }
     }
     Break(arg~, label~, loc~) => {
@@ -4885,7 +5079,16 @@ fn extract_closure(
     Some(ty) => Some(extract_type(ty, [], ctx))
     None => None
   }
-  SClosure(params, ret, extract_expr(func.body, ctx))
+  for (param_name, _) in params {
+    ctx.bound_names.push(param_name)
+  }
+  let body = extract_expr(func.body, ctx)
+  let mut i = 0
+  while i < params.length() {
+    let _ = ctx.bound_names.pop()
+    i = i + 1
+  }
+  SClosure(params, ret, body)
 }
 
 ///|
@@ -4987,7 +5190,18 @@ fn extract_fun(
     None => TyUnit
   }
   let body = match decl_body {
-    DeclBody(expr~) => extract_expr(expr, ctx)
+    DeclBody(expr~) => {
+      for (param_name, _) in params {
+        ctx.bound_names.push(param_name)
+      }
+      let body_expr = extract_expr(expr, ctx)
+      let mut i = 0
+      while i < params.length() {
+        let _ = ctx.bound_names.pop()
+        i = i + 1
+      }
+      body_expr
+    }
     DeclStubs(_) =>
       raise error_at(
         loc, "external/embedded function stubs are not supported in the subset",
@@ -5472,7 +5686,19 @@ fn extract_impl(
     _ => ret
   }
   let body_expr = match body {
-    DeclBody(expr~) => extract_expr(expr, ctx)
+    DeclBody(expr~) => {
+      ctx.bound_names.push("self")
+      for (param_name, _) in rest {
+        ctx.bound_names.push(param_name)
+      }
+      let body_expr = extract_expr(expr, ctx)
+      let mut i = 0
+      while i < 1 + rest.length() {
+        let _ = ctx.bound_names.pop()
+        i = i + 1
+      }
+      body_expr
+    }
     DeclStubs(_) =>
       raise error_at(
         loc, "external/embedded impl method stubs are not supported in the subset",
@@ -5503,6 +5729,14 @@ fn extract_program(
 }
 
 ///|
+/// Whether `name` is a local variable in scope at the extraction
+/// site (see `ExtractCtx.bound_names`). A bound name shadows any
+/// top-level constant of the same spelling.
+fn is_bound(ctx : ExtractCtx, name : String) -> Bool {
+  ctx.bound_names.contains(name)
+}
+
+///|
 /// `extract_program` for an imported package's own source:
 /// `prefix` is the import alias (`Some(alias)`) under which the
 /// package is merged into the importing package. Type
@@ -5522,6 +5756,41 @@ fn extract_program_with_prefix(
     usings: collected.usings,
     type_usings: collected.type_usings,
     name_prefix: prefix,
+    bound_names: [],
+    const_table: Map([]),
+  }
+  // Top-level constants are collected in a first pass (in source
+  // order) so a function may reference a constant declared after it.
+  let const_decls : Array[SubConstDecl] = []
+  for impl_ in impls {
+    match impl_ {
+      TopLetDef(binder~, ty~, expr~, vis~, is_constant~, loc~, is_declare~) =>
+        const_decls.push(
+          extract_const_decl(
+            binder, ty, expr, vis, is_constant, is_declare, loc, ctx,
+          ),
+        )
+      _ => ()
+    }
+  }
+  // The constant table maps each constant's effective internal name
+  // (`<alias>__NAME` when extracted under a prefix, else the bare
+  // name) to its declaration. `extract_expr` consults it to rewrite
+  // bare and `@alias.NAME` references inside this package.
+  for decl in const_decls {
+    ctx.const_table.set(decl.name, decl)
+    // Bare source references use the declared (unprefixed) spelling;
+    // record that key too so `extract_expr` finds the constant when
+    // this package is extracted under an import alias.
+    match ctx.name_prefix {
+      Some(alias_) => {
+        let _ = ctx.const_table.set(
+          decl.name.substring(start=alias_.length() + 2),
+          decl,
+        )
+      }
+      None => ()
+    }
   }
   let funcs : Array[SubFunc] = []
   let structs : Array[SubStruct] = []
@@ -5546,10 +5815,6 @@ fn extract_program_with_prefix(
         )
       TopTest(loc~, ..) =>
         raise error_at(loc, "top-level tests are not supported in the subset")
-      TopLetDef(loc~, ..) =>
-        raise error_at(
-          loc, "top-level let bindings are not supported in the subset",
-        )
       TopTypeDef(decl) =>
         match decl.components {
           Record(..) => structs.push(extract_struct_decl(decl, ctx))
@@ -5593,11 +5858,210 @@ fn extract_program_with_prefix(
       // rewritten during expression extraction).
       TopImport(..) => ()
       TopUsing(..) => ()
+      // Top-level constants were collected in the first pass above.
+      TopLetDef(..) => ()
       _ =>
         raise FrontendError("unsupported top-level declaration in the subset")
     }
   }
-  ({ funcs, effects, structs, enums, traits, impls: impl_decls, }, ctx)
+  (
+    {
+      funcs,
+      effects,
+      structs,
+      enums,
+      traits,
+      impls: impl_decls,
+      consts: const_decls,
+    },
+    ctx,
+  )
+}
+
+///|
+/// Extract a top-level `const NAME : T = expr` / `let name : T = expr`
+/// declaration (`TopLetDef`). Only constant-foldable initializers are
+/// accepted (see `fold_const_expr`): literals, negated literals,
+/// `+`/`-`/`*` on integer literals and `!` on boolean literals. The
+/// initializer is folded to a literal `SubExpr` at extraction time, so
+/// typecheck/lowering never see a computation. When extracting an
+/// imported package (`name_prefix = Some(alias)`), the effective
+/// internal name is `<alias>__NAME` — the same mangling as `pub fn` /
+/// `pub struct` — so `check_program_with_imports` can merge the
+/// constant under a collision-free name and references inside the
+/// package rewrite through `resolve_value_name`.
+/// `declare` bindings (no initializer) and non-`pub`/`priv` handling
+/// follow the function rule: `is_pub` is recorded, visibility
+/// filtering happens at merge time.
+fn extract_const_decl(
+  binder : @syntax.Binder,
+  ty : @syntax.Type?,
+  expr : @syntax.Expr,
+  vis : @syntax.Visibility,
+  is_constant : Bool,
+  is_declare : Bool,
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubConstDecl raise FrontendError {
+  if is_declare {
+    raise error_at(
+      loc, "'declare' top-level bindings are not supported in the subset",
+    )
+  }
+  if binder.name == "" {
+    raise error_at(
+      loc,
+      "top-level binding '\{binder.name}' has no name in the subset",
+    )
+  }
+  let name = match ctx.name_prefix {
+    Some(alias_) => imported_name(alias_, binder.name)
+    None => binder.name
+  }
+  let ty = match ty {
+    Some(ann) => extract_type(ann, [], ctx)
+    None =>
+      raise error_at(
+        loc,
+        "top-level constant '\{binder.name}' needs an explicit type annotation in the subset",
+      )
+  }
+  let value = fold_const_expr(expr, ctx)
+  {
+    name,
+    ty,
+    value,
+    is_pub: match vis {
+      Pub(..) => true
+      _ => false
+    },
+    is_constant,
+  }
+}
+
+///|
+/// Fold a constant initializer to a single literal `SubExpr`. The
+/// accepted grammar is deliberately small: a literal (integer,
+/// Int64, UInt, UInt64, Float, Double, Bool, Byte, Char, String,
+/// Bytes), a unary `-`/`!` on a folded literal, and `+`/`-`/`*` on
+/// two folded integer literals (including `Int64`/`UInt`/`UInt64`).
+/// Anything else — function calls, variable references, division,
+/// float arithmetic — is rejected so the folded value is always a
+/// compile-time constant the typechecker can validate and lowering
+/// can emit as an immediate.
+fn fold_const_expr(
+  expr : @syntax.Expr,
+  ctx : ExtractCtx,
+) -> SubExpr raise FrontendError {
+  match expr {
+    Constant(c~, loc~) =>
+      match c {
+        Int(text) => {
+          let value = parse_int_literal(text) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SIntLit(value)
+        }
+        Int64(text) => {
+          let value = parse_int64_literal(text) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SInt64Lit(value)
+        }
+        UInt(text) => {
+          let value = parse_uint_literal(text) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SUIntLit(value)
+        }
+        UInt64(text) => {
+          let value = parse_uint64_literal(text) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SUInt64Lit(value)
+        }
+        Float(text) => {
+          let value = parse_float_literal(text) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SFloatLit(value)
+        }
+        Double(text) => {
+          let value = parse_double_literal(text) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SDoubleLit(value)
+        }
+        Bool(value) => SBoolLit(value)
+        String(text) => SStringLit(decode_string_literal(text, loc))
+        Byte(text) => {
+          let value = decode_byte_literal(text, loc) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SByteLit(value)
+        }
+        Char(text) => {
+          let value = decode_char_literal(text, loc) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SCharLit(value)
+        }
+        Bytes(text) => {
+          let bytes = decode_bytes_literal(text, loc) catch {
+            FrontendError(message) => raise error_at(loc, message)
+          }
+          SBytesLit(bytes)
+        }
+        _ => raise error_at(loc, "unsupported constant literal in the subset")
+      }
+    Unary(op~, expr~, loc~) => {
+      let op_name = extract_long_ident(op.name) catch {
+        FrontendError(message) => raise error_at(op.loc, message)
+      }
+      let folded = fold_const_expr(expr, ctx)
+      match (op_name, folded) {
+        ("-", SIntLit(value)) => SIntLit(-value)
+        ("-", SInt64Lit(value)) => SInt64Lit(-value)
+        ("-", SUIntLit(value)) => SUIntLit(value)
+        ("-", SUInt64Lit(value)) => SUInt64Lit(value)
+        ("!", SBoolLit(value)) => SBoolLit(!value)
+        _ =>
+          raise error_at(
+            loc, "constant initializer may only negate an integer literal or negate a boolean with '!' in the subset",
+          )
+      }
+    }
+    Infix(op~, lhs~, rhs~, loc~) => {
+      let op_name = extract_long_ident(op.name) catch {
+        FrontendError(message) => raise error_at(op.loc, message)
+      }
+      let left = fold_const_expr(lhs, ctx)
+      let right = fold_const_expr(rhs, ctx)
+      match (op_name, left, right) {
+        ("+", SIntLit(a), SIntLit(b)) => SIntLit(a + b)
+        ("-", SIntLit(a), SIntLit(b)) => SIntLit(a - b)
+        ("*", SIntLit(a), SIntLit(b)) => SIntLit(a * b)
+        ("+", SInt64Lit(a), SInt64Lit(b)) => SInt64Lit(a + b)
+        ("-", SInt64Lit(a), SInt64Lit(b)) => SInt64Lit(a - b)
+        ("*", SInt64Lit(a), SInt64Lit(b)) => SInt64Lit(a * b)
+        ("+", SUIntLit(a), SUIntLit(b)) => SUIntLit(a + b)
+        ("-", SUIntLit(a), SUIntLit(b)) => SUIntLit(a - b)
+        ("*", SUIntLit(a), SUIntLit(b)) => SUIntLit(a * b)
+        ("+", SUInt64Lit(a), SUInt64Lit(b)) => SUInt64Lit(a + b)
+        ("-", SUInt64Lit(a), SUInt64Lit(b)) => SUInt64Lit(a - b)
+        ("*", SUInt64Lit(a), SUInt64Lit(b)) => SUInt64Lit(a * b)
+        _ =>
+          raise error_at(
+            loc, "constant initializer supports only '+', '-' and '*' on integer literals in the subset",
+          )
+      }
+    }
+    Group(expr~, ..) => fold_const_expr(expr, ctx)
+    _ =>
+      raise FrontendError(
+        "top-level constant initializer must be a literal, a negated literal, or an integer '+', '-' or '*' expression in the subset",
+      )
+  }
 }
 
 ///|
@@ -5608,9 +6072,11 @@ fn extract_program_with_prefix(
 /// `import { "path" @alias }` binds `alias` (default: last path
 /// segment) to `path`; `import { "path" @alias* }` and `for "kind"`
 /// imports are rejected. `using @alias { name }` / `{ name as
-/// local }` binds a `Value` function name; `type`/`trait` usings,
-/// `pub using`, and usings of unimported packages are rejected.
-/// Duplicate aliases or local names are rejected.
+/// local }` binds a `Value` function name or a `Const` top-level
+/// constant; `type`/`trait` usings are recorded separately. `pub
+/// using` re-exports the named symbols through this package (see
+/// `check_program_with_imports`); usings of unimported packages are
+/// rejected. Duplicate aliases or local names are rejected.
 fn collect_import_ctx(
   impls : Array[@syntax.Impl],
 ) -> ExtractCtx raise FrontendError {
@@ -5669,11 +6135,19 @@ fn collect_import_ctx(
         }
       }
       TopUsing(pkg~, names~, vis~, loc~) => {
-        match vis {
-          Default => ()
-          _ =>
+        // `pub using` re-exports the named symbols through this
+        // package (core re-export semantics: an importing package of
+        // this package sees the re-exported `pub` symbols under this
+        // package's alias, e.g. `@mid.DeepConst`); `priv using` is
+        // not part of the subset. The visibility is recorded so
+        // `check_program_with_imports` can re-export only `pub`
+        // bindings.
+        let is_pub_using = match vis {
+          Default => false
+          Pub(..) => true
+          Priv(..) =>
             raise error_at(
-              loc, "pub/priv 'using' declarations are not supported in the subset",
+              loc, "'priv using' declarations are not supported in the subset",
             )
         }
         let mut found = false
@@ -5704,7 +6178,12 @@ fn collect_import_ctx(
                   )
                 }
               }
-              usings.push({ pkg_alias: pkg.name, local_name, target_name, })
+              usings.push({
+                pkg_alias: pkg.name,
+                local_name,
+                target_name,
+                is_pub_using,
+              })
             }
             // `using @alias { type T }` / `{ trait Tr }` bring a
             // `pub` type/trait into scope under its bare name. The
@@ -5714,7 +6193,8 @@ fn collect_import_ctx(
             // merged tables, so a `using`-bound type name is a
             // local alias for the mangled declaration. Type usings
             // are recorded separately (see `SubUsing`); they are
-            // not bare-call bindings.
+            // not bare-call bindings. A `pub using { type T }`
+            // re-exports the type the same way.
             Type | Trait => {
               for existing in type_usings {
                 if existing.pkg_alias == pkg.name &&
@@ -5725,7 +6205,12 @@ fn collect_import_ctx(
                   )
                 }
               }
-              type_usings.push({ pkg_alias: pkg.name, local_name, target_name, })
+              type_usings.push({
+                pkg_alias: pkg.name,
+                local_name,
+                target_name,
+                is_pub_using,
+              })
             }
           }
         }
@@ -5733,7 +6218,14 @@ fn collect_import_ctx(
       _ => ()
     }
   }
-  { imports, usings, type_usings, name_prefix: None, }
+  {
+    imports,
+    usings,
+    type_usings,
+    name_prefix: None,
+    bound_names: [],
+    const_table: Map([]),
+  }
 }
 
 ///|
@@ -5776,6 +6268,49 @@ fn resolve_qualified_name(
 /// `using`-bound name rewrites to the mangled imported name;
 /// unbound names are returned unchanged (local function).
 fn resolve_using_name(ctx : ExtractCtx, name : String) -> String {
+  for using_ in ctx.usings {
+    if using_.local_name == name {
+      return imported_name(using_.pkg_alias, using_.target_name)
+    }
+  }
+  name
+}
+
+///|
+/// Whether a `using @pkg { name }` binding (possibly renamed with
+/// `as`) brings `name` into scope. Call heads use `resolve_using_name`
+/// and bare `Ident` values use `resolve_value_name`; a bare
+/// uppercase `Constr` needs this existence test to decide whether it
+/// is a constant reference or an enum variant (see the `Constr` arm
+/// of `extract_expr`).
+fn using_binds_value(ctx : ExtractCtx, name : String) -> Bool {
+  for using_ in ctx.usings {
+    if using_.local_name == name {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Resolve a bare value reference (`Ident`) to its effective
+/// internal name. Three cases, in priority order:
+///
+/// 1. A local variable in scope (`bound_names`) keeps its name: a
+///    parameter or `let` binding shadows any constant.
+/// 2. A `using @pkg { CONST }` binding rewrites to the mangled
+///    imported name `pkg__CONST`.
+/// 3. A top-level constant of this package keeps its effective
+///    internal name (already `<alias>__NAME` when extracted under a
+///    prefix), so typecheck folds it against `const_table`.
+///
+/// A `Dot(alias, name)` qualified reference (`@alias.CONST`) is
+/// resolved by `resolve_qualified_name` at the call site; this
+/// helper handles bare identifiers only.
+fn resolve_value_name(ctx : ExtractCtx, name : String) -> String {
+  if is_bound(ctx, name) {
+    return name
+  }
   for using_ in ctx.usings {
     if using_.local_name == name {
       return imported_name(using_.pkg_alias, using_.target_name)

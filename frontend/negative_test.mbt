@@ -12,11 +12,21 @@ test "errors: unsupported top-level declarations" {
   expect_failure(
     "test \"sample\" { 1 }", "top-level tests are not supported in the subset",
   )
+  // Top-level `const` / `let` constants are now supported when
+  // annotated and foldable (see import_const_test.mbt); unannotated
+  // or non-foldable initializers are still rejected.
   expect_failure(
-    "let x = 1", "top-level let bindings are not supported in the subset",
+    "let x = 1", "top-level constant 'x' needs an explicit type annotation",
   )
   expect_failure(
-    "const X = 1", "top-level let bindings are not supported in the subset",
+    "const X = 1", "top-level constant 'X' needs an explicit type annotation",
+  )
+  expect_failure(
+    "const X : Int = f(1)", "constant initializer must be a literal",
+  )
+  expect_failure("const X : Int = 1 / 2", "constant initializer supports only")
+  expect_failure(
+    "declare let x : Int", "'declare' top-level bindings are not supported",
   )
   // struct, enum, trait and impl declarations are now supported
   // (see structs_test.mbt / enums_test.mbt / traits_test.mbt); the

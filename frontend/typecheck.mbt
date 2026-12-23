@@ -3745,6 +3745,11 @@ fn find_effect_op(effect : SubEffect, op : String) -> SubEffectOp? {
 /// call: struct/enum declarations (by name), trait methods (by
 /// trait), and impls indexed by (self type, method name).
 priv struct CheckCtx {
+  /// Top-level constants of the merged program, keyed by effective
+  /// internal name (bare for local declarations, `<alias>__NAME`
+  /// for imported ones). A bare `SVar` that names a constant folds
+  /// to its initializer literal at the use site (see `check_expr_mut`).
+  consts : Map[String, SubConstDecl]
   /// Concrete struct declarations, keyed by the (possibly
   /// monomorphized) name used by `TyStruct`: base declarations
   /// plus every `Box__Int`-style instance materialized by
@@ -4547,14 +4552,45 @@ fn check_expr_mut_try(
     SVar(name) =>
       match env.get(name) {
         Some(ty) => mk(TEVar(name), ty_to_res(ty))
-        None => {
-          if sigs.contains(name) {
-            raise FrontendError(
-              "function '\{name}' is used as a value; use 'fn name' passed through a closure literal instead",
-            )
+        None =>
+          match ctx.consts.get(name) {
+            Some(decl) => {
+              // Top-level constant: fold to its initializer literal.
+              // The initializer was folded to a literal SubExpr at
+              // extraction time and its declared type was validated
+              // in `check_program`; here we simply re-check the
+              // literal against the declared type.
+              let folded = check_expr_mut_try(
+                decl.value,
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                Some(ty_to_res(resolve_decl_ty(decl.ty, ctx))),
+                in_try,
+              )
+              match folded.ty {
+                ResNever =>
+                  raise FrontendError("constant '\{name}' has type Never")
+                _ => folded
+              }
+            }
+            None => {
+              if sigs.contains(name) {
+                raise FrontendError(
+                  "function '\{name}' is used as a value; use 'fn name' passed through a closure literal instead",
+                )
+              }
+              raise FrontendError("unknown variable '\{name}'")
+            }
           }
-          raise FrontendError("unknown variable '\{name}'")
-        }
       }
     SCall(name, arguments) => {
       // A bare name that is not a top-level function may be a local
@@ -11381,71 +11417,173 @@ fn builtin_failure_decl() -> SubEnum {
 }
 
 ///|
-/// Typecheck `program` together with the imported packages given by
-/// `import_sources` (module path -> source text). Each imported
-/// package's `pub fn`s are merged into the same table under mangled
-/// names (`<alias>__<name>`), so the importing package's qualified
-/// `@alias.name(...)` and `using`-bound calls resolve against them
-/// and monomorphized instances keep the alias prefix. `pub struct`
-/// / `pub enum` declarations are merged the same way: extracted
-/// under the import alias, so their names (and every reference to
-/// them inside the imported package) become `alias__Name`, and
-/// layout ids / drop helpers fall out of the merged declaration
-/// order. `pub trait`s and every `impl` for a merged type are
-/// merged too (the `impl`'s self type and trait name are already
-/// prefixed at extraction), so imported types can carry their own
-/// methods and the importing package can `impl` a local trait for
-/// an imported type. Non-`pub` declarations are skipped, exactly
-/// like non-`pub` functions: references to them resolve to unknown
-/// mangled names and are rejected at the use site. Imported
-/// packages must not themselves import; effects are still rejected.
-fn check_program_with_imports(
-  program : SubProgram,
+/// The visible surface of one imported package after resolving its
+/// own imports recursively: the `pub` declarations merged under the
+/// package's alias, plus the re-exported surface (`pub using`
+/// bindings resolved through the package's imports) that an importing
+/// package may see under this package's alias. Nested imports are
+/// resolved bottom-up: a package's functions/constants may use its
+/// own imports (qualified `@inner.name` or `using`-bound names),
+/// but nothing from a nested import leaks into the importer unless
+/// the intermediate package re-exports it with `pub using`.
+priv struct ImportedSurface {
+  /// Functions merged under `<alias>__<name>` (own `pub` functions
+  /// only; nested imports are never merged directly).
+  funcs : Array[SubFunc]
+  /// `pub` struct/enum/trait declarations, already prefixed.
+  structs : Array[SubStruct]
+  enums : Array[SubEnum]
+  traits : Array[SubTrait]
+  /// `impl`s for merged self types/traits.
+  impls : Array[SubImpl]
+  /// `pub` top-level constants, already prefixed.
+  consts : Array[SubConstDecl]
+  /// Re-exported functions: `(local_name, mangled_name)` for each
+  /// `pub using @inner { f }` / `{ f as local }` of this package,
+  /// where `mangled_name` is the nested package's merged name
+  /// (`inner__f`). The nested declaration itself is merged by the
+  /// top-level caller through `merge_reexports`.
+  reexported_funcs : Array[(String, String)]
+  /// Every `using @inner { ... }` (pub or not) of this package:
+  /// `(local_name, mangled_name)`. Used by `merge_dependencies` to
+  /// resolve references from this package's own function bodies
+  /// that went through a plain `using` (bare names rewritten to
+  /// mangled forms at extraction) — visibility of those names to
+  /// the importer is still gated by `pub using` only.
+  usings : Array[(String, String)]
+  /// Re-exported constants: `(local_name, mangled_name)` for each
+  /// `pub using @inner { CONST }` / `{ CONST as local }`.
+  reexported_consts : Array[(String, String)]
+  /// Re-exported types: `(local_name, mangled_name)` for each
+  /// `pub using @inner { type T }` / `{ trait Tr }`.
+  reexported_types : Array[(String, String)]
+  /// Nested import surfaces, keyed by the nested import's alias.
+  /// Kept so the top-level caller can merge declarations behind
+  /// re-exports; never merged directly otherwise.
+  nested : Map[String, ImportedSurface]
+}
+
+///|
+/// Extract and resolve one imported package (`path`, alias `alias_`)
+/// against `import_sources`, recursively resolving its own imports.
+/// Returns the package's visible surface (see `ImportedSurface`).
+/// The package is extracted under its own alias prefix, so its
+/// declarations and internal references are renamed to
+/// `<alias>__<name>`; nested imports are extracted under their own
+/// prefixes by the recursive call, keeping the namespaces disjoint
+/// (no transitive visibility: a nested import's `pub` declarations
+/// are only visible here, never to the outer importer).
+fn resolve_imported_package(
+  path : String,
+  alias_ : String,
   import_sources : Map[String, String],
-  ctx : ExtractCtx,
-) -> TypedProgram raise FrontendError {
-  if ctx.imports.length() == 0 && import_sources.length() == 0 {
-    return check_program(program)
-  }
-  let merged : Array[SubFunc] = []
-  let merged_structs : Array[SubStruct] = []
-  let merged_enums : Array[SubEnum] = []
-  let merged_traits : Array[SubTrait] = []
-  let merged_impls : Array[SubImpl] = []
-  for imp in ctx.imports {
-    let src = match import_sources.get(imp.path) {
-      Some(s) => s
-      None =>
-        raise FrontendError(
-          "no source provided for imported package '\{imp.path}' (alias '\{imp.alias_}')",
-        )
-    }
-    // Extract under the import alias so type declarations (and
-    // every reference to them inside the imported package) are
-    // renamed to `alias__Name` before merging.
-    let (imported, imported_ctx) = extract_program_with_prefix(
-      src,
-      Some(imp.alias_),
+  stack : Array[String],
+) -> ImportedSurface raise FrontendError {
+  if stack.contains(path) {
+    raise FrontendError(
+      "import cycle detected: package '\{path}' imports itself (via \{stack.join(" -> ")})",
     )
-    if imported_ctx.imports.length() != 0 || imported_ctx.usings.length() != 0 {
+  }
+  let src = match import_sources.get(path) {
+    Some(s) => s
+    None =>
       raise FrontendError(
-        "imported package '\{imp.path}' itself imports other packages; nested imports are not supported in the subset",
+        "no source provided for imported package '\{path}' (alias '\{alias_}')",
       )
-    }
-    if imported.effects.length() != 0 {
-      raise FrontendError(
-        "imported package '\{imp.path}' declares effects; only `pub fn`, `pub struct`/`pub enum`, `pub trait` and `impl` declarations can be imported in the subset",
-      )
-    }
-    for func in imported.funcs {
-      // Non-`pub` functions are not visible across packages: they
-      // are skipped, so a qualified call to one resolves to an
-      // unknown mangled name and is rejected at the call site.
-      if !func.is_pub {
-        continue
+  }
+  let (imported, imported_ctx) = extract_program_with_prefix(src, Some(alias_))
+  if imported.effects.length() != 0 {
+    raise FrontendError(
+      "imported package '\{path}' declares effects; only `pub fn`, `pub struct`/`pub enum`, `pub trait` and `impl` declarations can be imported in the subset",
+    )
+  }
+  // Resolve nested imports first (bottom-up). Their surfaces are
+  // used only to (a) check that `using` bindings name real symbols
+  // and (b) compute this package's re-export surface; their
+  // declarations are never merged into the importer directly.
+  let nested : Map[String, ImportedSurface] = Map([])
+  for nested_imp in imported_ctx.imports {
+    nested.set(
+      nested_imp.alias_,
+      resolve_imported_package(
+        nested_imp.path,
+        nested_imp.alias_,
+        import_sources,
+        stack + [path],
+      ),
+    )
+  }
+  // A using binding must name a symbol of the package it imports:
+  // a function or constant for `Value`/`Const`, a type/trait for
+  // `Type`/`Trait` (the latter checked by mangled name against the
+  // nested surface, mirroring the previous behaviour where an
+  // unknown type-using surfaced at typecheck).
+  for using_ in imported_ctx.usings {
+    let surface = nested.get(using_.pkg_alias).unwrap()
+    let mangled = imported_name(using_.pkg_alias, using_.target_name)
+    let mut found = false
+    for func in surface.funcs {
+      if func.name == mangled {
+        found = true
       }
-      let mangled : SubFunc = {
-        name: imported_name(imp.alias_, func.name),
+    }
+    for decl in surface.consts {
+      if decl.name == mangled {
+        found = true
+      }
+    }
+    for (local_name, _) in surface.reexported_funcs {
+      if local_name == using_.target_name {
+        found = true
+      }
+    }
+    for (local_name, _) in surface.reexported_consts {
+      if local_name == using_.target_name {
+        found = true
+      }
+    }
+    if !found {
+      raise FrontendError(
+        "using '\{using_.local_name}' names unknown function or constant '\{using_.target_name}' in package '\{using_.pkg_alias}'",
+      )
+    }
+  }
+  for using_ in imported_ctx.type_usings {
+    let surface = nested.get(using_.pkg_alias).unwrap()
+    let mangled = imported_name(using_.pkg_alias, using_.target_name)
+    let mut found = false
+    for decl in surface.structs {
+      if decl.name == mangled {
+        found = true
+      }
+    }
+    for decl in surface.enums {
+      if decl.name == mangled {
+        found = true
+      }
+    }
+    for decl in surface.traits {
+      if decl.name == mangled {
+        found = true
+      }
+    }
+    for (local_name, _) in surface.reexported_types {
+      if local_name == using_.target_name {
+        found = true
+      }
+    }
+    if !found {
+      raise FrontendError(
+        "using '\{using_.local_name}' names unknown type '\{using_.target_name}' in package '\{using_.pkg_alias}'",
+      )
+    }
+  }
+  // The package's own `pub` declarations, prefixed at extraction.
+  let funcs : Array[SubFunc] = []
+  for func in imported.funcs {
+    if func.is_pub {
+      funcs.push({
+        name: imported_name(alias_, func.name),
         type_params: func.type_params,
         constraints: func.constraints,
         params: func.params,
@@ -11453,36 +11591,298 @@ fn check_program_with_imports(
         err_ty: func.err_ty,
         body: func.body,
         is_pub: func.is_pub,
-      }
-      merged.push(mangled)
+      })
     }
-    // Only `pub` struct/enum/trait declarations are visible across
-    // packages; the others are skipped, so references to them
-    // resolve to unknown mangled names and are rejected at the use
-    // site. `priv` fields were already dropped at extraction.
-    for decl in imported.structs {
-      if decl.is_pub {
-        merged_structs.push(decl)
+  }
+  let structs : Array[SubStruct] = []
+  for decl in imported.structs {
+    if decl.is_pub {
+      structs.push(decl)
+    }
+  }
+  let enums : Array[SubEnum] = []
+  for decl in imported.enums {
+    if decl.is_pub {
+      enums.push(decl)
+    }
+  }
+  let traits : Array[SubTrait] = []
+  for decl in imported.traits {
+    if decl.is_pub {
+      traits.push(decl)
+    }
+  }
+  let consts : Array[SubConstDecl] = []
+  for decl in imported.consts {
+    if decl.is_pub {
+      consts.push(decl)
+    }
+  }
+  // `impl`s: merged only when self type and trait are both merged
+  // declarations of this package.
+  let impls : Array[SubImpl] = []
+  for decl in imported.impls {
+    let self_name = impl_self_name(decl)
+    let mut self_merged = false
+    for candidate in structs {
+      if candidate.name == self_name {
+        self_merged = true
       }
     }
-    for decl in imported.enums {
-      if decl.is_pub {
-        merged_enums.push(decl)
+    for candidate in enums {
+      if candidate.name == self_name {
+        self_merged = true
       }
     }
-    for decl in imported.traits {
-      if decl.is_pub {
-        merged_traits.push(decl)
+    let mut trait_merged = false
+    for candidate in traits {
+      if candidate.name == decl.trait_name {
+        trait_merged = true
       }
     }
-    // `impl`s are package-private by nature (visibility is carried
-    // by their self type / trait, not by the `impl` itself): merge
-    // an `impl` only when its self type and trait are both merged
-    // declarations. An `impl` for a non-`pub` type or a non-`pub`
-    // trait stays invisible, and a method call on it is rejected
-    // as "no impl of method".
-    for decl in imported.impls {
-      let self_name = impl_self_name(decl)
+    if self_merged && trait_merged {
+      impls.push(decl)
+    }
+  }
+  // Re-export surface: only `pub using` bindings are re-exported.
+  // A re-exported function/constant keeps its nested mangled name
+  // (the declaration itself is merged by the top-level caller
+  // through `merge_reexports`); here we record the binding so the
+  // importer can resolve `@this_alias.local` to the nested name.
+  let reexported_funcs : Array[(String, String)] = []
+  let reexported_consts : Array[(String, String)] = []
+  let reexported_types : Array[(String, String)] = []
+  // Every value `using` binding of this package, for
+  // `merge_dependencies`: bodies extracted with a plain
+  // `using @inner { f }` reference the mangled `inner__f`, and
+  // those dependencies must be linked even though the binding is
+  // not re-exported.
+  let all_usings : Array[(String, String)] = []
+  for using_ in imported_ctx.usings {
+    all_usings.push(
+      (using_.local_name, imported_name(using_.pkg_alias, using_.target_name)),
+    )
+  }
+  for using_ in imported_ctx.usings {
+    if !using_.is_pub_using {
+      continue
+    }
+    let mangled = imported_name(using_.pkg_alias, using_.target_name)
+    // A `Value` binding may name a function or a constant; record
+    // it in the matching re-export list so `merge_reexports` can
+    // find the declaration. The lookup checks both lists anyway.
+    let mut is_constant = false
+    let surface = nested.get(using_.pkg_alias).unwrap()
+    for decl in surface.consts {
+      if decl.name == mangled {
+        is_constant = true
+      }
+    }
+    for (_, target) in surface.reexported_consts {
+      if target == mangled {
+        is_constant = true
+      }
+    }
+    if is_constant {
+      reexported_consts.push((using_.local_name, mangled))
+    } else {
+      reexported_funcs.push((using_.local_name, mangled))
+    }
+  }
+  for using_ in imported_ctx.type_usings {
+    if !using_.is_pub_using {
+      continue
+    }
+    reexported_types.push(
+      (using_.local_name, imported_name(using_.pkg_alias, using_.target_name)),
+    )
+  }
+  {
+    funcs,
+    structs,
+    enums,
+    traits,
+    impls,
+    consts,
+    reexported_funcs,
+    reexported_consts,
+    reexported_types,
+    nested,
+    usings: all_usings,
+  }
+}
+
+///|
+/// Merge every declaration reachable through `pub using` re-exports
+/// of a direct import into the merged tables, exactly once, under
+/// its original mangled name (e.g. `inner__f`). A re-exported name
+/// resolves (at extraction) to the nested package's mangled name, so
+/// the nested declaration must be present for the call/reference to
+/// resolve. Re-exports of re-exports are followed recursively: if
+/// the nested package itself re-exports a symbol, its target is
+/// merged too. Own declarations of the nested packages are merged
+/// only when they are the re-exported target; other nested `pub`
+/// declarations stay invisible (no transitive visibility).
+fn merge_reexports(
+  surface : ImportedSurface,
+  merged : Array[SubFunc],
+  merged_structs : Array[SubStruct],
+  merged_enums : Array[SubEnum],
+  merged_traits : Array[SubTrait],
+  merged_impls : Array[SubImpl],
+  merged_consts : Array[SubConstDecl],
+  seen_funcs : Map[String, Bool],
+  seen_consts : Map[String, Bool],
+  seen_types : Map[String, Bool],
+  seen_impls : Map[String, Bool],
+) -> Unit raise FrontendError {
+  fn self_name_of(decl : SubImpl) -> String {
+    match decl.self_ty {
+      TyNamed(name) => name
+      TyStruct(name) | TyEnum(name) => name
+      _ => ""
+    }
+  }
+  fn merge_func(func : SubFunc) -> Unit {
+    if !seen_funcs.contains(func.name) {
+      seen_funcs.set(func.name, true)
+      merged.push(func)
+    }
+  }
+  fn merge_const(decl : SubConstDecl) -> Unit {
+    if !seen_consts.contains(decl.name) {
+      seen_consts.set(decl.name, true)
+      merged_consts.push(decl)
+    }
+  }
+  fn merge_struct(decl : SubStruct) -> Unit {
+    if !seen_types.contains(decl.name) {
+      seen_types.set(decl.name, true)
+      merged_structs.push(decl)
+    }
+  }
+  fn merge_enum(decl : SubEnum) -> Unit {
+    if !seen_types.contains(decl.name) {
+      seen_types.set(decl.name, true)
+      merged_enums.push(decl)
+    }
+  }
+  fn merge_trait(decl : SubTrait) -> Unit {
+    if !seen_types.contains(decl.name) {
+      seen_types.set(decl.name, true)
+      merged_traits.push(decl)
+    }
+  }
+  fn merge_impl(decl : SubImpl) -> Unit {
+    let key = impl_key(self_name_of(decl), decl.method)
+    if !seen_impls.contains(key) {
+      seen_impls.set(key, true)
+      merged_impls.push(decl)
+    }
+  }
+  // Resolve one re-exported name against a nested surface: an own
+  // declaration whose mangled name equals `mangled` wins; otherwise
+  // a further `pub using` re-export of that surface whose *local*
+  // name equals `mangled` is followed to its target. Returns
+  // `false` when the name is not in the surface (should not happen:
+  // `resolve_imported_package` already validated the binding).
+  fn resolve_in_surface(
+    surface : ImportedSurface,
+    mangled : String,
+  ) -> Bool raise FrontendError {
+    for func in surface.funcs {
+      if func.name == mangled {
+        merge_func(func)
+        return true
+      }
+    }
+    for decl in surface.consts {
+      if decl.name == mangled {
+        merge_const(decl)
+        return true
+      }
+    }
+    for decl in surface.structs {
+      if decl.name == mangled {
+        merge_struct(decl)
+        return true
+      }
+    }
+    for decl in surface.enums {
+      if decl.name == mangled {
+        merge_enum(decl)
+        return true
+      }
+    }
+    for decl in surface.traits {
+      if decl.name == mangled {
+        merge_trait(decl)
+        return true
+      }
+    }
+    for (local_name, target) in surface.reexported_funcs {
+      if local_name == mangled {
+        return resolve_in_surface(surface, target)
+      }
+    }
+    for (local_name, target) in surface.reexported_consts {
+      if local_name == mangled {
+        return resolve_in_surface(surface, target)
+      }
+    }
+    for (local_name, target) in surface.reexported_types {
+      if local_name == mangled {
+        return resolve_in_surface(surface, target)
+      }
+    }
+    false
+  }
+  for (_, mangled) in surface.reexported_funcs {
+    let mut resolved = false
+    for nested_surface in surface.nested.values() {
+      if resolve_in_surface(nested_surface, mangled) {
+        resolved = true
+      }
+    }
+    if !resolved {
+      raise FrontendError(
+        "internal error: re-exported function '\{mangled}' not found in nested imports",
+      )
+    }
+  }
+  for (_, mangled) in surface.reexported_consts {
+    let mut resolved = false
+    for nested_surface in surface.nested.values() {
+      if resolve_in_surface(nested_surface, mangled) {
+        resolved = true
+      }
+    }
+    if !resolved {
+      raise FrontendError(
+        "internal error: re-exported constant '\{mangled}' not found in nested imports",
+      )
+    }
+  }
+  for (_, mangled) in surface.reexported_types {
+    let mut resolved = false
+    for nested_surface in surface.nested.values() {
+      if resolve_in_surface(nested_surface, mangled) {
+        resolved = true
+      }
+    }
+    if !resolved {
+      raise FrontendError(
+        "internal error: re-exported type '\{mangled}' not found in nested imports",
+      )
+    }
+  }
+  // Impls of re-exported types: an `impl` whose self type is a
+  // re-exported type becomes visible through the re-export (the
+  // impl's visibility follows its self type / trait). Merge impls
+  // of nested surfaces whose self type and trait were both merged.
+  fn merge_nested_impls(surface : ImportedSurface) -> Unit {
+    for decl in surface.impls {
+      let self_name = self_name_of(decl)
       let mut self_merged = false
       for candidate in merged_structs {
         if candidate.name == self_name {
@@ -11501,38 +11901,1919 @@ fn check_program_with_imports(
         }
       }
       if self_merged && trait_merged {
-        merged_impls.push(decl)
+        merge_impl(decl)
+      }
+    }
+    for nested_surface in surface.nested.values() {
+      merge_nested_impls(nested_surface)
+    }
+  }
+  merge_nested_impls(surface)
+}
+
+///|
+/// Collect every free name referenced by `expr`: `SVar` and `SCall`
+/// heads that are not shadowed by a `let`/`let mut` binding, loop
+/// variable, pattern binder or closure parameter. Used by
+/// `merge_dependencies` to find the nested declarations a merged
+/// function body depends on (a mangled `alias__name` reference is a
+/// dependency on that declaration; a bare name is either a local
+/// variable or a declaration of the same package, which is already
+/// merged or rejected at typecheck).
+fn collect_name_refs(
+  expr : SubExpr,
+  bound : Array[String],
+  out : Array[String],
+) -> Unit {
+  fn is_bound(name : String, bound : Array[String]) -> Bool {
+    for candidate in bound {
+      if candidate == name {
+        return true
+      }
+    }
+    false
+  }
+  fn record(name : String) -> Unit {
+    if !is_bound(name, bound) && !out.contains(name) {
+      out.push(name)
+    }
+  }
+  fn with_bound(name : String, body : SubExpr) -> Unit {
+    let extended = bound.copy()
+    extended.push(name)
+    collect_name_refs(body, extended, out)
+  }
+  fn with_bounds(names : Array[String], body : SubExpr) -> Unit {
+    let extended = bound.copy()
+    for name in names {
+      extended.push(name)
+    }
+    collect_name_refs(body, extended, out)
+  }
+  match expr {
+    SVar(name) => record(name)
+    SCall(name, arguments) => {
+      record(name)
+      for arg in arguments {
+        collect_name_refs(arg, bound, out)
+      }
+    }
+    SCallExpr(callee, arguments) => {
+      collect_name_refs(callee, bound, out)
+      for arg in arguments {
+        collect_name_refs(arg, bound, out)
+      }
+    }
+    SBin(_, lhs, rhs) => {
+      collect_name_refs(lhs, bound, out)
+      collect_name_refs(rhs, bound, out)
+    }
+    SUn(_, operand) => collect_name_refs(operand, bound, out)
+    SLet(name, rhs, body) => {
+      collect_name_refs(rhs, bound, out)
+      with_bound(name, body)
+    }
+    SLetMut(name, _, rhs, body) => {
+      collect_name_refs(rhs, bound, out)
+      with_bound(name, body)
+    }
+    SLetDiscard(rhs, body) => {
+      collect_name_refs(rhs, bound, out)
+      collect_name_refs(body, bound, out)
+    }
+    SIf(cond, then_expr, else_opt) => {
+      collect_name_refs(cond, bound, out)
+      collect_name_refs(then_expr, bound, out)
+      match else_opt {
+        Some(else_expr) => collect_name_refs(else_expr, bound, out)
+        None => ()
+      }
+    }
+    SMatch(scrutinee, cases) => {
+      collect_name_refs(scrutinee, bound, out)
+      for case_ in cases {
+        let extended = bound.copy()
+        collect_pattern_bindings(case_.pattern, extended)
+        match case_.guard_ {
+          Some(guard_expr) => collect_name_refs(guard_expr, extended, out)
+          None => ()
+        }
+        collect_name_refs(case_.body, extended, out)
+      }
+    }
+    SLetPattern(pattern, rhs, body) => {
+      collect_name_refs(rhs, bound, out)
+      let extended = bound.copy()
+      collect_pattern_bindings(pattern, extended)
+      collect_name_refs(body, extended, out)
+    }
+    STupleLit(elements) =>
+      for element in elements {
+        collect_name_refs(element, bound, out)
+      }
+    STupleField(receiver, _) => collect_name_refs(receiver, bound, out)
+    SStructLit(_, fields) =>
+      for (_, field_expr) in fields {
+        collect_name_refs(field_expr, bound, out)
+      }
+    SField(receiver, _) => collect_name_refs(receiver, bound, out)
+    SFieldSet(receiver, _, value, _) => {
+      collect_name_refs(receiver, bound, out)
+      collect_name_refs(value, bound, out)
+    }
+    SEnumConstr(_, arguments) =>
+      for arg in arguments {
+        collect_name_refs(arg, bound, out)
+      }
+    SMethodCall(receiver, _, arguments) => {
+      collect_name_refs(receiver, bound, out)
+      for arg in arguments {
+        collect_name_refs(arg, bound, out)
+      }
+    }
+    SRaise(_, _, args) =>
+      for arg in args {
+        collect_name_refs(arg, bound, out)
+      }
+    SHandle(body, _, clauses) => {
+      collect_name_refs(body, bound, out)
+      for clause in clauses {
+        collect_name_refs(clause.body, bound, out)
+      }
+    }
+    SUserRaise(value) => collect_name_refs(value, bound, out)
+    STry(body, cases) => {
+      collect_name_refs(body, bound, out)
+      for case_ in cases {
+        match case_.guard_ {
+          Some(g) => collect_name_refs(g, bound, out)
+          None => ()
+        }
+        collect_name_refs(case_.body, bound, out)
+      }
+    }
+    SResume(value_opt) =>
+      match value_opt {
+        Some(value) => collect_name_refs(value, bound, out)
+        None => ()
+      }
+    SReturn(value_opt) =>
+      match value_opt {
+        Some(value) => collect_name_refs(value, bound, out)
+        None => ()
+      }
+    SSeq(exprs, last_expr) => {
+      for front in exprs {
+        collect_name_refs(front, bound, out)
+      }
+      collect_name_refs(last_expr, bound, out)
+    }
+    SWhile(cond, body, else_opt, _) => {
+      collect_name_refs(cond, bound, out)
+      collect_name_refs(body, bound, out)
+      match else_opt {
+        Some(else_expr) => collect_name_refs(else_expr, bound, out)
+        None => ()
+      }
+    }
+    SFor(name, init, cond_opt, step, body, else_opt, _) => {
+      collect_name_refs(init, bound, out)
+      let extended = bound.copy()
+      extended.push(name)
+      match cond_opt {
+        Some(cond) => collect_name_refs(cond, extended, out)
+        None => ()
+      }
+      collect_name_refs(step, extended, out)
+      collect_name_refs(body, extended, out)
+      match else_opt {
+        Some(else_expr) => collect_name_refs(else_expr, extended, out)
+        None => ()
+      }
+    }
+    SForEach(name, lo, hi, body, else_opt, _, _, _) => {
+      collect_name_refs(lo, bound, out)
+      collect_name_refs(hi, bound, out)
+      with_bound(name, body)
+      match else_opt {
+        Some(else_expr) => collect_name_refs(else_expr, bound, out)
+        None => ()
+      }
+    }
+    SForEachArray(name, iterable, body, else_opt, _) => {
+      collect_name_refs(iterable, bound, out)
+      with_bound(name, body)
+      match else_opt {
+        Some(else_expr) => collect_name_refs(else_expr, bound, out)
+        None => ()
+      }
+    }
+    SAssign(name, rhs, _) => {
+      record(name)
+      collect_name_refs(rhs, bound, out)
+    }
+    SLabelledBlock(_, body) => collect_name_refs(body, bound, out)
+    SStringLit(_)
+    | SBytesLit(_)
+    | SIntLit(_)
+    | SInt64Lit(_)
+    | SUIntLit(_)
+    | SUInt64Lit(_)
+    | SFloatLit(_)
+    | SDoubleLit(_)
+    | SByteLit(_)
+    | SCharLit(_)
+    | SBoolLit(_)
+    | SUnitLit => ()
+    SArrayLit(elements) =>
+      for element in elements {
+        collect_name_refs(element, bound, out)
+      }
+    SIndexGet(array, index) => {
+      collect_name_refs(array, bound, out)
+      collect_name_refs(index, bound, out)
+    }
+    SIndexSet(array, index, value, _) => {
+      collect_name_refs(array, bound, out)
+      collect_name_refs(index, bound, out)
+      collect_name_refs(value, bound, out)
+    }
+    SLength(target) => collect_name_refs(target, bound, out)
+    SPush(target, value) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(value, bound, out)
+    }
+    SAppend(target, other) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(other, bound, out)
+    }
+    SMap(target, fun) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
+    SHashMapFilter(target, fun) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
+    SIter(target) => collect_name_refs(target, bound, out)
+    SRange(lo, hi, _, _) => {
+      collect_name_refs(lo, bound, out)
+      collect_name_refs(hi, bound, out)
+    }
+    SIterMap(target, fun) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
+    SIterFilter(target, fun) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
+    SIterTake(target, count) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(count, bound, out)
+    }
+    SIterDrop(target, count) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(count, bound, out)
+    }
+    SIterZip(target, other) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(other, bound, out)
+    }
+    SIterConcat(target, other) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(other, bound, out)
+    }
+    SIterFindFirst(target, fun) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
+    SIterAny(target, fun) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
+    SIterAll(target, fun) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
+    SIterFold(target, init, fun) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(init, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
+    SIterTakeWhile(target, fun) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
+    SIterDropWhile(target, fun) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
+    SIterFilterMap(target, fun) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
+    SIterFlatMap(target, fun) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
+    SIterCollect(target) => collect_name_refs(target, bound, out)
+    SIterCount(target) => collect_name_refs(target, bound, out)
+    SToString(target) => collect_name_refs(target, bound, out)
+    SByteConv(target) => collect_name_refs(target, bound, out)
+    SLNot(target) => collect_name_refs(target, bound, out)
+    SCharFromInt(target) => collect_name_refs(target, bound, out)
+    SCharToInt(target) => collect_name_refs(target, bound, out)
+    SCharToUInt(target) => collect_name_refs(target, bound, out)
+    SBytesMake(len, init) => {
+      collect_name_refs(len, bound, out)
+      collect_name_refs(init, bound, out)
+    }
+    SBytesFromArray(target) => collect_name_refs(target, bound, out)
+    SBytesMakei(len, fun) => {
+      collect_name_refs(len, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
+    SBytesGetView(target, start_opt, end_opt) => {
+      collect_name_refs(target, bound, out)
+      match start_opt {
+        Some(start) => collect_name_refs(start, bound, out)
+        None => ()
+      }
+      match end_opt {
+        Some(end) => collect_name_refs(end, bound, out)
+        None => ()
+      }
+    }
+    SBytesSubbytes(target, start, end_opt) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(start, bound, out)
+      match end_opt {
+        Some(end) => collect_name_refs(end, bound, out)
+        None => ()
+      }
+    }
+    SFixedArrayMake(len, init) => {
+      collect_name_refs(len, bound, out)
+      collect_name_refs(init, bound, out)
+    }
+    SFixedArrayMakei(len, fun) => {
+      collect_name_refs(len, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
+    SFixedArrayFromArray(target) => collect_name_refs(target, bound, out)
+    SArrayFromFixedArray(target) => collect_name_refs(target, bound, out)
+    SIsEmpty(target) => collect_name_refs(target, bound, out)
+    SStringToBytes(target) => collect_name_refs(target, bound, out)
+    SHashMapNew(seed) => collect_name_refs(seed, bound, out)
+    SHashSetNew(seed) => collect_name_refs(seed, bound, out)
+    SHashMapSet(name, key, value) => {
+      record(name)
+      collect_name_refs(key, bound, out)
+      collect_name_refs(value, bound, out)
+    }
+    SHashMapGet(target, key) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(key, bound, out)
+    }
+    SContainerRemove(name, arg) => {
+      record(name)
+      collect_name_refs(arg, bound, out)
+    }
+    SHashMapContains(target, key) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(key, bound, out)
+    }
+    SHashSetInsert(name, value) => {
+      record(name)
+      collect_name_refs(value, bound, out)
+    }
+    SHashSetContains(target, value) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(value, bound, out)
+    }
+    SHashSetAlgebra(_, target, other) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(other, bound, out)
+    }
+    SHashSetPredicate(_, target, other) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(other, bound, out)
+    }
+    SHashMapMerge(target, other) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(other, bound, out)
+    }
+    SContainerRetain(name, fun) => {
+      record(name)
+      collect_name_refs(fun, bound, out)
+    }
+    SHashMapUpdate(name, key, fun) => {
+      record(name)
+      collect_name_refs(key, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
+    SHashMapGetOrInit(name, key, fun) => {
+      record(name)
+      collect_name_refs(key, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
+    SHashMapUpdateOrDefault(name, key, default, fun) => {
+      record(name)
+      collect_name_refs(key, bound, out)
+      collect_name_refs(default, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
+    SClear(name) => record(name)
+    SHashMapGetOrDefault(target, key, default) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(key, bound, out)
+      collect_name_refs(default, bound, out)
+    }
+    SHashMapRemoveAndGet(name, key) => {
+      record(name)
+      collect_name_refs(key, bound, out)
+    }
+    SContainerIter(name) => record(name)
+    SHashMapKeys(target) => collect_name_refs(target, bound, out)
+    SHashMapValues(target) => collect_name_refs(target, bound, out)
+    SHashMapToArray(target) => collect_name_refs(target, bound, out)
+    SHashMapFromIter(target) => collect_name_refs(target, bound, out)
+    SHashMapEach(name, fun) => {
+      record(name)
+      collect_name_refs(fun, bound, out)
+    }
+    SContains(target, other) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(other, bound, out)
+    }
+    SSlice(target, start, end_opt) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(start, bound, out)
+      match end_opt {
+        Some(end) => collect_name_refs(end, bound, out)
+        None => ()
+      }
+    }
+    SRev(target) => collect_name_refs(target, bound, out)
+    SRevInPlace(name) => record(name)
+    SSort(name) => record(name)
+    SCopy(target) => collect_name_refs(target, bound, out)
+    SContainsAll(target, other) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(other, bound, out)
+    }
+    SConcat(target, other) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(other, bound, out)
+    }
+    SArrayView(target, start_opt, end_opt) => {
+      collect_name_refs(target, bound, out)
+      match start_opt {
+        Some(start) => collect_name_refs(start, bound, out)
+        None => ()
+      }
+      match end_opt {
+        Some(end) => collect_name_refs(end, bound, out)
+        None => ()
+      }
+    }
+    SMutArrayView(target, start_opt, end_opt) => {
+      collect_name_refs(target, bound, out)
+      match start_opt {
+        Some(start) => collect_name_refs(start, bound, out)
+        None => ()
+      }
+      match end_opt {
+        Some(end) => collect_name_refs(end, bound, out)
+        None => ()
+      }
+    }
+    SExactView(target, start_opt, end_opt) => {
+      collect_name_refs(target, bound, out)
+      match start_opt {
+        Some(start) => collect_name_refs(start, bound, out)
+        None => ()
+      }
+      match end_opt {
+        Some(end) => collect_name_refs(end, bound, out)
+        None => ()
+      }
+    }
+    SSubstring(target, start, end_opt) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(start, bound, out)
+      match end_opt {
+        Some(end) => collect_name_refs(end, bound, out)
+        None => ()
+      }
+    }
+    SStringFind(target, other) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(other, bound, out)
+    }
+    SGet(target, index) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(index, bound, out)
+    }
+    SSet(target, index, value) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(index, bound, out)
+      collect_name_refs(value, bound, out)
+    }
+    SClosure(params, _, body) => {
+      let names : Array[String] = []
+      for (param_name, _) in params {
+        names.push(param_name)
+      }
+      with_bounds(names, body)
+    }
+    SForEachArray(name, iterable, body, else_opt, _) => {
+      collect_name_refs(iterable, bound, out)
+      with_bound(name, body)
+      match else_opt {
+        Some(else_expr) => collect_name_refs(else_expr, bound, out)
+        None => ()
+      }
+    }
+    SStringSplit(target, sep) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(sep, bound, out)
+    }
+    SStringTrim(target, chars_opt) => {
+      collect_name_refs(target, bound, out)
+      match chars_opt {
+        Some(chars) => collect_name_refs(chars, bound, out)
+        None => ()
+      }
+    }
+    SStringCase(target, _) => collect_name_refs(target, bound, out)
+    SPrint(target, _) => collect_name_refs(target, bound, out)
+    SParseInt(target) => collect_name_refs(target, bound, out)
+    SParseInt64(target) => collect_name_refs(target, bound, out)
+    SParseUInt(target) => collect_name_refs(target, bound, out)
+    SParseUInt64(target) => collect_name_refs(target, bound, out)
+    SParseDouble(target) => collect_name_refs(target, bound, out)
+    SBreak(value_opt, _) =>
+      match value_opt {
+        Some(value) => collect_name_refs(value, bound, out)
+        None => ()
+      }
+    SContinue(_) => ()
+    _ => ()
+  }
+}
+
+///|
+/// Collect the head names of every named type in `ty`
+/// (`TyNamed` / `TyNamedArgs` / `TyStruct` / `TyEnum`), plus the
+/// nested type arguments. Used by `merge_dependencies` to pull in
+/// types mentioned by a merged declaration's signature.
+fn collect_ty_names(ty : Ty, out : Array[String]) -> Unit {
+  match ty {
+    TyNamed(name) | TyStruct(name) | TyEnum(name) =>
+      if !out.contains(name) {
+        out.push(name)
+      }
+    TyNamedArgs(name, args) => {
+      if !out.contains(name) {
+        out.push(name)
+      }
+      for arg in args {
+        collect_ty_names(arg, out)
+      }
+    }
+    TyArray(inner)
+    | TyFixedArray(inner)
+    | TyArrayView(inner)
+    | TyMutArrayView(inner)
+    | TySet(inner)
+    | TyIter(inner) => collect_ty_names(inner, out)
+    TyMap(key, value) => {
+      collect_ty_names(key, out)
+      collect_ty_names(value, out)
+    }
+    TyFn(params, ret) => {
+      for param in params {
+        collect_ty_names(param, out)
+      }
+      collect_ty_names(ret, out)
+    }
+    TyTuple(elements) =>
+      for element in elements {
+        collect_ty_names(element, out)
+      }
+    _ => ()
+  }
+}
+
+///|
+fn merge_dependencies(
+  surface : ImportedSurface,
+  merged : Array[SubFunc],
+  merged_structs : Array[SubStruct],
+  merged_enums : Array[SubEnum],
+  merged_traits : Array[SubTrait],
+  merged_impls : Array[SubImpl],
+  merged_consts : Array[SubConstDecl],
+  seen_funcs : Map[String, Bool],
+  seen_consts : Map[String, Bool],
+  seen_types : Map[String, Bool],
+  seen_impls : Map[String, Bool],
+) -> Unit {
+  fn merge_func(func : SubFunc) -> Bool {
+    if seen_funcs.contains(func.name) {
+      false
+    } else {
+      seen_funcs.set(func.name, true)
+      merged.push(func)
+      true
+    }
+  }
+  fn merge_const(decl : SubConstDecl) -> Bool {
+    if seen_consts.contains(decl.name) {
+      false
+    } else {
+      seen_consts.set(decl.name, true)
+      merged_consts.push(decl)
+      true
+    }
+  }
+  fn merge_struct(decl : SubStruct) -> Bool {
+    if seen_types.contains(decl.name) {
+      false
+    } else {
+      seen_types.set(decl.name, true)
+      merged_structs.push(decl)
+      true
+    }
+  }
+  fn merge_enum(decl : SubEnum) -> Bool {
+    if seen_types.contains(decl.name) {
+      false
+    } else {
+      seen_types.set(decl.name, true)
+      merged_enums.push(decl)
+      true
+    }
+  }
+  fn merge_trait(decl : SubTrait) -> Bool {
+    if seen_types.contains(decl.name) {
+      false
+    } else {
+      seen_types.set(decl.name, true)
+      merged_traits.push(decl)
+      true
+    }
+  }
+  fn self_name_of(decl : SubImpl) -> String {
+    match decl.self_ty {
+      TyNamed(name) => name
+      TyStruct(name) | TyEnum(name) => name
+      _ => ""
+    }
+  }
+  fn merge_impl(decl : SubImpl) -> Bool {
+    let key = impl_key(self_name_of(decl), decl.method)
+    if seen_impls.contains(key) {
+      false
+    } else {
+      seen_impls.set(key, true)
+      merged_impls.push(decl)
+      true
+    }
+  }
+  // Impls of types pulled in by a dependency scan: an `impl` whose
+  // self type and trait are both merged becomes part of the merged
+  // program (mirrors the surface-level impl filter in
+  // `resolve_imported_package`).
+  fn merge_surface_impls(surface : ImportedSurface) -> Unit {
+    for decl in surface.impls {
+      let self_name = self_name_of(decl)
+      let mut self_merged = false
+      for candidate in merged_structs {
+        if candidate.name == self_name {
+          self_merged = true
+        }
+      }
+      for candidate in merged_enums {
+        if candidate.name == self_name {
+          self_merged = true
+        }
+      }
+      let mut trait_merged = false
+      for candidate in merged_traits {
+        if candidate.name == decl.trait_name {
+          trait_merged = true
+        }
+      }
+      if self_merged && trait_merged {
+        let _ = merge_impl(decl)
+      }
+    }
+    for nested_surface in surface.nested.values() {
+      merge_surface_impls(nested_surface)
+    }
+  }
+  // whose mangled name appears in a merged declaration's signature,
+  // field, variant or method type, recursively. Bodies' value
+  // references are handled by the value scan below; this covers
+  // the type-only references a body cannot express (e.g. a nested
+  // struct field type named in a signature).
+  fn find_type(
+    surface : ImportedSurface,
+    name : String,
+    type_queue : Array[Ty],
+  ) -> Bool {
+    for decl in surface.structs {
+      if decl.name == name {
+        if merge_struct(decl) {
+          for field in decl.fields {
+            type_queue.push(field.ty)
+          }
+        }
+        return true
+      }
+    }
+    for decl in surface.enums {
+      if decl.name == name {
+        if merge_enum(decl) {
+          for variant in decl.variants {
+            for arg_ty in variant.args {
+              type_queue.push(arg_ty)
+            }
+          }
+        }
+        return true
+      }
+    }
+    for decl in surface.traits {
+      if decl.name == name {
+        if merge_trait(decl) {
+          for method in decl.methods {
+            for (_, param_ty) in method.params {
+              type_queue.push(param_ty)
+            }
+            type_queue.push(method.ret)
+          }
+        }
+        return true
+      }
+    }
+    for nested_surface in surface.nested.values() {
+      if find_type(nested_surface, name, type_queue) {
+        return true
+      }
+    }
+    false
+  }
+  // Worklist of declarations merged so far whose dependencies have
+  // not been scanned yet. Each entry is a tag describing where its
+  // references come from. Seeded with everything the surface itself
+  // contributed (its own `pub` declarations, already merged by the
+  // caller), plus re-exported declarations merged by
+  // `merge_reexports`.
+  let queue : Array[SubExpr] = []
+  for func in surface.funcs {
+    queue.push(func.body)
+  }
+  for decl in surface.impls {
+    queue.push(decl.body)
+  }
+  // Scan the current merged tables: declarations merged by earlier
+  // direct imports or by `merge_reexports` may also depend on this
+  // surface's nested declarations. Only declarations whose name
+  // contains `__` (imported, mangled) can reference a nested
+  // declaration; the local package's own functions are extracted
+  // without a prefix and reference only their own package.
+  for func in merged {
+    if func.name.contains("__") {
+      queue.push(func.body)
+    }
+  }
+  for decl in merged_impls {
+    queue.push(decl.body)
+  }
+  // Look `name` up in `surface` and, recursively, in every nested
+  // surface. Returns true when a declaration was newly merged
+  // (its body, if any, is queued for the same scan). A declaration
+  // already merged (seen_*) still counts as found, so the caller
+  // does not need to distinguish "already there" from "not here".
+  fn find_decl(surface : ImportedSurface, name : String) -> Bool {
+    for func in surface.funcs {
+      if func.name == name {
+        if merge_func(func) {
+          queue.push(func.body)
+        }
+        return true
+      }
+    }
+    for decl in surface.consts {
+      if decl.name == name {
+        let _ = merge_const(decl)
+        return true
+      }
+    }
+    for decl in surface.structs {
+      if decl.name == name {
+        let _ = merge_struct(decl)
+        return true
+      }
+    }
+    for decl in surface.enums {
+      if decl.name == name {
+        let _ = merge_enum(decl)
+        return true
+      }
+    }
+    for decl in surface.traits {
+      if decl.name == name {
+        let _ = merge_trait(decl)
+        return true
+      }
+    }
+    // A `pub using` re-export of this surface resolves to a nested
+    // declaration under its original mangled name; follow it so a
+    // body referencing the re-exported name links the declaration.
+    // (The nested lookup below finds and merges it; a plain
+    // `using` binding of this surface has no re-export entry, but
+    // the mangled name is already the nested declaration's name,
+    // so the nested lookup finds it directly.)
+    for (_, target) in surface.reexported_funcs {
+      if target == name {
+        for nested_surface in surface.nested.values() {
+          if find_decl(nested_surface, name) {
+            return true
+          }
+        }
+        return false
+      }
+    }
+    for (_, target) in surface.reexported_consts {
+      if target == name {
+        for nested_surface in surface.nested.values() {
+          if find_decl(nested_surface, name) {
+            return true
+          }
+        }
+        return false
+      }
+    }
+    for (_, target) in surface.reexported_types {
+      if target == name {
+        for nested_surface in surface.nested.values() {
+          if find_decl(nested_surface, name) {
+            return true
+          }
+        }
+        return false
+      }
+    }
+    for nested_surface in surface.nested.values() {
+      if find_decl(nested_surface, name) {
+        return true
+      }
+    }
+    false
+  }
+  let mut index = 0
+  while index < queue.length() {
+    let expr = queue[index]
+    index = index + 1
+    let refs : Array[String] = []
+    collect_name_refs(expr, [], refs)
+    for name in refs {
+      // Not a declaration of this surface subtree (a local variable,
+      // a same-package function, or a builtin): leave it to
+      // typecheck.
+      let _ = find_decl(surface, name)
+    }
+  }
+  // Types referenced by merged declarations' signatures: pull in
+  // struct/enum/trait declarations of the surface subtree whose
+  // mangled name appears in a signature or field/variant type.
+  // (Bodies already reference values; types in bodies surface via
+  // `SStructLit` type names, which are resolved at typecheck, so a
+  // signature scan plus a struct/enum field scan covers the cases
+  // the value scan misses.)
+  let type_queue : Array[Ty] = []
+  for func in merged {
+    if func.name.contains("__") {
+      for (_, param_ty) in func.params {
+        type_queue.push(param_ty)
+      }
+      type_queue.push(func.ret)
+      for (_, trait_name) in func.constraints {
+        type_queue.push(TyNamed(trait_name))
       }
     }
   }
-  // A using binding must name a function that exists in the
-  // imported package (checked by name, before mangling).
+  for decl in merged_impls {
+    type_queue.push(decl.self_ty)
+    type_queue.push(TyNamed(decl.trait_name))
+    for (_, param_ty) in decl.params {
+      type_queue.push(param_ty)
+    }
+    type_queue.push(decl.ret)
+  }
+  let mut type_index = 0
+  while type_index < type_queue.length() {
+    let ty = type_queue[type_index]
+    type_index = type_index + 1
+    let names : Array[String] = []
+    collect_ty_names(ty, names)
+    for name in names {
+      let _ = find_type(surface, name, type_queue)
+    }
+  }
+  // `impl`s whose self type and trait were pulled in by the scans
+  // above (e.g. a nested type used in a merged signature) join the
+  // merged program too.
+  merge_surface_impls(surface)
+}
+
+///|
+/// Typecheck `program` together with the imported packages given by
+/// `import_sources` (module path -> source text). Each imported
+/// package's `pub fn`s are merged into the same table under mangled
+/// names (`<alias>__<name>`), so the importing package's qualified
+/// `@alias.name(...)` and `using`-bound calls resolve against them
+/// and monomorphized instances keep the alias prefix. `pub struct`
+/// / `pub enum` declarations are merged the same way: extracted
+/// under the import alias, so their names (and every reference to
+/// them inside the imported package) become `alias__Name`, and
+/// layout ids / drop helpers fall out of the merged declaration
+/// order. `pub trait`s and every `impl` for a merged type are
+/// merged too (the `impl`'s self type and trait name are already
+/// prefixed at extraction), so imported types can carry their own
+/// methods and the importing package can `impl` a local trait for
+/// an imported type. `pub` top-level constants are merged the same
+/// way and fold to their initializer literal at each use site.
+/// Non-`pub` declarations are skipped, exactly like non-`pub`
+/// functions: references to them resolve to unknown mangled names
+/// and are rejected at the use site. Nested imports are resolved
+/// bottom-up (`resolve_imported_package`): an imported package may
+/// itself import, and its functions/constants may use those
+/// imports, but nested symbols are NOT transitively visible to the
+/// importer — only symbols re-exported with `pub using` are. Effects
+/// are still rejected.
+
+///|
+/// Rewrite re-export alias names (`<alias>__<local>`) to the nested
+/// mangled declaration names they re-export, in every body of a
+/// function of the *importing* package. Extraction rewrote a
+/// `using @alias { name }` binding (and a qualified `@alias.name`)
+/// to `<alias>__name` before any surface existed; when `name` is a
+/// `pub using` re-export, the declaration is merged under the
+/// nested package's mangled name (e.g. `inner__inner_add`), not
+/// under `<alias>__name`, so the name must be fixed up here, once
+/// the surfaces are known. Only names not shadowed by a local binder
+/// are rewritten (a parameter or `let` named like a mangled name is
+/// impossible, but the binder tracking mirrors `collect_name_refs`
+/// for safety). Type names are handled separately: they are
+/// rewritten by `rewrite_ty_reexports` on the same table.
+fn rewrite_reexport_refs(
+  expr : SubExpr,
+  bound : Array[String],
+  table : Map[String, String],
+) -> SubExpr {
+  fn rewrite_name(name : String) -> String {
+    if bound.contains(name) {
+      name
+    } else {
+      table.get(name).unwrap_or(name)
+    }
+  }
+  fn rewrite_each(exprs : Array[SubExpr]) -> Array[SubExpr] {
+    let out : Array[SubExpr] = []
+    for element in exprs {
+      out.push(rewrite_reexport_refs(element, bound, table))
+    }
+    out
+  }
+  fn with_bound(name : String, body : SubExpr) -> SubExpr {
+    let extended = bound.copy()
+    extended.push(name)
+    rewrite_reexport_refs(body, extended, table)
+  }
+  fn with_bounds(names : Array[String], body : SubExpr) -> SubExpr {
+    let extended = bound.copy()
+    for name in names {
+      extended.push(name)
+    }
+    rewrite_reexport_refs(body, extended, table)
+  }
+  match expr {
+    SVar(name) => SVar(rewrite_name(name))
+    SCall(name, arguments) => SCall(rewrite_name(name), rewrite_each(arguments))
+    SCallExpr(callee, arguments) =>
+      SCallExpr(
+        rewrite_reexport_refs(callee, bound, table),
+        rewrite_each(arguments),
+      )
+    SBin(op, lhs, rhs) =>
+      SBin(
+        op,
+        rewrite_reexport_refs(lhs, bound, table),
+        rewrite_reexport_refs(rhs, bound, table),
+      )
+    SUn(op, operand) => SUn(op, rewrite_reexport_refs(operand, bound, table))
+    SLet(name, rhs, body) =>
+      SLet(
+        name,
+        rewrite_reexport_refs(rhs, bound, table),
+        with_bound(name, body),
+      )
+    SLetMut(name, ty, rhs, body) =>
+      SLetMut(
+        name,
+        ty,
+        rewrite_reexport_refs(rhs, bound, table),
+        with_bound(name, body),
+      )
+    SLetDiscard(rhs, body) =>
+      SLetDiscard(
+        rewrite_reexport_refs(rhs, bound, table),
+        rewrite_reexport_refs(body, bound, table),
+      )
+    SLetPattern(pattern, rhs, body) => {
+      let extended = bound.copy()
+      collect_pattern_bindings(pattern, extended)
+      SLetPattern(
+        pattern,
+        rewrite_reexport_refs(rhs, bound, table),
+        rewrite_reexport_refs(body, extended, table),
+      )
+    }
+    SIf(cond, then_expr, else_opt) =>
+      SIf(
+        rewrite_reexport_refs(cond, bound, table),
+        rewrite_reexport_refs(then_expr, bound, table),
+        match else_opt {
+          Some(else_expr) =>
+            Some(rewrite_reexport_refs(else_expr, bound, table))
+          None => None
+        },
+      )
+    SMatch(scrutinee, cases) => {
+      let new_cases : Array[SubMatchCase] = []
+      for case_ in cases {
+        let extended = bound.copy()
+        collect_pattern_bindings(case_.pattern, extended)
+        new_cases.push({
+          pattern: case_.pattern,
+          guard_: match case_.guard_ {
+            Some(g) => Some(rewrite_reexport_refs(g, extended, table))
+            None => None
+          },
+          body: rewrite_reexport_refs(case_.body, extended, table),
+        })
+      }
+      SMatch(rewrite_reexport_refs(scrutinee, bound, table), new_cases)
+    }
+    SReturn(value_opt) =>
+      SReturn(
+        match value_opt {
+          Some(value) => Some(rewrite_reexport_refs(value, bound, table))
+          None => None
+        },
+      )
+    SSeq(exprs, last_expr) =>
+      SSeq(rewrite_each(exprs), rewrite_reexport_refs(last_expr, bound, table))
+    SWhile(cond, body, else_opt, label) =>
+      SWhile(
+        rewrite_reexport_refs(cond, bound, table),
+        rewrite_reexport_refs(body, bound, table),
+        match else_opt {
+          Some(else_expr) =>
+            Some(rewrite_reexport_refs(else_expr, bound, table))
+          None => None
+        },
+        label,
+      )
+    SFor(name, init, cond_opt, step, body, else_opt, label) => {
+      let extended = bound.copy()
+      extended.push(name)
+      SFor(
+        name,
+        rewrite_reexport_refs(init, bound, table),
+        match cond_opt {
+          Some(cond) => Some(rewrite_reexport_refs(cond, extended, table))
+          None => None
+        },
+        rewrite_reexport_refs(step, extended, table),
+        rewrite_reexport_refs(body, extended, table),
+        match else_opt {
+          Some(else_expr) =>
+            Some(rewrite_reexport_refs(else_expr, extended, table))
+          None => None
+        },
+        label,
+      )
+    }
+    SForEach(name, lo, hi, body, else_opt, label, inclusive, reverse) => {
+      let extended = bound.copy()
+      extended.push(name)
+      SForEach(
+        name,
+        rewrite_reexport_refs(lo, bound, table),
+        rewrite_reexport_refs(hi, bound, table),
+        rewrite_reexport_refs(body, extended, table),
+        match else_opt {
+          Some(else_expr) =>
+            Some(rewrite_reexport_refs(else_expr, bound, table))
+          None => None
+        },
+        label,
+        inclusive,
+        reverse,
+      )
+    }
+    SForEachArray(name, iterable, body, else_opt, label) => {
+      let extended = bound.copy()
+      extended.push(name)
+      SForEachArray(
+        name,
+        rewrite_reexport_refs(iterable, bound, table),
+        rewrite_reexport_refs(body, extended, table),
+        match else_opt {
+          Some(else_expr) =>
+            Some(rewrite_reexport_refs(else_expr, bound, table))
+          None => None
+        },
+        label,
+      )
+    }
+    SAssign(name, rhs, aug) =>
+      SAssign(rewrite_name(name), rewrite_reexport_refs(rhs, bound, table), aug)
+    SLabelledBlock(label, body) =>
+      SLabelledBlock(label, rewrite_reexport_refs(body, bound, table))
+    SBreak(value_opt, label) =>
+      SBreak(
+        match value_opt {
+          Some(value) => Some(rewrite_reexport_refs(value, bound, table))
+          None => None
+        },
+        label,
+      )
+    SContinue(label) => SContinue(label)
+    SClosure(params, ret, body) => {
+      let names : Array[String] = []
+      for (param_name, _) in params {
+        names.push(param_name)
+      }
+      SClosure(params, ret, with_bounds(names, body))
+    }
+    SArrayLit(elements) => SArrayLit(rewrite_each(elements))
+    SIndexGet(array, index) =>
+      SIndexGet(
+        rewrite_reexport_refs(array, bound, table),
+        rewrite_reexport_refs(index, bound, table),
+      )
+    SIndexSet(array, index, value, aug) =>
+      SIndexSet(
+        rewrite_reexport_refs(array, bound, table),
+        rewrite_reexport_refs(index, bound, table),
+        rewrite_reexport_refs(value, bound, table),
+        aug,
+      )
+    SLength(target) => SLength(rewrite_reexport_refs(target, bound, table))
+    SPush(target, value) =>
+      SPush(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(value, bound, table),
+      )
+    SAppend(target, other) =>
+      SAppend(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(other, bound, table),
+      )
+    SMap(target, fun) =>
+      SMap(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SGet(target, index) =>
+      SGet(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(index, bound, table),
+      )
+    SByteConv(target) => SByteConv(rewrite_reexport_refs(target, bound, table))
+    SLNot(target) => SLNot(rewrite_reexport_refs(target, bound, table))
+    SCharFromInt(target) =>
+      SCharFromInt(rewrite_reexport_refs(target, bound, table))
+    SCharToInt(target) =>
+      SCharToInt(rewrite_reexport_refs(target, bound, table))
+    SCharToUInt(target) =>
+      SCharToUInt(rewrite_reexport_refs(target, bound, table))
+    SBytesMake(len, init) =>
+      SBytesMake(
+        rewrite_reexport_refs(len, bound, table),
+        rewrite_reexport_refs(init, bound, table),
+      )
+    SBytesFromArray(target) =>
+      SBytesFromArray(rewrite_reexport_refs(target, bound, table))
+    SBytesMakei(len, fun) =>
+      SBytesMakei(
+        rewrite_reexport_refs(len, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SBytesGetView(target, start_opt, end_opt) =>
+      SBytesGetView(
+        rewrite_reexport_refs(target, bound, table),
+        match start_opt {
+          Some(s) => Some(rewrite_reexport_refs(s, bound, table))
+          None => None
+        },
+        match end_opt {
+          Some(e) => Some(rewrite_reexport_refs(e, bound, table))
+          None => None
+        },
+      )
+    SBytesSubbytes(target, start, end_opt) =>
+      SBytesSubbytes(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(start, bound, table),
+        match end_opt {
+          Some(e) => Some(rewrite_reexport_refs(e, bound, table))
+          None => None
+        },
+      )
+    SFixedArrayMake(len, init) =>
+      SFixedArrayMake(
+        rewrite_reexport_refs(len, bound, table),
+        rewrite_reexport_refs(init, bound, table),
+      )
+    SFixedArrayMakei(len, fun) =>
+      SFixedArrayMakei(
+        rewrite_reexport_refs(len, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SFixedArrayFromArray(target) =>
+      SFixedArrayFromArray(rewrite_reexport_refs(target, bound, table))
+    SArrayFromFixedArray(target) =>
+      SArrayFromFixedArray(rewrite_reexport_refs(target, bound, table))
+    SIsEmpty(target) => SIsEmpty(rewrite_reexport_refs(target, bound, table))
+    SStringToBytes(target) =>
+      SStringToBytes(rewrite_reexport_refs(target, bound, table))
+    SHashMapNew(seed) => SHashMapNew(rewrite_reexport_refs(seed, bound, table))
+    SHashSetNew(seed) => SHashSetNew(rewrite_reexport_refs(seed, bound, table))
+    SHashMapSet(name, key, value) =>
+      SHashMapSet(
+        rewrite_name(name),
+        rewrite_reexport_refs(key, bound, table),
+        rewrite_reexport_refs(value, bound, table),
+      )
+    SHashMapGet(target, key) =>
+      SHashMapGet(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(key, bound, table),
+      )
+    SContainerRemove(name, arg) =>
+      SContainerRemove(
+        rewrite_name(name),
+        rewrite_reexport_refs(arg, bound, table),
+      )
+    SHashMapContains(target, key) =>
+      SHashMapContains(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(key, bound, table),
+      )
+    SHashSetInsert(name, value) =>
+      SHashSetInsert(
+        rewrite_name(name),
+        rewrite_reexport_refs(value, bound, table),
+      )
+    SHashSetContains(target, value) =>
+      SHashSetContains(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(value, bound, table),
+      )
+    SHashSetAlgebra(op, target, other) =>
+      SHashSetAlgebra(
+        op,
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(other, bound, table),
+      )
+    SHashSetPredicate(op, target, other) =>
+      SHashSetPredicate(
+        op,
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(other, bound, table),
+      )
+    SHashMapMerge(target, other) =>
+      SHashMapMerge(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(other, bound, table),
+      )
+    SContainerRetain(name, fun) =>
+      SContainerRetain(
+        rewrite_name(name),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SHashMapUpdate(name, key, fun) =>
+      SHashMapUpdate(
+        rewrite_name(name),
+        rewrite_reexport_refs(key, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SHashMapGetOrInit(name, key, fun) =>
+      SHashMapGetOrInit(
+        rewrite_name(name),
+        rewrite_reexport_refs(key, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SHashMapUpdateOrDefault(name, key, default, fun) =>
+      SHashMapUpdateOrDefault(
+        rewrite_name(name),
+        rewrite_reexport_refs(key, bound, table),
+        rewrite_reexport_refs(default, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SClear(name) => SClear(rewrite_name(name))
+    SHashMapGetOrDefault(target, key, default) =>
+      SHashMapGetOrDefault(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(key, bound, table),
+        rewrite_reexport_refs(default, bound, table),
+      )
+    SHashMapRemoveAndGet(name, key) =>
+      SHashMapRemoveAndGet(
+        rewrite_name(name),
+        rewrite_reexport_refs(key, bound, table),
+      )
+    SContainerIter(name) => SContainerIter(rewrite_name(name))
+    SHashMapKeys(target) =>
+      SHashMapKeys(rewrite_reexport_refs(target, bound, table))
+    SHashMapValues(target) =>
+      SHashMapValues(rewrite_reexport_refs(target, bound, table))
+    SHashMapToArray(target) =>
+      SHashMapToArray(rewrite_reexport_refs(target, bound, table))
+    SHashMapFromIter(target) =>
+      SHashMapFromIter(rewrite_reexport_refs(target, bound, table))
+    SHashMapEach(name, fun) =>
+      SHashMapEach(rewrite_name(name), rewrite_reexport_refs(fun, bound, table))
+    SHashMapFilter(target, fun) =>
+      SHashMapFilter(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SContains(target, other) =>
+      SContains(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(other, bound, table),
+      )
+    SSlice(target, start, end_opt) =>
+      SSlice(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(start, bound, table),
+        match end_opt {
+          Some(e) => Some(rewrite_reexport_refs(e, bound, table))
+          None => None
+        },
+      )
+    SRev(target) => SRev(rewrite_reexport_refs(target, bound, table))
+    SRevInPlace(name) => SRevInPlace(rewrite_name(name))
+    SSort(name) => SSort(rewrite_name(name))
+    SCopy(target) => SCopy(rewrite_reexport_refs(target, bound, table))
+    SContainsAll(target, other) =>
+      SContainsAll(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(other, bound, table),
+      )
+    SConcat(target, other) =>
+      SConcat(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(other, bound, table),
+      )
+    SArrayView(target, start_opt, end_opt) =>
+      SArrayView(
+        rewrite_reexport_refs(target, bound, table),
+        match start_opt {
+          Some(s) => Some(rewrite_reexport_refs(s, bound, table))
+          None => None
+        },
+        match end_opt {
+          Some(e) => Some(rewrite_reexport_refs(e, bound, table))
+          None => None
+        },
+      )
+    SMutArrayView(target, start_opt, end_opt) =>
+      SMutArrayView(
+        rewrite_reexport_refs(target, bound, table),
+        match start_opt {
+          Some(s) => Some(rewrite_reexport_refs(s, bound, table))
+          None => None
+        },
+        match end_opt {
+          Some(e) => Some(rewrite_reexport_refs(e, bound, table))
+          None => None
+        },
+      )
+    SExactView(target, start_opt, end_opt) =>
+      SExactView(
+        rewrite_reexport_refs(target, bound, table),
+        match start_opt {
+          Some(s) => Some(rewrite_reexport_refs(s, bound, table))
+          None => None
+        },
+        match end_opt {
+          Some(e) => Some(rewrite_reexport_refs(e, bound, table))
+          None => None
+        },
+      )
+    SSubstring(target, start, end_opt) =>
+      SSubstring(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(start, bound, table),
+        match end_opt {
+          Some(e) => Some(rewrite_reexport_refs(e, bound, table))
+          None => None
+        },
+      )
+    SStringFind(target, other) =>
+      SStringFind(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(other, bound, table),
+      )
+    SGet(target, index) =>
+      SGet(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(index, bound, table),
+      )
+    SSet(target, index, value) =>
+      SSet(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(index, bound, table),
+        rewrite_reexport_refs(value, bound, table),
+      )
+    SIter(target) => SIter(rewrite_reexport_refs(target, bound, table))
+    SRange(lo, hi, reverse, inclusive) =>
+      SRange(
+        rewrite_reexport_refs(lo, bound, table),
+        rewrite_reexport_refs(hi, bound, table),
+        reverse,
+        inclusive,
+      )
+    SIterMap(target, fun) =>
+      SIterMap(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SIterFilter(target, fun) =>
+      SIterFilter(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SIterTake(target, count) =>
+      SIterTake(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(count, bound, table),
+      )
+    SIterDrop(target, count) =>
+      SIterDrop(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(count, bound, table),
+      )
+    SIterZip(target, other) =>
+      SIterZip(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(other, bound, table),
+      )
+    SIterConcat(target, other) =>
+      SIterConcat(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(other, bound, table),
+      )
+    SIterFindFirst(target, fun) =>
+      SIterFindFirst(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SIterAny(target, fun) =>
+      SIterAny(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SIterAll(target, fun) =>
+      SIterAll(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SIterFold(target, init, fun) =>
+      SIterFold(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(init, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SIterTakeWhile(target, fun) =>
+      SIterTakeWhile(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SIterDropWhile(target, fun) =>
+      SIterDropWhile(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SIterFilterMap(target, fun) =>
+      SIterFilterMap(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SIterFlatMap(target, fun) =>
+      SIterFlatMap(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SIterCollect(target) =>
+      SIterCollect(rewrite_reexport_refs(target, bound, table))
+    SIterCount(target) =>
+      SIterCount(rewrite_reexport_refs(target, bound, table))
+    SMethodCall(receiver, method, arguments) =>
+      SMethodCall(
+        rewrite_reexport_refs(receiver, bound, table),
+        method,
+        rewrite_each(arguments),
+      )
+    SStructLit(name, fields) => {
+      let new_fields : Array[(String, SubExpr)] = []
+      for (field_name, field_expr) in fields {
+        new_fields.push(
+          (field_name, rewrite_reexport_refs(field_expr, bound, table)),
+        )
+      }
+      SStructLit(name, new_fields)
+    }
+    SField(receiver, field) =>
+      SField(rewrite_reexport_refs(receiver, bound, table), field)
+    SFieldSet(receiver, field, value, aug) =>
+      SFieldSet(
+        rewrite_reexport_refs(receiver, bound, table),
+        field,
+        rewrite_reexport_refs(value, bound, table),
+        aug,
+      )
+    SEnumConstr(name, arguments) => SEnumConstr(name, rewrite_each(arguments))
+    STupleLit(elements) => STupleLit(rewrite_each(elements))
+    STupleField(receiver, index) =>
+      STupleField(rewrite_reexport_refs(receiver, bound, table), index)
+    SRaise(effect, op, args) => SRaise(effect, op, rewrite_each(args))
+    SHandle(body, effect, clauses) => {
+      let new_clauses : Array[SubHandlerClause] = []
+      for clause in clauses {
+        new_clauses.push({
+          op: clause.op,
+          binders: clause.binders,
+          body: rewrite_reexport_refs(clause.body, bound, table),
+        })
+      }
+      SHandle(rewrite_reexport_refs(body, bound, table), effect, new_clauses)
+    }
+    SUserRaise(value) => SUserRaise(rewrite_reexport_refs(value, bound, table))
+    STry(body, cases) => {
+      let new_cases : Array[SubMatchCase] = []
+      for case_ in cases {
+        new_cases.push({
+          pattern: case_.pattern,
+          guard_: match case_.guard_ {
+            Some(g) => Some(rewrite_reexport_refs(g, bound, table))
+            None => None
+          },
+          body: rewrite_reexport_refs(case_.body, bound, table),
+        })
+      }
+      STry(rewrite_reexport_refs(body, bound, table), new_cases)
+    }
+    SResume(value_opt) =>
+      SResume(
+        match value_opt {
+          Some(value) => Some(rewrite_reexport_refs(value, bound, table))
+          None => None
+        },
+      )
+    SToString(target) => SToString(rewrite_reexport_refs(target, bound, table))
+    SPrint(target, is_println) =>
+      SPrint(rewrite_reexport_refs(target, bound, table), is_println)
+    SParseInt(target) => SParseInt(rewrite_reexport_refs(target, bound, table))
+    SParseInt64(target) =>
+      SParseInt64(rewrite_reexport_refs(target, bound, table))
+    SParseUInt(target) =>
+      SParseUInt(rewrite_reexport_refs(target, bound, table))
+    SParseUInt64(target) =>
+      SParseUInt64(rewrite_reexport_refs(target, bound, table))
+    SParseDouble(target) =>
+      SParseDouble(rewrite_reexport_refs(target, bound, table))
+    SStringSplit(target, sep) =>
+      SStringSplit(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(sep, bound, table),
+      )
+    SStringTrim(target, chars_opt) =>
+      SStringTrim(
+        rewrite_reexport_refs(target, bound, table),
+        match chars_opt {
+          Some(c) => Some(rewrite_reexport_refs(c, bound, table))
+          None => None
+        },
+      )
+    SStringCase(target, flag) =>
+      SStringCase(rewrite_reexport_refs(target, bound, table), flag)
+    _ => expr
+  }
+}
+
+///|
+/// Rewrite re-export alias names in a type (`TyNamed` / `TyNamedArgs`
+/// / `TyStruct` / `TyEnum` heads) through the same table used by
+/// `rewrite_reexport_refs`. The extraction-time rewrite of
+/// `using @alias { type T }` and `@alias.T` produces
+/// `<alias>__T`; a `pub using` re-export merges the declaration under
+/// the nested mangled name instead.
+fn rewrite_ty_reexports(ty : Ty, table : Map[String, String]) -> Ty {
+  match ty {
+    TyNamed(name) => TyNamed(table.get(name).unwrap_or(name))
+    TyNamedArgs(name, args) => {
+      let new_args : Array[Ty] = []
+      for arg in args {
+        new_args.push(rewrite_ty_reexports(arg, table))
+      }
+      TyNamedArgs(table.get(name).unwrap_or(name), new_args)
+    }
+    TyStruct(name) => TyStruct(table.get(name).unwrap_or(name))
+    TyEnum(name) => TyEnum(table.get(name).unwrap_or(name))
+    TyArray(inner) => TyArray(rewrite_ty_reexports(inner, table))
+    TyFixedArray(inner) => TyFixedArray(rewrite_ty_reexports(inner, table))
+    TyArrayView(inner) => TyArrayView(rewrite_ty_reexports(inner, table))
+    TyMutArrayView(inner) => TyMutArrayView(rewrite_ty_reexports(inner, table))
+    TySet(inner) => TySet(rewrite_ty_reexports(inner, table))
+    TyIter(inner) => TyIter(rewrite_ty_reexports(inner, table))
+    TyMap(key, value) =>
+      TyMap(
+        rewrite_ty_reexports(key, table),
+        rewrite_ty_reexports(value, table),
+      )
+    TyFn(params, ret) => {
+      let new_params : Array[Ty] = []
+      for param in params {
+        new_params.push(rewrite_ty_reexports(param, table))
+      }
+      TyFn(new_params, rewrite_ty_reexports(ret, table))
+    }
+    TyTuple(elements) => {
+      let new_elements : Array[Ty] = []
+      for element in elements {
+        new_elements.push(rewrite_ty_reexports(element, table))
+      }
+      TyTuple(new_elements)
+    }
+    _ => ty
+  }
+}
+
+///|
+fn check_program_with_imports(
+  program : SubProgram,
+  import_sources : Map[String, String],
+  ctx : ExtractCtx,
+) -> TypedProgram raise FrontendError {
+  if ctx.imports.length() == 0 && import_sources.length() == 0 {
+    return check_program(program)
+  }
+  let merged : Array[SubFunc] = []
+  let merged_structs : Array[SubStruct] = []
+  let merged_enums : Array[SubEnum] = []
+  let merged_traits : Array[SubTrait] = []
+  let merged_impls : Array[SubImpl] = []
+  let merged_consts : Array[SubConstDecl] = []
+  let seen_funcs : Map[String, Bool] = Map([])
+  let seen_consts : Map[String, Bool] = Map([])
+  let seen_types : Map[String, Bool] = Map([])
+  let seen_impls : Map[String, Bool] = Map([])
+  // Re-export alias table for the importing package's own bodies:
+  // `<direct alias>__<local>` -> nested mangled name, for every
+  // `pub using` re-export of every direct import. Extraction rewrote
+  // `using`/`@alias.name` references to the alias form before the
+  // surfaces existed; `rewrite_reexport_refs` fixes them up below.
+  let reexport_aliases : Map[String, String] = Map([])
+  let resolved_surfaces : Map[String, ImportedSurface] = Map([])
+  for imp in ctx.imports {
+    let surface = resolve_imported_package(
+      imp.path,
+      imp.alias_,
+      import_sources,
+      [],
+    )
+    resolved_surfaces.set(imp.alias_, surface)
+    for (local_name, target) in surface.reexported_funcs {
+      let _ = reexport_aliases.set(
+        imported_name(imp.alias_, local_name),
+        target,
+      )
+    }
+    for (local_name, target) in surface.reexported_consts {
+      let _ = reexport_aliases.set(
+        imported_name(imp.alias_, local_name),
+        target,
+      )
+    }
+    for (local_name, target) in surface.reexported_types {
+      let _ = reexport_aliases.set(
+        imported_name(imp.alias_, local_name),
+        target,
+      )
+    }
+    for func in surface.funcs {
+      if !seen_funcs.contains(func.name) {
+        seen_funcs.set(func.name, true)
+        merged.push(func)
+      }
+    }
+    for decl in surface.structs {
+      if !seen_types.contains(decl.name) {
+        seen_types.set(decl.name, true)
+        merged_structs.push(decl)
+      }
+    }
+    for decl in surface.enums {
+      if !seen_types.contains(decl.name) {
+        seen_types.set(decl.name, true)
+        merged_enums.push(decl)
+      }
+    }
+    for decl in surface.traits {
+      if !seen_types.contains(decl.name) {
+        seen_types.set(decl.name, true)
+        merged_traits.push(decl)
+      }
+    }
+    for decl in surface.consts {
+      if !seen_consts.contains(decl.name) {
+        seen_consts.set(decl.name, true)
+        merged_consts.push(decl)
+      }
+    }
+    for decl in surface.impls {
+      let key = impl_key(impl_self_name(decl), decl.method)
+      if !seen_impls.contains(key) {
+        seen_impls.set(key, true)
+        merged_impls.push(decl)
+      }
+    }
+    // Declarations behind this import's `pub using` re-exports are
+    // visible under this import's alias; merge them (once) under
+    // their nested mangled names.
+    merge_reexports(
+      surface, merged, merged_structs, merged_enums, merged_traits, merged_impls,
+      merged_consts, seen_funcs, seen_consts, seen_types, seen_impls,
+    )
+    // Merged declarations (this surface's own `pub` ones and the
+    // re-exports above) may reference nested imports' declarations;
+    // those are merged too, but only when actually referenced.
+    // Visibility stays non-transitive: the importer still cannot
+    // name them directly.
+    merge_dependencies(
+      surface, merged, merged_structs, merged_enums, merged_traits, merged_impls,
+      merged_consts, seen_funcs, seen_consts, seen_types, seen_impls,
+    )
+  }
+  // A using binding must name a symbol of the package it imports
+  // (checked by mangled name against the merged surface, including
+  // re-exported symbols). The extraction-time rewrite of a
+  // `using`-bound name produces `<pkg>__<target>`, so a re-export
+  // whose *local* name is what the importer wrote (e.g.
+  // `using @mid { inner_add }` for `pub using @inner { inner_add }`)
+  // resolves when the re-export was recorded under that local name;
+  // the declaration itself is merged by `merge_reexports` under its
+  // nested mangled name, and the alias form is rewritten to it by
+  // `rewrite_reexport_refs` below.
   for using_ in ctx.usings {
+    let surface = match resolved_surfaces.get(using_.pkg_alias) {
+      Some(s) => s
+      None =>
+        raise FrontendError("using of unimported package '\{using_.pkg_alias}'")
+    }
+    let mangled = imported_name(using_.pkg_alias, using_.target_name)
     let mut found = false
-    for imp in ctx.imports {
-      if imp.alias_ == using_.pkg_alias {
-        let src = import_sources.get(imp.path).unwrap_or("")
-        let (imported, _) = extract_program_with_prefix(src, Some(imp.alias_))
-        for func in imported.funcs {
-          if func.name == using_.target_name {
-            found = true
-          }
-        }
+    for func in surface.funcs {
+      if func.name == mangled {
+        found = true
+      }
+    }
+    for decl in surface.consts {
+      if decl.name == mangled {
+        found = true
+      }
+    }
+    for (local_name, _) in surface.reexported_funcs {
+      if local_name == using_.target_name {
+        found = true
+      }
+    }
+    for (local_name, _) in surface.reexported_consts {
+      if local_name == using_.target_name {
+        found = true
       }
     }
     if !found {
       raise FrontendError(
-        "using '\{using_.local_name}' names unknown function '\{using_.target_name}' in package '\{using_.pkg_alias}'",
+        "using '\{using_.local_name}' names unknown function or constant '\{using_.target_name}' in package '\{using_.pkg_alias}'",
       )
     }
   }
+  // A `using @alias { type T }` / `{ trait Tr }` binding must name
+  // a merged type of the package (or a re-exported type).
+  for using_ in ctx.type_usings {
+    let surface = match resolved_surfaces.get(using_.pkg_alias) {
+      Some(s) => s
+      None =>
+        raise FrontendError("using of unimported package '\{using_.pkg_alias}'")
+    }
+    let mangled = imported_name(using_.pkg_alias, using_.target_name)
+    let mut found = false
+    for decl in surface.structs {
+      if decl.name == mangled {
+        found = true
+      }
+    }
+    for decl in surface.enums {
+      if decl.name == mangled {
+        found = true
+      }
+    }
+    for decl in surface.traits {
+      if decl.name == mangled {
+        found = true
+      }
+    }
+    for (local_name, _) in surface.reexported_types {
+      if local_name == using_.target_name {
+        found = true
+      }
+    }
+    if !found {
+      raise FrontendError(
+        "using '\{using_.local_name}' names unknown type '\{using_.target_name}' in package '\{using_.pkg_alias}'",
+      )
+    }
+  }
+  // Rewrite re-export alias names in the importing package's own
+  // functions (and impls) to the nested mangled declaration names
+  // they re-export. Merged declarations from imported packages are
+  // left untouched: they were extracted under their own aliases.
+  let rewritten_funcs : Array[SubFunc] = []
+  for func in program.funcs {
+    let params : Array[(String, Ty)] = []
+    let param_names : Array[String] = []
+    for (param_name, param_ty) in func.params {
+      params.push(
+        (param_name, rewrite_ty_reexports(param_ty, reexport_aliases)),
+      )
+      param_names.push(param_name)
+    }
+    rewritten_funcs.push({
+      name: func.name,
+      type_params: func.type_params,
+      constraints: func.constraints,
+      params,
+      ret: rewrite_ty_reexports(func.ret, reexport_aliases),
+      err_ty: match func.err_ty {
+        Some(ty) => Some(rewrite_ty_reexports(ty, reexport_aliases))
+        None => None
+      },
+      body: rewrite_reexport_refs(func.body, param_names, reexport_aliases),
+      is_pub: func.is_pub,
+    })
+  }
+  let rewritten_impls : Array[SubImpl] = []
+  for decl in program.impls {
+    let params : Array[(String, Ty)] = []
+    let param_names : Array[String] = []
+    for (param_name, param_ty) in decl.params {
+      params.push(
+        (param_name, rewrite_ty_reexports(param_ty, reexport_aliases)),
+      )
+      param_names.push(param_name)
+    }
+    rewritten_impls.push({
+      trait_name: decl.trait_name,
+      self_ty: rewrite_ty_reexports(decl.self_ty, reexport_aliases),
+      method: decl.method,
+      type_params: decl.type_params,
+      constraints: decl.constraints,
+      params,
+      ret: rewrite_ty_reexports(decl.ret, reexport_aliases),
+      body: rewrite_reexport_refs(decl.body, param_names, reexport_aliases),
+    })
+  }
   let combined : SubProgram = {
-    funcs: program.funcs + merged,
+    funcs: rewritten_funcs + merged,
     effects: program.effects,
     structs: program.structs + merged_structs,
     enums: program.enums + merged_enums,
     traits: program.traits + merged_traits,
-    impls: program.impls + merged_impls,
+    impls: rewritten_impls + merged_impls,
+    consts: program.consts + merged_consts,
   }
   check_program(combined)
 }
@@ -11783,6 +14064,40 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
     }
     traits.set(decl.name, decl)
   }
+  // Top-level constants: validate the declared type, the folded
+  // initializer's type, and name uniqueness. The folded initializer
+  // is a literal, so it is checked with an empty environment (no
+  // local bindings); a constant's initializer never references
+  // another constant in the subset (folding rejected non-literals).
+  let const_table : Map[String, SubConstDecl] = Map([])
+  for decl in program.consts {
+    if const_table.contains(decl.name) {
+      raise FrontendError("duplicate constant definition '\{decl.name}'")
+    }
+    const_table.set(decl.name, decl)
+  }
+  // Validate each constant's declared type (named types must be
+  // declared) and that it resolves to a representable ResTy. The
+  // initializer literal is type-checked against the declared type
+  // at each use site (see `check_expr_mut` SVar folding); the
+  // literal-only fold guarantees it is a single literal.
+  for decl in program.consts {
+    let _ = resolve_decl_ty(decl.ty, {
+      consts: const_table,
+      structs,
+      enums,
+      generic_structs,
+      generic_enums,
+      traits,
+      impls: Map([]),
+      generic_impls: Map([]),
+      impl_records: [],
+      impl_seen: Map([]),
+      enum_decls: program.enums,
+      materialized_structs: [],
+      materialized_enums: [],
+    })
+  }
   let impls : Map[String, SubImpl] = Map([])
   let impl_func_names : Map[String, Bool] = Map([])
   for impl_decl in program.impls {
@@ -11848,6 +14163,7 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
     }
   }
   let ctx : CheckCtx = {
+    consts: const_table,
     structs,
     enums,
     generic_structs,
