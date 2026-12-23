@@ -30,18 +30,20 @@ riscv64-linux-gnu-gcc -c "$asm_dir/test_fail_riscv64.s" \
 aarch64-linux-gnu-gcc -c "$asm_dir/test_fail_aarch64.s" \
   -o "$out_dir/test_fail_aarch64.o"
 
-riscv64-linux-gnu-gcc -static -I "$frontend_dir/runtime/include" \
+riscv64-linux-gnu-gcc -static -DMOONBIT_TRIAL_DELETION=1 -I "$frontend_dir/runtime/include" \
   "$frontend_dir/c/test_main.c" \
-  "$frontend_dir/runtime/runtime.c" \
-  "$frontend_dir/runtime/upstream_shim.c" \
+  "$frontend_dir/runtime/upstream/runtime.c" \
+  "$frontend_dir/runtime/upstream/runtime_core.c" \
+  "$frontend_dir/runtime/mb_helpers.c" \
   "$frontend_dir/runtime/upstream/env.c" \
   "$frontend_dir/runtime/upstream/dir.c" \
   "$frontend_dir/runtime/upstream/utf.c" \
   "$out_dir/test_fail_riscv64.o" -lm -o "$out_dir/test_fail_riscv64"
-aarch64-linux-gnu-gcc -static -I "$frontend_dir/runtime/include" \
+aarch64-linux-gnu-gcc -static -DMOONBIT_TRIAL_DELETION=1 -I "$frontend_dir/runtime/include" \
   "$frontend_dir/c/test_main.c" \
-  "$frontend_dir/runtime/runtime.c" \
-  "$frontend_dir/runtime/upstream_shim.c" \
+  "$frontend_dir/runtime/upstream/runtime.c" \
+  "$frontend_dir/runtime/upstream/runtime_core.c" \
+  "$frontend_dir/runtime/mb_helpers.c" \
   "$frontend_dir/runtime/upstream/env.c" \
   "$frontend_dir/runtime/upstream/dir.c" \
   "$frontend_dir/runtime/upstream/utf.c" \

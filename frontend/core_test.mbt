@@ -55,11 +55,11 @@ test "to_string and parse_int lower to runtime calls" {
 ///|
 /// `Array` / `FixedArray` / `Bytes` `to_string` and `println`
 /// use the static `Show` approximation: the IR builds
-/// `[e0, e1, ...]` / `b"..."` with `mb_string_concat` fragments
+/// `[e0, e1, ...]` / `b"..."` with `moonbit_add_string` fragments
 /// and per-element `mb_*_to_string` calls, recursing into nested
 /// arrays. The dual-arch acceptance rows in `c/expected.txt`
 /// carry the hand-computed lengths.
-test "Array, FixedArray and Bytes to_string / println lower to mb_string_concat loops" {
+test "Array, FixedArray and Bytes to_string / println lower to moonbit_add_string loops" {
   let source =
     #|fn array_int_to_string_len() -> Int {
     #|  [1, 2, 3].to_string().length()
@@ -78,10 +78,10 @@ test "Array, FixedArray and Bytes to_string / println lower to mb_string_concat 
     #|}
   let ir = ir_of(source)
   // Array formatting loop with a separator branch and recursive
-  // element formatting through the same `mb_string_concat` path.
+  // element formatting through the same `moonbit_add_string` path.
   assert_has(ir, "show_array_cond")
   assert_has(ir, "show_array_sep")
-  assert_has(ir, "call ptr @mb_string_concat(ptr")
+  assert_has(ir, "call ptr @moonbit_add_string(ptr")
   assert_has(ir, "call ptr @mb_int_to_string(i32")
   // Bytes formatting walks the `i8` payload with an escape branch.
   assert_has(ir, "show_bytes_cond")
@@ -90,9 +90,9 @@ test "Array, FixedArray and Bytes to_string / println lower to mb_string_concat 
   // `println` of an array still ends in the runtime printer.
   assert_has(ir, "call void @mb_println_string(ptr")
   let riscv = riscv_of(source)
-  assert_has(riscv, "call mb_string_concat")
+  assert_has(riscv, "call moonbit_add_string")
   let aarch64 = aarch64_of(source)
-  assert_has(aarch64, "bl _mb_string_concat")
+  assert_has(aarch64, "bl _moonbit_add_string")
   assert_has(aarch64, "bl _mb_println_string")
 }
 
@@ -156,7 +156,7 @@ test "map and filter lower to index loops calling the closure" {
   assert_has(ir, "filter_kept_")
   // The result of `map` is pre-allocated with the source length and
   // the closure is invoked through a pointer call.
-  assert_has(ir, "call ptr @mb_array_make_raw(i32")
+  assert_has(ir, "call ptr @moonbit_make_int32_array_raw(i32")
   assert_has(ir, "call ptr")
   let riscv = riscv_of(source)
   assert_has(riscv, "jalr")
@@ -263,9 +263,11 @@ test "Array::get lowers to a bounds check producing Option[T]" {
     #|fn get_oob() -> Int { get_first([1]) }
   let ir = ir_of(source)
   assert_has(ir, "define i32 @get_first(ptr %xs)")
-  assert_has(ir, "define void @mb_drop_Option__Int(ptr %p)")
-  assert_has(ir, "call ptr @mb_enum_make_raw(i32 0, i32 0, i32 4)")
-  assert_has(ir, "call ptr @mb_enum_make_raw(i32 0, i32 1, i32 1)")
+  // Option__Int::Some = word offset 0 (2 words: Int is a scalar,
+  // no counted arg), Option__Int::None = 2. Option__String::Some
+  // follows at offset 4 (3 words: 1 counted arg).
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 0, i32 0, i32 4)")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 2, i32 1, i32 1)")
   assert_has(ir, "icmp slt")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
@@ -334,7 +336,7 @@ test "Array::slice lowers to a fresh-array copy loop" {
   let ir = ir_of(source)
   assert_has(ir, "slice_cond_")
   assert_has(ir, "slice_body_")
-  assert_has(ir, "call ptr @mb_array_make_raw(i32")
+  assert_has(ir, "call ptr @moonbit_make_int32_array_raw(i32")
   assert_has(ir, "call void @mb_abort()")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
@@ -466,8 +468,8 @@ test "let mut annotation drives the empty array literal element type" {
   let ir = ir_of(source)
   assert_has(ir, "define i32 @empty_ints()")
   assert_has(ir, "define i32 @empty_strings()")
-  assert_has(ir, "call ptr @mb_array_make_raw(i32 0)")
-  assert_has(ir, "call ptr @mb_ref_array_make_raw(i32 0)")
+  assert_has(ir, "call ptr @moonbit_make_int32_array_raw(i32 0)")
+  assert_has(ir, "call ptr @moonbit_make_ref_array_raw(i32 0)")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
   // A mismatching annotation is still rejected strictly.

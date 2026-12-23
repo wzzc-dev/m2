@@ -14,7 +14,7 @@ test "iter map collect lowers through the lazy drain" {
   assert_has(ir, "iter_map")
   assert_has(ir, "iter_array_cond")
   assert_has(ir, "mb_array_push_int")
-  assert_has(ir, "mb_decref")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -214,7 +214,7 @@ test "iter zip lowers through both cursors" {
     ),
   )
   assert_has(ir, "iter_zip_left")
-  assert_has(ir, "mb_struct_make_raw")
+  assert_has(ir, "mb_regular_make_raw")
 }
 
 ///|
@@ -245,7 +245,7 @@ test "iter find_first lowers through the hit/miss drain" {
   )
   assert_has(ir, "iter_find_cond")
   assert_has(ir, "iter_find_found")
-  assert_has(ir, "mb_enum_make_raw")
+  assert_has(ir, "mb_regular_make_raw_tagged")
 }
 
 ///|
@@ -382,7 +382,7 @@ test "string iter collect lowers through the string cursor" {
   assert_has(ir, "iter_string_cond")
   assert_has(ir, "iter_collect_cond")
   assert_has(ir, "mb_array_push_int")
-  assert_has(ir, "mb_decref")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -452,7 +452,7 @@ test "string iter on a let mut variable lowers through the owned source" {
     ),
   )
   assert_has(ir, "iter_string_cond")
-  assert_has(ir, "mb_decref")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -731,7 +731,7 @@ test "iter2 Array collect lowers through the indexed pull" {
   )
   assert_has(ir, "iter_indexed_cond")
   assert_has(ir, "iter_collect_cond")
-  assert_has(ir, "mb_struct_make_raw")
+  assert_has(ir, "mb_regular_make_raw")
   assert_has(ir, "mb_array_push_ref")
 }
 
@@ -748,8 +748,8 @@ test "iter2 ArrayView collect lowers through the indexed view pull" {
   )
   assert_has(ir, "iter_indexed_view_cond")
   assert_has(ir, "iter_collect_cond")
-  assert_has(ir, "mb_struct_make_raw")
-  assert_has(ir, "mb_decref")
+  assert_has(ir, "mb_regular_make_raw")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -765,7 +765,7 @@ test "iter2 MutArrayView collect lowers through the indexed view pull" {
     ),
   )
   assert_has(ir, "iter_indexed_view_cond")
-  assert_has(ir, "mb_decref")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -798,7 +798,7 @@ test "iter2 BytesView collect lowers through the indexed view byte pull" {
   )
   assert_has(ir, "iter_indexed_view_cond")
   assert_has(ir, "iter_collect_cond")
-  assert_has(ir, "mb_decref")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -814,7 +814,7 @@ test "iter2 FixedArray collect lowers through the indexed pull" {
   )
   assert_has(ir, "iter_indexed_cond")
   assert_has(ir, "iter_collect_cond")
-  assert_has(ir, "mb_struct_make_raw")
+  assert_has(ir, "mb_regular_make_raw")
 }
 
 ///|
@@ -881,7 +881,7 @@ test "iter2 next lowers through a single pull" {
   )
   assert_has(ir, "iter_indexed_cond")
   assert_has(ir, "iter_next_cond")
-  assert_has(ir, "mb_enum_make_raw")
+  assert_has(ir, "mb_regular_make_raw_tagged")
 }
 
 ///|
@@ -945,7 +945,7 @@ test "iter2 each lowers through a pull loop" {
   )
   assert_has(ir, "iter_indexed_cond")
   assert_has(ir, "iter_each_cond")
-  assert_has(ir, "mb_decref")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|

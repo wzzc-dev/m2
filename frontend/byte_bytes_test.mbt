@@ -81,7 +81,7 @@ test "byte array literal uses int array allocation" {
       #|}
     ),
   )
-  assert_has(ir, "mb_array_make_raw")
+  assert_has(ir, "moonbit_make_int32_array_raw")
 }
 
 ///|
@@ -93,7 +93,7 @@ test "bytes literal allocates an i8 payload" {
       #|}
     ),
   )
-  assert_has(ir, "mb_bytes_make_raw")
+  assert_has(ir, "moonbit_make_bytes_raw")
   assert_has(ir, "store i8")
 }
 
@@ -123,7 +123,7 @@ test "bytes length reads the header meta" {
 }
 
 ///|
-test "bytes concat calls the runtime helper" {
+test "bytes concat lowers to a generated copy loop over moonbit_make_bytes_raw" {
   let ir = ir_of(
     (
       #|fn f(a : Bytes, b : Bytes) -> Bytes {
@@ -131,7 +131,10 @@ test "bytes concat calls the runtime helper" {
       #|}
     ),
   )
-  assert_has(ir, "mb_bytes_concat")
+  assert_has(ir, "call ptr @moonbit_make_bytes_raw")
+  assert_has(ir, "bytes_add_loop")
+  assert_has(ir, "bytes_add_lhs")
+  assert_has(ir, "bytes_add_rhs")
 }
 
 ///|
@@ -143,7 +146,7 @@ test "bytes make / from_array / to_array / to_bytes helpers" {
       #|}
     ),
   )
-  assert_has(ir_make, "mb_bytes_make_raw")
+  assert_has(ir_make, "moonbit_make_bytes_raw")
   let ir_from = ir_of(
     (
       #|fn f(xs : Array[Byte]) -> Bytes {
@@ -151,7 +154,7 @@ test "bytes make / from_array / to_array / to_bytes helpers" {
       #|}
     ),
   )
-  assert_has(ir_from, "mb_bytes_make_raw")
+  assert_has(ir_from, "moonbit_make_bytes_raw")
   let ir_to = ir_of(
     (
       #|fn f(bs : Bytes) -> Array[Byte] {
@@ -159,7 +162,7 @@ test "bytes make / from_array / to_array / to_bytes helpers" {
       #|}
     ),
   )
-  assert_has(ir_to, "mb_array_make_raw")
+  assert_has(ir_to, "moonbit_make_int32_array_raw")
   let ir_tb = ir_of(
     (
       #|fn f(s : String) -> Bytes {
@@ -167,7 +170,7 @@ test "bytes make / from_array / to_array / to_bytes helpers" {
       #|}
     ),
   )
-  assert_has(ir_tb, "mb_bytes_make_raw")
+  assert_has(ir_tb, "moonbit_make_bytes_raw")
 }
 
 ///|
@@ -183,7 +186,7 @@ test "bytes get produces an Option[Byte]" {
     ),
   )
   assert_has(ir, "load i8")
-  assert_has(ir, "Option__Byte")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 0, i32 0, i32 4)")
 }
 
 ///|
@@ -244,8 +247,8 @@ test "riscv64 and aarch64 emit bytes runtime calls" {
     #|fn f() -> Byte {
     #|  (b"ab" + b"c")[1]
     #|}
-  assert_has(riscv_of(source), "mb_bytes_concat")
-  assert_has(aarch64_of(source), "mb_bytes_concat")
+  assert_has(riscv_of(source), "moonbit_make_bytes_raw")
+  assert_has(aarch64_of(source), "moonbit_make_bytes_raw")
 }
 
 ///|
@@ -268,8 +271,10 @@ test "bytes is_empty covers Bytes and BytesView" {
       #|}
     ),
   )
-  assert_has(ir_view, "Option__BytesView")
-  assert_has(ir_view, "mb_drop_bytes_view")
+  assert_has(
+    ir_view, "call ptr @mb_regular_make_raw_tagged(i32 0, i32 0, i32 8)",
+  )
+  assert_has(ir_view, "moonbit_decref")
 }
 
 ///|
@@ -281,11 +286,11 @@ test "bytes makei allocates and calls the init closure per index" {
       #|}
     ),
   )
-  assert_has(ir, "mb_bytes_make_raw")
-  assert_has(ir, "mb_closure_make_raw")
+  assert_has(ir, "moonbit_make_bytes_raw")
+  assert_has(ir, "mb_regular_make_raw")
   assert_has(ir, "store i8")
   // The closure is dropped after the fill loop.
-  assert_has(ir, "mb_drop_closure_env")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -300,10 +305,10 @@ test "bytes get_view produces an Option[BytesView] with range checks" {
       #|}
     ),
   )
-  assert_has(ir, "Option__BytesView")
-  assert_has(ir, "mb_struct_make_raw")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 0, i32 0, i32 8)")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
   // `get_view` borrows the backing Bytes without taking ownership.
-  assert_has(ir, "mb_drop_bytes_view")
+  assert_has(ir, "moonbit_decref")
   let ir_default = ir_of(
     (
       #|fn f(bs : Bytes) -> Byte {
@@ -327,7 +332,7 @@ test "bytes subbytes copies a fresh range and traps out of range" {
       #|}
     ),
   )
-  assert_has(ir, "mb_bytes_make_raw")
+  assert_has(ir, "moonbit_make_bytes_raw")
   assert_has(ir, "store i8")
   assert_has(ir, "mb_abort")
   let ir_default = ir_of(
@@ -337,7 +342,7 @@ test "bytes subbytes copies a fresh range and traps out of range" {
       #|}
     ),
   )
-  assert_has(ir_default, "mb_bytes_make_raw")
+  assert_has(ir_default, "moonbit_make_bytes_raw")
 }
 
 ///|
@@ -410,8 +415,8 @@ test "riscv64 and aarch64 emit the bytes view / subbytes runtime calls" {
     #|    None => bs.subbytes(0).length()
     #|  }
     #|}
-  assert_has(riscv_of(source), "mb_struct_make_raw")
-  assert_has(riscv_of(source), "mb_bytes_make_raw")
-  assert_has(aarch64_of(source), "mb_struct_make_raw")
-  assert_has(aarch64_of(source), "mb_bytes_make_raw")
+  assert_has(riscv_of(source), "mb_regular_make_raw")
+  assert_has(riscv_of(source), "moonbit_make_bytes_raw")
+  assert_has(aarch64_of(source), "mb_regular_make_raw")
+  assert_has(aarch64_of(source), "moonbit_make_bytes_raw")
 }

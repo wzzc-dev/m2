@@ -18,7 +18,7 @@ test "rev lowers to a fresh array filled in reverse order" {
   )
   assert_has(ir, "rev_cond")
   assert_has(ir, "rev_body")
-  assert_has(ir, "mb_array_make_raw")
+  assert_has(ir, "moonbit_make_int32_array_raw")
 }
 
 ///|
@@ -62,7 +62,7 @@ test "copy lowers to a fresh array copy loop" {
     ),
   )
   assert_has(ir, "copy_cond")
-  assert_has(ir, "mb_ref_array_make_raw")
+  assert_has(ir, "moonbit_make_ref_array_raw")
 }
 
 ///|
@@ -155,7 +155,7 @@ test "sort_by_key lowers to nested insertion-sort loops with a key call" {
   assert_has(ir, "sort_by_key_outer_cond")
   assert_has(ir, "sort_by_key_inner_cond")
   assert_has(ir, "sort_by_key_inner_check")
-  assert_has(ir, "mb_closure_make_raw")
+  assert_has(ir, "mb_regular_make_raw")
   assert_has(ir, "call")
 }
 
@@ -238,7 +238,7 @@ test "sort_by lowers to nested insertion-sort loops with a comparator call" {
   assert_has(ir, "sort_by_outer_cond")
   assert_has(ir, "sort_by_inner_cond")
   assert_has(ir, "sort_by_inner_check")
-  assert_has(ir, "mb_closure_make_raw")
+  assert_has(ir, "mb_regular_make_raw")
   assert_has(ir, "call")
 }
 

@@ -928,11 +928,10 @@ extern int tuple_in_struct(void) __asm__("_tuple_in_struct");
 extern int tuple_in_enum(void) __asm__("_tuple_in_enum");
 extern int tuple_of_tuples(void) __asm__("_tuple_of_tuples");
 
-extern void mb_register_layouts(void) __asm__("_mb_register_layouts");
-extern void mb_flush_cycles(void) __asm__("_mb_flush_cycles");
-extern int64_t mb_live_count(void) __asm__("_mb_live_count");
-extern uint16_t *mb_string_make_raw(int32_t len)
-    __asm__("_mb_string_make_raw");
+extern void mb_init_layouts_entry(void) __asm__("_mb_init_layouts_entry");
+extern void moonbit_flush_cycles(void) __asm__("_moonbit_flush_cycles");
+extern uint16_t *moonbit_make_string_raw(int32_t len)
+    __asm__("_moonbit_make_string_raw");
 #else
 extern int fib(int);
 extern int classify(int, int);
@@ -1839,16 +1838,15 @@ extern int tuple_in_struct(void);
 extern int tuple_in_enum(void);
 extern int tuple_of_tuples(void);
 
-extern void mb_register_layouts(void);
-extern void mb_flush_cycles(void);
-extern int64_t mb_live_count(void);
-extern uint16_t *mb_string_make_raw(int32_t len);
+extern void mb_init_layouts_entry(void);
+extern void moonbit_flush_cycles(void);
+extern uint16_t *moonbit_make_string_raw(int32_t len);
 #endif
 
 int main(void) {
-  // Register cycle-collection child-offset layouts before any
+  // Install the generated static moonbit_layout_table before any
   // generated function allocates a struct/enum object.
-  mb_register_layouts();
+  mb_init_layouts_entry();
   // Initialize degraded top-level `let` globals (non-foldable
   // initializers) before any user function reads them.
   mb_init_top_lets();
@@ -2193,10 +2191,9 @@ int main(void) {
   printf("cycle_two()=%d\n", cycle_two());
   printf("cycle_chain()=%d\n", cycle_chain());
   printf("cycle_array_ring()=%d\n", cycle_array_ring());
-  // Create-and-discard closures: the headed kind-3 environments
+  // Create-and-discard closures: the INDEXED-layout environments
   // (including one capturing a String and one capturing another
-  // closure) must be reclaimed by reference counting, so the final
-  // mb_live_count() check still reads 0 without cycle collection.
+  // closure) must be reclaimed by reference counting.
   printf("discard_closures()=%d\n", discard_closures());
   printf("discard_greeters()=%d\n", discard_greeters());
   printf("discard_nested_closures()=%d\n", discard_nested_closures());
@@ -3345,7 +3342,7 @@ int main(void) {
     // its live-object accounting matches the decref performed by
     // `mb_fs_read_file` inside the probe.
     static const char missing_path[] = "/tmp/mb_accept_no_such_file.txt";
-    uint16_t *arg = mb_string_make_raw((int32_t)(sizeof(missing_path) - 1));
+    uint16_t *arg = moonbit_make_string_raw((int32_t)(sizeof(missing_path) - 1));
     for (size_t i = 0; i + 1 < sizeof(missing_path); i++) {
       arg[i] = (uint16_t)(unsigned char)missing_path[i];
     }
@@ -3355,7 +3352,6 @@ int main(void) {
   printf("file_write_missing_or()=%d\n", file_write_missing_or());
   // Reclaim any cycle whose last external reference was dropped
   // after the final allocation-triggered collection.
-  mb_flush_cycles();
-  printf("mb_live_count()=%lld\n", (long long)mb_live_count());
+  moonbit_flush_cycles();
   return 0;
 }

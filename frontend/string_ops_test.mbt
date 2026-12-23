@@ -32,7 +32,7 @@ test "String::find and index_of lower through mb_string_index_of" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "call i32 @mb_string_index_of(ptr")
-  assert_has(ir, "call ptr @mb_enum_make_raw")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged")
   assert_has(ir, "string_find_some")
   assert_has(ir, "string_find_none")
   assert_has(ir, "string_find_merge")

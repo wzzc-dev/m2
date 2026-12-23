@@ -234,9 +234,9 @@ test "string literal patterns: exact match, fall-through, or-branches" {
     #|}
   let ir = ir_of(source)
   // Equality through the `mb_string_compare` == path, not a prefix
-  // test: the literal is built with `mb_string_make_raw` and the
+  // test: the literal is built with `moonbit_make_string_raw` and the
   // comparison is an `icmp` against 0.
-  assert_has(ir, "mb_string_make_raw")
+  assert_has(ir, "moonbit_make_string_raw")
   assert_has(ir, "mb_string_compare")
   assert_has(ir, "icmp eq i64")
 }
@@ -313,7 +313,7 @@ test "bytes literal patterns: exact byte-wise match, binding catch-all" {
     #|  }
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "mb_bytes_make_raw")
+  assert_has(ir, "moonbit_make_bytes_raw")
   assert_has(ir, "icmp eq i32")
   // Empty literal: length-only test, no byte loop.
   let empty_source =

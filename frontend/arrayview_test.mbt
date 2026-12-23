@@ -12,16 +12,14 @@ test "array view creation allocates a view object holding the backing array" {
     #|}
   let ir = ir_of(source)
   // View allocated through the built-in ArrayView layout (id 0).
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
-  assert_has(ir, "@mb_layout_ArrayView")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
+  assert_has(ir, "@moonbit_layout_table_data")
   // Length is read from the view's third field.
   assert_has(ir, "getelementptr { ptr, i32, i32 }, ptr")
-  assert_has(ir, "define void @mb_drop_array_view(ptr")
-  assert_has(
-    ir, "call void @mb_register_layout(i32 0, i32 1, ptr @mb_layout_ArrayView)",
-  )
+  assert_has(ir, "define void @mb_init_layouts_entry()")
+  assert_has(ir, "call void @mb_init_layouts(ptr @moonbit_layout_table_data)")
   let riscv = riscv_of(source)
-  assert_has(riscv, "call mb_struct_make_raw")
+  assert_has(riscv, "call mb_regular_make_raw")
 }
 
 ///|
@@ -34,9 +32,9 @@ test "array view indexing reads through the backing array" {
   let ir = ir_of(source)
   // Field 0 (buf) loaded, then index rebased by the field-1 offset.
   assert_has(ir, "getelementptr { ptr, i32, i32 }, ptr %")
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
   // The view itself is dropped at scope end.
-  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
 }
 
 ///|
@@ -49,9 +47,9 @@ test "array view of a view rebases onto the original backing array" {
     #|}
   let ir = ir_of(source)
   // Inner view construction incref's the shared backing buffer.
-  assert_has(ir, "call void @mb_incref(ptr")
+  assert_has(ir, "call void @moonbit_incref(ptr")
   // Two view allocations.
-  let parts = ir.split("call ptr @mb_struct_make_raw(i32 ")
+  let parts = ir.split("call ptr @mb_regular_make_raw(i32 ")
   if parts.count() != 3 {
     fail("expected 2 ArrayView allocations, got {parts.count() - 1}")
   }
@@ -68,7 +66,7 @@ test "array view get, contains and defaults lower through the view" {
     #|  }
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
   // `get` bounds-checks against the view length field.
   assert_has(ir, "getelementptr { ptr, i32, i32 }, ptr")
   let contains =
@@ -78,7 +76,7 @@ test "array view get, contains and defaults lower through the view" {
   let cir = ir_of(contains)
   assert_has(cir, "contains_cond_")
   assert_has(cir, "contains_body_")
-  assert_has(cir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(cir, "call ptr @mb_regular_make_raw(i32 ")
 }
 
 ///|
@@ -89,9 +87,9 @@ test "array view over a reference array increfs elements on read" {
     #|  v[1].length()
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
-  assert_has(ir, "call void @mb_incref(ptr")
-  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
+  assert_has(ir, "call void @moonbit_incref(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
 }
 
 ///|
@@ -141,13 +139,11 @@ test "mut array view creation allocates a MutArrayView object" {
   let ir = ir_of(source)
   // Writable view allocated under the MutArrayView layout (id 1,
   // after ArrayView's 0).
-  assert_has(ir, "@mb_layout_MutArrayView")
-  assert_has(
-    ir, "call void @mb_register_layout(i32 1, i32 1, ptr @mb_layout_MutArrayView)",
-  )
-  assert_has(ir, "define void @mb_drop_mut_array_view(ptr")
+  assert_has(ir, "@moonbit_layout_table_data")
+  assert_has(ir, "define void @mb_init_layouts_entry()")
+  assert_has(ir, "call void @mb_init_layouts(ptr @moonbit_layout_table_data)")
   let riscv = riscv_of(source)
-  assert_has(riscv, "call mb_struct_make_raw")
+  assert_has(riscv, "call mb_regular_make_raw")
 }
 
 ///|
@@ -163,10 +159,10 @@ test "mut array view set and index assignment write through the view" {
   let ir = ir_of(source)
   // Both writes go through the view's { buf, start, length } object
   // and trap when the view index is out of range.
-  assert_has(ir, "call void @mb_drop_mut_array_view(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   assert_has(ir, "call void @mb_abort()")
   // The backing array is still live: `xs` read after the writes.
-  assert_has(ir, "call void @mb_incref(ptr")
+  assert_has(ir, "call void @moonbit_incref(ptr")
 }
 
 ///|
@@ -181,8 +177,8 @@ test "mut array view of a mut array view rebases onto the backing array" {
     #|}
   let ir = ir_of(source)
   // Rebasing incref's the shared backing buffer for the new view.
-  assert_has(ir, "call void @mb_incref(ptr")
-  let parts = ir.split("call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "call void @moonbit_incref(ptr")
+  let parts = ir.split("call ptr @mb_regular_make_raw(i32 ")
   if parts.count() != 3 {
     fail("expected 2 MutArrayView allocations, got {parts.count() - 1}")
   }
@@ -199,16 +195,16 @@ test "mut array view exact_view converts to a read-only view" {
     #|}
   let ir = ir_of(source)
   // The read-only conversion reuses the ArrayView layout.
-  assert_has(ir, "@mb_layout_ArrayView")
-  assert_has(ir, "@mb_layout_MutArrayView")
-  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  assert_has(ir, "@moonbit_layout_table_data")
+  assert_has(ir, "@moonbit_layout_table_data")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   assert_has(ir, "call void @mb_abort()")
 }
 
 ///|
 /// `Array::exact_view`: the shared `lower_view` skeleton transfers
 /// the array's fresh owned reference into the read-only view (no
-/// extra `mb_incref` for the transfer), still trap-checking the
+/// extra `moonbit_incref` for the transfer), still trap-checking the
 /// range. Out-of-bounds is asserted structurally here (`view_trap`
 /// + `mb_abort`) rather than executed — the acceptance program has
 /// no trap harness, matching the `xs[start:end]` precedent.
@@ -219,8 +215,8 @@ test "array exact_view transfers the array into a read-only view" {
     #|  r[1] * 10 + r.length()
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "@mb_layout_ArrayView")
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "@moonbit_layout_table_data")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
   // Bounds check traps on violation (shared `lower_view` skeleton).
   assert_has(ir, "view_trap")
   assert_has(ir, "call void @mb_abort()")
@@ -246,10 +242,10 @@ test "array view exact_view rebases onto the backing array" {
     #|  r[0] * 10 + r.start_offset()
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "@mb_layout_ArrayView")
+  assert_has(ir, "@moonbit_layout_table_data")
   // Rebase incref's the shared backing buffer for the new view.
-  assert_has(ir, "call void @mb_incref(ptr")
-  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  assert_has(ir, "call void @moonbit_incref(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   assert_has(ir, "view_trap")
   assert_has(ir, "call void @mb_abort()")
 }
@@ -266,7 +262,7 @@ test "mut array view reads use the view length, bounds and contains" {
     #|  }
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
   assert_has(ir, "getelementptr { ptr, i32, i32 }, ptr")
   let contains =
     #|fn mut_view_contains() -> Int {
@@ -282,7 +278,7 @@ test "mut array view reads use the view length, bounds and contains" {
 ///|
 /// `FixedArray::exact_view`: like `Array::exact_view`, the shared
 /// `lower_view` skeleton transfers the FixedArray's fresh owned
-/// reference into the read-only view (no `mb_incref`), trap-checking
+/// reference into the read-only view (no `moonbit_incref`), trap-checking
 /// the range. The deprecated `view`/`sub` aliases extract to the
 /// same `SExactView` (trap semantics, not `clamped_view`).
 test "fixed array exact_view transfers the array into a read-only view" {
@@ -293,8 +289,8 @@ test "fixed array exact_view transfers the array into a read-only view" {
     #|  r[1] * 10 + r.length()
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "@mb_layout_ArrayView")
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "@moonbit_layout_table_data")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
   // Bounds check traps on violation (shared `lower_view` skeleton).
   assert_has(ir, "view_trap")
   assert_has(ir, "call void @mb_abort()")
@@ -355,8 +351,8 @@ test "view/sub aliases extract to exact_view" {
   assert_has(vir, "view_trap")
   assert_has(vir, "call void @mb_abort()")
   // Rebase incref's the shared backing buffer, as `exact_view` does.
-  assert_has(vir, "call void @mb_incref(ptr")
-  assert_has(vir, "call void @mb_drop_array_view(ptr")
+  assert_has(vir, "call void @moonbit_incref(ptr")
+  assert_has(vir, "call void @moonbit_decref(ptr")
   // Non-array receivers are still rejected through the alias.
   expect_failure(
     "fn f(s : String) -> Int { s.view(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView or MutArrayView type, found String",
@@ -374,8 +370,8 @@ test "array view start_offset reads the view start field" {
     #|  v.start_offset()
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
-  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   // Field 1 (start) is loaded from the view object.
   assert_has(ir, "getelementptr { ptr, i32, i32 }, ptr")
   // A nested sub-view rebases: the outer view's start accumulates.
@@ -389,9 +385,9 @@ test "array view start_offset reads the view start field" {
     #|  }
     #|}
   let nir = ir_of(nested)
-  assert_has(nir, "call ptr @mb_struct_make_raw(i32 ")
-  assert_has(nir, "call void @mb_incref(ptr")
-  assert_has(nir, "call void @mb_drop_array_view(ptr")
+  assert_has(nir, "call ptr @mb_regular_make_raw(i32 ")
+  assert_has(nir, "call void @moonbit_incref(ptr")
+  assert_has(nir, "call void @moonbit_decref(ptr")
 }
 
 ///|
@@ -406,8 +402,8 @@ test "array view get_view is option-returning and never traps" {
   let ir = ir_of(source)
   // Sub-view allocated via the ArrayView layout, wrapped in an
   // Option enum; no out-of-range trap block (unlike `xs[start:end]`).
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
-  assert_has(ir, "@mb_layout_Option__ArrayView__Int")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
+  assert_has(ir, "@moonbit_layout_table_data")
   assert_has(ir, "array_view_get_view_some")
   assert_has(ir, "array_view_get_view_none")
   // No view-creation trap block: the `Some`/`None` split is the
@@ -428,7 +424,7 @@ test "array view get_view is option-returning and never traps" {
     #|  a * 10 + b
     #|}
   let dir = ir_of(defaults)
-  assert_has(dir, "@mb_layout_Option__ArrayView__Int")
+  assert_has(dir, "@moonbit_layout_table_data")
 }
 
 ///|
@@ -443,8 +439,8 @@ test "array get_view is option-returning and never traps" {
   let ir = ir_of(source)
   // Array source: the fresh owned reference transfers into the
   // view (the `Some` arm does not incref `buf` again).
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
-  assert_has(ir, "@mb_layout_Option__ArrayView__Int")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
+  assert_has(ir, "@moonbit_layout_table_data")
   assert_has(ir, "array_get_view_some")
   assert_has(ir, "array_get_view_none")
   assert_not_has(ir, "view_trap")
@@ -462,7 +458,7 @@ test "array get_view is option-returning and never traps" {
     #|  a * 10 + b
     #|}
   let dir = ir_of(defaults)
-  assert_has(dir, "@mb_layout_Option__ArrayView__Int")
+  assert_has(dir, "@moonbit_layout_table_data")
   assert_has(dir, "array_get_view_some")
 }
 
@@ -474,7 +470,7 @@ test "array clamped_view never traps and clamps both bounds" {
     #|  c.length()
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
   assert_has(ir, "array_clamped_lo")
   assert_has(ir, "array_clamped_hi")
   assert_not_has(ir, "view_trap")
@@ -485,7 +481,7 @@ test "array clamped_view never traps and clamps both bounds" {
     #|  xs.clamped_view(start=3, end=1).length()
     #|}
   let iir = ir_of(inverted)
-  assert_has(iir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(iir, "call ptr @mb_regular_make_raw(i32 ")
   assert_not_has(iir, "call void @mb_abort()")
 }
 
@@ -497,7 +493,7 @@ test "array view clamped_view never traps and clamps both bounds" {
     #|  c.length()
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
   assert_has(ir, "clamped_lo")
   assert_has(ir, "clamped_hi")
   assert_not_has(ir, "view_trap")
@@ -508,7 +504,7 @@ test "array view clamped_view never traps and clamps both bounds" {
     #|  v.clamped_view(start=3, end=1).length()
     #|}
   let iir = ir_of(inverted)
-  assert_has(iir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(iir, "call ptr @mb_regular_make_raw(i32 ")
   assert_not_has(iir, "call void @mb_abort()")
 }
 
@@ -516,7 +512,7 @@ test "array view clamped_view never traps and clamps both bounds" {
 /// `MutArrayView::clamped_view`: reuses the `ArrayView` clamping
 /// path (`clamp_to_range` + PHI `hi = max(hi, lo)`), rebases onto
 /// the backing array, and releases the source through
-/// `mb_drop_mut_array_view` (the `drop_value` dispatch on the
+/// `moonbit_decref` (the `drop_value` dispatch on the
 /// `ResMutArrayView` receiver). Never traps.
 test "mut array view clamped_view clamps and drops the mut view" {
   // Parameter receiver: `clamped_view` itself emits no trap path.
@@ -526,12 +522,12 @@ test "mut array view clamped_view clamps and drops the mut view" {
     #|  c.length() * 10 + c[0]
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
   assert_has(ir, "clamped_lo")
   assert_has(ir, "clamped_hi")
-  assert_has(ir, "call void @mb_drop_mut_array_view(ptr")
-  assert_has(ir, "call void @mb_drop_array_view(ptr")
-  assert_has(ir, "call void @mb_incref(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
+  assert_has(ir, "call void @moonbit_incref(ptr")
   assert_not_has(ir, "call void @mb_abort()")
   // Inverted range collapses to an empty view at `lo`.
   let inverted =
@@ -540,8 +536,8 @@ test "mut array view clamped_view clamps and drops the mut view" {
     #|  c.length() * 10 + c.start_offset()
     #|}
   let iir = ir_of(inverted)
-  assert_has(iir, "call ptr @mb_struct_make_raw(i32 ")
-  assert_has(iir, "call void @mb_drop_mut_array_view(ptr")
+  assert_has(iir, "call ptr @mb_regular_make_raw(i32 ")
+  assert_has(iir, "call void @moonbit_decref(ptr")
   assert_not_has(iir, "call void @mb_abort()")
   // Defaults: `clamped_view()` and `clamped_view(end=2)`.
   let defaults =
@@ -552,7 +548,7 @@ test "mut array view clamped_view clamps and drops the mut view" {
     #|}
   let dir = ir_of(defaults)
   assert_has(dir, "clamped_lo")
-  assert_has(dir, "call void @mb_drop_mut_array_view(ptr")
+  assert_has(dir, "call void @moonbit_decref(ptr")
 }
 
 ///|
@@ -568,7 +564,7 @@ test "fixed array clamped_view never traps and clamps both bounds" {
     #|  c.length() * 10 + c[0]
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
   assert_has(ir, "array_clamped_lo")
   assert_has(ir, "array_clamped_hi")
   assert_not_has(ir, "view_trap")
@@ -581,7 +577,7 @@ test "fixed array clamped_view never traps and clamps both bounds" {
     #|  c.length() * 10 + c.start_offset()
     #|}
   let iir = ir_of(inverted)
-  assert_has(iir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(iir, "call ptr @mb_regular_make_raw(i32 ")
   assert_not_has(iir, "call void @mb_abort()")
   // Defaults: `clamped_view()` and `clamped_view(end=2)`.
   let defaults =
@@ -604,7 +600,7 @@ test "array view to_owned materializes a fresh array" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "to_owned_cond")
-  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   // Reference elements are incref'd into the fresh array.
   let strings =
     #|fn view_to_owned_strings() -> Int {
@@ -612,8 +608,8 @@ test "array view to_owned materializes a fresh array" {
     #|  v.to_owned()[1].length()
     #|}
   let sir = ir_of(strings)
-  assert_has(sir, "call void @mb_incref(ptr")
-  assert_has(sir, "call void @mb_drop_array_view(ptr")
+  assert_has(sir, "call void @moonbit_incref(ptr")
+  assert_has(sir, "call void @moonbit_decref(ptr")
 }
 
 ///|
@@ -699,7 +695,7 @@ test "array view iter lowers through the view source" {
   assert_has(ir, "iter_view_cond")
   assert_has(ir, "iter_collect_cond")
   assert_has(ir, "getelementptr { ptr, i32, i32 }, ptr")
-  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   // Reference elements are incref'd on pull.
   let strings =
     #|fn view_iter_strings() -> Int {
@@ -707,9 +703,9 @@ test "array view iter lowers through the view source" {
     #|  let xs = v.iter().collect()
     #|  xs[1].length() * 10 + xs.length()
     #|}
-  assert_has(ir_of(strings), "call void @mb_incref(ptr")
+  assert_has(ir_of(strings), "call void @moonbit_incref(ptr")
   let riscv = riscv_of(source)
-  assert_has(riscv, "call mb_drop_array_view")
+  assert_has(riscv, "call moonbit_decref")
 }
 
 ///|
@@ -725,9 +721,9 @@ test "array view rev_iter lowers through the reversed view source" {
   // `start + (len - 1 - idx)` is a subtraction on the view length.
   assert_has(ir, "iter_view_cond")
   assert_has(ir, "iter_collect_cond")
-  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   let a64 = aarch64_of(source)
-  assert_has(a64, "bl _mb_drop_array_view")
+  assert_has(a64, "bl _moonbit_decref")
 }
 
 ///|
@@ -791,10 +787,9 @@ test "mut array view start_offset reads the view start field" {
   // Field 1 (start) is loaded from the view object and the fresh
   // reference is released via the mut drop helper, not the
   // read-only one.
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
   assert_has(ir, "getelementptr { ptr, i32, i32 }, ptr")
-  assert_has(ir, "call void @mb_drop_mut_array_view(ptr")
-  assert_not_has(ir, "call void @mb_drop_array_view(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   // A nested mut sub-view rebases: the outer view's start
   // accumulates.
   let nested =
@@ -805,9 +800,9 @@ test "mut array view start_offset reads the view start field" {
     #|  w.start_offset()
     #|}
   let nir = ir_of(nested)
-  assert_has(nir, "call ptr @mb_struct_make_raw(i32 ")
-  assert_has(nir, "call void @mb_incref(ptr")
-  assert_has(nir, "call void @mb_drop_mut_array_view(ptr")
+  assert_has(nir, "call ptr @mb_regular_make_raw(i32 ")
+  assert_has(nir, "call void @moonbit_incref(ptr")
+  assert_has(nir, "call void @moonbit_decref(ptr")
   // A read-only view's `start_offset` still uses the read-only drop.
   let ro =
     #|fn view_start_offset_drop() -> Int {
@@ -815,8 +810,7 @@ test "mut array view start_offset reads the view start field" {
     #|  v.start_offset()
     #|}
   let rir = ir_of(ro)
-  assert_has(rir, "call void @mb_drop_array_view(ptr")
-  assert_not_has(rir, "call void @mb_drop_mut_array_view(ptr")
+  assert_has(rir, "call void @moonbit_decref(ptr")
 }
 
 ///|
@@ -834,8 +828,7 @@ test "mut array view iter lowers through the view source" {
   assert_has(ir, "iter_view_cond")
   assert_has(ir, "iter_collect_cond")
   assert_has(ir, "getelementptr { ptr, i32, i32 }, ptr")
-  assert_has(ir, "call void @mb_drop_mut_array_view(ptr")
-  assert_not_has(ir, "call void @mb_drop_array_view(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   // Reference elements are incref'd on pull.
   let strings =
     #|fn mut_view_iter_strings() -> Int {
@@ -844,9 +837,9 @@ test "mut array view iter lowers through the view source" {
     #|  let ys = v.iter().collect()
     #|  ys[1].length() * 10 + ys.length()
     #|}
-  assert_has(ir_of(strings), "call void @mb_incref(ptr")
+  assert_has(ir_of(strings), "call void @moonbit_incref(ptr")
   let riscv = riscv_of(source)
-  assert_has(riscv, "call mb_drop_mut_array_view")
+  assert_has(riscv, "call moonbit_decref")
 }
 
 ///|
@@ -861,9 +854,9 @@ test "mut array view rev_iter lowers through the reversed view source" {
   let ir = ir_of(source)
   assert_has(ir, "iter_view_cond")
   assert_has(ir, "iter_collect_cond")
-  assert_has(ir, "call void @mb_drop_mut_array_view(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   let a64 = aarch64_of(source)
-  assert_has(a64, "bl _mb_drop_mut_array_view")
+  assert_has(a64, "bl _moonbit_decref")
 }
 
 ///|
@@ -914,7 +907,7 @@ test "mut array view iter sees writes made through the view" {
   let ir = ir_of(source)
   assert_has(ir, "iter_view_cond")
   assert_has(ir, "call void @mb_abort()")
-  assert_has(ir, "call void @mb_drop_mut_array_view(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
 }
 
 ///|
@@ -989,12 +982,12 @@ test "mut array view blit_from_array lowers with sequential trap branches and bo
   assert_has(ir, "blit_fwd_cond_")
   assert_has(ir, "blit_bwd_cond_")
   // Both views dropped once the copy completes.
-  assert_has(ir, "call void @mb_drop_mut_array_view(ptr")
-  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   let riscv = riscv_of(source)
-  assert_has(riscv, "call mb_drop_mut_array_view")
+  assert_has(riscv, "call moonbit_decref")
   let a64 = aarch64_of(source)
-  assert_has(a64, "bl _mb_drop_mut_array_view")
+  assert_has(a64, "bl _moonbit_decref")
   // `dst_offset~` lowering branches on the overlap test.
   let offset =
     #|fn blit_offset() -> Int {
@@ -1016,8 +1009,8 @@ test "mut array view blit_from_array lowers with sequential trap branches and bo
     #|  xs[1].length() * 10 + xs[2].length()
     #|}
   let sir = ir_of(strings)
-  assert_has(sir, "call void @mb_incref(ptr")
-  assert_has(sir, "call void @mb_decref(ptr")
+  assert_has(sir, "call void @moonbit_incref(ptr")
+  assert_has(sir, "call void @moonbit_decref(ptr")
   assert_has(sir, "blit_fwd_body_")
   assert_has(sir, "blit_bwd_body_")
 }
@@ -1089,7 +1082,7 @@ test "unsafe_get lowers as an unchecked buf[start + index] load" {
   assert_not_has(ir, "icmp sge i32")
   assert_not_has(ir, "icmp slt i32")
   assert_has(ir, "getelementptr { ptr, i32, i32 }, ptr")
-  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   let riscv = riscv_of(source)
   assert_not_has(riscv, "call mb_abort")
   let a64 = aarch64_of(source)
@@ -1101,7 +1094,7 @@ test "unsafe_get lowers as an unchecked buf[start + index] load" {
     #|}
   let mir = ir_of(mut_source)
   assert_not_has(mir, "call void @mb_abort()")
-  assert_has(mir, "call void @mb_drop_mut_array_view(ptr")
+  assert_has(mir, "call void @moonbit_decref(ptr")
   // String elements: the loaded value is incref'd before the view
   // is released, so the count balances at scope end.
   let string_source =
@@ -1109,7 +1102,7 @@ test "unsafe_get lowers as an unchecked buf[start + index] load" {
     #|  v.unsafe_get(1).length()
     #|}
   let sir = ir_of(string_source)
-  assert_has(sir, "call void @mb_incref(ptr")
+  assert_has(sir, "call void @moonbit_incref(ptr")
   assert_not_has(sir, "call void @mb_abort()")
 }
 
@@ -1124,7 +1117,7 @@ test "unsafe_set lowers as an unchecked store through buf[start + index]" {
   assert_not_has(ir, "call void @mb_abort()")
   assert_not_has(ir, "icmp sge i32")
   assert_not_has(ir, "icmp slt i32")
-  assert_has(ir, "call void @mb_drop_mut_array_view(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   // Expression-level receiver (not a `let mut` slot) is accepted.
   let expr_source =
     #|fn unsafe_set_expr() -> Int {
@@ -1132,7 +1125,7 @@ test "unsafe_set lowers as an unchecked store through buf[start + index]" {
     #|  xs.mut_view().unsafe_set(0, 7)
     #|  xs[0]
     #|}
-  assert_has(ir_of(expr_source), "call void @mb_drop_mut_array_view(ptr")
+  assert_has(ir_of(expr_source), "call void @moonbit_decref(ptr")
   // String elements: the old slot value is dropped after the store.
   let string_source =
     #|fn unsafe_set_string(v : MutArrayView[String]) -> Int {
@@ -1140,7 +1133,7 @@ test "unsafe_set lowers as an unchecked store through buf[start + index]" {
     #|  v.unsafe_get(1).length()
     #|}
   let sir = ir_of(string_source)
-  assert_has(sir, "call void @mb_decref(ptr")
+  assert_has(sir, "call void @moonbit_decref(ptr")
   assert_not_has(sir, "call void @mb_abort()")
   let riscv = riscv_of(source)
   assert_not_has(riscv, "call mb_abort")
@@ -1160,12 +1153,12 @@ test "unsafe_view lowers without checks, rebasing view sources" {
   assert_not_has(ir, "icmp sge i32")
   assert_not_has(ir, "icmp slt i32")
   assert_not_has(ir, "icmp sle i32")
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
-  assert_has(ir, "@mb_layout_ArrayView")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
+  assert_has(ir, "@moonbit_layout_table_data")
   // Rebased onto the source view's backing `buf`: incref then drop
   // the source view.
-  assert_has(ir, "call void @mb_incref(ptr")
-  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  assert_has(ir, "call void @moonbit_incref(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   // MutArrayView source drops through its own helper.
   let mut_source =
     #|fn unsafe_view_mut(v : MutArrayView[Int]) -> Int {
@@ -1174,8 +1167,8 @@ test "unsafe_view lowers without checks, rebasing view sources" {
     #|}
   let mir = ir_of(mut_source)
   assert_not_has(mir, "call void @mb_abort()")
-  assert_has(mir, "call void @mb_incref(ptr")
-  assert_has(mir, "call void @mb_drop_mut_array_view(ptr")
+  assert_has(mir, "call void @moonbit_incref(ptr")
+  assert_has(mir, "call void @moonbit_decref(ptr")
   let riscv = riscv_of(source)
   assert_not_has(riscv, "call mb_abort")
   let a64 = aarch64_of(source)

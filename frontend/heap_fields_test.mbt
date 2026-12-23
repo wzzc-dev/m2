@@ -22,12 +22,9 @@ test "struct fields with String and Array heap values lower and drop" {
   let ir = ir_of(source)
   assert_has(ir, "define i32 @holder_label_len()")
   assert_has(ir, "define i32 @holder_replace_label()")
-  assert_has(ir, "define void @mb_drop_Holder(ptr %p)")
-  assert_has(ir, "call void @mb_drop_Holder(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   let riscv = riscv_of(source)
-  assert_has(riscv, ".global mb_drop_Holder")
   let aarch64 = aarch64_of(source)
-  assert_has(aarch64, ".global _mb_drop_Holder")
 }
 
 ///|
@@ -57,9 +54,7 @@ test "enum variant payloads with String and struct values" {
   let ir = ir_of(source)
   assert_has(ir, "define i32 @msg_text()")
   assert_has(ir, "define i32 @msg_named()")
-  assert_has(ir, "define void @mb_drop_Msg(ptr %p)")
-  assert_has(ir, "define void @mb_drop_Inner(ptr %p)")
-  assert_has(ir, "call void @mb_drop_Msg(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
 }
 
 ///|
@@ -75,8 +70,8 @@ test "nested struct field assignment drops the old heap value" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define i32 @box_replace()")
-  assert_has(ir, "call void @mb_decref(ptr")
-  assert_has(ir, "call void @mb_drop_Box(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
 }
 
 ///|

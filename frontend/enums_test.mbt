@@ -24,20 +24,23 @@ test "enum construction and constructor-pattern match lower to tag dispatch" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define i32 @shape_area(ptr %s)")
-  assert_has(ir, "call ptr @mb_enum_make_raw(i32 0, i32 0, i32 4)")
-  assert_has(ir, "call ptr @mb_enum_make_raw(i32 0, i32 1, i32 8)")
-  assert_has(ir, "call ptr @mb_enum_make_raw(i32 0, i32 2, i32 1)")
+  // Layout indices are word offsets into the flattened table:
+  // Circle = 0, Square = 2, Dot = 4 (each entry is 2 words here,
+  // no counted args).
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 0, i32 0, i32 4)")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 2, i32 1, i32 8)")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 4, i32 2, i32 1)")
   // Tag is read from the header `meta` field (struct { i32, i32 }
   // field 1 after the -8 step back to the header).
   assert_has(ir, "getelementptr { i32, i32 }, ptr")
   assert_has(ir, "icmp eq i32")
-  assert_has(ir, "call void @mb_decref(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   let riscv = riscv_of(source)
   assert_has(riscv, ".global shape_area")
-  assert_has(riscv, "call mb_enum_make_raw")
+  assert_has(riscv, "call mb_regular_make_raw_tagged")
   let aarch64 = aarch64_of(source)
   assert_has(aarch64, ".global _shape_area")
-  assert_has(aarch64, "bl _mb_enum_make_raw")
+  assert_has(aarch64, "bl _mb_regular_make_raw_tagged")
 }
 
 ///|
@@ -140,7 +143,6 @@ test "enum variant with a function argument matches and calls the bound value" {
   let ir = ir_of(source)
   assert_has(ir, "define i32 @op_apply(ptr %op)")
   assert_has(ir, "define i32 @op_make()")
-  assert_has(ir, "define void @mb_drop_Op(ptr %p)")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }

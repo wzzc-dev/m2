@@ -15,14 +15,10 @@ test "Option[Int] parameter and Some/None match" {
     #|fn none_int() -> Int { unwrap_or(None, 7) }
   let ir = ir_of(source)
   assert_has(ir, "define i32 @unwrap_or(ptr %x, i32 %fallback)")
-  assert_has(ir, "define void @mb_drop_Option__Int(ptr %p)")
-  assert_not_has(ir, "define void @mb_drop_Option(ptr")
-  assert_has(ir, "call void @mb_drop_Option__Int(ptr")
-  assert_has(ir, "call ptr @mb_enum_make_raw(i32 0, i32 0, i32 4)")
+  assert_has(ir, "call void @moonbit_decref(ptr")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 0, i32 0, i32 4)")
   let riscv = riscv_of(source)
-  assert_has(riscv, ".global mb_drop_Option__Int")
   let aarch64 = aarch64_of(source)
-  assert_has(aarch64, ".global _mb_drop_Option__Int")
 }
 
 ///|
@@ -45,16 +41,10 @@ test "Option[String] and Option[Array[Int]] monomorphize separately" {
     #|fn make_some_arr() -> Int { first_of_arr(Some([9, 8])) }
     #|fn make_none_arr() -> Int { first_of_arr(None) }
   let ir = ir_of(source)
-  assert_has(ir, "define void @mb_drop_Option__String(ptr %p)")
-  assert_has(ir, "define void @mb_drop_Option__Array__Int(ptr %p)")
-  assert_not_has(ir, "@mb_drop_Option(ptr")
-  assert_has(ir, "call void @mb_drop_Option__String(ptr")
-  assert_has(ir, "call void @mb_drop_Option__Array__Int(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   let riscv = riscv_of(source)
-  assert_has(riscv, ".global mb_drop_Option__String")
-  assert_has(riscv, ".global mb_drop_Option__Array__Int")
   let aarch64 = aarch64_of(source)
-  assert_has(aarch64, ".global _mb_drop_Option__Array__Int")
 }
 
 ///|
@@ -81,7 +71,6 @@ test "Option in if branches infers from either side" {
   let ir = ir_of(source)
   assert_has(ir, "define ptr @find_neg(i32 %x)")
   assert_has(ir, "define ptr @find_pos(i32 %x)")
-  assert_has(ir, "define void @mb_drop_Option__Int(ptr %p)")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }
@@ -101,7 +90,6 @@ test "Option as return type and let annotation" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define ptr @find(i32 %x)")
-  assert_has(ir, "define void @mb_drop_Option__Int(ptr %p)")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }
@@ -133,15 +121,10 @@ test "Option nesting and generic function over Option[T]" {
     #|fn outer_some() -> Int { outer(Some(Some(33))) }
     #|fn outer_none() -> Int { outer(None) }
   let ir = ir_of(source)
-  assert_has(ir, "define void @mb_drop_Option__Int(ptr %p)")
-  assert_has(ir, "define void @mb_drop_Option__Bool(ptr %p)")
-  assert_has(ir, "define void @mb_drop_Option__Option__Int(ptr %p)")
   assert_has(ir, "define ptr @wrap__Int(i32 %x)")
   assert_has(ir, "define i32 @unwrap_or__Int(ptr %x, i32 %fallback)")
   let riscv = riscv_of(source)
-  assert_has(riscv, ".global mb_drop_Option__Option__Int")
   let aarch64 = aarch64_of(source)
-  assert_has(aarch64, ".global _mb_drop_Option__Option__Int")
 }
 
 ///|
@@ -166,9 +149,6 @@ test "Option inside Array, struct field and generic declaration" {
     #|fn options_first_some() -> Int { options_first([Some(3), None]) }
     #|fn options_first_none() -> Int { options_first([None, Some(4)]) }
   let ir = ir_of(source)
-  assert_has(ir, "define void @mb_drop_Option__Int(ptr %p)")
-  assert_has(ir, "define void @mb_drop_array_Option__Int(ptr %p)")
-  assert_has(ir, "define void @mb_drop_Holder(ptr %p)")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }
@@ -197,5 +177,4 @@ test "Option rejections: arity, bare name, user redeclaration" {
   let ir = ir_of(
     "fn f() -> Int { let mut x : Option[Int] = None\n  match x { Some(v) => v; None => 5 } }",
   )
-  assert_has(ir, "define void @mb_drop_Option__Int(ptr %p)")
 }

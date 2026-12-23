@@ -10,23 +10,19 @@ test "closure literals allocate an environment object and indirect-call" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define ptr @make_adder(i32 %base)")
-  // Headed kind-3 environment: layout 7 (first closure signature; ids 0..2 are the built-in views ArrayView, MutArrayView and BytesView, plus VIEW_LAYOUT_RESERVE=4 spare ids),
-  // 16 bytes ({ ptr, i32 }), reference counted.
-  assert_has(ir, "call ptr @mb_closure_make_raw(i32 7, i32 16)")
+  // Headed environment: word offset 9 (the three built-in views
+  // take 3 words each), 16 bytes ({ ptr, i32 }), reference counted.
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 9, i32 16)")
   assert_has(ir, "store ptr @make_adder__closure_")
   assert_has(ir, "store i32 %base, ptr")
   assert_has(ir, "define i32 @make_adder__closure_")
   assert_has(ir, "define i32 @apply_adder()")
   assert_has(ir, "call i32 %3(ptr %0, i32 5)")
-  assert_has(ir, "call void @mb_drop_closure_env(ptr %0)")
+  assert_has(ir, "call void @moonbit_decref(ptr %0)")
   assert_has(ir, "getelementptr { ptr, i32 }")
-  assert_has(ir, "define void @mb_drop_closure_env(ptr")
-  assert_has(
-    ir, "call void @mb_register_layout(i32 7, i32 0, ptr @mb_layout_closure_7)",
-  )
-  assert_has(
-    ir, "call void @mb_register_layout_drop(i32 7, ptr @mb_drop_closure_env)",
-  )
+  assert_has(ir, "define void @mb_init_layouts_entry()")
+  assert_has(ir, "call void @mb_init_layouts(ptr @moonbit_layout_table_data)")
+  assert_has(ir, "@moonbit_layout_table_data")
 }
 
 ///|
@@ -42,11 +38,14 @@ test "higher-order function takes and applies a function value" {
   assert_has(ir, "define i32 @apply_twice(ptr %f, i32 %x)")
   // Each call borrows `f` with an incref; the parameter scope drops
   // it once at the end through the shared environment helper.
-  assert_has(ir, "call void @mb_incref(ptr %f)")
+  assert_has(ir, "call void @moonbit_incref(ptr %f)")
   assert_has(ir, "call i32 %3(ptr %f, i32 %x)")
-  assert_has(ir, "call void @mb_drop_closure_env(ptr %f)")
-  assert_has(ir, "call ptr @mb_closure_make_raw(i32 7, i32 8)")
-  assert_has(ir, "call ptr @mb_closure_make_raw(i32 8, i32 16)")
+  assert_has(ir, "call void @moonbit_decref(ptr %f)")
+  // First closure signature at word offset 9 (3 views x 3 words);
+  // the second signature follows after the first entry (2 words,
+  // no counted captures).
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 9, i32 8)")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 11, i32 16)")
   assert_has(ir, "call i32 @apply_twice(ptr")
 }
 
@@ -98,11 +97,11 @@ test "riscv64 and aarch64 assembly for closures uses indirect calls" {
     #|}
   let riscv = riscv_of(source)
   assert_has(riscv, ".global make_adder")
-  assert_has(riscv, "call mb_closure_make_raw")
+  assert_has(riscv, "call mb_regular_make_raw")
   assert_has(riscv, "jalr")
   let aarch64 = aarch64_of(source)
   assert_has(aarch64, ".global _make_adder")
-  assert_has(aarch64, "bl _mb_closure_make_raw")
+  assert_has(aarch64, "bl _mb_regular_make_raw")
   assert_has(aarch64, "blr")
 }
 
@@ -119,20 +118,17 @@ test "closure environments with counted captures are reference counted" {
   let ir = ir_of(source)
   // The environment's counted capture (the String) is incref'd on
   // store, and the shared helper drops it when the environment's
-  // last reference goes away.
-  assert_has(ir, "call ptr @mb_closure_make_raw(i32 7, i32 16)")
-  assert_has(ir, "call void @mb_incref(ptr %name)")
-  assert_has(ir, "call void @mb_drop_closure_env(ptr")
-  assert_has(
-    ir, "call void @mb_register_layout(i32 7, i32 1, ptr @mb_layout_closure_7)",
-  )
-  assert_has(
-    ir, "call void @mb_register_layout_drop(i32 7, ptr @mb_drop_closure_env)",
-  )
+  // last reference goes away. Word offset 9: after the three
+  // built-in view entries (3 words each).
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 9, i32 16)")
+  assert_has(ir, "call void @moonbit_incref(ptr %name)")
+  assert_has(ir, "call void @moonbit_decref(ptr")
+  assert_has(ir, "define void @mb_init_layouts_entry()")
+  assert_has(ir, "call void @mb_init_layouts(ptr @moonbit_layout_table_data)")
   let riscv = riscv_of(source)
-  assert_has(riscv, "call mb_drop_closure_env")
+  assert_has(riscv, "call moonbit_decref")
   let aarch64 = aarch64_of(source)
-  assert_has(aarch64, "bl _mb_drop_closure_env")
+  assert_has(aarch64, "bl _moonbit_decref")
 }
 
 ///|
@@ -146,8 +142,9 @@ test "discarded closures drop through the environment helper" {
     #|  42
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "call void @mb_drop_closure_env(ptr")
-  assert_has(ir, "call ptr @mb_closure_make_raw(i32 7, i32 16)")
+  assert_has(ir, "call void @moonbit_decref(ptr")
+  // Word offset 9: after the three built-in view entries.
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 9, i32 16)")
 }
 
 ///|
@@ -199,8 +196,8 @@ test "arrays of function values store and call closure elements" {
   assert_has(ir, "define i32 @fn_array_for_in")
   // Function elements live in a reference array (kind 2), so the
   // literal allocates a REF_ARRAY and indexing increfs the element.
-  assert_has(ir, "call ptr @mb_ref_array_make_raw(i32 2)")
-  assert_has(ir, "call void @mb_incref(ptr")
+  assert_has(ir, "call ptr @moonbit_make_ref_array_raw(i32 2)")
+  assert_has(ir, "call void @moonbit_incref(ptr")
   assert_has(ir, "call i32 %")
 }
 

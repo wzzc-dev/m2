@@ -26,8 +26,8 @@ test "Array[Struct] literal, indexing, length and for-in lower" {
   assert_has(ir, "define i32 @point_array_sum()")
   assert_has(ir, "define i32 @point_array_second()")
   assert_has(ir, "define i32 @point_array_replace()")
-  assert_has(ir, "call ptr @mb_ref_array_make_raw")
-  assert_has(ir, "call void @mb_drop_Point(ptr")
+  assert_has(ir, "call ptr @moonbit_make_ref_array_raw")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   let riscv = riscv_of(source)
   assert_has(riscv, ".global point_array_sum")
   let aarch64 = aarch64_of(source)
@@ -62,8 +62,7 @@ test "Array[Enum] literal, indexing, length and for-in lower" {
   let ir = ir_of(source)
   assert_has(ir, "define i32 @shape_array_area_sum()")
   assert_has(ir, "define i32 @shape_array_first()")
-  assert_has(ir, "call ptr @mb_ref_array_make_raw")
-  assert_has(ir, "define void @mb_drop_Shape(ptr %p)")
+  assert_has(ir, "call ptr @moonbit_make_ref_array_raw")
 }
 
 ///|

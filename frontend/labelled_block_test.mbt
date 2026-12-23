@@ -169,7 +169,7 @@ test "labelled block break unwinds a handle inside the block" {
   assert_has(ir, "__mb_handler_stack")
   // The early break restores the handler stack and frees the frame
   // before branching to the block merge.
-  assert_has(ir, "call void @mb_free_raw(ptr")
+  assert_has(ir, "call void @moonbit_deferred_free(ptr")
   assert_has(ir, "br label %labelled_block_merge_")
 }
 

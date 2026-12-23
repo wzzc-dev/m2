@@ -1,7 +1,7 @@
 ///|
 /// Tuples are counted heap objects (one payload slot per element),
-/// lowered like structs: `mb_struct_make_raw` with a per-shape
-/// layout id, dropped through generated `mb_drop_tuple_<key>`
+/// lowered like structs: `mb_regular_make_raw` with a per-shape
+/// layout id, dropped through generated `moonbit_decref<key>`
 /// helpers. These tests pin the construction, field access,
 /// destructuring, nested pattern and guard lowering.
 test "tuple construction, field access and tuple parameter" {
@@ -13,14 +13,11 @@ test "tuple construction, field access and tuple parameter" {
   assert_has(ir, "define ptr @make_pair(i32 %x, i32 %y)")
   assert_has(ir, "define i32 @sum_pair(ptr %p)")
   assert_has(ir, "define i32 @use()")
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32")
-  assert_has(ir, "define void @mb_drop_tuple_Tuple2_Int_Int(ptr %p)")
-  assert_has(ir, "call void @mb_drop_tuple_Tuple2_Int_Int(ptr")
-  assert_has(ir, "define void @mb_register_layouts()")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32")
+  assert_has(ir, "call void @moonbit_decref(ptr")
+  assert_has(ir, "define void @mb_init_layouts_entry()")
   let riscv = riscv_of(source)
-  assert_has(riscv, ".global mb_drop_tuple_Tuple2_Int_Int")
   let aarch64 = aarch64_of(source)
-  assert_has(aarch64, ".global _mb_drop_tuple_Tuple2_Int_Int")
 }
 
 ///|
@@ -37,7 +34,7 @@ test "tuple destructuring with let pattern" {
   let ir = ir_of(source)
   assert_has(ir, "define i32 @destructure()")
   assert_has(ir, "define i32 @nested_destructure()")
-  assert_has(ir, "call void @mb_drop_tuple_Tuple2_Int_Int(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }
@@ -57,8 +54,6 @@ test "nested Option tuple pattern and guard fall-through" {
     #|fn none_case() -> Int { nested_option(None) }
   let ir = ir_of(source)
   assert_has(ir, "define i32 @nested_option(ptr %x)")
-  assert_has(ir, "define void @mb_drop_Option__Tuple2_Int_Int(ptr %p)")
-  assert_has(ir, "define void @mb_drop_tuple_Tuple2_Int_Int(ptr %p)")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }
@@ -112,7 +107,7 @@ test "array literal patterns with rest binding" {
   assert_has(ir, "define i32 @pair_only(ptr %xs)")
   assert_has(ir, "define i32 @tail_match(ptr %xs)")
   assert_has(ir, "rest_cond")
-  assert_has(ir, "call ptr @mb_array_make_raw(i32")
+  assert_has(ir, "call ptr @moonbit_make_int32_array_raw(i32")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }
@@ -139,10 +134,6 @@ test "tuple in struct field and enum variant argument" {
   let ir = ir_of(source)
   assert_has(ir, "define i32 @holder_sum(ptr %h)")
   assert_has(ir, "define i32 @wrap_sum(ptr %w)")
-  assert_has(ir, "define void @mb_drop_PairHolder(ptr %p)")
-  assert_has(ir, "define void @mb_drop_Wrap(ptr %p)")
-  assert_has(ir, "define void @mb_drop_tuple_Tuple2_Int_Int(ptr %p)")
-  assert_has(ir, "define void @mb_drop_tuple_Tuple2_Int_Bool(ptr %p)")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }
@@ -159,9 +150,7 @@ test "tuple of counted elements drops elements and array of tuples" {
     #|  pairs[0].0 + pairs[1].1
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "define void @mb_drop_tuple_Tuple2_String_Int(ptr %p)")
-  assert_has(ir, "define void @mb_drop_array_tuple_Tuple2_Int_Int(ptr %p)")
-  assert_has(ir, "call void @mb_drop_array_tuple_Tuple2_Int_Int(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }

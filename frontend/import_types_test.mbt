@@ -100,9 +100,8 @@ test "import: qualified struct literal and field access use the mangled type" {
   assert_has(ir, "define i32 @point_sum(i32 %x, i32 %y)")
   // The imported struct is merged under `testpkg__Coord`; its
   // drop helper and layout id come from the merged declaration.
-  assert_has(ir, "define void @mb_drop_testpkg__Coord(ptr")
-  assert_has(ir, "call void @mb_drop_testpkg__Coord(ptr")
-  assert_not_has(ir, "mb_drop_Point(")
+  assert_has(ir, "call void @moonbit_decref(ptr")
+  assert_has(ir, "@moonbit_layout_table_data")
 }
 
 ///|
@@ -145,7 +144,6 @@ test "import: qualified enum construction and qualified match pattern" {
   assert_has(ir, "define i32 @shape_area(ptr %s)")
   assert_has(ir, "define i32 @make_circle(i32 %x, i32 %y)")
   assert_has(ir, "define i32 @make_dot()")
-  assert_has(ir, "define void @mb_drop_testpkg__Figure(ptr")
 }
 
 ///|
@@ -159,7 +157,6 @@ test "import: using type brings the imported type into bare scope" {
     #|}
   let ir = types_import_ir(source)
   assert_has(ir, "define i32 @point_sum(ptr %p)")
-  assert_has(ir, "define void @mb_drop_testpkg__Coord(ptr")
 }
 
 ///|
@@ -206,7 +203,6 @@ test "import: generic imported struct monomorphizes with alias prefix" {
     #|}
   let ir = types_import_ir(source)
   assert_has(ir, "define i32 @box_get(ptr %b)")
-  assert_has(ir, "define void @mb_drop_testpkg__Crate__Int(ptr")
 }
 
 ///|
@@ -259,8 +255,6 @@ test "import: local type with the same spelling coexists with the imported one" 
   let ir = types_import_ir(source)
   assert_has(ir, "define i32 @local_sum(i32 %x)")
   assert_has(ir, "define i32 @imported_sum(i32 %x, i32 %y)")
-  assert_has(ir, "define void @mb_drop_Coord(ptr")
-  assert_has(ir, "define void @mb_drop_testpkg__Coord(ptr")
 }
 
 ///|
@@ -279,7 +273,6 @@ test "import: enum variant of an imported type in a local enum" {
     #|}
   let ir = types_import_ir(source)
   assert_has(ir, "define i32 @wrap_sum(ptr %w)")
-  assert_has(ir, "define void @mb_drop_Wrap(ptr")
 }
 
 ///|
@@ -313,8 +306,6 @@ test "import: same-named enum and variants coexist across packages" {
   assert_has(ir, "define i32 @imported_area(ptr %s)")
   assert_has(ir, "define i32 @local_make(i32 %r)")
   assert_has(ir, "define i32 @imported_make(i32 %r)")
-  assert_has(ir, "define void @mb_drop_Shape(ptr")
-  assert_has(ir, "define void @mb_drop_testpkg__Shape(ptr")
 }
 
 ///|
@@ -329,7 +320,6 @@ test "import: qualified variant construction by package name" {
     #|}
   let ir = types_import_ir(source)
   assert_has(ir, "define i32 @qualified_circle(i32 %r)")
-  assert_has(ir, "define void @mb_drop_testpkg__Shape(ptr")
 }
 
 ///|
@@ -356,8 +346,6 @@ test "import: using a variant brings the bare spelling into scope" {
   let ir = types_import_ir(source)
   assert_has(ir, "define i32 @via_using(i32 %r)")
   assert_has(ir, "define i32 @local_still_works(i32 %r)")
-  assert_has(ir, "define void @mb_drop_testpkg__Shape(ptr")
-  assert_has(ir, "define void @mb_drop_Shape(ptr")
 }
 
 ///|
@@ -373,7 +361,6 @@ test "import: using the imported enum type qualifies its variants" {
     #|}
   let ir = types_import_ir(source)
   assert_has(ir, "define i32 @via_type_using(i32 %r)")
-  assert_has(ir, "define void @mb_drop_testpkg__Shape(ptr")
 }
 
 ///|

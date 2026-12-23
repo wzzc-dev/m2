@@ -240,8 +240,8 @@ test "integer array literals and push use width-aware storage" {
     #|  ()
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "call ptr @mb_array_make_raw64(i32 3)")
-  assert_has(ir, "call ptr @mb_array_make_raw(i32 2)")
+  assert_has(ir, "call ptr @moonbit_make_int64_array_raw(i32 3)")
+  assert_has(ir, "call ptr @moonbit_make_int32_array_raw(i32 2)")
   assert_has(ir, "call ptr @mb_array_push_int64(ptr %")
 }
 

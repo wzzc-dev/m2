@@ -52,7 +52,7 @@ test "Array[Bool] literals, indexing, length and for-in lower with i1 elements" 
     #|  count + xs.length() + (if xs[1] { 100 } else { 0 })
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "call ptr @mb_array_make_raw(i32 3)")
+  assert_has(ir, "call ptr @moonbit_make_int32_array_raw(i32 3)")
   assert_has(ir, "store i1 true, ptr")
   assert_has(ir, "store i1 false, ptr")
   assert_has(ir, "getelementptr [0 x i1]")
@@ -129,19 +129,12 @@ test "generic struct fields monomorphize per instantiation" {
   // One instance per distinct instantiation; the generic declaration
   // itself is never emitted.
   assert_has(ir, "define i32 @box_int_value()")
-  assert_has(ir, "define void @mb_drop_Box__Int(ptr %p)")
-  assert_has(ir, "define void @mb_drop_Box__String(ptr %p)")
-  assert_has(ir, "define void @mb_drop_Box__Array__Int(ptr %p)")
-  assert_not_has(ir, "define void @mb_drop_Box(")
-  assert_not_has(ir, "@mb_drop_Box(ptr")
-  assert_has(ir, "call void @mb_drop_Box__Int(ptr")
-  assert_has(ir, "call void @mb_drop_Box__String(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   // Field access on the String instance loads a ptr and increfs.
-  assert_has(ir, "call void @mb_incref(ptr")
+  assert_has(ir, "call void @moonbit_incref(ptr")
   let riscv = riscv_of(source)
-  assert_has(riscv, ".global mb_drop_Box__Int")
   let aarch64 = aarch64_of(source)
-  assert_has(aarch64, ".global _mb_drop_Box__String")
 }
 
 ///|
@@ -175,15 +168,10 @@ test "generic enum variants monomorphize per instantiation" {
   let ir = ir_of(source)
   assert_has(ir, "define i32 @unwrap_int(ptr %w)")
   assert_has(ir, "define i32 @unwrap_string(ptr %w)")
-  assert_has(ir, "define void @mb_drop_Wrapper__Int(ptr %p)")
-  assert_has(ir, "define void @mb_drop_Wrapper__String(ptr %p)")
-  assert_not_has(ir, "define void @mb_drop_Wrapper(")
-  assert_has(ir, "call void @mb_drop_Wrapper__Int(ptr")
-  assert_has(ir, "call void @mb_drop_Wrapper__String(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   let riscv = riscv_of(source)
-  assert_has(riscv, ".global mb_drop_Wrapper__Int")
   let aarch64 = aarch64_of(source)
-  assert_has(aarch64, ".global _mb_drop_Wrapper__String")
 }
 
 ///|
@@ -218,14 +206,9 @@ test "generic struct and enum nest inside each other" {
     #|  }
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "define void @mb_drop_Box__Wrapper__Int(ptr %p)")
-  assert_has(ir, "define void @mb_drop_Wrapper__Box__Int(ptr %p)")
-  assert_has(ir, "define void @mb_drop_array_Wrapper__Int(ptr %p)")
-  assert_has(ir, "call ptr @mb_enum_make_raw(i32")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32")
   let riscv = riscv_of(source)
-  assert_has(riscv, ".global mb_drop_Wrapper__Box__Int")
   let aarch64 = aarch64_of(source)
-  assert_has(aarch64, ".global _mb_drop_Box__Wrapper__Int")
 }
 
 ///|
@@ -258,7 +241,5 @@ test "generic struct and enum inference errors" {
   )
   // A generic declaration that is never instantiated is dropped.
   let ir = ir_of("struct Box[T] { mut v : T }\nfn f() -> Int { 1 }")
-  assert_not_has(ir, "@mb_drop_Box__")
-  assert_not_has(ir, "@mb_drop_Box(")
   assert_has(ir, "define i32 @f()")
 }

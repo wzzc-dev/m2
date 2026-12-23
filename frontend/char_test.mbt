@@ -69,7 +69,7 @@ test "char comparison uses unsigned i32 predicate" {
 }
 
 ///|
-test "char to_string emits UTF-16 units via mb_string_make_raw" {
+test "char to_string emits UTF-16 units via moonbit_make_string_raw" {
   let ir = ir_of(
     (
       #|fn f(c : Char) -> String {
@@ -77,7 +77,7 @@ test "char to_string emits UTF-16 units via mb_string_make_raw" {
       #|}
     ),
   )
-  assert_has(ir, "mb_string_make_raw")
+  assert_has(ir, "moonbit_make_string_raw")
   // BMP path stores one i16 unit; astral path stores two.
   assert_has(ir, "i16")
 }
@@ -91,7 +91,7 @@ test "char to_string of a BMP literal has length 1 in IR" {
       #|}
     ),
   )
-  assert_has(ir, "mb_string_make_raw")
+  assert_has(ir, "moonbit_make_string_raw")
 }
 
 ///|
@@ -119,8 +119,10 @@ test "int to_char materializes Option[Char]" {
       #|}
     ),
   )
-  assert_has(ir, "mb_enum_make_raw")
-  assert_has(ir, "Option__Char")
+  // Option__Char::Some = word offset 0 (2 words: Char is a scalar,
+  // no counted arg); Option__Char::None follows at offset 2.
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 0, i32 0, i32 4)")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 2, i32 1, i32 1)")
 }
 
 ///|
@@ -196,5 +198,5 @@ test "char array and push use the int array path" {
       #|}
     ),
   )
-  assert_has(ir, "mb_array_make_raw")
+  assert_has(ir, "moonbit_make_int32_array_raw")
 }

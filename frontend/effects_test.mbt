@@ -16,7 +16,7 @@ test "effect declaration and handle lower to handler frame and body" {
   let ir = ir_of(source)
   assert_has(ir, "define i32 @greet")
   assert_has(ir, "__mb_handler_stack")
-  assert_has(ir, "mb_alloc_raw")
+  assert_has(ir, "moonbit_malloc")
 }
 
 ///|
@@ -77,7 +77,7 @@ test "early return inside handle restores the handler stack" {
   // The early return restores the saved handler-stack head and frees
   // the frame before returning, rather than leaving it pushed.
   assert_has(ir, "store ptr")
-  assert_has(ir, "call void @mb_free_raw(ptr")
+  assert_has(ir, "call void @moonbit_deferred_free(ptr")
 }
 
 ///|
@@ -120,7 +120,7 @@ test "early break and continue inside handle restore the handler stack" {
   assert_has(ir, "define i32 @ask_break")
   assert_has(ir, "define i32 @ask_continue")
   // Both early exits restore the handler stack before branching.
-  assert_has(ir, "call void @mb_free_raw(ptr")
+  assert_has(ir, "call void @moonbit_deferred_free(ptr")
 }
 
 ///|

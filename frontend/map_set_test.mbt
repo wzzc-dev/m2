@@ -14,7 +14,7 @@ test "HashMap[Int, Int]: set/get upsert lowers to drop helper" {
       #|}
     ),
   )
-  assert_has(ir, "mb_drop_hashmap")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -31,7 +31,7 @@ test "HashMap[Int, Int]: get miss and remove-then-get lower" {
       #|}
     ),
   )
-  assert_has(miss, "mb_drop_hashmap")
+  assert_has(miss, "moonbit_decref")
   let removed = ir_of(
     (
       #|fn main() -> Int {
@@ -46,7 +46,7 @@ test "HashMap[Int, Int]: get miss and remove-then-get lower" {
       #|}
     ),
   )
-  assert_has(removed, "mb_drop_hashmap")
+  assert_has(removed, "moonbit_decref")
 }
 
 ///|
@@ -61,7 +61,7 @@ test "HashMap[String, Int]: string keys use range equality" {
       #|}
     ),
   )
-  assert_has(ir, "mb_drop_hashmap")
+  assert_has(ir, "moonbit_decref")
   assert_has(ir, "mb_string_range_equal")
 }
 
@@ -79,8 +79,8 @@ test "HashMap[String, String]: string values are ref-counted" {
       #|}
     ),
   )
-  assert_has(ir, "mb_drop_hashmap")
-  assert_has(ir, "mb_ref_array_make_raw")
+  assert_has(ir, "moonbit_decref")
+  assert_has(ir, "moonbit_make_ref_array_raw")
 }
 
 ///|
@@ -96,7 +96,7 @@ test "HashMap seeded from an array literal" {
       #|}
     ),
   )
-  assert_has(ir, "mb_drop_hashmap")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -112,7 +112,7 @@ test "HashMap: contains and length lower" {
       #|}
     ),
   )
-  assert_has(ir, "mb_drop_hashmap")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -128,7 +128,7 @@ test "HashSet[Int]: insert dedup lowers to drop helper" {
       #|}
     ),
   )
-  assert_has(ir, "mb_drop_hashset")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -144,7 +144,7 @@ test "HashSet[Int]: contains and remove lower" {
       #|}
     ),
   )
-  assert_has(ir, "mb_drop_hashset")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -161,8 +161,8 @@ test "HashSet[Int]: to_array lowers to a ref/int array copy" {
       #|}
     ),
   )
-  assert_has(ir, "mb_drop_hashset")
-  assert_has(ir, "mb_array_make_raw")
+  assert_has(ir, "moonbit_decref")
+  assert_has(ir, "moonbit_make_int32_array_raw")
 }
 
 ///|
@@ -178,7 +178,7 @@ test "HashSet[String]: string elements dedup" {
       #|}
     ),
   )
-  assert_has(ir, "mb_drop_hashset")
+  assert_has(ir, "moonbit_decref")
   assert_has(ir, "mb_string_range_equal")
 }
 
@@ -331,8 +331,8 @@ test "HashMap: clear lowers to fresh empty arrays and drops the old ones" {
       #|}
     ),
   )
-  assert_has(ir, "mb_array_make_raw")
-  assert_has(ir, "mb_drop_hashmap")
+  assert_has(ir, "moonbit_make_int32_array_raw")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -345,7 +345,7 @@ test "HashMap: is_empty and get_or_default lower" {
       #|}
     ),
   )
-  assert_has(empty, "mb_drop_hashmap")
+  assert_has(empty, "moonbit_decref")
   let god = ir_of(
     (
       #|fn main() -> Int {
@@ -355,7 +355,7 @@ test "HashMap: is_empty and get_or_default lower" {
       #|}
     ),
   )
-  assert_has(god, "mb_drop_hashmap")
+  assert_has(god, "moonbit_decref")
 }
 
 ///|
@@ -369,7 +369,7 @@ test "HashMap: update lowers through the callback call" {
       #|}
     ),
   )
-  assert_has(ir, "mb_drop_hashmap")
+  assert_has(ir, "moonbit_decref")
   assert_has(ir, "__closure_")
 }
 
@@ -387,7 +387,7 @@ test "HashMap: remove_and_get lowers to an Option result" {
       #|}
     ),
   )
-  assert_has(ir, "mb_drop_hashmap")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -402,7 +402,7 @@ test "HashMap and HashSet: copy lowers to independent child arrays" {
       #|}
     ),
   )
-  assert_has(map, "mb_drop_hashmap")
+  assert_has(map, "moonbit_decref")
   let set = ir_of(
     (
       #|fn main() -> Int {
@@ -413,7 +413,7 @@ test "HashMap and HashSet: copy lowers to independent child arrays" {
       #|}
     ),
   )
-  assert_has(set, "mb_drop_hashset")
+  assert_has(set, "moonbit_decref")
 }
 
 ///|
@@ -624,7 +624,7 @@ test "HashSet: union lowers to a fresh set scan" {
     ),
   )
   assert_has(ir, "set_algebra_cond")
-  assert_has(ir, "mb_drop_hashset")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -798,7 +798,7 @@ test "HashMap: merge lowers to a copy plus upsert scan" {
   assert_has(ir, "map_merge_cond")
   assert_has(ir, "map_merge_hit")
   assert_has(ir, "map_merge_miss")
-  assert_has(ir, "mb_drop_hashmap")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -850,7 +850,7 @@ test "HashMap: retain lowers through the predicate call" {
   )
   assert_has(ir, "map_retain_cond")
   assert_has(ir, "__closure_")
-  assert_has(ir, "mb_drop_hashmap")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -868,7 +868,7 @@ test "HashSet: retain lowers through the predicate call" {
   )
   assert_has(ir, "set_retain_cond")
   assert_has(ir, "__closure_")
-  assert_has(ir, "mb_drop_hashset")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -927,7 +927,7 @@ test "HashMap: get_or_init lowers the initializer call on a miss" {
   )
   assert_has(ir, "map_get_or_init_hit")
   assert_has(ir, "__closure_")
-  assert_has(ir, "mb_drop_hashmap")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -945,7 +945,7 @@ test "HashMap: update_or_default lowers the update call on a hit" {
   )
   assert_has(ir, "map_update_or_default_hit")
   assert_has(ir, "__closure_")
-  assert_has(ir, "mb_drop_hashmap")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -963,7 +963,7 @@ test "HashMap: each lowers the callback scan" {
   )
   assert_has(ir, "map_each_cond")
   assert_has(ir, "__closure_")
-  assert_has(ir, "mb_drop_hashmap")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -981,7 +981,7 @@ test "HashMap: filter lowers to a fresh map scan" {
   )
   assert_has(ir, "map_filter_cond")
   assert_has(ir, "__closure_")
-  assert_has(ir, "mb_drop_hashmap")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -997,7 +997,7 @@ test "HashMap: to_array lowers to a fresh tuple array" {
     ),
   )
   assert_has(ir, "map_to_array_cond")
-  assert_has(ir, "mb_drop_hashmap")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|
@@ -1011,7 +1011,7 @@ test "HashMap: from_iter lowers through the pull drain" {
     ),
   )
   assert_has(ir, "map_from_iter_cond")
-  assert_has(ir, "mb_drop_hashmap")
+  assert_has(ir, "moonbit_decref")
 }
 
 ///|

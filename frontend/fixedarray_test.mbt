@@ -3,7 +3,7 @@
 /// runtime-length fixed array (no compile-time `N`; the parser has
 /// no value parameters, so `FixedArray[T, N]` is rejected at
 /// extraction). Heap layout is identical to `Array[T]` — same
-/// `mb_array_make_raw` family and header `meta` — but the type stays
+/// `moonbit_make_int32_array_raw` family and header `meta` — but the type stays
 /// distinct from `Array[T]` (no unification). Writes through a
 /// `let mut` binding are bounds-checked and trap out of range.
 test "FixedArray[Int] literal reads and writes through a let mut binding" {
@@ -15,13 +15,13 @@ test "FixedArray[Int] literal reads and writes through a let mut binding" {
     #|}
   let ir = ir_of(source)
   // Plain scalar payload, like an `Array[Int]` literal.
-  assert_has(ir, "call ptr @mb_array_make_raw(i32 3)")
+  assert_has(ir, "call ptr @moonbit_make_int32_array_raw(i32 3)")
   // The write is bounds-checked against the header `meta` and traps.
   assert_has(ir, "call void @mb_abort()")
   let riscv = riscv_of(source)
-  assert_has(riscv, "call mb_array_make_raw")
+  assert_has(riscv, "call moonbit_make_int32_array_raw")
   let aarch64 = aarch64_of(source)
-  assert_has(aarch64, "bl _mb_array_make_raw")
+  assert_has(aarch64, "bl _moonbit_make_int32_array_raw")
 }
 
 ///|
@@ -32,7 +32,7 @@ test "FixedArray[String] literal uses the ref-array allocator" {
     #|  xs.length()
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "call ptr @mb_ref_array_make_raw(i32 2)")
+  assert_has(ir, "call ptr @moonbit_make_ref_array_raw(i32 2)")
   // Reads the header `meta` for `length()`.
   assert_has(ir, "getelementptr { i32, i32 }, ptr")
 }
@@ -47,9 +47,9 @@ test "FixedArray::make fills every slot with the initial value" {
   let ir = ir_of(source)
   // Length is clamped (`len <= 0` -> empty) via a phi merge.
   assert_has(ir, "fa_len")
-  assert_has(ir, "call ptr @mb_array_make_raw(")
+  assert_has(ir, "call ptr @moonbit_make_int32_array_raw(")
   let riscv = riscv_of(source)
-  assert_has(riscv, "call mb_array_make_raw")
+  assert_has(riscv, "call moonbit_make_int32_array_raw")
 }
 
 ///|
@@ -60,9 +60,9 @@ test "FixedArray::make with String initial value increfs per slot" {
     #|  xs.length()
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "call ptr @mb_ref_array_make_raw(")
+  assert_has(ir, "call ptr @moonbit_make_ref_array_raw(")
   // Each filled slot gets an independent reference.
-  assert_has(ir, "call void @mb_incref(ptr")
+  assert_has(ir, "call void @moonbit_incref(ptr")
 }
 
 ///|
@@ -76,7 +76,7 @@ test "FixedArray::makei calls the closure per index" {
   // The closure is invoked once per slot in the fill loop.
   assert_has(ir, "call ptr @")
   let riscv = riscv_of(source)
-  assert_has(riscv, "call mb_array_make_raw")
+  assert_has(riscv, "call moonbit_make_int32_array_raw")
 }
 
 ///|
@@ -88,12 +88,14 @@ test "FixedArray::from_array copies an Array" {
     #|}
   let ir = ir_of(source)
   // Source and destination are both plain scalar payloads.
-  let parts = ir.split("call ptr @mb_array_make_raw(i32 ")
+  let parts = ir.split("call ptr @moonbit_make_int32_array_raw(i32 ")
   if parts.count() != 3 {
-    fail("expected 2 mb_array_make_raw allocations, got \{parts.count() - 1}")
+    fail(
+      "expected 2 moonbit_make_int32_array_raw allocations, got \{parts.count() - 1}",
+    )
   }
   // The source is released after the copy.
-  assert_has(ir, "call void @mb_decref(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
 }
 
 ///|
@@ -105,9 +107,9 @@ test "FixedArray::from_array copies from an ArrayView" {
     #|  xs[0] + xs[1]
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
   let riscv = riscv_of(source)
-  assert_has(riscv, "call mb_array_make_raw")
+  assert_has(riscv, "call moonbit_make_int32_array_raw")
 }
 
 ///|
@@ -120,9 +122,9 @@ test "Array::from_fixed_array copies back to an Array" {
     #|}
   let ir = ir_of(source)
   let riscv = riscv_of(source)
-  assert_has(riscv, "call mb_array_make_raw")
+  assert_has(riscv, "call moonbit_make_int32_array_raw")
   let aarch64 = aarch64_of(source)
-  assert_has(aarch64, "bl _mb_array_make_raw")
+  assert_has(aarch64, "bl _moonbit_make_int32_array_raw")
 }
 
 ///|
@@ -137,7 +139,7 @@ test "FixedArray get, contains and is_empty lower" {
     #|}
   let ir = ir_of(source)
   // `.get()` builds the `Option` through the enum allocator.
-  assert_has(ir, "call ptr @mb_enum_make_raw(i32 ")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 ")
 
   let contains_source =
     #|fn fa_contains() -> Bool {
@@ -165,9 +167,9 @@ test "FixedArray slicing produces an ArrayView" {
     #|  v[0] + v[1]
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
   let riscv = riscv_of(source)
-  assert_has(riscv, "call mb_struct_make_raw")
+  assert_has(riscv, "call mb_regular_make_raw")
 }
 
 ///|
@@ -237,15 +239,15 @@ test "FixedArray unsafe_view lowers as an owned-reference transfer" {
   assert_not_has(ir, "call void @mb_abort()")
   assert_not_has(ir, "icmp sge i32")
   assert_not_has(ir, "icmp slt i32")
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
-  assert_has(ir, "@mb_layout_ArrayView")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
+  assert_has(ir, "@moonbit_layout_table_data")
   // The FixedArray parameter is incref'd on entry and the
   // `unsafe_get` load increfs the (scalar) element a no-op — count
   // exactly the 3 incref sites the module template emits for a
   // parameter-only program; the view transfer itself adds none.
-  let incref_parts = ir.split("call void @mb_incref(ptr")
+  let incref_parts = ir.split("call void @moonbit_incref(ptr")
   if incref_parts.length() != 4 {
-    fail("unexpected mb_incref count for a transfer-only unsafe_view")
+    fail("unexpected moonbit_incref count for a transfer-only unsafe_view")
   }
   let riscv = riscv_of(source)
   assert_not_has(riscv, "call mb_abort")
@@ -258,7 +260,7 @@ test "FixedArray unsafe_view lowers as an owned-reference transfer" {
     #|  v.unsafe_get(1).length()
     #|}
   let sir = ir_of(string_source)
-  assert_has(sir, "call void @mb_incref(ptr")
+  assert_has(sir, "call void @moonbit_incref(ptr")
   assert_not_has(sir, "call void @mb_abort()")
   // Non-FixedArray receivers are rejected (see arrayview_test.mbt
   // for the Array/String cases).

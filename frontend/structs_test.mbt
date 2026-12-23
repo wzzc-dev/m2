@@ -22,19 +22,19 @@ test "struct literal, field access and field assignment lower to headed heap obj
   assert_has(ir, "define i32 @point_sum()")
   assert_has(ir, "define i32 @point_move()")
   assert_has(ir, "define i32 @point_return(ptr %p)")
-  assert_has(ir, "call ptr @mb_struct_make_raw(i32 0, i32 8)")
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 0, i32 8)")
   assert_has(ir, "getelementptr { i32, i32 }, ptr")
   assert_has(ir, "store i32 3, ptr")
   assert_has(ir, "store i32 4, ptr")
   assert_has(ir, "load i32, ptr")
-  assert_has(ir, "call void @mb_incref(ptr")
-  assert_has(ir, "call void @mb_decref(ptr")
+  assert_has(ir, "call void @moonbit_incref(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   let riscv = riscv_of(source)
   assert_has(riscv, ".global point_sum")
-  assert_has(riscv, "call mb_struct_make_raw")
+  assert_has(riscv, "call mb_regular_make_raw")
   let aarch64 = aarch64_of(source)
   assert_has(aarch64, ".global _point_sum")
-  assert_has(aarch64, "bl _mb_struct_make_raw")
+  assert_has(aarch64, "bl _mb_regular_make_raw")
 }
 
 ///|
@@ -126,10 +126,7 @@ test "struct fields support nested heap types (String, Array, struct, enum)" {
   let ir = ir_of(source)
   assert_has(ir, "define i32 @outer_label_len()")
   assert_has(ir, "define i32 @outer_inner_x()")
-  assert_has(ir, "define void @mb_drop_Outer(ptr %p)")
-  assert_has(ir, "define void @mb_drop_Inner(ptr %p)")
-  assert_has(ir, "define void @mb_drop_Choice(ptr %p)")
-  assert_has(ir, "call void @mb_drop_Outer(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
 }
 
 ///|
@@ -148,8 +145,7 @@ test "struct field of function type lowers to kind-3 closure field" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define i32 @handler_apply()")
-  assert_has(ir, "define void @mb_drop_Handler(ptr %p)")
-  assert_has(ir, "call void @mb_drop_closure_env(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }

@@ -1,16 +1,6 @@
 ///|
 
 ///|
-/// Layout ids reserved for the built-in view types (`ArrayView`,
-/// `MutArrayView`, `BytesView`), which are assigned after the
-/// user declarations in `lower_program`. Closure environments start
-/// above this reserve so adding a built-in view never renumbers
-/// pre-existing closure layouts (the runtime's layout tables are
-/// keyed by id, and renumbering would churn every closure call
-/// site's `mb_closure_make_raw` argument).
-const VIEW_LAYOUT_RESERVE : Int32 = 4
-
-///|
 priv struct Lowerer {
   ctx : @IR.Context
   builder : @IR.IRBuilder
@@ -54,28 +44,31 @@ priv struct Lowerer {
   struct_fields : Map[String, Array[SubStructField]]
   /// Enum layouts: name -> variants in declaration order.
   enum_variants : Map[String, Array[SubVariant]]
-  /// Drop helpers: `mb_drop_<Type>` -> IR function. Generated for
-  /// every struct/enum type (see `lower_drop_helpers`).
-  drop_funcs : Map[String, @IR.Function]
-  /// Cycle-collection layout ids: struct/enum name -> id, assigned
-  /// in declaration order by `assign_layout_ids` before any
-  /// function is lowered. The runtime scans REGULAR objects via
-  /// the child-offset tables registered by `mb_register_layouts`.
+  /// Layout table word offsets: struct/enum name -> word offset of
+  /// the first variant's entry in the flattened static
+  /// `moonbit_layout_table_data` (see `lower_layout_table`). A
+  /// header's layout index is a word offset, not an entry ordinal:
+  /// the official runtime indexes the flattened array directly
+  /// (`Moonbit_header_layout` in `runtime/upstream/runtime.c`), so
+  /// offsets are computed from the payload shapes before any
+  /// function is lowered. Enums additionally record every variant's
+  /// offset in `layout_variant_offsets`.
   layout_ids : Map[String, Int32]
+  /// Enum name -> per-variant word offsets, parallel to the enum's
+  /// `variants` (index = tag).
+  layout_variant_offsets : Map[String, Array[Int32]]
   /// Closure environment layouts: capture signature key ->
-  /// (layout id, struct type, counted capture field indices with
+  /// (word offset, struct type, counted capture field indices with
   /// their resolved types). One entry per distinct capture
-  /// signature seen while lowering; the runtime scans counted
-  /// captures via the child-offset tables registered by
-  /// `mb_register_layouts`, and drops them through the generated
-  /// `mb_drop_closure_env` helper.
+  /// signature seen while lowering; `lower_layout_table` records
+  /// the counted captures into the static `moonbit_layout_table`
+  /// so the official `moonbit_drop_object` drops them.
   closure_layouts : Map[String, (Int32, @IR.StructType, Array[(Int32, ResTy)])]
-  /// Next free layout id for closure environments (starts above
-  /// the struct/enum and built-in view ids assigned in
-  /// `lower_program`, plus the `VIEW_LAYOUT_RESERVE` spare ids).
+  /// Next free word offset for closure environments: starts at the
+  /// total word count of the static layouts assigned in
+  /// `lower_program` and advances by each new environment's entry
+  /// size (`2 + counted captures`).
   mut next_closure_layout_id : Int32
-  /// Shell block pending from the most recent `emit_rc_guard`.
-  mut drop_shell_block : @IR.BasicBlock?
   /// Open `try` handlers (innermost last): each entry is the
   /// payload slot and catch block of one `TETry`. `TERaise` and
   /// fallible `parse_*` calls branch to the innermost entry.
@@ -408,8 +401,9 @@ fn Lowerer::call_runtime(
 }
 
 ///|
-/// Emit `mb_incref` for a counted heap object (including `ResFn`
-/// closure environments, which are headed kind-3 objects). No-op
+/// Emit `moonbit_incref` for a counted heap object (including
+/// `ResFn` closure environments, which are INDEXED-layout
+/// objects). No-op
 /// for scalar/Unit types. Callers must guarantee `value` is a live
 /// counted pointer.
 fn Lowerer::incref(
@@ -418,7 +412,7 @@ fn Lowerer::incref(
   value : &@IR.Value,
 ) -> Unit raise {
   if is_counted_ty(ty) {
-    let _ = self.builder.createCall(self.runtime_func("mb_incref"), [value])
+    let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [value])
   }
 }
 
@@ -475,17 +469,18 @@ fn Lowerer::keep_phi_used(
 }
 
 ///|
-/// Emit `mb_decref` for a counted heap object. No-op for scalar/Unit
-/// types. For closure environments, `mb_decref` to zero routes
-/// through the generated `mb_drop_closure_env` helper (see
-/// `lower_drop_helpers`), so a plain decref here is correct.
+/// Emit `moonbit_decref` for a counted heap object. No-op for
+/// scalar/Unit types. The official runtime's `moonbit_drop_object`
+/// (driven by the static `moonbit_layout_table` installed by
+/// `mb_init_layouts_entry`) scans INDEXED layouts, so closure
+/// environments, structs and enums all drop through this one call.
 fn Lowerer::decref(
   self : Lowerer,
   ty : ResTy,
   value : &@IR.Value,
 ) -> Unit raise {
   if is_counted_ty(ty) {
-    let _ = self.builder.createCall(self.runtime_func("mb_decref"), [value])
+    let _ = self.builder.createCall(self.runtime_func("moonbit_decref"), [value])
   }
 }
 
@@ -510,144 +505,18 @@ fn is_ref_elem(ty : ResTy) -> Bool {
 }
 
 ///|
-/// Drop one counted value: for a struct/enum object, run the
-/// per-type drop helper (which decrefs the object's counted fields
-/// when its refcount reaches zero, then decrefs the shell); for a
-/// function value, run the generated `mb_drop_closure_env` helper
-/// (the environment's counted captures are released, then the shell
-/// decref'd; `mb_decref` to zero reaches the same helper from the
-/// runtime, so this is the single drop path for environments); for
-/// all other counted types, a plain `mb_decref`. No-op for scalars.
-/// The helpers must already be registered in `drop_funcs` (see
-/// `lower_drop_helpers`).
+/// Drop one counted value. With the official runtime, a single
+/// `moonbit_decref` suffices for every counted type: when the
+/// refcount reaches zero, `moonbit_drop_object` scans the object's
+/// children from the static `moonbit_layout_table` (REGULAR
+/// objects) or decrefs REF_ARRAY elements and frees the shell.
+/// No-op for scalars (see `decref`).
 fn Lowerer::drop_value(
   self : Lowerer,
   ty : ResTy,
   value : &@IR.Value,
 ) -> Unit raise {
-  match ty {
-    ResStruct(name) =>
-      match self.drop_funcs.get("mb_drop_" + name) {
-        Some(func) => {
-          let _ = self.builder.createCall(func, [value])
-        }
-        None =>
-          raise FrontendError(
-            "internal lowering error: missing drop helper for struct '\{name}'",
-          )
-      }
-    ResEnum(name) =>
-      match self.drop_funcs.get("mb_drop_" + name) {
-        Some(func) => {
-          let _ = self.builder.createCall(func, [value])
-        }
-        None =>
-          raise FrontendError(
-            "internal lowering error: missing drop helper for enum '\{name}'",
-          )
-      }
-    ResArray(ResStruct(name)) | ResFixedArray(ResStruct(name)) =>
-      match self.drop_funcs.get("mb_drop_array_" + name) {
-        Some(func) => {
-          let _ = self.builder.createCall(func, [value])
-        }
-        None =>
-          raise FrontendError(
-            "internal lowering error: missing drop helper for Array/FixedArray[struct '\{name}']",
-          )
-      }
-    ResArray(ResEnum(name)) | ResFixedArray(ResEnum(name)) =>
-      match self.drop_funcs.get("mb_drop_array_" + name) {
-        Some(func) => {
-          let _ = self.builder.createCall(func, [value])
-        }
-        None =>
-          raise FrontendError(
-            "internal lowering error: missing drop helper for Array/FixedArray[enum '\{name}']",
-          )
-      }
-    ResTuple(elems) =>
-      match self.drop_funcs.get("mb_drop_tuple_" + tuple_key(elems)) {
-        Some(func) => {
-          let _ = self.builder.createCall(func, [value])
-        }
-        None =>
-          raise FrontendError(
-            "internal lowering error: missing drop helper for tuple '\{tuple_key(elems)}'",
-          )
-      }
-    ResArray(ResTuple(elems)) | ResFixedArray(ResTuple(elems)) =>
-      match self.drop_funcs.get("mb_drop_array_tuple_" + tuple_key(elems)) {
-        Some(func) => {
-          let _ = self.builder.createCall(func, [value])
-        }
-        None =>
-          raise FrontendError(
-            "internal lowering error: missing drop helper for Array/FixedArray[tuple '\{tuple_key(elems)}']",
-          )
-      }
-    ResFn(_, _) =>
-      match self.drop_funcs.get("mb_drop_closure_env") {
-        Some(func) => {
-          let _ = self.builder.createCall(func, [value])
-        }
-        None =>
-          raise FrontendError(
-            "internal lowering error: missing drop helper for closure environment",
-          )
-      }
-    ResArrayView(_) =>
-      match self.drop_funcs.get("mb_drop_array_view") {
-        Some(func) => {
-          let _ = self.builder.createCall(func, [value])
-        }
-        None =>
-          raise FrontendError(
-            "internal lowering error: missing drop helper for ArrayView",
-          )
-      }
-    ResBytesView =>
-      match self.drop_funcs.get("mb_drop_bytes_view") {
-        Some(func) => {
-          let _ = self.builder.createCall(func, [value])
-        }
-        None =>
-          raise FrontendError(
-            "internal lowering error: missing drop helper for BytesView",
-          )
-      }
-    ResMutArrayView(_) =>
-      match self.drop_funcs.get("mb_drop_mut_array_view") {
-        Some(func) => {
-          let _ = self.builder.createCall(func, [value])
-        }
-        None =>
-          raise FrontendError(
-            "internal lowering error: missing drop helper for MutArrayView",
-          )
-      }
-    ResMap(k_ty, v_ty) =>
-      match self.drop_funcs.get("mb_drop_hashmap_" + map_key(k_ty, v_ty)) {
-        Some(func) => {
-          let _ = self.builder.createCall(func, [value])
-        }
-        None =>
-          raise FrontendError(
-            "internal lowering error: missing drop helper for HashMap[\{res_name(k_ty)}, \{res_name(v_ty)}]",
-          )
-      }
-    ResSet(e_ty) =>
-      match self.drop_funcs.get("mb_drop_hashset_" + set_key(e_ty)) {
-        Some(func) => {
-          let _ = self.builder.createCall(func, [value])
-        }
-        None =>
-          raise FrontendError(
-            "internal lowering error: missing drop helper for HashSet[\{res_name(e_ty)}]",
-          )
-      }
-    _ => self.decref(ty, value)
-  }
+  self.decref(ty, value)
 }
 
 ///|
@@ -728,7 +597,10 @@ fn Lowerer::restore_handle(self : Lowerer, state : HandleState) -> Unit raise {
     let frame = state.frames[i]
     let handler_fn = self.frame_load(frame, 3, self.ptr_ty)
     self.drop_value(ResFn([], ResUnit), handler_fn)
-    let _ = self.builder.createCall(self.runtime_func("mb_free_raw"), [frame])
+    let _ = self.builder.createCall(
+      self.runtime_func("moonbit_deferred_free"),
+      [frame],
+    )
   }
 }
 
@@ -752,9 +624,13 @@ fn Lowerer::unwind_handles(self : Lowerer, keep : Int32) -> Unit raise {
 }
 
 ///|
-/// Layout id assigned to a struct/enum name by `assign_layout_ids`.
-/// The runtime uses it to find the child-offset table registered
-/// by `mb_register_layouts`.
+/// Word offset of the layout entry for a struct, tuple shape, view
+/// or container instantiation, assigned in `lower_program` before
+/// any function is lowered. The generated static
+/// `moonbit_layout_table_data` is indexed by word offset (see
+/// `lower_layout_table`), so this value is what the header `meta`
+/// must encode. For an enum, this is the offset of its first
+/// variant's entry; use `layout_variant_offset` for other variants.
 fn Lowerer::layout_id_of(
   self : Lowerer,
   name : String,
@@ -767,9 +643,35 @@ fn Lowerer::layout_id_of(
 }
 
 ///|
+/// Word offset of variant `tag` of enum `name` in the flattened
+/// `moonbit_layout_table_data`. Variant entries are laid out in
+/// declaration order, each `2 + counted_arg_count` words long, so
+/// offsets are not `base + tag`.
+fn Lowerer::layout_variant_offset(
+  self : Lowerer,
+  name : String,
+  tag : Int32,
+) -> Int32 raise FrontendError {
+  match self.layout_variant_offsets.get(name) {
+    Some(offsets) =>
+      if tag >= 0 && tag < offsets.length() {
+        offsets[tag]
+      } else {
+        raise FrontendError(
+          "internal lowering error: variant tag \{tag} out of range for '\{name}'",
+        )
+      }
+    None =>
+      raise FrontendError(
+        "internal lowering error: no variant offsets for '\{name}'",
+      )
+  }
+}
+
+///|
 /// Stable name for a tuple shape: `encode_ty_key` of the
 /// declaration-level tuple type (e.g. `TupleInt_Bool`). Used as the
-/// layout-id key and the `mb_drop_tuple_<key>` helper name.
+/// layout-id key in `assign_layout_ids`.
 fn tuple_key(elems : Array[ResTy]) -> String raise FrontendError {
   encode_ty_key(ResTuple(elems) |> res_to_ty)
 }
@@ -800,15 +702,15 @@ fn Lowerer::tuple_layout_id_of(
 ///|
 /// Stable name for a `HashMap[K, V]` instantiation: `encode_ty_key`
 /// of the `TyMap` (e.g. `HashMap__Int_String`). Used as the layout-id
-/// key and the `mb_drop_hashmap_<key>` helper name.
+/// key in `assign_layout_ids`.
 fn map_key(key : ResTy, value : ResTy) -> String raise FrontendError {
   encode_ty_key(res_to_ty(ResMap(key, value)))
 }
 
 ///|
 /// Stable name for a `HashSet[T]` instantiation: `encode_ty_key` of
-/// the `TySet` (e.g. `HashSet__Int`). Used as the layout-id key and
-/// the `mb_drop_hashset_<key>` helper name.
+/// the `TySet` (e.g. `HashSet__Int`). Used as the layout-id key in
+/// `assign_layout_ids`.
 fn set_key(elem : ResTy) -> String raise FrontendError {
   encode_ty_key(res_to_ty(ResSet(elem)))
 }
@@ -908,7 +810,7 @@ fn Lowerer::element_ptr(
 /// Payload type of a read-only `ArrayView` object:
 /// `struct { ptr buf, i32 start, i32 length }`. `buf` is the backing
 /// array's payload pointer, owned by the view (incref'd at creation,
-/// dropped by `mb_drop_array_view`).
+/// released by `moonbit_decref` through the view's layout entry).
 fn Lowerer::view_payload_type(self : Lowerer) -> @IR.StructType raise {
   self.ctx.getStructType([
     (self.ptr_ty : &@IR.Type),
@@ -944,7 +846,7 @@ fn Lowerer::construct_view(
   length : &@IR.Value,
 ) -> &@IR.Value raise {
   let payload_ty = self.view_payload_type()
-  let view_ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+  let view_ptr = self.call_runtime_ptr("mb_regular_make_raw", [
     (self.ctx.getConstInt32(self.layout_id_of(layout_key)) : &@IR.Value),
     self.ctx.getConstInt32(
       self.builder
@@ -1049,7 +951,7 @@ fn Lowerer::lower_char_to_string(
   )
   let _ = self.builder.createCondBr(is_bmp, bmp_bb, astral_bb)
   self.builder.setInsertPoint(bmp_bb)
-  let bmp_ptr = self.call_runtime_ptr("mb_string_make_raw", [
+  let bmp_ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
     (self.ctx.getConstInt32(1) : &@IR.Value),
   ])
   let i16_as_type = (self.ctx.getInt16Ty() : &@IR.Type)
@@ -1066,7 +968,7 @@ fn Lowerer::lower_char_to_string(
     let _ = self.builder.createBr(merge_bb)
   }
   self.builder.setInsertPoint(astral_bb)
-  let astral_ptr = self.call_runtime_ptr("mb_string_make_raw", [
+  let astral_ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
     (self.ctx.getConstInt32(2) : &@IR.Value),
   ])
   let v = self.builder.createSub(
@@ -1202,7 +1104,7 @@ fn Lowerer::ascii_string_literal(
   self : Lowerer,
   unit : Int32,
 ) -> &@IR.Value raise {
-  let ptr = self.call_runtime_ptr("mb_string_make_raw", [
+  let ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
     (self.ctx.getConstInt32(1) : &@IR.Value),
   ])
   let _ = self.builder.createStore(
@@ -1226,7 +1128,7 @@ fn Lowerer::string_from_i32_unit(
   self : Lowerer,
   unit : &@IR.Value,
 ) -> &@IR.Value raise {
-  let ptr = self.call_runtime_ptr("mb_string_make_raw", [
+  let ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
     (self.ctx.getConstInt32(1) : &@IR.Value),
   ])
   let _ = self.builder.createStore(
@@ -1244,7 +1146,7 @@ fn Lowerer::string_from_i32_unit(
 /// Append a literal ASCII fragment `units` (UTF-16 code units, all
 /// ASCII in practice) to `acc`, consuming `acc` and returning the
 /// fresh concatenation. Each unit is a one-unit allocation merged
-/// with `mb_string_concat`; both operands are dropped after the
+/// with `moonbit_add_string`; both operands are dropped after the
 /// call, since the runtime copies their code units.
 fn Lowerer::append_ascii(
   self : Lowerer,
@@ -1254,7 +1156,7 @@ fn Lowerer::append_ascii(
   let mut result = acc
   for unit in units {
     let fragment = self.ascii_string_literal(unit)
-    let merged = self.call_runtime_ptr("mb_string_concat", [result, fragment])
+    let merged = self.call_runtime_ptr("moonbit_add_string", [result, fragment])
     self.drop_value(ResString, result)
     self.drop_value(ResString, fragment)
     result = merged
@@ -1275,7 +1177,8 @@ fn show_string_value(value : &@IR.Value) -> &@IR.Value {
 /// core's `Show for Bytes` does: `b"..."` with printable ASCII
 /// (`0x20..=0x7E` except `"` and `\`) verbatim and every other byte
 /// as `\xHH` (lowercase hex), matching `BytesView::escape_to`.
-/// Built with `mb_string_concat` fragments, like `Array` formatting;
+/// Built with `moonbit_add_string` fragments, like `Array`
+/// formatting;
 /// the byte loop is a plain index loop over the `i8` payload.
 fn Lowerer::show_bytes_value(
   self : Lowerer,
@@ -1358,7 +1261,7 @@ fn Lowerer::show_bytes_value(
   self.builder.setInsertPoint(plain_bb)
   let acc_plain = self.builder.createLoad(self.ptr_ty, acc_ptr)
   let plain_char = self.string_from_i32_unit(byte)
-  let plain_joined = self.call_runtime_ptr("mb_string_concat", [
+  let plain_joined = self.call_runtime_ptr("moonbit_add_string", [
     acc_plain, plain_char,
   ])
   self.drop_value(ResString, acc_plain)
@@ -1379,11 +1282,15 @@ fn Lowerer::show_bytes_value(
   let high_digit = self.hex_digit_value(high, "show_bytes_high")
   let low_digit = self.hex_digit_value(low, "show_bytes_low")
   let high_char = self.string_from_i32_unit(high_digit)
-  let with_high = self.call_runtime_ptr("mb_string_concat", [escaped, high_char])
+  let with_high = self.call_runtime_ptr("moonbit_add_string", [
+    escaped, high_char,
+  ])
   self.drop_value(ResString, escaped)
   self.drop_value(ResString, high_char)
   let low_char = self.string_from_i32_unit(low_digit)
-  let with_low = self.call_runtime_ptr("mb_string_concat", [with_high, low_char])
+  let with_low = self.call_runtime_ptr("moonbit_add_string", [
+    with_high, low_char,
+  ])
   self.drop_value(ResString, with_high)
   self.drop_value(ResString, low_char)
   let _ = self.builder.createStore(with_low, acc_ptr)
@@ -1478,11 +1385,11 @@ fn Lowerer::show_array_value(
   let _ = self.builder.createBr(join_bb)
   self.builder.setInsertPoint(sep_bb)
   let comma = self.ascii_string_literal(44) // ','
-  let with_comma = self.call_runtime_ptr("mb_string_concat", [acc, comma])
+  let with_comma = self.call_runtime_ptr("moonbit_add_string", [acc, comma])
   self.drop_value(ResString, acc)
   self.drop_value(ResString, comma)
   let space = self.ascii_string_literal(32) // ' '
-  let separated_value = self.call_runtime_ptr("mb_string_concat", [
+  let separated_value = self.call_runtime_ptr("moonbit_add_string", [
     with_comma, space,
   ])
   self.drop_value(ResString, with_comma)
@@ -1500,7 +1407,9 @@ fn Lowerer::show_array_value(
   // formatter consumes; scalars are plain values.
   self.incref(elem, element)
   let formatted = self.show_value(elem, element)
-  let joined = self.call_runtime_ptr("mb_string_concat", [separated, formatted])
+  let joined = self.call_runtime_ptr("moonbit_add_string", [
+    separated, formatted,
+  ])
   self.drop_value(ResString, separated)
   self.drop_value(ResString, formatted)
   let _ = self.builder.createStore(joined, acc_ptr)
@@ -2314,7 +2223,7 @@ fn bind_constr_pattern(
 /// by zero and `MIN / -1` / `MIN % -1` trap or return arbitrary
 /// values in core, which the native `sdiv`/`srem` mirrors. Unsigned
 /// division/remainder go through runtime helpers because MoonMIR's
-/// `Div`/`Rem` are signed-only (see `runtime/runtime.c`). Shifts
+/// `Div`/`Rem` are signed-only (see `runtime/mb_helpers.c`). Shifts
 /// mask the amount with `& (width - 1)` before shifting; signed
 /// right shift is arithmetic, unsigned right shift logical. The
 /// result is normalized for the 16-bit types, whose `i32` containers
@@ -2390,7 +2299,7 @@ fn Lowerer::test_pattern(
           // scrutinee's fresh reference is dropped by the match
           // caller, the literal's by us here).
           let len_value = (self.ctx.getConstInt32(units.length()) : &@IR.Value)
-          let literal_ptr = self.call_runtime_ptr("mb_string_make_raw", [
+          let literal_ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
             len_value,
           ])
           let i16_as_type = (self.i16_ty : &@IR.Type)
@@ -2406,10 +2315,10 @@ fn Lowerer::test_pattern(
           }
           self.incref(ResString, value)
           let cmp = self.call_runtime("mb_string_compare", [value, literal_ptr])
-          let _ = self.builder.createCall(self.runtime_func("mb_decref"), [
+          let _ = self.builder.createCall(self.runtime_func("moonbit_decref"), [
             value,
           ])
-          let _ = self.builder.createCall(self.runtime_func("mb_decref"), [
+          let _ = self.builder.createCall(self.runtime_func("moonbit_decref"), [
             literal_ptr,
           ])
           let is_equal = self.builder.createICmpEQ(
@@ -2968,14 +2877,14 @@ fn Lowerer::build_rest_slice(
   )
   let result_ptr = match elem {
     ResInt64 | ResUInt64 =>
-      self.call_runtime_ptr("mb_array_make_raw64", [count])
-    ResFloat => self.call_runtime_ptr("mb_array_make_raw_float", [count])
-    ResDouble => self.call_runtime_ptr("mb_array_make_raw_double", [count])
+      self.call_runtime_ptr("moonbit_make_int64_array_raw", [count])
+    ResFloat => self.call_runtime_ptr("moonbit_make_float_array_raw", [count])
+    ResDouble => self.call_runtime_ptr("moonbit_make_double_array_raw", [count])
     _ =>
       if is_ref_elem(elem) {
-        self.call_runtime_ptr("mb_ref_array_make_raw", [count])
+        self.call_runtime_ptr("moonbit_make_ref_array_raw", [count])
       } else {
-        self.call_runtime_ptr("mb_array_make_raw", [count])
+        self.call_runtime_ptr("moonbit_make_int32_array_raw", [count])
       }
   }
   let func = self.builder.getInsertFunction()
@@ -3202,11 +3111,12 @@ fn Lowerer::lower_expr(
     TEUnitLit => None
     TEBytesLit(bytes) => {
       // A `Bytes` object: headed VAL_ARRAY-kind allocation with an
-      // `i8` payload. Allocate via `mb_bytes_make_raw` and store
+      // `i8` payload. Allocate via `moonbit_make_bytes_raw` and
+      // store
       // each byte (a plain `i8` store; the runtime zeroes the
       // payload, so an empty literal needs no stores).
       let len_value = (self.ctx.getConstInt32(bytes.length()) : &@IR.Value)
-      let ptr = self.call_runtime_ptr("mb_bytes_make_raw", [len_value])
+      let ptr = self.call_runtime_ptr("moonbit_make_bytes_raw", [len_value])
       let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
       for i, byte in bytes {
         let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
@@ -3281,8 +3191,10 @@ fn Lowerer::lower_expr(
       let valid = self.char_scalar_test(value)
       let _ = self.builder.createCondBr(valid, some_bb, none_bb)
       self.builder.setInsertPoint(some_bb)
-      let some_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
-        (self.ctx.getConstInt32(self.layout_id_of(instance_name)) : &@IR.Value),
+      let some_ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
+        (
+          self.ctx.getConstInt32(self.layout_variant_offset(instance_name, 0)) :
+          &@IR.Value),
         (self.ctx.getConstInt32(0) : &@IR.Value),
         self.ctx.getConstInt32(
           self.builder
@@ -3302,8 +3214,10 @@ fn Lowerer::lower_expr(
       }
       self.builder.setInsertPoint(none_bb)
       let none_payload = self.variant_payload_type([])
-      let none_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
-        (self.ctx.getConstInt32(self.layout_id_of(instance_name)) : &@IR.Value),
+      let none_ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
+        (
+          self.ctx.getConstInt32(self.layout_variant_offset(instance_name, 1)) :
+          &@IR.Value),
         (self.ctx.getConstInt32(1) : &@IR.Value),
         self.ctx.getConstInt32(
           self.builder
@@ -3349,10 +3263,12 @@ fn Lowerer::lower_expr(
       )
       self.builder.setInsertPoint(neg_bb)
       // Only the negative-length path allocates the empty fallback.
-      let empty_ptr = self.call_runtime_ptr("mb_bytes_make_raw", [zero_value])
+      let empty_ptr = self.call_runtime_ptr("moonbit_make_bytes_raw", [
+        zero_value,
+      ])
       let _ = self.builder.createBr(done_bb)
       self.builder.setInsertPoint(fill_bb)
-      let ptr = self.call_runtime_ptr("mb_bytes_make_raw", [len_value])
+      let ptr = self.call_runtime_ptr("moonbit_make_bytes_raw", [len_value])
       let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
       let loop_bb = self.add_block(func, "bytes_make_loop")
       let body_bb = self.add_block(func, "bytes_make_body")
@@ -3403,7 +3319,7 @@ fn Lowerer::lower_expr(
         self.i32_ty,
         self.header_meta_ptr(array_ptr),
       )
-      let ptr = self.call_runtime_ptr("mb_bytes_make_raw", [len_value])
+      let ptr = self.call_runtime_ptr("moonbit_make_bytes_raw", [len_value])
       let i32_as_type = (self.i32_ty : &@IR.Type)
       let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
       let func = self.builder.getInsertFunction()
@@ -3467,7 +3383,7 @@ fn Lowerer::lower_expr(
         len_value,
         (self.ctx.getConstInt32(2) : &@IR.Value),
       )
-      let ptr = self.call_runtime_ptr("mb_bytes_make_raw", [byte_len])
+      let ptr = self.call_runtime_ptr("moonbit_make_bytes_raw", [byte_len])
       let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
       let func = self.builder.getInsertFunction()
       let loop_bb = self.add_block(func, "string_to_bytes_loop")
@@ -3521,7 +3437,9 @@ fn Lowerer::lower_expr(
         self.i32_ty,
         self.header_meta_ptr(bytes_ptr),
       )
-      let ptr = self.call_runtime_ptr("mb_array_make_raw", [len_value])
+      let ptr = self.call_runtime_ptr("moonbit_make_int32_array_raw", [
+        len_value,
+      ])
       let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
       let func = self.builder.getInsertFunction()
       let loop_bb = self.add_block(func, "bytes_to_array_loop")
@@ -3573,9 +3491,72 @@ fn Lowerer::lower_expr(
       let rhs_value = self.lower_as_value(
         rhs, env, mut_env, loops, "right operand of '+'",
       )
-      let result = self.call_runtime_ptr("mb_bytes_concat", [
-        lhs_value, rhs_value,
-      ])
+      let lhs_len = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(lhs_value),
+      )
+      let rhs_len = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(rhs_value),
+      )
+      let total = self.builder.createAdd(lhs_len, rhs_len)
+      let result = self.call_runtime_ptr("moonbit_make_bytes_raw", [total])
+      let func = self.builder.getInsertFunction()
+      let idx_ptr = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("bytes_add_idx"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        idx_ptr,
+      )
+      let loop_bb = self.add_block(func, "bytes_add_loop")
+      let body_bb = self.add_block(func, "bytes_add_body")
+      let done_bb = self.add_block(func, "bytes_add_done")
+      let _ = self.builder.createBr(loop_bb)
+      self.builder.setInsertPoint(loop_bb)
+      let i = self.builder.createLoad(self.i32_ty, idx_ptr)
+      let _ = self.builder.createCondBr(
+        self.builder.createICmpSLT(i, total),
+        body_bb,
+        done_bb,
+      )
+      self.builder.setInsertPoint(body_bb)
+      let i2 = self.builder.createLoad(self.i32_ty, idx_ptr)
+      let src = self.builder.createICmpSLT(i2, lhs_len)
+      let src_bb = self.add_block(func, "bytes_add_lhs")
+      let dst_bb = self.add_block(func, "bytes_add_rhs")
+      let next_bb = self.add_block(func, "bytes_add_next")
+      let _ = self.builder.createCondBr(src, src_bb, dst_bb)
+      self.builder.setInsertPoint(src_bb)
+      let byte = self.builder.createLoad(
+        (self.ctx.getInt8Ty() : &@IR.Type),
+        self.element_ptr(lhs_value, (self.ctx.getInt8Ty() : &@IR.Type), i2),
+      )
+      let _ = self.builder.createStore(
+        byte,
+        self.element_ptr(result, (self.ctx.getInt8Ty() : &@IR.Type), i2),
+      )
+      let _ = self.builder.createBr(next_bb)
+      self.builder.setInsertPoint(dst_bb)
+      let j = self.builder.createSub(i2, lhs_len)
+      let byte2 = self.builder.createLoad(
+        (self.ctx.getInt8Ty() : &@IR.Type),
+        self.element_ptr(rhs_value, (self.ctx.getInt8Ty() : &@IR.Type), j),
+      )
+      let _ = self.builder.createStore(
+        byte2,
+        self.element_ptr(result, (self.ctx.getInt8Ty() : &@IR.Type), i2),
+      )
+      let _ = self.builder.createBr(next_bb)
+      self.builder.setInsertPoint(next_bb)
+      let next_i = self.builder.createLoad(self.i32_ty, idx_ptr)
+      let _ = self.builder.createStore(
+        self.builder.createAdd(next_i, (self.ctx.getConstInt32(1) : &@IR.Value)),
+        idx_ptr,
+      )
+      let _ = self.builder.createBr(loop_bb)
+      self.builder.setInsertPoint(done_bb)
       self.drop_value(lhs.ty, lhs_value)
       self.drop_value(rhs.ty, rhs_value)
       Some(result)
@@ -3891,7 +3872,7 @@ fn Lowerer::lower_expr(
         let rhs_value = self.lower_as_value(
           rhs, env, mut_env, loops, "right operand of '+'",
         )
-        let result = self.call_runtime_ptr("mb_string_concat", [
+        let result = self.call_runtime_ptr("moonbit_add_string", [
           lhs_value, rhs_value,
         ])
         self.drop_value(lhs.ty, lhs_value)
@@ -4902,7 +4883,7 @@ fn Lowerer::lower_expr(
       // Allocate a fresh String object, then store each UTF-16 code
       // unit. The runtime zeroes the terminating unit at index `len`.
       let len_value = (self.ctx.getConstInt32(units.length()) : &@IR.Value)
-      let ptr = self.call_runtime_ptr("mb_string_make_raw", [len_value])
+      let ptr = self.call_runtime_ptr("moonbit_make_string_raw", [len_value])
       let i16_as_type = (self.i16_ty : &@IR.Type)
       for i, unit in units {
         let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
@@ -4936,16 +4917,16 @@ fn Lowerer::lower_expr(
       let len_value = (self.ctx.getConstInt32(values.length()) : &@IR.Value)
       let ptr = match elem_res {
         ResInt64 | ResUInt64 =>
-          self.call_runtime_ptr("mb_array_make_raw64", [len_value])
+          self.call_runtime_ptr("moonbit_make_int64_array_raw", [len_value])
         ResFloat =>
-          self.call_runtime_ptr("mb_array_make_raw_float", [len_value])
+          self.call_runtime_ptr("moonbit_make_float_array_raw", [len_value])
         ResDouble =>
-          self.call_runtime_ptr("mb_array_make_raw_double", [len_value])
+          self.call_runtime_ptr("moonbit_make_double_array_raw", [len_value])
         _ =>
           if is_ref_elem(elem_res) {
-            self.call_runtime_ptr("mb_ref_array_make_raw", [len_value])
+            self.call_runtime_ptr("moonbit_make_ref_array_raw", [len_value])
           } else {
-            self.call_runtime_ptr("mb_array_make_raw", [len_value])
+            self.call_runtime_ptr("moonbit_make_int32_array_raw", [len_value])
           }
       }
       let elem_ty = self.elem_type(elem_res)
@@ -4968,7 +4949,7 @@ fn Lowerer::lower_expr(
         .getDataLayout()
         .getTypeAllocSize((payload_ty : &@IR.Type)),
       )
-      let ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+      let ptr = self.call_runtime_ptr("mb_regular_make_raw", [
         (self.ctx.getConstInt32(self.layout_id_of(type_name)) : &@IR.Value),
         size,
       ])
@@ -5002,7 +4983,7 @@ fn Lowerer::lower_expr(
         .getDataLayout()
         .getTypeAllocSize((payload_ty : &@IR.Type)),
       )
-      let ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+      let ptr = self.call_runtime_ptr("mb_regular_make_raw", [
         (self.ctx.getConstInt32(self.tuple_layout_id_of(elem_res)) : &@IR.Value),
         size,
       ])
@@ -5225,8 +5206,10 @@ fn Lowerer::lower_expr(
         .getDataLayout()
         .getTypeAllocSize((payload_ty : &@IR.Type)),
       )
-      let ptr = self.call_runtime_ptr("mb_enum_make_raw", [
-        (self.ctx.getConstInt32(self.layout_id_of(enum_name)) : &@IR.Value),
+      let ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
+        (
+          self.ctx.getConstInt32(self.layout_variant_offset(enum_name, tag)) :
+          &@IR.Value),
         (self.ctx.getConstInt32(tag) : &@IR.Value),
         size,
       ])
@@ -6159,7 +6142,8 @@ fn Lowerer::lower_expr(
 /// implementation function pointer and whose remaining fields hold
 /// captured values (immutable captures by value, mutable captures by
 /// `ptr` to their alloca). The struct is allocated with the headed
-/// runtime `mb_closure_make_raw` (kind 3) and filled by GEP + store,
+/// runtime `mb_regular_make_raw` (INDEXED layout) and filled by
+/// GEP + store,
 /// mirroring MiniMoonbit's `closure_codegen`; the header makes the
 /// environment reference counted, so a discarded closure frees its
 /// environment and every counted capture. This is the only place a
@@ -6212,12 +6196,13 @@ fn Lowerer::closure_struct_type(
 }
 
 ///|
-/// Register a closure capture signature, returning its layout id.
-/// Distinct signatures (capture types + mutability, in order) share
-/// one id; the child-offset table and the `mb_drop_closure_env`
-/// branch are emitted once per id by `lower_layout_registration`.
-/// The id space starts after the struct/enum layout ids assigned in
-/// `lower_program`, so environment ids never collide with them.
+/// Register a closure capture signature, returning its layout
+/// table word offset. Distinct signatures (capture types +
+/// mutability, in order) share one offset; `lower_layout_table`
+/// records the counted captures once per offset in the static
+/// `moonbit_layout_table`. Offsets start after the static
+/// layouts assigned in `lower_program` and advance by each new
+/// environment's entry length (`2 + counted captures`).
 fn Lowerer::closure_layout_id(
   self : Lowerer,
   captures : Array[(String, Ty, Bool)],
@@ -6234,8 +6219,6 @@ fn Lowerer::closure_layout_id(
   match self.closure_layouts.get(key) {
     Some((id, _, _)) => id
     None => {
-      let id = self.next_closure_layout_id
-      self.next_closure_layout_id = id + 1
       let counted : Array[(Int32, ResTy)] = []
       let mut index = 1
       for capture in captures {
@@ -6245,6 +6228,8 @@ fn Lowerer::closure_layout_id(
         }
         index = index + 1
       }
+      let id = self.next_closure_layout_id
+      self.next_closure_layout_id = id + counted.length() + 2
       self.closure_layouts.set(key, (id, struct_ty, counted))
       id
     }
@@ -6283,7 +6268,7 @@ fn Lowerer::lower_closure(
     self.ctx.getConstInt32(
       module_.getDataLayout().getTypeAllocSize((struct_ty : &@IR.Type)),
     ) : &@IR.Value)
-  let env_ptr = self.call_runtime_ptr("mb_closure_make_raw", [
+  let env_ptr = self.call_runtime_ptr("mb_regular_make_raw", [
     (self.ctx.getConstInt32(layout_id) : &@IR.Value),
     size_value,
   ])
@@ -6473,8 +6458,8 @@ fn Lowerer::lower_closure(
   // Counted captures are borrowed from the environment object for the
   // duration of the call; `env` reads incref their own copies, and
   // the environment's own references are released when the last
-  // reference to the environment drops (via `mb_drop_closure_env`),
-  // not by the closure body itself.
+  // reference to the environment drops (via `moonbit_decref` and
+  // the environment's layout entry), not by the closure body itself.
   // Counted parameters arrive owned (the call site transferred them);
   // they are dropped when the closure returns, mirroring
   // `lower_function`'s parameter scope. `TEReturn` inside the body
@@ -6504,7 +6489,7 @@ fn Lowerer::lower_closure(
     }
   }
   // The environment's counted capture references are owned by the
-  // environment object itself; `mb_drop_closure_env` releases them
+  // environment object itself; `moonbit_drop_object` releases them
   // when the environment's refcount reaches zero, so the closure
   // body does not decref them here (the old fall-through decref
   // double-counted the environment's own reference).
@@ -6675,976 +6660,6 @@ fn Lowerer::call_closure_value(
     ResUnit => None
     _ => Some((call : &@IR.Value))
   }
-}
-
-///|
-/// Generate one `mb_drop_<Type>(ptr)` helper per struct/enum type.
-/// The helper is called in place of `mb_decref` for values of that
-/// type. It first checks whether the object is about to reach
-/// refcount zero (rc >> 5 == 1): only then are the counted fields
-/// released (loaded and dropped recursively via `drop_value`), after
-/// which the shell itself is decref'd. This preserves the shared
-/// ownership invariant: when the object is still shared, field
-/// references stay owned by the object and no child is dropped.
-/// Enum helpers dispatch on the header `meta` tag (variant index)
-/// and release only the fields of the active variant.
-fn Lowerer::declare_drop_helpers(
-  self : Lowerer,
-  module_ : @IR.Module,
-  structs : Array[SubStruct],
-  enums : Array[SubEnum],
-  tuple_types : Array[ResTy],
-  container_types : Array[ResTy],
-) -> Unit raise {
-  // Declare all helpers up front so function bodies (and recursive
-  // helpers) can call them; bodies are filled in by
-  // `lower_drop_helpers` after the user functions.
-  let fn_ty = self.ctx.getFunctionType((self.void_ty : &@IR.Type), [
-    (self.ptr_ty : &@IR.Type),
-  ])
-  for decl in structs {
-    let helper = module_.addFunction(fn_ty, "mb_drop_" + decl.name)
-    self.drop_funcs.set("mb_drop_" + decl.name, helper)
-  }
-  for decl in enums {
-    let helper = module_.addFunction(fn_ty, "mb_drop_" + decl.name)
-    self.drop_funcs.set("mb_drop_" + decl.name, helper)
-  }
-  // Array[Struct] / Array[Enum] need their own helpers: the C
-  // runtime's `mb_drop_object` only decrefs REF_ARRAY elements with
-  // `mb_decref`, which frees struct/enum shells but not their counted
-  // payload fields. These helpers drop each element via the element
-  // type's helper before decrefing the array shell.
-  for decl in structs {
-    let helper = module_.addFunction(fn_ty, "mb_drop_array_" + decl.name)
-    self.drop_funcs.set("mb_drop_array_" + decl.name, helper)
-  }
-  for decl in enums {
-    let helper = module_.addFunction(fn_ty, "mb_drop_array_" + decl.name)
-    self.drop_funcs.set("mb_drop_array_" + decl.name, helper)
-  }
-  // Tuples are anonymous counted heap objects: one helper per
-  // distinct shape, plus one array helper per shape used as an
-  // `Array[Tuple[...]]` element.
-  for tuple_ty in tuple_types {
-    match tuple_ty {
-      ResTuple(elems) => {
-        let helper = module_.addFunction(
-          fn_ty,
-          "mb_drop_tuple_" + tuple_key(elems),
-        )
-        self.drop_funcs.set("mb_drop_tuple_" + tuple_key(elems), helper)
-      }
-      _ => ()
-    }
-  }
-  for tuple_ty in tuple_types {
-    match tuple_ty {
-      ResTuple(elems) => {
-        let helper = module_.addFunction(
-          fn_ty,
-          "mb_drop_array_tuple_" + tuple_key(elems),
-        )
-        self.drop_funcs.set("mb_drop_array_tuple_" + tuple_key(elems), helper)
-      }
-      _ => ()
-    }
-  }
-  // `ArrayView[T]` is a built-in counted heap type (not a user
-  // struct): one shared helper drops the view's `buf` reference
-  // when the last view reference goes away. `MutArrayView[T]` has
-  // the same `{ buf, start, length }` shape but its own helper so
-  // the two layouts stay distinct for the collector.
-  let view_helper = module_.addFunction(fn_ty, "mb_drop_array_view")
-  self.drop_funcs.set("mb_drop_array_view", view_helper)
-  let mut_view_helper = module_.addFunction(fn_ty, "mb_drop_mut_array_view")
-  self.drop_funcs.set("mb_drop_mut_array_view", mut_view_helper)
-  // `BytesView` has the same `{ buf, start, length }` shape but its
-  // own helper (its `buf` is a `Bytes` payload).
-  let bytes_view_helper = module_.addFunction(fn_ty, "mb_drop_bytes_view")
-  self.drop_funcs.set("mb_drop_bytes_view", bytes_view_helper)
-  // `HashMap[K, V]` / `HashSet[T]` are built-in counted heap types
-  // too: one helper per distinct instantiation, dropping the
-  // parallel key/value arrays (or the element array) when the last
-  // reference goes away.
-  for container_ty in container_types {
-    match container_ty {
-      ResMap(key, value) => {
-        let key_name = "mb_drop_hashmap_" + map_key(key, value)
-        let helper = module_.addFunction(fn_ty, key_name)
-        self.drop_funcs.set(key_name, helper)
-      }
-      ResSet(elem) => {
-        let key_name = "mb_drop_hashset_" + set_key(elem)
-        let helper = module_.addFunction(fn_ty, key_name)
-        self.drop_funcs.set(key_name, helper)
-      }
-      _ => ()
-    }
-  }
-}
-
-///|
-fn Lowerer::lower_drop_helpers(
-  self : Lowerer,
-  module_ : @IR.Module,
-  structs : Array[SubStruct],
-  enums : Array[SubEnum],
-  tuple_types : Array[ResTy],
-  container_types : Array[ResTy],
-) -> Unit raise {
-  let _ = module_
-  for decl in structs {
-    self.lower_struct_drop(decl)
-  }
-  for decl in enums {
-    self.lower_enum_drop(decl)
-  }
-  for tuple_ty in tuple_types {
-    match tuple_ty {
-      ResTuple(elems) => self.lower_tuple_drop(elems)
-      _ => ()
-    }
-  }
-  for decl in structs {
-    self.lower_array_drop(decl.name, ResStruct(decl.name))
-  }
-  for decl in enums {
-    self.lower_array_drop(decl.name, ResEnum(decl.name))
-  }
-  for tuple_ty in tuple_types {
-    match tuple_ty {
-      ResTuple(elems) => self.lower_array_tuple_drop(elems)
-      _ => ()
-    }
-  }
-  for container_ty in container_types {
-    match container_ty {
-      ResMap(key, value) => self.lower_map_drop(key, value)
-      ResSet(elem) => self.lower_set_drop(elem)
-      _ => ()
-    }
-  }
-  self.lower_view_drop()
-  self.lower_mut_view_drop()
-  self.lower_bytes_view_drop()
-}
-
-///|
-/// Emit the body of `mb_drop_hashmap_<key>(ptr)`: when the map's
-/// refcount reaches zero (rc >> 5 == 1), drop the `keys` and
-/// `values` arrays held in fields 0 and 1, then decref the shell.
-/// While the map is still shared, only the shell reference is
-/// released and both arrays stay owned by the map object.
-fn Lowerer::lower_map_drop(
-  self : Lowerer,
-  key_ty : ResTy,
-  value_ty : ResTy,
-) -> Unit raise {
-  let helper_name = "mb_drop_hashmap_" + map_key(key_ty, value_ty)
-  let helper = match self.drop_funcs.get(helper_name) {
-    Some(func) => func
-    None =>
-      raise FrontendError(
-        "internal lowering error: missing drop helper '\{helper_name}'",
-      )
-  }
-  let entry = helper.addBasicBlock(name="entry")
-  self.builder.setInsertPoint(entry)
-  let arg = match helper.getArg(0) {
-    Some(arg) => arg
-    None =>
-      raise FrontendError(
-        "internal lowering error: drop helper '\{helper_name}' has no argument",
-      )
-  }
-  let _ = arg.setName("p")
-  self.emit_rc_guard(arg)
-  let keys = self.builder.createLoad(self.ptr_ty, self.map_field_ptr(arg, 0))
-  self.drop_value(ResArray(key_ty), keys)
-  let values = self.builder.createLoad(self.ptr_ty, self.map_field_ptr(arg, 1))
-  self.drop_value(ResArray(value_ty), values)
-  match self.drop_shell_block {
-    Some(shell) => {
-      self.drop_shell_block = None
-      let _ = self.builder.createBr(shell)
-      self.builder.setInsertPoint(shell)
-      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-      let _ = self.builder.createRetVoid()
-    }
-    None => {
-      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-      let _ = self.builder.createRetVoid()
-    }
-  }
-}
-
-///|
-/// Emit the body of `mb_drop_hashset_<key>(ptr)`: when the set's
-/// refcount reaches zero (rc >> 5 == 1), drop the `elems` array
-/// held in field 0, then decref the shell. While the set is still
-/// shared, only the shell reference is released.
-fn Lowerer::lower_set_drop(self : Lowerer, elem_ty : ResTy) -> Unit raise {
-  let helper_name = "mb_drop_hashset_" + set_key(elem_ty)
-  let helper = match self.drop_funcs.get(helper_name) {
-    Some(func) => func
-    None =>
-      raise FrontendError(
-        "internal lowering error: missing drop helper '\{helper_name}'",
-      )
-  }
-  let entry = helper.addBasicBlock(name="entry")
-  self.builder.setInsertPoint(entry)
-  let arg = match helper.getArg(0) {
-    Some(arg) => arg
-    None =>
-      raise FrontendError(
-        "internal lowering error: drop helper '\{helper_name}' has no argument",
-      )
-  }
-  let _ = arg.setName("p")
-  self.emit_rc_guard(arg)
-  let elems = self.builder.createLoad(self.ptr_ty, self.set_field_ptr(arg, 0))
-  self.drop_value(ResArray(elem_ty), elems)
-  match self.drop_shell_block {
-    Some(shell) => {
-      self.drop_shell_block = None
-      let _ = self.builder.createBr(shell)
-      self.builder.setInsertPoint(shell)
-      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-      let _ = self.builder.createRetVoid()
-    }
-    None => {
-      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-      let _ = self.builder.createRetVoid()
-    }
-  }
-}
-
-///|
-/// Emit the body of `mb_drop_array_view(ptr)`: when the view's
-/// refcount reaches zero (rc >> 5 == 1), decref the backing array
-/// held in field 0 (`buf`), then decref the view shell. While the
-/// view is still shared, only the shell reference is released and
-/// `buf` stays owned by the view object. `mb_decref` to zero on a
-/// kind-0 object would run `mb_drop_object`, which does not know
-/// the view layout, so every view drop goes through this helper
-/// (see `drop_value`).
-fn Lowerer::lower_view_drop(self : Lowerer) -> Unit raise {
-  let helper = match self.drop_funcs.get("mb_drop_array_view") {
-    Some(func) => func
-    None =>
-      raise FrontendError(
-        "internal lowering error: missing drop helper 'mb_drop_array_view'",
-      )
-  }
-  let entry = helper.addBasicBlock(name="entry")
-  self.builder.setInsertPoint(entry)
-  let arg = match helper.getArg(0) {
-    Some(arg) => arg
-    None =>
-      raise FrontendError(
-        "internal lowering error: drop helper 'mb_drop_array_view' has no argument",
-      )
-  }
-  let _ = arg.setName("p")
-  self.emit_rc_guard(arg)
-  let buf = self.builder.createLoad(
-    self.ptr_ty,
-    self.view_field_ptr(arg, 0, self.ptr_ty),
-  )
-  let _ = self.builder.createCall(self.runtime_func("mb_decref"), [buf])
-  match self.drop_shell_block {
-    Some(shell) => {
-      self.drop_shell_block = None
-      let _ = self.builder.createBr(shell)
-      self.builder.setInsertPoint(shell)
-      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-      let _ = self.builder.createRetVoid()
-    }
-    None => {
-      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-      let _ = self.builder.createRetVoid()
-    }
-  }
-}
-
-///|
-/// Emit the body of `mb_drop_mut_array_view(ptr)`: the
-/// `MutArrayView` counterpart of `lower_view_drop` — identical
-/// `{ buf, start, length }` shape, distinct helper so the writable
-/// layout drops through its own path.
-fn Lowerer::lower_mut_view_drop(self : Lowerer) -> Unit raise {
-  let helper = match self.drop_funcs.get("mb_drop_mut_array_view") {
-    Some(func) => func
-    None =>
-      raise FrontendError(
-        "internal lowering error: missing drop helper 'mb_drop_mut_array_view'",
-      )
-  }
-  let entry = helper.addBasicBlock(name="entry")
-  self.builder.setInsertPoint(entry)
-  let arg = match helper.getArg(0) {
-    Some(arg) => arg
-    None =>
-      raise FrontendError(
-        "internal lowering error: drop helper 'mb_drop_mut_array_view' has no argument",
-      )
-  }
-  let _ = arg.setName("p")
-  self.emit_rc_guard(arg)
-  let buf = self.builder.createLoad(
-    self.ptr_ty,
-    self.view_field_ptr(arg, 0, self.ptr_ty),
-  )
-  let _ = self.builder.createCall(self.runtime_func("mb_decref"), [buf])
-  match self.drop_shell_block {
-    Some(shell) => {
-      self.drop_shell_block = None
-      let _ = self.builder.createBr(shell)
-      self.builder.setInsertPoint(shell)
-      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-      let _ = self.builder.createRetVoid()
-    }
-    None => {
-      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-      let _ = self.builder.createRetVoid()
-    }
-  }
-}
-
-///|
-/// Emit the body of `mb_drop_bytes_view(ptr)`: the `BytesView`
-/// counterpart of `lower_view_drop` — identical `{ buf, start,
-/// length }` shape, distinct helper so the byte view's layout
-/// drops through its own path.
-fn Lowerer::lower_bytes_view_drop(self : Lowerer) -> Unit raise {
-  let helper = match self.drop_funcs.get("mb_drop_bytes_view") {
-    Some(func) => func
-    None =>
-      raise FrontendError(
-        "internal lowering error: missing drop helper 'mb_drop_bytes_view'",
-      )
-  }
-  let entry = helper.addBasicBlock(name="entry")
-  self.builder.setInsertPoint(entry)
-  let arg = match helper.getArg(0) {
-    Some(arg) => arg
-    None =>
-      raise FrontendError(
-        "internal lowering error: drop helper 'mb_drop_bytes_view' has no argument",
-      )
-  }
-  let _ = arg.setName("p")
-  self.emit_rc_guard(arg)
-  let buf = self.builder.createLoad(
-    self.ptr_ty,
-    self.view_field_ptr(arg, 0, self.ptr_ty),
-  )
-  let _ = self.builder.createCall(self.runtime_func("mb_decref"), [buf])
-  match self.drop_shell_block {
-    Some(shell) => {
-      self.drop_shell_block = None
-      let _ = self.builder.createBr(shell)
-      self.builder.setInsertPoint(shell)
-      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-      let _ = self.builder.createRetVoid()
-    }
-    None => {
-      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-      let _ = self.builder.createRetVoid()
-    }
-  }
-}
-
-///|
-/// Emit the single shared `mb_drop_closure_env(ptr)` helper. It
-/// dispatches on the environment's header `meta` layout id: for a
-/// layout with counted captures, when `rc >> 5 == 1` (this drop is
-/// the last reference) each counted capture field is dropped via
-/// `drop_value`, then the shell is decref'd; for a layout without
-/// counted captures the shell is decref'd directly. The same helper
-/// is the target of `mb_decref` to zero for kind-3 objects, so the
-/// runtime and the lowering share one drop path. It must be emitted
-/// before any function body that can drop a closure value; the
-/// bodies of the per-layout drop branches are filled in by
-/// `lower_closure_drop_helpers` after `lower_program` has seen all
-/// closure sites (see `lower_closure`).
-fn Lowerer::declare_closure_drop(
-  self : Lowerer,
-  module_ : @IR.Module,
-) -> Unit raise {
-  let fn_ty = self.ctx.getFunctionType((self.void_ty : &@IR.Type), [
-    (self.ptr_ty : &@IR.Type),
-  ])
-  let helper = module_.addFunction(fn_ty, "mb_drop_closure_env")
-  self.drop_funcs.set("mb_drop_closure_env", helper)
-}
-
-///|
-/// Emit the body of the shared `mb_drop_closure_env` helper. The
-/// helper reads the environment's header `meta` (the layout id) and
-/// branches to one block per registered closure layout; each branch
-/// re-checks `rc >> 5 == 1` and, when this drop is the last
-/// reference, drops the layout's counted capture fields (via
-/// `drop_value`, which recurses into nested closures) before
-/// decref'ing the shell. Layouts without counted captures fall
-/// through to the shell decref directly. `mb_decref` to zero for a
-/// kind-3 object reaches the same helper from the runtime, so
-/// there is exactly one drop path for closure environments.
-fn Lowerer::lower_closure_drop_helpers(
-  self : Lowerer,
-  module_ : @IR.Module,
-) -> Unit raise {
-  let helper = match self.drop_funcs.get("mb_drop_closure_env") {
-    Some(func) => func
-    None =>
-      raise FrontendError(
-        "internal lowering error: missing drop helper for closure environment",
-      )
-  }
-  let entry = helper.addBasicBlock(name="entry")
-  self.builder.setInsertPoint(entry)
-  let arg = match helper.getArg(0) {
-    Some(arg) => arg
-    None =>
-      raise FrontendError(
-        "internal lowering error: drop helper 'mb_drop_closure_env' has no argument",
-      )
-  }
-  let _ = arg.setName("p")
-  let shell_bb = self.add_block(helper, "drop_shell")
-  if self.closure_layouts.length() == 0 {
-    let _ = self.builder.createCall(self.runtime_func("mb_decref_shell"), [arg])
-    let _ = self.builder.createRetVoid()
-    return
-  }
-  let meta_value = self.builder.createLoad(
-    self.i32_ty,
-    self.header_meta_ptr(arg),
-  )
-  // Dispatch in layout-id order: collect the entries and sort by
-  // id (ids are allocated monotonically, so this is registration
-  // order).
-  let entries : Array[(Int32, @IR.StructType, Array[(Int32, ResTy)])] = []
-  for key in self.closure_layouts.keys() {
-    match self.closure_layouts.get(key) {
-      Some(entry_) => entries.push(entry_)
-      None => ()
-    }
-  }
-  let mut i = 1
-  while i < entries.length() {
-    let mut j = i
-    while j > 0 && entries[j - 1].0 > entries[j].0 {
-      let tmp = entries[j - 1]
-      entries[j - 1] = entries[j]
-      entries[j] = tmp
-      j = j - 1
-    }
-    i = i + 1
-  }
-  let test_bbs : Array[@IR.BasicBlock] = []
-  let body_bbs : Array[@IR.BasicBlock] = []
-  for _ in entries {
-    test_bbs.push(self.add_block(helper, "drop_layout_test"))
-    body_bbs.push(self.add_block(helper, "drop_layout"))
-  }
-  let _ = self.builder.createBr(test_bbs[0])
-  for k in 0..<entries.length() {
-    let (id, _, _) = entries[k]
-    self.builder.setInsertPoint(test_bbs[k])
-    let comparison = self.builder.createICmpEQ(
-      meta_value,
-      (self.ctx.getConstInt32(id) : &@IR.Value),
-    )
-    let failure_target = if k + 1 < entries.length() {
-      test_bbs[k + 1]
-    } else {
-      shell_bb
-    }
-    let _ = self.builder.createCondBr(comparison, body_bbs[k], failure_target)
-  }
-  for k in 0..<entries.length() {
-    let (_, struct_ty, counted) = entries[k]
-    self.builder.setInsertPoint(body_bbs[k])
-    if counted.length() == 0 {
-      // Shell only: use `mb_decref_shell`, not `mb_decref` — the
-      // latter re-enters this helper for kind-3 objects at count 0.
-      let _ = self.builder.createCall(self.runtime_func("mb_decref_shell"), [
-        arg,
-      ])
-      let _ = self.builder.createRetVoid()
-    } else {
-      self.emit_rc_guard(arg)
-      for (index, field_res) in counted {
-        let value = self.builder.createLoad(
-          self.value_type(field_res),
-          self.struct_field_ptr(arg, struct_ty, index),
-        )
-        self.drop_value(field_res, value)
-      }
-      match self.drop_shell_block {
-        Some(shell) => {
-          self.drop_shell_block = None
-          let _ = self.builder.createBr(shell)
-          self.builder.setInsertPoint(shell)
-          let _ = self.builder.createCall(
-            self.runtime_func("mb_decref_shell"),
-            [arg],
-          )
-          let _ = self.builder.createRetVoid()
-        }
-        None => {
-          let _ = self.builder.createCall(
-            self.runtime_func("mb_decref_shell"),
-            [arg],
-          )
-          let _ = self.builder.createRetVoid()
-        }
-      }
-    }
-  }
-  self.builder.setInsertPoint(shell_bb)
-  let _ = self.builder.createCall(self.runtime_func("mb_decref_shell"), [arg])
-  let _ = self.builder.createRetVoid()
-  let _ = module_
-}
-
-///|
-/// Emit the body of `mb_drop_<name>` for a struct declaration.
-fn Lowerer::lower_struct_drop(self : Lowerer, decl : SubStruct) -> Unit raise {
-  let helper = match self.drop_funcs.get("mb_drop_" + decl.name) {
-    Some(func) => func
-    None =>
-      raise FrontendError(
-        "internal lowering error: missing drop helper for struct '\{decl.name}'",
-      )
-  }
-  let entry = helper.addBasicBlock(name="entry")
-  self.builder.setInsertPoint(entry)
-  let arg = match helper.getArg(0) {
-    Some(arg) => arg
-    None =>
-      raise FrontendError(
-        "internal lowering error: drop helper '\{decl.name}' has no argument",
-      )
-  }
-  let _ = arg.setName("p")
-  let payload_ty = self.struct_payload_type(decl.name)
-  let counted : Array[(Int32, SubStructField)] = []
-  let mut field_index = 0
-  for field in decl.fields {
-    if is_counted_ty(self.res_of_decl_ty(field.ty)) {
-      counted.push((field_index, field))
-    }
-    field_index = field_index + 1
-  }
-  if counted.length() == 0 {
-    self.lower_drop_shell_only(arg)
-    return
-  }
-  // emit_rc_guard leaves insertion in drop_fields and records the
-  // pending shell block; drop the counted fields there, then branch
-  // to the shell block (where emit_drop_shell decrefs the object).
-  self.emit_rc_guard(arg)
-  for (index, field) in counted {
-    let value = self.builder.createLoad(
-      self.field_type_for_ty(field.ty),
-      self.struct_field_ptr(arg, payload_ty, index),
-    )
-    self.drop_value(self.res_of_decl_ty(field.ty), value)
-  }
-  match self.drop_shell_block {
-    Some(shell) => {
-      self.drop_shell_block = None
-      let _ = self.builder.createBr(shell)
-      self.builder.setInsertPoint(shell)
-      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-      let _ = self.builder.createRetVoid()
-    }
-    None => {
-      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-      let _ = self.builder.createRetVoid()
-    }
-  }
-}
-
-///|
-/// Emit the body of `mb_drop_<name>` for an enum declaration.
-
-///|
-/// Emit the body of `mb_drop_tuple_<key>` for one tuple shape: like
-/// `lower_struct_drop`, but the payload is the tuple's element list
-/// rather than a declaration's fields. Counted elements are dropped
-/// only when the refcount reaches zero.
-fn Lowerer::lower_tuple_drop(
-  self : Lowerer,
-  elems : Array[ResTy],
-) -> Unit raise {
-  let key = tuple_key(elems)
-  let helper = match self.drop_funcs.get("mb_drop_tuple_" + key) {
-    Some(func) => func
-    None =>
-      raise FrontendError(
-        "internal lowering error: missing drop helper for tuple '\{key}'",
-      )
-  }
-  let entry = helper.addBasicBlock(name="entry")
-  self.builder.setInsertPoint(entry)
-  let arg = match helper.getArg(0) {
-    Some(arg) => arg
-    None =>
-      raise FrontendError(
-        "internal lowering error: drop helper 'mb_drop_tuple_\{key}' has no argument",
-      )
-  }
-  let _ = arg.setName("p")
-  let payload_ty = self.tuple_payload_type(elems)
-  let counted : Array[Int32] = []
-  let mut index = 0
-  for elem in elems {
-    if is_counted_ty(elem) {
-      counted.push(index)
-    }
-    index = index + 1
-  }
-  if counted.length() == 0 {
-    self.lower_drop_shell_only(arg)
-    return
-  }
-  self.emit_rc_guard(arg)
-  for index in counted {
-    let value = self.builder.createLoad(
-      self.value_type(elems[index]),
-      self.struct_field_ptr(arg, payload_ty, index),
-    )
-    self.drop_value(elems[index], value)
-  }
-  match self.drop_shell_block {
-    Some(shell) => {
-      self.drop_shell_block = None
-      let _ = self.builder.createBr(shell)
-      self.builder.setInsertPoint(shell)
-      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-      let _ = self.builder.createRetVoid()
-    }
-    None => {
-      let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-      let _ = self.builder.createRetVoid()
-    }
-  }
-}
-
-///|
-/// Emit the body of `mb_drop_array_tuple_<key>`: like
-/// `lower_array_drop`, but each element is dropped through the
-/// tuple shape's helper (`mb_drop_tuple_<key>`) before the array
-/// shell is decref'd.
-fn Lowerer::lower_array_tuple_drop(
-  self : Lowerer,
-  elems : Array[ResTy],
-) -> Unit raise {
-  let key = tuple_key(elems)
-  let helper = match self.drop_funcs.get("mb_drop_array_tuple_" + key) {
-    Some(func) => func
-    None =>
-      raise FrontendError(
-        "internal lowering error: missing drop helper for Array[tuple '\{key}']",
-      )
-  }
-  let entry = helper.addBasicBlock(name="entry")
-  self.builder.setInsertPoint(entry)
-  let arg = match helper.getArg(0) {
-    Some(arg) => arg
-    None =>
-      raise FrontendError(
-        "internal lowering error: drop helper 'mb_drop_array_tuple_\{key}' has no argument",
-      )
-  }
-  let _ = arg.setName("p")
-  self.emit_rc_guard(arg)
-  let len_value = self.builder.createLoad(
-    self.i32_ty,
-    self.header_meta_ptr(arg),
-  )
-  let func = helper
-  let index_ptr = self.builder.createAlloca(
-    self.i32_ty,
-    name=self.fresh_name("drop_array_idx"),
-  )
-  let _ = self.builder.createStore(
-    (self.ctx.getConstInt32(0) : &@IR.Value),
-    index_ptr,
-  )
-  let cond_bb = self.add_block(func, "drop_array_cond")
-  let body_bb = self.add_block(func, "drop_array_body")
-  let step_bb = self.add_block(func, "drop_array_step")
-  let done_bb = self.add_block(func, "drop_array_done")
-  let _ = self.builder.createBr(cond_bb)
-  self.builder.setInsertPoint(cond_bb)
-  let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let in_range = self.builder.createICmpSLT(current, len_value)
-  let _ = self.builder.createCondBr(in_range, body_bb, done_bb)
-  self.builder.setInsertPoint(body_bb)
-  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
-  let elem_ptr = self.element_ptr(arg, self.ptr_ty, index_value)
-  let element = self.builder.createLoad(self.ptr_ty, elem_ptr)
-  self.drop_value(ResTuple(elems), element)
-  let _ = self.builder.createBr(step_bb)
-  self.builder.setInsertPoint(step_bb)
-  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
-  let incremented = self.builder.createAdd(
-    next_value,
-    (self.ctx.getConstInt32(1) : &@IR.Value),
-  )
-  let _ = self.builder.createStore(incremented, index_ptr)
-  let _ = self.builder.createBr(cond_bb)
-  self.builder.setInsertPoint(done_bb)
-  match self.drop_shell_block {
-    Some(shell) => {
-      self.drop_shell_block = None
-      let _ = self.builder.createBr(shell)
-      self.builder.setInsertPoint(shell)
-      let _ = self.builder.createCall(self.runtime_func("mb_decref_shell"), [
-        arg,
-      ])
-      let _ = self.builder.createRetVoid()
-    }
-    None => {
-      let _ = self.builder.createCall(self.runtime_func("mb_decref_shell"), [
-        arg,
-      ])
-      let _ = self.builder.createRetVoid()
-    }
-  }
-}
-
-///|
-fn Lowerer::lower_enum_drop(self : Lowerer, decl : SubEnum) -> Unit raise {
-  let helper = match self.drop_funcs.get("mb_drop_" + decl.name) {
-    Some(func) => func
-    None =>
-      raise FrontendError(
-        "internal lowering error: missing drop helper for enum '\{decl.name}'",
-      )
-  }
-  let entry = helper.addBasicBlock(name="entry")
-  self.builder.setInsertPoint(entry)
-  let arg = match helper.getArg(0) {
-    Some(arg) => arg
-    None =>
-      raise FrontendError(
-        "internal lowering error: drop helper '\{decl.name}' has no argument",
-      )
-  }
-  let _ = arg.setName("p")
-  let has_counted = decl.variants.any(variant => {
-    variant.args.any(arg_ty => is_counted_ty(self.res_of_decl_ty(arg_ty)))
-  })
-  if !has_counted {
-    self.lower_drop_shell_only(arg)
-    return
-  }
-  let func = helper
-  let tag_value = self.meta_tag_value(arg)
-  let shell_bb = self.add_block(func, "drop_shell")
-  let test_bbs : Array[@IR.BasicBlock] = []
-  let field_bbs : Array[@IR.BasicBlock] = []
-  for _ in 0..<decl.variants.length() {
-    test_bbs.push(self.add_block(func, "drop_tag_test"))
-    field_bbs.push(self.add_block(func, "drop_variant"))
-  }
-  let _ = self.builder.createBr(test_bbs[0])
-  // Test each variant tag in declaration order; a match jumps to
-  // that variant's field-drop block, failure falls through.
-  for i in 0..<decl.variants.length() {
-    self.builder.setInsertPoint(test_bbs[i])
-    let comparison = self.builder.createICmpEQ(
-      tag_value,
-      (self.ctx.getConstInt32(i) : &@IR.Value),
-    )
-    let failure_target = if i + 1 < decl.variants.length() {
-      test_bbs[i + 1]
-    } else {
-      shell_bb
-    }
-    let _ = self.builder.createCondBr(comparison, field_bbs[i], failure_target)
-  }
-  // Each variant block first re-checks the refcount guard, then
-  // drops its counted fields and joins the shell block.
-  let mut i = 0
-  for variant in decl.variants {
-    let payload_ty = self.variant_payload_type(variant.args)
-    self.builder.setInsertPoint(field_bbs[i])
-    self.emit_rc_guard(arg)
-    let mut arg_index = 0
-    for arg_ty in variant.args {
-      if is_counted_ty(self.res_of_decl_ty(arg_ty)) {
-        let value = self.builder.createLoad(
-          self.field_type_for_ty(arg_ty),
-          self.struct_field_ptr(arg, payload_ty, arg_index),
-        )
-        self.drop_value(self.res_of_decl_ty(arg_ty), value)
-      }
-      arg_index = arg_index + 1
-    }
-    match self.drop_shell_block {
-      Some(shell) => {
-        self.drop_shell_block = None
-        let _ = self.builder.createBr(shell)
-        self.builder.setInsertPoint(shell)
-        let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-        let _ = self.builder.createRetVoid()
-      }
-      None => {
-        let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-        let _ = self.builder.createRetVoid()
-      }
-    }
-    i = i + 1
-  }
-  self.builder.setInsertPoint(shell_bb)
-  let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-  let _ = self.builder.createRetVoid()
-}
-
-///|
-/// Emit the body of `mb_drop_array_<name>`: when the array's
-/// refcount reaches zero, drop each element with the element type's
-/// drop helper (which frees struct/enum shells and their counted
-/// payload fields), then decref the array shell. The runtime's
-/// `mb_drop_object` only `mb_decref`s REF_ARRAY elements, which
-/// would leak struct/enum payload fields, so this helper must run
-/// instead of a plain `mb_decref` for Array[Struct]/Array[Enum].
-fn Lowerer::lower_array_drop(
-  self : Lowerer,
-  name : String,
-  elem : ResTy,
-) -> Unit raise {
-  let helper = match self.drop_funcs.get("mb_drop_array_" + name) {
-    Some(func) => func
-    None =>
-      raise FrontendError(
-        "internal lowering error: missing drop helper for Array of '\{name}'",
-      )
-  }
-  let entry = helper.addBasicBlock(name="entry")
-  self.builder.setInsertPoint(entry)
-  let arg = match helper.getArg(0) {
-    Some(arg) => arg
-    None =>
-      raise FrontendError(
-        "internal lowering error: drop helper 'mb_drop_array_\{name}' has no argument",
-      )
-  }
-  let _ = arg.setName("p")
-  // `emit_rc_guard` leaves insertion in the fields block and records
-  // the pending shell block; iterate the elements there, then branch
-  // to the shell block (where the array itself is decref'd).
-  self.emit_rc_guard(arg)
-  let len_value = self.builder.createLoad(
-    self.i32_ty,
-    self.header_meta_ptr(arg),
-  )
-  let func = helper
-  let index_ptr = self.builder.createAlloca(
-    self.i32_ty,
-    name=self.fresh_name("drop_array_idx"),
-  )
-  let _ = self.builder.createStore(
-    (self.ctx.getConstInt32(0) : &@IR.Value),
-    index_ptr,
-  )
-  let cond_bb = self.add_block(func, "drop_array_cond")
-  let body_bb = self.add_block(func, "drop_array_body")
-  let step_bb = self.add_block(func, "drop_array_step")
-  let done_bb = self.add_block(func, "drop_array_done")
-  let _ = self.builder.createBr(cond_bb)
-  self.builder.setInsertPoint(cond_bb)
-  let current = self.builder.createLoad(self.i32_ty, index_ptr)
-  let in_range = self.builder.createICmpSLT(current, len_value)
-  let _ = self.builder.createCondBr(in_range, body_bb, done_bb)
-  self.builder.setInsertPoint(body_bb)
-  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
-  let elem_ptr = self.element_ptr(arg, self.elem_type(elem), index_value)
-  let element = self.builder.createLoad(self.elem_type(elem), elem_ptr)
-  self.drop_value(elem, element)
-  let _ = self.builder.createBr(step_bb)
-  self.builder.setInsertPoint(step_bb)
-  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
-  let incremented = self.builder.createAdd(
-    next_value,
-    (self.ctx.getConstInt32(1) : &@IR.Value),
-  )
-  let _ = self.builder.createStore(incremented, index_ptr)
-  let _ = self.builder.createBr(cond_bb)
-  self.builder.setInsertPoint(done_bb)
-  match self.drop_shell_block {
-    Some(shell) => {
-      self.drop_shell_block = None
-      let _ = self.builder.createBr(shell)
-      self.builder.setInsertPoint(shell)
-      // Shell-only: the fields path above already dropped every
-      // element, so `mb_decref`'s `mb_drop_object` recursion into
-      // REF_ARRAY elements must not run again.
-      let _ = self.builder.createCall(self.runtime_func("mb_decref_shell"), [
-        arg,
-      ])
-      let _ = self.builder.createRetVoid()
-    }
-    None => {
-      let _ = self.builder.createCall(self.runtime_func("mb_decref_shell"), [
-        arg,
-      ])
-      let _ = self.builder.createRetVoid()
-    }
-  }
-}
-
-///|
-/// Emit `if (rc >> 5 == 1) goto drop_fields else goto drop_shell`
-/// from the current block. The caller continues in the fields block;
-/// the shell block is left unfilled for the caller to emit.
-fn Lowerer::emit_rc_guard(self : Lowerer, arg : &@IR.Value) -> Unit raise {
-  let func = self.builder.getInsertFunction()
-  let header_ptr = self.builder.createGEP(
-    arg,
-    (self.ctx.getInt8Ty() : &@IR.Type),
-    [(self.ctx.getConstInt32(-8) : &@IR.Value)],
-  )
-  let header_ty = self.ctx.getStructType([
-    (self.i32_ty : &@IR.Type),
-    (self.i32_ty : &@IR.Type),
-  ])
-  let rc_ptr = self.builder.createGEP(header_ptr, (header_ty : &@IR.Type), [
-    (self.ctx.getConstInt32(0) : &@IR.Value),
-    (self.ctx.getConstInt32(0) : &@IR.Value),
-  ])
-  let rc_value = self.builder.createLoad(self.i32_ty, rc_ptr)
-  let count = self.builder.createLShr(
-    rc_value,
-    (self.ctx.getConstInt32(5) : &@IR.Value),
-  )
-  let is_last = self.builder.createICmpEQ(
-    count,
-    (self.ctx.getConstInt32(1) : &@IR.Value),
-  )
-  let fields_bb = self.add_block(func, "drop_fields")
-  let shell_bb = self.add_block(func, "drop_shell")
-  let _ = self.builder.createCondBr(is_last, fields_bb, shell_bb)
-  self.builder.setInsertPoint(fields_bb)
-  self.drop_shell_block = Some(shell_bb)
-}
-
-///|
-/// Emit just the shell decref (no counted children).
-fn Lowerer::lower_drop_shell_only(
-  self : Lowerer,
-  arg : &@IR.Value,
-) -> Unit raise {
-  let _ = self.builder.createCall(self.runtime_func("mb_decref"), [arg])
-  let _ = self.builder.createRetVoid()
 }
 
 ///|
@@ -7851,24 +6866,6 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
 }
 
 ///|
-/// Generate `mb_register_layouts()` plus one global i32 offset
-/// table per layout: for each struct, the byte offsets (in the
-/// struct payload, per `DataLayout`) of its counted fields; for
-/// each enum, the same per variant, keyed by `(id, tag)` through
-/// the runtime's `mb_register_layout(id, count, offsets)` with
-/// `id = base + tag` for enums. Closure environments (headed
-/// kind-3 objects) register the same way, keyed by their layout
-/// id, plus a `mb_register_layout_drop` call attaching
-/// `mb_drop_closure_env` so the collector drops captured
-/// references through the generated helper. The runtime keeps the
-/// tables and scans children of REGULAR / closure objects during
-/// trial deletion. The acceptance driver calls
-/// `mb_register_layouts()` once before the first generated
-/// function; the closure part is appended by
-/// `lower_closure_layout_registration`, which runs after the
-/// function bodies (the only place closure layouts are known).
-
-///|
 /// Equality test for `assert_eq` operands of scalar type `ty`
 /// (typecheck guarantees both operands share it and it is one of
 /// the scalar types `is_assert_scalar` admits). `String` uses the
@@ -7911,8 +6908,8 @@ fn Lowerer::lower_assert_equal(
 /// Reads of a `let` from an initializer or a function body load the
 /// slot (see `TEVar` in `lower_expr`); assignments are rejected by
 /// typecheck, so the slot is written only here. The driver calls
-/// `mb_init_top_lets()` after `mb_register_layouts()` and before any
-/// user function. Initializers may call user functions and read
+/// `mb_init_top_lets()` after `mb_init_layouts_entry()` and before
+/// any user function. Initializers may call user functions and read
 /// folded constants and earlier `let`s; they may not `return` or
 /// `raise` (no enclosing function context), which typecheck's
 /// empty-environment check enforces indirectly.
@@ -8029,7 +7026,7 @@ fn Lowerer::lower_test_label(
   units : Array[Int32],
 ) -> &@IR.Value raise {
   let len_value = (self.ctx.getConstInt32(units.length()) : &@IR.Value)
-  let ptr = self.call_runtime_ptr("mb_string_make_raw", [len_value])
+  let ptr = self.call_runtime_ptr("moonbit_make_string_raw", [len_value])
   let i16_as_type = (self.i16_ty : &@IR.Type)
   for i, unit in units {
     let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
@@ -8040,370 +7037,6 @@ fn Lowerer::lower_test_label(
     )
   }
   ptr
-}
-
-///|
-fn Lowerer::lower_layout_registration(
-  self : Lowerer,
-  module_ : @IR.Module,
-  structs : Array[SubStruct],
-  enums : Array[SubEnum],
-  tuple_types : Array[ResTy],
-  container_types : Array[ResTy],
-) -> Unit raise {
-  let void_ty : &@IR.Type = (self.void_ty : &@IR.Type)
-  let i32_ty : &@IR.Type = (self.i32_ty : &@IR.Type)
-  let fn_ty = self.ctx.getFunctionType(void_ty, [])
-  let register_fn = module_.addFunction(fn_ty, "mb_register_layouts")
-  let entry = register_fn.addBasicBlock(name="entry")
-  self.builder.setInsertPoint(entry)
-  let register = self.runtime_func("mb_register_layout")
-  let data_layout = module_.getDataLayout()
-  for decl in structs {
-    let payload_ty = self.struct_payload_type(decl.name)
-    let offsets : Array[Int32] = []
-    let mut index = 0
-    for field in decl.fields {
-      if is_counted_ty(self.res_of_decl_ty(field.ty)) {
-        offsets.push(data_layout.getStructTypeOffset(payload_ty, index))
-      }
-      index = index + 1
-    }
-    let table_name = "mb_layout_" + decl.name
-    let array_ty = self.ctx.getArrayType(i32_ty, offsets.length())
-    // An empty table must still emit a `.data` entry (a `.bss` zero
-    // slot would be unaddressable through the global's type); pad
-    // with one dummy zero word and pass count 0.
-    let stored_offsets = if offsets.length() == 0 { [0] } else { offsets }
-    let initializer = self.ctx.getConstInt32Array(stored_offsets)
-    let _ = module_.addGlobalVariable(
-      (array_ty : &@IR.Type),
-      table_name,
-      initializer=(initializer : &@IR.Constant),
-      linkage=Private,
-    )
-    let global_value = match module_.globals.get(table_name) {
-      Some(gv) => gv
-      None =>
-        raise FrontendError(
-          "internal lowering error: missing layout table '\{table_name}'",
-        )
-    }
-    let _ = self.builder.createCall(register, [
-      (self.ctx.getConstInt32(self.layout_id_of(decl.name)) : &@IR.Value),
-      (self.ctx.getConstInt32(offsets.length()) : &@IR.Value),
-      (global_value : &@IR.Value),
-    ])
-  }
-  for decl in enums {
-    let base_id = self.layout_id_of(decl.name)
-    let mut tag = 0
-    for variant in decl.variants {
-      let payload_ty = self.variant_payload_type(variant.args)
-      let offsets : Array[Int32] = []
-      let mut index = 0
-      for arg_ty in variant.args {
-        if is_counted_ty(self.res_of_decl_ty(arg_ty)) {
-          offsets.push(data_layout.getStructTypeOffset(payload_ty, index))
-        }
-        index = index + 1
-      }
-      let table_name = "mb_layout_" + decl.name + "_" + variant.name
-      let array_ty = self.ctx.getArrayType(i32_ty, offsets.length())
-      let stored_offsets = if offsets.length() == 0 { [0] } else { offsets }
-      let initializer = self.ctx.getConstInt32Array(stored_offsets)
-      let _ = module_.addGlobalVariable(
-        (array_ty : &@IR.Type),
-        table_name,
-        initializer=(initializer : &@IR.Constant),
-        linkage=Private,
-      )
-      let global_value = match module_.globals.get(table_name) {
-        Some(gv) => gv
-        None =>
-          raise FrontendError(
-            "internal lowering error: missing layout table '\{table_name}'",
-          )
-      }
-      let _ = self.builder.createCall(register, [
-        (self.ctx.getConstInt32(base_id + tag) : &@IR.Value),
-        (self.ctx.getConstInt32(offsets.length()) : &@IR.Value),
-        (global_value : &@IR.Value),
-      ])
-      tag = tag + 1
-    }
-  }
-  // Tuple shapes: one offset table per distinct shape, under the
-  // shape's layout id, so the collector sees counted element edges.
-  for tuple_ty in tuple_types {
-    match tuple_ty {
-      ResTuple(elems) => {
-        let payload_ty = self.tuple_payload_type(elems)
-        let offsets : Array[Int32] = []
-        let mut index = 0
-        for elem in elems {
-          if is_counted_ty(elem) {
-            offsets.push(data_layout.getStructTypeOffset(payload_ty, index))
-          }
-          index = index + 1
-        }
-        let key = tuple_key(elems)
-        let table_name = "mb_layout_tuple_" + key
-        let array_ty = self.ctx.getArrayType(i32_ty, offsets.length())
-        let stored_offsets = if offsets.length() == 0 { [0] } else { offsets }
-        let initializer = self.ctx.getConstInt32Array(stored_offsets)
-        let _ = module_.addGlobalVariable(
-          (array_ty : &@IR.Type),
-          table_name,
-          initializer=(initializer : &@IR.Constant),
-          linkage=Private,
-        )
-        let global_value = match module_.globals.get(table_name) {
-          Some(gv) => gv
-          None =>
-            raise FrontendError(
-              "internal lowering error: missing layout table '\{table_name}'",
-            )
-        }
-        let _ = self.builder.createCall(register, [
-          (self.ctx.getConstInt32(self.layout_id_of(key)) : &@IR.Value),
-          (self.ctx.getConstInt32(offsets.length()) : &@IR.Value),
-          (global_value : &@IR.Value),
-        ])
-      }
-      _ => ()
-    }
-  }
-  // The built-in `ArrayView` layout: one counted child (`buf` at
-  // payload offset 0), registered under its own id so the
-  // trial-deletion collector sees the view -> backing-array edge.
-  let view_payload_ty = self.view_payload_type()
-  let view_offsets = [data_layout.getStructTypeOffset(view_payload_ty, 0)]
-  let view_table_name = "mb_layout_ArrayView"
-  let view_array_ty = self.ctx.getArrayType(i32_ty, view_offsets.length())
-  let view_initializer = self.ctx.getConstInt32Array(view_offsets)
-  let _ = module_.addGlobalVariable(
-    (view_array_ty : &@IR.Type),
-    view_table_name,
-    initializer=(view_initializer : &@IR.Constant),
-    linkage=Private,
-  )
-  let view_global = match module_.globals.get(view_table_name) {
-    Some(gv) => gv
-    None =>
-      raise FrontendError(
-        "internal lowering error: missing layout table '\{view_table_name}'",
-      )
-  }
-  let _ = self.builder.createCall(register, [
-    (self.ctx.getConstInt32(self.layout_id_of("ArrayView")) : &@IR.Value),
-    (self.ctx.getConstInt32(view_offsets.length()) : &@IR.Value),
-    (view_global : &@IR.Value),
-  ])
-  // The built-in `MutArrayView` layout: same `{ buf, start,
-  // length }` shape (one counted child, `buf` at payload offset
-  // 0), registered under its own id so the collector sees the
-  // writable view -> backing-array edge separately.
-  let mut_view_table_name = "mb_layout_MutArrayView"
-  let mut_view_array_ty = self.ctx.getArrayType(i32_ty, view_offsets.length())
-  let mut_view_initializer = self.ctx.getConstInt32Array(view_offsets)
-  let _ = module_.addGlobalVariable(
-    (mut_view_array_ty : &@IR.Type),
-    mut_view_table_name,
-    initializer=(mut_view_initializer : &@IR.Constant),
-    linkage=Private,
-  )
-  let mut_view_global = match module_.globals.get(mut_view_table_name) {
-    Some(gv) => gv
-    None =>
-      raise FrontendError(
-        "internal lowering error: missing layout table '\{mut_view_table_name}'",
-      )
-  }
-  let _ = self.builder.createCall(register, [
-    (self.ctx.getConstInt32(self.layout_id_of("MutArrayView")) : &@IR.Value),
-    (self.ctx.getConstInt32(view_offsets.length()) : &@IR.Value),
-    (mut_view_global : &@IR.Value),
-  ])
-  // The built-in `BytesView` layout: same `{ buf, start, length }`
-  // shape (one counted child, `buf` at payload offset 0), under its
-  // own id so the collector sees the byte view -> `Bytes` edge.
-  let bytes_view_table_name = "mb_layout_BytesView"
-  let bytes_view_array_ty = self.ctx.getArrayType(i32_ty, view_offsets.length())
-  let bytes_view_initializer = self.ctx.getConstInt32Array(view_offsets)
-  let _ = module_.addGlobalVariable(
-    (bytes_view_array_ty : &@IR.Type),
-    bytes_view_table_name,
-    initializer=(bytes_view_initializer : &@IR.Constant),
-    linkage=Private,
-  )
-  let bytes_view_global = match module_.globals.get(bytes_view_table_name) {
-    Some(gv) => gv
-    None =>
-      raise FrontendError(
-        "internal lowering error: missing layout table '\{bytes_view_table_name}'",
-      )
-  }
-  let _ = self.builder.createCall(register, [
-    (self.ctx.getConstInt32(self.layout_id_of("BytesView")) : &@IR.Value),
-    (self.ctx.getConstInt32(view_offsets.length()) : &@IR.Value),
-    (bytes_view_global : &@IR.Value),
-  ])
-  // `HashMap` / `HashSet` layouts: both child fields are counted
-  // arrays, so the collector sees the container -> array edges.
-  // A map registers offsets 0 and 1 of its two-field payload; a
-  // set registers offset 0 of its one-field payload.
-  for container_ty in container_types {
-    match container_ty {
-      ResMap(key, value) => {
-        let payload_ty = self.map_payload_type()
-        let offsets : Array[Int32] = [
-          data_layout.getStructTypeOffset(payload_ty, 0),
-          data_layout.getStructTypeOffset(payload_ty, 1),
-        ]
-        let key_name = map_key(key, value)
-        let table_name = "mb_layout_hashmap_" + key_name
-        let array_ty = self.ctx.getArrayType(i32_ty, offsets.length())
-        let initializer = self.ctx.getConstInt32Array(offsets)
-        let _ = module_.addGlobalVariable(
-          (array_ty : &@IR.Type),
-          table_name,
-          initializer=(initializer : &@IR.Constant),
-          linkage=Private,
-        )
-        let global_value = match module_.globals.get(table_name) {
-          Some(gv) => gv
-          None =>
-            raise FrontendError(
-              "internal lowering error: missing layout table '\{table_name}'",
-            )
-        }
-        let _ = self.builder.createCall(register, [
-          (self.ctx.getConstInt32(self.layout_id_of(key_name)) : &@IR.Value),
-          (self.ctx.getConstInt32(offsets.length()) : &@IR.Value),
-          (global_value : &@IR.Value),
-        ])
-      }
-      ResSet(elem) => {
-        let payload_ty = self.set_payload_type()
-        let offsets : Array[Int32] = [
-          data_layout.getStructTypeOffset(payload_ty, 0),
-        ]
-        let key_name = set_key(elem)
-        let table_name = "mb_layout_hashset_" + key_name
-        let array_ty = self.ctx.getArrayType(i32_ty, offsets.length())
-        let initializer = self.ctx.getConstInt32Array(offsets)
-        let _ = module_.addGlobalVariable(
-          (array_ty : &@IR.Type),
-          table_name,
-          initializer=(initializer : &@IR.Constant),
-          linkage=Private,
-        )
-        let global_value = match module_.globals.get(table_name) {
-          Some(gv) => gv
-          None =>
-            raise FrontendError(
-              "internal lowering error: missing layout table '\{table_name}'",
-            )
-        }
-        let _ = self.builder.createCall(register, [
-          (self.ctx.getConstInt32(self.layout_id_of(key_name)) : &@IR.Value),
-          (self.ctx.getConstInt32(offsets.length()) : &@IR.Value),
-          (global_value : &@IR.Value),
-        ])
-      }
-      _ => ()
-    }
-  }
-  // Closure layouts are discovered while lowering function bodies,
-  // which happens after this call, so the function is left
-  // unterminated: `lower_closure_layout_registration` appends their
-  // tables to this same entry block and emits the final `ret void`.
-}
-
-///|
-/// Append closure-environment layout registrations to the already
-/// opened `mb_register_layouts` function body. Must be called
-/// after all function bodies are lowered (so `closure_layouts` is
-/// complete) and before `lower_program` returns; the builder's
-/// insert point is moved back into the registration function's
-/// entry block and the tables are emitted there, followed by the
-/// final `ret void` (the function was left unterminated by
-/// `lower_layout_registration`).
-fn Lowerer::lower_closure_layout_registration(
-  self : Lowerer,
-  module_ : @IR.Module,
-) -> Unit raise {
-  let register_fn = match module_.functions.get("mb_register_layouts") {
-    Some(f) => f
-    None =>
-      raise FrontendError(
-        "internal lowering error: missing 'mb_register_layouts' function",
-      )
-  }
-  let entry_block = match register_fn.getEntryBlock() {
-    Some(b) => b
-    None =>
-      raise FrontendError(
-        "internal lowering error: 'mb_register_layouts' has no basic block",
-      )
-  }
-  self.builder.setInsertPoint(entry_block)
-  let register = self.runtime_func("mb_register_layout")
-  let register_drop = self.runtime_func("mb_register_layout_drop")
-  let drop_helper = match self.drop_funcs.get("mb_drop_closure_env") {
-    Some(f) => f
-    None =>
-      raise FrontendError(
-        "internal lowering error: missing drop helper for closure environment",
-      )
-  }
-  let data_layout = module_.getDataLayout()
-  let i32_ty : &@IR.Type = (self.i32_ty : &@IR.Type)
-  let keys : Array[String] = []
-  for key in self.closure_layouts.keys() {
-    keys.push(key)
-  }
-  for key in keys {
-    let (id, struct_ty, counted) = match self.closure_layouts.get(key) {
-      Some(entry_) => entry_
-      None =>
-        raise FrontendError(
-          "internal lowering error: missing closure layout '\{key}'",
-        )
-    }
-    let offsets : Array[Int32] = []
-    for (index, _) in counted {
-      offsets.push(data_layout.getStructTypeOffset(struct_ty, index))
-    }
-    let table_name = "mb_layout_closure_" + id.to_string()
-    let array_ty = self.ctx.getArrayType(i32_ty, offsets.length())
-    let stored_offsets = if offsets.length() == 0 { [0] } else { offsets }
-    let initializer = self.ctx.getConstInt32Array(stored_offsets)
-    let _ = module_.addGlobalVariable(
-      (array_ty : &@IR.Type),
-      table_name,
-      initializer=(initializer : &@IR.Constant),
-      linkage=Private,
-    )
-    let global_value = match module_.globals.get(table_name) {
-      Some(gv) => gv
-      None =>
-        raise FrontendError(
-          "internal lowering error: missing layout table '\{table_name}'",
-        )
-    }
-    let _ = self.builder.createCall(register, [
-      (self.ctx.getConstInt32(id) : &@IR.Value),
-      (self.ctx.getConstInt32(offsets.length()) : &@IR.Value),
-      (global_value : &@IR.Value),
-    ])
-    let _ = self.builder.createCall(register_drop, [
-      (self.ctx.getConstInt32(id) : &@IR.Value),
-      (drop_helper : &@IR.Value),
-    ])
-  }
-  let _ = self.builder.createRetVoid()
 }
 
 ///|
@@ -8448,15 +7081,16 @@ fn lower_program(
     try_handlers: [],
     raising_funcs: Map([]),
     struct_fields: Map([]),
-    drop_funcs: Map([]),
-    drop_shell_block: None,
     enum_variants: Map([]),
     layout_ids: Map([]),
+    layout_variant_offsets: Map([]),
     closure_layouts: Map([]),
     next_closure_layout_id: 0,
   }
   // Runtime declarations (no basic blocks): MoonMIR treats them as
-  // external symbols. See `runtime/runtime.c` for the definitions and
+  // external symbols. Definitions live in the vendored
+  // `runtime/upstream/runtime.c` / `runtime_core.c` and the
+  // frontend-only `runtime/mb_helpers.c`; see
   // `object-model-design.md` for the header layout.
   let ptr_as_type : &@IR.Type = (ptr_ty : &@IR.Type)
   let i32_as_type : &@IR.Type = (i32_ty : &@IR.Type)
@@ -8464,32 +7098,21 @@ fn lower_program(
   let f32_as_type : &@IR.Type = (f32_ty : &@IR.Type)
   let f64_as_type : &@IR.Type = (f64_ty : &@IR.Type)
   let runtime_decls : Array[(String, &@IR.Type, Array[&@IR.Type])] = [
-    ("mb_array_make_raw", ptr_as_type, [i32_as_type]),
-    ("mb_ref_array_make_raw", ptr_as_type, [i32_as_type]),
-    ("mb_string_make_raw", ptr_as_type, [i32_as_type]),
-    ("mb_string_concat", ptr_as_type, [ptr_as_type, ptr_as_type]),
+    ("moonbit_make_int32_array_raw", ptr_as_type, [i32_as_type]),
+    ("moonbit_make_ref_array_raw", ptr_as_type, [i32_as_type]),
+    ("moonbit_make_string_raw", ptr_as_type, [i32_as_type]),
+    ("moonbit_add_string", ptr_as_type, [ptr_as_type, ptr_as_type]),
     ("mb_string_compare", i32_as_type, [ptr_as_type, ptr_as_type]),
-    ("mb_bytes_make_raw", ptr_as_type, [i32_as_type]),
-    ("mb_bytes_concat", ptr_as_type, [ptr_as_type, ptr_as_type]),
-    ("mb_alloc_raw", ptr_as_type, [i32_as_type]),
-    ("mb_free_raw", (void_ty : &@IR.Type), [ptr_as_type]),
-    ("mb_closure_make_raw", ptr_as_type, [i32_as_type, i32_as_type]),
+    ("moonbit_make_bytes_raw", ptr_as_type, [i32_as_type]),
+    ("moonbit_malloc", ptr_as_type, [i64_as_type]),
+    ("moonbit_deferred_free", (void_ty : &@IR.Type), [ptr_as_type]),
+    ("mb_regular_make_raw", ptr_as_type, [i32_as_type, i32_as_type]),
     ("mb_abort", (void_ty : &@IR.Type), []),
-    ("mb_incref", (void_ty : &@IR.Type), [ptr_as_type]),
-    ("mb_decref", (void_ty : &@IR.Type), [ptr_as_type]),
-    ("mb_decref_shell", (void_ty : &@IR.Type), [ptr_as_type]),
-    (
-      "mb_register_layout",
-      (void_ty : &@IR.Type),
-      [i32_as_type, i32_as_type, ptr_as_type],
-    ),
-    (
-      "mb_register_layout_drop",
-      (void_ty : &@IR.Type),
-      [i32_as_type, ptr_as_type],
-    ),
-    ("mb_flush_cycles", (void_ty : &@IR.Type), []),
-    // Core-compatibility extern C entry points (runtime/runtime.c).
+    ("moonbit_incref", (void_ty : &@IR.Type), [ptr_as_type]),
+    ("moonbit_decref", (void_ty : &@IR.Type), [ptr_as_type]),
+    ("mb_init_layouts", (void_ty : &@IR.Type), [ptr_as_type]),
+    ("moonbit_flush_cycles", (void_ty : &@IR.Type), []),
+    // Core-compatibility extern C entry points (runtime/mb_helpers.c).
     ("mb_print_string", (void_ty : &@IR.Type), [ptr_as_type]),
     ("mb_println_string", (void_ty : &@IR.Type), [ptr_as_type]),
     ("mb_int_to_string", ptr_as_type, [i32_as_type]),
@@ -8511,7 +7134,7 @@ fn lower_program(
     // Environment / file-system subset: vendored
     // `moonbit_rt_get_env_var` (returns a UTF-8 Bytes value and an
     // `exists` flag) plus the synchronous `mb_fs_*` layer in
-    // `runtime/runtime.c`.
+    // `runtime/mb_helpers.c`.
     ("moonbit_rt_get_env_var", ptr_as_type, [ptr_as_type, ptr_as_type]),
     (
       "moonbit_rt_set_env_var",
@@ -8528,8 +7151,8 @@ fn lower_program(
     ("mb_fmod64", f64_as_type, [f64_as_type, f64_as_type]),
     ("mb_float_to_string", ptr_as_type, [f32_as_type]),
     ("mb_double_to_string", ptr_as_type, [f64_as_type]),
-    ("mb_array_make_raw_float", ptr_as_type, [i32_as_type]),
-    ("mb_array_make_raw_double", ptr_as_type, [i32_as_type]),
+    ("moonbit_make_float_array_raw", ptr_as_type, [i32_as_type]),
+    ("moonbit_make_double_array_raw", ptr_as_type, [i32_as_type]),
     ("mb_array_push_float", ptr_as_type, [ptr_as_type, f32_as_type]),
     ("mb_array_push_double", ptr_as_type, [ptr_as_type, f64_as_type]),
     ("mb_array_append_float", ptr_as_type, [ptr_as_type, ptr_as_type]),
@@ -8538,7 +7161,7 @@ fn lower_program(
     ("mb_urem32", i32_as_type, [i32_as_type, i32_as_type]),
     ("mb_udiv64", i64_as_type, [i64_as_type, i64_as_type]),
     ("mb_urem64", i64_as_type, [i64_as_type, i64_as_type]),
-    ("mb_array_make_raw64", ptr_as_type, [i32_as_type]),
+    ("moonbit_make_int64_array_raw", ptr_as_type, [i32_as_type]),
     ("mb_array_push_int", ptr_as_type, [ptr_as_type, i32_as_type]),
     ("mb_array_push_int64", ptr_as_type, [ptr_as_type, i64_as_type]),
     ("mb_array_push_bool", ptr_as_type, [ptr_as_type, i32_as_type]),
@@ -8561,8 +7184,11 @@ fn lower_program(
     ("mb_string_split", ptr_as_type, [ptr_as_type, ptr_as_type, ptr_as_type]),
     ("mb_string_trim", ptr_as_type, [ptr_as_type, ptr_as_type, i32_as_type]),
     ("mb_string_case_fold", ptr_as_type, [ptr_as_type, i32_as_type]),
-    ("mb_struct_make_raw", ptr_as_type, [i32_as_type, i32_as_type]),
-    ("mb_enum_make_raw", ptr_as_type, [i32_as_type, i32_as_type, i32_as_type]),
+    (
+      "mb_regular_make_raw_tagged",
+      ptr_as_type,
+      [i32_as_type, i32_as_type, i32_as_type],
+    ),
   ]
   for (name, return_type, param_types) in runtime_decls {
     let function_type = ctx.getFunctionType(return_type, param_types)
@@ -8624,99 +7250,101 @@ fn lower_program(
     lowerer.effect_ids.set(effect.name, effect_index)
     effect_index = effect_index + 1
   }
-  // Assign cycle-collection layout ids in declaration order
+  // Assign layout table word offsets in declaration order
   // (structs first, then enums), before any function is lowered.
-  // `mb_struct_make_raw` / `mb_enum_make_raw` stamp the id into
-  // the header `meta` so the runtime can scan counted children.
-  let mut layout_id = 0
+  // The official runtime indexes the flattened `moonbit_layout_table`
+  // by the header's layout index directly (`Moonbit_header_layout`),
+  // so every id stamped by `mb_regular_make_raw` /
+  // `mb_regular_make_raw_tagged` must be the word offset of the
+  // entry in the flattened table `lower_layout_table` emits, not an
+  // entry ordinal: each entry occupies `2 + counted_child_count`
+  // words. Offsets accumulate in exactly the order
+  // `lower_layout_table` records entries (structs, enum variants,
+  // tuples, views, containers); closure environments continue
+  // after the last static entry.
+  let mut layout_offset = 0
+  // Word length of a flattened entry: `[size_in_word; child_count;
+  // tagged_child...]`.
+  let entry_words = fn(children : Array[Int32]) -> Int32 {
+    children.length() + 2
+  }
   for decl in program.structs {
-    lowerer.layout_ids.set(decl.name, layout_id)
-    layout_id = layout_id + 1
+    lowerer.layout_ids.set(decl.name, layout_offset)
+    let child_idx : Array[Int32] = []
+    let mut index = 0
+    for field in decl.fields {
+      if is_counted_ty(lowerer.res_of_decl_ty(field.ty)) {
+        child_idx.push(index)
+      }
+      index = index + 1
+    }
+    layout_offset = layout_offset + entry_words(child_idx)
   }
   for decl in program.enums {
-    lowerer.layout_ids.set(decl.name, layout_id)
-    layout_id = layout_id + 1
+    let variant_offsets : Array[Int32] = []
+    for variant in decl.variants {
+      variant_offsets.push(layout_offset)
+      let child_idx : Array[Int32] = []
+      let mut index = 0
+      for arg_ty in variant.args {
+        if is_counted_ty(lowerer.res_of_decl_ty(arg_ty)) {
+          child_idx.push(index)
+        }
+        index = index + 1
+      }
+      layout_offset = layout_offset + entry_words(child_idx)
+    }
+    if variant_offsets.length() == 0 {
+      // A zero-variant enum still needs a base offset so
+      // `layout_id_of` resolves; no entry is ever emitted for it.
+      variant_offsets.push(layout_offset)
+    }
+    lowerer.layout_ids.set(decl.name, variant_offsets[0])
+    lowerer.layout_variant_offsets.set(decl.name, variant_offsets)
   }
-  // Tuple shapes (collected in `check_program`) get one layout id
-  // each, in first-seen order, after the named declarations.
+  // Tuple shapes (collected in `check_program`) get one entry each,
+  // in first-seen order, after the named declarations.
   for tuple_ty in program.tuple_types {
     match tuple_ty {
       ResTuple(elems) => {
-        lowerer.layout_ids.set(tuple_key(elems), layout_id)
-        layout_id = layout_id + 1
+        lowerer.layout_ids.set(tuple_key(elems), layout_offset)
+        let child_idx : Array[Int32] = []
+        let mut index = 0
+        for elem in elems {
+          if is_counted_ty(elem) {
+            child_idx.push(index)
+          }
+          index = index + 1
+        }
+        layout_offset = layout_offset + entry_words(child_idx)
       }
       _ => ()
     }
   }
-  // The built-in `ArrayView` type gets one layout id of its own,
-  // right after the user declarations; it is element-type
-  // independent (the layout only knows the `buf` child).
-  lowerer.layout_ids.set("ArrayView", layout_id)
-  layout_id = layout_id + 1
-  // The built-in `MutArrayView` type gets one layout id of its
-  // own, right after `ArrayView`; same shape, distinct id so the
-  // writable view's drop path and collector edge stay separate.
-  lowerer.layout_ids.set("MutArrayView", layout_id)
-  layout_id = layout_id + 1
-  // The built-in `BytesView` type gets one layout id of its own,
-  // right after `MutArrayView`; same `{ buf, start, length }`
-  // shape, distinct id so the byte view's drop path and collector
-  // edge stay separate.
-  lowerer.layout_ids.set("BytesView", layout_id)
-  layout_id = layout_id + 1
+  // The built-in view types each get one entry after the user
+  // declarations (the layout only knows the `buf` child).
+  for key in ["ArrayView", "MutArrayView", "BytesView"] {
+    lowerer.layout_ids.set(key, layout_offset)
+    layout_offset = layout_offset + entry_words([0])
+  }
   // `HashMap[K, V]` / `HashSet[T]` instantiations (collected in
-  // `check_program`) get one layout id each, in first-seen order,
-  // after the built-in `ArrayView` id.
+  // `check_program`) get one entry each, in first-seen order,
+  // after the built-in view entries.
   for container_ty in program.container_types {
     match container_ty {
       ResMap(key, value) => {
-        lowerer.layout_ids.set(map_key(key, value), layout_id)
-        layout_id = layout_id + 1
+        lowerer.layout_ids.set(map_key(key, value), layout_offset)
+        layout_offset = layout_offset + entry_words([0, 1])
       }
       ResSet(elem) => {
-        lowerer.layout_ids.set(set_key(elem), layout_id)
-        layout_id = layout_id + 1
+        lowerer.layout_ids.set(set_key(elem), layout_offset)
+        layout_offset = layout_offset + entry_words([0])
       }
       _ => ()
     }
   }
-  // Closure environment layout ids start after the largest id
-  // actually used: enum variants register under `base + tag`, so
-  // the last enum's variants reach `base + variants.length - 1`,
-  // which can exceed the struct/enum declaration count. The
-  // built-in view ids above are already inside `layout_id`, so
-  // reserve `VIEW_LAYOUT_RESERVE` spare ids above them: closure
-  // ids stay fixed when a new built-in view is added.
-  let mut max_layout_id = layout_id - 1 + VIEW_LAYOUT_RESERVE
-  for decl in program.enums {
-    let base = lowerer.layout_ids.get(decl.name).unwrap()
-    let mut last = base - 1
-    for _ in decl.variants {
-      last = last + 1
-    }
-    if last > max_layout_id {
-      max_layout_id = last
-    }
-  }
-  lowerer.next_closure_layout_id = max_layout_id + 1
-  // Declare all drop helpers before lowering any function so that
-  // function bodies can call them and recursive types can call each
-  // other; bodies are filled in after the functions.
-  lowerer.declare_drop_helpers(
-    module_,
-    program.structs,
-    program.enums,
-    program.tuple_types,
-    program.container_types,
-  )
-  lowerer.declare_closure_drop(module_)
-  lowerer.lower_layout_registration(
-    module_,
-    program.structs,
-    program.enums,
-    program.tuple_types,
-    program.container_types,
-  )
+  // Closure environment entries start after the last static entry.
+  lowerer.next_closure_layout_id = layout_offset
   // Degraded top-level `let`s: one zero-initialized global variable
   // per declaration, initialized once by `mb_init_top_lets()` in
   // dependency order (typecheck already sorted them). The slots are
@@ -8742,9 +7370,7 @@ fn lower_program(
   if emit_test_main {
     lowerer.lower_test_main(module_, program)
   }
-  lowerer.lower_closure_layout_registration(module_)
-  lowerer.lower_closure_drop_helpers(module_)
-  lowerer.lower_drop_helpers(
+  lowerer.lower_layout_table(
     module_,
     program.structs,
     program.enums,
@@ -8752,6 +7378,207 @@ fn lower_program(
     program.container_types,
   )
   module_
+}
+
+///|
+/// Generate the official runtime's static `moonbit_layout_table`:
+/// a single flattened `[size_in_word; child_count; tagged_child...]`
+/// entry per layout, where each tagged child is
+/// `(payload_word_offset << 1) | is_venum` (always 0 here: struct /
+/// enum / tuple / view / container / closure-environment payloads
+/// hold direct heap references, never embedded value enums). An
+/// entry is placed at the word offset encoded in the header `meta`
+/// as `(INDEXED << 30) | (offset << 8) | tag` (see
+/// `mb_regular_make_raw` in `runtime/mb_helpers.c`): the official
+/// runtime indexes the flattened array by that offset directly, so
+/// offsets are precomputed in `lower_program` /
+/// `closure_layout_id` and must match the emission order here.
+/// The acceptance drivers call the generated
+/// `mb_init_layouts_entry()` once before any allocation, which
+/// installs the table in the official runtime. Runs after all
+/// function bodies are lowered so `closure_layouts` is complete.
+fn Lowerer::lower_layout_table(
+  self : Lowerer,
+  module_ : @IR.Module,
+  structs : Array[SubStruct],
+  enums : Array[SubEnum],
+  tuple_types : Array[ResTy],
+  container_types : Array[ResTy],
+) -> Unit raise {
+  let data_layout = module_.getDataLayout()
+  let entries : Map[Int32, (Int32, Array[Int32])] = Map([])
+  let record = fn(
+    id : Int32,
+    payload_ty : @IR.StructType,
+    child_idx : Array[Int32],
+  ) {
+    let children : Array[Int32] = []
+    for index in child_idx {
+      children.push(
+        (data_layout.getStructTypeOffset(payload_ty, index) / 4) << 1,
+      )
+    }
+    entries.set(
+      id,
+      (data_layout.getTypeAllocSize((payload_ty : &@IR.Type)) / 4, children),
+    )
+  }
+  for decl in structs {
+    let child_idx : Array[Int32] = []
+    let mut index = 0
+    for field in decl.fields {
+      if is_counted_ty(self.res_of_decl_ty(field.ty)) {
+        child_idx.push(index)
+      }
+      index = index + 1
+    }
+    record(
+      self.layout_id_of(decl.name),
+      self.struct_payload_type(decl.name),
+      child_idx,
+    )
+  }
+  for decl in enums {
+    let mut tag = 0
+    for variant in decl.variants {
+      let child_idx : Array[Int32] = []
+      let mut index = 0
+      for arg_ty in variant.args {
+        if is_counted_ty(self.res_of_decl_ty(arg_ty)) {
+          child_idx.push(index)
+        }
+        index = index + 1
+      }
+      record(
+        self.layout_variant_offset(decl.name, tag),
+        self.variant_payload_type(variant.args),
+        child_idx,
+      )
+      tag = tag + 1
+    }
+  }
+  for tuple_ty in tuple_types {
+    match tuple_ty {
+      ResTuple(elems) => {
+        let child_idx : Array[Int32] = []
+        let mut index = 0
+        for elem in elems {
+          if is_counted_ty(elem) {
+            child_idx.push(index)
+          }
+          index = index + 1
+        }
+        record(
+          self.tuple_layout_id_of(elems),
+          self.tuple_payload_type(elems),
+          child_idx,
+        )
+      }
+      _ => ()
+    }
+  }
+  for key in ["ArrayView", "MutArrayView", "BytesView"] {
+    record(self.layout_id_of(key), self.view_payload_type(), [0])
+  }
+  for container_ty in container_types {
+    match container_ty {
+      ResMap(key_ty, value_ty) =>
+        record(
+          self.layout_id_of(map_key(key_ty, value_ty)),
+          self.map_payload_type(),
+          [0, 1],
+        )
+      ResSet(elem_ty) =>
+        record(self.layout_id_of(set_key(elem_ty)), self.set_payload_type(), [0])
+      _ => ()
+    }
+  }
+  for key in self.closure_layouts.keys() {
+    let (id, struct_ty, counted) = match self.closure_layouts.get(key) {
+      Some(entry_) => entry_
+      None =>
+        raise FrontendError(
+          "internal lowering error: missing closure layout '\{key}'",
+        )
+    }
+    let child_idx : Array[Int32] = []
+    for (index, _) in counted {
+      child_idx.push(index)
+    }
+    record(id, struct_ty, child_idx)
+  }
+  // Flatten by word offset. Entries must be emitted in ascending
+  // offset order and each at exactly its offset: the runtime
+  // indexes the flattened array directly by the header's layout
+  // index, so a single `0` word fills any gap between entries (a
+  // header never points into a gap, but the total length must
+  // cover the last entry). Offsets are unique by construction
+  // (assigned in `lower_program` and `closure_layout_id`), so a
+  // simple insertion sort over the keys is enough.
+  let mut offsets : Array[Int32] = []
+  for offset in entries.keys() {
+    let mut insert_at = offsets.length()
+    let mut j = 0
+    while j < offsets.length() && offsets[j] < offset {
+      j = j + 1
+    }
+    insert_at = j
+    let rest : Array[Int32] = []
+    let mut k = 0
+    while k < insert_at {
+      rest.push(offsets[k])
+      k = k + 1
+    }
+    rest.push(offset)
+    while k < offsets.length() {
+      rest.push(offsets[k])
+      k = k + 1
+    }
+    offsets = rest
+  }
+  let words : Array[Int32] = []
+  let mut pos = 0
+  for offset in offsets {
+    while pos < offset {
+      words.push(0)
+      pos = pos + 1
+    }
+    let (size_in_word, children) = match entries.get(offset) {
+      Some(entry_) => entry_
+      None =>
+        raise FrontendError(
+          "internal lowering error: missing layout entry at word offset \{offset}",
+        )
+    }
+    words.push(size_in_word)
+    words.push(children.length())
+    for child in children {
+      words.push(child)
+    }
+    pos = offset + children.length() + 2
+  }
+  let array_ty = self.ctx.getArrayType(
+    (self.i32_ty : &@IR.Type),
+    words.length(),
+  )
+  let _ = module_.addGlobalVariable(
+    (array_ty : &@IR.Type),
+    "moonbit_layout_table_data",
+    initializer=(self.ctx.getConstInt32Array(words) : &@IR.Constant),
+    linkage=Internal,
+  )
+  let void_ty : &@IR.Type = (self.void_ty : &@IR.Type)
+  let fn_ty = self.ctx.getFunctionType(void_ty, [])
+  // Named distinctly from the runtime helper `mb_init_layouts`
+  // (declared above via `runtime_decls`); this generated entry
+  // function installs the table by calling that helper.
+  let init_fn = module_.addFunction(fn_ty, "mb_init_layouts_entry")
+  let entry = init_fn.addBasicBlock(name="entry")
+  self.builder.setInsertPoint(entry)
+  let _ = self.builder.createCall(self.runtime_func("mb_init_layouts"), [
+    (module_.globals.get("moonbit_layout_table_data").unwrap() : &@IR.Value),
+  ])
+  let _ = self.builder.createRetVoid()
 }
 
 ///|
@@ -8794,11 +7621,11 @@ fn Lowerer::empty_container_array(
 ) -> &@IR.Value raise {
   match elem_ty {
     ResString =>
-      self.call_runtime_ptr("mb_ref_array_make_raw", [
+      self.call_runtime_ptr("moonbit_make_ref_array_raw", [
         (self.ctx.getConstInt32(0) : &@IR.Value),
       ])
     ResInt | ResUInt =>
-      self.call_runtime_ptr("mb_array_make_raw", [
+      self.call_runtime_ptr("moonbit_make_int32_array_raw", [
         (self.ctx.getConstInt32(0) : &@IR.Value),
       ])
     _ =>
@@ -8883,7 +7710,7 @@ fn Lowerer::lower_hashmap_new(
     self.builder.setInsertPoint(merge_bb)
   }
   let payload_ty = self.map_payload_type()
-  let ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+  let ptr = self.call_runtime_ptr("mb_regular_make_raw", [
     (
       self.ctx.getConstInt32(self.layout_id_of(map_key(key_ty, value_ty))) :
       &@IR.Value),
@@ -8949,7 +7776,7 @@ fn Lowerer::lower_hashset_new(
     self.builder.setInsertPoint(merge_bb)
   }
   let payload_ty = self.set_payload_type()
-  let ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+  let ptr = self.call_runtime_ptr("mb_regular_make_raw", [
     (self.ctx.getConstInt32(self.layout_id_of(set_key(elem_ty))) : &@IR.Value),
     self.ctx.getConstInt32(
       self.builder
@@ -9235,10 +8062,11 @@ fn Lowerer::lower_hashmap_get(
   )
   self.incref(value_ty, value)
   let some_payload = self.variant_payload_type([res_to_ty(value_ty)])
-  let some_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
+  let some_ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
     (
-      self.ctx.getConstInt32(self.layout_id_of(expr_option_instance(value_ty))) :
-      &@IR.Value),
+      self.ctx.getConstInt32(
+        self.layout_variant_offset(expr_option_instance(value_ty), 0),
+      ) : &@IR.Value),
     (self.ctx.getConstInt32(0) : &@IR.Value),
     self.ctx.getConstInt32(
       self.builder
@@ -9260,10 +8088,11 @@ fn Lowerer::lower_hashmap_get(
   }
   self.builder.setInsertPoint(none_bb)
   let none_payload = self.variant_payload_type([])
-  let none_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
+  let none_ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
     (
-      self.ctx.getConstInt32(self.layout_id_of(expr_option_instance(value_ty))) :
-      &@IR.Value),
+      self.ctx.getConstInt32(
+        self.layout_variant_offset(expr_option_instance(value_ty), 1),
+      ) : &@IR.Value),
     (self.ctx.getConstInt32(1) : &@IR.Value),
     self.ctx.getConstInt32(
       self.builder
@@ -9801,7 +8630,7 @@ fn Lowerer::make_hashset(
   elems : &@IR.Value,
 ) -> &@IR.Value raise {
   let payload_ty = self.set_payload_type()
-  let ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+  let ptr = self.call_runtime_ptr("mb_regular_make_raw", [
     (self.ctx.getConstInt32(self.layout_id_of(set_key(elem_ty))) : &@IR.Value),
     self.ctx.getConstInt32(
       self.builder
@@ -9827,7 +8656,7 @@ fn Lowerer::make_hashmap(
   values : &@IR.Value,
 ) -> &@IR.Value raise {
   let payload_ty = self.map_payload_type()
-  let ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+  let ptr = self.call_runtime_ptr("mb_regular_make_raw", [
     (
       self.ctx.getConstInt32(self.layout_id_of(map_key(key_ty, value_ty))) :
       &@IR.Value),
@@ -10780,7 +9609,8 @@ fn Lowerer::lower_handle(
   // previous frame (the first frame chains to `saved_head`). Each
   // frame owns its clause closure's fresh reference: the dispatch
   // borrows it, and the frame is released (closure dropped, raw
-  // block freed via `mb_free_raw`) when the handled body completes
+  // block freed via `moonbit_deferred_free`) when the handled
+  // body completes
   // or an early exit unwinds it. The load happens in the current
   // block, which dominates every block of the body, so the SSA
   // value is usable from early exits in later blocks too.
@@ -10804,8 +9634,8 @@ fn Lowerer::lower_handle(
           loops,
           func.getName().unwrap(),
         )
-        let frame = self.call_runtime_ptr("mb_alloc_raw", [
-          (self.ctx.getConstInt32(24) : &@IR.Value),
+        let frame = self.call_runtime_ptr("moonbit_malloc", [
+          (self.ctx.getConstInt64(24) : &@IR.Value),
         ])
         self.frame_store(frame, 0, self.ptr_ty, prev_frame)
         prev_frame = frame
@@ -11011,7 +9841,7 @@ fn Lowerer::lower_getenv(
   )
   let value = self.call_runtime_ptr("moonbit_rt_get_env_var", [key, exists_slot])
   // The vendored entry point only borrows its key argument.
-  let _ = self.call_runtime("mb_decref", [key])
+  let _ = self.call_runtime("moonbit_decref", [key])
   let exists = self.builder.createLoad(self.i32_ty, exists_slot)
   let func = self.builder.getInsertFunction()
   let some_bb = self.add_block(func, "getenv_some")
@@ -11035,7 +9865,7 @@ fn Lowerer::lower_getenv(
   let some_result = self.make_option_value(ResString, Some(string_value))
   let _ = self.builder.createBr(merge_bb)
   self.builder.setInsertPoint(none_bb)
-  let _ = self.call_runtime("mb_decref", [value])
+  let _ = self.call_runtime("moonbit_decref", [value])
   let none_result = self.make_option_value(ResString, None)
   let _ = self.builder.createBr(merge_bb)
   self.builder.setInsertPoint(merge_bb)
@@ -11068,8 +9898,8 @@ fn Lowerer::lower_setenv(
   let value_value = self.call_runtime_ptr("mb_bytes_from_string", [value_string])
   let _ = self.call_runtime("moonbit_rt_set_env_var", [key_value, value_value])
   // The vendored entry point only borrows its arguments.
-  let _ = self.call_runtime("mb_decref", [key_value])
-  let _ = self.call_runtime("mb_decref", [value_value])
+  let _ = self.call_runtime("moonbit_decref", [key_value])
+  let _ = self.call_runtime("moonbit_decref", [value_value])
   None
 }
 
@@ -11088,7 +9918,7 @@ fn Lowerer::lower_unsetenv(
   let key = self.call_runtime_ptr("mb_bytes_from_string", [key_string])
   let _ = self.call_runtime("moonbit_rt_unset_env_var", [key])
   // The vendored entry point only borrows its argument.
-  let _ = self.call_runtime("mb_decref", [key])
+  let _ = self.call_runtime("moonbit_decref", [key])
   None
 }
 
@@ -11181,7 +10011,7 @@ fn Lowerer::lower_raise(
   )
   match self.try_handlers {
     [] => {
-      let _ = self.call_runtime("mb_decref", [payload])
+      let _ = self.call_runtime("moonbit_decref", [payload])
       let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
       None
     }
@@ -11507,10 +10337,11 @@ fn Lowerer::lower_get(
   }
   self.incref(elem_ty, element)
   let some_payload = self.variant_payload_type([res_to_ty(elem_ty)])
-  let some_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
+  let some_ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
     (
-      self.ctx.getConstInt32(self.layout_id_of(expr_option_instance(elem_ty))) :
-      &@IR.Value),
+      self.ctx.getConstInt32(
+        self.layout_variant_offset(expr_option_instance(elem_ty), 0),
+      ) : &@IR.Value),
     (self.ctx.getConstInt32(0) : &@IR.Value),
     self.ctx.getConstInt32(
       self.builder
@@ -11530,10 +10361,11 @@ fn Lowerer::lower_get(
   }
   self.builder.setInsertPoint(none_bb)
   let none_payload = self.variant_payload_type([])
-  let none_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
+  let none_ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
     (
-      self.ctx.getConstInt32(self.layout_id_of(expr_option_instance(elem_ty))) :
-      &@IR.Value),
+      self.ctx.getConstInt32(
+        self.layout_variant_offset(expr_option_instance(elem_ty), 1),
+      ) : &@IR.Value),
     (self.ctx.getConstInt32(1) : &@IR.Value),
     self.ctx.getConstInt32(
       self.builder
@@ -11832,8 +10664,7 @@ fn Lowerer::lower_array_contains(
 /// into the view (no extra incref); for a view target (`ArrayView`
 /// or `MutArrayView`) `buf` is rebased onto the original backing
 /// array (`base_start + lo`), incref'd, and the source view is
-/// dropped via `drop_value`, which dispatches to
-/// `mb_drop_array_view` / `mb_drop_mut_array_view` by `target.ty`.
+/// dropped via `drop_value` (a plain `moonbit_decref`).
 /// Distinct from `lower_view`'s trap-checked skeleton used by
 /// `exact_view` / `mut_view` — those keep their trap semantics.
 fn Lowerer::lower_array_view(
@@ -11919,7 +10750,7 @@ fn Lowerer::lower_array_view(
     // `buf` is an `Array[T]` payload pointer: take a fresh owned
     // reference for the new view (the source view's reference is
     // released by the drop below).
-    let _ = self.builder.createCall(self.runtime_func("mb_incref"), [buf])
+    let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
     self.drop_value(target.ty, target_ptr)
     Some(view_ptr)
   } else {
@@ -12060,7 +10891,7 @@ fn Lowerer::lower_view(
     // `buf` is an `Array[T]` payload pointer: take a fresh owned
     // reference for the new view (the source view's reference is
     // released by the drop below).
-    let _ = self.builder.createCall(self.runtime_func("mb_incref"), [buf])
+    let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
     self.drop_value(target.ty, target_ptr)
     Some(view_ptr)
   } else {
@@ -12195,9 +11026,10 @@ fn Lowerer::lower_unsafe_set(
 /// `end - start`, built with `construct_view` — no range check, no
 /// trap branch (invalid bounds are UB). For view receivers the
 /// bounds are relative to the current window: rebase onto the
-/// source view's backing `buf` (`base_start + start`), `mb_incref`
-/// `buf`, and drop the source view via `drop_value` (dispatches to
-/// `mb_drop_array_view` / `mb_drop_mut_array_view`). For a
+/// source view's backing `buf` (`base_start + start`),
+/// `moonbit_incref` `buf`, and drop the source view via
+/// `drop_value` (a plain
+/// `moonbit_decref`). For a
 /// `FixedArray` receiver the bounds are relative to the array
 /// start: `FixedArray[T]` shares `Array[T]`'s heap layout (header
 /// `meta` length, payload pointer), so the fresh owned reference
@@ -12247,7 +11079,7 @@ fn Lowerer::lower_unsafe_view(
         self.builder.createAdd(base_start, start_value),
         view_length,
       )
-      let _ = self.builder.createCall(self.runtime_func("mb_incref"), [buf])
+      let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
       if !self.block_terminated() {
         self.drop_value(target.ty, target_ptr)
       }
@@ -12665,7 +11497,7 @@ fn Lowerer::lower_array_view_get_view(
     self.builder.createAdd(base_start, start_value),
     view_length,
   )
-  let _ = self.builder.createCall(self.runtime_func("mb_incref"), [buf])
+  let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
   self.drop_value(target.ty, view_ptr)
   let some_result = self.make_option_value(
     ResArrayView(elem_ty),
@@ -12879,10 +11711,8 @@ fn Lowerer::lower_array_clamped_view(
 /// `hi = max(hi, lo)` so an inverted range yields an empty view at
 /// `lo`. Never traps. The sub-view is built with `construct_view`,
 /// rebasing onto the source view's backing array; the source view is
-/// dropped afterwards via `drop_value`, which dispatches on
-/// `target.ty` (`ResArrayView` -> `mb_drop_array_view`,
-/// `ResMutArrayView` -> `mb_drop_mut_array_view`, as with #400's
-/// `IterView` drain).
+/// dropped afterwards via `drop_value` (a plain `moonbit_decref`,
+/// as with #400's `IterView` drain).
 fn Lowerer::lower_clamped_view(
   self : Lowerer,
   target : TypedExpr,
@@ -12955,7 +11785,7 @@ fn Lowerer::lower_clamped_view(
     self.builder.createAdd(base_start, lo),
     view_length,
   )
-  let _ = self.builder.createCall(self.runtime_func("mb_incref"), [buf])
+  let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
   self.drop_value(target.ty, view_ptr)
   Some(sub_view)
 }
@@ -12964,9 +11794,9 @@ fn Lowerer::lower_clamped_view(
 /// Lower `v.clamped_view(start?, end?)` (core
 /// `MutArrayView::clamped_view`): identical to
 /// `lower_clamped_view` — clamp, rebase onto the backing array, and
-/// release the source view through `drop_value(target.ty, ...)`,
-/// which picks `mb_drop_mut_array_view` for a `ResMutArrayView`
-/// receiver. Kept as a separate entry so the dispatch reads the
+/// release the source view through `drop_value(target.ty, ...)` (a
+/// plain `moonbit_decref`). Kept as a separate entry so the dispatch
+/// reads the
 /// receiver kind directly, mirroring `lower_array_clamped_view`.
 fn Lowerer::lower_mut_clamped_view(
   self : Lowerer,
@@ -13132,14 +11962,14 @@ fn Lowerer::lower_slice(
   self.builder.setInsertPoint(ok_bb)
   let result_ptr = match elem_ty {
     ResInt64 | ResUInt64 =>
-      self.call_runtime_ptr("mb_array_make_raw64", [count])
-    ResFloat => self.call_runtime_ptr("mb_array_make_raw_float", [count])
-    ResDouble => self.call_runtime_ptr("mb_array_make_raw_double", [count])
+      self.call_runtime_ptr("moonbit_make_int64_array_raw", [count])
+    ResFloat => self.call_runtime_ptr("moonbit_make_float_array_raw", [count])
+    ResDouble => self.call_runtime_ptr("moonbit_make_double_array_raw", [count])
     _ =>
       if is_ref_elem(elem_ty) {
-        self.call_runtime_ptr("mb_ref_array_make_raw", [count])
+        self.call_runtime_ptr("moonbit_make_ref_array_raw", [count])
       } else {
-        self.call_runtime_ptr("mb_array_make_raw", [count])
+        self.call_runtime_ptr("moonbit_make_int32_array_raw", [count])
       }
   }
   let index_ptr = self.builder.createAlloca(
@@ -13211,14 +12041,14 @@ fn Lowerer::alloc_array_payload(
 ) -> &@IR.Value raise {
   match elem_ty {
     ResInt64 | ResUInt64 =>
-      self.call_runtime_ptr("mb_array_make_raw64", [count])
-    ResFloat => self.call_runtime_ptr("mb_array_make_raw_float", [count])
-    ResDouble => self.call_runtime_ptr("mb_array_make_raw_double", [count])
+      self.call_runtime_ptr("moonbit_make_int64_array_raw", [count])
+    ResFloat => self.call_runtime_ptr("moonbit_make_float_array_raw", [count])
+    ResDouble => self.call_runtime_ptr("moonbit_make_double_array_raw", [count])
     _ =>
       if is_ref_elem(elem_ty) {
-        self.call_runtime_ptr("mb_ref_array_make_raw", [count])
+        self.call_runtime_ptr("moonbit_make_ref_array_raw", [count])
       } else {
-        self.call_runtime_ptr("mb_array_make_raw", [count])
+        self.call_runtime_ptr("moonbit_make_int32_array_raw", [count])
       }
   }
 }
@@ -13394,7 +12224,7 @@ fn Lowerer::lower_bytes_makei(
   let closure_ptr = self.lower_as_value(
     fun, env, mut_env, loops, "'Bytes::makei' function",
   )
-  let result_ptr = self.call_runtime_ptr("mb_bytes_make_raw", [count])
+  let result_ptr = self.call_runtime_ptr("moonbit_make_bytes_raw", [count])
   let func = self.builder.getInsertFunction()
   let index_ptr = self.builder.createAlloca(
     self.i32_ty,
@@ -13522,7 +12352,7 @@ fn Lowerer::lower_bytes_get_view(
   self.builder.setInsertPoint(some_bb)
   let view_length = self.builder.createSub(end_value, start_value)
   let payload_ty = self.view_payload_type()
-  let view_ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+  let view_ptr = self.call_runtime_ptr("mb_regular_make_raw", [
     (self.ctx.getConstInt32(self.layout_id_of("BytesView")) : &@IR.Value),
     self.ctx.getConstInt32(
       self.builder
@@ -13553,7 +12383,7 @@ fn Lowerer::lower_bytes_get_view(
       view_length,
       self.view_field_ptr(view_ptr, 2, self.i32_ty),
     )
-    let _ = self.builder.createCall(self.runtime_func("mb_incref"), [buf])
+    let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
     // Release the source view here (releasing its own `buf`
     // reference); the new view holds the incref'd one above.
     self.drop_value(target.ty, target_ptr)
@@ -13575,8 +12405,10 @@ fn Lowerer::lower_bytes_get_view(
     )
   }
   let some_payload = self.variant_payload_type([TyBytesView])
-  let some_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
-    (self.ctx.getConstInt32(self.layout_id_of("Option__BytesView")) : &@IR.Value),
+  let some_ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
+    (
+      self.ctx.getConstInt32(self.layout_variant_offset("Option__BytesView", 0)) :
+      &@IR.Value),
     (self.ctx.getConstInt32(0) : &@IR.Value),
     self.ctx.getConstInt32(
       self.builder
@@ -13596,8 +12428,10 @@ fn Lowerer::lower_bytes_get_view(
   }
   self.builder.setInsertPoint(none_bb)
   let none_payload = self.variant_payload_type([])
-  let none_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
-    (self.ctx.getConstInt32(self.layout_id_of("Option__BytesView")) : &@IR.Value),
+  let none_ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
+    (
+      self.ctx.getConstInt32(self.layout_variant_offset("Option__BytesView", 1)) :
+      &@IR.Value),
     (self.ctx.getConstInt32(1) : &@IR.Value),
     self.ctx.getConstInt32(
       self.builder
@@ -13676,7 +12510,7 @@ fn Lowerer::lower_bytes_subbytes(
   self.builder.setInsertPoint(trap_bb)
   self.trap_ret()
   self.builder.setInsertPoint(ok_bb)
-  let result_ptr = self.call_runtime_ptr("mb_bytes_make_raw", [count])
+  let result_ptr = self.call_runtime_ptr("moonbit_make_bytes_raw", [count])
   let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
   let loop_bb = self.add_block(func, "subbytes_loop")
   let body_bb = self.add_block(func, "subbytes_body")
@@ -14578,7 +13412,13 @@ fn Lowerer::lower_sort(
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
   self.lower_insertion_sort(
-    name, elem_ty, SortBuiltin, env, mut_env, loops, "sort",
+    name,
+    elem_ty,
+    SortBuiltin,
+    env,
+    mut_env,
+    loops,
+    "sort",
   )
 }
 
@@ -14696,13 +13536,7 @@ fn Lowerer::lower_insertion_sort(
   let closure_ptr = match closure_expr {
     Some(cmp) =>
       Some(
-        self.lower_as_value(
-          cmp,
-          env,
-          mut_env,
-          loops,
-          "'.\{verb}()' function",
-        ),
+        self.lower_as_value(cmp, env, mut_env, loops, "'.\{verb}()' function"),
       )
     None => None
   }
@@ -14809,7 +13643,10 @@ fn Lowerer::lower_insertion_sort(
           self.incref(elem_ty, key_now)
           let now_key = match
             self.call_closure_value_with(
-              closure_ptr, [key_now], [elem_ty], key_ty,
+              closure_ptr,
+              [key_now],
+              [elem_ty],
+              key_ty,
             ) {
             Some(value) => value
             None =>
@@ -14819,9 +13656,7 @@ fn Lowerer::lower_insertion_sort(
           }
           self.incref(elem_ty, prev)
           let prev_key = match
-            self.call_closure_value_with(
-              closure_ptr, [prev], [elem_ty], key_ty,
-            ) {
+            self.call_closure_value_with(closure_ptr, [prev], [elem_ty], key_ty) {
             Some(value) => value
             None =>
               raise FrontendError(
@@ -14829,7 +13664,8 @@ fn Lowerer::lower_insertion_sort(
               )
           }
           match key_ty {
-            ResFloat | ResDouble => self.builder.createFCmpOLT(now_key, prev_key)
+            ResFloat | ResDouble =>
+              self.builder.createFCmpOLT(now_key, prev_key)
             ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar =>
               self.builder.createICmpULT(now_key, prev_key)
             _ => self.builder.createICmpSLT(now_key, prev_key)
@@ -15119,8 +13955,10 @@ fn Lowerer::lower_string_find(
     let _ = self.builder.createCondBr(found, some_bb, none_bb)
   }
   self.builder.setInsertPoint(some_bb)
-  let some_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
-    (self.ctx.getConstInt32(self.layout_id_of(instance_name)) : &@IR.Value),
+  let some_ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
+    (
+      self.ctx.getConstInt32(self.layout_variant_offset(instance_name, 0)) :
+      &@IR.Value),
     (self.ctx.getConstInt32(0) : &@IR.Value),
     size,
   ])
@@ -15134,8 +13972,10 @@ fn Lowerer::lower_string_find(
   }
   self.builder.setInsertPoint(none_bb)
   let none_payload = self.variant_payload_type([])
-  let none_ptr = self.call_runtime_ptr("mb_enum_make_raw", [
-    (self.ctx.getConstInt32(self.layout_id_of(instance_name)) : &@IR.Value),
+  let none_ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
+    (
+      self.ctx.getConstInt32(self.layout_variant_offset(instance_name, 1)) :
+      &@IR.Value),
     (self.ctx.getConstInt32(1) : &@IR.Value),
     self.ctx.getConstInt32(
       self.builder
@@ -15216,7 +14056,7 @@ fn Lowerer::lower_string_trim(
       (chars, self.builder.createLoad(self.i32_ty, self.header_meta_ptr(chars)))
     }
     None => {
-      let chars_ptr = self.call_runtime_ptr("mb_string_make_raw", [
+      let chars_ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
         (self.ctx.getConstInt32(4) : &@IR.Value),
       ])
       let i16_as_type = (self.i16_ty : &@IR.Type)
@@ -15420,15 +14260,16 @@ fn Lowerer::lower_map(
   let func = self.builder.getInsertFunction()
   let result_ptr = match ret_ty {
     ResInt64 | ResUInt64 =>
-      self.call_runtime_ptr("mb_array_make_raw64", [length_value])
-    ResFloat => self.call_runtime_ptr("mb_array_make_raw_float", [length_value])
+      self.call_runtime_ptr("moonbit_make_int64_array_raw", [length_value])
+    ResFloat =>
+      self.call_runtime_ptr("moonbit_make_float_array_raw", [length_value])
     ResDouble =>
-      self.call_runtime_ptr("mb_array_make_raw_double", [length_value])
+      self.call_runtime_ptr("moonbit_make_double_array_raw", [length_value])
     _ =>
       if is_ref_elem(ret_ty) {
-        self.call_runtime_ptr("mb_ref_array_make_raw", [length_value])
+        self.call_runtime_ptr("moonbit_make_ref_array_raw", [length_value])
       } else {
-        self.call_runtime_ptr("mb_array_make_raw", [length_value])
+        self.call_runtime_ptr("moonbit_make_int32_array_raw", [length_value])
       }
   }
   let index_ptr = self.builder.createAlloca(
@@ -15544,24 +14385,24 @@ fn Lowerer::lower_filter(
   // allocate a fresh (one-element) object on the first kept element.
   let result_ptr = match elem_ty {
     ResInt64 | ResUInt64 =>
-      self.call_runtime_ptr("mb_array_make_raw64", [
+      self.call_runtime_ptr("moonbit_make_int64_array_raw", [
         (self.ctx.getConstInt32(0) : &@IR.Value),
       ])
     ResFloat =>
-      self.call_runtime_ptr("mb_array_make_raw_float", [
+      self.call_runtime_ptr("moonbit_make_float_array_raw", [
         (self.ctx.getConstInt32(0) : &@IR.Value),
       ])
     ResDouble =>
-      self.call_runtime_ptr("mb_array_make_raw_double", [
+      self.call_runtime_ptr("moonbit_make_double_array_raw", [
         (self.ctx.getConstInt32(0) : &@IR.Value),
       ])
     _ =>
       if is_ref_elem(elem_ty) {
-        self.call_runtime_ptr("mb_ref_array_make_raw", [
+        self.call_runtime_ptr("moonbit_make_ref_array_raw", [
           (self.ctx.getConstInt32(0) : &@IR.Value),
         ])
       } else {
-        self.call_runtime_ptr("mb_array_make_raw", [
+        self.call_runtime_ptr("moonbit_make_int32_array_raw", [
           (self.ctx.getConstInt32(0) : &@IR.Value),
         ])
       }
@@ -15712,9 +14553,8 @@ priv enum IterSource {
   IterString(&@IR.Value, &@IR.Value, &@IR.Value)
   /// Owned view reference (from `TEIter` on an `ArrayView` /
   /// `MutArrayView` or `TEIterRev`): released by the drain via
-  /// `drop_value(view_ty, ...)`, which dispatches on `view_ty`
-  /// (`mb_drop_array_view` / `mb_drop_mut_array_view`) and decref's
-  /// the view's `buf` reference, so the backing array stays alive
+  /// `drop_value(view_ty, ...)` (a plain `moonbit_decref`), which
+  /// decref's the view's `buf` reference, so the backing array stays alive
   /// for the whole pull loop. Both view layouts are the same
   /// `{ buf, start, length }`, so `buf_ptr` (view field 0) and
   /// `start` / `len_value` (view fields 1 and 2, cached at setup)
@@ -15733,9 +14573,9 @@ priv enum IterSource {
   )
   /// `xs.iter2()` on an owned `Array[T]` / `FixedArray[T]` /
   /// `Bytes`: released by the drain via `drop_value(base_ty, ...)`
-  /// (`ResArray` / `ResFixedArray` / `ResBytes` — the latter two
-  /// route through `mb_drop_array_*` helpers for struct/enum/tuple
-  /// elements, so the exact receiver type matters). `base_ptr` is
+  /// (`ResArray` / `ResFixedArray` / `ResBytes` — all drop through
+  /// `moonbit_decref`; the exact receiver type matters for the
+  /// header scan). `base_ptr` is
   /// the payload pointer (header `meta` holds the length);
   /// `elem_ty` is the element type (`ResByte` for `Bytes`, whose
   /// payload is `i8` and is zero-extended to the `Byte` `i32`
@@ -15744,9 +14584,8 @@ priv enum IterSource {
   IterIndexed(&@IR.Value, &@IR.Value, &@IR.Value, ResTy, ResTy)
   /// `v.iter2()` on an `ArrayView[T]` / `MutArrayView[T]` /
   /// `BytesView`: released by the drain via `drop_value(view_ty,
-  /// ...)`, which dispatches on `view_ty` (`mb_drop_array_view` /
-  /// `mb_drop_mut_array_view` / `mb_drop_bytes_view`) and decref's
-  /// the view's `buf` reference, so the backing payload stays alive
+  /// ...)` (a plain `moonbit_decref`) and decref's the view's
+  /// `buf` reference, so the backing payload stays alive
   /// for the whole pull loop. All three view layouts are the same
   /// `{ buf, start, length }`, so `buf_ptr` (view field 0) and
   /// `start` / `len_value` (view fields 1 and 2, cached at setup)
@@ -16120,7 +14959,8 @@ fn Lowerer::setup_iter_source(
 ///|
 /// Pack one `(idx, elem)` pair for an `iter2` source (the
 /// `IterIndexed` / `IterIndexedView` pulls), mirroring the tuple
-/// allocation of `IterPair`: a fresh `mb_struct_make_raw` object of
+/// allocation of `IterPair`: a fresh `mb_regular_make_raw` object
+/// of
 /// the `(Int32, T)` layout, `idx` in field 0 and the already
 /// incref'd element in field 1. `idx` is an `i32` scalar and needs
 /// no reference bump.
@@ -16131,7 +14971,7 @@ fn Lowerer::make_index_pair(
   elem_ty : ResTy,
 ) -> &@IR.Value raise {
   let pair_ty = self.tuple_payload_type([ResInt, elem_ty])
-  let pair_ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+  let pair_ptr = self.call_runtime_ptr("mb_regular_make_raw", [
     (
       self.ctx.getConstInt32(self.tuple_layout_id_of([ResInt, elem_ty])) :
       &@IR.Value),
@@ -16384,7 +15224,7 @@ fn Lowerer::iter_pull_source(
       )
       self.incref(value_ty, value_elem)
       let pair_ty = self.tuple_payload_type([key_ty, value_ty])
-      let pair_ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+      let pair_ptr = self.call_runtime_ptr("mb_regular_make_raw", [
         (
           self.ctx.getConstInt32(self.tuple_layout_id_of([key_ty, value_ty])) :
           &@IR.Value),
@@ -16976,8 +15816,8 @@ fn Lowerer::iter_cursor_cleanup(
         // (taken by `lower_as_value` in setup); releasing it
         // decref's the view's `buf`, so the backing array stays
         // alive for the whole pull loop, like `IterArray`. The
-        // view's own type picks the drop helper (`mb_drop_array_view`
-        // vs `mb_drop_mut_array_view`).
+        // `moonbit_decref` drops the view's `buf` through its
+        // layout entry.
         IterView(view_ptr, _, _, _, _, _, view_ty) =>
           self.drop_value(view_ty, view_ptr)
         // The `TEIter2` owned drain holds its own fresh reference to
@@ -17213,7 +16053,7 @@ fn Lowerer::iter_pull_cursor(
             Some(y) => {
               self.builder.setInsertPoint(right_bb)
               let pair_ty = self.tuple_payload_type([left_ty, right_ty])
-              let pair_ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+              let pair_ptr = self.call_runtime_ptr("mb_regular_make_raw", [
                 (
                   self.ctx.getConstInt32(
                     self.tuple_layout_id_of([left_ty, right_ty]),
@@ -17644,7 +16484,7 @@ fn Lowerer::iter_pull_cursor(
             self.struct_field_ptr(result, payload_ty, 0),
           )
           // Take the payload's own reference before releasing the
-          // enum shell: `mb_drop_<Option>` drops counted payload
+          // enum shell: `moonbit_drop_object` drops counted payload
           // fields when the shell is the last reference, so without
           // this incref a counted `Some` payload would be freed
           // and then returned dangling.
@@ -18870,10 +17710,10 @@ fn Lowerer::make_option_value(
   match value {
     Some(v) => {
       let payload_ty = self.variant_payload_type([res_to_ty(value_ty)])
-      let ptr = self.call_runtime_ptr("mb_enum_make_raw", [
+      let ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
         (
           self.ctx.getConstInt32(
-            self.layout_id_of(expr_option_instance(value_ty)),
+            self.layout_variant_offset(expr_option_instance(value_ty), 0),
           ) : &@IR.Value),
         (self.ctx.getConstInt32(0) : &@IR.Value),
         self.ctx.getConstInt32(
@@ -18892,10 +17732,10 @@ fn Lowerer::make_option_value(
     }
     None => {
       let payload_ty = self.variant_payload_type([])
-      self.call_runtime_ptr("mb_enum_make_raw", [
+      self.call_runtime_ptr("mb_regular_make_raw_tagged", [
         (
           self.ctx.getConstInt32(
-            self.layout_id_of(expr_option_instance(value_ty)),
+            self.layout_variant_offset(expr_option_instance(value_ty), 1),
           ) : &@IR.Value),
         (self.ctx.getConstInt32(1) : &@IR.Value),
         self.ctx.getConstInt32(
@@ -19712,7 +18552,7 @@ fn Lowerer::lower_hashmap_to_array(
   )
   self.incref(value_ty, value_elem)
   let pair_ty = self.tuple_payload_type([key_ty, value_ty])
-  let pair_ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+  let pair_ptr = self.call_runtime_ptr("mb_regular_make_raw", [
     (
       self.ctx.getConstInt32(self.tuple_layout_id_of([key_ty, value_ty])) :
       &@IR.Value),
@@ -19849,11 +18689,11 @@ fn Lowerer::lower_hashmap_from_iter(
       // Both field references are now consumed: the key was dropped
       // above and the value was transferred into the slot. Release
       // only the tuple shell: `drop_value` on the tuple would decref
-      // field 0 a second time (the helper drops counted fields when
-      // the tuple count is 1), which frees a string still owned by
-      // the caller. `mb_decref` on a REGULAR object releases only
-      // the shell.
-      let _ = self.call_runtime("mb_decref", [pair_ptr])
+      // field 0 a second time (the layout-table drop scans counted
+      // fields when the count is 1), which frees a string still
+      // owned by the caller. `moonbit_decref` on a REGULAR object
+      // releases only the shell.
+      let _ = self.call_runtime("moonbit_decref", [pair_ptr])
       let hit_end = self.builder.getInsertBlock()
       if hit_end.getTerminator() is None {
         let _ = self.builder.createBr(cond_bb)
@@ -19881,7 +18721,7 @@ fn Lowerer::lower_hashmap_from_iter(
       // shell: `drop_value` on the tuple would decref field 0 a
       // second time, freeing a string the new keys array still
       // points at.
-      let _ = self.call_runtime("mb_decref", [pair_ptr])
+      let _ = self.call_runtime("moonbit_decref", [pair_ptr])
       let miss_end = self.builder.getInsertBlock()
       if miss_end.getTerminator() is None {
         let _ = self.builder.createBr(cond_bb)
@@ -20185,7 +19025,7 @@ fn Lowerer::lower_hashmap_copy(
   let new_keys = self.container_copy_array(keys, key_ty)
   let new_values = self.container_copy_array(values, value_ty)
   let payload_ty = self.map_payload_type()
-  let ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+  let ptr = self.call_runtime_ptr("mb_regular_make_raw", [
     (
       self.ctx.getConstInt32(self.layout_id_of(map_key(key_ty, value_ty))) :
       &@IR.Value),
@@ -20230,7 +19070,7 @@ fn Lowerer::lower_hashset_copy(
   )
   let new_elems = self.container_copy_array(elems, elem_ty)
   let payload_ty = self.set_payload_type()
-  let ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+  let ptr = self.call_runtime_ptr("mb_regular_make_raw", [
     (self.ctx.getConstInt32(self.layout_id_of(set_key(elem_ty))) : &@IR.Value),
     self.ctx.getConstInt32(
       self.builder

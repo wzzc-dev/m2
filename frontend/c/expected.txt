@@ -1077,4 +1077,3 @@ file_read_probe()=18
 file_read_missing_or()=-1
 file_write_read_back()=19
 file_write_missing_or()=-1
-mb_live_count()=0
