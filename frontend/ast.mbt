@@ -294,8 +294,6 @@ priv enum SubExpr {
   SAppend(SubExpr, SubExpr)
   /// `xs.map(f)` (core `Array::map`; f is a `(T) -> U` closure value)
   SMap(SubExpr, SubExpr)
-  /// `xs.filter(f)` (core `Array::filter`; f is a `(T) -> Bool` closure value)
-  SFilter(SubExpr, SubExpr)
   /// `xs.get(i)` (core `Array::get`: `Some(elem)` in bounds, `None`
   /// otherwise; never traps) or `bs.get(i)` (`Bytes::get`, same
   /// `Option[Byte]` result)
@@ -501,8 +499,6 @@ priv enum SubExpr {
   SHashSetInsert(String, SubExpr)
   /// `s.contains(v)` (core `HashSet::contains`).
   SHashSetContains(SubExpr, SubExpr)
-  /// `s.to_array()` (core `HashSet::to_array`; insertion order).
-  SHashSetToArray(SubExpr)
   /// `a.union(b)` / `a.intersection(b)` / `a.difference(b)` /
   /// `a.symmetric_difference(b)` (core `HashSet` set algebra; the
   /// argument is a `HashSet[T]` expression, the result a fresh
@@ -532,6 +528,28 @@ priv enum SubExpr {
   /// `m.remove_and_get(k)` (core `HashMap::remove_and_get`;
   /// receiver must be `let mut`; result `Option[V]`).
   SHashMapRemoveAndGet(String, SubExpr)
+  /// `m.get_or_init(k, init)` (core `HashMap::get_or_init`;
+  /// `init : () -> V` is called only on a miss and inserted;
+  /// receiver must be `let mut`; result `V`).
+  SHashMapGetOrInit(String, SubExpr, SubExpr)
+  /// `m.update_or_default(k, default, f)` (core
+  /// `HashMap::update_or_default`; `f : (V) -> V` is applied to the
+  /// current value on a hit, `default` is inserted on a miss without
+  /// calling `f`; receiver must be `let mut`; result `Unit`).
+  SHashMapUpdateOrDefault(String, SubExpr, SubExpr, SubExpr)
+  /// `m.each(f)` (core `HashMap::each`; `f : (K, V) -> Unit` called
+  /// once per entry; receiver must be `let mut`).
+  SHashMapEach(String, SubExpr)
+  /// `m.filter(f)` (core `HashMap::filter`; `f : (K, V) -> Bool`,
+  /// `true` keeps; returns a fresh map, receiver unchanged).
+  SHashMapFilter(SubExpr, SubExpr)
+  /// `m.to_array()` (core `HashMap::to_array`): a fresh
+  /// `Array[(K, V)]` in insertion order.
+  SHashMapToArray(SubExpr)
+  /// `HashMap::from_iter(iter)` (core `HashMap::from_iter`, a free
+  /// function over `Iter[(K, V)]`): a fresh map, later pairs win on
+  /// duplicate keys. The key/value types come from `expected`.
+  SHashMapFromIter(SubExpr)
   /// `m.iter()` / `s.iter()` (core `HashMap::iter` /
   /// `HashSet::iter`): a lazy `Iter[(K, V)]` / `Iter[T]` over the
   /// container's child array(s). The receiver must be a `let mut`
@@ -2578,6 +2596,22 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                       "unsupported 'Bytes::\{method_name.name}' in the subset",
                     )
                 }
+              } else if type_name == "HashMap" {
+                match method_name.name {
+                  "from_iter" => {
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'HashMap::from_iter' takes exactly one argument in the subset",
+                      )
+                    }
+                    SHashMapFromIter(arguments[0])
+                  }
+                  _ =>
+                    raise error_at(
+                      loc,
+                      "unsupported 'HashMap::\{method_name.name}' in the subset",
+                    )
+                }
               } else if type_name == "FixedArray" {
                 match method_name.name {
                   "make" => {
@@ -3349,7 +3383,11 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   _ =>
                     match method_name.name {
                       "map" => SMap(receiver, extract_expr(only.value))
-                      _ => SFilter(receiver, extract_expr(only.value))
+                      // `HashMap::filter` vs `Array::filter`: the
+                      // receiver's type decides at typecheck, so
+                      // non-Iter `filter` receivers keep a distinct
+                      // surface form.
+                      _ => SHashMapFilter(receiver, extract_expr(only.value))
                     }
                 }
               }
@@ -3795,9 +3833,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             }
             let receiver = extract_expr(self)
             // `Iter::to_array` (consumes the iterator) vs
-            // `HashSet::to_array` / `Bytes::to_array`: the receiver
-            // shape decides for Iter chains; the rest is dispatched
-            // on the receiver type at typecheck.
+            // `HashSet::to_array` / `Bytes::to_array` /
+            // `HashMap::to_array`: the receiver shape decides for
+            // Iter chains; the rest is dispatched on the receiver
+            // type at typecheck.
             match receiver {
               SIter(_)
               | SRange(_, _, _, _)
@@ -3814,7 +3853,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               | SContainerIter(_)
               | SHashMapKeys(_)
               | SHashMapValues(_) => SIterCollect(receiver)
-              _ => SHashSetToArray(receiver)
+              _ => SHashMapToArray(receiver)
             }
           } else if method_name.name == "remove" {
             if args.length() != 1 {
@@ -3939,6 +3978,80 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   _ =>
                     raise error_at(
                       loc, "'.remove_and_get()' receiver must be a 'let mut' variable in the subset",
+                    )
+                }
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "get_or_init" {
+            if args.length() != 2 {
+              raise error_at(
+                loc, "'.get_or_init()' takes exactly two arguments in the subset",
+              )
+            }
+            let positional : Array[SubExpr] = []
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => positional.push(extract_expr(arg.value))
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            match extract_expr(self) {
+              SVar(name) =>
+                SHashMapGetOrInit(name, positional[0], positional[1])
+              _ =>
+                raise error_at(
+                  loc, "'.get_or_init()' receiver must be a 'let mut' variable in the subset",
+                )
+            }
+          } else if method_name.name == "update_or_default" {
+            if args.length() != 3 {
+              raise error_at(
+                loc, "'.update_or_default()' takes exactly three arguments in the subset",
+              )
+            }
+            let positional : Array[SubExpr] = []
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => positional.push(extract_expr(arg.value))
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            match extract_expr(self) {
+              SVar(name) =>
+                SHashMapUpdateOrDefault(
+                  name,
+                  positional[0],
+                  positional[1],
+                  positional[2],
+                )
+              _ =>
+                raise error_at(
+                  loc, "'.update_or_default()' receiver must be a 'let mut' variable in the subset",
+                )
+            }
+          } else if method_name.name == "each" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.each()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                match extract_expr(self) {
+                  SVar(name) => SHashMapEach(name, extract_expr(only.value))
+                  _ =>
+                    raise error_at(
+                      loc, "'.each()' receiver must be a 'let mut' variable in the subset",
                     )
                 }
               _ =>

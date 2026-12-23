@@ -3560,6 +3560,282 @@ pub fn acceptance_source() -> String {
     #|  if s.length() == 2 && s.contains(2) && s.contains(3) && !s.contains(1) { 1 } else { 0 }
     #|}
     #|
+    #|fn hashmap_get_or_init_miss() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  let mut calls = 0
+    #|  let v = m.get_or_init(1, () => {
+    #|    calls = calls + 1
+    #|    42
+    #|  })
+    #|  v * 10 + calls
+    #|}
+    #|
+    #|fn hashmap_get_or_init_hit() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  let mut calls = 0
+    #|  let v = m.get_or_init(1, () => {
+    #|    calls = calls + 1
+    #|    99
+    #|  })
+    #|  v * 10 + calls
+    #|}
+    #|
+    #|fn hashmap_get_or_init_stores() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  let _ = m.get_or_init(2, () => 20)
+    #|  match m.get(2) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn hashmap_get_or_init_string() -> Int {
+    #|  let mut m : HashMap[String, Int] = HashMap([])
+    #|  let a = m.get_or_init("a", () => 1)
+    #|  let b = m.get_or_init("a", () => 2)
+    #|  a * 10 + b
+    #|}
+    #|
+    #|fn hashmap_update_or_default_insert() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.update_or_default(1, 5, (x : Int) => x + 100)
+    #|  match m.get(1) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn hashmap_update_or_default_update() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.update_or_default(1, 5, (x : Int) => x + 100)
+    #|  match m.get(1) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn hashmap_update_or_default_twice() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.update_or_default(1, 1, (x : Int) => x + 1)
+    #|  m.update_or_default(1, 1, (x : Int) => x + 1)
+    #|  m.update_or_default(2, 1, (x : Int) => x + 1)
+    #|  let a = match m.get(1) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|  let b = match m.get(2) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|  a * 10 + b
+    #|}
+    #|
+    #|fn hashmap_update_or_default_string() -> Int {
+    #|  let mut m : HashMap[String, Int] = HashMap([])
+    #|  m.update_or_default("a", 1, (x : Int) => x + 1)
+    #|  m.update_or_default("a", 1, (x : Int) => x + 1)
+    #|  match m.get("a") {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn hashmap_each_count() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.set(2, 20)
+    #|  m.set(3, 30)
+    #|  let mut seen = 0
+    #|  m.each((k : Int, v : Int) => {
+    #|    seen = seen + k + v
+    #|  })
+    #|  seen
+    #|}
+    #|
+    #|fn hashmap_each_empty() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  let mut seen = 0
+    #|  m.each((k : Int, v : Int) => {
+    #|    seen = seen + 1
+    #|  })
+    #|  seen
+    #|}
+    #|
+    #|fn hashmap_each_string() -> Int {
+    #|  let mut m : HashMap[String, Int] = HashMap([])
+    #|  m.set("a", 1)
+    #|  m.set("bb", 2)
+    #|  let mut total = 0
+    #|  m.each((k : String, v : Int) => {
+    #|    total = total + k.length() * 10 + v
+    #|  })
+    #|  total
+    #|}
+    #|
+    #|fn hashmap_filter_value() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.set(2, 20)
+    #|  m.set(3, 30)
+    #|  let f = m.filter((k : Int, v : Int) => v > 10)
+    #|  f.length()
+    #|}
+    #|
+    #|fn hashmap_filter_keeps_source() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.set(2, 20)
+    #|  m.set(3, 30)
+    #|  let f = m.filter((k : Int, v : Int) => v > 10)
+    #|  if m.length() == 3 && f.length() == 2 { 1 } else { 0 }
+    #|}
+    #|
+    #|fn hashmap_filter_get() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.set(2, 20)
+    #|  m.set(3, 30)
+    #|  let f = m.filter((k : Int, v : Int) => v % 20 == 0)
+    #|  let a = match f.get(1) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|  let b = match f.get(2) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|  a * 10 + b
+    #|}
+    #|
+    #|fn hashmap_filter_key() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.set(2, 20)
+    #|  m.set(3, 30)
+    #|  m.filter((k : Int, v : Int) => k % 2 == 1).length()
+    #|}
+    #|
+    #|fn hashmap_filter_none() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.filter((k : Int, v : Int) => v > 100).length()
+    #|}
+    #|
+    #|fn hashmap_filter_string() -> Int {
+    #|  let mut m : HashMap[String, Int] = HashMap([])
+    #|  m.set("a", 1)
+    #|  m.set("b", 2)
+    #|  m.set("c", 3)
+    #|  let f = m.filter((k : String, v : Int) => v > 1)
+    #|  match f.get("b") {
+    #|    Some(v) => v * 10 + f.length()
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn hashmap_to_array_length() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.set(2, 20)
+    #|  m.set(3, 30)
+    #|  m.to_array().length()
+    #|}
+    #|
+    #|fn hashmap_to_array_order() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 10)
+    #|  m.set(2, 20)
+    #|  m.set(3, 30)
+    #|  let arr = m.to_array()
+    #|  arr[0].0 * 1000 + arr[0].1 * 100 + arr[1].0 * 10 + arr[2].1
+    #|}
+    #|
+    #|fn hashmap_to_array_string() -> Int {
+    #|  let mut m : HashMap[String, Int] = HashMap([])
+    #|  m.set("a", 1)
+    #|  m.set("b", 2)
+    #|  let arr = m.to_array()
+    #|  arr[0].0.length() * 100 + arr[1].1
+    #|}
+    #|
+    #|fn hashmap_to_array_empty() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap([])
+    #|  m.to_array().length()
+    #|}
+    #|
+    #|fn hashmap_from_iter_array() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap::from_iter([(1, 10), (2, 20)].iter())
+    #|  m.length() * 100 + (match m.get(2) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  })
+    #|}
+    #|
+    #|fn hashmap_from_iter_range() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap::from_iter((1..<4).map((x : Int) => (x, x * 10)))
+    #|  m.length() * 100 + (match m.get(3) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  })
+    #|}
+    #|
+    #|fn hashmap_from_iter_dup() -> Int {
+    #|  let mut m : HashMap[Int, Int] = HashMap::from_iter([(1, 10), (1, 99), (2, 20)].iter())
+    #|  m.length() * 100 + (match m.get(1) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  })
+    #|}
+    #|
+    #|fn hashmap_from_iter_string() -> Int {
+    #|  let mut m : HashMap[String, Int] = HashMap::from_iter([("a", 1), ("b", 2)].iter())
+    #|  m.length() * 10 + (match m.get("b") {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  })
+    #|}
+    #|
+    #|fn hashmap_from_iter_empty() -> Int {
+    #|  let mut empty : Array[Int] = []
+    #|  let mut m : HashMap[Int, Int] = HashMap::from_iter(empty.iter().map((x : Int) => (x, x)))
+    #|  m.length()
+    #|}
+    #|
+    #|fn hashmap_from_iter_iter_roundtrip() -> Int {
+    #|  let mut src : HashMap[Int, Int] = HashMap([])
+    #|  src.set(1, 10)
+    #|  src.set(2, 20)
+    #|  src.set(3, 30)
+    #|  let mut m : HashMap[Int, Int] = HashMap::from_iter(src.iter())
+    #|  let a = match m.get(1) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|  let b = match m.get(2) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|  let c = match m.get(3) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|  a + b + c
+    #|}
+    #|
+    #|fn hashmap_to_array_roundtrip() -> Int {
+    #|  let mut src : HashMap[Int, Int] = HashMap([])
+    #|  src.set(1, 10)
+    #|  src.set(2, 20)
+    #|  let arr = src.to_array()
+    #|  let mut m : HashMap[Int, Int] = HashMap::from_iter(arr.iter())
+    #|  m.length() * 100 + (match m.get(2) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  })
+    #|}
+    #|
     #|fn iter_map_collect() -> Int {
     #|  let xs = [1, 2, 3, 4]
     #|  let doubled = xs.iter().map((x : Int) => x * 2).collect()

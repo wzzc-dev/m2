@@ -913,3 +913,183 @@ test "HashMap and HashSet: retain on a non-container or with a wrong predicate i
     "'.retain()' predicate must be a ( Int ) -> Bool function",
   )
 }
+
+///|
+test "HashMap: get_or_init lowers the initializer call on a miss" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.set(1, 10)
+      #|  m.get_or_init(1, () => 99) + m.get_or_init(2, () => 42)
+      #|}
+    ),
+  )
+  assert_has(ir, "map_get_or_init_hit")
+  assert_has(ir, "__closure_")
+  assert_has(ir, "mb_drop_hashmap")
+}
+
+///|
+test "HashMap: update_or_default lowers the update call on a hit" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.set(1, 10)
+      #|  m.update_or_default(1, 0, (v : Int) => v + 1)
+      #|  m.update_or_default(2, 5, (v : Int) => v + 1)
+      #|  m.length()
+      #|}
+    ),
+  )
+  assert_has(ir, "map_update_or_default_hit")
+  assert_has(ir, "__closure_")
+  assert_has(ir, "mb_drop_hashmap")
+}
+
+///|
+test "HashMap: each lowers the callback scan" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.set(1, 10)
+      #|  let mut total = 0
+      #|  m.each((k : Int, v : Int) => { total = total + k + v })
+      #|  total
+      #|}
+    ),
+  )
+  assert_has(ir, "map_each_cond")
+  assert_has(ir, "__closure_")
+  assert_has(ir, "mb_drop_hashmap")
+}
+
+///|
+test "HashMap: filter lowers to a fresh map scan" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.set(1, 10)
+      #|  m.set(2, 20)
+      #|  let f = m.filter((k : Int, v : Int) => v > 10)
+      #|  f.length()
+      #|}
+    ),
+  )
+  assert_has(ir, "map_filter_cond")
+  assert_has(ir, "__closure_")
+  assert_has(ir, "mb_drop_hashmap")
+}
+
+///|
+test "HashMap: to_array lowers to a fresh tuple array" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.set(1, 10)
+      #|  let arr = m.to_array()
+      #|  arr.length()
+      #|}
+    ),
+  )
+  assert_has(ir, "map_to_array_cond")
+  assert_has(ir, "mb_drop_hashmap")
+}
+
+///|
+test "HashMap: from_iter lowers through the pull drain" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap::from_iter([(1, 10), (2, 20)].iter())
+      #|  m.length()
+      #|}
+    ),
+  )
+  assert_has(ir, "map_from_iter_cond")
+  assert_has(ir, "mb_drop_hashmap")
+}
+
+///|
+test "HashMap: new methods reject wrong receivers and callback shapes" {
+  expect_failure(
+    (
+      #|fn f(m : HashMap[Int, Int]) -> Int {
+      #|  m.get_or_init(1, () => 0)
+      #|}
+    ),
+    "'.get_or_init()' receiver 'm' must be a 'let mut' variable in the subset",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.get_or_init(1, (x : Int) => x)
+      #|  m.length()
+      #|}
+    ),
+    "'.get_or_init()' initializer must be a () -> Int function",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.update_or_default(1, 0, (v : Int) => "x")
+      #|  m.length()
+      #|}
+    ),
+    "'.update_or_default()' function must be a ( Int ) -> Int function",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.each((k : Int) => ())
+      #|  m.length()
+      #|}
+    ),
+    "'.each()' function must be a ( Int, Int ) -> Unit function",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap([])
+      #|  m.filter((k : Int) => true)
+      #|  m.length()
+      #|}
+    ),
+    "'.filter()' predicate must be a ( Int, Int ) -> Bool function",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut s : HashSet[Int] = HashSet([])
+      #|  s.to_array().length()
+      #|  HashMap::from_iter([1, 2].iter())
+      #|}
+    ),
+    "'HashMap::from_iter' expects a HashMap type context, found Int",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[Int, Int] = HashMap::from_iter([1, 2].iter())
+      #|  m.length()
+      #|}
+    ),
+    "'HashMap::from_iter' argument: expected an Iter type",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let n = 1
+      #|  n.to_array().length()
+      #|}
+    ),
+    "'.to_array()' is only supported on HashMap, HashSet and Bytes in the subset",
+  )
+}

@@ -389,6 +389,33 @@ priv enum TeKind {
   /// `m.remove_and_get(k)` — `let mut` map receiver; result
   /// `Option[V]` (the removed value, or `None` on a miss).
   TEHashMapRemoveAndGet(String, ResTy, ResTy, TypedExpr)
+  /// `m.get_or_init(k, init)` — `let mut` map receiver; `init :
+  /// () -> V` runs only on a miss and its result is inserted.
+  /// Result `V`.
+  TEHashMapGetOrInit(String, ResTy, ResTy, TypedExpr, TypedExpr)
+  /// `m.update_or_default(k, default, f)` — `let mut` map receiver;
+  /// `f : (V) -> V` updates a hit, `default` is inserted on a miss.
+  /// Result `Unit`.
+  TEHashMapUpdateOrDefault(
+    String,
+    ResTy,
+    ResTy,
+    TypedExpr,
+    TypedExpr,
+    TypedExpr,
+  )
+  /// `m.each(f)` — `let mut` map receiver; `f : (K, V) -> Unit` is
+  /// called once per entry. Result `Unit`.
+  TEHashMapEach(String, ResTy, ResTy, TypedExpr)
+  /// `m.filter(f)` — `f : (K, V) -> Bool` (`true` keeps); result a
+  /// fresh `HashMap[K, V]`, the receiver unchanged.
+  TEHashMapFilter(TypedExpr, ResTy, ResTy, TypedExpr)
+  /// `m.to_array()` — fresh `Array[(K, V)]` in insertion order.
+  TEHashMapToArray(TypedExpr, ResTy, ResTy)
+  /// `HashMap::from_iter(iter)` — fresh `HashMap[K, V]` built from
+  /// an `Iter[(K, V)]`; later pairs win on duplicate keys. The
+  /// key/value types ride along (they come from `expected`).
+  TEHashMapFromIter(TypedExpr, ResTy, ResTy)
   /// `m.copy()` — independent fresh map with the same entries.
   TEHashMapCopy(TypedExpr)
   /// `s.copy()` — independent fresh set with the same elements.
@@ -3049,6 +3076,22 @@ fn collect_break_types(
       sub(fun)
     }
     TEHashMapRemoveAndGet(_, _, _, key) => sub(key)
+    TEHashMapGetOrInit(_, _, _, key, fun) => {
+      sub(key)
+      sub(fun)
+    }
+    TEHashMapUpdateOrDefault(_, _, _, key, default, fun) => {
+      sub(key)
+      sub(default)
+      sub(fun)
+    }
+    TEHashMapEach(_, _, _, fun) => sub(fun)
+    TEHashMapFilter(target_expr, _, _, fun) => {
+      sub(target_expr)
+      sub(fun)
+    }
+    TEHashMapToArray(target_expr, _, _) => sub(target_expr)
+    TEHashMapFromIter(target_expr, _, _) => sub(target_expr)
     TEHashMapCopy(target_expr) => sub(target_expr)
     TEHashSetCopy(target_expr) => sub(target_expr)
     TEHashMapIter(_) => ()
@@ -3437,7 +3480,7 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SMap(target_expr, fun) =>
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(fun, target)
-    SFilter(target_expr, fun) =>
+    SHashMapFilter(target_expr, fun) =>
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(fun, target)
     SIter(target_expr) => expr_contains_break_to(target_expr, target)
@@ -3548,7 +3591,6 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SHashSetContains(target_expr, value) =>
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(value, target)
-    SHashSetToArray(target_expr) => expr_contains_break_to(target_expr, target)
     SHashSetAlgebra(_, target_expr, other_expr) =>
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(other_expr, target)
@@ -3566,6 +3608,18 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SHashMapUpdate(_, key, fun) =>
       expr_contains_break_to(key, target) || expr_contains_break_to(fun, target)
     SHashMapRemoveAndGet(_, key) => expr_contains_break_to(key, target)
+    SHashMapGetOrInit(_, key, fun) =>
+      expr_contains_break_to(key, target) || expr_contains_break_to(fun, target)
+    SHashMapUpdateOrDefault(_, key, default, fun) =>
+      expr_contains_break_to(key, target) ||
+      expr_contains_break_to(default, target) ||
+      expr_contains_break_to(fun, target)
+    SHashMapEach(_, fun) => expr_contains_break_to(fun, target)
+    SHashMapFilter(target_expr, fun) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(fun, target)
+    SHashMapToArray(target_expr) => expr_contains_break_to(target_expr, target)
+    SHashMapFromIter(target_expr) => expr_contains_break_to(target_expr, target)
     SHashMapKeys(target_expr) => expr_contains_break_to(target_expr, target)
     SHashMapValues(target_expr) => expr_contains_break_to(target_expr, target)
     SPrint(target_expr, _) => expr_contains_break_to(target_expr, target)
@@ -5315,6 +5369,189 @@ fn check_expr_mut_try(
         ResEnum(instance_name),
       )
     }
+    SHashMapGetOrInit(name, key, fun) => {
+      let (key_ty, value_ty) = mut_map_ty(name, mut_env, "get_or_init")
+      let key_typed = check_expr_mut_try(
+        key, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      expect_res(key_typed.ty, key_ty, "argument of '.get_or_init'")
+      // Give the initializer its expected signature up front: an
+      // unannotated `() => ...` body cannot infer the result type
+      // on its own.
+      let fun_typed = check_expr_mut_try(
+        fun,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(ResFn([], value_ty)),
+        in_try,
+      )
+      match fun_typed.ty {
+        ResFn(params, ret) =>
+          if params.length() == 0 && res_eq(ret, value_ty) {
+            mk(
+              TEHashMapGetOrInit(name, key_ty, value_ty, key_typed, fun_typed),
+              value_ty,
+            )
+          } else {
+            raise FrontendError(
+              "'.get_or_init()' initializer must be a () -> \{res_name(value_ty)} function, found \{res_name(fun_typed.ty)}",
+            )
+          }
+        other =>
+          raise FrontendError(
+            "'.get_or_init()' initializer must be a function value, found \{res_name(other)}",
+          )
+      }
+    }
+    SHashMapUpdateOrDefault(name, key, default, fun) => {
+      let (key_ty, value_ty) = mut_map_ty(name, mut_env, "update_or_default")
+      let key_typed = check_expr_mut_try(
+        key, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      expect_res(key_typed.ty, key_ty, "argument of '.update_or_default'")
+      let default_typed = check_expr_mut_try(
+        default, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      expect_res(default_typed.ty, value_ty, "argument of '.update_or_default'")
+      let fun_typed = check_expr_mut_try(
+        fun,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(ResFn([value_ty], value_ty)),
+        in_try,
+      )
+      match fun_typed.ty {
+        ResFn(params, ret) =>
+          if params.length() == 1 &&
+            res_eq(params[0], value_ty) &&
+            res_eq(ret, value_ty) {
+            mk(
+              TEHashMapUpdateOrDefault(
+                name, key_ty, value_ty, key_typed, default_typed, fun_typed,
+              ),
+              ResUnit,
+            )
+          } else {
+            raise FrontendError(
+              "'.update_or_default()' function must be a ( \{res_name(value_ty)} ) -> \{res_name(value_ty)} function, found \{res_name(fun_typed.ty)}",
+            )
+          }
+        other =>
+          raise FrontendError(
+            "'.update_or_default()' function must be a function value, found \{res_name(other)}",
+          )
+      }
+    }
+    SHashMapEach(name, fun) => {
+      let (key_ty, value_ty) = mut_map_ty(name, mut_env, "each")
+      let fun_typed = check_expr_mut_try(
+        fun,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(ResFn([key_ty, value_ty], ResUnit)),
+        in_try,
+      )
+      match fun_typed.ty {
+        ResFn(params, ret) =>
+          if params.length() == 2 &&
+            res_eq(params[0], key_ty) &&
+            res_eq(params[1], value_ty) &&
+            res_eq(ret, ResUnit) {
+            mk(TEHashMapEach(name, key_ty, value_ty, fun_typed), ResUnit)
+          } else {
+            raise FrontendError(
+              "'.each()' function must be a ( \{res_name(key_ty)}, \{res_name(value_ty)} ) -> Unit function, found \{res_name(fun_typed.ty)}",
+            )
+          }
+        other =>
+          raise FrontendError(
+            "'.each()' function must be a function value, found \{res_name(other)}",
+          )
+      }
+    }
+    SHashMapFromIter(target) => {
+      // The key/value types come from `expected` (a `let mut`
+      // annotation or a function return type); the source must be
+      // an `Iter[(K, V)]` chain.
+      let (key_ty, value_ty) = match expected {
+        Some(ResMap(key, value)) => (key, value)
+        Some(other) =>
+          raise FrontendError(
+            "'HashMap::from_iter' expects a HashMap type context, found \{res_name(other)}",
+          )
+        None =>
+          raise FrontendError(
+            "'HashMap::from_iter' needs a type annotation, e.g. 'let mut m : HashMap[Int, Int] = HashMap::from_iter(iter)'",
+          )
+      }
+      let target_typed = check_expr_mut_try(
+        target,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(ResIter(ResTuple([key_ty, value_ty]))),
+        in_try,
+      )
+      match target_typed.ty {
+        ResIter(ResTuple([k, v])) =>
+          if res_eq(k, key_ty) && res_eq(v, value_ty) {
+            mk(
+              TEHashMapFromIter(target_typed, key_ty, value_ty),
+              ResMap(key_ty, value_ty),
+            )
+          } else {
+            raise FrontendError(
+              "'HashMap::from_iter' argument: expected Iter[( \{res_name(key_ty)}, \{res_name(value_ty)} )], found \{res_name(target_typed.ty)}",
+            )
+          }
+        ResNever =>
+          raise FrontendError(
+            "'HashMap::from_iter' argument: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'HashMap::from_iter' argument: expected an Iter type, found \{res_name(other)}",
+          )
+      }
+    }
     SContainerIter(name) =>
       match mut_env.get(name) {
         Some(TyMap(key, value)) =>
@@ -5382,19 +5619,24 @@ fn check_expr_mut_try(
           )
       }
     }
-    SHashSetToArray(target) => {
+    SHashMapToArray(target) => {
       let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
+        ResMap(key_ty, value_ty) =>
+          mk(
+            TEHashMapToArray(typed, key_ty, value_ty),
+            ResArray(ResTuple([key_ty, value_ty])),
+          )
         ResSet(elem_ty) => mk(TEHashSetToArray(typed), ResArray(elem_ty))
         ResBytes => mk(TEBytesToArray(typed), ResArray(ResByte))
         ResNever =>
           raise FrontendError("'.to_array()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.to_array()' is only supported on HashSet and Bytes in the subset, found \{res_name(other)}",
+            "'.to_array()' is only supported on HashMap, HashSet and Bytes in the subset, found \{res_name(other)}",
           )
       }
     }
@@ -5835,38 +6077,80 @@ fn check_expr_mut_try(
           )
       }
     }
-    SFilter(target, fun) => {
+    SHashMapFilter(target, fun) => {
+      // `xs.filter(f)` (Array, core `Array::filter`) vs
+      // `m.filter(f)` (HashMap, core `HashMap::filter`, returns a
+      // fresh map). The receiver type decides here.
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
-      let elem_ty = match target_typed.ty {
-        ResArray(elem) => elem
+      match target_typed.ty {
+        ResArray(elem) => {
+          let fun_typed = check_expr_mut_try(
+            fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          match fun_typed.ty {
+            ResFn(params, ret) => {
+              if params.length() != 1 ||
+                !res_eq(params[0], elem) ||
+                !res_eq(ret, ResBool) {
+                raise FrontendError(
+                  "'.filter()' predicate must be a ( \{res_name(elem)} ) -> Bool function, found \{res_name(fun_typed.ty)}",
+                )
+              }
+              mk(TEFilter(target_typed, fun_typed), ResArray(elem))
+            }
+            other =>
+              raise FrontendError(
+                "'.filter()' predicate must be a function value, found \{res_name(other)}",
+              )
+          }
+        }
+        ResMap(key_ty, value_ty) => {
+          let fun_typed = check_expr_mut_try(
+            fun,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            Some(ResFn([key_ty, value_ty], ResBool)),
+            in_try,
+          )
+          match fun_typed.ty {
+            ResFn(params, ret) =>
+              if params.length() == 2 &&
+                res_eq(params[0], key_ty) &&
+                res_eq(params[1], value_ty) &&
+                res_eq(ret, ResBool) {
+                mk(
+                  TEHashMapFilter(target_typed, key_ty, value_ty, fun_typed),
+                  target_typed.ty,
+                )
+              } else {
+                raise FrontendError(
+                  "'.filter()' predicate must be a ( \{res_name(key_ty)}, \{res_name(value_ty)} ) -> Bool function, found \{res_name(fun_typed.ty)}",
+                )
+              }
+            other =>
+              raise FrontendError(
+                "'.filter()' predicate must be a function value, found \{res_name(other)}",
+              )
+          }
+        }
         ResNever =>
           raise FrontendError("'.filter()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.filter()' target: expected an Array type, found \{res_name(other)}",
-          )
-      }
-      let fun_typed = check_expr_mut_try(
-        fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
-      )
-      match fun_typed.ty {
-        ResFn(params, ret) => {
-          if params.length() != 1 ||
-            !res_eq(params[0], elem_ty) ||
-            !res_eq(ret, ResBool) {
-            raise FrontendError(
-              "'.filter()' predicate must be a ( \{res_name(elem_ty)} ) -> Bool function, found \{res_name(fun_typed.ty)}",
-            )
-          }
-          mk(TEFilter(target_typed, fun_typed), ResArray(elem_ty))
-        }
-        other =>
-          raise FrontendError(
-            "'.filter()' predicate must be a function value, found \{res_name(other)}",
+            "'.filter()' target: expected an Array or HashMap type, found \{res_name(other)}",
           )
       }
     }
@@ -10019,7 +10303,7 @@ fn collect_free_vars(
       collect_free_vars(target, bound, out)
       collect_free_vars(fun, bound, out)
     }
-    SFilter(target, fun) => {
+    SHashMapFilter(target, fun) => {
       collect_free_vars(target, bound, out)
       collect_free_vars(fun, bound, out)
     }
@@ -10160,7 +10444,6 @@ fn collect_free_vars(
       collect_free_vars(target, bound, out)
       collect_free_vars(value, bound, out)
     }
-    SHashSetToArray(target) => collect_free_vars(target, bound, out)
     SHashSetAlgebra(_, target, other) => {
       collect_free_vars(target, bound, out)
       collect_free_vars(other, bound, out)
@@ -10192,6 +10475,27 @@ fn collect_free_vars(
       record(name)
       collect_free_vars(key, bound, out)
     }
+    SHashMapGetOrInit(name, key, fun) => {
+      record(name)
+      collect_free_vars(key, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
+    SHashMapUpdateOrDefault(name, key, default, fun) => {
+      record(name)
+      collect_free_vars(key, bound, out)
+      collect_free_vars(default, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
+    SHashMapEach(name, fun) => {
+      record(name)
+      collect_free_vars(fun, bound, out)
+    }
+    SHashMapFilter(target, fun) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
+    SHashMapToArray(target) => collect_free_vars(target, bound, out)
+    SHashMapFromIter(target) => collect_free_vars(target, bound, out)
     SContainerIter(name) => record(name)
     SHashMapKeys(target) => collect_free_vars(target, bound, out)
     SHashMapValues(target) => collect_free_vars(target, bound, out)
@@ -11931,6 +12235,22 @@ fn collect_container_types(
           walk(fun)
         }
         TEHashMapRemoveAndGet(_, _, _, key) => walk(key)
+        TEHashMapGetOrInit(_, _, _, key, fun) => {
+          walk(key)
+          walk(fun)
+        }
+        TEHashMapUpdateOrDefault(_, _, _, key, default, fun) => {
+          walk(key)
+          walk(default)
+          walk(fun)
+        }
+        TEHashMapEach(_, _, _, fun) => walk(fun)
+        TEHashMapFilter(target, _, _, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEHashMapToArray(target, _, _) => walk(target)
+        TEHashMapFromIter(target, _, _) => walk(target)
         TEHashMapCopy(target) => walk(target)
         TEHashSetCopy(target) => walk(target)
         TEHashMapIter(_) => ()
@@ -12536,6 +12856,22 @@ fn collect_tuple_types(
           walk(fun)
         }
         TEHashMapRemoveAndGet(_, _, _, key) => walk(key)
+        TEHashMapGetOrInit(_, _, _, key, fun) => {
+          walk(key)
+          walk(fun)
+        }
+        TEHashMapUpdateOrDefault(_, _, _, key, default, fun) => {
+          walk(key)
+          walk(default)
+          walk(fun)
+        }
+        TEHashMapEach(_, _, _, fun) => walk(fun)
+        TEHashMapFilter(target, _, _, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEHashMapToArray(target, _, _) => walk(target)
+        TEHashMapFromIter(target, _, _) => walk(target)
         TEHashMapCopy(target) => walk(target)
         TEHashSetCopy(target) => walk(target)
         TEHashMapIter(_) => ()
