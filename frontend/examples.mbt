@@ -1711,6 +1711,88 @@ pub fn acceptance_source() -> String {
     #|  if v.contains(3) { 1 } else { 0 }
     #|}
     #|
+    #|fn mut_array_view_start_offset() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  v.start_offset()
+    #|}
+    #|
+    #|fn mut_array_view_start_offset_nested() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5, 6]
+    #|  let mut v = xs.mut_view(start=1, end=5)
+    #|  let mut w = v.mut_view(start=2, end=4)
+    #|  w.start_offset()
+    #|}
+    #|
+    #|fn mut_array_view_start_offset_default() -> Int {
+    #|  let xs = [1, 2, 3]
+    #|  xs.mut_view(start=0, end=2).start_offset()
+    #|}
+    #|
+    #|fn mut_array_view_iter_collect() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  let ys = v.iter().collect()
+    #|  ys[0] * 100 + ys[1] * 10 + ys[2]
+    #|}
+    #|
+    #|fn mut_array_view_iter_offset() -> Int {
+    #|  let mut xs = [10, 20, 30, 40, 50]
+    #|  let mut v = xs.mut_view(start=2, end=5)
+    #|  let ys = v.iter().collect()
+    #|  ys[0] + ys[1] * 10 + ys[2] * 100
+    #|}
+    #|
+    #|fn mut_array_view_iter_plain_binding() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let v = xs.mut_view(start=1, end=4)
+    #|  let ys = v.iter().collect()
+    #|  ys[0] * 100 + ys[1] * 10 + ys[2]
+    #|}
+    #|
+    #|fn mut_array_view_rev_iter_collect() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  let ys = v.rev_iter().collect()
+    #|  ys[0] * 100 + ys[1] * 10 + ys[2]
+    #|}
+    #|
+    #|fn mut_array_view_rev_iter_offset() -> Int {
+    #|  let mut xs = [10, 20, 30, 40, 50]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  let ys = v.rev_iter().collect()
+    #|  ys[0] * 100 + ys[1] * 10 + ys[2]
+    #|}
+    #|
+    #|fn mut_array_view_iter_map_take() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5, 6]
+    #|  let mut v = xs.mut_view(start=1, end=6)
+    #|  let ys = v.iter().map((x : Int) => x * 10).take(2).collect()
+    #|  ys[0] * 10 + ys[1]
+    #|}
+    #|
+    #|fn mut_array_view_iter_empty() -> Int {
+    #|  let mut xs = [1, 2, 3]
+    #|  let mut v = xs.mut_view(start=2, end=2)
+    #|  v.iter().count() * 10 + v.rev_iter().count()
+    #|}
+    #|
+    #|fn mut_array_view_iter_after_write() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  v[0] = 20
+    #|  v[2] = 40
+    #|  let ys = v.iter().collect()
+    #|  ys[0] * 100 + ys[1] * 10 + ys[2]
+    #|}
+    #|
+    #|fn mut_array_view_iter_strings() -> Int {
+    #|  let mut xs = ["a", "bb", "ccc", "dddd"]
+    #|  let mut v = xs.mut_view(start=1, end=3)
+    #|  let ys = v.iter().collect()
+    #|  ys[0].length() * 10 + ys[1].length()
+    #|}
+    #|
     #|fn string_contains_sub() -> Int {
     #|  if "hello world".contains("world") { 1 } else { 0 }
     #|}

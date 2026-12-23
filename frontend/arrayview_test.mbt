@@ -340,11 +340,8 @@ test "array view to_owned materializes a fresh array" {
 
 ///|
 test "array view methods reject wrong receivers and bad arguments" {
-  // `MutArrayView` is not accepted by any of the four methods.
-  expect_failure(
-    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); v.start_offset() }",
-    "'.start_offset()' target: expected an ArrayView type, found MutArrayView[Int]",
-  )
+  // `MutArrayView` is not accepted by `get_view`/`clamped_view`/
+  // `to_owned` (`start_offset` accepts both view kinds now).
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); match v.get_view() { Some(_) => 1\n      None => 0 } }",
     "'.get_view()' target: expected a Bytes, BytesView or ArrayView type, found MutArrayView[Int]",
@@ -367,7 +364,7 @@ test "array view methods reject wrong receivers and bad arguments" {
     "fn f(xs : Array[Int]) -> Int { xs.clamped_view().length() }", "'.clamped_view()' target: expected an ArrayView type, found Array[Int]",
   )
   expect_failure(
-    "fn f(xs : Array[Int]) -> Int { xs.start_offset() }", "'.start_offset()' target: expected an ArrayView type, found Array[Int]",
+    "fn f(xs : Array[Int]) -> Int { xs.start_offset() }", "'.start_offset()' target: expected an ArrayView or MutArrayView type, found Array[Int]",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs.to_owned().length() }", "'.to_owned()' target: expected an ArrayView type, found Array[Int]",
@@ -476,24 +473,13 @@ test "array view iter chains with map filter take and fold" {
 
 ///|
 test "array view iter and rev_iter reject bad receivers and arguments" {
-  // `MutArrayView` is rejected for both spellings: a `let mut`
-  // binding hits the container dispatch, a plain binding the
-  // `SIter` target check.
-  expect_failure(
-    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); v.iter().count() }",
-    "'.iter()' receiver 'v' must be an Array, HashMap, HashSet, String or ArrayView in the subset, found MutArrayView[Int]",
-  )
-  expect_failure(
-    "fn f(xs : Array[Int]) -> Int { let v = xs.mut_view(start=0, end=2); v.iter().count() }",
-    "'.iter()' receiver 'v' must be an Array, HashMap, HashSet, String or ArrayView in the subset, found MutArrayView[Int]",
-  )
-  expect_failure(
-    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); v.rev_iter().count() }",
-    "'.rev_iter()' target: expected an ArrayView type, found MutArrayView[Int]",
-  )
   // `Array` has no `rev_iter`; `iter` keeps the `Array` dispatch.
   expect_failure(
-    "fn f(xs : Array[Int]) -> Int { xs.rev_iter().count() }", "'.rev_iter()' target: expected an ArrayView type, found Array[Int]",
+    "fn f(xs : Array[Int]) -> Int { xs.rev_iter().count() }", "'.rev_iter()' target: expected an ArrayView or MutArrayView type, found Array[Int]",
+  )
+  // A non-iterable `let mut` binding is still rejected.
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let mut n = 0; n.iter().count() }", "'.iter()' receiver 'n' must be an Array, HashMap, HashSet, String, ArrayView or MutArrayView in the subset, found Int",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let v = xs[0:2]; v.iter(1).count() }", "'.iter()' takes no arguments in the subset",
@@ -509,6 +495,144 @@ test "array view iter and rev_iter reject bad receivers and arguments" {
   )
   assert_has(array_ir, "iter_array_cond")
   assert_not_has(array_ir, "iter_view_cond")
+}
+
+///|
+test "mut array view start_offset reads the view start field" {
+  let source =
+    #|fn mut_view_start_offset() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=2, end=4)
+    #|  v.start_offset()
+    #|}
+  let ir = ir_of(source)
+  // Field 1 (start) is loaded from the view object and the fresh
+  // reference is released via the mut drop helper, not the
+  // read-only one.
+  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "getelementptr { ptr, i32, i32 }, ptr")
+  assert_has(ir, "call void @mb_drop_mut_array_view(ptr")
+  assert_not_has(ir, "call void @mb_drop_array_view(ptr")
+  // A nested mut sub-view rebases: the outer view's start
+  // accumulates.
+  let nested =
+    #|fn mut_view_nested_offset() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5, 6]
+    #|  let mut v = xs.mut_view(start=1, end=6)
+    #|  let mut w = v.mut_view(start=2, end=4)
+    #|  w.start_offset()
+    #|}
+  let nir = ir_of(nested)
+  assert_has(nir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(nir, "call void @mb_incref(ptr")
+  assert_has(nir, "call void @mb_drop_mut_array_view(ptr")
+  // A read-only view's `start_offset` still uses the read-only drop.
+  let ro =
+    #|fn view_start_offset_drop() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][2:4]
+    #|  v.start_offset()
+    #|}
+  let rir = ir_of(ro)
+  assert_has(rir, "call void @mb_drop_array_view(ptr")
+  assert_not_has(rir, "call void @mb_drop_mut_array_view(ptr")
+}
+
+///|
+test "mut array view iter lowers through the view source" {
+  let source =
+    #|fn mut_view_iter_collect() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  let ys = v.iter().collect()
+    #|  ys[0] * 100 + ys[1] * 10 + ys[2]
+    #|}
+  let ir = ir_of(source)
+  // Same `IterView` source as `ArrayView::iter` (fields 0/1/2), but
+  // the drain releases the fresh reference via the mut drop helper.
+  assert_has(ir, "iter_view_cond")
+  assert_has(ir, "iter_collect_cond")
+  assert_has(ir, "getelementptr { ptr, i32, i32 }, ptr")
+  assert_has(ir, "call void @mb_drop_mut_array_view(ptr")
+  assert_not_has(ir, "call void @mb_drop_array_view(ptr")
+  // Reference elements are incref'd on pull.
+  let strings =
+    #|fn mut_view_iter_strings() -> Int {
+    #|  let mut xs = ["a", "bb", "ccc", "dddd"]
+    #|  let mut v = xs.mut_view(start=1, end=3)
+    #|  let ys = v.iter().collect()
+    #|  ys[1].length() * 10 + ys.length()
+    #|}
+  assert_has(ir_of(strings), "call void @mb_incref(ptr")
+  let riscv = riscv_of(source)
+  assert_has(riscv, "call mb_drop_mut_array_view")
+}
+
+///|
+test "mut array view rev_iter lowers through the reversed view source" {
+  let source =
+    #|fn mut_view_rev_iter_collect() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  let ys = v.rev_iter().collect()
+    #|  ys[0] * 100 + ys[1] * 10 + ys[2]
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "iter_view_cond")
+  assert_has(ir, "iter_collect_cond")
+  assert_has(ir, "call void @mb_drop_mut_array_view(ptr")
+  let a64 = aarch64_of(source)
+  assert_has(a64, "bl _mb_drop_mut_array_view")
+}
+
+///|
+test "mut array view iter chains with map take and fold" {
+  let chain =
+    #|fn mut_view_iter_chain() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5, 6]
+    #|  let mut v = xs.mut_view(start=1, end=6)
+    #|  let ys = v.iter().map((x : Int) => x * 10).take(2).collect()
+    #|  ys[0] * 10 + ys[1]
+    #|}
+  let cir = ir_of(chain)
+  assert_has(cir, "iter_view_cond")
+  assert_has(cir, "iter_map")
+  assert_has(cir, "iter_take_cond")
+  let rev_fold =
+    #|fn mut_view_rev_iter_fold() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  v.rev_iter().fold(init=0, (acc : Int, x : Int) => acc + x)
+    #|}
+  let fir = ir_of(rev_fold)
+  assert_has(fir, "iter_view_cond")
+  assert_has(fir, "iter_fold_cond")
+  // Empty mut view: the pull exhausts immediately.
+  let empty =
+    #|fn mut_view_iter_empty() -> Int {
+    #|  let mut xs = [1, 2, 3]
+    #|  let mut v = xs.mut_view(start=2, end=2)
+    #|  v.iter().count() * 10 + v.rev_iter().count()
+    #|}
+  assert_has(ir_of(empty), "iter_view_cond")
+}
+
+///|
+test "mut array view iter sees writes made through the view" {
+  // The pull reads `buf[start + idx]` at drain time, so a write
+  // through the view before the chain is visible to the iterator.
+  let source =
+    #|fn mut_view_iter_after_write() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  v[0] = 20
+    #|  v[2] = 40
+    #|  let ys = v.iter().collect()
+    #|  ys[0] * 100 + ys[1] * 10 + ys[2]
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "iter_view_cond")
+  assert_has(ir, "call void @mb_abort()")
+  assert_has(ir, "call void @mb_drop_mut_array_view(ptr")
 }
 
 ///|

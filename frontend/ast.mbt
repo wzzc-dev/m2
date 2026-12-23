@@ -404,9 +404,10 @@ priv enum SubExpr {
   /// sub-range of a `MutArrayView[T]` (defaults: start 0, end the
   /// view length; out-of-bounds traps via `mb_abort`)
   SExactView(SubExpr, SubExpr?, SubExpr?)
-  /// `v.start_offset()` (core `ArrayView::start_offset`) — the view's
-  /// absolute start index in the backing array. Receiver must be
-  /// `ArrayView[T]` (`MutArrayView` rejected at typecheck).
+  /// `v.start_offset()` (core `ArrayView::start_offset` /
+  /// `MutArrayView::start_offset`) — the view's absolute start index
+  /// in the backing array. Receiver must be `ArrayView[T]` or
+  /// `MutArrayView[T]` (`Array` rejected at typecheck).
   SStartOffset(SubExpr)
   /// `v.clamped_view(start~, end?)` (core `ArrayView::clamped_view`)
   /// — a sub-view with `start`/`end` each clamped to `[0, length]`
@@ -630,12 +631,15 @@ priv enum SubExpr {
   SMethodCall(SubExpr, String, Array[SubExpr])
   /// `xs.iter()` (core `Array::iter`): a lazy single-pass `Iter[T]`
   /// over the array. Never bound or returned; consumed by
-  /// `.map`/`.filter`/`.collect()`/`.count()`.
+  /// `.map`/`.filter`/`.collect()`/`.count()`. (Also
+  /// `ArrayView::iter` / `MutArrayView::iter` when the receiver is
+  /// a view expression.)
   SIter(SubExpr)
-  /// `v.rev_iter()` (core `ArrayView::rev_iter`): a lazy single-pass
-  /// `Iter[T]` over the view in reverse order. `ArrayView` only
-  /// (`MutArrayView` rejected at typecheck). Never bound or
-  /// returned; consumed like `SIter`.
+  /// `v.rev_iter()` (core `ArrayView::rev_iter` /
+  /// `MutArrayView::rev_iter`): a lazy single-pass `Iter[T]` over
+  /// the view in reverse order. `ArrayView[T]` or `MutArrayView[T]`
+  /// (`Array` rejected at typecheck). Never bound or returned;
+  /// consumed like `SIter`.
   SIterRev(SubExpr)
   /// `lo..<hi` / `lo..=hi` / `lo>=..hi` / `lo>..hi` as a value (core
   /// `Int32::until` shape, unit step, `hi` exclusive unless
@@ -4117,9 +4121,10 @@ fn extract_expr(
                 loc, "'.rev_iter()' takes no arguments in the subset",
               )
             }
-            // `ArrayView::rev_iter` (core `builtin/arrayview.mbt`):
-            // reverse iteration over a read-only view. The receiver
-            // type (`ArrayView[T]` only) is checked at typecheck.
+            // `ArrayView::rev_iter` (core `builtin/arrayview.mbt`) /
+            // `MutArrayView::rev_iter` (core
+            // `builtin/mutarrayview.mbt`): reverse iteration over a
+            // view. The receiver type is checked at typecheck.
             SIterRev(extract_expr(self, ctx))
           } else if method_name.name == "map" || method_name.name == "filter" {
             if args.length() != 1 {

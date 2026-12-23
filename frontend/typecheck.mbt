@@ -256,8 +256,9 @@ priv enum TeKind {
   /// `hi = max(hi, lo)`; never traps. start/end are `None` for the
   /// defaults 0 / length.
   TEClampedView(TypedExpr, TypedExpr?, TypedExpr?)
-  /// `v.start_offset()` (core `ArrayView::start_offset`) — the
-  /// view's absolute start index in the backing array.
+  /// `v.start_offset()` (core `ArrayView::start_offset` /
+  /// `MutArrayView::start_offset`) — the view's absolute start index
+  /// in the backing array.
   TEStartOffset(TypedExpr)
   /// `v.to_owned()` (core `ArrayView::to_owned`) — a fresh owned
   /// `Array[T]` holding the view's elements.
@@ -480,9 +481,10 @@ priv enum TeKind {
   /// The child is `TEArrayIterChild`; lowering holds the array and
   /// walks it by index on demand.
   TEIter(TypedExpr)
-  /// `v.rev_iter()` (core `ArrayView::rev_iter`): lazy `Iter[T]`
-  /// over the view in reverse order. The receiver must be
-  /// `ArrayView[T]`; lowering walks `buf[start + (len - 1 - idx)]`
+  /// `v.rev_iter()` (core `ArrayView::rev_iter` /
+  /// `MutArrayView::rev_iter`): lazy `Iter[T]` over the view in
+  /// reverse order. The receiver must be `ArrayView[T]` or
+  /// `MutArrayView[T]`; lowering walks `buf[start + (len - 1 - idx)]`
   /// with `idx` counting up from 0.
   TEIterRev(TypedExpr)
   /// `lo op hi` as a value (core `Int32::until` / `Int64::until`
@@ -5950,6 +5952,15 @@ fn check_expr_mut_try(
             TEIter(mk(TEVar(name), ty_to_res(TyArrayView(elem)))),
             ResIter(ty_to_res(elem)),
           )
+        // `MutArrayView::iter` (core `builtin/mutarrayview.mbt`):
+        // same shape as the `ArrayView` case, over the writable
+        // view's `{ buf, start, length }`; the drain drops the fresh
+        // reference via `mb_drop_mut_array_view`.
+        Some(TyMutArrayView(elem)) =>
+          mk(
+            TEIter(mk(TEVar(name), ty_to_res(TyMutArrayView(elem)))),
+            ResIter(ty_to_res(elem)),
+          )
         // Not a `let mut` container: a plain variable receiver is
         // the ordinary `Array::iter` case (the extractor routes
         // every `SVar` receiver here; non-`let mut` containers and
@@ -5973,19 +5984,28 @@ fn check_expr_mut_try(
             // `Iter[T]` over the view's `buf[start..start+length]`.
             // The receiver takes a fresh owned reference in setup
             // and is dropped by the drain (see `IterView` in
-            // lowering). `MutArrayView` is rejected below.
+            // lowering).
             Some(TyArrayView(elem)) =>
               mk(
                 TEIter(mk(TEVar(name), ty_to_res(TyArrayView(elem)))),
                 ResIter(ty_to_res(elem)),
               )
+            // `MutArrayView::iter` (core `builtin/mutarrayview.mbt`):
+            // same shape as the `ArrayView` case, over the writable
+            // view's `{ buf, start, length }`; the drain drops the
+            // fresh reference via `mb_drop_mut_array_view`.
+            Some(TyMutArrayView(elem)) =>
+              mk(
+                TEIter(mk(TEVar(name), ty_to_res(TyMutArrayView(elem)))),
+                ResIter(ty_to_res(elem)),
+              )
             Some(ty) =>
               raise FrontendError(
-                "'.iter()' receiver '\{name}' must be an Array, HashMap, HashSet, String or ArrayView in the subset, found \{ty_name(ty)}",
+                "'.iter()' receiver '\{name}' must be an Array, HashMap, HashSet, String, ArrayView or MutArrayView in the subset, found \{ty_name(ty)}",
               )
             None =>
               raise FrontendError(
-                "'.iter()' receiver '\{name}' must be an Array, HashMap, HashSet, String or ArrayView in the subset",
+                "'.iter()' receiver '\{name}' must be an Array, HashMap, HashSet, String, ArrayView or MutArrayView in the subset",
               )
           }
       }
@@ -6571,30 +6591,35 @@ fn check_expr_mut_try(
         // `ArrayView::iter` (core `builtin/arrayview.mbt`): lazy
         // `Iter[T]` over the view's `buf[start..start+length]`.
         ResArrayView(elem) => mk(TEIter(target_typed), ResIter(elem))
+        // `MutArrayView::iter` (core `builtin/mutarrayview.mbt`):
+        // lazy `Iter[T]` over the writable view's
+        // `buf[start..start+length]`.
+        ResMutArrayView(elem) => mk(TEIter(target_typed), ResIter(elem))
         ResNever =>
           raise FrontendError("'.iter()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.iter()' target: expected an Array, String or ArrayView type, found \{res_name(other)}",
+            "'.iter()' target: expected an Array, String, ArrayView or MutArrayView type, found \{res_name(other)}",
           )
       }
     }
     SIterRev(target) => {
-      // `v.rev_iter()` (core `ArrayView::rev_iter`): lazy `Iter[T]`
-      // over the view in reverse order. Only `ArrayView` receivers
-      // are accepted; `MutArrayView` and `Array` are rejected
-      // (core has no `Array::rev_iter` in this spelling).
+      // `v.rev_iter()` (core `ArrayView::rev_iter` /
+      // `MutArrayView::rev_iter`): lazy `Iter[T]` over the view in
+      // reverse order. `Array` is rejected (core has no
+      // `Array::rev_iter` in this spelling).
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
         ResArrayView(elem) => mk(TEIterRev(target_typed), ResIter(elem))
+        ResMutArrayView(elem) => mk(TEIterRev(target_typed), ResIter(elem))
         ResNever =>
           raise FrontendError("'.rev_iter()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.rev_iter()' target: expected an ArrayView type, found \{res_name(other)}",
+            "'.rev_iter()' target: expected an ArrayView or MutArrayView type, found \{res_name(other)}",
           )
       }
     }
@@ -8642,21 +8667,21 @@ fn check_expr_mut_try(
       )
     }
     SStartOffset(target) => {
-      // Core `ArrayView::start_offset`: the view's absolute start
-      // index in the backing array. `MutArrayView` is rejected.
+      // Core `ArrayView::start_offset` / `MutArrayView::start_offset`:
+      // the view's absolute start index in the backing array.
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
-        ResArrayView(_) => ()
+        ResArrayView(_) | ResMutArrayView(_) => ()
         ResNever =>
           raise FrontendError(
             "'.start_offset()' target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'.start_offset()' target: expected an ArrayView type, found \{res_name(other)}",
+            "'.start_offset()' target: expected an ArrayView or MutArrayView type, found \{res_name(other)}",
           )
       }
       mk(TEStartOffset(target_typed), ResInt)

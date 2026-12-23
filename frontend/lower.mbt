@@ -11956,6 +11956,9 @@ fn Lowerer::lower_view(
 ///|
 /// Lower `v.start_offset()`: load the view's `start` field (field 1),
 /// then release the fresh owned view reference, mirroring `TELength`.
+/// Shared by `ArrayView` and `MutArrayView` (identical
+/// `{ buf, start, length }` layout); `drop_value` dispatches on
+/// `target.ty` to the matching drop helper.
 fn Lowerer::lower_start_offset(
   self : Lowerer,
   target : TypedExpr,
@@ -14857,17 +14860,27 @@ priv enum IterSource {
   /// at setup; `idx_slot` walks code units, advancing by 2 when a
   /// surrogate pair is merged into one `Char`.
   IterString(&@IR.Value, &@IR.Value, &@IR.Value)
-  /// Owned `ArrayView` reference (from `TEIter` on an `ArrayView`
-  /// or `TEIterRev`): released by the drain via `drop_value`
-  /// (`mb_drop_array_view`), which decref's the view's `buf`
-  /// reference, so the backing array stays alive for the whole
-  /// pull loop. `buf_ptr` is the backing-array payload pointer
-  /// loaded from view field 0; `start` / `len_value` are the view
-  /// fields 1 and 2 cached at setup. `idx_slot` counts up from 0;
-  /// the backing index is `start + idx` forward or
-  /// `start + (len - 1 - idx)` when `reverse` is set, so `idx`
-  /// needs no separate reverse decrement.
-  IterView(&@IR.Value, &@IR.Value, &@IR.Value, &@IR.Value, &@IR.Value, Bool)
+  /// Owned view reference (from `TEIter` on an `ArrayView` /
+  /// `MutArrayView` or `TEIterRev`): released by the drain via
+  /// `drop_value(view_ty, ...)`, which dispatches on `view_ty`
+  /// (`mb_drop_array_view` / `mb_drop_mut_array_view`) and decref's
+  /// the view's `buf` reference, so the backing array stays alive
+  /// for the whole pull loop. Both view layouts are the same
+  /// `{ buf, start, length }`, so `buf_ptr` (view field 0) and
+  /// `start` / `len_value` (view fields 1 and 2, cached at setup)
+  /// load identically. `idx_slot` counts up from 0; the backing
+  /// index is `start + idx` forward or `start + (len - 1 - idx)`
+  /// when `reverse` is set, so `idx` needs no separate reverse
+  /// decrement.
+  IterView(
+    &@IR.Value,
+    &@IR.Value,
+    &@IR.Value,
+    &@IR.Value,
+    &@IR.Value,
+    Bool,
+    ResTy,
+  )
 }
 
 ///|
@@ -14910,13 +14923,15 @@ fn Lowerer::setup_iter_source(
       // drain merges surrogate pairs (see `iter_pull_source`). The
       // receiver type decides, not the element type (`Array[Char]`
       // also yields `Char` but walks one code unit per element).
-      // `ArrayView::iter` (core `builtin/arrayview.mbt`): walk the
-      // view's `buf[start..start+length]`; `start` and `length`
+      // `ArrayView::iter` (core `builtin/arrayview.mbt`) /
+      // `MutArrayView::iter` (core `builtin/mutarrayview.mbt`): walk
+      // the view's `buf[start..start+length]`; `start` and `length`
       // come from view fields 1 and 2, and the fresh view reference
-      // is dropped by the drain (`iter_cursor_cleanup`).
+      // is dropped by the drain (`iter_cursor_cleanup`) via the
+      // view's own type.
       match target.ty {
         ResString => (IterString(array_ptr, len_value, idx_slot), elem_ty)
-        ResArrayView(_) => {
+        ResArrayView(_) | ResMutArrayView(_) => {
           let buf_ptr = self.builder.createLoad(
             self.ptr_ty,
             self.view_field_ptr(array_ptr, 0, self.ptr_ty),
@@ -14930,7 +14945,15 @@ fn Lowerer::setup_iter_source(
             self.view_field_ptr(array_ptr, 2, self.i32_ty),
           )
           (
-            IterView(array_ptr, buf_ptr, start, view_len, idx_slot, false),
+            IterView(
+              array_ptr,
+              buf_ptr,
+              start,
+              view_len,
+              idx_slot,
+              false,
+              target.ty,
+            ),
             elem_ty,
           )
         }
@@ -14938,8 +14961,9 @@ fn Lowerer::setup_iter_source(
       }
     }
     TEIterRev(target) => {
-      // `ArrayView::rev_iter` (core `builtin/arrayview.mbt`): the
-      // same `IterView` source as `ArrayView::iter`, walked in
+      // `ArrayView::rev_iter` (core `builtin/arrayview.mbt`) /
+      // `MutArrayView::rev_iter` (core `builtin/mutarrayview.mbt`):
+      // the same `IterView` source as `ArrayView::iter`, walked in
       // reverse (`reverse=true` in `iter_pull_source`).
       let elem_ty = match source.ty {
         ResIter(elem) => elem
@@ -14971,7 +14995,10 @@ fn Lowerer::setup_iter_source(
         (self.ctx.getConstInt32(0) : &@IR.Value),
         idx_slot,
       )
-      (IterView(view_ptr, buf_ptr, start, view_len, idx_slot, true), elem_ty)
+      (
+        IterView(view_ptr, buf_ptr, start, view_len, idx_slot, true, target.ty),
+        elem_ty,
+      )
     }
     TEHashMapIter(name) => {
       let (key_ty, value_ty) = match source.ty {
@@ -15182,7 +15209,7 @@ fn Lowerer::iter_pull_source(
       self.incref(elem_ty, element)
       Some(element)
     }
-    IterView(_, buf_ptr, start, len_value, idx_slot, reverse) => {
+    IterView(_, buf_ptr, start, len_value, idx_slot, reverse, _) => {
       // `ArrayView::iter` / `rev_iter` (core `builtin/arrayview.mbt`):
       // `idx` counts up from 0 either way; forward reads
       // `buf[start + idx]`, reverse reads `buf[start + (len - 1 -
@@ -15860,9 +15887,11 @@ fn Lowerer::iter_cursor_cleanup(
         // The view drain holds its own fresh reference to the view
         // (taken by `lower_as_value` in setup); releasing it
         // decref's the view's `buf`, so the backing array stays
-        // alive for the whole pull loop, like `IterArray`.
-        IterView(view_ptr, _, _, _, _, _) =>
-          self.drop_value(ResArrayView(elem_ty), view_ptr)
+        // alive for the whole pull loop, like `IterArray`. The
+        // view's own type picks the drop helper (`mb_drop_array_view`
+        // vs `mb_drop_mut_array_view`).
+        IterView(view_ptr, _, _, _, _, _, view_ty) =>
+          self.drop_value(view_ty, view_ptr)
       }
     IterTakeCursor(_, inner) => self.iter_cursor_cleanup(inner)
     IterDropCursor(_, _, inner, _) => self.iter_cursor_cleanup(inner)
