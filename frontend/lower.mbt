@@ -5569,7 +5569,8 @@ fn Lowerer::lower_expr(
     | TEIterTakeWhile(_, _)
     | TEIterDropWhile(_, _)
     | TEIterFilterMap(_, _)
-    | TEIterFlatMap(_, _) =>
+    | TEIterFlatMap(_, _)
+    | TEIterMapWhile(_, _) =>
       raise FrontendError(
         "internal lowering error: iterator expression reached lowering without a consumer",
       )
@@ -14903,6 +14904,12 @@ priv enum IterCursor {
   /// calling `f` per element and yielding its `Some` payload;
   /// `None` results are skipped by looping.
   IterFilterMapCursor(IterCursor, ResTy, ResTy, &@IR.Value, ResTy)
+  /// `map_while(f)` stage on a cursor: pull through `inner`, call
+  /// `f` per element and yield its `Some` payload; the first `None`
+  /// consumes its element, flips the `done` slot so later pulls go
+  /// straight to exhaustion, and drops the source reference without
+  /// advancing `inner` again.
+  IterMapWhileCursor(IterCursor, ResTy, ResTy, &@IR.Value, ResTy, &@IR.Value)
   /// `flat_map(f)` stage on a cursor: per outer element, inline
   /// `f` to materialize the inner iterator chain into a fresh
   /// Array (`inner_array` slot), then yield from that array; when
@@ -15116,6 +15123,42 @@ fn Lowerer::build_iter_cursor(
       )
       IterFilterMapCursor(child, inner_elem, out_elem, closure, fun.ty)
     }
+    TEIterMapWhile(inner, fun) => {
+      let child = self.build_iter_cursor(inner, env, mut_env, loops)
+      let inner_elem = match inner.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.map_while()' receiver is not an Iter",
+          )
+      }
+      let out_elem = match chain.ty {
+        ResIter(out) => out
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.map_while()' result is not an Iter",
+          )
+      }
+      let closure = self.lower_as_value(
+        fun, env, mut_env, loops, "iterator stage function",
+      )
+      let done_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_map_while_done"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        done_slot,
+      )
+      IterMapWhileCursor(
+        child,
+        inner_elem,
+        out_elem,
+        closure,
+        fun.ty,
+        done_slot,
+      )
+    }
     TEIterFlatMap(inner, fun) => {
       let child = self.build_iter_cursor(inner, env, mut_env, loops)
       let inner_elem = match inner.ty {
@@ -15235,6 +15278,10 @@ fn Lowerer::iter_cursor_cleanup(
       self.iter_cursor_cleanup(inner)
     }
     IterFilterMapCursor(inner, _, _, closure, closure_ty) => {
+      self.drop_value(closure_ty, closure)
+      self.iter_cursor_cleanup(inner)
+    }
+    IterMapWhileCursor(inner, _, _, closure, closure_ty, _) => {
       self.drop_value(closure_ty, closure)
       self.iter_cursor_cleanup(inner)
     }
@@ -15794,6 +15841,90 @@ fn Lowerer::iter_pull_cursor(
           }
           self.builder.setInsertPoint(elem_bb)
           Some(payload)
+        }
+        None => None
+      }
+    }
+    IterMapWhileCursor(inner, inner_ty, out_ty, closure, _, done_slot) => {
+      // Like `take_while`, a `done` slot short-circuits later pulls
+      // straight to `merge_bb` without touching `inner`. Otherwise
+      // pull one element, call `f`, and yield the `Some` payload;
+      // the first `None` consumes its element, flips `done`, and
+      // exhausts. The `Some`/`None` test reads the header tag (0 =
+      // `Some`, 1 = `None`), mirroring `filter_map`.
+      let func = self.builder.getInsertFunction()
+      let check_bb = self.add_block(func, "iter_map_while_check")
+      let _ = self.builder.createBr(check_bb)
+      self.builder.setInsertPoint(check_bb)
+      let done = self.builder.createLoad(self.i32_ty, done_slot)
+      let is_done = self.builder.createICmpSGT(
+        done,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+      let pull_bb = self.add_block(func, "iter_map_while_pull")
+      let _ = self.builder.createCondBr(is_done, merge_bb, pull_bb)
+      self.builder.setInsertPoint(pull_bb)
+      let call_bb = self.add_block(func, "iter_map_while_call")
+      let pulled = self.iter_pull_cursor(
+        inner, call_bb, merge_bb, env, mut_env, loops,
+      )
+      match pulled {
+        Some(value) => {
+          self.builder.setInsertPoint(call_bb)
+          let option_ty = ResEnum("Option__" + encode_ty_key(res_to_ty(out_ty)))
+          let result = match
+            self.call_closure_value_with(
+              closure,
+              [value],
+              [inner_ty],
+              option_ty,
+            ) {
+            Some(v) => v
+            None =>
+              raise FrontendError(
+                "internal lowering error: iterator '.map_while()' produced no value",
+              )
+          }
+          let tag = self.meta_tag_value(result)
+          let is_some = self.builder.createICmpEQ(
+            tag,
+            (self.ctx.getConstInt32(0) : &@IR.Value),
+          )
+          let some_bb = self.add_block(func, "iter_map_while_some")
+          let none_bb = self.add_block(func, "iter_map_while_none")
+          if !self.block_terminated() {
+            let _ = self.builder.createCondBr(is_some, some_bb, none_bb)
+          }
+          self.builder.setInsertPoint(some_bb)
+          let payload_ty = self.variant_payload_type([res_to_ty(out_ty)])
+          let payload = self.builder.createLoad(
+            self.value_type(out_ty),
+            self.struct_field_ptr(result, payload_ty, 0),
+          )
+          // Take the payload's own reference before releasing the
+          // enum shell: `mb_drop_<Option>` drops counted payload
+          // fields when the shell is the last reference, so without
+          // this incref a counted `Some` payload would be freed
+          // and then returned dangling.
+          self.incref(out_ty, payload)
+          self.drop_value(option_ty, result)
+          if !self.block_terminated() {
+            let _ = self.builder.createBr(elem_bb)
+          }
+          self.builder.setInsertPoint(none_bb)
+          // First `None`: the element was already consumed by the
+          // closure's parameter scope; drop the `None` shell, lock
+          // iteration permanently, and exhaust.
+          self.drop_value(option_ty, result)
+          let _ = self.builder.createStore(
+            (self.ctx.getConstInt32(1) : &@IR.Value),
+            done_slot,
+          )
+          if !self.block_terminated() {
+            let _ = self.builder.createBr(merge_bb)
+          }
+          self.builder.setInsertPoint(elem_bb)
+          Some(self.normalize_int16(payload, out_ty))
         }
         None => None
       }

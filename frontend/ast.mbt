@@ -662,6 +662,10 @@ priv enum SubExpr {
   /// `f : (X) -> Iter[Y]`; each element's iterator is drained in
   /// turn before the outer iterator advances.
   SIterFlatMap(SubExpr, SubExpr)
+  /// `it.map_while(f)` on an `Iter[T]` (core `Iter::map_while`,
+  /// lazy): `f : (X) -> Y?`; `Some` values are yielded, the first
+  /// `None` consumes its element and locks iteration.
+  SIterMapWhile(SubExpr, SubExpr)
   /// `it.collect()` / `it.to_array()` on an `Iter[T]` (core
   /// `Iter::to_array`, alias `collect`): consumes the iterator and
   /// returns a fresh `Array[T]`.
@@ -3697,6 +3701,7 @@ fn extract_expr(
               | SIterDropWhile(_, _)
               | SIterFilterMap(_, _)
               | SIterFlatMap(_, _)
+              | SIterMapWhile(_, _)
               | SContainerIter(_)
               | SHashMapKeys(_)
               | SHashMapValues(_) => SIterCount(receiver)
@@ -3740,6 +3745,7 @@ fn extract_expr(
                   | SIterDropWhile(_, _)
                   | SIterFilterMap(_, _)
                   | SIterFlatMap(_, _)
+                  | SIterMapWhile(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
@@ -3782,6 +3788,7 @@ fn extract_expr(
                   | SIterDropWhile(_, _)
                   | SIterFilterMap(_, _)
                   | SIterFlatMap(_, _)
+                  | SIterMapWhile(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
@@ -3820,6 +3827,7 @@ fn extract_expr(
                   | SIterDropWhile(_, _)
                   | SIterFilterMap(_, _)
                   | SIterFlatMap(_, _)
+                  | SIterMapWhile(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
@@ -3858,6 +3866,7 @@ fn extract_expr(
                   | SIterDropWhile(_, _)
                   | SIterFilterMap(_, _)
                   | SIterFlatMap(_, _)
+                  | SIterMapWhile(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
@@ -3896,6 +3905,7 @@ fn extract_expr(
                   | SIterDropWhile(_, _)
                   | SIterFilterMap(_, _)
                   | SIterFlatMap(_, _)
+                  | SIterMapWhile(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
@@ -3955,6 +3965,7 @@ fn extract_expr(
                   | SIterDropWhile(_, _)
                   | SIterFilterMap(_, _)
                   | SIterFlatMap(_, _)
+                  | SIterMapWhile(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
@@ -3973,7 +3984,8 @@ fn extract_expr(
           } else if method_name.name == "take_while" ||
             method_name.name == "drop_while" ||
             method_name.name == "filter_map" ||
-            method_name.name == "flat_map" {
+            method_name.name == "flat_map" ||
+            method_name.name == "map_while" {
             if args.length() != 1 {
               raise error_at(
                 loc, "'.{method_name.name}' takes exactly one argument in the subset",
@@ -3996,6 +4008,7 @@ fn extract_expr(
                   | SIterDropWhile(_, _)
                   | SIterFilterMap(_, _)
                   | SIterFlatMap(_, _)
+                  | SIterMapWhile(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
@@ -4006,6 +4019,8 @@ fn extract_expr(
                         SIterDropWhile(receiver, extract_expr(only.value, ctx))
                       "filter_map" =>
                         SIterFilterMap(receiver, extract_expr(only.value, ctx))
+                      "map_while" =>
+                        SIterMapWhile(receiver, extract_expr(only.value, ctx))
                       _ => SIterFlatMap(receiver, extract_expr(only.value, ctx))
                     }
                   _ =>
@@ -4092,6 +4107,7 @@ fn extract_expr(
                   | SIterDropWhile(_, _)
                   | SIterFilterMap(_, _)
                   | SIterFlatMap(_, _)
+                  | SIterMapWhile(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
@@ -4587,6 +4603,7 @@ fn extract_expr(
               | SIterDropWhile(_, _)
               | SIterFilterMap(_, _)
               | SIterFlatMap(_, _)
+              | SIterMapWhile(_, _)
               | SContainerIter(_)
               | SHashMapKeys(_)
               | SHashMapValues(_) => SIterCollect(receiver)

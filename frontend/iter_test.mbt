@@ -608,3 +608,113 @@ test "string iter map with an Int argument is rejected" {
   )
   assert_has(message, "'.map()' function must take one Char argument")
 }
+
+///|
+test "iter map_while lowers through the done gate" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let f = fn(x : Int) -> Option[Int] { if x < 4 { Some(x * 10) } else { None } }
+      #|  let xs = [1, 2, 3, 4, 5].iter().map_while(f).collect()
+      #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_map_while_check")
+  assert_has(ir, "iter_map_while_pull")
+  assert_has(ir, "iter_map_while_some")
+  assert_has(ir, "iter_map_while_none")
+}
+
+///|
+test "iter map_while assembles on both architectures" {
+  let riscv = riscv_of(
+    (
+      #|fn f() -> Int {
+      #|  let f = fn(x : Int) -> Option[Int] { if x != 3 { Some(x) } else { None } }
+      #|  [1, 2, 3, 4].iter().map_while(f).count()
+      #|}
+    ),
+  )
+  assert_has(riscv, "iter_map_while_check")
+  assert_has(riscv, "iter_map_while_none")
+  let aarch64 = aarch64_of(
+    (
+      #|fn f() -> Int {
+      #|  let f = fn(x : Int) -> Option[Int] { if x != 3 { Some(x) } else { None } }
+      #|  [1, 2, 3, 4].iter().map_while(f).count()
+      #|}
+    ),
+  )
+  assert_has(aarch64, "iter_map_while_check")
+  assert_has(aarch64, "iter_map_while_none")
+}
+
+///|
+test "iter map_while then map chain lowers nested stages" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let f = fn(x : Int) -> Option[Int] { if x < 4 { Some(x) } else { None } }
+      #|  let xs = [1, 2, 3, 4, 5].iter().map_while(f).map((x : Int) => x * 10).collect()
+      #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_map_while_check")
+  assert_has(ir, "iter_map")
+}
+
+///|
+test "iter take_while then map_while chain lowers nested stages" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let f = fn(x : Int) -> Option[Int] { if x != 3 { Some(x * 2) } else { None } }
+      #|  let xs = [1, 2, 3, 4, 5].iter().take_while((x : Int) => x < 5).map_while(f).collect()
+      #|  xs[0] * 100 + xs[1]
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_take_while_check")
+  assert_has(ir, "iter_map_while_check")
+}
+
+///|
+test "iter map_while with a non-Option return is rejected" {
+  let message = failure_of(
+    (
+      #|fn f() -> Int {
+      #|  [1, 2, 3].iter().map_while((x : Int) => x * 2).collect().length()
+      #|}
+    ),
+  )
+  assert_has(message, "'.map_while()' function must return an Option type")
+}
+
+///|
+test "iter map_while with a wrong-typed argument is rejected" {
+  let message = failure_of(
+    (
+      #|fn f() -> Int {
+      #|  let f = fn(x : String) -> Option[Int] { Some(1) }
+      #|  [1, 2, 3].iter().map_while(f).collect().length()
+      #|}
+    ),
+  )
+  assert_has(message, "'.map_while()' function must take one Int argument")
+}
+
+///|
+test "iter map_while on a non-iterator is rejected" {
+  let message = failure_of(
+    (
+      #|fn f() -> Int {
+      #|  let xs = [1, 2, 3]
+      #|  let f = fn(x : Int) -> Option[Int] { Some(x) }
+      #|  xs.map_while(f).collect().length()
+      #|}
+    ),
+  )
+  assert_has(message, "non-iterator")
+}

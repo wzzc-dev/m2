@@ -4160,6 +4160,54 @@ pub fn acceptance_source() -> String {
     #|  xs.length() * 1000 + xs[0].to_string().length() + xs[3].to_string().length()
     #|}
     #|
+    #|fn iter_map_while_collect() -> Int {
+    #|  let f = fn(x : Int) -> Option[Int] { if x != 4 { Some(x) } else { None } }
+    #|  let xs = [1, 2, 3, 4, 5].iter().map_while(f).collect()
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn iter_map_while_none_first() -> Int {
+    #|  let f = fn(x : Int) -> Option[Int] { if x != 4 { Some(x) } else { None } }
+    #|  [4, 5, 6].iter().map_while(f).count()
+    #|}
+    #|
+    #|fn iter_map_while_all() -> Int {
+    #|  let f = fn(x : Int) -> Option[Int] { Some(x * 10) }
+    #|  let xs = [1, 2, 3].iter().map_while(f).collect()
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn iter_map_while_map_chain() -> Int {
+    #|  let f = fn(x : Int) -> Option[Int] { if x < 4 { Some(x) } else { None } }
+    #|  let xs = [1, 2, 3, 4, 5].iter().map_while(f).map((x : Int) => x * 10).collect()
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn iter_map_while_take_while_chain() -> Int {
+    #|  let f = fn(x : Int) -> Option[Int] { if x != 3 { Some(x * 2) } else { None } }
+    #|  let xs = [1, 2, 3, 4, 5].iter().take_while((x : Int) => x < 5).map_while(f).collect()
+    #|  xs[0] * 10 + xs[1]
+    #|}
+    #|
+    #|fn iter_map_while_fold() -> Int {
+    #|  let f = fn(x : Int) -> Option[Int] { if x <= 3 { Some(x) } else { None } }
+    #|  [1, 2, 3, 4, 5].iter().map_while(f).fold(init=0, (acc : Int, x : Int) => acc + x)
+    #|}
+    #|
+    #|fn iter_map_while_find_first() -> Int {
+    #|  let f = fn(x : Int) -> Option[Int] { if x != 4 { Some(x) } else { None } }
+    #|  match [1, 2, 3, 4, 5].iter().map_while(f).find_first((x : Int) => x % 2 == 0) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn iter_map_while_string() -> Int {
+    #|  let f = fn(s : String) -> Option[String] { if s.length() < 3 { Some(s) } else { None } }
+    #|  let xs = ["a", "bb", "ccc", "dd"].iter().map_while(f).collect()
+    #|  xs[0].length() * 100 + xs[1].length()
+    #|}
+    #|
     #|fn fixedarray_int_literal() -> Int {
     #|  let mut xs : FixedArray[Int] = [1, 2, 3]
     #|  xs[1] = 20

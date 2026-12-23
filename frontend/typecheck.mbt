@@ -505,6 +505,10 @@ priv enum TeKind {
   /// (X) -> Iter[Y]`; each element's iterator is drained in turn
   /// before the outer iterator advances.
   TEIterFlatMap(TypedExpr, TypedExpr)
+  /// `it.map_while(f)` (core `Iter::map_while`, lazy): `f :
+  /// (X) -> Y?`; `Some` values are yielded, the first `None`
+  /// consumes its element and locks iteration.
+  TEIterMapWhile(TypedExpr, TypedExpr)
   /// `it.collect()` / `it.to_array()` (core `Iter::to_array`, alias
   /// `collect`): consume the iterator into a fresh `Array[T]`.
   TEIterCollect(TypedExpr)
@@ -3322,6 +3326,10 @@ fn collect_break_types(
       sub(target_expr)
       sub(fun)
     }
+    TEIterMapWhile(target_expr, fun) => {
+      sub(target_expr)
+      sub(fun)
+    }
     TEIterCollect(target_expr) => sub(target_expr)
     TEIterCount(target_expr) => sub(target_expr)
     TECallExpr(callee, args) => {
@@ -3689,6 +3697,9 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(fun, target)
     SIterFlatMap(target_expr, fun) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(fun, target)
+    SIterMapWhile(target_expr, fun) =>
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(fun, target)
     SIterCollect(target_expr) => expr_contains_break_to(target_expr, target)
@@ -6972,6 +6983,77 @@ fn check_expr_mut_try(
         other =>
           raise FrontendError(
             "'.flat_map()' function must be a function value, found \{res_name(other)}",
+          )
+      }
+    }
+    SIterMapWhile(target, fun) => {
+      // `it.map_while(f)` (core `Iter::map_while`): lazy adapter;
+      // `f : (X) -> Y?` (`ResEnum("Option__" + encode_ty_key(Y))`),
+      // `Some` values are yielded and the first `None` locks
+      // iteration. Mirrors `SIterFilterMap`'s `Option` decoding, but
+      // the output element type may be any concrete type, so the
+      // payload is recovered generically through `decode_instance_key`
+      // (which, unlike the scalar-only table in `filter_map`, also
+      // covers `Array`/`String`/struct/enum/tuple payloads), then
+      // materialized with `ensure_instance` so lowering has a drop
+      // helper for the `Option` instance.
+      let target_typed = check_iter_receiver(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, "'.map_while()' on an iterator",
+      )
+      let elem_ty = match target_typed.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: '.map_while()' receiver is not an Iter",
+          )
+      }
+      let fun_typed = check_expr_mut_try(
+        fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match fun_typed.ty {
+        ResFn(params, ret) => {
+          if params.length() != 1 || !res_eq(params[0], elem_ty) {
+            raise FrontendError(
+              "'.map_while()' function must take one \{res_name(elem_ty)} argument, found \{res_name(fun_typed.ty)}",
+            )
+          }
+          let out_elem = match ret {
+            ResEnum(name) =>
+              match decode_instance_key(name) {
+                Some((base, values)) if base == "Option" && values.length() == 1 =>
+                  Some(
+                    ty_to_res(
+                      resolve_named_ty_with_generic(
+                        values[0],
+                        ctx.structs,
+                        ctx.enums,
+                        ctx.generic_structs,
+                        ctx.generic_enums,
+                      ),
+                    ),
+                  ) catch {
+                    FrontendError(_) => None
+                  }
+                _ => None
+              }
+            _ => None
+          }
+          match out_elem {
+            Some(y) => {
+              ensure_instance("Option", false, [res_to_ty(y)], ctx)
+              mk(TEIterMapWhile(target_typed, fun_typed), ResIter(y))
+            }
+            None =>
+              raise FrontendError(
+                "'.map_while()' function must return an Option type, found \{res_name(fun_typed.ty)}",
+              )
+          }
+        }
+        other =>
+          raise FrontendError(
+            "'.map_while()' function must be a function value, found \{res_name(other)}",
           )
       }
     }
@@ -10940,6 +11022,10 @@ fn collect_free_vars(
       collect_free_vars(target, bound, out)
       collect_free_vars(fun, bound, out)
     }
+    SIterMapWhile(target, fun) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
     SIterCollect(target) => collect_free_vars(target, bound, out)
     SIterCount(target) => collect_free_vars(target, bound, out)
     SToString(target) => collect_free_vars(target, bound, out)
@@ -12994,6 +13080,10 @@ fn collect_name_refs(
       collect_name_refs(target, bound, out)
       collect_name_refs(fun, bound, out)
     }
+    SIterMapWhile(target, fun) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
     SIterCollect(target) => collect_name_refs(target, bound, out)
     SIterCount(target) => collect_name_refs(target, bound, out)
     SToString(target) => collect_name_refs(target, bound, out)
@@ -14305,6 +14395,11 @@ fn rewrite_reexport_refs(
       )
     SIterFlatMap(target, fun) =>
       SIterFlatMap(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SIterMapWhile(target, fun) =>
+      SIterMapWhile(
         rewrite_reexport_refs(target, bound, table),
         rewrite_reexport_refs(fun, bound, table),
       )
@@ -15786,6 +15881,15 @@ fn rewrite_variant_refs(
           fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
+    SIterMapWhile(target, fun) =>
+      SIterMapWhile(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
     SIterCollect(target) =>
       SIterCollect(
         rewrite_variant_refs(
@@ -17132,6 +17236,10 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(target)
         walk(fun)
       }
+      TEIterMapWhile(target, fun) => {
+        walk(target)
+        walk(fun)
+      }
       TEIterCollect(target) => walk(target)
       TEIterCount(target) => walk(target)
       TEVar(name) => out.push(name)
@@ -18407,6 +18515,10 @@ fn collect_container_types(
           walk(target)
           walk(fun)
         }
+        TEIterMapWhile(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
         TEIterCollect(target) => walk(target)
         TEIterCount(target) => walk(target)
         TEIntLit(_)
@@ -19043,6 +19155,10 @@ fn collect_tuple_types(
           walk(fun)
         }
         TEIterFlatMap(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEIterMapWhile(target, fun) => {
           walk(target)
           walk(fun)
         }

@@ -556,6 +556,14 @@ extern int iter_flat_map_empty_inner(void) __asm__("_iter_flat_map_empty_inner")
 extern int iter_int64_range_collect(void) __asm__("_iter_int64_range_collect");
 extern int iter_int64_range_inclusive(void) __asm__("_iter_int64_range_inclusive");
 extern int iter_int64_range_reverse(void) __asm__("_iter_int64_range_reverse");
+extern int iter_map_while_collect(void) __asm__("_iter_map_while_collect");
+extern int iter_map_while_none_first(void) __asm__("_iter_map_while_none_first");
+extern int iter_map_while_all(void) __asm__("_iter_map_while_all");
+extern int iter_map_while_map_chain(void) __asm__("_iter_map_while_map_chain");
+extern int iter_map_while_take_while_chain(void) __asm__("_iter_map_while_take_while_chain");
+extern int iter_map_while_fold(void) __asm__("_iter_map_while_fold");
+extern int iter_map_while_find_first(void) __asm__("_iter_map_while_find_first");
+extern int iter_map_while_string(void) __asm__("_iter_map_while_string");
 extern int fixedarray_int_literal(void) __asm__("_fixedarray_int_literal");
 extern int fixedarray_string_length(void) __asm__("_fixedarray_string_length");
 extern int fixedarray_make(void) __asm__("_fixedarray_make");
@@ -1300,6 +1308,14 @@ extern int iter_flat_map_empty_inner(void);
 extern int iter_int64_range_collect(void);
 extern int iter_int64_range_inclusive(void);
 extern int iter_int64_range_reverse(void);
+extern int iter_map_while_collect(void);
+extern int iter_map_while_none_first(void);
+extern int iter_map_while_all(void);
+extern int iter_map_while_map_chain(void);
+extern int iter_map_while_take_while_chain(void);
+extern int iter_map_while_fold(void);
+extern int iter_map_while_find_first(void);
+extern int iter_map_while_string(void);
 extern int fixedarray_int_literal(void);
 extern int fixedarray_string_length(void);
 extern int fixedarray_make(void);
@@ -2504,6 +2520,14 @@ int main(void) {
   printf("iter_int64_range_collect()=%d\n", iter_int64_range_collect());
   printf("iter_int64_range_inclusive()=%d\n", iter_int64_range_inclusive());
   printf("iter_int64_range_reverse()=%d\n", iter_int64_range_reverse());
+  printf("iter_map_while_collect()=%d\n", iter_map_while_collect());
+  printf("iter_map_while_none_first()=%d\n", iter_map_while_none_first());
+  printf("iter_map_while_all()=%d\n", iter_map_while_all());
+  printf("iter_map_while_map_chain()=%d\n", iter_map_while_map_chain());
+  printf("iter_map_while_take_while_chain()=%d\n", iter_map_while_take_while_chain());
+  printf("iter_map_while_fold()=%d\n", iter_map_while_fold());
+  printf("iter_map_while_find_first()=%d\n", iter_map_while_find_first());
+  printf("iter_map_while_string()=%d\n", iter_map_while_string());
   {
     // Hand-built String objects (payload follows the 8-byte header);
     // each frontend call drops its parameters, so grant one
