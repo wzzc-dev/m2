@@ -1579,6 +1579,65 @@ pub fn acceptance_source() -> String {
     #|  owned[1].length() * 10 + owned.length()
     #|}
     #|
+    #|fn array_view_iter_collect() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:4]
+    #|  let xs = v.iter().collect()
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn array_view_iter_offset() -> Int {
+    #|  let v = [10, 20, 30, 40, 50][2:5]
+    #|  let xs = v.iter().collect()
+    #|  xs[0] + xs[1] * 10 + xs[2] * 100
+    #|}
+    #|
+    #|fn array_view_iter_nested() -> Int {
+    #|  let v = [1, 2, 3, 4, 5, 6][1:6]
+    #|  let w = v[1:4]
+    #|  let xs = w.iter().collect()
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn array_view_iter_map_filter_take() -> Int {
+    #|  let v = [1, 2, 3, 4, 5, 6][1:6]
+    #|  let xs = v.iter().map((x : Int) => x * 10).filter((x : Int) => x > 20).take(2).collect()
+    #|  xs[0] * 10 + xs[1]
+    #|}
+    #|
+    #|fn array_view_rev_iter_collect() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:4]
+    #|  let xs = v.rev_iter().collect()
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn array_view_rev_iter_offset() -> Int {
+    #|  let v = [10, 20, 30, 40, 50][1:4]
+    #|  let xs = v.rev_iter().collect()
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn array_view_rev_iter_fold() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:4]
+    #|  v.rev_iter().fold(init=0, (acc : Int, x : Int) => acc + x)
+    #|}
+    #|
+    #|fn array_view_iter_empty() -> Int {
+    #|  let v = [1, 2, 3][1:1]
+    #|  v.iter().count() * 10 + v.rev_iter().count()
+    #|}
+    #|
+    #|fn array_view_iter_strings() -> Int {
+    #|  let v = ["a", "bb", "ccc", "dddd"][1:3]
+    #|  let xs = v.iter().collect()
+    #|  xs[0].length() * 10 + xs[1].length()
+    #|}
+    #|
+    #|fn array_view_rev_iter_strings() -> Int {
+    #|  let v = ["a", "bb", "ccc", "dddd"][1:3]
+    #|  let xs = v.rev_iter().collect()
+    #|  xs[0].length() * 10 + xs[1].length()
+    #|}
+    #|
     #|fn mut_array_view_set() -> Int {
     #|  let mut xs = [1, 2, 3, 4, 5]
     #|  let mut v = xs.mut_view(start=1, end=4)

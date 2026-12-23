@@ -5598,6 +5598,7 @@ fn Lowerer::lower_expr(
     TEMap(target, fun) => self.lower_map(target, fun, env, mut_env, loops)
     TEFilter(target, fun) => self.lower_filter(target, fun, env, mut_env, loops)
     TEIter(_)
+    | TEIterRev(_)
     | TERange(_, _, _, _, _)
     | TEIterMap(_, _)
     | TEIterFilter(_, _)
@@ -14856,6 +14857,17 @@ priv enum IterSource {
   /// at setup; `idx_slot` walks code units, advancing by 2 when a
   /// surrogate pair is merged into one `Char`.
   IterString(&@IR.Value, &@IR.Value, &@IR.Value)
+  /// Owned `ArrayView` reference (from `TEIter` on an `ArrayView`
+  /// or `TEIterRev`): released by the drain via `drop_value`
+  /// (`mb_drop_array_view`), which decref's the view's `buf`
+  /// reference, so the backing array stays alive for the whole
+  /// pull loop. `buf_ptr` is the backing-array payload pointer
+  /// loaded from view field 0; `start` / `len_value` are the view
+  /// fields 1 and 2 cached at setup. `idx_slot` counts up from 0;
+  /// the backing index is `start + idx` forward or
+  /// `start + (len - 1 - idx)` when `reverse` is set, so `idx`
+  /// needs no separate reverse decrement.
+  IterView(&@IR.Value, &@IR.Value, &@IR.Value, &@IR.Value, &@IR.Value, Bool)
 }
 
 ///|
@@ -14898,10 +14910,68 @@ fn Lowerer::setup_iter_source(
       // drain merges surrogate pairs (see `iter_pull_source`). The
       // receiver type decides, not the element type (`Array[Char]`
       // also yields `Char` but walks one code unit per element).
+      // `ArrayView::iter` (core `builtin/arrayview.mbt`): walk the
+      // view's `buf[start..start+length]`; `start` and `length`
+      // come from view fields 1 and 2, and the fresh view reference
+      // is dropped by the drain (`iter_cursor_cleanup`).
       match target.ty {
         ResString => (IterString(array_ptr, len_value, idx_slot), elem_ty)
+        ResArrayView(_) => {
+          let buf_ptr = self.builder.createLoad(
+            self.ptr_ty,
+            self.view_field_ptr(array_ptr, 0, self.ptr_ty),
+          )
+          let start = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(array_ptr, 1, self.i32_ty),
+          )
+          let view_len = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(array_ptr, 2, self.i32_ty),
+          )
+          (
+            IterView(array_ptr, buf_ptr, start, view_len, idx_slot, false),
+            elem_ty,
+          )
+        }
         _ => (IterArray(array_ptr, len_value, idx_slot), elem_ty)
       }
+    }
+    TEIterRev(target) => {
+      // `ArrayView::rev_iter` (core `builtin/arrayview.mbt`): the
+      // same `IterView` source as `ArrayView::iter`, walked in
+      // reverse (`reverse=true` in `iter_pull_source`).
+      let elem_ty = match source.ty {
+        ResIter(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.rev_iter()' chain root is not an Iter",
+          )
+      }
+      let view_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'.rev_iter()' target",
+      )
+      let buf_ptr = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+      )
+      let start = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(view_ptr, 1, self.i32_ty),
+      )
+      let view_len = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(view_ptr, 2, self.i32_ty),
+      )
+      let idx_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_idx"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        idx_slot,
+      )
+      (IterView(view_ptr, buf_ptr, start, view_len, idx_slot, true), elem_ty)
     }
     TEHashMapIter(name) => {
       let (key_ty, value_ty) = match source.ty {
@@ -15107,6 +15177,55 @@ fn Lowerer::iter_pull_source(
         array_ptr,
         self.elem_type(elem_ty),
         idx_value,
+      )
+      let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
+      self.incref(elem_ty, element)
+      Some(element)
+    }
+    IterView(_, buf_ptr, start, len_value, idx_slot, reverse) => {
+      // `ArrayView::iter` / `rev_iter` (core `builtin/arrayview.mbt`):
+      // `idx` counts up from 0 either way; forward reads
+      // `buf[start + idx]`, reverse reads `buf[start + (len - 1 -
+      // idx)]`, so a single ascending cursor covers both orders.
+      // The pull returns an incref'd copy, like `IterArray`.
+      let cond_bb = self.add_block(
+        self.builder.getInsertFunction(),
+        "iter_view_cond",
+      )
+      let _ = self.builder.createBr(cond_bb)
+      self.builder.setInsertPoint(cond_bb)
+      let current = self.builder.createLoad(self.i32_ty, idx_slot)
+      let in_range = self.builder.createICmpSLT(current, len_value)
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(in_range, elem_bb, merge_bb)
+      }
+      self.builder.setInsertPoint(elem_bb)
+      let idx_value = self.builder.createLoad(self.i32_ty, idx_slot)
+      let next_idx = self.builder.createAdd(
+        idx_value,
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      )
+      let _ = self.builder.createStore(next_idx, idx_slot)
+      let back_index = if reverse {
+        // `start + (len - 1 - idx)`
+        self.builder.createAdd(
+          start,
+          self.builder.createSub(
+            self.builder.createSub(
+              len_value,
+              (self.ctx.getConstInt32(1) : &@IR.Value),
+            ),
+            idx_value,
+          ),
+        )
+      } else {
+        // `start + idx`
+        self.builder.createAdd(start, idx_value)
+      }
+      let elem_ptr = self.element_ptr(
+        buf_ptr,
+        self.elem_type(elem_ty),
+        back_index,
       )
       let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
       self.incref(elem_ty, element)
@@ -15428,6 +15547,7 @@ fn Lowerer::build_iter_cursor(
 ) -> IterCursor raise {
   match chain.kind {
     TEIter(_)
+    | TEIterRev(_)
     | TERange(_, _, _, _, _)
     | TEHashMapIter(_)
     | TEHashMapKeys(_)
@@ -15737,6 +15857,12 @@ fn Lowerer::iter_cursor_cleanup(
         // to the string (taken by `lower_as_value` in setup);
         // release it here, like `IterArray`.
         IterString(ptr, _, _) => self.drop_value(ResString, ptr)
+        // The view drain holds its own fresh reference to the view
+        // (taken by `lower_as_value` in setup); releasing it
+        // decref's the view's `buf`, so the backing array stays
+        // alive for the whole pull loop, like `IterArray`.
+        IterView(view_ptr, _, _, _, _, _) =>
+          self.drop_value(ResArrayView(elem_ty), view_ptr)
       }
     IterTakeCursor(_, inner) => self.iter_cursor_cleanup(inner)
     IterDropCursor(_, _, inner, _) => self.iter_cursor_cleanup(inner)

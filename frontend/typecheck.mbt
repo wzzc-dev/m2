@@ -480,6 +480,11 @@ priv enum TeKind {
   /// The child is `TEArrayIterChild`; lowering holds the array and
   /// walks it by index on demand.
   TEIter(TypedExpr)
+  /// `v.rev_iter()` (core `ArrayView::rev_iter`): lazy `Iter[T]`
+  /// over the view in reverse order. The receiver must be
+  /// `ArrayView[T]`; lowering walks `buf[start + (len - 1 - idx)]`
+  /// with `idx` counting up from 0.
+  TEIterRev(TypedExpr)
   /// `lo op hi` as a value (core `Int32::until` / `Int64::until`
   /// shape, unit step): lazy `Iter[Int]` or `Iter[Int64]`; the
   /// element type rides along so lowering picks the cursor width.
@@ -3298,6 +3303,7 @@ fn collect_break_types(
     TEHashMapValues(target_expr) => sub(target_expr)
     TEHashSetIter(_) => ()
     TEIter(target_expr) => sub(target_expr)
+    TEIterRev(target_expr) => sub(target_expr)
     TERange(lo, hi, _, _, _) => {
       sub(lo)
       sub(hi)
@@ -3688,6 +3694,7 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(fun, target)
     SIter(target_expr) => expr_contains_break_to(target_expr, target)
+    SIterRev(target_expr) => expr_contains_break_to(target_expr, target)
     SRange(lo, hi, _, _) =>
       expr_contains_break_to(lo, target) || expr_contains_break_to(hi, target)
     SIterMap(target_expr, fun) =>
@@ -5935,6 +5942,14 @@ fn check_expr_mut_try(
             ResIter(ResTuple([ty_to_res(key), ty_to_res(value)])),
           )
         Some(TySet(elem)) => mk(TEHashSetIter(name), ResIter(ty_to_res(elem)))
+        // A `let mut` `ArrayView` binding is an ordinary view
+        // receiver, not a container: the drain takes a fresh owned
+        // reference and drops it, like a plain `let` binding.
+        Some(TyArrayView(elem)) =>
+          mk(
+            TEIter(mk(TEVar(name), ty_to_res(TyArrayView(elem)))),
+            ResIter(ty_to_res(elem)),
+          )
         // Not a `let mut` container: a plain variable receiver is
         // the ordinary `Array::iter` case (the extractor routes
         // every `SVar` receiver here; non-`let mut` containers and
@@ -5954,13 +5969,23 @@ fn check_expr_mut_try(
             // loop (the `let mut` slot itself is never written).
             Some(TyString) =>
               mk(TEIter(mk(TEVar(name), ResString)), ResIter(ResChar))
+            // `ArrayView::iter` (core `builtin/arrayview.mbt`): lazy
+            // `Iter[T]` over the view's `buf[start..start+length]`.
+            // The receiver takes a fresh owned reference in setup
+            // and is dropped by the drain (see `IterView` in
+            // lowering). `MutArrayView` is rejected below.
+            Some(TyArrayView(elem)) =>
+              mk(
+                TEIter(mk(TEVar(name), ty_to_res(TyArrayView(elem)))),
+                ResIter(ty_to_res(elem)),
+              )
             Some(ty) =>
               raise FrontendError(
-                "'.iter()' receiver '\{name}' must be an Array, HashMap, HashSet or String in the subset, found \{ty_name(ty)}",
+                "'.iter()' receiver '\{name}' must be an Array, HashMap, HashSet, String or ArrayView in the subset, found \{ty_name(ty)}",
               )
             None =>
               raise FrontendError(
-                "'.iter()' receiver '\{name}' must be an Array, HashMap, HashSet or String in the subset",
+                "'.iter()' receiver '\{name}' must be an Array, HashMap, HashSet, String or ArrayView in the subset",
               )
           }
       }
@@ -6543,11 +6568,33 @@ fn check_expr_mut_try(
         // `String::iter` (core `builtin/string.mbt`): lazy
         // `Iter[Char]` over Unicode code points.
         ResString => mk(TEIter(target_typed), ResIter(ResChar))
+        // `ArrayView::iter` (core `builtin/arrayview.mbt`): lazy
+        // `Iter[T]` over the view's `buf[start..start+length]`.
+        ResArrayView(elem) => mk(TEIter(target_typed), ResIter(elem))
         ResNever =>
           raise FrontendError("'.iter()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.iter()' target: expected an Array or String type, found \{res_name(other)}",
+            "'.iter()' target: expected an Array, String or ArrayView type, found \{res_name(other)}",
+          )
+      }
+    }
+    SIterRev(target) => {
+      // `v.rev_iter()` (core `ArrayView::rev_iter`): lazy `Iter[T]`
+      // over the view in reverse order. Only `ArrayView` receivers
+      // are accepted; `MutArrayView` and `Array` are rejected
+      // (core has no `Array::rev_iter` in this spelling).
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match target_typed.ty {
+        ResArrayView(elem) => mk(TEIterRev(target_typed), ResIter(elem))
+        ResNever =>
+          raise FrontendError("'.rev_iter()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.rev_iter()' target: expected an ArrayView type, found \{res_name(other)}",
           )
       }
     }
@@ -11157,6 +11204,7 @@ fn collect_free_vars(
       collect_free_vars(fun, bound, out)
     }
     SIter(target) => collect_free_vars(target, bound, out)
+    SIterRev(target) => collect_free_vars(target, bound, out)
     SRange(lo, hi, _, _) => {
       collect_free_vars(lo, bound, out)
       collect_free_vars(hi, bound, out)
@@ -13232,6 +13280,7 @@ fn collect_name_refs(
       collect_name_refs(fun, bound, out)
     }
     SIter(target) => collect_name_refs(target, bound, out)
+    SIterRev(target) => collect_name_refs(target, bound, out)
     SRange(lo, hi, _, _) => {
       collect_name_refs(lo, bound, out)
       collect_name_refs(hi, bound, out)
@@ -14567,6 +14616,7 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(value, bound, table),
       )
     SIter(target) => SIter(rewrite_reexport_refs(target, bound, table))
+    SIterRev(target) => SIterRev(rewrite_reexport_refs(target, bound, table))
     SRange(lo, hi, reverse, inclusive) =>
       SRange(
         rewrite_reexport_refs(lo, bound, table),
@@ -16031,6 +16081,12 @@ fn rewrite_variant_refs(
           target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
+    SIterRev(target) =>
+      SIterRev(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
     SRange(lo, hi, inclusive, reverse) =>
       SRange(
         rewrite_variant_refs(
@@ -17489,6 +17545,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       TEHashMapValues(target) => walk(target)
       TEHashSetIter(_) => ()
       TEIter(target) => walk(target)
+      TEIterRev(target) => walk(target)
       TERange(lo, hi, _, _, _) => {
         walk(lo)
         walk(hi)
@@ -18793,6 +18850,7 @@ fn collect_container_types(
         TEHashMapValues(target) => walk(target)
         TEHashSetIter(_) => ()
         TEIter(target) => walk(target)
+        TEIterRev(target) => walk(target)
         TERange(lo, hi, _, _, _) => {
           walk(lo)
           walk(hi)
@@ -19461,6 +19519,7 @@ fn collect_tuple_types(
         TEHashMapValues(target) => walk(target)
         TEHashSetIter(_) => ()
         TEIter(target) => walk(target)
+        TEIterRev(target) => walk(target)
         TERange(lo, hi, _, _, _) => {
           walk(lo)
           walk(hi)

@@ -407,6 +407,111 @@ test "array view methods reject wrong receivers and bad arguments" {
 }
 
 ///|
+test "array view iter lowers through the view source" {
+  let source =
+    #|fn view_iter_collect() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:4]
+    #|  let xs = v.iter().collect()
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+  let ir = ir_of(source)
+  // View source: backing `buf` loaded from view field 0, `start`/
+  // `length` from fields 1/2, pull walks `start + idx`.
+  assert_has(ir, "iter_view_cond")
+  assert_has(ir, "iter_collect_cond")
+  assert_has(ir, "getelementptr { ptr, i32, i32 }, ptr")
+  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  // Reference elements are incref'd on pull.
+  let strings =
+    #|fn view_iter_strings() -> Int {
+    #|  let v = ["a", "bb", "ccc"][1:3]
+    #|  let xs = v.iter().collect()
+    #|  xs[1].length() * 10 + xs.length()
+    #|}
+  assert_has(ir_of(strings), "call void @mb_incref(ptr")
+  let riscv = riscv_of(source)
+  assert_has(riscv, "call mb_drop_array_view")
+}
+
+///|
+test "array view rev_iter lowers through the reversed view source" {
+  let source =
+    #|fn view_rev_iter_collect() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:4]
+    #|  let xs = v.rev_iter().collect()
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+  let ir = ir_of(source)
+  // Same `iter_view_cond` pull; the reverse index
+  // `start + (len - 1 - idx)` is a subtraction on the view length.
+  assert_has(ir, "iter_view_cond")
+  assert_has(ir, "iter_collect_cond")
+  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  let a64 = aarch64_of(source)
+  assert_has(a64, "bl _mb_drop_array_view")
+}
+
+///|
+test "array view iter chains with map filter take and fold" {
+  let chain =
+    #|fn view_iter_chain() -> Int {
+    #|  let v = [1, 2, 3, 4, 5, 6][1:6]
+    #|  let xs = v.iter().map((x : Int) => x * 10).filter((x : Int) => x > 20).take(2).collect()
+    #|  xs[0] * 10 + xs[1]
+    #|}
+  let cir = ir_of(chain)
+  assert_has(cir, "iter_view_cond")
+  assert_has(cir, "iter_map")
+  assert_has(cir, "iter_filter_skip")
+  assert_has(cir, "iter_take_cond")
+  let rev_fold =
+    #|fn view_rev_iter_fold() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:4]
+    #|  v.rev_iter().fold(init=0, (acc : Int, x : Int) => acc + x)
+    #|}
+  let fir = ir_of(rev_fold)
+  assert_has(fir, "iter_view_cond")
+  assert_has(fir, "iter_fold_cond")
+}
+
+///|
+test "array view iter and rev_iter reject bad receivers and arguments" {
+  // `MutArrayView` is rejected for both spellings: a `let mut`
+  // binding hits the container dispatch, a plain binding the
+  // `SIter` target check.
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); v.iter().count() }",
+    "'.iter()' receiver 'v' must be an Array, HashMap, HashSet, String or ArrayView in the subset, found MutArrayView[Int]",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let v = xs.mut_view(start=0, end=2); v.iter().count() }",
+    "'.iter()' receiver 'v' must be an Array, HashMap, HashSet, String or ArrayView in the subset, found MutArrayView[Int]",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); v.rev_iter().count() }",
+    "'.rev_iter()' target: expected an ArrayView type, found MutArrayView[Int]",
+  )
+  // `Array` has no `rev_iter`; `iter` keeps the `Array` dispatch.
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs.rev_iter().count() }", "'.rev_iter()' target: expected an ArrayView type, found Array[Int]",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let v = xs[0:2]; v.iter(1).count() }", "'.iter()' takes no arguments in the subset",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let v = xs[0:2]; v.rev_iter(1).count() }", "'.rev_iter()' takes no arguments in the subset",
+  )
+  // An Array receiver still walks the array source, not the view.
+  let array_ir = ir_of(
+    (
+      #|fn f(xs : Array[Int]) -> Int { xs.iter().count() }
+    ),
+  )
+  assert_has(array_ir, "iter_array_cond")
+  assert_not_has(array_ir, "iter_view_cond")
+}
+
+///|
 test "mut array view rejects wrong sources, immutable writes and iteration" {
   // A writable view cannot be derived from a read-only one.
   expect_failure(
