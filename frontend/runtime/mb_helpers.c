@@ -17,7 +17,7 @@
  *   - `mb_abort`: trap for an effect operation raised with no
  *     handler on the handler stack.
  *   - `moonbit_panic`: the official entry point (declared in
- *     runtime.c, defined here so the vendored subset links without
+ *     runtime.c, defined here so the runtime submodule links without
  *     backtrace.c).
  *
  * AArch64: MoonMIR prefixes every generated symbol with '_', so the
@@ -28,7 +28,7 @@
  * `runtime.c` used for its `mb_*` symbols). The alias list covers
  * every symbol the generated code (or `c/main.c` / `c/test_main.c`
  * on AArch64) calls that is defined in this file or in the
- * vendored upstream sources.
+ * runtime submodule sources.
  *
  * Single-threaded, like the rest of the runtime.
  */
@@ -46,7 +46,7 @@
 #include "moonbit_runtime.h"
 
 extern const uint32_t *moonbit_layout_table;
-/* Declared only in the vendored runtime_core.c, not in the public
+/* Declared only in the submodule's runtime_core.c, not in the public
  * headers. */
 extern void *moonbit_malloc_array(enum moonbit_block_kind kind,
                                   int elem_size_shift, int32_t len);
@@ -1172,7 +1172,7 @@ void mb_println_string(const uint16_t *s) {
 #if defined(__aarch64__)
 /* MoonMIR prefixes every AArch64 symbol with a leading underscore,
  * so the generated assembly calls `_mb_*` / `_moonbit_*` names
- * while the C definitions above (and the vendored runtime.c /
+ * while the C definitions above (and the submodule's runtime.c /
  * runtime_core.c / env.c) use the plain names. Each wrapper below
  * defines the `_`-prefixed symbol the generated code calls and
  * forwards to the plain-named implementation. */

@@ -49,7 +49,7 @@ priv struct Lowerer {
   /// `moonbit_layout_table_data` (see `lower_layout_table`). A
   /// header's layout index is a word offset, not an entry ordinal:
   /// the official runtime indexes the flattened array directly
-  /// (`Moonbit_header_layout` in `runtime/upstream/runtime.c`), so
+  /// (`Moonbit_header_layout` in `runtime/moonbit-native-runtime/runtime.c`), so
   /// offsets are computed from the payload shapes before any
   /// function is lowered. Enums additionally record every variant's
   /// offset in `layout_variant_offsets`.
@@ -7088,8 +7088,8 @@ fn lower_program(
     next_closure_layout_id: 0,
   }
   // Runtime declarations (no basic blocks): MoonMIR treats them as
-  // external symbols. Definitions live in the vendored
-  // `runtime/upstream/runtime.c` / `runtime_core.c` and the
+  // external symbols. Definitions live in the runtime submodule
+  // (`runtime/moonbit-native-runtime/runtime.c` / `runtime_core.c`) and the
   // frontend-only `runtime/mb_helpers.c`; see
   // `object-model-design.md` for the header layout.
   let ptr_as_type : &@IR.Type = (ptr_ty : &@IR.Type)

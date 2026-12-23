@@ -7,3 +7,6 @@
 [submodule "MoonMIR"]
 	path = MoonMIR
 	url = https://github.com/wzzc-dev/MoonMIR.git
+[submodule "frontend/runtime/moonbit-native-runtime"]
+	path = frontend/runtime/moonbit-native-runtime
+	url = https://github.com/moonbitlang/moonbit-native-runtime.git

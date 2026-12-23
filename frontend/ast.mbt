@@ -494,7 +494,7 @@ priv enum SubExpr {
   SParseUInt64(SubExpr)
   /// `parse_double(s)` (core `String::parse_double`)
   SParseDouble(SubExpr)
-  /// `getenv(key)` — core `env::get_env_var` (vendored runtime
+  /// `getenv(key)` — core `env::get_env_var` (runtime submodule
   /// `moonbit_rt_get_env_var`); `Some(value)` / `None`.
   SGetenv(SubExpr)
   /// `setenv(key, value)` — core `env::set_env_var`.

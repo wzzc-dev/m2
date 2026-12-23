@@ -5882,10 +5882,10 @@ pub fn acceptance_source_with_imports() -> String {
     #|  }
     #|}
     #|
-    #|// Environment / file-system subset (vendored
-    #|// `moonbit-native-runtime` env.c via `runtime/upstream_shim.c`,
-    #|// synchronous `mb_fs_*` layer in `runtime/runtime.c`; see
-    #|// `object-model-design.md` 2.7). The C driver seeds
+    #|// Environment / file-system subset (runtime submodule
+    #|// `moonbit-native-runtime` env.c, bridged in `runtime/mb_helpers.c`;
+    #|// synchronous `mb_fs_*` layer in `runtime/mb_helpers.c`; see
+    #|// `object-model-design.md` 2.8). The C driver seeds
     #|// `MB_ACCEPT_KEY=acceptance-value` and writes
     #|// `/tmp/mb_accept_probe.txt` before calling these; each probe
     #|// returns an Int encoding the hand-computed expectation.
