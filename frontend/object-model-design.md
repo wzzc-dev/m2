@@ -387,7 +387,7 @@
 
 ### 2.8 runtime submodule 子集：env / dir / utf + 同步 fs 层
 
-- **submodule 文件**（git submodule `runtime/moonbit-native-runtime/`，
+- **submodule 文件**（git submodule `../moonbit-native-runtime/`，项目根目录），
   上游 `moonbitlang/moonbit-native-runtime`，固定在 `4d24a89`，Apache-2.0，
   只读不改）：链接 `runtime.c`/`runtime_core.c` 与
   `{env.c,dir.c,utf.c}`，头文件取自其 `include/{moonbit.h,

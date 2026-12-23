@@ -34,23 +34,23 @@ aarch64-linux-gnu-gcc -c "$asm_dir/acceptance_aarch64.s" \
 # submodule (upstream fs.c is not linked — its entry points need the
 # thread_pool job infrastructure, see object-model-design.md 2.8), statically
 # (qemu-user-static has no dynamic library setup).
-riscv64-linux-gnu-gcc -static -DMOONBIT_TRIAL_DELETION=1 -I "$frontend_dir/runtime/moonbit-native-runtime/include" \
+riscv64-linux-gnu-gcc -static -DMOONBIT_TRIAL_DELETION=1 -I "$workspace_root/moonbit-native-runtime/include" \
   "$frontend_dir/c/main.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/runtime.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/runtime_core.c" \
+  "$workspace_root/moonbit-native-runtime/runtime.c" \
+  "$workspace_root/moonbit-native-runtime/runtime_core.c" \
   "$frontend_dir/runtime/mb_helpers.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/env.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/dir.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/utf.c" \
+  "$workspace_root/moonbit-native-runtime/env.c" \
+  "$workspace_root/moonbit-native-runtime/dir.c" \
+  "$workspace_root/moonbit-native-runtime/utf.c" \
   "$out_dir/acceptance_riscv64.o" -lm -o "$out_dir/acceptance_riscv64"
-aarch64-linux-gnu-gcc -static -DMOONBIT_TRIAL_DELETION=1 -I "$frontend_dir/runtime/moonbit-native-runtime/include" \
+aarch64-linux-gnu-gcc -static -DMOONBIT_TRIAL_DELETION=1 -I "$workspace_root/moonbit-native-runtime/include" \
   "$frontend_dir/c/main.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/runtime.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/runtime_core.c" \
+  "$workspace_root/moonbit-native-runtime/runtime.c" \
+  "$workspace_root/moonbit-native-runtime/runtime_core.c" \
   "$frontend_dir/runtime/mb_helpers.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/env.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/dir.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/utf.c" \
+  "$workspace_root/moonbit-native-runtime/env.c" \
+  "$workspace_root/moonbit-native-runtime/dir.c" \
+  "$workspace_root/moonbit-native-runtime/utf.c" \
   "$out_dir/acceptance_aarch64.o" -lm -o "$out_dir/acceptance_aarch64"
 
 rv_output="$(qemu-riscv64-static "$out_dir/acceptance_riscv64")"
@@ -90,23 +90,23 @@ aarch64-linux-gnu-gcc -c "$asm_dir/test_runner_aarch64.s" \
 # moonbit-native-runtime submodule and frontend helpers (same as the
 # acceptance link above), statically (qemu-user-static has no
 # dynamic library setup).
-riscv64-linux-gnu-gcc -static -DMOONBIT_TRIAL_DELETION=1 -I "$frontend_dir/runtime/moonbit-native-runtime/include" \
+riscv64-linux-gnu-gcc -static -DMOONBIT_TRIAL_DELETION=1 -I "$workspace_root/moonbit-native-runtime/include" \
   "$frontend_dir/c/test_main.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/runtime.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/runtime_core.c" \
+  "$workspace_root/moonbit-native-runtime/runtime.c" \
+  "$workspace_root/moonbit-native-runtime/runtime_core.c" \
   "$frontend_dir/runtime/mb_helpers.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/env.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/dir.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/utf.c" \
+  "$workspace_root/moonbit-native-runtime/env.c" \
+  "$workspace_root/moonbit-native-runtime/dir.c" \
+  "$workspace_root/moonbit-native-runtime/utf.c" \
   "$out_dir/test_runner_riscv64.o" -lm -o "$out_dir/test_runner_riscv64"
-aarch64-linux-gnu-gcc -static -DMOONBIT_TRIAL_DELETION=1 -I "$frontend_dir/runtime/moonbit-native-runtime/include" \
+aarch64-linux-gnu-gcc -static -DMOONBIT_TRIAL_DELETION=1 -I "$workspace_root/moonbit-native-runtime/include" \
   "$frontend_dir/c/test_main.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/runtime.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/runtime_core.c" \
+  "$workspace_root/moonbit-native-runtime/runtime.c" \
+  "$workspace_root/moonbit-native-runtime/runtime_core.c" \
   "$frontend_dir/runtime/mb_helpers.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/env.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/dir.c" \
-  "$frontend_dir/runtime/moonbit-native-runtime/utf.c" \
+  "$workspace_root/moonbit-native-runtime/env.c" \
+  "$workspace_root/moonbit-native-runtime/dir.c" \
+  "$workspace_root/moonbit-native-runtime/utf.c" \
   "$out_dir/test_runner_aarch64.o" -lm -o "$out_dir/test_runner_aarch64"
 
 test_rv_output="$(qemu-riscv64-static "$out_dir/test_runner_riscv64")"
