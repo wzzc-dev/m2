@@ -5761,18 +5761,27 @@ fn extract_program_with_prefix(
   }
   // Top-level constants are collected in a first pass (in source
   // order) so a function may reference a constant declared after it.
-  let const_decls : Array[SubConstDecl] = []
+  // Initializers may reference other constants of the same package
+  // (core `const` requires a constant expression, which includes
+  // previously-or-later-declared `const`s), so first gather the
+  // declarations without folding their initializers, then fold in
+  // dependency order (`fold_const_decls` below).
+  let raw_consts : Array[(SubConstDecl, @syntax.Expr)] = []
   for impl_ in impls {
     match impl_ {
       TopLetDef(binder~, ty~, expr~, vis~, is_constant~, loc~, is_declare~) =>
-        const_decls.push(
-          extract_const_decl(
-            binder, ty, expr, vis, is_constant, is_declare, loc, ctx,
+        raw_consts.push(
+          (
+            extract_const_decl_header(
+              binder, ty, vis, is_constant, is_declare, loc, ctx,
+            ),
+            expr,
           ),
         )
       _ => ()
     }
   }
+  let const_decls = fold_const_decls(raw_consts, ctx)
   // The constant table maps each constant's effective internal name
   // (`<alias>__NAME` when extracted under a prefix, else the bare
   // name) to its declaration. `extract_expr` consults it to rewrite
@@ -5813,8 +5822,15 @@ fn extract_program_with_prefix(
         raise error_at(
           loc, "top-level expressions are not supported in the subset",
         )
-      TopTest(loc~, ..) =>
-        raise error_at(loc, "top-level tests are not supported in the subset")
+      // A `test` block is a `moon test` unit, not part of the
+      // compiled program: the parser's `TopTest` has no expected
+      // value, only a body expression (plus optional name/params).
+      // The compile entry point never generates code for tests, so
+      // they are accepted and ignored here — a source mixing `fn`
+      // declarations with `test` blocks compiles exactly as if the
+      // tests were absent (see `top_const_test.mbt`). Parameterized
+      // or `async` tests are also accepted and ignored.
+      TopTest(..) => ()
       TopTypeDef(decl) =>
         match decl.components {
           Record(..) => structs.push(extract_struct_decl(decl, ctx))
@@ -5879,12 +5895,12 @@ fn extract_program_with_prefix(
 }
 
 ///|
-/// Extract a top-level `const NAME : T = expr` / `let name : T = expr`
-/// declaration (`TopLetDef`). Only constant-foldable initializers are
-/// accepted (see `fold_const_expr`): literals, negated literals,
-/// `+`/`-`/`*` on integer literals and `!` on boolean literals. The
-/// initializer is folded to a literal `SubExpr` at extraction time, so
-/// typecheck/lowering never see a computation. When extracting an
+/// Extract the header of a top-level `const NAME : T = expr` /
+/// `let name : T = expr` declaration (`TopLetDef`): the effective
+/// internal name, the declared type, visibility and the `const` /
+/// `let` spelling. The initializer is folded separately by
+/// `fold_const_decls` so initializers may reference other constants
+/// of the same package in dependency order. When extracting an
 /// imported package (`name_prefix = Some(alias)`), the effective
 /// internal name is `<alias>__NAME` — the same mangling as `pub fn` /
 /// `pub struct` — so `check_program_with_imports` can merge the
@@ -5892,11 +5908,11 @@ fn extract_program_with_prefix(
 /// package rewrite through `resolve_value_name`.
 /// `declare` bindings (no initializer) and non-`pub`/`priv` handling
 /// follow the function rule: `is_pub` is recorded, visibility
-/// filtering happens at merge time.
-fn extract_const_decl(
+/// filtering happens at merge time. The returned declaration carries
+/// a placeholder `SUnitLit` value that `fold_const_decls` replaces.
+fn extract_const_decl_header(
   binder : @syntax.Binder,
   ty : @syntax.Type?,
-  expr : @syntax.Expr,
   vis : @syntax.Visibility,
   is_constant : Bool,
   is_declare : Bool,
@@ -5926,11 +5942,10 @@ fn extract_const_decl(
         "top-level constant '\{binder.name}' needs an explicit type annotation in the subset",
       )
   }
-  let value = fold_const_expr(expr, ctx)
   {
     name,
     ty,
-    value,
+    value: SUnitLit,
     is_pub: match vis {
       Pub(..) => true
       _ => false
@@ -5940,18 +5955,118 @@ fn extract_const_decl(
 }
 
 ///|
+/// Fold the initializers of all top-level constants of one package
+/// in dependency order, returning the declarations in source order.
+/// Each folded declaration's `value` is a single literal `SubExpr`
+/// (see `fold_const_expr_with_consts`), so typecheck/lowering never
+/// see a computation. A declaration whose initializer references a
+/// sibling constant is folded only after that sibling has been
+/// folded, so forward references work; a cycle (or a reference to an
+/// unknown name) is rejected. Core requires `const` initializers to
+/// be constant expressions, and a `let` is not a constant, so a
+/// `const` may only reference other `const`s — `let` declarations
+/// are folded into a separate table visible only to `let`
+/// initializers. A constant referencing itself is a cycle; the
+/// diagnostic names the cycle. Folded values are keyed by the bare
+/// (unprefixed) source name, since initializers always spell sibling
+/// references with the bare name regardless of `name_prefix`.
+fn fold_const_decls(
+  raw : Array[(SubConstDecl, @syntax.Expr)],
+  ctx : ExtractCtx,
+) -> Array[SubConstDecl] raise FrontendError {
+  let folded : Map[String, SubExpr] = Map([])
+  let folded_consts : Map[String, SubExpr] = Map([])
+  // Folded declarations in source order; filled as each declaration
+  // is folded. `remaining` holds the not-yet-folded entries.
+  let remaining = raw.copy()
+  while remaining.length() > 0 {
+    let mut progress = false
+    let mut i = 0
+    while i < remaining.length() {
+      let (decl, expr) = remaining[i]
+      let visible = if decl.is_constant { folded_consts } else { folded }
+      let value : SubExpr? = Some(
+        fold_const_expr_with_consts(expr, ctx, visible),
+      ) catch {
+        FrontendError(message) if message.has_prefix(
+            "unresolved constant reference",
+          ) => None
+        e => raise e
+      }
+      match value {
+        Some(folded_value) => {
+          folded.set(const_bare_name(decl.name, ctx), folded_value)
+          if decl.is_constant {
+            folded_consts.set(const_bare_name(decl.name, ctx), folded_value)
+          }
+          let _ = remaining.remove(i)
+          progress = true
+        }
+        None => i = i + 1
+      }
+    }
+    if !progress {
+      // No declaration could be folded: every remaining declaration
+      // depends on an unknown name or on another remaining
+      // declaration, i.e. a reference cycle (or a dangling
+      // reference). Report the first remaining declaration.
+      let (decl, expr) = remaining[0]
+      let visible = if decl.is_constant { folded_consts } else { folded }
+      match first_unresolved_const_ref(expr, visible) {
+        Some(name) =>
+          raise FrontendError(
+            "constant '\{decl.name}' has an unresolved constant reference '\{name}' (cycle or unknown constant)",
+          )
+        None =>
+          raise FrontendError(
+            "constant '\{decl.name}' has an unresolved constant reference (cycle or unknown constant)",
+          )
+      }
+    }
+  }
+  let result : Array[SubConstDecl] = []
+  for (decl, _) in raw {
+    result.push({
+      ..decl,
+      value: folded.get(const_bare_name(decl.name, ctx)).unwrap_or(SUnitLit),
+    })
+  }
+  result
+}
+
+///|
+/// The bare source spelling of a constant's effective internal name:
+/// strips the `<alias>__` prefix applied when extracting an imported
+/// package, returning the name as written in the source.
+fn const_bare_name(name : String, ctx : ExtractCtx) -> String {
+  match ctx.name_prefix {
+    Some(alias_) => name.substring(start=alias_.length() + 2)
+    None => name
+  }
+}
+
+///|
 /// Fold a constant initializer to a single literal `SubExpr`. The
 /// accepted grammar is deliberately small: a literal (integer,
 /// Int64, UInt, UInt64, Float, Double, Bool, Byte, Char, String,
-/// Bytes), a unary `-`/`!` on a folded literal, and `+`/`-`/`*` on
-/// two folded integer literals (including `Int64`/`UInt`/`UInt64`).
-/// Anything else — function calls, variable references, division,
-/// float arithmetic — is rejected so the folded value is always a
-/// compile-time constant the typechecker can validate and lowering
-/// can emit as an immediate.
-fn fold_const_expr(
+/// Bytes), a unary `-`/`!` on a folded literal, `+`/`-`/`*` on two
+/// folded integer literals (including `Int64`/`UInt`/`UInt64`),
+/// `+` on two folded `String` literals (core allows string
+/// concatenation in `const` initializers), and a reference to a
+/// sibling constant already present in `folded` (its folded literal
+/// is substituted, so `const B : Int = A + 2` folds to a single
+/// literal once `A` has been folded). Anything else — function
+/// calls, references to other constants not yet folded (reported as
+/// `unresolved constant reference` so `fold_const_decls` can retry
+/// in dependency order), division, float arithmetic — is rejected
+/// so the folded value is always a compile-time constant the
+/// typechecker can validate and lowering can emit as an immediate.
+/// `folded` is keyed by effective internal name (`<alias>__NAME`
+/// when extracted under an import alias, else the bare name).
+fn fold_const_expr_with_consts(
   expr : @syntax.Expr,
   ctx : ExtractCtx,
+  folded : Map[String, SubExpr],
 ) -> SubExpr raise FrontendError {
   match expr {
     Constant(c~, loc~) =>
@@ -6018,16 +6133,18 @@ fn fold_const_expr(
       let op_name = extract_long_ident(op.name) catch {
         FrontendError(message) => raise error_at(op.loc, message)
       }
-      let folded = fold_const_expr(expr, ctx)
+      let folded = fold_const_expr_with_consts(expr, ctx, folded)
       match (op_name, folded) {
         ("-", SIntLit(value)) => SIntLit(-value)
         ("-", SInt64Lit(value)) => SInt64Lit(-value)
         ("-", SUIntLit(value)) => SUIntLit(value)
         ("-", SUInt64Lit(value)) => SUInt64Lit(value)
+        ("-", SFloatLit(value)) => SFloatLit(-value)
+        ("-", SDoubleLit(value)) => SDoubleLit(-value)
         ("!", SBoolLit(value)) => SBoolLit(!value)
         _ =>
           raise error_at(
-            loc, "constant initializer may only negate an integer literal or negate a boolean with '!' in the subset",
+            loc, "constant initializer may only negate a numeric literal or negate a boolean with '!' in the subset",
           )
       }
     }
@@ -6035,8 +6152,8 @@ fn fold_const_expr(
       let op_name = extract_long_ident(op.name) catch {
         FrontendError(message) => raise error_at(op.loc, message)
       }
-      let left = fold_const_expr(lhs, ctx)
-      let right = fold_const_expr(rhs, ctx)
+      let left = fold_const_expr_with_consts(lhs, ctx, folded)
+      let right = fold_const_expr_with_consts(rhs, ctx, folded)
       match (op_name, left, right) {
         ("+", SIntLit(a), SIntLit(b)) => SIntLit(a + b)
         ("-", SIntLit(a), SIntLit(b)) => SIntLit(a - b)
@@ -6050,17 +6167,85 @@ fn fold_const_expr(
         ("+", SUInt64Lit(a), SUInt64Lit(b)) => SUInt64Lit(a + b)
         ("-", SUInt64Lit(a), SUInt64Lit(b)) => SUInt64Lit(a - b)
         ("*", SUInt64Lit(a), SUInt64Lit(b)) => SUInt64Lit(a * b)
+        ("+", SStringLit(a), SStringLit(b)) => SStringLit(a + b)
         _ =>
           raise error_at(
-            loc, "constant initializer supports only '+', '-' and '*' on integer literals in the subset",
+            loc, "constant initializer supports only '+', '-' and '*' on integer literals and '+' on string literals in the subset",
           )
       }
     }
-    Group(expr~, ..) => fold_const_expr(expr, ctx)
+    Group(expr~, ..) => fold_const_expr_with_consts(expr, ctx, folded)
+    Ident(id~, loc~) =>
+      match id.name {
+        Ident(name~) =>
+          match fold_const_ref(name, folded) {
+            Some(value) => value
+            None =>
+              raise FrontendError(
+                "unresolved constant reference in constant initializer at \{loc.start.lnum}:\{loc.start.column()}",
+              )
+          }
+        _ =>
+          raise FrontendError(
+            "unresolved constant reference in constant initializer at \{loc.start.lnum}:\{loc.start.column()}",
+          )
+      }
+    Constr(constr~, loc~) =>
+      match fold_const_ref(constr.name.name, folded) {
+        Some(value) => value
+        None =>
+          raise FrontendError(
+            "unresolved constant reference in constant initializer at \{loc.start.lnum}:\{loc.start.column()}",
+          )
+      }
     _ =>
       raise FrontendError(
-        "top-level constant initializer must be a literal, a negated literal, or an integer '+', '-' or '*' expression in the subset",
+        "top-level constant initializer must be a literal, a negated literal, an integer '+', '-' or '*' expression, a string '+' expression, or a reference to another constant in the subset",
       )
+  }
+}
+
+///|
+/// Resolve a bare constant reference in a constant initializer to
+/// the folded literal of a sibling constant already in `folded`, or
+/// `None` when the name is not folded yet (the declaration is folded
+/// later in dependency order, or the name is unknown). Qualified
+/// spellings (`@alias.NAME`) never reach this helper: `fold_const_
+/// expr_with_consts` only calls it for bare `Ident`/`Constr` names.
+fn fold_const_ref(name : String, folded : Map[String, SubExpr]) -> SubExpr? {
+  folded.get(name)
+}
+
+///|
+/// The first bare/uppercase name in `expr` that is not yet in
+/// `folded`, if any; used to name the dangling reference in the
+/// cycle diagnostic. Only called when no declaration could be
+/// folded, so every remaining declaration has at least one such
+/// reference (or a non-foldable shape, in which case `None`).
+fn first_unresolved_const_ref(
+  expr : @syntax.Expr,
+  folded : Map[String, SubExpr],
+) -> String? {
+  match expr {
+    Ident(id~, ..) =>
+      match id.name {
+        Ident(name~) => if folded.contains(name) { None } else { Some(name) }
+        _ => None
+      }
+    Constr(constr~, ..) =>
+      if folded.contains(constr.name.name) {
+        None
+      } else {
+        Some(constr.name.name)
+      }
+    Unary(expr~, ..) => first_unresolved_const_ref(expr, folded)
+    Infix(lhs~, rhs~, ..) =>
+      match first_unresolved_const_ref(lhs, folded) {
+        Some(name) => Some(name)
+        None => first_unresolved_const_ref(rhs, folded)
+      }
+    Group(expr~, ..) => first_unresolved_const_ref(expr, folded)
+    _ => None
   }
 }
 

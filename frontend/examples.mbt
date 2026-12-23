@@ -4681,6 +4681,17 @@ pub fn acceptance_source_with_imports() -> String {
     #|  @testpkg.MAX_VALUE + base_offset + MAX_VALUE + x
     #|}
     #|
+    #|const TOP_BASE : Int = 40
+    #|const TOP_TOTAL : Int = TOP_BASE + 2
+    #|let top_offset : Int = TOP_TOTAL * 2
+    #|fn top_const_sum(x : Int) -> Int {
+    #|  TOP_TOTAL + top_offset + x
+    #|}
+    #|test "top_const_sum folds" {
+    #|  assert_eq(top_const_sum(0), 126)
+    #|  assert_eq(top_const_sum(1), 127)
+    #|}
+    #|
   prefix + acceptance_source()
 }
 

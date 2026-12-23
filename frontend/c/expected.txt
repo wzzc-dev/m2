@@ -878,4 +878,6 @@ imported_origin_sum(5,6)=11
 imported_box_make(42)=42
 imported_const_sum(0)=242
 imported_const_sum(58)=300
+top_const_sum(0)=126
+top_const_sum(1)=127
 mb_live_count()=0

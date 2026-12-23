@@ -9,9 +9,8 @@ test "errors: parser diagnostics and invalid literals" {
 
 ///|
 test "errors: unsupported top-level declarations" {
-  expect_failure(
-    "test \"sample\" { 1 }", "top-level tests are not supported in the subset",
-  )
+  // Top-level `test` blocks are now accepted and ignored (they are
+  // `moon test` units, not compiled code; see top_const_test.mbt).
   // Top-level `const` / `let` constants are now supported when
   // annotated and foldable (see import_const_test.mbt); unannotated
   // or non-foldable initializers are still rejected.

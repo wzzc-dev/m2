@@ -621,6 +621,7 @@ extern int imported_shape_dot(void) __asm__("_imported_shape_dot");
 extern int imported_origin_sum(int, int) __asm__("_imported_origin_sum");
 extern int imported_box_make(int) __asm__("_imported_box_make");
 extern int imported_const_sum(int) __asm__("_imported_const_sum");
+extern int top_const_sum(int) __asm__("_top_const_sum");
 extern int bytes_lit_length(void) __asm__("_bytes_lit_length");
 extern int bytes_lit_index(void) __asm__("_bytes_lit_index");
 extern int bytes_make_length(void) __asm__("_bytes_make_length");
@@ -1334,6 +1335,7 @@ extern int imported_shape_dot(void);
 extern int imported_origin_sum(int, int);
 extern int imported_box_make(int);
 extern int imported_const_sum(int);
+extern int top_const_sum(int);
 extern int bytes_lit_length(void);
 extern int bytes_lit_index(void);
 extern int bytes_make_length(void);
@@ -2718,6 +2720,8 @@ int main(void) {
   printf("imported_box_make(42)=%d\n", imported_box_make(42));
   printf("imported_const_sum(0)=%d\n", imported_const_sum(0));
   printf("imported_const_sum(58)=%d\n", imported_const_sum(58));
+  printf("top_const_sum(0)=%d\n", top_const_sum(0));
+  printf("top_const_sum(1)=%d\n", top_const_sum(1));
   // Reclaim any cycle whose last external reference was dropped
   // after the final allocation-triggered collection.
   mb_flush_cycles();
