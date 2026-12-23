@@ -7,3 +7,6 @@ target/
 # Generated cross-assembly (verify_cross.sh regenerates these)
 frontend/asm/*.s
 demo/asm/*.s
+
+# generated package interface
+pkg.generated.mbti
