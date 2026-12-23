@@ -215,19 +215,18 @@ test "import: using of unimported package is rejected" {
 }
 
 ///|
-test "import: using type/trait names are rejected" {
+test "import: using of an unknown type name is rejected" {
+  // `using @testpkg { type Nope }` binds a bare name for a type
+  // the imported package does not export; the annotation resolves
+  // to an unknown mangled name at typecheck.
   let source =
     #|import { "wzzc-dev/testpkg" }
-    #|using @testpkg { type Point }
-    #|fn f() -> Int {
+    #|using @testpkg { type Nope }
+    #|fn f(x : Nope) -> Int {
     #|  1
     #|}
   let message = import_failure(source)
-  assert_true(
-    message.contains(
-      "using 'type'/'trait' names are not supported".to_string_view(),
-    ),
-  )
+  assert_true(message.contains("unknown type 'testpkg__Nope'".to_string_view()))
 }
 
 ///|

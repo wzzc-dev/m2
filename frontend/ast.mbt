@@ -709,6 +709,11 @@ priv struct SubStruct {
   /// instantiation (`Box[T]` -> `Box__Int`).
   type_params : Array[String]
   fields : Array[SubStructField]
+  /// Declared `pub` (cross-package visibility). Local declarations
+  /// ignore it; imported declarations must be `pub` to be merged
+  /// into the importing package's type table (see
+  /// `check_program_with_imports`).
+  is_pub : Bool
 }
 
 ///|
@@ -727,6 +732,11 @@ priv struct SubEnum {
   /// instantiation (`Wrapper[T]` -> `Wrapper__Int`).
   type_params : Array[String]
   variants : Array[SubVariant]
+  /// Declared `pub` (cross-package visibility). Local declarations
+  /// ignore it; imported declarations must be `pub` to be merged
+  /// into the importing package's type table (see
+  /// `check_program_with_imports`).
+  is_pub : Bool
 }
 
 ///|
@@ -745,6 +755,11 @@ priv struct SubTraitMethod {
 priv struct SubTrait {
   name : String
   methods : Array[SubTraitMethod]
+  /// Declared `pub` (cross-package visibility). Local declarations
+  /// ignore it; imported declarations must be `pub` to be merged
+  /// into the importing package's type table (see
+  /// `check_program_with_imports`).
+  is_pub : Bool
 }
 
 ///|
@@ -808,6 +823,18 @@ priv struct SubUsing {
 priv struct ExtractCtx {
   imports : Array[SubImport]
   usings : Array[SubUsing]
+  /// `using @pkg { type T }` / `{ trait Tr }` bindings: bare
+  /// type/trait spellings resolve through these to the mangled
+  /// imported declaration (`<alias>__<name>`).
+  type_usings : Array[SubUsing]
+  /// Package alias prefix (`Some(alias)`) when extracting an
+  /// imported package's own source for merging into the importing
+  /// package: every type declaration of the imported package is
+  /// renamed to `<alias>__<Name>` so it cannot collide with a local
+  /// declaration. `None` for the importing package itself (bare
+  /// names). Nested imports are rejected before extraction reaches
+  /// here, so a prefix is only ever set once.
+  name_prefix : String?
 }
 
 ///|
@@ -1694,15 +1721,89 @@ fn push_utf8(bytes : Array[Int32], value : Int32) -> Unit {
 /// monomorphization). `Arrow` types become `TyFn`. A named type with
 /// type arguments (e.g. `Box[Int]`) becomes `TyNamedArgs`, resolved
 /// at typecheck time against generic `struct`/`enum` declarations.
+
+///|
+/// Resolve a type spelling to its internal name. A bare `Name`
+/// keeps its spelling (a local type, or an imported package's own
+/// type when its source is extracted under `name_prefix`), unless a
+/// `using @alias { type Name }` binding rewrites it to the mangled
+/// imported name `alias__Name`; a qualified `@alias.Name` resolves
+/// through the import context the same way. Unimported aliases are
+/// rejected.
+fn resolve_type_name(
+  id : @syntax.LongIdent,
+  ctx : ExtractCtx,
+  loc : @basic.Location,
+) -> String raise FrontendError {
+  match id {
+    Ident(name~) => {
+      let mut found : String? = None
+      for using_ in ctx.type_usings {
+        if using_.local_name == name {
+          found = Some(imported_name(using_.pkg_alias, using_.target_name))
+        }
+      }
+      match found {
+        Some(mangled) => mangled
+        None => name
+      }
+    }
+    Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, loc)
+    _ =>
+      raise error_at(
+        loc, "qualified type names are not supported in the subset",
+      )
+  }
+}
+
+///|
+/// Prefix applied to the name of a type declaration extracted
+/// from an imported package (`alias__Name`); empty for the
+/// importing package itself. The rename makes imported types
+/// coexist with local declarations of the same spelling, and
+/// every reference inside the imported package is renamed by the
+/// same rule, so the merged program needs no per-package
+/// namespace tracking downstream.
+fn decl_type_prefix(ctx : ExtractCtx) -> String {
+  match ctx.name_prefix {
+    Some(alias_) => imported_name(alias_, "")
+    None => ""
+  }
+}
+
+///|
+/// Prefix a bare named type reference (`Point` in `Circle(Point)`)
+/// when extracting an imported package: the bare name is the
+/// package's own type. Qualified references (`@alias.Point`) and
+/// `using`-bound spellings are already mangled by
+/// `resolve_type_name` and must not be prefixed again. Built-in
+/// names are handled before this point in `extract_type`, and
+/// `Self` is left alone (it is substituted by the trait/impl
+/// machinery, which handles the prefixed self type).
+fn prefix_named_type(name : String, ctx : ExtractCtx) -> String {
+  if name == "Self" {
+    return name
+  }
+  match ctx.name_prefix {
+    Some(_) =>
+      if name.contains("__") {
+        name
+      } else {
+        decl_type_prefix(ctx) + name
+      }
+    None => name
+  }
+}
+
+///|
 fn extract_type(
   ty : @syntax.Type,
   type_params : Array[String],
+  ctx : ExtractCtx,
 ) -> Ty raise FrontendError {
   match ty {
     Name(constr_id~, tys~, loc~) => {
-      let name = extract_long_ident(constr_id.id) catch {
-        FrontendError(message) => raise error_at(constr_id.loc, message)
-      }
+      let name = resolve_type_name(constr_id.id, ctx, constr_id.loc)
       if type_params.contains(name) {
         if tys.length() != 0 {
           raise error_at(
@@ -1753,7 +1854,7 @@ fn extract_type(
               "Array requires exactly one type argument in the subset, got \{elems.length()}",
             )
           }
-          let elem = extract_type(elems[0], type_params)
+          let elem = extract_type(elems[0], type_params, ctx)
           match elem {
             // Function values are headed kind-3 RC objects, so they
             // store as reference-array elements like String/Array.
@@ -1795,7 +1896,7 @@ fn extract_type(
               "FixedArray requires exactly one type argument in the subset, got \{elems.length()}",
             )
           }
-          let elem = extract_type(elems[0], type_params)
+          let elem = extract_type(elems[0], type_params, ctx)
           match elem {
             TyInt
             | TyInt64
@@ -1835,7 +1936,7 @@ fn extract_type(
               "ArrayView requires exactly one type argument in the subset, got \{elems.length()}",
             )
           }
-          let elem = extract_type(elems[0], type_params)
+          let elem = extract_type(elems[0], type_params, ctx)
           match elem {
             TyInt
             | TyInt64
@@ -1874,7 +1975,7 @@ fn extract_type(
               "MutArrayView requires exactly one type argument in the subset, got \{elems.length()}",
             )
           }
-          let elem = extract_type(elems[0], type_params)
+          let elem = extract_type(elems[0], type_params, ctx)
           match elem {
             TyInt
             | TyInt64
@@ -1916,8 +2017,8 @@ fn extract_type(
             )
           }
           TyMap(
-            extract_type(elems[0], type_params),
-            extract_type(elems[1], type_params),
+            extract_type(elems[0], type_params, ctx),
+            extract_type(elems[1], type_params, ctx),
           )
         }
         "HashSet" => {
@@ -1930,7 +2031,7 @@ fn extract_type(
               "HashSet requires exactly one type argument in the subset, got \{elems.length()}",
             )
           }
-          TySet(extract_type(elems[0], type_params))
+          TySet(extract_type(elems[0], type_params, ctx))
         }
         "Iter" =>
           // `Iter[T]` never appears in a signature (iterators are
@@ -1959,15 +2060,17 @@ fn extract_type(
         _ =>
           // Named struct/enum types are resolved against the program's
           // declarations at typecheck time; extraction only records
-          // the name (or, with type arguments, `TyNamedArgs`).
+          // the name (or, with type arguments, `TyNamedArgs`). When
+          // extracting an imported package, a bare name is the
+          // package's own type and takes the package prefix.
           if tys.length() == 0 {
-            TyNamed(name)
+            TyNamed(prefix_named_type(name, ctx))
           } else {
             let args : Array[Ty] = []
             for arg in tys.to_array() {
-              args.push(extract_type(arg, type_params))
+              args.push(extract_type(arg, type_params, ctx))
             }
-            TyNamedArgs(name, args)
+            TyNamedArgs(prefix_named_type(name, ctx), args)
           }
       }
     }
@@ -1993,14 +2096,14 @@ fn extract_type(
       }
       let param_tys : Array[Ty] = []
       for arg in args.to_array() {
-        param_tys.push(extract_type(arg, type_params))
+        param_tys.push(extract_type(arg, type_params, ctx))
       }
-      TyFn(param_tys, extract_type(res, type_params))
+      TyFn(param_tys, extract_type(res, type_params, ctx))
     }
     Tuple(tys~, loc~) => {
       let elems : Array[Ty] = []
       for ty in tys.to_array() {
-        elems.push(extract_type(ty, type_params))
+        elems.push(extract_type(ty, type_params, ctx))
       }
       if elems.length() < 2 {
         raise error_at(
@@ -2134,13 +2237,14 @@ fn extract_params(
   parameters : @list.List[@syntax.Parameter],
   type_params : Array[String],
   what : String,
+  ctx : ExtractCtx,
 ) -> Array[(String, Ty)] raise FrontendError {
   let params : Array[(String, Ty)] = []
   for param in parameters.to_array() {
     match param {
       @syntax.Positional(binder~, ty~) => {
         let param_ty = match ty {
-          Some(ty) => extract_type(ty, type_params)
+          Some(ty) => extract_type(ty, type_params, ctx)
           None =>
             raise error_at(
               binder.loc,
@@ -2256,7 +2360,10 @@ fn extract_pattern_constant(
 }
 
 ///|
-fn extract_pattern(pattern : @syntax.Pattern) -> SubPattern raise FrontendError {
+fn extract_pattern(
+  pattern : @syntax.Pattern,
+  ctx : ExtractCtx,
+) -> SubPattern raise FrontendError {
   match pattern {
     Constant(c~, loc~) => extract_pattern_constant(c, loc)
     Any(loc~) => {
@@ -2272,7 +2379,7 @@ fn extract_pattern(pattern : @syntax.Pattern) -> SubPattern raise FrontendError 
           let extracted : Array[SubPattern] = []
           for item in items.to_array() {
             match item {
-              Pattern(pat) => extracted.push(extract_pattern(pat))
+              Pattern(pat) => extracted.push(extract_pattern(pat, ctx))
               StringSpread(..) | BytesSpread(..) | ConstSpread(..) =>
                 raise error_at(
                   loc, "spread elements in array patterns are not supported in the subset",
@@ -2285,7 +2392,7 @@ fn extract_pattern(pattern : @syntax.Pattern) -> SubPattern raise FrontendError 
           let head : Array[SubPattern] = []
           for item in prefix.to_array() {
             match item {
-              Pattern(pat) => head.push(extract_pattern(pat))
+              Pattern(pat) => head.push(extract_pattern(pat, ctx))
               StringSpread(..) | BytesSpread(..) | ConstSpread(..) =>
                 raise error_at(
                   loc, "spread elements in array patterns are not supported in the subset",
@@ -2295,7 +2402,7 @@ fn extract_pattern(pattern : @syntax.Pattern) -> SubPattern raise FrontendError 
           let tail : Array[SubPattern] = []
           for item in suffix.to_array() {
             match item {
-              Pattern(pat) => tail.push(extract_pattern(pat))
+              Pattern(pat) => tail.push(extract_pattern(pat, ctx))
               StringSpread(..) | BytesSpread(..) | ConstSpread(..) =>
                 raise error_at(
                   loc, "spread elements in array patterns are not supported in the subset",
@@ -2318,18 +2425,36 @@ fn extract_pattern(pattern : @syntax.Pattern) -> SubPattern raise FrontendError 
           loc, "open constructor patterns (Variant(..)) are not supported in the subset",
         )
       }
-      let name = match constr.extra_info {
-        TypeName(_)
-        | NoExtraInfo
-        | TypeNameWithConstrPackage(..)
-        | Package(_) => constr.name.name
-        _ => constr.name.name
+      // A qualified constructor pattern names its enum through
+      // `extra_info`: `TypeName(@alias.Enum)` (local variant
+      // spelling) or `TypeNameWithConstrPackage(type_name, pkg)`
+      // (`@alias.Enum::Variant` / `@alias.Enum::@pkg.Variant`).
+      // Variant names are globally unique in the subset, so the
+      // variant name alone identifies the enum; only the type-name
+      // package form is accepted and checked against the import
+      // context, the constructor-package form is rejected (the
+      // qualified type already names the package).
+      match constr.extra_info {
+        TypeName(type_name) => {
+          let _ = resolve_type_name(type_name.name, ctx, type_name.loc)
+        }
+        TypeNameWithConstrPackage(type_name~, pkg~) => {
+          let _ = resolve_type_name(type_name.name, ctx, type_name.loc)
+          let _ = pkg
+        }
+        NoExtraInfo => ()
+        Package(_) =>
+          raise error_at(
+            loc, "qualified constructor patterns '@pkg.Variant' are not supported in the subset; write the qualified type, e.g. '@alias.Enum::Variant'",
+          )
+        _ => ()
       }
+      let name = constr.name.name
       let arg_pats : Array[SubPattern] = []
       match args {
         Some(arg_list) =>
           for arg in arg_list.to_array() {
-            arg_pats.push(extract_pattern(arg.pat))
+            arg_pats.push(extract_pattern(arg.pat, ctx))
           }
         None => ()
       }
@@ -2345,14 +2470,14 @@ fn extract_pattern(pattern : @syntax.Pattern) -> SubPattern raise FrontendError 
       )
     Or(pat1~, pat2~, loc~) => {
       let _ = loc
-      let branches = [extract_pattern(pat1)]
-      collect_or_branches(pat2, branches)
+      let branches = [extract_pattern(pat1, ctx)]
+      collect_or_branches(pat2, ctx, branches)
       SPOr(branches)
     }
     Tuple(pats~, loc~) => {
       let extracted : Array[SubPattern] = []
       for pat in pats.to_array() {
-        extracted.push(extract_pattern(pat))
+        extracted.push(extract_pattern(pat, ctx))
       }
       if extracted.length() < 2 {
         raise error_at(
@@ -2373,15 +2498,19 @@ fn extract_pattern(pattern : @syntax.Pattern) -> SubPattern raise FrontendError 
       // InclusiveReverse / ExclusiveReverse; core's range patterns
       // are undirected intervals, so both forms denote the same set.
       let (lo_pat, hi_pat, inclusive_hi) = match kind {
-        Inclusive => (extract_pattern(lhs), extract_pattern(rhs), true)
+        Inclusive =>
+          (extract_pattern(lhs, ctx), extract_pattern(rhs, ctx), true)
         InclusiveMissingEqual =>
           // Legacy spelling only reachable through the untyped-CST
           // lowering (the handrolled parser never emits it); fmt
           // prints it as `..<=`, i.e. inclusive on both ends.
-          (extract_pattern(lhs), extract_pattern(rhs), true)
-        Exclusive => (extract_pattern(lhs), extract_pattern(rhs), false)
-        InclusiveReverse => (extract_pattern(rhs), extract_pattern(lhs), true)
-        ExclusiveReverse => (extract_pattern(rhs), extract_pattern(lhs), false)
+          (extract_pattern(lhs, ctx), extract_pattern(rhs, ctx), true)
+        Exclusive =>
+          (extract_pattern(lhs, ctx), extract_pattern(rhs, ctx), false)
+        InclusiveReverse =>
+          (extract_pattern(rhs, ctx), extract_pattern(lhs, ctx), true)
+        ExclusiveReverse =>
+          (extract_pattern(rhs, ctx), extract_pattern(lhs, ctx), false)
       }
       SPRanged(lo_pat, hi_pat, inclusive_hi)
     }
@@ -2402,14 +2531,15 @@ fn extract_pattern(pattern : @syntax.Pattern) -> SubPattern raise FrontendError 
 /// terminates the chain with itself.
 fn collect_or_branches(
   pattern : @syntax.Pattern,
+  ctx : ExtractCtx,
   branches : Array[SubPattern],
 ) -> Unit raise FrontendError {
   match pattern {
     Or(pat1~, pat2~, ..) => {
-      branches.push(extract_pattern(pat1))
-      collect_or_branches(pat2, branches)
+      branches.push(extract_pattern(pat1, ctx))
+      collect_or_branches(pat2, ctx, branches)
     }
-    _ => branches.push(extract_pattern(pattern))
+    _ => branches.push(extract_pattern(pattern, ctx))
   }
 }
 
@@ -2423,7 +2553,7 @@ fn extract_case(
     None => None
   }
   {
-    pattern: extract_pattern(case_.pattern),
+    pattern: extract_pattern(case_.pattern, ctx),
     guard_,
     body: extract_expr(case_.body, ctx),
   }
@@ -2623,7 +2753,25 @@ fn extract_expr(
         }
         _ =>
           match func {
-            Constr(constr~, ..) =>
+            Constr(constr~, ..) => {
+              // `TypeName::Variant(args)` / `@alias.Enum::Variant(args)`
+              // carry the enum type in `extra_info`; the variant
+              // name is globally unique, so validate the qualified
+              // type against the import context and keep the bare
+              // variant name (as before).
+              let _ = match constr.extra_info {
+                TypeName(type_name) =>
+                  resolve_type_name(type_name.name, ctx, type_name.loc)
+                TypeNameWithConstrPackage(type_name~, pkg~) => {
+                  let _ = pkg
+                  resolve_type_name(type_name.name, ctx, type_name.loc)
+                }
+                Package(_) =>
+                  raise error_at(
+                    loc, "qualified constructor '@pkg.Variant' is not supported in the subset; write the qualified type, e.g. '@alias.Enum::Variant'",
+                  )
+                _ => ""
+              }
               if constr.name.name == "HashMap" || constr.name.name == "HashSet" {
                 // `HashMap([...])` / `HashSet([...])` constructors
                 // (the parser treats capitalized calls as
@@ -2645,6 +2793,7 @@ fn extract_expr(
                 // enum construction.
                 SEnumConstr(constr.name.name, arguments)
               }
+            }
             Method(type_name~, method_name~, ..) => {
               // `Bytes::make` / `Bytes::from_array` -- core
               // constructors on the `Bytes` type (not effect
@@ -2839,7 +2988,7 @@ fn extract_expr(
         Any(..) => SLetDiscard(extract_expr(expr, ctx), extract_expr(body, ctx))
         _ =>
           SLetPattern(
-            extract_pattern(pattern),
+            extract_pattern(pattern, ctx),
             extract_expr(expr, ctx),
             extract_expr(body, ctx),
           )
@@ -2891,7 +3040,7 @@ fn extract_expr(
         Some(ann) =>
           SLetMut(
             binder.name,
-            Some(extract_type(ann, [])),
+            Some(extract_type(ann, [], ctx)),
             extract_expr(expr, ctx),
             extract_expr(body, ctx),
           )
@@ -4356,8 +4505,22 @@ fn extract_expr(
     Constraint(loc~, ..) =>
       raise error_at(loc, "type constraints are not supported in the subset")
     Constr(constr~, loc~) => {
-      // Zero-argument enum variant: `Variant` or `TypeName::Variant`.
-      let _ = loc
+      // Zero-argument enum variant: `Variant` or `TypeName::Variant`
+      // (qualified forms validated against the import context, as in
+      // the `Apply` arm above).
+      let _ = match constr.extra_info {
+        TypeName(type_name) =>
+          resolve_type_name(type_name.name, ctx, type_name.loc)
+        TypeNameWithConstrPackage(type_name~, pkg~) => {
+          let _ = pkg
+          resolve_type_name(type_name.name, ctx, type_name.loc)
+        }
+        Package(_) =>
+          raise error_at(
+            loc, "qualified constructor '@pkg.Variant' is not supported in the subset; write the qualified type, e.g. '@alias.Enum::Variant'",
+          )
+        _ => ""
+      }
       SEnumConstr(constr.name.name, [])
     }
     Method(type_name~, method_name~, loc~) => {
@@ -4372,15 +4535,7 @@ fn extract_expr(
     }
     Record(type_name~, fields~, loc~, ..) => {
       let type_name = match type_name {
-        Some(tn) =>
-          match tn.name {
-            Ident(name~) => name
-            Dot(pkg~, id~) =>
-              raise error_at(
-                loc,
-                "qualified struct type '\{pkg}::\{id}' is not supported in the subset",
-              )
-          }
+        Some(tn) => resolve_type_name(tn.name, ctx, tn.loc)
         None =>
           raise error_at(
             loc, "anonymous record literals are not supported in the subset; use 'Type::{ ... }'",
@@ -4724,10 +4879,10 @@ fn extract_closure(
     }
     untyped
   } else {
-    extract_params(func.parameters, [], "function literal")
+    extract_params(func.parameters, [], "function literal", ctx)
   }
   let ret = match func.return_type {
-    Some(ty) => Some(extract_type(ty, []))
+    Some(ty) => Some(extract_type(ty, [], ctx))
     None => None
   }
   SClosure(params, ret, extract_expr(func.body, ctx))
@@ -4747,6 +4902,7 @@ fn extract_error_type(
   error_type : @syntax.ErrorType,
   type_params : Array[String],
   loc : @basic.Location,
+  ctx : ExtractCtx,
 ) -> Ty? raise FrontendError {
   match error_type {
     NoErrorType => None
@@ -4759,7 +4915,7 @@ fn extract_error_type(
       Some(TyNamed("Failure"))
     }
     ErrorType(ty~) =>
-      match extract_type(ty, type_params) {
+      match extract_type(ty, type_params, ctx) {
         TyNamed(name) if name == "Failure" => Some(TyNamed("Failure"))
         other =>
           raise error_at(
@@ -4814,6 +4970,7 @@ fn extract_fun(
     fun_decl.error_type,
     type_params,
     fun_decl.loc,
+    ctx,
   )
   let params = match fun_decl.decl_params {
     Some(parameter_list) =>
@@ -4821,11 +4978,12 @@ fn extract_fun(
         parameter_list,
         type_params,
         "function '\{fun_decl.name.name}'",
+        ctx,
       )
     None => []
   }
   let ret = match fun_decl.return_type {
-    Some(ty) => extract_type(ty, type_params)
+    Some(ty) => extract_type(ty, type_params, ctx)
     None => TyUnit
   }
   let body = match decl_body {
@@ -4866,6 +5024,7 @@ fn extract_fun(
 /// typecheck time.
 fn extract_struct_decl(
   decl : @syntax.TypeDecl,
+  ctx : ExtractCtx,
 ) -> SubStruct raise FrontendError {
   let type_params : Array[String] = []
   for binder in decl.params.to_array() {
@@ -4909,10 +5068,27 @@ fn extract_struct_decl(
       }
       let extracted : Array[SubStructField] = []
       for field in fields.to_array() {
-        let ty = extract_type(field.ty, type_params)
+        // `priv` fields of an imported struct are not visible to
+        // the importing package: keep them out of the merged
+        // declaration (mirroring how non-`pub` functions are
+        // skipped), so field access resolves only through `pub`
+        // fields. Local declarations keep every field (the
+        // historical behaviour).
+        if ctx.name_prefix is Some(_) && field.vis is Priv(_) {
+          continue
+        }
+        let ty = extract_type(field.ty, type_params, ctx)
         extracted.push({ name: field.name.label, ty, mut_: field.mut_, })
       }
-      { name: decl.tycon, type_params, fields: extracted, }
+      {
+        name: decl_type_prefix(ctx) + decl.tycon,
+        type_params,
+        fields: extracted,
+        is_pub: match decl.type_vis {
+          Pub(..) => true
+          _ => false
+        },
+      }
     }
     _ =>
       raise error_at(
@@ -4929,7 +5105,10 @@ fn extract_struct_decl(
 /// parser's `TypeDecl.params` are name-only binders); variant
 /// argument types may mention the declared type parameters as
 /// `TyVar`s and are monomorphized at typecheck time.
-fn extract_enum_decl(decl : @syntax.TypeDecl) -> SubEnum raise FrontendError {
+fn extract_enum_decl(
+  decl : @syntax.TypeDecl,
+  ctx : ExtractCtx,
+) -> SubEnum raise FrontendError {
   let type_params : Array[String] = []
   for binder in decl.params.to_array() {
     let binder_name = match binder.name {
@@ -4984,12 +5163,20 @@ fn extract_enum_decl(decl : @syntax.TypeDecl) -> SubEnum raise FrontendError {
                   )
                 None => ()
               }
-              args.push(extract_type(arg.ty, type_params))
+              args.push(extract_type(arg.ty, type_params, ctx))
             }
         }
         variants.push({ name: constr.name.name, args, })
       }
-      { name: decl.tycon, type_params, variants, }
+      {
+        name: decl_type_prefix(ctx) + decl.tycon,
+        type_params,
+        variants,
+        is_pub: match decl.type_vis {
+          Pub(..) => true
+          _ => false
+        },
+      }
     }
     _ =>
       raise error_at(
@@ -5003,7 +5190,10 @@ fn extract_enum_decl(decl : @syntax.TypeDecl) -> SubEnum raise FrontendError {
 /// Extract a `trait T { method(self : Self, ...) -> R; ... }`
 /// declaration. Methods must take `self : Self` as the first parameter
 /// and must not be generic or async.
-fn extract_trait_decl(decl : @syntax.TraitDecl) -> SubTrait raise FrontendError {
+fn extract_trait_decl(
+  decl : @syntax.TraitDecl,
+  ctx : ExtractCtx,
+) -> SubTrait raise FrontendError {
   if decl.is_declare {
     raise error_at(
       decl.loc,
@@ -5054,6 +5244,7 @@ fn extract_trait_decl(decl : @syntax.TraitDecl) -> SubTrait raise FrontendError 
       method.params,
       method_type_params,
       "trait method '\{method.name.name}'",
+      ctx,
     )
     if params.length() == 0 {
       raise error_at(
@@ -5077,7 +5268,7 @@ fn extract_trait_decl(decl : @syntax.TraitDecl) -> SubTrait raise FrontendError 
       i = i + 1
     }
     let ret = match method.return_type {
-      Some(ty) => extract_type(ty, method_type_params)
+      Some(ty) => extract_type(ty, method_type_params, ctx)
       None => TyUnit
     }
     methods.push({
@@ -5088,7 +5279,14 @@ fn extract_trait_decl(decl : @syntax.TraitDecl) -> SubTrait raise FrontendError 
       ret,
     })
   }
-  { name: decl.name.name, methods, }
+  {
+    name: decl_type_prefix(ctx) + decl.name.name,
+    methods,
+    is_pub: match decl.vis {
+      Pub(..) => true
+      _ => false
+    },
+  }
 }
 
 ///|
@@ -5115,22 +5313,70 @@ fn extract_impl(
   let (method_type_params, method_constraints) = extract_quantifiers(
     method_quantifiers, loc,
   )
+  // Bare trait names are the importing package's own traits; when
+  // extracting an imported package, its trait names take the
+  // package prefix like type declarations do. A qualified trait
+  // names an imported trait through the import context.
   let trait_name = match trait_.name {
-    Ident(name~) => name
-    Dot(pkg~, id~) =>
+    Ident(name~) => decl_type_prefix(ctx) + name
+    Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, trait_.loc)
+    _ =>
       raise error_at(
         trait_.loc,
-        "qualified trait '\{pkg}::\{id}' is not supported in the subset",
+        "qualified trait name is not supported in the subset",
       )
   }
+  // The impl type must be a bare named type (`T` or `@alias.T`);
+  // in an imported package a bare name is the package's own type
+  // and takes the package prefix.
   let self_ty = match self_ty {
     Some(ty) =>
-      match extract_type(ty, []) {
-        TyNamed(name) => TyNamed(name)
-        other =>
+      match ty {
+        @syntax.Name(constr_id~, tys~, ..) =>
+          if tys.length() != 0 {
+            raise error_at(
+              loc, "impl type must be a named struct/enum type in the subset, got a generic type spelling",
+            )
+          } else {
+            match constr_id.id {
+              Ident(name~) =>
+                match name {
+                  // Primitive / built-in type names are not
+                  // struct/enum declarations; keep the old
+                  // diagnostic for `impl ... for Int` etc.
+                  "Int"
+                  | "Int32"
+                  | "Bool"
+                  | "Unit"
+                  | "Int64"
+                  | "UInt"
+                  | "UInt32"
+                  | "UInt64"
+                  | "Int16"
+                  | "UInt16"
+                  | "Byte"
+                  | "Char"
+                  | "Float"
+                  | "Double"
+                  | "String"
+                  | "Bytes" =>
+                    raise error_at(
+                      loc,
+                      "impl type must be a named struct/enum type in the subset, got '\{name}'",
+                    )
+                  _ => TyNamed(decl_type_prefix(ctx) + name)
+                }
+              Dot(pkg~, id~) =>
+                TyNamed(resolve_qualified_name(ctx, pkg, id, constr_id.loc))
+              _ =>
+                raise error_at(
+                  loc, "impl type must be a named struct/enum type in the subset",
+                )
+            }
+          }
+        _ =>
           raise error_at(
-            loc,
-            "impl type must be a named struct/enum type in the subset, got \{ty_name(other)}",
+            loc, "impl type must be a named struct/enum type in the subset",
           )
       }
     None =>
@@ -5159,15 +5405,32 @@ fn extract_impl(
       match ty {
         None => ()
         Some(ty) =>
-          match extract_type(ty, []) {
-            TyNamed(name) =>
-              match self_ty {
-                TyNamed(self_name) if self_name == name => ()
-                _ =>
-                  raise error_at(
-                    binder.loc,
-                    "impl method '\{method_name.name}' self annotation must name the impl type, got '\{name}'",
-                  )
+          match ty {
+            @syntax.Name(constr_id~, tys~, ..) =>
+              if tys.length() != 0 {
+                raise error_at(
+                  binder.loc,
+                  "impl method '\{method_name.name}' self annotation must name the impl type",
+                )
+              } else {
+                let name = match constr_id.id {
+                  Ident(name~) => decl_type_prefix(ctx) + name
+                  Dot(pkg~, id~) =>
+                    resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+                  _ =>
+                    raise error_at(
+                      binder.loc,
+                      "impl method '\{method_name.name}' self annotation must name the impl type",
+                    )
+                }
+                match self_ty {
+                  TyNamed(self_name) if self_name == name => ()
+                  _ =>
+                    raise error_at(
+                      binder.loc,
+                      "impl method '\{method_name.name}' self annotation must name the impl type, got '\{name}'",
+                    )
+                }
               }
             _ =>
               raise error_at(
@@ -5194,9 +5457,10 @@ fn extract_impl(
     rest_params,
     method_type_params,
     "impl method '\{method_name.name}'",
+    ctx,
   )
   let ret = match ret_ty {
-    Some(ty) => extract_type(ty, method_type_params)
+    Some(ty) => extract_type(ty, method_type_params, ctx)
     None => TyUnit
   }
   // A `Self` return type substitutes the impl type. When the impl
@@ -5235,9 +5499,30 @@ fn extract_impl(
 fn extract_program(
   source : String,
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
+  extract_program_with_prefix(source, None)
+}
+
+///|
+/// `extract_program` for an imported package's own source:
+/// `prefix` is the import alias (`Some(alias)`) under which the
+/// package is merged into the importing package. Type
+/// declarations are renamed to `alias__Name` (and references to
+/// them rewritten by `resolve_type_name` / `decl_type_prefix`),
+/// so the merged program sees one flat namespace. The importing
+/// package itself uses `None` (bare names).
+fn extract_program_with_prefix(
+  source : String,
+  prefix : String?,
+) -> (SubProgram, ExtractCtx) raise FrontendError {
   let (effects, rewritten) = parse_effect_declarations(source)
   let impls = parse_impls(rewritten)
-  let ctx = collect_import_ctx(impls)
+  let collected = collect_import_ctx(impls)
+  let ctx : ExtractCtx = {
+    imports: collected.imports,
+    usings: collected.usings,
+    type_usings: collected.type_usings,
+    name_prefix: prefix,
+  }
   let funcs : Array[SubFunc] = []
   let structs : Array[SubStruct] = []
   let enums : Array[SubEnum] = []
@@ -5267,15 +5552,15 @@ fn extract_program(
         )
       TopTypeDef(decl) =>
         match decl.components {
-          Record(..) => structs.push(extract_struct_decl(decl))
-          Variant(_) => enums.push(extract_enum_decl(decl))
+          Record(..) => structs.push(extract_struct_decl(decl, ctx))
+          Variant(_) => enums.push(extract_enum_decl(decl, ctx))
           _ =>
             raise error_at(
               decl.loc,
               "only 'struct' and 'enum' type declarations are supported in the subset, got '\{decl.tycon}'",
             )
         }
-      TopTrait(decl) => traits.push(extract_trait_decl(decl))
+      TopTrait(decl) => traits.push(extract_trait_decl(decl, ctx))
       TopImpl(
         self_ty~,
         trait_~,
@@ -5331,6 +5616,7 @@ fn collect_import_ctx(
 ) -> ExtractCtx raise FrontendError {
   let imports : Array[SubImport] = []
   let usings : Array[SubUsing] = []
+  let type_usings : Array[SubUsing] = []
   for impl_ in impls {
     match impl_ {
       TopImport(kind~, packages~, loc~) => {
@@ -5403,33 +5689,51 @@ fn collect_import_ctx(
           )
         }
         for (target, using_kind) in names.to_array() {
-          match using_kind {
-            Value => ()
-            Type | Trait =>
-              raise error_at(
-                loc, "using 'type'/'trait' names are not supported in the subset (only function values)",
-              )
-          }
           let local_name = target.binder.name
           let target_name = match target.target {
             Some(t) => t.name
             None => local_name
           }
-          for existing in usings {
-            if existing.local_name == local_name {
-              raise error_at(
-                loc,
-                "duplicate using name '\{local_name}' in the subset",
-              )
+          match using_kind {
+            Value => {
+              for existing in usings {
+                if existing.local_name == local_name {
+                  raise error_at(
+                    loc,
+                    "duplicate using name '\{local_name}' in the subset",
+                  )
+                }
+              }
+              usings.push({ pkg_alias: pkg.name, local_name, target_name, })
+            }
+            // `using @alias { type T }` / `{ trait Tr }` bring a
+            // `pub` type/trait into scope under its bare name. The
+            // rewrite happens at the type/construct sites, not at
+            // extraction of function calls: bare `T` spellings in
+            // annotations are left as-is and resolved against the
+            // merged tables, so a `using`-bound type name is a
+            // local alias for the mangled declaration. Type usings
+            // are recorded separately (see `SubUsing`); they are
+            // not bare-call bindings.
+            Type | Trait => {
+              for existing in type_usings {
+                if existing.pkg_alias == pkg.name &&
+                  existing.target_name == target_name {
+                  raise error_at(
+                    loc,
+                    "duplicate using of '\{target_name}' from package '\{pkg.name}' in the subset",
+                  )
+                }
+              }
+              type_usings.push({ pkg_alias: pkg.name, local_name, target_name, })
             }
           }
-          usings.push({ pkg_alias: pkg.name, local_name, target_name, })
         }
       }
       _ => ()
     }
   }
-  { imports, usings, }
+  { imports, usings, type_usings, name_prefix: None, }
 }
 
 ///|

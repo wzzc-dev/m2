@@ -4648,6 +4648,34 @@ pub fn acceptance_source_with_imports() -> String {
     #|fn imported_id(x : Int) -> Int {
     #|  @testpkg.id(x) + 1
     #|}
+    #|fn imported_point_sum(x : Int, y : Int) -> Int {
+    #|  let p = @testpkg.Coord::{ x: x, y: y }
+    #|  p.x * 10 + p.y
+    #|}
+    #|fn imported_point_size(x : Int, y : Int) -> Int {
+    #|  @testpkg.Coord::{ x: x, y: y }.size()
+    #|}
+    #|fn imported_shape_area(s : @testpkg.Figure) -> Int {
+    #|  match s {
+    #|    @testpkg.Figure::Disk(p) => p.x * 10 + p.y
+    #|    @testpkg.Figure::Blank => -1
+    #|  }
+    #|}
+    #|fn imported_shape_circle(x : Int, y : Int) -> Int {
+    #|  imported_shape_area(@testpkg.Figure::Disk(@testpkg.Coord::{ x: x, y: y }))
+    #|}
+    #|fn imported_shape_dot() -> Int {
+    #|  imported_shape_area(@testpkg.Figure::Blank)
+    #|}
+    #|fn imported_origin_sum(x : Int, y : Int) -> Int {
+    #|  @testpkg.origin_sum(@testpkg.Coord::{ x: x, y: y })
+    #|}
+    #|fn imported_box_get(b : @testpkg.Crate[Int]) -> Int {
+    #|  b.v
+    #|}
+    #|fn imported_box_make(v : Int) -> Int {
+    #|  imported_box_get(@testpkg.Crate::{ v: v })
+    #|}
     #|
   prefix + acceptance_source()
 }
@@ -4672,6 +4700,37 @@ pub fn testpkg_source() -> String {
     #|
     #|pub fn [T] id(x : T) -> T {
     #|  x
+    #|}
+    #|
+    #|pub struct Coord {
+    #|  pub x : Int
+    #|  pub mut y : Int
+    #|  priv cache : Int
+    #|}
+    #|
+    #|pub enum Figure {
+    #|  Disk(Coord)
+    #|  Blank
+    #|}
+    #|
+    #|pub trait Sizable {
+    #|  size(self : Self) -> Int
+    #|}
+    #|
+    #|impl Sizable for Coord with size(self) {
+    #|  self.x + self.y
+    #|}
+    #|
+    #|pub fn origin_sum(p : Coord) -> Int {
+    #|  p.x + p.y
+    #|}
+    #|
+    #|pub struct Crate[T] {
+    #|  pub mut v : T
+    #|}
+    #|
+    #|struct SecretStruct {
+    #|  x : Int
     #|}
   source
 }

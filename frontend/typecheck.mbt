@@ -1464,7 +1464,12 @@ fn instantiate_struct_decl(decl : SubStruct, values : Array[Ty]) -> SubStruct {
       mut_: field.mut_,
     })
   }
-  { name: instance_key(decl.name, values), type_params: [], fields, }
+  {
+    name: instance_key(decl.name, values),
+    type_params: [],
+    fields,
+    is_pub: decl.is_pub,
+  }
 }
 
 ///|
@@ -1480,7 +1485,12 @@ fn instantiate_enum_decl(decl : SubEnum, values : Array[Ty]) -> SubEnum {
     }
     variants.push({ name: variant.name, args, })
   }
-  { name: instance_key(decl.name, values), type_params: [], variants, }
+  {
+    name: instance_key(decl.name, values),
+    type_params: [],
+    variants,
+    is_pub: decl.is_pub,
+  }
 }
 
 ///|
@@ -11346,6 +11356,7 @@ fn builtin_option_decl() -> SubEnum {
       { name: "Some", args: [TyVar("T")], },
       { name: "None", args: [], },
     ],
+    is_pub: false,
   }
 }
 
@@ -11365,19 +11376,29 @@ fn builtin_failure_decl() -> SubEnum {
     name: "Failure",
     type_params: [],
     variants: [{ name: "Failure", args: [TyString], }],
+    is_pub: false,
   }
 }
 
 ///|
 /// Typecheck `program` together with the imported packages given by
 /// `import_sources` (module path -> source text). Each imported
-/// package's functions are merged into the same table under mangled
+/// package's `pub fn`s are merged into the same table under mangled
 /// names (`<alias>__<name>`), so the importing package's qualified
 /// `@alias.name(...)` and `using`-bound calls resolve against them
-/// and monomorphized instances keep the alias prefix. Imported
-/// packages must not themselves import; imported functions must be
-/// declared `pub` (checked here, after name mangling, so a
-/// non-`pub` callee is rejected with the importing package's name).
+/// and monomorphized instances keep the alias prefix. `pub struct`
+/// / `pub enum` declarations are merged the same way: extracted
+/// under the import alias, so their names (and every reference to
+/// them inside the imported package) become `alias__Name`, and
+/// layout ids / drop helpers fall out of the merged declaration
+/// order. `pub trait`s and every `impl` for a merged type are
+/// merged too (the `impl`'s self type and trait name are already
+/// prefixed at extraction), so imported types can carry their own
+/// methods and the importing package can `impl` a local trait for
+/// an imported type. Non-`pub` declarations are skipped, exactly
+/// like non-`pub` functions: references to them resolve to unknown
+/// mangled names and are rejected at the use site. Imported
+/// packages must not themselves import; effects are still rejected.
 fn check_program_with_imports(
   program : SubProgram,
   import_sources : Map[String, String],
@@ -11387,6 +11408,10 @@ fn check_program_with_imports(
     return check_program(program)
   }
   let merged : Array[SubFunc] = []
+  let merged_structs : Array[SubStruct] = []
+  let merged_enums : Array[SubEnum] = []
+  let merged_traits : Array[SubTrait] = []
+  let merged_impls : Array[SubImpl] = []
   for imp in ctx.imports {
     let src = match import_sources.get(imp.path) {
       Some(s) => s
@@ -11395,19 +11420,21 @@ fn check_program_with_imports(
           "no source provided for imported package '\{imp.path}' (alias '\{imp.alias_}')",
         )
     }
-    let (imported, imported_ctx) = extract_program(src)
+    // Extract under the import alias so type declarations (and
+    // every reference to them inside the imported package) are
+    // renamed to `alias__Name` before merging.
+    let (imported, imported_ctx) = extract_program_with_prefix(
+      src,
+      Some(imp.alias_),
+    )
     if imported_ctx.imports.length() != 0 || imported_ctx.usings.length() != 0 {
       raise FrontendError(
         "imported package '\{imp.path}' itself imports other packages; nested imports are not supported in the subset",
       )
     }
-    if imported.structs.length() != 0 ||
-      imported.enums.length() != 0 ||
-      imported.traits.length() != 0 ||
-      imported.impls.length() != 0 ||
-      imported.effects.length() != 0 {
+    if imported.effects.length() != 0 {
       raise FrontendError(
-        "imported package '\{imp.path}' declares types/traits/impls; only plain `pub fn` functions can be imported in the subset",
+        "imported package '\{imp.path}' declares effects; only `pub fn`, `pub struct`/`pub enum`, `pub trait` and `impl` declarations can be imported in the subset",
       )
     }
     for func in imported.funcs {
@@ -11429,6 +11456,54 @@ fn check_program_with_imports(
       }
       merged.push(mangled)
     }
+    // Only `pub` struct/enum/trait declarations are visible across
+    // packages; the others are skipped, so references to them
+    // resolve to unknown mangled names and are rejected at the use
+    // site. `priv` fields were already dropped at extraction.
+    for decl in imported.structs {
+      if decl.is_pub {
+        merged_structs.push(decl)
+      }
+    }
+    for decl in imported.enums {
+      if decl.is_pub {
+        merged_enums.push(decl)
+      }
+    }
+    for decl in imported.traits {
+      if decl.is_pub {
+        merged_traits.push(decl)
+      }
+    }
+    // `impl`s are package-private by nature (visibility is carried
+    // by their self type / trait, not by the `impl` itself): merge
+    // an `impl` only when its self type and trait are both merged
+    // declarations. An `impl` for a non-`pub` type or a non-`pub`
+    // trait stays invisible, and a method call on it is rejected
+    // as "no impl of method".
+    for decl in imported.impls {
+      let self_name = impl_self_name(decl)
+      let mut self_merged = false
+      for candidate in merged_structs {
+        if candidate.name == self_name {
+          self_merged = true
+        }
+      }
+      for candidate in merged_enums {
+        if candidate.name == self_name {
+          self_merged = true
+        }
+      }
+      let mut trait_merged = false
+      for candidate in merged_traits {
+        if candidate.name == decl.trait_name {
+          trait_merged = true
+        }
+      }
+      if self_merged && trait_merged {
+        merged_impls.push(decl)
+      }
+    }
   }
   // A using binding must name a function that exists in the
   // imported package (checked by name, before mangling).
@@ -11437,7 +11512,7 @@ fn check_program_with_imports(
     for imp in ctx.imports {
       if imp.alias_ == using_.pkg_alias {
         let src = import_sources.get(imp.path).unwrap_or("")
-        let (imported, _) = extract_program(src)
+        let (imported, _) = extract_program_with_prefix(src, Some(imp.alias_))
         for func in imported.funcs {
           if func.name == using_.target_name {
             found = true
@@ -11454,10 +11529,10 @@ fn check_program_with_imports(
   let combined : SubProgram = {
     funcs: program.funcs + merged,
     effects: program.effects,
-    structs: program.structs,
-    enums: program.enums,
-    traits: program.traits,
-    impls: program.impls,
+    structs: program.structs + merged_structs,
+    enums: program.enums + merged_enums,
+    traits: program.traits + merged_traits,
+    impls: program.impls + merged_impls,
   }
   check_program(combined)
 }

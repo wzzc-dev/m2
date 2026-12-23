@@ -614,6 +614,12 @@ extern int bytes_tag_other(void) __asm__("_bytes_tag_other");
 extern int imported_add(int) __asm__("_imported_add");
 extern int imported_double(int) __asm__("_imported_double");
 extern int imported_id(int) __asm__("_imported_id");
+extern int imported_point_sum(int, int) __asm__("_imported_point_sum");
+extern int imported_point_size(int, int) __asm__("_imported_point_size");
+extern int imported_shape_circle(int, int) __asm__("_imported_shape_circle");
+extern int imported_shape_dot(void) __asm__("_imported_shape_dot");
+extern int imported_origin_sum(int, int) __asm__("_imported_origin_sum");
+extern int imported_box_make(int) __asm__("_imported_box_make");
 extern int bytes_lit_length(void) __asm__("_bytes_lit_length");
 extern int bytes_lit_index(void) __asm__("_bytes_lit_index");
 extern int bytes_make_length(void) __asm__("_bytes_make_length");
@@ -1320,6 +1326,12 @@ extern int bytes_tag_other(void);
 extern int imported_add(int);
 extern int imported_double(int);
 extern int imported_id(int);
+extern int imported_point_sum(int, int);
+extern int imported_point_size(int, int);
+extern int imported_shape_circle(int, int);
+extern int imported_shape_dot(void);
+extern int imported_origin_sum(int, int);
+extern int imported_box_make(int);
 extern int bytes_lit_length(void);
 extern int bytes_lit_index(void);
 extern int bytes_make_length(void);
@@ -2696,6 +2708,12 @@ int main(void) {
   printf("imported_add(10)=%d\n", imported_add(10));
   printf("imported_double(21)=%d\n", imported_double(21));
   printf("imported_id(41)=%d\n", imported_id(41));
+  printf("imported_point_sum(3,4)=%d\n", imported_point_sum(3, 4));
+  printf("imported_point_size(3,4)=%d\n", imported_point_size(3, 4));
+  printf("imported_shape_circle(3,4)=%d\n", imported_shape_circle(3, 4));
+  printf("imported_shape_dot()=%d\n", imported_shape_dot());
+  printf("imported_origin_sum(5,6)=%d\n", imported_origin_sum(5, 6));
+  printf("imported_box_make(42)=%d\n", imported_box_make(42));
   // Reclaim any cycle whose last external reference was dropped
   // after the final allocation-triggered collection.
   mb_flush_cycles();
