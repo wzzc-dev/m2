@@ -108,3 +108,34 @@ pub let base_offset : Int32 = 6 * 7
 ///|
 /// A private constant: not visible across packages.
 const HIDDEN : Int32 = 999
+
+///|
+/// A private helper called by bare name from the `pub` functions
+/// `use_base` and (indirectly, through the `shared` initializer)
+/// `use_pub`'s sibling: the importing package must not call it
+/// directly, but a merged `pub` function may.
+fn base(x : Int32) -> Int32 {
+  x + 1
+}
+
+///|
+/// A degraded top-level `let` (non-foldable initializer: it calls
+/// `base`) read by bare name from the `pub` function `use_base`.
+/// The initializer is evaluated once by `mb_init_top_lets()`.
+let shared : Int32 = base(39)
+
+///|
+/// A `pub` function calling the private `base` and reading the
+/// `shared` `let` by bare name: extraction mangles both references
+/// to `testpkg__base` / `testpkg__shared` and the merge links the
+/// non-`pub` declarations on demand.
+pub fn use_base(x : Int32) -> Int32 {
+  base(x) + shared
+}
+
+///|
+/// A `pub` function calling the `pub` sibling `double` by bare
+/// name: same mangling, for the sibling-is-`pub` case.
+pub fn use_pub(x : Int32) -> Int32 {
+  double(x)
+}

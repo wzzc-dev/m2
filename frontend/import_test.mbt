@@ -178,6 +178,147 @@ test "import: assembly emits mangled symbol on both architectures" {
 }
 
 ///|
+/// Imported package whose `pub` function `use_base` calls a
+/// private helper `base` and reads a degraded top-level `let`
+/// `shared` by bare name (the `let` initializer itself calls the
+/// private helper, so both the function body and the initializer
+/// need the `<alias>__` mangling). `use_pub` calls the `pub`
+/// sibling `double` by bare name; `shadowed` binds a local named
+/// `base` that must NOT be mangled.
+let sibling_pkg_source : String =
+  #|fn base(x : Int) -> Int {
+  #|  x + 1
+  #|}
+  #|
+  #|pub fn double(x : Int) -> Int {
+  #|  x * 2
+  #|}
+  #|
+  #|let shared : Int = base(39)
+  #|
+  #|pub fn use_base(x : Int) -> Int {
+  #|  base(x) + shared
+  #|}
+  #|
+  #|pub fn use_pub(x : Int) -> Int {
+  #|  double(x)
+  #|}
+  #|
+  #|pub fn shadowed(x : Int) -> Int {
+  #|  let base = x + 100
+  #|  base * 2
+  #|}
+  #|
+
+///|
+fn sibling_ir(source : String) -> String raise Failure {
+  @frontend.compile_ir_with_imports(
+    source,
+    Map([("wzzc-dev/testpkg", sibling_pkg_source)]),
+  ).to_string() catch {
+    FrontendError(message) => fail("unexpected FrontendError: " + message)
+  }
+}
+
+///|
+test "import: pub fn calls bare private helper and bare let" {
+  // Extraction must mangle the bare sibling references inside the
+  // imported package to `testpkg__base` / `testpkg__shared`, and
+  // the merge must link the non-`pub` helper and the degraded
+  // `let` (initialized by `mb_init_top_lets`) on demand.
+  let source =
+    #|import { "wzzc-dev/testpkg" }
+    #|fn use_it(x : Int) -> Int {
+    #|  @testpkg.use_base(x)
+    #|}
+  let ir = sibling_ir(source)
+  assert_has(ir, "define i32 @testpkg__use_base(i32 %x)")
+  assert_has(ir, "define i32 @testpkg__base(i32 %x)")
+  assert_has(ir, "call i32 @testpkg__base(i32 %x)")
+  assert_has(ir, "call i32 @testpkg__base(i32 39)")
+  assert_has(
+    ir, "@__mb_top_let_testpkg__shared = internal global i32 zeroinitializer",
+  )
+  assert_has(ir, "load i32, ptr @__mb_top_let_testpkg__shared")
+  // The bare spellings must not survive anywhere.
+  assert_not_has(ir, "define i32 @base(")
+  assert_not_has(ir, "call i32 @base(")
+}
+
+///|
+test "import: pub fn calls bare pub sibling" {
+  let source =
+    #|import { "wzzc-dev/testpkg" }
+    #|fn use_it(x : Int) -> Int {
+    #|  @testpkg.use_pub(x)
+    #|}
+  let ir = sibling_ir(source)
+  assert_has(ir, "define i32 @testpkg__use_pub(i32 %x)")
+  assert_has(ir, "define i32 @testpkg__double(i32 %x)")
+  assert_has(ir, "call i32 @testpkg__double(i32 %x)")
+  assert_not_has(ir, "call i32 @double(")
+}
+
+///|
+test "import: local binding shadows a sibling function name" {
+  // A `let base` inside an imported function is a local, not a
+  // sibling reference: it must keep the bare name, and the private
+  // helper must not be pulled in (this package has no other `pub`
+  // function referencing it).
+  let only_shadowed =
+    #|fn base(x : Int) -> Int {
+    #|  x + 1
+    #|}
+    #|
+    #|pub fn shadowed(x : Int) -> Int {
+    #|  let base = x + 100
+    #|  base * 2
+    #|}
+  let source =
+    #|import { "wzzc-dev/testpkg" }
+    #|fn use_it(x : Int) -> Int {
+    #|  @testpkg.shadowed(x)
+    #|}
+  let ir : String = @frontend.compile_ir_with_imports(
+    source,
+    Map([("wzzc-dev/testpkg", only_shadowed)]),
+  ).to_string() catch {
+    FrontendError(message) => fail("unexpected FrontendError: " + message)
+  }
+  assert_has(ir, "define i32 @testpkg__shadowed(i32 %x)")
+  assert_not_has(ir, "define i32 @testpkg__base(")
+  assert_not_has(ir, "call i32 @testpkg__base(")
+}
+
+///|
+test "import: main package cannot call an imported private sibling directly" {
+  // The private helper is linked only when a merged `pub` function
+  // references it; naming it from the importing package is still
+  // the pre-existing visibility error.
+  let source =
+    #|import { "wzzc-dev/testpkg" }
+    #|fn use_it(x : Int) -> Int {
+    #|  @testpkg.base(x)
+    #|}
+  let extracted : String? = try {
+    let _ = @frontend.compile_ir_with_imports(
+      source,
+      Map([("wzzc-dev/testpkg", sibling_pkg_source)]),
+    )
+    None
+  } catch {
+    FrontendError(message) => Some(message)
+  }
+  match extracted {
+    Some(message) =>
+      assert_true(
+        message.contains("unknown function 'testpkg__base'".to_string_view()),
+      )
+    None => fail("expected FrontendError for direct private sibling call")
+  }
+}
+
+///|
 test "import: non-pub imported function is rejected at the call site" {
   // `secret` is not `pub`, so it is not merged into the importing
   // package's table; the qualified call resolves to an unknown
@@ -368,4 +509,15 @@ test "import: acceptance testpkg_source stays in sync with the member package" {
   )
   assert_true(acceptance.contains("const HIDDEN : Int = 999".to_string_view()))
   assert_true(!acceptance.contains("pub const HIDDEN".to_string_view()))
+  assert_true(acceptance.contains("fn base(x : Int) -> Int".to_string_view()))
+  assert_true(!acceptance.contains("pub fn base".to_string_view()))
+  assert_true(
+    acceptance.contains("let shared : Int = base(39)".to_string_view()),
+  )
+  assert_true(
+    acceptance.contains("pub fn use_base(x : Int) -> Int".to_string_view()),
+  )
+  assert_true(
+    acceptance.contains("pub fn use_pub(x : Int) -> Int".to_string_view()),
+  )
 }

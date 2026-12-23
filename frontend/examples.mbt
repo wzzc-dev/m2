@@ -4691,6 +4691,12 @@ pub fn acceptance_source_with_imports() -> String {
     #|  assert_eq(top_const_sum(0), 126)
     #|  assert_eq(top_const_sum(1), 127)
     #|}
+    #|fn imported_use_base(x : Int) -> Int {
+    #|  @testpkg.use_base(x)
+    #|}
+    #|fn imported_use_pub(x : Int) -> Int {
+    #|  @testpkg.use_pub(x)
+    #|}
     #|fn top_let_base() -> Int {
     #|  @testpkg.double(5)
     #|}
@@ -4911,5 +4917,19 @@ pub fn testpkg_source() -> String {
     #|pub let base_offset : Int = 6 * 7
     #|
     #|const HIDDEN : Int = 999
+    #|
+    #|fn base(x : Int) -> Int {
+    #|  x + 1
+    #|}
+    #|
+    #|let shared : Int = base(39)
+    #|
+    #|pub fn use_base(x : Int) -> Int {
+    #|  base(x) + shared
+    #|}
+    #|
+    #|pub fn use_pub(x : Int) -> Int {
+    #|  double(x)
+    #|}
   source
 }

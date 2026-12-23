@@ -11764,6 +11764,24 @@ priv struct ImportedSurface {
   impls : Array[SubImpl]
   /// `pub` top-level constants, already prefixed.
   consts : Array[SubConstDecl]
+  /// Non-`pub` functions and constants of this package, already
+  /// mangled under the import alias. They are never merged
+  /// unconditionally: they stay invisible to the importing package,
+  /// but a merged `pub` function of this package may call or read a
+  /// bare sibling, so `merge_dependencies` pulls them in on demand
+  /// (by mangled name) once a merged body references them. Kept
+  /// separate from the visible arrays so `using` validation and
+  /// re-exports only ever see the `pub` surface.
+  private_funcs : Array[SubFunc]
+  private_consts : Array[SubConstDecl]
+  /// Non-`pub` struct/enum declarations, already prefixed. Same
+  /// on-demand rule as `private_funcs`: a merged `pub` signature,
+  /// field or body may name a private sibling type (e.g. a struct
+  /// literal), so `merge_dependencies` pulls it in by mangled name
+  /// when referenced from a merged declaration; the importing
+  /// package itself can never name it.
+  private_structs : Array[SubStruct]
+  private_enums : Array[SubEnum]
   /// Re-exported functions: `(local_name, mangled_name)` for each
   /// `pub using @inner { f }` / `{ f as local }` of this package,
   /// where `mangled_name` is the nested package's merged name
@@ -11905,31 +11923,36 @@ fn resolve_imported_package(
     }
   }
   // The package's own `pub` declarations, prefixed at extraction.
+  // Non-`pub` functions/constants/types go into the private lists:
+  // they are not part of the visible surface, but a merged `pub`
+  // function of this package may reference them by bare name, so
+  // `merge_dependencies` needs them (under their mangled names) to
+  // link on demand.
   let funcs : Array[SubFunc] = []
+  let private_funcs : Array[SubFunc] = []
   for func in imported.funcs {
     if func.is_pub {
-      funcs.push({
-        name: imported_name(alias_, func.name),
-        type_params: func.type_params,
-        constraints: func.constraints,
-        params: func.params,
-        ret: func.ret,
-        err_ty: func.err_ty,
-        body: func.body,
-        is_pub: func.is_pub,
-      })
+      funcs.push(func)
+    } else {
+      private_funcs.push(func)
     }
   }
   let structs : Array[SubStruct] = []
+  let private_structs : Array[SubStruct] = []
   for decl in imported.structs {
     if decl.is_pub {
       structs.push(decl)
+    } else {
+      private_structs.push(decl)
     }
   }
   let enums : Array[SubEnum] = []
+  let private_enums : Array[SubEnum] = []
   for decl in imported.enums {
     if decl.is_pub {
       enums.push(decl)
+    } else {
+      private_enums.push(decl)
     }
   }
   let traits : Array[SubTrait] = []
@@ -11939,9 +11962,12 @@ fn resolve_imported_package(
     }
   }
   let consts : Array[SubConstDecl] = []
+  let private_consts : Array[SubConstDecl] = []
   for decl in imported.consts {
     if decl.is_pub {
       consts.push(decl)
+    } else {
+      private_consts.push(decl)
     }
   }
   // `impl`s: merged only when self type and trait are both merged
@@ -12030,6 +12056,10 @@ fn resolve_imported_package(
     traits,
     impls,
     consts,
+    private_funcs,
+    private_consts,
+    private_structs,
+    private_enums,
     reexported_funcs,
     reexported_consts,
     reexported_types,
@@ -12338,10 +12368,12 @@ fn collect_name_refs(
         collect_name_refs(element, bound, out)
       }
     STupleField(receiver, _) => collect_name_refs(receiver, bound, out)
-    SStructLit(_, fields) =>
+    SStructLit(type_name, fields) => {
+      record(type_name)
       for (_, field_expr) in fields {
         collect_name_refs(field_expr, bound, out)
       }
+    }
     SField(receiver, _) => collect_name_refs(receiver, bound, out)
     SFieldSet(receiver, _, value, _) => {
       collect_name_refs(receiver, bound, out)
@@ -12979,7 +13011,31 @@ fn merge_dependencies(
         return true
       }
     }
+    // Non-`pub` sibling types named by a merged `pub` declaration's
+    // signature or field: same on-demand rule as `find_decl`.
+    for decl in surface.private_structs {
+      if decl.name == name {
+        if merge_struct(decl) {
+          for field in decl.fields {
+            type_queue.push(field.ty)
+          }
+        }
+        return true
+      }
+    }
     for decl in surface.enums {
+      if decl.name == name {
+        if merge_enum(decl) {
+          for variant in decl.variants {
+            for arg_ty in variant.args {
+              type_queue.push(arg_ty)
+            }
+          }
+        }
+        return true
+      }
+    }
+    for decl in surface.private_enums {
       if decl.name == name {
         if merge_enum(decl) {
           for variant in decl.variants {
@@ -13024,6 +13080,15 @@ fn merge_dependencies(
   for decl in surface.impls {
     queue.push(decl.body)
   }
+  // Degraded (non-foldable) `let` initializers of the surface's own
+  // constants are expressions too: a private sibling helper called
+  // only from an initializer must be linked as well.
+  for decl in surface.consts {
+    match decl.init {
+      Some(init) => queue.push(init)
+      None => ()
+    }
+  }
   // Scan the current merged tables: declarations merged by earlier
   // direct imports or by `merge_reexports` may also depend on this
   // surface's nested declarations. Only declarations whose name
@@ -13052,9 +13117,35 @@ fn merge_dependencies(
         return true
       }
     }
+    // Non-`pub` siblings of this package: merged only when a merged
+    // body references them (an imported `pub` function calling a
+    // private helper). Their own bodies are queued, so chains of
+    // private helpers link transitively.
+    for func in surface.private_funcs {
+      if func.name == name {
+        if merge_func(func) {
+          queue.push(func.body)
+        }
+        return true
+      }
+    }
     for decl in surface.consts {
       if decl.name == name {
         let _ = merge_const(decl)
+        match decl.init {
+          Some(init) => queue.push(init)
+          None => ()
+        }
+        return true
+      }
+    }
+    for decl in surface.private_consts {
+      if decl.name == name {
+        let _ = merge_const(decl)
+        match decl.init {
+          Some(init) => queue.push(init)
+          None => ()
+        }
         return true
       }
     }
@@ -13064,7 +13155,19 @@ fn merge_dependencies(
         return true
       }
     }
+    for decl in surface.private_structs {
+      if decl.name == name {
+        let _ = merge_struct(decl)
+        return true
+      }
+    }
     for decl in surface.enums {
+      if decl.name == name {
+        let _ = merge_enum(decl)
+        return true
+      }
+    }
+    for decl in surface.private_enums {
       if decl.name == name {
         let _ = merge_enum(decl)
         return true
@@ -14124,6 +14227,106 @@ fn check_program_with_imports(
       raise FrontendError(
         "using '\{using_.local_name}' names unknown type '\{using_.target_name}' in package '\{using_.pkg_alias}'",
       )
+    }
+  }
+  // Private siblings pulled in on demand by `merge_dependencies`
+  // must stay invisible to the importing package: a `pub` function
+  // of an imported package may call them, but a main-package body
+  // naming one directly is the same error as before this fix
+  // (`unknown function 'testpkg__secret'` / `unknown variable
+  // 'testpkg__HIDDEN'` / `unknown struct type 'testpkg__SecretStruct'`).
+  // Collect every non-`pub` mangled name of every resolved surface
+  // (recursively through nested imports) and reject main-package
+  // references to them before the combined `check_program` would
+  // happily resolve the merged declaration. Type-only references
+  // surface through `collect_ty_names` on signatures / `SStructLit`
+  // type names via the value scan below.
+  let hidden_funcs : Map[String, Bool] = Map([])
+  let hidden_consts : Map[String, Bool] = Map([])
+  let hidden_types : Map[String, Bool] = Map([])
+  fn collect_hidden(surface : ImportedSurface) -> Unit {
+    for func in surface.private_funcs {
+      hidden_funcs.set(func.name, true)
+    }
+    for decl in surface.private_consts {
+      hidden_consts.set(decl.name, true)
+    }
+    for decl in surface.private_structs {
+      hidden_types.set(decl.name, true)
+    }
+    for decl in surface.private_enums {
+      hidden_types.set(decl.name, true)
+    }
+    for nested_surface in surface.nested.values() {
+      collect_hidden(nested_surface)
+    }
+  }
+  for surface in resolved_surfaces.values() {
+    collect_hidden(surface)
+  }
+  if hidden_funcs.length() != 0 ||
+    hidden_consts.length() != 0 ||
+    hidden_types.length() != 0 {
+    fn check_hidden_body(
+      expr : SubExpr,
+      bound : Array[String],
+    ) -> Unit raise FrontendError {
+      let refs : Array[String] = []
+      collect_name_refs(expr, bound, refs)
+      for name in refs {
+        if hidden_funcs.contains(name) {
+          raise FrontendError("unknown function '\{name}' in call")
+        }
+        if hidden_consts.contains(name) {
+          raise FrontendError("unknown variable '\{name}'")
+        }
+        if hidden_types.contains(name) {
+          raise FrontendError("unknown struct type '\{name}'")
+        }
+      }
+    }
+    fn check_hidden_ty(ty : Ty) -> Unit raise FrontendError {
+      let names : Array[String] = []
+      collect_ty_names(ty, names)
+      for name in names {
+        if hidden_types.contains(name) {
+          raise FrontendError("unknown struct type '\{name}'")
+        }
+      }
+    }
+    for func in program.funcs {
+      let bound : Array[String] = []
+      for (param_name, _) in func.params {
+        bound.push(param_name)
+      }
+      check_hidden_body(func.body, bound)
+      for (_, param_ty) in func.params {
+        check_hidden_ty(param_ty)
+      }
+      check_hidden_ty(func.ret)
+    }
+    for decl in program.impls {
+      let bound : Array[String] = []
+      for (param_name, _) in decl.params {
+        bound.push(param_name)
+      }
+      check_hidden_body(decl.body, bound)
+      for (_, param_ty) in decl.params {
+        check_hidden_ty(param_ty)
+      }
+      check_hidden_ty(decl.ret)
+      check_hidden_ty(decl.self_ty)
+      check_hidden_ty(TyNamed(decl.trait_name))
+    }
+    for test_decl in program.tests {
+      check_hidden_body(test_decl.body, [])
+    }
+    for decl in program.consts {
+      check_hidden_ty(decl.ty)
+      match decl.init {
+        Some(init) => check_hidden_body(init, [])
+        None => ()
+      }
     }
   }
   // Rewrite re-export alias names in the importing package's own

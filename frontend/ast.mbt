@@ -941,6 +941,17 @@ priv struct ExtractCtx {
   /// `extract_program_with_prefix` before any function is
   /// extracted; empty for packages without top-level constants.
   const_table : Map[String, SubConstDecl]
+  /// Bare source names of every top-level function declared by this
+  /// package (`TopFuncDef` binders, `pub` and non-`pub` alike).
+  /// `resolve_using_name` consults it when extracting an imported
+  /// package under a prefix: a bare call to a sibling function is a
+  /// reference to this package's own declaration and must take the
+  /// `<alias>__<name>` mangling, while built-in names (`println`,
+  /// `assert_eq`, ...) and nested imports' `using` bindings keep
+  /// their existing handling. Filled by
+  /// `extract_program_with_prefix` before any function is
+  /// extracted.
+  local_funcs : Array[String]
 }
 
 ///|
@@ -4833,7 +4844,14 @@ fn extract_expr(
     }
     Record(type_name~, fields~, loc~, ..) => {
       let type_name = match type_name {
-        Some(tn) => resolve_type_name(tn.name, ctx, tn.loc)
+        // A bare `T::{ ... }` literal inside an imported package is
+        // a reference to this package's own struct: prefix it like
+        // every other named-type reference (see `prefix_named_type`),
+        // while `resolve_type_name` keeps handling `@alias.T` and
+        // `using`-bound spellings (already mangled, skipped by the
+        // `__` guard in `prefix_named_type`).
+        Some(tn) =>
+          prefix_named_type(resolve_type_name(tn.name, ctx, tn.loc), ctx)
         None =>
           raise error_at(
             loc, "anonymous record literals are not supported in the subset; use 'Type::{ ... }'",
@@ -5333,7 +5351,18 @@ fn extract_fun(
       )
   }
   {
-    name: fun_decl.name.name,
+    // Extracted under a prefix, a function declaration takes the
+    // mangled name (`<alias>__<name>`) here, like struct/enum/
+    // trait/const declarations do: bare sibling references in
+    // function bodies rewrite to the same mangled name through
+    // `resolve_using_name` / `resolve_value_name`, so a merged
+    // `pub` function can call a (possibly non-`pub`) sibling helper
+    // without the merge having to rename declarations after the
+    // fact. The importing package itself keeps bare names.
+    name: match ctx.name_prefix {
+      Some(alias_) => imported_name(alias_, fun_decl.name.name)
+      None => fun_decl.name.name
+    },
     type_params,
     constraints,
     params,
@@ -5872,6 +5901,13 @@ fn extract_program_with_prefix(
   let (effects, rewritten) = parse_effect_declarations(source)
   let impls = parse_impls(rewritten)
   let collected = collect_import_ctx(impls)
+  let local_funcs : Array[String] = []
+  for impl_ in impls {
+    match impl_ {
+      TopFuncDef(fun_decl~, ..) => local_funcs.push(fun_decl.name.name)
+      _ => ()
+    }
+  }
   let ctx : ExtractCtx = {
     imports: collected.imports,
     usings: collected.usings,
@@ -5879,6 +5915,7 @@ fn extract_program_with_prefix(
     name_prefix: prefix,
     bound_names: [],
     const_table: Map([]),
+    local_funcs,
   }
   // Top-level constants are collected in a first pass (in source
   // order) so a function may reference a constant declared after it.
@@ -6712,6 +6749,7 @@ fn collect_import_ctx(
     name_prefix: None,
     bound_names: [],
     const_table: Map([]),
+    local_funcs: [],
   }
 }
 
@@ -6752,15 +6790,31 @@ fn resolve_qualified_name(
 
 ///|
 /// Resolve a bare call name through the `using` bindings. A
-/// `using`-bound name rewrites to the mangled imported name;
-/// unbound names are returned unchanged (local function).
+/// `using`-bound name rewrites to the mangled imported name; a
+/// bare call to a sibling function of this package rewrites to the
+/// same mangled name (`<alias>__<name>`) when extracting under a
+/// prefix, matching the declaration's own mangling in `extract_fun`
+/// — without this, an imported `pub` function calling a bare
+/// sibling (even a `pub` one) leaves an unresolvable bare `SCall`.
+/// Unbound names are returned unchanged (local function, built-in).
 fn resolve_using_name(ctx : ExtractCtx, name : String) -> String {
+  if is_bound(ctx, name) {
+    return name
+  }
   for using_ in ctx.usings {
     if using_.local_name == name {
       return imported_name(using_.pkg_alias, using_.target_name)
     }
   }
-  name
+  match ctx.name_prefix {
+    Some(alias_) =>
+      if ctx.local_funcs.contains(name) {
+        imported_name(alias_, name)
+      } else {
+        name
+      }
+    None => name
+  }
 }
 
 ///|
@@ -6781,15 +6835,18 @@ fn using_binds_value(ctx : ExtractCtx, name : String) -> Bool {
 
 ///|
 /// Resolve a bare value reference (`Ident`) to its effective
-/// internal name. Three cases, in priority order:
+/// internal name. Cases, in priority order:
 ///
 /// 1. A local variable in scope (`bound_names`) keeps its name: a
 ///    parameter or `let` binding shadows any constant.
 /// 2. A `using @pkg { CONST }` binding rewrites to the mangled
 ///    imported name `pkg__CONST`.
-/// 3. A top-level constant of this package keeps its effective
-///    internal name (already `<alias>__NAME` when extracted under a
-///    prefix), so typecheck folds it against `const_table`.
+/// 3. A top-level constant of this package takes its effective
+///    internal name (`<alias>__NAME` when extracted under a prefix)
+///    so typecheck folds it against `const_table`.
+/// 4. A sibling top-level function of this package used as a value
+///    (e.g. `let f = sibling`) takes the same mangled name under a
+///    prefix, matching the declaration in `extract_fun`.
 ///
 /// A `Dot(alias, name)` qualified reference (`@alias.CONST`) is
 /// resolved by `resolve_qualified_name` at the call site; this
@@ -6803,7 +6860,15 @@ fn resolve_value_name(ctx : ExtractCtx, name : String) -> String {
       return imported_name(using_.pkg_alias, using_.target_name)
     }
   }
-  name
+  match ctx.name_prefix {
+    Some(alias_) =>
+      if ctx.const_table.contains(name) || ctx.local_funcs.contains(name) {
+        imported_name(alias_, name)
+      } else {
+        name
+      }
+    None => name
+  }
 }
 
 ///|
