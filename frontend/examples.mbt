@@ -1737,6 +1737,26 @@ pub fn acceptance_source() -> String {
     #|  xs[0].length() * 10 + xs[1].length()
     #|}
     #|
+    #|fn array_iter2_collect() -> Int {
+    #|  let xs = [10, 20, 30].iter2().collect()
+    #|  xs[0].0 * 1000 + xs[1].0 * 100 + xs[2].0 * 10 + xs[2].1
+    #|}
+    #|
+    #|fn array_view_iter2_window() -> Int {
+    #|  let v = [10, 20, 30, 40, 50][1:4]
+    #|  let xs = v.iter2().collect()
+    #|  xs[0].0 * 1000 + xs[1].0 * 100 + xs[2].0 * 10 + xs[2].1
+    #|}
+    #|
+    #|fn array_view_iter2_map() -> Int {
+    #|  let v = [10, 20, 30, 40][1:4]
+    #|  v.iter2().map((p : (Int, Int)) => p.0 + p.1).collect().length()
+    #|}
+    #|
+    #|fn array_iter2_empty() -> Int {
+    #|  [1, 2, 3].iter2().count() * 10 + [1, 2, 3][1:1].iter2().count()
+    #|}
+    #|
     #|fn mut_array_view_set() -> Int {
     #|  let mut xs = [1, 2, 3, 4, 5]
     #|  let mut v = xs.mut_view(start=1, end=4)
@@ -1947,6 +1967,22 @@ pub fn acceptance_source() -> String {
     #|  let mut v = xs.mut_view(start=1, end=3)
     #|  let ys = v.iter().collect()
     #|  ys[0].length() * 10 + ys[1].length()
+    #|}
+    #|
+    #|fn mut_array_view_iter2_window() -> Int {
+    #|  let mut xs = [10, 20, 30, 40, 50]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  let ys = v.iter2().collect()
+    #|  ys[0].0 * 1000 + ys[1].0 * 100 + ys[2].0 * 10 + ys[2].1
+    #|}
+    #|
+    #|fn mut_array_view_iter2_after_write() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  v[0] = 20
+    #|  v[2] = 40
+    #|  let ys = v.iter2().collect()
+    #|  ys[0].0 * 1000 + ys[1].0 * 100 + ys[2].0 * 10 + ys[2].1
     #|}
     #|
     #|fn string_contains_sub() -> Int {
@@ -2745,6 +2781,32 @@ pub fn acceptance_source() -> String {
     #|
     #|fn bytes_subbytes_empty() -> Int {
     #|  b"Hello".subbytes(2, 2).length()
+    #|}
+    #|
+    #|fn bytes_iter2_collect() -> Int {
+    #|  let xs = b"abc".iter2().collect()
+    #|  xs[0].0 * 1000 + xs[1].0 * 100 + xs[2].0 * 10
+    #|}
+    #|
+    #|fn bytes_iter2_count() -> Int {
+    #|  b"Hello".iter2().count() * 10 + b"".iter2().count()
+    #|}
+    #|
+    #|fn bytes_view_iter2_window() -> Int {
+    #|  match b"Hello".get_view(1, 4) {
+    #|    Some(v) => {
+    #|      let xs = v.iter2().collect()
+    #|      xs[0].0 * 1000 + xs[1].0 * 100 + xs[2].0 * 10
+    #|    }
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn bytes_view_iter2_bytes() -> Byte {
+    #|  match b"Hello".get_view(1, 4) {
+    #|    Some(v) => v.iter2().collect()[2].1
+    #|    None => b'0'
+    #|  }
     #|}
     #|
     #|fn bytes_set_readback() -> Byte {
@@ -4777,6 +4839,22 @@ pub fn acceptance_source() -> String {
     #|  let mut xs : FixedArray[Int] = [1, 2, 3]
     #|  xs.set(2, 30)
     #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn fixedarray_iter2_collect() -> Int {
+    #|  let mut xs : FixedArray[Int] = [10, 20, 30]
+    #|  let ys = xs.iter2().collect()
+    #|  ys[0].0 * 1000 + ys[1].0 * 100 + ys[2].0 * 10 + ys[2].1
+    #|}
+    #|
+    #|fn fixedarray_iter2_map() -> Int {
+    #|  let mut xs : FixedArray[Int] = [10, 20, 30, 40]
+    #|  xs.iter2().map((p : (Int, Int)) => p.0 + p.1).collect()[3]
+    #|}
+    #|
+    #|fn fixedarray_iter2_empty() -> Int {
+    #|  let mut xs : FixedArray[Int] = []
+    #|  xs.iter2().count()
     #|}
     #|
     #|fn block_break_skip() -> Int {

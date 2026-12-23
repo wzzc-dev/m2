@@ -718,3 +718,151 @@ test "iter map_while on a non-iterator is rejected" {
   )
   assert_has(message, "non-iterator")
 }
+
+///|
+test "iter2 Array collect lowers through the indexed pull" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let xs = [10, 20, 30].iter2().collect()
+      #|  xs[0].0 * 1000 + xs[1].0 * 100 + xs[2].0 * 10 + xs[2].1
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_indexed_cond")
+  assert_has(ir, "iter_collect_cond")
+  assert_has(ir, "mb_struct_make_raw")
+  assert_has(ir, "mb_array_push_ref")
+}
+
+///|
+test "iter2 ArrayView collect lowers through the indexed view pull" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let v = [10, 20, 30, 40][1:4]
+      #|  let xs = v.iter2().collect()
+      #|  xs[0].0 * 1000 + xs[1].0 * 100 + xs[2].0 * 10 + xs[2].1
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_indexed_view_cond")
+  assert_has(ir, "iter_collect_cond")
+  assert_has(ir, "mb_struct_make_raw")
+  assert_has(ir, "mb_drop_array_view")
+}
+
+///|
+test "iter2 MutArrayView collect lowers through the indexed view pull" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let mut xs = [10, 20, 30, 40]
+      #|  let mut v = xs.mut_view(start=1, end=4)
+      #|  let ys = v.iter2().collect()
+      #|  ys[0].0 * 1000 + ys[1].0 * 100 + ys[2].0 * 10 + ys[2].1
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_indexed_view_cond")
+  assert_has(ir, "mb_drop_mut_array_view")
+}
+
+///|
+test "iter2 Bytes collect lowers through the indexed byte pull" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let xs = b"abc".iter2().collect()
+      #|  xs[0].0 * 1000 + xs[1].0 * 100 + xs[2].0 * 10
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_indexed_cond")
+  assert_has(ir, "iter_collect_cond")
+  assert_has(ir, "zext")
+}
+
+///|
+test "iter2 BytesView collect lowers through the indexed view byte pull" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let xs = match b"Hello".get_view(1, 4) {
+      #|    Some(v) => v.iter2().collect()
+      #|    None => [(0, b'0'), (0, b'0'), (0, b'0')]
+      #|  }
+      #|  xs[0].0 * 1000 + xs[1].0 * 100 + xs[2].0 * 10
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_indexed_view_cond")
+  assert_has(ir, "iter_collect_cond")
+  assert_has(ir, "mb_drop_bytes_view")
+}
+
+///|
+test "iter2 FixedArray collect lowers through the indexed pull" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let mut xs : FixedArray[Int] = [10, 20, 30]
+      #|  let ys = xs.iter2().collect()
+      #|  ys[0].0 * 1000 + ys[1].0 * 100 + ys[2].0 * 10 + ys[2].1
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_indexed_cond")
+  assert_has(ir, "iter_collect_cond")
+  assert_has(ir, "mb_struct_make_raw")
+}
+
+///|
+test "iter2 map chain lowers through the tuple element type" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  [10, 20, 30].iter2().map((p : (Int, Int)) => p.0 + p.1).collect().length()
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_indexed_cond")
+  assert_has(ir, "iter_map")
+  assert_has(ir, "iter_collect_cond")
+}
+
+///|
+test "iter2 empty source lowers through the indexed pull" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let xs = [1, 2, 3][1:1]
+      #|  xs.iter2().count() * 10 + [1, 2, 3].iter2().count()
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_indexed_view_cond")
+  assert_has(ir, "iter_count_cond")
+}
+
+///|
+test "iter2 on a String receiver is rejected" {
+  expect_failure(
+    "fn f() -> Int { \"abc\".iter2().count() }", "'.iter2()' target: expected an Array, ArrayView, MutArrayView, FixedArray, Bytes or BytesView type",
+  )
+}
+
+///|
+test "iter2 on a HashMap receiver is rejected" {
+  expect_failure(
+    "fn f() -> Int { let mut m : HashMap[Int, Int] = HashMap([])\n m.iter2().count() }",
+    "'.iter2()' target: expected an Array, ArrayView, MutArrayView, FixedArray, Bytes or BytesView type",
+  )
+}
+
+///|
+test "iter2 with an argument is rejected" {
+  expect_failure(
+    "fn f() -> Int { [1, 2, 3].iter2(1).count() }", "'.iter2()' takes no arguments",
+  )
+}

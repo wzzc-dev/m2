@@ -503,6 +503,15 @@ priv enum TeKind {
   /// `MutArrayView[T]`; lowering walks `buf[start + (len - 1 - idx)]`
   /// with `idx` counting up from 0.
   TEIterRev(TypedExpr)
+  /// `xs.iter2()` (core `Array::iter2` / `ArrayView::iter2` /
+  /// `MutArrayView::iter2` / `Bytes::iter2` / `BytesView::iter2` /
+  /// `FixedArray::iter2`): lazy `Iter[(Int32, T)]` over the
+  /// receiver, yielding the window-relative index (0-based) with
+  /// each element. Degraded to a plain `Iter` of pairs: no `Iter2`
+  /// type variant exists, so `Iter2::next`/`each` etc. are not
+  /// supported. Lowering walks the backing payload by relative
+  /// index and packs `(idx, elem)` into a tuple object.
+  TEIter2(TypedExpr)
   /// `lo op hi` as a value (core `Int32::until` / `Int64::until`
   /// shape, unit step): lazy `Iter[Int]` or `Iter[Int64]`; the
   /// element type rides along so lowering picks the cursor width.
@@ -3337,6 +3346,7 @@ fn collect_break_types(
     TEHashSetIter(_) => ()
     TEIter(target_expr) => sub(target_expr)
     TEIterRev(target_expr) => sub(target_expr)
+    TEIter2(target_expr) => sub(target_expr)
     TERange(lo, hi, _, _, _) => {
       sub(lo)
       sub(hi)
@@ -3728,6 +3738,7 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(fun, target)
     SIter(target_expr) => expr_contains_break_to(target_expr, target)
     SIterRev(target_expr) => expr_contains_break_to(target_expr, target)
+    SIter2(target_expr) => expr_contains_break_to(target_expr, target)
     SRange(lo, hi, _, _) =>
       expr_contains_break_to(lo, target) || expr_contains_break_to(hi, target)
     SIterMap(target_expr, fun) =>
@@ -6651,6 +6662,38 @@ fn check_expr_mut_try(
         other =>
           raise FrontendError(
             "'.rev_iter()' target: expected an ArrayView or MutArrayView type, found \{res_name(other)}",
+          )
+      }
+    }
+    SIter2(target) => {
+      // `xs.iter2()` (core `Array::iter2` / `ArrayView::iter2` /
+      // `MutArrayView::iter2` / `Bytes::iter2` / `BytesView::iter2`
+      // / `FixedArray::iter2`): lazy `Iter[(Int32, T)]` yielding the
+      // window-relative index (0-based) with each element. Degraded
+      // to a plain `Iter` of pairs: there is no `Iter2` type
+      // variant, so `Iter2::next`/`each`/etc. are not supported.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match target_typed.ty {
+        ResArray(elem) =>
+          mk(TEIter2(target_typed), ResIter(ResTuple([ResInt, elem])))
+        ResArrayView(elem) =>
+          mk(TEIter2(target_typed), ResIter(ResTuple([ResInt, elem])))
+        ResMutArrayView(elem) =>
+          mk(TEIter2(target_typed), ResIter(ResTuple([ResInt, elem])))
+        ResFixedArray(elem) =>
+          mk(TEIter2(target_typed), ResIter(ResTuple([ResInt, elem])))
+        ResBytes =>
+          mk(TEIter2(target_typed), ResIter(ResTuple([ResInt, ResByte])))
+        ResBytesView =>
+          mk(TEIter2(target_typed), ResIter(ResTuple([ResInt, ResByte])))
+        ResNever =>
+          raise FrontendError("'.iter2()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.iter2()' target: expected an Array, ArrayView, MutArrayView, FixedArray, Bytes or BytesView type, found \{res_name(other)}",
           )
       }
     }
@@ -11276,6 +11319,7 @@ fn collect_free_vars(
     }
     SIter(target) => collect_free_vars(target, bound, out)
     SIterRev(target) => collect_free_vars(target, bound, out)
+    SIter2(target) => collect_free_vars(target, bound, out)
     SRange(lo, hi, _, _) => {
       collect_free_vars(lo, bound, out)
       collect_free_vars(hi, bound, out)
@@ -13352,6 +13396,7 @@ fn collect_name_refs(
     }
     SIter(target) => collect_name_refs(target, bound, out)
     SIterRev(target) => collect_name_refs(target, bound, out)
+    SIter2(target) => collect_name_refs(target, bound, out)
     SRange(lo, hi, _, _) => {
       collect_name_refs(lo, bound, out)
       collect_name_refs(hi, bound, out)
@@ -14688,6 +14733,7 @@ fn rewrite_reexport_refs(
       )
     SIter(target) => SIter(rewrite_reexport_refs(target, bound, table))
     SIterRev(target) => SIterRev(rewrite_reexport_refs(target, bound, table))
+    SIter2(target) => SIter2(rewrite_reexport_refs(target, bound, table))
     SRange(lo, hi, reverse, inclusive) =>
       SRange(
         rewrite_reexport_refs(lo, bound, table),
@@ -16154,6 +16200,12 @@ fn rewrite_variant_refs(
       )
     SIterRev(target) =>
       SIterRev(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIter2(target) =>
+      SIter2(
         rewrite_variant_refs(
           target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
@@ -17650,6 +17702,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       TEHashSetIter(_) => ()
       TEIter(target) => walk(target)
       TEIterRev(target) => walk(target)
+      TEIter2(target) => walk(target)
       TERange(lo, hi, _, _, _) => {
         walk(lo)
         walk(hi)
@@ -18988,6 +19041,7 @@ fn collect_container_types(
         TEHashSetIter(_) => ()
         TEIter(target) => walk(target)
         TEIterRev(target) => walk(target)
+        TEIter2(target) => walk(target)
         TERange(lo, hi, _, _, _) => {
           walk(lo)
           walk(hi)
@@ -19690,6 +19744,7 @@ fn collect_tuple_types(
         TEHashSetIter(_) => ()
         TEIter(target) => walk(target)
         TEIterRev(target) => walk(target)
+        TEIter2(target) => walk(target)
         TERange(lo, hi, _, _, _) => {
           walk(lo)
           walk(hi)

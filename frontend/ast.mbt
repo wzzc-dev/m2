@@ -644,6 +644,14 @@ priv enum SubExpr {
   /// (`Array` rejected at typecheck). Never bound or returned;
   /// consumed like `SIter`.
   SIterRev(SubExpr)
+  /// `xs.iter2()` (core `Array::iter2` / `ArrayView::iter2` /
+  /// `MutArrayView::iter2` / `Bytes::iter2` / `BytesView::iter2` /
+  /// `FixedArray::iter2`): a lazy single-pass `Iter[(Int32, T)]`
+  /// over the receiver, yielding the window-relative index (0-based)
+  /// with each element. Degraded to a plain `Iter` of pairs (no
+  /// `Iter2` type variant). Never bound or returned; consumed like
+  /// `SIter`.
+  SIter2(SubExpr)
   /// `lo..<hi` / `lo..=hi` / `lo>=..hi` / `lo>..hi` as a value (core
   /// `Int32::until` shape, unit step, `hi` exclusive unless
   /// `inclusive`): a lazy `Iter[Int]`. Bounds are evaluated once.
@@ -3726,6 +3734,7 @@ fn extract_expr(
             match receiver {
               SIter(_)
               | SIterRev(_)
+              | SIter2(_)
               | SRange(_, _, _, _)
               | SIterMap(_, _)
               | SIterFilter(_, _)
@@ -3771,6 +3780,7 @@ fn extract_expr(
                 match receiver {
                   SIter(_)
                   | SIterRev(_)
+                  | SIter2(_)
                   | SRange(_, _, _, _)
                   | SIterMap(_, _)
                   | SIterFilter(_, _)
@@ -3815,6 +3825,7 @@ fn extract_expr(
                 match receiver {
                   SIter(_)
                   | SIterRev(_)
+                  | SIter2(_)
                   | SRange(_, _, _, _)
                   | SIterMap(_, _)
                   | SIterFilter(_, _)
@@ -3855,6 +3866,7 @@ fn extract_expr(
                 match receiver {
                   SIter(_)
                   | SIterRev(_)
+                  | SIter2(_)
                   | SRange(_, _, _, _)
                   | SIterMap(_, _)
                   | SIterFilter(_, _)
@@ -3895,6 +3907,7 @@ fn extract_expr(
                 match receiver {
                   SIter(_)
                   | SIterRev(_)
+                  | SIter2(_)
                   | SRange(_, _, _, _)
                   | SIterMap(_, _)
                   | SIterFilter(_, _)
@@ -3935,6 +3948,7 @@ fn extract_expr(
                 match receiver {
                   SIter(_)
                   | SIterRev(_)
+                  | SIter2(_)
                   | SRange(_, _, _, _)
                   | SIterMap(_, _)
                   | SIterFilter(_, _)
@@ -3996,6 +4010,7 @@ fn extract_expr(
                 match receiver {
                   SIter(_)
                   | SIterRev(_)
+                  | SIter2(_)
                   | SRange(_, _, _, _)
                   | SIterMap(_, _)
                   | SIterFilter(_, _)
@@ -4040,6 +4055,7 @@ fn extract_expr(
                 match receiver {
                   SIter(_)
                   | SIterRev(_)
+                  | SIter2(_)
                   | SRange(_, _, _, _)
                   | SIterMap(_, _)
                   | SIterFilter(_, _)
@@ -4129,6 +4145,19 @@ fn extract_expr(
             // `builtin/mutarrayview.mbt`): reverse iteration over a
             // view. The receiver type is checked at typecheck.
             SIterRev(extract_expr(self, ctx))
+          } else if method_name.name == "iter2" {
+            if args.length() != 0 {
+              raise error_at(loc, "'.iter2()' takes no arguments in the subset")
+            }
+            // `Array::iter2` / `ArrayView::iter2` /
+            // `MutArrayView::iter2` / `Bytes::iter2` /
+            // `BytesView::iter2` / `FixedArray::iter2` (core):
+            // index-value iteration, degraded to `Iter[(Int32, T)]`.
+            // No container disambiguation is needed (no
+            // `HashMap`/`HashSet::iter2`), so the receiver is kept
+            // as an ordinary expression and dispatched on its type
+            // at typecheck.
+            SIter2(extract_expr(self, ctx))
           } else if method_name.name == "map" || method_name.name == "filter" {
             if args.length() != 1 {
               raise error_at(
@@ -4151,6 +4180,7 @@ fn extract_expr(
                 match receiver {
                   SIter(_)
                   | SIterRev(_)
+                  | SIter2(_)
                   | SRange(_, _, _, _)
                   | SIterMap(_, _)
                   | SIterFilter(_, _)
@@ -4672,6 +4702,7 @@ fn extract_expr(
             match receiver {
               SIter(_)
               | SIterRev(_)
+              | SIter2(_)
               | SRange(_, _, _, _)
               | SIterMap(_, _)
               | SIterFilter(_, _)

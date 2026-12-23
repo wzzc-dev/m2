@@ -5599,6 +5599,7 @@ fn Lowerer::lower_expr(
     TEFilter(target, fun) => self.lower_filter(target, fun, env, mut_env, loops)
     TEIter(_)
     | TEIterRev(_)
+    | TEIter2(_)
     | TERange(_, _, _, _, _)
     | TEIterMap(_, _)
     | TEIterFilter(_, _)
@@ -15095,6 +15096,37 @@ priv enum IterSource {
     Bool,
     ResTy,
   )
+  /// `xs.iter2()` on an owned `Array[T]` / `FixedArray[T]` /
+  /// `Bytes`: released by the drain via `drop_value(base_ty, ...)`
+  /// (`ResArray` / `ResFixedArray` / `ResBytes` — the latter two
+  /// route through `mb_drop_array_*` helpers for struct/enum/tuple
+  /// elements, so the exact receiver type matters). `base_ptr` is
+  /// the payload pointer (header `meta` holds the length);
+  /// `elem_ty` is the element type (`ResByte` for `Bytes`, whose
+  /// payload is `i8` and is zero-extended to the `Byte` `i32`
+  /// container). `idx_slot` counts up from 0 and doubles as the
+  /// pair's index field.
+  IterIndexed(&@IR.Value, &@IR.Value, &@IR.Value, ResTy, ResTy)
+  /// `v.iter2()` on an `ArrayView[T]` / `MutArrayView[T]` /
+  /// `BytesView`: released by the drain via `drop_value(view_ty,
+  /// ...)`, which dispatches on `view_ty` (`mb_drop_array_view` /
+  /// `mb_drop_mut_array_view` / `mb_drop_bytes_view`) and decref's
+  /// the view's `buf` reference, so the backing payload stays alive
+  /// for the whole pull loop. All three view layouts are the same
+  /// `{ buf, start, length }`, so `buf_ptr` (view field 0) and
+  /// `start` / `len_value` (view fields 1 and 2, cached at setup)
+  /// load identically. `idx_slot` counts up from 0 relative to the
+  /// window; the backing index is `start + idx`. `elem_ty` is the
+  /// element type (`ResByte` for `BytesView`).
+  IterIndexedView(
+    &@IR.Value,
+    &@IR.Value,
+    &@IR.Value,
+    &@IR.Value,
+    &@IR.Value,
+    ResTy,
+    ResTy,
+  )
 }
 
 ///|
@@ -15213,6 +15245,78 @@ fn Lowerer::setup_iter_source(
         IterView(view_ptr, buf_ptr, start, view_len, idx_slot, true, target.ty),
         elem_ty,
       )
+    }
+    TEIter2(target) => {
+      // `xs.iter2()` (core `Array::iter2` / `ArrayView::iter2` /
+      // `MutArrayView::iter2` / `Bytes::iter2` / `BytesView::iter2`
+      // / `FixedArray::iter2`): lazy `Iter[(Int32, T)]` yielding the
+      // window-relative index (0-based) with each element. The
+      // receiver type decides the source shape: owned
+      // `Array`/`FixedArray`/`Bytes` read their length from the
+      // header `meta` and are dropped by the drain; views read
+      // `buf`/`start`/`length` from the view object and are dropped
+      // via their own view type. The pair type rides along as
+      // `source.ty`'s `ResIter(ResTuple([ResInt, elem]))`.
+      let (elem_ty, pair_ty) = match source.ty {
+        ResIter(ResTuple([_, elem])) => (elem, ResTuple([ResInt, elem]))
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.iter2()' chain root is not an Iter of pairs",
+          )
+      }
+      let base_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'.iter2()' target",
+      )
+      let idx_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_idx"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        idx_slot,
+      )
+      match target.ty {
+        ResArrayView(_) | ResMutArrayView(_) | ResBytesView => {
+          let buf_ptr = self.builder.createLoad(
+            self.ptr_ty,
+            self.view_field_ptr(base_ptr, 0, self.ptr_ty),
+          )
+          let start = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(base_ptr, 1, self.i32_ty),
+          )
+          let view_len = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(base_ptr, 2, self.i32_ty),
+          )
+          (
+            IterIndexedView(
+              base_ptr,
+              buf_ptr,
+              start,
+              view_len,
+              idx_slot,
+              target.ty,
+              elem_ty,
+            ),
+            pair_ty,
+          )
+        }
+        ResArray(_) | ResFixedArray(_) | ResBytes => {
+          let len_value = self.builder.createLoad(
+            self.i32_ty,
+            self.header_meta_ptr(base_ptr),
+          )
+          (
+            IterIndexed(base_ptr, len_value, idx_slot, target.ty, elem_ty),
+            pair_ty,
+          )
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.iter2()' target has unsupported type \{res_name(target.ty)}",
+          )
+      }
     }
     TEHashMapIter(name) => {
       let (key_ty, value_ty) = match source.ty {
@@ -15379,6 +15483,43 @@ fn Lowerer::setup_iter_source(
 }
 
 ///|
+/// Pack one `(idx, elem)` pair for an `iter2` source (the
+/// `IterIndexed` / `IterIndexedView` pulls), mirroring the tuple
+/// allocation of `IterPair`: a fresh `mb_struct_make_raw` object of
+/// the `(Int32, T)` layout, `idx` in field 0 and the already
+/// incref'd element in field 1. `idx` is an `i32` scalar and needs
+/// no reference bump.
+fn Lowerer::make_index_pair(
+  self : Lowerer,
+  idx_value : &@IR.Value,
+  elem_value : &@IR.Value,
+  elem_ty : ResTy,
+) -> &@IR.Value raise {
+  let pair_ty = self.tuple_payload_type([ResInt, elem_ty])
+  let pair_ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+    (
+      self.ctx.getConstInt32(self.tuple_layout_id_of([ResInt, elem_ty])) :
+      &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((pair_ty : &@IR.Type)),
+    ),
+  ])
+  let _ = self.builder.createStore(
+    idx_value,
+    self.struct_field_ptr(pair_ptr, pair_ty, 0),
+  )
+  let _ = self.builder.createStore(
+    elem_value,
+    self.struct_field_ptr(pair_ptr, pair_ty, 1),
+  )
+  pair_ptr
+}
+
+///|
 /// Pull one element from a source cursor. Branches to `elem_bb` on
 /// success (leaving the insertion point in `elem_bb` with the cursor
 /// advanced and a fresh owned reference for counted types) or to
@@ -15471,6 +15612,103 @@ fn Lowerer::iter_pull_source(
       let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
       self.incref(elem_ty, element)
       Some(element)
+    }
+    IterIndexed(base_ptr, len_value, idx_slot, _, elem_ty) => {
+      // `Array::iter2` / `FixedArray::iter2` / `Bytes::iter2`: the
+      // cursor doubles as the pair index, so `idx_value` is read
+      // before the increment and stored into the pair. `Bytes`
+      // payload is `i8` and is zero-extended to the `Byte` `i32`
+      // container, like `TEIndexGet` on `Bytes`.
+      let cond_bb = self.add_block(
+        self.builder.getInsertFunction(),
+        "iter_indexed_cond",
+      )
+      let _ = self.builder.createBr(cond_bb)
+      self.builder.setInsertPoint(cond_bb)
+      let current = self.builder.createLoad(self.i32_ty, idx_slot)
+      let in_range = self.builder.createICmpSLT(current, len_value)
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(in_range, elem_bb, merge_bb)
+      }
+      self.builder.setInsertPoint(elem_bb)
+      let idx_value = self.builder.createLoad(self.i32_ty, idx_slot)
+      let next_idx = self.builder.createAdd(
+        idx_value,
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      )
+      let _ = self.builder.createStore(next_idx, idx_slot)
+      let element = match elem_ty {
+        ResByte => {
+          let byte = self.builder.createLoad(
+            (self.ctx.getInt8Ty() : &@IR.Type),
+            self.element_ptr(
+              base_ptr,
+              (self.ctx.getInt8Ty() : &@IR.Type),
+              idx_value,
+            ),
+          )
+          self.builder.createZExt(byte, (self.i32_ty : &@IR.IntegerType))
+        }
+        _ => {
+          let elem = self.builder.createLoad(
+            self.elem_type(elem_ty),
+            self.element_ptr(base_ptr, self.elem_type(elem_ty), idx_value),
+          )
+          self.incref(elem_ty, elem)
+          elem
+        }
+      }
+      Some(self.make_index_pair(idx_value, element, elem_ty))
+    }
+    IterIndexedView(view_ptr, buf_ptr, start, len_value, idx_slot, _, elem_ty) => {
+      // `ArrayView::iter2` / `MutArrayView::iter2` /
+      // `BytesView::iter2`: `idx` counts up from 0 relative to the
+      // window and doubles as the pair index; the backing element
+      // lives at `buf[start + idx]`. `BytesView` payload is `i8`
+      // and is zero-extended to the `Byte` `i32` container, like
+      // `TEIndexGet` on `BytesView`.
+      let _ = view_ptr
+      let cond_bb = self.add_block(
+        self.builder.getInsertFunction(),
+        "iter_indexed_view_cond",
+      )
+      let _ = self.builder.createBr(cond_bb)
+      self.builder.setInsertPoint(cond_bb)
+      let current = self.builder.createLoad(self.i32_ty, idx_slot)
+      let in_range = self.builder.createICmpSLT(current, len_value)
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(in_range, elem_bb, merge_bb)
+      }
+      self.builder.setInsertPoint(elem_bb)
+      let idx_value = self.builder.createLoad(self.i32_ty, idx_slot)
+      let next_idx = self.builder.createAdd(
+        idx_value,
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      )
+      let _ = self.builder.createStore(next_idx, idx_slot)
+      let back_index = self.builder.createAdd(start, idx_value)
+      let element = match elem_ty {
+        ResByte => {
+          let byte = self.builder.createLoad(
+            (self.ctx.getInt8Ty() : &@IR.Type),
+            self.element_ptr(
+              buf_ptr,
+              (self.ctx.getInt8Ty() : &@IR.Type),
+              back_index,
+            ),
+          )
+          self.builder.createZExt(byte, (self.i32_ty : &@IR.IntegerType))
+        }
+        _ => {
+          let elem = self.builder.createLoad(
+            self.elem_type(elem_ty),
+            self.element_ptr(buf_ptr, self.elem_type(elem_ty), back_index),
+          )
+          self.incref(elem_ty, elem)
+          elem
+        }
+      }
+      Some(self.make_index_pair(idx_value, element, elem_ty))
     }
     IterPair(keys_ptr, values_ptr, len_value, idx_slot) => {
       let (key_ty, value_ty) = match elem_ty {
@@ -15789,6 +16027,7 @@ fn Lowerer::build_iter_cursor(
   match chain.kind {
     TEIter(_)
     | TEIterRev(_)
+    | TEIter2(_)
     | TERange(_, _, _, _, _)
     | TEHashMapIter(_)
     | TEHashMapKeys(_)
@@ -16105,6 +16344,18 @@ fn Lowerer::iter_cursor_cleanup(
         // view's own type picks the drop helper (`mb_drop_array_view`
         // vs `mb_drop_mut_array_view`).
         IterView(view_ptr, _, _, _, _, _, view_ty) =>
+          self.drop_value(view_ty, view_ptr)
+        // The `TEIter2` owned drain holds its own fresh reference to
+        // the array / FixedArray / Bytes (taken by `lower_as_value`
+        // in setup); release it here via the exact receiver type,
+        // like `IterArray`.
+        IterIndexed(base_ptr, _, _, base_ty, _) =>
+          self.drop_value(base_ty, base_ptr)
+        // The `TEIter2` view drain holds its own fresh reference to
+        // the view (taken by `lower_as_value` in setup); releasing
+        // it decref's the view's `buf`, so the backing payload
+        // stays alive for the whole pull loop, like `IterView`.
+        IterIndexedView(view_ptr, _, _, _, _, view_ty, _) =>
           self.drop_value(view_ty, view_ptr)
       }
     IterTakeCursor(_, inner) => self.iter_cursor_cleanup(inner)
