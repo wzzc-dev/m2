@@ -5806,6 +5806,10 @@ fn Lowerer::lower_expr(
       self.lower_array_clamped_view(
         target, start_opt, end_opt, env, mut_env, loops,
       )
+    TEMutClampedView(target, start_opt, end_opt) =>
+      self.lower_mut_clamped_view(
+        target, start_opt, end_opt, env, mut_env, loops,
+      )
     TEStartOffset(target) =>
       self.lower_start_offset(target, env, mut_env, loops)
     TEToOwned(target) =>
@@ -11846,10 +11850,13 @@ fn Lowerer::lower_mut_array_view(
 }
 
 ///|
-/// Lower `v.exact_view(start~, end?)` (core
-/// `MutArrayView::exact_view`): a bounds-checked read-only
-/// `ArrayView` into a sub-range of a `MutArrayView`. Reuses the
-/// `ArrayView` layout; the source view is dropped after rebasing.
+/// Lower `v.exact_view(start~, end?)` (core `Array::exact_view` /
+/// `ArrayView::exact_view` / `MutArrayView::exact_view`): a
+/// bounds-checked read-only `ArrayView` into a sub-range of the
+/// receiver, bounds relative to the receiver. Delegates to the
+/// shared `lower_view` trap-check skeleton, which transfers an
+/// `Array` receiver's fresh owned reference and rebases a view
+/// receiver (`base_start + start`) before dropping it.
 fn Lowerer::lower_exact_view(
   self : Lowerer,
   target : TypedExpr,
@@ -12338,12 +12345,16 @@ fn Lowerer::lower_array_clamped_view(
 }
 
 ///|
-/// Lower `v.clamped_view(start?, end?)` (core `ArrayView::clamped_view`):
-/// `start` and `end` are each clamped into `[0, length]` (end
-/// defaults to the length), then `hi = max(hi, lo)` so an inverted
-/// range yields an empty view at `lo`. Never traps. The sub-view is
-/// built with `construct_view`, rebasing onto the source view's
-/// backing array; the source view is dropped afterwards.
+/// Lower `v.clamped_view(start?, end?)` (core `ArrayView::clamped_view` /
+/// `MutArrayView::clamped_view`): `start` and `end` are each clamped
+/// into `[0, length]` (end defaults to the length), then
+/// `hi = max(hi, lo)` so an inverted range yields an empty view at
+/// `lo`. Never traps. The sub-view is built with `construct_view`,
+/// rebasing onto the source view's backing array; the source view is
+/// dropped afterwards via `drop_value`, which dispatches on
+/// `target.ty` (`ResArrayView` -> `mb_drop_array_view`,
+/// `ResMutArrayView` -> `mb_drop_mut_array_view`, as with #400's
+/// `IterView` drain).
 fn Lowerer::lower_clamped_view(
   self : Lowerer,
   target : TypedExpr,
@@ -12419,6 +12430,26 @@ fn Lowerer::lower_clamped_view(
   let _ = self.builder.createCall(self.runtime_func("mb_incref"), [buf])
   self.drop_value(target.ty, view_ptr)
   Some(sub_view)
+}
+
+///|
+/// Lower `v.clamped_view(start?, end?)` (core
+/// `MutArrayView::clamped_view`): identical to
+/// `lower_clamped_view` — clamp, rebase onto the backing array, and
+/// release the source view through `drop_value(target.ty, ...)`,
+/// which picks `mb_drop_mut_array_view` for a `ResMutArrayView`
+/// receiver. Kept as a separate entry so the dispatch reads the
+/// receiver kind directly, mirroring `lower_array_clamped_view`.
+fn Lowerer::lower_mut_clamped_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start_opt : TypedExpr?,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  self.lower_clamped_view(target, start_opt, end_opt, env, mut_env, loops)
 }
 
 ///|

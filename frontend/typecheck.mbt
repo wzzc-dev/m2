@@ -242,9 +242,10 @@ priv enum TeKind {
   /// writable `MutArrayView[T]`; start/end are `None` for the
   /// defaults 0 / length.
   TEMutArrayView(TypedExpr, TypedExpr?, TypedExpr?)
-  /// `v.exact_view(start?, end?)` — read-only `ArrayView[T]` into a
-  /// sub-range of a `MutArrayView[T]`; start/end are `None` for the
-  /// defaults 0 / length.
+  /// `xs.exact_view(start?, end?)` / `v.exact_view(start?, end?)` —
+  /// read-only `ArrayView[T]` into a sub-range of an `Array[T]`,
+  /// `ArrayView[T]` or `MutArrayView[T]` (bounds relative to the
+  /// receiver); start/end are `None` for the defaults 0 / length.
   TEExactView(TypedExpr, TypedExpr?, TypedExpr?)
   /// `v.get_view(start?, end?)` (core `ArrayView::get_view`) —
   /// `ArrayView[T]?`; `Some` when `0 <= start <= end <= length`,
@@ -266,6 +267,11 @@ priv enum TeKind {
   /// `hi = max(hi, lo)`; never traps. start/end are `None` for the
   /// defaults 0 / length.
   TEArrayClampedView(TypedExpr, TypedExpr?, TypedExpr?)
+  /// `v.clamped_view(start?, end?)` (core
+  /// `MutArrayView::clamped_view`) — a read-only sub-view with
+  /// `start`/`end` clamped into `[0, length]` and `hi = max(hi, lo)`;
+  /// never traps. start/end are `None` for the defaults 0 / length.
+  TEMutClampedView(TypedExpr, TypedExpr?, TypedExpr?)
   /// `v.start_offset()` (core `ArrayView::start_offset` /
   /// `MutArrayView::start_offset`) — the view's absolute start index
   /// in the backing array.
@@ -3221,6 +3227,11 @@ fn collect_break_types(
       opt(end_opt)
     }
     TEArrayClampedView(target, start_opt, end_opt) => {
+      sub(target)
+      opt(start_opt)
+      opt(end_opt)
+    }
+    TEMutClampedView(target, start_opt, end_opt) => {
       sub(target)
       opt(start_opt)
       opt(end_opt)
@@ -8597,15 +8608,18 @@ fn check_expr_mut_try(
       )
     }
     SExactView(target, start_opt, end_opt) => {
-      // Core `MutArrayView::exact_view`: a bounds-checked read-only
-      // window into a writable view. `Array::exact_view` /
-      // `ArrayView::exact_view` are not in the subset (the `[...]`
-      // slice already covers the Array/ArrayView spelling).
+      // Core `Array::exact_view` / `ArrayView::exact_view` /
+      // `MutArrayView::exact_view`: a bounds-checked read-only
+      // window; `start`/`end` are relative to the receiver (the
+      // array's own indices for `Array`, the current view's window
+      // for the two view kinds). Out-of-bounds traps at lowering.
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match target_typed.ty {
+        ResArray(elem) => elem
+        ResArrayView(elem) => elem
         ResMutArrayView(elem) => elem
         ResNever =>
           raise FrontendError(
@@ -8613,7 +8627,7 @@ fn check_expr_mut_try(
           )
         other =>
           raise FrontendError(
-            "'.exact_view()' target: expected a MutArrayView type, found \{res_name(other)}",
+            "'.exact_view()' target: expected an Array, ArrayView or MutArrayView type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {
@@ -8644,24 +8658,27 @@ fn check_expr_mut_try(
       )
     }
     SClampedView(target, start_opt, end_opt) => {
-      // Core `ArrayView::clamped_view` / `Array::clamped_view`: a
-      // sub-view with `start`/`end` each clamped into `[0, length]`
-      // and `hi = max(hi, lo)`; never traps. `MutArrayView`
-      // receivers are rejected.
+      // Core `ArrayView::clamped_view` / `Array::clamped_view` /
+      // `MutArrayView::clamped_view`: a sub-view with `start`/`end`
+      // each clamped into `[0, length]` and `hi = max(hi, lo)`;
+      // never traps. The receiver kind picks the typed node: `Array`
+      // transfers its fresh owned reference, the two view kinds
+      // rebase onto the backing array and drop the source view.
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
-      let (elem_ty, from_array) = match target_typed.ty {
-        ResArray(elem) => (elem, true)
-        ResArrayView(elem) => (elem, false)
+      let (elem_ty, from_array, from_mut) = match target_typed.ty {
+        ResArray(elem) => (elem, true, false)
+        ResArrayView(elem) => (elem, false, false)
+        ResMutArrayView(elem) => (elem, false, true)
         ResNever =>
           raise FrontendError(
             "'.clamped_view()' target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'.clamped_view()' target: expected an Array or ArrayView type, found \{res_name(other)}",
+            "'.clamped_view()' target: expected an Array, ArrayView or MutArrayView type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {
@@ -8688,6 +8705,8 @@ fn check_expr_mut_try(
       }
       let typed_expr = if from_array {
         TEArrayClampedView(target_typed, start_typed, end_typed)
+      } else if from_mut {
+        TEMutClampedView(target_typed, start_typed, end_typed)
       } else {
         TEClampedView(target_typed, start_typed, end_typed)
       }
@@ -17443,6 +17462,17 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
           None => ()
         }
       }
+      TEMutClampedView(target, start_opt, end_opt) => {
+        walk(target)
+        match start_opt {
+          Some(start) => walk(start)
+          None => ()
+        }
+        match end_opt {
+          Some(end) => walk(end)
+          None => ()
+        }
+      }
       TEStartOffset(target) => walk(target)
       TEToOwned(target) => walk(target)
       TEBytesSubbytes(target, start, end_opt) => {
@@ -18770,6 +18800,17 @@ fn collect_container_types(
             None => ()
           }
         }
+        TEMutClampedView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
         TEStartOffset(target) => walk(target)
         TEToOwned(target) => walk(target)
         TEBytesSubbytes(target, start, end_opt) => {
@@ -19451,6 +19492,17 @@ fn collect_tuple_types(
           }
         }
         TEArrayClampedView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEMutClampedView(target, start_opt, end_opt) => {
           walk(target)
           match start_opt {
             Some(start) => walk(start)

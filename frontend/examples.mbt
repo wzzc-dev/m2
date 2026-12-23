@@ -1781,6 +1781,63 @@ pub fn acceptance_source() -> String {
     #|  r[1] * 10 + r.length()
     #|}
     #|
+    #|fn array_exact_view_middle() -> Int {
+    #|  let r = [10, 20, 30, 40, 50].exact_view(start=1, end=4)
+    #|  r[0] * 100 + r[1] * 10 + r[2]
+    #|}
+    #|
+    #|fn array_exact_view_defaults() -> Int {
+    #|  let a = [1, 2, 3].exact_view().length()
+    #|  let b = [1, 2, 3].exact_view(start=1).length()
+    #|  a * 10 + b
+    #|}
+    #|
+    #|fn array_exact_view_empty() -> Int {
+    #|  [1, 2, 3].exact_view(start=1, end=1).length()
+    #|}
+    #|
+    #|fn array_view_exact_view_nested() -> Int {
+    #|  let v = [1, 2, 3, 4, 5, 6][1:6]
+    #|  let r = v.exact_view(start=1, end=3)
+    #|  r[0] * 10 + r.start_offset()
+    #|}
+    #|
+    #|fn array_view_exact_view_defaults() -> Int {
+    #|  let v = [5, 6, 7, 8][1:4]
+    #|  let a = v.exact_view().length()
+    #|  let b = v.exact_view(start=1).length()
+    #|  a * 10 + b
+    #|}
+    #|
+    #|fn mut_array_view_clamped_view_overrange() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=5)
+    #|  let c = v.clamped_view(start=-3, end=99)
+    #|  c.length() * 10 + c[0]
+    #|}
+    #|
+    #|fn mut_array_view_clamped_view_inverted() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=5)
+    #|  let c = v.clamped_view(start=3, end=1)
+    #|  c.length() * 10 + c.start_offset()
+    #|}
+    #|
+    #|fn mut_array_view_clamped_view_defaults() -> Int {
+    #|  let mut xs = [1, 2, 3, 4]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  let a = v.clamped_view().length()
+    #|  let b = v.clamped_view(end=2).length()
+    #|  a * 10 + b
+    #|}
+    #|
+    #|fn mut_array_view_clamped_view_start_clamp() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=5)
+    #|  let c = v.clamped_view(start=10)
+    #|  c.length() * 10 + c.start_offset()
+    #|}
+    #|
     #|fn mut_array_view_length() -> Int {
     #|  let xs = [1, 2, 3, 4, 5]
     #|  xs.mut_view(start=1, end=4).length()

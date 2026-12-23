@@ -400,21 +400,22 @@ priv enum SubExpr {
   /// `xs[start..end]` (defaults: start 0, end the length;
   /// out-of-bounds traps via `mb_abort`)
   SMutArrayView(SubExpr, SubExpr?, SubExpr?)
-  /// `v.exact_view(start~, end?)` — a read-only `ArrayView[T]` into a
-  /// sub-range of a `MutArrayView[T]` (defaults: start 0, end the
-  /// view length; out-of-bounds traps via `mb_abort`)
+  /// `v.exact_view(start~, end?)` (core `Array::exact_view` /
+  /// `ArrayView::exact_view` / `MutArrayView::exact_view`) — a
+  /// read-only `ArrayView[T]` into a sub-range of the receiver
+  /// (bounds relative to the receiver; defaults: start 0, end the
+  /// receiver's length; out-of-bounds traps via `mb_abort`)
   SExactView(SubExpr, SubExpr?, SubExpr?)
   /// `v.start_offset()` (core `ArrayView::start_offset` /
   /// `MutArrayView::start_offset`) — the view's absolute start index
   /// in the backing array. Receiver must be `ArrayView[T]` or
   /// `MutArrayView[T]` (`Array` rejected at typecheck).
   SStartOffset(SubExpr)
-  /// `v.clamped_view(start~, end?)` (core `ArrayView::clamped_view`)
-  /// / `xs.clamped_view(start~, end?)` (core `Array::clamped_view`)
-  /// — a sub-view with `start`/`end` each clamped to `[0, length]`
-  /// and `hi = max(hi, lo)`; never traps. Receiver must be
-  /// `ArrayView[T]` or `Array[T]` (`MutArrayView` rejected at
-  /// typecheck).
+  /// `v.clamped_view(start~, end?)` (core `ArrayView::clamped_view` /
+  /// `Array::clamped_view` / `MutArrayView::clamped_view`) — a
+  /// sub-view with `start`/`end` each clamped to `[0, length]` and
+  /// `hi = max(hi, lo)`; never traps. Receiver must be `Array[T]`,
+  /// `ArrayView[T]` or `MutArrayView[T]`.
   SClampedView(SubExpr, SubExpr?, SubExpr?)
   /// `v.to_owned()` (core `ArrayView::to_owned`) — a fresh owned
   /// `Array[T]` holding the view's elements (reference elements
