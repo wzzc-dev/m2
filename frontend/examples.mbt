@@ -4359,6 +4359,79 @@ pub fn acceptance_source() -> String {
     #|  }
     #|}
     #|
+    #|fn float_grade(x : Float) -> Int {
+    #|  match x {
+    #|    _..<0.0F => 1
+    #|    0.0F..<=1.0F => 2
+    #|    1.0F..<2.0F => 3
+    #|    2.0F..<=3.0F => 4
+    #|    _ => 5
+    #|  }
+    #|}
+    #|
+    #|fn float_nan_grade() -> Int {
+    #|  match 0.0F / 0.0F {
+    #|    0.0F..<=1.0F => 1
+    #|    _ => 2
+    #|  }
+    #|}
+    #|
+    #|fn double_grade(x : Double) -> Int {
+    #|  match x {
+    #|    _..<0.0 => 1
+    #|    0.0..<=1.0 => 2
+    #|    1.0..<2.0 => 3
+    #|    _ => 4
+    #|  }
+    #|}
+    #|
+    #|fn float_literal(x : Float) -> Int {
+    #|  match x {
+    #|    1.5F => 1
+    #|    _ => 0
+    #|  }
+    #|}
+    #|
+    #|fn double_literal(x : Double) -> Int {
+    #|  match x {
+    #|    1.5 => 1
+    #|    _ => 0
+    #|  }
+    #|}
+    #|
+    #|fn bytes_tag(b : Bytes) -> Int {
+    #|  match b {
+    #|    b"hello" => 1
+    #|    b"hell" => 2
+    #|    b"" => 3
+    #|    other => other.to_array().length()
+    #|  }
+    #|}
+    #|
+    #|fn bytes_tag_hello() -> Int {
+    #|  bytes_tag(b"hello")
+    #|}
+    #|
+    #|fn bytes_tag_hell() -> Int {
+    #|  bytes_tag(b"hell")
+    #|}
+    #|
+    #|fn bytes_tag_empty() -> Int {
+    #|  bytes_tag(b"")
+    #|}
+    #|
+    #|fn bytes_tag_prefix() -> Int {
+    #|  bytes_tag(b"hellx")
+    #|}
+    #|
+    #|fn bytes_tag_longer() -> Int {
+    #|  bytes_tag(b"helloo")
+    #|}
+    #|
+    #|fn bytes_tag_other() -> Int {
+    #|  bytes_tag(b"abc")
+    #|}
+    #|
     #|fn valued_block_two(c : Bool, d : Bool) -> Int {
     #|  blk~: {
     #|    if c {

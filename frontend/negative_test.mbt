@@ -510,7 +510,7 @@ test "errors: match shape, exhaustiveness and patterns" {
     "fn f(x : Int) -> Int { match x { } }", "match requires at least one case",
   )
   expect_failure(
-    "fn f(u : Unit) -> Int { match u { _ => 1 } }", "match in the subset only supports integer, Bool, String, enum, tuple and Array scrutinees, found Unit",
+    "fn f(u : Unit) -> Int { match u { _ => 1 } }", "match in the subset only supports integer, Bool, String, Bytes, Float, Double, enum, tuple and Array scrutinees, found Unit",
   )
   let int_bool_pattern =
     #|fn f(x : Int) -> Int {

@@ -159,13 +159,84 @@ test "floats reject mixed types, integers, shifts and bitwise ops" {
 }
 
 ///|
-test "match on Float and Double scrutinees is rejected" {
+test "match on Float and Double scrutinees: literal and range patterns" {
+  // Float/Double literal patterns lower to ordered `fcmp oeq`;
+  // range patterns to ordered `fcmp` predicates, so a NaN
+  // scrutinee fails every comparison and falls through. Both
+  // still require an explicit catch-all (frontend extension:
+  // core rejects float ranges outright).
+  let float_source =
+    #|fn f(x : Float) -> Int {
+    #|  match x {
+    #|    1.5F => 1
+    #|    0.0F..<=2.0F => 2
+    #|    _ => 0
+    #|  }
+    #|}
+  let float_ir = ir_of(float_source)
+  assert_has(float_ir, "fcmp oeq float")
+  assert_has(float_ir, "fcmp ole float")
+  assert_has(float_ir, "fcmp oge float")
+  let double_source =
+    #|fn g(x : Double) -> Int {
+    #|  match x {
+    #|    1.5 => 1
+    #|    0.0..<2.0 => 2
+    #|    _ => 0
+    #|  }
+    #|}
+  let double_ir = ir_of(double_source)
+  assert_has(double_ir, "fcmp oeq double")
+  assert_has(double_ir, "fcmp olt double")
+  let float_no_catch_all =
+    #|fn h(x : Float) -> Int {
+    #|  match x {
+    #|    1.5F => 1
+    #|  }
+    #|}
   expect_failure(
-    "fn f(x : Float) -> Int { match x { _ => 0 } }", "match in the subset only supports integer, Bool, String, enum, tuple and Array scrutinees, found Float",
+    float_no_catch_all, "match on Float must end with a wildcard '_' or binding catch-all pattern",
   )
+  let double_no_catch_all =
+    #|fn h(x : Double) -> Int {
+    #|  match x {
+    #|    1.5 => 1
+    #|  }
+    #|}
   expect_failure(
-    "fn f(x : Double) -> Int { match x { _ => 0 } }", "match in the subset only supports integer, Bool, String, enum, tuple and Array scrutinees, found Double",
+    double_no_catch_all, "match on Double must end with a wildcard '_' or binding catch-all pattern",
   )
+  // Cross-width literal patterns are rejected.
+  let float_double_lit =
+    #|fn f(x : Float) -> Int {
+    #|  match x {
+    #|    1.5 => 1
+    #|    _ => 0
+    #|  }
+    #|}
+  expect_failure(
+    float_double_lit, "double literal pattern cannot match a Float scrutinee",
+  )
+  let double_float_lit =
+    #|fn f(x : Double) -> Int {
+    #|  match x {
+    #|    1.5F => 1
+    #|    _ => 0
+    #|  }
+    #|}
+  expect_failure(
+    double_float_lit, "float literal pattern cannot match a Double scrutinee",
+  )
+  // Duplicate float literal patterns are rejected.
+  let dup_float_lit =
+    #|fn f(x : Float) -> Int {
+    #|  match x {
+    #|    1.5F => 1
+    #|    1.5F => 2
+    #|    _ => 0
+    #|  }
+    #|}
+  expect_failure(dup_float_lit, "duplicate float literal pattern")
 }
 
 ///|

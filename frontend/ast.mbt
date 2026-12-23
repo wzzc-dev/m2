@@ -161,6 +161,16 @@ priv enum SubPattern {
   /// value is the Unicode scalar; matches only a `Char` scrutinee.
   SPCharLit(Int32)
   SPBoolLit(Bool)
+  /// Float literal pattern (`2.25F`); matches only a `Float`
+  /// scrutinee by ordered equality (`==`).
+  SPFloatLit(Float)
+  /// Double literal pattern (`2.25`); matches only a `Double`
+  /// scrutinee by ordered equality (`==`).
+  SPDoubleLit(Double)
+  /// Bytes literal pattern (`b"..."`); matches only a `Bytes`
+  /// scrutinee by exact byte-wise equality. Value is the decoded
+  /// raw bytes, mirroring `SBytesLit`.
+  SPBytesLit(Array[Int32])
   SPWild
   SPBind(String)
   /// `Variant(args...)` constructor pattern for an `enum` scrutinee.
@@ -180,12 +190,17 @@ priv enum SubPattern {
   /// Range pattern, normalised so `lo` is always the lower bound and
   /// `hi` the upper bound: matches when `lo <= x` and `x <= hi`
   /// (`inclusive_hi`) or `x < hi` (otherwise). Endpoints are integer,
-  /// char or byte literal patterns, or `SPWild` (unbounded on that
-  /// side). Parser `RangeKind::Inclusive` (`lo..=hi`, `lo..<hi` maps
-  /// via `Exclusive`) and `InclusiveReverse` (`hi>=..lo`) both set
-  /// `inclusive_hi`; `Exclusive` (`lo..<hi`) and `ExclusiveReverse`
-  /// (`hi>..lo`) clear it; the reverse kinds swap the parser's
-  /// operand order during extraction.
+  /// char, byte or float/double literal patterns, or `SPWild`
+  /// (unbounded on that side). Parser `RangeKind::Inclusive`
+  /// (`lo..=hi`, `lo..<hi` maps via `Exclusive`) and
+  /// `InclusiveReverse` (`hi>=..lo`) both set `inclusive_hi`;
+  /// `Exclusive` (`lo..<hi`) and `ExclusiveReverse` (`hi>..lo`) clear
+  /// it; the reverse kinds swap the parser's operand order during
+  /// extraction. Float/Double ranges are a frontend extension: core
+  /// rejects them ("Type Float is not supported by range pattern"),
+  /// but the parser expresses them identically, so they lower to the
+  /// same ordered `fcmp` predicates (NaN fails every ordered
+  /// comparison and falls through to the next case).
   SPRanged(SubPattern, SubPattern, Bool)
   /// Or-pattern `p1 | p2 | ...` (parser `Pattern::Or`, flattened
   /// right-associatively). Every branch must bind the same set of
@@ -2176,9 +2191,27 @@ fn extract_pattern_constant(
     }
     Bool(value) => SPBoolLit(value)
     String(text) => SPStringLit(decode_string_literal(text, loc))
+    Float(text) => {
+      let value = parse_float_literal(text) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      SPFloatLit(value)
+    }
+    Double(text) => {
+      let value = parse_double_literal(text) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      SPDoubleLit(value)
+    }
+    Bytes(text) => {
+      let bytes = decode_bytes_literal(text, loc) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      SPBytesLit(bytes)
+    }
     _ =>
       raise error_at(
-        loc, "only integer, byte, char, boolean and string literal patterns are supported",
+        loc, "only integer, byte, bytes, char, float, double, boolean and string literal patterns are supported",
       )
   }
 }

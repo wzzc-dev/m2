@@ -100,7 +100,10 @@ test "range patterns: rejected shapes" {
   expect_failure(
     wrong_width, "integer range bound cannot match a Int64 scrutinee",
   )
-  // Float scrutinees cannot take range patterns (core agrees).
+  // Float/Double range patterns are a frontend extension (core
+  // rejects them: "Type Float is not supported by range pattern").
+  // They compile to ordered `fcmp` predicates, so the IR contains
+  // no integer compare at all.
   let float_source =
     #|fn f(x : Float) -> Int {
     #|  match x {
@@ -108,10 +111,39 @@ test "range patterns: rejected shapes" {
     #|    _ => 2
     #|  }
     #|}
-  // Rejected while extracting the float literal bound (float
-  // literal patterns are not part of the subset at all).
+  let float_ir = ir_of(float_source)
+  assert_has(float_ir, "fcmp olt float")
+  assert_has(float_ir, "fcmp oge float")
+  let double_source =
+    #|fn g(x : Double) -> Int {
+    #|  match x {
+    #|    0.0..<=1.0 => 1
+    #|    _ => 2
+    #|  }
+    #|}
+  let double_ir = ir_of(double_source)
+  assert_has(double_ir, "fcmp ole double")
+  // Wrong-width float bound against an integer scrutinee.
+  let float_bound_int =
+    #|fn h(x : Int) -> Int {
+    #|  match x {
+    #|    0.0F..<1.0F => 1
+    #|    _ => 2
+    #|  }
+    #|}
   expect_failure(
-    float_source, "only integer, byte, char, boolean and string literal patterns are supported",
+    float_bound_int, "float range bound cannot match a Int scrutinee",
+  )
+  // Float bound against a Double scrutinee (and vice versa).
+  let float_bound_double =
+    #|fn h(x : Double) -> Int {
+    #|  match x {
+    #|    0.0F..<1.0F => 1
+    #|    _ => 2
+    #|  }
+    #|}
+  expect_failure(
+    float_bound_double, "float range bound cannot match a Double scrutinee",
   )
   // A range case still needs an explicit catch-all.
   let no_catch_all =
@@ -243,12 +275,75 @@ test "string literal patterns: rejected shapes" {
   expect_failure(
     wrong_type, "string literal pattern cannot match a Int scrutinee",
   )
-  // Bytes scrutinee is not supported at all.
-  let bytes_source =
+  // Bytes scrutinee is supported, but still needs an explicit
+  // catch-all and rejects non-Bytes literal patterns.
+  let bytes_no_catch_all =
     #|fn f(b : Bytes) -> Int {
     #|  match b {
-    #|    _ => 1
+    #|    b"a" => 1
     #|  }
     #|}
-  expect_failure(bytes_source, "found Bytes")
+  expect_failure(
+    bytes_no_catch_all, "match on Bytes must end with a wildcard '_' or binding catch-all pattern",
+  )
+  let bytes_wrong_type =
+    #|fn f(b : Bytes) -> Int {
+    #|  match b {
+    #|    "a" => 1
+    #|    _ => 2
+    #|  }
+    #|}
+  expect_failure(
+    bytes_wrong_type, "string literal pattern cannot match a Bytes scrutinee",
+  )
+}
+
+///|
+test "bytes literal patterns: exact byte-wise match, binding catch-all" {
+  // Core semantics (probe, moon 0.1.20261126): a `b"..."` pattern
+  // matches only a scrutinee of the same length and content —
+  // never a prefix. Lowering checks the header length first, then
+  // each byte in order.
+  let source =
+    #|fn tag(b : Bytes) -> Int {
+    #|  match b {
+    #|    b"hello" => 1
+    #|    b"hell" => 2
+    #|    other => other.to_array().length()
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "mb_bytes_make_raw")
+  assert_has(ir, "icmp eq i32")
+  // Empty literal: length-only test, no byte loop.
+  let empty_source =
+    #|fn empty(b : Bytes) -> Int {
+    #|  match b {
+    #|    b"" => 1
+    #|    _ => 0
+    #|  }
+    #|}
+  let empty_ir = ir_of(empty_source)
+  assert_has(empty_ir, "icmp eq i32")
+  // Duplicate bytes literal.
+  let dup_source =
+    #|fn f(b : Bytes) -> Int {
+    #|  match b {
+    #|    b"a" => 1
+    #|    b"a" => 2
+    #|    _ => 3
+    #|  }
+    #|}
+  expect_failure(dup_source, "duplicate bytes literal pattern in match")
+  // Bytes literal against a non-Bytes scrutinee.
+  let wrong_source =
+    #|fn f(x : Int) -> Int {
+    #|  match x {
+    #|    b"a" => 1
+    #|    _ => 2
+    #|  }
+    #|}
+  expect_failure(
+    wrong_source, "bytes literal pattern cannot match a Int scrutinee",
+  )
 }

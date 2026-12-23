@@ -1574,6 +1574,34 @@ fn is_catch_all(pattern : SubPattern) -> Bool {
 }
 
 ///|
+
+///|
+/// Materialize a `Float` constant into a register value. MoonMIR's
+/// riscv64 backend loads a bare float `FImm` with the *double*
+/// bit pattern (`li` + `fmv.w.x`), so a `Float` constant in a
+/// comparison or store would be truncated garbage. Route the
+/// constant through `fneg` of its negation instead (negation is
+/// exact), producing a register move — the same workaround as
+/// `materialize_float_return`. Non-`Float` values pass through.
+fn Lowerer::materialize_float_const(
+  self : Lowerer,
+  value : &@IR.Value,
+) -> &@IR.Value raise FrontendError {
+  match value.tryAsConstantEnum() {
+    Some(ConstantFP(constant)) if value.getType().asTypeEnum() is FloatType(_) =>
+      self.builder.createFNeg(
+        self.ctx.getConstFloat(-Float::from_double(constant.getValue())),
+      ) catch {
+        _ =>
+          raise FrontendError(
+            "internal lowering error: Float constant materialization failed",
+          )
+      }
+    _ => value
+  }
+}
+
+///|
 fn Lowerer::literal_pattern_value(
   self : Lowerer,
   pattern : SubPattern,
@@ -1587,6 +1615,9 @@ fn Lowerer::literal_pattern_value(
     SPByteLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
     SPCharLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
     SPBoolLit(value) => (self.ctx.getConstBool(value) : &@IR.Value)
+    SPFloatLit(value) =>
+      self.materialize_float_const((self.ctx.getConstFloat(value) : &@IR.Value))
+    SPDoubleLit(value) => (self.ctx.getConstDouble(value) : &@IR.Value)
     _ =>
       raise FrontendError("internal lowering error: expected a literal pattern")
   }
@@ -2305,6 +2336,9 @@ fn Lowerer::range_bound_value(
       (self.ctx.getConstInt64(value.to_int64()) : &@IR.Value)
     SPByteLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
     SPCharLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
+    SPFloatLit(value) =>
+      self.materialize_float_const((self.ctx.getConstFloat(value) : &@IR.Value))
+    SPDoubleLit(value) => (self.ctx.getConstDouble(value) : &@IR.Value)
     _ =>
       raise FrontendError(
         "internal lowering error: expected a range bound literal",
@@ -2444,9 +2478,48 @@ fn Lowerer::test_pattern(
             }
           }
         }
+        ResFloat | ResDouble => {
+          // Float/Double ranges (frontend extension; core rejects
+          // them) lower to the same ordered predicates as float
+          // comparisons: `lo <= x` and `x <= hi` / `x < hi`, using
+          // the ordered `fcmp` forms so a NaN scrutinee fails every
+          // test and falls through, exactly like `x >= lo` / `x <=
+          // hi` in an expression. `_` bounds are unbounded.
+          let func = self.builder.getInsertFunction()
+          let mut ok_bb = self.add_block(func, "pat_test_ok")
+          match lo {
+            SPWild => ()
+            _ => {
+              let lo_value = self.range_bound_value(lo, ty)
+              let ge = self.builder.createFCmpOGE(value, lo_value)
+              if !self.block_terminated() {
+                let _ = self.builder.createCondBr(ge, ok_bb, fail_bb)
+              }
+              self.builder.setInsertPoint(ok_bb)
+              ok_bb = self.add_block(func, "pat_test_ok")
+            }
+          }
+          match hi {
+            SPWild => {
+              let _ = ok_bb
+            }
+            _ => {
+              let hi_value = self.range_bound_value(hi, ty)
+              let le = if inclusive_hi {
+                self.builder.createFCmpOLE(value, hi_value)
+              } else {
+                self.builder.createFCmpOLT(value, hi_value)
+              }
+              if !self.block_terminated() {
+                let _ = self.builder.createCondBr(le, ok_bb, fail_bb)
+              }
+              self.builder.setInsertPoint(ok_bb)
+            }
+          }
+        }
         _ =>
           raise FrontendError(
-            "internal lowering error: range pattern against non-integer value",
+            "internal lowering error: range pattern against non-numeric value",
           )
       }
     SPOr(branches) => {
@@ -2492,6 +2565,26 @@ fn Lowerer::test_pattern(
       }
       self.builder.setInsertPoint(ok_bb)
     }
+    SPFloatLit(_) | SPDoubleLit(_) => {
+      // Ordered equality, matching float `==` in expressions: a
+      // NaN scrutinee never matches a literal pattern.
+      let literal = self.literal_pattern_value(pattern)
+      let comparison = self.builder.createFCmpOEQ(value, literal)
+      let func = self.builder.getInsertFunction()
+      let ok_bb = self.add_block(func, "pat_test_ok")
+      if !self.block_terminated() {
+        let _ = self.builder.createCondBr(comparison, ok_bb, fail_bb)
+      }
+      self.builder.setInsertPoint(ok_bb)
+    }
+    SPBytesLit(bytes) =>
+      match ty {
+        ResBytes => self.test_bytes_pattern(value, bytes, fail_bb)
+        _ =>
+          raise FrontendError(
+            "internal lowering error: bytes pattern against non-Bytes value",
+          )
+      }
     SPConstr(variant, arg_pats) =>
       match ty {
         ResEnum(enum_name) => {
@@ -2627,6 +2720,58 @@ fn Lowerer::test_pattern(
 }
 
 ///|
+/// Test a `Bytes` scrutinee against a `b"..."` literal pattern:
+/// exact byte-wise equality (the core semantics, verified by
+/// probe: a literal matches only a scrutinee of the same length
+/// and content, never a prefix). The scrutinee's length is loaded
+/// once from its header `meta` field; a length mismatch fails
+/// immediately, otherwise each byte is compared in order with
+/// `ICmpEQ` on the zero-extended `i8` loads, failing into
+/// `fail_bb` on the first difference. Success falls through to a
+/// fresh ok block (the caller branches from there into the body).
+fn Lowerer::test_bytes_pattern(
+  self : Lowerer,
+  value : &@IR.Value,
+  bytes : Array[Int32],
+  fail_bb : @IR.BasicBlock,
+) -> Unit raise {
+  let func = self.builder.getInsertFunction()
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(value),
+  )
+  let mut ok_bb = self.add_block(func, "pat_test_ok")
+  let length_eq = self.builder.createICmpEQ(
+    length_value,
+    (self.ctx.getConstInt32(bytes.length()) : &@IR.Value),
+  )
+  if !self.block_terminated() {
+    let _ = self.builder.createCondBr(length_eq, ok_bb, fail_bb)
+  }
+  self.builder.setInsertPoint(ok_bb)
+  let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
+  for i, byte in bytes {
+    let elem_value = self.builder.createLoad(
+      i8_as_type,
+      self.element_ptr(
+        value,
+        i8_as_type,
+        (self.ctx.getConstInt32(i) : &@IR.Value),
+      ),
+    )
+    let byte_eq = self.builder.createICmpEQ(
+      self.builder.createZExt(elem_value, (self.i32_ty : &@IR.IntegerType)),
+      (self.ctx.getConstInt32(byte & 0xFF) : &@IR.Value),
+    )
+    ok_bb = self.add_block(func, "pat_test_ok")
+    if !self.block_terminated() {
+      let _ = self.builder.createCondBr(byte_eq, ok_bb, fail_bb)
+    }
+    self.builder.setInsertPoint(ok_bb)
+  }
+}
+
+///|
 /// Bind the names of `pattern` from an already-matched `value` of
 /// type `ty` into `env`, recording counted bindings in `scope`
 /// (dropped by the caller when the case body finishes). Mirrors
@@ -2652,7 +2797,7 @@ fn Lowerer::bind_pattern(
       env.set(name, value)
     }
     SPWild => ()
-    SPStringLit(_) | SPRanged(_, _, _) => ()
+    SPStringLit(_) | SPBytesLit(_) | SPRanged(_, _, _) => ()
     SPOr(branches) =>
       // The successful branch binds exactly the names of the
       // first branch (verified at typecheck), so binding from the
@@ -2664,7 +2809,9 @@ fn Lowerer::bind_pattern(
     | SPUInt64Lit(_)
     | SPByteLit(_)
     | SPCharLit(_)
-    | SPBoolLit(_) => ()
+    | SPBoolLit(_)
+    | SPFloatLit(_)
+    | SPDoubleLit(_) => ()
     SPConstr(variant, arg_pats) =>
       match ty {
         ResEnum(enum_name) => {
@@ -2980,6 +3127,12 @@ fn Lowerer::lower_float_compare(
   lhs : &@IR.Value,
   rhs : &@IR.Value,
 ) -> &@IR.Value raise {
+  // Materialize bare Float constants into registers first: MoonMIR
+  // loads a float FImm with the double bit pattern (see
+  // `materialize_float_const`), which would corrupt a `Float`
+  // literal operand.
+  let lhs = self.materialize_float_const(lhs)
+  let rhs = self.materialize_float_const(rhs)
   match op {
     "==" => self.builder.createFCmpOEQ(lhs, rhs)
     "!=" => self.builder.createFCmpONE(lhs, rhs)

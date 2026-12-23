@@ -3876,15 +3876,35 @@ fn string_units_seen(seen : Array[Array[Int32]], units : Array[Int32]) -> Bool {
 /// Validate one endpoint of a range pattern: a wildcard (unbounded)
 /// or a literal of the same scalar family as the scrutinee (`Int`
 /// literals for `Int`/`Int16`/`UInt16`/`Byte`, suffixed literals for
-/// the 64-bit / `UInt` widths, `Char` literals for `Char`). Mirrors
+/// the 64-bit / `UInt` widths, `Char` literals for `Char`, `Float`
+/// literals for `Float` and `Double` literals for `Double`). Mirrors
 /// core, which requires constant bounds ("Bounds of range pattern
-/// must be constant, named constant or wildcard").
+/// must be constant, named constant or wildcard"); Float/Double
+/// bounds are a frontend extension (core rejects float ranges
+/// outright), accepted here because the parser expresses them the
+/// same way.
 fn check_range_endpoint(
   pat : SubPattern,
   expected : Ty,
 ) -> Unit raise FrontendError {
   match pat {
     SPWild => ()
+    SPFloatLit(_) =>
+      match expected {
+        TyFloat => ()
+        _ =>
+          raise FrontendError(
+            "float range bound cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPDoubleLit(_) =>
+      match expected {
+        TyDouble => ()
+        _ =>
+          raise FrontendError(
+            "double range bound cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
     SPIntLit(_) =>
       match expected {
         TyInt | TyInt16 | TyUInt16 | TyByte => ()
@@ -3939,7 +3959,7 @@ fn check_range_endpoint(
       )
     _ =>
       raise FrontendError(
-        "range pattern bounds must be integer, byte or char literals or '_'",
+        "range pattern bounds must be integer, byte, char, float or double literals or '_'",
       )
   }
 }
@@ -3960,6 +3980,14 @@ fn check_pattern(
             "string literal pattern cannot match a \{ty_name(expected)} scrutinee",
           )
       }
+    SPBytesLit(_) =>
+      match expected {
+        TyBytes => ()
+        _ =>
+          raise FrontendError(
+            "bytes literal pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
     SPRanged(lo, hi, _) =>
       match expected {
         TyInt
@@ -3969,7 +3997,9 @@ fn check_pattern(
         | TyInt16
         | TyUInt16
         | TyByte
-        | TyChar => {
+        | TyChar
+        | TyFloat
+        | TyDouble => {
           check_range_endpoint(lo, expected)
           check_range_endpoint(hi, expected)
         }
@@ -4036,6 +4066,22 @@ fn check_pattern(
         _ =>
           raise FrontendError(
             "boolean literal pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPFloatLit(_) =>
+      match expected {
+        TyFloat => ()
+        _ =>
+          raise FrontendError(
+            "float literal pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
+    SPDoubleLit(_) =>
+      match expected {
+        TyDouble => ()
+        _ =>
+          raise FrontendError(
+            "double literal pattern cannot match a \{ty_name(expected)} scrutinee",
           )
       }
     SPConstr(variant, arg_pats) =>
@@ -8244,28 +8290,17 @@ fn check_expr_mut_try(
       )
       // Convert the resolved scrutinee type back to a declaration-level
       // type so `check_pattern` validates every case uniformly.
-      // Kinds with no testable pattern (Float/Double/Unit/function)
-      // are rejected here.
+      // Kinds with no testable pattern (Unit/function) are rejected
+      // here; Float/Double support float/double literal and range
+      // patterns, Bytes supports bytes literal patterns.
       let scrutinee_ty = match scrutinee_typed.ty {
-        ResFloat =>
-          raise FrontendError(
-            "match in the subset only supports integer, Bool, String, enum, tuple and Array scrutinees, found Float",
-          )
-        ResDouble =>
-          raise FrontendError(
-            "match in the subset only supports integer, Bool, String, enum, tuple and Array scrutinees, found Double",
-          )
         ResUnit =>
           raise FrontendError(
-            "match in the subset only supports integer, Bool, String, enum, tuple and Array scrutinees, found Unit",
-          )
-        ResBytes =>
-          raise FrontendError(
-            "match in the subset only supports integer, Bool, String, enum, tuple and Array scrutinees, found Bytes",
+            "match in the subset only supports integer, Bool, String, Bytes, Float, Double, enum, tuple and Array scrutinees, found Unit",
           )
         ResFn(_, _) =>
           raise FrontendError(
-            "match in the subset only supports integer, Bool, String, enum, tuple and Array scrutinees, found a function type",
+            "match in the subset only supports integer, Bool, String, Bytes, Float, Double, enum, tuple and Array scrutinees, found a function type",
           )
         _ => res_to_ty(scrutinee_typed.ty)
       }
@@ -8279,6 +8314,9 @@ fn check_expr_mut_try(
       let seen_uint64s : Array[UInt64] = []
       let seen_bools : Array[Bool] = []
       let seen_strings : Array[Array[Int32]] = []
+      let seen_bytes : Array[Array[Int32]] = []
+      let seen_floats : Array[Float] = []
+      let seen_doubles : Array[Double] = []
       let mut saw_true = false
       let mut saw_false = false
       let last_index = cases.length() - 1
@@ -8389,6 +8427,30 @@ fn check_expr_mut_try(
                   )
                 } else {
                   seen_strings.push(units)
+                }
+              SPBytesLit(bytes) =>
+                if string_units_seen(seen_bytes, bytes) {
+                  raise FrontendError(
+                    "duplicate bytes literal pattern in match",
+                  )
+                } else {
+                  seen_bytes.push(bytes)
+                }
+              SPFloatLit(value) =>
+                if seen_floats.contains(value) {
+                  raise FrontendError(
+                    "duplicate float literal pattern \{value} in match",
+                  )
+                } else {
+                  seen_floats.push(value)
+                }
+              SPDoubleLit(value) =>
+                if seen_doubles.contains(value) {
+                  raise FrontendError(
+                    "duplicate double literal pattern \{value} in match",
+                  )
+                } else {
+                  seen_doubles.push(value)
                 }
               SPWild | SPBind(_) => {
                 if i != last_index {
@@ -8512,6 +8574,18 @@ fn check_expr_mut_try(
           TyString =>
             raise FrontendError(
               "match on String must end with a wildcard '_' or binding catch-all pattern",
+            )
+          TyBytes =>
+            raise FrontendError(
+              "match on Bytes must end with a wildcard '_' or binding catch-all pattern",
+            )
+          TyFloat =>
+            raise FrontendError(
+              "match on Float must end with a wildcard '_' or binding catch-all pattern",
+            )
+          TyDouble =>
+            raise FrontendError(
+              "match on Double must end with a wildcard '_' or binding catch-all pattern",
             )
           _ => ()
         }
