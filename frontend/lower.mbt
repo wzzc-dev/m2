@@ -5383,8 +5383,7 @@ fn Lowerer::lower_expr(
           let _ = self.builder.createCondBr(in_range, ok_bb, trap_bb)
         }
         self.builder.setInsertPoint(trap_bb)
-        let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
-        let _ = self.builder.createRet(self.ctx.getConstInt32(0))
+        self.trap_ret()
         self.builder.setInsertPoint(ok_bb)
         self.view_element_ptr(array_ptr, elem_ty, index_value)
       } else if (match array.ty {
@@ -5415,8 +5414,7 @@ fn Lowerer::lower_expr(
           let _ = self.builder.createCondBr(in_range, ok_bb, trap_bb)
         }
         self.builder.setInsertPoint(trap_bb)
-        let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
-        let _ = self.builder.createRet(self.ctx.getConstInt32(0))
+        self.trap_ret()
         self.builder.setInsertPoint(ok_bb)
         self.element_ptr(array_ptr, elem_ty, index_value)
       } else {
@@ -5834,6 +5832,10 @@ fn Lowerer::lower_expr(
       self.lower_string_contains(target, sub, env, mut_env, loops)
     TESubstring(target, start, end_opt) =>
       self.lower_substring(target, start, end_opt, env, mut_env, loops)
+    TEStringRangeEqual(target, start, other, other_start, len) =>
+      self.lower_string_range_equal(
+        target, start, other, other_start, len, env, mut_env, loops,
+      )
     TEStringFind(target, sub) =>
       self.lower_string_find(target, sub, env, mut_env, loops)
     TEStringSplit(target, sep) =>
@@ -7209,7 +7211,12 @@ fn lower_program(
     }
     let return_type = lowerer.return_type_for_ty(func.ret)
     let function_type = ctx.getFunctionType(return_type, param_types)
-    let llvm_func = module_.addFunction(function_type, func.name)
+    // Synthesized intrinsic names are `Receiver::method` spellings
+    // (e.g. `Array::length`); LLVM symbol names must be plain
+    // identifiers, so map `::` to `__` like every other mangling
+    // in the frontend (`alias__name`, `instance_key`).
+    let symbol_name = func.name.replace(old="::", new="__")
+    let llvm_func = module_.addFunction(function_type, symbol_name)
     funcs.set(func.name, llvm_func)
     match func.err_ty {
       Some(_) => lowerer.raising_funcs.set(func.name, true)
@@ -10224,8 +10231,7 @@ fn Lowerer::lower_try(
     }
   }
   self.builder.setInsertPoint(trap_bb)
-  let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
-  let _ = self.builder.createRet(self.ctx.getConstInt32(0))
+  self.trap_ret()
   self.builder.setInsertPoint(merge_bb)
   match body.ty {
     ResUnit => None
@@ -10866,8 +10872,7 @@ fn Lowerer::lower_view(
     let _ = self.builder.createCondBr(range_ok, ok_bb, trap_bb)
   }
   self.builder.setInsertPoint(trap_bb)
-  let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
-  let _ = self.builder.createRet(self.ctx.getConstInt32(0))
+  self.trap_ret()
   self.builder.setInsertPoint(ok_bb)
   let view_length = self.builder.createSub(end_value, start_value)
   if is_source_view {
@@ -10933,6 +10938,47 @@ fn Lowerer::lower_start_offset(
 /// The loaded element takes a fresh owned reference (counted
 /// element types) and the view's fresh owned reference is released
 /// via `drop_value`, which dispatches on `target.ty`.
+
+///|
+/// Lower `s.unsafe_range_equal(start, other, other_start, len)`
+/// (core `String::unsafe_range_equal`, B-class intrinsic): the
+/// runtime's `mb_string_range_equal` takes ownership of both
+/// strings, so the fresh owned references from `lower_as_value`
+/// are handed over directly and never dropped here.
+fn Lowerer::lower_string_range_equal(
+  self : Lowerer,
+  target : TypedExpr,
+  start : TypedExpr,
+  other : TypedExpr,
+  other_start : TypedExpr,
+  len : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let target_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.unsafe_range_equal()' target",
+  )
+  let start_value = self.lower_as_value(
+    start, env, mut_env, loops, "'.unsafe_range_equal()' start",
+  )
+  let other_ptr = self.lower_as_value(
+    other, env, mut_env, loops, "'.unsafe_range_equal()' other",
+  )
+  let other_start_value = self.lower_as_value(
+    other_start, env, mut_env, loops, "'.unsafe_range_equal()' other_start",
+  )
+  let len_value = self.lower_as_value(
+    len, env, mut_env, loops, "'.unsafe_range_equal()' len",
+  )
+  Some(
+    self.call_runtime("mb_string_range_equal", [
+      target_ptr, start_value, other_ptr, other_start_value, len_value,
+    ]),
+  )
+}
+
+///|
 fn Lowerer::lower_unsafe_get(
   self : Lowerer,
   target : TypedExpr,
@@ -10941,11 +10987,40 @@ fn Lowerer::lower_unsafe_get(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
+  match target.ty {
+    ResBytesView => {
+      // `BytesView::unsafe_get`: i8 payload at `start + index`,
+      // zero-extended to the `Byte` i32 container; no bounds check.
+      let view_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'.unsafe_get()' target",
+      )
+      let index_value = self.lower_as_value(
+        index, env, mut_env, loops, "'.unsafe_get()' index",
+      )
+      let byte = self.builder.createLoad(
+        (self.ctx.getInt8Ty() : &@IR.Type),
+        self.view_element_ptr(
+          view_ptr,
+          (self.ctx.getInt8Ty() : &@IR.Type),
+          index_value,
+        ),
+      )
+      let element = self.builder.createZExt(
+        byte,
+        (self.i32_ty : &@IR.IntegerType),
+      )
+      if !self.block_terminated() {
+        self.drop_value(target.ty, view_ptr)
+      }
+      return Some(element)
+    }
+    _ => ()
+  }
   let elem_ty = match target.ty {
     ResArrayView(elem) | ResMutArrayView(elem) => elem
     _ =>
       raise FrontendError(
-        "internal lowering error: '.unsafe_get()' target is not an ArrayView or MutArrayView",
+        "internal lowering error: '.unsafe_get()' target is not an ArrayView, MutArrayView or BytesView",
       )
   }
   let view_ptr = self.lower_as_value(
@@ -11957,8 +12032,7 @@ fn Lowerer::lower_slice(
     let _ = self.builder.createCondBr(range_ok, ok_bb, trap_bb)
   }
   self.builder.setInsertPoint(trap_bb)
-  let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
-  let _ = self.builder.createRet(self.ctx.getConstInt32(0))
+  self.trap_ret()
   self.builder.setInsertPoint(ok_bb)
   let result_ptr = match elem_ty {
     ResInt64 | ResUInt64 =>
@@ -13899,8 +13973,7 @@ fn Lowerer::lower_substring(
     let _ = self.builder.createCondBr(range_ok, ok_bb, trap_bb)
   }
   self.builder.setInsertPoint(trap_bb)
-  let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
-  let _ = self.builder.createRet(self.ctx.getConstInt32(0))
+  self.trap_ret()
   self.builder.setInsertPoint(ok_bb)
   let result = self.call_runtime_ptr("mb_string_substring", [
     source, start_value, count,
@@ -17363,8 +17436,7 @@ fn Lowerer::lower_effect_call(
   let _ = self.builder.createBr(search_bb)
   let _ = head_phi.addIncoming(next_frame, next_end)
   self.builder.setInsertPoint(miss_bb)
-  let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
-  let _ = self.builder.createRet(self.ctx.getConstInt32(0))
+  self.trap_ret()
   self.builder.setInsertPoint(merge_bb)
   // Found: call the clause closure with the operation arguments.
   // The closure object layout is `{ ptr fn, ...captures }` (see

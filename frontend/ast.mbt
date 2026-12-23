@@ -468,6 +468,12 @@ priv enum SubExpr {
   SStringTrim(SubExpr, SubExpr?)
   /// `s.to_lower()` / `s.to_upper()` (core ASCII-only case fold)
   SStringCase(SubExpr, Bool)
+  /// `s.unsafe_range_equal(start~, other, other_start~, len~)` (core
+  /// `String::unsafe_range_equal`): compares `len` UTF-16 code units
+  /// at offsets `start` / `other_start` of `s` / `other`. Synthesized
+  /// only for `#intrinsic("%string.unsafe_range_equal")` declarations;
+  /// lowers to `mb_string_range_equal`.
+  SStringRangeEqual(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
   /// `x.to_string()` for `Int`/`Bool`/`String` (core `Show::to_string`)
   SToString(SubExpr)
   /// `println(x)` / `print(x)` for `Int`/`Bool`/`String` (core
@@ -791,6 +797,12 @@ priv struct SubFunc {
   /// ignore it; imported functions must be `pub` to be callable
   /// from the importing package (see `check_program_with_imports`).
   is_pub : Bool
+  /// The intrinsic name (`"%array.get"`, ...) for a synthesized
+  /// `#intrinsic` declaration (see `extract_intrinsic_fun`); `None`
+  /// for ordinary functions. The body is already the mapped subset
+  /// form, so typecheck/lower treat it like any other function; the
+  /// name is retained for diagnostics and tests.
+  intrinsic : String?
 }
 
 ///|
@@ -1046,6 +1058,15 @@ priv struct ExtractCtx {
   /// `extract_program_with_prefix` before any function is
   /// extracted; empty for packages without top-level constants.
   const_table : Map[String, SubConstDecl]
+  /// Internal names of every `#intrinsic` declaration of this
+  /// package, keyed by their `Type::method` spelling (e.g.
+  /// `Array::length`). A call in that spelling resolves to the
+  /// synthesized declaration, so a builtin-subset package can
+  /// exercise an intrinsic directly (the user-facing spellings
+  /// like `.length()` / `xs[i]` lower through dedicated forms).
+  /// Filled by `extract_program_with_prefix` before any function
+  /// is extracted.
+  intrinsic_methods : Map[String, String]
   /// Bare source names of every top-level function declared by this
   /// package (`TopFuncDef` binders, `pub` and non-`pub` alike).
   /// `resolve_using_name` consults it when extracting an imported
@@ -2357,6 +2378,14 @@ fn extract_type(
           }
           TyBytes
         }
+        "BytesView" => {
+          if tys.length() != 0 {
+            raise error_at(
+              loc, "BytesView does not take type arguments in the subset",
+            )
+          }
+          TyBytesView
+        }
         _ =>
           // Named struct/enum types are resolved against the program's
           // declarations at typecheck time; extraction only records
@@ -3284,12 +3313,22 @@ fn extract_expr(
               }
             }
             Method(type_name~, method_name~, ..) => {
-              // `Bytes::make` / `Bytes::from_array` -- core
-              // constructors on the `Bytes` type (not effect
-              // operations).
+              // A `#intrinsic` declaration of this package (e.g.
+              // `Array::length`) is callable in its `Type::method`
+              // spelling: route to the synthesized function (the
+              // instance key resolves the generic form at
+              // typecheck, exactly like a bare call).
               let type_name = extract_long_ident(type_name.name) catch {
                 FrontendError(message) => raise error_at(loc, message)
               }
+              match
+                ctx.intrinsic_methods.get(type_name + "::" + method_name.name) {
+                Some(internal) => return SCall(internal, arguments)
+                None => ()
+              }
+              // `Bytes::make` / `Bytes::from_array` -- core
+              // constructors on the `Bytes` type (not effect
+              // operations).
               if type_name == "Bytes" {
                 match method_name.name {
                   "make" => {
@@ -5973,6 +6012,7 @@ fn extract_fun(
       Pub(..) => true
       _ => false
     },
+    intrinsic: None,
   }
 }
 
@@ -6587,6 +6627,33 @@ fn extract_program_with_prefix(
       _ => ()
     }
   }
+  // Index `#intrinsic` declarations by `Type::method` spelling so
+  // calls in that spelling resolve to the synthesized function
+  // (see the `Method` arm of `Apply`). The internal name carries
+  // the alias prefix when extracting an imported package.
+  let intrinsic_methods : Map[String, String] = Map([])
+  for impl_ in impls {
+    match impl_ {
+      TopFuncDef(fun_decl~, ..) =>
+        match intrinsic_attr_name_no_raise(fun_decl) {
+          Some(_) =>
+            match intrinsic_receiver_name_no_raise(fun_decl) {
+              Some(recv) =>
+                intrinsic_methods.set(
+                  recv + "::" + fun_decl.name.name,
+                  match prefix {
+                    Some(alias_) =>
+                      imported_name(alias_, recv + "::" + fun_decl.name.name)
+                    None => recv + "::" + fun_decl.name.name
+                  },
+                )
+              None => ()
+            }
+          None => ()
+        }
+      _ => ()
+    }
+  }
   let ctx : ExtractCtx = {
     imports: collected.imports,
     usings: collected.usings,
@@ -6595,6 +6662,7 @@ fn extract_program_with_prefix(
     bound_names: [],
     const_table: Map([]),
     local_funcs,
+    intrinsic_methods,
   }
   // Top-level constants are collected in a first pass (in source
   // order) so a function may reference a constant declared after it.
@@ -6703,7 +6771,15 @@ fn extract_program_with_prefix(
           }
           None => ()
         }
-        funcs.push(extract_fun(fun_decl, decl_body, loc, ctx))
+        match intrinsic_attr_name(fun_decl) {
+          // `#intrinsic("%name")` declarations synthesize their body
+          // from the A/B mapping table; the fallback body is never
+          // extracted. Unknown and C-class names raise here, naming
+          // the intrinsic.
+          Some(intrinsic) =>
+            funcs.push(extract_intrinsic_fun(fun_decl, intrinsic, loc, ctx))
+          None => funcs.push(extract_fun(fun_decl, decl_body, loc, ctx))
+        }
       }
       TopExpr(loc~, ..) =>
         raise error_at(
@@ -7681,6 +7757,7 @@ fn collect_import_ctx(
     bound_names: [],
     const_table: Map([]),
     local_funcs: [],
+    intrinsic_methods: Map([]),
   }
 }
 
@@ -7692,6 +7769,596 @@ fn collect_import_ctx(
 /// the alias prefix (`alias__id__Int`).
 fn imported_name(alias_ : String, name : String) -> String {
   alias_ + "__" + name
+}
+
+///|
+/// The intrinsic name declared by a function's `#intrinsic("%name")`
+/// attribute, when one is present and well-formed. Returns `None`
+/// when no `#intrinsic` attribute is present; raises when an
+/// `#intrinsic` attribute exists but does not carry exactly one
+/// string payload (a malformed intrinsic is an error, never
+/// silently ignored). Other attributes (`#alias`, `#owned`, ...)
+/// are not the caller's concern here.
+
+///|
+/// `None` for a malformed `#intrinsic` attribute: the call-site
+/// index must never raise, since a malformed intrinsic is rejected
+/// when the declaration itself is extracted (the `TopFuncDef` arm
+/// calls `intrinsic_attr_name`, which raises there).
+fn intrinsic_attr_name_no_raise(fun_decl : @syntax.FunDecl) -> String? {
+  intrinsic_attr_name(fun_decl) catch {
+    _ => None
+  }
+}
+
+///|
+/// `None` for a malformed `type_name` (e.g. a qualified
+/// receiver): the call-site index must never raise, since the
+/// declaration itself is rejected when extracted.
+fn intrinsic_receiver_name_no_raise(fun_decl : @syntax.FunDecl) -> String? {
+  intrinsic_receiver_name(fun_decl) catch {
+    _ => None
+  }
+}
+
+///|
+fn intrinsic_attr_name(
+  fun_decl : @syntax.FunDecl,
+) -> String? raise FrontendError {
+  for attr in fun_decl.attrs.to_array() {
+    match attr.name() {
+      Some("intrinsic") => {
+        match attr.parsed {
+          Some(@attribute.Apply(_, props)) => {
+            let props_arr = props.to_array()
+            if props_arr.length() == 1 {
+              match props_arr[0] {
+                @attribute.Expr(@attribute.String(value)) => return Some(value)
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+        raise error_at(
+          attr.loc,
+          "#intrinsic attribute must carry exactly one string payload in the subset",
+        )
+      }
+      _ => ()
+    }
+  }
+  None
+}
+
+///|
+/// Receiver type name of a method-style declaration
+/// (`Array::length`, `String::unsafe_substring`), or `None` for a
+/// plain function (`char_to_string`). Only bare `Ident` type names
+/// are supported in the intrinsic subset.
+fn intrinsic_receiver_name(
+  fun_decl : @syntax.FunDecl,
+) -> String? raise FrontendError {
+  match fun_decl.type_name {
+    None => None
+    Some(type_name) =>
+      match type_name.name {
+        @syntax.Ident(name~) => Some(name)
+        _ =>
+          raise error_at(
+            type_name.loc,
+            "intrinsic declarations on qualified receiver types are not supported in the subset",
+          )
+      }
+  }
+}
+
+///|
+/// Extract the declared parameters of an intrinsic declaration as
+/// `(name, Ty)` pairs. Intrinsic signatures use the core spellings
+/// the ordinary `extract_params` rejects: labelled `start~` and
+/// optional `end?` / `start~ = 0` parameters. The defaulted and
+/// optional spellings are both plain `TyInt` parameters here: the
+/// synthesized body spells the "absent" case as `None` for the
+/// view helpers and the declared default is only ever used by the
+/// user-facing call forms, which already have their own lowering.
+fn extract_intrinsic_params(
+  parameters : @list.List[@syntax.Parameter],
+  type_params : Array[String],
+  ctx : ExtractCtx,
+) -> Array[(String, Ty)] raise FrontendError {
+  let params : Array[(String, Ty)] = []
+  for param in parameters.to_array() {
+    match param {
+      @syntax.Optional(binder~, ty~, ..) =>
+        extract_intrinsic_param(binder, ty, type_params, params, ctx)
+      @syntax.Positional(binder~, ty~)
+      | @syntax.Labelled(binder~, ty~)
+      | @syntax.QuestionOptional(binder~, ty~) =>
+        extract_intrinsic_param(binder, ty, type_params, params, ctx)
+      @syntax.DiscardPositional(loc~, ..) =>
+        raise error_at(
+          loc, "discarded parameters are not supported in the subset",
+        )
+    }
+  }
+  params
+}
+
+///|
+fn extract_intrinsic_param(
+  binder : @syntax.Binder,
+  ty : @syntax.Type?,
+  type_params : Array[String],
+  params : Array[(String, Ty)],
+  ctx : ExtractCtx,
+) -> Unit raise FrontendError {
+  let param_ty = match ty {
+    Some(ty) => extract_type(ty, type_params, ctx)
+    None =>
+      raise error_at(
+        binder.loc,
+        "intrinsic parameter '\{binder.name}' needs an explicit type annotation in the subset",
+      )
+  }
+  if binder.name == "_" {
+    raise error_at(
+      binder.loc,
+      "discarded parameter '_' is not supported in the subset",
+    )
+  }
+  for pair in params {
+    let (existing, _) = pair
+    if existing == binder.name {
+      raise error_at(binder.loc, "duplicate parameter '\{binder.name}'")
+    }
+  }
+  params.push((binder.name, param_ty))
+}
+
+///|
+/// Build the synthesized body for an A/B-class intrinsic from its
+/// declared parameter names. `start`/`end` are the names of the
+/// first labelled bound parameter and its optional companion, when
+/// the declaration spells them (`start~` / `end?`); a required
+/// `end~` (e.g. `unsafe_view`, `unsafe_substring`) is a third
+/// positional parameter. The mapping is receiver-strict: the same
+/// intrinsic name on the wrong receiver type (e.g. `%array.unsafe_get`
+/// on `Array`, `%bytesview.get_opt` on `BytesView`) is rejected, as
+/// is every C-class and unknown name.
+fn intrinsic_body(
+  intrinsic : String,
+  receiver : String?,
+  params : Array[(String, Ty)],
+  loc : @basic.Location,
+) -> SubExpr raise FrontendError {
+  // `%char.to_string` is a plain function (`char_to_string`), not a
+  // method: it has no receiver. Every other intrinsic is
+  // method-style; a plain function with any other name is rejected
+  // here (before the receiver requirement) so the error names the
+  // intrinsic, not the missing receiver.
+  if intrinsic == "%char.to_string" {
+    match receiver {
+      None => return SToString(SVar(params[0].0))
+      Some(recv) =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
+        )
+    }
+  }
+  let receiver_name = match receiver {
+    Some(name) => name
+    None =>
+      raise error_at(
+        loc,
+        "unsupported intrinsic '\{intrinsic}': only the 36 A-class and 2 B-class intrinsics are supported in the subset",
+      )
+  }
+  let is_receiver = (name : String) => receiver_name == name
+  match intrinsic {
+    "%array.get" | "%arrayview.get" | "%mutarrayview.get" | "%bytesview.get" => {
+      if !is_receiver("Array") &&
+        !is_receiver("ArrayView") &&
+        !is_receiver("MutArrayView") &&
+        !is_receiver("BytesView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array, ArrayView, MutArrayView or BytesView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SIndexGet(SVar(params[0].0), SVar(params[1].0))
+    }
+    "%array.set" | "%mutarrayview.set" => {
+      if !is_receiver("Array") && !is_receiver("MutArrayView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array or MutArrayView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SIndexSet(SVar(params[0].0), SVar(params[1].0), SVar(params[2].0), None)
+    }
+    "%array.length"
+    | "%arrayview.length"
+    | "%mutarrayview.length"
+    | "%bytesview.length" => {
+      if !is_receiver("Array") &&
+        !is_receiver("ArrayView") &&
+        !is_receiver("MutArrayView") &&
+        !is_receiver("BytesView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array, ArrayView, MutArrayView or BytesView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SLength(SVar(params[0].0))
+    }
+    "%array.get_opt"
+    | "%arrayview.get_opt"
+    | "%bytes.get_opt"
+    | "%fixedarray.get_opt" => {
+      if !is_receiver("Array") &&
+        !is_receiver("ArrayView") &&
+        !is_receiver("Bytes") &&
+        !is_receiver("FixedArray") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array, ArrayView, Bytes or FixedArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SGet(SVar(params[0].0), SVar(params[1].0))
+    }
+    "%arrayview.unsafe_get"
+    | "%mutarrayview.unsafe_get"
+    | "%bytesview.unsafe_get" => {
+      if !is_receiver("ArrayView") &&
+        !is_receiver("MutArrayView") &&
+        !is_receiver("BytesView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on ArrayView, MutArrayView or BytesView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SUnsafeGet(SVar(params[0].0), SVar(params[1].0))
+    }
+    "%mutarrayview.unsafe_set" => {
+      if !is_receiver("MutArrayView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on MutArrayView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SUnsafeSet(SVar(params[0].0), SVar(params[1].0), SVar(params[2].0))
+    }
+    "%array.view"
+    | "%arrayview.view"
+    | "%fixedarray.view"
+    | "%mutarrayview.view" => {
+      if !is_receiver("Array") &&
+        !is_receiver("ArrayView") &&
+        !is_receiver("FixedArray") &&
+        !is_receiver("MutArrayView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array, ArrayView, FixedArray or MutArrayView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SExactView(
+        SVar(params[0].0),
+        Some(SVar(params[1].0)),
+        match params.length() {
+          3 => Some(SVar(params[2].0))
+          _ => None
+        },
+      )
+    }
+    "%array.view_opt"
+    | "%arrayview.view_opt"
+    | "%bytes.view_opt"
+    | "%bytesview.view_opt" => {
+      if !is_receiver("Array") &&
+        !is_receiver("ArrayView") &&
+        !is_receiver("Bytes") &&
+        !is_receiver("BytesView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array, ArrayView, Bytes or BytesView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SGetView(
+        SVar(params[0].0),
+        Some(SVar(params[1].0)),
+        match params.length() {
+          3 => Some(SVar(params[2].0))
+          _ => None
+        },
+      )
+    }
+    "%array.clamped_view"
+    | "%arrayview.clamped_view"
+    | "%fixedarray.clamped_view"
+    | "%mutarrayview.clamped_view" => {
+      if !is_receiver("Array") &&
+        !is_receiver("ArrayView") &&
+        !is_receiver("FixedArray") &&
+        !is_receiver("MutArrayView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array, ArrayView, FixedArray or MutArrayView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SClampedView(
+        SVar(params[0].0),
+        Some(SVar(params[1].0)),
+        match params.length() {
+          3 => Some(SVar(params[2].0))
+          _ => None
+        },
+      )
+    }
+    "%array.mut_view" | "%mutarrayview.mut_view" => {
+      if !is_receiver("Array") && !is_receiver("MutArrayView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array or MutArrayView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SMutArrayView(
+        SVar(params[0].0),
+        Some(SVar(params[1].0)),
+        match params.length() {
+          3 => Some(SVar(params[2].0))
+          _ => None
+        },
+      )
+    }
+    "%arrayview.unsafe_view" | "%mutarrayview.unsafe_view" => {
+      if !is_receiver("ArrayView") && !is_receiver("MutArrayView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on ArrayView or MutArrayView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SUnsafeView(SVar(params[0].0), SVar(params[1].0), SVar(params[2].0))
+    }
+    "%string.substring" => {
+      if !is_receiver("String") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SSubstring(SVar(params[0].0), SVar(params[1].0), Some(SVar(params[2].0)))
+    }
+    "%f64.to_string" => {
+      if !is_receiver("Double") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Double in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SToString(SVar(params[0].0))
+    }
+    "%string.unsafe_range_equal" => {
+      if !is_receiver("String") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SStringRangeEqual(
+        SVar(params[0].0),
+        SVar(params[1].0),
+        SVar(params[2].0),
+        SVar(params[3].0),
+        SVar(params[4].0),
+      )
+    }
+    _ =>
+      raise error_at(
+        loc,
+        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class and 2 B-class intrinsics are supported in the subset",
+      )
+  }
+}
+
+///|
+/// Synthesize the `SubFunc` for a `#intrinsic` declaration whose
+/// name is in the A/B tables, mapping it to the equivalent subset
+/// expression form. The fallback body in the source is never
+/// extracted (it references fields like `self.len` the subset
+/// cannot represent). Unknown and C-class names are rejected with
+/// the literal intrinsic name.
+fn extract_intrinsic_fun(
+  fun_decl : @syntax.FunDecl,
+  intrinsic : String,
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubFunc raise FrontendError {
+  let receiver = intrinsic_receiver_name(fun_decl)
+  let (type_params, constraints) = extract_quantifiers(
+    fun_decl.quantifiers,
+    fun_decl.loc,
+  )
+  let params = match fun_decl.decl_params {
+    Some(parameter_list) =>
+      extract_intrinsic_params(parameter_list, type_params, ctx)
+    None => []
+  }
+  // Body mapping first: it validates the intrinsic name and the
+  // receiver strictly (unknown/C-class names fail here), so the
+  // return-type computation only ever runs on a validated mapping.
+  let body = intrinsic_body(intrinsic, receiver, params, fun_decl.loc)
+  let ret = intrinsic_return_type(intrinsic, receiver, params, fun_decl.loc)
+  {
+    // Method-style intrinsics share bare names across receivers
+    // (`Array::get` vs `ArrayView::get`), so the synthesized
+    // function takes a qualified internal name; plain functions
+    // (`char_to_string`) keep their bare name. Imported packages
+    // take the alias prefix like ordinary functions.
+    name: match ctx.name_prefix {
+      Some(alias_) =>
+        imported_name(
+          alias_,
+          match receiver {
+            Some(recv) => recv + "::" + fun_decl.name.name
+            None => fun_decl.name.name
+          },
+        )
+      None =>
+        match receiver {
+          Some(recv) => recv + "::" + fun_decl.name.name
+          None => fun_decl.name.name
+        }
+    },
+    type_params,
+    constraints,
+    params,
+    ret,
+    err_ty: None,
+    body,
+    is_pub: match fun_decl.vis {
+      Pub(..) => true
+      _ => false
+    },
+    intrinsic: Some(intrinsic),
+  }
+}
+
+///|
+/// The declared return type of an A/B intrinsic, synthesized from
+/// the mapping table (never extracted from the source spelling:
+/// `Option[T]` is a `Type::Name` the extractor can build, but the
+/// generic receiver's element type must be read from the receiver
+/// parameter). Receiver-strict: a known name on the wrong receiver
+/// is rejected here too, before the body mapping runs.
+fn intrinsic_return_type(
+  intrinsic : String,
+  receiver : String?,
+  params : Array[(String, Ty)],
+  loc : @basic.Location,
+) -> Ty raise FrontendError {
+  // `%char.to_string` is a plain function (no receiver); every
+  // other intrinsic is method-style. The body mapping has already
+  // validated the name/receiver pair, so this only dispatches.
+  if intrinsic == "%char.to_string" {
+    return TyString
+  }
+  let receiver_name = match receiver {
+    Some(name) => name
+    None =>
+      raise error_at(
+        loc,
+        "intrinsic '\{intrinsic}' requires a method-style receiver in the subset",
+      )
+  }
+  // Element / view type of the generic receiver (`Array[T]`,
+  // `FixedArray[T]`, `ArrayView[T]`, `MutArrayView[T]`); `kind`
+  // selects the element itself, `ArrayView[T]`, or `MutArrayView[T]`.
+  fn elem_of(kind : String) -> Ty raise FrontendError {
+    match params[0].1 {
+      TyArray(t) | TyFixedArray(t) | TyArrayView(t) | TyMutArrayView(t) =>
+        if kind == "view" {
+          TyArrayView(t)
+        } else if kind == "mut_view" {
+          TyMutArrayView(t)
+        } else {
+          t
+        }
+      other =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' receiver must be a generic array type in the subset, found \{ty_name(other)}",
+        )
+    }
+  }
+  match intrinsic {
+    "%array.get" | "%arrayview.get" | "%mutarrayview.get" => elem_of("elem")
+    "%bytesview.get" => TyByte
+    "%array.set" | "%mutarrayview.set" => TyUnit
+    "%array.length"
+    | "%arrayview.length"
+    | "%mutarrayview.length"
+    | "%bytesview.length" => TyInt
+    "%array.get_opt" | "%arrayview.get_opt" | "%fixedarray.get_opt" =>
+      TyNamedArgs("Option", [elem_of("elem")])
+    "%bytes.get_opt" => TyNamedArgs("Option", [TyByte])
+    "%arrayview.unsafe_get" | "%mutarrayview.unsafe_get" => elem_of("elem")
+    "%bytesview.unsafe_get" => TyByte
+    "%mutarrayview.unsafe_set" => TyUnit
+    "%array.view"
+    | "%arrayview.view"
+    | "%fixedarray.view"
+    | "%mutarrayview.view" => elem_of("view")
+    "%array.view_opt" | "%arrayview.view_opt" =>
+      TyNamedArgs("Option", [elem_of("view")])
+    "%bytes.view_opt" | "%bytesview.view_opt" =>
+      TyNamedArgs("Option", [TyBytesView])
+    "%array.clamped_view"
+    | "%arrayview.clamped_view"
+    | "%fixedarray.clamped_view"
+    | "%mutarrayview.clamped_view" => elem_of("view")
+    "%array.mut_view" | "%mutarrayview.mut_view" => elem_of("mut_view")
+    "%arrayview.unsafe_view" => elem_of("view")
+    "%mutarrayview.unsafe_view" => elem_of("view")
+    "%string.substring" =>
+      if is_string_receiver(receiver) {
+        TyString
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%f64.to_string" =>
+      if is_double_receiver(receiver) {
+        TyString
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Double in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%string.unsafe_range_equal" =>
+      if is_string_receiver(receiver) {
+        TyBool
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%char.to_string" =>
+      match receiver {
+        None => TyString
+        Some(recv) =>
+          raise error_at(
+            loc,
+            "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
+          )
+      }
+    _ =>
+      raise error_at(
+        loc,
+        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class and 2 B-class intrinsics are supported in the subset",
+      )
+  }
+}
+
+///|
+fn is_string_receiver(receiver : String?) -> Bool {
+  match receiver {
+    Some("String") => true
+    _ => false
+  }
+}
+
+///|
+fn is_double_receiver(receiver : String?) -> Bool {
+  match receiver {
+    Some("Double") => true
+    _ => false
+  }
 }
 
 ///|

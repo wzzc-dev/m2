@@ -1,0 +1,339 @@
+///|
+/// `#intrinsic` declarations: A/B-class mapping, receiver-strict
+/// rejection, and fallback-body suppression. Synthesized
+/// functions keep the declaration's fallback body out of the
+/// pipeline entirely, so the sources below use bodies the subset
+/// could never represent (`self.len`, `None` for `T?`).
+test "intrinsic %array.length synthesizes a length body, fallback ignored" {
+  let source =
+    #|#intrinsic("%array.length")
+    #|pub fn[T] Array::length(self : Array[T]) -> Int32 {
+    #|  self.len
+    #|}
+    #|fn len_of(xs : Array[Int]) -> Int {
+    #|  let xs = xs
+    #|  xs.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @Array__length__Int(ptr %self)")
+  // The synthesized `SLength` body reads the header `meta` field
+  // directly (no runtime helper).
+  assert_not_has(ir, "mb_array_length")
+}
+
+///|
+test "intrinsic %array.get synthesizes an index read" {
+  let source =
+    #|#intrinsic("%array.get")
+    #|pub fn[T] Array::at(self : Array[T], index : Int32) -> T {
+    #|  self[index]
+    #|}
+    #|fn at_of(xs : Array[Int], i : Int) -> Int {
+    #|  xs[i]
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @Array__at__Int(ptr %self, i32 %index)")
+}
+
+///|
+test "intrinsic %array.set writes through a parameter" {
+  let source =
+    #|#intrinsic("%array.set")
+    #|pub fn[T] Array::set(self : Array[T], index : Int32, value : T) -> Unit {
+    #|  ()
+    #|}
+    #|fn set_then_read(xs : Array[Int]) -> Int {
+    #|  let mut xs = xs
+    #|  xs.set(1, 99)
+    #|  xs[1]
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define void @Array__set__Int(ptr %self, i32 %index, i32 %value)",
+  )
+}
+
+///|
+test "intrinsic %mutarrayview.set writes through a view parameter" {
+  let source =
+    #|#intrinsic("%mutarrayview.set")
+    #|pub fn[T] MutArrayView::set(self : MutArrayView[T], index : Int32, value : T) -> Unit {
+    #|  ()
+    #|}
+    #|fn set_then_read(xs : Array[Int]) -> Int {
+    #|  let mut v = xs.mut_view()
+    #|  v.set(0, 7)
+    #|  xs[0]
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define void @MutArrayView__set__Int(ptr %self, i32 %index, i32 %value)",
+  )
+}
+
+///|
+test "intrinsic %arrayview.unsafe_get and %bytesview.unsafe_get" {
+  let source =
+    #|#intrinsic("%arrayview.unsafe_get")
+    #|pub fn[T] ArrayView::unsafe_get(self : ArrayView[T], index : Int32) -> T {
+    #|  self[index]
+    #|}
+    #|#intrinsic("%bytesview.unsafe_get")
+    #|pub fn BytesView::unsafe_get(self : BytesView, index : Int32) -> Byte {
+    #|  b'A'
+    #|}
+    #|fn read_view(xs : Array[Int]) -> Int {
+    #|  let v = xs.exact_view(start=1)
+    #|  v.unsafe_get(1)
+    #|}
+    #|fn read_bytes(bs : Bytes) -> Byte {
+    #|  match bs.get_view(start=1) {
+    #|    Some(view) => view.unsafe_get(0)
+    #|    None => b'!'
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define i32 @ArrayView__unsafe_get__Int(ptr %self, i32 %index)",
+  )
+  assert_has(ir, "define i32 @BytesView__unsafe_get(ptr %self, i32 %index)")
+}
+
+///|
+test "intrinsic %array.view with labelled start and optional end" {
+  let source =
+    #|#intrinsic("%array.view")
+    #|pub fn[T] Array::exact_view(self : Array[T], start~ : Int32 = 0, end? : Int32) -> ArrayView[T] {
+    #|  self
+    #|}
+    #|fn window_len(xs : Array[Int]) -> Int {
+    #|  let v = xs.exact_view(start=1, end=3)
+    #|  v.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define ptr @Array__exact_view__Int(ptr %self, i32 %start, i32 %end)",
+  )
+}
+
+///|
+test "intrinsic %arrayview.unsafe_view requires both bounds" {
+  let source =
+    #|#intrinsic("%arrayview.unsafe_view")
+    #|pub fn[T] ArrayView::unsafe_view(self : ArrayView[T], start~ : Int32, end~ : Int32) -> ArrayView[T] {
+    #|  self
+    #|}
+    #|fn window_len(xs : Array[Int]) -> Int {
+    #|  let v = xs.exact_view()
+    #|  let w = v.unsafe_view(start=1, end=3)
+    #|  w.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define ptr @ArrayView__unsafe_view__Int(ptr %self, i32 %start, i32 %end)",
+  )
+}
+
+///|
+test "intrinsic %array.get_opt returns Option" {
+  let source =
+    #|#intrinsic("%array.get_opt")
+    #|pub fn[T] Array::get(self : Array[T], index : Int32) -> T? {
+    #|  None
+    #|}
+    #|fn read_opt(xs : Array[Int]) -> Int {
+    #|  match xs.get(1) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @Array__get__Int(ptr %self, i32 %index)")
+}
+
+///|
+test "intrinsic %bytes.get_opt returns Option[Byte]" {
+  let source =
+    #|#intrinsic("%bytes.get_opt")
+    #|pub fn Bytes::get(self : Bytes, index : Int32) -> Byte? {
+    #|  None
+    #|}
+    #|fn read_opt(bs : Bytes) -> Byte {
+    #|  match bs.get(0) {
+    #|    Some(v) => v
+    #|    None => b'!'
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @Bytes__get(ptr %self, i32 %index)")
+}
+
+///|
+test "intrinsic %string.substring maps to substring" {
+  let source =
+    #|#intrinsic("%string.substring")
+    #|pub fn String::unsafe_substring(str : String, start~ : Int32, end~ : Int32) -> String {
+    #|  str
+    #|}
+    #|fn sub(s : String) -> String {
+    #|  s.substring(1, 4)
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define ptr @String__unsafe_substring(ptr %str, i32 %start, i32 %end)",
+  )
+  assert_has(ir, "call ptr @mb_string_substring")
+}
+
+///|
+test "intrinsic %char.to_string and %f64.to_string map to to_string" {
+  let source =
+    #|#intrinsic("%char.to_string")
+    #|fn char_to_string(char : Char) -> String {
+    #|  "x"
+    #|}
+    #|#intrinsic("%f64.to_string")
+    #|pub fn Double::to_string(self : Double) -> String {
+    #|  "0"
+    #|}
+    #|fn render(c : Char, d : Double) -> String {
+    #|  char_to_string(c) + d.to_string()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @char_to_string(i32 %char)")
+  assert_has(ir, "define ptr @Double__to_string(double %self)")
+  assert_has(ir, "call ptr @mb_double_to_string")
+}
+
+///|
+test "intrinsic %string.unsafe_range_equal calls mb_string_range_equal" {
+  let source =
+    #|#intrinsic("%string.unsafe_range_equal")
+    #|pub fn String::unsafe_range_equal(self : String, start~ : Int32, other : String, other_start~ : Int32, len~ : Int32) -> Bool {
+    #|  true
+    #|}
+    #|fn matches(s : String, other : String) -> Bool {
+    #|  s.contains(other)
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define i1 @String__unsafe_range_equal(ptr %self, i32 %start, ptr %other, i32 %other_start, i32 %len)",
+  )
+  assert_has(ir, "call i1 @mb_string_range_equal")
+}
+
+///|
+test "unknown intrinsic is rejected naming the intrinsic" {
+  let src =
+    #|#intrinsic("%nope.foo")
+    #|fn nope() -> Int {
+    #|  1
+    #|}
+    #|fn main() -> Int { 0 }
+  expect_failure(src, "unsupported intrinsic '%nope.foo'")
+}
+
+///|
+test "C-class intrinsic %v128.i8x16_splat is rejected naming the intrinsic" {
+  let src =
+    #|#intrinsic("%v128.i8x16_splat")
+    #|fn splat() -> Int {
+    #|  0
+    #|}
+    #|fn main() -> Int { 0 }
+  expect_failure(src, "unsupported intrinsic '%v128.i8x16_splat'")
+}
+
+///|
+test "C-class %array.unsafe_get on Array is rejected" {
+  let src =
+    #|#intrinsic("%array.unsafe_get")
+    #|pub fn[T] Array::unsafe_get(self : Array[T], index : Int32) -> T {
+    #|  self[index]
+    #|}
+    #|fn main() -> Int { 0 }
+  expect_failure(src, "unsupported intrinsic '%array.unsafe_get'")
+}
+
+///|
+test "C-class %bytesview.get_opt is rejected" {
+  let src =
+    #|#intrinsic("%bytesview.get_opt")
+    #|pub fn BytesView::get(self : BytesView, index : Int32) -> Byte? {
+    #|  None
+    #|}
+    #|fn main() -> Int { 0 }
+  expect_failure(src, "unsupported intrinsic '%bytesview.get_opt'")
+}
+
+///|
+test "wrong receiver for %array.get is rejected" {
+  let src =
+    #|#intrinsic("%array.get")
+    #|pub fn String::get(self : String, index : Int32) -> Byte {
+    #|  b'A'
+    #|}
+    #|fn main() -> Int { 0 }
+  expect_failure(
+    src, "intrinsic '%array.get' is only defined on Array, ArrayView, MutArrayView or BytesView",
+  )
+}
+
+///|
+test "BytesView type annotation is accepted" {
+  let source =
+    #|#intrinsic("%bytesview.length")
+    #|pub fn BytesView::length(self : BytesView) -> Int32 {
+    #|  0
+    #|}
+    #|fn view_len(bs : Bytes) -> Int {
+    #|  match bs.get_view(start=1) {
+    #|    Some(view) => view.length()
+    #|    None => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @BytesView__length(ptr %self)")
+}
+
+///|
+test "intrinsic callable in Type::method spelling" {
+  let source =
+    #|#intrinsic("%array.length")
+    #|pub fn[T] Array::length(self : Array[T]) -> Int32 {
+    #|  self.len
+    #|}
+    #|#intrinsic("%string.unsafe_range_equal")
+    #|pub fn String::unsafe_range_equal(self : String, start~ : Int32, other : String, other_start~ : Int32, len~ : Int32) -> Bool {
+    #|  true
+    #|}
+    #|fn len_of(xs : Array[Int]) -> Int {
+    #|  Array::length(xs)
+    #|}
+    #|fn same_range(s : String, other : String) -> Bool {
+    #|  String::unsafe_range_equal(s, 0, other, 0, 3)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @Array__length__Int(ptr %self)")
+  assert_has(ir, "call i1 @String__unsafe_range_equal(ptr")
+}
+
+///|
+test "non-intrinsic attribute still rejected" {
+  let src =
+    #|#owned(x)
+    #|fn f(x : Int) -> Int { x }
+    #|fn main() -> Int { f(1) }
+  expect_failure(src, "attributes are not supported in the subset")
+}
+
+///|
+test "malformed #intrinsic without string payload is rejected" {
+  let src =
+    #|#intrinsic(array.length)
+    #|fn f() -> Int { 1 }
+    #|fn main() -> Int { f() }
+  expect_failure(
+    src, "#intrinsic attribute must carry exactly one string payload",
+  )
+}

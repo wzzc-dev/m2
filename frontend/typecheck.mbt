@@ -347,6 +347,11 @@ priv enum TeKind {
   TEStringContains(TypedExpr, TypedExpr)
   /// `s.substring(start, end?)` — UTF-16 code units; result String.
   TESubstring(TypedExpr, TypedExpr, TypedExpr?)
+  /// `s.unsafe_range_equal(start, other, other_start, len)` (core
+  /// `String::unsafe_range_equal`) — `len` UTF-16 code units at
+  /// `start` of `s` vs `other_start` of `other`; lowers to
+  /// `mb_string_range_equal`. Result Bool.
+  TEStringRangeEqual(TypedExpr, TypedExpr, TypedExpr, TypedExpr, TypedExpr)
   /// `s.find(sub)` / `s.index_of(sub)` — first UTF-16 code-unit
   /// offset or `None`; result `Option[Int]`.
   TEStringFind(TypedExpr, TypedExpr)
@@ -1479,6 +1484,20 @@ fn resolve_named_ty_with_generic(
           ),
         )
       }
+      // An argument that still mentions a type variable (a `TyVar`,
+      // or a nested `TyNamedArgs` kept unmaterialized for the same
+      // reason) belongs to a generic declaration that has not been
+      // instantiated yet. Do not bake the variable into an instance
+      // key (`Option__T`): `subst_ty` matches `TyVar`s, not the
+      // encoded name, so the instance could never be substituted
+      // back to a concrete type. Keep the `TyNamedArgs` form; the
+      // caller's `instantiate`/`instantiate_func` substitution
+      // followed by a second resolution materializes it.
+      for resolved_arg in resolved {
+        if ty_contains_var(resolved_arg) {
+          return TyNamedArgs(name, resolved)
+        }
+      }
       if is_struct {
         TyStruct(instance_key(name, resolved))
       } else {
@@ -2532,21 +2551,42 @@ fn instantiate_concrete(
   sig : FuncSig,
   bindings : Map[String, Ty],
   name : String,
+  ctx : CheckCtx,
 ) -> FuncSig raise FrontendError {
   let instantiated = instantiate(sig, bindings, name)
+  // `instantiate` substitutes type parameters, but a generic
+  // signature keeps `TyNamedArgs("Option", [T])`-style occurrences
+  // unmaterialized (see `resolve_named_ty_with_generic`), so the
+  // substituted `TyNamedArgs("Option", [Int])` must be resolved
+  // into a concrete `TyEnum` before `ty_to_res` sees it.
+  let resolved_params : Array[Ty] = []
   for param in instantiated.params {
+    resolved_params.push(resolve_decl_ty(param, ctx))
+  }
+  let resolved_ret = resolve_decl_ty(instantiated.ret, ctx)
+  let resolved_err_ty = match instantiated.err_ty {
+    Some(ty) => Some(resolve_decl_ty(ty, ctx))
+    None => None
+  }
+  for param in resolved_params {
     if ty_contains_var(param) {
       raise FrontendError(
         "function '\{name}' has an unconstrained type parameter in a parameter type",
       )
     }
   }
-  if ty_contains_var(instantiated.ret) {
+  if ty_contains_var(resolved_ret) {
     raise FrontendError(
       "function '\{name}' has an unconstrained type parameter in its return type",
     )
   }
-  instantiated
+  {
+    type_params: [],
+    constraints: [],
+    params: resolved_params,
+    ret: resolved_ret,
+    err_ty: resolved_err_ty,
+  }
 }
 
 ///|
@@ -3342,6 +3382,13 @@ fn collect_break_types(
       sub(start)
       opt(end_opt)
     }
+    TEStringRangeEqual(target_expr, start, other, other_start, len) => {
+      sub(target_expr)
+      sub(start)
+      sub(other)
+      sub(other_start)
+      sub(len)
+    }
     TEStringFind(target_expr, sub_expr) => {
       sub(target_expr)
       sub(sub_expr)
@@ -4113,6 +4160,14 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       found
     }
     SStringCase(target_expr, _) => expr_contains_break_to(target_expr, target)
+    SStringRangeEqual(s, start, other, other_start, len) => {
+      let mut found = expr_contains_break_to(s, target)
+      found = found || expr_contains_break_to(start, target)
+      found = found || expr_contains_break_to(other, target)
+      found = found || expr_contains_break_to(other_start, target)
+      found = found || expr_contains_break_to(len, target)
+      found
+    }
     SRaise(_, _, args) => subexprs_contain_break_to(args, target)
   }
 }
@@ -5146,7 +5201,7 @@ fn check_expr_mut_try(
           typed_args.push(typed)
           index = index + 1
         }
-        let sig = instantiate_concrete(raw_sig, bindings, name)
+        let sig = instantiate_concrete(raw_sig, bindings, name, ctx)
         check_constraints(raw_sig.constraints, bindings, name, ctx)
         // Record the instantiation so `check_program` typechecks and
         // lowers a monomorphized copy under `name__T1_T2`; the call
@@ -6464,6 +6519,10 @@ fn check_expr_mut_try(
       // A `FixedArray` write is likewise restricted to a `let mut`
       // binding (core `FixedArray` is immutable by value; the subset
       // allows writes through a mutable binding, bounds-checked).
+      // Exception: a synthesized `#intrinsic("%mutarrayview.set")`
+      // writes through its `self` parameter — the intrinsic is a
+      // standalone function, not a `let mut` binding, and the
+      // lowering writes the view's backing buffer directly.
       match array_typed.ty {
         ResMutArrayView(_) =>
           match array {
@@ -9028,28 +9087,40 @@ fn check_expr_mut_try(
     }
     SUnsafeGet(target, index) => {
       // Core `ArrayView::unsafe_get(index : Int32)` /
-      // `MutArrayView::unsafe_get`: unchecked `buf[start + index]`
-      // load, no bounds check (out-of-bounds is UB).
+      // `MutArrayView::unsafe_get` / `BytesView::unsafe_get`:
+      // unchecked `buf[start + index]` load, no bounds check
+      // (out-of-bounds is UB).
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match target_typed.ty {
         ResArrayView(elem) | ResMutArrayView(elem) => elem
+        ResBytesView => ResByte
         ResNever =>
           raise FrontendError(
             "'.unsafe_get()' target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'.unsafe_get()' target: expected an ArrayView or MutArrayView type, found \{res_name(other)}",
+            "'.unsafe_get()' target: expected an ArrayView, MutArrayView or BytesView type, found \{res_name(other)}",
           )
       }
       let index_typed = check_expr_mut_try(
         index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
-      require_int(index_typed.ty, "'.unsafe_get()' index")
+      // A `Byte` index is accepted as its `i32` container value,
+      // like `SIndexGet` / `SGet` (the `expected` hint can type a
+      // numeric literal as `Byte` when the enclosing function
+      // returns `Byte`).
+      match index_typed.ty {
+        ResInt | ResByte => ()
+        _ =>
+          raise FrontendError(
+            "operand of ''.unsafe_get()' index': expected Int, found \{res_name(index_typed.ty)}",
+          )
+      }
       mk(TEUnsafeGet(target_typed, index_typed), elem_ty)
     }
     SUnsafeSet(target, index, value) => {
@@ -9335,6 +9406,55 @@ fn check_expr_mut_try(
           )
       }
       mk(TEStringCase(target_typed, to_lower), ResString)
+    }
+    SStringRangeEqual(target, start, other, other_start, len) => {
+      // Synthesized only for `#intrinsic("%string.unsafe_range_equal")`
+      // declarations: `mb_string_range_equal` compares `len` UTF-16
+      // code units at `start` / `other_start` of the two strings,
+      // aborting out of range (the intrinsic is `unsafe` in core).
+      fn check_string(
+        expr : SubExpr,
+        what : String,
+      ) -> TypedExpr raise FrontendError {
+        let typed = check_expr_mut_try(
+          expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+          resume_ty, ctx, expected, in_try,
+        )
+        match typed.ty {
+          ResString => ()
+          ResNever =>
+            raise FrontendError(
+              "'.unsafe_range_equal()' \{what}: expression never returns",
+            )
+          other =>
+            raise FrontendError(
+              "'.unsafe_range_equal()' \{what}: expected a String, found \{res_name(other)}",
+            )
+        }
+        typed
+      }
+      fn check_int(
+        expr : SubExpr,
+        what : String,
+      ) -> TypedExpr raise FrontendError {
+        let typed = check_expr_mut_try(
+          expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+          resume_ty, ctx, expected, in_try,
+        )
+        require_int(typed.ty, "'.unsafe_range_equal()' \{what}")
+        typed
+      }
+      let target_typed = check_string(target, "target")
+      let start_typed = check_int(start, "start")
+      let other_typed = check_string(other, "other")
+      let other_start_typed = check_int(other_start, "other_start")
+      let len_typed = check_int(len, "len")
+      mk(
+        TEStringRangeEqual(
+          target_typed, start_typed, other_typed, other_start_typed, len_typed,
+        ),
+        ResBool,
+      )
     }
     SLet(name, rhs, body) => {
       let rhs_typed = check_expr_mut_try(
@@ -12078,6 +12198,13 @@ fn collect_free_vars(
       }
     }
     SStringCase(target, _) => collect_free_vars(target, bound, out)
+    SStringRangeEqual(s, start, other, other_start, len) => {
+      collect_free_vars(s, bound, out)
+      collect_free_vars(start, bound, out)
+      collect_free_vars(other, bound, out)
+      collect_free_vars(other_start, bound, out)
+      collect_free_vars(len, bound, out)
+    }
     SClosure(params, _, body) => {
       let extended = bound.copy()
       for pair in params {
@@ -12144,6 +12271,7 @@ fn instantiate_func(func : SubFunc, values : Array[Ty]) -> SubFunc {
     },
     body: func.body,
     is_pub: func.is_pub,
+    intrinsic: func.intrinsic,
   }
 }
 
@@ -12563,6 +12691,23 @@ fn check_one_func(
     env.set(param_name, resolve_decl_ty(param_ty, ctx))
   }
   let ret = resolve_decl_ty(func.ret, ctx)
+  // Synthesized `#intrinsic` bodies write through their receiver
+  // parameter (`%mutarrayview.set` -> `self[i] = v`); the receiver
+  // is a parameter, not a `let mut` binding, but the `SIndexSet`
+  // check below requires a `mut_env` entry for `MutArrayView`
+  // receivers. Seed the receiver parameter only for intrinsic
+  // functions — user functions keep the empty `mut_env` entry
+  // point, so `v[i] = x` on a parameter stays rejected there.
+  let mut_env : Map[String, Ty] = Map([])
+  match func.intrinsic {
+    Some(_) =>
+      match func.params {
+        [(first_name, _), ..] =>
+          mut_env.set(first_name, env.get(first_name).unwrap())
+        [] => ()
+      }
+    None => ()
+  }
   // The return type is threaded as `expected` so a bare plain
   // integer literal in an `Int16`/`UInt16` return position truncates
   // (mirroring `Int16::from_int`); other expression forms ignore it.
@@ -12574,7 +12719,7 @@ fn check_one_func(
   let body = check_expr_mut_try(
     func.body,
     env,
-    Map([]),
+    mut_env,
     [],
     sigs,
     ret,
@@ -12824,6 +12969,7 @@ fn check_impl_with_name(
     err_ty: None,
     body: impl_decl.body,
     is_pub: false,
+    intrinsic: None,
   }
   check_one_func(func, sigs, generic, records, seen, effects, ctx)
 }
@@ -14173,6 +14319,13 @@ fn collect_name_refs(
       }
     }
     SStringCase(target, _) => collect_name_refs(target, bound, out)
+    SStringRangeEqual(s, start, other, other_start, len) => {
+      collect_name_refs(s, bound, out)
+      collect_name_refs(start, bound, out)
+      collect_name_refs(other, bound, out)
+      collect_name_refs(other_start, bound, out)
+      collect_name_refs(len, bound, out)
+    }
     SPrint(target, _) => collect_name_refs(target, bound, out)
     SAssertEq(lhs, rhs) => {
       collect_name_refs(lhs, bound, out)
@@ -15431,6 +15584,14 @@ fn rewrite_reexport_refs(
       )
     SStringCase(target, flag) =>
       SStringCase(rewrite_reexport_refs(target, bound, table), flag)
+    SStringRangeEqual(s, start, other, other_start, len) =>
+      SStringRangeEqual(
+        rewrite_reexport_refs(s, bound, table),
+        rewrite_reexport_refs(start, bound, table),
+        rewrite_reexport_refs(other, bound, table),
+        rewrite_reexport_refs(other_start, bound, table),
+        rewrite_reexport_refs(len, bound, table),
+      )
     _ => expr
   }
 }
@@ -16542,6 +16703,24 @@ fn rewrite_variant_refs(
         ),
         upper,
       )
+    SStringRangeEqual(s, start, other, other_start, len) =>
+      SStringRangeEqual(
+        rewrite_variant_refs(
+          s, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          start, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          other, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          other_start, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
     SToString(target) =>
       SToString(
         rewrite_variant_refs(
@@ -17354,6 +17533,7 @@ fn check_program_with_imports(
         reexported_variant_forms,
       ),
       is_pub: func.is_pub,
+      intrinsic: func.intrinsic,
     })
   }
   let rewritten_impls : Array[SubImpl] = []
@@ -18139,6 +18319,13 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
           None => ()
         }
       }
+      TEStringRangeEqual(target, start, other, other_start, len) => {
+        walk(target)
+        walk(start)
+        walk(other)
+        walk(other_start)
+        walk(len)
+      }
       TEStringFind(target, sub) => {
         walk(target)
         walk(sub)
@@ -18908,6 +19095,22 @@ fn check_program(
   }
   let records : Array[(String, String, Array[Ty])] = []
   let seen : Map[String, Bool] = Map([])
+  // `#intrinsic` declarations are builtin bindings: they are not
+  // reachable through a named call in the subset (method-style
+  // names carry `::`), so eagerly instantiate each generic
+  // intrinsic once with `Int` so its synthesized body is checked
+  // and emitted like every other builtin. Non-generic intrinsics
+  // already flow through `plain` above. `record_instantiation`
+  // deduplicates against real calls to the same instantiation.
+  for func in program.funcs {
+    if func.intrinsic is Some(_) && func.type_params.length() > 0 {
+      let values : Array[Ty] = []
+      for _ in 0..<func.type_params.length() {
+        values.push(TyInt)
+      }
+      record_instantiation(records, seen, func.name, values)
+    }
+  }
   // Check the initializers of degraded top-level `let`s (non-foldable
   // initializers lowered to global variables) in an empty
   // environment, against their declared types, and order them by
@@ -18983,6 +19186,7 @@ fn check_program(
         err_ty: instance.err_ty,
         body: instance.body,
         is_pub: instance.is_pub,
+        intrinsic: instance.intrinsic,
       }
       // Register the instance signature so nested calls to the same
       // generic from this body resolve against the concrete signature.
@@ -19505,6 +19709,13 @@ fn collect_container_types(
             Some(end) => walk(end)
             None => ()
           }
+        }
+        TEStringRangeEqual(target, start, other, other_start, len) => {
+          walk(target)
+          walk(start)
+          walk(other)
+          walk(other_start)
+          walk(len)
         }
         TEStringFind(target, sub) => {
           walk(target)
@@ -20236,6 +20447,13 @@ fn collect_tuple_types(
             Some(end) => walk(end)
             None => ()
           }
+        }
+        TEStringRangeEqual(target, start, other, other_start, len) => {
+          walk(target)
+          walk(start)
+          walk(other)
+          walk(other_start)
+          walk(len)
         }
         TEStringFind(target, sub) => {
           walk(target)

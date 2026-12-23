@@ -3,6 +3,7 @@ import {
   "Kaida-Amethyst/MoonMIR/riscv64",
   "Kaida-Amethyst/MoonMIR/aarch64",
   "moonbitlang/parser",
+  "moonbitlang/parser/attribute",
   "moonbitlang/parser/syntax",
   "moonbitlang/lexer/basic",
   "moonbitlang/core/string",

@@ -1179,14 +1179,14 @@ test "unsafe_view lowers without checks, rebasing view sources" {
 test "unsafe_get/unsafe_set/unsafe_view reject bad receivers and arguments" {
   // unsafe_get only accepts the two view kinds.
   expect_failure(
-    "fn f(xs : Array[Int]) -> Int { xs.unsafe_get(0) }", "'.unsafe_get()' target: expected an ArrayView or MutArrayView type, found Array[Int]",
+    "fn f(xs : Array[Int]) -> Int { xs.unsafe_get(0) }", "'.unsafe_get()' target: expected an ArrayView, MutArrayView or BytesView type, found Array[Int]",
   )
   expect_failure(
     "fn f() -> Int { let mut xs : FixedArray[Int] = [1, 2]; xs.unsafe_get(0) }",
-    "'.unsafe_get()' target: expected an ArrayView or MutArrayView type, found FixedArray[Int]",
+    "'.unsafe_get()' target: expected an ArrayView, MutArrayView or BytesView type, found FixedArray[Int]",
   )
   expect_failure(
-    "fn f(s : String) -> Int { s.unsafe_get(0) }", "'.unsafe_get()' target: expected an ArrayView or MutArrayView type, found String",
+    "fn f(s : String) -> Int { s.unsafe_get(0) }", "'.unsafe_get()' target: expected an ArrayView, MutArrayView or BytesView type, found String",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs[0:1].unsafe_get(\"x\") }", "operand of ''.unsafe_get()' index': expected Int, found String",
