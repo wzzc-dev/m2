@@ -88,6 +88,25 @@ pub fn[T] replace_box(b : Crate[T], v : T) -> Unit {
 }
 
 ///|
+/// A generic `pub struct` with a generic `pub` impl: the importing
+/// package instantiates `impl[T] Sized for Box[T]` per receiver
+/// argument (`Box__Int`, `Box__String`).
+pub struct Box[T] {
+  pub v : T
+}
+
+///|
+/// A `pub` trait implemented for every `Box[T]` instance.
+pub trait Sized {
+  fn rank(self : Self) -> Int32
+}
+
+///|
+impl[T] Sized for Box[T] with fn rank(self) {
+  42
+}
+
+///|
 /// A private struct: not visible across packages.
 struct SecretStruct {
   x : Int32

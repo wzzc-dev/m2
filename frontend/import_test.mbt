@@ -520,4 +520,7 @@ test "import: acceptance testpkg_source stays in sync with the member package" {
   assert_true(
     acceptance.contains("pub fn use_pub(x : Int) -> Int".to_string_view()),
   )
+  assert_true(acceptance.contains("pub struct Box[T]".to_string_view()))
+  assert_true(acceptance.contains("pub trait Sized".to_string_view()))
+  assert_true(acceptance.contains("impl[T] Sized for Box[T]".to_string_view()))
 }

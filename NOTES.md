@@ -245,3 +245,22 @@ fork HEAD `3795d9d Fix MoonBit RC1 warnings`，与 upstream master 一致，无�
 - `frontend/verify_cross.sh`：riscv64 与 aarch64 两架构输出均与 `c/expected.txt` 的 645 行手工计算一致（原 627 行不回退；新增 18 行：普通块多 break 点、块末值混合、String/Array 堆值、while/for/范围/数组 `nobreak`、String 循环值，末尾 `mb_live_count()=0`）。
 - `moon fmt --check` 干净；`moon check --target native` 0 errors。
 - 未改 MoonLLVM/MoonMIR/either 代码；未 commit/push。
+
+## 阶段 10 frontend 扩展：跨包泛型 impl（impl 级量化，wzzc-dev/frontend）
+
+### 查证与拒绝点
+
+- parser 0.4.10 实际支持 `impl[T] Tr for Box[T]`（探针实测 `reports: 0`，`TopImpl.quantifiers=[T]`、`self_ty=Name(Box, tys=[T])`）；此前 README 称不支持 impl 级量化是误判。
+- 拒绝点：`ast.mbt::extract_impl` 对非空 impl 级 `quantifiers` 与带类型实参的 self 类型直接报错；`typecheck.mbt` 无 impl 级量化表示（`SubImpl` 缺字段），注册用 `impl_self_name`（只认 `TyNamed`）、`SMethodCall` 只绑定方法级量化、impl 工作列表在函数工作列表排空后才跑。
+
+### 实现
+
+- `SubImpl` 增加 `impl_type_params` / `impl_constraints`；提取时 impl 级量化经 `extract_quantifiers`，self 类型带实参 → `TyNamedArgs`（实参须引用 impl 级参数）；无 impl 级量化而 self 带实参 → collapse 为实例名 `TyNamed(instance_key)`（具体实例 impl，如 `impl Greeter for Box[Int]`）。
+- typecheck：注册时校验 `TyNamedArgs` 的基类型 arity 与每个 impl 级参数被 self 实参决定；调用点 `find_impl` 模板回退用 `decode_instance_args`（前缀匹配 + `parse_ty_key`，`testpkg__Box__Int` 可解，不走首 `__` 切分的 `decode_instance_key`）把接收者实例名绑定回 impl 级参数，与方法级量化统一后 `instantiate_impl` 并 collapse 为 `TyNamed` 实例；单态化名 `impl_<Trait>_<instance_key(Base, impl_values)>_<method>`（方法级实参追加 `__<M>`）；函数与 impl 工作列表合并为同一不动点循环；`type_has_trait_impl` 接受 `TyNamed` 绑定以支持 impl 级约束。
+- 附带修复：`DotApply(Constr, ...)` 把 `@alias.Enum::Variant.method()` 误当 effect 提升（`unknown effect 'NoWrap'`），按 `extra_info` 区分 enum 变体方法调用与 effect 操作；`extract_call_args` 抽出位置实参提取。
+
+### 测试与端到端结果
+
+- `moon test --target native -p wzzc-dev/frontend`：511/511（新增 `generic_impl_test.mbt` 9 个用例：本地单态化、字段读取、impl+方法级组合、impl 级约束、未决定参数/裸 self 类型拒绝、导入泛型 impl 前缀单态化、主包 impl for 导入泛型类型、导入泛型 enum）。
+- `frontend/verify_cross.sh`：riscv64 与 aarch64 两架构输出均与 `c/expected.txt` 的 901 行手工计算一致（原 898 行不回退；新增 `imported_box_rank_int(7)=42`、`imported_box_rank_string(x)=42`、`imported_box_describe_int(7)=43`）。
+- 未改 MoonLLVM/MoonMIR/either 代码；未 commit/push。

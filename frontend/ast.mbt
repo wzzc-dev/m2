@@ -791,17 +791,23 @@ priv struct SubTrait {
 
 ///|
 /// One `impl Trait for Self with method(self, ...) { body }` block.
-/// `self_ty` is the concrete named type; `params` excludes `self`
-/// (handled specially by typecheck/lowering as `TEVar` binding).
-/// `type_params`/`constraints` come from the method-level
-/// `fn [A : Trait, ...]` quantifier (the impl-level quantifier is
-/// rejected: the self type is always concrete).
+/// `self_ty` is the named type: `TyNamed` for a concrete self type,
+/// or `TyNamedArgs` (e.g. `Box[T]`) for a generic impl whose
+/// `impl_type_params` quantifier mentions the self type's arguments.
+/// `params` excludes `self` (handled specially by typecheck/lowering
+/// as `TEVar` binding). `type_params`/`constraints` come from the
+/// method-level `fn [A : Trait, ...]` quantifier;
+/// `impl_type_params`/`impl_constraints` come from the impl-level
+/// `impl[T : Trait, ...]` quantifier, whose parameters must be
+/// determined by the self type's arguments.
 priv struct SubImpl {
   trait_name : String
   self_ty : Ty
   method : String
   type_params : Array[String]
   constraints : Array[(String, String)]
+  impl_type_params : Array[String]
+  impl_constraints : Array[(String, String)]
   params : Array[(String, Ty)]
   ret : Ty
   body : SubExpr
@@ -2762,6 +2768,27 @@ fn extract_case(
 }
 
 ///|
+/// Extract a call's positional arguments, rejecting labelled /
+/// optional arguments (the subset's usual rule).
+fn extract_call_args(
+  args : @list.List[@syntax.Argument],
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> Array[SubExpr] raise FrontendError {
+  let arguments : Array[SubExpr] = []
+  for arg in args.to_array() {
+    match arg.kind {
+      Positional => arguments.push(extract_expr(arg.value, ctx))
+      _ =>
+        raise error_at(
+          loc, "labelled/optional arguments are not supported in the subset",
+        )
+    }
+  }
+  arguments
+}
+
+///|
 fn extract_expr(
   expr : @syntax.Expr,
   ctx : ExtractCtx,
@@ -3421,6 +3448,34 @@ fn extract_expr(
       }
       match self {
         Constr(constr~) => {
+          // `Enum::Variant.method(args)` -- a method call on a
+          // zero-argument enum variant (`@pkg.Wrapper::NoWrap.tag()`).
+          // The parser reports `Enum::Variant` as a `Constr` whose
+          // `extra_info` names the enum type, so it is not an effect
+          // operation. (Variants with arguments go through `Apply`,
+          // not `DotApply`.) Validate the qualified type the same way
+          // the bare-`Constr` arm does, then keep the bare variant
+          // name as the receiver of a method call.
+          match constr.extra_info {
+            TypeName(type_name) => {
+              let _ = resolve_type_name(type_name.name, ctx, type_name.loc)
+              return SMethodCall(
+                SEnumConstr(constr.name.name, []),
+                method_name.name,
+                extract_call_args(args, loc, ctx),
+              )
+            }
+            TypeNameWithConstrPackage(type_name~, pkg~) => {
+              let _ = pkg
+              let _ = resolve_type_name(type_name.name, ctx, type_name.loc)
+              return SMethodCall(
+                SEnumConstr(constr.name.name, []),
+                method_name.name,
+                extract_call_args(args, loc, ctx),
+              )
+            }
+            _ => ()
+          }
           // `Bytes::make` / `Bytes::from_array` -- core constructors
           // on the `Bytes` type (not effect operations).
           if constr.name.name == "Bytes" {
@@ -5671,8 +5726,16 @@ fn extract_impl(
   ctx : ExtractCtx,
 ) -> SubImpl raise FrontendError {
   let _ = loc
-  if quantifiers.length() != 0 {
-    raise error_at(loc, "generic impls are not supported in the subset")
+  let (impl_type_params, impl_constraints_raw) = extract_quantifiers(
+    quantifiers, loc,
+  )
+  // Impl-level constraints name traits like method-level ones, but a
+  // bare trait name in an imported package is the package's own
+  // trait (prefixed at extraction); a qualified constraint trait is
+  // already rejected by `extract_quantifiers`.
+  let impl_constraints : Array[(String, String)] = []
+  for (param, trait_name) in impl_constraints_raw {
+    impl_constraints.push((param, decl_type_prefix(ctx) + trait_name))
   }
   let (method_type_params, method_constraints) = extract_quantifiers(
     method_quantifiers, loc,
@@ -5690,54 +5753,81 @@ fn extract_impl(
         "qualified trait name is not supported in the subset",
       )
   }
-  // The impl type must be a bare named type (`T` or `@alias.T`);
-  // in an imported package a bare name is the package's own type
+  // The impl type must be a named type (`T` or `@alias.T`), or a
+  // generic spelling `Base[T1, ...]` whose arguments mention the
+  // impl-level quantifier parameters (e.g. `Box[T]`); in an
+  // imported package a bare base name is the package's own type
   // and takes the package prefix.
+  fn self_head_name(
+    constr_id : @syntax.ConstrId,
+  ) -> String raise FrontendError {
+    match constr_id.id {
+      Ident(name~) =>
+        match name {
+          // Primitive / built-in type names are not
+          // struct/enum declarations; keep the old diagnostic
+          // for `impl ... for Int` etc.
+          "Int"
+          | "Int32"
+          | "Bool"
+          | "Unit"
+          | "Int64"
+          | "UInt"
+          | "UInt32"
+          | "UInt64"
+          | "Int16"
+          | "UInt16"
+          | "Byte"
+          | "Char"
+          | "Float"
+          | "Double"
+          | "String"
+          | "Bytes" =>
+            raise error_at(
+              loc,
+              "impl type must be a named struct/enum type in the subset, got '\{name}'",
+            )
+          _ => decl_type_prefix(ctx) + name
+        }
+      Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+      _ =>
+        raise error_at(
+          loc, "impl type must be a named struct/enum type in the subset",
+        )
+    }
+  }
   let self_ty = match self_ty {
     Some(ty) =>
       match ty {
-        @syntax.Name(constr_id~, tys~, ..) =>
-          if tys.length() != 0 {
-            raise error_at(
-              loc, "impl type must be a named struct/enum type in the subset, got a generic type spelling",
-            )
-          } else {
-            match constr_id.id {
-              Ident(name~) =>
-                match name {
-                  // Primitive / built-in type names are not
-                  // struct/enum declarations; keep the old
-                  // diagnostic for `impl ... for Int` etc.
-                  "Int"
-                  | "Int32"
-                  | "Bool"
-                  | "Unit"
-                  | "Int64"
-                  | "UInt"
-                  | "UInt32"
-                  | "UInt64"
-                  | "Int16"
-                  | "UInt16"
-                  | "Byte"
-                  | "Char"
-                  | "Float"
-                  | "Double"
-                  | "String"
-                  | "Bytes" =>
-                    raise error_at(
-                      loc,
-                      "impl type must be a named struct/enum type in the subset, got '\{name}'",
-                    )
-                  _ => TyNamed(decl_type_prefix(ctx) + name)
-                }
-              Dot(pkg~, id~) =>
-                TyNamed(resolve_qualified_name(ctx, pkg, id, constr_id.loc))
-              _ =>
-                raise error_at(
-                  loc, "impl type must be a named struct/enum type in the subset",
-                )
+        @syntax.Name(constr_id~, tys~, ..) => {
+          let head = self_head_name(constr_id)
+          if tys.length() == 0 {
+            if impl_type_params.length() != 0 {
+              raise error_at(
+                loc,
+                "generic impl '\{method_name.name}' must give the impl type type arguments",
+              )
             }
+            TyNamed(head)
+          } else if impl_type_params.length() == 0 {
+            // A concrete instance spelling (`impl Greeter for Box[Int]`)
+            // with no impl-level quantifiers: collapse to the
+            // instance name, exactly as generic-function
+            // monomorphization names `Box__Int`. The impl is then a
+            // plain concrete impl of that instance.
+            let args : Array[Ty] = []
+            for arg in tys.to_array() {
+              args.push(extract_type(arg, [], ctx))
+            }
+            TyNamed(instance_key(head, args))
+          } else {
+            let args : Array[Ty] = []
+            for arg in tys.to_array() {
+              args.push(extract_type(arg, impl_type_params, ctx))
+            }
+            TyNamedArgs(head, args)
           }
+        }
         _ =>
           raise error_at(
             loc, "impl type must be a named struct/enum type in the subset",
@@ -5747,6 +5837,25 @@ fn extract_impl(
       raise error_at(
         loc, "impl without a 'for' type is not supported in the subset",
       )
+  }
+  // The self type's arguments may only mention impl-level
+  // quantifier parameters (validated against the base declaration
+  // by typecheck); a bare `TyVar` argument is the common case
+  // (`Box[T]`), and nested spellings (`Box[Array[T]]`) flow through
+  // `extract_type` the same way.
+  match self_ty {
+    TyNamedArgs(_, args) =>
+      for arg in args {
+        match arg {
+          TyVar(name) if !impl_type_params.contains(name) =>
+            raise error_at(
+              loc,
+              "impl type argument mentions undeclared type parameter '\{name}'",
+            )
+          _ => ()
+        }
+      }
+    _ => ()
   }
   // The first parameter is `self`; it may be unannotated (the parser
   // reports no type) or annotated with the impl type. The remaining
@@ -5770,32 +5879,42 @@ fn extract_impl(
         None => ()
         Some(ty) =>
           match ty {
-            @syntax.Name(constr_id~, tys~, ..) =>
-              if tys.length() != 0 {
-                raise error_at(
-                  binder.loc,
-                  "impl method '\{method_name.name}' self annotation must name the impl type",
-                )
-              } else {
-                let name = match constr_id.id {
-                  Ident(name~) => decl_type_prefix(ctx) + name
-                  Dot(pkg~, id~) =>
-                    resolve_qualified_name(ctx, pkg, id, constr_id.loc)
-                  _ =>
-                    raise error_at(
-                      binder.loc,
-                      "impl method '\{method_name.name}' self annotation must name the impl type",
-                    )
-                }
-                match self_ty {
-                  TyNamed(self_name) if self_name == name => ()
-                  _ =>
-                    raise error_at(
-                      binder.loc,
-                      "impl method '\{method_name.name}' self annotation must name the impl type, got '\{name}'",
-                    )
-                }
+            @syntax.Name(constr_id~, tys~, ..) => {
+              let name = match constr_id.id {
+                Ident(name~) => decl_type_prefix(ctx) + name
+                Dot(pkg~, id~) =>
+                  resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+                _ =>
+                  raise error_at(
+                    binder.loc,
+                    "impl method '\{method_name.name}' self annotation must name the impl type",
+                  )
               }
+              let expected = match self_ty {
+                TyNamed(self_name) => TyNamed(self_name)
+                TyNamedArgs(self_name, _) => {
+                  let args : Array[Ty] = []
+                  for arg in tys.to_array() {
+                    args.push(extract_type(arg, impl_type_params, ctx))
+                  }
+                  TyNamedArgs(self_name, args)
+                }
+                _ => TyUnit
+              }
+              // A concrete self type must be spelled bare; a generic
+              // self type must be spelled with the same arguments.
+              match (self_ty, expected) {
+                (TyNamed(self_name), TyNamed(name)) if self_name == name => ()
+                (TyNamedArgs(_, _), TyNamedArgs(_, _)) if ty_eq(
+                    self_ty, expected,
+                  ) => ()
+                _ =>
+                  raise error_at(
+                    binder.loc,
+                    "impl method '\{method_name.name}' self annotation must name the impl type, got '\{ty_name(expected)}'",
+                  )
+              }
+            }
             _ =>
               raise error_at(
                 binder.loc,
@@ -5817,14 +5936,18 @@ fn extract_impl(
     i = i + 1
   }
   let rest_params = @list.List::from_array(rest_list)
+  // Rest parameters and the return type may mention both the
+  // impl-level and the method-level quantifiers (an impl method
+  // body is checked per concrete self-type instance).
+  let all_type_params = impl_type_params + method_type_params
   let rest = extract_params(
     rest_params,
-    method_type_params,
+    all_type_params,
     "impl method '\{method_name.name}'",
     ctx,
   )
   let ret = match ret_ty {
-    Some(ty) => extract_type(ty, method_type_params, ctx)
+    Some(ty) => extract_type(ty, all_type_params, ctx)
     None => TyUnit
   }
   // A `Self` return type substitutes the impl type. When the impl
@@ -5865,6 +5988,8 @@ fn extract_impl(
     method: method_name.name,
     type_params: method_type_params,
     constraints: method_constraints,
+    impl_type_params,
+    impl_constraints,
     params: rest,
     ret,
     body: body_expr,

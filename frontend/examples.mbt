@@ -4676,6 +4676,25 @@ pub fn acceptance_source_with_imports() -> String {
     #|fn imported_box_make(v : Int) -> Int {
     #|  imported_box_get(@testpkg.Crate::{ v: v })
     #|}
+    #|// Cross-package generic impls: `testpkg`'s
+    #|// `impl[T] Sized for Box[T]` is instantiated per receiver
+    #|// argument (`Box__Int`, `Box__String`), and a main-package
+    #|// generic impl for the imported type likewise.
+    #|fn imported_box_rank_int(v : Int) -> Int {
+    #|  @testpkg.Box::{ v: v }.rank()
+    #|}
+    #|fn imported_box_rank_string(s : String) -> Int {
+    #|  @testpkg.Box::{ v: s }.rank()
+    #|}
+    #|trait Described {
+    #|  describe(self : Self) -> Int
+    #|}
+    #|impl[T] Described for @testpkg.Box[T] with describe(self) {
+    #|  self.rank() + 1
+    #|}
+    #|fn imported_box_describe_int(v : Int) -> Int {
+    #|  @testpkg.Box::{ v: v }.describe()
+    #|}
     #|using @testpkg { MAX_VALUE, base_offset }
     #|fn imported_const_sum(x : Int) -> Int {
     #|  @testpkg.MAX_VALUE + base_offset + MAX_VALUE + x
@@ -4906,6 +4925,18 @@ pub fn testpkg_source() -> String {
     #|
     #|pub struct Crate[T] {
     #|  pub mut v : T
+    #|}
+    #|
+    #|pub struct Box[T] {
+    #|  pub v : T
+    #|}
+    #|
+    #|pub trait Sized {
+    #|  rank(self : Self) -> Int
+    #|}
+    #|
+    #|impl[T] Sized for Box[T] with rank(self) {
+    #|  42
     #|}
     #|
     #|struct SecretStruct {

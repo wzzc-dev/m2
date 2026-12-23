@@ -1865,6 +1865,50 @@ fn ensure_in_ty(ty : Ty, ctx : CheckCtx) -> Unit raise FrontendError {
 }
 
 ///|
+/// Does `ty` mention the type variable `name`?
+fn ty_mentions_var(ty : Ty, name : String) -> Bool {
+  match ty {
+    TyVar(n) => n == name
+    TyArray(elem) => ty_mentions_var(elem, name)
+    TyFixedArray(elem) => ty_mentions_var(elem, name)
+    TyArrayView(elem) => ty_mentions_var(elem, name)
+    TyMutArrayView(elem) => ty_mentions_var(elem, name)
+    TyMap(key, value) =>
+      ty_mentions_var(key, name) || ty_mentions_var(value, name)
+    TySet(elem) => ty_mentions_var(elem, name)
+    TyNamedArgs(_, args) => {
+      for arg in args {
+        if ty_mentions_var(arg, name) {
+          return true
+        }
+      }
+      false
+    }
+    TyFn(params, ret) =>
+      if ty_mentions_var(ret, name) {
+        true
+      } else {
+        for param in params {
+          if ty_mentions_var(param, name) {
+            return true
+          }
+        }
+        false
+      }
+    TyTuple(elems) => {
+      for elem in elems {
+        if ty_mentions_var(elem, name) {
+          return true
+        }
+      }
+      false
+    }
+    TyIter(elem) => ty_mentions_var(elem, name)
+    _ => false
+  }
+}
+
+///|
 /// Does `ty` mention any type variable?
 fn ty_contains_var(ty : Ty) -> Bool {
   match ty {
@@ -2119,8 +2163,12 @@ fn type_has_trait_impl(
   concrete : Ty,
   trait_name : String,
 ) -> Bool {
+  // Bindings from a receiver-type decode (`decode_instance_args`)
+  // are `TyNamed` instance names (`Box__Int`); the impl table is
+  // keyed by the same names, so accept `TyNamed` alongside the
+  // resolved `TyStruct`/`TyEnum` shapes.
   match concrete {
-    TyStruct(name) | TyEnum(name) =>
+    TyNamed(name) | TyStruct(name) | TyEnum(name) =>
       // Any impl of this trait for this type satisfies the constraint;
       // the impl table is keyed by (self type, method), so probe one
       // method of the trait (the subset requires at least one method
@@ -2131,6 +2179,22 @@ fn type_has_trait_impl(
           for method in trait_decl.methods {
             if ctx.impls.contains(impl_key(name, method.name)) {
               return true
+            }
+            // A generic template for this trait and method whose
+            // self type matches the concrete type also satisfies
+            // the constraint.
+            for template in ctx.impl_templates {
+              if template.trait_name == trait_name &&
+                template.method == method.name {
+                match template.self_ty {
+                  TyNamed(base) if base == name => return true
+                  TyNamedArgs(base, _) =>
+                    if decode_instance_args(base, name) is Some(_) {
+                      return true
+                    }
+                  _ => ()
+                }
+              }
             }
           }
           false
@@ -3868,14 +3932,23 @@ priv struct CheckCtx {
   /// Generic enum declarations by base name.
   generic_enums : Map[String, SubEnum]
   traits : Map[String, SubTrait]
-  /// (self type name, method) -> impl declaration.
+  /// (self type name, method) -> impl declaration. Generic impl
+  /// templates are keyed by their self type's *base* name
+  /// (`Box`), so a lookup by a concrete instance name
+  /// (`Box__Int`) misses and `find_impl` falls back to a template
+  /// search over `impl_templates`.
   impls : Map[String, SubImpl]
-  /// Generic impls (method-level `fn [A, ...]`) by lowered impl
-  /// function name; instantiated lazily at method call sites.
+  /// Generic impls (method-level `fn [A, ...]` and/or impl-level
+  /// `impl[T] ... for Box[T]`) by lowered impl function name
+  /// (template name); instantiated lazily at method call sites.
   generic_impls : Map[String, SubImpl]
+  /// All generic impl templates (impl-level generic), in
+  /// declaration order, for `find_impl`'s template search.
+  impl_templates : Array[SubImpl]
   /// Instantiation requests for generic impls, recorded by method
-  /// call sites: `(impl function name, concrete type arguments)`.
-  /// Mutable through the shared Map/Array references.
+  /// call sites: `(template function name, impl-level values
+  /// then method-level values)`. Mutable through the shared
+  /// Map/Array references.
   impl_records : Array[(String, Array[Ty])]
   /// Deduplication keys for `impl_records`.
   impl_seen : Map[String, Bool]
@@ -3897,6 +3970,40 @@ priv struct CheckCtx {
 ///|
 fn impl_key(self_name : String, method : String) -> String {
   self_name + "::" + method
+}
+
+///|
+/// Resolve the impl for a method call on a concrete receiver type.
+/// A concrete impl registered under `(type_name, method)` wins;
+/// otherwise a generic template whose self type matches `type_name`
+/// (a bare base name for a `TyNamed` self type, or an instance key
+/// for `TyNamedArgs`) is returned. Generic templates are returned
+/// as templates (still containing `TyVar`s); the caller binds them
+/// from the receiver type and argument types.
+fn find_impl(
+  ctx : CheckCtx,
+  type_name : String,
+  method : String,
+) -> SubImpl? raise FrontendError {
+  match ctx.impls.get(impl_key(type_name, method)) {
+    Some(impl_decl) => Some(impl_decl)
+    None => {
+      for template in ctx.impl_templates {
+        if template.method != method {
+          continue
+        }
+        match template.self_ty {
+          TyNamed(base) if base == type_name => return Some(template)
+          TyNamedArgs(base, _) =>
+            if decode_instance_args(base, type_name) is Some(_) {
+              return Some(template)
+            }
+          _ => ()
+        }
+      }
+      None
+    }
+  }
 }
 
 ///|
@@ -10228,7 +10335,7 @@ fn check_expr_mut_try(
       // call through the field, not a trait method: fall back to a
       // function-value call when no impl exists and the field type
       // is a function type. An existing impl wins, as before.
-      if !ctx.impls.contains(impl_key(type_name, method)) {
+      if find_impl(ctx, type_name, method) is None {
         match ctx.structs.get(type_name) {
           Some(decl) =>
             match find_struct_field(decl, method) {
@@ -10258,7 +10365,7 @@ fn check_expr_mut_try(
           None => ()
         }
       }
-      let impl_decl = match ctx.impls.get(impl_key(type_name, method)) {
+      let impl_decl = match find_impl(ctx, type_name, method) {
         Some(impl_decl) => impl_decl
         None =>
           raise FrontendError(
@@ -10270,7 +10377,8 @@ fn check_expr_mut_try(
           "method '\{method}' of '\{type_name}' expects \{impl_decl.params.length()} argument(s), got \{arguments.length()}",
         )
       }
-      if impl_decl.type_params.length() == 0 {
+      if impl_decl.type_params.length() == 0 &&
+        impl_decl.impl_type_params.length() == 0 {
         let typed_args : Array[TypedExpr] = []
         let mut index = 0
         for arg in arguments {
@@ -10318,11 +10426,34 @@ fn check_expr_mut_try(
           ty_to_res(resolve_decl_ty(call_ret, ctx)),
         )
       } else {
-        // Generic impl method: unify argument types against the
-        // method's parameter patterns, check trait constraints, then
-        // instantiate (monomorphize) the impl body for the concrete
-        // type arguments.
+        // Generic impl: bind the impl-level quantifier from the
+        // receiver type (a `Box__Int` instance name decodes to the
+        // self type's arguments), then unify argument types against
+        // the method's parameter patterns for the method-level
+        // quantifier, check trait constraints, and instantiate
+        // (monomorphize) the impl body for the concrete type
+        // arguments.
         let bindings : Map[String, Ty] = Map([])
+        match impl_decl.self_ty {
+          TyNamedArgs(base, self_args) =>
+            match decode_instance_args(base, type_name) {
+              Some(instance_args) =>
+                if instance_args.length() == self_args.length() {
+                  let mut i = 0
+                  while i < self_args.length() {
+                    unify_ty(
+                      self_args[i],
+                      instance_args[i],
+                      bindings,
+                      "receiver type '\{type_name}'",
+                    )
+                    i = i + 1
+                  }
+                }
+              None => ()
+            }
+          _ => ()
+        }
         let typed_args : Array[TypedExpr] = []
         let mut index = 0
         for arg in arguments {
@@ -10350,7 +10481,7 @@ fn check_expr_mut_try(
         }
         require_all_bound(
           {
-            type_params: impl_decl.type_params,
+            type_params: impl_decl.type_params + impl_decl.impl_type_params,
             constraints: impl_decl.constraints,
             params: [],
             ret: TyUnit,
@@ -10360,16 +10491,22 @@ fn check_expr_mut_try(
           method,
         )
         check_constraints(impl_decl.constraints, bindings, method, ctx)
-        let values : Array[Ty] = []
+        check_constraints(impl_decl.impl_constraints, bindings, method, ctx)
+        let method_values : Array[Ty] = []
         for type_param in impl_decl.type_params {
-          values.push(bindings.get(type_param).unwrap())
+          method_values.push(bindings.get(type_param).unwrap())
         }
-        let instantiated = instantiate_impl(impl_decl, values)
+        let impl_values : Array[Ty] = []
+        for type_param in impl_decl.impl_type_params {
+          impl_values.push(bindings.get(type_param).unwrap())
+        }
+        let all_values = method_values + impl_values
+        let instantiated = instantiate_impl(impl_decl, all_values)
         let base_name = impl_func_name(impl_decl)
-        let key = instance_key(base_name, values)
+        let key = impl_instance_name(impl_decl, impl_values, method_values)
         if !ctx.impl_seen.contains(key) {
           ctx.impl_seen.set(key, true)
-          ctx.impl_records.push((base_name, values))
+          ctx.impl_records.push((base_name, all_values))
         }
         let call_ret = match instantiated.ret {
           TyUnit => {
@@ -10388,7 +10525,12 @@ fn check_expr_mut_try(
                   "internal typecheck error: trait '\{impl_decl.trait_name}' has no method '\{method}'",
                 )
             }
-            match subst_ty(trait_method.ret, impl_decl.type_params, values) {
+            match
+              subst_ty(
+                trait_method.ret,
+                impl_decl.type_params + impl_decl.impl_type_params,
+                all_values,
+              ) {
               TyNamed(name) if name == "Self" => TyNamed(type_name)
               other => other
             }
@@ -11563,10 +11705,12 @@ fn check_test_body(
 /// Check one `impl` declaration: synthesize a `SubFunc` named
 /// `impl_<Trait>_<Type>_<method>` whose first parameter is
 /// `self : <self type>` and typecheck it like an ordinary function.
-/// Name of an impl's self type (guaranteed `TyNamed` by extraction).
-fn impl_self_name(impl_decl : SubImpl) -> String raise FrontendError {
+/// Base name of an impl's self type (`Box` for `Box[T]` and `Box`,
+/// `TyNamed`/`TyNamedArgs` by extraction).
+fn impl_self_base(impl_decl : SubImpl) -> String raise FrontendError {
   match impl_decl.self_ty {
     TyNamed(name) => name
+    TyNamedArgs(name, _) => name
     TyStruct(name) | TyEnum(name) => name
     other =>
       raise FrontendError(
@@ -11576,23 +11720,92 @@ fn impl_self_name(impl_decl : SubImpl) -> String raise FrontendError {
 }
 
 ///|
-/// Substitute the impl's type parameters in a (method-level generic)
-/// impl declaration, producing a concrete impl with the same self
-/// type and trait.
+/// Like `impl_self_base`, but a concrete instance spelling
+/// (`TyNamed("Box__Int")` from `impl Greeter for Box[Int]`) resolves
+/// to the generic declaration's base name (`Box`); `None` when the
+/// name is a plain declaration or not an instance of a known generic
+/// struct/enum.
+fn impl_self_decl_base(
+  impl_decl : SubImpl,
+  generic_structs : Map[String, SubStruct],
+  generic_enums : Map[String, SubEnum],
+) -> String? {
+  match impl_decl.self_ty {
+    TyNamed(name) => {
+      for (base, _) in generic_structs.iter() {
+        if decode_instance_args(base, name) is Some(_) {
+          return Some(base)
+        }
+      }
+      for (base, _) in generic_enums.iter() {
+        if decode_instance_args(base, name) is Some(_) {
+          return Some(base)
+        }
+      }
+      None
+    }
+    TyNamedArgs(name, _) => Some(name)
+    _ => None
+  }
+}
+
+///|
+/// Concrete self-type name of an instantiated impl (a `TyNamed`
+/// `Box__Int` once `instantiate_impl` has substituted the impl-level
+/// parameters; `Box` for a concrete self type).
+fn impl_self_name(impl_decl : SubImpl) -> String raise FrontendError {
+  match impl_decl.self_ty {
+    TyNamed(name) => name
+    TyStruct(name) | TyEnum(name) => name
+    other =>
+      raise FrontendError(
+        "internal typecheck error: impl self type is not concrete: \{ty_name(other)}",
+      )
+  }
+}
+
+///|
+/// Substitute the impl's type parameters in a (method-level generic
+/// or impl-level generic) impl declaration, producing a concrete impl
+/// with the same trait. `values` are the method-level arguments
+/// first, then the impl-level arguments; the self type, params and
+/// return type are substituted with both lists (a `TyVar` in the
+/// self type's arguments resolves through the impl-level list).
 fn instantiate_impl(decl : SubImpl, values : Array[Ty]) -> SubImpl {
   let params : Array[(String, Ty)] = []
   for pair in decl.params {
     let (name, param_ty) = pair
-    params.push((name, subst_ty(param_ty, decl.type_params, values)))
+    params.push(
+      (
+        name,
+        subst_ty(param_ty, decl.type_params + decl.impl_type_params, values),
+      ),
+    )
+  }
+  // Collapse a substituted `TyNamedArgs` self type into the
+  // concrete instance name (`Box__Int`): `subst_ty` keeps the
+  // `TyNamedArgs` shape, but `check_impl_with_name` needs a
+  // `TyNamed` self type to synthesize the `self` parameter.
+  let substituted_self = subst_ty(
+    decl.self_ty,
+    decl.type_params + decl.impl_type_params,
+    values,
+  )
+  let concrete_self = match substituted_self {
+    TyNamedArgs(name, args) if !ty_contains_var(substituted_self) =>
+      TyNamed(instance_key(name, args))
+    _ => substituted_self
   }
   {
     trait_name: decl.trait_name,
-    self_ty: decl.self_ty,
+    self_ty: concrete_self,
     method: decl.method,
     type_params: [],
     constraints: [],
+    impl_type_params: [],
+    impl_constraints: [],
     params,
-    ret: subst_ty(decl.ret, decl.type_params, values),
+    ret: subst_ty(decl.ret, decl.type_params + decl.impl_type_params, values),
     body: decl.body,
   }
 }
@@ -11679,14 +11892,104 @@ fn check_impl_with_name(
 }
 
 ///|
-/// Lowered name for an impl method function.
+/// Lowered name for an impl method function. A concrete impl uses
+/// `impl_<Trait>_<Type>_<method>`; a generic template uses the
+/// self type's base name (`impl_<Trait>_<Base>_<method>`), and the
+/// concrete instance of a generic template is named
+/// `impl_<Trait>_<instance_key(Base, values)>_<method>` (plus
+/// `__<M1>_<M2>` for method-level type arguments), built by
+/// `impl_instance_name`.
 fn impl_func_name(impl_decl : SubImpl) -> String raise FrontendError {
   "impl_" +
   impl_decl.trait_name +
   "_" +
-  impl_self_name(impl_decl) +
+  impl_self_base(impl_decl) +
   "_" +
   impl_decl.method
+}
+
+///|
+/// Concrete instance name for a generic impl template:
+/// `impl_<Trait>_<instance_key(Base, impl_values)>_<method>` with
+/// `__<M1>_<M2>` appended when the impl method itself is generic
+/// (`impl_<Trait>_<Type>_<method>__<M>` in the method-level case,
+/// where `impl_values` is empty and the base is the concrete self
+/// name).
+fn impl_instance_name(
+  decl : SubImpl,
+  impl_values : Array[Ty],
+  method_values : Array[Ty],
+) -> String raise FrontendError {
+  let self_segment = match impl_values {
+    [] => impl_self_base(decl)
+    _ => instance_key(impl_self_base(decl), impl_values)
+  }
+  let mut name = "impl_" +
+    decl.trait_name +
+    "_" +
+    self_segment +
+    "_" +
+    decl.method
+  if method_values.length() != 0 {
+    name = name + "__" + encode_ty_key_list(method_values)
+  }
+  name
+}
+
+///|
+/// `encode_ty_key` segments joined with `_` (the argument list of
+/// an `instance_key` without its base prefix).
+fn encode_ty_key_list(values : Array[Ty]) -> String {
+  let mut result = ""
+  let mut first = true
+  for value in values {
+    if !first {
+      result = result + "_"
+    }
+    first = false
+    result = result + encode_ty_key(value)
+  }
+  result
+}
+
+///|
+/// Match a concrete instance name (`Box__Int`, `testpkg__Box__Int`,
+/// `testpkg__Box__Array__Int`) against a generic base name (`Box`,
+/// `testpkg__Box`): when the name is `base + "__" + args`, decode
+/// the arguments with `parse_ty_key` (unlike `decode_instance_key`,
+/// which splits on the first `__` and so cannot handle a mangled
+/// package prefix) and return them; otherwise `None`.
+fn decode_instance_args(base : String, name : String) -> Array[Ty]? {
+  let prefix = base + "__"
+  if name.length() <= prefix.length() {
+    return None
+  }
+  let mut i = 0
+  while i < prefix.length() {
+    if code_at(name, i) != code_at(prefix, i) {
+      return None
+    }
+    i = i + 1
+  }
+  let args : Array[Ty] = []
+  let mut pos = prefix.length()
+  while pos < name.length() {
+    match parse_ty_key(name, pos) {
+      Some((parsed, next)) => {
+        args.push(parsed)
+        pos = next
+        if pos < name.length() && code_at(name, pos) == 95 {
+          pos = pos + 1
+        }
+      }
+      None => return None
+    }
+  }
+  if args.length() == 0 {
+    None
+  } else {
+    Some(args)
+  }
 }
 
 ///|
@@ -11974,7 +12277,7 @@ fn resolve_imported_package(
   // declarations of this package.
   let impls : Array[SubImpl] = []
   for decl in imported.impls {
-    let self_name = impl_self_name(decl)
+    let self_name = impl_self_base(decl)
     let mut self_merged = false
     for candidate in structs {
       if candidate.name == self_name {
@@ -12095,6 +12398,7 @@ fn merge_reexports(
   fn self_name_of(decl : SubImpl) -> String {
     match decl.self_ty {
       TyNamed(name) => name
+      TyNamedArgs(name, _) => name
       TyStruct(name) | TyEnum(name) => name
       _ => ""
     }
@@ -12945,6 +13249,7 @@ fn merge_dependencies(
   fn self_name_of(decl : SubImpl) -> String {
     match decl.self_ty {
       TyNamed(name) => name
+      TyNamedArgs(name, _) => name
       TyStruct(name) | TyEnum(name) => name
       _ => ""
     }
@@ -14126,7 +14431,7 @@ fn check_program_with_imports(
       }
     }
     for decl in surface.impls {
-      let key = impl_key(impl_self_name(decl), decl.method)
+      let key = impl_key(impl_self_base(decl), decl.method)
       if !seen_impls.contains(key) {
         seen_impls.set(key, true)
         merged_impls.push(decl)
@@ -14373,6 +14678,8 @@ fn check_program_with_imports(
       method: decl.method,
       type_params: decl.type_params,
       constraints: decl.constraints,
+      impl_type_params: decl.impl_type_params,
+      impl_constraints: decl.impl_constraints,
       params,
       ret: rewrite_ty_reexports(decl.ret, reexport_aliases),
       body: rewrite_reexport_refs(decl.body, param_names, reexport_aliases),
@@ -15297,6 +15604,7 @@ fn check_program(
       traits,
       impls: Map([]),
       generic_impls: Map([]),
+      impl_templates: [],
       impl_records: [],
       impl_seen: Map([]),
       enum_decls: program.enums,
@@ -15319,42 +15627,131 @@ fn check_program(
           "trait '\{impl_decl.trait_name}' has no method '\{impl_decl.method}'",
         )
     }
-    let self_name = impl_self_name(impl_decl)
-    if !structs.contains(self_name) && !enums.contains(self_name) {
+    let self_base = impl_self_base(impl_decl)
+    let decl_base = impl_self_decl_base(
+      impl_decl, generic_structs, generic_enums,
+    )
+    if !structs.contains(self_base) &&
+      !enums.contains(self_base) &&
+      !generic_structs.contains(self_base) &&
+      !generic_enums.contains(self_base) &&
+      decl_base is None {
       raise FrontendError(
-        "impl self type '\{self_name}' is not a declared struct or enum",
+        "impl self type '\{self_base}' is not a declared struct or enum",
       )
+    }
+    // A generic impl's self type must be `TyNamedArgs` over the
+    // generic declaration, with every argument mentioning an
+    // impl-level quantifier parameter; a concrete impl's self type
+    // must be `TyNamed`.
+    match impl_decl.self_ty {
+      TyNamed(name) =>
+        if impl_decl.impl_type_params.length() != 0 {
+          raise FrontendError(
+            "impl of '\{impl_decl.trait_name}.\{impl_decl.method}' for '\{name}' declares impl type parameter(s) but the self type takes no type arguments",
+          )
+        }
+      TyNamedArgs(name, args) => {
+        if impl_decl.impl_type_params.length() == 0 {
+          raise FrontendError(
+            "impl of '\{impl_decl.trait_name}.\{impl_decl.method}' for '\{name}' takes type arguments but declares no impl type parameter(s)",
+          )
+        }
+        let decl_params = match generic_structs.get(name) {
+          Some(decl) => decl.type_params
+          _ =>
+            match generic_enums.get(name) {
+              Some(decl) => decl.type_params
+              _ =>
+                raise FrontendError(
+                  "impl self type '\{name}' is not a generic struct or enum",
+                )
+            }
+        }
+        if decl_params.length() != args.length() {
+          raise FrontendError(
+            "impl self type '\{name}' expects \{decl_params.length()} type argument(s), got \{args.length()}",
+          )
+        }
+        for arg in args {
+          check_decl_type_vars(
+            arg,
+            impl_decl.impl_type_params,
+            structs,
+            enums,
+            generic_structs,
+            generic_enums,
+            "impl '\{impl_decl.trait_name}.\{impl_decl.method}' self type",
+          )
+        }
+        // Every impl-level parameter must be determined by the
+        // self type's arguments, otherwise no call site can infer
+        // it from the receiver type.
+        for param in impl_decl.impl_type_params {
+          let mut determined = false
+          for arg in args {
+            if ty_mentions_var(arg, param) {
+              determined = true
+            }
+          }
+          if !determined {
+            raise FrontendError(
+              "impl type parameter '\{param}' of '\{impl_decl.trait_name}.\{impl_decl.method}' is not determined by the self type '\{ty_name(impl_decl.self_ty)}'",
+            )
+          }
+        }
+      }
+      _ => ()
+    }
+    for (param, trait_name) in impl_decl.impl_constraints {
+      if !impl_decl.impl_type_params.contains(param) {
+        raise FrontendError(
+          "impl of '\{impl_decl.trait_name}.\{impl_decl.method}' constrains unknown impl type parameter '\{param}'",
+        )
+      }
+      if !traits.contains(trait_name) {
+        raise FrontendError(
+          "impl of '\{impl_decl.trait_name}.\{impl_decl.method}' has an impl-level constraint on '\{param}' requiring unknown trait '\{trait_name}'",
+        )
+      }
     }
     if impl_decl.params.length() != trait_method.params.length() {
       raise FrontendError(
-        "impl of '\{impl_decl.trait_name}.\{impl_decl.method}' for '\{self_name}' has \{impl_decl.params.length()} parameter(s), but the trait declares \{trait_method.params.length()}",
+        "impl of '\{impl_decl.trait_name}.\{impl_decl.method}' for '\{self_base}' has \{impl_decl.params.length()} parameter(s), but the trait declares \{trait_method.params.length()}",
       )
     }
     if impl_decl.type_params.length() != trait_method.type_params.length() {
       raise FrontendError(
-        "impl of '\{impl_decl.trait_name}.\{impl_decl.method}' for '\{self_name}' declares \{impl_decl.type_params.length()} type parameter(s), but the trait method declares \{trait_method.type_params.length()}",
+        "impl of '\{impl_decl.trait_name}.\{impl_decl.method}' for '\{self_base}' declares \{impl_decl.type_params.length()} type parameter(s), but the trait method declares \{trait_method.type_params.length()}",
       )
     }
     for (param, trait_name) in impl_decl.constraints {
       if !impl_decl.type_params.contains(param) {
         raise FrontendError(
-          "impl of '\{impl_decl.trait_name}.\{impl_decl.method}' for '\{self_name}' constrains unknown type parameter '\{param}'",
+          "impl of '\{impl_decl.trait_name}.\{impl_decl.method}' for '\{self_base}' constrains unknown type parameter '\{param}'",
         )
       }
       if !traits.contains(trait_name) {
         raise FrontendError(
-          "impl of '\{impl_decl.trait_name}.\{impl_decl.method}' for '\{self_name}' has a constraint on '\{param}' requiring unknown trait '\{trait_name}'",
+          "impl of '\{impl_decl.trait_name}.\{impl_decl.method}' for '\{self_base}' has a constraint on '\{param}' requiring unknown trait '\{trait_name}'",
         )
       }
     }
-    let key = impl_key(self_name, impl_decl.method)
+    let key = impl_key(self_base, impl_decl.method)
     if impls.contains(key) {
       raise FrontendError(
-        "duplicate impl of method '\{impl_decl.method}' for type '\{self_name}'",
+        "duplicate impl of method '\{impl_decl.method}' for type '\{self_base}'",
       )
     }
     impls.set(key, impl_decl)
-    let lowered = impl_func_name(impl_decl)
+    // A concrete instance impl (`impl Greeter for Box[Int]`) lowers
+    // to `impl_<Trait>_<instance name>_<method>`, not to the base
+    // name `impl_func_name` would build; keep the two unique alike.
+    let lowered = match impl_decl.self_ty {
+      TyNamed(name) if decl_base is Some(_) =>
+        "impl_" + impl_decl.trait_name + "_" + name + "_" + impl_decl.method
+      _ => impl_func_name(impl_decl)
+    }
     if impl_func_names.contains(lowered) {
       raise FrontendError("duplicate impl function '\{lowered}'")
     }
@@ -15363,9 +15760,14 @@ fn check_program(
   let generic_impls : Map[String, SubImpl] = Map([])
   let impl_records : Array[(String, Array[Ty])] = []
   let impl_seen : Map[String, Bool] = Map([])
+  let impl_templates : Array[SubImpl] = []
   for impl_decl in program.impls {
-    if impl_decl.type_params.length() != 0 {
+    if impl_decl.type_params.length() != 0 ||
+      impl_decl.impl_type_params.length() != 0 {
       generic_impls.set(impl_func_name(impl_decl), impl_decl)
+    }
+    if impl_decl.impl_type_params.length() != 0 {
+      impl_templates.push(impl_decl)
     }
   }
   let ctx : CheckCtx = {
@@ -15377,6 +15779,7 @@ fn check_program(
     traits,
     impls,
     generic_impls,
+    impl_templates,
     impl_records,
     impl_seen,
     enum_decls: program.enums,
@@ -15466,7 +15869,8 @@ fn check_program(
     }
   }
   for impl_decl in program.impls {
-    if impl_decl.type_params.length() == 0 {
+    if impl_decl.type_params.length() == 0 &&
+      impl_decl.impl_type_params.length() == 0 {
       typed_funcs.push(
         check_impl(impl_decl, sigs, generic, records, seen, effects, ctx),
       )
@@ -15474,64 +15878,83 @@ fn check_program(
     // Generic impls are checked lazily, once per instantiated type
     // argument combination, by the worklist below.
   }
-  // Worklist over discovered instantiations. The cursor grows as new
-  // records are appended while checking instances.
+  // Worklists over discovered instantiations. The cursors grow as
+  // new records are appended while checking instances; an impl
+  // instance body may itself call a generic function (appending to
+  // `records`) and a generic function instance body may call a
+  // generic impl method (appending to `ctx.impl_records`), so both
+  // worklists run until both are drained.
   let mut cursor = 0
-  while cursor < records.length() {
-    let (name, _key, values) = records[cursor]
-    cursor = cursor + 1
-    let base = match generic.get(name) {
-      Some(func) => func
-      None => continue
-    }
-    let instance = instantiate_func(base, values)
-    // `instantiate_func` keeps the base name; rename to the instance
-    // key so `lower` can resolve it and the C driver can call it.
-    let renamed : SubFunc = {
-      name: instance_key(name, values),
-      type_params: [],
-      constraints: [],
-      params: instance.params,
-      ret: instance.ret,
-      err_ty: instance.err_ty,
-      body: instance.body,
-      is_pub: instance.is_pub,
-    }
-    // Register the instance signature so nested calls to the same
-    // generic from this body resolve against the concrete signature.
-    let instance_param_tys : Array[Ty] = []
-    for pair in renamed.params {
-      let (_, param_ty) = pair
-      instance_param_tys.push(param_ty)
-    }
-    sigs.set(renamed.name, {
-      type_params: [],
-      constraints: [],
-      params: instance_param_tys,
-      ret: renamed.ret,
-      err_ty: renamed.err_ty,
-    })
-    typed_funcs.push(
-      check_one_func(renamed, sigs, generic, records, seen, effects, ctx),
-    )
-  }
-  // Worklist over generic impl instantiations discovered by method
-  // call sites (see SMethodCall). Each instance is checked once.
   let mut impl_cursor = 0
-  while impl_cursor < ctx.impl_records.length() {
-    let (base_name, values) = ctx.impl_records[impl_cursor]
-    impl_cursor = impl_cursor + 1
-    let base = match ctx.generic_impls.get(base_name) {
-      Some(decl) => decl
-      None => continue
+  while cursor < records.length() || impl_cursor < ctx.impl_records.length() {
+    while cursor < records.length() {
+      let (name, _key, values) = records[cursor]
+      cursor = cursor + 1
+      let base = match generic.get(name) {
+        Some(func) => func
+        None => continue
+      }
+      let instance = instantiate_func(base, values)
+      // `instantiate_func` keeps the base name; rename to the instance
+      // key so `lower` can resolve it and the C driver can call it.
+      let renamed : SubFunc = {
+        name: instance_key(name, values),
+        type_params: [],
+        constraints: [],
+        params: instance.params,
+        ret: instance.ret,
+        err_ty: instance.err_ty,
+        body: instance.body,
+        is_pub: instance.is_pub,
+      }
+      // Register the instance signature so nested calls to the same
+      // generic from this body resolve against the concrete signature.
+      let instance_param_tys : Array[Ty] = []
+      for pair in renamed.params {
+        let (_, param_ty) = pair
+        instance_param_tys.push(param_ty)
+      }
+      sigs.set(renamed.name, {
+        type_params: [],
+        constraints: [],
+        params: instance_param_tys,
+        ret: renamed.ret,
+        err_ty: renamed.err_ty,
+      })
+      typed_funcs.push(
+        check_one_func(renamed, sigs, generic, records, seen, effects, ctx),
+      )
     }
-    let instantiated = instantiate_impl(base, values)
-    let instance_name = instance_key(base_name, values)
-    typed_funcs.push(
-      check_impl_with_name(
-        instantiated, instance_name, sigs, generic, records, seen, effects, ctx,
-      ),
-    )
+    // Worklist over generic impl instantiations discovered by method
+    // call sites (see SMethodCall). Each instance is checked once.
+    while impl_cursor < ctx.impl_records.length() {
+      let (base_name, values) = ctx.impl_records[impl_cursor]
+      impl_cursor = impl_cursor + 1
+      let base = match ctx.generic_impls.get(base_name) {
+        Some(decl) => decl
+        None => continue
+      }
+      let instantiated = instantiate_impl(base, values)
+      // The recorded values are method-level then impl-level; the
+      // instance name splits them back apart.
+      let method_values : Array[Ty] = []
+      let mut i = 0
+      while i < base.type_params.length() {
+        method_values.push(values[i])
+        i = i + 1
+      }
+      let impl_values : Array[Ty] = []
+      while i < values.length() {
+        impl_values.push(values[i])
+        i = i + 1
+      }
+      let instance_name = impl_instance_name(base, impl_values, method_values)
+      typed_funcs.push(
+        check_impl_with_name(
+          instantiated, instance_name, sigs, generic, records, seen, effects, ctx,
+        ),
+      )
+    }
   }
   // Lower only concrete declarations: generic declarations never
   // reach lowering (they are instantiated on demand), and

@@ -623,6 +623,9 @@ extern int imported_box_make(int) __asm__("_imported_box_make");
 extern int imported_const_sum(int) __asm__("_imported_const_sum");
 extern int imported_use_base(int) __asm__("_imported_use_base");
 extern int imported_use_pub(int) __asm__("_imported_use_pub");
+extern int imported_box_rank_int(int) __asm__("_imported_box_rank_int");
+extern int imported_box_rank_string(uint16_t*) __asm__("_imported_box_rank_string");
+extern int imported_box_describe_int(int) __asm__("_imported_box_describe_int");
 extern int top_const_sum(int) __asm__("_top_const_sum");
 extern int top_let_sum(int) __asm__("_top_let_sum");
 extern int getenv_hit_len(void) __asm__("_getenv_hit_len");
@@ -1353,6 +1356,9 @@ extern int imported_box_make(int);
 extern int imported_const_sum(int);
 extern int imported_use_base(int);
 extern int imported_use_pub(int);
+extern int imported_box_rank_int(int);
+extern int imported_box_rank_string(uint16_t*);
+extern int imported_box_describe_int(int);
 extern int top_const_sum(int);
 extern int top_let_sum(int);
 extern int getenv_hit_len(void);
@@ -2757,6 +2763,26 @@ int main(void) {
   printf("imported_use_base(5)=%d\n", imported_use_base(5));
   printf("imported_use_base(0)=%d\n", imported_use_base(0));
   printf("imported_use_pub(21)=%d\n", imported_use_pub(21));
+  // Cross-package generic impls: `impl[T] Sized for Box[T]` from
+  // `testpkg` instantiated for `Box__Int` / `Box__String` (the
+  // body returns the constant 42), and a main-package generic impl
+  // `impl[T] Described for @testpkg.Box[T]` (rank + 1 = 43).
+  printf("imported_box_rank_int(7)=%d\n", imported_box_rank_int(7));
+  {
+    struct mb_object {
+      int32_t rc;
+      uint32_t len;
+    };
+    uint16_t x[2] = {'x', 0};
+    struct mb_object *s = (struct mb_object *)malloc(sizeof(*s) + sizeof(x));
+    s->rc = (2 << 5) | 1;
+    s->len = 1;
+    memcpy(s + 1, x, sizeof(x));
+    printf("imported_box_rank_string(x)=%d\n",
+           imported_box_rank_string((uint16_t *)(s + 1)));
+    free(s);
+  }
+  printf("imported_box_describe_int(7)=%d\n", imported_box_describe_int(7));
   printf("top_const_sum(0)=%d\n", top_const_sum(0));
   printf("top_const_sum(1)=%d\n", top_const_sum(1));
   printf("top_let_sum(0)=%d\n", top_let_sum(0));
