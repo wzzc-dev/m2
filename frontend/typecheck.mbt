@@ -276,6 +276,11 @@ priv enum TeKind {
   /// `MutArrayView::start_offset`) — the view's absolute start index
   /// in the backing array.
   TEStartOffset(TypedExpr)
+  /// `v.blit_from_array(source, dst_offset?)` (core
+  /// `MutArrayView::blit_from_array`) — copy every element of the
+  /// `ArrayView` `source` into the `MutArrayView` receiver at
+  /// relative offset `dst_offset` (`None` = 0). Result `Unit`.
+  TEBlitFromArray(TypedExpr, TypedExpr, TypedExpr?)
   /// `v.to_owned()` (core `ArrayView::to_owned`) — a fresh owned
   /// `Array[T]` holding the view's elements.
   TEToOwned(TypedExpr)
@@ -3246,6 +3251,14 @@ fn collect_break_types(
       opt(end_opt)
     }
     TEStartOffset(target) => sub(target)
+    TEBlitFromArray(target, source, dst_offset_opt) => {
+      sub(target)
+      sub(source)
+      match dst_offset_opt {
+        Some(dst_offset) => sub(dst_offset)
+        None => ()
+      }
+    }
     TEToOwned(target) => sub(target)
     TEBytesSubbytes(target, start, end_opt) => {
       sub(target)
@@ -3826,6 +3839,16 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       found
     }
     SStartOffset(target_expr) => expr_contains_break_to(target_expr, target)
+    SBlitFromArray(target_expr, source, dst_offset_opt) => {
+      let mut found = expr_contains_break_to(target_expr, target) ||
+        expr_contains_break_to(source, target)
+      match dst_offset_opt {
+        Some(dst_offset) =>
+          found = found || expr_contains_break_to(dst_offset, target)
+        None => ()
+      }
+      found
+    }
     STOOwned(target_expr) => expr_contains_break_to(target_expr, target)
     SBytesSubbytes(target_expr, start, end_opt) => {
       let mut found = expr_contains_break_to(target_expr, target) ||
@@ -8775,6 +8798,61 @@ fn check_expr_mut_try(
       }
       mk(TEStartOffset(target_typed), ResInt)
     }
+    SBlitFromArray(target, source, dst_offset_opt) => {
+      // Core `MutArrayView::blit_from_array(source, dst_offset~)`:
+      // copies every element of the read-only `source` view into the
+      // writable receiver at relative offset `dst_offset` (default 0).
+      // Receiver must be `MutArrayView[T]` and the source an
+      // `ArrayView[T]` of the same element type; bounds are enforced
+      // at lowering (trap via `mb_abort`).
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let elem_ty = match target_typed.ty {
+        ResMutArrayView(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "'.blit_from_array()' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.blit_from_array()' target: expected a MutArrayView type, found \{res_name(other)}",
+          )
+      }
+      let source_typed = check_expr_mut_try(
+        source, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match source_typed.ty {
+        ResArrayView(src_elem) =>
+          if !res_eq(src_elem, elem_ty) {
+            raise FrontendError(
+              "'.blit_from_array()' source: expected ArrayView[\{res_name(elem_ty)}], found ArrayView[\{res_name(src_elem)}]",
+            )
+          }
+        ResNever =>
+          raise FrontendError(
+            "'.blit_from_array()' source: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.blit_from_array()' source: expected an ArrayView type, found \{res_name(other)}",
+          )
+      }
+      let dst_offset_typed = match dst_offset_opt {
+        Some(dst_offset) => {
+          let typed = check_expr_mut_try(
+            dst_offset, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected, in_try,
+          )
+          require_int(typed.ty, "'.blit_from_array()' dst_offset")
+          Some(typed)
+        }
+        None => None
+      }
+      mk(TEBlitFromArray(target_typed, source_typed, dst_offset_typed), ResUnit)
+    }
     STOOwned(target) => {
       // Core `ArrayView::to_owned`: materialize a fresh owned
       // `Array[T]` holding the view's elements. `MutArrayView` is
@@ -11425,6 +11503,14 @@ fn collect_free_vars(
       }
     }
     SStartOffset(target) => collect_free_vars(target, bound, out)
+    SBlitFromArray(target, source, dst_offset_opt) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(source, bound, out)
+      match dst_offset_opt {
+        Some(dst_offset) => collect_free_vars(dst_offset, bound, out)
+        None => ()
+      }
+    }
     STOOwned(target) => collect_free_vars(target, bound, out)
     SBytesSubbytes(target, start, end_opt) => {
       collect_free_vars(target, bound, out)
@@ -13502,6 +13588,14 @@ fn collect_name_refs(
       }
     }
     SStartOffset(target) => collect_name_refs(target, bound, out)
+    SBlitFromArray(target, source, dst_offset_opt) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(source, bound, out)
+      match dst_offset_opt {
+        Some(dst_offset) => collect_name_refs(dst_offset, bound, out)
+        None => ()
+      }
+    }
     STOOwned(target) => collect_name_refs(target, bound, out)
     SBytesSubbytes(target, start, end_opt) => {
       collect_name_refs(target, bound, out)
@@ -14511,6 +14605,15 @@ fn rewrite_reexport_refs(
       )
     SStartOffset(target) =>
       SStartOffset(rewrite_reexport_refs(target, bound, table))
+    SBlitFromArray(target, source, dst_offset_opt) =>
+      SBlitFromArray(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(source, bound, table),
+        match dst_offset_opt {
+          Some(d) => Some(rewrite_reexport_refs(d, bound, table))
+          None => None
+        },
+      )
     STOOwned(target) => STOOwned(rewrite_reexport_refs(target, bound, table))
     SBytesSubbytes(target, start, end_opt) =>
       SBytesSubbytes(
@@ -15519,6 +15622,24 @@ fn rewrite_variant_refs(
         rewrite_variant_refs(
           target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
+      )
+    SBlitFromArray(target, source, dst_offset_opt) =>
+      SBlitFromArray(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          source, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match dst_offset_opt {
+          Some(d) =>
+            Some(
+              rewrite_variant_refs(
+                d, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
       )
     STOOwned(target) =>
       STOOwned(
@@ -17526,6 +17647,14 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         }
       }
       TEStartOffset(target) => walk(target)
+      TEBlitFromArray(target, source, dst_offset_opt) => {
+        walk(target)
+        walk(source)
+        match dst_offset_opt {
+          Some(dst_offset) => walk(dst_offset)
+          None => ()
+        }
+      }
       TEToOwned(target) => walk(target)
       TEBytesSubbytes(target, start, end_opt) => {
         walk(target)
@@ -18865,6 +18994,14 @@ fn collect_container_types(
           }
         }
         TEStartOffset(target) => walk(target)
+        TEBlitFromArray(target, source, dst_offset_opt) => {
+          walk(target)
+          walk(source)
+          match dst_offset_opt {
+            Some(dst_offset) => walk(dst_offset)
+            None => ()
+          }
+        }
         TEToOwned(target) => walk(target)
         TEBytesSubbytes(target, start, end_opt) => {
           walk(target)
@@ -19568,6 +19705,14 @@ fn collect_tuple_types(
           }
         }
         TEStartOffset(target) => walk(target)
+        TEBlitFromArray(target, source, dst_offset_opt) => {
+          walk(target)
+          walk(source)
+          match dst_offset_opt {
+            Some(dst_offset) => walk(dst_offset)
+            None => ()
+          }
+        }
         TEToOwned(target) => walk(target)
         TEBytesSubbytes(target, start, end_opt) => {
           walk(target)

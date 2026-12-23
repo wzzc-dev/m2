@@ -5813,6 +5813,10 @@ fn Lowerer::lower_expr(
       )
     TEStartOffset(target) =>
       self.lower_start_offset(target, env, mut_env, loops)
+    TEBlitFromArray(target, source, dst_offset_opt) =>
+      self.lower_blit_from_array(
+        target, source, dst_offset_opt, env, mut_env, loops,
+      )
     TEToOwned(target) =>
       self.lower_array_view_to_owned(target, env, mut_env, loops)
     TESet(name, receiver_ty, index, value) =>
@@ -11991,6 +11995,260 @@ fn Lowerer::lower_start_offset(
     self.drop_value(target.ty, view_ptr)
   }
   Some(offset)
+}
+
+///|
+/// Lower `v.blit_from_array(source, dst_offset?)` (core
+/// `MutArrayView::blit_from_array`): copy every element of the
+/// read-only `source` view into the writable receiver at relative
+/// offset `dst_offset` (default 0). Both views are lowered through
+/// `lower_as_value` (a fresh owned reference each) and dropped once
+/// the copy completes. Bounds are checked in three sequential
+/// short-circuit branches to a shared `mb_abort` trap block (no
+/// `createAnd` chain — #398's aarch64 illegal `and w0, w0, #0`
+/// lesson): `dst_offset >= 0`, `dst_offset <= recv_len`, and
+/// `src_len <= recv_len - dst_offset`.
+///
+/// Overlap is memmove-ordered, matching core's `unsafe_blit` ("as
+/// if the source had been copied before writing the destination"):
+/// when the destination's absolute start lies strictly inside the
+/// source range, the copy walks backward (`i = src_len - 1 .. 0`);
+/// otherwise it walks forward. A plain forward walk would read
+/// already-overwritten slots for the first case and a plain
+/// backward walk would corrupt the second. Each step loads the
+/// source slot first, incref's a counted element, loads and drops
+/// the overwritten destination slot (when `is_ref_elem`), then
+/// stores — the `lower_set` old-value pattern, so a String blit
+/// leaves `mb_live_count() == 0`.
+fn Lowerer::lower_blit_from_array(
+  self : Lowerer,
+  target : TypedExpr,
+  source : TypedExpr,
+  dst_offset_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResMutArrayView(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.blit_from_array()' target is not a MutArrayView",
+      )
+  }
+  match source.ty {
+    ResArrayView(_) => ()
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.blit_from_array()' source is not an ArrayView",
+      )
+  }
+  let recv_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.blit_from_array()' target",
+  )
+  let src_ptr = self.lower_as_value(
+    source, env, mut_env, loops, "'.blit_from_array()' source",
+  )
+  let recv_buf = self.builder.createLoad(
+    self.ptr_ty,
+    self.view_field_ptr(recv_ptr, 0, self.ptr_ty),
+  )
+  let recv_start = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(recv_ptr, 1, self.i32_ty),
+  )
+  let recv_len = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(recv_ptr, 2, self.i32_ty),
+  )
+  let src_buf = self.builder.createLoad(
+    self.ptr_ty,
+    self.view_field_ptr(src_ptr, 0, self.ptr_ty),
+  )
+  let src_start = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(src_ptr, 1, self.i32_ty),
+  )
+  let src_len = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(src_ptr, 2, self.i32_ty),
+  )
+  let dst_offset = match dst_offset_opt {
+    Some(dst_offset_expr) =>
+      self.lower_as_value(
+        dst_offset_expr, env, mut_env, loops, "'.blit_from_array()' dst_offset",
+      )
+    None => (self.ctx.getConstInt32(0) : &@IR.Value)
+  }
+  let func = self.builder.getInsertFunction()
+  let check_len_bb = self.add_block(func, "blit_check_len")
+  let check_fit_bb = self.add_block(func, "blit_check_fit")
+  let body_bb = self.add_block(func, "blit_body")
+  let trap_bb = self.add_block(func, "blit_trap")
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSGE(
+        dst_offset,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ),
+      check_len_bb,
+      trap_bb,
+    )
+  }
+  self.builder.setInsertPoint(check_len_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSLE(dst_offset, recv_len),
+      check_fit_bb,
+      trap_bb,
+    )
+  }
+  self.builder.setInsertPoint(check_fit_bb)
+  let remaining = self.builder.createSub(recv_len, dst_offset)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSLE(src_len, remaining),
+      body_bb,
+      trap_bb,
+    )
+  }
+  self.builder.setInsertPoint(trap_bb)
+  self.trap_ret()
+  self.builder.setInsertPoint(body_bb)
+  let dst_abs = self.builder.createAdd(recv_start, dst_offset)
+  let src_end = self.builder.createAdd(src_start, src_len)
+  // Backward only when the destination start lies strictly inside
+  // the source range: `dst_abs > src_start && dst_abs < src_end`.
+  let overlap_backward = self.builder.createAnd(
+    self.builder.createICmpSGT(dst_abs, src_start),
+    self.builder.createICmpSLT(dst_abs, src_end),
+  )
+  let fwd_bb = self.add_block(func, "blit_fwd")
+  let bwd_bb = self.add_block(func, "blit_bwd")
+  let merge_bb = self.add_block(func, "blit_merge")
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(overlap_backward, bwd_bb, fwd_bb)
+  }
+  self.blit_copy_loop(
+    recv_buf, recv_start, dst_offset, src_buf, src_start, src_len, elem_ty, true,
+    "blit_fwd", fwd_bb, merge_bb,
+  )
+  self.blit_copy_loop(
+    recv_buf, recv_start, dst_offset, src_buf, src_start, src_len, elem_ty, false,
+    "blit_bwd", bwd_bb, merge_bb,
+  )
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(target.ty, recv_ptr)
+  self.drop_value(source.ty, src_ptr)
+  None
+}
+
+///|
+/// One `blit_from_array` copy pass over `src_len` elements: `i`
+/// walks `0 .. src_len - 1` when `forward`, else
+/// `src_len - 1 .. 0` (memmove order for an overlapping range with
+/// the destination after the source). The caller has branched to
+/// `entry_bb`; the loop falls through to `merge_bb`. Each step
+/// loads the source slot (`src_buf[src_start + i]`) first, then
+/// incref's a counted element, loads the overwritten destination
+/// slot (`recv_buf[recv_start + dst_offset + i]`) when
+/// `is_ref_elem`, stores the new value and drops the old one.
+fn Lowerer::blit_copy_loop(
+  self : Lowerer,
+  recv_buf : &@IR.Value,
+  recv_start : &@IR.Value,
+  dst_offset : &@IR.Value,
+  src_buf : &@IR.Value,
+  src_start : &@IR.Value,
+  src_len : &@IR.Value,
+  elem_ty : ResTy,
+  forward : Bool,
+  tag : String,
+  entry_bb : @IR.BasicBlock,
+  merge_bb : @IR.BasicBlock,
+) -> Unit raise {
+  let func = self.builder.getInsertFunction()
+  let cond_bb = self.add_block(func, tag + "_cond")
+  let body_bb = self.add_block(func, tag + "_body")
+  let step_bb = self.add_block(func, tag + "_step")
+  self.builder.setInsertPoint(entry_bb)
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name(tag + "_idx"),
+  )
+  let _ = self.builder.createStore(
+    if forward {
+      (self.ctx.getConstInt32(0) : &@IR.Value)
+    } else {
+      self.builder.createSub(src_len, (self.ctx.getConstInt32(1) : &@IR.Value))
+    },
+    index_ptr,
+  )
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let in_range = if forward {
+    self.builder.createICmpSLT(current, src_len)
+  } else {
+    self.builder.createICmpSGE(
+      current,
+      (self.ctx.getConstInt32(0) : &@IR.Value),
+    )
+  }
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let element = self.builder.createLoad(
+    self.elem_type(elem_ty),
+    self.element_ptr(
+      src_buf,
+      self.elem_type(elem_ty),
+      self.builder.createAdd(src_start, index_value),
+    ),
+  )
+  self.incref(elem_ty, element)
+  let dst_index = self.builder.createAdd(
+    self.builder.createAdd(recv_start, dst_offset),
+    index_value,
+  )
+  let dst_ptr = self.element_ptr(recv_buf, self.elem_type(elem_ty), dst_index)
+  let old_value : &@IR.Value? = if is_ref_elem(elem_ty) {
+    Some(self.builder.createLoad(self.elem_type(elem_ty), dst_ptr))
+  } else {
+    None
+  }
+  let _ = self.builder.createStore(element, dst_ptr)
+  match old_value {
+    Some(old) => self.drop_value(elem_ty, old)
+    None => ()
+  }
+  let body_end = self.builder.getInsertBlock()
+  if body_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createStore(
+    if forward {
+      self.builder.createAdd(
+        next_value,
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      )
+    } else {
+      self.builder.createSub(
+        next_value,
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      )
+    },
+    index_ptr,
+  )
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
 }
 
 ///|

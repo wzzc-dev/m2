@@ -1863,6 +1863,55 @@ pub fn acceptance_source() -> String {
     #|  xs.mut_view(start=1, end=4).length()
     #|}
     #|
+    #|fn mut_array_view_blit_from_array() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view()
+    #|  v.blit_from_array([10, 20, 30][0:2])
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn mut_array_view_blit_from_array_dst_offset() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=5)
+    #|  v.blit_from_array([9, 8][0:2], dst_offset=2)
+    #|  xs[3] * 10 + xs[4]
+    #|}
+    #|
+    #|fn mut_array_view_blit_from_array_overlap_forward() -> Int {
+    #|  let mut xs = [0, 1, 2, 3, 4, 5, 6]
+    #|  let mut v = xs.mut_view(start=1, end=6)
+    #|  v.blit_from_array(xs[2:6])
+    #|  xs[1] * 1000 + xs[2] * 100 + xs[3] * 10 + xs[4]
+    #|}
+    #|
+    #|fn mut_array_view_blit_from_array_overlap_backward() -> Int {
+    #|  let mut xs = [0, 1, 2, 3, 4]
+    #|  let mut v = xs.mut_view(start=2)
+    #|  v.blit_from_array(xs[0:3])
+    #|  xs[2] * 100 + xs[3] * 10 + xs[4]
+    #|}
+    #|
+    #|fn mut_array_view_blit_from_array_empty_source() -> Int {
+    #|  let mut xs = [1, 2, 3]
+    #|  let mut v = xs.mut_view(start=3)
+    #|  v.blit_from_array(xs[0:0])
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn mut_array_view_blit_from_array_fill_remaining() -> Int {
+    #|  let mut xs = [0, 0, 0, 0]
+    #|  let mut v = xs.mut_view(start=1)
+    #|  v.blit_from_array([7, 8, 9][0:3], dst_offset=0)
+    #|  xs[1] * 100 + xs[2] * 10 + xs[3]
+    #|}
+    #|
+    #|fn mut_array_view_blit_from_array_strings() -> Int {
+    #|  let mut xs = ["a", "bb", "ccc", "dddd"]
+    #|  let mut v = xs.mut_view(start=1)
+    #|  v.blit_from_array(["xx", "yy"][0:2], dst_offset=1)
+    #|  xs[2].length() * 10 + xs[3].length()
+    #|}
+    #|
     #|fn mut_array_view_get() -> Int {
     #|  let mut xs = [1, 2, 3, 4]
     #|  let mut v = xs.mut_view(start=1, end=4)

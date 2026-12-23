@@ -411,6 +411,14 @@ priv enum SubExpr {
   /// in the backing array. Receiver must be `ArrayView[T]` or
   /// `MutArrayView[T]` (`Array` rejected at typecheck).
   SStartOffset(SubExpr)
+  /// `v.blit_from_array(source, dst_offset~?)` (core
+  /// `MutArrayView::blit_from_array`) — copy every element of the
+  /// read-only `ArrayView` `source` into the writable receiver at
+  /// relative offset `dst_offset` (default 0, represented as `None`).
+  /// Overlap is handled as if the source were copied before writing
+  /// (memmove order). Result `Unit`; bounds violations trap via
+  /// `mb_abort`.
+  SBlitFromArray(SubExpr, SubExpr, SubExpr?)
   /// `v.clamped_view(start~, end?)` (core `ArrayView::clamped_view` /
   /// `Array::clamped_view` / `MutArrayView::clamped_view`) — a
   /// sub-view with `start`/`end` each clamped to `[0, length]` and
@@ -4470,6 +4478,51 @@ fn extract_expr(
               "clamped_view" =>
                 SClampedView(extract_expr(self, ctx), start, end)
               _ => SExactView(extract_expr(self, ctx), start, end)
+            }
+          } else if method_name.name == "blit_from_array" {
+            // core `MutArrayView::blit_from_array(source,
+            // dst_offset~ : Int32 = 0)`: exactly one positional
+            // argument (the source view); `dst_offset` is labelled
+            // only (default `None` = 0), duplicates / unknown labels
+            // rejected.
+            let mut source : SubExpr? = None
+            let mut dst_offset : SubExpr? = None
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional =>
+                  if source is Some(_) {
+                    raise error_at(
+                      loc, "'.blit_from_array()' takes exactly one positional source argument in the subset",
+                    )
+                  } else {
+                    source = Some(extract_expr(arg.value, ctx))
+                  }
+                Labelled(label, ..) | LabelledOption(label~, ..) =>
+                  if label.name != "dst_offset" {
+                    raise error_at(
+                      loc,
+                      "'.blit_from_array()' only takes a 'dst_offset~' labelled argument in the subset, got '\{label.name}~'",
+                    )
+                  } else if dst_offset is Some(_) {
+                    raise error_at(
+                      loc, "duplicate 'dst_offset~' argument for '.blit_from_array()' in the subset",
+                    )
+                  } else {
+                    dst_offset = Some(extract_expr(arg.value, ctx))
+                  }
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            match source {
+              Some(src) =>
+                SBlitFromArray(extract_expr(self, ctx), src, dst_offset)
+              None =>
+                raise error_at(
+                  loc, "'.blit_from_array()' takes exactly one positional source argument in the subset",
+                )
             }
           } else if method_name.name == "slice" {
             if args.length() != 1 && args.length() != 2 {

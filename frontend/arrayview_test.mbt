@@ -840,3 +840,107 @@ test "mut array view rejects wrong sources, immutable writes and iteration" {
     "for x in ... over an ArrayView or MutArrayView is not supported in the subset",
   )
 }
+
+///|
+test "mut array view blit_from_array lowers with sequential trap branches and both copy directions" {
+  let source =
+    #|fn blit_basic() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view()
+    #|  v.blit_from_array([10, 20, 30][0:2])
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+  let ir = ir_of(source)
+  // Three sequential short-circuit checks into a shared trap block
+  // (no `createAnd` chain on the guard, per #398).
+  assert_has(ir, "blit_check_len_")
+  assert_has(ir, "blit_check_fit_")
+  assert_has(ir, "blit_trap_")
+  assert_has(ir, "call void @mb_abort()")
+  // Memmove order: forward and backward copy loops.
+  assert_has(ir, "blit_fwd_cond_")
+  assert_has(ir, "blit_bwd_cond_")
+  // Both views dropped once the copy completes.
+  assert_has(ir, "call void @mb_drop_mut_array_view(ptr")
+  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  let riscv = riscv_of(source)
+  assert_has(riscv, "call mb_drop_mut_array_view")
+  let a64 = aarch64_of(source)
+  assert_has(a64, "bl _mb_drop_mut_array_view")
+  // `dst_offset~` lowering branches on the overlap test.
+  let offset =
+    #|fn blit_offset() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=5)
+    #|  v.blit_from_array([9, 8][0:2], dst_offset=2)
+    #|  xs[3] * 10 + xs[4]
+    #|}
+  let oir = ir_of(offset)
+  assert_has(oir, "blit_fwd_cond_")
+  assert_has(oir, "blit_bwd_cond_")
+  // String elements: incref the loaded source value, drop the
+  // overwritten destination value after the store.
+  let strings =
+    #|fn blit_strings() -> Int {
+    #|  let mut xs = ["a", "bb", "ccc"]
+    #|  let mut v = xs.mut_view()
+    #|  v.blit_from_array(["xx", "yy"][0:2], dst_offset=1)
+    #|  xs[1].length() * 10 + xs[2].length()
+    #|}
+  let sir = ir_of(strings)
+  assert_has(sir, "call void @mb_incref(ptr")
+  assert_has(sir, "call void @mb_decref(ptr")
+  assert_has(sir, "blit_fwd_body_")
+  assert_has(sir, "blit_bwd_body_")
+}
+
+///|
+test "mut array view blit_from_array rejects bad receivers, sources and arguments" {
+  // Receiver must be a MutArrayView.
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let v = xs[0:2]; v.blit_from_array(xs[0:1]); v.length() }",
+    "'.blit_from_array()' target: expected a MutArrayView type, found ArrayView[Int]",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs.blit_from_array(xs[0:1]); xs.length() }",
+    "'.blit_from_array()' target: expected a MutArrayView type, found Array[Int]",
+  )
+  expect_failure(
+    "fn f(s : String) -> Int { s.blit_from_array(s[0:1]); s.length() }", "'.blit_from_array()' target: expected a MutArrayView type, found String",
+  )
+  // Source must be an ArrayView of the same element type.
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(); v.blit_from_array(xs); v.length() }",
+    "'.blit_from_array()' source: expected an ArrayView type, found Array[Int]",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int], ys : Array[String]) -> Int { let mut v = xs.mut_view(); v.blit_from_array(ys[0:1]); v.length() }",
+    "'.blit_from_array()' source: expected ArrayView[Int], found ArrayView[String]",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(); let mut w = xs.mut_view(); v.blit_from_array(w); v.length() }",
+    "'.blit_from_array()' source: expected an ArrayView type, found MutArrayView[Int]",
+  )
+  // `dst_offset` must be Int.
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(); v.blit_from_array(xs[0:1], dst_offset=\"x\"); v.length() }",
+    "operand of ''.blit_from_array()' dst_offset': expected Int, found String",
+  )
+  // Extraction: duplicate / unknown / positional `dst_offset` rejected.
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(); v.blit_from_array(xs[0:1], dst_offset=0, dst_offset=1); v.length() }",
+    "duplicate 'dst_offset~' argument for '.blit_from_array()' in the subset",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(); v.blit_from_array(xs[0:1], start=0); v.length() }",
+    "'.blit_from_array()' only takes a 'dst_offset~' labelled argument in the subset, got 'start~'",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(); v.blit_from_array(xs[0:1], 0); v.length() }",
+    "'.blit_from_array()' takes exactly one positional source argument in the subset",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(); v.blit_from_array(); v.length() }",
+    "'.blit_from_array()' takes exactly one positional source argument in the subset",
+  )
+}
