@@ -1,0 +1,17 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "wzzc-dev/testpkg"
+
+// Values
+pub fn add(Int32, Int32) -> Int32
+
+pub fn double(Int32) -> Int32
+
+pub fn[T] id(T) -> T
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

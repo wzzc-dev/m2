@@ -611,6 +611,9 @@ extern int bytes_tag_empty(void) __asm__("_bytes_tag_empty");
 extern int bytes_tag_prefix(void) __asm__("_bytes_tag_prefix");
 extern int bytes_tag_longer(void) __asm__("_bytes_tag_longer");
 extern int bytes_tag_other(void) __asm__("_bytes_tag_other");
+extern int imported_add(int) __asm__("_imported_add");
+extern int imported_double(int) __asm__("_imported_double");
+extern int imported_id(int) __asm__("_imported_id");
 extern int bytes_lit_length(void) __asm__("_bytes_lit_length");
 extern int bytes_lit_index(void) __asm__("_bytes_lit_index");
 extern int bytes_make_length(void) __asm__("_bytes_make_length");
@@ -1314,6 +1317,9 @@ extern int bytes_tag_empty(void);
 extern int bytes_tag_prefix(void);
 extern int bytes_tag_longer(void);
 extern int bytes_tag_other(void);
+extern int imported_add(int);
+extern int imported_double(int);
+extern int imported_id(int);
 extern int bytes_lit_length(void);
 extern int bytes_lit_index(void);
 extern int bytes_make_length(void);
@@ -2686,6 +2692,10 @@ int main(void) {
   printf("bytes_tag_prefix()=%d\n", bytes_tag_prefix());
   printf("bytes_tag_longer()=%d\n", bytes_tag_longer());
   printf("bytes_tag_other()=%d\n", bytes_tag_other());
+  printf("imported_add(1)=%d\n", imported_add(1));
+  printf("imported_add(10)=%d\n", imported_add(10));
+  printf("imported_double(21)=%d\n", imported_double(21));
+  printf("imported_id(41)=%d\n", imported_id(41));
   // Reclaim any cycle whose last external reference was dropped
   // after the final allocation-triggered collection.
   mb_flush_cycles();

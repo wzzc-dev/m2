@@ -32,12 +32,14 @@ test "errors: unsupported top-level declarations" {
   expect_failure(
     "impl T with f(self) { self }", "impl without a 'for' type is not supported",
   )
+  // `import` / `using` are now supported (see import_test.mbt);
+  // without an `import_sources` entry the import is rejected at
+  // typecheck time, and a `using` of an unimported package is
+  // rejected at extraction time.
   expect_failure(
-    "import { \"pkg\" }", "imports are not supported in the subset",
+    "import { \"pkg\" }", "no source provided for imported package 'pkg'",
   )
-  expect_failure(
-    "using @pkg {}", "using declarations are not supported in the subset",
-  )
+  expect_failure("using @pkg {}", "using of unimported package 'pkg'")
 }
 
 ///|

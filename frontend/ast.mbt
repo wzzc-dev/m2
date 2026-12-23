@@ -671,6 +671,10 @@ priv struct SubFunc {
   /// (typecheck enforces the enclosing `try`).
   err_ty : Ty?
   body : SubExpr
+  /// Declared `pub` (cross-package visibility). Local functions
+  /// ignore it; imported functions must be `pub` to be callable
+  /// from the importing package (see `check_program_with_imports`).
+  is_pub : Bool
 }
 
 ///|
@@ -769,6 +773,41 @@ priv struct SubProgram {
   enums : Array[SubEnum]
   traits : Array[SubTrait]
   impls : Array[SubImpl]
+}
+
+///|
+/// One imported package: the module path from `import { "..." }`
+/// and the local package alias used in `@alias.name` qualified
+/// references. The alias defaults to the last path segment when
+/// the import has no explicit `@alias` (e.g. `"wzzc-dev/testpkg"`
+/// yields alias `testpkg`).
+priv struct SubImport {
+  path : String
+  alias_ : String
+}
+
+///|
+/// One `using @pkg { name }` / `using @pkg { name as alias }`
+/// binding: the local name under which the imported symbol is
+/// visible and the original name in the source package. Only
+/// `Value` (function) bindings are supported in the subset.
+priv struct SubUsing {
+  pkg_alias : String
+  local_name : String
+  target_name : String
+}
+
+///|
+/// Import context collected from the `import`/`using` top-level
+/// declarations of one source unit. It is threaded through
+/// extraction so qualified calls `@alias.name(...)` and
+/// `using`-bound bare calls can be rewritten to the mangled
+/// internal names (`<alias>__<name>`) that the typechecker and
+/// lowerer resolve against the merged function table. The context
+/// is empty for single-package sources (the historical default).
+priv struct ExtractCtx {
+  imports : Array[SubImport]
+  usings : Array[SubUsing]
 }
 
 ///|
@@ -2375,20 +2414,26 @@ fn collect_or_branches(
 }
 
 ///|
-fn extract_case(case_ : @syntax.Case) -> SubMatchCase raise FrontendError {
+fn extract_case(
+  case_ : @syntax.Case,
+  ctx : ExtractCtx,
+) -> SubMatchCase raise FrontendError {
   let guard_ = match case_.guard_ {
-    Some(guard_expr) => Some(extract_expr(guard_expr))
+    Some(guard_expr) => Some(extract_expr(guard_expr, ctx))
     None => None
   }
   {
     pattern: extract_pattern(case_.pattern),
     guard_,
-    body: extract_expr(case_.body),
+    body: extract_expr(case_.body, ctx),
   }
 }
 
 ///|
-fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
+fn extract_expr(
+  expr : @syntax.Expr,
+  ctx : ExtractCtx,
+) -> SubExpr raise FrontendError {
   match expr {
     Constant(c~, loc~) =>
       match c {
@@ -2464,7 +2509,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       let arguments : Array[SubExpr] = []
       for arg in args.to_array() {
         match arg.kind {
-          Positional => arguments.push(extract_expr(arg.value))
+          Positional => arguments.push(extract_expr(arg.value, ctx))
           _ =>
             raise error_at(
               loc, "labelled/optional arguments are not supported in the subset",
@@ -2473,8 +2518,18 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       }
       match func {
         Ident(id~, ..) => {
-          let name = extract_long_ident(id.name) catch {
-            FrontendError(message) => raise error_at(id.loc, message)
+          // Qualified call `@alias.name(args...)`: the parser
+          // reports `Dot(alias, name)`; rewrite to the mangled
+          // imported name (`alias__name`) so typecheck/lowering
+          // resolve it against the merged function table. Bare
+          // `using`-bound names rewrite the same way.
+          let name = match id.name {
+            Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, loc)
+            Ident(name~) => resolve_using_name(ctx, name)
+            _ =>
+              raise error_at(
+                loc, "qualified identifiers are not supported in the subset",
+              )
           }
           if name == "resume" {
             match arguments.length() {
@@ -2702,16 +2757,26 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             }
             Ident(id~) => {
               // `__mb_clause(op, fn...)` inside a `__mb_handle` call.
-              let fname = extract_long_ident(id.name) catch {
-                FrontendError(message) => raise error_at(id.loc, message)
+              // A qualified head (`@alias.name`) reaching this arm
+              // (e.g. inside a prepass-rewritten body) is a call to
+              // an imported function: rewrite to the mangled name.
+              let fname = match id.name {
+                Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, loc)
+                Ident(name~) => resolve_using_name(ctx, name)
+                _ =>
+                  raise error_at(
+                    loc, "qualified identifiers are not supported in the subset",
+                  )
               }
               if fname == "__mb_clause" {
                 extract_mb_clause(arguments, loc)
+              } else if fname.contains("__") {
+                SCall(fname, arguments)
               } else {
-                SCallExpr(extract_expr(func), arguments)
+                SCallExpr(extract_expr(func, ctx), arguments)
               }
             }
-            _ => SCallExpr(extract_expr(func), arguments)
+            _ => SCallExpr(extract_expr(func, ctx), arguments)
           }
       }
     }
@@ -2732,24 +2797,29 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             ">=.." | ">.." => true
             _ => false
           }
-          SRange(extract_expr(lhs), extract_expr(rhs), inclusive, reverse)
+          SRange(
+            extract_expr(lhs, ctx),
+            extract_expr(rhs, ctx),
+            inclusive,
+            reverse,
+          )
         }
-        _ => SBin(op_name, extract_expr(lhs), extract_expr(rhs))
+        _ => SBin(op_name, extract_expr(lhs, ctx), extract_expr(rhs, ctx))
       }
     }
     Unary(op~, expr~, ..) => {
       let op_name = extract_long_ident(op.name) catch {
         FrontendError(message) => raise error_at(op.loc, message)
       }
-      SUn(op_name, extract_expr(expr))
+      SUn(op_name, extract_expr(expr, ctx))
     }
     If(cond~, ifso~, ifnot~, loc~) => {
       let _ = loc
       SIf(
-        extract_expr(cond),
-        extract_expr(ifso),
+        extract_expr(cond, ctx),
+        extract_expr(ifso, ctx),
         match ifnot {
-          Some(e) => Some(extract_expr(e))
+          Some(e) => Some(extract_expr(e, ctx))
           None => None
         },
       )
@@ -2758,47 +2828,48 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       let _ = loc
       let extracted : Array[SubMatchCase] = []
       for case_ in cases.to_array() {
-        extracted.push(extract_case(case_))
+        extracted.push(extract_case(case_, ctx))
       }
-      SMatch(extract_expr(expr), extracted)
+      SMatch(extract_expr(expr, ctx), extracted)
     }
     Let(pattern~, expr~, body~, loc~) =>
       match pattern {
-        Var(binder) => SLet(binder.name, extract_expr(expr), extract_expr(body))
-        Any(..) => SLetDiscard(extract_expr(expr), extract_expr(body))
+        Var(binder) =>
+          SLet(binder.name, extract_expr(expr, ctx), extract_expr(body, ctx))
+        Any(..) => SLetDiscard(extract_expr(expr, ctx), extract_expr(body, ctx))
         _ =>
           SLetPattern(
             extract_pattern(pattern),
-            extract_expr(expr),
-            extract_expr(body),
+            extract_expr(expr, ctx),
+            extract_expr(body, ctx),
           )
       }
     Sequence(exprs~, last_expr~, loc~) => {
       let _ = loc
       let front : Array[SubExpr] = []
       for e in exprs.to_array() {
-        front.push(extract_expr(e))
+        front.push(extract_expr(e, ctx))
       }
-      SSeq(front, extract_expr(last_expr))
+      SSeq(front, extract_expr(last_expr, ctx))
     }
     Return(return_value~, loc~) => {
       let _ = loc
       SReturn(
         match return_value {
-          Some(e) => Some(extract_expr(e))
+          Some(e) => Some(extract_expr(e, ctx))
           None => None
         },
       )
     }
     Unit(..) => SUnitLit
-    Group(expr~, ..) => extract_expr(expr)
+    Group(expr~, ..) => extract_expr(expr, ctx)
     While(loop_cond~, loop_body~, while_else~, label~, loc~) => {
       let _ = loc
       SWhile(
-        extract_expr(loop_cond),
-        extract_expr(loop_body),
+        extract_expr(loop_cond, ctx),
+        extract_expr(loop_body, ctx),
         match while_else {
-          Some(else_expr) => Some(extract_expr(else_expr))
+          Some(else_expr) => Some(extract_expr(else_expr, ctx))
           None => None
         },
         match label {
@@ -2807,7 +2878,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
         },
       )
     }
-    Function(func~, loc~) => extract_closure(func, loc)
+    Function(func~, loc~) => extract_closure(func, loc, ctx)
     LetMut(binder~, ty~, expr~, body~, loc~) => {
       match binder.name {
         "_" =>
@@ -2821,11 +2892,16 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
           SLetMut(
             binder.name,
             Some(extract_type(ann, [])),
-            extract_expr(expr),
-            extract_expr(body),
+            extract_expr(expr, ctx),
+            extract_expr(body, ctx),
           )
         None =>
-          SLetMut(binder.name, None, extract_expr(expr), extract_expr(body))
+          SLetMut(
+            binder.name,
+            None,
+            extract_expr(expr, ctx),
+            extract_expr(body, ctx),
+          )
       }
     }
     Assign(var_~, expr~, augmented_by~, loc~) => {
@@ -2842,7 +2918,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
         }
         None => None
       }
-      SAssign(name, extract_expr(expr), aug_op)
+      SAssign(name, extract_expr(expr, ctx), aug_op)
     }
     Array(exprs~, is_iter~, loc~) => {
       if is_iter {
@@ -2850,14 +2926,14 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       }
       let elements : Array[SubExpr] = []
       for e in exprs.to_array() {
-        elements.push(extract_expr(e))
+        elements.push(extract_expr(e, ctx))
       }
       SArrayLit(elements)
     }
     Tuple(exprs~, loc~) => {
       let elements : Array[SubExpr] = []
       for e in exprs.to_array() {
-        elements.push(extract_expr(e))
+        elements.push(extract_expr(e, ctx))
       }
       if elements.length() < 2 {
         raise error_at(
@@ -2875,18 +2951,18 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       raise error_at(loc, "list comprehensions are not supported in the subset")
     ArrayGet(array~, index~, loc~) => {
       let _ = loc
-      SIndexGet(extract_expr(array), extract_expr(index))
+      SIndexGet(extract_expr(array, ctx), extract_expr(index, ctx))
     }
     ArrayGetSlice(array~, start_index~, end_index~, loc~) => {
       let _ = loc
       SArrayView(
-        extract_expr(array),
+        extract_expr(array, ctx),
         match start_index {
-          Some(start) => Some(extract_expr(start))
+          Some(start) => Some(extract_expr(start, ctx))
           None => None
         },
         match end_index {
-          Some(end) => Some(extract_expr(end))
+          Some(end) => Some(extract_expr(end, ctx))
           None => None
         },
       )
@@ -2894,9 +2970,9 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
     ArraySet(array~, index~, value~, loc~) => {
       let _ = loc
       SIndexSet(
-        extract_expr(array),
-        extract_expr(index),
-        extract_expr(value),
+        extract_expr(array, ctx),
+        extract_expr(index, ctx),
+        extract_expr(value, ctx),
         None,
       )
     }
@@ -2906,9 +2982,9 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
         FrontendError(message) => raise error_at(op.loc, message)
       }
       SIndexSet(
-        extract_expr(array),
-        extract_expr(index),
-        extract_expr(value),
+        extract_expr(array, ctx),
+        extract_expr(index, ctx),
+        extract_expr(value, ctx),
         Some(op_name),
       )
     }
@@ -2933,7 +3009,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                 let positional : Array[SubExpr] = []
                 for arg in args.to_array() {
                   match arg.kind {
-                    Positional => positional.push(extract_expr(arg.value))
+                    Positional => positional.push(extract_expr(arg.value, ctx))
                     _ =>
                       raise error_at(
                         loc, "labelled/optional arguments are not supported in the subset",
@@ -2950,7 +3026,8 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                 }
                 let only = args.to_array()[0]
                 match only.kind {
-                  Positional => return SBytesFromArray(extract_expr(only.value))
+                  Positional =>
+                    return SBytesFromArray(extract_expr(only.value, ctx))
                   _ =>
                     raise error_at(
                       loc, "labelled/optional arguments are not supported in the subset",
@@ -2966,7 +3043,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                 let positional : Array[SubExpr] = []
                 for arg in args.to_array() {
                   match arg.kind {
-                    Positional => positional.push(extract_expr(arg.value))
+                    Positional => positional.push(extract_expr(arg.value, ctx))
                     _ =>
                       raise error_at(
                         loc, "labelled/optional arguments are not supported in the subset",
@@ -2987,7 +3064,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
           let arguments : Array[SubExpr] = []
           for arg in args.to_array() {
             match arg.kind {
-              Positional => arguments.push(extract_expr(arg.value))
+              Positional => arguments.push(extract_expr(arg.value, ctx))
               _ =>
                 raise error_at(
                   loc, "labelled/optional arguments are not supported in the subset",
@@ -3003,7 +3080,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                 loc, "'.length()' takes no arguments in the subset",
               )
             }
-            let receiver = extract_expr(self)
+            let receiver = extract_expr(self, ctx)
             // `Iter::length` (alias of `count`, consumes the iterator)
             // vs the container `.length()` of Array/String/... The
             // receiver shape decides, as for `map`/`filter` above.
@@ -3034,12 +3111,12 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             // `Iter::collect` (alias of `to_array`): consumes the
             // iterator into a fresh Array. Only meaningful on an
             // Iter chain; anything else is a typecheck error.
-            SIterCollect(extract_expr(self))
+            SIterCollect(extract_expr(self, ctx))
           } else if method_name.name == "count" {
             if args.length() != 0 {
               raise error_at(loc, "'.count()' takes no arguments in the subset")
             }
-            SIterCount(extract_expr(self))
+            SIterCount(extract_expr(self, ctx))
           } else if method_name.name == "take" || method_name.name == "drop" {
             if args.length() != 1 {
               raise error_at(
@@ -3049,7 +3126,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let only = args.to_array()[0]
             match only.kind {
               Positional => {
-                let receiver = extract_expr(self)
+                let receiver = extract_expr(self, ctx)
                 match receiver {
                   SIter(_)
                   | SRange(_, _, _, _)
@@ -3067,8 +3144,9 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
                     match method_name.name {
-                      "take" => SIterTake(receiver, extract_expr(only.value))
-                      _ => SIterDrop(receiver, extract_expr(only.value))
+                      "take" =>
+                        SIterTake(receiver, extract_expr(only.value, ctx))
+                      _ => SIterDrop(receiver, extract_expr(only.value, ctx))
                     }
                   _ =>
                     raise error_at(
@@ -3090,7 +3168,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let only = args.to_array()[0]
             match only.kind {
               Positional => {
-                let receiver = extract_expr(self)
+                let receiver = extract_expr(self, ctx)
                 match receiver {
                   SIter(_)
                   | SRange(_, _, _, _)
@@ -3107,7 +3185,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
-                    SIterZip(receiver, extract_expr(only.value))
+                    SIterZip(receiver, extract_expr(only.value, ctx))
                   _ =>
                     raise error_at(
                       loc, "'.zip()' on a non-iterator receiver is not supported in the subset",
@@ -3128,7 +3206,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let only = args.to_array()[0]
             match only.kind {
               Positional => {
-                let receiver = extract_expr(self)
+                let receiver = extract_expr(self, ctx)
                 match receiver {
                   SIter(_)
                   | SRange(_, _, _, _)
@@ -3145,11 +3223,11 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
-                    SIterConcat(receiver, extract_expr(only.value))
+                    SIterConcat(receiver, extract_expr(only.value, ctx))
                   _ =>
                     // `Array::concat` (frontend extension, see
                     // `SConcat`): the array form.
-                    SConcat(receiver, extract_expr(only.value))
+                    SConcat(receiver, extract_expr(only.value, ctx))
                 }
               }
               _ =>
@@ -3166,7 +3244,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let only = args.to_array()[0]
             match only.kind {
               Positional => {
-                let receiver = extract_expr(self)
+                let receiver = extract_expr(self, ctx)
                 match receiver {
                   SIter(_)
                   | SRange(_, _, _, _)
@@ -3183,7 +3261,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
-                    SIterFindFirst(receiver, extract_expr(only.value))
+                    SIterFindFirst(receiver, extract_expr(only.value, ctx))
                   _ =>
                     raise error_at(
                       loc, "'.find_first()' on a non-iterator receiver is not supported in the subset",
@@ -3204,7 +3282,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let only = args.to_array()[0]
             match only.kind {
               Positional => {
-                let receiver = extract_expr(self)
+                let receiver = extract_expr(self, ctx)
                 match receiver {
                   SIter(_)
                   | SRange(_, _, _, _)
@@ -3222,8 +3300,8 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
                     match method_name.name {
-                      "any" => SIterAny(receiver, extract_expr(only.value))
-                      _ => SIterAll(receiver, extract_expr(only.value))
+                      "any" => SIterAny(receiver, extract_expr(only.value, ctx))
+                      _ => SIterAll(receiver, extract_expr(only.value, ctx))
                     }
                   _ =>
                     raise error_at(
@@ -3246,10 +3324,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             for arg in args.to_array() {
               match arg.kind {
                 Labelled(label, ..) if label.name == "init" =>
-                  init_arg = Some(extract_expr(arg.value))
+                  init_arg = Some(extract_expr(arg.value, ctx))
                 Positional =>
                   match fun_arg {
-                    None => fun_arg = Some(extract_expr(arg.value))
+                    None => fun_arg = Some(extract_expr(arg.value, ctx))
                     _ =>
                       raise error_at(
                         loc, "'.fold()' takes at most one positional argument in the subset",
@@ -3263,7 +3341,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             }
             match (init_arg, fun_arg) {
               (Some(init_expr), Some(fun_expr)) => {
-                let receiver = extract_expr(self)
+                let receiver = extract_expr(self, ctx)
                 match receiver {
                   SIter(_)
                   | SRange(_, _, _, _)
@@ -3304,7 +3382,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let only = args.to_array()[0]
             match only.kind {
               Positional => {
-                let receiver = extract_expr(self)
+                let receiver = extract_expr(self, ctx)
                 match receiver {
                   SIter(_)
                   | SRange(_, _, _, _)
@@ -3323,12 +3401,12 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   | SHashMapValues(_) =>
                     match method_name.name {
                       "take_while" =>
-                        SIterTakeWhile(receiver, extract_expr(only.value))
+                        SIterTakeWhile(receiver, extract_expr(only.value, ctx))
                       "drop_while" =>
-                        SIterDropWhile(receiver, extract_expr(only.value))
+                        SIterDropWhile(receiver, extract_expr(only.value, ctx))
                       "filter_map" =>
-                        SIterFilterMap(receiver, extract_expr(only.value))
-                      _ => SIterFlatMap(receiver, extract_expr(only.value))
+                        SIterFilterMap(receiver, extract_expr(only.value, ctx))
+                      _ => SIterFlatMap(receiver, extract_expr(only.value, ctx))
                     }
                   _ =>
                     raise error_at(
@@ -3351,8 +3429,16 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             match only.kind {
               Positional =>
                 match method_name.name {
-                  "push" => SPush(extract_expr(self), extract_expr(only.value))
-                  _ => SAppend(extract_expr(self), extract_expr(only.value))
+                  "push" =>
+                    SPush(
+                      extract_expr(self, ctx),
+                      extract_expr(only.value, ctx),
+                    )
+                  _ =>
+                    SAppend(
+                      extract_expr(self, ctx),
+                      extract_expr(only.value, ctx),
+                    )
                 }
               _ =>
                 raise error_at(
@@ -3369,7 +3455,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             // carry the variable name and are dispatched on its type
             // at typecheck; every other receiver is an Array
             // expression (Iter values can never be bound).
-            let receiver = extract_expr(self)
+            let receiver = extract_expr(self, ctx)
             match receiver {
               SVar(name) => SContainerIter(name)
               _ => SIter(receiver)
@@ -3383,7 +3469,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let only = args.to_array()[0]
             match only.kind {
               Positional => {
-                let receiver = extract_expr(self)
+                let receiver = extract_expr(self, ctx)
                 // `Array::map`/`filter` (eager, immediate Array) vs
                 // `Iter::map`/`filter` (lazy, returns an Iter): the
                 // receiver *shape* decides here. A chain receiver
@@ -3410,17 +3496,18 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
                     match method_name.name {
-                      "map" => SIterMap(receiver, extract_expr(only.value))
-                      _ => SIterFilter(receiver, extract_expr(only.value))
+                      "map" => SIterMap(receiver, extract_expr(only.value, ctx))
+                      _ => SIterFilter(receiver, extract_expr(only.value, ctx))
                     }
                   _ =>
                     match method_name.name {
-                      "map" => SMap(receiver, extract_expr(only.value))
+                      "map" => SMap(receiver, extract_expr(only.value, ctx))
                       // `HashMap::filter` vs `Array::filter`: the
                       // receiver's type decides at typecheck, so
                       // non-Iter `filter` receivers keep a distinct
                       // surface form.
-                      _ => SHashMapFilter(receiver, extract_expr(only.value))
+                      _ =>
+                        SHashMapFilter(receiver, extract_expr(only.value, ctx))
                     }
                 }
               }
@@ -3437,7 +3524,8 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             }
             let only = args.to_array()[0]
             match only.kind {
-              Positional => SGet(extract_expr(self), extract_expr(only.value))
+              Positional =>
+                SGet(extract_expr(self, ctx), extract_expr(only.value, ctx))
               _ =>
                 raise error_at(
                   loc, "labelled/optional arguments are not supported in the subset",
@@ -3452,7 +3540,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let only = args.to_array()[0]
             match only.kind {
               Positional =>
-                SContains(extract_expr(self), extract_expr(only.value))
+                SContains(
+                  extract_expr(self, ctx),
+                  extract_expr(only.value, ctx),
+                )
               _ =>
                 raise error_at(
                   loc, "labelled/optional arguments are not supported in the subset",
@@ -3467,14 +3558,14 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let positional : Array[SubExpr] = []
             for arg in args.to_array() {
               match arg.kind {
-                Positional => positional.push(extract_expr(arg.value))
+                Positional => positional.push(extract_expr(arg.value, ctx))
                 _ =>
                   raise error_at(
                     loc, "labelled/optional arguments are not supported in the subset",
                   )
               }
             }
-            SSet(extract_expr(self), positional[0], positional[1])
+            SSet(extract_expr(self, ctx), positional[0], positional[1])
           } else if method_name.name == "get_view" {
             // core `Bytes::get_view(start~ : Int32 = 0, end? : Int32)`
             // / `BytesView::get_view`: the option-returning variant.
@@ -3506,11 +3597,11 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             }
             for arg in args.to_array() {
               match arg.kind {
-                Positional => positional.push(extract_expr(arg.value))
+                Positional => positional.push(extract_expr(arg.value, ctx))
                 Labelled(label, ..) =>
                   match label.name {
                     "start" | "end" =>
-                      set_bound(label.name, extract_expr(arg.value))
+                      set_bound(label.name, extract_expr(arg.value, ctx))
                     _ =>
                       raise error_at(
                         loc,
@@ -3520,7 +3611,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                 LabelledOption(label~, ..) =>
                   match label.name {
                     "start" | "end" =>
-                      set_bound(label.name, extract_expr(arg.value))
+                      set_bound(label.name, extract_expr(arg.value, ctx))
                     _ =>
                       raise error_at(
                         loc,
@@ -3558,7 +3649,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                 }
               _ => ()
             }
-            SBytesGetView(extract_expr(self), start, end)
+            SBytesGetView(extract_expr(self, ctx), start, end)
           } else if method_name.name == "subbytes" {
             // Frontend extension (core has no `subbytes`): positional
             // `start`, optional positional `end`.
@@ -3570,7 +3661,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let positional : Array[SubExpr] = []
             for arg in args.to_array() {
               match arg.kind {
-                Positional => positional.push(extract_expr(arg.value))
+                Positional => positional.push(extract_expr(arg.value, ctx))
                 _ =>
                   raise error_at(
                     loc, "labelled/optional arguments are not supported in the subset",
@@ -3578,10 +3669,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               }
             }
             match positional.length() {
-              1 => SBytesSubbytes(extract_expr(self), positional[0], None)
+              1 => SBytesSubbytes(extract_expr(self, ctx), positional[0], None)
               _ =>
                 SBytesSubbytes(
-                  extract_expr(self),
+                  extract_expr(self, ctx),
                   positional[0],
                   Some(positional[1]),
                 )
@@ -3620,11 +3711,11 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             }
             for arg in args.to_array() {
               match arg.kind {
-                Positional => positional.push(extract_expr(arg.value))
+                Positional => positional.push(extract_expr(arg.value, ctx))
                 Labelled(label, ..) =>
                   match label.name {
                     "start" | "end" =>
-                      set_bound(label.name, extract_expr(arg.value))
+                      set_bound(label.name, extract_expr(arg.value, ctx))
                     _ =>
                       raise error_at(
                         loc,
@@ -3634,7 +3725,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                 LabelledOption(label~, ..) =>
                   match label.name {
                     "start" | "end" =>
-                      set_bound(label.name, extract_expr(arg.value))
+                      set_bound(label.name, extract_expr(arg.value, ctx))
                     _ =>
                       raise error_at(
                         loc,
@@ -3673,8 +3764,8 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               _ => ()
             }
             match method_name.name {
-              "mut_view" => SMutArrayView(extract_expr(self), start, end)
-              _ => SExactView(extract_expr(self), start, end)
+              "mut_view" => SMutArrayView(extract_expr(self, ctx), start, end)
+              _ => SExactView(extract_expr(self, ctx), start, end)
             }
           } else if method_name.name == "slice" {
             if args.length() != 1 && args.length() != 2 {
@@ -3685,7 +3776,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let positional : Array[SubExpr] = []
             for arg in args.to_array() {
               match arg.kind {
-                Positional => positional.push(extract_expr(arg.value))
+                Positional => positional.push(extract_expr(arg.value, ctx))
                 _ =>
                   raise error_at(
                     loc, "labelled/optional arguments are not supported in the subset",
@@ -3693,9 +3784,13 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               }
             }
             match positional.length() {
-              1 => SSlice(extract_expr(self), positional[0], None)
+              1 => SSlice(extract_expr(self, ctx), positional[0], None)
               _ =>
-                SSlice(extract_expr(self), positional[0], Some(positional[1]))
+                SSlice(
+                  extract_expr(self, ctx),
+                  positional[0],
+                  Some(positional[1]),
+                )
             }
           } else if method_name.name == "rev" ||
             method_name.name == "rev_in_place" {
@@ -3705,7 +3800,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                 "'.\{method_name.name}' takes no arguments in the subset",
               )
             }
-            let receiver = extract_expr(self)
+            let receiver = extract_expr(self, ctx)
             if method_name.name == "rev_in_place" {
               match receiver {
                 SVar(name) => SRevInPlace(name)
@@ -3721,7 +3816,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             if args.length() != 0 {
               raise error_at(loc, "'.sort()' takes no arguments in the subset")
             }
-            match extract_expr(self) {
+            match extract_expr(self, ctx) {
               SVar(name) => SSort(name)
               _ =>
                 raise error_at(
@@ -3732,7 +3827,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             if args.length() != 0 {
               raise error_at(loc, "'.copy()' takes no arguments in the subset")
             }
-            SCopy(extract_expr(self))
+            SCopy(extract_expr(self, ctx))
           } else if method_name.name == "contains_all" {
             if args.length() != 1 {
               raise error_at(
@@ -3742,7 +3837,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let only = args.to_array()[0]
             match only.kind {
               Positional =>
-                SContainsAll(extract_expr(self), extract_expr(only.value))
+                SContainsAll(
+                  extract_expr(self, ctx),
+                  extract_expr(only.value, ctx),
+                )
               _ =>
                 raise error_at(
                   loc, "labelled/optional arguments are not supported in the subset",
@@ -3757,7 +3855,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let positional : Array[SubExpr] = []
             for arg in args.to_array() {
               match arg.kind {
-                Positional => positional.push(extract_expr(arg.value))
+                Positional => positional.push(extract_expr(arg.value, ctx))
                 _ =>
                   raise error_at(
                     loc, "labelled/optional arguments are not supported in the subset",
@@ -3765,10 +3863,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               }
             }
             match positional.length() {
-              1 => SSubstring(extract_expr(self), positional[0], None)
+              1 => SSubstring(extract_expr(self, ctx), positional[0], None)
               _ =>
                 SSubstring(
-                  extract_expr(self),
+                  extract_expr(self, ctx),
                   positional[0],
                   Some(positional[1]),
                 )
@@ -3784,7 +3882,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let only = args.to_array()[0]
             match only.kind {
               Positional =>
-                SStringFind(extract_expr(self), extract_expr(only.value))
+                SStringFind(
+                  extract_expr(self, ctx),
+                  extract_expr(only.value, ctx),
+                )
               _ =>
                 raise error_at(
                   loc, "labelled/optional arguments are not supported in the subset",
@@ -3799,7 +3900,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let only = args.to_array()[0]
             match only.kind {
               Positional =>
-                SStringSplit(extract_expr(self), extract_expr(only.value))
+                SStringSplit(
+                  extract_expr(self, ctx),
+                  extract_expr(only.value, ctx),
+                )
               _ =>
                 raise error_at(
                   loc, "labelled/optional arguments are not supported in the subset",
@@ -3826,7 +3930,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                       loc, "'.trim()' argument must be labelled 'chars~' in the subset",
                     )
                   } else {
-                    chars = Some(extract_expr(arg.value))
+                    chars = Some(extract_expr(arg.value, ctx))
                   }
                 _ =>
                   raise error_at(
@@ -3834,7 +3938,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                   )
               }
             }
-            SStringTrim(extract_expr(self), chars)
+            SStringTrim(extract_expr(self, ctx), chars)
           } else if method_name.name == "to_lower" ||
             method_name.name == "to_upper" {
             if args.length() != 0 {
@@ -3843,28 +3947,28 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                 "'.\{method_name.name}' takes no arguments in the subset",
               )
             }
-            SStringCase(extract_expr(self), method_name.name == "to_lower")
+            SStringCase(extract_expr(self, ctx), method_name.name == "to_lower")
           } else if method_name.name == "to_string" {
             if args.length() != 0 {
               raise error_at(
                 loc, "'.to_string()' takes no arguments in the subset",
               )
             }
-            SToString(extract_expr(self))
+            SToString(extract_expr(self, ctx))
           } else if method_name.name == "to_bytes" {
             if args.length() != 0 {
               raise error_at(
                 loc, "'.to_bytes()' takes no arguments in the subset",
               )
             }
-            SStringToBytes(extract_expr(self))
+            SStringToBytes(extract_expr(self, ctx))
           } else if method_name.name == "to_array" {
             if args.length() != 0 {
               raise error_at(
                 loc, "'.to_array()' takes no arguments in the subset",
               )
             }
-            let receiver = extract_expr(self)
+            let receiver = extract_expr(self, ctx)
             // `Iter::to_array` (consumes the iterator) vs
             // `HashSet::to_array` / `Bytes::to_array` /
             // `HashMap::to_array`: the receiver shape decides for
@@ -3897,8 +4001,9 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let only = args.to_array()[0]
             match only.kind {
               Positional =>
-                match extract_expr(self) {
-                  SVar(name) => SContainerRemove(name, extract_expr(only.value))
+                match extract_expr(self, ctx) {
+                  SVar(name) =>
+                    SContainerRemove(name, extract_expr(only.value, ctx))
                   _ =>
                     raise error_at(
                       loc, "'.remove()' receiver must be a 'let mut' variable in the subset",
@@ -3918,8 +4023,9 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let only = args.to_array()[0]
             match only.kind {
               Positional =>
-                match extract_expr(self) {
-                  SVar(name) => SHashSetInsert(name, extract_expr(only.value))
+                match extract_expr(self, ctx) {
+                  SVar(name) =>
+                    SHashSetInsert(name, extract_expr(only.value, ctx))
                   _ =>
                     raise error_at(
                       loc, "'.insert()' receiver must be a 'let mut' variable in the subset",
@@ -3934,7 +4040,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             if args.length() != 0 {
               raise error_at(loc, "'.clear()' takes no arguments in the subset")
             }
-            match extract_expr(self) {
+            match extract_expr(self, ctx) {
               SVar(name) => SClear(name)
               _ =>
                 raise error_at(
@@ -3947,7 +4053,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                 loc, "'.{method_name.name}()' takes no arguments in the subset",
               )
             }
-            let receiver = extract_expr(self)
+            let receiver = extract_expr(self, ctx)
             match method_name.name {
               "keys" => SHashMapKeys(receiver)
               _ => SHashMapValues(receiver)
@@ -3961,7 +4067,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let positional : Array[SubExpr] = []
             for arg in args.to_array() {
               match arg.kind {
-                Positional => positional.push(extract_expr(arg.value))
+                Positional => positional.push(extract_expr(arg.value, ctx))
                 _ =>
                   raise error_at(
                     loc, "labelled/optional arguments are not supported in the subset",
@@ -3969,7 +4075,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               }
             }
             SHashMapGetOrDefault(
-              extract_expr(self),
+              extract_expr(self, ctx),
               positional[0],
               positional[1],
             )
@@ -3982,14 +4088,14 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let positional : Array[SubExpr] = []
             for arg in args.to_array() {
               match arg.kind {
-                Positional => positional.push(extract_expr(arg.value))
+                Positional => positional.push(extract_expr(arg.value, ctx))
                 _ =>
                   raise error_at(
                     loc, "labelled/optional arguments are not supported in the subset",
                   )
               }
             }
-            match extract_expr(self) {
+            match extract_expr(self, ctx) {
               SVar(name) => SHashMapUpdate(name, positional[0], positional[1])
               _ =>
                 raise error_at(
@@ -4005,9 +4111,9 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let only = args.to_array()[0]
             match only.kind {
               Positional =>
-                match extract_expr(self) {
+                match extract_expr(self, ctx) {
                   SVar(name) =>
-                    SHashMapRemoveAndGet(name, extract_expr(only.value))
+                    SHashMapRemoveAndGet(name, extract_expr(only.value, ctx))
                   _ =>
                     raise error_at(
                       loc, "'.remove_and_get()' receiver must be a 'let mut' variable in the subset",
@@ -4027,14 +4133,14 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let positional : Array[SubExpr] = []
             for arg in args.to_array() {
               match arg.kind {
-                Positional => positional.push(extract_expr(arg.value))
+                Positional => positional.push(extract_expr(arg.value, ctx))
                 _ =>
                   raise error_at(
                     loc, "labelled/optional arguments are not supported in the subset",
                   )
               }
             }
-            match extract_expr(self) {
+            match extract_expr(self, ctx) {
               SVar(name) =>
                 SHashMapGetOrInit(name, positional[0], positional[1])
               _ =>
@@ -4051,14 +4157,14 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let positional : Array[SubExpr] = []
             for arg in args.to_array() {
               match arg.kind {
-                Positional => positional.push(extract_expr(arg.value))
+                Positional => positional.push(extract_expr(arg.value, ctx))
                 _ =>
                   raise error_at(
                     loc, "labelled/optional arguments are not supported in the subset",
                   )
               }
             }
-            match extract_expr(self) {
+            match extract_expr(self, ctx) {
               SVar(name) =>
                 SHashMapUpdateOrDefault(
                   name,
@@ -4080,8 +4186,9 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let only = args.to_array()[0]
             match only.kind {
               Positional =>
-                match extract_expr(self) {
-                  SVar(name) => SHashMapEach(name, extract_expr(only.value))
+                match extract_expr(self, ctx) {
+                  SVar(name) =>
+                    SHashMapEach(name, extract_expr(only.value, ctx))
                   _ =>
                     raise error_at(
                       loc, "'.each()' receiver must be a 'let mut' variable in the subset",
@@ -4106,8 +4213,8 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               Positional =>
                 SHashSetAlgebra(
                   method_name.name,
-                  extract_expr(self),
-                  extract_expr(only.value),
+                  extract_expr(self, ctx),
+                  extract_expr(only.value, ctx),
                 )
               _ =>
                 raise error_at(
@@ -4127,8 +4234,8 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               Positional =>
                 SHashSetPredicate(
                   method_name.name,
-                  extract_expr(self),
-                  extract_expr(only.value),
+                  extract_expr(self, ctx),
+                  extract_expr(only.value, ctx),
                 )
               _ =>
                 raise error_at(
@@ -4144,7 +4251,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let only = args.to_array()[0]
             match only.kind {
               Positional =>
-                SHashMapMerge(extract_expr(self), extract_expr(only.value))
+                SHashMapMerge(
+                  extract_expr(self, ctx),
+                  extract_expr(only.value, ctx),
+                )
               _ =>
                 raise error_at(
                   loc, "labelled/optional arguments are not supported in the subset",
@@ -4159,8 +4269,9 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let only = args.to_array()[0]
             match only.kind {
               Positional =>
-                match extract_expr(self) {
-                  SVar(name) => SContainerRetain(name, extract_expr(only.value))
+                match extract_expr(self, ctx) {
+                  SVar(name) =>
+                    SContainerRetain(name, extract_expr(only.value, ctx))
                   _ =>
                     raise error_at(
                       loc, "'.retain()' receiver must be a 'let mut' variable in the subset",
@@ -4177,40 +4288,40 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
                 loc, "'.is_empty()' takes no arguments in the subset",
               )
             }
-            SIsEmpty(extract_expr(self))
+            SIsEmpty(extract_expr(self, ctx))
           } else if method_name.name == "to_byte" {
             if args.length() != 0 {
               raise error_at(
                 loc, "'.to_byte()' takes no arguments in the subset",
               )
             }
-            SByteConv(extract_expr(self))
+            SByteConv(extract_expr(self, ctx))
           } else if method_name.name == "lnot" {
             if args.length() != 0 {
               raise error_at(loc, "'.lnot()' takes no arguments in the subset")
             }
-            SLNot(extract_expr(self))
+            SLNot(extract_expr(self, ctx))
           } else if method_name.name == "to_char" {
             if args.length() != 0 {
               raise error_at(
                 loc, "'.to_char()' takes no arguments in the subset",
               )
             }
-            SCharFromInt(extract_expr(self))
+            SCharFromInt(extract_expr(self, ctx))
           } else if method_name.name == "to_int" {
             if args.length() != 0 {
               raise error_at(
                 loc, "'.to_int()' takes no arguments in the subset",
               )
             }
-            SCharToInt(extract_expr(self))
+            SCharToInt(extract_expr(self, ctx))
           } else if method_name.name == "to_uint" {
             if args.length() != 0 {
               raise error_at(
                 loc, "'.to_uint()' takes no arguments in the subset",
               )
             }
-            SCharToUInt(extract_expr(self))
+            SCharToUInt(extract_expr(self, ctx))
           } else {
             // Trait method call on a struct/enum receiver, e.g.
             // `p.greet()`. Typecheck resolves the impl by the
@@ -4221,14 +4332,14 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             let arguments : Array[SubExpr] = []
             for arg in args.to_array() {
               match arg.kind {
-                Positional => arguments.push(extract_expr(arg.value))
+                Positional => arguments.push(extract_expr(arg.value, ctx))
                 _ =>
                   raise error_at(
                     loc, "labelled/optional arguments are not supported in the subset",
                   )
               }
             }
-            SMethodCall(extract_expr(self), method_name.name, arguments)
+            SMethodCall(extract_expr(self, ctx), method_name.name, arguments)
           }
       }
     }
@@ -4283,13 +4394,13 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             "pun field '\{field.label.name}' in struct literal is not supported in the subset",
           )
         }
-        extracted.push((field.label.name, extract_expr(field.expr)))
+        extracted.push((field.label.name, extract_expr(field.expr, ctx)))
       }
       SStructLit(type_name, extracted)
     }
     Field(record~, accessor~, loc~) =>
       match accessor {
-        Label(label) => SField(extract_expr(record), label.name)
+        Label(label) => SField(extract_expr(record, ctx), label.name)
         Index(tuple_index~, ..) => {
           if tuple_index < 0 {
             raise error_at(
@@ -4297,7 +4408,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               "negative tuple field index '\{tuple_index}' is not supported in the subset",
             )
           }
-          STupleField(extract_expr(record), tuple_index)
+          STupleField(extract_expr(record, ctx), tuple_index)
         }
         Newtype(..) =>
           raise error_at(
@@ -4317,9 +4428,9 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             None => None
           }
           SFieldSet(
-            extract_expr(record),
+            extract_expr(record, ctx),
             label.name,
-            extract_expr(field),
+            extract_expr(field, ctx),
             aug_op,
           )
         }
@@ -4334,7 +4445,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
             loc, "newtype field assignment is not supported in the subset",
           )
       }
-    Raise(err_value~, loc~) => extract_raise(err_value, loc)
+    Raise(err_value~, loc~) => extract_raise(err_value, loc, ctx)
     Try(body~, catch_~, try_else~, has_try~, loc~) => {
       let _ = has_try
       match try_else {
@@ -4346,12 +4457,12 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       }
       let cases : Array[SubMatchCase] = []
       for case_ in catch_.to_array() {
-        cases.push(extract_case(case_))
+        cases.push(extract_case(case_, ctx))
       }
       if cases.length() == 0 {
         raise error_at(loc, "'try ... catch' needs at least one catch case")
       }
-      STry(extract_expr(body), cases)
+      STry(extract_expr(body, ctx), cases)
     }
     TryOperator(loc~, ..) =>
       raise error_at(loc, "'try!' is not supported in the subset")
@@ -4403,15 +4514,15 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       // a plain `(binder, expr)` pair), so wrap it in SAssign.
       SFor(
         init_binder.name,
-        extract_expr(init_expr),
+        extract_expr(init_expr, ctx),
         match condition {
-          Some(c) => Some(extract_expr(c))
+          Some(c) => Some(extract_expr(c, ctx))
           None => None
         },
-        SAssign(init_binder.name, extract_expr(step_expr), None),
-        extract_expr(body),
+        SAssign(init_binder.name, extract_expr(step_expr, ctx), None),
+        extract_expr(body, ctx),
         match for_else {
-          Some(else_expr) => Some(extract_expr(else_expr))
+          Some(else_expr) => Some(extract_expr(else_expr, ctx))
           None => None
         },
         match label {
@@ -4481,11 +4592,11 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
               }
               SForEach(
                 binder.name,
-                extract_expr(lhs),
-                extract_expr(rhs),
-                extract_expr(body),
+                extract_expr(lhs, ctx),
+                extract_expr(rhs, ctx),
+                extract_expr(body, ctx),
                 match else_block {
-                  Some(else_expr) => Some(extract_expr(else_expr))
+                  Some(else_expr) => Some(extract_expr(else_expr, ctx))
                   None => None
                 },
                 match label {
@@ -4508,10 +4619,10 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
           // supported; typecheck rejects other iterable types.
           SForEachArray(
             binder.name,
-            extract_expr(expr),
-            extract_expr(body),
+            extract_expr(expr, ctx),
+            extract_expr(body, ctx),
             match else_block {
-              Some(else_expr) => Some(extract_expr(else_expr))
+              Some(else_expr) => Some(extract_expr(else_expr, ctx))
               None => None
             },
             match label {
@@ -4525,7 +4636,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
       let _ = loc
       SBreak(
         match arg {
-          Some(value) => Some(extract_expr(value))
+          Some(value) => Some(extract_expr(value, ctx))
           None => None
         },
         match label {
@@ -4549,7 +4660,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
     }
     LabelledBlock(label~, body~, loc~) => {
       let _ = loc
-      SLabelledBlock(label.name, extract_expr(body))
+      SLabelledBlock(label.name, extract_expr(body, ctx))
     }
     _ => raise FrontendError("unsupported expression construct in the subset")
   }
@@ -4562,6 +4673,7 @@ fn extract_expr(expr : @syntax.Expr) -> SubExpr raise FrontendError {
 fn extract_closure(
   func : @syntax.Func,
   loc : @basic.Location,
+  ctx : ExtractCtx,
 ) -> SubExpr raise FrontendError {
   match func.is_async {
     Some(async_loc) =>
@@ -4618,7 +4730,7 @@ fn extract_closure(
     Some(ty) => Some(extract_type(ty, []))
     None => None
   }
-  SClosure(params, ret, extract_expr(func.body))
+  SClosure(params, ret, extract_expr(func.body, ctx))
 }
 
 ///|
@@ -4667,6 +4779,7 @@ fn extract_fun(
   fun_decl : @syntax.FunDecl,
   decl_body : @syntax.DeclBody,
   loc : @basic.Location,
+  ctx : ExtractCtx,
 ) -> SubFunc raise FrontendError {
   match fun_decl.type_name {
     Some(_) =>
@@ -4716,7 +4829,7 @@ fn extract_fun(
     None => TyUnit
   }
   let body = match decl_body {
-    DeclBody(expr~) => extract_expr(expr)
+    DeclBody(expr~) => extract_expr(expr, ctx)
     DeclStubs(_) =>
       raise error_at(
         loc, "external/embedded function stubs are not supported in the subset",
@@ -4734,6 +4847,10 @@ fn extract_fun(
     ret,
     err_ty,
     body,
+    is_pub: match fun_decl.vis {
+      Pub(..) => true
+      _ => false
+    },
   }
 }
 
@@ -4989,6 +5106,7 @@ fn extract_impl(
   ret_ty~ : @syntax.Type?,
   body~ : @syntax.DeclBody,
   loc~ : @basic.Location,
+  ctx : ExtractCtx,
 ) -> SubImpl raise FrontendError {
   let _ = loc
   if quantifiers.length() != 0 {
@@ -5090,7 +5208,7 @@ fn extract_impl(
     _ => ret
   }
   let body_expr = match body {
-    DeclBody(expr~) => extract_expr(expr)
+    DeclBody(expr~) => extract_expr(expr, ctx)
     DeclStubs(_) =>
       raise error_at(
         loc, "external/embedded impl method stubs are not supported in the subset",
@@ -5114,9 +5232,12 @@ fn extract_impl(
 }
 
 ///|
-fn extract_program(source : String) -> SubProgram raise FrontendError {
+fn extract_program(
+  source : String,
+) -> (SubProgram, ExtractCtx) raise FrontendError {
   let (effects, rewritten) = parse_effect_declarations(source)
   let impls = parse_impls(rewritten)
+  let ctx = collect_import_ctx(impls)
   let funcs : Array[SubFunc] = []
   let structs : Array[SubStruct] = []
   let enums : Array[SubEnum] = []
@@ -5132,7 +5253,7 @@ fn extract_program(source : String) -> SubProgram raise FrontendError {
           }
           None => ()
         }
-        funcs.push(extract_fun(fun_decl, decl_body, loc))
+        funcs.push(extract_fun(fun_decl, decl_body, loc, ctx))
       }
       TopExpr(loc~, ..) =>
         raise error_at(
@@ -5178,19 +5299,185 @@ fn extract_program(source : String) -> SubProgram raise FrontendError {
             ret_ty~,
             body~,
             loc~,
+            ctx,
           ),
         )
-      TopImport(loc~, ..) =>
-        raise error_at(loc, "imports are not supported in the subset")
-      TopUsing(loc~, ..) =>
-        raise error_at(
-          loc, "using declarations are not supported in the subset",
-        )
+      // Import/using declarations were consumed by
+      // `collect_import_ctx` above; they contribute no AST node
+      // of their own (qualified and `using`-bound calls are
+      // rewritten during expression extraction).
+      TopImport(..) => ()
+      TopUsing(..) => ()
       _ =>
         raise FrontendError("unsupported top-level declaration in the subset")
     }
   }
-  { funcs, effects, structs, enums, traits, impls: impl_decls, }
+  ({ funcs, effects, structs, enums, traits, impls: impl_decls, }, ctx)
+}
+
+///|
+/// Collect the `import` / `using` declarations of one source unit
+/// into an `ExtractCtx`. A first pass over the parsed impls: only
+/// `TopImport` and `TopUsing` are handled here; every other
+/// declaration is extracted by `extract_program` afterwards.
+/// `import { "path" @alias }` binds `alias` (default: last path
+/// segment) to `path`; `import { "path" @alias* }` and `for "kind"`
+/// imports are rejected. `using @alias { name }` / `{ name as
+/// local }` binds a `Value` function name; `type`/`trait` usings,
+/// `pub using`, and usings of unimported packages are rejected.
+/// Duplicate aliases or local names are rejected.
+fn collect_import_ctx(
+  impls : Array[@syntax.Impl],
+) -> ExtractCtx raise FrontendError {
+  let imports : Array[SubImport] = []
+  let usings : Array[SubUsing] = []
+  for impl_ in impls {
+    match impl_ {
+      TopImport(kind~, packages~, loc~) => {
+        match kind {
+          Some(k) =>
+            raise error_at(
+              loc,
+              "imports with a 'for \"\{k}\"' clause are not supported in the subset",
+            )
+          None => ()
+        }
+        for pkg in packages.to_array() {
+          let alias_ = match pkg.alias_ {
+            Some(a) =>
+              if a.starts_with("*") {
+                raise error_at(
+                  pkg.loc,
+                  "star imports are not supported in the subset",
+                )
+              } else {
+                a
+              }
+            None => {
+              let segments = pkg.path.split("/").to_array()
+              let last = segments[segments.length() - 1].to_owned()
+              if last == "" {
+                raise error_at(
+                  pkg.loc,
+                  "import path '\{pkg.path}' has no package name segment",
+                )
+              }
+              last
+            }
+          }
+          for existing in imports {
+            if existing.alias_ == alias_ {
+              raise error_at(
+                pkg.loc,
+                "duplicate import alias '\{alias_}' in the subset",
+              )
+            }
+            if existing.path == pkg.path && existing.alias_ != alias_ {
+              raise error_at(
+                pkg.loc,
+                "duplicate import of package '\{pkg.path}' in the subset",
+              )
+            }
+          }
+          imports.push({ path: pkg.path, alias_, })
+        }
+      }
+      TopUsing(pkg~, names~, vis~, loc~) => {
+        match vis {
+          Default => ()
+          _ =>
+            raise error_at(
+              loc, "pub/priv 'using' declarations are not supported in the subset",
+            )
+        }
+        let mut found = false
+        for existing in imports {
+          if existing.alias_ == pkg.name {
+            found = true
+          }
+        }
+        if !found {
+          raise error_at(
+            loc,
+            "using of unimported package '\{pkg.name}' in the subset",
+          )
+        }
+        for (target, using_kind) in names.to_array() {
+          match using_kind {
+            Value => ()
+            Type | Trait =>
+              raise error_at(
+                loc, "using 'type'/'trait' names are not supported in the subset (only function values)",
+              )
+          }
+          let local_name = target.binder.name
+          let target_name = match target.target {
+            Some(t) => t.name
+            None => local_name
+          }
+          for existing in usings {
+            if existing.local_name == local_name {
+              raise error_at(
+                loc,
+                "duplicate using name '\{local_name}' in the subset",
+              )
+            }
+          }
+          usings.push({ pkg_alias: pkg.name, local_name, target_name, })
+        }
+      }
+      _ => ()
+    }
+  }
+  { imports, usings, }
+}
+
+///|
+/// The internal (mangled) name for a function imported from
+/// package `alias_`: `alias__name`. Single-package functions keep
+/// their bare name, so imported names never collide with local
+/// ones (namespace isolation) and monomorphized instances keep
+/// the alias prefix (`alias__id__Int`).
+fn imported_name(alias_ : String, name : String) -> String {
+  alias_ + "__" + name
+}
+
+///|
+/// Resolve a qualified call head `@alias.name` against the import
+/// context. Returns the mangled name, or raises when the alias is
+/// not imported.
+fn resolve_qualified_name(
+  ctx : ExtractCtx,
+  alias_ : String,
+  name : String,
+  loc : @basic.Location,
+) -> String raise FrontendError {
+  let mut found = false
+  for imp in ctx.imports {
+    if imp.alias_ == alias_ {
+      found = true
+    }
+  }
+  if !found {
+    raise error_at(
+      loc,
+      "qualified call '\{alias_}::\{name}' uses unimported package '\{alias_}' in the subset",
+    )
+  }
+  imported_name(alias_, name)
+}
+
+///|
+/// Resolve a bare call name through the `using` bindings. A
+/// `using`-bound name rewrites to the mangled imported name;
+/// unbound names are returned unchanged (local function).
+fn resolve_using_name(ctx : ExtractCtx, name : String) -> String {
+  for using_ in ctx.usings {
+    if using_.local_name == name {
+      return imported_name(using_.pkg_alias, using_.target_name)
+    }
+  }
+  name
 }
 
 ///|
@@ -5203,6 +5490,7 @@ fn extract_program(source : String) -> SubProgram raise FrontendError {
 fn extract_raise(
   err_value : @syntax.Expr,
   loc : @basic.Location,
+  ctx : ExtractCtx,
 ) -> SubExpr raise FrontendError {
   match err_value {
     DotApply(self~, method_name~, args~, return_self~, ..) => {
@@ -5216,7 +5504,7 @@ fn extract_raise(
           let arguments : Array[SubExpr] = []
           for arg in args.to_array() {
             match arg.kind {
-              Positional => arguments.push(extract_expr(arg.value))
+              Positional => arguments.push(extract_expr(arg.value, ctx))
               _ =>
                 raise error_at(
                   loc, "labelled/optional arguments are not supported in the subset",
@@ -5225,10 +5513,10 @@ fn extract_raise(
           }
           SRaise(constr.name.name, method_name.name, arguments)
         }
-        _ => SUserRaise(extract_expr(err_value))
+        _ => SUserRaise(extract_expr(err_value, ctx))
       }
     }
-    _ => SUserRaise(extract_expr(err_value))
+    _ => SUserRaise(extract_expr(err_value, ctx))
   }
 }
 

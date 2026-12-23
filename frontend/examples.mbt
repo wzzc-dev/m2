@@ -4624,3 +4624,54 @@ pub fn acceptance_source() -> String {
     #|}
   source
 }
+
+///|
+/// The main acceptance program (`acceptance_source()`) prepended
+/// with `import`/`using` declarations and the three import
+/// wrappers, so the whole acceptance runs as ONE compilation unit:
+/// the imported functions (`testpkg__add`, `testpkg__double`,
+/// `testpkg__id__Int`) are emitted into the same module as the
+/// rest, avoiding duplicate `mb_*` helper definitions when two
+/// units are linked. Compile with `compile_ir_with_imports` /
+/// `riscv64_assembly_with_imports` / `aarch64_assembly_with_imports`
+/// against `testpkg_source()`.
+pub fn acceptance_source_with_imports() -> String {
+  let prefix =
+    #|import { "wzzc-dev/testpkg" }
+    #|using @testpkg { add as add_using }
+    #|fn imported_add(x : Int) -> Int {
+    #|  @testpkg.add(x, 40) + add_using(x, 2)
+    #|}
+    #|fn imported_double(x : Int) -> Int {
+    #|  @testpkg.double(x)
+    #|}
+    #|fn imported_id(x : Int) -> Int {
+    #|  @testpkg.id(x) + 1
+    #|}
+    #|
+  prefix + acceptance_source()
+}
+
+///|
+/// Source of the local `wzzc-dev/testpkg` package (mirrors
+/// `frontend/testpkg/testpkg.mbt`) for the import acceptance run.
+/// Kept in sync with that file by `import_test.mbt`.
+pub fn testpkg_source() -> String {
+  let source =
+    #|pub fn add(a : Int, b : Int) -> Int {
+    #|  a + b
+    #|}
+    #|
+    #|pub fn double(x : Int) -> Int {
+    #|  x * 2
+    #|}
+    #|
+    #|fn secret(x : Int) -> Int {
+    #|  x + 1000
+    #|}
+    #|
+    #|pub fn [T] id(x : T) -> T {
+    #|  x
+    #|}
+  source
+}

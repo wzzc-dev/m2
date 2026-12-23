@@ -10734,6 +10734,7 @@ fn instantiate_func(func : SubFunc, values : Array[Ty]) -> SubFunc {
       None => None
     },
     body: func.body,
+    is_pub: func.is_pub,
   }
 }
 
@@ -11300,6 +11301,7 @@ fn check_impl_with_name(
     ret,
     err_ty: None,
     body: impl_decl.body,
+    is_pub: false,
   }
   check_one_func(func, sigs, generic, records, seen, effects, ctx)
 }
@@ -11364,6 +11366,100 @@ fn builtin_failure_decl() -> SubEnum {
     type_params: [],
     variants: [{ name: "Failure", args: [TyString], }],
   }
+}
+
+///|
+/// Typecheck `program` together with the imported packages given by
+/// `import_sources` (module path -> source text). Each imported
+/// package's functions are merged into the same table under mangled
+/// names (`<alias>__<name>`), so the importing package's qualified
+/// `@alias.name(...)` and `using`-bound calls resolve against them
+/// and monomorphized instances keep the alias prefix. Imported
+/// packages must not themselves import; imported functions must be
+/// declared `pub` (checked here, after name mangling, so a
+/// non-`pub` callee is rejected with the importing package's name).
+fn check_program_with_imports(
+  program : SubProgram,
+  import_sources : Map[String, String],
+  ctx : ExtractCtx,
+) -> TypedProgram raise FrontendError {
+  if ctx.imports.length() == 0 && import_sources.length() == 0 {
+    return check_program(program)
+  }
+  let merged : Array[SubFunc] = []
+  for imp in ctx.imports {
+    let src = match import_sources.get(imp.path) {
+      Some(s) => s
+      None =>
+        raise FrontendError(
+          "no source provided for imported package '\{imp.path}' (alias '\{imp.alias_}')",
+        )
+    }
+    let (imported, imported_ctx) = extract_program(src)
+    if imported_ctx.imports.length() != 0 || imported_ctx.usings.length() != 0 {
+      raise FrontendError(
+        "imported package '\{imp.path}' itself imports other packages; nested imports are not supported in the subset",
+      )
+    }
+    if imported.structs.length() != 0 ||
+      imported.enums.length() != 0 ||
+      imported.traits.length() != 0 ||
+      imported.impls.length() != 0 ||
+      imported.effects.length() != 0 {
+      raise FrontendError(
+        "imported package '\{imp.path}' declares types/traits/impls; only plain `pub fn` functions can be imported in the subset",
+      )
+    }
+    for func in imported.funcs {
+      // Non-`pub` functions are not visible across packages: they
+      // are skipped, so a qualified call to one resolves to an
+      // unknown mangled name and is rejected at the call site.
+      if !func.is_pub {
+        continue
+      }
+      let mangled : SubFunc = {
+        name: imported_name(imp.alias_, func.name),
+        type_params: func.type_params,
+        constraints: func.constraints,
+        params: func.params,
+        ret: func.ret,
+        err_ty: func.err_ty,
+        body: func.body,
+        is_pub: func.is_pub,
+      }
+      merged.push(mangled)
+    }
+  }
+  // A using binding must name a function that exists in the
+  // imported package (checked by name, before mangling).
+  for using_ in ctx.usings {
+    let mut found = false
+    for imp in ctx.imports {
+      if imp.alias_ == using_.pkg_alias {
+        let src = import_sources.get(imp.path).unwrap_or("")
+        let (imported, _) = extract_program(src)
+        for func in imported.funcs {
+          if func.name == using_.target_name {
+            found = true
+          }
+        }
+      }
+    }
+    if !found {
+      raise FrontendError(
+        "using '\{using_.local_name}' names unknown function '\{using_.target_name}' in package '\{using_.pkg_alias}'",
+      )
+    }
+  }
+  let combined : SubProgram = {
+    funcs: program.funcs + merged,
+    effects: program.effects,
+    structs: program.structs,
+    enums: program.enums,
+    traits: program.traits,
+    impls: program.impls,
+  }
+  check_program(combined)
 }
 
 ///|
@@ -11771,6 +11867,7 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
       ret: instance.ret,
       err_ty: instance.err_ty,
       body: instance.body,
+      is_pub: instance.is_pub,
     }
     // Register the instance signature so nested calls to the same
     // generic from this body resolve against the concrete signature.
