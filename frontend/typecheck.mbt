@@ -8717,16 +8717,19 @@ fn check_expr_mut_try(
     }
     SExactView(target, start_opt, end_opt) => {
       // Core `Array::exact_view` / `ArrayView::exact_view` /
-      // `MutArrayView::exact_view`: a bounds-checked read-only
-      // window; `start`/`end` are relative to the receiver (the
-      // array's own indices for `Array`, the current view's window
-      // for the two view kinds). Out-of-bounds traps at lowering.
+      // `MutArrayView::exact_view` / `FixedArray::exact_view` (the
+      // deprecated `view`/`sub` aliases land here too): a
+      // bounds-checked read-only window; `start`/`end` are relative
+      // to the receiver (the array's own indices for `Array` and
+      // `FixedArray`, the current view's window for the two view
+      // kinds). Out-of-bounds traps at lowering.
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
+        ResFixedArray(elem) => elem
         ResArrayView(elem) => elem
         ResMutArrayView(elem) => elem
         ResNever =>
@@ -8735,7 +8738,7 @@ fn check_expr_mut_try(
           )
         other =>
           raise FrontendError(
-            "'.exact_view()' target: expected an Array, ArrayView or MutArrayView type, found \{res_name(other)}",
+            "'.exact_view()' target: expected an Array, FixedArray, ArrayView or MutArrayView type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {
@@ -8767,17 +8770,23 @@ fn check_expr_mut_try(
     }
     SClampedView(target, start_opt, end_opt) => {
       // Core `ArrayView::clamped_view` / `Array::clamped_view` /
-      // `MutArrayView::clamped_view`: a sub-view with `start`/`end`
-      // each clamped into `[0, length]` and `hi = max(hi, lo)`;
-      // never traps. The receiver kind picks the typed node: `Array`
-      // transfers its fresh owned reference, the two view kinds
-      // rebase onto the backing array and drop the source view.
+      // `MutArrayView::clamped_view` / `FixedArray::clamped_view`:
+      // a sub-view with `start`/`end` each clamped into `[0, length]`
+      // and `hi = max(hi, lo)`; never traps. The receiver kind picks
+      // the typed node: `Array`/`FixedArray` transfer their fresh
+      // owned reference, the two view kinds rebase onto the backing
+      // array and drop the source view.
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
       let (elem_ty, from_array, from_mut) = match target_typed.ty {
         ResArray(elem) => (elem, true, false)
+        // FixedArray shares Array's headed layout, so it routes to
+        // the same TEArrayClampedView node: `lower_array_clamped_view`
+        // reads the length via `header_meta_ptr` and transfers the
+        // fresh owned reference into the view.
+        ResFixedArray(elem) => (elem, true, false)
         ResArrayView(elem) => (elem, false, false)
         ResMutArrayView(elem) => (elem, false, true)
         ResNever =>
@@ -8786,7 +8795,7 @@ fn check_expr_mut_try(
           )
         other =>
           raise FrontendError(
-            "'.clamped_view()' target: expected an Array, ArrayView or MutArrayView type, found \{res_name(other)}",
+            "'.clamped_view()' target: expected an Array, FixedArray, ArrayView or MutArrayView type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {

@@ -280,6 +280,93 @@ test "mut array view reads use the view length, bounds and contains" {
 }
 
 ///|
+/// `FixedArray::exact_view`: like `Array::exact_view`, the shared
+/// `lower_view` skeleton transfers the FixedArray's fresh owned
+/// reference into the read-only view (no `mb_incref`), trap-checking
+/// the range. The deprecated `view`/`sub` aliases extract to the
+/// same `SExactView` (trap semantics, not `clamped_view`).
+test "fixed array exact_view transfers the array into a read-only view" {
+  let source =
+    #|fn fixed_array_exact() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3, 4, 5]
+    #|  let r = xs.exact_view(start=1, end=4)
+    #|  r[1] * 10 + r.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "@mb_layout_ArrayView")
+  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  // Bounds check traps on violation (shared `lower_view` skeleton).
+  assert_has(ir, "view_trap")
+  assert_has(ir, "call void @mb_abort()")
+  // Defaults: `exact_view()` and `exact_view(start=1)`.
+  let defaults =
+    #|fn fixed_array_exact_defaults() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3]
+    #|  let a = xs.exact_view().length()
+    #|  let b = xs.exact_view(start=1).length()
+    #|  a * 10 + b
+    #|}
+  assert_has(ir_of(defaults), "view_trap")
+  // Aliases: `.view()`/`.sub()` on a FixedArray behave exactly like
+  // `.exact_view()` (trap path present, no clamped labels).
+  let via_view =
+    #|fn fixed_array_via_view() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3, 4]
+    #|  let r = xs.view(start=1, end=3)
+    #|  r[1] * 10 + r.length()
+    #|}
+  let vir = ir_of(via_view)
+  assert_has(vir, "view_trap")
+  assert_has(vir, "call void @mb_abort()")
+  assert_not_has(vir, "array_clamped_lo")
+  let via_sub =
+    #|fn fixed_array_via_sub() -> Int {
+    #|  let mut xs : FixedArray[Int] = [10, 20, 30, 40]
+    #|  let r = xs.sub(start=1, end=3)
+    #|  r[0] * 100 + r[1] * 10 + r.length()
+    #|}
+  let sir = ir_of(via_sub)
+  assert_has(sir, "view_trap")
+  assert_has(sir, "call void @mb_abort()")
+  assert_not_has(sir, "array_clamped_lo")
+}
+
+///|
+/// Deprecated `view`/`sub` aliases on `Array` and `ArrayView`
+/// receivers extract to `SExactView` too: same trap-checked lowering
+/// as `.exact_view()`, positional and labelled spellings alike.
+test "view/sub aliases extract to exact_view" {
+  let array_alias =
+    #|fn array_via_sub() -> Int {
+    #|  let r = [1, 2, 3, 4].sub(1, 3)
+    #|  r[0] * 10 + r.length()
+    #|}
+  let air = ir_of(array_alias)
+  assert_has(air, "view_trap")
+  assert_has(air, "call void @mb_abort()")
+  assert_not_has(air, "array_clamped_lo")
+  let view_alias =
+    #|fn view_via_view() -> Int {
+    #|  let v = [1, 2, 3, 4, 5, 6][1:6]
+    #|  let r = v.view(start=1, end=3)
+    #|  r[0] * 10 + r.start_offset()
+    #|}
+  let vir = ir_of(view_alias)
+  assert_has(vir, "view_trap")
+  assert_has(vir, "call void @mb_abort()")
+  // Rebase incref's the shared backing buffer, as `exact_view` does.
+  assert_has(vir, "call void @mb_incref(ptr")
+  assert_has(vir, "call void @mb_drop_array_view(ptr")
+  // Non-array receivers are still rejected through the alias.
+  expect_failure(
+    "fn f(s : String) -> Int { s.view(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView or MutArrayView type, found String",
+  )
+  expect_failure(
+    "fn f(n : Int) -> Int { n.sub(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView or MutArrayView type, found Int",
+  )
+}
+
+///|
 test "array view start_offset reads the view start field" {
   let source =
     #|fn view_start_offset() -> Int {
@@ -469,6 +556,45 @@ test "mut array view clamped_view clamps and drops the mut view" {
 }
 
 ///|
+/// `FixedArray::clamped_view`: shares `Array`'s headed layout, so it
+/// routes to the same `TEArrayClampedView` node — length via
+/// `header_meta_ptr`, fresh owned reference transferred into the
+/// view, never traps.
+test "fixed array clamped_view never traps and clamps both bounds" {
+  let source =
+    #|fn fixed_array_clamped() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3, 4, 5]
+    #|  let c = xs.clamped_view(start=-3, end=99)
+    #|  c.length() * 10 + c[0]
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "array_clamped_lo")
+  assert_has(ir, "array_clamped_hi")
+  assert_not_has(ir, "view_trap")
+  assert_not_has(ir, "call void @mb_abort()")
+  // Inverted range collapses to an empty view at `lo`.
+  let inverted =
+    #|fn fixed_array_clamped_inverted() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3, 4]
+    #|  let c = xs.clamped_view(start=3, end=1)
+    #|  c.length() * 10 + c.start_offset()
+    #|}
+  let iir = ir_of(inverted)
+  assert_has(iir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_not_has(iir, "call void @mb_abort()")
+  // Defaults: `clamped_view()` and `clamped_view(end=2)`.
+  let defaults =
+    #|fn fixed_array_clamped_defaults() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3]
+    #|  let a = xs.clamped_view().length()
+    #|  let b = xs.clamped_view(end=2).length()
+    #|  a * 10 + b
+    #|}
+  assert_has(ir_of(defaults), "array_clamped_lo")
+}
+
+///|
 test "array view to_owned materializes a fresh array" {
   let source =
     #|fn view_to_owned() -> Int {
@@ -504,10 +630,10 @@ test "array view methods reject wrong receivers and bad arguments" {
   )
   // Non-array receivers are rejected by `clamped_view`.
   expect_failure(
-    "fn f(s : String) -> Int { s.clamped_view().length() }", "'.clamped_view()' target: expected an Array, ArrayView or MutArrayView type, found String",
+    "fn f(s : String) -> Int { s.clamped_view().length() }", "'.clamped_view()' target: expected an Array, FixedArray, ArrayView or MutArrayView type, found String",
   )
   expect_failure(
-    "fn f(n : Int) -> Int { n.clamped_view().length() }", "'.clamped_view()' target: expected an Array, ArrayView or MutArrayView type, found Int",
+    "fn f(n : Int) -> Int { n.clamped_view().length() }", "'.clamped_view()' target: expected an Array, FixedArray, ArrayView or MutArrayView type, found Int",
   )
   // `Array` receivers are now accepted for `get_view`/`clamped_view`
   // (core `Array::get_view` / `Array::clamped_view`); `Array` is
@@ -798,13 +924,13 @@ test "mut array view rejects wrong sources, immutable writes and iteration" {
     "fn f(xs : Array[Int]) -> Int { let v = xs[0:2].mut_view(start=0, end=1); v.length() }",
     "mut view target: expected an Array or MutArrayView type, found ArrayView[Int]",
   )
-  // `exact_view` accepts `Array`, `ArrayView` and `MutArrayView`
-  // receivers; other kinds are rejected.
+  // `exact_view` accepts `Array`, `FixedArray`, `ArrayView` and
+  // `MutArrayView` receivers; other kinds are rejected.
   expect_failure(
-    "fn f(s : String) -> Int { s.exact_view(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, ArrayView or MutArrayView type, found String",
+    "fn f(s : String) -> Int { s.exact_view(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView or MutArrayView type, found String",
   )
   expect_failure(
-    "fn f(n : Int) -> Int { n.exact_view(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, ArrayView or MutArrayView type, found Int",
+    "fn f(n : Int) -> Int { n.exact_view(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView or MutArrayView type, found Int",
   )
   // Bounds must be Int for every receiver kind.
   expect_failure(

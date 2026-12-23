@@ -1781,6 +1781,30 @@ pub fn acceptance_source() -> String {
     #|  c.length() * 10 + c.start_offset()
     #|}
     #|
+    #|fn fixed_array_clamped_view_overrange() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3, 4, 5]
+    #|  let c = xs.clamped_view(start=-3, end=99)
+    #|  c.length() * 10 + c[0]
+    #|}
+    #|
+    #|fn fixed_array_clamped_view_inverted() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3, 4]
+    #|  let c = xs.clamped_view(start=3, end=1)
+    #|  c.length() * 10 + c.start_offset()
+    #|}
+    #|
+    #|fn fixed_array_clamped_view_defaults() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3]
+    #|  let c = xs.clamped_view()
+    #|  c.length() * 10 + c[0]
+    #|}
+    #|
+    #|fn fixed_array_clamped_view_end_only() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3, 4]
+    #|  let c = xs.clamped_view(end=2)
+    #|  c.length() * 10 + c[1]
+    #|}
+    #|
     #|fn array_view_to_owned_middle() -> Int {
     #|  let v = [1, 2, 3, 4, 5][1:4]
     #|  let owned = v.to_owned()
@@ -1955,6 +1979,47 @@ pub fn acceptance_source() -> String {
     #|  let v = [5, 6, 7, 8][1:4]
     #|  let a = v.exact_view().length()
     #|  let b = v.exact_view(start=1).length()
+    #|  a * 10 + b
+    #|}
+    #|
+    #|fn fixed_array_exact_view_middle() -> Int {
+    #|  let mut xs : FixedArray[Int] = [10, 20, 30, 40, 50]
+    #|  let r = xs.exact_view(start=1, end=4)
+    #|  r[0] * 100 + r[1] * 10 + r[2]
+    #|}
+    #|
+    #|fn fixed_array_exact_view_defaults() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3]
+    #|  let a = xs.exact_view().length()
+    #|  let b = xs.exact_view(start=1).length()
+    #|  a * 10 + b
+    #|}
+    #|
+    #|fn fixed_array_exact_view_empty() -> Int {
+    #|  let mut xs : FixedArray[Int] = [1, 2, 3]
+    #|  xs.exact_view(start=1, end=1).length()
+    #|}
+    #|
+    #|fn fixed_array_view_alias() -> Int {
+    #|  let mut xs : FixedArray[Int] = [10, 20, 30, 40]
+    #|  let r = xs.view(start=1, end=3)
+    #|  r[0] * 10 + r[1]
+    #|}
+    #|
+    #|fn fixed_array_sub_alias() -> Int {
+    #|  let mut xs : FixedArray[Int] = [10, 20, 30, 40]
+    #|  let r = xs.sub(start=1, end=4)
+    #|  r[0] * 100 + r[2]
+    #|}
+    #|
+    #|fn array_view_alias_middle() -> Int {
+    #|  let r = [10, 20, 30, 40].view(1, 3)
+    #|  r[0] * 10 + r[1]
+    #|}
+    #|
+    #|fn array_sub_alias_defaults() -> Int {
+    #|  let a = [1, 2, 3].sub().length()
+    #|  let b = [1, 2, 3].sub(start=1).length()
     #|  a * 10 + b
     #|}
     #|

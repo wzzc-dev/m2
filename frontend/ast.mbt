@@ -4405,12 +4405,17 @@ fn extract_expr(
             }
           } else if method_name.name == "mut_view" ||
             method_name.name == "exact_view" ||
-            method_name.name == "clamped_view" {
+            method_name.name == "clamped_view" ||
+            method_name.name == "view" ||
+            method_name.name == "sub" {
             // core: `mut_view(start~ : Int32 = 0, end? : Int32)` /
-            // `exact_view(start~ : Int32 = 0, end? : Int32)`. Accept
-            // the labelled `start~`/`end?` spelling (the only core
-            // spelling) and positional arguments in `start`, `end`
-            // order; both defaults are represented as `None`.
+            // `exact_view(start~ : Int32 = 0, end? : Int32)`. `view`
+            // and `sub` are deprecated aliases of `exact_view` (trap
+            // semantics, not `clamped_view`) and share its argument
+            // parsing. Accept the labelled `start~`/`end?` spelling
+            // (the only core spelling) and positional arguments in
+            // `start`, `end` order; both defaults are represented as
+            // `None`.
             let mut start : SubExpr? = None
             let mut end : SubExpr? = None
             let positional : Array[SubExpr] = []
