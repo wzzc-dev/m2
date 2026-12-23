@@ -2595,6 +2595,62 @@ pub fn acceptance_source() -> String {
     #|  xs[0] + xs[2]
     #|}
     #|
+    #|fn array_sort_by_ascending() -> Int {
+    #|  let mut xs = [3, 1, 2, 5, 4]
+    #|  xs.sort_by((a : Int, b : Int) => a - b)
+    #|  xs[0] * 100 + xs[4]
+    #|}
+    #|
+    #|fn array_sort_by_descending() -> Int {
+    #|  let mut xs = [1, 4, 2, 5, 3]
+    #|  xs.sort_by((a : Int, b : Int) => b - a)
+    #|  xs[0] * 10 + xs[4]
+    #|}
+    #|
+    #|fn array_sort_by_named_cmp() -> Int {
+    #|  let cmp_desc = fn(a : Int, b : Int) -> Int { b - a }
+    #|  let mut xs = [3, 1, 2]
+    #|  xs.sort_by(cmp_desc)
+    #|  xs[0] * 10 + xs[2]
+    #|}
+    #|
+    #|fn array_sort_by_uint_high() -> Int {
+    #|  let mut xs = [4294967295U, 1U, 42U]
+    #|  xs.sort_by((a : UInt, b : UInt) => if a < b { -1 } else if a > b { 1 } else { 0 })
+    #|  if xs[0] == 1U && xs[2] == 4294967295U { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_sort_by_float() -> Int {
+    #|  let mut xs : Array[Float] = [3.5F, 1.25F, 2.0F]
+    #|  xs.sort_by((a : Float, b : Float) => if a < b { -1 } else if a > b { 1 } else { 0 })
+    #|  if xs[0] < xs[1] && xs[1] < xs[2] { 1 } else { 0 }
+    #|}
+    #|
+    #|fn array_sort_by_empty() -> Int {
+    #|  let mut xs : Array[Int] = []
+    #|  xs.sort_by((a : Int, b : Int) => a - b)
+    #|  xs.length()
+    #|}
+    #|
+    #|fn array_sort_by_single() -> Int {
+    #|  let mut xs = [7]
+    #|  xs.sort_by((a : Int, b : Int) => a - b)
+    #|  xs[0]
+    #|}
+    #|
+    #|fn array_sort_by_duplicates() -> Int {
+    #|  let mut xs = [2, 1, 2, 1, 2]
+    #|  xs.sort_by((a : Int, b : Int) => a - b)
+    #|  xs[0] * 100 + xs[1] * 10 + xs[4]
+    #|}
+    #|
+    #|fn array_sort_by_capture() -> Int {
+    #|  let sign = -1
+    #|  let mut xs = [1, 3, 2]
+    #|  xs.sort_by((a : Int, b : Int) => sign * (a - b))
+    #|  xs[0] * 10 + xs[2]
+    #|}
+    #|
     #|fn array_contains_all_true() -> Int {
     #|  if [1, 2, 3].contains_all([3, 1]) { 1 } else { 0 }
     #|}

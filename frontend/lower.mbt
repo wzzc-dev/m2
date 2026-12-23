@@ -5764,6 +5764,8 @@ fn Lowerer::lower_expr(
     TERevInPlace(name, elem_ty) =>
       self.lower_rev_in_place(name, elem_ty, env, mut_env, loops)
     TESort(name, elem_ty) => self.lower_sort(name, elem_ty, env, mut_env, loops)
+    TESortBy(name, elem_ty, cmp) =>
+      self.lower_sort_by(name, elem_ty, cmp, env, mut_env, loops)
     TECopy(target) => self.lower_copy(target, env, mut_env, loops)
     TEContainsAll(target, other) =>
       self.lower_contains_all(target, other, env, mut_env, loops)
@@ -13428,6 +13430,8 @@ fn Lowerer::lower_contains_all(
 }
 
 ///|
+/// Lower `xs.sort()` (insertion sort with the built-in scalar
+/// ordering).
 fn Lowerer::lower_sort(
   self : Lowerer,
   name : String,
@@ -13436,12 +13440,62 @@ fn Lowerer::lower_sort(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
-  let _ = (env, loops)
+  self.lower_insertion_sort(name, elem_ty, None, env, mut_env, loops, "sort")
+}
+
+///|
+/// Lower `xs.sort_by(cmp)` (insertion sort ordered by the
+/// comparator): the same loop skeleton as `sort`, but the shift test
+/// calls `cmp(key_now, prev)` in `inner_check_bb` and shifts when
+/// the returned `Int` (core `Int32`) is negative.
+fn Lowerer::lower_sort_by(
+  self : Lowerer,
+  name : String,
+  elem_ty : ResTy,
+  cmp : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  self.lower_insertion_sort(
+    name,
+    elem_ty,
+    Some(cmp),
+    env,
+    mut_env,
+    loops,
+    "sort_by",
+  )
+}
+
+///|
+/// Shared insertion-sort skeleton for `sort` (`cmp_expr == None`,
+/// built-in scalar ordering) and `sort_by` (`cmp_expr == Some(cmp)`,
+/// comparator call returning `Int`). `verb` selects the IR block and
+/// alloca names (`sort_*` / `sort_by_*`). The comparator, when
+/// present, is materialized once before the loops and dropped after
+/// them, like `.retain()`'s predicate; the call happens in
+/// `inner_check_bb`, before the shift decision. Elements are scalars
+/// in the subset, so the `incref`/`drop_value` calls around the
+/// comparator call are no-ops today, but they keep the call's
+/// ownership contract intact (the comparator consumes its arguments
+/// via its parameter scope) if a counted element type is ever
+/// admitted.
+fn Lowerer::lower_insertion_sort(
+  self : Lowerer,
+  name : String,
+  elem_ty : ResTy,
+  cmp_expr : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+  verb : String,
+) -> &@IR.Value? raise {
   let slot = match mut_env.get(name) {
     Some(slot) => slot
     None =>
       raise FrontendError(
-        "internal lowering error: '.sort()' on unbound mutable '\{name}'",
+        "internal lowering error: '.\{verb}()' on unbound mutable '\{name}'",
       )
   }
   let array_ptr = self.builder.createLoad(self.ptr_ty, slot)
@@ -13449,10 +13503,17 @@ fn Lowerer::lower_sort(
     self.i32_ty,
     self.header_meta_ptr(array_ptr),
   )
+  let closure_ptr = match cmp_expr {
+    Some(cmp) =>
+      Some(
+        self.lower_as_value(cmp, env, mut_env, loops, "'.sort_by()' comparator"),
+      )
+    None => None
+  }
   let func = self.builder.getInsertFunction()
   let outer_index_ptr = self.builder.createAlloca(
     self.i32_ty,
-    name=self.fresh_name("sort_outer_idx"),
+    name=self.fresh_name(verb + "_outer_idx"),
   )
   let _ = self.builder.createStore(
     (self.ctx.getConstInt32(1) : &@IR.Value),
@@ -13460,16 +13521,16 @@ fn Lowerer::lower_sort(
   )
   let tmp_ptr = self.builder.createAlloca(
     self.elem_type(elem_ty),
-    name=self.fresh_name("sort_tmp"),
+    name=self.fresh_name(verb + "_tmp"),
   )
   let inner_index_ptr = self.builder.createAlloca(
     self.i32_ty,
-    name=self.fresh_name("sort_inner_idx"),
+    name=self.fresh_name(verb + "_inner_idx"),
   )
-  let outer_cond_bb = self.add_block(func, "sort_outer_cond")
-  let outer_body_bb = self.add_block(func, "sort_outer_body")
-  let outer_step_bb = self.add_block(func, "sort_outer_step")
-  let merge_bb = self.add_block(func, "sort_merge")
+  let outer_cond_bb = self.add_block(func, verb + "_outer_cond")
+  let outer_body_bb = self.add_block(func, verb + "_outer_body")
+  let outer_step_bb = self.add_block(func, verb + "_outer_step")
+  let merge_bb = self.add_block(func, verb + "_merge")
   let _ = self.builder.createBr(outer_cond_bb)
   self.builder.setInsertPoint(outer_cond_bb)
   let outer_lhs = self.builder.createLoad(self.i32_ty, outer_index_ptr)
@@ -13486,10 +13547,10 @@ fn Lowerer::lower_sort(
     self.element_ptr(array_ptr, self.elem_type(elem_ty), i_value),
   )
   let _ = self.builder.createStore(key, tmp_ptr)
-  let inner_cond_bb = self.add_block(func, "sort_inner_cond")
-  let inner_check_bb = self.add_block(func, "sort_inner_check")
-  let inner_body_bb = self.add_block(func, "sort_inner_body")
-  let inner_done_bb = self.add_block(func, "sort_inner_done")
+  let inner_cond_bb = self.add_block(func, verb + "_inner_cond")
+  let inner_check_bb = self.add_block(func, verb + "_inner_check")
+  let inner_body_bb = self.add_block(func, verb + "_inner_body")
+  let inner_done_bb = self.add_block(func, verb + "_inner_done")
   let _ = self.builder.createBr(inner_cond_bb)
   self.builder.setInsertPoint(inner_cond_bb)
   let j_value = self.builder.createLoad(self.i32_ty, inner_index_ptr)
@@ -13509,11 +13570,38 @@ fn Lowerer::lower_sort(
     self.element_ptr(array_ptr, self.elem_type(elem_ty), prev_index),
   )
   let key_now = self.builder.createLoad(self.elem_type(elem_ty), tmp_ptr)
-  let should_shift = match elem_ty {
-    ResFloat | ResDouble => self.builder.createFCmpOLT(key_now, prev)
-    ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar =>
-      self.builder.createICmpULT(key_now, prev)
-    _ => self.builder.createICmpSLT(key_now, prev)
+  let should_shift = match closure_ptr {
+    Some(closure_ptr) => {
+      // The comparator takes ownership of both element copies and
+      // drops them via its parameter scope; scalars need no
+      // refcounting, so the incref is a no-op for the subset types.
+      self.incref(elem_ty, key_now)
+      self.incref(elem_ty, prev)
+      let result = match
+        self.call_closure_value_with(
+          closure_ptr,
+          [key_now, prev],
+          [elem_ty, elem_ty],
+          ResInt,
+        ) {
+        Some(value) => value
+        None =>
+          raise FrontendError(
+            "internal lowering error: '.sort_by()' comparator produced no value",
+          )
+      }
+      self.builder.createICmpSLT(
+        result,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+    }
+    None =>
+      match elem_ty {
+        ResFloat | ResDouble => self.builder.createFCmpOLT(key_now, prev)
+        ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar =>
+          self.builder.createICmpULT(key_now, prev)
+        _ => self.builder.createICmpSLT(key_now, prev)
+      }
   }
   if self.builder.getInsertBlock().getTerminator() is None {
     let _ = self.builder.createCondBr(
@@ -13564,6 +13652,14 @@ fn Lowerer::lower_sort(
     let _ = self.builder.createBr(outer_cond_bb)
   }
   self.builder.setInsertPoint(merge_bb)
+  match cmp_expr {
+    Some(cmp) =>
+      match closure_ptr {
+        Some(closure_ptr) => self.drop_value(cmp.ty, closure_ptr)
+        None => ()
+      }
+    None => ()
+  }
   None
 }
 

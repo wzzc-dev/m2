@@ -1,12 +1,13 @@
 ///|
-/// Array expansion smoke tests (`rev`/`rev_in_place`/`sort`/`copy`/
-/// `contains_all`/`concat`). The dual-arch acceptance rows in
-/// `c/expected.txt` carry the hand-computed numeric expectations;
-/// these tests pin the IR shape (allocation + copy loops, swap loop,
-/// insertion-sort loops, nested scan) and the rejection rules
-/// (core has no `reverse`/`concat`/`contains_all`/`sort_by`, and
-/// `rev_in_place`/`sort` need a `let mut` receiver of a sortable
-/// scalar type).
+/// Array expansion smoke tests (`rev`/`rev_in_place`/`sort`/
+/// `sort_by`/`copy`/`contains_all`/`concat`). The dual-arch
+/// acceptance rows in `c/expected.txt` carry the hand-computed
+/// numeric expectations; these tests pin the IR shape (allocation +
+/// copy loops, swap loop, insertion-sort loops, nested scan) and
+/// the rejection rules (core has no `reverse`/`concat`/
+/// `contains_all`, `sort`/`sort_by` need a `let mut` receiver of a
+/// scalar element type, and the `sort_by` comparator must be a
+/// `(T, T) -> Int` function).
 test "rev lowers to a fresh array filled in reverse order" {
   let ir = ir_of(
     (
@@ -129,7 +130,7 @@ test "sort rejects non-scalar element types" {
 }
 
 ///|
-test "core spellings reverse, sort_by and sort_by_key are rejected" {
+test "core spellings reverse and sort_by_key are rejected" {
   expect_failure(
     (
       #|fn f() -> Array[Int] {
@@ -142,6 +143,68 @@ test "core spellings reverse, sort_by and sort_by_key are rejected" {
     (
       #|fn f() -> Int {
       #|  let mut xs = [3, 1, 2]
+      #|  xs.sort_by_key((x : Int) => -x)
+      #|  xs[0]
+      #|}
+    ),
+    "sort_by_key",
+  )
+}
+
+///|
+test "sort_by lowers to nested insertion-sort loops with a comparator call" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let mut xs = [3, 1, 2]
+      #|  xs.sort_by((a : Int, b : Int) => a - b)
+      #|  xs[0]
+      #|}
+    ),
+  )
+  assert_has(ir, "sort_by_outer_cond")
+  assert_has(ir, "sort_by_inner_cond")
+  assert_has(ir, "sort_by_inner_check")
+  assert_has(ir, "mb_closure_make_raw")
+  assert_has(ir, "call")
+}
+
+///|
+test "sort_by accepts a named closure value as the comparator" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let cmp_desc = fn(a : Int, b : Int) -> Int { b - a }
+      #|  let mut xs = [1, 3, 2]
+      #|  xs.sort_by(cmp_desc)
+      #|  xs[0]
+      #|}
+    ),
+  )
+  assert_has(ir, "sort_by_inner_check")
+}
+
+///|
+test "sort_by accepts a capturing inline closure" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let bias = 0
+      #|  let mut xs = [3, 1, 2]
+      #|  xs.sort_by((a : Int, b : Int) => a - b + bias)
+      #|  xs[0]
+      #|}
+    ),
+  )
+  assert_has(ir, "sort_by_inner_check")
+}
+
+///|
+test "sort_by requires a let mut array receiver" {
+  expect_failure(
+    (
+      #|fn f() -> Int {
+      #|  let xs = [1, 2]
       #|  xs.sort_by((a : Int, b : Int) => a - b)
       #|  xs[0]
       #|}
@@ -151,12 +214,88 @@ test "core spellings reverse, sort_by and sort_by_key are rejected" {
   expect_failure(
     (
       #|fn f() -> Int {
+      #|  let mut s = "abc"
+      #|  s.sort_by((a : Int, b : Int) => a - b)
+      #|  0
+      #|}
+    ),
+    "sort_by",
+  )
+  expect_failure(
+    (
+      #|fn f() -> Int {
+      #|  [3, 1, 2].sort_by((a : Int, b : Int) => a - b)
+      #|}
+    ),
+    "sort_by",
+  )
+}
+
+///|
+test "sort_by rejects non-scalar element types" {
+  expect_failure(
+    (
+      #|fn f() -> Int {
+      #|  let mut xs = ["b", "a"]
+      #|  xs.sort_by((a : String, b : String) => 0)
+      #|  xs.length()
+      #|}
+    ),
+    "sort_by",
+  )
+}
+
+///|
+test "sort_by rejects a comparator with the wrong shape" {
+  expect_failure(
+    (
+      #|fn f() -> Int {
       #|  let mut xs = [3, 1, 2]
-      #|  xs.sort_by_key((x : Int) => -x)
+      #|  xs.sort_by((a : Int, b : Int) => a < b)
       #|  xs[0]
       #|}
     ),
-    "sort_by_key",
+    "sort_by",
+  )
+  expect_failure(
+    (
+      #|fn f() -> Int {
+      #|  let mut xs = [3, 1, 2]
+      #|  xs.sort_by((a : Int64, b : Int64) => 0)
+      #|  xs[0]
+      #|}
+    ),
+    "sort_by",
+  )
+  expect_failure(
+    (
+      #|fn f() -> Int {
+      #|  let mut xs = [3, 1, 2]
+      #|  xs.sort_by((a : Int) => a)
+      #|  xs[0]
+      #|}
+    ),
+    "sort_by",
+  )
+  expect_failure(
+    (
+      #|fn f() -> Int {
+      #|  let mut xs = [3, 1, 2]
+      #|  xs.sort_by(42)
+      #|  xs[0]
+      #|}
+    ),
+    "sort_by",
+  )
+  expect_failure(
+    (
+      #|fn f() -> Int {
+      #|  let mut xs = [3, 1, 2]
+      #|  xs.sort_by((a : Int, b : Int) => a - b, (a : Int, b : Int) => a - b)
+      #|  xs[0]
+      #|}
+    ),
+    "sort_by",
   )
 }
 

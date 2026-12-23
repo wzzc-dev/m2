@@ -371,6 +371,11 @@ priv enum SubExpr {
   /// `Unit`. (Frontend extension names `reverse`/`sort` are rejected;
   /// core has no such methods.)
   SSort(String)
+  /// `xs.sort_by(cmp)` (core `Array::sort_by`; receiver must be
+  /// `let mut`) — in-place unstable sort ordered by the comparator
+  /// `cmp : (T, T) -> Int` (negative/zero/positive means `<`/`=`/`>`),
+  /// result `Unit`.
+  SSortBy(String, SubExpr)
   /// `xs.copy()` (core `Array::copy`) — a fresh `Array[T]` holding a
   /// copy of every element; reference elements are incref'd, not
   /// transferred.
@@ -4437,6 +4442,27 @@ fn extract_expr(
               _ =>
                 raise error_at(
                   loc, "'.sort()' receiver must be a 'let mut' variable in the subset",
+                )
+            }
+          } else if method_name.name == "sort_by" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.sort_by()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            let cmp = match only.kind {
+              Positional => extract_expr(only.value, ctx)
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+            match extract_expr(self, ctx) {
+              SVar(name) => SSortBy(name, cmp)
+              _ =>
+                raise error_at(
+                  loc, "'.sort_by()' receiver must be a 'let mut' variable in the subset",
                 )
             }
           } else if method_name.name == "copy" {

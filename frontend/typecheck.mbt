@@ -206,6 +206,10 @@ priv enum TeKind {
   /// `xs.sort()` — `let mut` array receiver of `Compare` scalars;
   /// result Unit. The element type rides along.
   TESort(String, ResTy)
+  /// `xs.sort_by(cmp)` — `let mut` array receiver of scalar elements;
+  /// result Unit. The element type and the checked comparator
+  /// (`(T, T) -> Int`, core's `Int32`) ride along.
+  TESortBy(String, ResTy, TypedExpr)
   /// `xs.copy()` — fresh `Array[T]` copy of every element; result
   /// Array[T].
   TECopy(TypedExpr)
@@ -3107,6 +3111,7 @@ fn collect_break_types(
     TERev(target_expr) => sub(target_expr)
     TERevInPlace(_, _) => ()
     TESort(_, _) => ()
+    TESortBy(_, _, cmp) => sub(cmp)
     TECopy(target_expr) => sub(target_expr)
     TEContainsAll(target_expr, other) => {
       sub(target_expr)
@@ -3553,6 +3558,7 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     | SSort(_)
     | SClear(_)
     | SContainerIter(_) => false
+    SSortBy(_, cmp) => expr_contains_break_to(cmp, target)
     SCall(_, arguments) => subexprs_contain_break_to(arguments, target)
     SCallExpr(callee, arguments) =>
       expr_contains_break_to(callee, target) ||
@@ -8216,6 +8222,52 @@ fn check_expr_mut_try(
       }
       mk(TESort(name, elem_ty), ResUnit)
     }
+    SSortBy(name, cmp) => {
+      let elem_ty = mut_array_elem_ty(name, mut_env, "sort_by")
+      if !is_sortable_elem(elem_ty) {
+        raise FrontendError(
+          "'.sort_by()' is only supported on Int, Int64, UInt, UInt64, Int16, UInt16, Byte, Char, Float and Double arrays in the subset, found Array[\{res_name(elem_ty)}]",
+        )
+      }
+      // The expected comparator signature projects onto inline
+      // closure bodies (literal types such as `Some`/`None` would
+      // infer the instance), but closure parameter annotations are
+      // mandatory in the subset, so param shapes are checked here
+      // from the checked function's type.
+      let cmp_typed = check_expr_mut_try(
+        cmp,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(ResFn([elem_ty, elem_ty], ResInt)),
+        in_try,
+      )
+      match cmp_typed.ty {
+        ResFn(params, ret) =>
+          if params.length() == 2 &&
+            res_eq(params[0], elem_ty) &&
+            res_eq(params[1], elem_ty) &&
+            res_eq(ret, ResInt) {
+            mk(TESortBy(name, elem_ty, cmp_typed), ResUnit)
+          } else {
+            raise FrontendError(
+              "'.sort_by()' comparator must be a ( \{res_name(elem_ty)}, \{res_name(elem_ty)} ) -> Int function, found \{res_name(cmp_typed.ty)}",
+            )
+          }
+        other =>
+          raise FrontendError(
+            "'.sort_by()' comparator must be a function value, found \{res_name(other)}",
+          )
+      }
+    }
     SCopy(target) => {
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -11204,6 +11256,10 @@ fn collect_free_vars(
     SRev(target) => collect_free_vars(target, bound, out)
     SRevInPlace(name) => record(name)
     SSort(name) => record(name)
+    SSortBy(name, cmp) => {
+      record(name)
+      collect_free_vars(cmp, bound, out)
+    }
     SCopy(target) => collect_free_vars(target, bound, out)
     SContainsAll(target, other) => {
       collect_free_vars(target, bound, out)
@@ -13225,6 +13281,10 @@ fn collect_name_refs(
     SRev(target) => collect_name_refs(target, bound, out)
     SRevInPlace(name) => record(name)
     SSort(name) => record(name)
+    SSortBy(name, cmp) => {
+      record(name)
+      collect_name_refs(cmp, bound, out)
+    }
     SCopy(target) => collect_name_refs(target, bound, out)
     SContainsAll(target, other) => {
       collect_name_refs(target, bound, out)
@@ -14247,6 +14307,8 @@ fn rewrite_reexport_refs(
     SRev(target) => SRev(rewrite_reexport_refs(target, bound, table))
     SRevInPlace(name) => SRevInPlace(rewrite_name(name))
     SSort(name) => SSort(rewrite_name(name))
+    SSortBy(name, cmp) =>
+      SSortBy(rewrite_name(name), rewrite_reexport_refs(cmp, bound, table))
     SCopy(target) => SCopy(rewrite_reexport_refs(target, bound, table))
     SContainsAll(target, other) =>
       SContainsAll(
@@ -15376,6 +15438,13 @@ fn rewrite_variant_refs(
       )
     SRevInPlace(name) => SRevInPlace(name)
     SSort(name) => SSort(name)
+    SSortBy(name, cmp) =>
+      SSortBy(
+        name,
+        rewrite_variant_refs(
+          cmp, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
     SCopy(target) =>
       SCopy(
         rewrite_variant_refs(
@@ -17258,6 +17327,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       | TEByteLit(_)
       | TECharLit(_)
       | TEBytesLit(_) => ()
+      TESortBy(_, _, cmp) => walk(cmp)
       TEBreak(value_opt, _) =>
         match value_opt {
           Some(value) => walk(value)
@@ -18537,6 +18607,7 @@ fn collect_container_types(
         | TEByteLit(_)
         | TECharLit(_)
         | TEBytesLit(_) => ()
+        TESortBy(_, _, cmp) => walk(cmp)
         TEBreak(value_opt, _) =>
           match value_opt {
             Some(value) => walk(value)
@@ -19180,6 +19251,7 @@ fn collect_tuple_types(
         | TEByteLit(_)
         | TECharLit(_)
         | TEBytesLit(_) => ()
+        TESortBy(_, _, cmp) => walk(cmp)
         TEBreak(value_opt, _) =>
           match value_opt {
             Some(value) => walk(value)
