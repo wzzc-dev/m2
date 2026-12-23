@@ -1,0 +1,4 @@
+add sums integers
+test 1
+describe classifies
+all tests passed

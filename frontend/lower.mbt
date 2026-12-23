@@ -5684,6 +5684,55 @@ fn Lowerer::lower_expr(
       }
       None
     }
+    TEAssertEq(lhs, rhs) => {
+      let lhs_value = self.lower_as_value(
+        lhs, env, mut_env, loops, "'assert_eq' left operand",
+      )
+      let rhs_value = self.lower_as_value(
+        rhs, env, mut_env, loops, "'assert_eq' right operand",
+      )
+      let equal = self.lower_assert_equal(lhs.ty, lhs_value, rhs_value)
+      let func = self.builder.getInsertFunction()
+      let pass_bb = self.add_block(func, "assert_eq_pass")
+      let trap_bb = self.add_block(func, "assert_eq_trap")
+      let _ = self.builder.createCondBr(equal, pass_bb, trap_bb)
+      self.builder.setInsertPoint(trap_bb)
+      self.trap_ret()
+      self.builder.setInsertPoint(pass_bb)
+      if !self.block_terminated() {
+        self.drop_value(lhs.ty, lhs_value)
+      }
+      if !self.block_terminated() {
+        self.drop_value(rhs.ty, rhs_value)
+      }
+      None
+    }
+    TEAssertTrue(target) => {
+      let value = self.lower_as_value(
+        target, env, mut_env, loops, "'assert_true' operand",
+      )
+      let func = self.builder.getInsertFunction()
+      let pass_bb = self.add_block(func, "assert_true_pass")
+      let trap_bb = self.add_block(func, "assert_true_trap")
+      let _ = self.builder.createCondBr(value, pass_bb, trap_bb)
+      self.builder.setInsertPoint(trap_bb)
+      self.trap_ret()
+      self.builder.setInsertPoint(pass_bb)
+      None
+    }
+    TEAssertFalse(target) => {
+      let value = self.lower_as_value(
+        target, env, mut_env, loops, "'assert_false' operand",
+      )
+      let func = self.builder.getInsertFunction()
+      let pass_bb = self.add_block(func, "assert_false_pass")
+      let trap_bb = self.add_block(func, "assert_false_trap")
+      let _ = self.builder.createCondBr(value, trap_bb, pass_bb)
+      self.builder.setInsertPoint(trap_bb)
+      self.trap_ret()
+      self.builder.setInsertPoint(pass_bb)
+      None
+    }
     TEParseInt(target) =>
       self.lower_parse(
         target,
@@ -7808,6 +7857,37 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
 /// function bodies (the only place closure layouts are known).
 
 ///|
+/// Equality test for `assert_eq` operands of scalar type `ty`
+/// (typecheck guarantees both operands share it and it is one of
+/// the scalar types `is_assert_scalar` admits). `String` uses the
+/// runtime code-unit comparison; floats use `FCmpOEQ`; everything
+/// else compares on the widened integer container, mirroring the
+/// `==` lowering in `TEBin`.
+fn Lowerer::lower_assert_equal(
+  self : Lowerer,
+  ty : ResTy,
+  lhs_value : &@IR.Value,
+  rhs_value : &@IR.Value,
+) -> &@IR.Value raise {
+  match ty {
+    ResString => {
+      let cmp = self.call_runtime("mb_string_compare", [lhs_value, rhs_value])
+      self.builder.createICmpEQ(
+        self.sign_extend_i32(cmp),
+        (self.ctx.getConstInt64(0) : &@IR.Value),
+      )
+    }
+    ResFloat | ResDouble => self.builder.createFCmpOEQ(lhs_value, rhs_value)
+    _ => {
+      let (cmp_lhs, cmp_rhs) = self.comparison_operands(
+        ty, lhs_value, rhs_value,
+      )
+      self.builder.createICmpEQ(cmp_lhs, cmp_rhs)
+    }
+  }
+}
+
+///|
 /// Generate `mb_init_top_lets()`: evaluate each degraded top-level
 /// `let`'s initializer once, in dependency order (typecheck sorted
 /// them), and store the result into its global slot. The entry
@@ -7858,6 +7938,97 @@ fn Lowerer::lower_top_lets(
   if !self.block_terminated() {
     let _ = self.builder.createRetVoid()
   }
+}
+
+///|
+/// Generate `test_main()`: the `moon test` entry point for the
+/// subset. For each `mbtest_<index>` function in `program.funcs`
+/// (in source order — `check_program` appends them after the plain
+/// functions), print the test's name (or `test <index>` when the
+/// test is unnamed) and call it. A failed assertion traps via
+/// `mb_abort` after the name has been printed, so the C driver
+/// reports which test failed. With no tests the function is a
+/// no-op. Emitted only by the `compile_test_main*` entry points.
+fn Lowerer::lower_test_main(
+  self : Lowerer,
+  module_ : @IR.Module,
+  program : TypedProgram,
+) -> Unit raise {
+  let void_ty : &@IR.Type = (self.void_ty : &@IR.Type)
+  let fn_ty = self.ctx.getFunctionType(void_ty, [])
+  let main_fn = module_.addFunction(fn_ty, "test_main")
+  let entry = main_fn.addBasicBlock(name="entry")
+  self.builder.setInsertPoint(entry)
+  self.drop_scopes = []
+  self.handle_frames = []
+  self.try_handlers = []
+  let mut index = 0
+  for test_decl in program.tests {
+    let label_units = match test_decl.name {
+      Some(units) => units
+      None => decode_unnamed_test_label(index)
+    }
+    let label = self.lower_test_label(label_units)
+    let _ = self.call_runtime("mb_println_string", [label])
+    let callee = match self.funcs.get("mbtest_" + index.to_string()) {
+      Some(func) => func
+      None =>
+        raise FrontendError(
+          "internal lowering error: missing test function '\{index}'",
+        )
+    }
+    let _ = self.builder.createCall(callee, [])
+    index = index + 1
+  }
+  if !self.block_terminated() {
+    let _ = self.builder.createRetVoid()
+  }
+}
+
+///|
+/// UTF-16 code units of the fallback label for an unnamed test:
+/// `test <index>`.
+fn decode_unnamed_test_label(index : Int32) -> Array[Int32] {
+  let prefix = [116, 101, 115, 116, 32]
+  let digits : Array[Int32] = []
+  let mut value = index
+  if value == 0 {
+    digits.push(48)
+  } else {
+    let rev : Array[Int32] = []
+    while value > 0 {
+      rev.push(48 + value % 10)
+      value = value / 10
+    }
+    let mut i = rev.length() - 1
+    while i >= 0 {
+      digits.push(rev[i])
+      i = i - 1
+    }
+  }
+  prefix + digits
+}
+
+///|
+/// Allocate a fresh `String` object holding `units` (the same
+/// representation as `TEStringLit`), for printing a test label
+/// from `test_main`.
+fn Lowerer::lower_test_label(
+  self : Lowerer,
+  units : Array[Int32],
+) -> &@IR.Value raise {
+  let len_value = (self.ctx.getConstInt32(units.length()) : &@IR.Value)
+  let ptr = self.call_runtime_ptr("mb_string_make_raw", [len_value])
+  let i16_as_type = (self.i16_ty : &@IR.Type)
+  for i, unit in units {
+    let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
+    let elem_ptr = self.element_ptr(ptr, i16_as_type, index_value)
+    let _ = self.builder.createStore(
+      (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+      elem_ptr,
+    )
+  }
+  ptr
 }
 
 ///|
@@ -8225,7 +8396,10 @@ fn Lowerer::lower_closure_layout_registration(
 }
 
 ///|
-fn lower_program(program : TypedProgram) -> @IR.Module raise {
+fn lower_program(
+  program : TypedProgram,
+  emit_test_main : Bool,
+) -> @IR.Module raise {
   let ctx = @IR.Context::new()
   let module_ = ctx.addModule("frontend")
   let builder = ctx.createBuilder()
@@ -8547,11 +8721,15 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     )
     lowerer.top_let_globals.set(top_let.name, global)
   }
-  if program.top_lets.length() > 0 {
-    lowerer.lower_top_lets(module_, program.top_lets)
-  }
+  // Always emitted (a no-op when there are no degraded `let`s) so
+  // C drivers can call it unconditionally, as `test_main.c` does
+  // before `test_main()`.
+  lowerer.lower_top_lets(module_, program.top_lets)
   for func in program.funcs {
     lowerer.lower_function(func)
+  }
+  if emit_test_main {
+    lowerer.lower_test_main(module_, program)
   }
   lowerer.lower_closure_layout_registration(module_)
   lowerer.lower_closure_drop_helpers(module_)

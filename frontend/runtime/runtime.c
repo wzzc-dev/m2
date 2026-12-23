@@ -608,10 +608,13 @@ void mb_print_string(const uint16_t *s) {
 }
 
 /* `void mb_println_string(uint16_t *s)` — like `mb_print_string`,
- * plus a trailing newline. */
+ * plus a trailing newline. Flushes so a subsequent `mb_abort`
+ * (e.g. a failing test assertion in `test_main`) still leaves the
+ * printed test name visible on stdout. */
 void mb_println_string(const uint16_t *s) {
   mb_print_string(s);
   fputc('\n', stdout);
+  fflush(stdout);
 }
 
 /* `uint16_t *mb_int_to_string(int32_t value)` — fresh owned String

@@ -62,3 +62,57 @@ diff -u "$expected" "$out_dir/riscv64_output.txt"
 diff -u "$expected" "$out_dir/aarch64_output.txt"
 printf 'riscv64 and aarch64 outputs match hand calculation (%s lines)\n' \
   "$(wc -l < "$expected")"
+
+# --- test block runner -------------------------------------------------
+# Emit MoonMIR riscv64 and aarch64 assembly for the `test` block
+# acceptance program (with the generated `test_main` entry point).
+(
+  cd "$workspace_root"
+  moon run --target native frontend/cmd/test_main > "$out_dir/test_output.txt"
+)
+
+awk '/^===== TEST RISCV64 =====/{on=1; next} /^===== TEST AARCH64 =====/{on=0} on{print}' \
+  "$out_dir/test_output.txt" > "$asm_dir/test_runner_riscv64.s"
+awk '/^===== TEST AARCH64 =====/{on=1; next} on{print}' \
+  "$out_dir/test_output.txt" > "$asm_dir/test_runner_aarch64.s"
+
+# Assemble with the system cross C toolchain.
+riscv64-linux-gnu-gcc -c "$asm_dir/test_runner_riscv64.s" \
+  -o "$out_dir/test_runner_riscv64.o"
+aarch64-linux-gnu-gcc -c "$asm_dir/test_runner_aarch64.s" \
+  -o "$out_dir/test_runner_aarch64.o"
+
+# Link with the test C driver, the heap-object runtime, and the
+# vendored moonbit-native-runtime subset (same as the acceptance
+# link above), statically (qemu-user-static has no dynamic
+# library setup).
+riscv64-linux-gnu-gcc -static -I "$frontend_dir/runtime/include" \
+  "$frontend_dir/c/test_main.c" \
+  "$frontend_dir/runtime/runtime.c" \
+  "$frontend_dir/runtime/upstream_shim.c" \
+  "$frontend_dir/runtime/upstream/env.c" \
+  "$frontend_dir/runtime/upstream/dir.c" \
+  "$frontend_dir/runtime/upstream/utf.c" \
+  "$out_dir/test_runner_riscv64.o" -lm -o "$out_dir/test_runner_riscv64"
+aarch64-linux-gnu-gcc -static -I "$frontend_dir/runtime/include" \
+  "$frontend_dir/c/test_main.c" \
+  "$frontend_dir/runtime/runtime.c" \
+  "$frontend_dir/runtime/upstream_shim.c" \
+  "$frontend_dir/runtime/upstream/env.c" \
+  "$frontend_dir/runtime/upstream/dir.c" \
+  "$frontend_dir/runtime/upstream/utf.c" \
+  "$out_dir/test_runner_aarch64.o" -lm -o "$out_dir/test_runner_aarch64"
+
+test_rv_output="$(qemu-riscv64-static "$out_dir/test_runner_riscv64")"
+test_a64_output="$(qemu-aarch64-static "$out_dir/test_runner_aarch64")"
+printf '%s\n' "$test_rv_output" > "$out_dir/test_riscv64_output.txt"
+printf '%s\n' "$test_a64_output" > "$out_dir/test_aarch64_output.txt"
+
+printf '===== riscv64 test run output =====\n%s\n' "$test_rv_output"
+printf '===== aarch64 test run output =====\n%s\n' "$test_a64_output"
+
+test_expected="$frontend_dir/c/test_expected.txt"
+diff -u "$test_expected" "$out_dir/test_riscv64_output.txt"
+diff -u "$test_expected" "$out_dir/test_aarch64_output.txt"
+printf 'test runner outputs match hand calculation (%s lines)\n' \
+  "$(wc -l < "$test_expected")"

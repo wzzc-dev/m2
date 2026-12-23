@@ -26,11 +26,99 @@ pub fn compile_ir_with_imports(
 ) -> @IR.Module raise FrontendError {
   try {
     let (program, ctx) = extract_program(source)
-    let typed = check_program_with_imports(program, import_sources, ctx)
-    lower_program(typed)
+    let typed = check_program_with_imports(program, import_sources, ctx, false)
+    lower_program(typed, false)
   } catch {
     FrontendError(message) => raise FrontendError(message)
     e => raise FrontendError(e.to_string())
+  }
+}
+
+///|
+/// Compile `source` into MoonLLVM IR with a generated `test_main`
+/// entry point that runs the source's top-level `test` blocks in
+/// source order. Each test becomes a zero-parameter `Unit` function
+/// named `mbtest_<index>`; `test_main` prints the test's name
+/// (or `test <index>` for an unnamed test) and calls it, so a
+/// failed `assert_eq` / `assert_true` / `assert_false` traps via
+/// `mb_abort` after naming the failing test. `test_main` is
+/// `void (void)` — the C driver calls `mb_register_layouts()` /
+/// `mb_init_top_lets()` first, then `test_main()`. A source with
+/// no `test` blocks still gets a no-op `test_main`. This is the
+/// `moon test` equivalent for the subset: synchronous,
+/// parameterless tests only; a test body must not `raise` or call
+/// a fallible function unguarded.
+pub fn compile_test_main(source : String) -> @IR.Module raise FrontendError {
+  compile_test_main_with_imports(source, Map([]))
+}
+
+///|
+/// Like `compile_test_main`, resolving `import`/`using`
+/// declarations against `import_sources` (see
+/// `compile_ir_with_imports`). Imported packages' own `test`
+/// blocks are not executed — only the importing package's tests
+/// run.
+pub fn compile_test_main_with_imports(
+  source : String,
+  import_sources : Map[String, String],
+) -> @IR.Module raise FrontendError {
+  try {
+    let (program, ctx) = extract_program(source)
+    let typed = check_program_with_imports(program, import_sources, ctx, true)
+    lower_program(typed, true)
+  } catch {
+    FrontendError(message) => raise FrontendError(message)
+    e => raise FrontendError(e.to_string())
+  }
+}
+
+///|
+/// Compile `source` to riscv64 assembly text through MoonMIR,
+/// including the generated `test_main` entry point (see
+/// `compile_test_main`).
+pub fn test_riscv64_assembly(source : String) -> String raise FrontendError {
+  test_riscv64_assembly_with_imports(source, Map([]))
+}
+
+///|
+/// Like `test_riscv64_assembly`, resolving `import`/`using`
+/// declarations against `import_sources` (see
+/// `compile_test_main_with_imports`).
+pub fn test_riscv64_assembly_with_imports(
+  source : String,
+  import_sources : Map[String, String],
+) -> String raise FrontendError {
+  try {
+    let module_ = compile_test_main_with_imports(source, import_sources)
+    @riscv64.compile(module_).to_string()
+  } catch {
+    FrontendError(message) => raise FrontendError(message)
+    e => raise FrontendError("MoonMIR riscv64 backend error: \{e.to_string()}")
+  }
+}
+
+///|
+/// Compile `source` to aarch64 assembly text through MoonMIR,
+/// including the generated `test_main` entry point (see
+/// `compile_test_main`).
+pub fn test_aarch64_assembly(source : String) -> String raise FrontendError {
+  test_aarch64_assembly_with_imports(source, Map([]))
+}
+
+///|
+/// Like `test_aarch64_assembly`, resolving `import`/`using`
+/// declarations against `import_sources` (see
+/// `compile_test_main_with_imports`).
+pub fn test_aarch64_assembly_with_imports(
+  source : String,
+  import_sources : Map[String, String],
+) -> String raise FrontendError {
+  try {
+    let module_ = compile_test_main_with_imports(source, import_sources)
+    @aarch64.compile(module_).to_string()
+  } catch {
+    FrontendError(message) => raise FrontendError(message)
+    e => raise FrontendError("MoonMIR aarch64 backend error: \{e.to_string()}")
   }
 }
 

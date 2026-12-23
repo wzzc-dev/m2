@@ -335,7 +335,9 @@ test "top_let: foldable let still folds (no global emitted)" {
     #|}
   let ir = ir_of(source)
   assert_not_has(ir, "@__mb_top_let_folded")
-  assert_not_has(ir, "@mb_init_top_lets")
+  // `mb_init_top_lets` is always emitted (a no-op when there are
+  // no degraded `let`s) so C drivers can call it unconditionally.
+  assert_has(ir, "define void @mb_init_top_lets()")
   assert_has(ir, "i32 42")
 }
 

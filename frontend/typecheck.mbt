@@ -153,6 +153,15 @@ priv enum TeKind {
   TETostring(TypedExpr)
   /// `println(x)` / `print(x)` — Int/Bool/String -> Unit.
   TEPrint(TypedExpr, Bool)
+  /// `assert_eq(a, b)` in a `test` block — Unit; traps when the
+  /// operands differ (see `compile_test_main*`).
+  TEAssertEq(TypedExpr, TypedExpr)
+  /// `assert_true(x)` in a `test` block — Unit; traps when `x` is
+  /// false.
+  TEAssertTrue(TypedExpr)
+  /// `assert_false(x)` in a `test` block — Unit; traps when `x` is
+  /// true.
+  TEAssertFalse(TypedExpr)
   /// `parse_int(s)` — String -> Int.
   TEParseInt(TypedExpr)
   /// `parse_int64(s)` — String -> Int64.
@@ -573,6 +582,13 @@ priv struct TypedProgram {
   /// layout id and one drop helper per instantiation, keyed by
   /// `encode_ty_key` of the corresponding `Ty`.
   container_types : Array[ResTy]
+  /// The source's top-level `test` blocks (in source order), as
+  /// checked by `check_test_body` when the `compile_test_main*`
+  /// entry points requested them; empty for `compile_ir*`, which
+  /// ignores tests entirely. `lower_test_main` uses this only to
+  /// print each test's name before calling its `mbtest_<i>`
+  /// function.
+  tests : Array[SubTest]
 }
 
 ///|
@@ -2383,6 +2399,29 @@ fn instantiate_concrete(
 }
 
 ///|
+/// Whether `ty` is a scalar type `assert_eq` can compare in the
+/// subset (the `Eq` scalars the lowering compares directly, plus
+/// `String`): integer, float, Bool and String. Heap types, `Unit`
+/// and `ResNever` are rejected.
+fn is_assert_scalar(ty : ResTy) -> Bool {
+  match ty {
+    ResInt
+    | ResInt64
+    | ResUInt
+    | ResUInt64
+    | ResInt16
+    | ResUInt16
+    | ResByte
+    | ResChar
+    | ResFloat
+    | ResDouble
+    | ResBool
+    | ResString => true
+    _ => false
+  }
+}
+
+///|
 fn expect_strict(
   actual : ResTy,
   expected : Ty,
@@ -2957,6 +2996,12 @@ fn collect_break_types(
     }
     TETostring(target_expr) => sub(target_expr)
     TEPrint(target_expr, _) => sub(target_expr)
+    TEAssertEq(lhs, rhs) => {
+      sub(lhs)
+      sub(rhs)
+    }
+    TEAssertTrue(target_expr) => sub(target_expr)
+    TEAssertFalse(target_expr) => sub(target_expr)
     TEParseInt(target_expr) => sub(target_expr)
     TEParseInt64(target_expr) => sub(target_expr)
     TEParseUInt(target_expr) => sub(target_expr)
@@ -3676,6 +3721,10 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SHashMapKeys(target_expr) => expr_contains_break_to(target_expr, target)
     SHashMapValues(target_expr) => expr_contains_break_to(target_expr, target)
     SPrint(target_expr, _) => expr_contains_break_to(target_expr, target)
+    SAssertEq(lhs, rhs) =>
+      expr_contains_break_to(lhs, target) || expr_contains_break_to(rhs, target)
+    SAssertTrue(target_expr) => expr_contains_break_to(target_expr, target)
+    SAssertFalse(target_expr) => expr_contains_break_to(target_expr, target)
     SParseInt(target_expr) => expr_contains_break_to(target_expr, target)
     SParseInt64(target_expr) => expr_contains_break_to(target_expr, target)
     SParseUInt(target_expr) => expr_contains_break_to(target_expr, target)
@@ -7424,6 +7473,43 @@ fn check_expr_mut_try(
         )
       }
     }
+    SAssertEq(lhs, rhs) => {
+      let lhs_typed = check_expr_mut_try(
+        lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let rhs_typed = check_expr_mut_try(
+        rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      if !is_assert_scalar(lhs_typed.ty) {
+        raise FrontendError(
+          "'assert_eq' only supports Int, Int64, UInt, UInt64, Int16, UInt16, Byte, Char, Float, Double, Bool and String in the subset, found \{res_name(lhs_typed.ty)}",
+        )
+      }
+      if !res_eq(lhs_typed.ty, rhs_typed.ty) {
+        raise FrontendError(
+          "'assert_eq' requires both operands to have the same type, found \{res_name(lhs_typed.ty)} and \{res_name(rhs_typed.ty)}",
+        )
+      }
+      mk(TEAssertEq(lhs_typed, rhs_typed), ResUnit)
+    }
+    SAssertTrue(target) => {
+      let typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_bool(typed.ty, "'assert_true'")
+      mk(TEAssertTrue(typed), ResUnit)
+    }
+    SAssertFalse(target) => {
+      let typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_bool(typed.ty, "'assert_false'")
+      mk(TEAssertFalse(typed), ResUnit)
+    }
     SParseInt(target) => {
       let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -10800,6 +10886,12 @@ fn collect_free_vars(
     SHashMapKeys(target) => collect_free_vars(target, bound, out)
     SHashMapValues(target) => collect_free_vars(target, bound, out)
     SPrint(target, _) => collect_free_vars(target, bound, out)
+    SAssertEq(lhs, rhs) => {
+      collect_free_vars(lhs, bound, out)
+      collect_free_vars(rhs, bound, out)
+    }
+    SAssertTrue(target) => collect_free_vars(target, bound, out)
+    SAssertFalse(target) => collect_free_vars(target, bound, out)
     SParseInt(target) => collect_free_vars(target, bound, out)
     SParseInt64(target) => collect_free_vars(target, bound, out)
     SParseUInt(target) => collect_free_vars(target, bound, out)
@@ -11423,6 +11515,48 @@ fn check_one_func(
     resolved_params.push((param_name, resolve_decl_ty(param_ty, ctx)))
   }
   { name: func.name, params: resolved_params, ret, err_ty: func.err_ty, body, }
+}
+
+///|
+/// Check one top-level `test` block body as a zero-parameter
+/// `Unit` function named `mbtest_<index>` (see
+/// `check_program`). The body is checked in an empty environment
+/// with `in_try = false`: a test may call ordinary (non-raising)
+/// functions and use `assert_eq` / `assert_true` / `assert_false`,
+/// but may not `raise` or call a fallible function unguarded —
+/// core's `moon test` reports a raised `Failure` as a test
+/// failure, while the subset's `mb_abort` trap reports it as a
+/// crash, so unguarded raises are rejected here rather than
+/// trapped at run time.
+fn check_test_body(
+  test_decl : SubTest,
+  index : Int32,
+  sigs : Map[String, FuncSig],
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  ctx : CheckCtx,
+) -> TypedFunc raise FrontendError {
+  let name = "mbtest_" + index.to_string()
+  let body = check_expr_mut_try(
+    test_decl.body,
+    Map([]),
+    Map([]),
+    [],
+    sigs,
+    TyUnit,
+    generic,
+    records,
+    seen,
+    effects,
+    None,
+    ctx,
+    Some(ResUnit),
+    false,
+  )
+  expect_function_result(body.ty, TyUnit, name)
+  { name, params: [], ret: TyUnit, err_ty: None, body, }
 }
 
 ///|
@@ -12641,6 +12775,12 @@ fn collect_name_refs(
     }
     SStringCase(target, _) => collect_name_refs(target, bound, out)
     SPrint(target, _) => collect_name_refs(target, bound, out)
+    SAssertEq(lhs, rhs) => {
+      collect_name_refs(lhs, bound, out)
+      collect_name_refs(rhs, bound, out)
+    }
+    SAssertTrue(target) => collect_name_refs(target, bound, out)
+    SAssertFalse(target) => collect_name_refs(target, bound, out)
     SParseInt(target) => collect_name_refs(target, bound, out)
     SParseInt64(target) => collect_name_refs(target, bound, out)
     SParseUInt(target) => collect_name_refs(target, bound, out)
@@ -13699,6 +13839,15 @@ fn rewrite_reexport_refs(
     SToString(target) => SToString(rewrite_reexport_refs(target, bound, table))
     SPrint(target, is_println) =>
       SPrint(rewrite_reexport_refs(target, bound, table), is_println)
+    SAssertEq(lhs, rhs) =>
+      SAssertEq(
+        rewrite_reexport_refs(lhs, bound, table),
+        rewrite_reexport_refs(rhs, bound, table),
+      )
+    SAssertTrue(target) =>
+      SAssertTrue(rewrite_reexport_refs(target, bound, table))
+    SAssertFalse(target) =>
+      SAssertFalse(rewrite_reexport_refs(target, bound, table))
     SParseInt(target) => SParseInt(rewrite_reexport_refs(target, bound, table))
     SParseInt64(target) =>
       SParseInt64(rewrite_reexport_refs(target, bound, table))
@@ -13795,9 +13944,10 @@ fn check_program_with_imports(
   program : SubProgram,
   import_sources : Map[String, String],
   ctx : ExtractCtx,
+  check_tests : Bool,
 ) -> TypedProgram raise FrontendError {
   if ctx.imports.length() == 0 && import_sources.length() == 0 {
-    return check_program(program)
+    return check_program(program, check_tests)
   }
   let merged : Array[SubFunc] = []
   let merged_structs : Array[SubStruct] = []
@@ -14025,6 +14175,9 @@ fn check_program_with_imports(
       body: rewrite_reexport_refs(decl.body, param_names, reexport_aliases),
     })
   }
+  // Imported packages' own `test` blocks are not part of the
+  // imported surface (extraction drops them under a prefix), so the
+  // combined program carries only the importing package's tests.
   let combined : SubProgram = {
     funcs: rewritten_funcs + merged,
     effects: program.effects,
@@ -14033,8 +14186,9 @@ fn check_program_with_imports(
     traits: program.traits + merged_traits,
     impls: rewritten_impls + merged_impls,
     consts: program.consts + merged_consts,
+    tests: program.tests,
   }
-  check_program(combined)
+  check_program(combined, check_tests)
 }
 
 ///|
@@ -14272,6 +14426,12 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       }
       TETostring(target) => walk(target)
       TEPrint(target, _) => walk(target)
+      TEAssertEq(lhs, rhs) => {
+        walk(lhs)
+        walk(rhs)
+      }
+      TEAssertTrue(target) => walk(target)
+      TEAssertFalse(target) => walk(target)
       TEParseInt(target) => walk(target)
       TEParseInt64(target) => walk(target)
       TEParseUInt(target) => walk(target)
@@ -14659,7 +14819,10 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
 }
 
 ///|
-fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
+fn check_program(
+  program : SubProgram,
+  check_tests : Bool,
+) -> TypedProgram raise FrontendError {
   let effects : Map[String, SubEffect] = Map([])
   for effect in program.effects {
     effects.set(effect.name, effect)
@@ -15080,6 +15243,25 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
       check_one_func(func, sigs, generic, records, seen, effects, ctx),
     )
   }
+  // `test` blocks are checked only for the `compile_test_main*`
+  // entry points (`check_tests`); the regular `compile_ir*` path
+  // ignores them entirely (a test block is a `moon test` unit, not
+  // compiled code). Each test becomes a zero-parameter `Unit`
+  // function named `mbtest_<index>`; `lower_program` emits one
+  // `test_main` calling them in source order. The check runs after
+  // the plain functions so generic instantiations discovered by
+  // test bodies flow through the worklist below.
+  if check_tests {
+    let mut test_index = 0
+    for test_decl in program.tests {
+      typed_funcs.push(
+        check_test_body(
+          test_decl, test_index, sigs, generic, records, seen, effects, ctx,
+        ),
+      )
+      test_index = test_index + 1
+    }
+  }
   for impl_decl in program.impls {
     if impl_decl.type_params.length() == 0 {
       typed_funcs.push(
@@ -15186,6 +15368,11 @@ fn check_program(program : SubProgram) -> TypedProgram raise FrontendError {
     enums: concrete_enums,
     tuple_types,
     container_types,
+    tests: if check_tests {
+      program.tests
+    } else {
+      []
+    },
   }
 }
 
@@ -15389,6 +15576,12 @@ fn collect_container_types(
         }
         TETostring(target) => walk(target)
         TEPrint(target, _) => walk(target)
+        TEAssertEq(lhs, rhs) => {
+          walk(lhs)
+          walk(rhs)
+        }
+        TEAssertTrue(target) => walk(target)
+        TEAssertFalse(target) => walk(target)
         TEParseInt(target) => walk(target)
         TEParseInt64(target) => walk(target)
         TEParseUInt(target) => walk(target)
@@ -16022,6 +16215,12 @@ fn collect_tuple_types(
         }
         TETostring(target) => walk(target)
         TEPrint(target, _) => walk(target)
+        TEAssertEq(lhs, rhs) => {
+          walk(lhs)
+          walk(rhs)
+        }
+        TEAssertTrue(target) => walk(target)
+        TEAssertFalse(target) => walk(target)
         TEParseInt(target) => walk(target)
         TEParseInt64(target) => walk(target)
         TEParseUInt(target) => walk(target)

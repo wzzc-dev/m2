@@ -4781,6 +4781,79 @@ pub fn acceptance_source_with_imports() -> String {
 }
 
 ///|
+/// Acceptance program for the `test` block runner
+/// (`compile_test_main*` / `test_*_assembly*`). Three passing
+/// tests exercise `assert_eq` on `Int`, `String`, `Int64`,
+/// `Double`, `Bool` and `Char`, plus `assert_true` /
+/// `assert_false`; an unnamed test exercises the `test <index>`
+/// fallback label. `verify_cross.sh` compiles this through
+/// `cmd/test_main`, links it with a C driver calling
+/// `test_main()` after `mb_register_layouts()` /
+/// `mb_init_top_lets()`, and diffs the printed test names
+/// against `c/test_expected.txt` (each line is a test's name,
+/// printed before the test runs; a failure would trap instead).
+pub fn test_runner_source() -> String {
+  let source =
+    #|fn add(a : Int, b : Int) -> Int {
+    #|  a + b
+    #|}
+    #|
+    #|fn describe(x : Int) -> String {
+    #|  if x > 0 {
+    #|    "positive"
+    #|  } else if x < 0 {
+    #|    "negative"
+    #|  } else {
+    #|    "zero"
+    #|  }
+    #|}
+    #|
+    #|test "add sums integers" {
+    #|  assert_eq(add(2, 3), 5)
+    #|  assert_eq(add(-1, 1), 0)
+    #|  assert_eq(40L + 2L, 42L)
+    #|  assert_eq(1.5 + 1.5, 3.0)
+    #|}
+    #|
+    #|test {
+    #|  assert_true(add(1, 2) == 3)
+    #|  assert_false(add(1, 2) == 4)
+    #|}
+    #|
+    #|test "describe classifies" {
+    #|  assert_eq(describe(7), "positive")
+    #|  assert_eq(describe(0), "zero")
+    #|  assert_eq(describe(-3), "negative")
+    #|  assert_true('A' == 'A')
+    #|}
+  source
+}
+
+///|
+/// Intentionally failing `test` block program for the negative
+/// path of the `test` runner: the first test passes, the second
+/// fails `assert_eq`, so `test_main` prints "first passes" and
+/// "second fails" and then traps via `mb_abort`. Compiled through
+/// `cmd/test_fail` and checked by `verify_test_failure.sh`, which
+/// asserts a non-zero exit code; it is NOT part of
+/// `verify_cross.sh`.
+pub fn test_runner_failing_source() -> String {
+  let source =
+    #|fn add(a : Int, b : Int) -> Int {
+    #|  a + b
+    #|}
+    #|
+    #|test "first passes" {
+    #|  assert_eq(add(2, 3), 5)
+    #|}
+    #|
+    #|test "second fails" {
+    #|  assert_eq(add(2, 3), 6)
+    #|}
+  source
+}
+
+///|
 /// Source of the local `wzzc-dev/testpkg` package (mirrors
 /// `frontend/testpkg/testpkg.mbt`) for the import acceptance run.
 /// Kept in sync with that file by `import_test.mbt`.

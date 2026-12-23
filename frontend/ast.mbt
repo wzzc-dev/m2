@@ -415,6 +415,17 @@ priv enum SubExpr {
   /// `println(x)` / `print(x)` for `Int`/`Bool`/`String` (core
   /// `println`/`print` via `println_mono`/`print_mono`)
   SPrint(SubExpr, Bool)
+  /// `assert_eq(a, b)` in a `test` block: both operands must be of
+  /// one scalar type (`Int`/`Int64`/`UInt`/`UInt64`/`Int16`/
+  /// `UInt16`/`Byte`/`Char`/`Float`/`Double`/`Bool`/`String`);
+  /// a mismatch traps via `mb_abort` (see `compile_test_main`).
+  SAssertEq(SubExpr, SubExpr)
+  /// `assert_true(x)` in a `test` block: traps via `mb_abort` when
+  /// `x` is false.
+  SAssertTrue(SubExpr)
+  /// `assert_false(x)` in a `test` block: traps via `mb_abort`
+  /// when `x` is true.
+  SAssertFalse(SubExpr)
   /// `parse_int(s)` (core `String::parse_int`, default `radix~ = 0`)
   SParseInt(SubExpr)
   /// `parse_int64(s)` (core `String::parse_int64`, default `radix~ = 0`)
@@ -839,6 +850,24 @@ priv struct SubProgram {
   traits : Array[SubTrait]
   impls : Array[SubImpl]
   consts : Array[SubConstDecl]
+  /// Top-level `test` blocks in source order (empty unless the
+  /// source declares `test`s). `compile_ir*` ignores them (a test
+  /// block is a `moon test` unit, not compiled code); only
+  /// `compile_test_main*` typechecks and lowers them. Imported
+  /// packages' tests are dropped at extraction under a prefix.
+  tests : Array[SubTest]
+}
+
+///|
+/// One top-level `test` block (parser `TopTest`): no expected
+/// value, only a body expression. `name` is the optional test
+/// name as decoded UTF-16 code units (`Some` for
+/// `test "name" { ... }`, `None` for `test { ... }`); `params`
+/// is always absent in the subset (parameterized and `async`
+/// tests are rejected at extraction).
+priv struct SubTest {
+  name : Array[Int32]?
+  body : SubExpr
 }
 
 ///|
@@ -2854,6 +2883,27 @@ fn extract_expr(
               )
             }
             SPrint(arguments[0], name == "println")
+          } else if name == "assert_eq" {
+            if arguments.length() != 2 {
+              raise error_at(
+                loc, "'assert_eq' takes exactly two arguments in the subset",
+              )
+            }
+            SAssertEq(arguments[0], arguments[1])
+          } else if name == "assert_true" {
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'assert_true' takes exactly one argument in the subset",
+              )
+            }
+            SAssertTrue(arguments[0])
+          } else if name == "assert_false" {
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'assert_false' takes exactly one argument in the subset",
+              )
+            }
+            SAssertFalse(arguments[0])
           } else if name == "parse_int" {
             if arguments.length() != 1 {
               raise error_at(
@@ -5896,6 +5946,7 @@ fn extract_program_with_prefix(
   let enums : Array[SubEnum] = []
   let traits : Array[SubTrait] = []
   let impl_decls : Array[SubImpl] = []
+  let tests : Array[SubTest] = []
   for impl_ in impls {
     match impl_ {
       TopFuncDef(fun_decl~, decl_body~, where_clause~, loc~) => {
@@ -5915,12 +5966,38 @@ fn extract_program_with_prefix(
       // A `test` block is a `moon test` unit, not part of the
       // compiled program: the parser's `TopTest` has no expected
       // value, only a body expression (plus optional name/params).
-      // The compile entry point never generates code for tests, so
-      // they are accepted and ignored here — a source mixing `fn`
-      // declarations with `test` blocks compiles exactly as if the
-      // tests were absent (see `top_const_test.mbt`). Parameterized
-      // or `async` tests are also accepted and ignored.
-      TopTest(..) => ()
+      // `compile_ir*` ignores the collected tests — a source mixing
+      // `fn` declarations with `test` blocks compiles exactly as if
+      // the tests were absent (see `top_const_test.mbt`); only
+      // `compile_test_main*` typechecks and lowers them (see
+      // `test_runner.mbt`). Imported packages' tests are dropped
+      // (they are not part of the imported surface, mirroring
+      // `compile_ir_with_imports`). Parameterized and `async`
+      // tests are rejected: only synchronous, parameterless tests
+      // are supported.
+      TopTest(expr~, name~, params~, is_async~, loc~, ..) => {
+        match is_async {
+          Some(async_loc) =>
+            raise error_at(
+              async_loc, "async tests are not supported in the subset",
+            )
+          None => ()
+        }
+        match params {
+          Some(_) =>
+            raise error_at(
+              loc, "parameterized tests are not supported in the subset",
+            )
+          None => ()
+        }
+        if prefix is None {
+          let test_name = match name {
+            Some((raw_name, _)) => Some(decode_string_literal(raw_name, loc))
+            None => None
+          }
+          tests.push({ name: test_name, body: extract_expr(expr, ctx), })
+        }
+      }
       TopTypeDef(decl) =>
         match decl.components {
           Record(..) => structs.push(extract_struct_decl(decl, ctx))
@@ -5979,6 +6056,7 @@ fn extract_program_with_prefix(
       traits,
       impls: impl_decls,
       consts: const_decls,
+      tests,
     },
     ctx,
   )
