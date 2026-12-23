@@ -1553,6 +1553,135 @@ pub fn acceptance_source() -> String {
     #|  c.length() * 10 + c.start_offset()
     #|}
     #|
+    #|// `xs[start:end]` is core's `_[_:_]` alias of `clamped_view`: both
+    #|// bounds clamp into [0, length] and hi = max(hi, lo), never traps.
+    #|fn slice_clamped_array_overrange() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][-3:99]
+    #|  v.length() * 10 + v[0]
+    #|}
+    #|
+    #|fn slice_clamped_array_start_negative() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][-2:3]
+    #|  v.length() * 10 + v[0]
+    #|}
+    #|
+    #|fn slice_clamped_array_end_overflow() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:99]
+    #|  v.length() * 10 + v[0]
+    #|}
+    #|
+    #|fn slice_clamped_array_inverted() -> Int {
+    #|  let v = [1, 2, 3, 4][3:1]
+    #|  v.length() * 10 + v.start_offset()
+    #|}
+    #|
+    #|fn slice_clamped_array_all_defaults() -> Int {
+    #|  let v = [1, 2, 3][:]
+    #|  v.length() * 10 + v[0]
+    #|}
+    #|
+    #|fn slice_clamped_array_to_end() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][2:]
+    #|  v.length() * 10 + v[0]
+    #|}
+    #|
+    #|fn slice_clamped_array_from_start() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][:2]
+    #|  v.length() * 10 + v[1]
+    #|}
+    #|
+    #|fn slice_clamped_array_start_beyond_len() -> Int {
+    #|  let v = [1, 2, 3][10:]
+    #|  v.length() * 10 + v.start_offset()
+    #|}
+    #|
+    #|fn slice_clamped_array_strings() -> Int {
+    #|  ["a", "bb", "ccc"][1:99].length() * 10 +
+    #|    ["a", "bb", "ccc"][1:99][0].length()
+    #|}
+    #|
+    #|fn slice_clamped_fixed_array_overrange() -> Int {
+    #|  let mut xs : FixedArray[Int] = [10, 20, 30, 40]
+    #|  let v = xs[-1:99]
+    #|  v.length() * 10 + v[0]
+    #|}
+    #|
+    #|fn slice_clamped_fixed_array_inverted() -> Int {
+    #|  let mut xs : FixedArray[Int] = [10, 20, 30, 40]
+    #|  let v = xs[3:1]
+    #|  v.length() * 10 + v.start_offset()
+    #|}
+    #|
+    #|fn slice_clamped_fixed_array_all_defaults() -> Int {
+    #|  let mut xs : FixedArray[Int] = [10, 20, 30]
+    #|  let v = xs[:]
+    #|  v.length() * 10 + v[0]
+    #|}
+    #|
+    #|fn slice_clamped_fixed_array_from_start() -> Int {
+    #|  let mut xs : FixedArray[Int] = [10, 20, 30, 40]
+    #|  let v = xs[:2]
+    #|  v.length() * 10 + v[1]
+    #|}
+    #|
+    #|fn slice_clamped_view_overrange() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:5]
+    #|  let c = v[-3:99]
+    #|  c.length() * 10 + c[0]
+    #|}
+    #|
+    #|fn slice_clamped_view_inverted() -> Int {
+    #|  let v = [1, 2, 3, 4][0:4]
+    #|  let c = v[3:1]
+    #|  c.length() * 10 + c.start_offset()
+    #|}
+    #|
+    #|fn slice_clamped_view_nested() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:4]
+    #|  let w = v[1:99][0:2]
+    #|  w[0] * 10 + w[1] + w.length()
+    #|}
+    #|
+    #|fn slice_clamped_view_to_end() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:5]
+    #|  let c = v[2:]
+    #|  c.length() * 10 + c[0]
+    #|}
+    #|
+    #|fn slice_clamped_view_from_start() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:5]
+    #|  let c = v[:2]
+    #|  c.length() * 10 + c[1]
+    #|}
+    #|
+    #|fn slice_clamped_mut_view_overrange() -> Int {
+    #|  let mut xs = [1, 2, 3, 4, 5]
+    #|  let mut v = xs.mut_view(start=1, end=5)
+    #|  let c = v[-3:99]
+    #|  c.length() * 10 + c[0]
+    #|}
+    #|
+    #|fn slice_clamped_mut_view_inverted() -> Int {
+    #|  let mut xs = [1, 2, 3, 4]
+    #|  let mut v = xs.mut_view(start=1, end=4)
+    #|  let c = v[2:1]
+    #|  c.length() * 10 + c.start_offset()
+    #|}
+    #|
+    #|fn slice_clamped_mut_view_readable() -> Int {
+    #|  let mut xs = [10, 20, 30, 40]
+    #|  let mut v = xs.mut_view(start=1)
+    #|  let c = v[1:3]
+    #|  c[0] * 100 + c[1]
+    #|}
+    #|
+    #|fn slice_clamped_mut_view_defaults() -> Int {
+    #|  let mut xs = [1, 2, 3]
+    #|  let mut v = xs.mut_view()
+    #|  let c = v[:]
+    #|  c.length() * 10 + c[0]
+    #|}
+    #|
     #|fn array_get_view_middle() -> Int {
     #|  match [10, 20, 30, 40].get_view(start=1, end=3) {
     #|    Some(sv) => sv[0] * 10 + sv[1]

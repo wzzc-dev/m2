@@ -8625,15 +8625,19 @@ fn check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
+      // Core `_[_:_]` alias of `clamped_view`: `MutArrayView` is
+      // also a valid receiver (its result is still a read-only
+      // `ArrayView[T]`, clamped against the current window).
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
         ResFixedArray(elem) => elem
         ResArrayView(elem) => elem
+        ResMutArrayView(elem) => elem
         ResNever =>
           raise FrontendError("array view target: expression never returns")
         other =>
           raise FrontendError(
-            "array view target: expected an Array, FixedArray or ArrayView type, found \{res_name(other)}",
+            "array view target: expected an Array, FixedArray, ArrayView or MutArrayView type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {

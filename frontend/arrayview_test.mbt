@@ -95,17 +95,19 @@ test "array view over a reference array increfs elements on read" {
 }
 
 ///|
-test "array view bounds are checked at creation" {
-  // `0 <= start <= end <= length` is enforced by an `mb_abort`
-  // trap block in the generated code.
+test "array view slice clamps bounds instead of trapping" {
+  // `xs[start:end]` is core's `_[_:_]` alias of `clamped_view`:
+  // both bounds clamp into [0, length] and `hi = max(hi, lo)`,
+  // so there is no `mb_abort` trap block in the generated code.
   let source =
-    #|fn view_trap() -> Int {
+    #|fn view_clamp() -> Int {
     #|  [1, 2, 3][1:2].length()
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "view_trap")
-  assert_has(ir, "call void @mb_abort()")
-  assert_has(ir, "view_ok")
+  assert_has(ir, "view_clamp")
+  assert_has(ir, "slice_clamped_lo")
+  assert_has(ir, "slice_clamped_hi")
+  assert_not_has(ir, "call void @mb_abort()")
 }
 
 ///|
@@ -121,7 +123,7 @@ test "array view rejects writes, mutation and iteration" {
     "for x in ... over an ArrayView or MutArrayView is not supported in the subset",
   )
   expect_failure(
-    "fn f(xs : Int) -> Int { xs[0:1].length() }", "array view target: expected an Array, FixedArray or ArrayView type",
+    "fn f(xs : Int) -> Int { xs[0:1].length() }", "array view target: expected an Array, FixedArray, ArrayView or MutArrayView type",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs[true:1].length() }", "operand of 'array view start': expected Int, found Bool",

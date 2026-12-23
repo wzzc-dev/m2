@@ -11815,15 +11815,22 @@ fn Lowerer::lower_array_contains(
 }
 
 ///|
-/// Lower `xs[start:end]` (a read-only `ArrayView[T]`): validate the
-/// range like core's `exact_view` (`0 <= start <= end <= length`,
-/// trap via `mb_abort` otherwise), then allocate a headed
-/// `struct { ptr buf, i32 start, i32 length }` object that incref's
-/// the backing array. Deriving from another view rebases `buf` onto
-/// the original array and adds the offsets. `start` defaults to 0,
-/// `end` to the target's length. The target's fresh owned reference
-/// is consumed: for an `Array` it is transferred to the view (no
-/// extra incref); for a view it is dropped after reading the fields.
+/// Lower `xs[start:end]` (a read-only `ArrayView[T]`): core's
+/// `_[_:_]` alias of `clamped_view` — `start` and `end` are each
+/// clamped into `[0, length]`, then `hi = max(hi, lo)` so an
+/// inverted range yields an empty view at `lo`; never traps.
+/// `start` defaults to 0, `end` to the target's length. The sub-view
+/// is built with the shared `construct_view` helper, reusing the
+/// same branch+PHI `clamp_to_range` clamping as
+/// `lower_array_clamped_view` / `lower_clamped_view`. For an
+/// `Array`/`FixedArray` target the fresh owned reference transfers
+/// into the view (no extra incref); for a view target (`ArrayView`
+/// or `MutArrayView`) `buf` is rebased onto the original backing
+/// array (`base_start + lo`), incref'd, and the source view is
+/// dropped via `drop_value`, which dispatches to
+/// `mb_drop_array_view` / `mb_drop_mut_array_view` by `target.ty`.
+/// Distinct from `lower_view`'s trap-checked skeleton used by
+/// `exact_view` / `mut_view` — those keep their trap semantics.
 fn Lowerer::lower_array_view(
   self : Lowerer,
   target : TypedExpr,
@@ -11833,7 +11840,87 @@ fn Lowerer::lower_array_view(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
-  self.lower_view(target, start_opt, end_opt, "ArrayView", env, mut_env, loops)
+  let is_source_view = match target.ty {
+    ResArrayView(_) | ResMutArrayView(_) => true
+    _ => false
+  }
+  let target_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "view target",
+  )
+  let length_value = match target.ty {
+    ResArrayView(_) | ResMutArrayView(_) =>
+      self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target_ptr, 2, self.i32_ty),
+      )
+    _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(target_ptr))
+  }
+  let start_value = match start_opt {
+    Some(start_expr) =>
+      self.lower_as_value(start_expr, env, mut_env, loops, "view start")
+    None => (self.ctx.getConstInt32(0) : &@IR.Value)
+  }
+  let end_value = match end_opt {
+    Some(end_expr) =>
+      self.lower_as_value(end_expr, env, mut_env, loops, "view end")
+    None => length_value
+  }
+  let lo = self.clamp_to_range(start_value, length_value, "slice_clamped_lo")
+  let hi_raw = self.clamp_to_range(end_value, length_value, "slice_clamped_hi")
+  // hi = max(hi, lo): inverted ranges collapse to an empty view at lo.
+  let func = self.builder.getInsertFunction()
+  let hi_bb = self.add_block(func, "slice_clamped_hi_ok")
+  let lo_bb = self.add_block(func, "slice_clamped_hi_empty")
+  let merge_bb = self.add_block(func, "slice_clamped_hi_merge")
+  let hi_ok = self.builder.createICmpSGT(hi_raw, lo)
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(hi_ok, hi_bb, lo_bb)
+  }
+  self.builder.setInsertPoint(hi_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(lo_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let hi = self.builder.createPHI(
+    self.i32_ty,
+    name=self.fresh_name("slice_clamped_hi"),
+  )
+  let _ = hi.addIncoming(hi_raw, hi_bb)
+  let _ = hi.addIncoming(lo, lo_bb)
+  let view_length = self.builder.createSub(hi, lo)
+  if is_source_view {
+    // Rebase onto the original backing array: read `buf`/`start`
+    // from the source view, then release the source view (which
+    // drops its own `buf` reference). The new view incref's `buf`.
+    let buf = self.builder.createLoad(
+      self.ptr_ty,
+      self.view_field_ptr(target_ptr, 0, self.ptr_ty),
+    )
+    let base_start = self.builder.createLoad(
+      self.i32_ty,
+      self.view_field_ptr(target_ptr, 1, self.i32_ty),
+    )
+    let view_ptr = self.construct_view(
+      "ArrayView",
+      buf,
+      self.builder.createAdd(base_start, lo),
+      view_length,
+    )
+    // `buf` is an `Array[T]` payload pointer: take a fresh owned
+    // reference for the new view (the source view's reference is
+    // released by the drop below).
+    let _ = self.builder.createCall(self.runtime_func("mb_incref"), [buf])
+    self.drop_value(target.ty, target_ptr)
+    Some(view_ptr)
+  } else {
+    // Transfer the target's fresh owned reference into the view.
+    Some(self.construct_view("ArrayView", target_ptr, lo, view_length))
+  }
 }
 
 ///|
