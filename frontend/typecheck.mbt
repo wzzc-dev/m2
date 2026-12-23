@@ -163,6 +163,21 @@ priv enum TeKind {
   TEParseUInt64(TypedExpr)
   /// `parse_double(s)` — String -> Double.
   TEParseDouble(TypedExpr)
+  /// `getenv(key)` — core `env::get_env_var`: String -> `Option[String]`.
+  TEGetenv(TypedExpr)
+  /// `setenv(key, value)` — core `env::set_env_var`: Unit.
+  TESetenv(TypedExpr, TypedExpr)
+  /// `unsetenv(key)` — core `env::unset_env_var`: Unit.
+  TEUnsetenv(TypedExpr)
+  /// `read_file(path)` — synchronous subset of core `fs` (see
+  /// `object-model-design.md` 2.7): String -> String raise.
+  TEFileRead(TypedExpr)
+  /// `write_file(path, data)` — synchronous subset of core `fs`:
+  /// String x Bytes -> Unit raise.
+  TEFileWrite(TypedExpr, TypedExpr)
+  /// `file_exists(path)` — core `fs::exists` semantics (NotFound ->
+  /// `false`): String -> Bool.
+  TEFileExists(TypedExpr)
   /// `xs.get(i)` — `Option[T]` (`Some(elem)` / `None`).
   TEGet(TypedExpr, TypedExpr)
   /// `xs.set(i, v)` — `let mut` array or `MutArrayView` receiver;
@@ -2947,6 +2962,18 @@ fn collect_break_types(
     TEParseUInt(target_expr) => sub(target_expr)
     TEParseUInt64(target_expr) => sub(target_expr)
     TEParseDouble(target_expr) => sub(target_expr)
+    TEGetenv(target_expr) => sub(target_expr)
+    TESetenv(key_expr, value_expr) => {
+      sub(key_expr)
+      sub(value_expr)
+    }
+    TEUnsetenv(target_expr) => sub(target_expr)
+    TEFileRead(target_expr) => sub(target_expr)
+    TEFileWrite(path_expr, data_expr) => {
+      sub(path_expr)
+      sub(data_expr)
+    }
+    TEFileExists(target_expr) => sub(target_expr)
     TEGet(target_expr, index) => {
       sub(target_expr)
       sub(index)
@@ -3654,6 +3681,16 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SParseUInt(target_expr) => expr_contains_break_to(target_expr, target)
     SParseUInt64(target_expr) => expr_contains_break_to(target_expr, target)
     SParseDouble(target_expr) => expr_contains_break_to(target_expr, target)
+    SGetenv(target_expr) => expr_contains_break_to(target_expr, target)
+    SSetenv(key_expr, value_expr) =>
+      expr_contains_break_to(key_expr, target) ||
+      expr_contains_break_to(value_expr, target)
+    SUnsetenv(target_expr) => expr_contains_break_to(target_expr, target)
+    SFileRead(target_expr) => expr_contains_break_to(target_expr, target)
+    SFileWrite(path_expr, data_expr) =>
+      expr_contains_break_to(path_expr, target) ||
+      expr_contains_break_to(data_expr, target)
+    SFileExists(target_expr) => expr_contains_break_to(target_expr, target)
     SGet(target_expr, index) =>
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(index, target)
@@ -7477,6 +7514,120 @@ fn check_expr_mut_try(
           )
       }
     }
+    SGetenv(target) => {
+      let typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match typed.ty {
+        ResString => {
+          let instance_name = instance_key("Option", [res_to_ty(ResString)])
+          ensure_instance("Option", false, [res_to_ty(ResString)], ctx)
+          mk(TEGetenv(typed), ResEnum(instance_name))
+        }
+        _ =>
+          raise FrontendError(
+            "'getenv' expects a String argument in the subset, found \{res_name(typed.ty)}",
+          )
+      }
+    }
+    SSetenv(key, value) => {
+      let key_typed = check_expr_mut_try(
+        key, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let value_typed = check_expr_mut_try(
+        value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match key_typed.ty {
+        ResString =>
+          match value_typed.ty {
+            ResString => mk(TESetenv(key_typed, value_typed), ResUnit)
+            _ =>
+              raise FrontendError(
+                "'setenv' expects String arguments in the subset, found \{res_name(key_typed.ty)} and \{res_name(value_typed.ty)}",
+              )
+          }
+        _ =>
+          raise FrontendError(
+            "'setenv' expects String arguments in the subset, found \{res_name(key_typed.ty)} and \{res_name(value_typed.ty)}",
+          )
+      }
+    }
+    SUnsetenv(target) => {
+      let typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match typed.ty {
+        ResString => mk(TEUnsetenv(typed), ResUnit)
+        _ =>
+          raise FrontendError(
+            "'unsetenv' expects a String argument in the subset, found \{res_name(typed.ty)}",
+          )
+      }
+    }
+    SFileRead(target) => {
+      let typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      if !in_try {
+        raise FrontendError(
+          "'read_file' can fail with 'Failure'; call it inside a 'try' block or a function declared with 'raise' in the subset",
+        )
+      }
+      match typed.ty {
+        ResString => mk(TEFileRead(typed), ResString)
+        _ =>
+          raise FrontendError(
+            "'read_file' expects a String argument in the subset, found \{res_name(typed.ty)}",
+          )
+      }
+    }
+    SFileWrite(path, data) => {
+      let path_typed = check_expr_mut_try(
+        path, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let data_typed = check_expr_mut_try(
+        data, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      if !in_try {
+        raise FrontendError(
+          "'write_file' can fail with 'Failure'; call it inside a 'try' block or a function declared with 'raise' in the subset",
+        )
+      }
+      match path_typed.ty {
+        ResString =>
+          match data_typed.ty {
+            ResBytes => mk(TEFileWrite(path_typed, data_typed), ResUnit)
+            _ =>
+              raise FrontendError(
+                "'write_file' expects a String path and Bytes data in the subset, found \{res_name(path_typed.ty)} and \{res_name(data_typed.ty)}",
+              )
+          }
+        _ =>
+          raise FrontendError(
+            "'write_file' expects a String path and Bytes data in the subset, found \{res_name(path_typed.ty)} and \{res_name(data_typed.ty)}",
+          )
+      }
+    }
+    SFileExists(target) => {
+      let typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match typed.ty {
+        ResString => mk(TEFileExists(typed), ResBool)
+        _ =>
+          raise FrontendError(
+            "'file_exists' expects a String argument in the subset, found \{res_name(typed.ty)}",
+          )
+      }
+    }
     SGet(target, index) => {
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -10654,6 +10805,18 @@ fn collect_free_vars(
     SParseUInt(target) => collect_free_vars(target, bound, out)
     SParseUInt64(target) => collect_free_vars(target, bound, out)
     SParseDouble(target) => collect_free_vars(target, bound, out)
+    SGetenv(target) => collect_free_vars(target, bound, out)
+    SSetenv(key, value) => {
+      collect_free_vars(key, bound, out)
+      collect_free_vars(value, bound, out)
+    }
+    SUnsetenv(target) => collect_free_vars(target, bound, out)
+    SFileRead(target) => collect_free_vars(target, bound, out)
+    SFileWrite(path, data) => {
+      collect_free_vars(path, bound, out)
+      collect_free_vars(data, bound, out)
+    }
+    SFileExists(target) => collect_free_vars(target, bound, out)
     SGet(target, index) => {
       collect_free_vars(target, bound, out)
       collect_free_vars(index, bound, out)
@@ -12483,6 +12646,18 @@ fn collect_name_refs(
     SParseUInt(target) => collect_name_refs(target, bound, out)
     SParseUInt64(target) => collect_name_refs(target, bound, out)
     SParseDouble(target) => collect_name_refs(target, bound, out)
+    SGetenv(target) => collect_name_refs(target, bound, out)
+    SSetenv(key, value) => {
+      collect_name_refs(key, bound, out)
+      collect_name_refs(value, bound, out)
+    }
+    SUnsetenv(target) => collect_name_refs(target, bound, out)
+    SFileRead(target) => collect_name_refs(target, bound, out)
+    SFileWrite(path, data) => {
+      collect_name_refs(path, bound, out)
+      collect_name_refs(data, bound, out)
+    }
+    SFileExists(target) => collect_name_refs(target, bound, out)
     SBreak(value_opt, _) =>
       match value_opt {
         Some(value) => collect_name_refs(value, bound, out)
@@ -13533,6 +13708,21 @@ fn rewrite_reexport_refs(
       SParseUInt64(rewrite_reexport_refs(target, bound, table))
     SParseDouble(target) =>
       SParseDouble(rewrite_reexport_refs(target, bound, table))
+    SGetenv(target) => SGetenv(rewrite_reexport_refs(target, bound, table))
+    SSetenv(key, value) =>
+      SSetenv(
+        rewrite_reexport_refs(key, bound, table),
+        rewrite_reexport_refs(value, bound, table),
+      )
+    SUnsetenv(target) => SUnsetenv(rewrite_reexport_refs(target, bound, table))
+    SFileRead(target) => SFileRead(rewrite_reexport_refs(target, bound, table))
+    SFileWrite(path, data) =>
+      SFileWrite(
+        rewrite_reexport_refs(path, bound, table),
+        rewrite_reexport_refs(data, bound, table),
+      )
+    SFileExists(target) =>
+      SFileExists(rewrite_reexport_refs(target, bound, table))
     SStringSplit(target, sep) =>
       SStringSplit(
         rewrite_reexport_refs(target, bound, table),
@@ -14087,6 +14277,18 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       TEParseUInt(target) => walk(target)
       TEParseUInt64(target) => walk(target)
       TEParseDouble(target) => walk(target)
+      TEGetenv(target) => walk(target)
+      TESetenv(key, value) => {
+        walk(key)
+        walk(value)
+      }
+      TEUnsetenv(target) => walk(target)
+      TEFileRead(target) => walk(target)
+      TEFileWrite(path, data) => {
+        walk(path)
+        walk(data)
+      }
+      TEFileExists(target) => walk(target)
       TEGet(target, index) => {
         walk(target)
         walk(index)
@@ -15192,6 +15394,18 @@ fn collect_container_types(
         TEParseUInt(target) => walk(target)
         TEParseUInt64(target) => walk(target)
         TEParseDouble(target) => walk(target)
+        TEGetenv(target) => walk(target)
+        TESetenv(key, value) => {
+          walk(key)
+          walk(value)
+        }
+        TEUnsetenv(target) => walk(target)
+        TEFileRead(target) => walk(target)
+        TEFileWrite(path, data) => {
+          walk(path)
+          walk(data)
+        }
+        TEFileExists(target) => walk(target)
         TEGet(target, index) => {
           walk(target)
           walk(index)
@@ -15813,6 +16027,18 @@ fn collect_tuple_types(
         TEParseUInt(target) => walk(target)
         TEParseUInt64(target) => walk(target)
         TEParseDouble(target) => walk(target)
+        TEGetenv(target) => walk(target)
+        TESetenv(key, value) => {
+          walk(key)
+          walk(value)
+        }
+        TEUnsetenv(target) => walk(target)
+        TEFileRead(target) => walk(target)
+        TEFileWrite(path, data) => {
+          walk(path)
+          walk(data)
+        }
+        TEFileExists(target) => walk(target)
         TEGet(target, index) => {
           walk(target)
           walk(index)

@@ -623,6 +623,16 @@ extern int imported_box_make(int) __asm__("_imported_box_make");
 extern int imported_const_sum(int) __asm__("_imported_const_sum");
 extern int top_const_sum(int) __asm__("_top_const_sum");
 extern int top_let_sum(int) __asm__("_top_let_sum");
+extern int getenv_hit_len(void) __asm__("_getenv_hit_len");
+extern int getenv_miss_len(void) __asm__("_getenv_miss_len");
+extern int getenv_set_roundtrip(void) __asm__("_getenv_set_roundtrip");
+extern int getenv_unset_probe(void) __asm__("_getenv_unset_probe");
+extern int file_exists_probe(void) __asm__("_file_exists_probe");
+extern int file_exists_missing_probe(void) __asm__("_file_exists_missing_probe");
+extern int file_read_probe(void) __asm__("_file_read_probe");
+extern int file_read_missing_or(uint16_t *) __asm__("_file_read_missing_or");
+extern int file_write_read_back(void) __asm__("_file_write_read_back");
+extern int file_write_missing_or(void) __asm__("_file_write_missing_or");
 extern void mb_init_top_lets(void) __asm__("_mb_init_top_lets");
 extern int bytes_lit_length(void) __asm__("_bytes_lit_length");
 extern int bytes_lit_index(void) __asm__("_bytes_lit_index");
@@ -738,6 +748,8 @@ extern int tuple_of_tuples(void) __asm__("_tuple_of_tuples");
 extern void mb_register_layouts(void) __asm__("_mb_register_layouts");
 extern void mb_flush_cycles(void) __asm__("_mb_flush_cycles");
 extern int64_t mb_live_count(void) __asm__("_mb_live_count");
+extern uint16_t *mb_string_make_raw(int32_t len)
+    __asm__("_mb_string_make_raw");
 #else
 extern int fib(int);
 extern int classify(int, int);
@@ -1339,6 +1351,16 @@ extern int imported_box_make(int);
 extern int imported_const_sum(int);
 extern int top_const_sum(int);
 extern int top_let_sum(int);
+extern int getenv_hit_len(void);
+extern int getenv_miss_len(void);
+extern int getenv_set_roundtrip(void);
+extern int getenv_unset_probe(void);
+extern int file_exists_probe(void);
+extern int file_exists_missing_probe(void);
+extern int file_read_probe(void);
+extern int file_read_missing_or(uint16_t *);
+extern int file_write_read_back(void);
+extern int file_write_missing_or(void);
 extern void mb_init_top_lets(void);
 extern int bytes_lit_length(void);
 extern int bytes_lit_index(void);
@@ -1454,6 +1476,7 @@ extern int tuple_of_tuples(void);
 extern void mb_register_layouts(void);
 extern void mb_flush_cycles(void);
 extern int64_t mb_live_count(void);
+extern uint16_t *mb_string_make_raw(int32_t len);
 #endif
 
 int main(void) {
@@ -2731,6 +2754,37 @@ int main(void) {
   printf("top_const_sum(1)=%d\n", top_const_sum(1));
   printf("top_let_sum(0)=%d\n", top_let_sum(0));
   printf("top_let_sum(1)=%d\n", top_let_sum(1));
+  // Environment / file-system subset probes: seed the environment
+  // variable and the on-disk file first, then exercise the
+  // frontend's getenv / setenv / unsetenv / file_* builtins.
+  setenv("MB_ACCEPT_KEY", "acceptance-value", 1);
+  {
+    FILE *seed = fopen("/tmp/mb_accept_probe.txt", "wb");
+    if (seed != NULL) {
+      fputs("probe-file-content", seed);
+      fclose(seed);
+    }
+  }
+  printf("getenv_hit_len()=%d\n", getenv_hit_len());
+  printf("getenv_miss_len()=%d\n", getenv_miss_len());
+  printf("getenv_set_roundtrip()=%d\n", getenv_set_roundtrip());
+  printf("getenv_unset_probe()=%d\n", getenv_unset_probe());
+  printf("file_exists_probe()=%d\n", file_exists_probe());
+  printf("file_exists_missing_probe()=%d\n", file_exists_missing_probe());
+  printf("file_read_probe()=%d\n", file_read_probe());
+  {
+    // Build the String argument through the runtime allocator so
+    // its live-object accounting matches the decref performed by
+    // `mb_fs_read_file` inside the probe.
+    static const char missing_path[] = "/tmp/mb_accept_no_such_file.txt";
+    uint16_t *arg = mb_string_make_raw((int32_t)(sizeof(missing_path) - 1));
+    for (size_t i = 0; i + 1 < sizeof(missing_path); i++) {
+      arg[i] = (uint16_t)(unsigned char)missing_path[i];
+    }
+    printf("file_read_missing_or()=%d\n", file_read_missing_or(arg));
+  }
+  printf("file_write_read_back()=%d\n", file_write_read_back());
+  printf("file_write_missing_or()=%d\n", file_write_missing_or());
   // Reclaim any cycle whose last external reference was dropped
   // after the final allocation-triggered collection.
   mb_flush_cycles();

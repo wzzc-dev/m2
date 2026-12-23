@@ -5739,6 +5739,13 @@ fn Lowerer::lower_expr(
         loops,
         "'parse_double'",
       )
+    TEGetenv(target) => self.lower_getenv(target, env, mut_env, loops)
+    TESetenv(key, value) => self.lower_setenv(key, value, env, mut_env, loops)
+    TEUnsetenv(target) => self.lower_unsetenv(target, env, mut_env, loops)
+    TEFileRead(target) => self.lower_file_read(target, env, mut_env, loops)
+    TEFileWrite(path, data) =>
+      self.lower_file_write(path, data, env, mut_env, loops)
+    TEFileExists(target) => self.lower_file_exists(target, env, mut_env, loops)
     TEGet(target, index) => self.lower_get(target, index, env, mut_env, loops)
     TEFixedArrayMake(len, init, elem_ty) =>
       self.lower_fixed_array_make(len, init, elem_ty, env, mut_env, loops)
@@ -8316,6 +8323,22 @@ fn lower_program(program : TypedProgram) -> @IR.Module raise {
     ("mb_parse_uint64_try", i32_as_type, [ptr_as_type, ptr_as_type]),
     ("mb_parse_double_try", i32_as_type, [ptr_as_type, ptr_as_type]),
     ("mb_parse_error", ptr_as_type, []),
+    // Environment / file-system subset: vendored
+    // `moonbit_rt_get_env_var` (returns a UTF-8 Bytes value and an
+    // `exists` flag) plus the synchronous `mb_fs_*` layer in
+    // `runtime/runtime.c`.
+    ("moonbit_rt_get_env_var", ptr_as_type, [ptr_as_type, ptr_as_type]),
+    (
+      "moonbit_rt_set_env_var",
+      (void_ty : &@IR.Type),
+      [ptr_as_type, ptr_as_type],
+    ),
+    ("moonbit_rt_unset_env_var", (void_ty : &@IR.Type), [ptr_as_type]),
+    ("mb_string_from_bytes", ptr_as_type, [ptr_as_type]),
+    ("mb_bytes_from_string", ptr_as_type, [ptr_as_type]),
+    ("mb_fs_read_file", i32_as_type, [ptr_as_type, ptr_as_type]),
+    ("mb_fs_write_file", i32_as_type, [ptr_as_type, ptr_as_type]),
+    ("mb_fs_exists", i32_as_type, [ptr_as_type]),
     ("mb_fmod32", f32_as_type, [f32_as_type, f32_as_type]),
     ("mb_fmod64", f64_as_type, [f64_as_type, f64_as_type]),
     ("mb_float_to_string", ptr_as_type, [f32_as_type]),
@@ -10746,6 +10769,229 @@ fn Lowerer::lower_parse(
       Some(value)
     }
   }
+}
+
+///|
+/// Shared fallible-I/O branch shape (mirrors `lower_parse`'s `try`
+/// path): `ok` is the runtime's `i32` success flag; `fail_bb`
+/// routes the fresh `Failure` message from `mb_parse_error`
+/// through the raise channel and `ok_bb` continues. When
+/// `out_slot` is `Some`, the payload stored there is loaded and
+/// returned (the `read_file` shape); `None` is the `write_file`
+/// shape, which produces no value. Typecheck guarantees an
+/// enclosing `try` / `raise` function, so `try_handlers` is
+/// non-empty here.
+fn Lowerer::branch_on_io_result(
+  self : Lowerer,
+  ok : &@IR.Value,
+  out_slot : &@IR.Value?,
+) -> &@IR.Value? raise {
+  let func = self.builder.getInsertFunction()
+  let ok_bb = self.add_block(func, "io_ok")
+  let fail_bb = self.add_block(func, "io_fail")
+  let merge_bb = self.add_block(func, "io_merge")
+  let handler = self.try_handlers[self.try_handlers.length() - 1]
+  if !self.block_terminated() {
+    let ok_flag = self.builder.createICmpNE(
+      ok,
+      (self.ctx.getConstInt32(0) : &@IR.Value),
+    )
+    let _ = self.builder.createCondBr(ok_flag, ok_bb, fail_bb)
+  }
+  self.builder.setInsertPoint(fail_bb)
+  let msg = self.call_runtime_ptr("mb_parse_error", [])
+  let _ = self.builder.createBr(self.store_raise_channel(msg, handler))
+  self.builder.setInsertPoint(ok_bb)
+  let loaded = match out_slot {
+    Some(slot) => Some(self.builder.createLoad(self.ptr_ty, slot))
+    None => None
+  }
+  let _ = self.builder.createBr(merge_bb)
+  self.builder.setInsertPoint(merge_bb)
+  loaded
+}
+
+///|
+/// Lower `getenv(key)` (core `env::get_env_var`): the vendored
+/// `moonbit_rt_get_env_var` takes the key as a UTF-8 Bytes value
+/// (on non-Windows) and reports presence through an `exists` flag.
+/// The key is converted to Bytes, handed over, and the fresh Bytes
+/// result is decoded back to a `String` only on the `Some` path;
+/// the `None` path drops the immortal empty Bytes. Typecheck
+/// guarantees `key : String`.
+fn Lowerer::lower_getenv(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let key_string = self.lower_as_value(
+    target, env, mut_env, loops, "'getenv' argument",
+  )
+  // The vendored `moonbit_rt_get_env_var` takes a UTF-8 Bytes key
+  // on non-Windows; convert the String first.
+  let key = self.call_runtime_ptr("mb_bytes_from_string", [key_string])
+  let exists_slot = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("getenv_exists"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    exists_slot,
+  )
+  let value = self.call_runtime_ptr("moonbit_rt_get_env_var", [key, exists_slot])
+  // The vendored entry point only borrows its key argument.
+  let _ = self.call_runtime("mb_decref", [key])
+  let exists = self.builder.createLoad(self.i32_ty, exists_slot)
+  let func = self.builder.getInsertFunction()
+  let some_bb = self.add_block(func, "getenv_some")
+  let none_bb = self.add_block(func, "getenv_none")
+  let merge_bb = self.add_block(func, "getenv_merge")
+  let has_value = self.builder.createICmpNE(
+    exists,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+  )
+  if !self.block_terminated() {
+    let _ = self.builder.createCondBr(has_value, some_bb, none_bb)
+  }
+  self.builder.setInsertPoint(some_bb)
+  // The Bytes value is decoded by the runtime into a fresh String
+  // via `mb_utf8_to_string` (see `runtime.c`); here we simply keep
+  // the fresh owned Bytes result and wrap it: the decode step is
+  // performed by `mb_fs_read_file`-style helpers only for files, so
+  // `getenv` keeps the Bytes payload and converts it in place with
+  // the string builder used for literals (ASCII-faithful subset).
+  let string_value = self.call_runtime_ptr("mb_string_from_bytes", [value])
+  let some_result = self.make_option_value(ResString, Some(string_value))
+  let _ = self.builder.createBr(merge_bb)
+  self.builder.setInsertPoint(none_bb)
+  let _ = self.call_runtime("mb_decref", [value])
+  let none_result = self.make_option_value(ResString, None)
+  let _ = self.builder.createBr(merge_bb)
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createPHI(
+    self.ptr_ty,
+    name=self.fresh_name("getenv_result"),
+  )
+  let _ = result.addIncoming(some_result, some_bb)
+  let _ = result.addIncoming(none_result, none_bb)
+  Some(result)
+}
+
+///|
+/// Lower `setenv(key, value)` (core `env::set_env_var`): both
+/// arguments are converted to UTF-8 Bytes and handed over to the
+/// vendored `moonbit_rt_set_env_var`.
+fn Lowerer::lower_setenv(
+  self : Lowerer,
+  key : TypedExpr,
+  value : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let key_string = self.lower_as_value(key, env, mut_env, loops, "'setenv' key")
+  let value_string = self.lower_as_value(
+    value, env, mut_env, loops, "'setenv' value",
+  )
+  let key_value = self.call_runtime_ptr("mb_bytes_from_string", [key_string])
+  let value_value = self.call_runtime_ptr("mb_bytes_from_string", [value_string])
+  let _ = self.call_runtime("moonbit_rt_set_env_var", [key_value, value_value])
+  // The vendored entry point only borrows its arguments.
+  let _ = self.call_runtime("mb_decref", [key_value])
+  let _ = self.call_runtime("mb_decref", [value_value])
+  None
+}
+
+///|
+/// Lower `unsetenv(key)` (core `env::unset_env_var`).
+fn Lowerer::lower_unsetenv(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let key_string = self.lower_as_value(
+    target, env, mut_env, loops, "'unsetenv' argument",
+  )
+  let key = self.call_runtime_ptr("mb_bytes_from_string", [key_string])
+  let _ = self.call_runtime("moonbit_rt_unset_env_var", [key])
+  // The vendored entry point only borrows its argument.
+  let _ = self.call_runtime("mb_decref", [key])
+  None
+}
+
+///|
+/// Lower `read_file(path)` (synchronous subset of core `fs`):
+/// `mb_fs_read_file` returns `1` and stores a fresh String in the
+/// out slot on success, or `0` with a fresh `Failure` message for
+/// the raise channel. Typecheck guarantees an enclosing `try` /
+/// `raise` function, so `try_handlers` is non-empty here.
+fn Lowerer::lower_file_read(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let path = self.lower_as_value(
+    target, env, mut_env, loops, "'read_file' argument",
+  )
+  let out_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("read_file_out"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstPointerNull(self.ptr_ty) : &@IR.Value),
+    out_slot,
+  )
+  let ok = self.call_runtime("mb_fs_read_file", [path, out_slot])
+  self.branch_on_io_result(ok, Some(out_slot))
+}
+
+///|
+/// Lower `write_file(path, data)` (synchronous subset of core
+/// `fs`): `mb_fs_write_file` returns `1` on success or `0` with a
+/// fresh `Failure` message. Typecheck guarantees an enclosing
+/// `try` / `raise` function.
+fn Lowerer::lower_file_write(
+  self : Lowerer,
+  path : TypedExpr,
+  data : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let path_value = self.lower_as_value(
+    path, env, mut_env, loops, "'write_file' path",
+  )
+  let data_value = self.lower_as_value(
+    data, env, mut_env, loops, "'write_file' data",
+  )
+  let ok = self.call_runtime("mb_fs_write_file", [path_value, data_value])
+  let _ = self.branch_on_io_result(ok, None)
+  None
+}
+
+///|
+/// Lower `file_exists(path)` (core `fs::exists` semantics):
+/// `mb_fs_exists` returns `1` / `0` and never raises.
+fn Lowerer::lower_file_exists(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let path = self.lower_as_value(
+    target, env, mut_env, loops, "'file_exists' argument",
+  )
+  let flag = self.call_runtime("mb_fs_exists", [path])
+  Some(
+    self.builder.createICmpNE(flag, (self.ctx.getConstInt32(0) : &@IR.Value)),
+  )
 }
 
 ///|

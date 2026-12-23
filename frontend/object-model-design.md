@@ -148,7 +148,11 @@
   把 cycle-capable 对象（`REF_ARRAY`、kind-3 闭包环境，或
   `meta != 0` 的 REGULAR struct/enum）的计数减到仍 > 0 时登记为
   possible root（rc bit 4 in-root 标志 + 缓冲列表）；`mb_incref`
-  清除 in-root 标志。
+  清除 in-root 标志。登记后仍可归零释放的对象在释放前经
+  `mb_unlink_root` 摘除缓冲条目——否则回收时读已释放块（已被
+  `malloc` 复用为无关对象），把新对象的首字误当头；该缺陷由
+  vendored env/fs 子集的分配搅动首次暴露，修复后 895 行双架构
+  验收全绿。
   `mb_collect_cycles()` 在分配安全点（缓冲超过 64 个 chunk 时由
   `mb_alloc_with_kind` 轮询）与 `mb_flush_cycles()`（驱动在
   live-count 检查前调用）时运行：候选集 = 仍带 in-root 的
@@ -380,6 +384,59 @@
   能是单参 `(T) -> U` / `(T) -> Bool`，且回调内不可用 `break`/
   `continue` 跳出外层循环（循环是 lowering 生成的，不在 typecheck
   的 `LoopCtx` 栈上）。
+
+### 2.8 vendored runtime 子集：env / dir / utf + 同步 fs 层
+
+- **vendored 文件**（`gh api` tarball 只读拉取，版权头保留）：
+  `runtime/upstream/{env.c,dir.c,utf.c}`（Apache-2.0，`LICENSE.upstream`
+  随附）与 `runtime/include/{moonbit.h,moonbit-fundamental.h,
+  moonbit_runtime.h,moonbit_simd.h}`。头布局与自研 `runtime.c`
+  兼容（8 字节头 `rc`/`meta`、kind 低 2 位、`meta` 为数组长度；
+  上游 kind 3 `REF_VALTYPE_ARRAY` 本子集未用，kind 3 仍为闭包环境）。
+  `runtime/upstream_shim.c` 桥接上游符号到 `mb_*`：`moonbit_make_string_raw`/
+  `moonbit_make_bytes_raw`/`moonbit_make_ref_array_raw` 转发到同名
+  `mb_*` 分配器（vendored 对象即普通 RC 堆对象）；`moonbit_empty_int8_array`/
+  `moonbit_empty_ref_array` 为静态 immortal 空数组（count 位全 1，
+  `mb_decref` 提前返回）；`moonbit_allocator_init` 空操作；
+  `moonbit_make_external_object` 用单块 `malloc` 手写头（count 1、
+  kind 0、meta 0，不计入 `mb_live_objects`——仅 env.c 的单调时钟
+  辅助使用）；`moonbit_panic` 打印 `PanicError` 后 `abort()`。
+  aarch64 上 MoonMIR 给全部符号加 `_` 前缀，shim 以
+  `__asm__("_moonbit_rt_*")` 转发包装对齐（`alias`/`.set` 均无法
+  引用定义在 env.c 的符号）。
+- **符号面盘点**（`nm -u` 实测）：env.c 仅依赖上述 shim 符号；
+  dir.c 无上游符号依赖（仅隐式 `moonbit_panic` 声明问题）；
+  utf.c 自包含；`fs.c` 依赖 `thread_pool.c` 的 `moonbit_rt_make_job`、
+  `moonbit_rt_get_current_worker`、cancellable-region 助手与
+  epoll/event-bus 全套，**未 vendored**——其导出入口是异步 job，
+  本前端单线程无 worker 基础设施。
+- **暴露的内置子集**（前端内置名，非 core `import`；core `env`
+  同步、`async/fs` 全异步、无同步 `read_file`/`write_file`，故语义
+  对齐 core 的同步部分并以同步形式降级）：`getenv(key) -> String?`
+  （`moonbit_rt_get_env_var` 的 `exists` 标志 → `Option[String]`；
+  键/值经 `mb_bytes_from_string`/`mb_string_from_bytes` 做 UTF-16↔UTF-8
+  转换，缺失返回 `None`）；`setenv(key, value) -> Unit` /
+  `unsetenv(key) -> Unit`（vendored 入口借用参数，lowering 调用后
+  decref 转换出的 Bytes）；`read_file(path) -> String`（`mb_fs_read_file`，
+  同步 `*_sync` 语义的 libc 直实现：`fopen`/`fread` 整文件读后
+  UTF-8 解码）；`write_file(path, data) -> Unit`（`mb_fs_write_file`，
+  `fopen("wb")` + `fwrite`）；`exists(path) -> Bool`（`mb_fs_exists`，
+  `access(F_OK)`，`NotFound` → `false`，永不 raise）。可失败的
+  `read_file`/`write_file` 要求 `try` 或 `raise` 声明函数（与
+  `parse_int` 等同一 `in_try` 门控）：失败时运行时把 `Failure`
+  消息留在 `mb_parse_error_msg`，lowering 经 `branch_on_io_result`
+  走 `store_raise_channel`（`mb_parse_error` 通道），与
+  `lower_parse` 结构一致；`mb_fs_*` 接管并 decref 路径/数据实参。
+  UTF-8 非法序列时 `read_file` 亦 raise；`mb_bytes_make_raw` 保留
+  一个尾随 NUL 字节供 vendored C 入口按字符串读取。
+- **验收**：`examples.mbt` 新增 10 个探测函数，`c/main.c` 先
+  `setenv` + 落盘种子文件再调用；`verify_cross.sh` 双架构实跑
+  895 行与手算一致（原 885 行不回退），末尾 `mb_live_count()=0`。
+- **限制**：单线程维持现状；`getenv`/`setenv`/`unsetenv` 仅
+  ASCII-faithful 子集（UTF-8 非法值 `getenv` 返回空 `String`）；
+  fs 层无目录遍历/元数据/异步（`dir.c` 已 vendored 但暂无内置
+  暴露）；`mb_fs_*` 的错误消息走单线程全局 `mb_parse_error_msg`，
+  与 parse 失败共用。
 
 ## 3. 验收
 

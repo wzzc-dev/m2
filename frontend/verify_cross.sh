@@ -26,13 +26,27 @@ riscv64-linux-gnu-gcc -c "$asm_dir/acceptance_riscv64.s" \
 aarch64-linux-gnu-gcc -c "$asm_dir/acceptance_aarch64.s" \
   -o "$out_dir/acceptance_aarch64.o"
 
-# Link with the C main and the heap-object runtime statically
+# Link with the C main, the heap-object runtime, and the vendored
+# moonbit-native-runtime subset (env.c / dir.c / utf.c + shim;
+# upstream fs.c is not vendored — its entry points need the
+# thread_pool job infrastructure, see runtime/upstream/README note
+# in object-model-design.md 2.7) statically
 # (qemu-user-static has no dynamic library setup).
-riscv64-linux-gnu-gcc -static "$frontend_dir/c/main.c" \
+riscv64-linux-gnu-gcc -static -I "$frontend_dir/runtime/include" \
+  "$frontend_dir/c/main.c" \
   "$frontend_dir/runtime/runtime.c" \
+  "$frontend_dir/runtime/upstream_shim.c" \
+  "$frontend_dir/runtime/upstream/env.c" \
+  "$frontend_dir/runtime/upstream/dir.c" \
+  "$frontend_dir/runtime/upstream/utf.c" \
   "$out_dir/acceptance_riscv64.o" -lm -o "$out_dir/acceptance_riscv64"
-aarch64-linux-gnu-gcc -static "$frontend_dir/c/main.c" \
+aarch64-linux-gnu-gcc -static -I "$frontend_dir/runtime/include" \
+  "$frontend_dir/c/main.c" \
   "$frontend_dir/runtime/runtime.c" \
+  "$frontend_dir/runtime/upstream_shim.c" \
+  "$frontend_dir/runtime/upstream/env.c" \
+  "$frontend_dir/runtime/upstream/dir.c" \
+  "$frontend_dir/runtime/upstream/utf.c" \
   "$out_dir/acceptance_aarch64.o" -lm -o "$out_dir/acceptance_aarch64"
 
 rv_output="$(qemu-riscv64-static "$out_dir/acceptance_riscv64")"

@@ -425,6 +425,22 @@ priv enum SubExpr {
   SParseUInt64(SubExpr)
   /// `parse_double(s)` (core `String::parse_double`)
   SParseDouble(SubExpr)
+  /// `getenv(key)` — core `env::get_env_var` (vendored runtime
+  /// `moonbit_rt_get_env_var`); `Some(value)` / `None`.
+  SGetenv(SubExpr)
+  /// `setenv(key, value)` — core `env::set_env_var`.
+  SSetenv(SubExpr, SubExpr)
+  /// `unsetenv(key)` — core `env::unset_env_var`.
+  SUnsetenv(SubExpr)
+  /// `read_file(path)` — synchronous subset of core `fs`
+  /// (`mb_fs_read_file`); raises `Failure` on I/O error.
+  SFileRead(SubExpr)
+  /// `write_file(path, data)` — synchronous subset of core `fs`
+  /// (`mb_fs_write_file`); raises `Failure` on I/O error.
+  SFileWrite(SubExpr, SubExpr)
+  /// `file_exists(path)` — core `fs::exists` semantics
+  /// (`mb_fs_exists`); `NotFound` maps to `false`.
+  SFileExists(SubExpr)
   /// `raise <expr>` — a user-level error raise. The value must be a
   /// `Failure` (a `String` payload, core `exception Failure`).
   /// Degraded to a jump to the innermost enclosing `STry` handler
@@ -2873,6 +2889,48 @@ fn extract_expr(
               )
             }
             SParseDouble(arguments[0])
+          } else if name == "getenv" {
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'getenv' takes exactly one argument in the subset",
+              )
+            }
+            SGetenv(arguments[0])
+          } else if name == "setenv" {
+            if arguments.length() != 2 {
+              raise error_at(
+                loc, "'setenv' takes exactly two arguments in the subset",
+              )
+            }
+            SSetenv(arguments[0], arguments[1])
+          } else if name == "unsetenv" {
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'unsetenv' takes exactly one argument in the subset",
+              )
+            }
+            SUnsetenv(arguments[0])
+          } else if name == "read_file" {
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'read_file' takes exactly one argument in the subset",
+              )
+            }
+            SFileRead(arguments[0])
+          } else if name == "write_file" {
+            if arguments.length() != 2 {
+              raise error_at(
+                loc, "'write_file' takes exactly two arguments in the subset",
+              )
+            }
+            SFileWrite(arguments[0], arguments[1])
+          } else if name == "file_exists" {
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'file_exists' takes exactly one argument in the subset",
+              )
+            }
+            SFileExists(arguments[0])
           } else if name == "Byte" {
             if arguments.length() != 1 {
               raise error_at(

@@ -4708,6 +4708,75 @@ pub fn acceptance_source_with_imports() -> String {
     #|  assert_eq(top_let_sum(1), 154)
     #|}
     #|
+    #|// Environment / file-system subset (vendored
+    #|// `moonbit-native-runtime` env.c via `runtime/upstream_shim.c`,
+    #|// synchronous `mb_fs_*` layer in `runtime/runtime.c`; see
+    #|// `object-model-design.md` 2.7). The C driver seeds
+    #|// `MB_ACCEPT_KEY=acceptance-value` and writes
+    #|// `/tmp/mb_accept_probe.txt` before calling these; each probe
+    #|// returns an Int encoding the hand-computed expectation.
+    #|fn getenv_hit_len() -> Int {
+    #|  match getenv("MB_ACCEPT_KEY") {
+    #|    Some(v) => v.length()
+    #|    None => -1
+    #|  }
+    #|}
+    #|fn getenv_miss_len() -> Int {
+    #|  match getenv("MB_ACCEPT_MISSING_KEY") {
+    #|    Some(_) => -1
+    #|    None => 0
+    #|  }
+    #|}
+    #|fn getenv_set_roundtrip() -> Int {
+    #|  setenv("MB_ACCEPT_ROUNDTRIP", "rt-value")
+    #|  match getenv("MB_ACCEPT_ROUNDTRIP") {
+    #|    Some(v) => v.length()
+    #|    None => -1
+    #|  }
+    #|}
+    #|fn getenv_unset_probe() -> Int {
+    #|  setenv("MB_ACCEPT_TEMP", "x")
+    #|  unsetenv("MB_ACCEPT_TEMP")
+    #|  match getenv("MB_ACCEPT_TEMP") {
+    #|    Some(_) => -1
+    #|    None => 0
+    #|  }
+    #|}
+    #|fn file_exists_probe() -> Int {
+    #|  if file_exists("/tmp/mb_accept_probe.txt") {
+    #|    1
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|fn file_exists_missing_probe() -> Int {
+    #|  if file_exists("/tmp/mb_accept_no_such_file.txt") {
+    #|    1
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|fn file_read_probe() -> Int raise {
+    #|  read_file("/tmp/mb_accept_probe.txt").length()
+    #|}
+    #|fn file_read_missing_or(s : String) -> Int {
+    #|  try read_file(s).length() catch {
+    #|    _ => -1
+    #|  }
+    #|}
+    #|fn file_write_read_back() -> Int raise {
+    #|  write_file("/tmp/mb_accept_written.txt", b"written-by-frontend")
+    #|  read_file("/tmp/mb_accept_written.txt").length()
+    #|}
+    #|fn file_write_missing_or() -> Int {
+    #|  try {
+    #|    write_file("/no/such/dir/mb_accept.txt", b"x")
+    #|    1
+    #|  } catch {
+    #|    _ => -1
+    #|  }
+    #|}
+    #|
   prefix + acceptance_source()
 }
 

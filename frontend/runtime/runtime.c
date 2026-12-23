@@ -53,6 +53,8 @@
 #include <string.h>
 #include <limits.h>
 #include <math.h>
+#include <errno.h>
+#include <unistd.h>
 
 struct moonbit_object {
   int32_t rc;
@@ -90,6 +92,7 @@ int64_t mb_live_count(void) {
  * (allocation entry and `mb_flush_cycles`). Declared here so the
  * allocation helpers below can poll the threshold. */
 static void mb_possible_root(void *payload);
+static void mb_unlink_root(void *payload);
 static void mb_collect_cycles(void);
 static int mb_cycle_collection_threshold(void);
 static int mb_collecting = 0;
@@ -209,6 +212,9 @@ void mb_decref_shell(void *payload) {
   }
   header->rc -= 1 << MB_RC_COUNT_SHIFT;
   if ((header->rc >> MB_RC_COUNT_SHIFT) == 0) {
+    if (header->rc & (1 << 4)) {
+      mb_unlink_root(payload);
+    }
     mb_live_objects--;
     free(header);
   } else if (mb_is_cycle_capable(header)) {
@@ -227,6 +233,9 @@ static void mb_drop_object(struct moonbit_object *header) {
     for (uint32_t i = 0; i < header->meta; i++) {
       mb_decref(elements[i]);
     }
+  }
+  if (header->rc & (1 << 4)) {
+    mb_unlink_root((void *)(header + 1));
   }
   mb_live_objects--;
   free(header);
@@ -522,8 +531,12 @@ uint8_t *mb_bytes_make_raw(int32_t len) {
   if (len < 0) {
     abort();
   }
-  uint8_t *payload = (uint8_t *)(mb_alloc((size_t)len, len) + 1);
-  memset(payload, 0, (size_t)len);
+  /* One spare zero byte past the payload: C entry points that read
+   * a Bytes as a NUL-terminated string (`getenv` / `setenv` /
+   * `unsetenv` in the vendored env.c) rely on it, matching the
+   * upstream `moonbit_make_bytes_raw` contract. */
+  uint8_t *payload = (uint8_t *)(mb_alloc((size_t)len + 1, len) + 1);
+  memset(payload, 0, (size_t)len + 1);
   return payload;
 }
 
@@ -1192,6 +1205,9 @@ static void *mb_grow_array(void *payload, int32_t new_len, int32_t kind,
     /* The elements were transferred (not incref'd) into the new
      * array; drop the old shell only, so the transferred element
      * references are not decref'd a second time. */
+    if (header->rc & (1 << 4)) {
+      mb_unlink_root(payload);
+    }
     mb_live_objects--;
     free(header);
   } else {
@@ -1719,6 +1735,28 @@ static void mb_possible_root(void *payload) {
   header->rc |= (1 << 4);
 }
 
+/* Remove every buffered possible-root entry for `payload`. A
+ * buffered object can still reach count zero (buffered when its
+ * count stayed above zero after a decref, then decref'd again);
+ * without this, `mb_collect_cycles` would later read the freed
+ * block — by then reused by `malloc` for an unrelated object —
+ * and mistake its first word for a header. Called only when the
+ * header still carries the in-root bit, so the common free path
+ * pays nothing. */
+static void mb_unlink_root(void *payload) {
+  for (mb_root_list *chunk = mb_cycle.root; chunk != NULL;
+       chunk = chunk->next) {
+    uint32_t i = 0;
+    while (i < chunk->len) {
+      if (chunk->elems[i] == payload) {
+        chunk->elems[i] = chunk->elems[--chunk->len];
+      } else {
+        i++;
+      }
+    }
+  }
+}
+
 static void mb_destroy_root_list(mb_root_list *list) {
   while (list != NULL) {
     mb_root_list *next = list->next;
@@ -2131,4 +2169,343 @@ extern void mb_register_layout(uint32_t, uint32_t, uint32_t *)
     __asm__("_mb_register_layout");
 extern void mb_register_layout_drop(uint32_t, void *)
     __asm__("_mb_register_layout_drop");
+#endif
+
+/* ------------------------------------------------------------------
+ * Environment / file-system subset (vendored runtime, first slice).
+ *
+ * The vendored `moonbit-native-runtime` sources live in
+ * `runtime/upstream/` (env.c, dir.c, utf.c, Apache-2.0) and are
+ * bridged to this runtime by `runtime/upstream_shim.c`. Upstream
+ * `fs.c` is NOT vendored: its exported entry points are async jobs
+ * built on `thread_pool.c` (`moonbit_rt_make_job`,
+ * `moonbit_rt_get_current_worker`, the cancellable-region helpers),
+ * which would require the epoll/event-bus infrastructure this
+ * single-threaded frontend does not have. The synchronous subset
+ * below (`mb_fs_read_file` / `mb_fs_write_file` / `mb_fs_exists`)
+ * is therefore implemented here directly on libc, mirroring the
+ * synchronous `*_sync` helpers inside upstream `fs.c` (openat /
+ * access / read / write) without the job layer. See
+ * `object-model-design.md` 2.7.
+ *
+ * Ownership: path/data arguments are fresh owned references handed
+ * over by the lowering and are decref'd here after use, as with
+ * `mb_parse_*_try`. On I/O failure the fallible entry points
+ * return 0 and leave a fresh `Failure` message in
+ * `mb_parse_error_msg` (the same single-threaded global the parse
+ * failures use); the lowering then routes it through the raise
+ * channel exactly like `lower_parse`. The infallible
+ * `mb_fs_exists` (core `fs.exists`: `NotFound` maps to `false`)
+ * never raises.
+ * ------------------------------------------------------------------ */
+
+/* Decode a UTF-16 MoonBit String into a NUL-terminated UTF-8
+ * buffer. Returns NULL on allocation failure or an unpaired
+ * surrogate. The caller frees the buffer. */
+static char *mb_utf16_to_utf8(const uint16_t *s, int32_t len) {
+  char *buf = (char *)malloc((size_t)len * 3 + 1);
+  if (buf == NULL) {
+    return NULL;
+  }
+  size_t out = 0;
+  for (int32_t i = 0; i < len; i++) {
+    uint32_t cp = s[i];
+    if (cp >= 0xD800 && cp < 0xDC00) {
+      if (i + 1 >= len || s[i + 1] < 0xDC00 || s[i + 1] >= 0xE000) {
+        free(buf);
+        return NULL;
+      }
+      cp = 0x10000 + ((cp - 0xD800) << 10) + (s[i + 1] - 0xDC00);
+      i++;
+    } else if (cp >= 0xDC00 && cp < 0xE000) {
+      free(buf);
+      return NULL;
+    }
+    if (cp < 0x80) {
+      buf[out++] = (char)cp;
+    } else if (cp < 0x800) {
+      buf[out++] = (char)(0xC0 | (cp >> 6));
+      buf[out++] = (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+      buf[out++] = (char)(0xE0 | (cp >> 12));
+      buf[out++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+      buf[out++] = (char)(0x80 | (cp & 0x3F));
+    } else {
+      buf[out++] = (char)(0xF0 | (cp >> 18));
+      buf[out++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+      buf[out++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+      buf[out++] = (char)(0x80 | (cp & 0x3F));
+    }
+  }
+  buf[out] = '\0';
+  return buf;
+}
+
+/* Decode a UTF-8 byte string into a fresh MoonBit String (UTF-16
+ * code units), or NULL on an invalid sequence. */
+static uint16_t *mb_utf8_to_string(const uint8_t *data, size_t len);
+
+/* `uint16_t *mb_string_from_bytes(const uint8_t *data)` — decode
+ * a fresh owned Bytes (UTF-8, header `meta` = length) into a fresh
+ * String, decref'ing the Bytes. On an invalid sequence returns a
+ * fresh empty String (the `getenv` subset only promises
+ * ASCII-faithful values, mirroring `mb_print_string`). */
+uint16_t *mb_string_from_bytes(const uint8_t *data) {
+  uint16_t *result = NULL;
+  if (data != NULL) {
+    result = mb_utf8_to_string(data, (size_t)mb_length(data));
+  }
+  mb_decref((void *)data);
+  if (result == NULL) {
+    result = mb_string_make_raw(0);
+  }
+  return result;
+}
+
+#if defined(__aarch64__)
+extern uint16_t *mb_string_from_bytes(const uint8_t *) __asm__("_mb_string_from_bytes");
+#endif
+
+/* Decode a UTF-8 byte string into a fresh MoonBit String (UTF-16
+ * code units), or NULL on an invalid sequence. */
+static uint16_t *mb_utf8_to_string(const uint8_t *data, size_t len) {
+  uint16_t *units = (uint16_t *)malloc((len + 1) * sizeof(uint16_t));
+  if (units == NULL) {
+    return NULL;
+  }
+  size_t out = 0;
+  size_t i = 0;
+  while (i < len) {
+    uint8_t b0 = data[i];
+    uint32_t cp;
+    size_t extra;
+    if (b0 < 0x80) {
+      cp = b0;
+      extra = 0;
+    } else if (b0 >= 0xC2 && b0 < 0xE0) {
+      cp = b0 & 0x1F;
+      extra = 1;
+    } else if (b0 >= 0xE0 && b0 < 0xF0) {
+      cp = b0 & 0x0F;
+      extra = 2;
+    } else if (b0 >= 0xF0 && b0 < 0xF5) {
+      cp = b0 & 0x07;
+      extra = 3;
+    } else {
+      free(units);
+      return NULL;
+    }
+    if (i + extra > len - 1) {
+      free(units);
+      return NULL;
+    }
+    for (size_t j = 1; j <= extra; j++) {
+      if (data[i + j] < 0x80 || data[i + j] >= 0xC0) {
+        free(units);
+        return NULL;
+      }
+      cp = (cp << 6) | (data[i + j] & 0x3F);
+    }
+    i += extra + 1;
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp < 0xE000)) {
+      free(units);
+      return NULL;
+    }
+    if (cp < 0x10000) {
+      units[out++] = (uint16_t)cp;
+    } else {
+      cp -= 0x10000;
+      units[out++] = (uint16_t)(0xD800 + (cp >> 10));
+      units[out++] = (uint16_t)(0xDC00 + (cp & 0x3FF));
+    }
+  }
+  uint16_t *payload = mb_string_make_raw((int32_t)out);
+  memcpy(payload, units, out * sizeof(uint16_t));
+  free(units);
+  return payload;
+}
+
+static void mb_fs_set_error(const char *what) {
+  char buf[256];
+  int n = snprintf(buf, sizeof(buf), "%s: %s", what, strerror(errno));
+  if (n < 0) {
+    n = snprintf(buf, sizeof(buf), "%s", what);
+  }
+  if (n < 0) {
+    mb_parse_error_msg = mb_string_from_ascii("io error", 8);
+    return;
+  }
+  if (n >= (int)sizeof(buf)) {
+    n = (int)sizeof(buf) - 1;
+  }
+  mb_parse_error_msg = mb_string_from_ascii(buf, n);
+}
+
+/* `uint8_t *mb_bytes_from_string(const uint16_t *s)` — encode a
+ * fresh owned String (UTF-16, header `meta` = length) as fresh
+ * UTF-8 Bytes, decref'ing the String. Returns a fresh empty Bytes
+ * on an unpaired surrogate. The vendored `moonbit_rt_*_env_var`
+ * entry points take UTF-8 Bytes keys/values on non-Windows. */
+uint8_t *mb_bytes_from_string(const uint16_t *s) {
+  int32_t len = mb_length(s);
+  char *utf8 = mb_utf16_to_utf8(s, len);
+  mb_decref((void *)s);
+  if (utf8 == NULL) {
+    return mb_bytes_make_raw(0);
+  }
+  size_t n = strlen(utf8);
+  uint8_t *payload = mb_bytes_make_raw((int32_t)n);
+  memcpy(payload, utf8, n);
+  free(utf8);
+  return payload;
+}
+
+#if defined(__aarch64__)
+extern uint8_t *mb_bytes_from_string(const uint16_t *) __asm__("_mb_bytes_from_string");
+#endif
+
+/* `int32_t mb_fs_read_file(const uint16_t *path, uint16_t **out)` —
+ * read the whole file at `path` (UTF-16) into a fresh String
+ * (UTF-8 decoded) stored in `*out`; returns 1 on success, 0 with a
+ * fresh `Failure` message on failure. `path` is decref'd. */
+int32_t mb_fs_read_file(const uint16_t *path, uint16_t **out) {
+  int32_t len = mb_length(path);
+  char *cpath = mb_utf16_to_utf8(path, len);
+  mb_decref((void *)path);
+  if (cpath == NULL) {
+    mb_parse_error_msg = mb_string_from_ascii("invalid path encoding", 21);
+    return 0;
+  }
+  FILE *f = fopen(cpath, "rb");
+  if (f == NULL) {
+    int saved_errno = errno;
+    free(cpath);
+    errno = saved_errno;
+    mb_fs_set_error("read_file");
+    return 0;
+  }
+  size_t cap = 4096;
+  size_t used = 0;
+  uint8_t *data = (uint8_t *)malloc(cap);
+  if (data == NULL) {
+    fclose(f);
+    free(cpath);
+    mb_parse_error_msg = mb_string_from_ascii("out of memory", 13);
+    return 0;
+  }
+  for (;;) {
+    if (used == cap) {
+      cap *= 2;
+      uint8_t *grown = (uint8_t *)realloc(data, cap);
+      if (grown == NULL) {
+        free(data);
+        fclose(f);
+        free(cpath);
+        mb_parse_error_msg = mb_string_from_ascii("out of memory", 13);
+        return 0;
+      }
+      data = grown;
+    }
+    size_t n = fread(data + used, 1, cap - used, f);
+    used += n;
+    if (n == 0) {
+      if (ferror(f)) {
+        int saved_errno = errno;
+        free(data);
+        fclose(f);
+        free(cpath);
+        errno = saved_errno;
+        mb_fs_set_error("read_file");
+        return 0;
+      }
+      break;
+    }
+  }
+  fclose(f);
+  free(cpath);
+  uint16_t *result = mb_utf8_to_string(data, used);
+  free(data);
+  if (result == NULL) {
+    mb_parse_error_msg = mb_string_from_ascii("invalid utf-8 in file", 23);
+    return 0;
+  }
+  *out = result;
+  return 1;
+}
+
+/* `int32_t mb_fs_write_file(const uint16_t *path, const uint8_t *data)`
+ * — write the Bytes `data` to `path` (UTF-16), creating or
+ * truncating the file; returns 1 on success, 0 with a fresh
+ * `Failure` message on failure. Both arguments are decref'd. */
+int32_t mb_fs_write_file(const uint16_t *path, const uint8_t *data) {
+  int32_t path_len = mb_length(path);
+  int32_t data_len = mb_length(data);
+  char *cpath = mb_utf16_to_utf8(path, path_len);
+  if (cpath == NULL) {
+    mb_decref((void *)path);
+    mb_decref((void *)data);
+    mb_parse_error_msg = mb_string_from_ascii("invalid path encoding", 21);
+    return 0;
+  }
+  FILE *f = fopen(cpath, "wb");
+  if (f == NULL) {
+    int saved_errno = errno;
+    free(cpath);
+    mb_decref((void *)path);
+    mb_decref((void *)data);
+    errno = saved_errno;
+    mb_fs_set_error("write_file");
+    return 0;
+  }
+  /* Copy the payload before releasing the caller's references. */
+  uint8_t *copy = (uint8_t *)malloc((size_t)data_len > 0 ? (size_t)data_len : 1);
+  if (copy == NULL) {
+    fclose(f);
+    free(cpath);
+    mb_decref((void *)path);
+    mb_decref((void *)data);
+    mb_parse_error_msg = mb_string_from_ascii("out of memory", 13);
+    return 0;
+  }
+  memcpy(copy, data, (size_t)data_len);
+  mb_decref((void *)path);
+  mb_decref((void *)data);
+  size_t written = fwrite(copy, 1, (size_t)data_len, f);
+  free(copy);
+  int close_errno = 0;
+  if (written != (size_t)data_len) {
+    close_errno = errno;
+  }
+  if (fclose(f) != 0 && close_errno == 0) {
+    close_errno = errno;
+  }
+  free(cpath);
+  if (close_errno != 0) {
+    errno = close_errno;
+    mb_fs_set_error("write_file");
+    return 0;
+  }
+  return 1;
+}
+
+/* `int32_t mb_fs_exists(const uint16_t *path)` — 1 when `path`
+ * exists (mirrors upstream `moonbit_rt_access_sync` with
+ * `F_OK` / core `fs.exists` mapping `NotFound` to `false`), 0
+ * otherwise. Never fails; `path` is decref'd. */
+int32_t mb_fs_exists(const uint16_t *path) {
+  int32_t len = mb_length(path);
+  char *cpath = mb_utf16_to_utf8(path, len);
+  mb_decref((void *)path);
+  if (cpath == NULL) {
+    return 0;
+  }
+  int result = access(cpath, F_OK) == 0;
+  free(cpath);
+  return result;
+}
+
+#if defined(__aarch64__)
+extern int32_t mb_fs_read_file(const uint16_t *, uint16_t **) __asm__("_mb_fs_read_file");
+extern int32_t mb_fs_write_file(const uint16_t *, const uint8_t *) __asm__("_mb_fs_write_file");
+extern int32_t mb_fs_exists(const uint16_t *) __asm__("_mb_fs_exists");
 #endif
