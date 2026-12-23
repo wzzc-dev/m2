@@ -339,11 +339,15 @@ priv enum SubExpr {
   /// `Bytes::makei(len, f)` (core `Bytes::makei`; `len <= 0` yields
   /// an empty `Bytes`, otherwise element `i` is `f(i)`).
   SBytesMakei(SubExpr, SubExpr)
-  /// `bs.get_view(start?, end?)` (core `Bytes::get_view`): a
-  /// `BytesView?` window; `None` when `0 <= start <= end <=
+  /// `get_view(start~, end?)` (core `Bytes::get_view` /
+  /// `BytesView::get_view` / `ArrayView::get_view`): an
+  /// option-returning window; `None` when `0 <= start <= end <=
   /// length` fails (unlike `exact_view`, never traps). `end`
-  /// defaults to the length, `start` to 0.
-  SBytesGetView(SubExpr, SubExpr?, SubExpr?)
+  /// defaults to the length, `start` to 0. The receiver type
+  /// decides at typecheck: Bytes/BytesView yield `BytesView?`,
+  /// `ArrayView[T]` yields `ArrayView[T]?`; `Array` and
+  /// `MutArrayView` receivers are rejected.
+  SGetView(SubExpr, SubExpr?, SubExpr?)
   /// `bs.subbytes(start, end?)` (frontend extension — core has no
   /// `subbytes`): a fresh owned `Bytes` copy of `bs[start..end]`
   /// (defaults: start 0, end the length; out-of-bounds traps).
@@ -400,6 +404,20 @@ priv enum SubExpr {
   /// sub-range of a `MutArrayView[T]` (defaults: start 0, end the
   /// view length; out-of-bounds traps via `mb_abort`)
   SExactView(SubExpr, SubExpr?, SubExpr?)
+  /// `v.start_offset()` (core `ArrayView::start_offset`) — the view's
+  /// absolute start index in the backing array. Receiver must be
+  /// `ArrayView[T]` (`MutArrayView` rejected at typecheck).
+  SStartOffset(SubExpr)
+  /// `v.clamped_view(start~, end?)` (core `ArrayView::clamped_view`)
+  /// — a sub-view with `start`/`end` each clamped to `[0, length]`
+  /// and `hi = max(hi, lo)`; never traps. Receiver must be
+  /// `ArrayView[T]` (`Array`/`MutArrayView` rejected at typecheck).
+  SClampedView(SubExpr, SubExpr?, SubExpr?)
+  /// `v.to_owned()` (core `ArrayView::to_owned`) — a fresh owned
+  /// `Array[T]` holding the view's elements (reference elements
+  /// incref'd). Receiver must be `ArrayView[T]` (`MutArrayView`
+  /// rejected at typecheck).
+  STOOwned(SubExpr)
   /// `s.substring(start, end?)` (core `String::substring`, UTF-16 code
   /// units; out-of-bounds traps via `mb_abort`)
   SSubstring(SubExpr, SubExpr, SubExpr?)
@@ -4270,7 +4288,7 @@ fn extract_expr(
                 }
               _ => ()
             }
-            SBytesGetView(extract_expr(self, ctx), start, end)
+            SGetView(extract_expr(self, ctx), start, end)
           } else if method_name.name == "subbytes" {
             // Frontend extension (core has no `subbytes`): positional
             // `start`, optional positional `end`.
@@ -4299,7 +4317,8 @@ fn extract_expr(
                 )
             }
           } else if method_name.name == "mut_view" ||
-            method_name.name == "exact_view" {
+            method_name.name == "exact_view" ||
+            method_name.name == "clamped_view" {
             // core: `mut_view(start~ : Int32 = 0, end? : Int32)` /
             // `exact_view(start~ : Int32 = 0, end? : Int32)`. Accept
             // the labelled `start~`/`end?` spelling (the only core
@@ -4386,6 +4405,8 @@ fn extract_expr(
             }
             match method_name.name {
               "mut_view" => SMutArrayView(extract_expr(self, ctx), start, end)
+              "clamped_view" =>
+                SClampedView(extract_expr(self, ctx), start, end)
               _ => SExactView(extract_expr(self, ctx), start, end)
             }
           } else if method_name.name == "slice" {
@@ -4925,6 +4946,20 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
+          } else if method_name.name == "start_offset" {
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.start_offset()' takes no arguments in the subset",
+              )
+            }
+            SStartOffset(extract_expr(self, ctx))
+          } else if method_name.name == "to_owned" {
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.to_owned()' takes no arguments in the subset",
+              )
+            }
+            STOOwned(extract_expr(self, ctx))
           } else if method_name.name == "is_empty" {
             if args.length() != 0 {
               raise error_at(

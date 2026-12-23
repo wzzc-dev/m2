@@ -246,6 +246,22 @@ priv enum TeKind {
   /// sub-range of a `MutArrayView[T]`; start/end are `None` for the
   /// defaults 0 / length.
   TEExactView(TypedExpr, TypedExpr?, TypedExpr?)
+  /// `v.get_view(start?, end?)` (core `ArrayView::get_view`) —
+  /// `ArrayView[T]?`; `Some` when `0 <= start <= end <= length`,
+  /// else `None` (never traps). start/end are `None` for the
+  /// defaults 0 / length.
+  TEArrayViewGetView(TypedExpr, TypedExpr?, TypedExpr?)
+  /// `v.clamped_view(start?, end?)` (core `ArrayView::clamped_view`)
+  /// — a sub-view with `start`/`end` clamped into `[0, length]` and
+  /// `hi = max(hi, lo)`; never traps. start/end are `None` for the
+  /// defaults 0 / length.
+  TEClampedView(TypedExpr, TypedExpr?, TypedExpr?)
+  /// `v.start_offset()` (core `ArrayView::start_offset`) — the
+  /// view's absolute start index in the backing array.
+  TEStartOffset(TypedExpr)
+  /// `v.to_owned()` (core `ArrayView::to_owned`) — a fresh owned
+  /// `Array[T]` holding the view's elements.
+  TEToOwned(TypedExpr)
   /// Byte literal (`b'...'`).
   TEByteLit(Int32)
   /// Char literal (`'...'`, e.g. `'A'`, `'\u{4E2D}'`); the code
@@ -3172,6 +3188,18 @@ fn collect_break_types(
       opt(start_opt)
       opt(end_opt)
     }
+    TEArrayViewGetView(target, start_opt, end_opt) => {
+      sub(target)
+      opt(start_opt)
+      opt(end_opt)
+    }
+    TEClampedView(target, start_opt, end_opt) => {
+      sub(target)
+      opt(start_opt)
+      opt(end_opt)
+    }
+    TEStartOffset(target) => sub(target)
+    TEToOwned(target) => sub(target)
     TEBytesSubbytes(target, start, end_opt) => {
       sub(target)
       sub(start)
@@ -3722,7 +3750,7 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SBytesFromArray(target_expr) => expr_contains_break_to(target_expr, target)
     SBytesMakei(len, fun) =>
       expr_contains_break_to(len, target) || expr_contains_break_to(fun, target)
-    SBytesGetView(target_expr, start_opt, end_opt) => {
+    SGetView(target_expr, start_opt, end_opt) => {
       let mut found = expr_contains_break_to(target_expr, target)
       match start_opt {
         Some(start) => found = found || expr_contains_break_to(start, target)
@@ -3734,6 +3762,20 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       }
       found
     }
+    SClampedView(target_expr, start_opt, end_opt) => {
+      let mut found = expr_contains_break_to(target_expr, target)
+      match start_opt {
+        Some(start) => found = found || expr_contains_break_to(start, target)
+        None => ()
+      }
+      match end_opt {
+        Some(end) => found = found || expr_contains_break_to(end, target)
+        None => ()
+      }
+      found
+    }
+    SStartOffset(target_expr) => expr_contains_break_to(target_expr, target)
+    STOOwned(target_expr) => expr_contains_break_to(target_expr, target)
     SBytesSubbytes(target_expr, start, end_opt) => {
       let mut found = expr_contains_break_to(target_expr, target) ||
         expr_contains_break_to(start, target)
@@ -7317,21 +7359,24 @@ fn check_expr_mut_try(
       }
       mk(TEBytesMakei(len_typed, fun_typed), ResBytes)
     }
-    SBytesGetView(target, start_opt, end_opt) => {
+    SGetView(target, start_opt, end_opt) => {
       // Core `Bytes::get_view(start~, end?)` / `BytesView::get_view`:
-      // `BytesView?`; `start` defaults to 0, `end` to the receiver's
-      // length. The result is `Option[BytesView]`.
+      // `BytesView?`; and `ArrayView::get_view(start~, end?)`:
+      // `ArrayView[T]?`. `start` defaults to 0, `end` to the receiver's
+      // length. `Array`/`MutArrayView` receivers are rejected (core's
+      // `Array::get_view` is not in this batch).
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
-      match target_typed.ty {
-        ResBytes | ResBytesView => ()
+      let is_bytes = match target_typed.ty {
+        ResBytes | ResBytesView => true
+        ResArrayView(_) => false
         ResNever =>
           raise FrontendError("'.get_view()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.get_view()' target: expected a Bytes or BytesView type, found \{res_name(other)}",
+            "'.get_view()' target: expected a Bytes, BytesView or ArrayView type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {
@@ -7380,12 +7425,24 @@ fn check_expr_mut_try(
         }
         None => None
       }
-      let instance_name = instance_key("Option", [TyBytesView])
-      ensure_instance("Option", false, [TyBytesView], ctx)
-      mk(
-        TEBytesGetView(target_typed, start_typed, end_typed),
-        ResEnum(instance_name),
-      )
+      let (instance_name, typed_expr) = if is_bytes {
+        let name = instance_key("Option", [TyBytesView])
+        ensure_instance("Option", false, [TyBytesView], ctx)
+        (name, TEBytesGetView(target_typed, start_typed, end_typed))
+      } else {
+        let elem = match target_typed.ty {
+          ResArrayView(elem) => elem
+          _ =>
+            raise FrontendError(
+              "'.get_view()' target: expected a Bytes, BytesView or ArrayView type, found \{res_name(target_typed.ty)}",
+            )
+        }
+        let ty = TyArrayView(res_to_ty(elem))
+        let name = instance_key("Option", [ty])
+        ensure_instance("Option", false, [ty], ctx)
+        (name, TEArrayViewGetView(target_typed, start_typed, end_typed))
+      }
+      mk(typed_expr, ResEnum(instance_name))
     }
     SBytesSubbytes(target, start, end_opt) => {
       // Frontend extension (core has no `subbytes`): a fresh owned
@@ -8488,6 +8545,93 @@ fn check_expr_mut_try(
         TEExactView(target_typed, start_typed, end_typed),
         ResArrayView(elem_ty),
       )
+    }
+    SClampedView(target, start_opt, end_opt) => {
+      // Core `ArrayView::clamped_view`: a sub-view with `start`/`end`
+      // each clamped into `[0, length]` and `hi = max(hi, lo)`;
+      // never traps. Only `ArrayView[T]` receivers: `Array` (core
+      // also has `Array::clamped_view`, not in this batch) and
+      // `MutArrayView` are rejected.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let elem_ty = match target_typed.ty {
+        ResArrayView(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "'.clamped_view()' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.clamped_view()' target: expected an ArrayView type, found \{res_name(other)}",
+          )
+      }
+      let start_typed = match start_opt {
+        Some(start) => {
+          let typed = check_expr_mut_try(
+            start, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          require_int(typed.ty, "'.clamped_view()' start")
+          Some(typed)
+        }
+        None => None
+      }
+      let end_typed = match end_opt {
+        Some(end) => {
+          let typed = check_expr_mut_try(
+            end, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          require_int(typed.ty, "'.clamped_view()' end")
+          Some(typed)
+        }
+        None => None
+      }
+      mk(
+        TEClampedView(target_typed, start_typed, end_typed),
+        ResArrayView(elem_ty),
+      )
+    }
+    SStartOffset(target) => {
+      // Core `ArrayView::start_offset`: the view's absolute start
+      // index in the backing array. `MutArrayView` is rejected.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match target_typed.ty {
+        ResArrayView(_) => ()
+        ResNever =>
+          raise FrontendError(
+            "'.start_offset()' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.start_offset()' target: expected an ArrayView type, found \{res_name(other)}",
+          )
+      }
+      mk(TEStartOffset(target_typed), ResInt)
+    }
+    STOOwned(target) => {
+      // Core `ArrayView::to_owned`: materialize a fresh owned
+      // `Array[T]` holding the view's elements. `MutArrayView` is
+      // rejected.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let elem_ty = match target_typed.ty {
+        ResArrayView(elem) => elem
+        ResNever =>
+          raise FrontendError("'.to_owned()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.to_owned()' target: expected an ArrayView type, found \{res_name(other)}",
+          )
+      }
+      mk(TEToOwned(target_typed), ResArray(elem_ty))
     }
     SSubstring(target, start, end_opt) => {
       let target_typed = check_expr_mut_try(
@@ -11095,7 +11239,7 @@ fn collect_free_vars(
       collect_free_vars(len, bound, out)
       collect_free_vars(fun, bound, out)
     }
-    SBytesGetView(target, start_opt, end_opt) => {
+    SGetView(target, start_opt, end_opt) => {
       collect_free_vars(target, bound, out)
       match start_opt {
         Some(start) => collect_free_vars(start, bound, out)
@@ -11106,6 +11250,19 @@ fn collect_free_vars(
         None => ()
       }
     }
+    SClampedView(target, start_opt, end_opt) => {
+      collect_free_vars(target, bound, out)
+      match start_opt {
+        Some(start) => collect_free_vars(start, bound, out)
+        None => ()
+      }
+      match end_opt {
+        Some(end) => collect_free_vars(end, bound, out)
+        None => ()
+      }
+    }
+    SStartOffset(target) => collect_free_vars(target, bound, out)
+    STOOwned(target) => collect_free_vars(target, bound, out)
     SBytesSubbytes(target, start, end_opt) => {
       collect_free_vars(target, bound, out)
       collect_free_vars(start, bound, out)
@@ -13157,7 +13314,7 @@ fn collect_name_refs(
       collect_name_refs(len, bound, out)
       collect_name_refs(fun, bound, out)
     }
-    SBytesGetView(target, start_opt, end_opt) => {
+    SGetView(target, start_opt, end_opt) => {
       collect_name_refs(target, bound, out)
       match start_opt {
         Some(start) => collect_name_refs(start, bound, out)
@@ -13168,6 +13325,19 @@ fn collect_name_refs(
         None => ()
       }
     }
+    SClampedView(target, start_opt, end_opt) => {
+      collect_name_refs(target, bound, out)
+      match start_opt {
+        Some(start) => collect_name_refs(start, bound, out)
+        None => ()
+      }
+      match end_opt {
+        Some(end) => collect_name_refs(end, bound, out)
+        None => ()
+      }
+    }
+    SStartOffset(target) => collect_name_refs(target, bound, out)
+    STOOwned(target) => collect_name_refs(target, bound, out)
     SBytesSubbytes(target, start, end_opt) => {
       collect_name_refs(target, bound, out)
       collect_name_refs(start, bound, out)
@@ -14150,8 +14320,8 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(len, bound, table),
         rewrite_reexport_refs(fun, bound, table),
       )
-    SBytesGetView(target, start_opt, end_opt) =>
-      SBytesGetView(
+    SGetView(target, start_opt, end_opt) =>
+      SGetView(
         rewrite_reexport_refs(target, bound, table),
         match start_opt {
           Some(s) => Some(rewrite_reexport_refs(s, bound, table))
@@ -14162,6 +14332,21 @@ fn rewrite_reexport_refs(
           None => None
         },
       )
+    SClampedView(target, start_opt, end_opt) =>
+      SClampedView(
+        rewrite_reexport_refs(target, bound, table),
+        match start_opt {
+          Some(s) => Some(rewrite_reexport_refs(s, bound, table))
+          None => None
+        },
+        match end_opt {
+          Some(e) => Some(rewrite_reexport_refs(e, bound, table))
+          None => None
+        },
+      )
+    SStartOffset(target) =>
+      SStartOffset(rewrite_reexport_refs(target, bound, table))
+    STOOwned(target) => STOOwned(rewrite_reexport_refs(target, bound, table))
     SBytesSubbytes(target, start, end_opt) =>
       SBytesSubbytes(
         rewrite_reexport_refs(target, bound, table),
@@ -15114,8 +15299,8 @@ fn rewrite_variant_refs(
           fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
-    SBytesGetView(target, start_opt, end_opt) =>
-      SBytesGetView(
+    SGetView(target, start_opt, end_opt) =>
+      SGetView(
         rewrite_variant_refs(
           target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
@@ -15137,6 +15322,42 @@ fn rewrite_variant_refs(
             )
           None => None
         },
+      )
+    SClampedView(target, start_opt, end_opt) =>
+      SClampedView(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match start_opt {
+          Some(s) =>
+            Some(
+              rewrite_variant_refs(
+                s, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+        match end_opt {
+          Some(e) =>
+            Some(
+              rewrite_variant_refs(
+                e, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+      )
+    SStartOffset(target) =>
+      SStartOffset(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    STOOwned(target) =>
+      STOOwned(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
       )
     SBytesSubbytes(target, start, end_opt) =>
       SBytesSubbytes(
@@ -17070,6 +17291,30 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
           None => ()
         }
       }
+      TEArrayViewGetView(target, start_opt, end_opt) => {
+        walk(target)
+        match start_opt {
+          Some(start) => walk(start)
+          None => ()
+        }
+        match end_opt {
+          Some(end) => walk(end)
+          None => ()
+        }
+      }
+      TEClampedView(target, start_opt, end_opt) => {
+        walk(target)
+        match start_opt {
+          Some(start) => walk(start)
+          None => ()
+        }
+        match end_opt {
+          Some(end) => walk(end)
+          None => ()
+        }
+      }
+      TEStartOffset(target) => walk(target)
+      TEToOwned(target) => walk(target)
       TEBytesSubbytes(target, start, end_opt) => {
         walk(target)
         walk(start)
@@ -18350,6 +18595,30 @@ fn collect_container_types(
             None => ()
           }
         }
+        TEArrayViewGetView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEClampedView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEStartOffset(target) => walk(target)
+        TEToOwned(target) => walk(target)
         TEBytesSubbytes(target, start, end_opt) => {
           walk(target)
           walk(start)
@@ -18994,6 +19263,30 @@ fn collect_tuple_types(
             None => ()
           }
         }
+        TEArrayViewGetView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEClampedView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEStartOffset(target) => walk(target)
+        TEToOwned(target) => walk(target)
         TEBytesSubbytes(target, start, end_opt) => {
           walk(target)
           walk(start)

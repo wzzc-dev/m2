@@ -229,6 +229,184 @@ test "mut array view reads use the view length, bounds and contains" {
 }
 
 ///|
+test "array view start_offset reads the view start field" {
+  let source =
+    #|fn view_start_offset() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][2:4]
+    #|  v.start_offset()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  // Field 1 (start) is loaded from the view object.
+  assert_has(ir, "getelementptr { ptr, i32, i32 }, ptr")
+  // A nested sub-view rebases: the outer view's start accumulates.
+  let nested =
+    #|fn view_nested_offset() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:4]
+    #|  let w = v.get_view(start=1, end=2)
+    #|  match w {
+    #|    Some(sv) => sv.start_offset()
+    #|    None => -1
+    #|  }
+    #|}
+  let nir = ir_of(nested)
+  assert_has(nir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(nir, "call void @mb_incref(ptr")
+  assert_has(nir, "call void @mb_drop_array_view(ptr")
+}
+
+///|
+test "array view get_view is option-returning and never traps" {
+  let source =
+    #|fn view_get_view_ok(v : ArrayView[Int]) -> Int {
+    #|  match v.get_view(start=1, end=3) {
+    #|    Some(sv) => sv[1]
+    #|    None => -1
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  // Sub-view allocated via the ArrayView layout, wrapped in an
+  // Option enum; no out-of-range trap block (unlike `xs[start:end]`).
+  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "@mb_layout_Option__ArrayView__Int")
+  assert_has(ir, "array_view_get_view_some")
+  assert_has(ir, "array_view_get_view_none")
+  // No view-creation trap block: the `Some`/`None` split is the
+  // only bounds handling (`sv[1]` has its own index trap block).
+  assert_not_has(ir, "view_trap")
+  // Defaults: `get_view()` and `get_view(start=1)`.
+  let defaults =
+    #|fn view_get_view_defaults() -> Int {
+    #|  let v = [1, 2, 3][0:3]
+    #|  let a = match v.get_view() {
+    #|    Some(sv) => sv.length()
+    #|    None => -1
+    #|  }
+    #|  let b = match v.get_view(start=1) {
+    #|    Some(sv) => sv.length()
+    #|    None => -1
+    #|  }
+    #|  a * 10 + b
+    #|}
+  let dir = ir_of(defaults)
+  assert_has(dir, "@mb_layout_Option__ArrayView__Int")
+}
+
+///|
+test "array view clamped_view never traps and clamps both bounds" {
+  let source =
+    #|fn view_clamped(v : ArrayView[Int]) -> Int {
+    #|  let c = v.clamped_view(start=-3, end=99)
+    #|  c.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_has(ir, "clamped_lo")
+  assert_has(ir, "clamped_hi")
+  assert_not_has(ir, "view_trap")
+  assert_not_has(ir, "call void @mb_abort()")
+  // Inverted range collapses to an empty view at `lo`.
+  let inverted =
+    #|fn view_clamped_inverted(v : ArrayView[Int]) -> Int {
+    #|  v.clamped_view(start=3, end=1).length()
+    #|}
+  let iir = ir_of(inverted)
+  assert_has(iir, "call ptr @mb_struct_make_raw(i32 ")
+  assert_not_has(iir, "call void @mb_abort()")
+}
+
+///|
+test "array view to_owned materializes a fresh array" {
+  let source =
+    #|fn view_to_owned() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:4]
+    #|  let owned = v.to_owned()
+    #|  owned[1] * 10 + owned.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "to_owned_cond")
+  assert_has(ir, "call void @mb_drop_array_view(ptr")
+  // Reference elements are incref'd into the fresh array.
+  let strings =
+    #|fn view_to_owned_strings() -> Int {
+    #|  let v = ["a", "bb", "ccc"][1:3]
+    #|  v.to_owned()[1].length()
+    #|}
+  let sir = ir_of(strings)
+  assert_has(sir, "call void @mb_incref(ptr")
+  assert_has(sir, "call void @mb_drop_array_view(ptr")
+}
+
+///|
+test "array view methods reject wrong receivers and bad arguments" {
+  // `MutArrayView` is not accepted by any of the four methods.
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); v.start_offset() }",
+    "'.start_offset()' target: expected an ArrayView type, found MutArrayView[Int]",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); match v.get_view() { Some(_) => 1\n      None => 0 } }",
+    "'.get_view()' target: expected a Bytes, BytesView or ArrayView type, found MutArrayView[Int]",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); v.clamped_view().length() }",
+    "'.clamped_view()' target: expected an ArrayView type, found MutArrayView[Int]",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); v.to_owned().length() }",
+    "'.to_owned()' target: expected an ArrayView type, found MutArrayView[Int]",
+  )
+  // `Array` receivers are rejected for `get_view`/`clamped_view`
+  // (core `Array::get_view`/`Array::clamped_view` are out of batch).
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { match xs.get_view() { Some(_) => 1\n      None => 0 } }",
+    "'.get_view()' target: expected a Bytes, BytesView or ArrayView type, found Array[Int]",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs.clamped_view().length() }", "'.clamped_view()' target: expected an ArrayView type, found Array[Int]",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs.start_offset() }", "'.start_offset()' target: expected an ArrayView type, found Array[Int]",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { xs.to_owned().length() }", "'.to_owned()' target: expected an ArrayView type, found Array[Int]",
+  )
+  // Bounds must be Int.
+  let bad_start =
+    #|fn f(xs : Array[Int]) -> Int {
+    #|  let v = xs[0:2]
+    #|  match v.get_view(start=true) {
+    #|    Some(_) => 1
+    #|    None => 0
+    #|  }
+    #|}
+  expect_failure(
+    bad_start, "operand of ''.get_view()' start': expected Int, found Bool",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let v = xs[0:2]; v.clamped_view(end=\"x\").length() }",
+    "operand of ''.clamped_view()' end': expected Int, found String",
+  )
+  // Unknown / duplicate labels are rejected at extraction.
+  let bad_label =
+    #|fn f(xs : Array[Int]) -> Int {
+    #|  let v = xs[0:2]
+    #|  match v.get_view(foo=1) {
+    #|    Some(_) => 1
+    #|    None => 0
+    #|  }
+    #|}
+  expect_failure(
+    bad_label, "'.get_view()' only takes 'start~' and 'end?' arguments in the subset, got 'foo~'",
+  )
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int { let v = xs[0:2]; v.clamped_view(start=0, start=1).length() }",
+    "duplicate 'start~' argument for '.clamped_view' in the subset",
+  )
+}
+
+///|
 test "mut array view rejects wrong sources, immutable writes and iteration" {
   // A writable view cannot be derived from a read-only one.
   expect_failure(

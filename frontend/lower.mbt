@@ -931,6 +931,45 @@ fn Lowerer::view_field_ptr(
 }
 
 ///|
+/// Allocate a fresh `{ ptr buf, i32 start, i32 length }` view object
+/// under `layout_key` and store the three fields. Shared by the
+/// bounds-checked `lower_view` and the non-trapping `get_view` /
+/// `clamped_view` lowerings: the callers own the range decision,
+/// this helper only constructs.
+fn Lowerer::construct_view(
+  self : Lowerer,
+  layout_key : String,
+  buf : &@IR.Value,
+  start : &@IR.Value,
+  length : &@IR.Value,
+) -> &@IR.Value raise {
+  let payload_ty = self.view_payload_type()
+  let view_ptr = self.call_runtime_ptr("mb_struct_make_raw", [
+    (self.ctx.getConstInt32(self.layout_id_of(layout_key)) : &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((payload_ty : &@IR.Type)),
+    ),
+  ])
+  let _ = self.builder.createStore(
+    buf,
+    self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+  )
+  let _ = self.builder.createStore(
+    start,
+    self.view_field_ptr(view_ptr, 1, self.i32_ty),
+  )
+  let _ = self.builder.createStore(
+    length,
+    self.view_field_ptr(view_ptr, 2, self.i32_ty),
+  )
+  view_ptr
+}
+
+///|
 /// Address of element `index` (relative to the view) in the backing
 /// array of view object `view`: `buf[start + index]`. Loads `buf` and
 /// `start` from the view object at the current insertion point.
@@ -5754,6 +5793,16 @@ fn Lowerer::lower_expr(
       self.lower_mut_array_view(target, start_opt, end_opt, env, mut_env, loops)
     TEExactView(target, start_opt, end_opt) =>
       self.lower_exact_view(target, start_opt, end_opt, env, mut_env, loops)
+    TEArrayViewGetView(target, start_opt, end_opt) =>
+      self.lower_array_view_get_view(
+        target, start_opt, end_opt, env, mut_env, loops,
+      )
+    TEClampedView(target, start_opt, end_opt) =>
+      self.lower_clamped_view(target, start_opt, end_opt, env, mut_env, loops)
+    TEStartOffset(target) =>
+      self.lower_start_offset(target, env, mut_env, loops)
+    TEToOwned(target) =>
+      self.lower_array_view_to_owned(target, env, mut_env, loops)
     TESet(name, receiver_ty, index, value) =>
       self.lower_set(name, receiver_ty, index, value, env, mut_env, loops)
     TEContains(target, value) =>
@@ -11873,17 +11922,6 @@ fn Lowerer::lower_view(
   let _ = self.builder.createRet(self.ctx.getConstInt32(0))
   self.builder.setInsertPoint(ok_bb)
   let view_length = self.builder.createSub(end_value, start_value)
-  let payload_ty = self.view_payload_type()
-  let view_ptr = self.call_runtime_ptr("mb_struct_make_raw", [
-    (self.ctx.getConstInt32(self.layout_id_of(layout_key)) : &@IR.Value),
-    self.ctx.getConstInt32(
-      self.builder
-      .getInsertFunction()
-      .getModule()
-      .getDataLayout()
-      .getTypeAllocSize((payload_ty : &@IR.Type)),
-    ),
-  ])
   if is_source_view {
     // Rebase onto the original backing array: read `buf`/`start`
     // from the source view, then release the source view (which
@@ -11896,39 +11934,392 @@ fn Lowerer::lower_view(
       self.i32_ty,
       self.view_field_ptr(target_ptr, 1, self.i32_ty),
     )
-    let _ = self.builder.createStore(
+    let view_ptr = self.construct_view(
+      layout_key,
       buf,
-      self.view_field_ptr(view_ptr, 0, self.ptr_ty),
-    )
-    let _ = self.builder.createStore(
       self.builder.createAdd(base_start, start_value),
-      self.view_field_ptr(view_ptr, 1, self.i32_ty),
-    )
-    let _ = self.builder.createStore(
       view_length,
-      self.view_field_ptr(view_ptr, 2, self.i32_ty),
     )
     // `buf` is an `Array[T]` payload pointer: take a fresh owned
     // reference for the new view (the source view's reference is
     // released by the drop below).
     let _ = self.builder.createCall(self.runtime_func("mb_incref"), [buf])
     self.drop_value(target.ty, target_ptr)
+    Some(view_ptr)
   } else {
     // Transfer the target's fresh owned reference into the view.
-    let _ = self.builder.createStore(
-      target_ptr,
-      self.view_field_ptr(view_ptr, 0, self.ptr_ty),
-    )
-    let _ = self.builder.createStore(
-      start_value,
-      self.view_field_ptr(view_ptr, 1, self.i32_ty),
-    )
-    let _ = self.builder.createStore(
-      view_length,
-      self.view_field_ptr(view_ptr, 2, self.i32_ty),
+    Some(self.construct_view(layout_key, target_ptr, start_value, view_length))
+  }
+}
+
+///|
+/// Lower `v.start_offset()`: load the view's `start` field (field 1),
+/// then release the fresh owned view reference, mirroring `TELength`.
+fn Lowerer::lower_start_offset(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let view_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.start_offset()' target",
+  )
+  let offset = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view_ptr, 1, self.i32_ty),
+  )
+  if !self.block_terminated() {
+    self.drop_value(target.ty, view_ptr)
+  }
+  Some(offset)
+}
+
+///|
+/// Clamp `value` into `[0, max]` with two-way branches + PHI (no
+/// `createSelect` dependency): returns `0` when `value < 0`, `max`
+/// when `value > max`, else `value`. Pure value computation; no
+/// traps, no allocation.
+fn Lowerer::clamp_to_range(
+  self : Lowerer,
+  value : &@IR.Value,
+  max : &@IR.Value,
+  tag : String,
+) -> &@IR.Value raise {
+  let func = self.builder.getInsertFunction()
+  let low_bb = self.add_block(func, tag + "_low")
+  let high_bb = self.add_block(func, tag + "_high")
+  let merge_bb = self.add_block(func, tag + "_merge")
+  let zero = (self.ctx.getConstInt32(0) : &@IR.Value)
+  let is_low = self.builder.createICmpSLT(value, zero)
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(is_low, low_bb, high_bb)
+  }
+  self.builder.setInsertPoint(low_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(high_bb)
+  let is_high = self.builder.createICmpSGT(value, max)
+  let ok_bb = self.add_block(func, tag + "_ok")
+  let over_bb = self.add_block(func, tag + "_over")
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(is_high, over_bb, ok_bb)
+  }
+  self.builder.setInsertPoint(ok_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(over_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let phi = self.builder.createPHI(self.i32_ty, name=self.fresh_name(tag))
+  let _ = phi.addIncoming(zero, low_bb)
+  let _ = phi.addIncoming(value, ok_bb)
+  let _ = phi.addIncoming(max, over_bb)
+  (phi : &@IR.Value)
+}
+
+///|
+/// Lower `v.get_view(start?, end?)` (core `ArrayView::get_view`):
+/// `Some(sub-view)` when `0 <= start <= end <= length`, else `None`
+/// — never traps (unlike `lower_view`, whose out-of-range path
+/// `mb_abort`s). The `Some` arm builds the sub-view with the shared
+/// `construct_view` helper, rebasing onto the source view's backing
+/// array (`base_start + start`) and incref'ing `buf` before dropping
+/// the source view; the `None` arm drops the source view and builds
+/// `None`. `start` defaults to 0, `end` to the view length.
+fn Lowerer::lower_array_view_get_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start_opt : TypedExpr?,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResArrayView(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.get_view()' target is not an ArrayView",
+      )
+  }
+  let view_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.get_view()' target",
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view_ptr, 2, self.i32_ty),
+  )
+  let start_value = match start_opt {
+    Some(start_expr) =>
+      self.lower_as_value(
+        start_expr, env, mut_env, loops, "'.get_view()' start",
+      )
+    None => (self.ctx.getConstInt32(0) : &@IR.Value)
+  }
+  let end_value = match end_opt {
+    Some(end_expr) =>
+      self.lower_as_value(end_expr, env, mut_env, loops, "'.get_view()' end")
+    None => length_value
+  }
+  // Sequential range checks (no `createAnd` chain): a constant
+  // out-of-range bound folds an `and i1 false, x` into the IR, which
+  // MoonMIR emits on aarch64 as an illegal `and w0, w0, #0`. Three
+  // short-circuit branches land in the shared `none` block instead.
+  let func = self.builder.getInsertFunction()
+  let some_bb = self.add_block(func, "array_view_get_view_some")
+  let none_bb = self.add_block(func, "array_view_get_view_none")
+  let merge_bb = self.add_block(func, "array_view_get_view_merge")
+  let check_start_bb = self.add_block(func, "array_view_get_view_check_start")
+  let check_end_bb = self.add_block(func, "array_view_get_view_check_end")
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSGE(
+        start_value,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ),
+      check_start_bb,
+      none_bb,
     )
   }
-  Some(view_ptr)
+  self.builder.setInsertPoint(check_start_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSLE(start_value, end_value),
+      check_end_bb,
+      none_bb,
+    )
+  }
+  self.builder.setInsertPoint(check_end_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSLE(end_value, length_value),
+      some_bb,
+      none_bb,
+    )
+  }
+  self.builder.setInsertPoint(some_bb)
+  let buf = self.builder.createLoad(
+    self.ptr_ty,
+    self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+  )
+  let base_start = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view_ptr, 1, self.i32_ty),
+  )
+  let view_length = self.builder.createSub(end_value, start_value)
+  let sub_view = self.construct_view(
+    "ArrayView",
+    buf,
+    self.builder.createAdd(base_start, start_value),
+    view_length,
+  )
+  let _ = self.builder.createCall(self.runtime_func("mb_incref"), [buf])
+  self.drop_value(target.ty, view_ptr)
+  let some_result = self.make_option_value(
+    ResArrayView(elem_ty),
+    Some(sub_view),
+  )
+  let some_end = self.builder.getInsertBlock()
+  if some_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(none_bb)
+  self.drop_value(target.ty, view_ptr)
+  let none_result = self.make_option_value(ResArrayView(elem_ty), None)
+  let none_end = self.builder.getInsertBlock()
+  if none_end.getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  // The `none` block may be reached from three check blocks; the
+  // `drop_value` above already ran there once, and the PHI below
+  // only merges the two result values.
+  let result = self.builder.createPHI(
+    self.ptr_ty,
+    name=self.fresh_name("array_view_get_view_result"),
+  )
+  let _ = result.addIncoming(some_result, some_end)
+  let _ = result.addIncoming(none_result, none_end)
+  Some((result : &@IR.Value))
+}
+
+///|
+/// Lower `v.clamped_view(start?, end?)` (core `ArrayView::clamped_view`):
+/// `start` and `end` are each clamped into `[0, length]` (end
+/// defaults to the length), then `hi = max(hi, lo)` so an inverted
+/// range yields an empty view at `lo`. Never traps. The sub-view is
+/// built with `construct_view`, rebasing onto the source view's
+/// backing array; the source view is dropped afterwards.
+fn Lowerer::lower_clamped_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start_opt : TypedExpr?,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let view_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.clamped_view()' target",
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view_ptr, 2, self.i32_ty),
+  )
+  let start_value = match start_opt {
+    Some(start_expr) =>
+      self.lower_as_value(
+        start_expr, env, mut_env, loops, "'.clamped_view()' start",
+      )
+    None => (self.ctx.getConstInt32(0) : &@IR.Value)
+  }
+  let end_value = match end_opt {
+    Some(end_expr) =>
+      self.lower_as_value(
+        end_expr, env, mut_env, loops, "'.clamped_view()' end",
+      )
+    None => length_value
+  }
+  let lo = self.clamp_to_range(start_value, length_value, "clamped_lo")
+  let hi_raw = self.clamp_to_range(end_value, length_value, "clamped_hi")
+  // hi = max(hi, lo): inverted ranges collapse to an empty view at lo.
+  let func = self.builder.getInsertFunction()
+  let hi_bb = self.add_block(func, "clamped_hi_ok")
+  let lo_bb = self.add_block(func, "clamped_hi_empty")
+  let merge_bb = self.add_block(func, "clamped_hi_merge")
+  let hi_ok = self.builder.createICmpSGT(hi_raw, lo)
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(hi_ok, hi_bb, lo_bb)
+  }
+  self.builder.setInsertPoint(hi_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(lo_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let hi = self.builder.createPHI(
+    self.i32_ty,
+    name=self.fresh_name("clamped_hi"),
+  )
+  let _ = hi.addIncoming(hi_raw, hi_bb)
+  let _ = hi.addIncoming(lo, lo_bb)
+  let buf = self.builder.createLoad(
+    self.ptr_ty,
+    self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+  )
+  let base_start = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view_ptr, 1, self.i32_ty),
+  )
+  let view_length = self.builder.createSub(hi, lo)
+  let sub_view = self.construct_view(
+    "ArrayView",
+    buf,
+    self.builder.createAdd(base_start, lo),
+    view_length,
+  )
+  let _ = self.builder.createCall(self.runtime_func("mb_incref"), [buf])
+  self.drop_value(target.ty, view_ptr)
+  Some(sub_view)
+}
+
+///|
+/// Lower `v.to_owned()`: allocate a fresh `Array[T]` and copy every
+/// view element, reading through `buf[start + i]` and incref'ing
+/// reference elements (mirrors `lower_copy` but rebases on the
+/// view's `start`). The source view's fresh owned reference is
+/// dropped at the end. An empty view yields an empty array.
+fn Lowerer::lower_array_view_to_owned(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResArrayView(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.to_owned()' target is not an ArrayView",
+      )
+  }
+  let view_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.to_owned()' target",
+  )
+  let buf = self.builder.createLoad(
+    self.ptr_ty,
+    self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+  )
+  let base_start = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view_ptr, 1, self.i32_ty),
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view_ptr, 2, self.i32_ty),
+  )
+  let result_ptr = self.alloc_array_payload(elem_ty, length_value)
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("to_owned_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "to_owned_cond")
+  let body_bb = self.add_block(func, "to_owned_body")
+  let step_bb = self.add_block(func, "to_owned_step")
+  let merge_bb = self.add_block(func, "to_owned_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let in_range = self.builder.createICmpSLT(current, length_value)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let src_index = self.builder.createAdd(index_value, base_start)
+  let element = self.builder.createLoad(
+    self.elem_type(elem_ty),
+    self.element_ptr(buf, self.elem_type(elem_ty), src_index),
+  )
+  self.incref(elem_ty, element)
+  let _ = self.builder.createStore(
+    element,
+    self.element_ptr(result_ptr, self.elem_type(elem_ty), index_value),
+  )
+  let body_end = self.builder.getInsertBlock()
+  if body_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let incremented = self.builder.createAdd(
+    next_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(incremented, index_ptr)
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(target.ty, view_ptr)
+  Some(result_ptr)
 }
 
 ///|

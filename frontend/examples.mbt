@@ -1442,6 +1442,143 @@ pub fn acceptance_source() -> String {
     #|  }
     #|}
     #|
+    #|fn array_view_start_offset() -> Int {
+    #|  [1, 2, 3, 4, 5][2:4].start_offset()
+    #|}
+    #|
+    #|fn array_view_start_offset_nested() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:4]
+    #|  let w = match v.get_view(start=1, end=2) {
+    #|    Some(sv) => sv
+    #|    None => v
+    #|  }
+    #|  w.start_offset()
+    #|}
+    #|
+    #|fn array_view_start_offset_default() -> Int {
+    #|  [1, 2, 3][0:2].start_offset()
+    #|}
+    #|
+    #|fn array_view_get_view_middle() -> Int {
+    #|  let v = [10, 20, 30, 40][0:4]
+    #|  match v.get_view(start=1, end=3) {
+    #|    Some(sv) => sv[0] * 10 + sv[1]
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn array_view_get_view_none_start_negative() -> Int {
+    #|  let v = [1, 2, 3][0:3]
+    #|  match v.get_view(start=-1, end=2) {
+    #|    Some(_) => 1
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn array_view_get_view_none_end_overflow() -> Int {
+    #|  let v = [1, 2, 3][0:3]
+    #|  match v.get_view(start=0, end=4) {
+    #|    Some(_) => 1
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn array_view_get_view_none_inverted() -> Int {
+    #|  let v = [1, 2, 3][0:3]
+    #|  match v.get_view(start=2, end=1) {
+    #|    Some(_) => 1
+    #|    None => 0
+    #|  }
+    #|}
+    #|
+    #|fn array_view_get_view_default_end() -> Int {
+    #|  let v = [1, 2, 3, 4][1:4]
+    #|  match v.get_view(start=1) {
+    #|    Some(sv) => sv.length() * 10 + sv[0]
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn array_view_get_view_default_start() -> Int {
+    #|  let v = [7, 8, 9][0:3]
+    #|  match v.get_view(end=2) {
+    #|    Some(sv) => sv[1]
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn array_view_get_view_all_defaults() -> Int {
+    #|  let v = [5, 6, 7][0:3]
+    #|  match v.get_view() {
+    #|    Some(sv) => sv.length()
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn array_view_get_view_empty() -> Int {
+    #|  let v = [1, 2, 3][0:3]
+    #|  match v.get_view(start=1, end=1) {
+    #|    Some(sv) => sv.length()
+    #|    None => -1
+    #|  }
+    #|}
+    #|
+    #|fn array_view_clamped_view_overrange() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:5]
+    #|  let c = v.clamped_view(start=-3, end=99)
+    #|  c.length() * 10 + c[0]
+    #|}
+    #|
+    #|fn array_view_clamped_view_inverted() -> Int {
+    #|  let v = [1, 2, 3, 4][0:4]
+    #|  let c = v.clamped_view(start=3, end=1)
+    #|  c.length() * 10 + c.start_offset()
+    #|}
+    #|
+    #|fn array_view_clamped_view_defaults() -> Int {
+    #|  let v = [1, 2, 3][1:3]
+    #|  let c = v.clamped_view()
+    #|  c.length() * 10 + c[0]
+    #|}
+    #|
+    #|fn array_view_clamped_view_end_only() -> Int {
+    #|  let v = [1, 2, 3, 4][0:4]
+    #|  let c = v.clamped_view(end=2)
+    #|  c.length() * 10 + c[1]
+    #|}
+    #|
+    #|fn array_view_clamped_view_start_clamp() -> Int {
+    #|  let v = [1, 2, 3, 4][0:4]
+    #|  let c = v.clamped_view(start=10)
+    #|  c.length() * 10 + c.start_offset()
+    #|}
+    #|
+    #|fn array_view_to_owned_middle() -> Int {
+    #|  let v = [1, 2, 3, 4, 5][1:4]
+    #|  let owned = v.to_owned()
+    #|  owned[0] * 100 + owned[1] * 10 + owned[2]
+    #|}
+    #|
+    #|fn array_view_to_owned_empty() -> Int {
+    #|  let v = [1, 2, 3][1:1]
+    #|  v.to_owned().length()
+    #|}
+    #|
+    #|fn array_view_to_owned_independent() -> Int {
+    #|  let mut xs = [1, 2, 3, 4]
+    #|  let v = xs[1:3]
+    #|  let owned = v.to_owned()
+    #|  xs[1] = 99
+    #|  xs[2] = 88
+    #|  owned[0] * 10 + owned[1]
+    #|}
+    #|
+    #|fn array_view_to_owned_strings() -> Int {
+    #|  let v = ["a", "bb", "ccc"][1:3]
+    #|  let owned = v.to_owned()
+    #|  owned[1].length() * 10 + owned.length()
+    #|}
+    #|
     #|fn mut_array_view_set() -> Int {
     #|  let mut xs = [1, 2, 3, 4, 5]
     #|  let mut v = xs.mut_view(start=1, end=4)
