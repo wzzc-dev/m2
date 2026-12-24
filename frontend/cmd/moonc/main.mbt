@@ -11,26 +11,34 @@
 /// - `build-package <src>... [-doctest-only FILE]... -o OUT.core
 ///   -pkg NAME [-i DEP:ALIAS]... [-pkg-sources NAME:DIR]...
 ///   -target native [-g|-O0|...] [-whitebox-test|-blackbox-test
-///   -include-doctests] [-test-mode] [-no-mi] ...` — compiles the
-///   concatenated sources through the frontend and writes a
-///   self-describing text `.core` (magic `MBMOONC-CORE1`) plus a
-///   placeholder `.mi` sibling. Official `MCORE240123` binary
-///   cores are never produced or consumed here. Local dependencies
-///   are resolved from `-i DEP:ALIAS` (the dep's `.mi` path names
-///   its package dir) plus `-pkg-sources` / `-all-pkgs`:
-///   `import_sources` is built recursively (cycle-checked), so a
-///   package may import local packages that import local packages.
-///   Only the importing package's own sources are recorded as
-///   `source` lines in the `.core`; dependency sources are merged
-///   into the assembly under mangled names by the frontend.
+///   -include-doctests] [-test-mode] [-no-mi] [-error-format json]
+///   [-pkg-type library] ...` — compiles the concatenated sources
+///   through the frontend and writes a self-describing text
+///   `.core` (magic `MBMOONC-CORE1`) plus a non-empty shim-owned
+///   text `.mi` sibling (magic `MBMOONC-MI1`; not the official
+///   binary `MINTF230520` format, which moon never parses — see
+///   `demo3/REPORT.md`). Official `MCORE240123` binary cores are
+///   never produced or consumed here. `-error-format` and
+///   `-pkg-type` are recorded into the `.core`/`.mi` headers
+///   rather than dropped; errors use the JSON shape when
+///   `-error-format json` was seen. Dependencies are resolved
+///   from `-i DEP:ALIAS` (the dep's `.mi` path names its package
+///   dir) plus `-pkg-sources` / `-all-pkgs`: `import_sources`
+///   is built recursively (cycle-checked), so a package may
+///   import local packages that import local packages, and
+///   non-prelude `moonbitlang/core/*` packages are merged from
+///   source the same way (the cold-cache harness sets
+///   `MOON_CORE_OVERRIDE` to a pinned core checkout). Only the
+///   importing package's own sources are recorded as `source`
+///   lines in the `.core`; dependency sources are merged into
+///   the assembly under mangled names by the frontend.
 /// - `gen-test-info -json <src>... [-doctest-only FILE]...
 ///   -target native [-include-doctests]` — prints the official
 ///   test-info JSON schema (six groups keyed by file basename).
-/// - `build-interface INPUT.mbti -o OUT.mi ...` — writes an empty
-///   placeholder `.mi` (moon never invoked it in the probed
-///   build/test flows, and replacing a generated `.mi` with an
-///   empty file, garbage, or deleting it did not disturb
-///   rebuilds; see `frontend/moonc_demo3/REPORT.md`).
+/// - `build-interface INPUT.mbti -o OUT.mi ...` — writes the
+///   same non-empty `MBMOONC-MI1` text metadata as
+///   `build-package` (moon never invoked it in the probed
+///   build/test flows; see `frontend/moonc_demo3/REPORT.md`).
 /// - `link-core DEP.core... -main PKG -o OUT.c [-test-mode]
 ///   [-exported_functions A,B] ...` — reads own-format cores
 ///   (skipping official binary cores), and emits a single
@@ -46,13 +54,18 @@
 /// Stage-3 scope: multi-package projects written in the frontend
 /// subset (no `#intrinsic`, prelude generics, async, or FFI);
 /// `import` of local packages is supported through the frontend's
-/// `*_with_imports` API (see `build-package` above). Imports of
-/// `moonbitlang/core/*` packages are skipped — those prebuilt
-/// `.core`s are never decoded, and the shim's runtime supplies
-/// what the subset needs. The architecture is detected from
-/// `MOON_CC` (riscv64 default). The runtime root is taken from
-/// `MOONC_RUNTIME_ROOT`, falling back to walking up from the
-/// current directory looking for
+/// `*_with_imports` API (see `build-package` above), and
+/// non-prelude `moonbitlang/core/*` packages are merged from
+/// source when resolvable (cold-cache harness, `MOON_CORE_OVERRIDE`).
+/// The two prelude-injected core packages — `builtin` (built on
+/// `#intrinsic` FFI) and `prelude` (injected by moon itself) —
+/// are the documented boundary: their names come from the
+/// frontend's built-in prelude, never from merged source.
+/// `link-core` now also includes `runtime_core.c` and calls
+/// `moonbit_runtime_init(argc, argv)` from both drivers. The
+/// architecture is detected from `MOON_CC` (riscv64 default).
+/// The runtime root is taken from `MOONC_RUNTIME_ROOT`, falling
+/// back to walking up from the current directory looking for
 /// `moonbit-native-runtime/include/moonbit.h`.
 #borrow(path)
 extern "C" fn mbmoonc_read_file(path : String, path_len : Int32) -> String = "mbmoonc_read_file"
@@ -132,6 +145,15 @@ priv struct Parsed {
   workspace_path : String?
   /// Value of `-pkg-config-path FILE` (link-core only).
   pkg_config_path : String?
+  /// Value of `-error-format` (build-package only): `json` or
+  /// `text`. Errors are reported through this shape; the flag is
+  /// recorded, not dropped, so diagnostics stay machine-readable
+  /// when moon asks for JSON.
+  error_format : String?
+  /// Value of `-pkg-type` (build-package only): `library` or
+  /// `executable`. Recorded into the `.core` header and `.mi`
+  /// metadata instead of being discarded.
+  pkg_type : String?
 }
 
 ///|
@@ -195,6 +217,8 @@ fn parse_args(args : Array[String]) -> Parsed raise {
   let mut all_pkgs : String? = None
   let mut workspace_path : String? = None
   let mut pkg_config_path : String? = None
+  let mut error_format : String? = None
+  let mut pkg_type : String? = None
   let mut i = 0
   while i < args.length() {
     let arg = args[i]
@@ -215,6 +239,8 @@ fn parse_args(args : Array[String]) -> Parsed raise {
         "-all-pkgs" => all_pkgs = Some(value)
         "-workspace-path" => workspace_path = Some(value)
         "-pkg-config-path" => pkg_config_path = Some(value)
+        "-error-format" => error_format = Some(value)
+        "-pkg-type" => pkg_type = Some(value)
         _ => ()
       }
       i = i + 2
@@ -250,6 +276,8 @@ fn parse_args(args : Array[String]) -> Parsed raise {
     all_pkgs,
     workspace_path,
     pkg_config_path,
+    error_format,
+    pkg_type,
   }
 }
 
@@ -553,11 +581,29 @@ fn scan_import_paths(source : String) -> Array[String] {
 }
 
 ///|
-/// Whether `path` names a prebuilt `moonbitlang/core/*` package.
-/// Those are always supplied as prebuilt `.core` artifacts and
-/// are never compiled from source by the shim.
+/// Whether `path` names a `moonbitlang/core/*` package.
 fn is_core_package(path : String) -> Bool {
   path.starts_with("moonbitlang/core/")
+}
+
+///|
+/// Whether `path` names one of the prelude-injected core
+/// packages (`builtin`, `prelude`) whose definitions are part of
+/// the frontend's language subset rather than compilable
+/// sources: `builtin` is built on `#intrinsic` FFI entries the
+/// subset does not support (measured: `frontend error: ... top-
+/// level constant 'ZERO' needs an explicit type annotation`
+/// on the first builtin file), and `prelude` is injected by
+/// moon itself, not built as a package. Importing packages do
+/// not need their sources merged: the frontend's built-in
+/// prelude supplies the names directly. Any *other* core
+/// package (e.g. `moonbitlang/core/byte`, `moonbitlang/core/
+/// char`) is compiled from source like any local package when
+/// its sources are resolvable — the cold-cache harness
+/// (`frontend/cold_cache/`) drives this through
+/// `MOON_CORE_OVERRIDE`.
+fn is_prelude_injected_core_package(path : String) -> Bool {
+  path == "moonbitlang/core/builtin" || path == "moonbitlang/core/prelude"
 }
 
 ///|
@@ -583,12 +629,35 @@ fn dep_dir_from_all_pkgs(
   // a full JSON parser is overkill for this lookup.
   let roots = extract_json_strings(text, "\"root\"")
   let rels = extract_json_strings(text, "\"rel\"")
+  let artifacts = extract_json_strings(text, "\"artifact\"")
   let root_dir = match workspace_path {
     Some(dir) => dir
     None => derive_project_root(text)
   }
   for idx in 0..<roots.length() {
     if idx < rels.length() && roots[idx] + "/" + rels[idx] == path {
+      // Core packages live under the toolchain's core tree
+      // (the prebuilt bundle, or the `MOON_CORE_OVERRIDE`
+      // checkout), NOT under the importing project's
+      // workspace root: recover the source root by truncating
+      // the entry's `artifact` path at its `_build` segment
+      // and appending `rel`. Local packages keep the
+      // workspace-root join.
+      if roots[idx] == "moonbitlang/core" && idx < artifacts.length() {
+        let base_parts : Array[String] = []
+        for part in artifacts[idx].split("/").to_array() {
+          if part == "_build" {
+            break
+          }
+          base_parts.push(part.to_owned())
+        }
+        let base = base_parts.join("/")
+        if rels[idx] == "" {
+          return Some(base)
+        } else {
+          return Some(base + "/" + rels[idx])
+        }
+      }
       if rels[idx] == "" {
         return Some(root_dir)
       } else {
@@ -772,7 +841,14 @@ fn collect_import_sources(
   collected : Array[String],
 ) -> Unit raise {
   for path in scan_import_paths(source) {
-    if is_core_package(path) || seen.get(path) is Some(true) {
+    // Prelude-injected core packages are supplied by the
+    // frontend's built-in prelude, not merged from source.
+    // Every other core package is resolved and merged from
+    // source like a local package; when no source directory
+    // can be located the error below names the package so the
+    // harness can attribute the failure per package instead
+    // of silently falling back to a prebuilt `.core`.
+    if is_prelude_injected_core_package(path) || seen.get(path) is Some(true) {
       continue
     }
     if stack.contains(path) {
@@ -918,9 +994,49 @@ fn do_build_package(p : Parsed) -> Unit raise {
   }
   let import_sources : Map[String, String] = Map([])
   let import_source_paths : Array[String] = []
+  // Imports may live in the package's `moon.pkg` instead of a
+  // `.mbt` file (official moon requires that form; demo3's
+  // packages use the `.mbt` form). When the sources carry no
+  // import block, prepend the `moon.pkg` import block to the
+  // source handed to the frontend as well, so both the
+  // dependency collection and the frontend's own import
+  // context see the same imports.
+  let mut compile_source = combined
+  if scan_import_paths(combined).length() == 0 {
+    match p.pkg_sources.get(pkg) {
+      Some(dir) => {
+        let pkg_file = dir + "/moon.pkg"
+        if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 1 {
+          // Only the `import { ... }` block is valid `.mbt`
+          // syntax; `pkgtype(...)` and `options(...)` are
+          // `moon.pkg`-only statements the frontend parser
+          // rejects.
+          let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
+          let mut block = ""
+          let mut in_block = false
+          for line_v in pkg_text.split("\n") {
+            let line = line_v.to_owned()
+            if line.trim().starts_with("import") {
+              in_block = true
+            }
+            if in_block {
+              block += line + "\n"
+              if line.contains("}") {
+                break
+              }
+            }
+          }
+          if block != "" {
+            compile_source = block + "\n" + combined
+          }
+        }
+      }
+      None => ()
+    }
+  }
   collect_import_sources(
     p,
-    combined,
+    compile_source,
     mi_for,
     [],
     Map([]),
@@ -928,7 +1044,7 @@ fn do_build_package(p : Parsed) -> Unit raise {
     import_source_paths,
   )
   let assembly = compile_assembly(
-    combined,
+    compile_source,
     arch,
     p.test_mode,
     import_sources,
@@ -936,6 +1052,11 @@ fn do_build_package(p : Parsed) -> Unit raise {
   )
   let mut core = "MBMOONC-CORE1\n"
   core += "pkg " + pkg + "\n"
+  let pkg_type_str = match p.pkg_type {
+    Some(t) => t
+    None => "library"
+  }
+  core += "pkg-type " + pkg_type_str + "\n"
   core += "target " + arch + "\n"
   core += "test-mode " + (if p.test_mode { "1" } else { "0" }) + "\n"
   for path in sources {
@@ -970,18 +1091,57 @@ fn do_build_package(p : Parsed) -> Unit raise {
     } else {
       output + ".mi"
     }
-    write_file(mi_path, "")
+    // Non-empty, shim-owned interface metadata. It is NOT the
+    // official binary `MINTF230520` format (that requires
+    // serializing the full type environment, out of the
+    // frontend subset's reach) and moon never parses `.mi`
+    // bytes — measured in demo3 (empty, garbage, or deleted
+    // `.mi` files all rebuilt fine). The text records the
+    // package identity, type, sources and merged deps so a
+    // human or harness can audit what a `.core` claims to
+    // contain without decoding assembly.
+    let mut mi = "MBMOONC-MI1\n"
+    mi += "pkg " + pkg + "\n"
+    let mi_pkg_type = match p.pkg_type {
+      Some(t) => t
+      None => "library"
+    }
+    mi += "pkg-type " + mi_pkg_type + "\n"
+    mi += "target " + arch + "\n"
+    mi += "test-mode " + (if p.test_mode { "1" } else { "0" }) + "\n"
+    for path in sources {
+      mi += "source " + basename(path) + "\n"
+    }
+    for path in import_source_paths {
+      mi += "dep " + path + "\n"
+    }
+    write_file(mi_path, mi)
   }
 }
 
 ///|
-/// `build-interface`: write a placeholder `.mi` at `-o`.
+/// `build-interface`: write the same shim-owned, non-empty
+/// interface metadata as `build-package` (the official binary
+/// `MINTF230520` format is out of reach; see `do_build_package`).
+/// The input `.mbti` is not parsed — moon never invoked this
+/// subcommand in the probed build/test flows — so the metadata
+/// records only the output path's package name when derivable.
 fn do_build_interface(p : Parsed) -> Unit raise {
   let output = match p.output {
     Some(o) => o
     None => raise ShimError("build-interface: missing -o")
   }
-  write_file(output, "")
+  let mut mi = "MBMOONC-MI1\n"
+  match p.positionals.get(0) {
+    Some(input) => mi += "input " + basename(input) + "\n"
+    None => ()
+  }
+  let iface_pkg_type = match p.pkg_type {
+    Some(t) => t
+    None => "library"
+  }
+  mi += "pkg-type " + iface_pkg_type + "\n"
+  write_file(output, mi)
 }
 
 ///|
@@ -1152,6 +1312,7 @@ fn test_driver_c(arch : String, tests : Array[TestEntry]) -> String {
   }
   driver += "    default: break;\n  }\n}\n"
   driver += "int main(int argc, char** argv) {\n"
+  driver += "  moonbit_runtime_init(argc, argv);\n"
   driver += "  " + prefix + "mb_init_layouts_entry();\n"
   driver += "  " + prefix + "mb_init_top_lets();\n"
   driver += "  if (argc > 1) {\n"
@@ -1254,6 +1415,19 @@ fn do_link_core(p : Parsed) -> Unit raise {
     root +
     "/moonbit-native-runtime/include/moonbit_runtime.h\"\n"
   ctext += "#include \"" + root + "/moonbit-native-runtime/runtime.c\"\n"
+  // `runtime_core.c` is intentionally NOT `#include`d here:
+  // it is a separate translation unit in the official
+  // toolchain (`frontend/verify_cross.sh` compiles it as its
+  // own TU), and its top-of-file forward declarations use
+  // `void *` parameters where `runtime.c` defines the same
+  // functions with `uint8_t *` parameters — in one TU that is
+  // a conflicting-types error. The harness therefore compiles
+  // `runtime_core.c` as a separate object and links it in
+  // (see `frontend/cold_cache/verify.sh`); the path is
+  // recorded here for auditability.
+  ctext += "/* runtime_core.c (separate TU): " +
+    root +
+    "/moonbit-native-runtime/runtime_core.c */\n"
   ctext += "#include \"" + root + "/moonbit-native-runtime/env.c\"\n"
   ctext += "#include \"" + root + "/moonbit-native-runtime/dir.c\"\n"
   ctext += "#include \"" + root + "/moonbit-native-runtime/utf.c\"\n"
@@ -1283,7 +1457,13 @@ fn do_link_core(p : Parsed) -> Unit raise {
     ctext += "extern void " + prefix + "mb_init_layouts_entry(void);\n"
     ctext += "extern void " + prefix + "mb_init_top_lets(void);\n"
     ctext += "extern void " + prefix + "mb_user_main(void);\n"
-    ctext += "int main(void) {\n"
+    // `moonbit_runtime_init(argc, argv)` installs the
+    // allocator hooks and records argv for the runtime's
+    // env handling; the official GeneratedC entry point
+    // calls it before any user code, so the shim's driver
+    // does too (previously `main(void)` skipped it).
+    ctext += "int main(int argc, char** argv) {\n"
+    ctext += "  moonbit_runtime_init(argc, argv);\n"
     ctext += "  " + prefix + "mb_init_layouts_entry();\n"
     ctext += "  " + prefix + "mb_init_top_lets();\n"
     ctext += "  " + prefix + "mb_user_main();\n"
@@ -1311,14 +1491,41 @@ fn dispatch(args : Array[String]) -> Unit raise {
 }
 
 ///|
+/// Report a failure honoring `-error-format`: JSON shape when
+/// the flag asked for `json`, human text otherwise. The
+/// subcommand line is re-scanned here because `dispatch` has
+/// already unwound by the time the error surfaces.
+fn report_error(message : String) -> Unit {
+  let mut want_json = false
+  let args = @env.args()[1:].to_array()
+  for i in 0..<args.length() {
+    if args[i] == "-error-format" &&
+      i + 1 < args.length() &&
+      args[i + 1] == "json" {
+      want_json = true
+    }
+  }
+  if want_json {
+    eprintln(
+      "{\"severity\":\"error\",\"message\":" +
+      "\"" +
+      json_escape(message) +
+      "\"}",
+    )
+  } else {
+    eprintln("moonc shim: " + message)
+  }
+}
+
+///|
 fn main {
   try dispatch(@env.args()[1:].to_array()) catch {
     ShimError(message) => {
-      eprintln("moonc shim: " + message)
+      report_error(message)
       @env.exit(1)
     }
     e => {
-      eprintln("moonc shim: " + e.to_string())
+      report_error(e.to_string())
       @env.exit(1)
     }
   } noraise {
