@@ -8226,15 +8226,14 @@ fn extract_impl(
           if is_builtin_self_head(head) {
             // Builtin self types (`Byte`, `String`, `Array[Int]`, ...)
             // keep their real `Ty` instead of a `TyNamed` spelling.
-            if impl_type_params.length() != 0 {
-              raise error_at(
-                loc,
-                "generic impl of builtin type '\{head}' is not supported in the subset",
-              )
-            }
+            // A generic container self type (`impl[T] Trait for
+            // Array[T]`) keeps the `TyVar` argument: `receiver_ty_args`
+            // maps it to `TyArray(TyVar("T"))`, and typecheck binds
+            // the impl-level parameter from the receiver's concrete
+            // element type at each call site.
             let args : Array[Ty] = []
             for arg in tys.to_array() {
-              args.push(extract_type(arg, [], ctx))
+              args.push(extract_type(arg, impl_type_params, ctx))
             }
             (receiver_ty_args(head, args), true)
           } else if tys.length() == 0 {
@@ -8349,9 +8348,13 @@ fn extract_impl(
                     TyNamedArgs(self_name, args)
                   }
                   (_, _) => {
+                    // Builtin self types (including a generic
+                    // container self type `Array[T]`): extract with
+                    // the impl-level quantifiers so a `TyVar` argument
+                    // resolves against the impl type parameters.
                     let args : Array[Ty] = []
                     for arg in tys.to_array() {
-                      args.push(extract_type(arg, [], ctx))
+                      args.push(extract_type(arg, impl_type_params, ctx))
                     }
                     receiver_ty_args(name, args)
                   }

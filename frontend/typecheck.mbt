@@ -2878,6 +2878,78 @@ fn instantiate(
 /// has no `impl Trait for T` relation declarations and no
 /// multi-method requirement tracking; each impl method is registered
 /// independently, mirroring `impl_key` lookups at call sites).
+
+///|
+/// Base name under which an impl for `concrete` is registered in
+/// `ctx.impls` (the receiver's bare name: `Byte` for `TyByte`,
+/// `Array` for `TyArray(_)`, ...). `None` for types that cannot
+/// carry a body impl in the subset (function types, tuples, ...).
+fn impl_base_name(concrete : Ty) -> String? {
+  match concrete {
+    TyNamed(name) | TyStruct(name) | TyEnum(name) => Some(name)
+    TyArray(_) => Some("Array")
+    TyFixedArray(_) => Some("FixedArray")
+    TyArrayView(_) => Some("ArrayView")
+    TyMutArrayView(_) => Some("MutArrayView")
+    TyReadOnlyArray(_) => Some("ReadOnlyArray")
+    TyUninitializedArray(_) => Some("UninitializedArray")
+    TyBool => Some("Bool")
+    TyByte => Some("Byte")
+    TyChar => Some("Char")
+    TyUnit => Some("Unit")
+    TyInt => Some("Int32")
+    TyInt64 => Some("Int64")
+    TyUInt => Some("UInt32")
+    TyUInt64 => Some("UInt64")
+    TyInt16 => Some("Int16")
+    TyUInt16 => Some("UInt16")
+    TyFloat => Some("Float")
+    TyDouble => Some("Double")
+    TyString => Some("String")
+    TyStringView => Some("StringView")
+    TyBytes => Some("Bytes")
+    TyBytesView => Some("BytesView")
+    TyError => Some("Error")
+    TySourceLoc => Some("SourceLoc")
+    _ => None
+  }
+}
+
+///|
+/// Whether a generic impl template's self type matches the concrete
+/// type and its own impl-level constraints hold for the bindings
+/// induced by the match (e.g. `impl[T : Eq] Eq for Array[T]`
+/// satisfies `Eq` for `Array[Byte]` only when `Byte` itself has an
+/// `Eq` impl). Shape matching is tried with `unify_ty`; a mismatch
+/// or a failing nested constraint rejects the template.
+fn template_matches_concrete(
+  template : SubImpl,
+  concrete : Ty,
+  ctx : CheckCtx,
+) -> Bool {
+  let bindings : Map[String, Ty] = Map([])
+  let matched = try {
+    unify_ty(template.self_ty, concrete, bindings, "impl template self type")
+    true
+  } catch {
+    FrontendError(_) => false
+  }
+  if !matched {
+    return false
+  }
+  for (param, trait_name) in template.impl_constraints {
+    match bindings.get(param) {
+      Some(bound) =>
+        if !type_has_trait_impl(ctx, bound, trait_name) {
+          return false
+        }
+      None => return false
+    }
+  }
+  true
+}
+
+///|
 fn type_has_trait_impl(
   ctx : CheckCtx,
   concrete : Ty,
@@ -2886,9 +2958,11 @@ fn type_has_trait_impl(
   // Bindings from a receiver-type decode (`decode_instance_args`)
   // are `TyNamed` instance names (`Box__Int`); the impl table is
   // keyed by the same names, so accept `TyNamed` alongside the
-  // resolved `TyStruct`/`TyEnum` shapes.
-  match concrete {
-    TyNamed(name) | TyStruct(name) | TyEnum(name) =>
+  // resolved `TyStruct`/`TyEnum` shapes. Scalar and container
+  // builtins key by their bare base name (`Byte`, `Array`, ...)
+  // through `impl_base_name`.
+  match impl_base_name(concrete) {
+    Some(name) =>
       // Any impl of this trait for this type satisfies the constraint;
       // the impl table is keyed by (self type, method), so probe one
       // method of the trait (the subset requires at least one method
@@ -2905,15 +2979,9 @@ fn type_has_trait_impl(
             // the constraint.
             for template in ctx.impl_templates {
               if template.trait_name == trait_name &&
-                template.method == method.name {
-                match template.self_ty {
-                  TyNamed(base) if base == name => return true
-                  TyNamedArgs(base, _) =>
-                    if decode_instance_args(base, name) is Some(_) {
-                      return true
-                    }
-                  _ => ()
-                }
+                template.method == method.name &&
+                template_matches_concrete(template, concrete, ctx) {
+                return true
               }
             }
           }
@@ -2921,7 +2989,7 @@ fn type_has_trait_impl(
         }
         None => false
       }
-    _ => false
+    None => false
   }
 }
 
@@ -15605,6 +15673,23 @@ fn check_expr_mut_try(
                 }
               None => ()
             }
+          // A generic builtin container self type (`impl[T] Trait
+          // for Array[T]`): the receiver's concrete element type
+          // binds the impl-level parameter directly through
+          // `unify_ty` (`type_name` is the container base name, not
+          // an instance key, so `decode_instance_args` cannot apply).
+          TyArray(_)
+          | TyFixedArray(_)
+          | TyArrayView(_)
+          | TyMutArrayView(_)
+          | TyReadOnlyArray(_)
+          | TyUninitializedArray(_) =>
+            unify_ty(
+              impl_decl.self_ty,
+              res_to_ty(receiver_typed.ty),
+              bindings,
+              "receiver type '\{type_name}'",
+            )
           _ => ()
         }
         let typed_args : Array[TypedExpr] = []
@@ -15686,7 +15771,15 @@ fn check_expr_mut_try(
                 impl_decl.type_params + impl_decl.impl_type_params,
                 all_values,
               ) {
-              TyNamed(name) if name == "Self" => TyNamed(type_name)
+              // A builtin container self type keeps its real
+              // container `Ty` (`TyArray(Int)`), not a `TyNamed`
+              // spelling of the base name.
+              TyNamed(name) if name == "Self" =>
+                if impl_decl.is_builtin {
+                  instantiated.self_ty
+                } else {
+                  TyNamed(type_name)
+                }
               other => other
             }
           }
@@ -24264,6 +24357,39 @@ fn check_program(
           }
         }
       }
+      // A generic builtin container self type (`impl[T] Trait for
+      // Array[T]`): the element argument may mention impl-level
+      // quantifier parameters, and every impl-level parameter must
+      // be determined by the self type so a call site can infer it
+      // from the receiver's concrete element type.
+      TyArray(elem)
+      | TyFixedArray(elem)
+      | TyArrayView(elem)
+      | TyMutArrayView(elem)
+      | TyReadOnlyArray(elem)
+      | TyUninitializedArray(elem) =>
+        if impl_decl.impl_type_params.length() == 0 {
+          // Concrete container impl (`impl Trait for Array[Int]`)
+          // with no quantifier: allowed, registered under the base
+          // name like any other concrete builtin impl.
+        } else {
+          check_decl_type_vars(
+            elem,
+            impl_decl.impl_type_params,
+            structs,
+            enums,
+            generic_structs,
+            generic_enums,
+            "impl '\{impl_decl.trait_name}.\{impl_decl.method}' self type",
+          )
+          for param in impl_decl.impl_type_params {
+            if !ty_mentions_var(elem, param) {
+              raise FrontendError(
+                "impl type parameter '\{param}' of '\{impl_decl.trait_name}.\{impl_decl.method}' is not determined by the self type '\{ty_name(impl_decl.self_ty)}'",
+              )
+            }
+          }
+        }
       _ => ()
     }
     for (param, trait_name) in impl_decl.impl_constraints {
