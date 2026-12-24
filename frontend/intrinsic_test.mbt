@@ -299,6 +299,25 @@ test "v128 intrinsic with the wrong arity is rejected" {
 }
 
 ///|
+
+///|
+test "v128_load intrinsic resolves in the same package as the declaration" {
+  // Core declares `v128_load` in `simd.mbt` and calls it from
+  // `bitstring_v128.mbt`; within one compilation unit the
+  // declaration is registered, so the call resolves.
+  let src =
+    #|#borrow(bytes)
+    #|#intrinsic("%v128.v128_load")
+    #|fn v128_load(bytes : FixedArray[Byte], offset : Int32) -> V128 {
+    #|  bytes
+    #|}
+    #|fn use_it(bytes : FixedArray[Byte], offset : Int32) -> V128 {
+    #|  v128_load(bytes, offset)
+    #|}
+  let _ = ir_of(src)
+}
+
+///|
 test "v128_load_i16x8 accepts a String target and rejects other targets" {
   // A String target is the valid overload; this source must check.
   let src =

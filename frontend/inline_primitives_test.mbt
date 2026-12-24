@@ -203,3 +203,62 @@ test "inline primitive unknown name is rejected precisely" {
     #|fn nope(x : Int32) -> Int32 = "%i32_nope"
   expect_failure(source, "unsupported inline primitive '%i32_nope'")
 }
+
+///|
+test "inline primitive Type::method dispatches through the dot spelling" {
+  // Core `UInt32::reinterpret_as_int(self : UInt32) -> Int32 =
+  // "%u32.to_i32_reinterpret"`: the declaration registers for dot
+  // calls like an ordinary `Type::method`, and the qualified
+  // spelling routes to the same declaration.
+  let source =
+    #|pub fn UInt32::reinterpret_as_int(self : UInt32) -> Int32 =
+    #|  "%u32.to_i32_reinterpret"
+    #|fn via_dot(v : UInt32) -> Int {
+    #|  v.reinterpret_as_int()
+    #|}
+    #|fn via_qualified(v : UInt32) -> Int {
+    #|  UInt32::reinterpret_as_int(v)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @UInt32__reinterpret_as_int(i32 %self)")
+  assert_has(ir, "call i32 @UInt32__reinterpret_as_int(i32 %v)")
+}
+
+///|
+test "inline primitive Type::method dispatches through the dot spelling (Int64)" {
+  // Core `UInt64::reinterpret_as_int64(self : UInt64) -> Int64 =
+  // "%u64.to_i64_reinterpret"`.
+  let source =
+    #|pub fn UInt64::reinterpret_as_int64(self : UInt64) -> Int64 =
+    #|  "%u64.to_i64_reinterpret"
+    #|fn via_dot(v : UInt64) -> Int64 {
+    #|  v.reinterpret_as_int64()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i64 @UInt64__reinterpret_as_int64(i64 %self)")
+  assert_has(ir, "call i64 @UInt64__reinterpret_as_int64(i64 %v)")
+}
+
+///|
+test "inline primitive associated Type::method takes the qualified spelling only" {
+  // Core `UInt32::trunc_double(val : Double) -> UInt32 =
+  // "%f64.to_u32"`: the first parameter is a data parameter, so a
+  // dot call on a UInt32 value never binds to it.
+  let source =
+    #|pub fn UInt32::trunc_double(val : Double) -> UInt32 = "%f64.to_u32"
+    #|fn via_qualified(x : Double) -> UInt32 {
+    #|  UInt32::trunc_double(x)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @UInt32__trunc_double(double %val)")
+  assert_has(ir, "call i32 @UInt32__trunc_double(double %x)")
+  expect_failure(
+    (
+      #|pub fn UInt32::trunc_double(val : Double) -> UInt32 = "%f64.to_u32"
+      #|fn bad(v : UInt32) -> UInt32 {
+      #|  v.trunc_double(1.5)
+      #|}
+    ),
+    "method call '.trunc_double()' on a non-struct/non-enum value of type UInt",
+  )
+}

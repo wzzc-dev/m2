@@ -157,6 +157,51 @@ test "method whose first parameter is not the receiver is rejected" {
 }
 
 ///|
+test "associated function with a non-receiver first parameter is accepted" {
+  // Core `Array::unsafe_make_uninit(len : Int32) -> Array[T]` and
+  // `ReadOnlyArray::from_array(array : ArrayView[T])`: the first
+  // parameter is a data parameter, not the receiver; the
+  // declaration is called only in the qualified spelling.
+  let source =
+    #|pub fn Bool::from_int(value : Int32) -> Bool {
+    #|  value != 0
+    #|}
+    #|fn from_value(n : Int) -> Bool {
+    #|  Bool::from_int(n)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i1 @Bool__from_int(i32 %value)")
+  assert_has(ir, "call i1 @Bool__from_int(i32 %n)")
+  // A dot call on a Bool value never binds to the associated
+  // function (the receiver would land in the data parameter).
+  expect_failure(
+    (
+      #|pub fn Bool::from_int(value : Int32) -> Bool {
+      #|  value != 0
+      #|}
+      #|fn bad(b : Bool) -> Bool {
+      #|  b.from_int(1)
+      #|}
+    ),
+    "method call '.from_int()' on a non-struct/non-enum value of type Bool",
+  )
+}
+
+///|
+test "method with a non-receiver first parameter and non-receiver return is rejected" {
+  // The associated-function escape hatch requires the return type
+  // to be the receiver type itself.
+  expect_failure(
+    (
+      #|pub fn Bool::from_int(value : Int32) -> Int32 {
+      #|  value
+      #|}
+    ),
+    "first parameter must be 'Bool'",
+  )
+}
+
+///|
 test "method on a user-defined struct type is rejected" {
   expect_failure(
     (

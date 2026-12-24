@@ -5050,6 +5050,17 @@ fn check_builtin_method_call(
         "internal typecheck error: builtin method '\{func.name}' has no signature",
       )
   }
+  // An associated function (first parameter is not the receiver
+  // type — core `UInt32::trunc_double(val : Double)`,
+  // `Array::unsafe_make_uninit(len : Int32)`) has no receiver
+  // slot: dot calls never bind to it, since the receiver would
+  // land in the data parameter. Only the qualified
+  // `Type::method(...)` spelling calls it.
+  if raw_sig.params.length() != 0 && !is_receiver_type(recv, raw_sig.params[0]) {
+    raise FrontendError(
+      "method call '.\{method}()' on a non-struct/non-enum value of type \{res_name(receiver_typed.ty)}",
+    )
+  }
   match raw_sig.err_ty {
     Some(_) =>
       if !in_try {

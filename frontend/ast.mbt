@@ -6686,23 +6686,45 @@ fn extract_fun(
       )
     None => ([], [])
   }
-  // A builtin `Type::method` takes its receiver as its first
-  // parameter (whatever it is named — core spells `Char::to_hex`
-  // with a `char` parameter, not `self`), and that parameter's
-  // declared type must be the receiver type itself: a scalar
-  // receiver requires exactly its `Ty`, a parameterized receiver
-  // requires the same container with any element type. A method
-  // with no parameters, or whose first parameter is a different
-  // builtin type, is rejected here rather than mis-dispatching.
+  // A builtin `Type::method` is one of two shapes. A method
+  // takes its receiver as its first parameter (whatever it is
+  // named — core spells `Char::to_hex` with a `char` parameter,
+  // not `self`); that parameter's declared type must be the
+  // receiver type itself: a scalar receiver requires exactly its
+  // `Ty`, a parameterized receiver requires the same container
+  // with any element type. An associated function (`Type::make`
+  // style, e.g. core `Array::unsafe_make_uninit(len : Int32)` or
+  // `ReadOnlyArray::from_array(array : ArrayView[T])`) has no
+  // receiver parameter: its first parameter is a data parameter,
+  // so the receiver check is skipped when the declaration's
+  // return type is the receiver type itself (or the receiver
+  // container with any element type). Dot dispatch never reaches
+  // an associated function (see `check_builtin_method_call`); it
+  // is called only in the qualified `Type::method(...)` spelling.
+  // A method with no parameters, or whose first parameter is a
+  // different builtin type and whose return type is not the
+  // receiver type, is rejected here rather than mis-dispatching.
   match receiver {
     Some(recv) =>
       match params.get(0) {
         Some((_, self_ty)) =>
           if !is_receiver_type(recv, self_ty) {
-            raise error_at(
-              fun_decl.loc,
-              "method '\{recv}::\{fun_decl.name.name}' first parameter must be '\{recv}' (got \{ty_name(self_ty)})",
-            )
+            match fun_decl.return_type {
+              Some(ret_syntax) =>
+                match extract_type(ret_syntax, type_params, ctx) {
+                  ret_ty if is_receiver_type(recv, ret_ty) => ()
+                  _ =>
+                    raise error_at(
+                      fun_decl.loc,
+                      "method '\{recv}::\{fun_decl.name.name}' first parameter must be '\{recv}' (got \{ty_name(self_ty)})",
+                    )
+                }
+              None =>
+                raise error_at(
+                  fun_decl.loc,
+                  "method '\{recv}::\{fun_decl.name.name}' first parameter must be '\{recv}' (got \{ty_name(self_ty)})",
+                )
+            }
           }
         None =>
           raise error_at(
@@ -6715,35 +6737,42 @@ fn extract_fun(
   // Materialize a `Self` / `Self[T]` first parameter to the
   // receiver's own type, keeping the element arguments of the
   // `Self[...]` spelling (`Self[T]` -> `Array[T]`). The rest of
-  // the pipeline only knows the concrete `Ty` variants.
+  // the pipeline only knows the concrete `Ty` variants. Only a
+  // receiver-shaped first parameter is rewritten: an associated
+  // function's first parameter is a data parameter and may spell
+  // a non-receiver type.
   let params = match receiver {
     Some(recv) =>
       match params.get(0) {
         Some((param_name, self_ty)) =>
-          match self_ty {
-            TyNamed(name) if name == "Self" => {
-              let rewritten : Array[(String, Ty)] = [
-                (param_name, receiver_ty(recv)),
-              ]
-              let mut i = 1
-              while i < params.length() {
-                rewritten.push(params[i])
-                i = i + 1
+          if !is_receiver_type(recv, self_ty) {
+            params
+          } else {
+            match self_ty {
+              TyNamed(name) if name == "Self" => {
+                let rewritten : Array[(String, Ty)] = [
+                  (param_name, receiver_ty(recv)),
+                ]
+                let mut i = 1
+                while i < params.length() {
+                  rewritten.push(params[i])
+                  i = i + 1
+                }
+                rewritten
               }
-              rewritten
-            }
-            TyNamedArgs(name, args) if name == "Self" => {
-              let rewritten : Array[(String, Ty)] = [
-                (param_name, receiver_ty_args(recv, args)),
-              ]
-              let mut i = 1
-              while i < params.length() {
-                rewritten.push(params[i])
-                i = i + 1
+              TyNamedArgs(name, args) if name == "Self" => {
+                let rewritten : Array[(String, Ty)] = [
+                  (param_name, receiver_ty_args(recv, args)),
+                ]
+                let mut i = 1
+                while i < params.length() {
+                  rewritten.push(params[i])
+                  i = i + 1
+                }
+                rewritten
               }
-              rewritten
+              _ => params
             }
-            _ => params
           }
         None => params
       }
@@ -10171,12 +10200,12 @@ fn extract_inline_prim_fun(
     let (param_name, _) = pair
     args.push(SVar(param_name))
   }
-  let bare_name = match fun_decl.type_name {
-    Some(type_name) =>
-      match builtin_receiver_name(type_name) {
-        Some(recv) => recv + "::" + fun_decl.name.name
-        None => fun_decl.name.name
-      }
+  let recv = match fun_decl.type_name {
+    Some(type_name) => builtin_receiver_name(type_name)
+    None => None
+  }
+  let bare_name = match recv {
+    Some(recv) => recv + "::" + fun_decl.name.name
     None => fun_decl.name.name
   }
   {
@@ -10209,7 +10238,13 @@ fn extract_inline_prim_fun(
     // `fn[T] FixedArray::at` reach the same instantiation path as
     // user generics), so keep `None` here.
     intrinsic: None,
-    receiver: None,
+    // A `Type::method` inline primitive on a builtin receiver
+    // registers for dot-call dispatch like an ordinary
+    // `Type::method` (`check_builtin_method_call` requires the
+    // first parameter to be the receiver, so associated inline
+    // primitives such as `UInt32::trunc_double(val : Double)`
+    // only ever resolve through the qualified spelling).
+    receiver: recv,
   }
 }
 
