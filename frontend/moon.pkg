@@ -2,6 +2,7 @@ import {
   "Kaida-Amethyst/MoonLLVM/IR",
   "Kaida-Amethyst/MoonMIR/riscv64",
   "Kaida-Amethyst/MoonMIR/aarch64",
+  "Kaida-Amethyst/MoonMIR/x86_64",
   "moonbitlang/parser",
   "moonbitlang/parser/attribute",
   "moonbitlang/parser/syntax",

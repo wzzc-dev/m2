@@ -123,6 +123,31 @@ pub fn test_aarch64_assembly_with_imports(
 }
 
 ///|
+/// Compile `source` to x86_64 assembly text through MoonMIR,
+/// including the generated `test_main` entry point (see
+/// `compile_test_main`).
+pub fn test_x86_64_assembly(source : String) -> String raise FrontendError {
+  test_x86_64_assembly_with_imports(source, Map([]))
+}
+
+///|
+/// Like `test_x86_64_assembly`, resolving `import`/`using`
+/// declarations against `import_sources` (see
+/// `compile_test_main_with_imports`).
+pub fn test_x86_64_assembly_with_imports(
+  source : String,
+  import_sources : Map[String, String],
+) -> String raise FrontendError {
+  try {
+    let module_ = compile_test_main_with_imports(source, import_sources)
+    @x86_64.compile(module_).to_string()
+  } catch {
+    FrontendError(message) => raise FrontendError(message)
+    e => raise FrontendError("MoonMIR x86_64 backend error: \{e.to_string()}")
+  }
+}
+
+///|
 /// Compile `source` to riscv64 assembly text through MoonMIR.
 pub fn riscv64_assembly(source : String) -> String raise FrontendError {
   riscv64_assembly_with_imports(source, Map([]))
@@ -142,6 +167,29 @@ pub fn riscv64_assembly_with_imports(
   } catch {
     FrontendError(message) => raise FrontendError(message)
     e => raise FrontendError("MoonMIR riscv64 backend error: \{e.to_string()}")
+  }
+}
+
+///|
+/// Compile `source` to x86_64 assembly text through MoonMIR.
+pub fn x86_64_assembly(source : String) -> String raise FrontendError {
+  x86_64_assembly_with_imports(source, Map([]))
+}
+
+///|
+/// Compile `source` to x86_64 assembly text through MoonMIR,
+/// resolving `import`/`using` declarations against `import_sources`
+/// (see `compile_ir_with_imports`).
+pub fn x86_64_assembly_with_imports(
+  source : String,
+  import_sources : Map[String, String],
+) -> String raise FrontendError {
+  try {
+    let module_ = compile_ir_with_imports(source, import_sources)
+    @x86_64.compile(module_).to_string()
+  } catch {
+    FrontendError(message) => raise FrontendError(message)
+    e => raise FrontendError("MoonMIR x86_64 backend error: \{e.to_string()}")
   }
 }
 

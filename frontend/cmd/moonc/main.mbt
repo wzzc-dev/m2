@@ -405,11 +405,12 @@ fn scan_tests(file : String, source : String) -> Array[TestEntry] {
 
 ///|
 /// Architecture for `-target native`: detected from `MOON_CC`
-/// (`riscv64` / `aarch64`), defaulting to `riscv64`.
+/// (`riscv64` / `aarch64` / `x86_64`), defaulting to `riscv64`.
 fn detect_arch() -> String {
   match @env.get_env_var("MOON_CC") {
     Some(cc) if cc.contains("riscv64") => "riscv64"
     Some(cc) if cc.contains("aarch64") => "aarch64"
+    Some(cc) if cc.contains("x86_64") => "x86_64"
     _ => "riscv64"
   }
 }
@@ -467,6 +468,10 @@ fn compile_assembly(
         @frontend.test_aarch64_assembly_with_imports(source, import_sources)
       ("aarch64", false) =>
         @frontend.aarch64_assembly_with_imports(source, import_sources)
+      ("x86_64", true) =>
+        @frontend.test_x86_64_assembly_with_imports(source, import_sources)
+      ("x86_64", false) =>
+        @frontend.x86_64_assembly_with_imports(source, import_sources)
       (_, true) =>
         @frontend.test_riscv64_assembly_with_imports(source, import_sources)
       (_, false) =>

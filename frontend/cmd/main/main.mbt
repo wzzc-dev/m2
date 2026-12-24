@@ -1,6 +1,6 @@
 ///|
-/// Print MoonLLVM IR followed by the riscv64 and aarch64 assembly emitted by
-/// MoonMIR for the acceptance subset program. The acceptance program
+/// Print MoonLLVM IR followed by the riscv64, aarch64 and x86_64
+/// assembly emitted by MoonMIR for the acceptance subset program. The acceptance program
 /// (`acceptance_source_with_imports`) imports the local
 /// `wzzc-dev/testpkg` package, so it is compiled through the
 /// `*_with_imports` entry points against `testpkg_source()`; the
@@ -18,6 +18,8 @@ fn main {
     println(@frontend.riscv64_assembly_with_imports(source, import_sources))
     println("===== AARCH64 =====")
     println(@frontend.aarch64_assembly_with_imports(source, import_sources))
+    println("===== X86_64 =====")
+    println(@frontend.x86_64_assembly_with_imports(source, import_sources))
   } catch {
     e => println(e)
   } noraise {
