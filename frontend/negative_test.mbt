@@ -235,7 +235,10 @@ test "errors: unsupported expression constructs" {
     "fn f() -> Int { try g() catch { _ => 0 } }", "unknown function 'g'",
   )
   expect_failure(
-    "fn f(x : Int) -> Int { x |> y => { y } }", "pipeline operators are not supported in the subset",
+    "fn f(x : Int) -> Int { x |> y => { y } }", "pipeline right-hand side must be a function, a call or '_.method(...)' in the subset",
+  )
+  expect_failure(
+    "fn f(x : Int) -> Int { x<|g(1) }", "reverse pipeline '< |' is not supported in the subset",
   )
   let labelled_call =
     #|fn g(x : Int) -> Int { x }

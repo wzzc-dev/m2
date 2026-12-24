@@ -3797,6 +3797,75 @@ fn pattern_bound_names(pattern : @syntax.Pattern) -> Array[String] {
 }
 
 ///|
+/// Desugar `lhs |> rhs` by synthesizing the equivalent parser AST
+/// and running it through the ordinary `extract_expr` paths, so a
+/// piped call inherits every `Apply`/`DotApply` special case
+/// (builtin spellings, enum constructors, `Type::method` forms,
+/// labelled/optional arguments, `using`/qualified name resolution)
+/// exactly as the direct spelling would. The parser accepts only
+/// `f`, `f(args)`, `_.method(args)`, `Constructor` and
+/// `Constructor(args)` on the right (the `Hole` is the piped
+/// value's placeholder); chains are left-nested `Pipe`s, so the
+/// recursion desugars them innermost first. `x |> f(a, b)` becomes
+/// `f(x, a, b)` and `x |> f` becomes `f(x)`; `x |> _.m(a)` becomes
+/// `x.m(a)`.
+fn extract_pipe(
+  lhs : @syntax.Expr,
+  rhs : @syntax.Expr,
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubExpr raise FrontendError {
+  match rhs {
+    Ident(..) | Constr(..) | Method(..) =>
+      extract_expr(
+        @syntax.Apply(
+          func=rhs,
+          args=@list.cons({ value: lhs, kind: Positional, }, @list.List([])),
+          loc~,
+        ),
+        ctx,
+      )
+    Apply(func~, args~, ..) =>
+      extract_expr(
+        @syntax.Apply(
+          func~,
+          args=@list.cons({ value: lhs, kind: Positional, }, args),
+          loc~,
+        ),
+        ctx,
+      )
+    DotApply(self~, method_name~, args~, return_self~, ..) =>
+      match self {
+        Hole(..) => {
+          if return_self {
+            raise error_at(
+              loc, "return-self method calls are not supported in the subset",
+            )
+          }
+          extract_expr(
+            @syntax.DotApply(
+              self=lhs,
+              method_name~,
+              args~,
+              return_self=false,
+              loc~,
+            ),
+            ctx,
+          )
+        }
+        _ =>
+          raise error_at(
+            loc, "pipeline method target must be '_.method(...)' in the subset",
+          )
+      }
+    _ =>
+      raise error_at(
+        loc, "pipeline right-hand side must be a function, a call or '_.method(...)' in the subset",
+      )
+  }
+}
+
+///|
 fn extract_case(
   case_ : @syntax.Case,
   ctx : ExtractCtx,
@@ -6819,8 +6888,11 @@ fn extract_expr(
     }
     TryOperator(loc~, ..) =>
       raise error_at(loc, "'try!' is not supported in the subset")
-    Pipe(loc~, ..) =>
-      raise error_at(loc, "pipeline operators are not supported in the subset")
+    Pipe(lhs~, rhs~, loc~) => extract_pipe(lhs, rhs, loc, ctx)
+    RevPipe(loc~, ..) =>
+      raise error_at(
+        loc, "reverse pipeline '< |' is not supported in the subset",
+      )
     For(
       binders~,
       condition~,
