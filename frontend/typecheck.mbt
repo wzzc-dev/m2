@@ -6264,6 +6264,40 @@ fn check_prim(
       let arg = check_arg(arg_exprs[0], None)
       mk(TEPrim(name, [arg]), ResUnit)
     }
+    "%u64.mul_wide" => {
+      // `#intrinsic("%u64.mul_wide")` (core `builtin/uint64.mbt` /
+      // `crypto/ecdh/field_native.mbt`): the exact 128-bit product
+      // of two `UInt64`s, returned as a two-field `{ lo, hi }`
+      // struct. The declared return type names that struct (it is
+      // a `TyNamed` until resolution); both operands must be
+      // `UInt64` and the struct must be declared in the program
+      // (checked by the resolution below, which turns `TyNamed`
+      // into `TyStruct`).
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      if a.ty is ResNever || b.ty is ResNever {
+        raise FrontendError(
+          "inline primitive '\{name}': an operand never returns",
+        )
+      }
+      if a.ty is ResUInt64 && b.ty is ResUInt64 {
+        // `resolve_decl_ty` raises when the named return type is
+        // not a declared struct/enum.
+        let resolved = resolve_decl_ty(ret_ty, ctx)
+        match resolved {
+          TyStruct(_) => mk(TEPrim(name, [a, b]), ty_to_res(resolved))
+          _ =>
+            raise FrontendError(
+              "inline primitive '\{name}' requires a struct return type, found \{ty_name(resolved)}",
+            )
+        }
+      } else {
+        raise FrontendError(
+          "inline primitive '\{name}' requires UInt64 operands, found \{res_name(a.ty)} and \{res_name(b.ty)}",
+        )
+      }
+    }
     "%println" | "%eprintln" => {
       require_arity(1)
       let arg = check_arg(arg_exprs[0], None)
@@ -10170,11 +10204,12 @@ fn check_expr_mut_try(
         ResBytes | ResBytesView => true
         ResArray(_) | ResArrayView(_) | ResReadOnlyArray(_) => false
         ResString | ResStringView => false
+        ResFixedArray(_) => false
         ResNever =>
           raise FrontendError("'.get_view()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.get_view()' target: expected a Bytes, BytesView, Array, ArrayView, ReadOnlyArray, String or StringView type, found \{res_name(other)}",
+            "'.get_view()' target: expected a Bytes, BytesView, Array, ArrayView, ReadOnlyArray, FixedArray, String or StringView type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {
@@ -10247,10 +10282,11 @@ fn check_expr_mut_try(
             let (elem, from_array) = match target_typed.ty {
               ResArray(elem) => (elem, true)
               ResReadOnlyArray(elem) => (elem, true)
+              ResFixedArray(elem) => (elem, true)
               ResArrayView(elem) => (elem, false)
               _ =>
                 raise FrontendError(
-                  "'.get_view()' target: expected a Bytes, BytesView, Array, ArrayView, ReadOnlyArray, String or StringView type, found \{res_name(target_typed.ty)}",
+                  "'.get_view()' target: expected a Bytes, BytesView, Array, ArrayView, ReadOnlyArray, FixedArray, String or StringView type, found \{res_name(target_typed.ty)}",
                 )
             }
             let ty = TyArrayView(res_to_ty(elem))
@@ -11399,12 +11435,13 @@ fn check_expr_mut_try(
       )
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
+        ResFixedArray(elem) => elem
         ResMutArrayView(elem) => elem
         ResNever =>
           raise FrontendError("mut view target: expression never returns")
         other =>
           raise FrontendError(
-            "mut view target: expected an Array or MutArrayView type, found \{res_name(other)}",
+            "mut view target: expected an Array, FixedArray or MutArrayView type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {
@@ -11439,19 +11476,27 @@ fn check_expr_mut_try(
       // `MutArrayView::exact_view` / `FixedArray::exact_view` (the
       // deprecated `view`/`sub` aliases land here too) and
       // `Bytes::exact_view` / `BytesView::exact_view` (`%bytes.view`
-      // / `%bytesview.view`): a bounds-checked read-only window;
+      // / `%bytesview.view`), plus `String::exact_view` /
+      // `StringView::exact_view` (`%string.view` /
+      // `%stringview.view`): a bounds-checked read-only window;
       // `start`/`end` are relative to the receiver (the array's own
       // indices for `Array`/`FixedArray`/`Bytes`, the current view's
       // window for the view kinds). Out-of-bounds traps at lowering.
       // Bytes receivers route to `TEBytesExactView` (result
       // `BytesView`); the shared `lower_view` skeleton handles both
-      // with the matching layout key.
+      // with the matching layout key. String receivers stay on
+      // `TEExactView` (result `StringView`): lowering dispatches
+      // on the receiver type to the surrogate-aware string path.
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
       let is_bytes = match target_typed.ty {
         ResBytes | ResBytesView => true
+        _ => false
+      }
+      let is_string = match target_typed.ty {
+        ResString | ResStringView => true
         _ => false
       }
       let elem_ty = match target_typed.ty {
@@ -11461,13 +11506,14 @@ fn check_expr_mut_try(
         ResArrayView(elem) => elem
         ResMutArrayView(elem) => elem
         ResBytes | ResBytesView => ResByte
+        ResString | ResStringView => ResUInt16
         ResNever =>
           raise FrontendError(
             "'.exact_view()' target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'.exact_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView, ReadOnlyArray, Bytes or BytesView type, found \{res_name(other)}",
+            "'.exact_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView, ReadOnlyArray, Bytes, BytesView, String or StringView type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {
@@ -11494,6 +11540,8 @@ fn check_expr_mut_try(
       }
       if is_bytes {
         mk(TEBytesExactView(target_typed, start_typed, end_typed), ResBytesView)
+      } else if is_string {
+        mk(TEExactView(target_typed, start_typed, end_typed), ResStringView)
       } else {
         mk(
           TEExactView(target_typed, start_typed, end_typed),
@@ -11522,6 +11570,10 @@ fn check_expr_mut_try(
         ResBytes | ResBytesView => true
         _ => false
       }
+      let is_string = match target_typed.ty {
+        ResString | ResStringView => true
+        _ => false
+      }
       let (elem_ty, from_array, from_mut) = match target_typed.ty {
         ResArray(elem) => (elem, true, false)
         // FixedArray / ReadOnlyArray share Array's headed layout, so
@@ -11534,13 +11586,14 @@ fn check_expr_mut_try(
         ResArrayView(elem) => (elem, false, false)
         ResMutArrayView(elem) => (elem, false, true)
         ResBytes | ResBytesView => (ResByte, false, false)
+        ResString | ResStringView => (ResUInt16, false, false)
         ResNever =>
           raise FrontendError(
             "'.clamped_view()' target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'.clamped_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView, ReadOnlyArray, Bytes or BytesView type, found \{res_name(other)}",
+            "'.clamped_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView, ReadOnlyArray, Bytes, BytesView, String or StringView type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {
@@ -11565,7 +11618,9 @@ fn check_expr_mut_try(
         }
         None => None
       }
-      if is_bytes {
+      if is_string {
+        mk(TEClampedView(target_typed, start_typed, end_typed), ResStringView)
+      } else if is_bytes {
         match target_typed.ty {
           ResBytes =>
             mk(

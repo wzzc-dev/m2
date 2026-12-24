@@ -837,3 +837,170 @@ test "intrinsic %array.unsafe_view and unsafe_mut_view build views" {
     ir, "define ptr @MutArrayView__unsafe_mut_view__Int(ptr %self, i32 %start, i32 %end)",
   )
 }
+
+///|
+test "intrinsic %string.view and %stringview.view lower exact string views" {
+  let source =
+    #|#intrinsic("%string.view")
+    #|pub fn String::exact_view(self : String, start~ : Int32 = 0, end? : Int32) -> StringView {
+    #|  self
+    #|}
+    #|#intrinsic("%stringview.view")
+    #|pub fn StringView::exact_view(self : StringView, start~ : Int32 = 0, end? : Int32) -> StringView {
+    #|  self
+    #|}
+    #|fn len_of(s : String) -> Int {
+    #|  s.exact_view(start=1, end=3).length()
+    #|}
+    #|fn sub_len_of(s : String) -> Int {
+    #|  let v = s.exact_view(start=1, end=5)
+    #|  v.exact_view(start=1, end=3).length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define ptr @String__exact_view(ptr %self, i32 %start, i32 %end)",
+  )
+  assert_has(
+    ir, "define ptr @StringView__exact_view(ptr %self, i32 %start, i32 %end)",
+  )
+  // Out-of-range and surrogate-split cuts trap via mb_abort.
+  assert_has(ir, "string_exact_view_trap")
+  assert_has(ir, "stringview_exact_view_trap")
+  assert_has(ir, "string_exact_view_probe_start")
+  assert_has(ir, "stringview_exact_view_probe_end")
+  assert_has(ir, "call void @mb_abort()")
+  // The StringView arm increfs the backing string and drops the source.
+  assert_has(ir, "call void @moonbit_incref(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
+}
+
+///|
+test "intrinsic %string.clamped_view and %stringview.clamped_view clamp and snap" {
+  let source =
+    #|#intrinsic("%string.clamped_view")
+    #|pub fn String::clamped_view(self : String, start~ : Int32 = 0, end? : Int32) -> StringView {
+    #|  self
+    #|}
+    #|#intrinsic("%stringview.clamped_view")
+    #|pub fn StringView::clamped_view(self : StringView, start~ : Int32 = 0, end? : Int32) -> StringView {
+    #|  self
+    #|}
+    #|fn len_of(s : String) -> Int {
+    #|  s.clamped_view(start=1, end=100).length()
+    #|}
+    #|fn sub_len_of(s : String) -> Int {
+    #|  let v = s.clamped_view(start=1)
+    #|  v.clamped_view(end=2).length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define ptr @String__clamped_view(ptr %self, i32 %start, i32 %end)",
+  )
+  assert_has(
+    ir, "define ptr @StringView__clamped_view(ptr %self, i32 %start, i32 %end)",
+  )
+  // Clamping probes the surrogate pair at each cut (snap inward).
+  assert_has(ir, "string_clamped_view_start_probe")
+  assert_has(ir, "string_clamped_view_end_probe")
+  assert_has(ir, "stringview_clamped_view_start_probe")
+  assert_has(ir, "stringview_clamped_view_end_probe")
+  // Clamped views never trap.
+  assert_not_has(ir, "call void @mb_abort()")
+  assert_has(ir, "call void @moonbit_incref(ptr")
+  // The over-range start branches to its own block that branches to
+  // the merge, so the PHI incoming value is well-formed.
+  assert_has(ir, "string_clamped_view_start_over")
+  assert_has(ir, "string_clamped_view_start_merge")
+  assert_has(ir, "stringview_clamped_view_start_over")
+  assert_has(ir, "stringview_clamped_view_start_merge")
+}
+
+///|
+test "intrinsic %fixedarray.view_opt returns Option[ArrayView] without trapping" {
+  let source =
+    #|#intrinsic("%fixedarray.view_opt")
+    #|pub fn[T] FixedArray::get_view(self : FixedArray[T], start~ : Int32 = 0, end? : Int32) -> ArrayView[T]? {
+    #|  None
+    #|}
+    #|fn len_of(xs : FixedArray[Int]) -> Int {
+    #|  match xs.get_view(start=1, end=3) {
+    #|    Some(v) => v.length()
+    #|    None => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define ptr @FixedArray__get_view__Int(ptr %self, i32 %start, i32 %end)",
+  )
+  // The option-returning lowering never traps out of range.
+  assert_has(ir, "array_get_view_some")
+  assert_has(ir, "array_get_view_none")
+  assert_not_has(ir, "array_get_view_trap")
+}
+
+///|
+test "intrinsic %fixedarray.mut_view builds a MutArrayView from a FixedArray" {
+  let source =
+    #|#intrinsic("%fixedarray.mut_view")
+    #|pub fn[T] FixedArray::mut_view(self : FixedArray[T], start~ : Int32 = 0, end? : Int32) -> MutArrayView[T] {
+    #|  self
+    #|}
+    #|fn len_of(xs : FixedArray[Int]) -> Int {
+    #|  xs.mut_view(start=1, end=3).length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define ptr @FixedArray__mut_view__Int(ptr %self, i32 %start, i32 %end)",
+  )
+  // Bounds-checked like the other mut_view forms.
+  assert_has(ir, "view_trap")
+  assert_has(ir, "call void @mb_abort()")
+}
+
+///|
+test "intrinsic %u64.mul_wide computes a 128-bit product into a struct" {
+  let source =
+    #|struct UInt64MulWide {
+    #|  lo : UInt64
+    #|  hi : UInt64
+    #|}
+    #|#intrinsic("%u64.mul_wide")
+    #|fn uint64_mul_wide(a : UInt64, b : UInt64) -> UInt64MulWide {
+    #|  { lo: a * b, hi: 0 }
+    #|}
+    #|fn hi_of(a : UInt64, b : UInt64) -> UInt64 {
+    #|  let p = uint64_mul_wide(a, b)
+    #|  p.hi
+    #|}
+    #|fn lo_of(a : UInt64, b : UInt64) -> UInt64 {
+    #|  uint64_mul_wide(a, b).lo
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @uint64_mul_wide(i64 %a, i64 %b)")
+  // The 32-bit limb decomposition and the `hi` accumulation.
+  assert_has(ir, "and i64")
+  assert_has(ir, "lshr i64")
+  assert_has(ir, "mul i64")
+  // The result is materialized as a counted struct object.
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32")
+  assert_has(ir, "call void @moonbit_decref(ptr")
+}
+
+///|
+test "intrinsic %u64.mul_wide rejects non-UInt64 operands" {
+  let source =
+    #|struct UInt64MulWide {
+    #|  lo : UInt64
+    #|  hi : UInt64
+    #|}
+    #|#intrinsic("%u64.mul_wide")
+    #|fn uint64_mul_wide(a : UInt64, b : UInt64) -> UInt64MulWide {
+    #|  { lo: a * b, hi: 0 }
+    #|}
+    #|fn bad(a : UInt64) -> UInt64 {
+    #|  uint64_mul_wide(a, 1).hi
+    #|}
+  expect_failure(
+    source, "argument 2 of call to 'uint64_mul_wide': expected UInt64, found Int",
+  )
+}

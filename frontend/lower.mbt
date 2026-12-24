@@ -11582,7 +11582,276 @@ fn Lowerer::lower_exact_view(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
-  self.lower_view(target, start_opt, end_opt, "ArrayView", env, mut_env, loops)
+  match target.ty {
+    ResString =>
+      self.lower_string_exact_view(
+        target, start_opt, end_opt, env, mut_env, loops,
+      )
+    ResStringView =>
+      self.lower_string_view_exact_view(
+        target, start_opt, end_opt, env, mut_env, loops,
+      )
+    _ =>
+      self.lower_view(
+        target, start_opt, end_opt, "ArrayView", env, mut_env, loops,
+      )
+  }
+}
+
+///|
+/// Lower `s.exact_view(start?, end?)` (core `String::exact_view`,
+/// `%string.view`): validate `0 <= start <= end <= len` and that
+/// neither cut lands on a trailing surrogate (core
+/// `unsafe_exact_start_offset` / `unsafe_exact_end_offset`), trap
+/// via `mb_abort` otherwise. The string's fresh owned reference
+/// transfers into the new view. `start` defaults to 0, `end` to
+/// the string length.
+fn Lowerer::lower_string_exact_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start_opt : TypedExpr?,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let str_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.exact_view()' target",
+  )
+  let len = self.builder.createLoad(self.i32_ty, self.header_meta_ptr(str_ptr))
+  let start_value = match start_opt {
+    Some(start_expr) =>
+      self.lower_as_value(
+        start_expr, env, mut_env, loops, "'.exact_view()' start",
+      )
+    None => (self.ctx.getConstInt32(0) : &@IR.Value)
+  }
+  let end_value = match end_opt {
+    Some(end_expr) =>
+      self.lower_as_value(end_expr, env, mut_env, loops, "'.exact_view()' end")
+    None => len
+  }
+  let func = self.builder.getInsertFunction()
+  let check_end_bb = self.add_block(func, "string_exact_view_check_end")
+  let check_len_bb = self.add_block(func, "string_exact_view_check_len")
+  let ok_bb = self.add_block(func, "string_exact_view_ok")
+  let trap_bb = self.add_block(func, "string_exact_view_trap")
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSGE(
+        start_value,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ),
+      check_end_bb,
+      trap_bb,
+    )
+  }
+  self.builder.setInsertPoint(check_end_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSLE(start_value, end_value),
+      check_len_bb,
+      trap_bb,
+    )
+  }
+  self.builder.setInsertPoint(check_len_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSLE(end_value, len),
+      ok_bb,
+      trap_bb,
+    )
+  }
+  self.builder.setInsertPoint(trap_bb)
+  self.trap_ret()
+  self.builder.setInsertPoint(ok_bb)
+  self.string_exact_cut_trap(
+    str_ptr,
+    start_value,
+    end_value,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    start_value,
+    len,
+    "string_exact_view",
+  )
+  Some(self.construct_string_view(str_ptr, start_value, end_value))
+}
+
+///|
+/// Lower `v.exact_view(start?, end?)` (core `StringView::exact_view`,
+/// `%stringview.view`): validate `base <= abs_start <= abs_end <=
+/// end_bound` (relative offsets) and that neither cut lands on a
+/// trailing surrogate, trap via `mb_abort` otherwise. The backing
+/// string is incref'd for the new view and the source view is
+/// dropped. `start` defaults to 0, `end` to the view's `end`.
+fn Lowerer::lower_string_view_exact_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start_opt : TypedExpr?,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let view_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.exact_view()' target",
+  )
+  let str_ptr = self.builder.createLoad(
+    self.ptr_ty,
+    self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+  )
+  let base_start = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view_ptr, 1, self.i32_ty),
+  )
+  let base_end = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view_ptr, 2, self.i32_ty),
+  )
+  let len = self.builder.createLoad(self.i32_ty, self.header_meta_ptr(str_ptr))
+  let rel_start = match start_opt {
+    Some(start_expr) =>
+      self.lower_as_value(
+        start_expr, env, mut_env, loops, "'.exact_view()' start",
+      )
+    None => (self.ctx.getConstInt32(0) : &@IR.Value)
+  }
+  let abs_start = self.builder.createAdd(base_start, rel_start)
+  let abs_end = match end_opt {
+    Some(end_expr) => {
+      let rel_end = self.lower_as_value(
+        end_expr, env, mut_env, loops, "'.exact_view()' end",
+      )
+      self.builder.createAdd(base_start, rel_end)
+    }
+    None => base_end
+  }
+  let func = self.builder.getInsertFunction()
+  let check_end_bb = self.add_block(func, "stringview_exact_view_check_end")
+  let check_len_bb = self.add_block(func, "stringview_exact_view_check_len")
+  let ok_bb = self.add_block(func, "stringview_exact_view_ok")
+  let trap_bb = self.add_block(func, "stringview_exact_view_trap")
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSGE(abs_start, base_start),
+      check_end_bb,
+      trap_bb,
+    )
+  }
+  self.builder.setInsertPoint(check_end_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSLE(abs_start, abs_end),
+      check_len_bb,
+      trap_bb,
+    )
+  }
+  self.builder.setInsertPoint(check_len_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSLE(abs_end, base_end),
+      ok_bb,
+      trap_bb,
+    )
+  }
+  self.builder.setInsertPoint(trap_bb)
+  self.trap_ret()
+  self.builder.setInsertPoint(ok_bb)
+  // Core probes only when `0 < start < len` / `rel_lo < end < len`
+  // (relative), i.e. `base < abs_start < len` / `abs_start <
+  // abs_end < len` in absolute terms.
+  self.string_exact_cut_trap(
+    str_ptr, abs_start, abs_end, base_start, abs_start, len, "stringview_exact_view",
+  )
+  let sub_view = self.construct_string_view(str_ptr, abs_start, abs_end)
+  let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [str_ptr])
+  self.drop_value(target.ty, view_ptr)
+  Some(sub_view)
+}
+
+///|
+/// Trap when a string exact-view cut lands on a trailing surrogate,
+/// mirroring core `unsafe_exact_start_offset` /
+/// `unsafe_exact_end_offset`: the `start` cut is probed only when
+/// `start_lo < start < len`, the `end` cut only when
+/// `end_lo < end < len` (for `String`, `start_lo`/`end_lo` are 0 /
+/// the start cut; for `StringView`, `base` / the absolute start
+/// cut). Both probes are range-guarded so the unit load stays in
+/// range. The insertion point is left in the `done` block.
+fn Lowerer::string_exact_cut_trap(
+  self : Lowerer,
+  str_ptr : &@IR.Value,
+  start_value : &@IR.Value,
+  end_value : &@IR.Value,
+  start_lo : &@IR.Value,
+  end_lo : &@IR.Value,
+  len : &@IR.Value,
+  tag : String,
+) -> Unit raise {
+  let func = self.builder.getInsertFunction()
+  let probe_start_bb = self.add_block(func, tag + "_probe_start")
+  let after_start_bb = self.add_block(func, tag + "_after_start")
+  let trap_start_bb = self.add_block(func, tag + "_trap_start")
+  let probe_end_bb = self.add_block(func, tag + "_probe_end")
+  let trap_end_bb = self.add_block(func, tag + "_trap_end")
+  let done_bb = self.add_block(func, tag + "_done")
+  let start_probe = self.builder.createAnd(
+    self.builder.createICmpSGT(start_value, start_lo),
+    self.builder.createICmpSLT(start_value, len),
+  )
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      start_probe, probe_start_bb, after_start_bb,
+    )
+  }
+  self.builder.setInsertPoint(probe_start_bb)
+  let start_unit = self.string_unit_at(str_ptr, start_value)
+  let start_is_trailing = self.builder.createAnd(
+    self.builder.createICmpSGE(
+      start_unit,
+      (self.ctx.getConstInt32(0xDC00) : &@IR.Value),
+    ),
+    self.builder.createICmpSLE(
+      start_unit,
+      (self.ctx.getConstInt32(0xDFFF) : &@IR.Value),
+    ),
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      start_is_trailing, trap_start_bb, after_start_bb,
+    )
+  }
+  self.builder.setInsertPoint(trap_start_bb)
+  self.trap_ret()
+  self.builder.setInsertPoint(after_start_bb)
+  let end_probe = self.builder.createAnd(
+    self.builder.createICmpSGT(end_value, end_lo),
+    self.builder.createICmpSLT(end_value, len),
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(end_probe, probe_end_bb, done_bb)
+  }
+  self.builder.setInsertPoint(probe_end_bb)
+  let end_unit = self.string_unit_at(str_ptr, end_value)
+  let end_is_trailing = self.builder.createAnd(
+    self.builder.createICmpSGE(
+      end_unit,
+      (self.ctx.getConstInt32(0xDC00) : &@IR.Value),
+    ),
+    self.builder.createICmpSLE(
+      end_unit,
+      (self.ctx.getConstInt32(0xDFFF) : &@IR.Value),
+    ),
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(end_is_trailing, trap_end_bb, done_bb)
+  }
+  self.builder.setInsertPoint(trap_end_bb)
+  self.trap_ret()
+  self.builder.setInsertPoint(done_bb)
 }
 
 ///|
@@ -13100,6 +13369,75 @@ fn Lowerer::lower_prim(
     self.builder.createSub(greater_bit, less_bit)
   }
   match name {
+    "%u64.mul_wide" => {
+      // 64x64 -> 128-bit unsigned product, computed with 32-bit
+      // limbs in pure i64 arithmetic (the core fallback body of
+      // `#intrinsic("%u64.mul_wide")`); no 128-bit runtime helper
+      // needed. `lo` is the wrapping low product, `hi` the exact
+      // high part. The result is a fresh counted struct object,
+      // built like `TEStructLit` from the declared struct name.
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      let mask = (self.ctx.getConstInt64(0xFFFF_FFFF) : &@IR.Value)
+      let thirty_two = (self.ctx.getConstInt64(32) : &@IR.Value)
+      let a_lo = self.builder.createAnd(a, mask)
+      let a_hi = self.builder.createLShr(a, thirty_two)
+      let b_lo = self.builder.createAnd(b, mask)
+      let b_hi = self.builder.createLShr(b, thirty_two)
+      let x = self.builder.createMul(a_lo, b_lo)
+      let y = self.builder.createAdd(
+        self.builder.createMul(a_hi, b_lo),
+        self.builder.createLShr(x, thirty_two),
+      )
+      let z = self.builder.createAdd(
+        self.builder.createMul(a_lo, b_hi),
+        self.builder.createAnd(y, mask),
+      )
+      let hi = self.builder.createAdd(
+        self.builder.createAdd(
+          self.builder.createMul(a_hi, b_hi),
+          self.builder.createLShr(y, thirty_two),
+        ),
+        self.builder.createLShr(z, thirty_two),
+      )
+      let lo = self.builder.createMul(a, b)
+      let type_name = match result_ty {
+        ResStruct(name) => name
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '%u64.mul_wide' result is not a struct",
+          )
+      }
+      let payload_ty = self.struct_payload_type(type_name)
+      let size = self.ctx.getConstInt32(
+        self.builder
+        .getInsertFunction()
+        .getModule()
+        .getDataLayout()
+        .getTypeAllocSize((payload_ty : &@IR.Type)),
+      )
+      let ptr = self.call_runtime_ptr("mb_regular_make_raw", [
+        (self.ctx.getConstInt32(self.layout_id_of(type_name)) : &@IR.Value),
+        size,
+      ])
+      let _ = self.builder.createStore(
+        lo,
+        self.struct_field_ptr(
+          ptr,
+          payload_ty,
+          self.struct_field_index(type_name, "lo"),
+        ),
+      )
+      let _ = self.builder.createStore(
+        hi,
+        self.struct_field_ptr(
+          ptr,
+          payload_ty,
+          self.struct_field_index(type_name, "hi"),
+        ),
+      )
+      Some(ptr)
+    }
     "%identity" =>
       // Fresh owned reference transfers into the result unchanged
       // (scalar identities keep the value, container reinterprets
@@ -15255,10 +15593,10 @@ fn Lowerer::lower_array_get_view(
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
   let elem_ty = match target.ty {
-    ResArray(elem) | ResReadOnlyArray(elem) => elem
+    ResArray(elem) | ResReadOnlyArray(elem) | ResFixedArray(elem) => elem
     _ =>
       raise FrontendError(
-        "internal lowering error: '.get_view()' target is not an Array or ReadOnlyArray",
+        "internal lowering error: '.get_view()' target is not an Array, ReadOnlyArray or FixedArray",
       )
   }
   let array_ptr = self.lower_as_value(
@@ -15422,6 +15760,342 @@ fn Lowerer::lower_array_clamped_view(
 /// dropped afterwards via `drop_value` (a plain `moonbit_decref`,
 /// as with #400's `IterView` drain).
 fn Lowerer::lower_clamped_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start_opt : TypedExpr?,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  match target.ty {
+    ResString =>
+      self.lower_string_clamped_view(
+        target, start_opt, end_opt, env, mut_env, loops,
+      )
+    ResStringView =>
+      self.lower_string_view_clamped_view(
+        target, start_opt, end_opt, env, mut_env, loops,
+      )
+    _ =>
+      self.lower_array_clamped_view_impl(
+        target, start_opt, end_opt, env, mut_env, loops,
+      )
+  }
+}
+
+///|
+/// Lower `s.clamped_view(start?, end?)` (core `String::clamped_view`,
+/// `%string.clamped_view`): clamp the requested range into the
+/// string and snap a cut that would split a surrogate pair inward
+/// (`start` forward, `end` backward), mirroring core
+/// `unsafe_clamp_start_offset` / `unsafe_clamp_end_offset`. Never
+/// traps; an inverted range yields an empty view. The string's
+/// fresh owned reference transfers into the new view.
+fn Lowerer::lower_string_clamped_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start_opt : TypedExpr?,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let str_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.clamped_view()' target",
+  )
+  let len = self.builder.createLoad(self.i32_ty, self.header_meta_ptr(str_ptr))
+  let rel_start = match start_opt {
+    Some(start_expr) =>
+      self.lower_as_value(
+        start_expr, env, mut_env, loops, "'.clamped_view()' start",
+      )
+    None => (self.ctx.getConstInt32(0) : &@IR.Value)
+  }
+  let lo = self.string_clamp_start(
+    str_ptr,
+    rel_start,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    len,
+    "string_clamped_view",
+  )
+  let rel_end = match end_opt {
+    Some(end_expr) =>
+      self.lower_as_value(
+        end_expr, env, mut_env, loops, "'.clamped_view()' end",
+      )
+    None => len
+  }
+  let hi = self.string_clamp_end(
+    str_ptr,
+    rel_end,
+    lo,
+    len,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    "string_clamped_view",
+  )
+  Some(self.construct_string_view(str_ptr, lo, hi))
+}
+
+///|
+/// Lower `v.clamped_view(start?, end?)` (core
+/// `StringView::clamped_view`, `%stringview.clamped_view`):
+/// same clamping/snapping as `String::clamped_view` but relative
+/// to the view's window; the backing string is incref'd for the
+/// new view and the source view is dropped.
+fn Lowerer::lower_string_view_clamped_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start_opt : TypedExpr?,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let view_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.clamped_view()' target",
+  )
+  let str_ptr = self.builder.createLoad(
+    self.ptr_ty,
+    self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+  )
+  let base_start = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view_ptr, 1, self.i32_ty),
+  )
+  let base_end = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view_ptr, 2, self.i32_ty),
+  )
+  let rel_start = match start_opt {
+    Some(start_expr) =>
+      self.lower_as_value(
+        start_expr, env, mut_env, loops, "'.clamped_view()' start",
+      )
+    None => (self.ctx.getConstInt32(0) : &@IR.Value)
+  }
+  let lo = self.string_clamp_start(
+    str_ptr, rel_start, base_start, base_end, "stringview_clamped_view",
+  )
+  let rel_end = match end_opt {
+    Some(end_expr) =>
+      self.lower_as_value(
+        end_expr, env, mut_env, loops, "'.clamped_view()' end",
+      )
+    None => self.builder.createSub(base_end, base_start)
+  }
+  let hi = self.string_clamp_end(
+    str_ptr, rel_end, lo, base_end, base_start, "stringview_clamped_view",
+  )
+  let sub_view = self.construct_string_view(str_ptr, lo, hi)
+  let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [str_ptr])
+  self.drop_value(target.ty, view_ptr)
+  Some(sub_view)
+}
+
+///|
+/// `String::unsafe_clamp_start_offset(base, end_bound, start)`:
+/// clamp a view-relative `start` into `[base, end_bound]` (relative
+/// to `base`) and snap forward past a surrogate pair split at the
+/// cut. The insertion point is left in the merge block; the result
+/// is the absolute offset.
+fn Lowerer::string_clamp_start(
+  self : Lowerer,
+  str_ptr : &@IR.Value,
+  rel_start : &@IR.Value,
+  base : &@IR.Value,
+  end_bound : &@IR.Value,
+  tag : String,
+) -> &@IR.Value raise {
+  let func = self.builder.getInsertFunction()
+  let zero = (self.ctx.getConstInt32(0) : &@IR.Value)
+  let window_len = self.builder.createSub(end_bound, base)
+  let low_bb = self.add_block(func, tag + "_start_low")
+  let high_bb = self.add_block(func, tag + "_start_high")
+  let probe_bb = self.add_block(func, tag + "_start_probe")
+  let merge_bb = self.add_block(func, tag + "_start_merge")
+  let is_low = self.builder.createICmpSLE(rel_start, zero)
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(is_low, low_bb, high_bb)
+  }
+  self.builder.setInsertPoint(low_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(high_bb)
+  let is_high = self.builder.createICmpSGE(rel_start, window_len)
+  let over_bb = self.add_block(func, tag + "_start_over")
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(is_high, over_bb, probe_bb)
+  }
+  self.builder.setInsertPoint(over_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(probe_bb)
+  let pos = self.builder.createAdd(base, rel_start)
+  let unit = self.string_unit_at(str_ptr, pos)
+  let prev_unit = self.string_unit_at(
+    str_ptr,
+    self.builder.createSub(pos, (self.ctx.getConstInt32(1) : &@IR.Value)),
+  )
+  let is_split = self.builder.createAnd(
+    self.builder.createAnd(
+      self.builder.createICmpSGE(
+        unit,
+        (self.ctx.getConstInt32(0xDC00) : &@IR.Value),
+      ),
+      self.builder.createICmpSLE(
+        unit,
+        (self.ctx.getConstInt32(0xDFFF) : &@IR.Value),
+      ),
+    ),
+    self.builder.createAnd(
+      self.builder.createICmpSGE(
+        prev_unit,
+        (self.ctx.getConstInt32(0xD800) : &@IR.Value),
+      ),
+      self.builder.createICmpSLE(
+        prev_unit,
+        (self.ctx.getConstInt32(0xDBFF) : &@IR.Value),
+      ),
+    ),
+  )
+  let snap_bb = self.add_block(func, tag + "_start_snap")
+  let keep_bb = self.add_block(func, tag + "_start_keep")
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(is_split, snap_bb, keep_bb)
+  }
+  self.builder.setInsertPoint(snap_bb)
+  let snapped = self.builder.createAdd(
+    pos,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(keep_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let phi = self.builder.createPHI(
+    self.i32_ty,
+    name=self.fresh_name(tag + "_lo"),
+  )
+  let _ = phi.addIncoming(base, low_bb)
+  let _ = phi.addIncoming(end_bound, over_bb)
+  let _ = phi.addIncoming(snapped, snap_bb)
+  let _ = phi.addIncoming(pos, keep_bb)
+  (phi : &@IR.Value)
+}
+
+///|
+/// `String::unsafe_clamp_end_offset(base, lo, end_bound, end)`:
+/// clamp a view-relative `end` into `[rel_lo, len]` (relative to
+/// `base`, where `rel_lo = lo - base` and `len = end_bound - base`)
+/// and snap backward before a surrogate pair split at the cut.
+/// The insertion point is left in the merge block; the result is
+/// the absolute offset.
+fn Lowerer::string_clamp_end(
+  self : Lowerer,
+  str_ptr : &@IR.Value,
+  rel_end : &@IR.Value,
+  lo : &@IR.Value,
+  end_bound : &@IR.Value,
+  base : &@IR.Value,
+  tag : String,
+) -> &@IR.Value raise {
+  let func = self.builder.getInsertFunction()
+  let rel_lo = self.builder.createSub(lo, base)
+  let window_len = self.builder.createSub(end_bound, base)
+  let low_bb = self.add_block(func, tag + "_end_low")
+  let high_bb = self.add_block(func, tag + "_end_high")
+  let probe_bb = self.add_block(func, tag + "_end_probe")
+  let merge_bb = self.add_block(func, tag + "_end_merge")
+  let is_low = self.builder.createICmpSLE(rel_end, rel_lo)
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(is_low, low_bb, high_bb)
+  }
+  self.builder.setInsertPoint(low_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(high_bb)
+  let is_high = self.builder.createICmpSGE(rel_end, window_len)
+  let over_bb = self.add_block(func, tag + "_end_over")
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(is_high, over_bb, probe_bb)
+  }
+  self.builder.setInsertPoint(over_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(probe_bb)
+  let pos = self.builder.createAdd(base, rel_end)
+  let unit = self.string_unit_at(str_ptr, pos)
+  let prev_unit = self.string_unit_at(
+    str_ptr,
+    self.builder.createSub(pos, (self.ctx.getConstInt32(1) : &@IR.Value)),
+  )
+  let is_split = self.builder.createAnd(
+    self.builder.createAnd(
+      self.builder.createICmpSGE(
+        unit,
+        (self.ctx.getConstInt32(0xDC00) : &@IR.Value),
+      ),
+      self.builder.createICmpSLE(
+        unit,
+        (self.ctx.getConstInt32(0xDFFF) : &@IR.Value),
+      ),
+    ),
+    self.builder.createAnd(
+      self.builder.createICmpSGE(
+        prev_unit,
+        (self.ctx.getConstInt32(0xD800) : &@IR.Value),
+      ),
+      self.builder.createICmpSLE(
+        prev_unit,
+        (self.ctx.getConstInt32(0xDBFF) : &@IR.Value),
+      ),
+    ),
+  )
+  let snap_bb = self.add_block(func, tag + "_end_snap")
+  let keep_bb = self.add_block(func, tag + "_end_keep")
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(is_split, snap_bb, keep_bb)
+  }
+  self.builder.setInsertPoint(snap_bb)
+  let snapped = self.builder.createSub(
+    pos,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(keep_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let phi = self.builder.createPHI(
+    self.i32_ty,
+    name=self.fresh_name(tag + "_hi"),
+  )
+  let _ = phi.addIncoming(lo, low_bb)
+  let _ = phi.addIncoming(end_bound, over_bb)
+  let _ = phi.addIncoming(snapped, snap_bb)
+  let _ = phi.addIncoming(pos, keep_bb)
+  (phi : &@IR.Value)
+}
+
+///|
+/// The pre-string-dispatch body of `lower_clamped_view`: the
+/// ArrayView-shaped clamped view (rebased onto the source view's
+/// backing array, source dropped).
+fn Lowerer::lower_array_clamped_view_impl(
   self : Lowerer,
   target : TypedExpr,
   start_opt : TypedExpr?,

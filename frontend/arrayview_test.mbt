@@ -349,12 +349,10 @@ test "view/sub aliases extract to exact_view" {
   // Rebase incref's the shared backing buffer, as `exact_view` does.
   assert_has(vir, "call void @moonbit_incref(ptr")
   assert_has(vir, "call void @moonbit_decref(ptr")
-  // Non-array receivers are still rejected through the alias.
+  // `String` is now a valid exact-view receiver (`%string.view`);
+  // unrelated receivers are still rejected through the alias.
   expect_failure(
-    "fn f(s : String) -> Int { s.view(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView, ReadOnlyArray, Bytes or BytesView type, found String",
-  )
-  expect_failure(
-    "fn f(n : Int) -> Int { n.sub(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView, ReadOnlyArray, Bytes or BytesView type, found Int",
+    "fn f(n : Int) -> Int { n.sub(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView, ReadOnlyArray, Bytes, BytesView, String or StringView type, found Int",
   )
 }
 
@@ -614,18 +612,16 @@ test "array view methods reject wrong receivers and bad arguments" {
   // (`start_offset` and `clamped_view` accept both view kinds now).
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); match v.get_view() { Some(_) => 1\n      None => 0 } }",
-    "'.get_view()' target: expected a Bytes, BytesView, Array, ArrayView, ReadOnlyArray, String or StringView type, found MutArrayView[Int]",
+    "'.get_view()' target: expected a Bytes, BytesView, Array, ArrayView, ReadOnlyArray, FixedArray, String or StringView type, found MutArrayView[Int]",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); v.to_owned().length() }",
     "'.to_owned()' target: expected an ArrayView type, found MutArrayView[Int]",
   )
-  // Non-array receivers are rejected by `clamped_view`.
+  // `String` is now a valid clamped-view receiver
+  // (`%string.clamped_view`); unrelated receivers are still rejected.
   expect_failure(
-    "fn f(s : String) -> Int { s.clamped_view().length() }", "'.clamped_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView, ReadOnlyArray, Bytes or BytesView type, found String",
-  )
-  expect_failure(
-    "fn f(n : Int) -> Int { n.clamped_view().length() }", "'.clamped_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView, ReadOnlyArray, Bytes or BytesView type, found Int",
+    "fn f(n : Int) -> Int { n.clamped_view().length() }", "'.clamped_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView, ReadOnlyArray, Bytes, BytesView, String or StringView type, found Int",
   )
   // `Array` receivers are now accepted for `get_view`/`clamped_view`
   // (core `Array::get_view` / `Array::clamped_view`); `Array` is
@@ -911,15 +907,13 @@ test "mut array view rejects wrong sources, immutable writes and iteration" {
   // A writable view cannot be derived from a read-only one.
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let v = xs[0:2].mut_view(start=0, end=1); v.length() }",
-    "mut view target: expected an Array or MutArrayView type, found ArrayView[Int]",
+    "mut view target: expected an Array, FixedArray or MutArrayView type, found ArrayView[Int]",
   )
   // `exact_view` accepts `Array`, `FixedArray`, `ArrayView` and
-  // `MutArrayView` receivers; other kinds are rejected.
+  // `String` is now a valid exact-view receiver (`%string.view`);
+  // unrelated receivers are still rejected.
   expect_failure(
-    "fn f(s : String) -> Int { s.exact_view(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView, ReadOnlyArray, Bytes or BytesView type, found String",
-  )
-  expect_failure(
-    "fn f(n : Int) -> Int { n.exact_view(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView, ReadOnlyArray, Bytes or BytesView type, found Int",
+    "fn f(n : Int) -> Int { n.exact_view(start=0, end=1).length() }", "'.exact_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView, ReadOnlyArray, Bytes, BytesView, String or StringView type, found Int",
   )
   // Bounds must be Int for every receiver kind.
   expect_failure(

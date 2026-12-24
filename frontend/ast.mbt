@@ -9990,6 +9990,23 @@ fn intrinsic_body(
       }
     _ => ()
   }
+  // `%u64.mul_wide` is a plain function (core `builtin/uint64.mbt`
+  // `uint64_mul_wide` and `crypto/ecdh/field_native.mbt`
+  // `umul_wide`): no `Type::` receiver, and the result is the
+  // declared two-field `{ lo, hi }` struct. The body is the
+  // `%u64.mul_wide` primitive; `check_prim` validates the UInt64
+  // operands and the struct return type.
+  if intrinsic == "%u64.mul_wide" {
+    match receiver {
+      None =>
+        return SPrim("%u64.mul_wide", params.map(fn(pair) { SVar(pair.0) }))
+      Some(recv) =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
+        )
+    }
+  }
   // The `%v128.*` SIMD intrinsics are plain functions (core
   // `builtin/simd.mbt`): no `Type::` receiver. A receiver present
   // is an error, like `%char.to_string`.
@@ -10111,14 +10128,16 @@ fn intrinsic_body(
     "%array.view_opt"
     | "%arrayview.view_opt"
     | "%bytes.view_opt"
-    | "%bytesview.view_opt" => {
+    | "%bytesview.view_opt"
+    | "%fixedarray.view_opt" => {
       if !is_receiver("Array") &&
         !is_receiver("ArrayView") &&
         !is_receiver("Bytes") &&
-        !is_receiver("BytesView") {
+        !is_receiver("BytesView") &&
+        !is_receiver("FixedArray") {
         raise error_at(
           loc,
-          "intrinsic '\{intrinsic}' is only defined on Array, ArrayView, Bytes or BytesView in the subset, found receiver '\{receiver_name}'",
+          "intrinsic '\{intrinsic}' is only defined on Array, ArrayView, Bytes, BytesView or FixedArray in the subset, found receiver '\{receiver_name}'",
         )
       }
       SGetView(
@@ -10160,6 +10179,67 @@ fn intrinsic_body(
         )
       }
       SMutArrayView(
+        SVar(params[0].0),
+        Some(SVar(params[1].0)),
+        match params.length() {
+          3 => Some(SVar(params[2].0))
+          _ => None
+        },
+      )
+    }
+    "%fixedarray.mut_view" => {
+      // Core `FixedArray::mut_view(start~, end?)`: writable
+      // `MutArrayView[T]` into the fixed array; shares the
+      // `SMutArrayView` form with `%array.mut_view` (the source is
+      // a headed container, so lowering transfers its fresh owned
+      // reference exactly like `Array`).
+      if !is_receiver("FixedArray") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on FixedArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SMutArrayView(
+        SVar(params[0].0),
+        Some(SVar(params[1].0)),
+        match params.length() {
+          3 => Some(SVar(params[2].0))
+          _ => None
+        },
+      )
+    }
+    "%string.view" | "%stringview.view" => {
+      // Core `String::exact_view` / `StringView::exact_view`:
+      // bounds-checked `StringView` with surrogate-pair rejection
+      // at the cut; shares the `SExactView` form with the array
+      // views (typecheck/lowering dispatch on the receiver).
+      if !is_receiver("String") && !is_receiver("StringView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String or StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SExactView(
+        SVar(params[0].0),
+        Some(SVar(params[1].0)),
+        match params.length() {
+          3 => Some(SVar(params[2].0))
+          _ => None
+        },
+      )
+    }
+    "%string.clamped_view" | "%stringview.clamped_view" => {
+      // Core `String::clamped_view` / `StringView::clamped_view`:
+      // total clamping view with surrogate-pair snapping inward;
+      // shares the `SClampedView` form with the array views
+      // (typecheck/lowering dispatch on the receiver).
+      if !is_receiver("String") && !is_receiver("StringView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String or StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SClampedView(
         SVar(params[0].0),
         Some(SVar(params[1].0)),
         match params.length() {
@@ -10637,7 +10717,14 @@ fn extract_intrinsic_fun(
   // receiver strictly (unknown/C-class names fail here), so the
   // return-type computation only ever runs on a validated mapping.
   let body = intrinsic_body(intrinsic, receiver, params, fun_decl.loc)
-  let ret = intrinsic_return_type(intrinsic, receiver, params, fun_decl.loc)
+  let ret = intrinsic_return_type(
+    intrinsic,
+    receiver,
+    params,
+    fun_decl.loc,
+    fun_decl,
+    ctx,
+  )
   let param_kinds : Array[SubParamKind] = []
   for _ in params {
     param_kinds.push(Positional)
@@ -11442,6 +11529,8 @@ fn intrinsic_return_type(
   receiver : String?,
   params : Array[(String, Ty)],
   loc : @basic.Location,
+  fun_decl : @syntax.FunDecl,
+  ctx : ExtractCtx,
 ) -> Ty raise FrontendError {
   // `%char.to_string` is a plain function (no receiver); the
   // `fixedarray_read_*` helpers are plain functions too, sharing
@@ -11450,6 +11539,28 @@ fn intrinsic_return_type(
   // only dispatches.
   if intrinsic == "%char.to_string" {
     return TyString
+  }
+  // `%u64.mul_wide` is a plain function; its return type is the
+  // declared two-field `{ lo, hi }` struct, extracted from the
+  // declaration (`check_prim` resolves the `TyNamed` spelling
+  // against the program's struct declarations).
+  if intrinsic == "%u64.mul_wide" {
+    match receiver {
+      None => ()
+      Some(recv) =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
+        )
+    }
+    return match fun_decl.return_type {
+      Some(ty) => extract_type(ty, [], ctx)
+      None =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' needs an explicit return type in the subset",
+        )
+    }
   }
   // The `%v128.*` SIMD intrinsics are plain functions; the body
   // mapping has already validated the name and the absent
@@ -11542,15 +11653,34 @@ fn intrinsic_return_type(
     | "%arrayview.view"
     | "%fixedarray.view"
     | "%mutarrayview.view" => elem_of("view")
-    "%array.view_opt" | "%arrayview.view_opt" =>
+    "%array.view_opt" | "%arrayview.view_opt" | "%fixedarray.view_opt" =>
       TyNamedArgs("Option", [elem_of("view")])
     "%bytes.view_opt" | "%bytesview.view_opt" =>
       TyNamedArgs("Option", [TyBytesView])
+    "%string.view" | "%stringview.view" =>
+      if receiver_name == "String" || receiver_name == "StringView" {
+        TyStringView
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String or StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%string.clamped_view" | "%stringview.clamped_view" =>
+      if receiver_name == "String" || receiver_name == "StringView" {
+        TyStringView
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String or StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
     "%array.clamped_view"
     | "%arrayview.clamped_view"
     | "%fixedarray.clamped_view"
     | "%mutarrayview.clamped_view" => elem_of("view")
-    "%array.mut_view" | "%mutarrayview.mut_view" => elem_of("mut_view")
+    "%array.mut_view" | "%mutarrayview.mut_view" | "%fixedarray.mut_view" =>
+      elem_of("mut_view")
     "%arrayview.unsafe_view" => elem_of("view")
     "%mutarrayview.unsafe_view" => elem_of("view")
     "%string.substring" =>
