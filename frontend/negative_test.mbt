@@ -125,9 +125,8 @@ test "errors: unsupported types in signatures" {
   // Tuple types are supported (see tuple_test.mbt); a single-element
   // tuple type is a parse error (grouped type with trailing comma).
   expect_failure("fn f(x : (Int,)) -> Int { 0 }", "parse error at")
-  expect_failure(
-    "fn f(x : Int?) -> Int { 0 }", "option types are not supported in the subset",
-  )
+  // `T?` is supported as sugar for `Option[T]` (see
+  // option_top_impl_test.mbt).
   // Function types are now supported (see closures_test.mbt).
   expect_failure(
     "fn f(x : _) -> Int { 0 }", "type Any is not supported in the subset",

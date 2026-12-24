@@ -3166,8 +3166,11 @@ fn extract_type(
       }
       TyTuple(elems)
     }
-    Option(loc~, ..) =>
-      raise error_at(loc, "option types are not supported in the subset")
+    Option(ty~, ..) =>
+      // `T?` is syntactic sugar for `Option[T]`; extract it as the
+      // same `TyNamedArgs("Option", ...)` the `Name` fallback arm
+      // produces for `Option[T]`, so typecheck/lower need no change.
+      TyNamedArgs("Option", [extract_type(ty, type_params, ctx)])
     Object(_) =>
       raise FrontendError("object types are not supported in the subset")
   }
@@ -9311,6 +9314,11 @@ fn extract_program_with_prefix(
       // rewritten during expression extraction).
       TopImport(..) => ()
       TopUsing(..) => ()
+      // A bare `impl Trait for T` relation declaration carries no
+      // method bodies; it only permits implementations, which live
+      // in the `with` blocks extracted as `TopImpl`. Ignore it like
+      // `TopImport`/`TopUsing` (no attribute check).
+      TopImplRelation(..) => ()
       // Top-level constants were collected in the first pass above.
       TopLetDef(..) => ()
       _ =>
