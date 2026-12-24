@@ -1358,6 +1358,12 @@ priv struct ExtractCtx {
   /// `extract_program_with_prefix` before any function is
   /// extracted.
   local_funcs : Array[String]
+  /// Type aliases (`type Alias[T, ...] = Target`) of this package,
+  /// keyed by alias name. `extract_type` expands a reference to an
+  /// alias by substituting its type arguments into the stored target
+  /// template. Filled by `extract_program_with_prefix` before any
+  /// function is extracted, so uses may precede the declaration.
+  type_aliases : Map[String, SubTypeAlias]
   /// MoonBit compile target the source is being extracted for
   /// (`"native"`, `"wasm"`, `"js"` or `"wasm-gc"`). Used to
   /// evaluate `#cfg` predicates: a declaration guarded by a
@@ -2723,7 +2729,55 @@ fn extract_type(
         }
         return TyVar(name)
       }
+      // A type alias (`type Tuple2[A, B] = (A, B)`) expands by
+      // substituting its arguments into the registered target
+      // template. Alias names never shadow builtin names (the
+      // registration rejects them), so this check may sit before
+      // the builtin match; qualified/using-mangled spellings never
+      // match a registered bare alias name.
+      match ctx.type_aliases.get(name) {
+        Some(alias_) => {
+          let elems = tys.to_array()
+          if elems.length() != alias_.params.length() {
+            raise error_at(
+              loc,
+              "type alias '\{name}' requires \{alias_.params.length()} type argument(s) in the subset, got \{elems.length()}",
+            )
+          }
+          let values : Array[Ty] = []
+          for arg in elems {
+            values.push(extract_type(arg, type_params, ctx))
+          }
+          // A substituted `TyVar` that survives is a parameter the
+          // enclosing context did not bind: the target template was
+          // validated against the alias's own parameters, so a
+          // leftover can only come from a use-site argument that
+          // itself mentioned an unbound name. Reject it here
+          // instead of leaking an unknown `TyVar` into typecheck.
+          let expanded = subst_ty(alias_.target, alias_.params, values)
+          let leftover : Array[String] = []
+          collect_tyvars(expanded, leftover)
+          for free in leftover {
+            if !type_params.contains(free) {
+              raise error_at(
+                loc,
+                "type alias '\{name}' mentions undeclared type parameter '\{free}' in the subset",
+              )
+            }
+          }
+          return expanded
+        }
+        None => ()
+      }
       match name {
+        // `FuncRef[T]` is accepted as a declaration but has no
+        // `Ty` representation; uses keep the rejection (clearer
+        // than the named-type fallback, which would look for a
+        // declaration that was deliberately not extracted).
+        "FuncRef" =>
+          raise error_at(
+            loc, "type 'FuncRef' has no representation in the subset",
+          )
         "Int"
         | "Int32"
         | "Bool"
@@ -9060,6 +9114,234 @@ fn accepted_attr_names() -> Array[String] {
 }
 
 ///|
+/// One type alias (`type Alias[T, ...] = Target`): the declared
+/// parameter names and the target type with those names as `TyVar`s
+/// (extracted once at registration, with the parameters in scope).
+/// `extract_type` expands a use by substituting the use-site
+/// arguments into the target template.
+priv struct SubTypeAlias {
+  params : Array[String]
+  target : Ty
+}
+
+///|
+/// Collect the distinct `TyVar` names occurring in `ty`, in
+/// first-occurrence order. Used to reject alias targets that
+/// mention a type parameter the alias did not declare.
+fn collect_tyvars(ty : Ty, out : Array[String]) -> Unit {
+  match ty {
+    TyVar(name) => if !out.contains(name) { out.push(name) }
+    TyArray(elem)
+    | TyFixedArray(elem)
+    | TyArrayView(elem)
+    | TyMutArrayView(elem)
+    | TyReadOnlyArray(elem)
+    | TyUninitializedArray(elem)
+    | TyIter(elem)
+    | TySet(elem) => collect_tyvars(elem, out)
+    TyMap(key, value) => {
+      collect_tyvars(key, out)
+      collect_tyvars(value, out)
+    }
+    TyNamedArgs(_, args) | TyTuple(args) =>
+      for arg in args {
+        collect_tyvars(arg, out)
+      }
+    TyFn(params, ret) => {
+      for param in params {
+        collect_tyvars(param, out)
+      }
+      collect_tyvars(ret, out)
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Reject a type-alias target that mentions an undeclared type
+/// parameter. A declared parameter extracts as `TyVar`; any other
+/// bare name extracts as a `TyNamed` / `TyNamedArgs` / `TyStruct`
+/// / `TyEnum` head, which in an alias target means the author
+/// wrote a name the alias did not bind (there is no named-type
+/// declaration mechanism for aliases to refer to). Builtin and
+/// container heads (`TyArray`, `TyTuple`, ...) are fine; the
+/// recursion descends into every sub-type.
+fn check_alias_target(
+  ty : Ty,
+  params : Array[String],
+  bad : Ref[String?],
+) -> Unit {
+  if bad.val is Some(_) {
+    return
+  }
+  match ty {
+    TyVar(name) => if !params.contains(name) { bad.val = Some(name) }
+    // A declared parameter extracts as `TyVar`, so any `TyNamed` /
+    // `TyStruct` / `TyEnum` head here is an undeclared name.
+    TyNamed(name) | TyStruct(name) | TyEnum(name) =>
+      if !params.contains(name) {
+        bad.val = Some(name)
+      }
+    // `TyNamedArgs` heads are the builtin generic enums (`Option`,
+    // `Result`): allow those; any other head is an undeclared name.
+    TyNamedArgs(name, args) => {
+      if !is_builtin_type_name(name) && !params.contains(name) {
+        bad.val = Some(name)
+      }
+      for arg in args {
+        check_alias_target(arg, params, bad)
+      }
+    }
+    TyArray(elem)
+    | TyFixedArray(elem)
+    | TyArrayView(elem)
+    | TyMutArrayView(elem)
+    | TyReadOnlyArray(elem)
+    | TyUninitializedArray(elem)
+    | TyIter(elem)
+    | TySet(elem) => check_alias_target(elem, params, bad)
+    TyMap(key, value) => {
+      check_alias_target(key, params, bad)
+      check_alias_target(value, params, bad)
+    }
+    TyTuple(elems) =>
+      for elem in elems {
+        check_alias_target(elem, params, bad)
+      }
+    TyFn(params_, ret) => {
+      for param in params_ {
+        check_alias_target(param, params, bad)
+      }
+      check_alias_target(ret, params, bad)
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Register one `Alias` type declaration in `ctx.type_aliases`,
+/// extracting its target once with the declared parameters in
+/// scope. A target that mentions a parameter the alias did not
+/// declare, a duplicate parameter, or an alias whose name is a
+/// builtin type or already registered is rejected. The extracted
+/// target is stored as a template: uses substitute their
+/// arguments into it (see `extract_type`).
+fn register_type_alias(
+  decl : @syntax.TypeDecl,
+  target_ty : @syntax.Type,
+  ctx : ExtractCtx,
+) -> Unit raise FrontendError {
+  let params : Array[String] = []
+  for binder in decl.params.to_array() {
+    let binder_name = match binder.name {
+      Some(name) => name
+      None =>
+        raise error_at(
+          binder.loc,
+          "unnamed type parameter in alias '\{decl.tycon}'",
+        )
+    }
+    if params.contains(binder_name) {
+      raise error_at(
+        binder.loc,
+        "duplicate type parameter '\{binder_name}' in alias '\{decl.tycon}'",
+      )
+    }
+    params.push(binder_name)
+  }
+  if decl.is_declare {
+    raise error_at(
+      decl.loc,
+      "declared alias '\{decl.tycon}' has no body in the subset",
+    )
+  }
+  if decl.deriving.length() != 0 || has_attr_named(decl.attrs, "derive") {
+    raise error_at(
+      decl.loc,
+      "deriving on alias '\{decl.tycon}' is not supported in the subset",
+    )
+  }
+  check_attrs_accepted(decl.attrs, "alias '\{decl.tycon}'", decl.loc)
+  if is_builtin_abstract_type(decl.tycon) || is_builtin_type_name(decl.tycon) {
+    raise error_at(
+      decl.loc,
+      "type alias '\{decl.tycon}' conflicts with a builtin type name in the subset",
+    )
+  }
+  if ctx.type_aliases.contains(decl.tycon) {
+    raise error_at(
+      decl.loc,
+      "duplicate type alias '\{decl.tycon}' in the subset",
+    )
+  }
+  let target = extract_type(target_ty, params, ctx)
+  // The template must be built only from the declared parameters
+  // and builtin/container types: a bare name in the target that
+  // is not a declared parameter extracts as a `TyNamed` (or a
+  // `TyNamedArgs`/`TyStruct`/`TyEnum` head) and would otherwise
+  // silently leak an undeclared type into every use. Recurse so
+  // nested undeclared names are caught too.
+  let bad : Ref[String?] = Ref(None)
+  check_alias_target(target, params, bad)
+  match bad.val {
+    Some(name) =>
+      raise error_at(
+        decl.loc,
+        "type alias '\{decl.tycon}' mentions undeclared type parameter '\{name}' in the subset",
+      )
+    None => ()
+  }
+  ctx.type_aliases.set(decl.tycon, { params, target, })
+}
+
+///|
+/// Whether `name` is any of the builtin type names `extract_type`
+/// resolves through its dedicated arms (including the generic
+/// containers and the `TyNamedArgs` builtins `Option` / `Result` /
+/// `HashMap` / `HashSet` / `Iter`). Aliases must not shadow these:
+/// the builtin arms take precedence in `extract_type`, so a
+/// shadowed alias would be silently dead. Mirrors the arm list of
+/// `extract_type`'s `Name` match.
+fn is_builtin_type_name(name : String) -> Bool {
+  match name {
+    "Int"
+    | "Int32"
+    | "Bool"
+    | "Unit"
+    | "Int64"
+    | "UInt"
+    | "UInt32"
+    | "UInt64"
+    | "Int16"
+    | "UInt16"
+    | "Byte"
+    | "Char"
+    | "Float"
+    | "Double"
+    | "Array"
+    | "FixedArray"
+    | "ArrayView"
+    | "MutArrayView"
+    | "ReadOnlyArray"
+    | "UninitializedArray"
+    | "HashMap"
+    | "HashSet"
+    | "Iter"
+    | "String"
+    | "Error"
+    | "SourceLoc"
+    | "Result"
+    | "Bytes"
+    | "BytesView"
+    | "StringView"
+    | "V128"
+    | "Option"
+    | "FuncRef" => true
+    _ => false
+  }
+}
+
+///|
 /// Whether `name` is a builtin type whose representation is a
 /// dedicated `Ty` variant (or a `TyNamedArgs` instantiation
 /// synthesized by typecheck): the bare `type X` /
@@ -9067,9 +9349,11 @@ fn accepted_attr_names() -> Array[String] {
 /// (see `builtin_types.mbt`, `arrayview.mbt`, `mutarrayview.mbt`)
 /// carries no layout, so the declaration is accepted and ignored
 /// — names are resolved through the `extract_type` builtin arms,
-/// not through a declaration. `FuncRef[T]` is deliberately
-/// absent: it has no `Ty` representation yet, so its declaration
-/// keeps the `only 'struct' and 'enum'` rejection.
+/// not through a declaration. `FuncRef[T]` is accepted at the
+/// declaration level only: it has no `Ty` representation, so
+/// `extract_type` rejects *uses* of it (see the `FuncRef` arm
+/// there), but the declaration itself is harmless to skip, the
+/// same as the other builtin spellings.
 fn is_builtin_abstract_type(name : String) -> Bool {
   match name {
     "Unit"
@@ -9092,7 +9376,64 @@ fn is_builtin_abstract_type(name : String) -> Bool {
     | "ArrayView"
     | "MutArrayView"
     | "Error"
-    | "SourceLoc" => true
+    | "SourceLoc"
+    | "FuncRef" => true
+    _ => false
+  }
+}
+
+///|
+/// Whether a `TupleStruct` declaration is a builtin spelling whose
+/// name `extract_type` already resolves through a dedicated arm:
+/// the single-field tuple struct `struct UninitializedArray[T](...)`
+/// in core's `uninitialized_array.mbt` names the `TyUninitializedArray`
+/// type, so the declaration is accepted and ignored exactly like a
+/// builtin `Abstract` spelling. Any other tuple struct has no
+/// representation in the subset and keeps the rejection.
+fn is_builtin_tuple_struct_decl(decl : @syntax.TypeDecl) -> Bool {
+  if decl.tycon != "UninitializedArray" {
+    return false
+  }
+  match decl.components {
+    TupleStruct(fields) => fields.length() == 1
+    _ => false
+  }
+}
+
+///|
+/// Whether `decl` is exactly the core builtin spelling of the
+/// `Failure` suberror (`failure.mbt`):
+/// `pub(all) suberror Failure { Failure(String) }`. Typecheck
+/// registers that single-variant `String`-payload enum itself
+/// (`builtin_failure_decl`), so the declaration is accepted and
+/// ignored — extracting it would collide as a duplicate. Any
+/// other shape (different visibility, a different constructor
+/// name or payload, extra constructors) is not the builtin
+/// spelling and keeps the rejection.
+fn is_builtin_suberror_decl(decl : @syntax.TypeDecl) -> Bool {
+  if decl.tycon != "Failure" || decl.is_declare {
+    return false
+  }
+  match decl.type_vis {
+    Pub(..) => ()
+    _ => return false
+  }
+  match decl.components {
+    Error(EnumPayload(constrs)) => {
+      let variants = constrs.to_array()
+      if variants.length() != 1 ||
+        variants[0].name.name != "Failure" ||
+        variants[0].tag is Some(_) {
+        return false
+      }
+      match variants[0].args {
+        Some(args) => {
+          let params = args.to_array()
+          params.length() == 1 && is_bare_type_name(params[0].ty, "String")
+        }
+        None => false
+      }
+    }
     _ => false
   }
 }
@@ -9344,7 +9685,25 @@ fn extract_program_with_prefix(
     local_funcs,
     intrinsic_methods,
     builtin_methods,
+    type_aliases: Map([]),
     target,
+  }
+  // Type aliases are collected in a first pass (like constants) so
+  // a function may use an alias declared after it. Each target is
+  // extracted once with the alias's own parameters in scope, then
+  // checked for undeclared parameter references and alias-name
+  // clashes; `extract_type` expands uses by substitution.
+  for impl_ in impls {
+    match impl_ {
+      TopTypeDef(decl) =>
+        if cfg_accepted(decl.attrs, target) {
+          match decl.components {
+            Alias(target_ty) => register_type_alias(decl, target_ty, ctx)
+            _ => ()
+          }
+        }
+      _ => ()
+    }
   }
   // Top-level constants are collected in a first pass (in source
   // order) so a function may reference a constant declared after it.
@@ -9547,9 +9906,10 @@ fn extract_program_with_prefix(
             // instantiation; the declaration itself carries no
             // layout, so it is accepted and ignored — names are
             // resolved through the `extract_type` builtin arms,
-            // not through a declaration. Any other abstract type
-            // (including `FuncRef[T]`, which has no `Ty`
-            // representation yet) has no representation in the
+            // not through a declaration. `FuncRef[T]` is accepted
+            // at the declaration level only (`extract_type` still
+            // rejects uses of it, see its `FuncRef` arm). Any
+            // other abstract type has no representation in the
             // subset.
             @syntax.Abstract if is_builtin_abstract_type(decl.tycon) => {
               if decl.is_declare {
@@ -9560,6 +9920,42 @@ fn extract_program_with_prefix(
               }
               check_attrs_accepted(decl.attrs, "type '\{decl.tycon}'", decl.loc)
             }
+            // A type alias (`type Tuple2[A, B] = (A, B)`) was
+            // registered in the pre-pass above (`register_type_alias`);
+            // the declaration itself produces no type, so it is
+            // accepted and ignored here.
+            Alias(_) => ()
+            // A tuple struct whose name `extract_type` resolves
+            // through a dedicated builtin arm (`UninitializedArray`,
+            // the single-field tuple struct of
+            // `uninitialized_array.mbt`) is accepted and ignored
+            // exactly like a builtin `Abstract` spelling: the field
+            // type is not extracted, names resolve through the
+            // builtin arm. Other tuple structs have no
+            // representation in the subset.
+            TupleStruct(_) if is_builtin_tuple_struct_decl(decl) => {
+              if decl.is_declare {
+                raise error_at(
+                  decl.loc,
+                  "declared type '\{decl.tycon}' has no body in the subset",
+                )
+              }
+              check_attrs_accepted(decl.attrs, "type '\{decl.tycon}'", decl.loc)
+            }
+            // The exact core spelling of the `Failure` suberror is
+            // accepted and ignored: typecheck registers that shape
+            // itself (`builtin_failure_decl`), so extracting it
+            // would collide as a duplicate. Other `suberror`
+            // declarations (including `InspectError`, whose
+            // `raise` / `raise` signatures need cross-function
+            // error propagation the subset does not have) keep the
+            // rejection.
+            Error(_) if is_builtin_suberror_decl(decl) =>
+              check_attrs_accepted(
+                decl.attrs,
+                "suberror '\{decl.tycon}'",
+                decl.loc,
+              )
             _ =>
               raise error_at(
                 decl.loc,
@@ -10556,6 +10952,7 @@ fn collect_import_ctx(
     local_funcs: [],
     intrinsic_methods: Map([]),
     builtin_methods: Map([]),
+    type_aliases: Map([]),
     target: "native",
   }
 }

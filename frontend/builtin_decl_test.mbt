@@ -7,8 +7,9 @@
 /// a dedicated `Ty` variant or a typecheck-synthesized
 /// instantiation. The declarations carry no layout, so the
 /// extractor skips them and `extract_type`'s builtin arms keep
-/// resolving the names. `FuncRef[T]` has no `Ty` representation
-/// yet and stays rejected (see the rejection test below).
+/// resolving the names. `FuncRef[T]` is accepted at the
+/// declaration level only and uses stay rejected (see the
+/// declaration-level acceptance test in `type_decl_kind_test.mbt`).
 test "builtin.valtype ArrayView and MutArrayView declarations are accepted" {
   let source =
     #|#builtin.valtype
@@ -175,13 +176,11 @@ test "reordered Option and Result enum declarations are still rejected" {
 }
 
 ///|
-test "FuncRef and unknown bare type declarations are still rejected" {
-  // `FuncRef[T]` has no `Ty` representation yet, and a bare
-  // abstract type with no builtin arm has nothing to resolve
-  // against: both keep the extract rejection.
-  expect_failure(
-    "#builtin\npub type FuncRef[T]\nfn f() -> Int { 1 }", "only 'struct' and 'enum' type declarations are supported in the subset, got 'FuncRef'",
-  )
+test "unknown bare type declarations are still rejected" {
+  // A bare abstract type with no builtin arm has nothing to
+  // resolve against and keeps the extract rejection. (`FuncRef`
+  // declarations are now accepted at the declaration level only;
+  // see `type_decl_kind_test.mbt`.)
   expect_failure(
     "type Foo\nfn f() -> Int { 1 }", "only 'struct' and 'enum' type declarations are supported in the subset, got 'Foo'",
   )

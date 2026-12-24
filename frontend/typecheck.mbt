@@ -5317,6 +5317,14 @@ priv struct CheckCtx {
   /// name. Rebuilt at the end of `check_program` so generic
   /// variants resolve to their materialized instances.
   mut enum_decls : Array[SubEnum]
+  /// Whether any checked body built a `Failure` enum value through
+  /// the bare-variant lookup (as opposed to `raise Failure`, which
+  /// lowers to a string store). Set by the `SEnumConstr` lookup;
+  /// `check_program` appends the synthesized `Failure` declaration
+  /// to `concrete_enums` only when this is true, so programs that
+  /// never build a `Failure` value keep their layout-table word
+  /// offsets unchanged.
+  mut failure_enum_used : Bool
   /// Concrete struct instances materialized by
   /// `materialize_type_instances` / `ensure_instance`, in
   /// discovery order (after the base declarations). `check_program`
@@ -15507,6 +15515,9 @@ fn check_expr_mut_try(
             Some(pair) => pair
             None => raise FrontendError("unknown enum variant '\{variant}'")
           }
+          if enum_name == "Failure" {
+            ctx.failure_enum_used = true
+          }
           if arguments.length() != variant_decl.args.length() {
             raise FrontendError(
               "variant '\{variant}' expects \{variant_decl.args.length()} argument(s), got \{arguments.length()}",
@@ -24328,10 +24339,15 @@ fn check_program(
       impl_templates: [],
       impl_records: [],
       impl_seen: Map([]),
-      enum_decls: program.enums,
+      // `Failure` is a synthesized builtin, not a program
+      // declaration, so it must be listed explicitly for variant
+      // lookups (a bare `Failure("...")` construction outside a
+      // `raise` resolves through this list).
+      enum_decls: program.enums + [builtin_failure_decl()],
       materialized_structs: [],
       materialized_enums: [],
       builtin_methods: Map([]),
+      failure_enum_used: false,
     })
   }
   let impls : Map[String, SubImpl] = Map([])
@@ -24631,10 +24647,15 @@ fn check_program(
     impl_templates,
     impl_records,
     impl_seen,
-    enum_decls: program.enums,
+    // `Failure` is a synthesized builtin, not a program
+    // declaration, so it must be listed explicitly for variant
+    // lookups (a bare `Failure("...")` construction outside a
+    // `raise` resolves through this list).
+    enum_decls: program.enums + [builtin_failure_decl()],
     materialized_structs,
     materialized_enums,
     builtin_methods,
+    failure_enum_used: false,
   }
   let sigs : Map[String, FuncSig] = Map([])
   let generic : Map[String, SubFunc] = Map([])
@@ -24849,6 +24870,17 @@ fn check_program(
   }
   for decl in ctx.materialized_enums {
     concrete_enums.push(decl)
+  }
+  // The synthesized `Failure` enum is not a program declaration,
+  // but a bare `Failure("...")` construction (outside a `raise`)
+  // lowers through the enum table like any other variant. Append
+  // it only when some checked body actually built one (recorded
+  // by the variant lookup in `ctx.failure_enum_used`; a `raise`
+  // lowers to a string store, not an enum object): appending it
+  // unconditionally would shift every layout-table word offset
+  // and break the hardcoded offsets other tests pin.
+  if ctx.failure_enum_used {
+    concrete_enums.push(builtin_failure_decl())
   }
   // `enum_decls` (used by variant-name lookups) must list concrete
   // declarations only; rebuild it from the same set.
