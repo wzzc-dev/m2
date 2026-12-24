@@ -1110,6 +1110,16 @@ priv struct SubImpl {
   /// inherited from the trait declaration (per-file builtin
   /// compiles may not have the trait file in scope).
   is_prim : Bool
+  /// True for a body impl on a builtin receiver type
+  /// (`impl Mul for Byte`, `impl Show for String`): the self type
+  /// is the real builtin `Ty` (not a named struct/enum) and the
+  /// impl is still validated against the trait declaration like a
+  /// named impl. `is_prim` is false: the body is checked, not a
+  /// `%`-stub synthesis.
+  is_builtin : Bool
+  /// Name the body binds the receiver under: the first parameter's
+  /// binder, or `self` for a zero-parameter impl method (`Default`).
+  self_binder_name : String
 }
 
 ///|
@@ -6972,7 +6982,10 @@ fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
         | "ArrayView"
         | "MutArrayView"
         | "ReadOnlyArray"
-        | "UninitializedArray" => Some(name)
+        | "UninitializedArray"
+        // `Unit` impls (`impl Eq for Unit`, ...) need the same
+        // head mapping as the other scalar builtins.
+        | "Unit" => Some(name)
         _ => None
       }
     _ => None
@@ -6989,6 +7002,7 @@ fn receiver_ty(receiver : String) -> Ty {
     "Bool" => TyBool
     "Byte" => TyByte
     "Char" => TyChar
+    "Unit" => TyUnit
     "Int" | "Int32" => TyInt
     "Int64" => TyInt64
     "UInt" | "UInt32" => TyUInt
@@ -7386,29 +7400,58 @@ fn extract_trait_decl(
           "error types on trait methods are not supported in the subset",
         )
     }
-    let params = extract_params(
-      method.params,
-      method_type_params,
-      "trait method '\{method.name.name}'",
-      ctx,
-    )
-    if params.length() == 0 {
-      raise error_at(
-        method.loc,
-        "trait method '\{method.name.name}' must take 'self' as its first parameter",
-      )
+    // Trait methods may be spelled with bare `Self` parameters
+    // (`fn equal(Self, Self) -> Bool`, core's operator traits) or
+    // with named `self : Self` parameters. A bare `Self` arrives
+    // as a `DiscardPositional` (the parser's discard form), so
+    // extract them directly instead of going through
+    // `extract_params`. Zero-parameter methods (`fn default() ->
+    // Self`) are legal too: `self` is then implicit.
+    let param_list = method.params.to_array()
+    let params : Array[(String, Ty)] = []
+    for param in param_list {
+      match param {
+        @syntax.Positional(binder~, ty~) =>
+          match ty {
+            Some(ty) =>
+              params.push(
+                (binder.name, extract_type(ty, method_type_params, ctx)),
+              )
+            None =>
+              raise error_at(
+                binder.loc,
+                "trait method '\{method.name.name}' parameter '\{binder.name}' needs an explicit type annotation in the subset",
+              )
+          }
+        @syntax.DiscardPositional(loc~, ..) => {
+          // A bare `Self` parameter: the parser reports no binder
+          // and no annotation, so the parameter is just `Self`.
+          let _ = loc
+          params.push(("_", TyNamed("Self")))
+        }
+        _ =>
+          raise error_at(
+            method.loc,
+            "trait method '\{method.name.name}' parameters must be positional in the subset",
+          )
+      }
     }
-    let (first_name, first_ty) = params[0]
-    match first_ty {
-      TyNamed(name) if name == "Self" => ()
-      _ =>
-        raise error_at(
-          method.loc,
-          "first parameter of trait method '\{method.name.name}' must be 'self : Self', got '\{first_name}'",
-        )
+    if params.length() == 0 {
+      // Zero-parameter trait method (core `Default`): `self` is
+      // implicit; the method is stored with no parameters.
+    } else {
+      let (first_name, first_ty) = params[0]
+      match first_ty {
+        TyNamed(name) if name == "Self" => ()
+        _ =>
+          raise error_at(
+            method.loc,
+            "first parameter of trait method '\{method.name.name}' must be 'self : Self', got '\{first_name}'",
+          )
+      }
     }
     let rest : Array[(String, Ty)] = []
-    let mut i = 1
+    let mut i = if params.length() == 0 { 0 } else { 1 }
     while i < params.length() {
       rest.push(params[i])
       i = i + 1
@@ -7480,41 +7523,53 @@ fn extract_impl(
         "qualified trait name is not supported in the subset",
       )
   }
-  // The impl type must be a named type (`T` or `@alias.T`), or a
-  // generic spelling `Base[T1, ...]` whose arguments mention the
-  // impl-level quantifier parameters (e.g. `Box[T]`); in an
-  // imported package a bare base name is the package's own type
-  // and takes the package prefix.
+  // The impl type is either a named (struct/enum) type (`T` or
+  // `@alias.T`), a generic spelling `Base[T1, ...]` whose arguments
+  // mention the impl-level quantifier parameters (e.g. `Box[T]`), or
+  // a builtin receiver type (`Byte`, `String`, `Array[Int]`, ...)
+  // carried through the `receiver_ty`/`receiver_ty_args` mapping.
+  // In an imported package a bare base name is the package's own
+  // type and takes the package prefix; builtin names never do.
+  // Bare-name twin of `builtin_receiver_name`: the same set of
+  // builtin receiver heads, spelled as plain `String`s.
+  fn is_builtin_self_head(name : String) -> Bool {
+    match name {
+      "Bool"
+      | "Byte"
+      | "Char"
+      | "Unit"
+      | "Int"
+      | "Int32"
+      | "Int64"
+      | "UInt"
+      | "UInt32"
+      | "UInt64"
+      | "Int16"
+      | "UInt16"
+      | "Float"
+      | "Double"
+      | "String"
+      | "StringView"
+      | "Bytes"
+      | "BytesView"
+      | "Array"
+      | "FixedArray"
+      | "ArrayView"
+      | "MutArrayView"
+      | "ReadOnlyArray"
+      | "UninitializedArray" => true
+      _ => false
+    }
+  }
   fn self_head_name(
     constr_id : @syntax.ConstrId,
   ) -> String raise FrontendError {
     match constr_id.id {
       Ident(name~) =>
-        match name {
-          // Primitive / built-in type names are not
-          // struct/enum declarations; keep the old diagnostic
-          // for `impl ... for Int` etc.
-          "Int"
-          | "Int32"
-          | "Bool"
-          | "Unit"
-          | "Int64"
-          | "UInt"
-          | "UInt32"
-          | "UInt64"
-          | "Int16"
-          | "UInt16"
-          | "Byte"
-          | "Char"
-          | "Float"
-          | "Double"
-          | "String"
-          | "Bytes" =>
-            raise error_at(
-              loc,
-              "impl type must be a named struct/enum type in the subset, got '\{name}'",
-            )
-          _ => decl_type_prefix(ctx) + name
+        if is_builtin_self_head(name) {
+          name
+        } else {
+          decl_type_prefix(ctx) + name
         }
       Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, constr_id.loc)
       _ =>
@@ -7523,19 +7578,33 @@ fn extract_impl(
         )
     }
   }
-  let self_ty = match self_ty {
+  let (self_ty, is_builtin) = match self_ty {
     Some(ty) =>
       match ty {
         @syntax.Name(constr_id~, tys~, ..) => {
           let head = self_head_name(constr_id)
-          if tys.length() == 0 {
+          if is_builtin_self_head(head) {
+            // Builtin self types (`Byte`, `String`, `Array[Int]`, ...)
+            // keep their real `Ty` instead of a `TyNamed` spelling.
+            if impl_type_params.length() != 0 {
+              raise error_at(
+                loc,
+                "generic impl of builtin type '\{head}' is not supported in the subset",
+              )
+            }
+            let args : Array[Ty] = []
+            for arg in tys.to_array() {
+              args.push(extract_type(arg, [], ctx))
+            }
+            (receiver_ty_args(head, args), true)
+          } else if tys.length() == 0 {
             if impl_type_params.length() != 0 {
               raise error_at(
                 loc,
                 "generic impl '\{method_name.name}' must give the impl type type arguments",
               )
             }
-            TyNamed(head)
+            (TyNamed(head), false)
           } else if impl_type_params.length() == 0 {
             // A concrete instance spelling (`impl Greeter for Box[Int]`)
             // with no impl-level quantifiers: collapse to the
@@ -7546,13 +7615,13 @@ fn extract_impl(
             for arg in tys.to_array() {
               args.push(extract_type(arg, [], ctx))
             }
-            TyNamed(instance_key(head, args))
+            (TyNamed(instance_key(head, args)), false)
           } else {
             let args : Array[Ty] = []
             for arg in tys.to_array() {
               args.push(extract_type(arg, impl_type_params, ctx))
             }
-            TyNamedArgs(head, args)
+            (TyNamedArgs(head, args), false)
           }
         }
         _ =>
@@ -7585,79 +7654,93 @@ fn extract_impl(
     _ => ()
   }
   // The first parameter is `self`; it may be unannotated (the parser
-  // reports no type) or annotated with the impl type. The remaining
-  // parameters go through the usual annotated extraction.
+  // reports no type) or annotated with the impl type. A zero
+  // parameter impl method (core's `Default::default()`) has no
+  // `self` parameter at all; the synthetic `self` binding the
+  // body sees is the receiver, bound below under the name
+  // `self`. The remaining parameters go through the usual
+  // annotated extraction.
   let param_list = params.to_array()
-  if param_list.length() == 0 {
-    raise error_at(
-      loc,
-      "impl method '\{method_name.name}' must take 'self' as its first parameter",
-    )
-  }
-  match param_list[0] {
-    @syntax.Positional(binder~, ty~) => {
-      if binder.name == "_" {
-        raise error_at(
-          binder.loc,
-          "impl method '\{method_name.name}' must name its 'self' parameter",
-        )
-      }
-      match ty {
-        None => ()
-        Some(ty) =>
-          match ty {
-            @syntax.Name(constr_id~, tys~, ..) => {
-              let name = match constr_id.id {
-                Ident(name~) => decl_type_prefix(ctx) + name
-                Dot(pkg~, id~) =>
-                  resolve_qualified_name(ctx, pkg, id, constr_id.loc)
-                _ =>
-                  raise error_at(
-                    binder.loc,
-                    "impl method '\{method_name.name}' self annotation must name the impl type",
-                  )
-              }
-              let expected = match self_ty {
-                TyNamed(self_name) => TyNamed(self_name)
-                TyNamedArgs(self_name, _) => {
-                  let args : Array[Ty] = []
-                  for arg in tys.to_array() {
-                    args.push(extract_type(arg, impl_type_params, ctx))
-                  }
-                  TyNamedArgs(self_name, args)
+  let self_binder_name : String = if param_list.length() == 0 {
+    "self"
+  } else {
+    match param_list[0] {
+      @syntax.Positional(binder~, ty~) => {
+        if binder.name == "_" {
+          raise error_at(
+            binder.loc,
+            "impl method '\{method_name.name}' must name its 'self' parameter",
+          )
+        }
+        match ty {
+          None => ()
+          Some(ty) =>
+            match ty {
+              @syntax.Name(constr_id~, tys~, ..) => {
+                let name = match constr_id.id {
+                  Ident(name~) =>
+                    if is_builtin_self_head(name) {
+                      name
+                    } else {
+                      decl_type_prefix(ctx) + name
+                    }
+                  Dot(pkg~, id~) =>
+                    resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+                  _ =>
+                    raise error_at(
+                      binder.loc,
+                      "impl method '\{method_name.name}' self annotation must name the impl type",
+                    )
                 }
-                _ => TyUnit
-              }
-              // A concrete self type must be spelled bare; a generic
-              // self type must be spelled with the same arguments.
-              match (self_ty, expected) {
-                (TyNamed(self_name), TyNamed(name)) if self_name == name => ()
-                (TyNamedArgs(_, _), TyNamedArgs(_, _)) if ty_eq(
-                    self_ty, expected,
-                  ) => ()
-                _ =>
+                // A concrete self type must be spelled bare; a
+                // generic self type must be spelled with the same
+                // arguments. Builtin self types compare through
+                // `extract_type` against the `Ty` the `for` clause
+                // resolved to (a `Self` annotation stands for the
+                // impl type itself).
+                let expected = match (self_ty, name) {
+                  (_, "Self") => self_ty
+                  (TyNamed(self_name), _) => TyNamed(self_name)
+                  (TyNamedArgs(self_name, _), _) => {
+                    let args : Array[Ty] = []
+                    for arg in tys.to_array() {
+                      args.push(extract_type(arg, impl_type_params, ctx))
+                    }
+                    TyNamedArgs(self_name, args)
+                  }
+                  (_, _) => {
+                    let args : Array[Ty] = []
+                    for arg in tys.to_array() {
+                      args.push(extract_type(arg, [], ctx))
+                    }
+                    receiver_ty_args(name, args)
+                  }
+                }
+                if !ty_eq(self_ty, expected) {
                   raise error_at(
                     binder.loc,
                     "impl method '\{method_name.name}' self annotation must name the impl type, got '\{ty_name(expected)}'",
                   )
+                }
               }
+              _ =>
+                raise error_at(
+                  binder.loc,
+                  "impl method '\{method_name.name}' self annotation must name the impl type",
+                )
             }
-            _ =>
-              raise error_at(
-                binder.loc,
-                "impl method '\{method_name.name}' self annotation must name the impl type",
-              )
-          }
+        }
+        binder.name
       }
+      _ =>
+        raise error_at(
+          loc,
+          "impl method '\{method_name.name}' must take 'self' as its first parameter",
+        )
     }
-    _ =>
-      raise error_at(
-        loc,
-        "impl method '\{method_name.name}' must take 'self' as its first parameter",
-      )
   }
   let rest_list : Array[@syntax.Parameter] = []
-  let mut i = 1
+  let mut i = if param_list.length() == 0 { 0 } else { 1 }
   while i < param_list.length() {
     rest_list.push(param_list[i])
     i = i + 1
@@ -7687,7 +7770,7 @@ fn extract_impl(
   }
   let body_expr = match body {
     DeclBody(expr~) => {
-      ctx.bound_names.push("self")
+      ctx.bound_names.push(self_binder_name)
       for (param_name, _) in rest {
         ctx.bound_names.push(param_name)
       }
@@ -7721,6 +7804,8 @@ fn extract_impl(
     ret,
     body: body_expr,
     is_prim: false,
+    is_builtin,
+    self_binder_name,
   }
 }
 
@@ -10464,6 +10549,8 @@ fn extract_inline_prim_impl(
     ret,
     body: SPrim(name, args),
     is_prim: true,
+    is_builtin: false,
+    self_binder_name: "self",
   }
 }
 

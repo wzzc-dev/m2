@@ -14380,11 +14380,19 @@ fn check_expr_mut_try(
       // as their own `SubExpr` variants and never reach here.
       match builtin_receiver_of(receiver_typed.ty) {
         Some(recv) =>
-          return check_builtin_method_call(
-            recv, method, receiver_typed, arguments, labelled, env, mut_env, loops,
-            sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx, expected,
-            in_try,
-          )
+          if ctx.builtin_methods.contains(builtin_method_key(recv, method)) {
+            return check_builtin_method_call(
+              recv, method, receiver_typed, arguments, labelled, env, mut_env, loops,
+              sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx, expected,
+              in_try,
+            )
+          }
+        // No declared `Type::method` for this name: fall through
+        // to the builtin impl path below (body impls on builtin
+        // types, e.g. `Byte`'s `mul`). A declared method wins
+        // over an impl of the same name, matching core where
+        // `Type::method` declarations and trait impls are
+        // distinct namespaces.
         None => ()
       }
       if labelled.length() != 0 {
@@ -14396,9 +14404,19 @@ fn check_expr_mut_try(
         ResStruct(name) => name
         ResEnum(name) => name
         _ =>
-          raise FrontendError(
-            "method call '.\{method}()' on a non-struct/non-enum value of type \{res_name(receiver_typed.ty)}",
-          )
+          match builtin_receiver_of(receiver_typed.ty) {
+            // A builtin receiver with no declared `Type::method`
+            // of this name dispatches through a body impl on the
+            // builtin type (`impl Mul for Byte`), keyed by the
+            // receiver's bare base name. Generic impls on
+            // containers are rejected at extraction, so only
+            // non-generic impls resolve here.
+            Some(recv) if find_impl(ctx, recv, method) is Some(_) => recv
+            _ =>
+              raise FrontendError(
+                "method call '.\{method}()' on a non-struct/non-enum value of type \{res_name(receiver_typed.ty)}",
+              )
+          }
       }
       // A field named like the callee that is itself a function value
       // (`h.f(5)` on a struct with a `(Int) -> Int` field `f`) is a
@@ -14485,7 +14503,14 @@ fn check_expr_mut_try(
                 )
             }
             match trait_method.ret {
-              TyNamed(name) if name == "Self" => TyNamed(type_name)
+              // A builtin `Self` return is the builtin `Ty` the
+              // impl was extracted with, not a `TyNamed` spelling.
+              TyNamed(name) if name == "Self" =>
+                if impl_decl.is_builtin {
+                  impl_decl.self_ty
+                } else {
+                  TyNamed(type_name)
+                }
               _ => trait_method.ret
             }
           }
@@ -16084,11 +16109,18 @@ fn impl_self_base(impl_decl : SubImpl) -> String raise FrontendError {
     TyNamed(name) => name
     TyNamedArgs(name, _) => name
     TyStruct(name) | TyEnum(name) => name
+    TyArray(_) => "Array"
+    TyFixedArray(_) => "FixedArray"
+    TyArrayView(_) => "ArrayView"
+    TyMutArrayView(_) => "MutArrayView"
+    TyReadOnlyArray(_) => "ReadOnlyArray"
+    TyUninitializedArray(_) => "UninitializedArray"
     other =>
-      if impl_decl.is_prim {
-        // Primitive self types key by their bare name (`Int32`,
-        // `UInt16`, ...), matching how trait method calls on
-        // primitives resolve (`find_impl` / `builtin_methods`).
+      if impl_decl.is_prim || impl_decl.is_builtin {
+        // Primitive / builtin self types key by their bare name
+        // (`Int32`, `UInt16`, `Byte`, `String`, ...), matching
+        // how trait method calls on builtins resolve
+        // (`find_impl` / `builtin_methods`).
         prim_ty_name(other)
       } else {
         raise FrontendError(
@@ -16099,14 +16131,16 @@ fn impl_self_base(impl_decl : SubImpl) -> String raise FrontendError {
 }
 
 ///|
-/// Bare display name of a primitive `Ty` (`TyInt` -> `Int32`,
-/// `TyUInt16` -> `UInt16`, ...). Raises for non-primitive types;
-/// callers gate on `is_prim`.
+/// Bare display name of a primitive / builtin `Ty` (`TyInt` ->
+/// `Int32`, `TyUInt16` -> `UInt16`, `TyString` -> `String`, ...).
+/// Raises for non-primitive types; callers gate on `is_prim` /
+/// `is_builtin`.
 fn prim_ty_name(ty : Ty) -> String raise FrontendError {
   match ty {
     TyBool => "Bool"
     TyByte => "Byte"
     TyChar => "Char"
+    TyUnit => "Unit"
     TyInt => "Int32"
     TyInt64 => "Int64"
     TyUInt => "UInt32"
@@ -16116,6 +16150,9 @@ fn prim_ty_name(ty : Ty) -> String raise FrontendError {
     TyFloat => "Float"
     TyDouble => "Double"
     TyString => "String"
+    TyStringView => "StringView"
+    TyBytes => "Bytes"
+    TyBytesView => "BytesView"
     other =>
       raise FrontendError(
         "internal typecheck error: impl self type is not a primitive type: \{ty_name(other)}",
@@ -16212,6 +16249,8 @@ fn instantiate_impl(decl : SubImpl, values : Array[Ty]) -> SubImpl {
     ret: subst_ty(decl.ret, decl.type_params + decl.impl_type_params, values),
     body: decl.body,
     is_prim: decl.is_prim,
+    is_builtin: decl.is_builtin,
+    self_binder_name: decl.self_binder_name,
   }
 }
 
@@ -16248,16 +16287,17 @@ fn check_impl_with_name(
   effects : Map[String, SubEffect],
   ctx : CheckCtx,
 ) -> TypedFunc raise FrontendError {
-  // Primitive impls (`impl Trait for Primitive` stubs) keep the
-  // primitive `Ty` as the `self` parameter type; named impls use
-  // the concrete `TyNamed` spelling of the self type.
-  let self_ty = if impl_decl.is_prim {
+  // Primitive impls (`impl Trait for Primitive` stubs) and body
+  // impls on builtin types keep the real builtin `Ty` as the
+  // `self` parameter type; named impls use the concrete
+  // `TyNamed` spelling of the self type.
+  let self_ty = if impl_decl.is_prim || impl_decl.is_builtin {
     impl_decl.self_ty
   } else {
     TyNamed(impl_self_name(impl_decl))
   }
   let params : Array[(String, Ty)] = []
-  params.push(("self", self_ty))
+  params.push((impl_decl.self_binder_name, self_ty))
   for pair in impl_decl.params {
     params.push(pair)
   }
@@ -21428,6 +21468,8 @@ fn check_program_with_imports(
         reexported_variant_forms,
       ),
       is_prim: decl.is_prim,
+      is_builtin: decl.is_builtin,
+      self_binder_name: decl.self_binder_name,
     })
   }
   let rewritten_consts : Array[SubConstDecl] = []
@@ -22918,10 +22960,16 @@ fn check_program(
         )
     }
     let self_base = impl_self_base(impl_decl)
-    let decl_base = impl_self_decl_base(
-      impl_decl, generic_structs, generic_enums,
-    )
-    if !structs.contains(self_base) &&
+    let decl_base = if impl_decl.is_builtin {
+      // Builtin self types have no struct/enum declaration to
+      // validate against; they are registered under their bare
+      // builtin name instead.
+      None
+    } else {
+      impl_self_decl_base(impl_decl, generic_structs, generic_enums)
+    }
+    if !impl_decl.is_builtin &&
+      !structs.contains(self_base) &&
       !enums.contains(self_base) &&
       !generic_structs.contains(self_base) &&
       !generic_enums.contains(self_base) &&

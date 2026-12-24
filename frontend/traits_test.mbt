@@ -85,9 +85,15 @@ test "trait impls reject unknown traits, methods and duplicate impls" {
     "\nimpl Greeter for Point with greet(self) { self.x }\nimpl Greeter for Point with greet(self) { self.y }",
     "duplicate impl of method 'greet' for type 'Point'",
   )
+  // Builtin self types are now accepted (see builtin_impl_test.mbt);
+  // an `impl` for a builtin type still needs a real trait method.
   expect_failure(
-    decl + "\nimpl Greeter for Int with greet(self) { 0 }",
-    "impl type must be a named struct/enum type in the subset",
+    decl + "\nimpl Greeter for Int with wave(self) { 0 }",
+    "trait 'Greeter' has no method 'wave'",
+  )
+  expect_failure(
+    decl + "\nimpl Missing for Int with greet(self) { 0 }",
+    "impl for unknown trait 'Missing'",
   )
 }
 
@@ -105,6 +111,8 @@ test "method calls require an impl for the receiver type" {
     decl + "\nfn f() -> Int { let p = Point::{ x: 1, y: 2 }\n  p.greet() }",
     "no impl of method 'greet' for type 'Point'",
   )
+  // Builtin receivers fall back to the impl path only when an impl
+  // of the method exists; a missing impl keeps the rejection.
   expect_failure(
     decl + "\nfn f() -> Int { let x = 1\n  x.greet() }",
     "method call '.greet()' on a non-struct/non-enum value of type Int",
