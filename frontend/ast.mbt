@@ -321,6 +321,16 @@ priv enum SubExpr {
   SUnitLit
   SVar(String)
   SCall(String, Array[SubExpr])
+  /// A trait associated-function call in qualified form
+  /// (`Hash::hash(value)`, `Compare::compare(x, y)`): the trait
+  /// name, method name and arguments in source order. The first
+  /// argument is the `Self` value (the receiver of the impl
+  /// method); typecheck resolves it against the program's impls
+  /// for that trait and method, like a dot call. Only traits
+  /// whose associated functions take the `Self` value as a real
+  /// argument are routed here; zero-argument associated functions
+  /// (`Default::default`) keep the `unsupported` rejection.
+  STraitStaticCall(String, String, Array[SubExpr])
   /// A call with labelled/optional arguments (`f(x, name=v, name~,
   /// name?=v)`): the positional arguments in order, then the
   /// labelled ones as `(label, value, is_question_form)` triples.
@@ -768,6 +778,12 @@ priv enum SubExpr {
   /// The element type comes from `expected` (annotation or call
   /// context), falling back to the initializer's type.
   SFixedArrayMake(SubExpr, SubExpr)
+  /// `UninitializedArray::make(len)` (core): an
+  /// `UninitializedArray[T]` of `len` uninitialized slots;
+  /// `len <= 0` yields the empty array. The element type comes
+  /// from `expected` (annotation or call context) only — there is
+  /// no initializer to infer from.
+  SUninitMake(SubExpr)
   /// `FixedArray::makei(len, f)` (core): element `i` is `f(i)` for
   /// `i` in `0..<len`; `len <= 0` yields the empty array. The
   /// function type comes from `expected` or from `f`'s own
@@ -4496,6 +4512,32 @@ fn extract_expr(
                     }
                     SFixedArrayFromArray(arguments[0])
                   }
+                  "from_iter" => {
+                    // Core `FixedArray::from_iter(iter)` is
+                    // `FixedArray::from_array(iter.collect())`.
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'FixedArray::from_iter' takes exactly one argument in the subset",
+                      )
+                    }
+                    SFixedArrayFromArray(SIterCollect(arguments[0]))
+                  }
+                  "unsafe_blit" => {
+                    // Core `FixedArray::unsafe_blit` (`%fixedarray.copy`):
+                    // unchecked memmove-style bulk copy.
+                    if arguments.length() != 5 {
+                      raise error_at(
+                        loc, "'FixedArray::unsafe_blit' takes exactly five arguments in the subset",
+                      )
+                    }
+                    SFixedArrayCopy(
+                      arguments[0],
+                      arguments[1],
+                      arguments[2],
+                      arguments[3],
+                      arguments[4],
+                    )
+                  }
                   _ =>
                     raise error_at(
                       loc,
@@ -4518,6 +4560,115 @@ fn extract_expr(
                       "unsupported 'Array::\{method_name.name}' in the subset",
                     )
                 }
+              } else if type_name == "UninitializedArray" {
+                // Core `UninitializedArray::make` (`%fixedarray.make_uninit`),
+                // `unsafe_blit` / `unsafe_make_and_blit` (the
+                // `%fixedarray.copy` / `%fixedarray.make_with_blit`
+                // intrinsics). `unsafe_make_and_blit`'s source is an
+                // `UninitializedArray` here (the `FixedArray` source
+                // spelling is `unsafe_make_and_blit_from_fixed`).
+                match method_name.name {
+                  "make" => {
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'UninitializedArray::make' takes exactly one argument in the subset",
+                      )
+                    }
+                    SUninitMake(arguments[0])
+                  }
+                  "unsafe_blit" => {
+                    if arguments.length() != 5 {
+                      raise error_at(
+                        loc, "'UninitializedArray::unsafe_blit' takes exactly five arguments in the subset",
+                      )
+                    }
+                    SFixedArrayCopy(
+                      arguments[0],
+                      arguments[1],
+                      arguments[2],
+                      arguments[3],
+                      arguments[4],
+                    )
+                  }
+                  "unsafe_make_and_blit" => {
+                    if arguments.length() != 5 {
+                      raise error_at(
+                        loc, "'UninitializedArray::unsafe_make_and_blit' takes exactly five arguments in the subset",
+                      )
+                    }
+                    SUninitMakeWithBlit(
+                      arguments[0],
+                      arguments[1],
+                      arguments[2],
+                      arguments[3],
+                      arguments[4],
+                    )
+                  }
+                  "unsafe_blit_fixed" => {
+                    // Core `UninitializedArray::unsafe_blit_fixed`
+                    // (`%fixedarray.copy`): like `unsafe_blit` but
+                    // the source is a `FixedArray[T]`.
+                    if arguments.length() != 5 {
+                      raise error_at(
+                        loc, "'UninitializedArray::unsafe_blit_fixed' takes exactly five arguments in the subset",
+                      )
+                    }
+                    SFixedArrayCopy(
+                      arguments[0],
+                      arguments[1],
+                      arguments[2],
+                      arguments[3],
+                      arguments[4],
+                    )
+                  }
+                  _ =>
+                    raise error_at(
+                      loc,
+                      "unsupported 'UninitializedArray::\{method_name.name}' in the subset",
+                    )
+                }
+              } else if type_name == "UInt32" || type_name == "UInt64" {
+                // Core `UInt32::trunc_double` / `UInt64::trunc_double`
+                // (deprecated inline primitives `%f64.to_u32` /
+                // `%f64.to_u64`): unchecked Double -> integer
+                // truncation, dispatched through the existing
+                // `SPrim` / `check_prim` path.
+                match method_name.name {
+                  "trunc_double" => {
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc,
+                        "'\{type_name}::trunc_double' takes exactly one argument in the subset",
+                      )
+                    }
+                    SPrim(
+                      match type_name {
+                        "UInt32" => "%f64.to_u32"
+                        _ => "%f64.to_u64"
+                      },
+                      arguments,
+                    )
+                  }
+                  _ =>
+                    raise error_at(
+                      loc,
+                      "unsupported '\{type_name}::\{method_name.name}' in the subset",
+                    )
+                }
+              } else if type_name == "Hash" || type_name == "Compare" {
+                // Trait associated functions whose first argument is
+                // the `Self` value (`Hash::hash(value)`,
+                // `Compare::compare(x, y)`): dispatch through the
+                // program's impls at typecheck. Zero-argument
+                // associated functions (`Default::default`) have no
+                // `Self` value to dispatch on and stay unsupported.
+                if arguments.length() == 0 {
+                  raise error_at(
+                    loc,
+                    "unsupported '\{type_name}::\{method_name.name}' in the subset",
+                  )
+                }
+                STraitStaticCall(type_name, method_name.name, arguments)
               } else {
                 raise error_at(
                   loc,

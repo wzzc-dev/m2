@@ -254,6 +254,10 @@ priv enum TeKind {
   /// `len <= 0` yields the empty array. The element type rides
   /// along (the lowering needs it to pick the payload kind).
   TEFixedArrayMake(TypedExpr, TypedExpr, ResTy)
+  /// `UninitializedArray::make(len)` — `len` uninitialized slots;
+  /// `len <= 0` yields the empty array. The element type rides
+  /// along (the lowering needs it to pick the payload kind).
+  TEUninitMake(TypedExpr, ResTy)
   /// `FixedArray::makei(len, f)` — element `i` is `f(i)` for
   /// `i` in `0..<len`; `len <= 0` yields the empty array. The
   /// element type rides along.
@@ -4135,6 +4139,7 @@ fn collect_break_types(
       sub(len)
       sub(init)
     }
+    TEUninitMake(len, _) => sub(len)
     TEFixedArrayMakei(len, fun, _) => {
       sub(len)
       sub(fun)
@@ -5081,6 +5086,9 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SFixedArrayMake(len, init) =>
       expr_contains_break_to(len, target) ||
       expr_contains_break_to(init, target)
+    SUninitMake(len) => expr_contains_break_to(len, target)
+    STraitStaticCall(_, _, arguments) =>
+      subexprs_contain_break_to(arguments, target)
     SFixedArrayMakei(len, fun) =>
       expr_contains_break_to(len, target) || expr_contains_break_to(fun, target)
     SFixedArrayFromArray(target_expr) =>
@@ -10953,6 +10961,42 @@ fn check_expr_mut_try(
         ResFixedArray(elem_res),
       )
     }
+    SUninitMake(len) => {
+      // `UninitializedArray::make(len)`: `len` uninitialized
+      // slots. The element type comes from the `expected`
+      // `UninitializedArray[T]` context (annotation / return
+      // type); without one there is nothing to infer from, so it
+      // is rejected rather than guessed.
+      let elem_ty = match expected {
+        Some(ResUninitializedArray(elem)) => elem
+        Some(other) =>
+          raise FrontendError(
+            "'UninitializedArray::make' expects an UninitializedArray type context, found \{res_name(other)}",
+          )
+        None =>
+          raise FrontendError(
+            "'UninitializedArray::make' requires an UninitializedArray type context to determine the element type",
+          )
+      }
+      let len_typed = check_expr_mut_try(
+        len,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      require_int(len_typed.ty, "'UninitializedArray::make' length")
+      mk(TEUninitMake(len_typed, elem_ty), ResUninitializedArray(elem_ty))
+    }
     SFixedArrayMakei(len, fun) => {
       // `FixedArray::makei(len, f)`: element `i` is `f(i)`. The
       // element type comes from the `expected` `FixedArray[T]`
@@ -15542,6 +15586,150 @@ fn check_expr_mut_try(
         }
       }
     }
+    STraitStaticCall(trait_name, method, arguments) => {
+      // Trait associated function in qualified form (`Hash::hash(v)`,
+      // `Compare::compare(x, y)`): the first argument is the `Self`
+      // value. Resolve it to the program's impl of `method` for the
+      // first argument's type, exactly like a dot call on that value,
+      // and lower through the same `TEImplCall`. Generic impls and
+      // unannotated-parameter impls use the same filling as the dot
+      // path; a generic impl template is rejected here (its type
+      // arguments cannot be bound from a single argument position
+      // without a receiver instantiation record).
+      if !ctx.traits.contains(trait_name) {
+        raise FrontendError(
+          "static call '\{trait_name}::\{method}' requires unknown trait '\{trait_name}'",
+        )
+      }
+      if arguments.length() == 0 {
+        raise FrontendError(
+          "static call '\{trait_name}::\{method}' requires a Self argument in the subset",
+        )
+      }
+      let receiver_typed = check_expr_mut_try(
+        arguments[0],
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        expected,
+        in_try,
+      )
+      if receiver_typed.ty is ResNever {
+        raise FrontendError(
+          "static call '\{trait_name}::\{method}' Self argument: expression never returns",
+        )
+      }
+      let self_base = match impl_base_name(res_to_ty(receiver_typed.ty)) {
+        Some(base) => base
+        None =>
+          raise FrontendError(
+            "static call '\{trait_name}::\{method}' is not supported for Self type \{res_name(receiver_typed.ty)} in the subset",
+          )
+      }
+      let impl_decl = match find_impl(ctx, self_base, method) {
+        Some(impl_decl) => impl_decl
+        None =>
+          raise FrontendError(
+            "no impl of method '\{method}' for type '\{self_base}' of trait '\{trait_name}'",
+          )
+      }
+      if impl_decl.trait_name != trait_name {
+        raise FrontendError(
+          "impl of '\{method}' for '\{self_base}' is for trait '\{impl_decl.trait_name}', not '\{trait_name}'",
+        )
+      }
+      if impl_decl.type_params.length() != 0 ||
+        impl_decl.impl_type_params.length() != 0 {
+        raise FrontendError(
+          "static call '\{trait_name}::\{method}' on a generic impl for '\{self_base}' is not supported in the subset",
+        )
+      }
+      if arguments.length() != impl_decl.params.length() + 1 {
+        raise FrontendError(
+          "static call '\{trait_name}::\{method}' expects \{impl_decl.params.length() + 1} argument(s), got \{arguments.length()}",
+        )
+      }
+      let filled_params = fill_unannotated_impl_params(
+        impl_decl,
+        ctx,
+        if impl_decl.is_builtin || impl_decl.is_prim {
+          impl_decl.self_ty
+        } else {
+          TyNamed(self_base)
+        },
+      )
+      let typed_args : Array[TypedExpr] = []
+      let mut index = 1
+      while index < arguments.length() {
+        let typed = check_expr_mut_try(
+          arguments[index],
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          expected,
+          in_try,
+        )
+        expect_strict(
+          typed.ty,
+          resolve_decl_ty(filled_params[index - 1].1, ctx),
+          "argument \{index + 1} of static call '\{trait_name}::\{method}'",
+        )
+        typed_args.push(typed)
+        index = index + 1
+      }
+      let call_ret = match impl_decl.ret {
+        TyUnit => {
+          let trait_decl = match ctx.traits.get(impl_decl.trait_name) {
+            Some(decl) => decl
+            None =>
+              raise FrontendError(
+                "internal typecheck error: unknown trait '\{impl_decl.trait_name}'",
+              )
+          }
+          let trait_method = match
+            find_trait_method(trait_decl, impl_decl.method) {
+            Some(method_) => method_
+            None =>
+              raise FrontendError(
+                "internal typecheck error: trait '\{impl_decl.trait_name}' has no method '\{impl_decl.method}'",
+              )
+          }
+          match trait_method.ret {
+            TyNamed(name) if name == "Self" =>
+              if impl_decl.is_builtin || impl_decl.is_prim {
+                impl_decl.self_ty
+              } else {
+                match impl_decl.self_ty {
+                  TyTuple(_) => impl_decl.self_ty
+                  _ => TyNamed(self_base)
+                }
+              }
+            _ => trait_method.ret
+          }
+        }
+        other => other
+      }
+      mk(
+        TEImplCall(impl_func_name(impl_decl), receiver_typed, typed_args),
+        ty_to_res(resolve_decl_ty(call_ret, ctx)),
+      )
+    }
     SMethodCall(receiver, method, arguments, labelled) => {
       let receiver_typed = check_expr_mut_try(
         receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -16035,6 +16223,10 @@ fn collect_free_vars(
         collect_free_vars(arg, bound, out)
       }
     }
+    STraitStaticCall(_, _, arguments) =>
+      for arg in arguments {
+        collect_free_vars(arg, bound, out)
+      }
     SLabelledCall(name, positional, labelled) => {
       record(name)
       for arg in positional {
@@ -16509,6 +16701,7 @@ fn collect_free_vars(
       collect_free_vars(len, bound, out)
       collect_free_vars(init, bound, out)
     }
+    SUninitMake(len) => collect_free_vars(len, bound, out)
     SFixedArrayMakei(len, fun) => {
       collect_free_vars(len, bound, out)
       collect_free_vars(fun, bound, out)
@@ -18600,6 +18793,10 @@ fn collect_name_refs(
         collect_name_refs(arg, bound, out)
       }
     }
+    STraitStaticCall(_, _, arguments) =>
+      for arg in arguments {
+        collect_name_refs(arg, bound, out)
+      }
     SLabelledCall(name, positional, labelled) => {
       record(name)
       for arg in positional {
@@ -19076,6 +19273,7 @@ fn collect_name_refs(
       collect_name_refs(len, bound, out)
       collect_name_refs(init, bound, out)
     }
+    SUninitMake(len) => collect_name_refs(len, bound, out)
     SFixedArrayMakei(len, fun) => {
       collect_name_refs(len, bound, out)
       collect_name_refs(fun, bound, out)
@@ -19918,6 +20116,8 @@ fn rewrite_reexport_refs(
       )
     }
     SCall(name, arguments) => SCall(rewrite_name(name), rewrite_each(arguments))
+    STraitStaticCall(trait_name, method, arguments) =>
+      STraitStaticCall(trait_name, method, rewrite_each(arguments))
     SLabelledCall(name, positional, labelled) =>
       SLabelledCall(
         rewrite_name(name),
@@ -20298,6 +20498,7 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(len, bound, table),
         rewrite_reexport_refs(init, bound, table),
       )
+    SUninitMake(len) => SUninitMake(rewrite_reexport_refs(len, bound, table))
     SFixedArrayMakei(len, fun) =>
       SFixedArrayMakei(
         rewrite_reexport_refs(len, bound, table),
@@ -20936,6 +21137,8 @@ fn rewrite_variant_refs(
         SCall(name, rewrite_each(arguments))
       }
     }
+    STraitStaticCall(trait_name, method, arguments) =>
+      STraitStaticCall(trait_name, method, rewrite_each(arguments))
     SLabelledCall(name, positional, labelled) =>
       SLabelledCall(
         name,
@@ -21665,6 +21868,12 @@ fn rewrite_variant_refs(
         ),
         rewrite_variant_refs(
           init, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SUninitMake(len) =>
+      SUninitMake(
+        rewrite_variant_refs(
+          len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
     SFixedArrayMakei(len, fun) =>
@@ -23632,6 +23841,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(len)
         walk(init)
       }
+      TEUninitMake(len, _) => walk(len)
       TEFixedArrayMakei(len, fun, _) => {
         walk(len)
         walk(fun)
@@ -25331,6 +25541,7 @@ fn collect_container_types(
           walk(len)
           walk(init)
         }
+        TEUninitMake(len, _) => walk(len)
         TEFixedArrayMakei(len, fun, _) => {
           walk(len)
           walk(fun)
@@ -26226,6 +26437,7 @@ fn collect_tuple_types(
           walk(len)
           walk(init)
         }
+        TEUninitMake(len, _) => walk(len)
         TEFixedArrayMakei(len, fun, _) => {
           walk(len)
           walk(fun)

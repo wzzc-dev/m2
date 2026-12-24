@@ -6053,6 +6053,8 @@ fn Lowerer::lower_expr(
     TEGet(target, index) => self.lower_get(target, index, env, mut_env, loops)
     TEFixedArrayMake(len, init, elem_ty) =>
       self.lower_fixed_array_make(len, init, elem_ty, env, mut_env, loops)
+    TEUninitMake(len, elem_ty) =>
+      self.lower_uninit_make(len, elem_ty, env, mut_env, loops)
     TEFixedArrayMakei(len, fun, elem_ty) =>
       self.lower_fixed_array_makei(len, fun, elem_ty, env, mut_env, loops)
     TEBytesMakei(len, fun) =>
@@ -16489,6 +16491,27 @@ fn Lowerer::clamp_fixed_array_length(
   let _ = phi.addIncoming(pos_result, pos_bb)
   let _ = phi.addIncoming(nonpos_result, nonpos_bb)
   (phi : &@IR.Value)
+}
+
+///|
+/// Lower `UninitializedArray::make(length)`: allocate a fresh
+/// payload of `length` uninitialized slots (no fill, no refcount
+/// work — slots are garbage until written), mirroring the
+/// `%fixedarray.make_uninit` lowering. `length <= 0` yields the
+/// empty array.
+fn Lowerer::lower_uninit_make(
+  self : Lowerer,
+  len : TypedExpr,
+  elem_ty : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let len_value = self.lower_as_value(
+    len, env, mut_env, loops, "'UninitializedArray::make' length",
+  )
+  let count = self.clamp_fixed_array_length(len_value)
+  Some(self.alloc_array_payload(elem_ty, count))
 }
 
 ///|
