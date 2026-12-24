@@ -8644,6 +8644,169 @@ fn accepted_attr_names() -> Array[String] {
 }
 
 ///|
+/// Whether `name` is a builtin type whose representation is a
+/// dedicated `Ty` variant (or a `TyNamedArgs` instantiation
+/// synthesized by typecheck): the bare `type X` /
+/// `#builtin.valtype type X[T]` spelling of such a type in core
+/// (see `builtin_types.mbt`, `arrayview.mbt`, `mutarrayview.mbt`)
+/// carries no layout, so the declaration is accepted and ignored
+/// — names are resolved through the `extract_type` builtin arms,
+/// not through a declaration. `FuncRef[T]` is deliberately
+/// absent: it has no `Ty` representation yet, so its declaration
+/// keeps the `only 'struct' and 'enum'` rejection.
+fn is_builtin_abstract_type(name : String) -> Bool {
+  match name {
+    "Unit"
+    | "Bool"
+    | "Byte"
+    | "Char"
+    | "Int"
+    | "Int64"
+    | "UInt"
+    | "UInt16"
+    | "UInt64"
+    | "Double"
+    | "String"
+    | "V128"
+    | "Bytes"
+    | "StringView"
+    | "BytesView"
+    | "FixedArray"
+    | "ReadOnlyArray"
+    | "ArrayView"
+    | "MutArrayView"
+    | "Error"
+    | "SourceLoc" => true
+    _ => false
+  }
+}
+
+///|
+/// Whether `a` and `b` hold the same strings in the same order.
+fn string_array_eq(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// The declared type-parameter names of a type declaration, or
+/// `None` when a parameter is unnamed.
+fn decl_type_param_names(decl : @syntax.TypeDecl) -> Array[String]? {
+  let names : Array[String] = []
+  for binder in decl.params.to_array() {
+    match binder.name {
+      Some(name) => names.push(name)
+      None => return None
+    }
+  }
+  Some(names)
+}
+
+///|
+/// Whether `ty` is the bare type name `expected` (a `Type::Name`
+/// with no type arguments and no package qualifier).
+fn is_bare_type_name(ty : @syntax.Type, expected : String) -> Bool {
+  match ty {
+    @syntax.Name(constr_id~, tys~, ..) => {
+      if tys.length() != 0 {
+        return false
+      }
+      match constr_id.id {
+        Ident(name~) => name == expected
+        _ => false
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+/// Whether a `Variant` constructor is exactly `name` with the
+/// given bare type-argument spellings (no labels, no explicit
+/// tag, no package qualifiers).
+fn builtin_variant_shape(
+  constr : @syntax.ConstrDecl,
+  name : String,
+  arg_names : Array[String],
+) -> Bool {
+  if constr.name.name != name || constr.tag is Some(_) {
+    return false
+  }
+  match constr.args {
+    None => arg_names.length() == 0
+    Some(args) => {
+      let params = args.to_array()
+      if params.length() != arg_names.length() {
+        return false
+      }
+      let mut i = 0
+      while i < params.length() {
+        if params[i].label is Some(_) ||
+          !is_bare_type_name(params[i].ty, arg_names[i]) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+  }
+}
+
+///|
+/// Whether `decl` is exactly the core builtin spelling of `Option`
+/// or `Result` (see `builtin_option_decl` / `builtin_result_decl`
+/// in typecheck.mbt): `pub(all) enum Option[T] { None; Some(T) }`
+/// or `pub(all) enum Result[T, E] { Err(E); Ok(T) }`, with the
+/// parameters and variants in core's declaration order. The
+/// declaration is accepted and ignored — `check_program`
+/// registers the built-in shape itself, so extracting it would
+/// collide as a duplicate. Any other shape (reordered variants,
+/// renamed parameters, extra variants, `deriving`) is not the
+/// builtin spelling and keeps the ordinary extraction / duplicate
+/// rejection.
+fn is_builtin_enum_decl(decl : @syntax.TypeDecl) -> Bool {
+  if decl.is_declare || decl.deriving.length() != 0 {
+    return false
+  }
+  match decl.type_vis {
+    Pub(..) => ()
+    _ => return false
+  }
+  match decl_type_param_names(decl) {
+    None => false
+    Some(params) =>
+      match decl.components {
+        Variant(constrs) => {
+          let variants = constrs.to_array()
+          match decl.tycon {
+            "Option" =>
+              string_array_eq(params, ["T"]) &&
+              variants.length() == 2 &&
+              builtin_variant_shape(variants[0], "None", []) &&
+              builtin_variant_shape(variants[1], "Some", ["T"])
+            "Result" =>
+              string_array_eq(params, ["T", "E"]) &&
+              variants.length() == 2 &&
+              builtin_variant_shape(variants[0], "Err", ["E"]) &&
+              builtin_variant_shape(variants[1], "Ok", ["T"])
+            _ => false
+          }
+        }
+        _ => false
+      }
+  }
+}
+
+///|
 fn extract_program(
   source : String,
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
@@ -8948,16 +9111,38 @@ fn extract_program_with_prefix(
         if cfg_accepted(decl.attrs, target) {
           match decl.components {
             Record(..) => structs.push(extract_struct_decl(decl, ctx))
-            Variant(_) => enums.push(extract_enum_decl(decl, ctx))
-            // A bare abstract type (`pub(all) type SourceLoc`) is
-            // the spelling of a builtin opaque type whose
-            // representation is a dedicated `Ty` variant
-            // (`TySourceLoc`); the declaration itself carries no
+            Variant(_) =>
+              // The exact core spellings of the built-in `Option` /
+              // `Result` enums are accepted and ignored: typecheck
+              // registers those shapes itself (`builtin_option_decl`
+              // / `builtin_result_decl`), so extracting them would
+              // collide as a duplicate. Other shapes extract
+              // ordinarily and keep the duplicate rejection.
+              if is_builtin_enum_decl(decl) {
+                ()
+              } else {
+                enums.push(extract_enum_decl(decl, ctx))
+              }
+            // A bare abstract type (`pub(all) type SourceLoc`,
+            // `#builtin.valtype type ArrayView[T]`, ...) is the
+            // spelling of a builtin type whose representation is a
+            // dedicated `Ty` variant or a typecheck-synthesized
+            // instantiation; the declaration itself carries no
             // layout, so it is accepted and ignored — names are
-            // resolved through the `extract_type` builtin arm,
+            // resolved through the `extract_type` builtin arms,
             // not through a declaration. Any other abstract type
-            // has no representation in the subset.
-            @syntax.Abstract if decl.tycon == "SourceLoc" => ()
+            // (including `FuncRef[T]`, which has no `Ty`
+            // representation yet) has no representation in the
+            // subset.
+            @syntax.Abstract if is_builtin_abstract_type(decl.tycon) => {
+              if decl.is_declare {
+                raise error_at(
+                  decl.loc,
+                  "declared type '\{decl.tycon}' has no body in the subset",
+                )
+              }
+              check_attrs_accepted(decl.attrs, "type '\{decl.tycon}'", decl.loc)
+            }
             _ =>
               raise error_at(
                 decl.loc,
