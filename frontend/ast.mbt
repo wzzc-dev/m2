@@ -3943,6 +3943,16 @@ fn reject_labelled(
 }
 
 ///|
+/// The fixed message for a synthesized `guard!` abort. `guard!`
+/// carries no user-supplied message in the parser AST, so the
+/// desugared `%abort` call uses this literal; it is the code-unit
+/// sequence of `"guard! failed"`, matching `decode_string_literal`
+/// output for that literal.
+fn guard_bang_message() -> Array[Int32] {
+  [103, 117, 97, 114, 100, 33, 32, 102, 97, 105, 108, 101, 100]
+}
+
+///|
 fn extract_expr(
   expr : @syntax.Expr,
   ctx : ExtractCtx,
@@ -4569,6 +4579,85 @@ fn extract_expr(
           ])
       }
     }
+    Guard(cond~, otherwise~, body~, exclamation~, guard_loc~, loc~) =>
+      // `guard cond else { otherwise }; body` is `if cond { body }
+      // else { otherwise }`; `guard! cond; body` is the same with an
+      // aborting else. MoonBit `guard` conditions are pure Bool
+      // expressions, but the core corpus also guards on `expr is pat`
+      // (e.g. `guard self.next() is Some(x) else { None }`), whose
+      // pattern bindings must be in scope for the body only: route
+      // an `Is` condition through the same two-case match the `If`
+      // arm uses, with the body as the then branch and the abort
+      // synthesis (for `guard!`) as the else branch.
+      match cond {
+        Is(expr~, pat~, ..) =>
+          match pat {
+            // A bare `_` / binding condition matches everything, so
+            // the body is unconditional (a catch-all first match
+            // case would trip the catch-all-must-be-last rule); the
+            // else branch is dead but still extracted.
+            Any(..) | Var(_) => {
+              let _ = extract_expr(expr, ctx)
+              extract_expr(body, ctx)
+            }
+            _ => {
+              let scrutinee = extract_expr(expr, ctx)
+              let pattern = extract_pattern(pat, ctx)
+              let bound = pattern_bound_names(pat)
+              for name in bound {
+                ctx.bound_names.push(name)
+              }
+              let then_expr = extract_expr(body, ctx)
+              let mut i = 0
+              while i < bound.length() {
+                let _ = ctx.bound_names.pop()
+                i = i + 1
+              }
+              let else_expr = match otherwise {
+                Some(e) => extract_expr(e, ctx)
+                None =>
+                  // `guard! ... is pat` without `else`: fall back to
+                  // the `guard!` abort below.
+                  if exclamation {
+                    SPrim("%abort", [SStringLit(guard_bang_message())])
+                  } else {
+                    SUnitLit
+                  }
+              }
+              SMatch(scrutinee, [
+                { pattern, guard_: None, body: then_expr, },
+                { pattern: SPWild, guard_: None, body: else_expr, },
+              ])
+            }
+          }
+        _ =>
+          SIf(
+            extract_expr(cond, ctx),
+            extract_expr(body, ctx),
+            match otherwise {
+              Some(e) => Some(extract_expr(e, ctx))
+              None =>
+                // `guard! cond; body`: abort when the condition
+                // fails. Synthesize the call as the `%abort` inline
+                // primitive directly (the same node a declared
+                // `fn abort(msg : String) -> T = "%abort"` produces,
+                // whose typecheck arm yields `ResNever`), so the
+                // `SIf` branches unify at any body type and lowering
+                // traps via `mb_abort` with no new node or call
+                // resolution. The message is a fixed string: the
+                // parser carries no user message for `guard!`.
+                // A non-exclamation `guard` without `else` never
+                // occurs in core and has no defined fallback here.
+                if exclamation {
+                  Some(SPrim("%abort", [SStringLit(guard_bang_message())]))
+                } else {
+                  raise error_at(
+                    guard_loc, "guard without 'else' requires 'guard!' in the subset",
+                  )
+                }
+            },
+          )
+      }
     Let(pattern~, expr~, body~, loc~) => {
       // A type annotation on the binding (`let x : T = e`) parses
       // as `Constraint(Var(binder), ty)`: the annotation is only
