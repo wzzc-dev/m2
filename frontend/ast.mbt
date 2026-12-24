@@ -907,6 +907,15 @@ priv struct SubFunc {
   /// form, so typecheck/lower treat it like any other function; the
   /// name is retained for diagnostics and tests.
   intrinsic : String?
+  /// Receiver type name (`"Bool"`, `"Array"`, ...) for an ordinary
+  /// `Type::method` declaration on a builtin receiver (see
+  /// `builtin_receiver_kind`); `None` for plain functions and for
+  /// `#intrinsic` declarations (whose receiver is recoverable from
+  /// the qualified internal name). Typecheck uses it to register
+  /// the method under its receiver so dot calls (`x.method(...)`)
+  /// resolve to this declaration with `self` as the first
+  /// argument; lowering treats it like any other function.
+  receiver : String?
 }
 
 ///|
@@ -1171,6 +1180,15 @@ priv struct ExtractCtx {
   /// Filled by `extract_program_with_prefix` before any function
   /// is extracted.
   intrinsic_methods : Map[String, String]
+  /// Internal names of every ordinary (non-`#intrinsic`)
+  /// `Type::method` declaration on a builtin receiver of this
+  /// package, keyed by their `Type::method` spelling (e.g.
+  /// `Bool::to_int`). A call in that spelling resolves to the
+  /// extracted declaration, so a builtin-subset package can call
+  /// its own methods in either the dot or the qualified form.
+  /// Filled by `extract_program_with_prefix` before any function
+  /// is extracted.
+  builtin_methods : Map[String, String]
   /// Bare source names of every top-level function declared by this
   /// package (`TopFuncDef` binders, `pub` and non-`pub` alike).
   /// `resolve_using_name` consults it when extracting an imported
@@ -3553,6 +3571,18 @@ fn extract_expr(
               }
               match
                 ctx.intrinsic_methods.get(type_name + "::" + method_name.name) {
+                Some(internal) => return SCall(internal, arguments)
+                None => ()
+              }
+              // An ordinary `Type::method` declaration on a builtin
+              // receiver of this package (e.g. `Bool::to_int`,
+              // `Int32::abs`): route to the extracted function with
+              // the receiver value as the first argument, exactly
+              // like the dot spelling. This takes precedence over
+              // the constructor fallbacks below for the same
+              // spelling (e.g. a declared `Bytes::from_array`).
+              match
+                ctx.builtin_methods.get(type_name + "::" + method_name.name) {
                 Some(internal) => return SCall(internal, arguments)
                 None => ()
               }
@@ -6361,13 +6391,27 @@ fn extract_fun(
   loc : @basic.Location,
   ctx : ExtractCtx,
 ) -> SubFunc raise FrontendError {
-  match fun_decl.type_name {
-    Some(_) =>
-      raise error_at(
-        fun_decl.loc,
-        "methods/impl blocks are not supported in the subset",
-      )
-    None => ()
+  // A `Type::method` declaration is accepted when `Type` is a
+  // builtin receiver with a representation in the subset's type
+  // system (see `builtin_receiver_name`): the declaration extracts
+  // as an ordinary function named `Type::method` with `self` as
+  // its first parameter, and `receiver` records the kind so
+  // typecheck registers it for dot calls. Every other receiver
+  // (user-defined types, builtin types without a `Ty` representation
+  // such as `StringBuilder`/`Error`, qualified receivers) keeps the
+  // rejection below; struct/enum methods are spelled through `impl`
+  // blocks, not `Type::method`, and are unaffected.
+  let receiver = match fun_decl.type_name {
+    Some(type_name) =>
+      match builtin_receiver_name(type_name) {
+        Some(recv) => Some(recv)
+        None =>
+          raise error_at(
+            fun_decl.loc,
+            "methods/impl blocks are not supported in the subset (receiver '\{extract_long_ident(type_name.name) catch { _ => "qualified" }}' is not a supported builtin type)",
+          )
+      }
+    None => None
   }
   match fun_decl.is_async {
     Some(async_loc) =>
@@ -6406,6 +6450,69 @@ fn extract_fun(
       )
     None => []
   }
+  // A builtin `Type::method` takes its receiver as its first
+  // parameter (whatever it is named — core spells `Char::to_hex`
+  // with a `char` parameter, not `self`), and that parameter's
+  // declared type must be the receiver type itself: a scalar
+  // receiver requires exactly its `Ty`, a parameterized receiver
+  // requires the same container with any element type. A method
+  // with no parameters, or whose first parameter is a different
+  // builtin type, is rejected here rather than mis-dispatching.
+  match receiver {
+    Some(recv) =>
+      match params.get(0) {
+        Some((_, self_ty)) =>
+          if !is_receiver_type(recv, self_ty) {
+            raise error_at(
+              fun_decl.loc,
+              "method '\{recv}::\{fun_decl.name.name}' first parameter must be '\{recv}' (got \{ty_name(self_ty)})",
+            )
+          }
+        None =>
+          raise error_at(
+            fun_decl.loc,
+            "method '\{recv}::\{fun_decl.name.name}' requires a first parameter of type '\{recv}'",
+          )
+      }
+    None => ()
+  }
+  // Materialize a `Self` / `Self[T]` first parameter to the
+  // receiver's own type, keeping the element arguments of the
+  // `Self[...]` spelling (`Self[T]` -> `Array[T]`). The rest of
+  // the pipeline only knows the concrete `Ty` variants.
+  let params = match receiver {
+    Some(recv) =>
+      match params.get(0) {
+        Some((param_name, self_ty)) =>
+          match self_ty {
+            TyNamed(name) if name == "Self" => {
+              let rewritten : Array[(String, Ty)] = [
+                (param_name, receiver_ty(recv)),
+              ]
+              let mut i = 1
+              while i < params.length() {
+                rewritten.push(params[i])
+                i = i + 1
+              }
+              rewritten
+            }
+            TyNamedArgs(name, args) if name == "Self" => {
+              let rewritten : Array[(String, Ty)] = [
+                (param_name, receiver_ty_args(recv, args)),
+              ]
+              let mut i = 1
+              while i < params.length() {
+                rewritten.push(params[i])
+                i = i + 1
+              }
+              rewritten
+            }
+            _ => params
+          }
+        None => params
+      }
+    None => params
+  }
   let ret = match fun_decl.return_type {
     Some(ty) => extract_type(ty, type_params, ctx)
     None => TyUnit
@@ -6432,6 +6539,16 @@ fn extract_fun(
         loc, "function declarations without a body are not supported in the subset",
       )
   }
+  // A `Type::method` declaration on a builtin receiver keeps the
+  // self parameter (first) and takes the qualified internal name
+  // `Type::method` — like an `#intrinsic` declaration — so two
+  // receivers may declare the same method name without colliding
+  // and the qualified call spelling resolves through
+  // `ctx.builtin_methods`. Plain functions keep the bare name.
+  let bare_name = match receiver {
+    Some(recv) => recv + "::" + fun_decl.name.name
+    None => fun_decl.name.name
+  }
   {
     // Extracted under a prefix, a function declaration takes the
     // mangled name (`<alias>__<name>`) here, like struct/enum/
@@ -6442,8 +6559,8 @@ fn extract_fun(
     // without the merge having to rename declarations after the
     // fact. The importing package itself keeps bare names.
     name: match ctx.name_prefix {
-      Some(alias_) => imported_name(alias_, fun_decl.name.name)
-      None => fun_decl.name.name
+      Some(alias_) => imported_name(alias_, bare_name)
+      None => bare_name
     },
     type_params,
     constraints,
@@ -6456,6 +6573,232 @@ fn extract_fun(
       _ => false
     },
     intrinsic: None,
+    receiver,
+  }
+}
+
+///|
+/// The builtin receiver of a `Type::method` declaration, or `None`
+/// when `type_name` is not a bare builtin type the subset's type
+/// system can represent. The supported receivers are exactly the
+/// builtin types with a `Ty`/`ResTy` representation:
+///
+/// - scalar: `Bool`, `Byte`, `Char`, `Int`/`Int32`, `Int64`,
+///   `UInt`/`UInt32`, `UInt64`, `Int16`, `UInt16`, `Float`,
+///   `Double`
+/// - containers: `String`, `StringView`, `Bytes`, `BytesView`
+/// - parameterized: `Array`, `FixedArray`, `ArrayView`,
+///   `MutArrayView`, `ReadOnlyArray`, `UninitializedArray`
+///   (the element type comes from the `self` parameter, e.g.
+///   `self : Array[T]`, through the ordinary generic machinery)
+///
+/// Builtin types without a `Ty` representation (`StringBuilder`,
+/// `Error`, `Hasher`, `SourceLoc`, ...) and any qualified or
+/// user-defined receiver return `None` and keep the
+/// `methods/impl blocks are not supported` rejection.
+fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
+  match type_name.name {
+    @syntax.Ident(name~) =>
+      match name {
+        "Bool"
+        | "Byte"
+        | "Char"
+        | "Int"
+        | "Int32"
+        | "Int64"
+        | "UInt"
+        | "UInt32"
+        | "UInt64"
+        | "Int16"
+        | "UInt16"
+        | "Float"
+        | "Double"
+        | "String"
+        | "StringView"
+        | "Bytes"
+        | "BytesView"
+        | "Array"
+        | "FixedArray"
+        | "ArrayView"
+        | "MutArrayView"
+        | "ReadOnlyArray"
+        | "UninitializedArray" => Some(name)
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+/// The `Ty` of a scalar builtin receiver (`Bool` -> `TyBool`,
+/// `Int`/`Int32` -> `TyInt`, ...). Parameterized receivers are
+/// handled by `receiver_ty_args`; the fallback is `TyUnit` and is
+/// unreachable for the scalar arms used by `extract_fun`.
+fn receiver_ty(receiver : String) -> Ty {
+  match receiver {
+    "Bool" => TyBool
+    "Byte" => TyByte
+    "Char" => TyChar
+    "Int" | "Int32" => TyInt
+    "Int64" => TyInt64
+    "UInt" | "UInt32" => TyUInt
+    "UInt64" => TyUInt64
+    "Int16" => TyInt16
+    "UInt16" => TyUInt16
+    "Float" => TyFloat
+    "Double" => TyDouble
+    "String" => TyString
+    "StringView" => TyStringView
+    "Bytes" => TyBytes
+    "BytesView" => TyBytesView
+    _ => TyUnit
+  }
+}
+
+///|
+/// The `Ty` of a parameterized builtin receiver with the given
+/// element arguments (`Array[T]`, `FixedArray[Byte]`, ...).
+/// Scalar receivers ignore the arguments.
+fn receiver_ty_args(receiver : String, args : Array[Ty]) -> Ty {
+  let elem = match args.get(0) {
+    Some(elem) => elem
+    None => TyInt
+  }
+  match receiver {
+    "Array" => TyArray(elem)
+    "FixedArray" => TyFixedArray(elem)
+    "ArrayView" => TyArrayView(elem)
+    "MutArrayView" => TyMutArrayView(elem)
+    "ReadOnlyArray" => TyReadOnlyArray(elem)
+    "UninitializedArray" => TyUninitializedArray(elem)
+    _ => receiver_ty(receiver)
+  }
+}
+
+///|
+/// Whether a declared first-parameter type is the receiver type
+/// itself for a builtin `Type::method`. Scalar receivers require
+/// exactly their `Ty` (`Bool` -> `TyBool`, `Int`/`Int32` ->
+/// `TyInt`, ...); parameterized receivers require the same
+/// container (`Array[T]`, `FixedArray[Byte]`, ...), with any
+/// element type — including a `TyVar` bound by the method's own
+/// quantifier (`self : Array[T]` on `fn[T] Array::length`).
+fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
+  // Core spells the receiver as `Self` / `Self[T]` (the alias for
+  // the enclosing `Type::method` receiver); that is accepted here,
+  // since the declaration's receiver is already known.
+  match self_ty {
+    TyNamed(name) if name == "Self" => return true
+    TyNamedArgs(name, _) if name == "Self" => return true
+    _ => ()
+  }
+  match receiver {
+    "Bool" =>
+      match self_ty {
+        TyBool => true
+        _ => false
+      }
+    "Byte" =>
+      match self_ty {
+        TyByte => true
+        _ => false
+      }
+    "Char" =>
+      match self_ty {
+        TyChar => true
+        _ => false
+      }
+    "Int" | "Int32" =>
+      match self_ty {
+        TyInt => true
+        _ => false
+      }
+    "Int64" =>
+      match self_ty {
+        TyInt64 => true
+        _ => false
+      }
+    "UInt" | "UInt32" =>
+      match self_ty {
+        TyUInt => true
+        _ => false
+      }
+    "UInt64" =>
+      match self_ty {
+        TyUInt64 => true
+        _ => false
+      }
+    "Int16" =>
+      match self_ty {
+        TyInt16 => true
+        _ => false
+      }
+    "UInt16" =>
+      match self_ty {
+        TyUInt16 => true
+        _ => false
+      }
+    "Float" =>
+      match self_ty {
+        TyFloat => true
+        _ => false
+      }
+    "Double" =>
+      match self_ty {
+        TyDouble => true
+        _ => false
+      }
+    "String" =>
+      match self_ty {
+        TyString => true
+        _ => false
+      }
+    "StringView" =>
+      match self_ty {
+        TyStringView => true
+        _ => false
+      }
+    "Bytes" =>
+      match self_ty {
+        TyBytes => true
+        _ => false
+      }
+    "BytesView" =>
+      match self_ty {
+        TyBytesView => true
+        _ => false
+      }
+    "Array" =>
+      match self_ty {
+        TyArray(_) => true
+        _ => false
+      }
+    "FixedArray" =>
+      match self_ty {
+        TyFixedArray(_) => true
+        _ => false
+      }
+    "ArrayView" =>
+      match self_ty {
+        TyArrayView(_) => true
+        _ => false
+      }
+    "MutArrayView" =>
+      match self_ty {
+        TyMutArrayView(_) => true
+        _ => false
+      }
+    "ReadOnlyArray" =>
+      match self_ty {
+        TyReadOnlyArray(_) => true
+        _ => false
+      }
+    "UninitializedArray" =>
+      match self_ty {
+        TyUninitializedArray(_) => true
+        _ => false
+      }
+    _ => false
   }
 }
 
@@ -7097,6 +7440,43 @@ fn extract_program_with_prefix(
       _ => ()
     }
   }
+  // Index ordinary (non-`#intrinsic`) `Type::method` declarations
+  // on builtin receivers by `Type::method` spelling, mirroring the
+  // intrinsic index above: a qualified call `Type::method(args...)`
+  // resolves to the extracted declaration (self as the first
+  // argument) instead of hitting the `unsupported 'Type::method'`
+  // fallback. Declarations whose receiver is not a supported
+  // builtin are skipped here; `extract_fun` still rejects them.
+  let builtin_methods : Map[String, String] = Map([])
+  for impl_ in impls {
+    match impl_ {
+      TopFuncDef(fun_decl~, ..) =>
+        match intrinsic_attr_name_no_raise(fun_decl) {
+          Some(_) => ()
+          None =>
+            match fun_decl.type_name {
+              Some(type_name) =>
+                match builtin_receiver_name(type_name) {
+                  Some(recv) =>
+                    builtin_methods.set(
+                      recv + "::" + fun_decl.name.name,
+                      match prefix {
+                        Some(alias_) =>
+                          imported_name(
+                            alias_,
+                            recv + "::" + fun_decl.name.name,
+                          )
+                        None => recv + "::" + fun_decl.name.name
+                      },
+                    )
+                  None => ()
+                }
+              None => ()
+            }
+        }
+      _ => ()
+    }
+  }
   let ctx : ExtractCtx = {
     imports: collected.imports,
     usings: collected.usings,
@@ -7106,6 +7486,7 @@ fn extract_program_with_prefix(
     const_table: Map([]),
     local_funcs,
     intrinsic_methods,
+    builtin_methods,
   }
   // Top-level constants are collected in a first pass (in source
   // order) so a function may reference a constant declared after it.
@@ -8201,6 +8582,7 @@ fn collect_import_ctx(
     const_table: Map([]),
     local_funcs: [],
     intrinsic_methods: Map([]),
+    builtin_methods: Map([]),
   }
 }
 
@@ -9087,6 +9469,7 @@ fn extract_intrinsic_fun(
       _ => false
     },
     intrinsic: Some(intrinsic),
+    receiver: None,
   }
 }
 

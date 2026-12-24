@@ -4638,6 +4638,258 @@ priv struct CheckCtx {
   /// `materialize_type_instances` / `ensure_instance`, in
   /// discovery order (after the base declarations).
   materialized_enums : Array[SubEnum]
+  /// Ordinary `Type::method` declarations on builtin receivers,
+  /// keyed by `builtin_method_key(receiver, method)` (e.g.
+  /// `Array::length`); the declaration keeps `self` as its first
+  /// parameter. A dot call on a builtin-typed receiver resolves
+  /// through this table and lowers as an ordinary call with the
+  /// receiver as argument 0. Built before `ctx` so `check_program`
+  /// can report duplicates like any other declaration.
+  builtin_methods : Map[String, SubFunc]
+}
+
+///|
+/// Key for `CheckCtx.builtin_methods`: the receiver's bare type
+/// name plus the method name, e.g. `Array::length`. The receiver
+/// is the *base* name (`Array`, not `Array__Int`), so a call on
+/// any concrete instantiation of the container resolves to the
+/// same declaration; generic methods are then instantiated from
+/// the receiver's concrete element type at the call site.
+fn builtin_method_key(receiver : String, method : String) -> String {
+  receiver + "::" + method
+}
+
+///|
+/// The builtin receiver base name of a resolved type, or `None`
+/// for non-builtin types (struct/enum/tuple/function values use
+/// the impl path). `ResArray`/`ResFixedArray`/etc. map to their
+/// container base name; scalars map to their own spelling.
+fn builtin_receiver_of(ty : ResTy) -> String? {
+  match ty {
+    ResBool => Some("Bool")
+    ResByte => Some("Byte")
+    ResChar => Some("Char")
+    ResInt => Some("Int32")
+    ResInt64 => Some("Int64")
+    ResUInt => Some("UInt32")
+    ResUInt64 => Some("UInt64")
+    ResInt16 => Some("Int16")
+    ResUInt16 => Some("UInt16")
+    ResFloat => Some("Float")
+    ResDouble => Some("Double")
+    ResString => Some("String")
+    ResStringView => Some("StringView")
+    ResBytes => Some("Bytes")
+    ResBytesView => Some("BytesView")
+    ResArray(_) => Some("Array")
+    ResFixedArray(_) => Some("FixedArray")
+    ResArrayView(_) => Some("ArrayView")
+    ResMutArrayView(_) => Some("MutArrayView")
+    ResReadOnlyArray(_) => Some("ReadOnlyArray")
+    ResUninitializedArray(_) => Some("UninitializedArray")
+    _ => None
+  }
+}
+
+///|
+/// Typecheck a dot call on a builtin-typed receiver
+/// (`true.to_int()`, `xs.push(1)`, `s.trim(...)`) against the
+/// ordinary `Type::method` declaration registered in
+/// `ctx.builtin_methods`. The receiver becomes argument 0 of a
+/// plain `TECall`, so lowering is the ordinary function path.
+/// Non-generic methods check the receiver and arguments strictly
+/// against the declared signature; generic methods bind their
+/// type parameters from the receiver (e.g. `Array[T]` on
+/// `xs : Array[Int]` binds `T = Int`) and then from the
+/// argument types, instantiate like a generic function call, and
+/// record the instantiation for the worklist. The qualified
+/// spelling `Type::method(x, ...)` goes through the ordinary
+/// `SCall` path with the same declaration.
+fn check_builtin_method_call(
+  recv : String,
+  method : String,
+  receiver_typed : TypedExpr,
+  arguments : Array[SubExpr],
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  in_try : Bool,
+) -> TypedExpr raise FrontendError {
+  let func = match ctx.builtin_methods.get(builtin_method_key(recv, method)) {
+    Some(func) => func
+    None =>
+      raise FrontendError(
+        "method call '.\{method}()' on a non-struct/non-enum value of type \{res_name(receiver_typed.ty)}",
+      )
+  }
+  // The declared signature (already resolved by `check_program`
+  // into `sigs` under the qualified internal name).
+  let raw_sig = match sigs.get(func.name) {
+    Some(sig) => sig
+    None =>
+      raise FrontendError(
+        "internal typecheck error: builtin method '\{func.name}' has no signature",
+      )
+  }
+  match raw_sig.err_ty {
+    Some(_) =>
+      if !in_try {
+        raise FrontendError(
+          "call to '\{func.name}' can raise 'Failure'; call it inside a 'try' block or a function declared with 'raise' in the subset",
+        )
+      }
+    None => ()
+  }
+  if arguments.length() + 1 != raw_sig.params.length() {
+    raise FrontendError(
+      "method '\{method}' of '\{recv}' expects \{raw_sig.params.length() - 1} argument(s), got \{arguments.length()}",
+    )
+  }
+  if raw_sig.type_params.length() == 0 {
+    expect_strict(
+      receiver_typed.ty,
+      raw_sig.params[0],
+      "receiver of method '\{method}'",
+    )
+    let typed_args : Array[TypedExpr] = [receiver_typed]
+    let mut index = 1
+    for arg in arguments {
+      let typed = check_expr_mut_try(
+        arg,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(ty_to_res(raw_sig.params[index])),
+        in_try,
+      )
+      expect_strict(
+        typed.ty,
+        raw_sig.params[index],
+        "argument \{index} of method '\{method}'",
+      )
+      typed_args.push(typed)
+      index = index + 1
+    }
+    mk(TECall(func.name, typed_args), ty_to_res(raw_sig.ret))
+  } else {
+    // Generic method: bind the receiver's first parameter pattern
+    // (e.g. `Array[T]`) against the receiver's concrete type, then
+    // unify argument types against the remaining parameter patterns,
+    // instantiate, and record the monomorphized instance.
+    let bindings : Map[String, Ty] = Map([])
+    unify_ty(
+      raw_sig.params[0],
+      res_to_ty(receiver_typed.ty),
+      bindings,
+      "receiver of method '\{method}'",
+    )
+    let typed_args : Array[TypedExpr] = [receiver_typed]
+    let mut index = 1
+    for arg in arguments {
+      let typed = check_expr_mut_try(
+        arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match typed.ty {
+        ResNever =>
+          raise FrontendError(
+            "argument \{index} of method '\{method}': expected \{ty_name(raw_sig.params[index])}, but the expression never returns (it always returns)",
+          )
+        _ =>
+          unify_ty(
+            raw_sig.params[index],
+            res_to_ty(typed.ty),
+            bindings,
+            "argument \{index} of method '\{method}'",
+          )
+      }
+      typed_args.push(typed)
+      index = index + 1
+    }
+    let sig = instantiate_concrete(raw_sig, bindings, func.name, ctx)
+    check_constraints(raw_sig.constraints, bindings, func.name, ctx)
+    let values : Array[Ty] = []
+    for type_param in raw_sig.type_params {
+      values.push(bindings.get(type_param).unwrap())
+    }
+    record_instantiation(records, seen, func.name, values)
+    mk(TECall(instance_key(func.name, values), typed_args), ty_to_res(sig.ret))
+  }
+}
+
+///|
+/// Delegate a zero-argument dot call (`x.to_int()`) to a declared
+/// `Recv::method` builtin method when one exists for the receiver's
+/// type, returning `None` otherwise so the caller keeps its
+/// dedicated form. Dedicated dot arms (`SCharToInt`, `SByteConv`,
+/// `SToString`, ...) are extracted by method name alone and only
+/// cover some receivers; a package that declares the method itself
+/// (e.g. `Bool::to_int`, `Double::to_string`) expects its body to
+/// run. Only no-argument methods are considered: dedicated arms
+/// already reject arguments at extraction.
+fn try_declared_builtin_method(
+  method : String,
+  receiver_typed : TypedExpr,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  in_try : Bool,
+) -> TypedExpr? raise FrontendError {
+  match builtin_receiver_of(receiver_typed.ty) {
+    Some(recv) =>
+      if ctx.builtin_methods.contains(builtin_method_key(recv, method)) {
+        Some(
+          check_builtin_method_call(
+            recv,
+            method,
+            receiver_typed,
+            [],
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
+            in_try,
+          ),
+        )
+      } else {
+        None
+      }
+    None => None
+  }
 }
 
 ///|
@@ -7983,9 +8235,17 @@ fn check_expr_mut_try(
       match typed.ty {
         ResInt | ResByte => mk(TEByteConv(typed), ResByte)
         _ =>
-          raise FrontendError(
-            "'Byte(...)' / '.to_byte()' only supports Int or Byte arguments in the subset, found \{res_name(typed.ty)}",
-          )
+          match
+            try_declared_builtin_method(
+              "to_byte", typed, env, mut_env, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx, expected, in_try,
+            ) {
+            Some(declared) => declared
+            None =>
+              raise FrontendError(
+                "'Byte(...)' / '.to_byte()' only supports Int or Byte arguments in the subset, found \{res_name(typed.ty)}",
+              )
+          }
       }
     }
     SLNot(argument) => {
@@ -7998,9 +8258,17 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       if !is_integer_ty(typed.ty) {
-        raise FrontendError(
-          "'.lnot()' only supports integer arguments in the subset, found \{res_name(typed.ty)}",
-        )
+        match
+          try_declared_builtin_method(
+            "lnot", typed, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected, in_try,
+          ) {
+          Some(declared) => return declared
+          None =>
+            raise FrontendError(
+              "'.lnot()' only supports integer arguments in the subset, found \{res_name(typed.ty)}",
+            )
+        }
       }
       mk(TELNot(typed), typed.ty)
     }
@@ -8022,9 +8290,17 @@ fn check_expr_mut_try(
         ResNever =>
           raise FrontendError("'.to_char()' argument: expression never returns")
         other =>
-          raise FrontendError(
-            "'.to_char()' only supports Int, UInt and Byte arguments in the subset, found \{res_name(other)}",
-          )
+          match
+            try_declared_builtin_method(
+              "to_char", typed, env, mut_env, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx, expected, in_try,
+            ) {
+            Some(declared) => declared
+            None =>
+              raise FrontendError(
+                "'.to_char()' only supports Int, UInt and Byte arguments in the subset, found \{res_name(other)}",
+              )
+          }
       }
     }
     SCharToInt(argument) => {
@@ -8039,9 +8315,17 @@ fn check_expr_mut_try(
         ResNever =>
           raise FrontendError("'.to_int()' argument: expression never returns")
         other =>
-          raise FrontendError(
-            "'.to_int()' is only supported on Char in the subset, found \{res_name(other)}",
-          )
+          match
+            try_declared_builtin_method(
+              "to_int", typed, env, mut_env, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx, expected, in_try,
+            ) {
+            Some(declared) => declared
+            None =>
+              raise FrontendError(
+                "'.to_int()' is only supported on Char in the subset, found \{res_name(other)}",
+              )
+          }
       }
     }
     SCharToUInt(argument) => {
@@ -8056,9 +8340,17 @@ fn check_expr_mut_try(
         ResNever =>
           raise FrontendError("'.to_uint()' argument: expression never returns")
         other =>
-          raise FrontendError(
-            "'.to_uint()' is only supported on Char in the subset, found \{res_name(other)}",
-          )
+          match
+            try_declared_builtin_method(
+              "to_uint", typed, env, mut_env, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx, expected, in_try,
+            ) {
+            Some(declared) => declared
+            None =>
+              raise FrontendError(
+                "'.to_uint()' is only supported on Char in the subset, found \{res_name(other)}",
+              )
+          }
       }
     }
     SBytesMake(len, init) => {
@@ -8567,12 +8859,20 @@ fn check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
-      if is_show_ty(typed.ty) {
-        mk(TETostring(typed), ResString)
-      } else {
-        raise FrontendError(
-          "'.to_string()' is only supported on integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found \{res_name(typed.ty)}",
-        )
+      match
+        try_declared_builtin_method(
+          "to_string", typed, env, mut_env, loops, sigs, ret_ty, generic, records,
+          seen, effects, resume_ty, ctx, expected, in_try,
+        ) {
+        Some(declared) => declared
+        None =>
+          if is_show_ty(typed.ty) {
+            mk(TETostring(typed), ResString)
+          } else {
+            raise FrontendError(
+              "'.to_string()' is only supported on integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found \{res_name(typed.ty)}",
+            )
+          }
       }
     }
     SPrint(target, newline) => {
@@ -12487,6 +12787,25 @@ fn check_expr_mut_try(
         receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
+      // A builtin-typed receiver (`true.to_int()`, `xs.push(1)`)
+      // dispatches to an ordinary `Type::method` declaration
+      // registered in `ctx.builtin_methods`, with the receiver as
+      // the first argument. This is checked before the struct/enum
+      // impl path (builtin receivers never have impls in the
+      // subset) and mirrors the direct-call machinery: non-generic
+      // methods check arguments strictly; generic methods bind
+      // their type parameters from the receiver and argument
+      // types, then instantiate like a generic function call.
+      // Dedicated dot forms (`length`, `push`, ...) are extracted
+      // as their own `SubExpr` variants and never reach here.
+      match builtin_receiver_of(receiver_typed.ty) {
+        Some(recv) =>
+          return check_builtin_method_call(
+            recv, method, receiver_typed, arguments, env, mut_env, loops, sigs, ret_ty,
+            generic, records, seen, effects, resume_ty, ctx, expected, in_try,
+          )
+        None => ()
+      }
       let type_name = match receiver_typed.ty {
         ResStruct(name) => name
         ResEnum(name) => name
@@ -13531,6 +13850,7 @@ fn instantiate_func(func : SubFunc, values : Array[Ty]) -> SubFunc {
     body: func.body,
     is_pub: func.is_pub,
     intrinsic: func.intrinsic,
+    receiver: func.receiver,
   }
 }
 
@@ -14245,6 +14565,7 @@ fn check_impl_with_name(
     body: impl_decl.body,
     is_pub: false,
     intrinsic: None,
+    receiver: None,
   }
   check_one_func(func, sigs, generic, records, seen, effects, ctx)
 }
@@ -19094,6 +19415,7 @@ fn check_program_with_imports(
       ),
       is_pub: func.is_pub,
       intrinsic: func.intrinsic,
+      receiver: func.receiver,
     })
   }
   let rewritten_impls : Array[SubImpl] = []
@@ -20555,6 +20877,7 @@ fn check_program(
       enum_decls: program.enums,
       materialized_structs: [],
       materialized_enums: [],
+      builtin_methods: Map([]),
     })
   }
   let impls : Map[String, SubImpl] = Map([])
@@ -20715,6 +21038,30 @@ fn check_program(
       impl_templates.push(impl_decl)
     }
   }
+  // Register ordinary `Type::method` declarations on builtin
+  // receivers (see `SubFunc.receiver`) for dot-call dispatch. The
+  // declaration itself flows through the ordinary `sigs`/`plain`/
+  // generic machinery below under its qualified internal name;
+  // this table only maps `(receiver, method)` -> declaration so
+  // `SMethodCall` can find it from a receiver's `ResTy`.
+  let builtin_methods : Map[String, SubFunc] = Map([])
+  for func in program.funcs {
+    match func.receiver {
+      Some(recv) => {
+        // The declaration's internal name is `Recv::method`
+        // (possibly alias-prefixed when imported); the method
+        // name is the part after the last `::`.
+        let parts = func.name.split("::").to_array()
+        let method_name = parts[parts.length() - 1].to_owned()
+        let key = builtin_method_key(recv, method_name)
+        if builtin_methods.contains(key) {
+          raise FrontendError("duplicate builtin method '\{key}'")
+        }
+        builtin_methods.set(key, func)
+      }
+      None => ()
+    }
+  }
   let ctx : CheckCtx = {
     consts: const_table,
     structs,
@@ -20730,6 +21077,7 @@ fn check_program(
     enum_decls: program.enums,
     materialized_structs,
     materialized_enums,
+    builtin_methods,
   }
   let sigs : Map[String, FuncSig] = Map([])
   let generic : Map[String, SubFunc] = Map([])
@@ -20868,6 +21216,7 @@ fn check_program(
         body: instance.body,
         is_pub: instance.is_pub,
         intrinsic: instance.intrinsic,
+        receiver: instance.receiver,
       }
       // Register the instance signature so nested calls to the same
       // generic from this body resolve against the concrete signature.

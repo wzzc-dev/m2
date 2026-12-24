@@ -1,0 +1,209 @@
+///|
+/// Ordinary `Type::method` declarations on builtin receivers
+/// (`Bool::to_int`, `Int32::next_power_of_two`, ...). Unlike
+/// `#intrinsic` declarations the body is extracted and checked
+/// like an ordinary function, with `self` as the first parameter
+/// and the qualified internal name `Type::method`; dot calls
+/// dispatch through `ctx.builtin_methods` and qualified
+/// `Type::method(x, ...)` calls route to the same declaration.
+/// Receivers without a `Ty` representation (`StringBuilder`,
+/// `Error`, ...) keep the rejection.
+test "Bool::to_int declaration, dot call and qualified call" {
+  let source =
+    #|pub fn Bool::to_int(self : Bool) -> Int32 {
+    #|  if self {
+    #|    1
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|fn via_dot(b : Bool) -> Int {
+    #|  b.to_int()
+    #|}
+    #|fn via_qualified(b : Bool) -> Int {
+    #|  Bool::to_int(b)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @Bool__to_int(i1 %self)")
+  assert_has(ir, "call i32 @Bool__to_int(")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "Int32 arithmetic method with a guard-style body" {
+  let source =
+    #|pub fn Int32::next_power_of_two(self : Int32) -> Int32 {
+    #|  if self <= 1 {
+    #|    1
+    #|  } else if self <= 2 {
+    #|    2
+    #|  } else {
+    #|    4
+    #|  }
+    #|}
+    #|fn pow_of(n : Int) -> Int {
+    #|  n.next_power_of_two()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @Int32__next_power_of_two(i32 %self)")
+  assert_has(ir, "call i32 @Int32__next_power_of_two(i32")
+}
+
+///|
+test "generic Array method binds its element type from the receiver" {
+  let source =
+    #|pub fn[T] Array::double_first(self : Array[T]) -> T {
+    #|  self[0]
+    #|}
+    #|fn first_of_ints(xs : Array[Int]) -> Int {
+    #|  xs.double_first()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @Array__double_first__Int(ptr %self)")
+  assert_has(ir, "call i32 @Array__double_first__Int(ptr")
+}
+
+///|
+test "String method with a body uses ordinary string lowering" {
+  let source =
+    #|pub fn String::shout(self : String) -> String {
+    #|  self + "!"
+    #|}
+    #|fn greet(name : String) -> String {
+    #|  name.shout()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @String__shout(ptr %self)")
+  assert_has(ir, "@moonbit_add_string(")
+}
+
+///|
+test "declared Bool::to_int wins over the dedicated Char conversion" {
+  // `.to_int()` extracts to the dedicated `SCharToInt` form (Char
+  // only); with a `Bool::to_int` declaration in the package the
+  // call must dispatch to the declaration, not error.
+  let source =
+    #|pub fn Bool::to_int(self : Bool) -> Int32 {
+    #|  if self {
+    #|    1
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|fn bool_to_int(b : Bool) -> Int {
+    #|  b.to_int()
+    #|}
+    #|fn char_to_int(c : Char) -> Int {
+    #|  c.to_int()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @Bool__to_int(i1 %self)")
+  // The Char call still uses the dedicated identity lowering.
+  assert_has(ir, "define i32 @char_to_int")
+}
+
+///|
+test "non-pub builtin method declarations are accepted too" {
+  let source =
+    #|fn Double::is_zero(self : Double) -> Bool {
+    #|  self == 0.0
+    #|}
+    #|fn is_zero(d : Double) -> Bool {
+    #|  d.is_zero()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i1 @Double__is_zero(double %self)")
+}
+
+///|
+test "method on a receiver without a Ty representation is rejected" {
+  expect_failure(
+    (
+      #|pub fn StringBuilder::to_string(self : StringBuilder) -> String {
+      #|  ""
+      #|}
+    ),
+    "methods/impl blocks are not supported in the subset",
+  )
+  expect_failure(
+    (
+      #|pub fn Error::to_string(self : Error) -> String {
+      #|  ""
+      #|}
+    ),
+    "methods/impl blocks are not supported in the subset",
+  )
+}
+
+///|
+test "method whose first parameter is not the receiver is rejected" {
+  expect_failure(
+    (
+      #|pub fn Bool::to_int(self : Int32) -> Int32 {
+      #|  self
+      #|}
+    ),
+    "first parameter must be 'Bool'",
+  )
+  expect_failure(
+    (
+      #|pub fn Array::first() -> Int32 {
+      #|  0
+      #|}
+    ),
+    "requires a first parameter of type 'Array'",
+  )
+}
+
+///|
+test "method on a user-defined struct type is rejected" {
+  expect_failure(
+    (
+      #|struct Point {
+      #|  x : Int32
+      #|}
+      #|pub fn Point::get_x(self : Point) -> Int32 {
+      #|  self.x
+      #|}
+    ),
+    "methods/impl blocks are not supported in the subset",
+  )
+}
+
+///|
+test "unknown method on a builtin receiver is rejected at typecheck" {
+  expect_failure(
+    (
+      #|fn bad(b : Bool) -> Int {
+      #|  b.no_such_method()
+      #|}
+    ),
+    "method call '.no_such_method()' on a non-struct/non-enum value of type Bool",
+  )
+}
+
+///|
+test "builtin method body calling another builtin method" {
+  let source =
+    #|pub fn Bool::to_int(self : Bool) -> Int32 {
+    #|  if self {
+    #|    1
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|pub fn Bool::to_int64(self : Bool) -> Int64 {
+    #|  if self {
+    #|    1L
+    #|  } else {
+    #|    0L
+    #|  }
+    #|}
+    #|fn as_int64(b : Bool) -> Int64 {
+    #|  b.to_int64()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i64 @Bool__to_int64(i1 %self)")
+  assert_has(ir, "call i64 @Bool__to_int64(")
+}
