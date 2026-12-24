@@ -138,16 +138,88 @@ test "bound Iter stages pull through the borrowed cursor" {
 }
 
 ///|
-test "bound Iter reassignment is rejected for let mut" {
+test "let mut Iter binding is consumed by for x in it" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let mut it = [1, 2, 3].iter()
+      #|  let mut total = 0
+      #|  for x in it {
+      #|    total = total + x
+      #|  }
+      #|  total
+      #|}
+    ),
+  )
+  assert_has(ir, "for_each_array_cond")
+  assert_has(ir, "iter_array_cond")
+}
+
+///|
+test "let mut Iter binding next pulls one element at a time" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let mut it = [10, 20, 30].iter()
+      #|  match it.next() {
+      #|    Some(v) => v
+      #|    None => -1
+      #|  }
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_next_cond")
+  assert_has(ir, "iter_array_cond")
+}
+
+///|
+test "let mut Iter binding reassignment is rejected" {
   expect_failure(
     (
       #|fn f() -> Int {
       #|  let mut it = [1, 2, 3].iter()
+      #|  it = [4, 5].iter()
       #|  it.count()
       #|}
     ),
-    "Iter bindings must be immutable 'let' bindings",
+    "cannot assign to Iter variable 'it'",
   )
+}
+
+///|
+test "bound Iter .each() lowers through the pull loop" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let it = [10, 20, 30].iter2()
+      #|  let mut total = 0
+      #|  it.each((i : Int, x : Int) => {
+      #|    total = total + i * 100 + x
+      #|  })
+      #|  total
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_each_cond")
+  assert_has(ir, "iter_indexed_cond")
+}
+
+///|
+test "let mut bound Iter .each() lowers through the pull loop" {
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let mut it = [10, 20, 30].iter2()
+      #|  let mut total = 0
+      #|  it.each((i : Int, x : Int) => {
+      #|    total = total + i * 100 + x
+      #|  })
+      #|  total
+      #|}
+    ),
+  )
+  assert_has(ir, "iter_each_cond")
+  assert_has(ir, "iter_indexed_cond")
 }
 
 ///|
@@ -171,6 +243,39 @@ test "bound Iter over a second for is exhausted" {
     ),
   )
   assert_has(ir, "for_each_array_cond")
+}
+
+///|
+test "Iter return type is rejected: cursors cannot cross a function boundary" {
+  expect_failure(
+    (
+      #|fn f(xs : Array[Int]) -> Iter[Int] {
+      #|  xs.iter()
+      #|}
+    ),
+    "has an Iter return type; Iter values are local cursors",
+  )
+}
+
+///|
+test "closure capturing a bound Iter is rejected: cursors have no value representation" {
+  // A closure body that calls `it.next()` captures the Iter binding,
+  // but `IterCursor` is a lowering-time structure (slots + source
+  // refs), not a value that fits the closure environment; the
+  // capture is rejected at lowering rather than guessed at.
+  expect_failure(
+    (
+      #|fn f() -> Int {
+      #|  let it = [1, 2, 3].iter()
+      #|  let g = () => match it.next() {
+      #|    Some(v) => v
+      #|    None => -1
+      #|  }
+      #|  g()
+      #|}
+    ),
+    "Iter type reached lowering as a value type",
+  )
 }
 
 ///|

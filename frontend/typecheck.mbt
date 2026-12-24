@@ -6228,6 +6228,175 @@ fn check_expr_mut_with_expected(
 }
 
 ///|
+/// The resolved type of a bound Iter variable named `name` (in
+/// `env` for a plain `let`, in `mut_env` for a `let mut`), or
+/// `None` when the name is not a bound Iter.
+fn iter_binding_ty(
+  name : String,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  ctx : CheckCtx,
+) -> Ty? raise FrontendError {
+  match env.get(name) {
+    Some(ty) =>
+      match resolve_decl_ty(ty, ctx) {
+        TyIter(_) as resolved => Some(resolved)
+        _ => None
+      }
+    None =>
+      match mut_env.get(name) {
+        Some(ty) =>
+          match resolve_decl_ty(ty, ctx) {
+            TyIter(_) as resolved => Some(resolved)
+            _ => None
+          }
+        None => None
+      }
+  }
+}
+
+///|
+/// `name.each(f)` on a `let mut` HashMap (the parser routes every
+/// `SVar.each(f)` here; see `SHashMapEach` in `check_expr_mut`).
+fn check_hashmap_each(
+  name : String,
+  fun : SubExpr,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  in_try : Bool,
+) -> TypedExpr raise FrontendError {
+  let (key_ty, value_ty) = mut_map_ty(name, mut_env, "each")
+  let fun_typed = check_expr_mut_try(
+    fun,
+    env,
+    mut_env,
+    loops,
+    sigs,
+    ret_ty,
+    generic,
+    records,
+    seen,
+    effects,
+    resume_ty,
+    ctx,
+    Some(ResFn([key_ty, value_ty], ResUnit)),
+    in_try,
+  )
+  match fun_typed.ty {
+    ResFn(params, ret) =>
+      if params.length() == 2 &&
+        res_eq(params[0], key_ty) &&
+        res_eq(params[1], value_ty) &&
+        res_eq(ret, ResUnit) {
+        mk(TEHashMapEach(name, key_ty, value_ty, fun_typed), ResUnit)
+      } else {
+        raise FrontendError(
+          "'.each()' function must be a ( \{res_name(key_ty)}, \{res_name(value_ty)} ) -> Unit function, found \{res_name(fun_typed.ty)}",
+        )
+      }
+    other =>
+      raise FrontendError(
+        "'.each()' function must be a function value, found \{res_name(other)}",
+      )
+  }
+}
+
+///|
+/// `name.each(f)` on a bound Iter variable: the element must be a
+/// 2-tuple (the degraded `Iter2` element shape); the callback is
+/// checked with an expected `(X, Y) -> Unit` signature so
+/// unannotated parameter types infer. `raise?` callbacks are not
+/// supported, as for `SIterEach`.
+fn check_bound_iter_each(
+  name : String,
+  fun : SubExpr,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  in_try : Bool,
+) -> TypedExpr raise FrontendError {
+  let target_typed = check_expr_mut_try(
+    SVar(name),
+    env,
+    mut_env,
+    loops,
+    sigs,
+    ret_ty,
+    generic,
+    records,
+    seen,
+    effects,
+    resume_ty,
+    ctx,
+    None,
+    in_try,
+  )
+  let (first_ty, second_ty) = match target_typed.ty {
+    ResIter(ResTuple([first, second])) => (first, second)
+    ResIter(other) =>
+      raise FrontendError(
+        "'.each()' requires an iterator of pairs, found \{res_name(other)}",
+      )
+    _ =>
+      raise FrontendError(
+        "internal typecheck error: '.each()' receiver is not an Iter",
+      )
+  }
+  let fun_typed = check_expr_mut_try(
+    fun,
+    env,
+    mut_env,
+    loops,
+    sigs,
+    ret_ty,
+    generic,
+    records,
+    seen,
+    effects,
+    resume_ty,
+    ctx,
+    Some(ResFn([first_ty, second_ty], ResUnit)),
+    in_try,
+  )
+  match fun_typed.ty {
+    ResFn(params, ret) =>
+      if params.length() == 2 &&
+        res_eq(params[0], first_ty) &&
+        res_eq(params[1], second_ty) &&
+        res_eq(ret, ResUnit) {
+        mk(TEIterEach(target_typed, fun_typed), ResUnit)
+      } else {
+        raise FrontendError(
+          "'.each()' function must be a ( \{res_name(first_ty)}, \{res_name(second_ty)} ) -> Unit function, found \{res_name(fun_typed.ty)}",
+        )
+      }
+    other =>
+      raise FrontendError(
+        "'.each()' function must be a function value, found \{res_name(other)}",
+      )
+  }
+}
+
+///|
 /// Check an iterator-chain receiver: must be an `Iter[T]` (or
 /// `ResNever` when the expression never returns).
 fn check_iter_receiver(
@@ -8597,42 +8766,24 @@ fn check_expr_mut_try(
           )
       }
     }
-    SHashMapEach(name, fun) => {
-      let (key_ty, value_ty) = mut_map_ty(name, mut_env, "each")
-      let fun_typed = check_expr_mut_try(
-        fun,
-        env,
-        mut_env,
-        loops,
-        sigs,
-        ret_ty,
-        generic,
-        records,
-        seen,
-        effects,
-        resume_ty,
-        ctx,
-        Some(ResFn([key_ty, value_ty], ResUnit)),
-        in_try,
-      )
-      match fun_typed.ty {
-        ResFn(params, ret) =>
-          if params.length() == 2 &&
-            res_eq(params[0], key_ty) &&
-            res_eq(params[1], value_ty) &&
-            res_eq(ret, ResUnit) {
-            mk(TEHashMapEach(name, key_ty, value_ty, fun_typed), ResUnit)
-          } else {
-            raise FrontendError(
-              "'.each()' function must be a ( \{res_name(key_ty)}, \{res_name(value_ty)} ) -> Unit function, found \{res_name(fun_typed.ty)}",
-            )
-          }
-        other =>
-          raise FrontendError(
-            "'.each()' function must be a function value, found \{res_name(other)}",
+    SHashMapEach(name, fun) =>
+      // The parser routes every `SVar.each(f)` here (it cannot tell
+      // a bound Iter variable from a `let mut` map). A bound Iter
+      // (plain `let` or `let mut`, in `env` or `mut_env`) is an
+      // `Iter[(X, Y)]` consumer: check it through the Iter branch;
+      // anything else keeps the HashMap semantics.
+      match iter_binding_ty(name, env, mut_env, ctx) {
+        Some(_) =>
+          check_bound_iter_each(
+            name, fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected, in_try,
+          )
+        None =>
+          check_hashmap_each(
+            name, fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected, in_try,
           )
       }
-    }
     SHashMapFromIter(target) => {
       // The key/value types come from `expected` (a `let mut`
       // annotation or a function return type); the source must be
@@ -14658,18 +14809,17 @@ fn check_expr_mut_try(
         rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, ann_res,
       )
-      // A `let mut` Iter binding is rejected: reassigning a
-      // single-pass cursor would have to drop the old cursor and
-      // build a fresh one, which the `let mut` slot model does not
-      // represent. Use a plain `let` for bound iterators.
+      // A `let mut` Iter binding is accepted: the binding owns a
+      // persistent cursor like a plain `let` (lowering builds it
+      // once in `TELetMut` and cleans it up with the binding's
+      // scope). Reassignment of an Iter binding is rejected by
+      // `SAssign` below, since replacing a single-pass cursor would
+      // have to drop the old cursor and build a fresh one, which
+      // the `let mut` slot model does not represent.
       match rhs_typed.ty {
         ResNever =>
           raise FrontendError(
             "let mut '\{name}': cannot bind an expression that never returns",
-          )
-        ResIter(_) =>
-          raise FrontendError(
-            "let mut '\{name}': Iter bindings must be immutable 'let' bindings in the subset",
           )
         _ => ()
       }
@@ -14707,6 +14857,18 @@ fn check_expr_mut_try(
           }
           raise FrontendError("unknown variable '\{name}'")
         }
+      }
+      // An Iter binding (plain `let` or `let mut`) is a cursor, not
+      // a value: it can never be reassigned, because the old cursor
+      // would have to be dropped and a fresh one built. Reject
+      // `it = ...` for any Iter-typed target (augmented forms fall
+      // through to the integer/float check, which also rejects them).
+      match ty_contains_iter(resolve_decl_ty(target_ty, ctx)) {
+        true =>
+          raise FrontendError(
+            "cannot assign to Iter variable '\{name}' in the subset; Iter bindings are single-pass cursors and cannot be reassigned",
+          )
+        false => ()
       }
       match aug_op {
         None => {

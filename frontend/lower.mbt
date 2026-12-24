@@ -6573,113 +6573,18 @@ fn Lowerer::lower_expr(
       }
       result
     }
-    TELetMut(name, rhs, body) => {
-      let stored : &@IR.Value = match rhs.ty {
-        ResUnit => {
-          let _ = self.lower_expr(rhs, env, mut_env, loops)
-          self.unit_value()
-        }
-        ResInt
-        | ResInt64
-        | ResUInt
-        | ResUInt64
-        | ResInt16
-        | ResUInt16
-        | ResByte
-        | ResChar
-        | ResFloat
-        | ResDouble
-        | ResBool
-        | ResArray(_)
-        | ResFixedArray(_)
-        | ResUninitializedArray(_)
-        | ResArrayView(_)
-        | ResMutArrayView(_)
-        | ResMap(_, _)
-        | ResSet(_)
-        | ResString
-        | ResBytes
-        | ResBytesView
-        | ResStringView
-        | ResV128
-        | ResReadOnlyArray(_)
-        | ResFn(_, _)
-        | ResStruct(_)
-        | ResEnum(_)
-        | ResTuple(_)
-        | ResError
-        | ResSourceLoc =>
-          self.lower_as_value(rhs, env, mut_env, loops, "let mut binding value")
-        ResNever =>
-          raise FrontendError(
-            "internal lowering error: let mut binding value never returns",
-          )
-        ResIter(_) =>
-          raise FrontendError(
-            "internal lowering error: Iter value reached lowering as a materialized value",
-          )
-      }
-      let body_env = env.copy()
-      let body_mut = mut_env.copy()
-      let mut slot : &@IR.Value? = None
+    TELetMut(name, rhs, body) =>
       match rhs.ty {
-        ResUnit => body_env.set(name, stored)
-        ResInt
-        | ResInt64
-        | ResUInt
-        | ResUInt64
-        | ResInt16
-        | ResUInt16
-        | ResByte
-        | ResChar
-        | ResFloat
-        | ResDouble
-        | ResBool
-        | ResArray(_)
-        | ResFixedArray(_)
-        | ResUninitializedArray(_)
-        | ResArrayView(_)
-        | ResMutArrayView(_)
-        | ResMap(_, _)
-        | ResSet(_)
-        | ResString
-        | ResBytes
-        | ResBytesView
-        | ResStringView
-        | ResV128
-        | ResReadOnlyArray(_)
-        | ResFn(_, _)
-        | ResStruct(_)
-        | ResEnum(_)
-        | ResTuple(_)
-        | ResError
-        | ResSourceLoc => {
-          let ptr = self.builder.createAlloca(
-            self.alloca_type(rhs.ty),
-            name=self.fresh_name(name),
-          )
-          let _ = self.builder.createStore(stored, ptr)
-          body_mut.set(name, ptr)
-          slot = Some(ptr)
-        }
-        ResNever => ()
-        ResIter(_) => ()
+        // A `let mut` Iter binding owns a persistent cursor like a
+        // plain `let` (typecheck rejects reassignment), so it
+        // lowers through the same cursor path; only the body scope
+        // differs (the binding stays in `mut_env` for typecheck,
+        // but lowering keeps it out of the slot `mut_env` so
+        // `TEVar` never materializes the cursor as a value).
+        ResIter(_) =>
+          self.lower_let_iter_mut(name, rhs, body, env, mut_env, loops)
+        _ => self.lower_let_mut_value(name, rhs, body, env, mut_env, loops)
       }
-      let scope : Array[OwnedBinding] = []
-      if is_counted_ty(rhs.ty) {
-        scope.push({ ty: rhs.ty, value: None, slot, cursor: None, })
-      }
-      let depth_before = self.drop_scopes.length()
-      self.drop_scopes.push(scope)
-      let result = self.lower_expr(body, body_env, body_mut, loops)
-      if !self.block_terminated() {
-        self.drop_scope(scope)
-      }
-      if self.drop_scopes.length() > depth_before {
-        let _ = self.pop_scope()
-      }
-      result
-    }
     TEAssign(name, rhs, aug_op) => {
       let ptr = match mut_env.get(name) {
         Some(ptr) => ptr
@@ -20543,6 +20448,146 @@ fn Lowerer::lower_let_iter(
   self.iter_bindings.push((name, cursor))
   let result = self.lower_expr(body, body_env, body_mut, loops)
   let _ = self.iter_bindings.pop()
+  if !self.block_terminated() {
+    self.drop_scope(scope)
+  }
+  if self.drop_scopes.length() > depth_before {
+    let _ = self.pop_scope()
+  }
+  result
+}
+
+///|
+/// Lower `let mut name = <Iter expression>`: delegate to
+/// `lower_let_iter` — the binding is cursor-owned, not slot-owned
+/// (reassignment is rejected at typecheck), so the name stays
+/// out of lowering's slot `mut_env` and the cursor is reached
+/// only through `iter_bindings`.
+fn Lowerer::lower_let_iter_mut(
+  self : Lowerer,
+  name : String,
+  rhs : TypedExpr,
+  body : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  self.lower_let_iter(name, rhs, body, env, mut_env, loops)
+}
+
+///|
+/// Lower `let mut name = <value>`: materialize the RHS into an
+/// alloca slot, bind the slot for the body, and drop the binding
+/// when the body ends normally (early exits unwind through
+/// `unwind_scopes`). Iter RHS values are handled by
+/// `lower_let_iter_mut`, not here.
+fn Lowerer::lower_let_mut_value(
+  self : Lowerer,
+  name : String,
+  rhs : TypedExpr,
+  body : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let stored : &@IR.Value = match rhs.ty {
+    ResUnit => {
+      let _ = self.lower_expr(rhs, env, mut_env, loops)
+      self.unit_value()
+    }
+    ResInt
+    | ResInt64
+    | ResUInt
+    | ResUInt64
+    | ResInt16
+    | ResUInt16
+    | ResByte
+    | ResChar
+    | ResFloat
+    | ResDouble
+    | ResBool
+    | ResArray(_)
+    | ResFixedArray(_)
+    | ResUninitializedArray(_)
+    | ResArrayView(_)
+    | ResMutArrayView(_)
+    | ResMap(_, _)
+    | ResSet(_)
+    | ResString
+    | ResBytes
+    | ResBytesView
+    | ResStringView
+    | ResV128
+    | ResReadOnlyArray(_)
+    | ResFn(_, _)
+    | ResStruct(_)
+    | ResEnum(_)
+    | ResTuple(_)
+    | ResError
+    | ResSourceLoc =>
+      self.lower_as_value(rhs, env, mut_env, loops, "let mut binding value")
+    ResNever =>
+      raise FrontendError(
+        "internal lowering error: let mut binding value never returns",
+      )
+    ResIter(_) =>
+      raise FrontendError(
+        "internal lowering error: Iter value reached lowering as a materialized value",
+      )
+  }
+  let body_env = env.copy()
+  let body_mut = mut_env.copy()
+  let mut slot : &@IR.Value? = None
+  match rhs.ty {
+    ResUnit => body_env.set(name, stored)
+    ResInt
+    | ResInt64
+    | ResUInt
+    | ResUInt64
+    | ResInt16
+    | ResUInt16
+    | ResByte
+    | ResChar
+    | ResFloat
+    | ResDouble
+    | ResBool
+    | ResArray(_)
+    | ResFixedArray(_)
+    | ResUninitializedArray(_)
+    | ResArrayView(_)
+    | ResMutArrayView(_)
+    | ResMap(_, _)
+    | ResSet(_)
+    | ResString
+    | ResBytes
+    | ResBytesView
+    | ResStringView
+    | ResV128
+    | ResReadOnlyArray(_)
+    | ResFn(_, _)
+    | ResStruct(_)
+    | ResEnum(_)
+    | ResTuple(_)
+    | ResError
+    | ResSourceLoc => {
+      let ptr = self.builder.createAlloca(
+        self.alloca_type(rhs.ty),
+        name=self.fresh_name(name),
+      )
+      let _ = self.builder.createStore(stored, ptr)
+      body_mut.set(name, ptr)
+      slot = Some(ptr)
+    }
+    ResNever => ()
+    ResIter(_) => ()
+  }
+  let scope : Array[OwnedBinding] = []
+  if is_counted_ty(rhs.ty) {
+    scope.push({ ty: rhs.ty, value: None, slot, cursor: None, })
+  }
+  let depth_before = self.drop_scopes.length()
+  self.drop_scopes.push(scope)
+  let result = self.lower_expr(body, body_env, body_mut, loops)
   if !self.block_terminated() {
     self.drop_scope(scope)
   }

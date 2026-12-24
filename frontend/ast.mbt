@@ -6210,9 +6210,11 @@ fn extract_expr(
                 let receiver = extract_expr(self, ctx)
                 // `Iter2::each` (via the degraded `Iter[(Int, T)]`
                 // chain) vs `HashMap::each` (a `let mut` variable):
-                // the receiver *shape* decides, as for `map`/`filter`.
-                // Iter values can never be bound, so an `SVar`
-                // receiver is never an Iter.
+                // chain receivers are Iter by shape, as for
+                // `map`/`filter`. An `SVar` receiver may be a bound
+                // Iter (`let it = ...` / `let mut it = ...`) or a
+                // `let mut` map; the receiver's type decides at
+                // typecheck (`SHashMapEach` dispatches on `TyIter`).
                 match receiver {
                   SIter(_)
                   | SIterRev(_)
