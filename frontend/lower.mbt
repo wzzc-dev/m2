@@ -214,7 +214,8 @@ fn Lowerer::return_type_for_ty(
     | TyStruct(_)
     | TyEnum(_)
     | TyTuple(_)
-    | TyError => (self.ptr_ty : &@IR.Type)
+    | TyError
+    | TySourceLoc => (self.ptr_ty : &@IR.Type)
     TyNamed(name) =>
       raise FrontendError(
         "internal lowering error: unresolved named type '\{name}' reached lowering",
@@ -264,7 +265,8 @@ fn Lowerer::param_type_for_ty(
     | TyStruct(_)
     | TyEnum(_)
     | TyTuple(_)
-    | TyError => (self.ptr_ty : &@IR.Type)
+    | TyError
+    | TySourceLoc => (self.ptr_ty : &@IR.Type)
     TyNamed(name) =>
       raise FrontendError(
         "internal lowering error: unresolved named type '\{name}' reached lowering",
@@ -313,7 +315,8 @@ fn Lowerer::phi_type(
     | ResStruct(_)
     | ResEnum(_)
     | ResTuple(_)
-    | ResError => (self.ptr_ty : &@IR.Type)
+    | ResError
+    | ResSourceLoc => (self.ptr_ty : &@IR.Type)
     _ =>
       raise FrontendError(
         "internal lowering error: no PHI type for \{res_name(ty)}",
@@ -351,7 +354,8 @@ fn Lowerer::value_type(
     | ResStruct(_)
     | ResEnum(_)
     | ResTuple(_)
-    | ResError => (self.ptr_ty : &@IR.Type)
+    | ResError
+    | ResSourceLoc => (self.ptr_ty : &@IR.Type)
     _ =>
       raise FrontendError(
         "internal lowering error: no value type for \{res_name(ty)}",
@@ -386,6 +390,7 @@ fn Lowerer::elem_type(
     | ResEnum(_)
     | ResTuple(_)
     | ResError
+    | ResSourceLoc
     | ResMap(_, _)
     | ResSet(_) => (self.ptr_ty : &@IR.Type)
     _ =>
@@ -1747,7 +1752,8 @@ fn Lowerer::alloca_type(
     | ResStruct(_)
     | ResEnum(_)
     | ResTuple(_)
-    | ResError => (self.ptr_ty : &@IR.Type)
+    | ResError
+    | ResSourceLoc => (self.ptr_ty : &@IR.Type)
     _ =>
       raise FrontendError(
         "internal lowering error: no alloca type for \{res_name(ty)}",
@@ -1887,7 +1893,8 @@ fn Lowerer::join_branches(
     | ResStruct(_)
     | ResEnum(_)
     | ResTuple(_)
-    | ResError => {
+    | ResError
+    | ResSourceLoc => {
       if reaching_ends.length() == 1 {
         self.builder.setInsertPoint(merge_bb)
         return Some(reaching_vals[0])
@@ -3669,7 +3676,8 @@ fn Lowerer::lower_expr(
             | ResStruct(_)
             | ResEnum(_)
             | ResTuple(_)
-            | ResError => {
+            | ResError
+            | ResSourceLoc => {
               let value = self.builder.createLoad(
                 self.alloca_type(expr.ty),
                 ptr,
@@ -3737,7 +3745,8 @@ fn Lowerer::lower_expr(
                 | ResStruct(_)
                 | ResEnum(_)
                 | ResTuple(_)
-                | ResError =>
+                | ResError
+                | ResSourceLoc =>
                   match env.get(name) {
                     Some(value) => {
                       // `env` values are owned by their binding (let RHS
@@ -3805,7 +3814,8 @@ fn Lowerer::lower_expr(
           | ResStruct(_)
           | ResEnum(_)
           | ResTuple(_)
-          | ResError =>
+          | ResError
+          | ResSourceLoc =>
             // The fresh owned reference transfers to the callee, which
             // drops it via its parameter scope.
             arg_values.push(
@@ -3889,7 +3899,8 @@ fn Lowerer::lower_expr(
         | ResStruct(_)
         | ResEnum(_)
         | ResTuple(_)
-        | ResError => Some((call : &@IR.Value))
+        | ResError
+        | ResSourceLoc => Some((call : &@IR.Value))
         ResNever =>
           raise FrontendError("internal lowering error: call has type Never")
         ResIter(_) =>
@@ -4183,7 +4194,8 @@ fn Lowerer::lower_expr(
         | ResStruct(_)
         | ResEnum(_)
         | ResTuple(_)
-        | ResError =>
+        | ResError
+        | ResSourceLoc =>
           self.lower_as_value(rhs, env, mut_env, loops, "let binding value")
         ResNever =>
           raise FrontendError(
@@ -4558,7 +4570,8 @@ fn Lowerer::lower_expr(
               | ResStruct(_)
               | ResEnum(_)
               | ResTuple(_)
-              | ResError => {
+              | ResError
+              | ResSourceLoc => {
                 let value = match lowered {
                   Some(value) => value
                   None =>
@@ -5534,7 +5547,8 @@ fn Lowerer::lower_expr(
         | ResStruct(_)
         | ResEnum(_)
         | ResTuple(_)
-        | ResError => Some((call : &@IR.Value))
+        | ResError
+        | ResSourceLoc => Some((call : &@IR.Value))
         ResNever =>
           raise FrontendError(
             "internal lowering error: impl call has type Never",
@@ -6636,7 +6650,8 @@ fn Lowerer::lower_expr(
         | ResStruct(_)
         | ResEnum(_)
         | ResTuple(_)
-        | ResError =>
+        | ResError
+        | ResSourceLoc =>
           self.lower_as_value(rhs, env, mut_env, loops, "let mut binding value")
         ResNever =>
           raise FrontendError(
@@ -6680,7 +6695,8 @@ fn Lowerer::lower_expr(
         | ResStruct(_)
         | ResEnum(_)
         | ResTuple(_)
-        | ResError => {
+        | ResError
+        | ResSourceLoc => {
           let ptr = self.builder.createAlloca(
             self.alloca_type(rhs.ty),
             name=self.fresh_name(name),
@@ -6820,6 +6836,7 @@ fn Lowerer::closure_struct_type(
         | TyEnum(_)
         | TyTuple(_)
         | TyError
+        | TySourceLoc
         | TyNamed(_)
         | TyNamedArgs(_, _) => fields.push((self.ptr_ty : &@IR.Type))
         TyVar(name) =>
@@ -7012,7 +7029,8 @@ fn Lowerer::lower_closure(
       | TyStruct(_)
       | TyEnum(_)
       | TyTuple(_)
-      | TyError => body_env.set(param_name, (arg : &@IR.Value))
+      | TyError
+      | TySourceLoc => body_env.set(param_name, (arg : &@IR.Value))
       TyNamed(name) =>
         raise FrontendError(
           "internal lowering error: closure parameter has unresolved named type '\{name}'",
@@ -7089,6 +7107,7 @@ fn Lowerer::lower_closure(
         | TyEnum(_)
         | TyTuple(_)
         | TyError
+        | TySourceLoc
         | TyNamed(_)
         | TyNamedArgs(_, _) => {
           let value = self.builder.createLoad(self.ptr_ty, field_ptr)
@@ -7177,7 +7196,8 @@ fn Lowerer::lower_closure(
       | TyStruct(_)
       | TyEnum(_)
       | TyTuple(_)
-      | TyError => {
+      | TyError
+      | TySourceLoc => {
         let value = match body_value {
           Some(v) => v
           None =>
@@ -7269,7 +7289,8 @@ fn Lowerer::call_closure_value(
       | ResStruct(_)
       | ResEnum(_)
       | ResTuple(_)
-      | ResError =>
+      | ResError
+      | ResSourceLoc =>
         // Fresh owned references transfer to the closure, which drops
         // them via its parameter scope.
         arg_values.push(
@@ -7379,7 +7400,8 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyStruct(_)
       | TyEnum(_)
       | TyTuple(_)
-      | TyError => env.set(param_name, (arg : &@IR.Value))
+      | TyError
+      | TySourceLoc => env.set(param_name, (arg : &@IR.Value))
       TyNamed(name) =>
         raise FrontendError(
           "internal lowering error: parameter '\{param_name}' of '\{func.name}' has unresolved named type '\{name}'",
@@ -7506,7 +7528,8 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyStruct(_)
       | TyEnum(_)
       | TyTuple(_)
-      | TyError => {
+      | TyError
+      | TySourceLoc => {
         let value = match body_value {
           Some(value) => value
           None =>
@@ -14757,6 +14780,30 @@ fn Lowerer::lower_prim(
         (self.ctx.getConstInt32(5) : &@IR.Value),
       ])
       for i, unit in [69, 114, 114, 111, 114] {
+        let _ = self.builder.createStore(
+          (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+          self.element_ptr(
+            ptr,
+            (self.i16_ty : &@IR.Type),
+            (self.ctx.getConstInt32(i) : &@IR.Value),
+          ),
+        )
+      }
+      Some(ptr)
+    }
+    "%loc_to_string" => {
+      // `SourceLoc` is an opaque placeholder with no readable
+      // payload: the frontend has no compiler-injected location
+      // values, so return a fixed `"<loc>"` placeholder string
+      // (fresh owned reference, transferred into the result).
+      // `ResSourceLoc` is not counted, so the argument's drop is
+      // a no-op. This is a fidelity boundary: no file/line/column
+      // rendering is attempted.
+      drop_arg(args[0], lower_arg(args[0], "argument"))
+      let ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
+        (self.ctx.getConstInt32(5) : &@IR.Value),
+      ])
+      for i, unit in [60, 108, 111, 99, 62] {
         let _ = self.builder.createStore(
           (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
           self.element_ptr(
@@ -22233,7 +22280,8 @@ fn Lowerer::lower_effect_call(
       | ResStruct(_)
       | ResEnum(_)
       | ResTuple(_)
-      | ResError =>
+      | ResError
+      | ResSourceLoc =>
         arg_values.push(
           self.lower_as_value(arg, env, mut_env, loops, "effect argument"),
         )
@@ -22322,7 +22370,8 @@ fn Lowerer::lower_effect_call(
     | ResStruct(_)
     | ResEnum(_)
     | ResTuple(_)
-    | ResError => (self.ptr_ty : &@IR.Type)
+    | ResError
+    | ResSourceLoc => (self.ptr_ty : &@IR.Type)
     ResNever =>
       raise FrontendError(
         "internal lowering error: effect operation returns Never",
@@ -22359,7 +22408,8 @@ fn Lowerer::lower_effect_call(
       | ResStruct(_)
       | ResEnum(_)
       | ResTuple(_)
-      | ResError => ir_param_types.push((self.ptr_ty : &@IR.Type))
+      | ResError
+      | ResSourceLoc => ir_param_types.push((self.ptr_ty : &@IR.Type))
       ResNever =>
         raise FrontendError(
           "internal lowering error: never-returning effect argument",
@@ -22440,7 +22490,8 @@ fn Lowerer::lower_resume(
           | ResStruct(_)
           | ResEnum(_)
           | ResTuple(_)
-          | ResError => {
+          | ResError
+          | ResSourceLoc => {
             let value = match lowered {
               Some(value) => value
               None =>

@@ -169,6 +169,14 @@ pub enum Ty {
   /// signatures, never constructed or inspected); `%error.to_string`
   /// and `raise`/`catch` payload handling are out of scope.
   TyError
+  /// The opaque source-location type (core `SourceLoc`,
+  /// `autoloc.mbt`). Placeholder representation in the subset: a
+  /// heap-object `ptr` with no payload layout, like `TyError`
+  /// (the compiler-injected location values have no construction
+  /// entry point in the subset, so values are only threaded
+  /// through signatures); `%loc_to_string` returns a fixed
+  /// placeholder string, not a real file/line/column rendering.
+  TySourceLoc
 }
 
 ///|
@@ -2947,6 +2955,18 @@ fn extract_type(
           }
           TyError
         }
+        "SourceLoc" => {
+          // Core `SourceLoc` is a bare opaque type (`pub(all) type
+          // SourceLoc`, see `TySourceLoc`); it takes no type
+          // arguments and is not resolved through the named-type
+          // fallback, which would look for a declaration.
+          if tys.length() != 0 {
+            raise error_at(
+              loc, "SourceLoc does not take type arguments in the subset",
+            )
+          }
+          TySourceLoc
+        }
         "Result" => {
           // Core `Result[T, E]` is a built-in generic enum, like
           // `Option[T]`: extract to the unresolved `TyNamedArgs`
@@ -4128,6 +4148,27 @@ fn extract_expr(
                 Package(pkg) =>
                   resolve_qualified_variant(ctx, pkg, constr.name.name, loc)
                 _ => prefix_variant_name(constr.name.name, ctx)
+              }
+              // A `Type::method` declaration whose method name is
+              // capitalized (`StringBuilder::StringBuilder`) is
+              // parsed as a constructor, not a `Method`; when the
+              // spelling is a declared builtin-receiver method,
+              // route to the extracted function like the `Method`
+              // arm does, instead of treating it as an enum variant.
+              match constr.extra_info {
+                TypeName(type_name) => {
+                  let type_name_str = extract_long_ident(type_name.name) catch {
+                    FrontendError(_) => ""
+                  }
+                  match
+                    ctx.builtin_methods.get(
+                      type_name_str + "::" + constr.name.name,
+                    ) {
+                    Some(internal) => return SCall(internal, arguments)
+                    None => ()
+                  }
+                }
+                _ => ()
               }
               if constr.name.name == "Byte" {
                 // The parser treats capitalized calls as constructors
@@ -7149,9 +7190,9 @@ fn extract_fun(
   // its first parameter, and `receiver` records the kind so
   // typecheck registers it for dot calls. Every other receiver
   // (user-defined types, builtin types without a `Ty` representation
-  // such as `StringBuilder`/`Error`, qualified receivers) keeps the
-  // rejection below; struct/enum methods are spelled through `impl`
-  // blocks, not `Type::method`, and are unaffected.
+  // such as `Hasher`, qualified receivers) keeps the rejection
+  // below; struct/enum methods are spelled through `impl` blocks,
+  // not `Type::method`, and are unaffected.
   let receiver = match fun_decl.type_name {
     Some(type_name) =>
       match builtin_receiver_name(type_name) {
@@ -7397,12 +7438,15 @@ fn extract_fun(
 ///   `self : Array[T]`, through the ordinary generic machinery)
 /// - `Result[T, E]` (the two type arguments come from the `self`
 ///   parameter, e.g. `self : Result[T, E]`) and the opaque `Error`
-///   (a plain `TyError` self parameter)
+///   (a plain `TyError` self parameter) and the opaque `SourceLoc`
+///   (a plain `TySourceLoc` self parameter)
+/// - `StringBuilder`, a plain struct declared in the package
+///   itself (`struct StringBuilder { ... }`): the self parameter
+///   is its `TyStruct("StringBuilder")` spelling
 ///
-/// Builtin types without a `Ty` representation (`StringBuilder`,
-/// `Hasher`, `SourceLoc`, ...) and any qualified or
-/// user-defined receiver return `None` and keep the
-/// `methods/impl blocks are not supported` rejection.
+/// Builtin types without a `Ty` representation (`Hasher`, ...)
+/// and any qualified or user-defined receiver return `None` and
+/// keep the `methods/impl blocks are not supported` rejection.
 fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
   match type_name.name {
     @syntax.Ident(name~) =>
@@ -7434,7 +7478,16 @@ fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
         // head mapping as the other scalar builtins.
         | "Unit"
         | "Result"
-        | "Error" => Some(name)
+        | "Error"
+        | "SourceLoc"
+        // `StringBuilder` is a plain (non-generic) struct declared
+        // in the package itself (`struct StringBuilder { mut val :
+        // String }`); its methods extract like other builtin
+        // receivers and dispatch through `builtin_methods` on the
+        // concrete `ResStruct("StringBuilder")` receiver (see
+        // `builtin_receiver_of`). The struct declaration itself is
+        // ordinary, so no `Ty` variant is needed.
+        | "StringBuilder" => Some(name)
         _ => None
       }
     _ => None
@@ -7449,6 +7502,10 @@ fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
 fn receiver_ty(receiver : String) -> Ty {
   match receiver {
     "Error" => TyError
+    "SourceLoc" => TySourceLoc
+    // A plain struct declared in the package: the receiver's own
+    // `TyStruct` spelling (the struct declaration is ordinary).
+    "StringBuilder" => TyStruct("StringBuilder")
     "Bool" => TyBool
     "Byte" => TyByte
     "Char" => TyChar
@@ -7624,6 +7681,20 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
     "Error" =>
       match self_ty {
         TyError => true
+        _ => false
+      }
+    "SourceLoc" =>
+      match self_ty {
+        TySourceLoc => true
+        _ => false
+      }
+    "StringBuilder" =>
+      match self_ty {
+        // At extraction time the declared struct name is still
+        // the unresolved `TyNamed` spelling; typecheck resolves
+        // it to `TyStruct("StringBuilder")` before dispatch.
+        TyStruct(name) if name == "StringBuilder" => true
+        TyNamed(name) if name == "StringBuilder" => true
         _ => false
       }
     _ => false
@@ -8847,6 +8918,15 @@ fn extract_program_with_prefix(
           match decl.components {
             Record(..) => structs.push(extract_struct_decl(decl, ctx))
             Variant(_) => enums.push(extract_enum_decl(decl, ctx))
+            // A bare abstract type (`pub(all) type SourceLoc`) is
+            // the spelling of a builtin opaque type whose
+            // representation is a dedicated `Ty` variant
+            // (`TySourceLoc`); the declaration itself carries no
+            // layout, so it is accepted and ignored — names are
+            // resolved through the `extract_type` builtin arm,
+            // not through a declaration. Any other abstract type
+            // has no representation in the subset.
+            @syntax.Abstract if decl.tycon == "SourceLoc" => ()
             _ =>
               raise error_at(
                 decl.loc,
@@ -10910,14 +10990,52 @@ fn extract_inline_prim_fun(
     Some(ty) => extract_type(ty, type_params, ctx)
     None => TyUnit
   }
+  let recv = match fun_decl.type_name {
+    Some(type_name) => builtin_receiver_name(type_name)
+    None => None
+  }
+  // Materialize a `Self` / `Self[T]` first parameter to the
+  // receiver's own type, mirroring `extract_fun`: an inline
+  // primitive stub's `self : Self` (core `SourceLoc::repr`)
+  // resolves only through the known receiver. Without a
+  // receiver, `Self` stays unresolved and typecheck rejects it.
+  let params = match recv {
+    Some(recv_) =>
+      match params.get(0) {
+        Some((param_name, self_ty)) =>
+          match self_ty {
+            TyNamed(name) if name == "Self" => {
+              let rewritten : Array[(String, Ty)] = [
+                (param_name, receiver_ty(recv_)),
+              ]
+              let mut i = 1
+              while i < params.length() {
+                rewritten.push(params[i])
+                i = i + 1
+              }
+              rewritten
+            }
+            TyNamedArgs(name, args_) if name == "Self" => {
+              let rewritten : Array[(String, Ty)] = [
+                (param_name, receiver_ty_args(recv_, args_)),
+              ]
+              let mut i = 1
+              while i < params.length() {
+                rewritten.push(params[i])
+                i = i + 1
+              }
+              rewritten
+            }
+            _ => params
+          }
+        None => params
+      }
+    None => params
+  }
   let args : Array[SubExpr] = []
   for pair in params {
     let (param_name, _) = pair
     args.push(SVar(param_name))
-  }
-  let recv = match fun_decl.type_name {
-    Some(type_name) => builtin_receiver_name(type_name)
-    None => None
   }
   let bare_name = match recv {
     Some(recv) => recv + "::" + fun_decl.name.name
@@ -11303,7 +11421,8 @@ fn inline_prim_known(name : String) -> Bool {
     | "%abort"
     | "%panic"
     | "%unsafe_is_unique_ref"
-    | "%error.to_string" => true
+    | "%error.to_string"
+    | "%loc_to_string" => true
     _ => false
   }
 }

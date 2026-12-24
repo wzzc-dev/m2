@@ -98,6 +98,10 @@ priv enum ResTy {
   /// `ptr` with no payload layout in the subset, never incref/decref'd
   /// (see `TyError`).
   ResError
+  /// The opaque source-location type (core `SourceLoc`); a
+  /// placeholder heap-object `ptr` with no payload layout in the
+  /// subset, never incref/decref'd (see `TySourceLoc`).
+  ResSourceLoc
 }
 
 ///|
@@ -1144,6 +1148,7 @@ fn ty_name(ty : Ty) -> String {
     }
     TyIter(elem) => "Iter[\{ty_name(elem)}]"
     TyError => "Error"
+    TySourceLoc => "SourceLoc"
   }
 }
 
@@ -1194,6 +1199,7 @@ fn res_name(ty : ResTy) -> String {
     }
     ResIter(elem) => "Iter[\{res_name(elem)}]"
     ResError => "Error"
+    ResSourceLoc => "SourceLoc"
   }
 }
 
@@ -1352,6 +1358,7 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
     }
     TyIter(elem) => ResIter(ty_to_res(elem))
     TyError => ResError
+    TySourceLoc => ResSourceLoc
   }
 }
 
@@ -1401,6 +1408,7 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
     }
     ResIter(elem) => TyIter(res_to_ty(elem))
     ResError => TyError
+    ResSourceLoc => TySourceLoc
     ResNever =>
       raise FrontendError(
         "internal typecheck error: Never cannot be bound as a value",
@@ -1594,6 +1602,11 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
         ResError => true
         _ => false
       }
+    ResSourceLoc =>
+      match b {
+        ResSourceLoc => true
+        _ => false
+      }
   }
 }
 
@@ -1724,6 +1737,11 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
     TyError =>
       match b {
         TyError => true
+        _ => false
+      }
+    TySourceLoc =>
+      match b {
+        TySourceLoc => true
         _ => false
       }
     TyReadOnlyArray(elem) =>
@@ -2544,6 +2562,7 @@ fn ty_contains_var(ty : Ty) -> Bool {
     TyReadOnlyArray(elem) => ty_contains_var(elem)
     TyUninitializedArray(elem) => ty_contains_var(elem)
     TyError => false
+    TySourceLoc => false
     TyMap(key, value) => ty_contains_var(key) || ty_contains_var(value)
     TySet(elem) => ty_contains_var(elem)
     TyNamedArgs(_, args) => {
@@ -2932,6 +2951,7 @@ fn check_heap_field_type(
         elem, structs, enums, generic_structs, generic_enums, context,
       )
     TyError => ()
+    TySourceLoc => ()
     TyMap(key, value) => {
       check_heap_field_type(
         key, structs, enums, generic_structs, generic_enums, context,
@@ -5243,6 +5263,16 @@ fn builtin_receiver_of(ty : ResTy) -> String? {
     ResReadOnlyArray(_) => Some("ReadOnlyArray")
     ResUninitializedArray(_) => Some("UninitializedArray")
     ResError => Some("Error")
+    ResSourceLoc => Some("SourceLoc")
+    ResStruct(name) =>
+      // `StringBuilder` is a plain struct whose `Type::method`
+      // declarations dispatch through `builtin_methods` like the
+      // scalar builtins; every other struct uses the impl path.
+      if name == "StringBuilder" {
+        Some("StringBuilder")
+      } else {
+        None
+      }
     ResEnum(instance_name) =>
       // `Result[T, E]` instances dispatch to `Result::method`
       // declarations; other enums use the impl path.
@@ -7243,6 +7273,17 @@ fn check_prim(
       require_arity(1)
       let arg = check_arg(arg_exprs[0], None)
       expect_res(arg.ty, ResError, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResString)
+    }
+    "%loc_to_string" => {
+      // `SourceLoc` is an opaque placeholder (`TySourceLoc`): the
+      // frontend has no compiler-injected location values, so
+      // lowering returns a fixed placeholder string. The
+      // signature is the acceptance target here, not payload
+      // fidelity.
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResSourceLoc, "inline primitive '\{name}' argument")
       mk(TEPrim(name, [arg]), ResString)
     }
     _ =>
@@ -10677,9 +10718,21 @@ fn check_expr_mut_try(
         ResNever =>
           raise FrontendError("'.is_empty()' target: expression never returns")
         other =>
-          raise FrontendError(
-            "'.is_empty()' is only supported on Array, FixedArray, ArrayView, MutArrayView, Bytes, BytesView, HashMap and HashSet in the subset, found \{res_name(other)}",
-          )
+          // A declared `Type::is_empty` on a builtin-receiver type
+          // (e.g. `StringBuilder::is_empty`) wins over the
+          // container-only dedicated form, mirroring `SToString`'s
+          // declared-method fallback.
+          match
+            try_declared_builtin_method(
+              "is_empty", typed, env, mut_env, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx, expected, in_try,
+            ) {
+            Some(declared) => declared
+            None =>
+              raise FrontendError(
+                "'.is_empty()' is only supported on Array, FixedArray, ArrayView, MutArrayView, Bytes, BytesView, HashMap and HashSet in the subset, found \{res_name(other)}",
+              )
+          }
       }
     }
     SToString(target) => {
@@ -16310,6 +16363,7 @@ fn encode_ty_key(ty : Ty) -> String {
     TyStringView => "StringView"
     TyV128 => "V128"
     TyError => "Error"
+    TySourceLoc => "SourceLoc"
     TyReadOnlyArray(elem) => "ReadOnlyArray__" + encode_ty_key(elem)
     TyUninitializedArray(elem) => "UninitializedArray__" + encode_ty_key(elem)
     TyArray(elem) => "Array__" + encode_ty_key(elem)
@@ -16612,6 +16666,7 @@ fn parse_ty_key(s : String, pos : Int32) -> (Ty, Int32)? {
       "V128" => Some((TyV128, end))
       "Unit" => Some((TyUnit, end))
       "Error" => Some((TyError, end))
+      "SourceLoc" => Some((TySourceLoc, end))
       _ => Some((TyNamed(word), end))
     }
   }

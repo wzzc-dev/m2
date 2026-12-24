@@ -6,8 +6,8 @@
 /// and the qualified internal name `Type::method`; dot calls
 /// dispatch through `ctx.builtin_methods` and qualified
 /// `Type::method(x, ...)` calls route to the same declaration.
-/// Receivers without a `Ty` representation (`StringBuilder`,
-/// `Error`, ...) keep the rejection.
+/// Receivers without a `Ty` representation (`Hasher`, ...) keep
+/// the rejection.
 test "Bool::to_int declaration, dot call and qualified call" {
   let source =
     #|pub fn Bool::to_int(self : Bool) -> Int32 {
@@ -118,10 +118,13 @@ test "non-pub builtin method declarations are accepted too" {
 
 ///|
 test "method on a receiver without a Ty representation is rejected" {
+  // `StringBuilder` is a plain struct declared in the package, so
+  // its `Type::method` declarations are accepted through the
+  // ordinary struct path (covered in stringbuilder_test.mbt).
   expect_failure(
     (
-      #|pub fn StringBuilder::to_string(self : StringBuilder) -> String {
-      #|  ""
+      #|pub fn Hasher::combine(self : Hasher) -> Unit {
+      #|  ()
       #|}
     ),
     "methods/impl blocks are not supported in the subset",

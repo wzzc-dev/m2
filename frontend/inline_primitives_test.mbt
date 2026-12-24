@@ -427,14 +427,33 @@ test "inline primitive %error.to_string rejects a non-Error argument" {
 }
 
 ///|
-test "inline primitive %loc_to_string is still rejected (no SourceLoc Ty)" {
-  // `SourceLoc` has no `Ty` representation, so the declaration is
-  // rejected at the receiver layer before the primitive table is
-  // consulted; `%loc_to_string` stays out of `inline_prim_known`.
+test "inline primitive %loc_to_string returns a placeholder String" {
+  // Core `SourceLoc::repr(self : Self) -> String =
+  // "%loc_to_string"` (`autoloc.mbt`): `SourceLoc` is an opaque
+  // placeholder with no compiler-injected location values, so the
+  // primitive returns a fixed `"<loc>"` placeholder string. The
+  // signature, dot and qualified dispatch are the acceptance
+  // target; see stringbuilder_test.mbt for the `SourceLoc` type
+  // representation itself.
+  let source =
+    #|pub fn SourceLoc::repr(self : Self) -> String = "%loc_to_string"
+    #|fn via_dot(loc : SourceLoc) -> String { loc.repr() }
+    #|fn via_qualified(loc : SourceLoc) -> String { SourceLoc::repr(loc) }
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @SourceLoc__repr(ptr %self)")
+  assert_has(ir, "call ptr @SourceLoc__repr(ptr %loc)")
+  assert_has(ir, "call ptr @moonbit_make_string_raw(i32 5)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "inline primitive %loc_to_string rejects a non-SourceLoc argument" {
   expect_failure(
     (
       #|pub fn SourceLoc::repr(self : Self) -> String = "%loc_to_string"
+      #|fn bad(s : String) -> String { SourceLoc::repr(s) }
     ),
-    "methods/impl blocks are not supported in the subset (receiver 'SourceLoc' is not a supported builtin type)",
+    "argument 1 of call to 'SourceLoc::repr': expected SourceLoc, found String",
   )
 }
