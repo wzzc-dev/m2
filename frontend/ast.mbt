@@ -11299,7 +11299,11 @@ fn inline_prim_known(name : String) -> Bool {
     | "%stringview.make"
     | "%v128.make"
     | "%v128.lo"
-    | "%v128.hi" => true
+    | "%v128.hi"
+    | "%abort"
+    | "%panic"
+    | "%unsafe_is_unique_ref"
+    | "%error.to_string" => true
     _ => false
   }
 }

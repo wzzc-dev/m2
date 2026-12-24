@@ -1469,6 +1469,8 @@ void mb_abort_a64() __asm__("_" "mb_abort");
 void  mb_abort_a64() { mb_abort(); }
 void moonbit_panic_a64() __asm__("_" "moonbit_panic");
 void  moonbit_panic_a64() { moonbit_panic(); }
+int32_t moonbit_is_unique_ptr_a64(void *a) __asm__("_" "moonbit_is_unique_ptr");
+int32_t moonbit_is_unique_ptr_a64(void *a) { return moonbit_is_unique_ptr(a); }
 void * moonbit_malloc_a64(size_t a) __asm__("_" "moonbit_malloc");
 void * moonbit_malloc_a64(size_t a) { return moonbit_malloc(a); }
 void moonbit_deferred_free_a64(void *a) __asm__("_" "moonbit_deferred_free");

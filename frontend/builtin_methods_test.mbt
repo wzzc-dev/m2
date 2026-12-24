@@ -128,7 +128,8 @@ test "method on a receiver without a Ty representation is rejected" {
   )
   // `Error` gained a `Ty` representation (`TyError`) in the
   // Result/Error round, so an `Error::method` declaration with a
-  // body is now accepted; `%error.to_string` remains out of scope.
+  // body is now accepted; the `"%error.to_string"` primitive is
+  // covered in inline_primitives_test.mbt.
   let ir = ir_of(
     (
       #|pub fn Error::to_string(self : Error) -> String {

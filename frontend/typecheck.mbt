@@ -3102,6 +3102,53 @@ fn check_constraints(
 ///|
 /// Instantiate a generic function and require its (instantiated)
 /// parameters and return type to be concrete (no `TyVar` left).
+
+///|
+/// Bind type parameters that occur only in a generic function's
+/// return type (never-returning `fn[T] panic() -> T` / `fn[T]
+/// abort(msg) -> T`) from the `expected` result hint at the call
+/// site. Without this, `require_all_bound` rejects every call: no
+/// argument determines `T`, and the instantiation key the caller
+/// records would otherwise be unbuildable. Only fires when the
+/// unbound parameter appears in the return type and in no parameter
+/// type; if the expected type does not mention it either, the
+/// caller keeps the precise `cannot infer type parameter` error.
+fn bind_ret_only_from_expected(
+  sig : FuncSig,
+  bindings : Map[String, Ty],
+  expected : ResTy?,
+) -> Unit raise FrontendError {
+  match expected {
+    Some(expected_ty) =>
+      match expected_ty {
+        ResNever | ResIter(_) => ()
+        _ =>
+          for type_param in sig.type_params {
+            if !bindings.contains(type_param) &&
+              !params_mention_var(sig.params, type_param) {
+              match sig.ret {
+                TyVar(ret_param) if ret_param == type_param =>
+                  bindings.set(type_param, res_to_ty(expected_ty))
+                _ => ()
+              }
+            }
+          }
+      }
+    None => ()
+  }
+}
+
+///|
+fn params_mention_var(params : Array[Ty], name : String) -> Bool {
+  for param in params {
+    if ty_mentions_var(param, name) {
+      return true
+    }
+  }
+  false
+}
+
+///|
 fn instantiate_concrete(
   sig : FuncSig,
   bindings : Map[String, Ty],
@@ -7155,6 +7202,49 @@ fn check_prim(
           )
       }
     }
+    "%abort" => {
+      // Never-returning: aborts after printing the message. The
+      // generic `fn[T] abort(msg : String) -> T` is instantiated at
+      // each call site; `ResNever` unifies with any declared return
+      // type (`expect_function_result` / `loose_unify`).
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      if arg.ty is ResNever {
+        raise FrontendError(
+          "inline primitive '\{name}': argument never returns",
+        )
+      }
+      expect_res(arg.ty, ResString, "inline primitive '\{name}' message")
+      mk(TEPrim(name, [arg]), ResNever)
+    }
+    "%panic" => {
+      require_arity(0)
+      mk(TEPrim(name, []), ResNever)
+    }
+    "%unsafe_is_unique_ref" => {
+      // Borrows the reference without retaining it: only a counted
+      // heap-object type has a refcount to query. Scalars (including
+      // `Unit` / `ResNever`) are rejected instead of dereferencing
+      // a non-pointer value.
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      if !is_counted_ty(arg.ty) {
+        raise FrontendError(
+          "inline primitive '\{name}' expects a counted heap-object type, found \{res_name(arg.ty)}",
+        )
+      }
+      mk(TEPrim(name, [arg]), ResBool)
+    }
+    "%error.to_string" => {
+      // `Error` is an opaque placeholder (`TyError`): the runtime
+      // value carries no readable payload, so lowering returns a
+      // fixed placeholder string. The signature is the acceptance
+      // target here, not payload fidelity.
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResError, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResString)
+    }
     _ =>
       raise FrontendError(
         "unsupported inline primitive '\{name}' in the subset",
@@ -7456,6 +7546,7 @@ fn check_expr_mut_try(
             typed_args.push(typed)
             index = index + 1
           }
+          bind_ret_only_from_expected(raw_sig, bindings, expected)
           let sig = instantiate_concrete(raw_sig, bindings, name, ctx)
           check_constraints(raw_sig.constraints, bindings, name, ctx)
           // Record the instantiation so `check_program` typechecks and

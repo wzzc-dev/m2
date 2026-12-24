@@ -262,3 +262,179 @@ test "inline primitive associated Type::method takes the qualified spelling only
     "method call '.trunc_double()' on a non-struct/non-enum value of type UInt",
   )
 }
+
+///|
+test "inline primitive %panic is never-returning and traps" {
+  // Core `fn[T] panic() -> T = "%panic"`: instantiated per return
+  // type, the body calls `moonbit_panic` and terminates the block
+  // with a zero-value `ret` (unreachable).
+  let source =
+    #|fn[T] panic() -> T = "%panic"
+    #|fn fail_int() -> Int { panic() }
+    #|fn fail_string() -> String { panic() }
+    #|fn branch(x : Bool) -> Int {
+    #|  if x { panic() } else { 42 }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @panic__Int()")
+  assert_has(ir, "define ptr @panic__String()")
+  assert_has(ir, "call void @moonbit_panic()")
+  assert_has(ir, "ret i32 0")
+  assert_has(ir, "call i32 @panic__Int()")
+  assert_has(ir, "define i32 @branch(i1 %x)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "inline primitive %panic in a Unit function binds T to Unit" {
+  // The expected hint at the call site binds the return-only type
+  // parameter, so a `Unit` function gets a `panic__Unit` instance
+  // whose trap tail emits `ret void`.
+  let source =
+    #|fn[T] panic() -> T = "%panic"
+    #|fn fail() {
+    #|  panic()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @panic__Unit()")
+  assert_has(ir, "call void @moonbit_panic()")
+  assert_has(ir, "ret void")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "inline primitive %panic as a statement diverges the sequence" {
+  let source =
+    #|fn[T] panic() -> T = "%panic"
+    #|fn fail() -> Int {
+    #|  panic()
+    #|  1
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call void @moonbit_panic()")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "inline primitive %abort prints the message and traps" {
+  // Core `fn[T] abort(msg : String) -> T = "%abort"`: the message is
+  // printed to stderr via `mb_eprintln_string` (which decrefs it),
+  // then the block terminates with a zero-value `ret`.
+  let source =
+    #|fn[T] abort(msg : String) -> T = "%abort"
+    #|fn fail() -> Int { abort("boom") }
+    #|fn fail_string() -> String { abort("bad") }
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @abort__Int(ptr %msg)")
+  assert_has(ir, "define ptr @abort__String(ptr %msg)")
+  assert_has(ir, "call void @mb_eprintln_string(ptr")
+  assert_has(ir, "call void @mb_abort()")
+  assert_has(ir, "ret i32 0")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "inline primitive %abort rejects a non-String message" {
+  expect_failure(
+    (
+      #|fn[T] abort(msg : String) -> T = "%abort"
+      #|fn bad() -> Int { abort(42) }
+    ),
+    "argument 1 of call to 'abort': expected String, found Int",
+  )
+}
+
+///|
+test "inline primitive %unsafe_is_unique_ref borrows a variable without retaining" {
+  // Core `fn[T] unsafe_is_unique_ref(value : T) -> Bool =
+  // "%unsafe_is_unique_ref"`: a bare variable must be queried
+  // without the incref a `TEVar` read would take, so the IR loads
+  // the binding directly and never calls `moonbit_incref` for it.
+  let source =
+    #|fn[T] unsafe_is_unique_ref(value : T) -> Bool = "%unsafe_is_unique_ref"
+    #|fn is_unique(xs : Array[Int]) -> Bool { unsafe_is_unique_ref(xs) }
+    #|fn check(buf : FixedArray[Int]) -> Bool {
+    #|  let mut copy = buf
+    #|  unsafe_is_unique_ref(copy)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i1 @unsafe_is_unique_ref__Array__Int(ptr %value)")
+  assert_has(ir, "call i32 @moonbit_is_unique_ptr(ptr %value)")
+  assert_not_has(ir, "call void @moonbit_incref(ptr %value)")
+  assert_has(ir, "icmp ne i32")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "inline primitive %unsafe_is_unique_ref on a temporary queries then drops" {
+  let source =
+    #|fn[T] unsafe_is_unique_ref(value : T) -> Bool = "%unsafe_is_unique_ref"
+    #|fn fresh() -> Bool {
+    #|  let mut buf : FixedArray[Int] = FixedArray::make(2, 7)
+    #|  unsafe_is_unique_ref(buf)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call i32 @moonbit_is_unique_ptr(ptr")
+  assert_has(ir, "call void @moonbit_decref(ptr")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "inline primitive %unsafe_is_unique_ref rejects scalars" {
+  expect_failure(
+    (
+      #|fn[T] unsafe_is_unique_ref(value : T) -> Bool = "%unsafe_is_unique_ref"
+      #|fn bad(x : Int) -> Bool { unsafe_is_unique_ref(x) }
+    ),
+    "inline primitive '%unsafe_is_unique_ref' expects a counted heap-object type, found Int",
+  )
+}
+
+///|
+test "inline primitive %error.to_string returns a placeholder String" {
+  // Core `Error::to_string(self : Error) -> String =
+  // "%error.to_string"`: `Error` is an opaque placeholder with no
+  // readable payload, so the primitive returns a fixed `"Error"`
+  // string. The signature, dot and qualified dispatch are the
+  // acceptance target.
+  let source =
+    #|pub fn Error::to_string(self : Error) -> String = "%error.to_string"
+    #|fn via_dot(e : Error) -> String { e.to_string() }
+    #|fn via_qualified(e : Error) -> String { Error::to_string(e) }
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @Error__to_string(ptr %self)")
+  assert_has(ir, "call ptr @Error__to_string(ptr %e)")
+  assert_has(ir, "call ptr @moonbit_make_string_raw(i32 5)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "inline primitive %error.to_string rejects a non-Error argument" {
+  expect_failure(
+    (
+      #|pub fn Error::to_string(self : Error) -> String = "%error.to_string"
+      #|fn bad(s : String) -> String { Error::to_string(s) }
+    ),
+    "argument 1 of call to 'Error::to_string': expected Error, found String",
+  )
+}
+
+///|
+test "inline primitive %loc_to_string is still rejected (no SourceLoc Ty)" {
+  // `SourceLoc` has no `Ty` representation, so the declaration is
+  // rejected at the receiver layer before the primitive table is
+  // consulted; `%loc_to_string` stays out of `inline_prim_known`.
+  expect_failure(
+    (
+      #|pub fn SourceLoc::repr(self : Self) -> String = "%loc_to_string"
+    ),
+    "methods/impl blocks are not supported in the subset (receiver 'SourceLoc' is not a supported builtin type)",
+  )
+}

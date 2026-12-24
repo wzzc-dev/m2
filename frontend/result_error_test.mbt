@@ -3,7 +3,8 @@
 /// in core's declaration order) monomorphized like `Option[T]`,
 /// and `Error` is an opaque placeholder type. `Result::method`
 /// declarations on the built-in receiver and `Error`-typed
-/// signatures are accepted; `%error.to_string` is out of scope.
+/// signatures are accepted; `%error.to_string` is covered in
+/// inline_primitives_test.mbt.
 test "Result[Int, String] construction and match" {
   let source =
     #|fn unwrap_or_default(x : Result[Int, String], fallback : Int) -> Int {

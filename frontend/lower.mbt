@@ -7779,6 +7779,8 @@ fn lower_program(
     ("moonbit_deferred_free", (void_ty : &@IR.Type), [ptr_as_type]),
     ("mb_regular_make_raw", ptr_as_type, [i32_as_type, i32_as_type]),
     ("mb_abort", (void_ty : &@IR.Type), []),
+    ("moonbit_panic", (void_ty : &@IR.Type), []),
+    ("moonbit_is_unique_ptr", i32_as_type, [ptr_as_type]),
     ("moonbit_incref", (void_ty : &@IR.Type), [ptr_as_type]),
     ("moonbit_decref", (void_ty : &@IR.Type), [ptr_as_type]),
     ("mb_init_layouts", (void_ty : &@IR.Type), [ptr_as_type]),
@@ -14684,6 +14686,88 @@ fn Lowerer::lower_prim(
       drop_arg(args[0], target)
       Some(str_ptr)
     }
+    "%panic" => {
+      // Never-returning: `moonbit_panic` prints `PanicError` and
+      // aborts; the following zero-value `ret` is unreachable but
+      // terminates the block for the builder. `lower_function` skips
+      // its implicit return once the block is terminated.
+      let _ = self.builder.createCall(self.runtime_func("moonbit_panic"), [])
+      self.trap_ret_zero()
+      None
+    }
+    "%abort" => {
+      // Never-returning: print the message to stderr, then trap.
+      // `mb_eprintln_string` decrefs the owned message itself and
+      // returns, so `trap_ret` still emits the `mb_abort` call.
+      let msg = lower_arg(args[0], "message")
+      if !self.block_terminated() {
+        let _ = self.call_runtime("mb_eprintln_string", [msg])
+        self.trap_ret()
+      }
+      None
+    }
+    "%unsafe_is_unique_ref" => {
+      // Borrows the reference without retaining it (core doc):
+      // `TEVar` reads incref, which would make every query false,
+      // so a bare variable is read straight from its binding (alloca
+      // load / global load / env slot) with no incref and no drop;
+      // any other expression lowers to a fresh owned value, is
+      // queried, then dropped.
+      let borrowed = match args[0].kind {
+        TEVar(name) =>
+          match mut_env.get(name) {
+            Some(slot) =>
+              Some(self.builder.createLoad(self.alloca_type(args[0].ty), slot))
+            None =>
+              match self.top_let_globals.get(name) {
+                Some(global) =>
+                  Some(
+                    self.builder.createLoad(
+                      self.value_type(args[0].ty),
+                      (global : &@IR.Value),
+                    ),
+                  )
+                None => env.get(name)
+              }
+          }
+        _ => None
+      }
+      let (ptr, owned) = match borrowed {
+        Some(ptr) => (ptr, false)
+        None => (lower_arg(args[0], "argument"), true)
+      }
+      let unique = self.call_runtime("moonbit_is_unique_ptr", [ptr])
+      if owned {
+        drop_arg(args[0], ptr)
+      }
+      Some(
+        self.builder.createICmpNE(
+          unique,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        ),
+      )
+    }
+    "%error.to_string" => {
+      // `Error` is an opaque placeholder with no readable payload:
+      // return a fixed `"Error"` string (fresh owned reference,
+      // transferred into the result). `ResError` is not counted, so
+      // the argument's drop is a no-op.
+      drop_arg(args[0], lower_arg(args[0], "argument"))
+      let ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
+        (self.ctx.getConstInt32(5) : &@IR.Value),
+      ])
+      for i, unit in [69, 114, 114, 111, 114] {
+        let _ = self.builder.createStore(
+          (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+          self.element_ptr(
+            ptr,
+            (self.i16_ty : &@IR.Type),
+            (self.ctx.getConstInt32(i) : &@IR.Value),
+          ),
+        )
+      }
+      Some(ptr)
+    }
     _ =>
       raise FrontendError(
         "internal lowering error: unsupported inline primitive '\{name}'",
@@ -16991,6 +17075,15 @@ fn Lowerer::lower_uninit_make_with_init_blit(
 /// the builder requires a terminator of the right type.
 fn Lowerer::trap_ret(self : Lowerer) -> Unit raise {
   let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
+  self.trap_ret_zero()
+}
+
+///|
+/// Emit only the unreachable zero-value `ret` terminator of
+/// `trap_ret`, for trap paths that already emitted their own
+/// never-returning call (`moonbit_panic` for `%panic`,
+/// `mb_eprintln_string` + fall-through for `%abort`).
+fn Lowerer::trap_ret_zero(self : Lowerer) -> Unit raise {
   match self.builder.getInsertFunction().getReturnType().asTypeEnum() {
     VoidType(_) => {
       let _ = self.builder.createRetVoid()
