@@ -811,6 +811,69 @@ uint16_t *mb_double_to_string(double value) {
   return mb_string_from_ascii(buf, n);
 }
 
+/* Integer `to_string(radix~)` helpers: decimal/hex fast paths share
+ * the digit loop with the generic radix conversion. `radix` is an
+ * `Int32`; out-of-range radices abort, matching core's
+ * `Int::to_string` / `UInt::to_string` validation. Signed values
+ * render a leading '-' for negatives (the magnitude is computed in
+ * the unsigned domain so the minimum value formats correctly). */
+static uint16_t *mb_int_radix_to_string(uint64_t mag, int negative, int32_t radix) {
+  char buf[66];
+  int n = 0;
+  if (mag == 0) {
+    buf[n++] = '0';
+  } else {
+    char rev[66];
+    int m = 0;
+    while (mag > 0) {
+      int d = (int)(mag % (uint64_t)radix);
+      mag /= (uint64_t)radix;
+      rev[m++] = (char)(d < 10 ? '0' + d : 'a' + (d - 10));
+    }
+    while (m > 0) {
+      buf[n++] = rev[--m];
+    }
+  }
+  if (negative) {
+    memmove(buf + 1, buf, (size_t)n);
+    buf[0] = '-';
+    n++;
+  }
+  return mb_string_from_ascii(buf, n);
+}
+
+static void mb_check_radix(int32_t radix) {
+  if (radix < 2 || radix > 36) {
+    abort();
+  }
+}
+
+uint16_t *mb_int_to_string_radix(int32_t value, int32_t radix) {
+  mb_check_radix(radix);
+  if (value < 0) {
+    return mb_int_radix_to_string((uint64_t)(uint32_t)(-(value + 1)) + 1, 1, radix);
+  }
+  return mb_int_radix_to_string((uint64_t)(uint32_t)value, 0, radix);
+}
+
+uint16_t *mb_int64_to_string_radix(int64_t value, int32_t radix) {
+  mb_check_radix(radix);
+  if (value < 0) {
+    return mb_int_radix_to_string((uint64_t)(-(value + 1)) + 1, 1, radix);
+  }
+  return mb_int_radix_to_string((uint64_t)value, 0, radix);
+}
+
+uint16_t *mb_uint_to_string_radix(int32_t value, int32_t radix) {
+  mb_check_radix(radix);
+  return mb_int_radix_to_string((uint64_t)(uint32_t)value, 0, radix);
+}
+
+uint16_t *mb_uint64_to_string_radix(int64_t value, int32_t radix) {
+  mb_check_radix(radix);
+  return mb_int_radix_to_string((uint64_t)value, 0, radix);
+}
+
 /* Shared radix-0 integer parsing, mirroring core `internal/strconv`
  * `parse_int` / `parse_int64` / `parse_uint` / `parse_uint64` with
  * the default `radix~ = 0`: an optional leading '+'/'-' for the

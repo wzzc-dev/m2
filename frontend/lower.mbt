@@ -5917,6 +5917,47 @@ fn Lowerer::lower_expr(
       )
       Some(self.show_value(target.ty, value))
     }
+    TETostringRadix(target, radix) => {
+      // `x.to_string(radix~)` for integer receivers: static
+      // dispatch on the receiver's concrete type to one of the
+      // `mb_*_to_string_radix` helpers (signed 32/64-bit, unsigned
+      // 32/64-bit). The helpers validate `2..=36` and abort
+      // otherwise, matching core's `Int::to_string(radix~)`.
+      let value = self.lower_as_value(
+        target, env, mut_env, loops, "'.to_string(radix~)' target",
+      )
+      let radix_value = self.lower_as_value(
+        radix, env, mut_env, loops, "'.to_string(radix~)' radix",
+      )
+      match target.ty {
+        ResInt | ResInt16 =>
+          Some(
+            self.call_runtime_ptr("mb_int_to_string_radix", [value, radix_value]),
+          )
+        ResInt64 =>
+          Some(
+            self.call_runtime_ptr("mb_int64_to_string_radix", [
+              value, radix_value,
+            ]),
+          )
+        ResUInt | ResUInt16 | ResByte =>
+          Some(
+            self.call_runtime_ptr("mb_uint_to_string_radix", [
+              value, radix_value,
+            ]),
+          )
+        ResUInt64 =>
+          Some(
+            self.call_runtime_ptr("mb_uint64_to_string_radix", [
+              value, radix_value,
+            ]),
+          )
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.to_string(radix~)' on non-integer type \{res_name(target.ty)}",
+          )
+      }
+    }
     TEPrint(target, newline) => {
       // `println` / `print` are core's `println[T : Show]` (no
       // `print` in core; the frontend keeps the no-newline alias)
@@ -7684,6 +7725,10 @@ fn lower_program(
     ("mb_int64_to_string", ptr_as_type, [i64_as_type]),
     ("mb_uint_to_string", ptr_as_type, [i32_as_type]),
     ("mb_uint64_to_string", ptr_as_type, [i64_as_type]),
+    ("mb_int_to_string_radix", ptr_as_type, [i32_as_type, i32_as_type]),
+    ("mb_int64_to_string_radix", ptr_as_type, [i64_as_type, i32_as_type]),
+    ("mb_uint_to_string_radix", ptr_as_type, [i32_as_type, i32_as_type]),
+    ("mb_uint64_to_string_radix", ptr_as_type, [i64_as_type, i32_as_type]),
     ("mb_bool_to_string", ptr_as_type, [i32_as_type]),
     ("mb_parse_int", i32_as_type, [ptr_as_type]),
     ("mb_parse_int64", i64_as_type, [ptr_as_type]),

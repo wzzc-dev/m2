@@ -96,8 +96,11 @@ test "errors: unsupported array and string constructs" {
   expect_failure(
     multiline_source, "multiline string literals are not supported in the subset",
   )
+  // Interpolated strings desugar to `SToString` + concatenation
+  // (see small_classes_test.mbt); a non-`Show` interpolation is
+  // still rejected by the `SToString` check.
   expect_failure(
-    "fn f() -> String { \"a\\{1}\" }", "interpolated strings are not supported in the subset",
+    "fn f() -> String { \"a\\{(1, 2)}\" }", "'.to_string()' is only supported on integer, Float, Double, Bool, String, Bytes, Array and FixedArray",
   )
   expect_failure(
     "fn f() -> Int { match [1] { [a, b] => 0 } }", "match on an Array must end with a wildcard '_' or binding catch-all pattern",

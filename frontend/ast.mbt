@@ -343,7 +343,10 @@ priv enum SubExpr {
   SLabelledCall(String, Array[SubExpr], Array[(String, SubExpr, Bool)])
   SBin(String, SubExpr, SubExpr)
   SUn(String, SubExpr)
-  SLet(String, SubExpr, SubExpr)
+  /// `let name [: ann] = rhs; body` — the annotation (when present)
+  /// is an `expected` hint for the RHS (anonymous record literals
+  /// resolve through it) and a strict check on the RHS type.
+  SLet(String, Ty?, SubExpr, SubExpr)
   SLetDiscard(SubExpr, SubExpr)
   SIf(SubExpr, SubExpr, SubExpr?)
   SMatch(SubExpr, Array[SubMatchCase])
@@ -659,6 +662,11 @@ priv enum SubExpr {
   SV128(String, Array[SubExpr])
   /// `x.to_string()` for `Int`/`Bool`/`String` (core `Show::to_string`)
   SToString(SubExpr)
+  /// `x.to_string(radix~)` for integer receivers (core
+  /// `Int::to_string` / `UInt::to_string` / `Int64::to_string` /
+  /// `UInt64::to_string`): the radix expression is an `Int32`
+  /// value, validated to `2..=36` at runtime by the helper.
+  SToStringRadix(SubExpr, SubExpr)
   /// `println(x)` / `print(x)` for `Int`/`Bool`/`String` (core
   /// `println`/`print` via `println_mono`/`print_mono`)
   SPrint(SubExpr, Bool)
@@ -745,6 +753,13 @@ priv enum SubExpr {
   /// `T::{ field: expr, ... }` struct literal. `fields` keep the
   /// source order; typecheck requires exactly the declared fields.
   SStructLit(String, Array[(String, SubExpr)])
+  /// Anonymous record literal `{ field: expr, ... }` (no type name).
+  /// Typecheck resolves it through the enclosing `expected` type
+  /// (function return type, `let` annotation, match result type, or
+  /// argument type) to a named struct and re-checks as an
+  /// `SStructLit`; without a resolvable struct expectation it is
+  /// rejected. `loc` is kept for that diagnostic.
+  SAnonRecordLit(Array[(String, SubExpr)], @basic.Location)
   /// `x.field` (struct field read; also used for enum payload access
   /// only via `match` patterns, never directly).
   SField(SubExpr, String)
@@ -3337,11 +3352,14 @@ fn subst_ty(ty : Ty, names : Array[String], values : Array[Ty]) -> Ty {
 
 ///|
 /// Collect the names and trait constraints declared by a
-/// `fn [T, ...]` / `fn [T : Trait, ...]` quantifier list. A constraint
-/// must name a single unqualified trait (`T : A + B` and qualified
-/// `T : pkg::Trait` are rejected); whether the trait is declared and
-/// whether a concrete instantiation satisfies it is checked at
-/// typecheck time (generic call sites and impl bodies).
+/// `fn [T, ...]` / `fn [T : Trait, ...]` quantifier list. Each
+/// constraint must name an unqualified trait; `T : A + B` pushes one
+/// `(T, trait)` pair per constraint (in source order), and
+/// typecheck's `check_constraints` validates them independently.
+/// Qualified `T : pkg::Trait` spellings are rejected; whether the
+/// trait is declared and whether a concrete instantiation satisfies
+/// each constraint is checked at typecheck time (generic call sites
+/// and impl bodies).
 fn extract_quantifiers(
   quantifiers : @list.List[@syntax.TypeVarBinder],
   loc : @basic.Location,
@@ -3356,26 +3374,16 @@ fn extract_quantifiers(
         "duplicate type parameter '\{binder.name}'",
       )
     }
-    if binder.constraints.length() > 1 {
-      raise error_at(
-        binder.name_loc,
-        "type parameter '\{binder.name}' has more than one trait constraint in the subset",
-      )
-    }
-    match binder.constraints.to_array() {
-      [] => ()
-      [constraint] => {
-        let trait_name = match constraint.trait_ {
-          @syntax.Ident(name~) => name
-          @syntax.Dot(pkg~, id~) =>
-            raise error_at(
-              constraint.loc,
-              "qualified trait constraint '\{pkg}::\{id}' is not supported in the subset",
-            )
-        }
-        constraints.push((binder.name, trait_name))
+    for constraint in binder.constraints.to_array() {
+      let trait_name = match constraint.trait_ {
+        @syntax.Ident(name~) => name
+        @syntax.Dot(pkg~, id~) =>
+          raise error_at(
+            constraint.loc,
+            "qualified trait constraint '\{pkg}::\{id}' is not supported in the subset",
+          )
       }
-      _ => ()
+      constraints.push((binder.name, trait_name))
     }
     names.push(binder.name)
   }
@@ -3808,8 +3816,14 @@ fn extract_pattern(
       SPRanged(lo_pat, hi_pat, inclusive_hi)
     }
     With(loc~, ..) =>
+      // `with` bindings are only handled by the `extract_case`
+      // `Or`-branch split (see `extract_with_branch_case`), which
+      // extracts the inner pattern directly. Any other position
+      // (nested in a tuple/constructor/array pattern, or a bare
+      // `with` case) has no sibling branch to supply the name, so
+      // it is rejected rather than silently dropping the binding.
       raise error_at(
-        loc, "pattern-with clauses are not supported in the subset",
+        loc, "pattern-with clauses are only supported as or-pattern branches in the subset",
       )
     SpecialConstr(loc~, ..) =>
       raise error_at(
@@ -3915,6 +3929,119 @@ fn pattern_bound_names(pattern : @syntax.Pattern) -> Array[String] {
 }
 
 ///|
+/// Desugar an interpolated string `"\{expr}..."` into left-nested
+/// `SBin("+", ...)` concatenation: literal elements become
+/// `SStringLit` (decoded with the same `decode_string_literal`
+/// escape handling as plain string literals) and expression
+/// elements become `SToString(extract_expr(...))`, so the result
+/// uses exactly the existing `Show` approximation and `+`
+/// concatenation. A lone literal (or empty) interpolation stays a
+/// plain `SStringLit`. `Source` elements (source-position
+/// markers) are not string content and are rejected, as are
+/// empty interpolations with no elements.
+
+///|
+/// Extract the expression text of one `\{...}` interpolation hole.
+/// The lexer leaves holes as `InterpElem::Source` (raw source text)
+/// — the handrolled parser never turns them into `Expr` — so the
+/// hole is parsed on its own, wrapped in a probe function body,
+/// and extracted through the ordinary `extract_expr` path. That
+/// keeps interpolation holes at full expression power (calls,
+/// operators, nested interpolations) with no special-casing.
+fn extract_interp_source(
+  source : String,
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubExpr raise FrontendError {
+  let probe = "fn __interp_probe() -> Unit { " + source + " }"
+  let impls = parse_impls(probe) catch {
+    FrontendError(message) =>
+      raise error_at(
+        loc,
+        "interpolated string expression '\{source}' is not valid in the subset: \{message}",
+      )
+  }
+  for impl_ in impls {
+    match impl_ {
+      @syntax.TopFuncDef(decl_body~, ..) =>
+        match decl_body {
+          @syntax.DeclBody(expr~) => return extract_expr(expr, ctx)
+          _ => ()
+        }
+      _ => ()
+    }
+  }
+  raise error_at(
+    loc,
+    "interpolated string expression '\{source}' is not valid in the subset",
+  )
+}
+
+///|
+fn extract_interp(
+  elems : @list.List[@syntax.InterpElem],
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubExpr raise FrontendError {
+  let mut result : SubExpr? = None
+  for elem in elems.to_array() {
+    let part = match elem {
+      @syntax.Literal(repr~, loc~) =>
+        SStringLit(decode_string_literal(repr, loc))
+      @syntax.Expr(expr~, ..) => SToString(extract_expr(expr, ctx))
+      // `Source` carries the raw text of one `\{...}` hole; parse
+      // and extract it (see `extract_interp_source`).
+      @syntax.Source({ source, loc: hole_loc, }) =>
+        SToString(extract_interp_source(source, hole_loc, ctx))
+    }
+    result = match result {
+      Some(acc) => Some(SBin("+", acc, part))
+      None => Some(part)
+    }
+  }
+  match result {
+    Some(expr) => expr
+    None => raise error_at(loc, "empty interpolated string in the subset")
+  }
+}
+
+///|
+/// Extract the `radix~` argument of a `.to_string(...)` call:
+/// `None` for a no-argument call, `Some(radix)` for exactly one
+/// labelled `radix~` argument. Positional, optional and
+/// differently-labelled arguments are rejected (core's
+/// `Int::to_string(radix~ : Int32 = 10)` takes only the labelled
+/// form; an omitted argument means the decimal default).
+fn extract_to_string_radix(
+  args : @list.List[@syntax.Argument],
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubExpr? raise FrontendError {
+  if args.length() == 0 {
+    None
+  } else if args.length() != 1 {
+    raise error_at(
+      loc, "'.to_string()' takes at most one labelled 'radix~' argument in the subset",
+    )
+  } else {
+    match args.to_array()[0].kind {
+      Labelled(label) | LabelledPun(label) =>
+        if label.name != "radix" {
+          raise error_at(
+            loc, "'.to_string()' argument must be labelled 'radix~' in the subset",
+          )
+        } else {
+          Some(extract_expr(args.to_array()[0].value, ctx))
+        }
+      _ =>
+        raise error_at(
+          loc, "'.to_string()' argument must be labelled 'radix~' in the subset",
+        )
+    }
+  }
+}
+
+///|
 /// Desugar `lhs |> rhs` by synthesizing the equivalent parser AST
 /// and running it through the ordinary `extract_expr` paths, so a
 /// piped call inherits every `Apply`/`DotApply` special case
@@ -3984,7 +4111,118 @@ fn extract_pipe(
 }
 
 ///|
+
+///|
+/// Extract one match case, expanding a top-level `Or` whose
+/// branches carry `with` clauses into one case per branch. A
+/// `with` binding becomes an `SLet` around the case body, so the
+/// name is bound to the `with` expression exactly when that
+/// branch matches (the other branches bind it from their own
+/// pattern). A `With` without an enclosing `Or` (or an `Or`
+/// branch that is not a `With`) is rejected: the `with` default
+/// would have no sibling branch to supply the name.
 fn extract_case(
+  case_ : @syntax.Case,
+  ctx : ExtractCtx,
+) -> Array[SubMatchCase] raise FrontendError {
+  match case_.pattern {
+    @syntax.Or(pat1~, pat2~, loc~) => {
+      let branches : Array[@syntax.Pattern] = [pat1]
+      collect_or_patterns(pat2, branches)
+      let mut has_with = false
+      for branch in branches {
+        match branch {
+          @syntax.With(..) => has_with = true
+          _ => ()
+        }
+      }
+      if !has_with {
+        [extract_single_case(case_, ctx)]
+      } else {
+        let cases : Array[SubMatchCase] = []
+        for branch in branches {
+          cases.push(extract_with_branch_case(case_, branch, loc, ctx))
+        }
+        cases
+      }
+    }
+    @syntax.With(loc~, ..) =>
+      raise error_at(
+        loc, "pattern-with clauses are only supported inside an or-pattern in the subset",
+      )
+    _ => [extract_single_case(case_, ctx)]
+  }
+}
+
+///|
+/// Flatten a right-associative parser `Or` chain into `branches`,
+/// in source order.
+fn collect_or_patterns(
+  pattern : @syntax.Pattern,
+  branches : Array[@syntax.Pattern],
+) -> Unit {
+  match pattern {
+    @syntax.Or(pat1~, pat2~, ..) => {
+      branches.push(pat1)
+      collect_or_patterns(pat2, branches)
+    }
+    _ => branches.push(pattern)
+  }
+}
+
+///|
+/// Extract one `Or` branch of a `with`-carrying case. A plain
+/// branch keeps its own bindings; a `With` branch extracts its
+/// inner pattern and wraps the case body in `SLet` bindings for
+/// each `with` entry (in source order), so the bound name is
+/// visible to the body and the guard exactly when this branch
+/// matches.
+fn extract_with_branch_case(
+  case_ : @syntax.Case,
+  branch : @syntax.Pattern,
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubMatchCase raise FrontendError {
+  let (pattern, with_bindings) = match branch {
+    @syntax.With(pat~, bindings~, ..) => {
+      let extracted : Array[(String, SubExpr)] = []
+      for (binder, expr) in bindings.to_array() {
+        extracted.push((binder.name, extract_expr(expr, ctx)))
+      }
+      (extract_pattern(pat, ctx), extracted)
+    }
+    _ => (extract_pattern(branch, ctx), [])
+  }
+  let bound = pattern_bound_names(branch)
+  for name in bound {
+    ctx.bound_names.push(name)
+  }
+  let guard_ = match case_.guard_ {
+    Some(guard_expr) => Some(extract_expr(guard_expr, ctx))
+    None => None
+  }
+  let mut body = extract_expr(case_.body, ctx)
+  // Wrap innermost-first so the first `with` entry is the outermost
+  // binding, matching source order.
+  let mut i = with_bindings.length()
+  while i > 0 {
+    i = i - 1
+    let (name, value) = with_bindings[i]
+    body = SLet(name, None, value, body)
+  }
+  let mut j = 0
+  while j < bound.length() {
+    let _ = ctx.bound_names.pop()
+    j = j + 1
+  }
+  { pattern, guard_, body, }
+}
+
+///|
+/// Extract a case whose pattern is not an `Or` with `with`
+/// clauses: extract the pattern, bind its names while extracting
+/// the guard and body, then restore the bound-name stack.
+fn extract_single_case(
   case_ : @syntax.Case,
   ctx : ExtractCtx,
 ) -> SubMatchCase raise FrontendError {
@@ -4803,7 +5041,9 @@ fn extract_expr(
       let _ = loc
       let extracted : Array[SubMatchCase] = []
       for case_ in cases.to_array() {
-        extracted.push(extract_case(case_, ctx))
+        for expanded in extract_case(case_, ctx) {
+          extracted.push(expanded)
+        }
       }
       SMatch(extract_expr(expr, ctx), extracted)
     }
@@ -4910,13 +5150,13 @@ fn extract_expr(
       }
     Let(pattern~, expr~, body~, loc~) => {
       // A type annotation on the binding (`let x : T = e`) parses
-      // as `Constraint(Var(binder), ty)`: the annotation is only
-      // documentation for the subset's inference (constructors
-      // such as `FixedArray::from_array` infer from their
-      // argument), so unwrap it and bind the bare name.
-      let unwrapped = match pattern {
-        Constraint(pat~, ..) => pat
-        _ => pattern
+      // as `Constraint(Var(binder), ty)`: unwrap it and record the
+      // annotation so typecheck can use it as an `expected` hint
+      // (anonymous record literals resolve through it) and check
+      // the RHS strictly against it.
+      let (unwrapped, ann) = match pattern {
+        Constraint(pat~, ty~) => (pat, Some(extract_type(ty, [], ctx)))
+        _ => (pattern, None)
       }
       match unwrapped {
         Var(binder) => {
@@ -4924,7 +5164,7 @@ fn extract_expr(
           ctx.bound_names.push(binder.name)
           let body_expr = extract_expr(body, ctx)
           let _ = ctx.bound_names.pop()
-          SLet(binder.name, rhs, body_expr)
+          SLet(binder.name, ann, rhs, body_expr)
         }
         Any(..) => SLetDiscard(extract_expr(expr, ctx), extract_expr(body, ctx))
         _ => {
@@ -6397,12 +6637,10 @@ fn extract_expr(
             }
             SStringCase(extract_expr(self, ctx), method_name.name == "to_lower")
           } else if method_name.name == "to_string" {
-            if args.length() != 0 {
-              raise error_at(
-                loc, "'.to_string()' takes no arguments in the subset",
-              )
+            match extract_to_string_radix(args, loc, ctx) {
+              None => SToString(extract_expr(self, ctx))
+              Some(radix) => SToStringRadix(extract_expr(self, ctx), radix)
             }
-            SToString(extract_expr(self, ctx))
           } else if method_name.name == "to_bytes" {
             if args.length() != 0 {
               raise error_at(
@@ -7139,10 +7377,7 @@ fn extract_expr(
       raise error_at(
         loc, "multiline string literals are not supported in the subset",
       )
-    Interp(loc~, ..) =>
-      raise error_at(
-        loc, "interpolated strings are not supported in the subset",
-      )
+    Interp(elems~, loc~) => extract_interp(elems, loc, ctx)
     BytesInterp(loc~, ..) =>
       raise error_at(loc, "interpolated bytes are not supported in the subset")
     Constraint(loc~, ..) =>
@@ -7230,31 +7465,27 @@ fn extract_expr(
       )
     }
     Record(type_name~, fields~, loc~, ..) => {
-      let type_name = match type_name {
-        // A bare `T::{ ... }` literal inside an imported package is
-        // a reference to this package's own struct: prefix it like
-        // every other named-type reference (see `prefix_named_type`),
-        // while `resolve_type_name` keeps handling `@alias.T` and
-        // `using`-bound spellings (already mangled, skipped by the
-        // `__` guard in `prefix_named_type`).
-        Some(tn) =>
-          prefix_named_type(resolve_type_name(tn.name, ctx, tn.loc), ctx)
-        None =>
-          raise error_at(
-            loc, "anonymous record literals are not supported in the subset; use 'Type::{ ... }'",
-          )
-      }
       let extracted : Array[(String, SubExpr)] = []
       for field in fields.to_array() {
-        if field.is_pun {
-          raise error_at(
-            loc,
-            "pun field '\{field.label.name}' in struct literal is not supported in the subset",
-          )
-        }
+        // A pun field (`{ x }`) carries the label as its own
+        // expression (the parser fills `field.expr` with an `Ident`
+        // of the label), so it extracts through the ordinary path.
         extracted.push((field.label.name, extract_expr(field.expr, ctx)))
       }
-      SStructLit(type_name, extracted)
+      match type_name {
+        Some(tn) =>
+          // A bare `T::{ ... }` literal inside an imported package is
+          // a reference to this package's own struct: prefix it like
+          // every other named-type reference (see `prefix_named_type`),
+          // while `resolve_type_name` keeps handling `@alias.T` and
+          // `using`-bound spellings (already mangled, skipped by the
+          // `__` guard in `prefix_named_type`).
+          SStructLit(
+            prefix_named_type(resolve_type_name(tn.name, ctx, tn.loc), ctx),
+            extracted,
+          )
+        None => SAnonRecordLit(extracted, loc)
+      }
     }
     Field(record~, accessor~, loc~) =>
       match accessor {
@@ -7315,7 +7546,9 @@ fn extract_expr(
       }
       let cases : Array[SubMatchCase] = []
       for case_ in catch_.to_array() {
-        cases.push(extract_case(case_, ctx))
+        for expanded in extract_case(case_, ctx) {
+          cases.push(expanded)
+        }
       }
       if cases.length() == 0 {
         raise error_at(loc, "'try ... catch' needs at least one catch case")
@@ -9285,7 +9518,12 @@ fn has_attr_named(
 /// Full (possibly qualified) name of an attribute: `coverage.skip`
 /// for `#coverage.skip`, `valtype` for `#builtin.valtype` (whose
 /// last segment is `valtype`). `attr.name()` drops the qualifier,
-/// which would conflate `#coverage.skip` with a bare `#skip`.
+/// which would conflate `#coverage.skip` with a bare `#skip`. When
+/// the parser cannot build a `parsed` form (e.g. `#label_migration`
+/// with a bare-identifier `alias=size_hint` payload, which the
+/// attribute grammar lexes as an operator), fall back to the first
+/// dotted segment of `attr.raw` so the name still resolves against
+/// the accepted set instead of hitting the generic rejection.
 fn attr_full_name(attr : @attribute.Attribute) -> String? {
   match attr.parsed {
     Some(@attribute.Ident(id)) | Some(@attribute.Apply(id, _)) =>
@@ -9293,7 +9531,27 @@ fn attr_full_name(attr : @attribute.Attribute) -> String? {
         Some(qual) => Some(qual + "." + id.name)
         None => Some(id.name)
       }
-    _ => None
+    _ => attr_name_from_raw(attr.raw)
+  }
+}
+
+///|
+/// The attribute name from its raw spelling (`#label_migration(...)`
+/// -> `label_migration`, `#coverage.skip` -> `coverage.skip`), used
+/// when the parser left `parsed` unset. `None` for an empty or
+/// malformed raw string.
+fn attr_name_from_raw(raw : String) -> String? {
+  let mut end = 1
+  while end < raw.length() {
+    match raw.get(end) {
+      Some(40) | Some(10) | Some(32) | Some(9) => break
+      _ => end = end + 1
+    }
+  }
+  if end <= 1 {
+    None
+  } else {
+    Some(raw.substring(start=1, end~))
   }
 }
 

@@ -180,6 +180,9 @@ priv enum TeKind {
   TEFilter(TypedExpr, TypedExpr)
   /// `x.to_string()` — Int/Bool/String -> String.
   TETostring(TypedExpr)
+  /// `x.to_string(radix~)` — integer receiver and `Int32` radix
+  /// -> String (radix validated to `2..=36` at runtime).
+  TETostringRadix(TypedExpr, TypedExpr)
   /// `println(x)` / `print(x)` — Int/Bool/String -> Unit.
   TEPrint(TypedExpr, Bool)
   /// `assert_eq(a, b)` in a `test` block — Unit; traps when the
@@ -4084,6 +4087,10 @@ fn collect_break_types(
       sub(fun)
     }
     TETostring(target_expr) => sub(target_expr)
+    TETostringRadix(target_expr, radix_expr) => {
+      sub(target_expr)
+      sub(radix_expr)
+    }
     TEPrint(target_expr, _) => sub(target_expr)
     TEAssertEq(lhs, rhs) => {
       sub(lhs)
@@ -4775,7 +4782,7 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SBin(_, lhs, rhs) =>
       expr_contains_break_to(lhs, target) || expr_contains_break_to(rhs, target)
     SUn(_, operand) => expr_contains_break_to(operand, target)
-    SLet(_, rhs, body) =>
+    SLet(_, _, rhs, body) =>
       expr_contains_break_to(rhs, target) ||
       expr_contains_break_to(body, target)
     SLetMut(_, _, rhs, body) =>
@@ -4849,6 +4856,14 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     }
     STupleLit(elements) => subexprs_contain_break_to(elements, target)
     SStructLit(_, fields) => {
+      for (_, field_expr) in fields {
+        if expr_contains_break_to(field_expr, target) {
+          return true
+        }
+      }
+      false
+    }
+    SAnonRecordLit(fields, _) => {
       for (_, field_expr) in fields {
         if expr_contains_break_to(field_expr, target) {
           return true
@@ -4944,6 +4959,9 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(fun, target)
     SToString(target_expr) => expr_contains_break_to(target_expr, target)
+    SToStringRadix(target_expr, radix_expr) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(radix_expr, target)
     SByteConv(target_expr) => expr_contains_break_to(target_expr, target)
     SLNot(target_expr) => expr_contains_break_to(target_expr, target)
     SCharFromInt(target_expr) => expr_contains_break_to(target_expr, target)
@@ -11172,6 +11190,42 @@ fn check_expr_mut_try(
           }
       }
     }
+    SToStringRadix(target, radix) => {
+      let typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let radix_typed = check_expr_mut_try(
+        radix,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(ResInt),
+        in_try,
+      )
+      expect_strict(radix_typed.ty, TyInt, "'.to_string(radix~)' radix")
+      match typed.ty {
+        ResInt
+        | ResInt64
+        | ResUInt
+        | ResUInt64
+        | ResInt16
+        | ResUInt16
+        | ResByte => mk(TETostringRadix(typed, radix_typed), ResString)
+        other =>
+          raise FrontendError(
+            "'.to_string(radix~)' is only supported on Int, Int64, UInt, UInt64, Int16, UInt16 and Byte in the subset, found \{res_name(other)}",
+          )
+      }
+    }
     SPrint(target, newline) => {
       let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -13303,11 +13357,45 @@ fn check_expr_mut_try(
       }
       mk(TEStringCodeUnits(target_typed), ResArrayView(ResUInt16))
     }
-    SLet(name, rhs, body) => {
-      let rhs_typed = check_expr_mut_try(
-        rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+    SLet(name, ann_opt, rhs, body) => {
+      // A `let x : T = rhs` annotation drives the RHS `expected`
+      // hint (anonymous record literals resolve through it) and
+      // the RHS must match it strictly, mirroring `SLetMut`. An
+      // unannotated `let` falls back to the enclosing `expected`
+      // hint (e.g. the function return type for a body-position
+      // binding), which keeps `UninitializedArray::make` and
+      // anonymous record literals resolving as before.
+      let ann_res : ResTy? = match ann_opt {
+        Some(ann) => Some(ty_to_res(resolve_decl_ty(ann, ctx)))
+        None => None
+      }
+      let rhs_typed = check_expr_mut_with_expected(
+        rhs,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        match ann_res {
+          Some(_) => ann_res
+          None => expected
+        },
       )
+      match ann_res {
+        Some(expected_ann) =>
+          if !res_eq(rhs_typed.ty, expected_ann) {
+            raise FrontendError(
+              "annotation of 'let \{name}': expected \{res_name(expected_ann)}, found \{res_name(rhs_typed.ty)}",
+            )
+          }
+        None => ()
+      }
       // A bound `Iter` is allowed: the binding owns a persistent
       // cursor over the source (lowering builds it once in
       // `TELet` and cleans it up with the binding's scope), so
@@ -15096,6 +15184,39 @@ fn check_expr_mut_try(
           }
       }
     }
+    SAnonRecordLit(fields, loc) => {
+      // Anonymous `{ field: expr, ... }` literals carry no type
+      // name: resolve through the enclosing `expected` type. Only
+      // a named struct expectation (`ResStruct`) can name the
+      // target — generic instantiations are not expected-typed in
+      // the subset, so those stay rejected. The resolved literal
+      // is re-checked as an `SStructLit`, reusing the field-count,
+      // duplicate and missing-field validation exactly.
+      let type_name = match expected {
+        Some(ResStruct(name)) => name
+        _ =>
+          raise FrontendError(
+            "anonymous record literal has no expected struct type in the subset; use 'Type::{ ... }'",
+          )
+      }
+      let _ = loc
+      check_expr_mut_try(
+        SStructLit(type_name, fields),
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        expected,
+        in_try,
+      )
+    }
     SStructLit(type_name, fields) =>
       // A generic struct's instantiation is inferred from the field
       // values: check each field against the generic declaration's
@@ -16247,7 +16368,7 @@ fn collect_free_vars(
       collect_free_vars(rhs, bound, out)
     }
     SUn(_, operand) => collect_free_vars(operand, bound, out)
-    SLet(name, rhs, body) => {
+    SLet(name, _, rhs, body) => {
       collect_free_vars(rhs, bound, out)
       with_bound(name, body)
     }
@@ -16291,6 +16412,10 @@ fn collect_free_vars(
       }
     STupleField(receiver, _) => collect_free_vars(receiver, bound, out)
     SStructLit(_, fields) =>
+      for (_, field_expr) in fields {
+        collect_free_vars(field_expr, bound, out)
+      }
+    SAnonRecordLit(fields, _) =>
       for (_, field_expr) in fields {
         collect_free_vars(field_expr, bound, out)
       }
@@ -16565,6 +16690,10 @@ fn collect_free_vars(
       collect_free_vars(fun, bound, out)
     }
     SToString(target) => collect_free_vars(target, bound, out)
+    SToStringRadix(target, radix) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(radix, bound, out)
+    }
     SByteConv(target) => collect_free_vars(target, bound, out)
     SLNot(target) => collect_free_vars(target, bound, out)
     SCharFromInt(target) => collect_free_vars(target, bound, out)
@@ -18817,7 +18946,7 @@ fn collect_name_refs(
       collect_name_refs(rhs, bound, out)
     }
     SUn(_, operand) => collect_name_refs(operand, bound, out)
-    SLet(name, rhs, body) => {
+    SLet(name, _, rhs, body) => {
       collect_name_refs(rhs, bound, out)
       with_bound(name, body)
     }
@@ -18868,6 +18997,10 @@ fn collect_name_refs(
         collect_name_refs(field_expr, bound, out)
       }
     }
+    SAnonRecordLit(fields, _) =>
+      for (_, field_expr) in fields {
+        collect_name_refs(field_expr, bound, out)
+      }
     SField(receiver, _) => collect_name_refs(receiver, bound, out)
     SFieldSet(receiver, _, value, _) => {
       collect_name_refs(receiver, bound, out)
@@ -19137,6 +19270,10 @@ fn collect_name_refs(
       collect_name_refs(fun, bound, out)
     }
     SToString(target) => collect_name_refs(target, bound, out)
+    SToStringRadix(target, radix) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(radix, bound, out)
+    }
     SByteConv(target) => collect_name_refs(target, bound, out)
     SLNot(target) => collect_name_refs(target, bound, out)
     SCharFromInt(target) => collect_name_refs(target, bound, out)
@@ -20138,9 +20275,10 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(rhs, bound, table),
       )
     SUn(op, operand) => SUn(op, rewrite_reexport_refs(operand, bound, table))
-    SLet(name, rhs, body) =>
+    SLet(name, ann, rhs, body) =>
       SLet(
         name,
+        ann,
         rewrite_reexport_refs(rhs, bound, table),
         with_bound(name, body),
       )
@@ -20820,6 +20958,15 @@ fn rewrite_reexport_refs(
       }
       SStructLit(name, new_fields)
     }
+    SAnonRecordLit(fields, loc) => {
+      let new_fields : Array[(String, SubExpr)] = []
+      for (field_name, field_expr) in fields {
+        new_fields.push(
+          (field_name, rewrite_reexport_refs(field_expr, bound, table)),
+        )
+      }
+      SAnonRecordLit(new_fields, loc)
+    }
     SField(receiver, field) =>
       SField(rewrite_reexport_refs(receiver, bound, table), field)
     SFieldSet(receiver, field, value, aug) =>
@@ -20868,6 +21015,11 @@ fn rewrite_reexport_refs(
         },
       )
     SToString(target) => SToString(rewrite_reexport_refs(target, bound, table))
+    SToStringRadix(target, radix) =>
+      SToStringRadix(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(radix, bound, table),
+      )
     SPrint(target, is_println) =>
       SPrint(rewrite_reexport_refs(target, bound, table), is_println)
     SAssertEq(lhs, rhs) =>
@@ -21181,9 +21333,10 @@ fn rewrite_variant_refs(
           operand, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
-    SLet(name, rhs, body) =>
+    SLet(name, ann, rhs, body) =>
       SLet(
         name,
+        ann,
         rewrite_variant_refs(
           rhs, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
@@ -22347,6 +22500,15 @@ fn rewrite_variant_refs(
           target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
+    SToStringRadix(target, radix) =>
+      SToStringRadix(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          radix, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
     SPrint(target, is_println) =>
       SPrint(
         rewrite_variant_refs(
@@ -22481,6 +22643,20 @@ fn rewrite_variant_refs(
         )
       }
       SStructLit(name, new_fields)
+    }
+    SAnonRecordLit(fields, loc) => {
+      let new_fields : Array[(String, SubExpr)] = []
+      for (field_name, field_expr) in fields {
+        new_fields.push(
+          (
+            field_name,
+            rewrite_variant_refs(
+              field_expr, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+            ),
+          ),
+        )
+      }
+      SAnonRecordLit(new_fields, loc)
     }
     SField(receiver, field) =>
       SField(
@@ -23740,6 +23916,10 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(fun)
       }
       TETostring(target) => walk(target)
+      TETostringRadix(target, radix) => {
+        walk(target)
+        walk(radix)
+      }
       TEPrint(target, _) => walk(target)
       TEAssertEq(lhs, rhs) => {
         walk(lhs)
@@ -25440,6 +25620,10 @@ fn collect_container_types(
           walk(fun)
         }
         TETostring(target) => walk(target)
+        TETostringRadix(target, radix) => {
+          walk(target)
+          walk(radix)
+        }
         TEPrint(target, _) => walk(target)
         TEAssertEq(lhs, rhs) => {
           walk(lhs)
@@ -26336,6 +26520,10 @@ fn collect_tuple_types(
           walk(fun)
         }
         TETostring(target) => walk(target)
+        TETostringRadix(target, radix) => {
+          walk(target)
+          walk(radix)
+        }
         TEPrint(target, _) => walk(target)
         TEAssertEq(lhs, rhs) => {
           walk(lhs)

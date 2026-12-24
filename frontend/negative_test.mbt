@@ -72,12 +72,10 @@ test "errors: unsupported function declarations and modifiers" {
   )
   // Generic functions and trait constraints are supported (see
   // traits_test.mbt); a constraint naming an undeclared trait is
-  // rejected, as is a multi-trait constraint.
+  // rejected. Multiple `+`-separated constraints are accepted and
+  // checked independently (see small_classes_test.mbt).
   expect_failure(
     "fn [T : Show] show(x : T) -> T { x }\nfn f() -> Int { show(1) }", "has a constraint on type parameter 'T' requiring unknown trait 'Show'",
-  )
-  expect_failure(
-    "fn [T : A + B] f(x : T) -> T { x }", "has more than one trait constraint",
   )
   // Attributes are accepted and ignored (see attributes_test.mbt);
   // only unknown attribute names are rejected.
@@ -219,13 +217,16 @@ test "errors: unsupported expression constructs" {
   expect_failure(
     "fn f() -> Int { [1, 2] }", "body of function 'f': expected Int, found Array[Int]",
   )
+  // Anonymous record literals resolve through an expected struct
+  // type (see small_classes_test.mbt); without one they are
+  // rejected.
   let record_source =
     #|fn f() -> Int {
     #|  let r = { x: 1 }
     #|  0
     #|}
   expect_failure(
-    record_source, "anonymous record literals are not supported in the subset",
+    record_source, "anonymous record literal has no expected struct type",
   )
   // `raise Failure("x")` outside a `try` / `raise`-declared function
   // is rejected (see raise_try_test.mbt for the supported forms).
