@@ -163,6 +163,12 @@ pub enum Ty {
   /// Represented at runtime as a counted heap object whose payload
   /// is one slot per element, mirroring struct payloads.
   TyTuple(Array[Ty])
+  /// The opaque error type (core `Error`, `builtin_types.mbt`).
+  /// Placeholder representation in the subset: a heap-object `ptr`
+  /// with no payload layout (values are only threaded through
+  /// signatures, never constructed or inspected); `%error.to_string`
+  /// and `raise`/`catch` payload handling are out of scope.
+  TyError
 }
 
 ///|
@@ -2588,11 +2594,15 @@ fn prefix_named_type(name : String, ctx : ExtractCtx) -> String {
 ///|
 /// Whether `name` is one of the built-in enum variants that live in
 /// the global built-in table regardless of package: `Some`/`None`
-/// (`Option`) and `Failure`. User declarations of these names are
-/// rejected as duplicates at typecheck, so they are never renamed
-/// by any namespace mangling.
+/// (`Option`), `Ok`/`Err` (`Result`) and `Failure`. User
+/// declarations of these names are rejected as duplicates at
+/// typecheck, so they are never renamed by any namespace mangling.
 fn is_builtin_variant(name : String) -> Bool {
-  name == "Some" || name == "None" || name == "Failure"
+  name == "Some" ||
+  name == "None" ||
+  name == "Ok" ||
+  name == "Err" ||
+  name == "Failure"
 }
 
 ///|
@@ -2925,6 +2935,35 @@ fn extract_type(
             )
           }
           TyString
+        }
+        "Error" => {
+          // Core `Error` is a bare opaque type (see `TyError`); it
+          // takes no type arguments. It is not resolved through the
+          // named-type fallback, which would look for a declaration.
+          if tys.length() != 0 {
+            raise error_at(
+              loc, "Error does not take type arguments in the subset",
+            )
+          }
+          TyError
+        }
+        "Result" => {
+          // Core `Result[T, E]` is a built-in generic enum, like
+          // `Option[T]`: extract to the unresolved `TyNamedArgs`
+          // form and let typecheck's built-in declaration (see
+          // `builtin_result_decl`) monomorphize it.
+          let elems = tys.to_array()
+          if elems.length() != 2 {
+            raise error_at(
+              loc,
+              "Result requires exactly two type arguments in the subset, got \{elems.length()}",
+            )
+          }
+          let args : Array[Ty] = []
+          for arg in elems {
+            args.push(extract_type(arg, type_params, ctx))
+          }
+          TyNamedArgs("Result", args)
         }
         "Bytes" => {
           if tys.length() != 0 {
@@ -7356,9 +7395,12 @@ fn extract_fun(
 ///   `MutArrayView`, `ReadOnlyArray`, `UninitializedArray`
 ///   (the element type comes from the `self` parameter, e.g.
 ///   `self : Array[T]`, through the ordinary generic machinery)
+/// - `Result[T, E]` (the two type arguments come from the `self`
+///   parameter, e.g. `self : Result[T, E]`) and the opaque `Error`
+///   (a plain `TyError` self parameter)
 ///
 /// Builtin types without a `Ty` representation (`StringBuilder`,
-/// `Error`, `Hasher`, `SourceLoc`, ...) and any qualified or
+/// `Hasher`, `SourceLoc`, ...) and any qualified or
 /// user-defined receiver return `None` and keep the
 /// `methods/impl blocks are not supported` rejection.
 fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
@@ -7390,7 +7432,9 @@ fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
         | "UninitializedArray"
         // `Unit` impls (`impl Eq for Unit`, ...) need the same
         // head mapping as the other scalar builtins.
-        | "Unit" => Some(name)
+        | "Unit"
+        | "Result"
+        | "Error" => Some(name)
         _ => None
       }
     _ => None
@@ -7404,6 +7448,7 @@ fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
 /// unreachable for the scalar arms used by `extract_fun`.
 fn receiver_ty(receiver : String) -> Ty {
   match receiver {
+    "Error" => TyError
     "Bool" => TyBool
     "Byte" => TyByte
     "Char" => TyChar
@@ -7440,6 +7485,9 @@ fn receiver_ty_args(receiver : String, args : Array[Ty]) -> Ty {
     "MutArrayView" => TyMutArrayView(elem)
     "ReadOnlyArray" => TyReadOnlyArray(elem)
     "UninitializedArray" => TyUninitializedArray(elem)
+    // `Self[T, E]` on a `Result::method` declaration: keep both
+    // type arguments in order.
+    "Result" => TyNamedArgs("Result", args)
     _ => receiver_ty(receiver)
   }
 }
@@ -7565,6 +7613,17 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
     "UninitializedArray" =>
       match self_ty {
         TyUninitializedArray(_) => true
+        _ => false
+      }
+    "Result" =>
+      match self_ty {
+        TyNamedArgs(name, args) if name == "Result" && args.length() == 2 =>
+          true
+        _ => false
+      }
+    "Error" =>
+      match self_ty {
+        TyError => true
         _ => false
       }
     _ => false

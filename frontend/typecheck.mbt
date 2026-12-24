@@ -94,6 +94,10 @@ priv enum ResTy {
   /// `require_consumable_iter`), so every iterator is consumed
   /// exactly once by construction.
   ResIter(ResTy)
+  /// The opaque error type (core `Error`); a placeholder heap-object
+  /// `ptr` with no payload layout in the subset, never incref/decref'd
+  /// (see `TyError`).
+  ResError
 }
 
 ///|
@@ -1139,6 +1143,7 @@ fn ty_name(ty : Ty) -> String {
       "(\{names.join(", ")})"
     }
     TyIter(elem) => "Iter[\{ty_name(elem)}]"
+    TyError => "Error"
   }
 }
 
@@ -1188,6 +1193,7 @@ fn res_name(ty : ResTy) -> String {
       "(\{names.join(", ")})"
     }
     ResIter(elem) => "Iter[\{res_name(elem)}]"
+    ResError => "Error"
   }
 }
 
@@ -1345,6 +1351,7 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
       ResTuple(converted)
     }
     TyIter(elem) => ResIter(ty_to_res(elem))
+    TyError => ResError
   }
 }
 
@@ -1393,6 +1400,7 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
       TyTuple(converted)
     }
     ResIter(elem) => TyIter(res_to_ty(elem))
+    ResError => TyError
     ResNever =>
       raise FrontendError(
         "internal typecheck error: Never cannot be bound as a value",
@@ -1581,6 +1589,11 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
         ResIter(other) => res_eq(elem, other)
         _ => false
       }
+    ResError =>
+      match b {
+        ResError => true
+        _ => false
+      }
   }
 }
 
@@ -1706,6 +1719,11 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
     TyV128 =>
       match b {
         TyV128 => true
+        _ => false
+      }
+    TyError =>
+      match b {
+        TyError => true
         _ => false
       }
     TyReadOnlyArray(elem) =>
@@ -2525,6 +2543,7 @@ fn ty_contains_var(ty : Ty) -> Bool {
     TyV128 => false
     TyReadOnlyArray(elem) => ty_contains_var(elem)
     TyUninitializedArray(elem) => ty_contains_var(elem)
+    TyError => false
     TyMap(key, value) => ty_contains_var(key) || ty_contains_var(value)
     TySet(elem) => ty_contains_var(elem)
     TyNamedArgs(_, args) => {
@@ -2912,6 +2931,7 @@ fn check_heap_field_type(
       check_heap_field_type(
         elem, structs, enums, generic_structs, generic_enums, context,
       )
+    TyError => ()
     TyMap(key, value) => {
       check_heap_field_type(
         key, structs, enums, generic_structs, generic_enums, context,
@@ -5175,6 +5195,15 @@ fn builtin_receiver_of(ty : ResTy) -> String? {
     ResMutArrayView(_) => Some("MutArrayView")
     ResReadOnlyArray(_) => Some("ReadOnlyArray")
     ResUninitializedArray(_) => Some("UninitializedArray")
+    ResError => Some("Error")
+    ResEnum(instance_name) =>
+      // `Result[T, E]` instances dispatch to `Result::method`
+      // declarations; other enums use the impl path.
+      match decode_instance_key(instance_name) {
+        Some((base, values)) if base == "Result" && values.length() == 2 =>
+          Some("Result")
+        _ => None
+      }
     _ => None
   }
 }
@@ -16189,6 +16218,7 @@ fn encode_ty_key(ty : Ty) -> String {
     TyBytesView => "BytesView"
     TyStringView => "StringView"
     TyV128 => "V128"
+    TyError => "Error"
     TyReadOnlyArray(elem) => "ReadOnlyArray__" + encode_ty_key(elem)
     TyUninitializedArray(elem) => "UninitializedArray__" + encode_ty_key(elem)
     TyArray(elem) => "Array__" + encode_ty_key(elem)
@@ -16490,6 +16520,7 @@ fn parse_ty_key(s : String, pos : Int32) -> (Ty, Int32)? {
       "StringView" => Some((TyStringView, end))
       "V128" => Some((TyV128, end))
       "Unit" => Some((TyUnit, end))
+      "Error" => Some((TyError, end))
       _ => Some((TyNamed(word), end))
     }
   }
@@ -17067,6 +17098,28 @@ fn builtin_option_decl() -> SubEnum {
     variants: [
       { name: "Some", args: [TyVar("T")], },
       { name: "None", args: [], },
+    ],
+    is_pub: false,
+  }
+}
+
+///|
+/// Built-in generic enum `Result[T, E]`: `Err(E)` / `Ok(T)`, the same
+/// shape as a user-declared `enum`, in core's declaration order
+/// (`builtin_types.mbt`, so the variant tags are `Err` = 0, `Ok` = 1).
+/// It is registered in `generic_enums` by `check_program` alongside
+/// `Option`, so `Result[T, E]` spellings flow through the ordinary
+/// `TyNamedArgs` / monomorphization path (`Result__Int_String`, ...)
+/// and the `Ok`/`Err` constructors and patterns reuse the generic
+/// enum inference. User declarations named `Result`, or variants
+/// named `Ok`/`Err`, are rejected as duplicates against this builtin.
+fn builtin_result_decl() -> SubEnum {
+  {
+    name: "Result",
+    type_params: ["T", "E"],
+    variants: [
+      { name: "Err", args: [TyVar("E")], },
+      { name: "Ok", args: [TyVar("T")], },
     ],
     is_pub: false,
   }
@@ -23349,6 +23402,10 @@ fn check_program(
   // before user declarations so a user `Option` / `Some` / `None`
   // collides with it in the duplicate checks below.
   generic_enums.set("Option", builtin_option_decl())
+  // Built-in `Result[T, E]` (see `builtin_result_decl`): registered
+  // before user declarations so a user `Result` / `Ok` / `Err`
+  // collides with it in the duplicate checks below.
+  generic_enums.set("Result", builtin_result_decl())
   // Built-in `Failure` exception (see `builtin_failure_decl`):
   // a concrete enum so `raise Failure` / `raise Failure("...")`
   // and `raise Failure` signatures resolve; user `Failure` /
@@ -23357,6 +23414,8 @@ fn check_program(
   let variant_owners : Map[String, String] = Map([])
   variant_owners.set("Some", "Option")
   variant_owners.set("None", "Option")
+  variant_owners.set("Err", "Result")
+  variant_owners.set("Ok", "Result")
   variant_owners.set("Failure", "Failure")
   for decl in program.enums {
     if enums.contains(decl.name) ||

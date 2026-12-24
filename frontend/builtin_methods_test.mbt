@@ -126,14 +126,18 @@ test "method on a receiver without a Ty representation is rejected" {
     ),
     "methods/impl blocks are not supported in the subset",
   )
-  expect_failure(
+  // `Error` gained a `Ty` representation (`TyError`) in the
+  // Result/Error round, so an `Error::method` declaration with a
+  // body is now accepted; `%error.to_string` remains out of scope.
+  let ir = ir_of(
     (
       #|pub fn Error::to_string(self : Error) -> String {
       #|  ""
       #|}
+      #|fn describe(e : Error) -> String { e.to_string() }
     ),
-    "methods/impl blocks are not supported in the subset",
   )
+  assert_has(ir, "define ptr @describe(ptr %e)")
 }
 
 ///|
