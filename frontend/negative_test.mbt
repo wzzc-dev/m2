@@ -175,15 +175,18 @@ test "errors: unsupported expression constructs" {
   expect_failure(
     for_wrong_step_source, "for step 'j' does not match any init binding",
   )
-  // Function literals are now supported (see closures_test.mbt); a
-  // parameter without an annotation is still rejected.
+  // Function literals are now supported (see closures_test.mbt);
+  // an unannotated closure parameter is filled from the expected
+  // function type when one is known, and rejected as an
+  // unresolved type parameter when none is (see
+  // remaining_classes_test.mbt).
   let closure_source =
     #|fn f() -> Int {
     #|  let g = fn(x) { x }
     #|  g(1)
     #|}
   expect_failure(
-    closure_source, "parameter 'x' needs an explicit type annotation in the subset",
+    closure_source, "unresolved type parameter '$unannotated_param'",
   )
   let assign_source =
     #|fn f(x : Int) -> Int {

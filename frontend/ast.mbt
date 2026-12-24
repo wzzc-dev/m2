@@ -1206,6 +1206,13 @@ priv struct SubImpl {
   /// Name the body binds the receiver under: the first parameter's
   /// binder, or `self` for a zero-parameter impl method (`Default`).
   self_binder_name : String
+  /// Whether the impl method declares a receiver parameter. A
+  /// zero-parameter inline-primitive impl (`impl Default for Bool
+  /// with fn default() = "%bool_default"`) has no receiver
+  /// parameter at all, so typecheck must not synthesize a `self`
+  /// parameter for it; a zero-parameter body impl (`Default`)
+  /// still binds the synthetic `self` the body may refer to.
+  has_self_param : Bool
 }
 
 ///|
@@ -1378,6 +1385,15 @@ priv struct ExtractCtx {
   /// Filled by `extract_program_with_prefix` before any function
   /// is extracted.
   builtin_methods : Map[String, String]
+  /// Positional parameter count of every `Type::method`
+  /// declaration indexed in `builtin_methods`, keyed by the same
+  /// `Type::method` spelling. A bare `Type::method` reference
+  /// (a function value, not a call) desugars to a closure over
+  /// that many synthetic parameters; the arity is the only
+  /// declaration fact the desugar needs, since the parameter
+  /// types come from the use site's expected function type.
+  /// Filled alongside `builtin_methods`.
+  builtin_method_arities : Map[String, Int32]
   /// Bare source names of every top-level function declared by this
   /// package (`TopFuncDef` binders, `pub` and non-`pub` alike).
   /// `resolve_using_name` consults it when extracting an imported
@@ -3500,12 +3516,12 @@ fn extract_fun_params(
 /// labelled or optional, and must not repeat a name. An
 /// unannotated parameter is kept with the `UNANNOTATED_PARAM`
 /// placeholder type: impl methods resolve it against the trait
-/// declaration in typecheck (`check_impl_with_name`), and any
-/// other use of the placeholder is rejected there as an unresolved
+/// declaration in typecheck (`check_impl_with_name`), and
+/// function literals resolve it against the expected function
+/// type at the use site (`SClosure` in typecheck). Any
+/// placeholder that survives is rejected there as an unresolved
 /// type parameter. `what` distinguishes the two call sites in
-/// diagnostics: only impl methods may carry unannotated
-/// parameters; function literals keep the explicit-annotation
-/// requirement.
+/// diagnostics.
 fn extract_params(
   parameters : @list.List[@syntax.Parameter],
   type_params : Array[String],
@@ -3513,13 +3529,15 @@ fn extract_params(
   ctx : ExtractCtx,
 ) -> Array[(String, Ty)] raise FrontendError {
   let params : Array[(String, Ty)] = []
+  let mut discard_count = 0
   for param in parameters.to_array() {
     match param {
       @syntax.Positional(binder~, ty~) => {
         let param_ty = match ty {
           Some(ty) => extract_type(ty, type_params, ctx)
           None =>
-            if what.starts_with("impl method") {
+            if what.starts_with("function literal") ||
+              what.starts_with("impl method") {
               TyVar(UNANNOTATED_PARAM)
             } else {
               raise error_at(
@@ -3528,24 +3546,51 @@ fn extract_params(
               )
             }
         }
-        if binder.name == "_" {
+        // A discarded `_` parameter of an impl method is accepted
+        // and bound under a synthetic name: core spells impl
+        // methods over ignored operands as `fn equal(_ : Unit,
+        // _ : Unit)` / `fn compare(_, _)`. The body never refers
+        // to it, so any fresh name works; the type still flows
+        // through the ordinary annotation / trait-fill path.
+        // Function literals keep the rejection.
+        let binder_name = if binder.name == "_" &&
+          what.starts_with("impl method") {
+          discard_count = discard_count + 1
+          "__discard_" + discard_count.to_string()
+        } else if binder.name == "_" {
           raise error_at(
             binder.loc,
             "discarded parameter '_' is not supported in the subset",
           )
+        } else {
+          binder.name
         }
         for pair in params {
           let (existing, _) = pair
-          if existing == binder.name {
-            raise error_at(binder.loc, "duplicate parameter '\{binder.name}'")
+          if existing == binder_name {
+            raise error_at(binder.loc, "duplicate parameter '\{binder_name}'")
           }
         }
-        params.push((binder.name, param_ty))
+        params.push((binder_name, param_ty))
       }
-      @syntax.DiscardPositional(loc~, ..) =>
-        raise error_at(
-          loc, "discarded parameters are not supported in the subset",
-        )
+      // A discarded `_` parameter (the parser's `DiscardPositional`
+      // form, e.g. `fn equal(_ : Unit, _ : Unit)`): accepted for
+      // impl methods only, bound under a synthetic name; its type
+      // comes from the annotation or the `UNANNOTATED_PARAM`
+      // placeholder, exactly like a named parameter.
+      @syntax.DiscardPositional(loc~, ty~) =>
+        if what.starts_with("impl method") {
+          discard_count = discard_count + 1
+          let param_ty = match ty {
+            Some(ty) => extract_type(ty, type_params, ctx)
+            None => TyVar(UNANNOTATED_PARAM)
+          }
+          params.push(("__discard_" + discard_count.to_string(), param_ty))
+        } else {
+          raise error_at(
+            loc, "discarded parameters are not supported in the subset",
+          )
+        }
       @syntax.Labelled(binder~, ..) =>
         raise error_at(
           binder.loc,
@@ -7455,14 +7500,46 @@ fn extract_expr(
         }
       }
     Method(type_name~, method_name~, loc~) => {
-      // A bare `TypeName::method` reference (no call): the
-      // `Bytes::make` / `Bytes::from_array` constructors are only
-      // handled in call position, by the `Method` arm of `Apply`
-      // above. Reject here.
-      let _ = (type_name, method_name)
-      raise error_at(
-        loc, "bare 'TypeName::method' reference is not supported in the subset",
-      )
+      // A bare `TypeName::method` reference (a function value, not
+      // a call) of a `Type::method` declaration of this package
+      // desugars to a closure that forwards its arguments to the
+      // qualified call, e.g. `FixedArray::join` becomes
+      // `fn(__arg0, __arg1) { FixedArray::join(__arg0, __arg1) }`.
+      // The synthetic parameters are unannotated, so their types
+      // come from the use site's expected function type (see
+      // `SClosure` in typecheck). A method of this package that is
+      // not a declared `Type::method` (the `Bytes::make` /
+      // `Bytes::from_array` constructors, trait associated
+      // functions, undeclared spellings) keeps the rejection.
+      let type_name_str = extract_long_ident(type_name.name) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      let key = type_name_str + "::" + method_name.name
+      match ctx.builtin_method_arities.get(key) {
+        Some(arity) =>
+          match ctx.builtin_methods.get(key) {
+            Some(internal) => {
+              let params : Array[(String, Ty)] = []
+              let args : Array[SubExpr] = []
+              let mut i = 0
+              while i < arity {
+                let param_name = "__arg" + i.to_string()
+                params.push((param_name, TyVar(UNANNOTATED_PARAM)))
+                args.push(SVar(param_name))
+                i = i + 1
+              }
+              SClosure(params, None, SCall(internal, args))
+            }
+            None =>
+              raise error_at(
+                loc, "bare 'TypeName::method' reference is not supported in the subset",
+              )
+          }
+        None =>
+          raise error_at(
+            loc, "bare 'TypeName::method' reference is not supported in the subset",
+          )
+      }
     }
     Record(type_name~, fields~, loc~, ..) => {
       let extracted : Array[(String, SubExpr)] = []
@@ -8364,7 +8441,14 @@ fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
         // concrete `ResStruct("StringBuilder")` receiver (see
         // `builtin_receiver_of`). The struct declaration itself is
         // ordinary, so no `Ty` variant is needed.
-        | "StringBuilder" => Some(name)
+        | "StringBuilder"
+        // `Hasher` is likewise a plain struct declared in the
+        // package itself (`struct Hasher { mut acc : UInt32 }`);
+        // its `Type::method` declarations (including the
+        // associated `Hasher::Hasher(seed~)` constructor) extract
+        // through the same path and dispatch on
+        // `ResStruct("Hasher")`.
+        | "Hasher" => Some(name)
         _ => None
       }
     _ => None
@@ -8383,6 +8467,7 @@ fn receiver_ty(receiver : String) -> Ty {
     // A plain struct declared in the package: the receiver's own
     // `TyStruct` spelling (the struct declaration is ordinary).
     "StringBuilder" => TyStruct("StringBuilder")
+    "Hasher" => TyStruct("Hasher")
     "Bool" => TyBool
     "Byte" => TyByte
     "Char" => TyChar
@@ -8572,6 +8657,13 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
         // it to `TyStruct("StringBuilder")` before dispatch.
         TyStruct(name) if name == "StringBuilder" => true
         TyNamed(name) if name == "StringBuilder" => true
+        _ => false
+      }
+    "Hasher" =>
+      match self_ty {
+        // Same `TyNamed` / `TyStruct` spellings as `StringBuilder`.
+        TyStruct(name) if name == "Hasher" => true
+        TyNamed(name) if name == "Hasher" => true
         _ => false
       }
     _ => false
@@ -9119,11 +9211,16 @@ fn extract_impl(
   } else {
     match param_list[0] {
       @syntax.Positional(binder~, ty~) => {
-        if binder.name == "_" {
-          raise error_at(
-            binder.loc,
-            "impl method '\{method_name.name}' must name its 'self' parameter",
-          )
+        // A discarded `_` receiver (`fn equal(_ : Unit, _ : Unit)`,
+        // `fn compare(_, _)`): the receiver is still the first
+        // parameter and is bound under the synthetic `self` name;
+        // its annotation (if any) is validated as usual, and an
+        // unannotated `_` receiver fills from the trait's first
+        // parameter like the other unannotated rest parameters.
+        let self_binder_name = if binder.name == "_" {
+          "__discard_self"
+        } else {
+          binder.name
         }
         match ty {
           None => ()
@@ -9195,7 +9292,29 @@ fn extract_impl(
               }
             }
         }
-        binder.name
+        self_binder_name
+      }
+      // A discarded `_` receiver arrives as `DiscardPositional`
+      // (the parser's discard form, as in trait declarations):
+      // the receiver is the first parameter, bound under the
+      // synthetic `__discard_self` name, and its annotation (if
+      // any) is validated against the impl type like a named
+      // receiver's.
+      @syntax.DiscardPositional(loc~, ty~) => {
+        let _ = loc
+        match ty {
+          None => ()
+          Some(ty) => {
+            let expected = extract_type(ty, impl_type_params, ctx)
+            if !ty_eq(self_ty, expected) {
+              raise error_at(
+                loc,
+                "impl method '\{method_name.name}' self annotation must name the impl type, got '\{ty_name(expected)}'",
+              )
+            }
+          }
+        }
+        "__discard_self"
       }
       _ =>
         raise error_at(
@@ -9271,6 +9390,11 @@ fn extract_impl(
     is_prim: false,
     is_builtin,
     self_binder_name,
+    // A body impl always binds the receiver: a zero-parameter
+    // `Default` body impl binds the synthetic `self` the body
+    // may refer to. Only the inline-primitive path marks a
+    // zero-parameter impl as receiver-less.
+    has_self_param: true,
   }
 }
 
@@ -10097,6 +10221,7 @@ fn extract_program_with_prefix(
   // fallback. Declarations whose receiver is not a supported
   // builtin are skipped here; `extract_fun` still rejects them.
   let builtin_methods : Map[String, String] = Map([])
+  let builtin_method_arities : Map[String, Int32] = Map([])
   for impl_ in impls {
     match impl_ {
       TopFuncDef(fun_decl~, ..) =>
@@ -10107,7 +10232,7 @@ fn extract_program_with_prefix(
               match fun_decl.type_name {
                 Some(type_name) =>
                   match builtin_receiver_name(type_name) {
-                    Some(recv) =>
+                    Some(recv) => {
                       builtin_methods.set(
                         recv + "::" + fun_decl.name.name,
                         match prefix {
@@ -10119,6 +10244,14 @@ fn extract_program_with_prefix(
                           None => recv + "::" + fun_decl.name.name
                         },
                       )
+                      builtin_method_arities.set(
+                        recv + "::" + fun_decl.name.name,
+                        match fun_decl.decl_params {
+                          Some(parameter_list) => parameter_list.length()
+                          None => 0
+                        },
+                      )
+                    }
                     None => ()
                   }
                 None => ()
@@ -10139,6 +10272,7 @@ fn extract_program_with_prefix(
     local_funcs,
     intrinsic_methods,
     builtin_methods,
+    builtin_method_arities,
     type_aliases: Map([]),
     target,
   }
@@ -11470,6 +11604,7 @@ fn collect_import_ctx(
     local_funcs: [],
     intrinsic_methods: Map([]),
     builtin_methods: Map([]),
+    builtin_method_arities: Map([]),
     type_aliases: Map([]),
     target: "native",
   }
@@ -12717,23 +12852,27 @@ fn extract_inline_prim_impl(
       )
   }
   let param_list = params.to_array()
-  if param_list.length() == 0 {
-    raise error_at(
-      loc,
-      "impl method '\{method_name.name}' must take 'self' as its first parameter",
-    )
-  }
+  // A zero-parameter inline-primitive impl method is the
+  // zero-argument trait shape (`impl Default for Bool with fn
+  // default() = "%bool_default"`): the primitive is nullary and
+  // there is no `self` parameter at all. `prim_impl_sig` returns
+  // no rest types for `default` (and likewise for the other
+  // zero-rest entries), so the arity check below still guards
+  // every non-nullary op.
+  let has_self_param = param_list.length() != 0
   // `prim_impl_sig` validates (trait, method) against the
   // primitive self type and returns the rest parameter types; the
   // declared names come from the source (unannotated).
   let rest_types = prim_impl_sig(trait_name, method_name.name, self_ty, loc)
   let rest : Array[(String, Ty)] = []
-  let mut i = 1
+  let mut i = if has_self_param { 1 } else { 0 }
   while i < param_list.length() {
     match param_list[i] {
       @syntax.Positional(binder~, ty~) => {
         let _ = ty
-        rest.push((binder.name, rest_types[i - 1]))
+        rest.push(
+          (binder.name, rest_types[i - (if has_self_param { 1 } else { 0 })]),
+        )
       }
       _ =>
         raise error_at(
@@ -12749,7 +12888,7 @@ fn extract_inline_prim_impl(
       "impl method '\{method_name.name}' has \{rest.length()} parameter(s) after 'self', expected \{rest_types.length()}",
     )
   }
-  let args : Array[SubExpr] = [SVar("self")]
+  let args : Array[SubExpr] = if has_self_param { [SVar("self")] } else { [] }
   for pair in rest {
     let (param_name, _) = pair
     args.push(SVar(param_name))
@@ -12775,6 +12914,7 @@ fn extract_inline_prim_impl(
     is_prim: true,
     is_builtin: false,
     self_binder_name: "self",
+    has_self_param,
   }
 }
 

@@ -149,14 +149,28 @@ test "anno: ordinary function parameter still requires an annotation" {
 }
 
 ///|
-test "anno: function literal parameter still requires an annotation" {
+test "anno: function literal parameter filled from the expected type, rejected without one" {
+  // A closure passed where a function type is expected fills its
+  // unannotated parameters from that type (see
+  // remaining_classes_test.mbt for the generic-call form).
+  let ir = ir_of(
+    (
+      #|fn apply(f : (Int) -> Int, x : Int) -> Int {
+      #|  f(x)
+      #|}
+      #|fn main() -> Int {
+      #|  apply(n => n * 2, 21)
+      #|  }
+    ),
+  )
+  assert_has(ir, "define i32 @main()")
   let source =
     #|fn make() -> Int {
     #|  let g = fn(x) { x }
     #|  g(1)
     #|}
   expect_failure(
-    source, "parameter 'x' needs an explicit type annotation in the subset",
+    source, "unresolved type parameter '$unannotated_param': generic function was not instantiated",
   )
 }
 

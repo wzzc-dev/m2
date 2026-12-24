@@ -2849,6 +2849,25 @@ fn require_all_bound(
 }
 
 ///|
+/// The values bound so far for `names`, in parallel order; an unbound
+/// parameter keeps its own `TyVar` as a placeholder value, so the
+/// substitution is parallel with `names` and `subst_ty` leaves the
+/// unbound variable's occurrences untouched.
+fn partial_bindings_values(
+  names : Array[String],
+  bindings : Map[String, Ty],
+) -> Array[Ty] {
+  let values : Array[Ty] = []
+  for name in names {
+    match bindings.get(name) {
+      Some(value) => values.push(value)
+      None => values.push(TyVar(name))
+    }
+  }
+  values
+}
+
+///|
 fn instantiate(
   sig : FuncSig,
   bindings : Map[String, Ty],
@@ -5412,11 +5431,12 @@ fn builtin_receiver_of(ty : ResTy) -> String? {
     ResError => Some("Error")
     ResSourceLoc => Some("SourceLoc")
     ResStruct(name) =>
-      // `StringBuilder` is a plain struct whose `Type::method`
-      // declarations dispatch through `builtin_methods` like the
-      // scalar builtins; every other struct uses the impl path.
-      if name == "StringBuilder" {
-        Some("StringBuilder")
+      // `StringBuilder` and `Hasher` are plain structs whose
+      // `Type::method` declarations dispatch through
+      // `builtin_methods` like the scalar builtins; every other
+      // struct uses the impl path.
+      if name == "StringBuilder" || name == "Hasher" {
+        Some(name)
       } else {
         None
       }
@@ -7920,13 +7940,75 @@ fn check_expr_mut_try(
         } else {
           // Generic call: typecheck arguments, unify their concrete
           // types against the parameter patterns, then instantiate.
+          // Arguments are checked left to right, so an argument
+          // checked after a binding argument (e.g. a closure
+          // callback whose parameter type is the callee's `T`) sees
+          // the bindings made so far: substitute them into the
+          // declared parameter type and pass it as the `expected`
+          // hint, letting `SClosure` fill unannotated parameters
+          // from it. A parameter still mentioning an unbound
+          // variable cannot be converted to a `ResTy`; fall back
+          // to the enclosing hint.
           let bindings : Map[String, Ty] = Map([])
           let typed_args : Array[TypedExpr] = []
           let mut index = 0
           for arg in arguments {
+            // Substitute the bindings made so far, then convert
+            // the parameter type to a `ResTy` hint for the
+            // argument. A still-unbound type variable in a
+            // function-type parameter (`(T) -> K` with `T` bound
+            // and `K` not) is left as `UNANNOTATED_PARAM` so the
+            // closure's parameter can still fill from the bound
+            // part; `unify_ty` against the checked argument then
+            // binds the rest. A non-function parameter with an
+            // unbound variable cannot hint at all.
+            let substituted = subst_ty(
+              raw_sig.params[index],
+              raw_sig.type_params,
+              partial_bindings_values(raw_sig.type_params, bindings),
+            )
+            let param_hint : ResTy? = match substituted {
+              TyFn(param_tys, ret) => {
+                let hint_params : Array[ResTy] = []
+                let mut hint_ok = true
+                for param_ty in param_tys {
+                  let converted : ResTy? = Some(ty_to_res(param_ty)) catch {
+                    _ => None
+                  }
+                  match converted {
+                    Some(res) => hint_params.push(res)
+                    None => hint_ok = false
+                  }
+                }
+                // The return type may still mention an unbound
+                // variable (`K` in `(T) -> K`); the closure
+                // infers its return from the body, so a `Unit`
+                // placeholder hint is harmless there.
+                match hint_ok {
+                  true => {
+                    let ret_res : ResTy = ty_to_res(ret) catch { _ => ResUnit }
+                    Some(ResFn(hint_params, ret_res))
+                  }
+                  false => expected
+                }
+              }
+              _ =>
+                match ty_contains_var(substituted) {
+                  true => expected
+                  false => {
+                    let converted : ResTy? = Some(ty_to_res(substituted)) catch {
+                      _ => None
+                    }
+                    match converted {
+                      Some(res) => Some(res)
+                      None => expected
+                    }
+                  }
+                }
+            }
             let typed = check_expr_mut_try(
               arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-              resume_ty, ctx, expected, in_try,
+              resume_ty, ctx, param_hint, in_try,
             )
             let context = "argument \{index + 1} of call to '\{name}'"
             match typed.ty {
@@ -8049,11 +8131,36 @@ fn check_expr_mut_try(
       // Resolve declaration-level type annotations (generic named
       // types such as `Option[Int]` become materialized `TyEnum`
       // instances) before the body is checked; `ty_to_res` alone
-      // rejects `TyNamedArgs`.
+      // rejects `TyNamedArgs`. An unannotated parameter carries
+      // the `UNANNOTATED_PARAM` placeholder (see `extract_params`):
+      // when the use site demands a concrete function type, the
+      // corresponding parameter of that type fills the placeholder
+      // (e.g. the `(T, T) -> Int32` callback of a generic sort
+      // helper, once `T` is bound by an earlier argument). A
+      // placeholder the expected type cannot fill stays as-is and
+      // is rejected by `ty_to_res` below as an unresolved type
+      // parameter.
+      let expected_param_tys : Array[Ty]? = match expected {
+        Some(ResFn(param_res, _)) => {
+          let filled : Array[Ty] = []
+          for param in param_res {
+            filled.push(res_to_ty(param))
+          }
+          Some(filled)
+        }
+        _ => None
+      }
       let resolved_params : Array[(String, Ty)] = []
+      let mut param_index = 0
       for pair in params {
         let (param_name, param_ty) = pair
-        resolved_params.push((param_name, resolve_decl_ty(param_ty, ctx)))
+        let filled_ty = match (param_ty, expected_param_tys) {
+          (TyVar(var_name), Some(filled)) if var_name == UNANNOTATED_PARAM &&
+            param_index < filled.length() => filled[param_index]
+          _ => param_ty
+        }
+        resolved_params.push((param_name, resolve_decl_ty(filled_ty, ctx)))
+        param_index = param_index + 1
       }
       let body_env = env.copy()
       for pair in resolved_params {
@@ -17871,6 +17978,7 @@ fn instantiate_impl(decl : SubImpl, values : Array[Ty]) -> SubImpl {
     is_prim: decl.is_prim,
     is_builtin: decl.is_builtin,
     self_binder_name: decl.self_binder_name,
+    has_self_param: decl.has_self_param,
   }
 }
 
@@ -18015,7 +18123,12 @@ fn check_impl_with_name(
   // `impl_type_params` of the (possibly generic) declaration.
   let filled_params = fill_unannotated_impl_params(impl_decl, ctx, self_ty)
   let params : Array[(String, Ty)] = []
-  params.push((impl_decl.self_binder_name, self_ty))
+  // A zero-parameter inline-primitive impl has no receiver
+  // parameter at all; every other impl method binds the receiver
+  // first, under the declared binder (or the synthetic `self`).
+  if impl_decl.has_self_param {
+    params.push((impl_decl.self_binder_name, self_ty))
+  }
   for pair in filled_params {
     params.push(pair)
   }
@@ -23378,6 +23491,7 @@ fn check_program_with_imports(
       is_prim: decl.is_prim,
       is_builtin: decl.is_builtin,
       self_binder_name: decl.self_binder_name,
+      has_self_param: decl.has_self_param,
     })
   }
   let rewritten_consts : Array[SubConstDecl] = []

@@ -1,0 +1,272 @@
+///|
+/// First-round-27 remaining extract classes, as measured by the
+/// per-file census against pinned core `c08494f3` on HEAD
+/// `51bb82d`:
+///
+/// - `impl-self`: a zero-parameter inline-primitive impl
+///   (`impl Default for Bool with fn default() = "%bool_default"`)
+///   and discarded `_` receivers (`fn equal(_ : Unit, _ : Unit)`).
+/// - `bare-method-ref`: a bare `Type::method` function value
+///   desugars to a forwarding closure over synthetic parameters.
+/// - `methods-block`: `Hasher` (a plain struct declared in the
+///   package) joins `StringBuilder` as a `Type::method` receiver.
+/// - `impl-no-for` and `error-type`: kept rejected (blanket impl
+///   dispatch and cross-function `raise?` propagation are second
+///   round); the negative tests pin the current diagnostics.
+/// - `anno`: an unannotated closure parameter fills from the
+///   expected function type at the use site.
+test "impl-self: zero-parameter inline-primitive default impl" {
+  let source =
+    #|pub impl Default for Bool with fn default() = "%bool_default"
+    #|pub impl Default for Int64 with fn default() = "%i64_default"
+    #|pub impl Default for Int with fn default() = "%i32_default"
+  let ir = ir_of(source)
+  assert_has(ir, "define i1 @impl_Default_Bool_default()")
+  assert_has(ir, "define i64 @impl_Default_Int64_default()")
+  assert_has(ir, "define i32 @impl_Default_Int32_default()")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "impl-self: non-nullary inline-primitive impl still takes self" {
+  let source =
+    #|pub impl Eq for Int with fn equal(self, other) = "%i32_eq"
+    #|pub impl Neg for Double with fn neg(self) = "%f64_neg"
+  let ir = ir_of(source)
+  assert_has(ir, "define i1 @impl_Eq_Int32_equal(i32 %self, i32 %other)")
+  assert_has(ir, "define double @impl_Neg_Double_neg(double %self)")
+}
+
+///|
+test "impl-self: discarded _ receiver and _ operands in a body impl" {
+  let source =
+    #|trait Eq {
+    #|  fn equal(Self, Self) -> Bool
+    #|  fn compare(Self, Self) -> Int
+    #|}
+    #|pub impl Eq for Unit with fn equal(_ : Unit, _ : Unit) -> Bool {
+    #|  true
+    #|}
+    #|pub impl Eq for Unit with fn compare(_, _) {
+    #|  0
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define i1 @impl_Eq_Unit_equal(ptr %__discard_self, ptr %__discard_1)",
+  )
+  assert_has(
+    ir, "define i32 @impl_Eq_Unit_compare(ptr %__discard_self, ptr %__discard_1)",
+  )
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "impl-self: discarded receiver annotation must name the impl type" {
+  expect_failure(
+    (
+      #|trait Eq {
+      #|  fn equal(Self, Self) -> Bool
+      #|}
+      #|pub impl Eq for Unit with fn equal(_ : Int, _ : Unit) -> Bool {
+      #|  true
+      #|}
+    ),
+    "self annotation must name the impl type",
+  )
+}
+
+///|
+test "bare-method-ref: bare Type::method value desugars to a closure" {
+  let source =
+    #|pub fn FixedArray::join(self : FixedArray[String], separator : String) -> String {
+    #|  separator
+    #|}
+    #|fn use_join() -> String {
+    #|  let join : (FixedArray[String], String) -> String = FixedArray::join
+    #|  join(["a", "b"], ",")
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @FixedArray__join(")
+  assert_has(ir, "define ptr @use_join()")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "bare-method-ref: bare reference returned as a function value" {
+  let source =
+    #|pub fn FixedArray::join(self : FixedArray[String], separator : String) -> String {
+    #|  separator
+    #|}
+    #|fn get_join() -> (FixedArray[String], String) -> String {
+    #|  FixedArray::join
+    #|}
+    #|fn use_it() -> String {
+    #|  let j = get_join()
+    #|  j(["a", "b"], ",")
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @get_join()")
+  assert_has(ir, "define ptr @use_it()")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "bare-method-ref: bare reference to a non-declared method stays rejected" {
+  expect_failure(
+    (
+      #|fn use_make() -> Bytes {
+      #|  let make : (Int32, Int32) -> Bytes = Bytes::make
+      #|  make(0, 0)
+      #|}
+    ),
+    "bare 'TypeName::method' reference is not supported in the subset",
+  )
+}
+
+///|
+test "methods-block: Hasher struct methods dispatch through builtin_methods" {
+  let source =
+    #|struct Hasher {
+    #|  mut acc : UInt32
+    #|}
+    #|pub fn Hasher::Hasher(seed~ : Int32 = 0) -> Hasher {
+    #|  { acc: 0U, }
+    #|}
+    #|pub fn Hasher::combine_int(self : Hasher, value : UInt32) -> Unit {
+    #|  let mut h = self
+    #|  h.acc = value
+    #|}
+    #|pub fn Hasher::finalize(self : Hasher) -> UInt32 {
+    #|  self.acc
+    #|}
+    #|fn hash_one(v : UInt32) -> UInt32 {
+    #|  let h = Hasher::Hasher()
+    #|  h.combine_int(v)
+    #|  h.finalize()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @Hasher__Hasher(")
+  assert_has(ir, "define void @Hasher__combine_int(ptr %self, i32 %value)")
+  assert_has(ir, "define i32 @Hasher__finalize(ptr %self)")
+  assert_has(ir, "define i32 @hash_one(i32 %v)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "methods-block: Hasher associated constructor in qualified spelling" {
+  let source =
+    #|struct Hasher {
+    #|  mut acc : UInt32
+    #|}
+    #|pub fn Hasher::Hasher(seed~ : Int32 = 0) -> Hasher {
+    #|  { acc: 0U, }
+    #|}
+    #|fn seeded() -> Hasher { Hasher::Hasher(seed=42) }
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @seeded()")
+}
+
+///|
+test "methods-block: undeclared receiver keeps the rejection" {
+  expect_failure(
+    (
+      #|pub fn Map::Map(arr : ArrayView[(Int32, Int32)]) -> Int32 {
+      #|  0
+      #|}
+    ),
+    "methods/impl blocks are not supported in the subset (receiver 'Map'",
+  )
+}
+
+///|
+test "impl-no-for: blanket impl with no for type stays rejected" {
+  expect_failure(
+    (
+      #|trait Eq {
+      #|  fn equal(Self, Self) -> Bool
+      #|  fn not_equal(Self, Self) -> Bool = _
+      #|}
+      #|impl Eq with fn not_equal(x, y) {
+      #|  !(x == y)
+      #|}
+    ),
+    "impl without a 'for' type is not supported in the subset",
+  )
+}
+
+///|
+test "error-type: raise? function type in a signature stays rejected" {
+  expect_failure(
+    (
+      #|pub fn[T, E, U] Result::map(
+      #|  self : Result[T, E],
+      #|  f : (T) -> U raise?,
+      #|) -> Result[U, E] raise? {
+      #|  match self {
+      #|    Ok(value) => Ok(f(value))
+      #|    Err(err) => Err(err)
+      #|  }
+      #|}
+    ),
+    "only the 'Failure' error type is supported in the subset (no '?' error suffix)",
+  )
+}
+
+///|
+test "error-type: raise? parameter callback stays rejected" {
+  expect_failure(
+    (
+      #|pub fn StringView::trim_start_by(
+      #|  self : StringView,
+      #|  pred : (Char) -> Bool raise?,
+      #|) -> StringView raise? {
+      #|  self
+      #|}
+    ),
+    "only the 'Failure' error type is supported in the subset (no '?' error suffix)",
+  )
+}
+
+///|
+test "anno: unannotated closure parameters fill from a generic callee's bound T" {
+  let source =
+    #|fn [T, K] sort_like(arr : Array[T], map : (T) -> K) -> Int32 {
+    #|  0
+    #|}
+    #|fn use_it(xs : Array[Int]) -> Int32 {
+    #|  sort_like(xs, x => x)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @use_it(ptr %xs)")
+}
+
+///|
+test "anno: unannotated two-parameter closure fills both parameters" {
+  let source =
+    #|fn [T] fold(xs : Array[T], cmp : (T, T) -> Int32) -> Int32 {
+    #|  0
+    #|}
+    #|fn use_it(xs : Array[String]) -> Int32 {
+    #|  fold(xs, (a, b) => 0)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @use_it(ptr %xs)")
+}
+
+///|
+test "anno: unannotated closure parameter with no expected type stays rejected" {
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let g = fn(x) { x }
+      #|  g(1)
+      #|}
+    ),
+    "unresolved type parameter '$unannotated_param'",
+  )
+}
