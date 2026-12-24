@@ -132,13 +132,13 @@ priv enum TeKind {
   TESeq(Array[TypedExpr], TypedExpr)
   TEWhile(TypedExpr, TypedExpr, TypedExpr?, String?)
   TEFor(
-    String,
-    TypedExpr,
+    Array[(String, TypedExpr)],
     TypedExpr?,
-    TypedExpr,
+    Array[(String, TypedExpr)],
     TypedExpr,
     TypedExpr?,
     String?,
+    Bool,
   )
   TEForEach(
     String,
@@ -153,7 +153,7 @@ priv enum TeKind {
   TELetMut(String, TypedExpr, TypedExpr)
   TEAssign(String, TypedExpr, String?)
   TEBreak(TypedExpr?, String?)
-  TEContinue(String?)
+  TEContinue(Array[TypedExpr], String?)
   TELabelledBlock(String, TypedExpr)
   TEStringLit(Array[Int32])
   TEArrayLit(Array[TypedExpr])
@@ -476,7 +476,15 @@ priv enum TeKind {
   /// `s.to_lower()` / `s.to_upper()` — ASCII-only case fold; result
   /// a fresh `String`.
   TEStringCase(TypedExpr, Bool)
-  TEForEachArray(String, TypedExpr, TypedExpr, TypedExpr?, String?)
+  TEForEachArray(
+    Array[String],
+    TypedExpr,
+    Array[(String, TypedExpr)],
+    Array[(String, TypedExpr)],
+    TypedExpr,
+    TypedExpr?,
+    String?,
+  )
   /// A closure literal with its captured variables already resolved
   /// (name + type + mutable flag, in first-use order).
   TEClosure(Array[(String, Ty)], Ty, TypedExpr, Array[(String, Ty, Bool)])
@@ -3563,6 +3571,32 @@ fn is_mutable_var(name : String, mut_env : Map[String, Ty]) -> Bool {
 priv struct JumpCtx {
   label : String?
   is_loop : Bool
+  /// Binder names of a loop whose `continue` carries values
+  /// (`for x = expr { ... continue v }`, `for x in xs; init { ...
+  /// continue v }`); empty for loops without binders. Only loops
+  /// record binders; plain labelled blocks keep the empty list.
+  binders : Array[String]
+}
+
+///|
+/// The target of a `continue` (the innermost loop, or the loop
+/// with `name` for a labelled one), or None when there is none or
+/// the nearest matching target is a plain labelled block. The
+/// caller resolves the error first via `resolve_loop_target`.
+fn find_continue_ctx(loops : Array[JumpCtx], label : String?) -> JumpCtx? {
+  match label {
+    None => innermost_jump_ctx(loops)
+    Some(name) => {
+      let mut found : JumpCtx? = None
+      for target in loops {
+        match target.label {
+          Some(l) if l == name => found = Some(target)
+          _ => ()
+        }
+      }
+      found
+    }
+  }
 }
 
 ///|
@@ -3626,7 +3660,10 @@ fn collect_break_types(
           None => out.push(ResUnit)
         }
       }
-    TEContinue(_) => ()
+    TEContinue(values, _) =>
+      for value in values {
+        sub(value)
+      }
     TEClosure(_, _, _, _) => ()
     TEHandle(body, _, _) => sub(body)
     TETry(body, cases) => {
@@ -3647,11 +3684,15 @@ fn collect_break_types(
         sub(body)
         opt(else_opt)
       }
-    TEFor(_, init, cond_opt, step, body, else_opt, label) =>
+    TEFor(binders, cond_opt, steps, body, else_opt, label, _) =>
       if label != target {
-        sub(init)
+        for (_, init) in binders {
+          sub(init)
+        }
         opt(cond_opt)
-        sub(step)
+        for (_, step) in steps {
+          sub(step)
+        }
         sub(body)
         opt(else_opt)
       }
@@ -3662,9 +3703,23 @@ fn collect_break_types(
         sub(body)
         opt(else_opt)
       }
-    TEForEachArray(_, iterable, body, else_opt, label) =>
+    TEForEachArray(
+      _,
+      iterable,
+      init_pairs,
+      continue_pairs,
+      body,
+      else_opt,
+      label,
+    ) =>
       if label != target {
         sub(iterable)
+        for (_, init) in init_pairs {
+          sub(init)
+        }
+        for (_, cont) in continue_pairs {
+          sub(cont)
+        }
         sub(body)
         opt(else_opt)
       }
@@ -4300,7 +4355,13 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
         Some(name) => name == target
         None => false
       }
-    SContinue(_) => false
+    SContinue(values, _) => {
+      let mut found = false
+      for value in values {
+        found = found || expr_contains_break_to(value, target)
+      }
+      found
+    }
     SLabelledBlock(inner_label, body) =>
       if inner_label == target {
         false
@@ -4334,16 +4395,21 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
         }
         found
       }
-    SFor(_, init, cond_opt, step, body, else_opt, label) =>
+    SFor(binders, cond_opt, steps, body, else_opt, label, _) =>
       if label == Some(target) {
         false
       } else {
-        let mut found = expr_contains_break_to(init, target)
+        let mut found = false
+        for (_, init) in binders {
+          found = found || expr_contains_break_to(init, target)
+        }
         match cond_opt {
           Some(cond) => found = found || expr_contains_break_to(cond, target)
           None => ()
         }
-        found = found || expr_contains_break_to(step, target)
+        for (_, step) in steps {
+          found = found || expr_contains_break_to(step, target)
+        }
         found = found || expr_contains_break_to(body, target)
         match else_opt {
           Some(else_expr) =>
@@ -4366,12 +4432,26 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
         }
         found
       }
-    SForEachArray(_, iterable, body, else_opt, label) =>
+    SForEachArray(
+      _,
+      iterable,
+      init_pairs,
+      continue_pairs,
+      body,
+      else_opt,
+      label,
+    ) =>
       if label == Some(target) {
         false
       } else {
-        let mut found = expr_contains_break_to(iterable, target) ||
-          expr_contains_break_to(body, target)
+        let mut found = expr_contains_break_to(iterable, target)
+        for (_, init) in init_pairs {
+          found = found || expr_contains_break_to(init, target)
+        }
+        for (_, cont) in continue_pairs {
+          found = found || expr_contains_break_to(cont, target)
+        }
+        found = found || expr_contains_break_to(body, target)
         match else_opt {
           Some(else_expr) =>
             found = found || expr_contains_break_to(else_expr, target)
@@ -13244,7 +13324,7 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       require_bool(cond_typed.ty, "while condition")
-      let loop_ctx = { label, is_loop: true, }
+      let loop_ctx = { label, is_loop: true, binders: [], }
       let body_loops = loops.copy()
       body_loops.push(loop_ctx)
       let body_typed = check_expr_mut_try(
@@ -13283,18 +13363,28 @@ fn check_expr_mut_try(
       }
       mk(TEWhile(cond_typed, body_typed, else_typed, label), result_ty)
     }
-    SFor(name, init, cond_opt, step, body, else_opt, label) => {
-      let init_typed = check_expr_mut_try(
-        init, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
-      )
-      expect_bindable(init_typed.ty, "for loop variable '\{name}'")
-      let binding_ty = res_to_ty(init_typed.ty)
+    SFor(binder_exprs, cond_opt, step_exprs, body, else_opt, label, is_iterator) => {
+      // Binders are checked progressively: each init expression may
+      // see the binders before it (`for i = 0, j = i + 1; ...`).
+      let binder_typed : Array[(String, TypedExpr)] = []
       let loop_env = env.copy()
-      loop_env.set(name, binding_ty)
       let loop_mut = mut_env.copy()
-      loop_mut.set(name, binding_ty)
-      let loop_ctx = { label, is_loop: true, }
+      for (name, init) in binder_exprs {
+        let init_typed = check_expr_mut_try(
+          init, loop_env, loop_mut, loops, sigs, ret_ty, generic, records, seen,
+          effects, resume_ty, ctx, expected, in_try,
+        )
+        expect_bindable(init_typed.ty, "for loop variable '\{name}'")
+        let binding_ty = res_to_ty(init_typed.ty)
+        loop_env.set(name, binding_ty)
+        loop_mut.set(name, binding_ty)
+        binder_typed.push((name, init_typed))
+      }
+      let binder_names : Array[String] = []
+      for (name, _) in binder_typed {
+        binder_names.push(name)
+      }
+      let loop_ctx = { label, is_loop: true, binders: binder_names, }
       let body_loops = loops.copy()
       body_loops.push(loop_ctx)
       let cond_typed = match cond_opt {
@@ -13312,10 +13402,19 @@ fn check_expr_mut_try(
         body, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen,
         effects, resume_ty, ctx, expected, in_try,
       )
-      let step_typed = check_expr_mut_try(
-        step, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen,
-        effects, resume_ty, ctx, expected, in_try,
-      )
+      let step_typed : Array[(String, TypedExpr)] = []
+      for (name, step) in step_exprs {
+        let typed = check_expr_mut_try(
+          step, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen,
+          effects, resume_ty, ctx, expected, in_try,
+        )
+        match loop_env.get(name) {
+          Some(expected_ty) =>
+            expect_strict(typed.ty, expected_ty, "step value for '\{name}'")
+          None => ()
+        }
+        step_typed.push((name, typed))
+      }
       let else_typed = match else_opt {
         Some(else_expr) =>
           Some(
@@ -13336,7 +13435,9 @@ fn check_expr_mut_try(
         None => {
           let break_types : Array[ResTy] = []
           collect_break_types(body_typed, label, break_types)
-          collect_break_types(step_typed, label, break_types)
+          for (_, step) in step_typed {
+            collect_break_types(step, label, break_types)
+          }
           for break_ty in break_types {
             if !res_eq(break_ty, ResUnit) {
               raise FrontendError(
@@ -13347,13 +13448,17 @@ fn check_expr_mut_try(
           ResUnit
         }
         Some(else_typed) => {
-          let probe = mk(TESeq([body_typed, step_typed], body_typed), ResUnit)
+          let step_values : Array[TypedExpr] = []
+          for (_, step) in step_typed {
+            step_values.push(step)
+          }
+          let probe = mk(TESeq([body_typed] + step_values, body_typed), ResUnit)
           unify_break_types(probe, label, else_typed.ty, "for loop")
         }
       }
       mk(
         TEFor(
-          name, init_typed, cond_typed, step_typed, body_typed, else_typed, label,
+          binder_typed, cond_typed, step_typed, body_typed, else_typed, label, is_iterator,
         ),
         result_ty,
       )
@@ -13375,7 +13480,7 @@ fn check_expr_mut_try(
       loop_env.set(name, TyInt)
       let loop_mut = mut_env.copy()
       loop_mut.set(name, TyInt)
-      let loop_ctx = { label, is_loop: true, }
+      let loop_ctx = { label, is_loop: true, binders: [], }
       let body_loops = loops.copy()
       body_loops.push(loop_ctx)
       let body_typed = check_expr_mut_try(
@@ -13420,42 +13525,124 @@ fn check_expr_mut_try(
         result_ty,
       )
     }
-    SForEachArray(name, iterable, body, else_opt, label) => {
+    SForEachArray(
+      names,
+      iterable,
+      init_pairs,
+      continue_pairs,
+      body,
+      else_opt,
+      label,
+    ) => {
       let iterable_typed = check_expr_mut_try(
         iterable, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
-      let elem_ty = match iterable_typed.ty {
-        ResArray(elem) => elem
+      // The binder types depend on the iterable kind: a one-pattern
+      // form binds the element; a two-pattern form binds
+      // (index, element) for containers, Bytes and String views,
+      // but Iter only supports the one-pattern form.
+      let binder_tys : Array[ResTy] = match iterable_typed.ty {
         ResNever =>
           raise FrontendError("for x in ... iterable: expression never returns")
-        ResArrayView(_) | ResMutArrayView(_) =>
-          raise FrontendError(
-            "for x in ... over an ArrayView or MutArrayView is not supported in the subset (iterate an Array instead)",
-          )
+        ResArray(elem)
+        | ResFixedArray(elem)
+        | ResReadOnlyArray(elem)
+        | ResUninitializedArray(elem)
+        | ResArrayView(elem)
+        | ResMutArrayView(elem) =>
+          match names.length() {
+            1 => [elem]
+            _ => [ResInt, elem]
+          }
+        ResBytes =>
+          match names.length() {
+            1 => [ResByte]
+            _ => [ResInt, ResByte]
+          }
+        ResBytesView =>
+          match names.length() {
+            1 => [ResByte]
+            _ => [ResInt, ResByte]
+          }
+        ResString =>
+          match names.length() {
+            1 => [ResChar]
+            _ => [ResInt, ResChar]
+          }
+        ResStringView =>
+          match names.length() {
+            1 => [ResChar]
+            _ => [ResInt, ResChar]
+          }
+        ResIter(elem) =>
+          match names.length() {
+            1 => [elem]
+            _ =>
+              raise FrontendError(
+                "for x in ... over an Iter supports only a single loop variable in the subset",
+              )
+          }
         other =>
           raise FrontendError(
-            "for x in ... iterable must be an Array type, found \{res_name(other)}",
+            "for x in ... iterable must be an Array, FixedArray, ReadOnlyArray, UninitializedArray, ArrayView, MutArrayView, Bytes, BytesView, String, StringView or Iter type, found \{res_name(other)}",
           )
       }
-      let elem_ty_as_ty = res_to_ty(elem_ty)
+      // Init binders are checked progressively (each may see the
+      // previous init binders) and are mutable, so the body and
+      // continue expressions can assign them.
       let loop_env = env.copy()
-      loop_env.set(name, elem_ty_as_ty)
-      // The loop variable is read-only: it is not added to mut_env, so
-      // `name = ...` inside the body is rejected as immutable assignment.
-      let loop_ctx = { label, is_loop: true, }
+      let loop_mut = mut_env.copy()
+      let init_typed : Array[(String, TypedExpr)] = []
+      for (name, init) in init_pairs {
+        let typed = check_expr_mut_try(
+          init, loop_env, loop_mut, loops, sigs, ret_ty, generic, records, seen,
+          effects, resume_ty, ctx, expected, in_try,
+        )
+        expect_bindable(typed.ty, "for x in ... init variable '\{name}'")
+        let binding_ty = res_to_ty(typed.ty)
+        loop_env.set(name, binding_ty)
+        loop_mut.set(name, binding_ty)
+        init_typed.push((name, typed))
+      }
+      // Loop variables are read-only: they are not added to
+      // loop_mut, so `name = ...` inside the body is rejected as
+      // immutable assignment.
+      for (name, binder_ty) in names.zip(binder_tys) {
+        loop_env.set(name, res_to_ty(binder_ty))
+      }
+      let init_names : Array[String] = []
+      for (name, _) in init_typed {
+        init_names.push(name)
+      }
+      let loop_ctx = { label, is_loop: true, binders: init_names, }
       let body_loops = loops.copy()
       body_loops.push(loop_ctx)
+      // The continue expressions run after each iteration and see
+      // both the init binders and the loop variables.
+      let continue_typed : Array[(String, TypedExpr)] = []
+      for (name, cont) in continue_pairs {
+        let typed = check_expr_mut_try(
+          cont, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen,
+          effects, resume_ty, ctx, expected, in_try,
+        )
+        match loop_env.get(name) {
+          Some(expected_ty) =>
+            expect_strict(typed.ty, expected_ty, "continue value for '\{name}'")
+          None => ()
+        }
+        continue_typed.push((name, typed))
+      }
       let body_typed = check_expr_mut_try(
-        body, loop_env, mut_env, body_loops, sigs, ret_ty, generic, records, seen,
+        body, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen,
         effects, resume_ty, ctx, expected, in_try,
       )
       let else_typed = match else_opt {
         Some(else_expr) =>
           Some(
             check_expr_mut_try(
-              else_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-              effects, resume_ty, ctx, expected, in_try,
+              else_expr, loop_env, loop_mut, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx, expected, in_try,
             ),
           )
         None => None
@@ -13482,7 +13669,10 @@ fn check_expr_mut_try(
           )
       }
       mk(
-        TEForEachArray(name, iterable_typed, body_typed, else_typed, label),
+        TEForEachArray(
+          names, iterable_typed, init_typed, continue_typed, body_typed, else_typed,
+          label,
+        ),
         result_ty,
       )
     }
@@ -13510,16 +13700,55 @@ fn check_expr_mut_try(
       }
       mk(TEBreak(value_typed, label), ResNever)
     }
-    SContinue(label) => {
+    SContinue(values, label) => {
       resolve_loop_target(label, loops, "continue")
-      mk(TEContinue(label), ResNever)
+      let values_typed : Array[TypedExpr] = []
+      for value in values {
+        let typed = check_expr_mut_try(
+          value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+          resume_ty, ctx, expected, in_try,
+        )
+        expect_bindable(typed.ty, "continue value")
+        values_typed.push(typed)
+      }
+      // A plain `continue` (no values) re-evaluates the loop
+      // head / advances normally; only a valued continue must
+      // supply exactly one value per loop binder.
+      if values_typed.length() != 0 {
+        match find_continue_ctx(loops, label) {
+          Some(target) =>
+            if values_typed.length() != target.binders.length() {
+              raise FrontendError(
+                "continue with \{values_typed.length()} value(s) does not match the enclosing loop's \{target.binders.length()} binder(s)",
+              )
+            }
+          None => ()
+        }
+      }
+      // Each value must match the binder it supplies, in order.
+      match find_continue_ctx(loops, label) {
+        Some(target) =>
+          for (value_typed, binder_name) in values_typed.zip(target.binders) {
+            match mut_env.get(binder_name) {
+              Some(expected_ty) =>
+                expect_strict(
+                  value_typed.ty,
+                  expected_ty,
+                  "continue value for '\{binder_name}'",
+                )
+              None => ()
+            }
+          }
+        None => ()
+      }
+      mk(TEContinue(values_typed, label), ResNever)
     }
     SLabelledBlock(label, body) => {
       // A plain labelled block is a `break` target (core: `break
       // label~` exits it); push it as a non-loop jump target so
       // `break label~` resolves and unlabelled jumps inside it are
       // rejected, mirroring core errors 4111/4112.
-      let block_ctx = { label: Some(label), is_loop: false, }
+      let block_ctx = { label: Some(label), is_loop: false, binders: [], }
       let body_loops = loops.copy()
       body_loops.push(block_ctx)
       let body_typed = check_expr_mut_try(
@@ -14647,15 +14876,19 @@ fn collect_free_vars(
         None => ()
       }
     }
-    SFor(name, init, cond_opt, step, body, else_opt, _) => {
-      collect_free_vars(init, bound, out)
+    SFor(binders, cond_opt, steps, body, else_opt, _, _) => {
       let extended = bound.copy()
-      extended.push(name)
+      for (name, init) in binders {
+        collect_free_vars(init, extended, out)
+        extended.push(name)
+      }
       match cond_opt {
         Some(cond) => collect_free_vars(cond, extended, out)
         None => ()
       }
-      collect_free_vars(step, extended, out)
+      for (_, step) in steps {
+        collect_free_vars(step, extended, out)
+      }
       collect_free_vars(body, extended, out)
       match else_opt {
         Some(else_expr) => collect_free_vars(else_expr, extended, out)
@@ -14671,11 +14904,30 @@ fn collect_free_vars(
         None => ()
       }
     }
-    SForEachArray(name, iterable, body, else_opt, _) => {
+    SForEachArray(
+      names,
+      iterable,
+      init_pairs,
+      continue_pairs,
+      body,
+      else_opt,
+      _,
+    ) => {
       collect_free_vars(iterable, bound, out)
-      with_bound(name, body)
+      let extended = bound.copy()
+      for (name, init) in init_pairs {
+        collect_free_vars(init, extended, out)
+        extended.push(name)
+      }
+      for name in names {
+        extended.push(name)
+      }
+      for (_, cont) in continue_pairs {
+        collect_free_vars(cont, extended, out)
+      }
+      collect_free_vars(body, extended, out)
       match else_opt {
-        Some(else_expr) => collect_free_vars(else_expr, bound, out)
+        Some(else_expr) => collect_free_vars(else_expr, extended, out)
         None => ()
       }
     }
@@ -14703,6 +14955,33 @@ fn collect_free_vars(
     SIndexGet(array, index) => {
       collect_free_vars(array, bound, out)
       collect_free_vars(index, bound, out)
+    }
+    SForEachArray(
+      names,
+      iterable,
+      init_pairs,
+      continue_pairs,
+      body,
+      else_opt,
+      _,
+    ) => {
+      collect_free_vars(iterable, bound, out)
+      let extended = bound.copy()
+      for (name, init) in init_pairs {
+        collect_free_vars(init, extended, out)
+        extended.push(name)
+      }
+      for name in names {
+        extended.push(name)
+      }
+      for (_, cont) in continue_pairs {
+        collect_free_vars(cont, extended, out)
+      }
+      collect_free_vars(body, extended, out)
+      match else_opt {
+        Some(else_expr) => collect_free_vars(else_expr, extended, out)
+        None => ()
+      }
     }
     SIndexSet(array, index, value, _) => {
       collect_free_vars(array, bound, out)
@@ -15171,7 +15450,10 @@ fn collect_free_vars(
         Some(value) => collect_free_vars(value, bound, out)
         None => ()
       }
-    SContinue(_) => ()
+    SContinue(values, _) =>
+      for value in values {
+        collect_free_vars(value, bound, out)
+      }
     SRaise(_, _, args) =>
       for arg in args {
         collect_free_vars(arg, bound, out)
@@ -16966,15 +17248,19 @@ fn collect_name_refs(
         None => ()
       }
     }
-    SFor(name, init, cond_opt, step, body, else_opt, _) => {
-      collect_name_refs(init, bound, out)
+    SFor(binders, cond_opt, steps, body, else_opt, _, _) => {
       let extended = bound.copy()
-      extended.push(name)
+      for (name, init) in binders {
+        collect_name_refs(init, extended, out)
+        extended.push(name)
+      }
       match cond_opt {
         Some(cond) => collect_name_refs(cond, extended, out)
         None => ()
       }
-      collect_name_refs(step, extended, out)
+      for (_, step) in steps {
+        collect_name_refs(step, extended, out)
+      }
       collect_name_refs(body, extended, out)
       match else_opt {
         Some(else_expr) => collect_name_refs(else_expr, extended, out)
@@ -16990,11 +17276,30 @@ fn collect_name_refs(
         None => ()
       }
     }
-    SForEachArray(name, iterable, body, else_opt, _) => {
+    SForEachArray(
+      names,
+      iterable,
+      init_pairs,
+      continue_pairs,
+      body,
+      else_opt,
+      _,
+    ) => {
       collect_name_refs(iterable, bound, out)
-      with_bound(name, body)
+      let extended = bound.copy()
+      for (name, init) in init_pairs {
+        collect_name_refs(init, extended, out)
+        extended.push(name)
+      }
+      for name in names {
+        extended.push(name)
+      }
+      for (_, cont) in continue_pairs {
+        collect_name_refs(cont, extended, out)
+      }
+      collect_name_refs(body, extended, out)
       match else_opt {
-        Some(else_expr) => collect_name_refs(else_expr, bound, out)
+        Some(else_expr) => collect_name_refs(else_expr, extended, out)
         None => ()
       }
     }
@@ -17019,9 +17324,32 @@ fn collect_name_refs(
       for element in elements {
         collect_name_refs(element, bound, out)
       }
-    SIndexGet(array, index) => {
-      collect_name_refs(array, bound, out)
-      collect_name_refs(index, bound, out)
+    SForEachArray(
+      names,
+      iterable,
+      init_pairs,
+      continue_pairs,
+      body,
+      else_opt,
+      _,
+    ) => {
+      collect_name_refs(iterable, bound, out)
+      let extended = bound.copy()
+      for (name, init) in init_pairs {
+        collect_name_refs(init, extended, out)
+        extended.push(name)
+      }
+      for name in names {
+        extended.push(name)
+      }
+      for (_, cont) in continue_pairs {
+        collect_name_refs(cont, extended, out)
+      }
+      collect_name_refs(body, extended, out)
+      match else_opt {
+        Some(else_expr) => collect_name_refs(else_expr, extended, out)
+        None => ()
+      }
     }
     SIndexSet(array, index, value, _) => {
       collect_name_refs(array, bound, out)
@@ -17436,11 +17764,30 @@ fn collect_name_refs(
       }
       with_bounds(names, body)
     }
-    SForEachArray(name, iterable, body, else_opt, _) => {
+    SForEachArray(
+      names,
+      iterable,
+      init_pairs,
+      continue_pairs,
+      body,
+      else_opt,
+      _,
+    ) => {
       collect_name_refs(iterable, bound, out)
-      with_bound(name, body)
+      let extended = bound.copy()
+      for (name, init) in init_pairs {
+        collect_name_refs(init, extended, out)
+        extended.push(name)
+      }
+      for name in names {
+        extended.push(name)
+      }
+      for (_, cont) in continue_pairs {
+        collect_name_refs(cont, extended, out)
+      }
+      collect_name_refs(body, extended, out)
       match else_opt {
-        Some(else_expr) => collect_name_refs(else_expr, bound, out)
+        Some(else_expr) => collect_name_refs(else_expr, extended, out)
         None => ()
       }
     }
@@ -17464,10 +17811,32 @@ fn collect_name_refs(
       collect_name_refs(other_start, bound, out)
       collect_name_refs(len, bound, out)
     }
-    SPrint(target, _) => collect_name_refs(target, bound, out)
-    SAssertEq(lhs, rhs) => {
-      collect_name_refs(lhs, bound, out)
-      collect_name_refs(rhs, bound, out)
+    SForEachArray(
+      names,
+      iterable,
+      init_pairs,
+      continue_pairs,
+      body,
+      else_opt,
+      _,
+    ) => {
+      collect_name_refs(iterable, bound, out)
+      let extended = bound.copy()
+      for (name, init) in init_pairs {
+        collect_name_refs(init, extended, out)
+        extended.push(name)
+      }
+      for name in names {
+        extended.push(name)
+      }
+      for (_, cont) in continue_pairs {
+        collect_name_refs(cont, extended, out)
+      }
+      collect_name_refs(body, extended, out)
+      match else_opt {
+        Some(else_expr) => collect_name_refs(else_expr, extended, out)
+        None => ()
+      }
     }
     SAssertTrue(target) => collect_name_refs(target, bound, out)
     SAssertFalse(target) => collect_name_refs(target, bound, out)
@@ -17493,7 +17862,10 @@ fn collect_name_refs(
         Some(value) => collect_name_refs(value, bound, out)
         None => ()
       }
-    SContinue(_) => ()
+    SContinue(values, _) =>
+      for value in values {
+        collect_name_refs(value, bound, out)
+      }
     _ => ()
   }
 }
@@ -18120,17 +18492,24 @@ fn rewrite_reexport_refs(
         },
         label,
       )
-    SFor(name, init, cond_opt, step, body, else_opt, label) => {
+    SFor(binders, cond_opt, steps, body, else_opt, label, is_iterator) => {
       let extended = bound.copy()
-      extended.push(name)
+      let binder_pairs : Array[(String, SubExpr)] = []
+      for (name, init) in binders {
+        binder_pairs.push((name, rewrite_reexport_refs(init, extended, table)))
+        extended.push(name)
+      }
+      let step_pairs : Array[(String, SubExpr)] = []
+      for (name, step) in steps {
+        step_pairs.push((name, rewrite_reexport_refs(step, extended, table)))
+      }
       SFor(
-        name,
-        rewrite_reexport_refs(init, bound, table),
+        binder_pairs,
         match cond_opt {
           Some(cond) => Some(rewrite_reexport_refs(cond, extended, table))
           None => None
         },
-        rewrite_reexport_refs(step, extended, table),
+        step_pairs,
         rewrite_reexport_refs(body, extended, table),
         match else_opt {
           Some(else_expr) =>
@@ -18138,6 +18517,7 @@ fn rewrite_reexport_refs(
           None => None
         },
         label,
+        is_iterator,
       )
     }
     SForEach(name, lo, hi, body, else_opt, label, inclusive, reverse) => {
@@ -18158,40 +18538,45 @@ fn rewrite_reexport_refs(
         reverse,
       )
     }
-    SForEachArray(name, iterable, body, else_opt, label) => {
-      let extended = bound.copy()
-      extended.push(name)
-      SForEachArray(
-        name,
-        rewrite_reexport_refs(iterable, bound, table),
-        rewrite_reexport_refs(body, extended, table),
-        match else_opt {
-          Some(else_expr) =>
-            Some(rewrite_reexport_refs(else_expr, bound, table))
-          None => None
-        },
-        label,
-      )
-    }
     SAssign(name, rhs, aug) =>
       SAssign(rewrite_name(name), rewrite_reexport_refs(rhs, bound, table), aug)
     SLabelledBlock(label, body) =>
       SLabelledBlock(label, rewrite_reexport_refs(body, bound, table))
-    SBreak(value_opt, label) =>
-      SBreak(
-        match value_opt {
-          Some(value) => Some(rewrite_reexport_refs(value, bound, table))
+    SForEachArray(
+      names,
+      iterable,
+      init_pairs,
+      continue_pairs,
+      body,
+      else_opt,
+      label,
+    ) => {
+      let extended = bound.copy()
+      let init_out : Array[(String, SubExpr)] = []
+      for (name, init) in init_pairs {
+        init_out.push((name, rewrite_reexport_refs(init, extended, table)))
+        extended.push(name)
+      }
+      for name in names {
+        extended.push(name)
+      }
+      let continue_out : Array[(String, SubExpr)] = []
+      for (name, cont) in continue_pairs {
+        continue_out.push((name, rewrite_reexport_refs(cont, extended, table)))
+      }
+      SForEachArray(
+        names,
+        rewrite_reexport_refs(iterable, bound, table),
+        init_out,
+        continue_out,
+        rewrite_reexport_refs(body, extended, table),
+        match else_opt {
+          Some(else_expr) =>
+            Some(rewrite_reexport_refs(else_expr, extended, table))
           None => None
         },
         label,
       )
-    SContinue(label) => SContinue(label)
-    SClosure(params, ret, body) => {
-      let names : Array[String] = []
-      for (param_name, _) in params {
-        names.push(param_name)
-      }
-      SClosure(params, ret, with_bounds(names, body))
     }
     SArrayLit(elements) => SArrayLit(rewrite_each(elements))
     SIndexGet(array, index) =>
@@ -19132,14 +19517,33 @@ fn rewrite_variant_refs(
         },
         label,
       )
-    SFor(name, init, cond_opt, step, body, else_opt, label) => {
+    SFor(binders, cond_opt, steps, body, else_opt, label, is_iterator) => {
       let extended = bound.copy()
-      extended.push(name)
+      let binder_pairs : Array[(String, SubExpr)] = []
+      for (name, init) in binders {
+        binder_pairs.push(
+          (
+            name,
+            rewrite_variant_refs(
+              init, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+            ),
+          ),
+        )
+        extended.push(name)
+      }
+      let step_pairs : Array[(String, SubExpr)] = []
+      for (name, step) in steps {
+        step_pairs.push(
+          (
+            name,
+            rewrite_variant_refs(
+              step, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+            ),
+          ),
+        )
+      }
       SFor(
-        name,
-        rewrite_variant_refs(
-          init, bound, variant_aliases, qualified_variants, reexported_variant_forms,
-        ),
+        binder_pairs,
         match cond_opt {
           Some(cond) =>
             Some(
@@ -19149,9 +19553,7 @@ fn rewrite_variant_refs(
             )
           None => None
         },
-        rewrite_variant_refs(
-          step, extended, variant_aliases, qualified_variants, reexported_variant_forms,
-        ),
+        step_pairs,
         rewrite_variant_refs(
           body, extended, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
@@ -19165,6 +19567,7 @@ fn rewrite_variant_refs(
           None => None
         },
         label,
+        is_iterator,
       )
     }
     SForEach(name, lo, hi, body, else_opt, label, inclusive, reverse) => {
@@ -19195,29 +19598,6 @@ fn rewrite_variant_refs(
         reverse,
       )
     }
-    SForEachArray(name, iterable, body, else_opt, label) => {
-      let extended = bound.copy()
-      extended.push(name)
-      SForEachArray(
-        name,
-        rewrite_variant_refs(
-          iterable, bound, variant_aliases, qualified_variants, reexported_variant_forms,
-        ),
-        rewrite_variant_refs(
-          body, extended, variant_aliases, qualified_variants, reexported_variant_forms,
-        ),
-        match else_opt {
-          Some(else_expr) =>
-            Some(
-              rewrite_variant_refs(
-                else_expr, extended, variant_aliases, qualified_variants, reexported_variant_forms,
-              ),
-            )
-          None => None
-        },
-        label,
-      )
-    }
     SAssign(name, rhs, aug) =>
       SAssign(
         name,
@@ -19246,13 +19626,72 @@ fn rewrite_variant_refs(
         },
         label,
       )
-    SContinue(label) => SContinue(label)
-    SClosure(params, ret, body) => {
-      let names : Array[String] = []
-      for (param_name, _) in params {
-        names.push(param_name)
+    SContinue(values, label) =>
+      SContinue(
+        values.map(fn(v) {
+          rewrite_variant_refs(
+            v, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+          )
+        }),
+        label,
+      )
+    SForEachArray(
+      names,
+      iterable,
+      init_pairs,
+      continue_pairs,
+      body,
+      else_opt,
+      label,
+    ) => {
+      let extended = bound.copy()
+      let init_out : Array[(String, SubExpr)] = []
+      for (name, init) in init_pairs {
+        init_out.push(
+          (
+            name,
+            rewrite_variant_refs(
+              init, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+            ),
+          ),
+        )
+        extended.push(name)
       }
-      SClosure(params, ret, with_bounds(names, body))
+      for name in names {
+        extended.push(name)
+      }
+      let continue_out : Array[(String, SubExpr)] = []
+      for (name, cont) in continue_pairs {
+        continue_out.push(
+          (
+            name,
+            rewrite_variant_refs(
+              cont, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+            ),
+          ),
+        )
+      }
+      SForEachArray(
+        names,
+        rewrite_variant_refs(
+          iterable, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        init_out,
+        continue_out,
+        rewrite_variant_refs(
+          body, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match else_opt {
+          Some(else_expr) =>
+            Some(
+              rewrite_variant_refs(
+                else_expr, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+        label,
+      )
     }
     SArrayLit(elements) => SArrayLit(rewrite_each(elements))
     SIndexGet(array, index) =>
@@ -21456,13 +21895,17 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
           None => ()
         }
       }
-      TEFor(_, init, cond_opt, step, body, else_opt, _) => {
-        walk(init)
+      TEFor(binders, cond_opt, steps, body, else_opt, _, _) => {
+        for (_, init) in binders {
+          walk(init)
+        }
         match cond_opt {
           Some(cond) => walk(cond)
           None => ()
         }
-        walk(step)
+        for (_, step) in steps {
+          walk(step)
+        }
         walk(body)
         match else_opt {
           Some(else_expr) => walk(else_expr)
@@ -21478,8 +21921,14 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
           None => ()
         }
       }
-      TEForEachArray(_, iterable, body, else_opt, _) => {
+      TEForEachArray(_, iterable, init_pairs, continue_pairs, body, else_opt, _) => {
         walk(iterable)
+        for (_, init) in init_pairs {
+          walk(init)
+        }
+        for (_, cont) in continue_pairs {
+          walk(cont)
+        }
         walk(body)
         match else_opt {
           Some(else_expr) => walk(else_expr)
@@ -21958,6 +22407,10 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         for element in elements {
           walk(element)
         }
+      TEContinue(values, _) =>
+        for value in values {
+          walk(value)
+        }
       TEHashSetNew(elements, _) =>
         for element in elements {
           walk(element)
@@ -22114,7 +22567,6 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       | TEDoubleLit(_)
       | TEBoolLit(_)
       | TEUnitLit
-      | TEContinue(_)
       | TEStringLit(_)
       | TERevInPlace(_, _)
       | TESort(_, _)
@@ -23026,13 +23478,17 @@ fn collect_container_types(
             None => ()
           }
         }
-        TEFor(_, init, cond_opt, step, body, else_opt, _) => {
-          walk(init)
+        TEFor(binders, cond_opt, steps, body, else_opt, _, _) => {
+          for (_, init) in binders {
+            walk(init)
+          }
           match cond_opt {
             Some(cond) => walk(cond)
             None => ()
           }
-          walk(step)
+          for (_, step) in steps {
+            walk(step)
+          }
           walk(body)
           match else_opt {
             Some(else_expr) => walk(else_expr)
@@ -23048,8 +23504,22 @@ fn collect_container_types(
             None => ()
           }
         }
-        TEForEachArray(_, iterable, body, else_opt, _) => {
+        TEForEachArray(
+          _,
+          iterable,
+          init_pairs,
+          continue_pairs,
+          body,
+          else_opt,
+          _,
+        ) => {
           walk(iterable)
+          for (_, init) in init_pairs {
+            walk(init)
+          }
+          for (_, cont) in continue_pairs {
+            walk(cont)
+          }
           walk(body)
           match else_opt {
             Some(else_expr) => walk(else_expr)
@@ -23534,6 +24004,10 @@ fn collect_container_types(
           for element in elements {
             walk(element)
           }
+        TEContinue(values, _) =>
+          for value in values {
+            walk(value)
+          }
         TEHashSetNew(elements, _) =>
           for element in elements {
             walk(element)
@@ -23690,7 +24164,6 @@ fn collect_container_types(
         | TEBoolLit(_)
         | TEUnitLit
         | TEVar(_)
-        | TEContinue(_)
         | TEStringLit(_)
         | TERevInPlace(_, _)
         | TESort(_, _)
@@ -23900,13 +24373,17 @@ fn collect_tuple_types(
             None => ()
           }
         }
-        TEFor(_, init, cond_opt, step, body, else_opt, _) => {
-          walk(init)
+        TEFor(binders, cond_opt, steps, body, else_opt, _, _) => {
+          for (_, init) in binders {
+            walk(init)
+          }
           match cond_opt {
             Some(cond) => walk(cond)
             None => ()
           }
-          walk(step)
+          for (_, step) in steps {
+            walk(step)
+          }
           walk(body)
           match else_opt {
             Some(else_expr) => walk(else_expr)
@@ -23922,8 +24399,22 @@ fn collect_tuple_types(
             None => ()
           }
         }
-        TEForEachArray(_, iterable, body, else_opt, _) => {
+        TEForEachArray(
+          _,
+          iterable,
+          init_pairs,
+          continue_pairs,
+          body,
+          else_opt,
+          _,
+        ) => {
           walk(iterable)
+          for (_, init) in init_pairs {
+            walk(init)
+          }
+          for (_, cont) in continue_pairs {
+            walk(cont)
+          }
           walk(body)
           match else_opt {
             Some(else_expr) => walk(else_expr)
@@ -24408,6 +24899,10 @@ fn collect_tuple_types(
           for element in elements {
             walk(element)
           }
+        TEContinue(values, _) =>
+          for value in values {
+            walk(value)
+          }
         TEHashSetNew(elements, _) =>
           for element in elements {
             walk(element)
@@ -24564,7 +25059,6 @@ fn collect_tuple_types(
         | TEBoolLit(_)
         | TEUnitLit
         | TEVar(_)
-        | TEContinue(_)
         | TEStringLit(_)
         | TERevInPlace(_, _)
         | TESort(_, _)
@@ -24584,3 +25078,4 @@ fn collect_tuple_types(
   }
   out
 }
+// marker test

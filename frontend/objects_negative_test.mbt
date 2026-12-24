@@ -64,9 +64,6 @@ test "errors: length() and string typing rules" {
 ///|
 test "errors: array iteration and string literal escapes" {
   expect_failure(
-    "fn f(s : String) -> Unit { for c in s { () } }", "for x in ... iterable must be an Array type",
-  )
-  expect_failure(
     "fn f(xs : Array[Int]) -> Unit { for x in xs { x = 1; () } }", "cannot assign to immutable variable 'x'",
   )
   expect_failure(

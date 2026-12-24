@@ -5676,6 +5676,83 @@ pub fn acceptance_source() -> String {
     #|    _ => -1
     #|  }
     #|}
+    #|
+    #|fn dual_binder_sum(n : Int) -> Int {
+    #|  let xs = [10, 20, 30, 40]
+    #|  let mut total = 0
+    #|  for i, x in xs {
+    #|    total = total + i * 100 + x
+    #|  }
+    #|  total
+    #|}
+    #|
+    #|fn for_init_count(n : Int) -> Int {
+    #|  let xs = [1, 2, 3, 4, 5]
+    #|  for x in xs; count = 0; count = count + 1 {
+    #|    if x > n {
+    #|      break x
+    #|    }
+    #|  } nobreak {
+    #|    count
+    #|  }
+    #|}
+    #|
+    #|fn multi_init_sum(n : Int) -> Int {
+    #|  for i = 1, acc = 0; i <= n; i = i + 1, acc = acc + i {
+    #|    if acc > 1000 {
+    #|      break acc
+    #|    }
+    #|  } nobreak {
+    #|    -1
+    #|  }
+    #|}
+    #|
+    #|fn iterator_count(n : Int) -> Int {
+    #|  for i = 0, seg = 0 {
+    #|    if i >= n {
+    #|      break i + seg
+    #|    }
+    #|    continue i + 1, i + 1
+    #|  } nobreak {
+    #|    -1
+    #|  }
+    #|}
+    #|
+    #|fn arrayview_sum(n : Int) -> Int {
+    #|  let xs = [1, 2, 3, 4, 5, 6]
+    #|  let mut total = 0
+    #|  for x in xs[1:4] {
+    #|    total = total + x + n
+    #|  }
+    #|  total
+    #|}
+    #|
+    #|fn iter_chain_sum(n : Int) -> Int {
+    #|  let xs = [1, 2, 3, 4]
+    #|  let mut total = 0
+    #|  for x in xs.iter().map((x : Int) => x * n) {
+    #|    total = total + x
+    #|  }
+    #|  total
+    #|}
+    #|
+    #|fn iterator_step(xs : Array[Int]) -> Int {
+    #|  xs[0] = xs[0] + 1
+    #|  xs[0]
+    #|}
+    #|
+    #|fn iterator_step_sum() -> Int {
+    #|  let xs = [0, 0]
+    #|  let mut total = 0
+    #|  for x = iterator_step(xs) {
+    #|    if x == 3 {
+    #|      break total
+    #|    }
+    #|    total = total + x
+    #|  } nobreak {
+    #|    -1
+    #|  }
+    #|}
   source
 }
 

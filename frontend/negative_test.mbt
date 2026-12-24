@@ -168,19 +168,13 @@ test "errors: unsupported expression constructs" {
   // `for x in xs` now iterates Array[Int]; an unbound iterable name is
   // rejected during type checking.
   expect_failure(for_each_source, "unknown variable 'xs'")
-  let for_multi_source =
-    #|fn f() -> Unit {
-    #|  for i = 0, j = 0; i < 2; i = i + 1 { () }
-    #|  ()
-    #|}
-  expect_failure(for_multi_source, "for loops support exactly one init binding")
   let for_wrong_step_source =
     #|fn f() -> Unit {
     #|  for i = 0; i < 2; j = i + 1 { () }
     #|  ()
     #|}
   expect_failure(
-    for_wrong_step_source, "for step must update the loop variable 'i'",
+    for_wrong_step_source, "for step 'j' does not match any init binding",
   )
   // Function literals are now supported (see closures_test.mbt); a
   // parameter without an annotation is still rejected.

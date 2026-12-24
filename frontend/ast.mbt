@@ -297,10 +297,22 @@ priv enum SubExpr {
   /// block; present only when the loop yields a value — see
   /// typecheck. Without it the result is Unit; `else` rejected)
   SWhile(SubExpr, SubExpr, SubExpr?, String?)
-  /// C-style `for name = init; cond?; step { body } nobreak { else }?`
-  /// (else is the `nobreak` block; present only when the loop yields
-  /// a value. Without it the result is Unit; else/where rejected)
-  SFor(String, SubExpr, SubExpr?, SubExpr, SubExpr, SubExpr?, String?)
+  /// `for binder = init, ...; cond?; step, ... { body } nobreak { else }?`
+  /// (`is_iterator` marks the semicolon-less iterator form
+  /// `for x = expr { body }`: no condition, no step block; the body
+  /// falls through by re-evaluating the init expressions, while a
+  /// valued `continue` supplies the new binder values. The `else`
+  /// is the `nobreak` block; present only when the loop yields a
+  /// value. Without it the result is Unit)
+  SFor(
+    Array[(String, SubExpr)],
+    SubExpr?,
+    Array[(String, SubExpr)],
+    SubExpr,
+    SubExpr?,
+    String?,
+    Bool,
+  )
   /// `for name in lo op hi` where op is `..<`/`..=`/`..<=`/`>=..`/`>..`
   /// (lo/hi must both be Int; inclusive/reverse flags carry the
   /// operator's endpoint and direction semantics; `else` is the
@@ -316,8 +328,9 @@ priv enum SubExpr {
   /// target block/loop's result, which must unify with the other
   /// break values and the fall-through value — see typecheck)
   SBreak(SubExpr?, String?)
-  /// `continue` (label is a String?; arguments are rejected by the extractor)
-  SContinue(String?)
+  /// `continue` / `continue expr, ...` (label is a String?; values
+  /// must match the enclosing loop's binder count in typecheck)
+  SContinue(Array[SubExpr], String?)
   /// `label~: { body }` (LabelledBlock; body is lowered with the label bound)
   SLabelledBlock(String, SubExpr)
   /// String literal, already escape-decoded into UTF-16 code units.
@@ -640,10 +653,22 @@ priv enum SubExpr {
   /// `noraise` clause is rejected at extraction (the subset only
   /// supports catching `Failure`).
   STry(SubExpr, Array[SubMatchCase])
-  /// `for x in xs { body } nobreak { else }?` where `xs` is an
-  /// `Array[Int]` (else is the `nobreak` block, present only when the
-  /// loop yields a value)
-  SForEachArray(String, SubExpr, SubExpr, SubExpr?, String?)
+  /// `for p1, p2? in expr; init_name = init_expr, ...;
+  /// continue_name = continue_expr, ... { body } nobreak { else }?`
+  /// (names has one entry for the single-pattern form and two for
+  /// the index/value form; init pairs are evaluated once before the
+  /// first iteration, continue pairs are evaluated after each body
+  /// iteration and after a plain `continue`; the `else` is the
+  /// `nobreak` block, present only when the loop yields a value)
+  SForEachArray(
+    Array[String],
+    SubExpr,
+    Array[(String, SubExpr)],
+    Array[(String, SubExpr)],
+    SubExpr,
+    SubExpr?,
+    String?,
+  )
   /// `raise Effect.op(args)` -- an effect operation call.
   SRaise(String, String, Array[SubExpr])
   /// `handle { body } with Effect { op(pats) => handler_body ... }`.
@@ -6285,57 +6310,64 @@ fn extract_expr(
           raise error_at(loc, "where clauses are not supported in the subset")
         None => ()
       }
+      // The iterator form `for x = expr { body }` has no condition
+      // and no continue block; the parser also accepts `for x = 0;;
+      // { }` as the same shape. Anything with a condition or a
+      // non-empty continue block is the C-style form.
       let binders_list = binders.to_array()
-      if binders_list.length() != 1 {
-        raise error_at(
-          loc,
-          "for loops support exactly one init binding in the subset, got \{binders_list.length()}",
-        )
+      let is_iterator = condition is None && continue_block.length() == 0
+      let binder_pairs : Array[(String, SubExpr)] = []
+      let bound_before = ctx.bound_names.length()
+      for (binder, init_expr) in binders_list {
+        if binder.name == "_" {
+          raise error_at(
+            loc, "discarded for loop variable '_' is not supported in the subset",
+          )
+        }
+        ctx.bound_names.push(binder.name)
+        binder_pairs.push((binder.name, extract_expr(init_expr, ctx)))
       }
-      let (init_binder, init_expr) = binders_list[0]
-      let conts = continue_block.to_array()
-      if conts.length() != 1 {
-        raise error_at(
-          loc,
-          "for loops support exactly one step binding in the subset, got \{conts.length()}",
-        )
-      }
-      let (step_binder, step_expr) = conts[0]
-      if step_binder.name != init_binder.name {
-        raise error_at(
-          loc,
-          "for step must update the loop variable '\{init_binder.name}', got '\{step_binder.name}'",
-        )
-      }
-      if init_binder.name == "_" {
-        raise error_at(
-          loc, "discarded for loop variable '_' is not supported in the subset",
-        )
-      }
-      let init_expr_ = extract_expr(init_expr, ctx)
       let cond_expr = match condition {
         Some(c) => Some(extract_expr(c, ctx))
         None => None
       }
-      let step_expr_ = extract_expr(step_expr, ctx)
-      ctx.bound_names.push(init_binder.name)
+      let step_pairs : Array[(String, SubExpr)] = []
+      if !is_iterator {
+        for (step_binder, step_expr) in continue_block.to_array() {
+          let mut found = false
+          for (name, _) in binder_pairs {
+            if name == step_binder.name {
+              found = true
+            }
+          }
+          if !found {
+            raise error_at(
+              loc,
+              "for step '\{step_binder.name}' does not match any init binding",
+            )
+          }
+          step_pairs.push((step_binder.name, extract_expr(step_expr, ctx)))
+        }
+      }
       let body_expr = extract_expr(body, ctx)
       let else_expr = match for_else {
         Some(e) => Some(extract_expr(e, ctx))
         None => None
       }
-      let _ = ctx.bound_names.pop()
+      while ctx.bound_names.length() > bound_before {
+        let _ = ctx.bound_names.pop()
+      }
       SFor(
-        init_binder.name,
-        init_expr_,
+        binder_pairs,
         cond_expr,
-        SAssign(init_binder.name, step_expr_, None),
+        step_pairs,
         body_expr,
         else_expr,
         match label {
           Some(l) => Some(l.name)
           None => None
         },
+        is_iterator,
       )
     }
     ForEach(
@@ -6354,29 +6386,28 @@ fn extract_expr(
           raise error_at(loc, "where clauses are not supported in the subset")
         None => ()
       }
-      if init.length() != 0 || continue_block.length() != 0 {
-        raise error_at(
-          loc, "for x in ... with init or continue blocks is not supported in the subset",
-        )
-      }
       let patterns_list = patterns.to_array()
-      if patterns_list.length() != 1 {
+      if patterns_list.length() == 0 || patterns_list.length() > 2 {
         raise error_at(
           loc,
-          "for x in ... supports exactly one loop variable in the subset, got \{patterns_list.length()}",
+          "for x in ... supports one or two loop variables in the subset, got \{patterns_list.length()}",
         )
       }
-      let binder = match patterns_list[0] {
-        Var(binder) => binder
-        _ =>
+      let pattern_names : Array[String] = []
+      for pattern in patterns_list {
+        let binder = match pattern {
+          Var(binder) => binder
+          _ =>
+            raise error_at(
+              loc, "for x in ... only supports variable patterns in the subset",
+            )
+        }
+        if binder.name == "_" {
           raise error_at(
-            loc, "for x in ... only supports a single variable pattern in the subset",
+            loc, "discarded for x in ... variable '_' is not supported in the subset",
           )
-      }
-      if binder.name == "_" {
-        raise error_at(
-          loc, "discarded for x in ... variable '_' is not supported in the subset",
-        )
+        }
+        pattern_names.push(binder.name)
       }
       match expr {
         Infix(op~, lhs~, rhs~, ..) => {
@@ -6385,6 +6416,13 @@ fn extract_expr(
           }
           match op_name {
             "..<" | "..=" | "..<=" | ">=.." | ">.." => {
+              // Range iteration takes no init or continue block:
+              // the range itself is the loop state.
+              if init.length() != 0 || continue_block.length() != 0 {
+                raise error_at(
+                  loc, "range for loops do not support init or continue blocks in the subset",
+                )
+              }
               // Range iteration needs only integer bounds; the range
               // expression itself is consumed here (no SubExpr for it).
               // Inclusive operators include the `hi` endpoint; reverse
@@ -6397,9 +6435,14 @@ fn extract_expr(
                 ">=.." | ">.." => true
                 _ => false
               }
+              if pattern_names.length() != 1 {
+                raise error_at(
+                  loc, "range for loops support exactly one loop variable in the subset",
+                )
+              }
               let lo_expr = extract_expr(lhs, ctx)
               let hi_expr = extract_expr(rhs, ctx)
-              ctx.bound_names.push(binder.name)
+              ctx.bound_names.push(pattern_names[0])
               let body_expr = extract_expr(body, ctx)
               let else_expr = match else_block {
                 Some(e) => Some(extract_expr(e, ctx))
@@ -6407,7 +6450,7 @@ fn extract_expr(
               }
               let _ = ctx.bound_names.pop()
               SForEach(
-                binder.name,
+                pattern_names[0],
                 lo_expr,
                 hi_expr,
                 body_expr,
@@ -6428,19 +6471,50 @@ fn extract_expr(
           }
         }
         _ => {
-          // Non-range `for x in expr`: only `Array[Int]` iteration is
-          // supported; typecheck rejects other iterable types.
+          // Non-range `for patterns in expr; init; continue_block`
+          // { body }: the init expressions are evaluated once before
+          // the first iteration and may see earlier init binders;
+          // the continue names must match the init names exactly
+          // (typecheck checks the value types).
           let iter_expr = extract_expr(expr, ctx)
-          ctx.bound_names.push(binder.name)
+          let init_pairs : Array[(String, SubExpr)] = []
+          let bound_before = ctx.bound_names.length()
+          for (binder, init_expr) in init.to_array() {
+            ctx.bound_names.push(binder.name)
+            init_pairs.push((binder.name, extract_expr(init_expr, ctx)))
+          }
+          for name in pattern_names {
+            ctx.bound_names.push(name)
+          }
+          let continue_pairs : Array[(String, SubExpr)] = []
+          for (binder, continue_expr) in continue_block.to_array() {
+            let mut found = false
+            for (name, _) in init_pairs {
+              if name == binder.name {
+                found = true
+              }
+            }
+            if !found {
+              raise error_at(
+                loc,
+                "for x in ... continue '\{binder.name}' does not match any init binding",
+              )
+            }
+            continue_pairs.push((binder.name, extract_expr(continue_expr, ctx)))
+          }
           let body_expr = extract_expr(body, ctx)
           let else_expr = match else_block {
             Some(e) => Some(extract_expr(e, ctx))
             None => None
           }
-          let _ = ctx.bound_names.pop()
+          while ctx.bound_names.length() > bound_before {
+            let _ = ctx.bound_names.pop()
+          }
           SForEachArray(
-            binder.name,
+            pattern_names,
             iter_expr,
+            init_pairs,
+            continue_pairs,
             body_expr,
             else_expr,
             match label {
@@ -6465,12 +6539,16 @@ fn extract_expr(
       )
     }
     Continue(args~, label~, loc~) => {
-      if args.length() != 0 {
-        raise error_at(
-          loc, "continue with value arguments is not supported in the subset",
-        )
+      let _ = loc
+      // `continue` / `continue expr` / `continue expr1, expr2`: the
+      // values are checked against the enclosing loop's binder
+      // types in typecheck.
+      let values : Array[SubExpr] = []
+      for arg in args {
+        values.push(extract_expr(arg, ctx))
       }
       SContinue(
+        values,
         match label {
           Some(l) => Some(l.name)
           None => None

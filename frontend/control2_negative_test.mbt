@@ -47,7 +47,7 @@ test "errors: break/continue with value arguments" {
     #|  0
     #|}
   expect_failure(
-    continue_args, "continue with value arguments is not supported",
+    continue_args, "continue with 2 value(s) does not match the enclosing loop's 0 binder(s)",
   )
 }
 
@@ -59,7 +59,7 @@ test "errors: for x in ... shape restrictions" {
     #|  0
     #|}
   expect_failure(
-    multi_pattern, "for x in ... supports exactly one loop variable",
+    multi_pattern, "range for loops support exactly one loop variable in the subset",
   )
   let tuple_pattern =
     #|fn f(n : Int) -> Int {
@@ -67,7 +67,7 @@ test "errors: for x in ... shape restrictions" {
     #|  0
     #|}
   expect_failure(
-    tuple_pattern, "for x in ... only supports a single variable pattern",
+    tuple_pattern, "for x in ... only supports variable patterns in the subset",
   )
   let with_init =
     #|fn f(n : Int) -> Int {
@@ -76,7 +76,7 @@ test "errors: for x in ... shape restrictions" {
     #|  t
     #|}
   expect_failure(
-    with_init, "for x in ... with init or continue blocks is not supported",
+    with_init, "range for loops do not support init or continue blocks in the subset",
   )
   let with_continue =
     #|fn f(n : Int) -> Int {
@@ -85,7 +85,7 @@ test "errors: for x in ... shape restrictions" {
     #|  t
     #|}
   expect_failure(
-    with_continue, "for x in ... with init or continue blocks is not supported",
+    with_continue, "range for loops do not support init or continue blocks in the subset",
   )
   let dotdot =
     #|fn f(n : Int) -> Int {
@@ -101,7 +101,7 @@ test "errors: for x in ... shape restrictions" {
     #|  0
     #|}
   expect_failure(
-    non_array_iterable, "for x in ... iterable must be an Array type",
+    non_array_iterable, "for x in ... iterable must be an Array, FixedArray",
   )
   let bool_bound =
     #|fn f(n : Int) -> Int {

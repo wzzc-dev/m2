@@ -124,6 +124,17 @@ priv struct LoopTarget {
   /// fall-through predecessor through `join_branches`; a `break`
   /// appends its own entry before branching.
   break_vals : Array[(@IR.BasicBlock, &@IR.Value)]?
+  /// Init-binder alloca slots for loops whose binders are rebound
+  /// by `continue`: the C-style `for` binders, `for x in ...; init`
+  /// binders, and iterator-form `for x = expr` binders. A valued
+  /// `continue` stores its values here before branching to the
+  /// loop's re-entry block; an empty array for `while`, ranges and
+  /// labelled blocks.
+  binder_slots : Array[&@IR.Value]
+  /// Iterator-form only: the body block that a valued `continue`
+  /// branches to (skipping init re-evaluation). `None` for every
+  /// other loop, where a valued `continue` never occurs.
+  valued_continue_bb : @IR.BasicBlock?
 }
 
 ///|
@@ -4602,6 +4613,8 @@ fn Lowerer::lower_expr(
           Some(_) => Some(break_vals)
           None => None
         },
+        binder_slots: [],
+        valued_continue_bb: None,
       })
       let _ = self.lower_expr(body, env, mut_env, body_loops)
       let body_end = self.builder.getInsertBlock()
@@ -4634,76 +4647,163 @@ fn Lowerer::lower_expr(
           raise FrontendError("internal lowering error: while nobreak mismatch")
       }
     }
-    TEFor(name, init, cond_opt, step, body, else_opt, label) => {
-      let init_value = self.lower_as_value(
-        init, env, mut_env, loops, "for loop init",
-      )
+    TEFor(binders, cond_opt, steps, body, else_opt, label, is_iterator) => {
       let func = self.builder.getInsertFunction()
-      let ptr = self.builder.createAlloca(
-        self.alloca_type(init.ty),
-        name=self.fresh_name("for_\{name}"),
-      )
-      let _ = self.builder.createStore(init_value, ptr)
+      // One alloca per binder; init expressions are evaluated in
+      // source order (each may use earlier binders), so the envs
+      // grow as binders are stored. The alloca's IR type comes from
+      // the init value; the body/condition/step reads it through
+      // `mut_env` (a load + incref, like `TEVar`).
       let loop_env = env.copy()
       let loop_mut = mut_env.copy()
-      loop_mut.set(name, ptr)
-      let cond_bb = self.add_block(func, "for_cond")
-      let body_bb = self.add_block(func, "for_body")
-      let step_bb = self.add_block(func, "for_step")
+      let binder_slots : Array[&@IR.Value] = []
+      let binder_tys : Array[ResTy] = []
+      for (name, init) in binders {
+        let init_value = self.lower_as_value(
+          init, loop_env, loop_mut, loops, "for loop init",
+        )
+        let ptr = self.builder.createAlloca(
+          self.alloca_type(init.ty),
+          name=self.fresh_name("for_\{name}"),
+        )
+        let _ = self.builder.createStore(init_value, ptr)
+        loop_mut.set(name, ptr)
+        binder_slots.push(ptr)
+        binder_tys.push(init.ty)
+      }
       let merge_bb = self.add_block(func, "for_merge")
-      let nobreak_bb = match else_opt {
-        Some(_) => Some(self.add_block(func, "for_nobreak"))
-        None => None
+      // The iterator form has no condition, so a `nobreak` block
+      // would be unreachable (the loop exits only via `break`);
+      // allocate one only for the C-style form.
+      let nobreak_bb = match (else_opt, is_iterator) {
+        (Some(_), false) => Some(self.add_block(func, "for_nobreak"))
+        _ => None
       }
       let break_vals : Array[(@IR.BasicBlock, &@IR.Value)] = []
-      let _ = self.builder.createBr(cond_bb)
-      self.builder.setInsertPoint(cond_bb)
-      match cond_opt {
-        Some(cond) => {
-          let cond_value = self.lower_as_value(
-            cond, loop_env, loop_mut, loops, "for condition",
-          )
-          let cond_end = self.builder.getInsertBlock()
-          if cond_end.getTerminator() is None {
-            let _ = self.builder.createCondBr(
-              cond_value,
-              body_bb,
-              match nobreak_bb {
-                Some(bb) => bb
-                None => merge_bb
-              },
-            )
-          }
-        }
-        None => {
-          let _ = self.builder.createBr(body_bb)
-        }
+      let body_bb = self.add_block(func, "for_body")
+      // A plain `continue` goes to `plain_bb` (the re-evaluation
+      // head for the iterator form, the step block for C-style);
+      // a valued `continue` stores its values into the binder slots
+      // and goes to `valued_continue_bb` (the body, iterator form
+      // only). The target record is pushed once, before any body
+      // lowering, so both destinations must be known up front.
+      let (plain_bb, valued_bb) = match is_iterator {
+        true => (self.add_block(func, "for_head"), Some(body_bb))
+        false => (self.add_block(func, "for_step"), None)
       }
-      self.builder.setInsertPoint(body_bb)
-      // `continue` in a C-style `for` runs the step, not the condition.
       let body_loops = loops.copy()
       body_loops.push({
         label,
         is_loop: true,
         merge_bb,
-        continue_bb: step_bb,
+        continue_bb: plain_bb,
         scope_depth: self.drop_scopes.length(),
         handle_depth: self.handle_frames.length(),
         break_vals: match else_opt {
           Some(_) => Some(break_vals)
           None => None
         },
+        binder_slots,
+        valued_continue_bb: valued_bb,
       })
-      let _ = self.lower_expr(body, loop_env, loop_mut, body_loops)
-      let body_end = self.builder.getInsertBlock()
-      if body_end.getTerminator() is None {
-        let _ = self.builder.createBr(step_bb)
-      }
-      self.builder.setInsertPoint(step_bb)
-      let _ = self.lower_expr(step, loop_env, loop_mut, body_loops)
-      let step_end = self.builder.getInsertBlock()
-      if step_end.getTerminator() is None {
+      if is_iterator {
+        // Iterator form `for x = expr { ... }`: a plain `continue`
+        // and body fall-through branch to `head_bb`, which
+        // re-evaluates every init expression and stores the fresh
+        // values (dropping the previous ones); a valued `continue`
+        // stores its own values and branches to `body_bb` instead.
+        // The entry block already evaluated and stored the initial
+        // values, so the first iteration goes straight to the body;
+        // the head is only a re-evaluation target.
+        let head_bb = plain_bb
+        let _ = self.builder.createBr(body_bb)
+        self.builder.setInsertPoint(head_bb)
+        for i in 0..<binders.length() {
+          let (_, init) = binders[i]
+          let init_value = self.lower_as_value(
+            init, loop_env, loop_mut, loops, "for loop init",
+          )
+          if is_counted_ty(binder_tys[i]) {
+            let old_value = self.builder.createLoad(
+              self.alloca_type(init.ty),
+              binder_slots[i],
+            )
+            let _ = self.builder.createStore(init_value, binder_slots[i])
+            self.drop_value(binder_tys[i], old_value)
+          } else {
+            let _ = self.builder.createStore(init_value, binder_slots[i])
+          }
+        }
+        let _ = self.builder.createBr(body_bb)
+        self.builder.setInsertPoint(body_bb)
+        let _ = self.lower_expr(body, loop_env, loop_mut, body_loops)
+        let body_end = self.builder.getInsertBlock()
+        if body_end.getTerminator() is None {
+          let _ = self.builder.createBr(head_bb)
+        }
+      } else {
+        // C-style `for binders; cond?; steps { body }`: the
+        // condition tests the binders, `continue` runs the steps.
+        let cond_bb = self.add_block(func, "for_cond")
+        let step_bb = plain_bb
         let _ = self.builder.createBr(cond_bb)
+        self.builder.setInsertPoint(cond_bb)
+        match cond_opt {
+          Some(cond) => {
+            let cond_value = self.lower_as_value(
+              cond, loop_env, loop_mut, loops, "for condition",
+            )
+            let cond_end = self.builder.getInsertBlock()
+            if cond_end.getTerminator() is None {
+              let _ = self.builder.createCondBr(
+                cond_value,
+                body_bb,
+                match nobreak_bb {
+                  Some(bb) => bb
+                  None => merge_bb
+                },
+              )
+            }
+          }
+          None => {
+            let _ = self.builder.createBr(body_bb)
+          }
+        }
+        self.builder.setInsertPoint(body_bb)
+        let _ = self.lower_expr(body, loop_env, loop_mut, body_loops)
+        let body_end = self.builder.getInsertBlock()
+        if body_end.getTerminator() is None {
+          let _ = self.builder.createBr(step_bb)
+        }
+        self.builder.setInsertPoint(step_bb)
+        // Steps are assignments in source order; a step whose value
+        // is counted drops the previous slot value (like TEAssign).
+        for (name, step) in steps {
+          let step_value = self.lower_as_value(
+            step, loop_env, loop_mut, body_loops, "for loop step",
+          )
+          let slot = match loop_mut.get(name) {
+            Some(slot) => slot
+            None =>
+              raise FrontendError(
+                "internal lowering error: for step '\{name}' has no binder slot",
+              )
+          }
+          if is_counted_ty(step.ty) {
+            let old_value = self.builder.createLoad(
+              self.alloca_type(step.ty),
+              slot,
+            )
+            let _ = self.builder.createStore(step_value, slot)
+            self.drop_value(step.ty, old_value)
+          } else {
+            let _ = self.builder.createStore(step_value, slot)
+          }
+        }
+        let step_end = self.builder.getInsertBlock()
+        if step_end.getTerminator() is None {
+          let _ = self.builder.createBr(cond_bb)
+        }
       }
       match (else_opt, nobreak_bb) {
         (None, None) => {
@@ -4713,9 +4813,9 @@ fn Lowerer::lower_expr(
         (Some(else_expr), Some(nobreak_block)) => {
           // The `nobreak` block is the normal-exit predecessor:
           // its value joins the break values through a PHI. The
-          // loop variable is still bound here (the nobreak block
-          // may reference it), but breaks in it were already
-          // collected from body/step only.
+          // loop variables are still bound here (the nobreak block
+          // may reference them), but breaks in it were already
+          // collected from body/steps only.
           self.builder.setInsertPoint(nobreak_block)
           let else_val = self.lower_expr(else_expr, loop_env, loop_mut, loops)
           let else_end = self.builder.getInsertBlock()
@@ -4732,6 +4832,17 @@ fn Lowerer::lower_expr(
             else_reaches,
           )
         }
+        (Some(_), None) =>
+          // Iterator form with a `nobreak` block: the block is
+          // unreachable, so the merge joins only the break values.
+          self.join_break_merge(
+            merge_bb,
+            expr.ty,
+            break_vals,
+            self.builder.getInsertBlock(),
+            None,
+            false,
+          )
         _ =>
           raise FrontendError("internal lowering error: for nobreak mismatch")
       }
@@ -4801,6 +4912,8 @@ fn Lowerer::lower_expr(
           Some(_) => Some(break_vals)
           None => None
         },
+        binder_slots: [],
+        valued_continue_bb: None,
       })
       let _ = self.lower_expr(body, env, loop_mut, body_loops)
       let body_end = self.builder.getInsertBlock()
@@ -4895,13 +5008,61 @@ fn Lowerer::lower_expr(
       }
       None
     }
-    TEContinue(label) => {
+    TEContinue(values, label) => {
       match find_continue_target(label, loops) {
         Some(target) =>
           if !self.block_terminated() {
-            self.unwind_scopes(target.scope_depth)
-            self.unwind_handles(target.handle_depth)
-            let _ = self.builder.createBr(target.continue_bb)
+            match values {
+              [] => {
+                // Plain `continue`: re-evaluate / step / next
+                // element, via `continue_bb`.
+                self.unwind_scopes(target.scope_depth)
+                self.unwind_handles(target.handle_depth)
+                let _ = self.builder.createBr(target.continue_bb)
+              }
+              _ => {
+                // Valued `continue`: evaluate the values, store
+                // them into the binder slots — dropping the
+                // previous counted values — then branch. The
+                // iterator form skips init re-evaluation
+                // (`valued_continue_bb` = body); `for x in ...; init`
+                // continues at the step block (`continue_bb`), which
+                // advances the index and re-tests the bound.
+                let new_values : Array[&@IR.Value] = []
+                for value in values {
+                  new_values.push(
+                    self.lower_as_value(
+                      value, env, mut_env, loops, "continue value",
+                    ),
+                  )
+                }
+                self.unwind_scopes(target.scope_depth)
+                self.unwind_handles(target.handle_depth)
+                for i in 0..<new_values.length() {
+                  let value = new_values[i]
+                  let slot = target.binder_slots[i]
+                  let value_ty = values[i].ty
+                  if is_counted_ty(value_ty) {
+                    let old_value = self.builder.createLoad(
+                      self.alloca_type(value_ty),
+                      slot,
+                    )
+                    let _ = self.builder.createStore(value, slot)
+                    self.drop_value(value_ty, old_value)
+                  } else {
+                    let _ = self.builder.createStore(value, slot)
+                  }
+                }
+                match target.valued_continue_bb {
+                  Some(body_bb) => {
+                    let _ = self.builder.createBr(body_bb)
+                  }
+                  None => {
+                    let _ = self.builder.createBr(target.continue_bb)
+                  }
+                }
+              }
+            }
           }
         None =>
           raise FrontendError(
@@ -4939,6 +5100,8 @@ fn Lowerer::lower_expr(
         } else {
           Some(break_vals)
         },
+        binder_slots: [],
+        valued_continue_bb: None,
       })
       let result = self.lower_expr(body, env, mut_env, block_loops)
       let body_end = self.builder.getInsertBlock()
@@ -6053,139 +6216,377 @@ fn Lowerer::lower_expr(
       self.lower_string_trim(target, chars_opt, env, mut_env, loops)
     TEStringCase(target, to_lower) =>
       self.lower_string_case(target, to_lower, env, mut_env, loops)
-    TEForEachArray(name, iterable, body, else_opt, label) => {
-      // `for x in xs`: index `i` walks 0..length-1 against a cached
-      // length read once up front (bounds are fixed at loop entry).
-      // The iterable's fresh owned reference is held for the whole
-      // loop and released at the end.
-      let array_ptr = self.lower_as_value(
-        iterable, env, mut_env, loops, "for x in ... iterable",
-      )
-      let length_value = self.builder.createLoad(
-        self.i32_ty,
-        self.header_meta_ptr(array_ptr),
-      )
+    TEForEachArray(names, iterable, init, continue_block, body, else_opt, label) => {
+      // `for patterns in iterable; init; continue_block { body }`:
+      // the iterable is evaluated once; the loop walks it by index
+      // (Array / view / FixedArray / Bytes / String) or by pulling
+      // an Iter cursor. Init binders are mutable slots evaluated
+      // once before the first iteration (each may use earlier
+      // init binders); a valued `continue` stores into them and
+      // branches to the step, which advances the index and
+      // re-tests the bound. The iterable's fresh owned reference
+      // is held for the whole loop and released at the end.
       let func = self.builder.getInsertFunction()
-      let index_ptr = self.builder.createAlloca(
-        self.i32_ty,
-        name=self.fresh_name("for_\{name}_idx"),
-      )
-      let _ = self.builder.createStore(
-        (self.ctx.getConstInt32(0) : &@IR.Value),
-        index_ptr,
-      )
-      let cond_bb = self.add_block(func, "for_each_array_cond")
-      let body_bb = self.add_block(func, "for_each_array_body")
-      let step_bb = self.add_block(func, "for_each_array_step")
+      // Init binders first: their envs grow progressively.
+      let loop_env = env.copy()
+      let loop_mut = mut_env.copy()
+      let init_slots : Array[&@IR.Value] = []
+      let init_tys : Array[ResTy] = []
+      for (name, init_expr) in init {
+        let value = self.lower_as_value(
+          init_expr, loop_env, loop_mut, loops, "for x in ... init",
+        )
+        let ptr = self.builder.createAlloca(
+          self.alloca_type(init_expr.ty),
+          name=self.fresh_name("for_\{name}"),
+        )
+        let _ = self.builder.createStore(value, ptr)
+        loop_mut.set(name, ptr)
+        init_slots.push(ptr)
+        init_tys.push(init_expr.ty)
+      }
+      // Continue expressions are re-checked against the init types
+      // by typecheck; here they are kept as name -> TypedExpr for
+      // the step block (source order).
+      let break_vals : Array[(@IR.BasicBlock, &@IR.Value)] = []
       let merge_bb = self.add_block(func, "for_each_array_merge")
       let nobreak_bb = match else_opt {
         Some(_) => Some(self.add_block(func, "for_each_array_nobreak"))
         None => None
       }
-      let break_vals : Array[(@IR.BasicBlock, &@IR.Value)] = []
-      let _ = self.builder.createBr(cond_bb)
-      self.builder.setInsertPoint(cond_bb)
-      let current = self.builder.createLoad(self.i32_ty, index_ptr)
-      let cmp_lhs = current
-      let cmp_rhs = length_value
-      let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
-      let cond_end = self.builder.getInsertBlock()
-      if cond_end.getTerminator() is None {
-        let _ = self.builder.createCondBr(
-          in_range,
-          body_bb,
-          match nobreak_bb {
-            Some(bb) => bb
-            None => merge_bb
-          },
-        )
-      }
-      self.builder.setInsertPoint(body_bb)
       let body_loops = loops.copy()
       body_loops.push({
         label,
         is_loop: true,
         merge_bb,
-        continue_bb: step_bb,
+        continue_bb: self.add_block(func, "for_each_array_step"),
         scope_depth: self.drop_scopes.length(),
         handle_depth: self.handle_frames.length(),
         break_vals: match else_opt {
           Some(_) => Some(break_vals)
           None => None
         },
+        binder_slots: init_slots,
+        valued_continue_bb: None,
       })
-      // The loop variable binds the element value (loaded via GEP) in a
-      // fresh immutable environment; it is not mutable. The element
-      // is borrowed from the array: reads of the loop variable incref
-      // their own copies (see TEVar), so no incref is needed here —
-      // the array remains the sole owner of the element.
-      let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
-      let elem_res = match iterable.ty {
-        ResArray(elem) => elem
-        _ =>
-          raise FrontendError(
-            "internal lowering error: for x in ... iterable is not an Array",
-          )
-      }
-      let elem_ty = self.elem_type(elem_res)
-      let elem_ptr = self.element_ptr(array_ptr, elem_ty, index_value)
-      let element = self.builder.createLoad(elem_ty, elem_ptr)
-      let body_env = env.copy()
-      body_env.set(name, (element : &@IR.Value))
-      let _ = self.lower_expr(body, body_env, mut_env, body_loops)
-      let body_end = self.builder.getInsertBlock()
-      if body_end.getTerminator() is None {
-        let _ = self.builder.createBr(step_bb)
-      }
-      self.builder.setInsertPoint(step_bb)
-      let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
-      let incremented = self.builder.createAdd(
-        next_value,
-        (self.ctx.getConstInt32(1) : &@IR.Value),
-      )
-      let _ = self.builder.createStore(incremented, index_ptr)
-      let step_end = self.builder.getInsertBlock()
-      if step_end.getTerminator() is None {
-        let _ = self.builder.createBr(cond_bb)
-      }
-      match (else_opt, nobreak_bb) {
-        (None, None) => {
-          self.builder.setInsertPoint(merge_bb)
-          self.drop_value(iterable.ty, array_ptr)
-          None
-        }
-        (Some(else_expr), Some(nobreak_block)) => {
-          // The `nobreak` block is the normal-exit predecessor:
-          // its value joins the break values through a PHI. The
-          // iterable is not a tracked scope (a `break` unwinds only
-          // scopes above the loop's entry depth), so it is released
-          // once in `merge_bb` after the join — every predecessor
-          // (break or fall-through) reaches the merge exactly once.
-          self.builder.setInsertPoint(nobreak_block)
-          let else_val = self.lower_expr(else_expr, env, mut_env, loops)
-          let else_end = self.builder.getInsertBlock()
-          let else_reaches = else_end.getTerminator() is None
-          if else_reaches {
-            let _ = self.builder.createBr(merge_bb)
+      let step_bb = body_loops[body_loops.length() - 1].continue_bb
+      let body_bb = self.add_block(func, "for_each_array_body")
+      let body_env = loop_env.copy()
+      let body_mut = loop_mut.copy()
+      let result = match iterable.ty {
+        ResIter(_) => {
+          // Single-pass `Iter`: pull through a cursor built once
+          // from the iterable expression. The cursor owns its
+          // source references; `iter_cursor_cleanup` releases them
+          // in the merge block, after the join, like the index
+          // path releases the iterable itself.
+          let cursor = self.build_iter_cursor(iterable, env, mut_env, loops)
+          let elem_ty = match iterable.ty {
+            ResIter(elem) => elem
+            _ =>
+              raise FrontendError(
+                "internal lowering error: for x in ... Iter iterable",
+              )
           }
-          let joined = self.join_break_merge(
-            merge_bb,
-            expr.ty,
-            break_vals,
-            else_end,
-            else_val,
-            else_reaches,
+          let cond_bb = self.add_block(func, "for_each_array_cond")
+          let _ = self.builder.createBr(cond_bb)
+          self.builder.setInsertPoint(cond_bb)
+          let pulled = self.iter_pull_cursor(
+            cursor, body_bb, merge_bb, env, mut_env, loops,
           )
-          if self.builder.getInsertBlock() == merge_bb {
-            self.drop_value(iterable.ty, array_ptr)
+          match pulled {
+            Some(element) => {
+              self.builder.setInsertPoint(body_bb)
+              body_env.set(names[0], (element : &@IR.Value))
+              let _ = self.lower_expr(body, body_env, body_mut, body_loops)
+              let body_end = self.builder.getInsertBlock()
+              if body_end.getTerminator() is None {
+                let _ = self.builder.createBr(step_bb)
+              }
+              self.builder.setInsertPoint(step_bb)
+              // The cursor advanced during the pull; nothing to
+              // step. Continue expressions update the init
+              // binders, exactly as on the index-walk path.
+              for (name, continue_expr) in continue_block {
+                let value = self.lower_as_value(
+                  continue_expr, body_env, body_mut, body_loops, "for x in ... continue",
+                )
+                let slot = match body_mut.get(name) {
+                  Some(slot) => slot
+                  None =>
+                    raise FrontendError(
+                      "internal lowering error: for x in ... continue '\{name}' has no init slot",
+                    )
+                }
+                if is_counted_ty(continue_expr.ty) {
+                  let old_value = self.builder.createLoad(
+                    self.alloca_type(continue_expr.ty),
+                    slot,
+                  )
+                  let _ = self.builder.createStore(value, slot)
+                  self.drop_value(continue_expr.ty, old_value)
+                } else {
+                  let _ = self.builder.createStore(value, slot)
+                }
+              }
+              let step_end = self.builder.getInsertBlock()
+              if step_end.getTerminator() is None {
+                let _ = self.builder.createBr(cond_bb)
+              }
+            }
+            None => ()
           }
-          joined
+          match (else_opt, nobreak_bb) {
+            (None, None) => {
+              self.builder.setInsertPoint(merge_bb)
+              self.iter_cursor_cleanup(cursor)
+              None
+            }
+            (Some(else_expr), Some(nobreak_block)) => {
+              self.builder.setInsertPoint(nobreak_block)
+              let else_val = self.lower_expr(
+                else_expr, loop_env, loop_mut, loops,
+              )
+              let else_end = self.builder.getInsertBlock()
+              let else_reaches = else_end.getTerminator() is None
+              if else_reaches {
+                let _ = self.builder.createBr(merge_bb)
+              }
+              let joined = self.join_break_merge(
+                merge_bb,
+                expr.ty,
+                break_vals,
+                else_end,
+                else_val,
+                else_reaches,
+              )
+              if self.builder.getInsertBlock() == merge_bb {
+                self.iter_cursor_cleanup(cursor)
+              }
+              joined
+            }
+            _ =>
+              raise FrontendError(
+                "internal lowering error: for x in ... Iter nobreak mismatch",
+              )
+          }
         }
-        _ =>
-          raise FrontendError(
-            "internal lowering error: for x in ... array nobreak mismatch",
+        _ => {
+          // Index-walk path. The loop variable(s) are bound from
+          // the element at the current index (borrowed; reads
+          // incref their own copies, like the old Array path).
+          let array_ptr = self.lower_as_value(
+            iterable, env, mut_env, loops, "for x in ... iterable",
           )
+          let index_ptr = self.builder.createAlloca(
+            self.i32_ty,
+            name=self.fresh_name("for_idx"),
+          )
+          let _ = self.builder.createStore(
+            (self.ctx.getConstInt32(0) : &@IR.Value),
+            index_ptr,
+          )
+          let (base_ptr, start_value, length_value) = match iterable.ty {
+            ResStringView => {
+              let buf = self.builder.createLoad(
+                self.ptr_ty,
+                self.view_field_ptr(array_ptr, 0, self.ptr_ty),
+              )
+              let start = self.builder.createLoad(
+                self.i32_ty,
+                self.view_field_ptr(array_ptr, 1, self.i32_ty),
+              )
+              let end = self.builder.createLoad(
+                self.i32_ty,
+                self.view_field_ptr(array_ptr, 2, self.i32_ty),
+              )
+              let len = self.builder.createSub(end, start)
+              (buf, start, len)
+            }
+            ResArrayView(_) | ResMutArrayView(_) | ResBytesView => {
+              let buf = self.builder.createLoad(
+                self.ptr_ty,
+                self.view_field_ptr(array_ptr, 0, self.ptr_ty),
+              )
+              let start = self.builder.createLoad(
+                self.i32_ty,
+                self.view_field_ptr(array_ptr, 1, self.i32_ty),
+              )
+              let len = self.builder.createLoad(
+                self.i32_ty,
+                self.view_field_ptr(array_ptr, 2, self.i32_ty),
+              )
+              (buf, start, len)
+            }
+            ResArray(_)
+            | ResFixedArray(_)
+            | ResReadOnlyArray(_)
+            | ResUninitializedArray(_)
+            | ResBytes
+            | ResString => {
+              let len = self.builder.createLoad(
+                self.i32_ty,
+                self.header_meta_ptr(array_ptr),
+              )
+              (array_ptr, (self.ctx.getConstInt32(0) : &@IR.Value), len)
+            }
+            other =>
+              raise FrontendError(
+                "internal lowering error: for x in ... iterable has unsupported type \{res_name(other)}",
+              )
+          }
+          let cond_bb = self.add_block(func, "for_each_array_cond")
+          let _ = self.builder.createBr(cond_bb)
+          self.builder.setInsertPoint(cond_bb)
+          let current = self.builder.createLoad(self.i32_ty, index_ptr)
+          let in_range = self.builder.createICmpSLT(current, length_value)
+          let cond_end = self.builder.getInsertBlock()
+          if cond_end.getTerminator() is None {
+            let _ = self.builder.createCondBr(
+              in_range,
+              body_bb,
+              match nobreak_bb {
+                Some(bb) => bb
+                None => merge_bb
+              },
+            )
+          }
+          self.builder.setInsertPoint(body_bb)
+          let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+          let backing_index = if res_eq(iterable.ty, ResStringView) ||
+            iterable.ty is ResArrayView(_) ||
+            iterable.ty is ResMutArrayView(_) ||
+            res_eq(iterable.ty, ResBytesView) {
+            self.builder.createAdd(start_value, index_value)
+          } else {
+            index_value
+          }
+          // Bind the loop variable(s): single = element, dual =
+          // (window-relative index, element).
+          let element = match iterable.ty {
+            ResBytes | ResBytesView => {
+              let byte = self.builder.createLoad(
+                (self.ctx.getInt8Ty() : &@IR.Type),
+                self.element_ptr(
+                  base_ptr,
+                  (self.ctx.getInt8Ty() : &@IR.Type),
+                  backing_index,
+                ),
+              )
+              self.builder.createZExt(byte, (self.i32_ty : &@IR.IntegerType))
+            }
+            ResString | ResStringView => {
+              let unit = self.builder.createLoad(
+                (self.i16_ty : &@IR.Type),
+                self.element_ptr(
+                  base_ptr,
+                  (self.i16_ty : &@IR.Type),
+                  backing_index,
+                ),
+              )
+              self.zero_extend_i16(unit)
+            }
+            _ => {
+              let elem_ty = match iterable.ty {
+                ResArray(elem)
+                | ResFixedArray(elem)
+                | ResArrayView(elem)
+                | ResMutArrayView(elem)
+                | ResReadOnlyArray(elem)
+                | ResUninitializedArray(elem) => elem
+                _ =>
+                  raise FrontendError(
+                    "internal lowering error: for x in ... element type missing",
+                  )
+              }
+              let elem_ir = self.elem_type(elem_ty)
+              let elem_ptr = self.element_ptr(base_ptr, elem_ir, backing_index)
+              self.builder.createLoad(elem_ir, elem_ptr)
+            }
+          }
+          if names.length() == 1 {
+            body_env.set(names[0], (element : &@IR.Value))
+          } else {
+            // Dual binder: the index value is the window-relative
+            // counter (the same `index_value` used for the walk).
+            body_env.set(names[0], (index_value : &@IR.Value))
+            body_env.set(names[1], (element : &@IR.Value))
+          }
+          let _ = self.lower_expr(body, body_env, body_mut, body_loops)
+          let body_end = self.builder.getInsertBlock()
+          if body_end.getTerminator() is None {
+            let _ = self.builder.createBr(step_bb)
+          }
+          self.builder.setInsertPoint(step_bb)
+          let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+          let incremented = self.builder.createAdd(
+            next_value,
+            (self.ctx.getConstInt32(1) : &@IR.Value),
+          )
+          let _ = self.builder.createStore(incremented, index_ptr)
+          for (name, continue_expr) in continue_block {
+            let value = self.lower_as_value(
+              continue_expr, body_env, body_mut, body_loops, "for x in ... continue",
+            )
+            let slot = match body_mut.get(name) {
+              Some(slot) => slot
+              None =>
+                raise FrontendError(
+                  "internal lowering error: for x in ... continue '\{name}' has no init slot",
+                )
+            }
+            if is_counted_ty(continue_expr.ty) {
+              let old_value = self.builder.createLoad(
+                self.alloca_type(continue_expr.ty),
+                slot,
+              )
+              let _ = self.builder.createStore(value, slot)
+              self.drop_value(continue_expr.ty, old_value)
+            } else {
+              let _ = self.builder.createStore(value, slot)
+            }
+          }
+          let step_end = self.builder.getInsertBlock()
+          if step_end.getTerminator() is None {
+            let _ = self.builder.createBr(cond_bb)
+          }
+          match (else_opt, nobreak_bb) {
+            (None, None) => {
+              self.builder.setInsertPoint(merge_bb)
+              self.drop_value(iterable.ty, array_ptr)
+              None
+            }
+            (Some(else_expr), Some(nobreak_block)) => {
+              self.builder.setInsertPoint(nobreak_block)
+              let else_val = self.lower_expr(
+                else_expr, loop_env, loop_mut, loops,
+              )
+              let else_end = self.builder.getInsertBlock()
+              let else_reaches = else_end.getTerminator() is None
+              if else_reaches {
+                let _ = self.builder.createBr(merge_bb)
+              }
+              let joined = self.join_break_merge(
+                merge_bb,
+                expr.ty,
+                break_vals,
+                else_end,
+                else_val,
+                else_reaches,
+              )
+              if self.builder.getInsertBlock() == merge_bb {
+                self.drop_value(iterable.ty, array_ptr)
+              }
+              joined
+            }
+            _ =>
+              raise FrontendError(
+                "internal lowering error: for x in ... nobreak mismatch",
+              )
+          }
+        }
       }
+      result
     }
     TELetMut(name, rhs, body) => {
       let stored : &@IR.Value = match rhs.ty {
