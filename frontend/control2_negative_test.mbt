@@ -69,14 +69,16 @@ test "errors: for x in ... shape restrictions" {
   expect_failure(
     tuple_pattern, "for x in ... only supports variable patterns in the subset",
   )
-  let with_init =
+  // A range `for` with an init block is now supported (desugared
+  // to `SFor`); a non-init `continue` block is still rejected.
+  let with_continue_block =
     #|fn f(n : Int) -> Int {
     #|  let mut t = 0
-    #|  for i in 0..<n; t = 0 { t }
+    #|  for i in 0..<n; t = 0; t = t + 1 { t }
     #|  t
     #|}
   expect_failure(
-    with_init, "range for loops do not support init or continue blocks in the subset",
+    with_continue_block, "range for loops do not support a continue block in the subset",
   )
   let with_continue =
     #|fn f(n : Int) -> Int {
@@ -85,7 +87,7 @@ test "errors: for x in ... shape restrictions" {
     #|  t
     #|}
   expect_failure(
-    with_continue, "range for loops do not support init or continue blocks in the subset",
+    with_continue, "range for loops do not support a continue block in the subset",
   )
   let dotdot =
     #|fn f(n : Int) -> Int {

@@ -1313,6 +1313,14 @@ priv struct ExtractCtx {
   /// constant table. Maintained by `extract_expr` / `extract_case`
   /// / `extract_closure` as a stack with push/pop discipline.
   bound_names : Array[String]
+  /// When extracting the body of a range `for` with an init block
+  /// that is being desugared to an `SFor`, the init binder names in
+  /// order; a valued `continue` targeting this loop is rewritten to
+  /// an assignment of its value to the first init binder followed by
+  /// a plain `continue` (the range binder's advance stays in the
+  /// `SFor` step). `None` outside such a body; saved/restored at
+  /// nested loops and closures.
+  continue_init_names : Ref[Array[String]?]
   /// Top-level constants of this package, keyed by effective
   /// internal name (`<alias>__NAME` when extracted under a prefix,
   /// else the bare name). Consulted by `resolve_value_name` so a
@@ -1374,6 +1382,21 @@ fn location_text(loc : @basic.Location) -> String {
 ///|
 fn error_at(loc : @basic.Location, message : String) -> FrontendError {
   FrontendError("\{location_text(loc)}: \{message}")
+}
+
+///|
+/// A hidden binder name for the hoisted `hi` bound of a desugared
+/// range `for ...; init` loop: derived from the range variable and
+/// bumped with a suffix until it is not already in scope, so it can
+/// never shadow (or be shadowed by) a user name.
+fn fresh_range_hi_name(ctx : ExtractCtx, loop_var : String) -> String {
+  let mut candidate = "__range_hi_\{loop_var}"
+  let mut suffix = 1
+  while ctx.bound_names.contains(candidate) {
+    suffix = suffix + 1
+    candidate = "__range_hi_\{loop_var}_\{suffix}"
+  }
+  candidate
 }
 
 ///|
@@ -4714,7 +4737,11 @@ fn extract_expr(
     Group(expr~, ..) => extract_expr(expr, ctx)
     While(loop_cond~, loop_body~, while_else~, label~, loc~) => {
       let _ = loc
-      SWhile(
+      // A `continue` inside a nested loop targets the inner loop,
+      // not the desugared range loop.
+      let saved_continue = ctx.continue_init_names.val
+      ctx.continue_init_names.val = None
+      let result = SWhile(
         extract_expr(loop_cond, ctx),
         extract_expr(loop_body, ctx),
         match while_else {
@@ -4726,6 +4753,8 @@ fn extract_expr(
           None => None
         },
       )
+      ctx.continue_init_names.val = saved_continue
+      result
     }
     Function(func~, loc~) => extract_closure(func, loc, ctx)
     LetMut(binder~, ty~, expr~, body~, loc~) => {
@@ -7096,6 +7125,8 @@ fn extract_expr(
       let is_iterator = condition is None && continue_block.length() == 0
       let binder_pairs : Array[(String, SubExpr)] = []
       let bound_before = ctx.bound_names.length()
+      let saved_continue = ctx.continue_init_names.val
+      ctx.continue_init_names.val = None
       for (binder, init_expr) in binders_list {
         if binder.name == "_" {
           raise error_at(
@@ -7132,6 +7163,7 @@ fn extract_expr(
         Some(e) => Some(extract_expr(e, ctx))
         None => None
       }
+      ctx.continue_init_names.val = saved_continue
       while ctx.bound_names.length() > bound_before {
         let _ = ctx.bound_names.pop()
       }
@@ -7194,13 +7226,6 @@ fn extract_expr(
           }
           match op_name {
             "..<" | "..=" | "..<=" | ">=.." | ">.." => {
-              // Range iteration takes no init or continue block:
-              // the range itself is the loop state.
-              if init.length() != 0 || continue_block.length() != 0 {
-                raise error_at(
-                  loc, "range for loops do not support init or continue blocks in the subset",
-                )
-              }
               // Range iteration needs only integer bounds; the range
               // expression itself is consumed here (no SubExpr for it).
               // Inclusive operators include the `hi` endpoint; reverse
@@ -7218,28 +7243,108 @@ fn extract_expr(
                   loc, "range for loops support exactly one loop variable in the subset",
                 )
               }
-              let lo_expr = extract_expr(lhs, ctx)
-              let hi_expr = extract_expr(rhs, ctx)
-              ctx.bound_names.push(pattern_names[0])
-              let body_expr = extract_expr(body, ctx)
-              let else_expr = match else_block {
-                Some(e) => Some(extract_expr(e, ctx))
+              if continue_block.length() != 0 {
+                raise error_at(
+                  loc, "range for loops do not support a continue block in the subset",
+                )
+              }
+              let loop_name = match label {
+                Some(l) => Some(l.name)
                 None => None
               }
-              let _ = ctx.bound_names.pop()
-              SForEach(
-                pattern_names[0],
-                lo_expr,
-                hi_expr,
-                body_expr,
-                else_expr,
-                match label {
-                  Some(l) => Some(l.name)
+              let lo_expr = extract_expr(lhs, ctx)
+              let hi_expr = extract_expr(rhs, ctx)
+              let init_pairs : Array[(String, SubExpr)] = []
+              let init_names : Array[String] = []
+              let bound_before = ctx.bound_names.length()
+              let saved_continue = ctx.continue_init_names.val
+              ctx.continue_init_names.val = None
+              for (binder, init_expr) in init.to_array() {
+                ctx.bound_names.push(binder.name)
+                init_pairs.push((binder.name, extract_expr(init_expr, ctx)))
+                init_names.push(binder.name)
+              }
+              if init_pairs.length() == 0 {
+                ctx.continue_init_names.val = saved_continue
+                while ctx.bound_names.length() > bound_before {
+                  let _ = ctx.bound_names.pop()
+                }
+                ctx.bound_names.push(pattern_names[0])
+                let body_expr = extract_expr(body, ctx)
+                let else_expr = match else_block {
+                  Some(e) => Some(extract_expr(e, ctx))
                   None => None
-                },
-                inclusive,
-                reverse,
-              )
+                }
+                let _ = ctx.bound_names.pop()
+                SForEach(
+                  pattern_names[0],
+                  lo_expr,
+                  hi_expr,
+                  body_expr,
+                  else_expr,
+                  loop_name,
+                  inclusive,
+                  reverse,
+                )
+              } else {
+                // Desugar range+init into a C-style `SFor`:
+                //   for <range var> = lo, <hi binder> = hi,
+                //       <init binders>...;
+                //       <range var> <cmp> <hi binder>;
+                //       <range var> = <range var> + 1 / - 1 {
+                //     <body>
+                //   } nobreak { <else> }
+                // The hi bound is hoisted into a hidden binder so
+                // it is evaluated once (as `SForEach` does). The
+                // range binder keeps the plain `SVar` spelling; a
+                // body `continue <expr>` is rewritten by the
+                // `Continue` arm into `acc = <expr>` + plain
+                // `continue`, so the step still advances the
+                // range binder after the accumulator update.
+                let hi_binder = fresh_range_hi_name(ctx, pattern_names[0])
+                let binder_pairs : Array[(String, SubExpr)] = [
+                  (pattern_names[0], lo_expr),
+                  (hi_binder, hi_expr),
+                ]
+                for (name, init_e) in init_pairs {
+                  binder_pairs.push((name, init_e))
+                }
+                let cmp_op = match (reverse, inclusive) {
+                  (false, false) => "<"
+                  (false, true) => "<="
+                  (true, false) => ">"
+                  (true, true) => ">="
+                }
+                let cond = SBin(cmp_op, SVar(pattern_names[0]), SVar(hi_binder))
+                let step_op = if reverse { "-" } else { "+" }
+                let steps : Array[(String, SubExpr)] = [
+                  (
+                    pattern_names[0],
+                    SBin(step_op, SVar(pattern_names[0]), SIntLit(1)),
+                  ),
+                ]
+                ctx.bound_names.push(pattern_names[0])
+                ctx.bound_names.push(hi_binder)
+                ctx.continue_init_names.val = Some(init_names)
+                let body_expr = extract_expr(body, ctx)
+                ctx.continue_init_names.val = saved_continue
+                let else_expr = match else_block {
+                  Some(e) => Some(extract_expr(e, ctx))
+                  None => None
+                }
+                while ctx.bound_names.length() > bound_before {
+                  let _ = ctx.bound_names.pop()
+                }
+                SFor(
+                  binder_pairs,
+                  Some(cond),
+                  steps,
+                  body_expr,
+                  else_expr,
+                  loop_name,
+                  false,
+                )
+              }
             }
             _ =>
               raise error_at(
@@ -7253,7 +7358,11 @@ fn extract_expr(
           // { body }: the init expressions are evaluated once before
           // the first iteration and may see earlier init binders;
           // the continue names must match the init names exactly
-          // (typecheck checks the value types).
+          // (typecheck checks the value types). A `continue` inside
+          // this body targets this loop, not an enclosing desugared
+          // range loop, so clear the desugar flag while extracting.
+          let saved_continue = ctx.continue_init_names.val
+          ctx.continue_init_names.val = None
           let iter_expr = extract_expr(expr, ctx)
           let init_pairs : Array[(String, SubExpr)] = []
           let bound_before = ctx.bound_names.length()
@@ -7285,6 +7394,7 @@ fn extract_expr(
             Some(e) => Some(extract_expr(e, ctx))
             None => None
           }
+          ctx.continue_init_names.val = saved_continue
           while ctx.bound_names.length() > bound_before {
             let _ = ctx.bound_names.pop()
           }
@@ -7325,13 +7435,32 @@ fn extract_expr(
       for arg in args {
         values.push(extract_expr(arg, ctx))
       }
-      SContinue(
-        values,
-        match label {
-          Some(l) => Some(l.name)
-          None => None
-        },
-      )
+      let label_name = match label {
+        Some(l) => Some(l.name)
+        None => None
+      }
+      // Inside a desugared range `for ...; init` body, an
+      // unlabelled valued `continue v1, v2, ...` supplies new values
+      // for the init binders (exactly one per init binder, in
+      // order): rewrite it to one `acc = v` assignment per init
+      // binder followed by a plain `continue` so the `SFor` step
+      // advances the range binder (a valued continue on the `SFor`
+      // itself would have to supply every binder, range included).
+      // A value count that does not match the init binder count is
+      // left as-is; typecheck then reports it against the `SFor`
+      // binders.
+      match ctx.continue_init_names.val {
+        Some(init_names) if values.length() != 0 &&
+          values.length() == init_names.length() &&
+          label_name is None => {
+          let assigns : Array[SubExpr] = []
+          for (name, value) in init_names.zip(values) {
+            assigns.push(SAssign(name, value, None))
+          }
+          SSeq(assigns, SContinue([], None))
+        }
+        _ => SContinue(values, label_name)
+      }
     }
     LabelledBlock(label~, body~, loc~) => {
       let _ = loc
@@ -7408,7 +7537,12 @@ fn extract_closure(
   for (param_name, _) in params {
     ctx.bound_names.push(param_name)
   }
+  // A closure is a function boundary: a `continue` inside it never
+  // targets the desugared range loop outside.
+  let saved_continue = ctx.continue_init_names.val
+  ctx.continue_init_names.val = None
   let body = extract_expr(func.body, ctx)
+  ctx.continue_init_names.val = saved_continue
   let mut i = 0
   while i < params.length() {
     let _ = ctx.bound_names.pop()
@@ -9178,6 +9312,7 @@ fn extract_program_with_prefix(
     type_usings: collected.type_usings,
     name_prefix: prefix,
     bound_names: [],
+    continue_init_names: Ref(None),
     const_table: Map([]),
     local_funcs,
     intrinsic_methods,
@@ -10389,6 +10524,7 @@ fn collect_import_ctx(
     type_usings,
     name_prefix: None,
     bound_names: [],
+    continue_init_names: Ref(None),
     const_table: Map([]),
     local_funcs: [],
     intrinsic_methods: Map([]),
