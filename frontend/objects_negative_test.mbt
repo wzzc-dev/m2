@@ -86,7 +86,7 @@ test "errors: unsupported array and string constructs" {
     "fn f() -> Array[Int] { [..[1, 2]] }", "array spread literals are not supported in the subset",
   )
   expect_failure(
-    "fn f() -> Int { [for i in 0..<3 => i].length() }", "list comprehensions are not supported in the subset",
+    "fn f() -> Int { [for i, j in 0..<3 => i].length() }", "list comprehension over an Iter supports only a single loop variable",
   )
   let multiline_source =
     #|fn f() -> String {

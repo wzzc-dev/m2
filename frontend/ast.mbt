@@ -248,6 +248,20 @@ priv struct SubMatchCase {
 }
 
 ///|
+/// The optional `if <guard>` clause of a list comprehension.
+/// A plain expression (`GBool`) must be `Bool`; an `is` guard
+/// (`GIs`) pattern-matches its scrutinee, and the pattern's
+/// bindings are in scope in the comprehension body only on a
+/// match. Only a top-level `Is` expression counts as a pattern
+/// guard: `x is P && y` (a `Bin` whose left side is `Is`) is a
+/// plain Bool guard and is rejected as such, since the pattern
+/// bindings would not be visible in the body.
+priv enum ListCompGuard {
+  GBool(SubExpr)
+  GIs(SubExpr, SubPattern)
+}
+
+///|
 /// Untyped subset AST, extracted from `moonbitlang/parser` syntax nodes.
 priv enum SubExpr {
   SIntLit(Int32)
@@ -686,6 +700,15 @@ priv enum SubExpr {
     SubExpr?,
     String?,
   )
+  /// List comprehension `[ for patterns in expr if guard? => body ]`
+  /// (the `is_iter` `|for …|` iterator form is rejected at
+  /// extraction). `guard` is either a plain Bool expression
+  /// (`Some(GBool(expr))`) or a pattern guard `scrutinee is pat`
+  /// (`Some(GIs(scrutinee, pattern))`): the pattern's bindings are
+  /// in scope in `body` only when it matches. Typecheck desugars
+  /// this into a `let mut` accumulator + `SForEachArray` loop +
+  /// `if`/`match` push, so lowering needs no comprehension path.
+  SListComp(Array[String], SubExpr, ListCompGuard?, SubExpr)
   /// `raise Effect.op(args)` -- an effect operation call.
   SRaise(String, String, Array[SubExpr])
   /// `handle { body } with Effect { op(pats) => handler_body ... }`.
@@ -4444,8 +4467,88 @@ fn extract_expr(
       raise error_at(
         loc, "array spread literals are not supported in the subset",
       )
-    ListComprehension(loc~, ..) =>
-      raise error_at(loc, "list comprehensions are not supported in the subset")
+    ListComprehension(kind~, guard_~, body~, is_iter~, loc~) => {
+      if is_iter {
+        raise error_at(
+          loc, "iterator list comprehensions (|for …|) are not supported in the subset",
+        )
+      }
+      let (names, iterable) = match kind {
+        Foreach(patterns~, expr~, init~, continue_block~) => {
+          if init.length() != 0 || continue_block.length() != 0 {
+            raise error_at(
+              loc, "list comprehensions do not support init or continue blocks in the subset",
+            )
+          }
+          let patterns_list = patterns.to_array()
+          if patterns_list.length() == 0 || patterns_list.length() > 2 {
+            raise error_at(
+              loc,
+              "list comprehensions support one or two loop variables in the subset, got \{patterns_list.length()}",
+            )
+          }
+          let names : Array[String] = []
+          for pattern in patterns_list {
+            let binder = match pattern {
+              Var(binder) => binder
+              _ =>
+                raise error_at(
+                  loc, "list comprehensions only support variable loop patterns in the subset",
+                )
+            }
+            if binder.name == "_" {
+              raise error_at(
+                loc, "discarded list-comprehension variable '_' is not supported in the subset",
+              )
+            }
+            names.push(binder.name)
+          }
+          (names, extract_expr(expr, ctx))
+        }
+        For(..) =>
+          raise error_at(
+            loc, "C-style 'for' list comprehensions are not supported in the subset",
+          )
+      }
+      // The loop binders are in scope for the guard and the body,
+      // but not for the iterable expression (extracted above).
+      for name in names {
+        ctx.bound_names.push(name)
+      }
+      let (guard_opt, body_expr) = match guard_ {
+        None => (None, extract_expr(body, ctx))
+        Some(guard_expr) =>
+          match guard_expr {
+            Is(expr~, pat~, ..) => {
+              // Bind the pattern's names while extracting the body
+              // (mirroring `extract_case`); the scrutinee itself is
+              // extracted with only the loop binders in scope.
+              let scrutinee = extract_expr(expr, ctx)
+              let pattern = extract_pattern(pat, ctx)
+              let bound = pattern_bound_names(pat)
+              for name in bound {
+                ctx.bound_names.push(name)
+              }
+              let body_expr = extract_expr(body, ctx)
+              let mut i = 0
+              while i < bound.length() {
+                let _ = ctx.bound_names.pop()
+                i = i + 1
+              }
+              (Some(GIs(scrutinee, pattern)), body_expr)
+            }
+            _ =>
+              (
+                Some(GBool(extract_expr(guard_expr, ctx))),
+                extract_expr(body, ctx),
+              )
+          }
+      }
+      for _ in names {
+        let _ = ctx.bound_names.pop()
+      }
+      SListComp(names, iterable, guard_opt, body_expr)
+    }
     ArrayGet(array~, index~, loc~) => {
       let _ = loc
       SIndexGet(extract_expr(array, ctx), extract_expr(index, ctx))

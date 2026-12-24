@@ -4625,6 +4625,23 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(last_expr, target)
     SAssign(_, rhs, _) => expr_contains_break_to(rhs, target)
     SArrayLit(elements) => subexprs_contain_break_to(elements, target)
+    SListComp(_, iterable, guard_opt, body) => {
+      if expr_contains_break_to(iterable, target) {
+        return true
+      }
+      match guard_opt {
+        None => ()
+        Some(GBool(guard_expr)) =>
+          if expr_contains_break_to(guard_expr, target) {
+            return true
+          }
+        Some(GIs(scrutinee, _)) =>
+          if expr_contains_break_to(scrutinee, target) {
+            return true
+          }
+      }
+      expr_contains_break_to(body, target)
+    }
     STupleLit(elements) => subexprs_contain_break_to(elements, target)
     SStructLit(_, fields) => {
       for (_, field_expr) in fields {
@@ -13754,6 +13771,267 @@ fn check_expr_mut_try(
         result_ty,
       )
     }
+    SListComp(names, iterable, guard_opt, body) => {
+      // Desugared, exactly as core elaborates a comprehension:
+      //   let mut __comp_acc : Array[Elem] = []
+      //   for names in iterable { if guard { __comp_acc.push(body) } }
+      //   __comp_acc
+      // The accumulator's element type is unknown until the body
+      // is checked, so the body is checked first (in the loop-binder
+      // environment, with the enclosing `expected` array element
+      // type as its expectation) and the accumulator is then built
+      // as a typed `TELetMut` wrapping a `TEForEachArray` loop
+      // whose body pushes the already-checked element.
+      let iterable_typed = check_expr_mut_try(
+        iterable, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let binder_tys : Array[ResTy] = match iterable_typed.ty {
+        ResNever =>
+          raise FrontendError(
+            "list comprehension iterable: expression never returns",
+          )
+        ResArray(elem)
+        | ResFixedArray(elem)
+        | ResReadOnlyArray(elem)
+        | ResUninitializedArray(elem)
+        | ResArrayView(elem)
+        | ResMutArrayView(elem) =>
+          match names.length() {
+            1 => [elem]
+            _ => [ResInt, elem]
+          }
+        ResBytes | ResBytesView =>
+          match names.length() {
+            1 => [ResByte]
+            _ => [ResInt, ResByte]
+          }
+        ResString | ResStringView =>
+          match names.length() {
+            1 => [ResChar]
+            _ => [ResInt, ResChar]
+          }
+        ResIter(elem) =>
+          match names.length() {
+            1 => [elem]
+            _ =>
+              raise FrontendError(
+                "list comprehension over an Iter supports only a single loop variable in the subset",
+              )
+          }
+        other =>
+          raise FrontendError(
+            "list comprehension iterable must be an Array, FixedArray, ReadOnlyArray, UninitializedArray, ArrayView, MutArrayView, Bytes, BytesView, String, StringView or Iter type, found \{res_name(other)}",
+          )
+      }
+      let body_env = env.copy()
+      for (name, binder_ty) in names.zip(binder_tys) {
+        body_env.set(name, res_to_ty(binder_ty))
+      }
+      let body_loops = loops.copy()
+      body_loops.push({ label: None, is_loop: true, binders: [], })
+      let body_expected = match expected {
+        Some(ResArray(elem)) => Some(elem)
+        _ => None
+      }
+      // Fresh accumulator name: `__comp_acc` plus a suffix that
+      // does not collide with any in-scope binding.
+      let mut acc_name = "__comp_acc"
+      let mut suffix = 0
+      while env.contains(acc_name) || mut_env.contains(acc_name) {
+        suffix = suffix + 1
+        acc_name = "__comp_acc_\{suffix}"
+      }
+      // The body is checked once per guard shape, with the pattern
+      // bindings added for `is` guards; a plain guard checks the
+      // body in the loop-binder environment. The body check both
+      // fixes the element type (when the enclosing context did not)
+      // and supplies the pushed value.
+      let (push_body, elem_ty) = match guard_opt {
+        None => {
+          let body_typed = check_expr_mut_try(
+            body, body_env, mut_env, body_loops, sigs, ret_ty, generic, records,
+            seen, effects, resume_ty, ctx, body_expected, in_try,
+          )
+          match body_typed.ty {
+            ResNever =>
+              raise FrontendError(
+                "list comprehension body never returns; the element type cannot be inferred",
+              )
+            _ => ()
+          }
+          match body_expected {
+            Some(elem) =>
+              expect_res(body_typed.ty, elem, "list comprehension body")
+            None => ()
+          }
+          (
+            mk(TEPush(acc_name, body_typed), ResUnit),
+            match body_expected {
+              Some(elem) => elem
+              None => body_typed.ty
+            },
+          )
+        }
+        Some(GBool(guard_expr)) => {
+          let guard_typed = check_expr_mut_try(
+            guard_expr,
+            body_env,
+            mut_env,
+            body_loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+            in_try,
+          )
+          require_bool(guard_typed.ty, "list comprehension guard")
+          let body_typed = check_expr_mut_try(
+            body, body_env, mut_env, body_loops, sigs, ret_ty, generic, records,
+            seen, effects, resume_ty, ctx, body_expected, in_try,
+          )
+          match body_typed.ty {
+            ResNever =>
+              raise FrontendError(
+                "list comprehension body never returns; the element type cannot be inferred",
+              )
+            _ => ()
+          }
+          match body_expected {
+            Some(elem) =>
+              expect_res(body_typed.ty, elem, "list comprehension body")
+            None => ()
+          }
+          (
+            mk(
+              TEIf(guard_typed, mk(TEPush(acc_name, body_typed), ResUnit), None),
+              ResUnit,
+            ),
+            match body_expected {
+              Some(elem) => elem
+              None => body_typed.ty
+            },
+          )
+        }
+        Some(GIs(scrutinee, pattern)) => {
+          let scrutinee_typed = check_expr_mut_try(
+            scrutinee,
+            body_env,
+            mut_env,
+            body_loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+            in_try,
+          )
+          let scrutinee_ty = match scrutinee_typed.ty {
+            ResUnit =>
+              raise FrontendError(
+                "list comprehension 'is' guard: scrutinee has type Unit",
+              )
+            ResFn(_, _) =>
+              raise FrontendError(
+                "list comprehension 'is' guard: scrutinee has a function type",
+              )
+            _ => res_to_ty(scrutinee_typed.ty)
+          }
+          check_pattern(pattern, scrutinee_ty, ctx)
+          match pattern {
+            SPOr(branches) =>
+              for branch in branches {
+                if !same_pattern_bindings(branches[0], branch) {
+                  raise FrontendError(
+                    "or-pattern branches must bind the same names in list comprehension guard",
+                  )
+                }
+              }
+            _ => ()
+          }
+          let pat_env = body_env.copy()
+          bind_pattern(pattern, scrutinee_ty, pat_env, ctx)
+          let body_typed = check_expr_mut_try(
+            body, pat_env, mut_env, body_loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, body_expected, in_try,
+          )
+          match body_typed.ty {
+            ResNever =>
+              raise FrontendError(
+                "list comprehension body never returns; the element type cannot be inferred",
+              )
+            _ => ()
+          }
+          match body_expected {
+            Some(elem) =>
+              expect_res(body_typed.ty, elem, "list comprehension body")
+            None => ()
+          }
+          (
+            mk(
+              TEMatch(scrutinee_typed, [
+                {
+                  pattern,
+                  guard_: None,
+                  body: mk(TEPush(acc_name, body_typed), ResUnit),
+                },
+                { pattern: SPWild, guard_: None, body: mk(TEUnitLit, ResUnit), },
+              ]),
+              ResUnit,
+            ),
+            match body_expected {
+              Some(elem) => elem
+              None => body_typed.ty
+            },
+          )
+        }
+      }
+      // The element type must be one the array literal / push paths
+      // accept; reject the same shapes `SArrayLit` rejects.
+      match elem_ty {
+        ResInt
+        | ResInt64
+        | ResUInt
+        | ResUInt64
+        | ResInt16
+        | ResUInt16
+        | ResByte
+        | ResChar
+        | ResFloat
+        | ResDouble
+        | ResBool
+        | ResString
+        | ResArray(_)
+        | ResFixedArray(_)
+        | ResStruct(_)
+        | ResEnum(_)
+        | ResTuple(_)
+        | ResFn(_, _) => ()
+        _ =>
+          raise FrontendError(
+            "list comprehension element must be an integer, Float, Double, Bool, String, an Array, a FixedArray, a struct/enum value, a tuple or a function value in the subset, found \{res_name(elem_ty)}",
+          )
+      }
+      let loop_typed = mk(
+        TEForEachArray(names, iterable_typed, [], [], push_body, None, None),
+        ResUnit,
+      )
+      let acc_typed = mk(TEArrayLit([]), ResArray(elem_ty))
+      let final_typed = mk(
+        TESeq([loop_typed], mk(TEVar(acc_name), ResArray(elem_ty))),
+        ResArray(elem_ty),
+      )
+      mk(TELetMut(acc_name, acc_typed, final_typed), ResArray(elem_ty))
+    }
     SForEachArray(
       names,
       iterable,
@@ -14990,6 +15268,28 @@ fn collect_free_vars(
   }
   match expr {
     SVar(name) => record(name)
+    SListComp(names, iterable, guard_opt, body) => {
+      collect_free_vars(iterable, bound, out)
+      let extended = bound.copy()
+      for name in names {
+        extended.push(name)
+      }
+      match guard_opt {
+        None => ()
+        Some(GBool(guard_expr)) => collect_free_vars(guard_expr, extended, out)
+        Some(GIs(scrutinee, pattern)) => {
+          collect_free_vars(scrutinee, extended, out)
+          let pat_bound = bound.copy()
+          for name in names {
+            pat_bound.push(name)
+          }
+          collect_pattern_bindings(pattern, pat_bound)
+          collect_free_vars(body, pat_bound, out)
+          return ()
+        }
+      }
+      collect_free_vars(body, extended, out)
+    }
     SCall(name, arguments) => {
       // A bare call name may be a local function value (e.g. `inner(x)`
       // inside a closure capturing `let inner = ...`). Record it as a
@@ -17378,6 +17678,25 @@ fn collect_name_refs(
   }
   match expr {
     SVar(name) => record(name)
+    SListComp(names, iterable, guard_opt, body) => {
+      collect_name_refs(iterable, bound, out)
+      let extended = bound.copy()
+      for name in names {
+        extended.push(name)
+      }
+      match guard_opt {
+        None => ()
+        Some(GBool(guard_expr)) => collect_name_refs(guard_expr, extended, out)
+        Some(GIs(scrutinee, pattern)) => {
+          collect_name_refs(scrutinee, extended, out)
+          let pat_bound = extended.copy()
+          collect_pattern_bindings(pattern, pat_bound)
+          collect_name_refs(body, pat_bound, out)
+          return ()
+        }
+      }
+      collect_name_refs(body, extended, out)
+    }
     SCall(name, arguments) => {
       record(name)
       for arg in arguments {
@@ -18673,6 +18992,33 @@ fn rewrite_reexport_refs(
   }
   match expr {
     SVar(name) => SVar(rewrite_name(name))
+    SListComp(names, iterable, guard_opt, body) => {
+      let extended = bound.copy()
+      for name in names {
+        extended.push(name)
+      }
+      let body_bound = match guard_opt {
+        Some(GIs(_, pattern)) => {
+          let pat_bound = extended.copy()
+          collect_pattern_bindings(pattern, pat_bound)
+          pat_bound
+        }
+        _ => extended
+      }
+      let new_guard = match guard_opt {
+        None => None
+        Some(GBool(guard_expr)) =>
+          Some(GBool(rewrite_reexport_refs(guard_expr, extended, table)))
+        Some(GIs(scrutinee, pattern)) =>
+          Some(GIs(rewrite_reexport_refs(scrutinee, extended, table), pattern))
+      }
+      SListComp(
+        names,
+        rewrite_reexport_refs(iterable, bound, table),
+        new_guard,
+        rewrite_reexport_refs(body, body_bound, table),
+      )
+    }
     SCall(name, arguments) => SCall(rewrite_name(name), rewrite_each(arguments))
     SLabelledCall(name, positional, labelled) =>
       SLabelledCall(
@@ -19638,6 +19984,50 @@ fn rewrite_variant_refs(
       } else {
         SVar(name)
       }
+    SListComp(names, iterable, guard_opt, body) => {
+      let extended = bound.copy()
+      for name in names {
+        extended.push(name)
+      }
+      let body_bound = match guard_opt {
+        Some(GIs(_, pattern)) => {
+          let pat_bound = extended.copy()
+          collect_pattern_bindings(pattern, pat_bound)
+          pat_bound
+        }
+        _ => extended
+      }
+      let new_guard = match guard_opt {
+        None => None
+        Some(GBool(guard_expr)) =>
+          Some(
+            GBool(
+              rewrite_variant_refs(
+                guard_expr, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            ),
+          )
+        Some(GIs(scrutinee, pattern)) =>
+          Some(
+            GIs(
+              rewrite_variant_refs(
+                scrutinee, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+              rewrite_pattern(pattern),
+            ),
+          )
+      }
+      SListComp(
+        names,
+        rewrite_variant_refs(
+          iterable, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        new_guard,
+        rewrite_variant_refs(
+          body, body_bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    }
     SCall(name, arguments) => {
       let resolved = resolve_variant_name(name)
       if resolved != name ||
