@@ -2911,6 +2911,10 @@ fn impl_base_name(concrete : Ty) -> String? {
     TyBytesView => Some("BytesView")
     TyError => Some("Error")
     TySourceLoc => Some("SourceLoc")
+    TyTuple(_) =>
+      // A concrete tuple keys by its encoded type (`Tuple2_Int_String`),
+      // matching `impl_self_base`'s `TyTuple` arm.
+      Some(encode_ty_key(concrete))
     _ => None
   }
 }
@@ -5663,6 +5667,34 @@ fn impl_key(self_name : String, method : String) -> String {
 }
 
 ///|
+/// Whether a `TyTuple` impl template's self type matches the
+/// concrete receiver dispatch key (`Tuple<n>_<elem>_...`): decode
+/// the key, resolve nested generic arguments to instances, and
+/// unify the template shape against the decoded type. A mismatch
+/// (wrong arity, non-tuple key, unresolved name) is `false`.
+fn tuple_template_matches(
+  template : SubImpl,
+  type_name : String,
+  ctx : CheckCtx,
+) -> Bool {
+  match parse_ty_key(type_name, 0) {
+    Some((decoded, end)) if end == type_name.length() =>
+      try {
+        unify_ty(
+          template.self_ty,
+          resolve_decl_ty(decoded, ctx),
+          Map([]),
+          "impl template self type",
+        )
+        true
+      } catch {
+        FrontendError(_) => false
+      }
+    _ => false
+  }
+}
+
+///|
 /// Resolve the impl for a method call on a concrete receiver type.
 /// A concrete impl registered under `(type_name, method)` wins;
 /// otherwise a generic template whose self type matches `type_name`
@@ -5686,6 +5718,17 @@ fn find_impl(
           TyNamed(base) if base == type_name => return Some(template)
           TyNamedArgs(base, _) =>
             if decode_instance_args(base, type_name) is Some(_) {
+              return Some(template)
+            }
+          TyTuple(_) =>
+            // A tuple template's dispatch key is the encoded self
+            // type (`Tuple2_T0_T1`); the caller's key encodes the
+            // concrete receiver (`Tuple2_Int_String`). Decode the
+            // caller's key and unify against the template shape
+            // (nested named arguments resolve to `TyEnum`/`TyStruct`
+            // instances first, since `unify_ty` matches `TyNamedArgs`
+            // only against those).
+            if tuple_template_matches(template, type_name, ctx) {
               return Some(template)
             }
           _ => ()
@@ -15529,6 +15572,10 @@ fn check_expr_mut_try(
       let type_name = match receiver_typed.ty {
         ResStruct(name) => name
         ResEnum(name) => name
+        ResTuple(_) =>
+          // A tuple receiver dispatches through tuple impls keyed
+          // by the encoded receiver type (`Tuple2_Int_String`).
+          encode_ty_key(res_to_ty(receiver_typed.ty))
         _ =>
           match builtin_receiver_of(receiver_typed.ty) {
             // A builtin receiver with no declared `Type::method`
@@ -15631,11 +15678,15 @@ fn check_expr_mut_try(
             match trait_method.ret {
               // A builtin `Self` return is the builtin `Ty` the
               // impl was extracted with, not a `TyNamed` spelling.
+              // A tuple `Self` return is the tuple `Ty` itself.
               TyNamed(name) if name == "Self" =>
                 if impl_decl.is_builtin {
                   impl_decl.self_ty
                 } else {
-                  TyNamed(type_name)
+                  match impl_decl.self_ty {
+                    TyTuple(_) => impl_decl.self_ty
+                    _ => TyNamed(type_name)
+                  }
                 }
               _ => trait_method.ret
             }
@@ -15684,6 +15735,15 @@ fn check_expr_mut_try(
           | TyMutArrayView(_)
           | TyReadOnlyArray(_)
           | TyUninitializedArray(_) =>
+            unify_ty(
+              impl_decl.self_ty,
+              res_to_ty(receiver_typed.ty),
+              bindings,
+              "receiver type '\{type_name}'",
+            )
+          TyTuple(_) =>
+            // A tuple self type binds each impl-level parameter
+            // from the corresponding receiver element.
             unify_ty(
               impl_decl.self_ty,
               res_to_ty(receiver_typed.ty),
@@ -15773,12 +15833,16 @@ fn check_expr_mut_try(
               ) {
               // A builtin container self type keeps its real
               // container `Ty` (`TyArray(Int)`), not a `TyNamed`
-              // spelling of the base name.
+              // spelling of the base name. A tuple `Self` return
+              // is the instantiated tuple `Ty` itself.
               TyNamed(name) if name == "Self" =>
                 if impl_decl.is_builtin {
                   instantiated.self_ty
                 } else {
-                  TyNamed(type_name)
+                  match instantiated.self_ty {
+                    TyTuple(_) => instantiated.self_ty
+                    _ => TyNamed(type_name)
+                  }
                 }
               other => other
             }
@@ -17312,6 +17376,12 @@ fn impl_self_base(impl_decl : SubImpl) -> String raise FrontendError {
     TyMutArrayView(_) => "MutArrayView"
     TyReadOnlyArray(_) => "ReadOnlyArray"
     TyUninitializedArray(_) => "UninitializedArray"
+    TyTuple(_) =>
+      // A tuple self type has no base name; key the impl by the
+      // encoded self type (`Tuple2_T0_T1` for a template,
+      // `Tuple2_Int_String` once instantiated), which is
+      // injective and round-trips through `parse_ty_key`.
+      encode_ty_key(impl_decl.self_ty)
     other =>
       if impl_decl.is_prim || impl_decl.is_builtin {
         // Primitive / builtin self types key by their bare name
@@ -17395,6 +17465,10 @@ fn impl_self_name(impl_decl : SubImpl) -> String raise FrontendError {
   match impl_decl.self_ty {
     TyNamed(name) => name
     TyStruct(name) | TyEnum(name) => name
+    TyTuple(_) =>
+      // A concrete tuple self type has no instance name; its
+      // dispatch key is the encoded self type.
+      encode_ty_key(impl_decl.self_ty)
     other =>
       raise FrontendError(
         "internal typecheck error: impl self type is not concrete: \{ty_name(other)}",
@@ -17491,7 +17565,15 @@ fn check_impl_with_name(
   let self_ty = if impl_decl.is_prim || impl_decl.is_builtin {
     impl_decl.self_ty
   } else {
-    TyNamed(impl_self_name(impl_decl))
+    match impl_decl.self_ty {
+      TyTuple(_) =>
+        // A tuple self type is already concrete after
+        // instantiation; keep the `TyTuple` shape so `ty_to_res`
+        // yields `ResTuple` (a `TyNamed` encoding would be
+        // unresolved).
+        impl_decl.self_ty
+      _ => TyNamed(impl_self_name(impl_decl))
+    }
   }
   let params : Array[(String, Ty)] = []
   params.push((impl_decl.self_binder_name, self_ty))
@@ -17577,9 +17659,19 @@ fn impl_instance_name(
   impl_values : Array[Ty],
   method_values : Array[Ty],
 ) -> String raise FrontendError {
-  let self_segment = match impl_values {
-    [] => impl_self_base(decl)
-    _ => instance_key(impl_self_base(decl), impl_values)
+  let self_segment = match decl.self_ty {
+    TyTuple(_) =>
+      // A tuple self type has no base name: encode the
+      // instantiated tuple itself (`Tuple2_Int_String`), the
+      // same key the receiver dispatch computes. `instance_key`
+      // would append the values to the template encoding and
+      // diverge from it.
+      encode_ty_key(subst_ty(decl.self_ty, decl.impl_type_params, impl_values))
+    _ =>
+      match impl_values {
+        [] => impl_self_base(decl)
+        _ => instance_key(impl_self_base(decl), impl_values)
+      }
   }
   let mut name = "impl_" +
     decl.trait_name +
@@ -18126,6 +18218,7 @@ fn merge_reexports(
       TyNamed(name) => name
       TyNamedArgs(name, _) => name
       TyStruct(name) | TyEnum(name) => name
+      TyTuple(_) => encode_ty_key(decl.self_ty)
       _ => ""
     }
   }
@@ -19258,6 +19351,7 @@ fn merge_dependencies(
       TyNamed(name) => name
       TyNamedArgs(name, _) => name
       TyStruct(name) | TyEnum(name) => name
+      TyTuple(_) => encode_ty_key(decl.self_ty)
       _ => ""
     }
   }
@@ -24286,7 +24380,14 @@ fn check_program(
     } else {
       impl_self_decl_base(impl_decl, generic_structs, generic_enums)
     }
+    // Tuple self types need no struct/enum declaration; every
+    // other non-builtin self type must be declared.
+    let needs_decl = match impl_decl.self_ty {
+      TyTuple(_) => false
+      _ => true
+    }
     if !impl_decl.is_builtin &&
+      needs_decl &&
       !structs.contains(self_base) &&
       !enums.contains(self_base) &&
       !generic_structs.contains(self_base) &&
@@ -24384,6 +24485,41 @@ fn check_program(
           )
           for param in impl_decl.impl_type_params {
             if !ty_mentions_var(elem, param) {
+              raise FrontendError(
+                "impl type parameter '\{param}' of '\{impl_decl.trait_name}.\{impl_decl.method}' is not determined by the self type '\{ty_name(impl_decl.self_ty)}'",
+              )
+            }
+          }
+        }
+      // A tuple self type (`(T0, T1)`): each element may mention
+      // impl-level quantifier parameters, and every impl-level
+      // parameter must be determined by some element so a call
+      // site can infer it from the receiver's element types.
+      TyTuple(elems) =>
+        if impl_decl.impl_type_params.length() == 0 {
+          // Concrete tuple impl (`impl Trait for (Int, String)`)
+          // with no quantifier: allowed, registered under its
+          // encoded self type like any other concrete impl.
+        } else {
+          for elem in elems {
+            check_decl_type_vars(
+              elem,
+              impl_decl.impl_type_params,
+              structs,
+              enums,
+              generic_structs,
+              generic_enums,
+              "impl '\{impl_decl.trait_name}.\{impl_decl.method}' self type",
+            )
+          }
+          for param in impl_decl.impl_type_params {
+            let mut determined = false
+            for elem in elems {
+              if ty_mentions_var(elem, param) {
+                determined = true
+              }
+            }
+            if !determined {
               raise FrontendError(
                 "impl type parameter '\{param}' of '\{impl_decl.trait_name}.\{impl_decl.method}' is not determined by the self type '\{ty_name(impl_decl.self_ty)}'",
               )

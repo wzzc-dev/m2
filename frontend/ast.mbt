@@ -8575,6 +8575,14 @@ fn extract_impl(
             (TyNamedArgs(head, args), false)
           }
         }
+        @syntax.Tuple(_) | @syntax.Option(_) =>
+          // Non-named impl targets: a tuple self type (`(T0, T1)`)
+          // extracts to `TyTuple` and an `X?` self type extracts
+          // through the `T?` sugar to `TyNamedArgs("Option", ...)`,
+          // both by the ordinary `extract_type` path. They are not
+          // builtin/prim receivers; typecheck keys them by their
+          // encoded self type.
+          (extract_type(ty, impl_type_params, ctx), false)
         _ =>
           raise error_at(
             loc, "impl type must be a named struct/enum type in the subset",
@@ -8594,6 +8602,17 @@ fn extract_impl(
     TyNamedArgs(_, args) =>
       for arg in args {
         match arg {
+          TyVar(name) if !impl_type_params.contains(name) =>
+            raise error_at(
+              loc,
+              "impl type argument mentions undeclared type parameter '\{name}'",
+            )
+          _ => ()
+        }
+      }
+    TyTuple(elems) =>
+      for elem in elems {
+        match elem {
           TyVar(name) if !impl_type_params.contains(name) =>
             raise error_at(
               loc,
@@ -8678,11 +8697,19 @@ fn extract_impl(
                   )
                 }
               }
-              _ =>
-                raise error_at(
-                  binder.loc,
-                  "impl method '\{method_name.name}' self annotation must name the impl type",
-                )
+              _ => {
+                // Non-named self annotations (a tuple annotation
+                // `self : (T0, T1)` or an `X?` annotation) extract
+                // through the ordinary `extract_type` path and must
+                // equal the impl type exactly.
+                let expected = extract_type(ty, impl_type_params, ctx)
+                if !ty_eq(self_ty, expected) {
+                  raise error_at(
+                    binder.loc,
+                    "impl method '\{method_name.name}' self annotation must name the impl type, got '\{ty_name(expected)}'",
+                  )
+                }
+              }
             }
         }
         binder.name
