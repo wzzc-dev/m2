@@ -202,8 +202,11 @@ test "integer types reject mixed operands and non-Int shift amounts" {
   expect_failure(
     "fn f(a : Int, b : UInt) -> Int { a + b }", "requires both operands to have the same integer type",
   )
+  // A numeric literal is coerced to the integer operand's type
+  // (see literal_range_test.mbt); a non-literal operand still
+  // requires the same integer type.
   expect_failure(
-    "fn f(a : UInt, b : UInt) -> UInt { a / 2 }", "requires both operands to have the same integer type",
+    "fn f(a : UInt, b : Int) -> UInt { a / b }", "requires both operands to have the same integer type",
   )
   expect_failure(
     "fn f(a : Int64, b : Int64) -> Int64 { a >> b }", "shift amount of '>>': expected Int, found Int64",

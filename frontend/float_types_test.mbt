@@ -144,8 +144,11 @@ test "floats reject mixed types, integers, shifts and bitwise ops" {
   expect_failure(
     "fn f(a : Float, b : Int) -> Float { a + b }", "requires both operands to have the same floating-point type",
   )
+  // A numeric literal is coerced to the float operand's type in a
+  // comparison (see literal_range_test.mbt); a non-literal integer
+  // operand still requires the same type.
   expect_failure(
-    "fn f(a : Double, b : Double) -> Bool { a < 1 }", "requires both operands to have the same floating-point type",
+    "fn f(a : Double, n : Int) -> Bool { a < n }", "requires both operands to have the same floating-point type",
   )
   expect_failure(
     "fn f(a : Float, b : Float) -> Float { a & b }", "operand of '&': expected Int, found Float",

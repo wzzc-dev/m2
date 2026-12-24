@@ -3423,6 +3423,85 @@ fn trunc8_literal(value : Int32, expected : ResTy?) -> Int32? {
 }
 
 ///|
+/// Narrow a plain integer literal whose value does not fit in
+/// `Int32` (`SIntWideLit` / `SIntOverflowLit`) to the typed literal
+/// the `expected` context denotes. Only the contexts core accepts
+/// for a bare literal are handled: `Int64` and `UInt64` take the
+/// value directly (the `2^63` overflow sentinel is `Int64`
+/// minimum / `2^63` respectively), `UInt` takes the low 32 bits
+/// (core `UInt32` conversion of an integer literal), and
+/// `Byte`/`Int16`/`UInt16` truncate to their width. Every other
+/// context rejects the literal as out of `Int` range.
+fn narrow_wide_literal(
+  expr : SubExpr,
+  expected : ResTy?,
+) -> TypedExpr raise FrontendError {
+  match (expr, expected) {
+    (SIntWideLit(value), Some(ResInt64)) => mk(TEInt64Lit(value), ResInt64)
+    (SIntWideLit(value), Some(ResUInt64)) => {
+      if value < 0L {
+        raise FrontendError(
+          "integer literal '\{value}' is outside the UInt64 range",
+        )
+      }
+      mk(TEUInt64Lit(value.to_uint64()), ResUInt64)
+    }
+    (SIntWideLit(value), Some(ResUInt)) =>
+      mk(TEUIntLit(value.to_uint()), ResUInt)
+    (SIntWideLit(value), Some(ResByte)) =>
+      mk(TEByteLit((value & 255L).to_int()), ResByte)
+    (SIntWideLit(value), Some(ResInt16)) =>
+      mk(TEIntLit(Int16::from_int64(value).to_int()), ResInt16)
+    (SIntWideLit(value), Some(ResUInt16)) =>
+      mk(TEIntLit(value.to_uint16().to_int()), ResUInt16)
+    (SIntOverflowLit, Some(ResInt64)) =>
+      mk(TEInt64Lit(Int64(0) - 9223372036854775807L - 1L), ResInt64)
+    (SIntOverflowLit, Some(ResUInt64)) =>
+      mk(TEUInt64Lit(9223372036854775808UL), ResUInt64)
+    (SIntUInt64Lit(value), Some(ResUInt64)) => mk(TEUInt64Lit(value), ResUInt64)
+    _ =>
+      raise FrontendError(
+        "integer literal is outside the Int range; annotate it as Int64 or UInt64",
+      )
+  }
+}
+
+///|
+/// Whether `expr` is a bare integer literal (including the
+/// `Int64`/`UInt`/`UInt64` suffixed forms and the wide/overflow
+/// plain forms) that a float comparison may coerce to the other
+/// operand's float type.
+fn is_integer_literal(expr : SubExpr) -> Bool {
+  match expr {
+    SIntLit(_)
+    | SIntWideLit(_)
+    | SIntOverflowLit
+    | SIntUInt64Lit(_)
+    | SInt64Lit(_)
+    | SUIntLit(_)
+    | SUInt64Lit(_) => true
+    _ => false
+  }
+}
+
+///|
+/// The `Double` value of an integer literal expression. The
+/// `2^63` overflow sentinel is the parser-folded `-9223372036854775808`
+/// (negative), converted through `Int64` minimum.
+fn int_literal_to_double(expr : SubExpr) -> Double raise FrontendError {
+  match expr {
+    SIntLit(value) => value.to_double()
+    SIntWideLit(value) => value.to_double()
+    SIntOverflowLit => (Int64(0) - 9223372036854775807L - 1L).to_double()
+    SIntUInt64Lit(value) => value.to_double()
+    SInt64Lit(value) => value.to_double()
+    SUIntLit(value) => value.to_double()
+    SUInt64Lit(value) => value.to_double()
+    _ => raise FrontendError("not an integer literal")
+  }
+}
+
+///|
 /// Whether `elem` is an ordered scalar type whose elements the subset
 /// can compare for `sort`: the integer widths, `Byte`, `Char`,
 /// `Float` and `Double`. These are exactly the core `Compare`
@@ -4461,6 +4540,9 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       }
     SVar(_)
     | SIntLit(_)
+    | SIntWideLit(_)
+    | SIntOverflowLit
+    | SIntUInt64Lit(_)
     | SInt64Lit(_)
     | SUIntLit(_)
     | SUInt64Lit(_)
@@ -7045,10 +7127,58 @@ fn check_expr_mut_try(
         None =>
           match trunc8_literal(value, expected) {
             Some(truncated) => mk(TEByteLit(truncated), ResByte)
-            None => mk(TEIntLit(value), ResInt)
+            None =>
+              match expected {
+                // A plain literal in a `UInt` context converts to
+                // `UInt32` (core's from-Int conversion), so
+                // `0x27D4EB2F : UInt32` keeps its bit pattern.
+                Some(ResUInt) => mk(TEUIntLit(value.to_uint()), ResUInt)
+                // A plain literal in a float context converts to
+                // that float (the C6 comparison rewrite).
+                Some(ResFloat) =>
+                  mk(
+                    TEFloatLit(Float::from_double(value.to_double())),
+                    ResFloat,
+                  )
+                Some(ResDouble) => mk(TEDoubleLit(value.to_double()), ResDouble)
+                _ => mk(TEIntLit(value), ResInt)
+              }
           }
       }
-    SInt64Lit(value) => mk(TEInt64Lit(value), ResInt64)
+    SIntWideLit(_) | SIntOverflowLit | SIntUInt64Lit(_) =>
+      match expected {
+        // A wide literal in a float context is the integer value
+        // converted to that float (the C6 comparison rewrite).
+        Some(ResFloat) =>
+          mk(
+            TEFloatLit(Float::from_double(int_literal_to_double(expr))),
+            ResFloat,
+          )
+        Some(ResDouble) =>
+          mk(TEDoubleLit(int_literal_to_double(expr)), ResDouble)
+        _ => narrow_wide_literal(expr, expected)
+      }
+    SInt64Lit(value) =>
+      match expected {
+        Some(ResFloat) =>
+          mk(TEFloatLit(Float::from_double(value.to_double())), ResFloat)
+        Some(ResDouble) => mk(TEDoubleLit(value.to_double()), ResDouble)
+        _ => mk(TEInt64Lit(value), ResInt64)
+      }
+    SUIntLit(value) =>
+      match expected {
+        Some(ResFloat) =>
+          mk(TEFloatLit(Float::from_double(value.to_double())), ResFloat)
+        Some(ResDouble) => mk(TEDoubleLit(value.to_double()), ResDouble)
+        _ => mk(TEUIntLit(value), ResUInt)
+      }
+    SUInt64Lit(value) =>
+      match expected {
+        Some(ResFloat) =>
+          mk(TEFloatLit(Float::from_double(value.to_double())), ResFloat)
+        Some(ResDouble) => mk(TEDoubleLit(value.to_double()), ResDouble)
+        _ => mk(TEUInt64Lit(value), ResUInt64)
+      }
     SUIntLit(value) => mk(TEUIntLit(value), ResUInt)
     SUInt64Lit(value) => mk(TEUInt64Lit(value), ResUInt64)
     SFloatLit(value) => mk(TEFloatLit(value), ResFloat)
@@ -7596,14 +7726,89 @@ fn check_expr_mut_try(
           mk(TEBin(op, lhs_typed, rhs_typed), ResBool)
         }
         "<" | "<=" | ">" | ">=" => {
-          let lhs_typed = check_expr_mut_try(
-            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
-          )
-          let rhs_typed = check_expr_mut_try(
-            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
-          )
+          // Core coerces a numeric *literal* to the other operand's
+          // type in a comparison (`self >= 2147483647` with
+          // `self : Double`). Only literals are rewritten: check
+          // the non-literal side first, then convert a literal
+          // counterpart to its float type; a non-literal integer
+          // operand keeps the same-type rule. The `2^63` overflow
+          // sentinel (`-9223372036854775808`) converts through
+          // `Int64` minimum.
+          // Check the non-literal side first so a wide/overflow
+          // literal on the other side is only checked once its
+          // float type is known (checking it with `expected = None`
+          // would reject it as out of `Int` range).
+          let (lhs_typed, rhs_typed) = if is_integer_literal(rhs) &&
+            !is_integer_literal(lhs) {
+            let lt = check_expr_mut_try(
+              lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              resume_ty, ctx, expected, in_try,
+            )
+            let rt = if is_float_ty(lt.ty) {
+              check_expr_mut_try(
+                rhs,
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                Some(lt.ty),
+                in_try,
+              )
+            } else {
+              check_expr_mut_try(
+                rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+                resume_ty, ctx, expected, in_try,
+              )
+            }
+            (lt, rt)
+          } else if is_integer_literal(lhs) && !is_integer_literal(rhs) {
+            let rt = check_expr_mut_try(
+              rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              resume_ty, ctx, expected, in_try,
+            )
+            let lt = if is_float_ty(rt.ty) {
+              check_expr_mut_try(
+                lhs,
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                Some(rt.ty),
+                in_try,
+              )
+            } else {
+              check_expr_mut_try(
+                lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+                resume_ty, ctx, expected, in_try,
+              )
+            }
+            (lt, rt)
+          } else {
+            (
+              check_expr_mut_try(
+                lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+                resume_ty, ctx, expected, in_try,
+              ),
+              check_expr_mut_try(
+                rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+                resume_ty, ctx, expected, in_try,
+              ),
+            )
+          }
           if is_float_ty(lhs_typed.ty) {
             require_same_float(lhs_typed.ty, rhs_typed.ty, op)
           } else if res_eq(lhs_typed.ty, ResString) {
@@ -8569,8 +8774,20 @@ fn check_expr_mut_try(
           )
       }
       let index_typed = check_expr_mut_try(
-        index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        index,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
       )
       // A `Byte` index is accepted as its `i32` container value (core
       // `Bytes::at` takes an `Int`; a Byte's container already holds
@@ -8640,8 +8857,20 @@ fn check_expr_mut_try(
         _ => ()
       }
       let index_typed = check_expr_mut_try(
-        index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        index,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
       )
       require_int(index_typed.ty, "array index")
       match aug_op {
@@ -14964,6 +15193,9 @@ fn collect_free_vars(
     SStringLit(_)
     | SBytesLit(_)
     | SIntLit(_)
+    | SIntWideLit(_)
+    | SIntOverflowLit
+    | SIntUInt64Lit(_)
     | SInt64Lit(_)
     | SUIntLit(_)
     | SUInt64Lit(_)
@@ -17351,6 +17583,9 @@ fn collect_name_refs(
     SStringLit(_)
     | SBytesLit(_)
     | SIntLit(_)
+    | SIntWideLit(_)
+    | SIntOverflowLit
+    | SIntUInt64Lit(_)
     | SInt64Lit(_)
     | SUIntLit(_)
     | SUInt64Lit(_)

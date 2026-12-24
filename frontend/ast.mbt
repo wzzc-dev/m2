@@ -251,6 +251,23 @@ priv struct SubMatchCase {
 /// Untyped subset AST, extracted from `moonbitlang/parser` syntax nodes.
 priv enum SubExpr {
   SIntLit(Int32)
+  /// Plain (no-suffix) integer literal whose value does not fit in
+  /// `Int32` but fits in `Int64` (e.g. `9223372036854775807`,
+  /// `0x9E3779B1`). The typechecker narrows it by context:
+  /// `Int64`/`UInt`/`UInt64` declarations take the value directly,
+  /// `Byte`/`Int16`/`UInt16` truncate, a float comparison converts
+  /// it to the float operand's type, and every other context rejects
+  /// it as out of `Int` range.
+  SIntWideLit(Int64)
+  /// The bare magnitude `9223372036854775808` (the parser folds
+  /// `-9223372036854775808` into this text). Representable only as
+  /// the negative of `Int64` minimum or as `2^63` in a `UInt64`
+  /// declaration or a float comparison; rejected elsewhere.
+  SIntOverflowLit
+  /// Plain (no-suffix) integer literal above `Int64` maximum but
+  /// within `UInt64` (e.g. `18446744073709551615`,
+  /// `0xFFFFFFFFFFFFFFFF`); only a `UInt64` context accepts it.
+  SIntUInt64Lit(UInt64)
   /// `Int64` literal (`42L`).
   SInt64Lit(Int64)
   /// `UInt` literal (`42U`).
@@ -1344,18 +1361,64 @@ fn parse_impls(source : String) -> Array[@syntax.Impl] raise FrontendError {
 }
 
 ///|
-fn parse_int_literal(text : String) -> Int32 raise FrontendError {
-  let value = @string.parse_int(text) catch {
+/// Parse a plain (no-suffix) integer literal payload. Values that
+/// fit in `Int32` yield `SIntLit`; values beyond `Int32` but within
+/// `Int64` yield `SIntWideLit` so the typechecker can narrow them
+/// by context (`Int64`/`UInt`/`UInt64`/`Byte`/`Int16`/`UInt16`
+/// declarations and float comparisons). Hex, binary and octal
+/// payloads are accepted via `@string.parse_int64` (radix 0), which
+/// infers the base from the `0x`/`0b`/`0o` prefix and rejects
+/// magnitudes beyond `Int64`. The bare magnitude
+/// `9223372036854775808` (which appears as the parser-folded text
+/// of `-9223372036854775808`) is accepted as a sentinel: the
+/// typechecker rewrites it in the two contexts that can use it
+/// (a float comparison and a `UInt64` declaration), and rejects it
+/// elsewhere as out of `Int` range.
+fn parse_plain_int_literal(text : String) -> SubExpr raise FrontendError {
+  let value = @string.parse_int64(text) catch {
     e =>
-      raise FrontendError("invalid integer literal '\{text}': \{e.to_string()}")
+      if text == "9223372036854775808" {
+        return SIntOverflowLit
+      } else {
+        // Above Int64 maximum: a plain literal in the upper half
+        // of the UInt64 range (decimal or hex).
+        let u = @string.parse_uint64(text) catch {
+          _ =>
+            raise FrontendError(
+              "invalid integer literal '\{text}': \{e.to_string()}",
+            )
+        }
+        if u <= 9223372036854775807UL {
+          return SIntWideLit(u.to_int64())
+        } else {
+          return SIntUInt64Lit(u)
+        }
+      }
   }
-  value
+  if value >= -2147483648L && value <= 2147483647L {
+    SIntLit(value.to_int())
+  } else {
+    SIntWideLit(value)
+  }
 }
 
 ///|
 /// Parse an `Int64` literal payload (`42L` / `-42L`; the parser
-/// strips the suffix and folds the sign into the payload).
+/// strips the suffix and folds the sign into the payload). A hex
+/// payload (`0x…`) is parsed as a 64-bit bit pattern through
+/// `@string.parse_uint64` and reinterpreted as `Int64`, so patterns
+/// above `Int64` maximum (e.g. `0xFFEFFFFFFFFFFFFF`, the bits of
+/// `-4503599627370497`) are accepted.
 fn parse_int64_literal(text : String) -> Int64 raise FrontendError {
+  if text.has_prefix("0x") || text.has_prefix("0X") {
+    let bits = @string.parse_uint64(text) catch {
+      e =>
+        raise FrontendError(
+          "invalid integer literal '\{text}': \{e.to_string()}",
+        )
+    }
+    return bits.reinterpret_as_int64()
+  }
   let value = @string.parse_int64(text) catch {
     e =>
       // INT64_MIN's magnitude overflows Int64, so the parser may
@@ -1399,8 +1462,15 @@ fn parse_uint64_literal(text : String) -> UInt64 raise FrontendError {
 /// `F` suffix). Core has no `parse_float`, so the decimal text is
 /// parsed as a `Double` and rounded to `Float` — the same conversion
 /// the typechecker applies to a plain decimal literal in a `Float`
-/// context.
+/// context. A hex-float payload is parsed by `parse_hex_float`.
 fn parse_float_literal(text : String) -> Float raise FrontendError {
+  if is_hex_float_payload(text) {
+    return Float::from_double(
+      parse_hex_float(text) catch {
+        FrontendError(message) => raise FrontendError(message)
+      },
+    )
+  }
   let value = @string.parse_double(text) catch {
     e =>
       raise FrontendError("invalid float literal '\{text}': \{e.to_string()}")
@@ -1409,13 +1479,240 @@ fn parse_float_literal(text : String) -> Float raise FrontendError {
 }
 
 ///|
-/// Parse a `Double` literal payload (`2.25`).
+/// Parse a `Double` literal payload (`2.25`). A hex-float payload
+/// (`0x1.0p1023`, `0x1.0p-1022`) is parsed by `parse_hex_float`.
 fn parse_double_literal(text : String) -> Double raise FrontendError {
+  if is_hex_float_payload(text) {
+    return parse_hex_float(text) catch {
+      FrontendError(message) => raise FrontendError(message)
+    }
+  }
   let value = @string.parse_double(text) catch {
     e =>
       raise FrontendError("invalid double literal '\{text}': \{e.to_string()}")
   }
   value
+}
+
+///|
+/// Whether a literal payload is a hexadecimal floating-point
+/// literal, allowing a leading sign (the parser folds `-0x1.0p63`
+/// into the payload).
+fn is_hex_float_payload(text : String) -> Bool {
+  let start = if text.has_prefix("-") || text.has_prefix("+") { 1 } else { 0 }
+  start + 1 < text.length() &&
+  text[start] == 48 &&
+  (text[start + 1] == 120 || text[start + 1] == 88)
+}
+
+///|
+/// Parse a hexadecimal floating-point literal (`0xH.Hp±E`, C99
+/// `hexadecimal floating constant`) into a `Double`, following the
+/// IEEE 754 round-to-nearest-even rules:
+///
+/// - The mantissa is accumulated as a `UInt64`; at most 53
+///   significant hex digits are kept, the remainder is tracked as
+///   an exact sticky flag so the final rounding is exact for every
+///   input whose retained part fits.
+/// - The value is `mantissa * 2^(p - 4 * frac_digits)`. The binary
+///   exponent is then adjusted by the position of the top set bit
+///   of the mantissa; if the unbiased exponent exceeds 1023 the
+///   result is ±Infinity, and if it falls below -1074 the result
+///   is ±0 (a magnitude smaller than half the least subnormal).
+/// - Subnormals (unbiased exponent in `[-1074, -1023)`) are
+///   rounded by scaling the mantissa down by `2^(1022 - unbiased)`
+///   with round-to-nearest-even against the shifted-out bits.
+/// - The sign of the input is applied at the end by negation.
+fn parse_hex_float(text : String) -> Double raise FrontendError {
+  let invalid = FrontendError("invalid double literal '\{text}'")
+  // The sign is folded into the payload by the parser (it hands
+  // over e.g. "-0x1.0p63"), so it precedes the `0x` prefix.
+  let mut negative = false
+  let mut i = 0
+  if i < text.length() {
+    match text.get(i) {
+      Some(45) => {
+        negative = true
+        i = i + 1
+      }
+      Some(43) => i = i + 1
+      _ => ()
+    }
+  }
+  if i + 1 >= text.length() {
+    raise invalid
+  }
+  match (text.get(i), text.get(i + 1)) {
+    (Some(48), Some(120) | Some(88)) => i = i + 2
+    _ => raise invalid
+  }
+  // The value is `mantissa * 2^scale` where `mantissa` accumulates
+  // the hex digits as an integer and `scale = p - 4 * frac_digits`.
+  // At most 16 hex digits (64 bits) are kept; any further non-zero
+  // digit sets `sticky` (the discarded tail is non-zero) without
+  // changing the magnitude order, which is all the final
+  // round-to-nearest-even decision needs.
+  let mut mantissa : UInt64 = 0UL
+  let mut kept = 0
+  let mut frac_digits = 0
+  let mut sticky = false
+  let mut saw_digit = false
+  let mut seen_point = false
+  while i < text.length() {
+    let code = match text.get(i) {
+      Some(c) => c.to_int()
+      None => break
+    }
+    if code == 46 {
+      // '.'
+      if seen_point {
+        raise invalid
+      }
+      seen_point = true
+      i = i + 1
+      continue
+    }
+    if code == 112 || code == 80 {
+      break
+    }
+    match hex_digit_value(code) {
+      None => raise invalid
+      Some(d) => {
+        saw_digit = true
+        if seen_point {
+          frac_digits = frac_digits + 1
+        }
+        if kept < 16 {
+          mantissa = mantissa * 16UL + d.to_uint64()
+          kept = kept + 1
+        } else if d != 0 {
+          sticky = true
+        }
+        i = i + 1
+      }
+    }
+  }
+  if !saw_digit || i >= text.length() {
+    raise invalid
+  }
+  // 'p' / 'P' exponent, required by the hex-float grammar.
+  let mut j = i + 1
+  let mut sign : Int64 = 1L
+  if j < text.length() {
+    match text.get(j) {
+      Some(43) => j = j + 1
+      Some(45) => {
+        sign = -1L
+        j = j + 1
+      }
+      _ => ()
+    }
+  }
+  let mut exp_value : Int64 = 0
+  let mut exp_digits = 0
+  while j < text.length() {
+    match text.get(j) {
+      Some(c) if c >= 48 && c <= 57 => {
+        exp_value = exp_value * 10L + (c - 48).to_int64()
+        if exp_value > 100000L {
+          exp_value = 100000L
+        }
+        exp_digits = exp_digits + 1
+        j = j + 1
+      }
+      _ => break
+    }
+  }
+  if exp_digits == 0 || j != text.length() {
+    raise invalid
+  }
+  if mantissa == 0UL {
+    return if negative { -0.0 } else { 0.0 }
+  }
+  let scale : Int64 = sign * exp_value - 4L * frac_digits.to_int64()
+  // `unbiased` is the exponent of the most significant bit:
+  // value = 1.f * 2^unbiased.
+  let top_bit = 63 - count_leading_zeros_u64(mantissa)
+  let unbiased : Int64 = scale + top_bit.to_int64()
+  let result = if unbiased > 1023L {
+    // Overflow: every value >= 2^1024 rounds to Infinity.
+    build_double(0, 2047L, 0UL)
+  } else if unbiased < -1075L {
+    0.0
+  } else if unbiased >= -1022L {
+    // Normal range: round the mantissa to 53 significant bits by
+    // shifting its top bit to position 52, then drop the implicit
+    // leading 1.
+    let shift = top_bit - 52
+    let rounded = if shift > 0 {
+      round_shift_right(mantissa, shift, sticky)
+    } else {
+      mantissa.shl(-shift)
+    }
+    if rounded >= 9007199254740992UL {
+      // Rounding carried into bit 53: the value is exactly 2^53
+      // in mantissa units, i.e. 2^(unbiased+1) with fraction 0.
+      build_double(0, 1023L + unbiased + 1L, 0UL)
+    } else {
+      build_double(0, 1023L + unbiased, rounded - 4503599627370496UL)
+    }
+  } else {
+    // Subnormal range: round `mantissa * 2^scale` to a multiple
+    // of 2^-1074, i.e. shift right by `1074 - scale` bits. When
+    // the shift is 64 or more, only an all-ones mantissa with a
+    // sticky tail can round up to the smallest subnormal.
+    let shift : Int32 = (-1074L - scale).to_int()
+    if shift >= 64 {
+      if shift == 64 && mantissa == 18446744073709551615UL && sticky {
+        build_double(0, 0L, 1UL)
+      } else {
+        0.0
+      }
+    } else {
+      let mant = round_shift_right(mantissa, shift, sticky)
+      build_double(0, 0L, mant)
+    }
+  }
+  if negative {
+    -result
+  } else {
+    result
+  }
+}
+
+///|
+/// Round `mantissa >> shift` to the nearest integer, ties to
+/// even; `sticky` reports a non-zero tail discarded beyond the
+/// `UInt64` window, which breaks a tie upward.
+fn round_shift_right(mantissa : UInt64, shift : Int32, sticky : Bool) -> UInt64 {
+  let half = 1UL.shl(shift - 1)
+  let remainder = mantissa & (1UL.shl(shift) - 1UL)
+  let mut mant = mantissa.shr(shift)
+  if remainder > half || (remainder == half && ((mant & 1UL) != 0UL || sticky)) {
+    mant = mant + 1UL
+  }
+  mant
+}
+
+///|
+/// Build a `Double` from its IEEE 754 fields: `biased` is the
+/// 11-bit biased exponent (0 for subnormals, 2047 for Infinity)
+/// and `fraction` is the 52-bit stored fraction.
+fn build_double(_sign : Int32, biased : Int64, fraction : UInt64) -> Double {
+  let bits : UInt64 = biased.to_uint64().shl(52) | fraction
+  bits.reinterpret_as_double()
+}
+
+///|
+/// Number of leading zero bits in a `UInt64` (64 when zero).
+fn count_leading_zeros_u64(value : UInt64) -> Int32 {
+  let mut count = 0
+  let mut probe = value
+  while count < 64 && (probe & 9223372036854775808UL) == 0UL {
+    count = count + 1
+    probe = probe.shl(1)
+  }
+  count
 }
 
 ///|
@@ -3071,10 +3368,17 @@ fn extract_pattern_constant(
 ) -> SubPattern raise FrontendError {
   match c {
     Int(text) => {
-      let value = parse_int_literal(text) catch {
+      let parsed = parse_plain_int_literal(text) catch {
         FrontendError(message) => raise error_at(loc, message)
       }
-      SPIntLit(value)
+      match parsed {
+        SIntLit(value) => SPIntLit(value)
+        _ =>
+          raise error_at(
+            loc,
+            "integer literal pattern '\{text}' is outside the Int range",
+          )
+      }
     }
     Int64(text) => {
       let value = parse_int64_literal(text) catch {
@@ -3483,12 +3787,10 @@ fn extract_expr(
   match expr {
     Constant(c~, loc~) =>
       match c {
-        Int(text) => {
-          let value = parse_int_literal(text) catch {
+        Int(text) =>
+          parse_plain_int_literal(text) catch {
             FrontendError(message) => raise error_at(loc, message)
           }
-          SIntLit(value)
-        }
         Int64(text) => {
           let value = parse_int64_literal(text) catch {
             FrontendError(message) => raise error_at(loc, message)
@@ -8866,12 +9168,12 @@ fn fold_const_expr_with_consts(
   match expr {
     Constant(c~, loc~) =>
       match c {
-        Int(text) => {
-          let value = parse_int_literal(text) catch {
-            FrontendError(message) => raise error_at(loc, message)
-          }
-          Folded(SIntLit(value))
-        }
+        Int(text) =>
+          Folded(
+            parse_plain_int_literal(text) catch {
+              FrontendError(message) => raise error_at(loc, message)
+            },
+          )
         Int64(text) => {
           let value = parse_int64_literal(text) catch {
             FrontendError(message) => raise error_at(loc, message)
@@ -8934,6 +9236,7 @@ fn fold_const_expr_with_consts(
         Folded(inner) =>
           match (op_name, inner) {
             ("-", SIntLit(value)) => Folded(SIntLit(-value))
+            ("-", SIntWideLit(value)) => Folded(SIntWideLit(-value))
             ("-", SInt64Lit(value)) => Folded(SInt64Lit(-value))
             ("-", SUIntLit(value)) => Folded(SUIntLit(value))
             ("-", SUInt64Lit(value)) => Folded(SUInt64Lit(value))
