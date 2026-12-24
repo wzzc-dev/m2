@@ -1,8 +1,22 @@
 ///|
 /// Parse, extract the supported subset, typecheck and lower `source` into
-/// MoonLLVM IR.
+/// MoonLLVM IR. `#cfg` predicates are evaluated for the native
+/// target (see `compile_ir_for_target`).
 pub fn compile_ir(source : String) -> @IR.Module raise FrontendError {
   compile_ir_with_imports(source, Map([]))
+}
+
+///|
+/// Like `compile_ir`, but `#cfg` predicates are evaluated for
+/// `target` (`"native"`, `"wasm"`, `"js"` or `"wasm-gc"`):
+/// declarations guarded by a predicate that does not hold for
+/// `target` are skipped entirely. The moonc shim passes the
+/// `-target` value; the plain `compile_ir` defaults to `"native"`.
+pub fn compile_ir_for_target(
+  source : String,
+  target : String,
+) -> @IR.Module raise FrontendError {
+  compile_ir_with_imports_for_target(source, Map([]), target)
 }
 
 ///|
@@ -24,8 +38,19 @@ pub fn compile_ir_with_imports(
   source : String,
   import_sources : Map[String, String],
 ) -> @IR.Module raise FrontendError {
+  compile_ir_with_imports_for_target(source, import_sources, "native")
+}
+
+///|
+/// Like `compile_ir_with_imports`, evaluating `#cfg` predicates
+/// (in the main package and every imported package) for `target`.
+pub fn compile_ir_with_imports_for_target(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+) -> @IR.Module raise FrontendError {
   try {
-    let (program, ctx) = extract_program(source)
+    let (program, ctx) = extract_program_with_prefix(source, None, target)
     let typed = check_program_with_imports(program, import_sources, ctx, false)
     lower_program(typed, false)
   } catch {
@@ -62,8 +87,19 @@ pub fn compile_test_main_with_imports(
   source : String,
   import_sources : Map[String, String],
 ) -> @IR.Module raise FrontendError {
+  compile_test_main_with_imports_for_target(source, import_sources, "native")
+}
+
+///|
+/// Like `compile_test_main_with_imports`, evaluating `#cfg`
+/// predicates for `target`.
+pub fn compile_test_main_with_imports_for_target(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+) -> @IR.Module raise FrontendError {
   try {
-    let (program, ctx) = extract_program(source)
+    let (program, ctx) = extract_program_with_prefix(source, None, target)
     let typed = check_program_with_imports(program, import_sources, ctx, true)
     lower_program(typed, true)
   } catch {
@@ -88,8 +124,23 @@ pub fn test_riscv64_assembly_with_imports(
   source : String,
   import_sources : Map[String, String],
 ) -> String raise FrontendError {
+  test_riscv64_assembly_with_imports_for_target(
+    source, import_sources, "native",
+  )
+}
+
+///|
+/// Like `test_riscv64_assembly_with_imports`, evaluating `#cfg`
+/// predicates for `target`.
+pub fn test_riscv64_assembly_with_imports_for_target(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+) -> String raise FrontendError {
   try {
-    let module_ = compile_test_main_with_imports(source, import_sources)
+    let module_ = compile_test_main_with_imports_for_target(
+      source, import_sources, target,
+    )
     @riscv64.compile(module_).to_string()
   } catch {
     FrontendError(message) => raise FrontendError(message)
@@ -113,8 +164,23 @@ pub fn test_aarch64_assembly_with_imports(
   source : String,
   import_sources : Map[String, String],
 ) -> String raise FrontendError {
+  test_aarch64_assembly_with_imports_for_target(
+    source, import_sources, "native",
+  )
+}
+
+///|
+/// Like `test_aarch64_assembly_with_imports`, evaluating `#cfg`
+/// predicates for `target`.
+pub fn test_aarch64_assembly_with_imports_for_target(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+) -> String raise FrontendError {
   try {
-    let module_ = compile_test_main_with_imports(source, import_sources)
+    let module_ = compile_test_main_with_imports_for_target(
+      source, import_sources, target,
+    )
     @aarch64.compile(module_).to_string()
   } catch {
     FrontendError(message) => raise FrontendError(message)
@@ -138,8 +204,21 @@ pub fn test_x86_64_assembly_with_imports(
   source : String,
   import_sources : Map[String, String],
 ) -> String raise FrontendError {
+  test_x86_64_assembly_with_imports_for_target(source, import_sources, "native")
+}
+
+///|
+/// Like `test_x86_64_assembly_with_imports`, evaluating `#cfg`
+/// predicates for `target`.
+pub fn test_x86_64_assembly_with_imports_for_target(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+) -> String raise FrontendError {
   try {
-    let module_ = compile_test_main_with_imports(source, import_sources)
+    let module_ = compile_test_main_with_imports_for_target(
+      source, import_sources, target,
+    )
     @x86_64.compile(module_).to_string()
   } catch {
     FrontendError(message) => raise FrontendError(message)
@@ -161,8 +240,21 @@ pub fn riscv64_assembly_with_imports(
   source : String,
   import_sources : Map[String, String],
 ) -> String raise FrontendError {
+  riscv64_assembly_with_imports_for_target(source, import_sources, "native")
+}
+
+///|
+/// Like `riscv64_assembly_with_imports`, evaluating `#cfg`
+/// predicates for `target`.
+pub fn riscv64_assembly_with_imports_for_target(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+) -> String raise FrontendError {
   try {
-    let module_ = compile_ir_with_imports(source, import_sources)
+    let module_ = compile_ir_with_imports_for_target(
+      source, import_sources, target,
+    )
     @riscv64.compile(module_).to_string()
   } catch {
     FrontendError(message) => raise FrontendError(message)
@@ -184,8 +276,21 @@ pub fn x86_64_assembly_with_imports(
   source : String,
   import_sources : Map[String, String],
 ) -> String raise FrontendError {
+  x86_64_assembly_with_imports_for_target(source, import_sources, "native")
+}
+
+///|
+/// Like `x86_64_assembly_with_imports`, evaluating `#cfg`
+/// predicates for `target`.
+pub fn x86_64_assembly_with_imports_for_target(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+) -> String raise FrontendError {
   try {
-    let module_ = compile_ir_with_imports(source, import_sources)
+    let module_ = compile_ir_with_imports_for_target(
+      source, import_sources, target,
+    )
     @x86_64.compile(module_).to_string()
   } catch {
     FrontendError(message) => raise FrontendError(message)
@@ -207,8 +312,21 @@ pub fn aarch64_assembly_with_imports(
   source : String,
   import_sources : Map[String, String],
 ) -> String raise FrontendError {
+  aarch64_assembly_with_imports_for_target(source, import_sources, "native")
+}
+
+///|
+/// Like `aarch64_assembly_with_imports`, evaluating `#cfg`
+/// predicates for `target`.
+pub fn aarch64_assembly_with_imports_for_target(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+) -> String raise FrontendError {
   try {
-    let module_ = compile_ir_with_imports(source, import_sources)
+    let module_ = compile_ir_with_imports_for_target(
+      source, import_sources, target,
+    )
     @aarch64.compile(module_).to_string()
   } catch {
     FrontendError(message) => raise FrontendError(message)

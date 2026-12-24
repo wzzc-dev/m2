@@ -1218,6 +1218,15 @@ priv struct ExtractCtx {
   /// `extract_program_with_prefix` before any function is
   /// extracted.
   local_funcs : Array[String]
+  /// MoonBit compile target the source is being extracted for
+  /// (`"native"`, `"wasm"`, `"js"` or `"wasm-gc"`). Used to
+  /// evaluate `#cfg` predicates: a declaration guarded by a
+  /// `#cfg` that does not hold for this target is skipped
+  /// entirely (see `cfg_accepted`). The shim passes the
+  /// `-target` value (`"native"` for native builds); the
+  /// `compile_ir*`/`*_assembly*` entry points default to
+  /// `"native"`.
+  target : String
 }
 
 ///|
@@ -6462,9 +6471,13 @@ fn extract_fun(
     fun_decl.quantifiers,
     fun_decl.loc,
   )
-  if fun_decl.attrs.length() != 0 {
-    raise error_at(fun_decl.loc, "attributes are not supported in the subset")
-  }
+  // `#cfg` was already evaluated by the dispatch loop; other
+  // attributes are accepted (ignored) or rejected by name.
+  check_attrs_accepted(
+    fun_decl.attrs,
+    "function '\{fun_decl.name.name}'",
+    fun_decl.loc,
+  )
   let err_ty = extract_error_type(
     fun_decl.error_type,
     type_params,
@@ -6877,12 +6890,13 @@ fn extract_struct_decl(
       "declared struct '\{decl.tycon}' has no body in the subset",
     )
   }
-  if decl.attrs.length() != 0 || decl.deriving.length() != 0 {
+  if decl.deriving.length() != 0 || has_attr_named(decl.attrs, "derive") {
     raise error_at(
       decl.loc,
-      "attributes/deriving on struct '\{decl.tycon}' are not supported in the subset",
+      "deriving on struct '\{decl.tycon}' is not supported in the subset",
     )
   }
+  check_attrs_accepted(decl.attrs, "struct '\{decl.tycon}'", decl.loc)
   match decl.components {
     Record(fields~, constr_decl~) => {
       match constr_decl {
@@ -6960,12 +6974,13 @@ fn extract_enum_decl(
       "declared enum '\{decl.tycon}' has no body in the subset",
     )
   }
-  if decl.attrs.length() != 0 || decl.deriving.length() != 0 {
+  if decl.deriving.length() != 0 || has_attr_named(decl.attrs, "derive") {
     raise error_at(
       decl.loc,
-      "attributes/deriving on enum '\{decl.tycon}' are not supported in the subset",
+      "deriving on enum '\{decl.tycon}' is not supported in the subset",
     )
   }
+  check_attrs_accepted(decl.attrs, "enum '\{decl.tycon}'", decl.loc)
   match decl.components {
     Variant(constrs) => {
       let variants : Array[SubVariant] = []
@@ -7042,12 +7057,7 @@ fn extract_trait_decl(
       "trait super-traits are not supported in the subset",
     )
   }
-  if decl.attrs.length() != 0 {
-    raise error_at(
-      decl.loc,
-      "attributes on trait '\{decl.name.name}' are not supported in the subset",
-    )
-  }
+  check_attrs_accepted(decl.attrs, "trait '\{decl.name.name}'", decl.loc)
   let methods : Array[SubTraitMethod] = []
   for method in decl.methods.to_array() {
     match method.is_async {
@@ -7415,10 +7425,278 @@ fn extract_impl(
 }
 
 ///|
+/// Evaluate a `#cfg` predicate expression against the current
+/// compile target. The predicate grammar mirrors official `moon`:
+/// `target="..."` atoms (including `target="wasm-gc"`), `debug`,
+/// boolean literals, and the combinators `not(...)` / `any(...)` /
+/// `all(...)` (plus the `and`/`or` spellings). `debug` holds for
+/// the native target only in this frontend, which builds debug
+/// native binaries by default; wasm/js builds are release.
+/// Anything else — an unknown combinator, a bare ident other than
+/// `debug`, a non-string `target=` payload — is an explicit error,
+/// never a silent default.
+fn eval_cfg_predicate(
+  expr : @attribute.Expr,
+  target : String,
+  loc : @basic.Location,
+) -> Bool raise FrontendError {
+  match expr {
+    @attribute.Ident(id) =>
+      match id.name {
+        "debug" => target == "native"
+        _ =>
+          raise error_at(
+            loc,
+            "unsupported #cfg predicate '\{id.name}' in the subset",
+          )
+      }
+    @attribute.Bool(value) => value
+    @attribute.Apply(id, props) =>
+      match id.name {
+        "not" => !eval_cfg_args(props, target, loc, "not", 1)
+        "any" => eval_cfg_args(props, target, loc, "any", 0)
+        "or" => eval_cfg_args(props, target, loc, "or", 0)
+        "all" => eval_cfg_args(props, target, loc, "all", 0)
+        "and" => eval_cfg_args(props, target, loc, "and", 0)
+        "target" => eval_cfg_target_apply(props, target, loc)
+        _ =>
+          raise error_at(
+            loc,
+            "unsupported #cfg predicate '\{id.name}' in the subset",
+          )
+      }
+    @attribute.String(_) | @attribute.Array(_) =>
+      raise error_at(loc, "unsupported #cfg predicate expression in the subset")
+  }
+}
+
+///|
+/// Evaluate one `#cfg` operand. Positional operands are predicate
+/// expressions; the `target="..."` atom arrives as a `Labeled`
+/// property (`#cfg(target="js")` parses to a single labelled
+/// prop, not an `Apply`), so labelled operands are evaluated as
+/// atoms directly. Any other labelled operand is an explicit
+/// error.
+fn eval_cfg_operand(
+  prop : @attribute.Prop,
+  target : String,
+  loc : @basic.Location,
+) -> Bool raise FrontendError {
+  match prop {
+    @attribute.Expr(e) => eval_cfg_predicate(e, target, loc)
+    @attribute.Labeled(name, inner) =>
+      if name == "target" {
+        match inner {
+          @attribute.String(value) => value == target
+          _ =>
+            raise error_at(
+              loc, "#cfg 'target' takes exactly one string operand in the subset",
+            )
+        }
+      } else {
+        raise error_at(
+          loc,
+          "unsupported #cfg predicate '\{name}' in the subset",
+        )
+      }
+  }
+}
+
+///|
+/// Evaluate the operand list of a `#cfg` combinator. `not` takes
+/// exactly one operand. `any`/`or` short-circuit on the first true
+/// operand, `all`/`and` on the first false one, matching official
+/// `moon`.
+fn eval_cfg_args(
+  props : @list.List[@attribute.Prop],
+  target : String,
+  loc : @basic.Location,
+  combinator : String,
+  arity : Int32,
+) -> Bool raise FrontendError {
+  let props_arr = props.to_array()
+  if arity > 0 && props_arr.length() != arity {
+    raise error_at(
+      loc,
+      "#cfg '\{combinator}' takes exactly \{arity} operand in the subset",
+    )
+  }
+  if combinator == "any" || combinator == "or" {
+    for prop in props_arr {
+      if eval_cfg_operand(prop, target, loc) {
+        return true
+      }
+    }
+    false
+  } else if combinator == "all" || combinator == "and" {
+    for prop in props_arr {
+      if !eval_cfg_operand(prop, target, loc) {
+        return false
+      }
+    }
+    true
+  } else {
+    match props_arr.get(0) {
+      Some(prop) => eval_cfg_operand(prop, target, loc)
+      None =>
+        raise error_at(
+          loc,
+          "#cfg '\{combinator}' takes one positional operand in the subset",
+        )
+    }
+  }
+}
+
+///|
+/// Evaluate a `target(...)` application form (the usual
+/// `target="..."` spelling arrives as a `Labeled` operand handled
+/// by `eval_cfg_operand`): exactly one labelled `target` property
+/// carrying a string literal, compared against the current compile
+/// target.
+fn eval_cfg_target_apply(
+  props : @list.List[@attribute.Prop],
+  target : String,
+  loc : @basic.Location,
+) -> Bool raise FrontendError {
+  let props_arr = props.to_array()
+  if props_arr.length() != 1 {
+    raise error_at(
+      loc, "#cfg 'target' takes exactly one string operand in the subset",
+    )
+  }
+  match props_arr[0] {
+    @attribute.Labeled(name, @attribute.String(value)) if name == "target" =>
+      value == target
+    _ =>
+      raise error_at(
+        loc, "#cfg 'target' takes exactly one string operand in the subset",
+      )
+  }
+}
+
+///|
+/// The predicate of the first `#cfg` attribute on a declaration
+/// list, as a boolean for `target`. Declarations carry at most one
+/// `#cfg` in practice; the first one decides. A `#cfg` whose
+/// payload cannot be parsed (or is a bare `#cfg`) is an explicit
+/// error, never a silent accept.
+fn cfg_accepted(
+  attrs : @list.List[@attribute.Attribute],
+  target : String,
+) -> Bool raise FrontendError {
+  for attr in attrs.to_array() {
+    // An unparseable `#cfg(...)` payload (e.g. the infix `and`/`or`
+    // spellings, which the attribute grammar lexes as operators)
+    // has no `parsed` form and `attr.name()` is `None`; detect it
+    // from the raw text so it errors as a `#cfg` problem, not as a
+    // generic unsupported attribute.
+    if attr.name() == Some("cfg") ||
+      attr.raw == "#cfg" ||
+      attr.raw.starts_with("#cfg(") {
+      match attr.parsed {
+        Some(@attribute.Apply(_, props)) =>
+          return eval_cfg_args(props, target, attr.loc, "cfg", 1)
+        _ =>
+          raise error_at(
+            attr.loc,
+            "#cfg attribute must carry a predicate in the subset",
+          )
+      }
+    }
+  }
+  true
+}
+
+///|
+/// Validate the non-`#cfg` attributes of a declaration that
+/// survived `#cfg` evaluation (the caller checks `cfg_accepted`
+/// first and skips excluded declarations). Attributes are no
+/// longer rejected wholesale: compile-neutral attributes
+/// (`#doc`, `#deprecated`, `#internal`, `#inline`, `#warnings`,
+/// `#coverage.skip`, `#label_migration`, `#locals`, `#borrow`,
+/// `#owned`, `#unsafe`, `#callsite`, `#alias`, `#builtin`,
+/// `#valtype`, `#unsafe_cycle_free`, `#must_implement_one`) are
+/// accepted and ignored — they carry documentation, deprecation,
+/// inlining hints, ownership or platform metadata with no effect
+/// on the emitted code. An attribute name outside that set is an
+/// explicit unsupported error naming the attribute, so a new
+/// official attribute is never silently dropped. `#cfg` and
+/// `#intrinsic` are handled by their own paths and pass here.
+fn check_attrs_accepted(
+  attrs : @list.List[@attribute.Attribute],
+  what : String,
+  loc : @basic.Location,
+) -> Unit raise FrontendError {
+  let _ = loc
+  for attr in attrs.to_array() {
+    match attr_full_name(attr) {
+      Some(name) if name == "cfg" || name == "intrinsic" => ()
+      Some(name) =>
+        if !accepted_attr_names().contains(name) {
+          raise error_at(
+            attr.loc,
+            "unsupported attribute '\{name}' on \{what} in the subset",
+          )
+        }
+      None =>
+        raise error_at(
+          attr.loc,
+          "unsupported attribute on \{what} in the subset",
+        )
+    }
+  }
+}
+
+///|
+/// Whether any attribute in `attrs` has the given full name (see
+/// `attr_full_name`). `#derive(...)` arrives in `attrs`, not in
+/// the parser's `deriving` field, so struct/enum extraction checks
+/// both.
+fn has_attr_named(
+  attrs : @list.List[@attribute.Attribute],
+  name : String,
+) -> Bool {
+  for attr in attrs.to_array() {
+    if attr_full_name(attr) == Some(name) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Full (possibly qualified) name of an attribute: `coverage.skip`
+/// for `#coverage.skip`, `valtype` for `#builtin.valtype` (whose
+/// last segment is `valtype`). `attr.name()` drops the qualifier,
+/// which would conflate `#coverage.skip` with a bare `#skip`.
+fn attr_full_name(attr : @attribute.Attribute) -> String? {
+  match attr.parsed {
+    Some(@attribute.Ident(id)) | Some(@attribute.Apply(id, _)) =>
+      match id.qual {
+        Some(qual) => Some(qual + "." + id.name)
+        None => Some(id.name)
+      }
+    _ => None
+  }
+}
+
+///|
+/// Attribute names the subset accepts and ignores (see
+/// `check_attrs_accepted`). Kept as one table so the accepted set
+/// is auditable at a glance.
+fn accepted_attr_names() -> Array[String] {
+  [
+    "doc", "deprecated", "internal", "inline", "warnings", "coverage.skip", "label_migration",
+    "locals", "borrow", "owned", "unsafe", "callsite", "alias", "builtin", "builtin.valtype",
+    "valtype", "unsafe_cycle_free", "must_implement_one",
+  ]
+}
+
+///|
 fn extract_program(
   source : String,
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
-  extract_program_with_prefix(source, None)
+  extract_program_with_prefix(source, None, "native")
 }
 
 ///|
@@ -7440,6 +7718,7 @@ fn is_bound(ctx : ExtractCtx, name : String) -> Bool {
 fn extract_program_with_prefix(
   source : String,
   prefix : String?,
+  target : String,
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
   let (effects, rewritten) = parse_effect_declarations(source)
   let impls = parse_impls(rewritten)
@@ -7447,7 +7726,12 @@ fn extract_program_with_prefix(
   let local_funcs : Array[String] = []
   for impl_ in impls {
     match impl_ {
-      TopFuncDef(fun_decl~, ..) => local_funcs.push(fun_decl.name.name)
+      TopFuncDef(fun_decl~, ..) =>
+        // A `#cfg`-excluded declaration is skipped everywhere, so
+        // its name never enters the index either.
+        if cfg_accepted(fun_decl.attrs, target) {
+          local_funcs.push(fun_decl.name.name)
+        }
       _ => ()
     }
   }
@@ -7459,21 +7743,23 @@ fn extract_program_with_prefix(
   for impl_ in impls {
     match impl_ {
       TopFuncDef(fun_decl~, ..) =>
-        match intrinsic_attr_name_no_raise(fun_decl) {
-          Some(_) =>
-            match intrinsic_receiver_name_no_raise(fun_decl) {
-              Some(recv) =>
-                intrinsic_methods.set(
-                  recv + "::" + fun_decl.name.name,
-                  match prefix {
-                    Some(alias_) =>
-                      imported_name(alias_, recv + "::" + fun_decl.name.name)
-                    None => recv + "::" + fun_decl.name.name
-                  },
-                )
-              None => ()
-            }
-          None => ()
+        if cfg_accepted(fun_decl.attrs, target) {
+          match intrinsic_attr_name_no_raise(fun_decl) {
+            Some(_) =>
+              match intrinsic_receiver_name_no_raise(fun_decl) {
+                Some(recv) =>
+                  intrinsic_methods.set(
+                    recv + "::" + fun_decl.name.name,
+                    match prefix {
+                      Some(alias_) =>
+                        imported_name(alias_, recv + "::" + fun_decl.name.name)
+                      None => recv + "::" + fun_decl.name.name
+                    },
+                  )
+                None => ()
+              }
+            None => ()
+          }
         }
       _ => ()
     }
@@ -7489,28 +7775,30 @@ fn extract_program_with_prefix(
   for impl_ in impls {
     match impl_ {
       TopFuncDef(fun_decl~, ..) =>
-        match intrinsic_attr_name_no_raise(fun_decl) {
-          Some(_) => ()
-          None =>
-            match fun_decl.type_name {
-              Some(type_name) =>
-                match builtin_receiver_name(type_name) {
-                  Some(recv) =>
-                    builtin_methods.set(
-                      recv + "::" + fun_decl.name.name,
-                      match prefix {
-                        Some(alias_) =>
-                          imported_name(
-                            alias_,
-                            recv + "::" + fun_decl.name.name,
-                          )
-                        None => recv + "::" + fun_decl.name.name
-                      },
-                    )
-                  None => ()
-                }
-              None => ()
-            }
+        if cfg_accepted(fun_decl.attrs, target) {
+          match intrinsic_attr_name_no_raise(fun_decl) {
+            Some(_) => ()
+            None =>
+              match fun_decl.type_name {
+                Some(type_name) =>
+                  match builtin_receiver_name(type_name) {
+                    Some(recv) =>
+                      builtin_methods.set(
+                        recv + "::" + fun_decl.name.name,
+                        match prefix {
+                          Some(alias_) =>
+                            imported_name(
+                              alias_,
+                              recv + "::" + fun_decl.name.name,
+                            )
+                          None => recv + "::" + fun_decl.name.name
+                        },
+                      )
+                    None => ()
+                  }
+                None => ()
+              }
+          }
         }
       _ => ()
     }
@@ -7525,6 +7813,7 @@ fn extract_program_with_prefix(
     local_funcs,
     intrinsic_methods,
     builtin_methods,
+    target,
   }
   // Top-level constants are collected in a first pass (in source
   // order) so a function may reference a constant declared after it.
@@ -7536,15 +7825,27 @@ fn extract_program_with_prefix(
   let raw_consts : Array[(SubConstDecl, @syntax.Expr)] = []
   for impl_ in impls {
     match impl_ {
-      TopLetDef(binder~, ty~, expr~, vis~, is_constant~, loc~, is_declare~) =>
-        raw_consts.push(
-          (
-            extract_const_decl_header(
-              binder, ty, vis, is_constant, is_declare, loc, ctx,
+      TopLetDef(
+        binder~,
+        ty~,
+        expr~,
+        vis~,
+        is_constant~,
+        loc~,
+        attrs~,
+        is_declare~,
+      ) =>
+        if cfg_accepted(attrs, target) {
+          check_attrs_accepted(attrs, "constant '\{binder.name}'", loc)
+          raw_consts.push(
+            (
+              extract_const_decl_header(
+                binder, ty, vis, is_constant, is_declare, loc, ctx,
+              ),
+              expr,
             ),
-            expr,
-          ),
-        )
+          )
+        }
       _ => ()
     }
   }
@@ -7626,6 +7927,12 @@ fn extract_program_with_prefix(
   for impl_ in impls {
     match impl_ {
       TopFuncDef(fun_decl~, decl_body~, where_clause~, loc~) => {
+        // A `#cfg` predicate that does not hold for the current
+        // target drops the whole declaration (body, indices and
+        // all) before any other validation.
+        if !cfg_accepted(fun_decl.attrs, target) {
+          continue
+        }
         match where_clause {
           Some(where_loc) => {
             let _ = where_loc
@@ -7659,7 +7966,10 @@ fn extract_program_with_prefix(
       // `compile_ir_with_imports`). Parameterized and `async`
       // tests are rejected: only synchronous, parameterless tests
       // are supported.
-      TopTest(expr~, name~, params~, is_async~, loc~, ..) => {
+      TopTest(expr~, name~, params~, is_async~, loc~, attrs~, ..) => {
+        if !cfg_accepted(attrs, target) {
+          continue
+        }
         match is_async {
           Some(async_loc) =>
             raise error_at(
@@ -7674,6 +7984,7 @@ fn extract_program_with_prefix(
             )
           None => ()
         }
+        check_attrs_accepted(attrs, "test", loc)
         if prefix is None {
           let test_name = match name {
             Some((raw_name, _)) => Some(decode_string_literal(raw_name, loc))
@@ -7683,16 +7994,21 @@ fn extract_program_with_prefix(
         }
       }
       TopTypeDef(decl) =>
-        match decl.components {
-          Record(..) => structs.push(extract_struct_decl(decl, ctx))
-          Variant(_) => enums.push(extract_enum_decl(decl, ctx))
-          _ =>
-            raise error_at(
-              decl.loc,
-              "only 'struct' and 'enum' type declarations are supported in the subset, got '\{decl.tycon}'",
-            )
+        if cfg_accepted(decl.attrs, target) {
+          match decl.components {
+            Record(..) => structs.push(extract_struct_decl(decl, ctx))
+            Variant(_) => enums.push(extract_enum_decl(decl, ctx))
+            _ =>
+              raise error_at(
+                decl.loc,
+                "only 'struct' and 'enum' type declarations are supported in the subset, got '\{decl.tycon}'",
+              )
+          }
         }
-      TopTrait(decl) => traits.push(extract_trait_decl(decl, ctx))
+      TopTrait(decl) =>
+        if cfg_accepted(decl.attrs, target) {
+          traits.push(extract_trait_decl(decl, ctx))
+        }
       TopImpl(
         self_ty~,
         trait_~,
@@ -7703,8 +8019,13 @@ fn extract_program_with_prefix(
         ret_ty~,
         body~,
         loc~,
+        attrs~,
         ..
-      ) =>
+      ) => {
+        if !cfg_accepted(attrs, target) {
+          continue
+        }
+        check_attrs_accepted(attrs, "impl '\{method_name.name}'", loc)
         // An `impl Trait for Primitive with fn m(...) = "%name"` stub
         // is synthesized from the family table in
         // `extract_inline_prim_impl` (self type from the primitive
@@ -7761,6 +8082,7 @@ fn extract_program_with_prefix(
               ),
             )
         }
+      }
       // Import/using declarations were consumed by
       // `collect_import_ctx` above; they contribute no AST node
       // of their own (qualified and `using`-bound calls are
@@ -7772,6 +8094,8 @@ fn extract_program_with_prefix(
       _ =>
         raise FrontendError("unsupported top-level declaration in the subset")
     }
+  } nobreak {
+    ()
   }
   (
     {
@@ -8663,6 +8987,7 @@ fn collect_import_ctx(
     local_funcs: [],
     intrinsic_methods: Map([]),
     builtin_methods: Map([]),
+    target: "native",
   }
 }
 
@@ -9503,6 +9828,11 @@ fn extract_intrinsic_fun(
   ctx : ExtractCtx,
 ) -> SubFunc raise FrontendError {
   let receiver = intrinsic_receiver_name(fun_decl)
+  check_attrs_accepted(
+    fun_decl.attrs,
+    "function '\{fun_decl.name.name}'",
+    fun_decl.loc,
+  )
   let (type_params, constraints) = extract_quantifiers(
     fun_decl.quantifiers,
     fun_decl.loc,
@@ -9620,6 +9950,11 @@ fn extract_inline_prim_fun(
   if !inline_prim_known(name) {
     raise error_at(loc, "unsupported inline primitive '\{name}' in the subset")
   }
+  check_attrs_accepted(
+    fun_decl.attrs,
+    "function '\{fun_decl.name.name}'",
+    fun_decl.loc,
+  )
   let (type_params, constraints) = extract_quantifiers(
     fun_decl.quantifiers,
     fun_decl.loc,

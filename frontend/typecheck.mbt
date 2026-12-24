@@ -15803,6 +15803,7 @@ fn resolve_imported_package(
   alias_ : String,
   import_sources : Map[String, String],
   stack : Array[String],
+  target : String,
 ) -> ImportedSurface raise FrontendError {
   if stack.contains(path) {
     raise FrontendError(
@@ -15816,7 +15817,11 @@ fn resolve_imported_package(
         "no source provided for imported package '\{path}' (alias '\{alias_}')",
       )
   }
-  let (imported, imported_ctx) = extract_program_with_prefix(src, Some(alias_))
+  let (imported, imported_ctx) = extract_program_with_prefix(
+    src,
+    Some(alias_),
+    target,
+  )
   if imported.effects.length() != 0 {
     raise FrontendError(
       "imported package '\{path}' declares effects; only `pub fn`, `pub struct`/`pub enum`, `pub trait` and `impl` declarations can be imported in the subset",
@@ -15835,6 +15840,7 @@ fn resolve_imported_package(
         nested_imp.alias_,
         import_sources,
         stack + [path],
+        target,
       ),
     )
   }
@@ -20100,6 +20106,7 @@ fn check_program_with_imports(
       imp.alias_,
       import_sources,
       [],
+      ctx.target,
     )
     resolved_surfaces.set(imp.alias_, surface)
     for (local_name, target) in surface.reexported_funcs {

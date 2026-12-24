@@ -404,6 +404,19 @@ fn scan_tests(file : String, source : String) -> Array[TestEntry] {
 }
 
 ///|
+/// MoonBit compile target for `#cfg` evaluation from the `-target`
+/// flag: `native` (the default when the flag is absent), `wasm`,
+/// `js` and `wasm-gc` map to themselves. Any other value is passed
+/// through verbatim, so unknown predicates fail loudly at
+/// evaluation instead of being silently treated as native.
+fn cfg_target(target : String?) -> String {
+  match target {
+    Some(t) if t != "" => t
+    _ => "native"
+  }
+}
+
+///|
 /// Architecture for `-target native`: detected from `MOON_CC`
 /// (`riscv64` / `aarch64` / `x86_64`), defaulting to `riscv64`.
 fn detect_arch() -> String {
@@ -461,21 +474,34 @@ fn compile_assembly(
   arch : String,
   test_mode : Bool,
   import_sources : Map[String, String],
+  target : String,
 ) -> String raise {
   try {
     match (arch, test_mode) {
       ("aarch64", true) =>
-        @frontend.test_aarch64_assembly_with_imports(source, import_sources)
+        @frontend.test_aarch64_assembly_with_imports_for_target(
+          source, import_sources, target,
+        )
       ("aarch64", false) =>
-        @frontend.aarch64_assembly_with_imports(source, import_sources)
+        @frontend.aarch64_assembly_with_imports_for_target(
+          source, import_sources, target,
+        )
       ("x86_64", true) =>
-        @frontend.test_x86_64_assembly_with_imports(source, import_sources)
+        @frontend.test_x86_64_assembly_with_imports_for_target(
+          source, import_sources, target,
+        )
       ("x86_64", false) =>
-        @frontend.x86_64_assembly_with_imports(source, import_sources)
+        @frontend.x86_64_assembly_with_imports_for_target(
+          source, import_sources, target,
+        )
       (_, true) =>
-        @frontend.test_riscv64_assembly_with_imports(source, import_sources)
+        @frontend.test_riscv64_assembly_with_imports_for_target(
+          source, import_sources, target,
+        )
       (_, false) =>
-        @frontend.riscv64_assembly_with_imports(source, import_sources)
+        @frontend.riscv64_assembly_with_imports_for_target(
+          source, import_sources, target,
+        )
     }
   } catch {
     @frontend.FrontendError(message) =>
@@ -901,7 +927,13 @@ fn do_build_package(p : Parsed) -> Unit raise {
     import_sources,
     import_source_paths,
   )
-  let assembly = compile_assembly(combined, arch, p.test_mode, import_sources)
+  let assembly = compile_assembly(
+    combined,
+    arch,
+    p.test_mode,
+    import_sources,
+    cfg_target(p.target),
+  )
   let mut core = "MBMOONC-CORE1\n"
   core += "pkg " + pkg + "\n"
   core += "target " + arch + "\n"

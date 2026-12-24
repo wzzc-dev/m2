@@ -416,12 +416,13 @@ test "intrinsic callable in Type::method spelling" {
 }
 
 ///|
-test "non-intrinsic attribute still rejected" {
+test "non-intrinsic attribute #owned is accepted and ignored" {
   let src =
     #|#owned(x)
     #|fn f(x : Int) -> Int { x }
     #|fn main() -> Int { f(1) }
-  expect_failure(src, "attributes are not supported in the subset")
+  let ir = ir_of(src)
+  assert_has(ir, "define i32 @f(i32 %x)")
 }
 
 ///|

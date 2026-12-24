@@ -77,10 +77,14 @@ test "errors: unsupported function declarations and modifiers" {
   expect_failure(
     "fn [T : A + B] f(x : T) -> T { x }", "has more than one trait constraint",
   )
-  let attributed =
-    #|#deprecated
+  // Attributes are accepted and ignored (see attributes_test.mbt);
+  // only unknown attribute names are rejected.
+  let unknown_attr =
+    #|#frobnicate(x)
     #|fn f() -> Int { 1 }
-  expect_failure(attributed, "attributes are not supported in the subset")
+  expect_failure(
+    unknown_attr, "unsupported attribute 'frobnicate' on function 'f'",
+  )
   expect_failure(
     "fn Foo::bar(x : Int) -> Int { x }", "methods/impl blocks are not supported in the subset",
   )
