@@ -3472,9 +3472,16 @@ fn extract_fun_params(
 
 ///|
 /// Extract a positional parameter list. Used for function
-/// literals; parameters must carry explicit annotations, must
-/// not be discarded, labelled or optional, and must not repeat
-/// a name.
+/// literals and impl methods; parameters must not be discarded,
+/// labelled or optional, and must not repeat a name. An
+/// unannotated parameter is kept with the `UNANNOTATED_PARAM`
+/// placeholder type: impl methods resolve it against the trait
+/// declaration in typecheck (`check_impl_with_name`), and any
+/// other use of the placeholder is rejected there as an unresolved
+/// type parameter. `what` distinguishes the two call sites in
+/// diagnostics: only impl methods may carry unannotated
+/// parameters; function literals keep the explicit-annotation
+/// requirement.
 fn extract_params(
   parameters : @list.List[@syntax.Parameter],
   type_params : Array[String],
@@ -3488,10 +3495,14 @@ fn extract_params(
         let param_ty = match ty {
           Some(ty) => extract_type(ty, type_params, ctx)
           None =>
-            raise error_at(
-              binder.loc,
-              "parameter '\{binder.name}' needs an explicit type annotation in the subset",
-            )
+            if what.starts_with("impl method") {
+              TyVar(UNANNOTATED_PARAM)
+            } else {
+              raise error_at(
+                binder.loc,
+                "parameter '\{binder.name}' needs an explicit type annotation in the subset",
+              )
+            }
         }
         if binder.name == "_" {
           raise error_at(
@@ -3531,6 +3542,17 @@ fn extract_params(
   let _ = what
   params
 }
+
+///|
+/// Placeholder type variable for an unannotated parameter of an
+/// impl method, resolved against the trait declaration's
+/// corresponding parameter in `check_impl_with_name`. The name
+/// cannot collide with a user type parameter: MoonBit type
+/// parameters are plain identifiers, and a `$` is never part of
+/// one. Any placeholder that survives to `check_one_func` (a
+/// trait declaration the impl does not match, an arity mismatch)
+/// is rejected as an unresolved type parameter.
+pub const UNANNOTATED_PARAM : String = "$unannotated_param"
 
 ///|
 fn extract_pattern_constant(
@@ -8424,16 +8446,39 @@ fn extract_trait_decl(
                 (binder.name, extract_type(ty, method_type_params, ctx)),
               )
             None =>
+              // An unannotated non-first trait parameter is kept
+              // with the `UNANNOTATED_PARAM` placeholder: the
+              // trait declaration itself stays as written (core
+              // `fn hash_combine(Self, Hasher)` spells the second
+              // parameter bare), and impl methods resolve their
+              // own unannotated parameters against the trait in
+              // typecheck. The first parameter must still be
+              // `Self` (checked below), so a bare first parameter
+              // keeps the explicit-annotation requirement.
+              if params.length() == 0 {
+                raise error_at(
+                  binder.loc,
+                  "trait method '\{method.name.name}' parameter '\{binder.name}' needs an explicit type annotation in the subset",
+                )
+              } else {
+                params.push((binder.name, TyVar(UNANNOTATED_PARAM)))
+              }
+          }
+        @syntax.DiscardPositional(loc~, ty~) => {
+          // A bare type parameter (no binder): `Self` in core's
+          // operator traits, but any named type may appear here
+          // (`fn hash_combine(Self, Hasher)`), so extract the
+          // annotation instead of assuming `Self`.
+          let _ = loc
+          match ty {
+            Some(ty) =>
+              params.push(("_", extract_type(ty, method_type_params, ctx)))
+            None =>
               raise error_at(
-                binder.loc,
-                "trait method '\{method.name.name}' parameter '\{binder.name}' needs an explicit type annotation in the subset",
+                loc,
+                "trait method '\{method.name.name}' parameters must carry a type in the subset",
               )
           }
-        @syntax.DiscardPositional(loc~, ..) => {
-          // A bare `Self` parameter: the parser reports no binder
-          // and no annotation, so the parameter is just `Self`.
-          let _ = loc
-          params.push(("_", TyNamed("Self")))
         }
         _ =>
           raise error_at(
@@ -9730,7 +9775,7 @@ fn extract_program_with_prefix(
           raw_consts.push(
             (
               extract_const_decl_header(
-                binder, ty, vis, is_constant, is_declare, loc, ctx,
+                binder, ty, vis, is_constant, is_declare, loc, expr, ctx,
               ),
               expr,
             ),
@@ -10098,6 +10143,7 @@ fn extract_const_decl_header(
   is_constant : Bool,
   is_declare : Bool,
   loc : @basic.Location,
+  expr : @syntax.Expr,
   ctx : ExtractCtx,
 ) -> SubConstDecl raise FrontendError {
   if is_declare {
@@ -10118,10 +10164,24 @@ fn extract_const_decl_header(
   let ty = match ty {
     Some(ann) => extract_type(ann, [], ctx)
     None =>
-      raise error_at(
-        loc,
-        "top-level constant '\{binder.name}' needs an explicit type annotation in the subset",
-      )
+      // Unannotated top-level constants are accepted when the
+      // initializer's type is uniquely determined by the folded
+      // literal (`const ZERO = 0.0` -> `Double`); ambiguous shapes
+      // (wide integer literals that fit several widths, enum
+      // constructions, references to unannotated siblings) keep
+      // the explicit-annotation requirement. The initializer is
+      // folded here (a pure literal scan, no sibling resolution) so
+      // the inferred type always matches the folded `value`
+      // `fold_const_decls` stores; a non-literal initializer is
+      // rejected by `fold_const_decls` as before.
+      match infer_const_decl_type(expr, ctx) {
+        Some(inferred) => inferred
+        None =>
+          raise error_at(
+            loc,
+            "top-level constant '\{binder.name}' needs an explicit type annotation in the subset",
+          )
+      }
   }
   {
     name,
@@ -10137,6 +10197,55 @@ fn extract_const_decl_header(
       _ => false
     },
     is_constant,
+  }
+}
+
+///|
+/// Infer the type of an unannotated top-level constant from its
+/// initializer, folding the initializer the same way
+/// `fold_const_decls` does and mapping the resulting literal to the
+/// unique `Ty` it denotes. Returns `None` when the initializer does
+/// not fold to a literal (calls, arrays, enum constructions,
+/// references to sibling constants) or when the folded literal is
+/// ambiguous (`SIntWideLit` / `SIntOverflowLit` / `SIntUInt64Lit`
+/// fit several integer widths, so only an explicit annotation can
+/// pin one). A `let` whose initializer is not foldable degrades to a
+/// global variable, so its type must come from an annotation too.
+fn infer_const_decl_type(
+  expr : @syntax.Expr,
+  ctx : ExtractCtx,
+) -> Ty? raise FrontendError {
+  match fold_const_expr_with_consts(expr, ctx, Map([])) {
+    Folded(value) => ty_of_folded_literal(value)
+    _ =>
+      // `Folded` is the only shape whose type is determined by the
+      // literal alone; `UnresolvedRef` (a sibling reference) and
+      // `NotFoldable` (calls, arrays, ...) keep the rejection.
+      None
+  }
+}
+
+///|
+/// The unique `Ty` denoted by a folded constant literal, or `None`
+/// when the literal fits more than one type. `SIntLit` is always
+/// `Int` (the parser's `parse_plain_int_literal` only produces it
+/// for values in `Int32` range); wide/overflow/UInt64 spellings are
+/// ambiguous between `Int64`/`UInt64`/`UInt`/`Byte`/`Int16`/
+/// `UInt16` and are never inferred.
+fn ty_of_folded_literal(value : SubExpr) -> Ty? {
+  match value {
+    SIntLit(_) => Some(TyInt)
+    SInt64Lit(_) => Some(TyInt64)
+    SUIntLit(_) => Some(TyUInt)
+    SUInt64Lit(_) => Some(TyUInt64)
+    SFloatLit(_) => Some(TyFloat)
+    SDoubleLit(_) => Some(TyDouble)
+    SBoolLit(_) => Some(TyBool)
+    SByteLit(_) => Some(TyByte)
+    SCharLit(_) => Some(TyChar)
+    SStringLit(_) => Some(TyString)
+    SBytesLit(_) => Some(TyBytes)
+    _ => None
   }
 }
 

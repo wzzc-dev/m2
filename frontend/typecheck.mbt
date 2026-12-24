@@ -15651,6 +15651,19 @@ fn check_expr_mut_try(
       }
       if impl_decl.type_params.length() == 0 &&
         impl_decl.impl_type_params.length() == 0 {
+        // Unannotated parameters take their type from the trait
+        // declaration, as in `check_impl_with_name`; the receiver
+        // type names the self type a bare `Self` trait parameter
+        // denotes.
+        let filled_params = fill_unannotated_impl_params(
+          impl_decl,
+          ctx,
+          if impl_decl.is_builtin || impl_decl.is_prim {
+            impl_decl.self_ty
+          } else {
+            TyNamed(type_name)
+          },
+        )
         let typed_args : Array[TypedExpr] = []
         let mut index = 0
         for arg in arguments {
@@ -15658,9 +15671,12 @@ fn check_expr_mut_try(
             arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected, in_try,
           )
+          // Resolve before comparing: a named self type (e.g.
+          // `Point`) is stored as `TyNamed` in the impl, which
+          // `ty_to_res` does not accept directly.
           expect_strict(
             typed.ty,
-            impl_decl.params[index].1,
+            resolve_decl_ty(filled_params[index].1, ctx),
             "argument \{index + 1} of method '\{method}'",
           )
           typed_args.push(typed)
@@ -17559,6 +17575,81 @@ fn check_impl(
 }
 
 ///|
+
+///|
+/// Replace the `UNANNOTATED_PARAM` placeholder types of an impl
+/// method's rest parameters with the corresponding trait method
+/// parameter types, as written in the trait declaration. Generic
+/// instances reach this function already substituted by
+/// `instantiate_impl` for the impl's own parameters; a trait
+/// parameter that still mentions a bound variable is rejected
+/// downstream as an unresolved type parameter, like an inherited
+/// return type that mentions one. Parameters that stay
+/// unannotated (unknown trait, missing method, arity mismatch, or
+/// a trait parameter that is itself the placeholder) are left
+/// unchanged and rejected downstream.
+fn fill_unannotated_impl_params(
+  impl_decl : SubImpl,
+  ctx : CheckCtx,
+  self_ty : Ty,
+) -> Array[(String, Ty)] {
+  let mut needs_fill = false
+  for pair in impl_decl.params {
+    let (_, param_ty) = pair
+    match param_ty {
+      TyVar(name) if name == UNANNOTATED_PARAM => needs_fill = true
+      _ => ()
+    }
+  }
+  if !needs_fill {
+    return impl_decl.params
+  }
+  let trait_decl = match ctx.traits.get(impl_decl.trait_name) {
+    Some(decl) => decl
+    None => return impl_decl.params
+  }
+  let trait_method = match find_trait_method(trait_decl, impl_decl.method) {
+    Some(method) => method
+    None => return impl_decl.params
+  }
+  if trait_method.params.length() != impl_decl.params.length() {
+    return impl_decl.params
+  }
+  // The trait parameter type is taken as written: for a generic
+  // impl instance, `instantiate_impl` has already substituted the
+  // impl's own parameters, and a trait parameter that still
+  // mentions a bound variable (a generic trait method) is
+  // rejected downstream as an unresolved type parameter, exactly
+  // like an inherited return type that mentions one. A bare `Self`
+  // trait parameter (core's `fn equal(Self, Self)`) denotes the
+  // impl's self type, as it does in inherited return types.
+  let filled : Array[(String, Ty)] = []
+  let mut i = 0
+  for pair in impl_decl.params {
+    let (name, param_ty) = pair
+    match param_ty {
+      TyVar(var_name) if var_name == UNANNOTATED_PARAM =>
+        filled.push((name, subst_self_ty(trait_method.params[i].1, self_ty)))
+      _ => filled.push(pair)
+    }
+    i = i + 1
+  }
+  filled
+}
+
+///|
+/// Replace a bare `Self` type occurrence in a trait parameter type
+/// with the impl's self type (`TyNamed("Self")` appears only as a
+/// whole parameter type in the subset; nested `Self` spellings in
+/// containers are not produced by `extract_type`).
+fn subst_self_ty(ty : Ty, self_ty : Ty) -> Ty {
+  match ty {
+    TyNamed(name) if name == "Self" => self_ty
+    _ => ty
+  }
+}
+
+///|
 fn check_impl_with_name(
   impl_decl : SubImpl,
   func_name : String,
@@ -17586,9 +17677,24 @@ fn check_impl_with_name(
       _ => TyNamed(impl_self_name(impl_decl))
     }
   }
+  // Fill unannotated parameters from the trait declaration: an
+  // impl method may omit parameter annotations (core spells
+  // `fn hash_combine(self, hasher)` bare), and the trait method's
+  // corresponding parameter type then determines the parameter.
+  // The trait lookup happens here, not at extraction, because the
+  // trait may be declared after the impl in the same package (and
+  // `extract_impl` runs in source order). A placeholder left over
+  // because the trait is missing, the arity differs, or the trait
+  // parameter is itself unannotated stays as `TyVar("$...")` and
+  // is rejected by `check_one_func` as an unresolved type
+  // parameter. Generic instances have already had their type
+  // parameters substituted by `instantiate_impl`, so the
+  // substitution here covers the remaining `type_params` /
+  // `impl_type_params` of the (possibly generic) declaration.
+  let filled_params = fill_unannotated_impl_params(impl_decl, ctx, self_ty)
   let params : Array[(String, Ty)] = []
   params.push((impl_decl.self_binder_name, self_ty))
-  for pair in impl_decl.params {
+  for pair in filled_params {
     params.push(pair)
   }
   // The parser reports no return type on an impl method whose

@@ -11,14 +11,16 @@ test "errors: parser diagnostics and invalid literals" {
 test "errors: unsupported top-level declarations" {
   // Top-level `test` blocks are now accepted and ignored (they are
   // `moon test` units, not compiled code; see top_const_test.mbt).
-  // Top-level `const` / `let` constants are now supported when
+  // Top-level `const` / `let` constants are supported when
   // annotated and foldable (see import_const_test.mbt); unannotated
-  // or non-foldable initializers are still rejected.
+  // constants whose initializer folds to a literal with a unique
+  // type infer that type (see anno_infer_test.mbt); unannotated
+  // non-literal initializers are still rejected.
   expect_failure(
-    "let x = 1", "top-level constant 'x' needs an explicit type annotation",
+    "let x = [1, 2]", "top-level constant 'x' needs an explicit type annotation",
   )
   expect_failure(
-    "const X = 1", "top-level constant 'X' needs an explicit type annotation",
+    "const X = [1]", "top-level constant 'X' needs an explicit type annotation",
   )
   expect_failure(
     "const X : Int = f(1)", "constant initializer must be a literal",

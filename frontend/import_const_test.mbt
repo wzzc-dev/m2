@@ -234,8 +234,8 @@ test "const: wrong declared type is rejected at the use site" {
 }
 
 ///|
-test "const: unannotated constant is rejected" {
-  expect_failure("const X = 1", "needs an explicit type annotation")
+test "const: unannotated constant with a non-literal initializer is rejected" {
+  expect_failure("const X = [1]", "needs an explicit type annotation")
 }
 
 ///|
