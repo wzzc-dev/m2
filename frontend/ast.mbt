@@ -4480,14 +4480,64 @@ fn extract_expr(
     }
     If(cond~, ifso~, ifnot~, loc~) => {
       let _ = loc
-      SIf(
-        extract_expr(cond, ctx),
-        extract_expr(ifso, ctx),
-        match ifnot {
-          Some(e) => Some(extract_expr(e, ctx))
-          None => None
-        },
-      )
+      // An `is` condition binds the pattern's names in the then
+      // branch (core: `if x is Some(o) { o } else { ... }`): lower
+      // to a two-case match here instead of a plain `SIf`, whose
+      // condition is checked independently of the branches. The
+      // pattern's bindings are in scope for the then branch only
+      // (mirroring `extract_case`); the else branch is extracted
+      // without them.
+      match cond {
+        Is(expr~, pat~, ..) =>
+          match pat {
+            // A bare `_` / binding condition matches everything, so
+            // the then branch is unconditional (a catch-all first
+            // match case would trip the catch-all-must-be-last
+            // rule); the else branch is dead but still extracted.
+            Any(..) | Var(_) => {
+              let _ = extract_expr(expr, ctx)
+              extract_expr(ifso, ctx)
+            }
+            _ => {
+              let scrutinee = extract_expr(expr, ctx)
+              let pattern = extract_pattern(pat, ctx)
+              let bound = pattern_bound_names(pat)
+              for name in bound {
+                ctx.bound_names.push(name)
+              }
+              let then_expr = extract_expr(ifso, ctx)
+              let mut i = 0
+              while i < bound.length() {
+                let _ = ctx.bound_names.pop()
+                i = i + 1
+              }
+              let else_expr = match ifnot {
+                Some(e) => Some(extract_expr(e, ctx))
+                None => None
+              }
+              SMatch(scrutinee, [
+                { pattern, guard_: None, body: then_expr, },
+                {
+                  pattern: SPWild,
+                  guard_: None,
+                  body: match else_expr {
+                    Some(e) => e
+                    None => SUnitLit
+                  },
+                },
+              ])
+            }
+          }
+        _ =>
+          SIf(
+            extract_expr(cond, ctx),
+            extract_expr(ifso, ctx),
+            match ifnot {
+              Some(e) => Some(extract_expr(e, ctx))
+              None => None
+            },
+          )
+      }
     }
     Match(expr~, cases~, loc~, ..) => {
       let _ = loc
@@ -4496,6 +4546,28 @@ fn extract_expr(
         extracted.push(extract_case(case_, ctx))
       }
       SMatch(extract_expr(expr, ctx), extracted)
+    }
+    Is(expr~, pat~, loc~) => {
+      // `expr is pat` is a single-pattern match yielding Bool:
+      // desugar to `match expr { pat => true, _ => false }`. The
+      // wildcard fallback makes exhaustiveness trivially hold; the
+      // body is a literal, so no pattern bindings need scoping.
+      // A bare `_` / binding pattern matches everything, so it
+      // folds to the constant `true` (a catch-all first case would
+      // trip the catch-all-must-be-last rule).
+      let _ = loc
+      match pat {
+        Any(..) | Var(_) => SBoolLit(true)
+        _ =>
+          SMatch(extract_expr(expr, ctx), [
+            {
+              pattern: extract_pattern(pat, ctx),
+              guard_: None,
+              body: SBoolLit(true),
+            },
+            { pattern: SPWild, guard_: None, body: SBoolLit(false), },
+          ])
+      }
     }
     Let(pattern~, expr~, body~, loc~) => {
       // A type annotation on the binding (`let x : T = e`) parses
@@ -5658,6 +5730,20 @@ fn extract_expr(
                       raise error_at(
                         loc,
                         "'.{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}?'",
+                      )
+                  }
+                LabelledPun(label) =>
+                  // `start~`/`end~` pun: the parser fills the value
+                  // with an Ident of the label, so it binds by name
+                  // exactly like `Labelled`; unknown pun names are
+                  // rejected with the same whitelist.
+                  match label.name {
+                    "start" | "end" =>
+                      set_bound(label.name, extract_expr(arg.value, ctx))
+                    _ =>
+                      raise error_at(
+                        loc,
+                        "'.{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}~'",
                       )
                   }
                 _ =>
