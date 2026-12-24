@@ -245,25 +245,37 @@ test "C-class intrinsic %v128.i8x16_splat is rejected naming the intrinsic" {
 }
 
 ///|
-test "C-class %array.unsafe_get on Array is rejected" {
-  let src =
+test "intrinsic %array.unsafe_get reads directly from the container" {
+  let source =
     #|#intrinsic("%array.unsafe_get")
     #|pub fn[T] Array::unsafe_get(self : Array[T], index : Int32) -> T {
     #|  self[index]
     #|}
-    #|fn main() -> Int { 0 }
-  expect_failure(src, "unsupported intrinsic '%array.unsafe_get'")
+    #|fn read_at(xs : Array[Int]) -> Int {
+    #|  xs.unsafe_get(1)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @Array__unsafe_get__Int(ptr %self, i32 %index)")
 }
 
 ///|
-test "C-class %bytesview.get_opt is rejected" {
-  let src =
+test "intrinsic %bytesview.get_opt returns Option[Byte]" {
+  let source =
     #|#intrinsic("%bytesview.get_opt")
     #|pub fn BytesView::get(self : BytesView, index : Int32) -> Byte? {
     #|  None
     #|}
-    #|fn main() -> Int { 0 }
-  expect_failure(src, "unsupported intrinsic '%bytesview.get_opt'")
+    #|fn read_opt(bs : Bytes) -> Byte {
+    #|  match bs.get_view(start=1) {
+    #|    Some(view) => match view.get(0) {
+    #|      Some(v) => v
+    #|      None => b'!'
+    #|    }
+    #|    None => b'?'
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @BytesView__get(ptr %self, i32 %index)")
 }
 
 ///|
@@ -524,5 +536,199 @@ test "wrong receiver for %readonlyarray.get_opt is rejected" {
     #|fn main() -> Int { 0 }
   expect_failure(
     src, "intrinsic '%readonlyarray.get_opt' is only defined on ReadOnlyArray",
+  )
+}
+
+///|
+test "intrinsic %bytes.unsafe_read_uint* calls the mb_bytes_read_* helpers" {
+  let source =
+    #|#intrinsic("%bytes.unsafe_read_uint16_le")
+    #|pub fn Bytes::unsafe_read_uint16_le(bytes : Bytes, index : Int32) -> UInt16 {
+    #|  0
+    #|}
+    #|#intrinsic("%bytes.unsafe_read_uint32_be")
+    #|pub fn Bytes::unsafe_read_uint32_be(bytes : Bytes, index : Int32) -> UInt32 {
+    #|  0
+    #|}
+    #|#intrinsic("%bytes.unsafe_read_uint64_le")
+    #|pub fn Bytes::unsafe_read_uint64_le(bytes : Bytes, index : Int32) -> UInt64 {
+    #|  0
+    #|}
+    #|#intrinsic("%bytes.unsafe_read_uint16_be")
+    #|fn fixedarray_read_uint16_be(bytes : FixedArray[Byte], index : Int32) -> UInt16 {
+    #|  0
+    #|}
+    #|fn read_64(bs : Bytes) -> UInt64 { bs.unsafe_read_uint64_le(0) }
+    #|fn read_32(bs : Bytes) -> UInt32 { bs.unsafe_read_uint32_be(0) }
+    #|fn read_16(bs : Bytes, fa : FixedArray[Byte]) -> UInt16 {
+    #|  bs.unsafe_read_uint16_le(0) + fixedarray_read_uint16_be(fa, 0)
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define i32 @Bytes__unsafe_read_uint16_le(ptr %bytes, i32 %index)",
+  )
+  assert_has(ir, "call i32 @mb_bytes_read_16le")
+  assert_has(ir, "call i32 @mb_bytes_read_32be")
+  assert_has(ir, "call i64 @mb_bytes_read_64le")
+  assert_has(ir, "call i32 @mb_fixedarray_read_16be")
+  assert_has(
+    ir, "define i32 @fixedarray_read_uint16_be(ptr %bytes, i32 %index)",
+  )
+}
+
+///|
+test "intrinsic %bytes.unsafe_write_uint* requires a FixedArray receiver" {
+  let source =
+    #|#intrinsic("%bytes.unsafe_write_uint32_le")
+    #|pub fn FixedArray::unsafe_write_uint32_le(bytes : FixedArray[Byte], index : Int32, value : UInt32) -> Unit {
+    #|  ()
+    #|}
+    #|fn write_it(fa : FixedArray[Byte]) -> Unit {
+    #|  FixedArray::unsafe_write_uint32_le(fa, 0, 0x04030201U)
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define void @FixedArray__unsafe_write_uint32_le(ptr %bytes, i32 %index, i32 %value)",
+  )
+  assert_has(ir, "call void @mb_fixedarray_write_32le")
+  let bad =
+    #|#intrinsic("%bytes.unsafe_write_uint32_le")
+    #|pub fn Bytes::unsafe_write_uint32_le(bytes : Bytes, index : Int32, value : UInt32) -> Unit {
+    #|  ()
+    #|}
+    #|fn main() -> Int { 0 }
+  expect_failure(
+    bad, "intrinsic '%bytes.unsafe_write_uint32_le' is only defined on FixedArray",
+  )
+}
+
+///|
+test "intrinsic %bytes.unsafe_range_equal calls mb_bytes_range_equal" {
+  let source =
+    #|#intrinsic("%bytes.unsafe_range_equal")
+    #|pub fn Bytes::unsafe_range_equal(self : Bytes, start~ : Int32, other : Bytes, other_start~ : Int32, len~ : Int32) -> Bool {
+    #|  true
+    #|}
+    #|fn matches(a : Bytes, b : Bytes) -> Bool {
+    #|  a.unsafe_range_equal(start=0, b, other_start=0, len=3)
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define i1 @Bytes__unsafe_range_equal(ptr %self, i32 %start, ptr %other, i32 %other_start, i32 %len)",
+  )
+  assert_has(ir, "call i1 @mb_bytes_range_equal")
+}
+
+///|
+test "intrinsic %bytes.view / %bytesview.view build BytesView windows" {
+  let source =
+    #|#intrinsic("%bytes.view")
+    #|pub fn Bytes::exact_view(self : Bytes, start~ : Int32 = 0, end? : Int32) -> BytesView {
+    #|  self
+    #|}
+    #|#intrinsic("%bytesview.view")
+    #|pub fn BytesView::exact_view(self : BytesView, start~ : Int32 = 0, end? : Int32) -> BytesView {
+    #|  self
+    #|}
+    #|fn window_len(bs : Bytes) -> Int {
+    #|  bs.exact_view(start=1, end=4).exact_view(start=1).length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define ptr @Bytes__exact_view(ptr %self, i32 %start, i32 %end)",
+  )
+  assert_has(
+    ir, "define ptr @BytesView__exact_view(ptr %self, i32 %start, i32 %end)",
+  )
+}
+
+///|
+test "intrinsic %bytes.clamped_view and %bytesview.clamped_view" {
+  let source =
+    #|#intrinsic("%bytes.clamped_view")
+    #|pub fn Bytes::clamped_view(self : Bytes, start~ : Int32 = 0, end? : Int32) -> BytesView {
+    #|  self
+    #|}
+    #|#intrinsic("%bytesview.clamped_view")
+    #|pub fn BytesView::clamped_view(self : BytesView, start~ : Int32 = 0, end? : Int32) -> BytesView {
+    #|  self
+    #|}
+    #|fn window_len(bs : Bytes) -> Int {
+    #|  bs.clamped_view(start=1, end=99).clamped_view(start=1).length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define ptr @Bytes__clamped_view(ptr %self, i32 %start, i32 %end)",
+  )
+  assert_has(
+    ir, "define ptr @BytesView__clamped_view(ptr %self, i32 %start, i32 %end)",
+  )
+}
+
+///|
+test "intrinsic %bytesview.unsafe_view builds an unchecked BytesView" {
+  let source =
+    #|#intrinsic("%bytesview.unsafe_view")
+    #|pub fn BytesView::unsafe_view(self : BytesView, start~ : Int32, end~ : Int32) -> BytesView {
+    #|  self
+    #|}
+    #|fn window_len(bs : Bytes) -> Int {
+    #|  match bs.get_view() {
+    #|    Some(view) => view.unsafe_view(start=1, end=3).length()
+    #|    None => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define ptr @BytesView__unsafe_view(ptr %self, i32 %start, i32 %end)",
+  )
+}
+
+///|
+test "intrinsic %array.unsafe_set writes directly from the container" {
+  let source =
+    #|#intrinsic("%array.unsafe_set")
+    #|pub fn[T] Array::unsafe_set(self : Array[T], idx : Int32, val : T) -> Unit {
+    #|  ()
+    #|}
+    #|fn set_then_read(xs : Array[Int]) -> Int {
+    #|  xs.unsafe_set(1, 99)
+    #|  xs[1]
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define void @Array__unsafe_set__Int(ptr %self, i32 %idx, i32 %val)",
+  )
+}
+
+///|
+test "intrinsic %array.unsafe_view and unsafe_mut_view build views" {
+  let source =
+    #|#intrinsic("%array.unsafe_view")
+    #|pub fn[T] Array::unsafe_view(self : Array[T], start~ : Int32, end~ : Int32) -> ArrayView[T] {
+    #|  self
+    #|}
+    #|#intrinsic("%array.unsafe_mut_view")
+    #|pub fn[T] Array::unsafe_mut_view(self : Array[T], start~ : Int32, end~ : Int32) -> MutArrayView[T] {
+    #|  self
+    #|}
+    #|#intrinsic("%mutarrayview.unsafe_mut_view")
+    #|pub fn[T] MutArrayView::unsafe_mut_view(self : MutArrayView[T], start~ : Int32, end~ : Int32) -> MutArrayView[T] {
+    #|  self
+    #|}
+    #|fn view_lens(xs : Array[Int]) -> Int {
+    #|  let v = xs.unsafe_view(start=1, end=3)
+    #|  let mv = xs.unsafe_mut_view(start=0, end=2)
+    #|  v.length() + mv.unsafe_mut_view(start=1, end=2).length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define ptr @Array__unsafe_view__Int(ptr %self, i32 %start, i32 %end)",
+  )
+  assert_has(
+    ir, "define ptr @Array__unsafe_mut_view__Int(ptr %self, i32 %start, i32 %end)",
+  )
+  assert_has(
+    ir, "define ptr @MutArrayView__unsafe_mut_view__Int(ptr %self, i32 %start, i32 %end)",
   )
 }

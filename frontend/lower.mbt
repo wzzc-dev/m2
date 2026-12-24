@@ -5990,6 +5990,32 @@ fn Lowerer::lower_expr(
       self.lower_string_range_equal(
         target, start, other, other_start, len, env, mut_env, loops,
       )
+    TEBytesRangeEqual(target, start, other, other_start, len) =>
+      self.lower_bytes_range_equal(
+        target, start, other, other_start, len, env, mut_env, loops,
+      )
+    TEBytesReadInt(target, index, kind) =>
+      self.lower_bytes_read_int(target, index, kind, env, mut_env, loops)
+    TEBytesWriteInt(target, index, value, kind) =>
+      self.lower_bytes_write_int(
+        target, index, value, kind, env, mut_env, loops,
+      )
+    TEBytesExactView(target, start_opt, end_opt) =>
+      self.lower_view(
+        target, start_opt, end_opt, "BytesView", env, mut_env, loops,
+      )
+    TEBytesArrayClampedView(target, start_opt, end_opt) =>
+      self.lower_bytes_array_clamped_view(
+        target, start_opt, end_opt, env, mut_env, loops,
+      )
+    TEBytesClampedView(target, start_opt, end_opt) =>
+      self.lower_bytes_clamped_view(
+        target, start_opt, end_opt, env, mut_env, loops,
+      )
+    TEBytesUnsafeView(target, start, end) =>
+      self.lower_bytes_unsafe_view(target, start, end, env, mut_env, loops)
+    TEUnsafeMutView(target, start, end) =>
+      self.lower_unsafe_mut_view(target, start, end, env, mut_env, loops)
     TEStringGetView(target, start_opt, end_opt) =>
       self.lower_string_get_view(
         target, start_opt, end_opt, env, mut_env, loops,
@@ -7367,6 +7393,83 @@ fn lower_program(
       "mb_string_range_equal",
       (i1_ty : &@IR.Type),
       [ptr_as_type, i32_as_type, ptr_as_type, i32_as_type, i32_as_type],
+    ),
+    (
+      "mb_bytes_range_equal",
+      (i1_ty : &@IR.Type),
+      [ptr_as_type, i32_as_type, ptr_as_type, i32_as_type, i32_as_type],
+    ),
+    ("mb_bytes_read_16le", i32_as_type, [ptr_as_type, i32_as_type]),
+    ("mb_bytes_read_16be", i32_as_type, [ptr_as_type, i32_as_type]),
+    ("mb_bytes_read_32le", i32_as_type, [ptr_as_type, i32_as_type]),
+    ("mb_bytes_read_32be", i32_as_type, [ptr_as_type, i32_as_type]),
+    ("mb_bytes_read_64le", i64_as_type, [ptr_as_type, i32_as_type]),
+    ("mb_bytes_read_64be", i64_as_type, [ptr_as_type, i32_as_type]),
+    (
+      "mb_bytes_write_16le",
+      (void_ty : &@IR.Type),
+      [ptr_as_type, i32_as_type, i32_as_type],
+    ),
+    (
+      "mb_bytes_write_16be",
+      (void_ty : &@IR.Type),
+      [ptr_as_type, i32_as_type, i32_as_type],
+    ),
+    (
+      "mb_bytes_write_32le",
+      (void_ty : &@IR.Type),
+      [ptr_as_type, i32_as_type, i32_as_type],
+    ),
+    (
+      "mb_bytes_write_32be",
+      (void_ty : &@IR.Type),
+      [ptr_as_type, i32_as_type, i32_as_type],
+    ),
+    (
+      "mb_bytes_write_64le",
+      (void_ty : &@IR.Type),
+      [ptr_as_type, i32_as_type, i64_as_type],
+    ),
+    (
+      "mb_bytes_write_64be",
+      (void_ty : &@IR.Type),
+      [ptr_as_type, i32_as_type, i64_as_type],
+    ),
+    ("mb_fixedarray_read_16le", i32_as_type, [ptr_as_type, i32_as_type]),
+    ("mb_fixedarray_read_16be", i32_as_type, [ptr_as_type, i32_as_type]),
+    ("mb_fixedarray_read_32le", i32_as_type, [ptr_as_type, i32_as_type]),
+    ("mb_fixedarray_read_32be", i32_as_type, [ptr_as_type, i32_as_type]),
+    ("mb_fixedarray_read_64le", i64_as_type, [ptr_as_type, i32_as_type]),
+    ("mb_fixedarray_read_64be", i64_as_type, [ptr_as_type, i32_as_type]),
+    (
+      "mb_fixedarray_write_16le",
+      (void_ty : &@IR.Type),
+      [ptr_as_type, i32_as_type, i32_as_type],
+    ),
+    (
+      "mb_fixedarray_write_16be",
+      (void_ty : &@IR.Type),
+      [ptr_as_type, i32_as_type, i32_as_type],
+    ),
+    (
+      "mb_fixedarray_write_32le",
+      (void_ty : &@IR.Type),
+      [ptr_as_type, i32_as_type, i32_as_type],
+    ),
+    (
+      "mb_fixedarray_write_32be",
+      (void_ty : &@IR.Type),
+      [ptr_as_type, i32_as_type, i32_as_type],
+    ),
+    (
+      "mb_fixedarray_write_64le",
+      (void_ty : &@IR.Type),
+      [ptr_as_type, i32_as_type, i64_as_type],
+    ),
+    (
+      "mb_fixedarray_write_64be",
+      (void_ty : &@IR.Type),
+      [ptr_as_type, i32_as_type, i64_as_type],
     ),
     (
       "mb_string_substring",
@@ -11259,11 +11362,35 @@ fn Lowerer::lower_unsafe_get(
     }
     _ => ()
   }
+  match target.ty {
+    ResArray(elem) => {
+      // `Array::unsafe_get`: direct `buf[index]` load — no
+      // bounds check, no view rebase. The loaded element takes
+      // a fresh owned reference and the array's fresh owned
+      // reference is released.
+      let array_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'.unsafe_get()' target",
+      )
+      let index_value = self.lower_as_value(
+        index, env, mut_env, loops, "'.unsafe_get()' index",
+      )
+      let element = self.builder.createLoad(
+        self.elem_type(elem),
+        self.element_ptr(array_ptr, self.elem_type(elem), index_value),
+      )
+      self.incref(elem, element)
+      if !self.block_terminated() {
+        self.drop_value(target.ty, array_ptr)
+      }
+      return Some(element)
+    }
+    _ => ()
+  }
   let elem_ty = match target.ty {
     ResArrayView(elem) | ResMutArrayView(elem) => elem
     _ =>
       raise FrontendError(
-        "internal lowering error: '.unsafe_get()' target is not an ArrayView, MutArrayView, BytesView or StringView",
+        "internal lowering error: '.unsafe_get()' target is not an Array, ArrayView, MutArrayView, BytesView or StringView",
       )
   }
   let view_ptr = self.lower_as_value(
@@ -11756,6 +11883,43 @@ fn Lowerer::lower_unsafe_set(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
+  match target.ty {
+    ResArray(elem) => {
+      // `Array::unsafe_set`: direct `buf[index]` store — no
+      // bounds check, no view rebase. The overwritten reference
+      // element is released after the store, mirroring the
+      // MutArrayView arm.
+      let array_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'.unsafe_set()' target",
+      )
+      let index_value = self.lower_as_value(
+        index, env, mut_env, loops, "'.unsafe_set()' index",
+      )
+      let elem_ptr = self.element_ptr(
+        array_ptr,
+        self.elem_type(elem),
+        index_value,
+      )
+      let value_value = self.lower_as_value(
+        value, env, mut_env, loops, "'.unsafe_set()' value",
+      )
+      let old_value : &@IR.Value? = if is_ref_elem(elem) {
+        Some(self.builder.createLoad(self.elem_type(elem), elem_ptr))
+      } else {
+        None
+      }
+      let _ = self.builder.createStore(value_value, elem_ptr)
+      match old_value {
+        Some(old) => self.drop_value(elem, old)
+        None => ()
+      }
+      if !self.block_terminated() {
+        self.drop_value(target.ty, array_ptr)
+      }
+      return None
+    }
+    _ => ()
+  }
   let elem_ty = match target.ty {
     ResMutArrayView(elem) => elem
     _ =>
@@ -11820,13 +11984,14 @@ fn Lowerer::lower_unsafe_view(
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
   let elem_ty = match target.ty {
-    ResArrayView(elem)
+    ResArray(elem)
+    | ResArrayView(elem)
     | ResMutArrayView(elem)
     | ResFixedArray(elem)
     | ResUninitializedArray(elem) => elem
     _ =>
       raise FrontendError(
-        "internal lowering error: '.unsafe_view()' target is not an ArrayView, MutArrayView or FixedArray",
+        "internal lowering error: '.unsafe_view()' target is not an Array, ArrayView, MutArrayView or FixedArray",
       )
   }
   let _ = elem_ty
@@ -11862,17 +12027,441 @@ fn Lowerer::lower_unsafe_view(
       }
       Some(view_ptr)
     }
-    ResFixedArray(_) | ResUninitializedArray(_) =>
-      // Transfer the FixedArray's fresh owned reference into the
+    ResFixedArray(_) | ResUninitializedArray(_) | ResArray(_) =>
+      // Transfer the container's fresh owned reference into the
       // view, like an Array source in `lower_view`.
       Some(
         self.construct_view("ArrayView", target_ptr, start_value, view_length),
       )
     _ =>
       raise FrontendError(
-        "internal lowering error: '.unsafe_view()' target is not an ArrayView, MutArrayView or FixedArray",
+        "internal lowering error: '.unsafe_view()' target is not an Array, ArrayView, MutArrayView or FixedArray",
       )
   }
+}
+
+///|
+/// Lower `v.blit_from_array(source, dst_offset?)` (core
+/// `MutArrayView::blit_from_array`): copy every element of the
+/// read-only `source` view into the writable receiver at relative
+/// offset `dst_offset` (default 0). Both views are lowered through
+/// `lower_as_value` (a fresh owned reference each) and dropped once
+/// Lower `v.unsafe_mut_view(start~, end~)` (core
+/// `Array::unsafe_mut_view` / `MutArrayView::unsafe_mut_view`):
+/// unchecked writable sub-view of length `end - start`, built
+/// with `construct_view` under the `MutArrayView` layout — no
+/// range check, no trap branch (invalid bounds are UB). For an
+/// `Array` receiver the bounds are relative to the container:
+/// the fresh owned reference transfers into the view exactly
+/// like `Array::unsafe_view`. For a `MutArrayView` receiver the
+/// bounds are relative to the current window: rebase onto the
+/// source view's backing `buf` (`base_start + start`),
+/// `moonbit_incref` `buf`, and drop the source view.
+fn Lowerer::lower_unsafe_mut_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start : TypedExpr,
+  end : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  match target.ty {
+    ResArray(_) | ResMutArrayView(_) => ()
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.unsafe_mut_view()' target is not an Array or MutArrayView",
+      )
+  }
+  let target_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.unsafe_mut_view()' target",
+  )
+  let start_value = self.lower_as_value(
+    start, env, mut_env, loops, "'.unsafe_mut_view()' start",
+  )
+  let end_value = self.lower_as_value(
+    end, env, mut_env, loops, "'.unsafe_mut_view()' end",
+  )
+  let view_length = self.builder.createSub(end_value, start_value)
+  match target.ty {
+    ResMutArrayView(_) => {
+      let buf = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(target_ptr, 0, self.ptr_ty),
+      )
+      let base_start = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target_ptr, 1, self.i32_ty),
+      )
+      let view_ptr = self.construct_view(
+        "MutArrayView",
+        buf,
+        self.builder.createAdd(base_start, start_value),
+        view_length,
+      )
+      let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
+      if !self.block_terminated() {
+        self.drop_value(target.ty, target_ptr)
+      }
+      Some(view_ptr)
+    }
+    ResArray(_) =>
+      Some(
+        self.construct_view(
+          "MutArrayView", target_ptr, start_value, view_length,
+        ),
+      )
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.unsafe_mut_view()' target is not an Array or MutArrayView",
+      )
+  }
+}
+
+///|
+/// Lower `v.unsafe_view(start~, end~)` (core
+/// `BytesView::unsafe_view`): unchecked `BytesView` sub-view of
+/// length `end - start`, bounds relative to the current window.
+/// Same rebase + incref + drop shape as the array-view arm of
+/// `lower_unsafe_view`, but under the `BytesView` layout.
+fn Lowerer::lower_bytes_unsafe_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start : TypedExpr,
+  end : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  match target.ty {
+    ResBytesView => ()
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.unsafe_view()' target is not a BytesView",
+      )
+  }
+  let target_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.unsafe_view()' target",
+  )
+  let start_value = self.lower_as_value(
+    start, env, mut_env, loops, "'.unsafe_view()' start",
+  )
+  let end_value = self.lower_as_value(
+    end, env, mut_env, loops, "'.unsafe_view()' end",
+  )
+  let view_length = self.builder.createSub(end_value, start_value)
+  let buf = self.builder.createLoad(
+    self.ptr_ty,
+    self.view_field_ptr(target_ptr, 0, self.ptr_ty),
+  )
+  let base_start = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(target_ptr, 1, self.i32_ty),
+  )
+  let view_ptr = self.construct_view(
+    "BytesView",
+    buf,
+    self.builder.createAdd(base_start, start_value),
+    view_length,
+  )
+  let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
+  if !self.block_terminated() {
+    self.drop_value(target.ty, target_ptr)
+  }
+  Some(view_ptr)
+}
+
+///|
+/// Lower `bs.clamped_view(start?, end?)` (core `Bytes::clamped_view`):
+/// `start`/`end` are each clamped into `[0, length]` and
+/// `hi = max(hi, lo)` so an inverted range yields an empty view at
+/// `lo`; never traps. The length comes from the `Bytes` header
+/// `meta` and the fresh owned reference transfers into the view —
+/// the `BytesView` twin of `lower_array_clamped_view`.
+fn Lowerer::lower_bytes_array_clamped_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start_opt : TypedExpr?,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  match target.ty {
+    ResBytes => ()
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.clamped_view()' target is not a Bytes",
+      )
+  }
+  let target_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.clamped_view()' target",
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(target_ptr),
+  )
+  let start_value = match start_opt {
+    Some(start_expr) =>
+      self.lower_as_value(
+        start_expr, env, mut_env, loops, "'.clamped_view()' start",
+      )
+    None => (self.ctx.getConstInt32(0) : &@IR.Value)
+  }
+  let end_value = match end_opt {
+    Some(end_expr) =>
+      self.lower_as_value(
+        end_expr, env, mut_env, loops, "'.clamped_view()' end",
+      )
+    None => length_value
+  }
+  let lo = self.clamp_to_range(start_value, length_value, "bytes_clamped_lo")
+  let hi_raw = self.clamp_to_range(end_value, length_value, "bytes_clamped_hi")
+  // hi = max(hi, lo): inverted ranges collapse to an empty view at lo.
+  let func = self.builder.getInsertFunction()
+  let hi_bb = self.add_block(func, "bytes_clamped_hi_ok")
+  let lo_bb = self.add_block(func, "bytes_clamped_hi_empty")
+  let merge_bb = self.add_block(func, "bytes_clamped_hi_merge")
+  let hi_ok = self.builder.createICmpSGT(hi_raw, lo)
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(hi_ok, hi_bb, lo_bb)
+  }
+  self.builder.setInsertPoint(hi_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(lo_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let hi = self.builder.createPHI(
+    self.i32_ty,
+    name=self.fresh_name("bytes_clamped_hi"),
+  )
+  let _ = hi.addIncoming(hi_raw, hi_bb)
+  let _ = hi.addIncoming(lo, lo_bb)
+  let view_length = self.builder.createSub(hi, lo)
+  Some(self.construct_view("BytesView", target_ptr, lo, view_length))
+}
+
+///|
+/// Lower `v.clamped_view(start?, end?)` (core
+/// `BytesView::clamped_view`): identical clamp math to
+/// `lower_bytes_array_clamped_view`, but the length comes from
+/// the view's field 2 and the sub-view rebases onto the backing
+/// `Bytes` (`base_start + lo`, `buf` incref'd, source view
+/// dropped) — the `BytesView` twin of `lower_clamped_view`.
+fn Lowerer::lower_bytes_clamped_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start_opt : TypedExpr?,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  match target.ty {
+    ResBytesView => ()
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.clamped_view()' target is not a BytesView",
+      )
+  }
+  let view_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.clamped_view()' target",
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view_ptr, 2, self.i32_ty),
+  )
+  let start_value = match start_opt {
+    Some(start_expr) =>
+      self.lower_as_value(
+        start_expr, env, mut_env, loops, "'.clamped_view()' start",
+      )
+    None => (self.ctx.getConstInt32(0) : &@IR.Value)
+  }
+  let end_value = match end_opt {
+    Some(end_expr) =>
+      self.lower_as_value(
+        end_expr, env, mut_env, loops, "'.clamped_view()' end",
+      )
+    None => length_value
+  }
+  let lo = self.clamp_to_range(
+    start_value, length_value, "bytesview_clamped_lo",
+  )
+  let hi_raw = self.clamp_to_range(
+    end_value, length_value, "bytesview_clamped_hi",
+  )
+  // hi = max(hi, lo): inverted ranges collapse to an empty view at lo.
+  let func = self.builder.getInsertFunction()
+  let hi_bb = self.add_block(func, "bytesview_clamped_hi_ok")
+  let lo_bb = self.add_block(func, "bytesview_clamped_hi_empty")
+  let merge_bb = self.add_block(func, "bytesview_clamped_hi_merge")
+  let hi_ok = self.builder.createICmpSGT(hi_raw, lo)
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(hi_ok, hi_bb, lo_bb)
+  }
+  self.builder.setInsertPoint(hi_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(lo_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let hi = self.builder.createPHI(
+    self.i32_ty,
+    name=self.fresh_name("bytesview_clamped_hi"),
+  )
+  let _ = hi.addIncoming(hi_raw, hi_bb)
+  let _ = hi.addIncoming(lo, lo_bb)
+  let buf = self.builder.createLoad(
+    self.ptr_ty,
+    self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+  )
+  let base_start = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view_ptr, 1, self.i32_ty),
+  )
+  let view_length = self.builder.createSub(hi, lo)
+  let sub_view = self.construct_view(
+    "BytesView",
+    buf,
+    self.builder.createAdd(base_start, lo),
+    view_length,
+  )
+  let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
+  self.drop_value(target.ty, view_ptr)
+  Some(sub_view)
+}
+
+///|
+/// Lower `bs.unsafe_read_uint{16,32,64}_{be,le}(index)` (core
+/// `Bytes::unsafe_read_uint*` / private `fixedarray_read_*`):
+/// hand the payload pointer and index to the matching helper
+/// and drop the receiver's fresh owned reference. The helpers
+/// read with no bounds check (unsafe contract). `Bytes` is a
+/// shift-0 byte array (`mb_bytes_read_*`); `FixedArray[Byte]`
+/// is an `int32_t` slot array whose low byte holds the byte
+/// value, so it dispatches to `mb_fixedarray_read_*`.
+fn Lowerer::lower_bytes_read_int(
+  self : Lowerer,
+  target : TypedExpr,
+  index : TypedExpr,
+  kind : String,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let helper = match target.ty {
+    ResBytes => "mb_bytes_read_" + kind
+    ResFixedArray(_) => "mb_fixedarray_read_" + kind
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.unsafe_read_uint*' target is not a Bytes or FixedArray",
+      )
+  }
+  let target_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.unsafe_read_uint*' target",
+  )
+  let index_value = self.lower_as_value(
+    index, env, mut_env, loops, "'.unsafe_read_uint*' index",
+  )
+  let result = self.call_runtime(helper, [target_ptr, index_value])
+  if !self.block_terminated() {
+    self.drop_value(target.ty, target_ptr)
+  }
+  Some(result)
+}
+
+///|
+/// Lower `fa.unsafe_write_uint{16,32,64}_{be,le}(index, value)`
+/// (core `FixedArray::unsafe_write_uint*` on `FixedArray[Byte]`):
+/// hand the payload pointer, index and value to the matching
+/// `mb_fixedarray_write_*` helper, then drop the receiver's
+/// fresh owned reference. The helper writes each byte piece as
+/// an `int32_t` slot value with no bounds check (unsafe
+/// contract); the value is a scalar, so no drop is needed for
+/// it.
+fn Lowerer::lower_bytes_write_int(
+  self : Lowerer,
+  target : TypedExpr,
+  index : TypedExpr,
+  value : TypedExpr,
+  kind : String,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  match target.ty {
+    ResFixedArray(_) => ()
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.unsafe_write_uint*' target is not a FixedArray",
+      )
+  }
+  let target_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.unsafe_write_uint*' target",
+  )
+  let index_value = self.lower_as_value(
+    index, env, mut_env, loops, "'.unsafe_write_uint*' index",
+  )
+  let value_value = self.lower_as_value(
+    value, env, mut_env, loops, "'.unsafe_write_uint*' value",
+  )
+  let _ = self.call_runtime("mb_fixedarray_write_" + kind, [
+    target_ptr, index_value, value_value,
+  ])
+  if !self.block_terminated() {
+    self.drop_value(target.ty, target_ptr)
+  }
+  None
+}
+
+///|
+/// Lower `bs.unsafe_range_equal(start, other, other_start, len)`
+/// (core `Bytes::unsafe_range_equal`, bytes/unsafe-class intrinsic):
+/// the runtime's `mb_bytes_range_equal` takes ownership of both
+/// bytes, so the fresh owned references from `lower_as_value` are
+/// handed over directly and never dropped here (mirrors
+/// `lower_string_range_equal`).
+fn Lowerer::lower_bytes_range_equal(
+  self : Lowerer,
+  target : TypedExpr,
+  start : TypedExpr,
+  other : TypedExpr,
+  other_start : TypedExpr,
+  len : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let target_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.unsafe_range_equal()' target",
+  )
+  let start_value = self.lower_as_value(
+    start, env, mut_env, loops, "'.unsafe_range_equal()' start",
+  )
+  let other_ptr = self.lower_as_value(
+    other, env, mut_env, loops, "'.unsafe_range_equal()' other",
+  )
+  let other_start_value = self.lower_as_value(
+    other_start, env, mut_env, loops, "'.unsafe_range_equal()' other_start",
+  )
+  let len_value = self.lower_as_value(
+    len, env, mut_env, loops, "'.unsafe_range_equal()' len",
+  )
+  Some(
+    self.call_runtime("mb_bytes_range_equal", [
+      target_ptr, start_value, other_ptr, other_start_value, len_value,
+    ]),
+  )
 }
 
 ///|

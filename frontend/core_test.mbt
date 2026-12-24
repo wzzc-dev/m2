@@ -380,7 +380,7 @@ test "new core calls reject bad receivers, arguments and shapes" {
     #|  }
     #|}
   expect_failure(
-    bad_get_receiver, "'.get()' target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes, String, StringView, ReadOnlyArray or HashMap type",
+    bad_get_receiver, "'.get()' target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes, BytesView, String, StringView, ReadOnlyArray or HashMap type",
   )
   let bad_get_index =
     #|fn bad_get_index() -> Int {

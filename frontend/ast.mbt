@@ -455,6 +455,12 @@ priv enum SubExpr {
   /// Bounds are relative to the current view window (view receivers)
   /// or the FixedArray start (FixedArray receiver).
   SUnsafeView(SubExpr, SubExpr, SubExpr)
+  /// `v.unsafe_mut_view(start~, end~)` (core `Array::unsafe_mut_view`
+  /// / `MutArrayView::unsafe_mut_view`, `#unsafe`) — unchecked
+  /// writable sub-view; both bounds are required labelled arguments.
+  /// Bounds are relative to the container (`Array`) or the current
+  /// view window (`MutArrayView`).
+  SUnsafeMutView(SubExpr, SubExpr, SubExpr)
   /// `v.blit_from_array(source, dst_offset~?)` (core
   /// `MutArrayView::blit_from_array`) — copy every element of the
   /// read-only `ArrayView` `source` into the writable receiver at
@@ -524,6 +530,26 @@ priv enum SubExpr {
   /// only for `#intrinsic("%string.unsafe_range_equal")` declarations;
   /// lowers to `mb_string_range_equal`.
   SStringRangeEqual(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
+  /// `bs.unsafe_range_equal(start~, other, other_start~, len~)` (core
+  /// `Bytes::unsafe_range_equal`): compares `len` bytes at offsets
+  /// `start` / `other_start` of `bs` / `other`. Synthesized only
+  /// for the `#intrinsic("%bytes.unsafe_range_equal")` declaration;
+  /// lowers to `mb_bytes_range_equal` (out-of-bounds aborts).
+  SBytesRangeEqual(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
+  /// `bs.unsafe_read_uint{16,32,64}_{be,le}(index)` (core
+  /// `Bytes::unsafe_read_uint*` / private `FixedArray[Byte]`
+  /// `fixedarray_read_*`, same `#intrinsic` names): unchecked
+  /// multi-byte read; the kind string names the width and byte
+  /// order (`"16le"`, `"32be"`, ...). Synthesized only for the
+  /// `#intrinsic` declarations; lowers to an `mb_bytes_read_*`
+  /// runtime call.
+  SBytesReadInt(SubExpr, SubExpr, String)
+  /// `fa.unsafe_write_uint{16,32,64}_{be,le}(index, value)` (core
+  /// `FixedArray::unsafe_write_uint*` on `FixedArray[Byte]`):
+  /// unchecked multi-byte write; the kind string names the width
+  /// and byte order. Synthesized only for the `#intrinsic`
+  /// declarations; lowers to an `mb_bytes_write_*` runtime call.
+  SBytesWriteInt(SubExpr, SubExpr, SubExpr, String)
   /// `s.code_units()` (core `String::code_units`) / `v.code_units()`
   /// (core `StringView::code_units`): an `ArrayView[UInt16]` of the
   /// receiver's UTF-16 code units. Materialized by copying the
@@ -1706,6 +1732,7 @@ fn decode_byte_literal(
               96 => 96
               47 => 47
               32 => 32
+              48 => 0
               120 => {
                 // \xHH
                 let mut value : Int32 = 0
@@ -3454,7 +3481,18 @@ fn extract_expr(
                   resolve_qualified_variant(ctx, pkg, constr.name.name, loc)
                 _ => prefix_variant_name(constr.name.name, ctx)
               }
-              if constr.name.name == "HashMap" || constr.name.name == "HashSet" {
+              if constr.name.name == "Byte" {
+                // The parser treats capitalized calls as constructors
+                // (see above); `Byte(x)` is the `Int32::to_byte`
+                // conversion, like the `Ident` arm's `Byte` case.
+                if arguments.length() != 1 {
+                  raise error_at(
+                    loc, "'Byte' takes exactly one argument in the subset",
+                  )
+                }
+                SByteConv(arguments[0])
+              } else if constr.name.name == "HashMap" ||
+                constr.name.name == "HashSet" {
                 // `HashMap([...])` / `HashSet([...])` constructors
                 // (the parser treats capitalized calls as
                 // constructors; the `Ident` arm above is never
@@ -5433,6 +5471,72 @@ fn extract_expr(
               )
             }
             SStringCodeUnits(extract_expr(self, ctx))
+          } else if method_name.name == "unsafe_range_equal" {
+            // core `Bytes::unsafe_range_equal(self, start~, other,
+            // other_start~, len~)`: labelled `start` / `other_start`
+            // / `len`, with `other` the one positional argument
+            // (interleaved in core's parameter order). Labelled
+            // only, duplicates / unknown labels rejected.
+            let mut start : SubExpr? = None
+            let mut other : SubExpr? = None
+            let mut other_start : SubExpr? = None
+            let mut len : SubExpr? = None
+            for arg in args.to_array() {
+              match arg.kind {
+                Labelled(label, ..) =>
+                  match label.name {
+                    "start" =>
+                      if start is Some(_) {
+                        raise error_at(
+                          loc, "duplicate 'start~' argument for '.unsafe_range_equal()' in the subset",
+                        )
+                      } else {
+                        start = Some(extract_expr(arg.value, ctx))
+                      }
+                    "other_start" =>
+                      if other_start is Some(_) {
+                        raise error_at(
+                          loc, "duplicate 'other_start~' argument for '.unsafe_range_equal()' in the subset",
+                        )
+                      } else {
+                        other_start = Some(extract_expr(arg.value, ctx))
+                      }
+                    "len" =>
+                      if len is Some(_) {
+                        raise error_at(
+                          loc, "duplicate 'len~' argument for '.unsafe_range_equal()' in the subset",
+                        )
+                      } else {
+                        len = Some(extract_expr(arg.value, ctx))
+                      }
+                    _ =>
+                      raise error_at(
+                        loc,
+                        "'.unsafe_range_equal()' only takes 'start~', 'other_start~' and 'len~' labelled arguments in the subset, got '\{label.name}~'",
+                      )
+                  }
+                Positional =>
+                  if other is Some(_) {
+                    raise error_at(
+                      loc, "'.unsafe_range_equal()' takes exactly one positional 'other' argument in the subset",
+                    )
+                  } else {
+                    other = Some(extract_expr(arg.value, ctx))
+                  }
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            match (start, other, other_start, len) {
+              (Some(s), Some(o), Some(os), Some(l)) =>
+                SBytesRangeEqual(extract_expr(self, ctx), s, o, os, l)
+              _ =>
+                raise error_at(
+                  loc, "'.unsafe_range_equal()' requires 'start~', a positional 'other', 'other_start~' and 'len~' in the subset",
+                )
+            }
           } else if method_name.name == "unsafe_get" {
             // core `ArrayView::unsafe_get(index : Int32)` /
             // `MutArrayView::unsafe_get`: exactly one positional
@@ -5524,6 +5628,112 @@ fn extract_expr(
                   loc, "'.unsafe_view()' requires both 'start~' and 'end~' in the subset",
                 )
             }
+          } else if method_name.name == "unsafe_mut_view" {
+            // core `Array::unsafe_mut_view(start~ : Int32, end~ : Int32)`
+            // / `MutArrayView::unsafe_mut_view`: both bounds are
+            // required labelled arguments (no defaults).
+            let mut start : SubExpr? = None
+            let mut end : SubExpr? = None
+            for arg in args.to_array() {
+              match arg.kind {
+                Labelled(label, ..) =>
+                  match label.name {
+                    "start" =>
+                      if start is Some(_) {
+                        raise error_at(
+                          loc, "duplicate 'start~' argument for '.unsafe_mut_view()' in the subset",
+                        )
+                      } else {
+                        start = Some(extract_expr(arg.value, ctx))
+                      }
+                    "end" =>
+                      if end is Some(_) {
+                        raise error_at(
+                          loc, "duplicate 'end~' argument for '.unsafe_mut_view()' in the subset",
+                        )
+                      } else {
+                        end = Some(extract_expr(arg.value, ctx))
+                      }
+                    _ =>
+                      raise error_at(
+                        loc,
+                        "'.unsafe_mut_view()' only takes 'start~' and 'end~' labelled arguments in the subset, got '\{label.name}~'",
+                      )
+                  }
+                Positional =>
+                  raise error_at(
+                    loc, "'.unsafe_mut_view()' takes only labelled 'start~'/'end~' arguments in the subset",
+                  )
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            match (start, end) {
+              (Some(s), Some(e)) =>
+                SUnsafeMutView(extract_expr(self, ctx), s, e)
+              _ =>
+                raise error_at(
+                  loc, "'.unsafe_mut_view()' requires both 'start~' and 'end~' in the subset",
+                )
+            }
+          } else if method_name.name == "unsafe_read_uint16_le" ||
+            method_name.name == "unsafe_read_uint16_be" ||
+            method_name.name == "unsafe_read_uint32_le" ||
+            method_name.name == "unsafe_read_uint32_be" ||
+            method_name.name == "unsafe_read_uint64_le" ||
+            method_name.name == "unsafe_read_uint64_be" {
+            // core `Bytes::unsafe_read_uint*` (`#intrinsic`): exactly
+            // one positional index; receiver validation at typecheck.
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.unsafe_read_uint*()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                SBytesReadInt(
+                  extract_expr(self, ctx),
+                  extract_expr(only.value, ctx),
+                  bytes_int_kind("%bytes." + method_name.name),
+                )
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "unsafe_write_uint16_le" ||
+            method_name.name == "unsafe_write_uint16_be" ||
+            method_name.name == "unsafe_write_uint32_le" ||
+            method_name.name == "unsafe_write_uint32_be" ||
+            method_name.name == "unsafe_write_uint64_le" ||
+            method_name.name == "unsafe_write_uint64_be" {
+            // core `FixedArray::unsafe_write_uint*` (`#intrinsic`):
+            // positional index and value; receiver validation at
+            // typecheck.
+            if args.length() != 2 {
+              raise error_at(
+                loc, "'.unsafe_write_uint*()' takes exactly two arguments in the subset",
+              )
+            }
+            let positional : Array[SubExpr] = []
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => positional.push(extract_expr(arg.value, ctx))
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            SBytesWriteInt(
+              extract_expr(self, ctx),
+              positional[0],
+              positional[1],
+              bytes_int_kind("%bytes." + method_name.name),
+            )
           } else if method_name.name == "to_owned" {
             if args.length() != 0 {
               raise error_at(
@@ -8152,12 +8362,34 @@ fn intrinsic_body(
         )
     }
   }
+  // Core `fixedarray_read_*` are plain functions (no `Type::`
+  // prefix) sharing the `%bytes.unsafe_read_uint*` intrinsic names;
+  // they take `FixedArray[Byte]` as an ordinary first argument.
+  // Dispatch them here, before the method-style receiver check.
+  match intrinsic {
+    "%bytes.unsafe_read_uint16_le"
+    | "%bytes.unsafe_read_uint16_be"
+    | "%bytes.unsafe_read_uint32_le"
+    | "%bytes.unsafe_read_uint32_be"
+    | "%bytes.unsafe_read_uint64_le"
+    | "%bytes.unsafe_read_uint64_be" =>
+      match receiver {
+        None =>
+          return SBytesReadInt(
+            SVar(params[0].0),
+            SVar(params[1].0),
+            bytes_int_kind(intrinsic),
+          )
+        _ => ()
+      }
+    _ => ()
+  }
   let receiver_name = match receiver {
     Some(name) => name
     None =>
       raise error_at(
         loc,
-        "unsupported intrinsic '\{intrinsic}': only the 36 A-class, 2 B-class, 13 C-class and 8 FixedArray blit-class intrinsics are supported in the subset",
+        "unsupported intrinsic '\{intrinsic}': only the 36 A-class, 2 B-class, 13 C-class, 8 FixedArray blit-class and 24 bytes/unsafe-class intrinsics are supported in the subset",
       )
   }
   let is_receiver = (name : String) => receiver_name == name
@@ -8553,11 +8785,178 @@ fn intrinsic_body(
         SVar(params[5].0),
       )
     }
+    "%bytes.unsafe_read_uint16_le"
+    | "%bytes.unsafe_read_uint16_be"
+    | "%bytes.unsafe_read_uint32_le"
+    | "%bytes.unsafe_read_uint32_be"
+    | "%bytes.unsafe_read_uint64_le"
+    | "%bytes.unsafe_read_uint64_be" => {
+      // Core `Bytes::unsafe_read_uint*` (public) and the private
+      // `fixedarray_read_*` on `FixedArray[Byte]` share these
+      // intrinsic names; both payloads are `i8` buffers.
+      if !is_receiver("Bytes") && !is_receiver("FixedArray") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Bytes or FixedArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SBytesReadInt(
+        SVar(params[0].0),
+        SVar(params[1].0),
+        bytes_int_kind(intrinsic),
+      )
+    }
+    "%bytes.unsafe_write_uint16_le"
+    | "%bytes.unsafe_write_uint16_be"
+    | "%bytes.unsafe_write_uint32_le"
+    | "%bytes.unsafe_write_uint32_be"
+    | "%bytes.unsafe_write_uint64_le"
+    | "%bytes.unsafe_write_uint64_be" => {
+      // Core writes take `FixedArray[Byte]` (Bytes is immutable);
+      // a `Bytes` receiver is rejected here.
+      if !is_receiver("FixedArray") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on FixedArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SBytesWriteInt(
+        SVar(params[0].0),
+        SVar(params[1].0),
+        SVar(params[2].0),
+        bytes_int_kind(intrinsic),
+      )
+    }
+    "%bytes.unsafe_range_equal" => {
+      if !is_receiver("Bytes") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Bytes in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SBytesRangeEqual(
+        SVar(params[0].0),
+        SVar(params[1].0),
+        SVar(params[2].0),
+        SVar(params[3].0),
+        SVar(params[4].0),
+      )
+    }
+    "%bytesview.get_opt" => {
+      // Core `BytesView::get` -> `Byte?`; shares the `SGet` form
+      // with the other `get_opt` intrinsics.
+      if !is_receiver("BytesView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on BytesView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SGet(SVar(params[0].0), SVar(params[1].0))
+    }
+    "%bytes.view" | "%bytesview.view" => {
+      // Core `Bytes::exact_view` / `BytesView::exact_view`: same
+      // bounds-checked `SExactView` form as the array views.
+      if !is_receiver("Bytes") && !is_receiver("BytesView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Bytes or BytesView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SExactView(
+        SVar(params[0].0),
+        Some(SVar(params[1].0)),
+        match params.length() {
+          3 => Some(SVar(params[2].0))
+          _ => None
+        },
+      )
+    }
+    "%bytes.clamped_view" | "%bytesview.clamped_view" => {
+      if !is_receiver("Bytes") && !is_receiver("BytesView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Bytes or BytesView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SClampedView(
+        SVar(params[0].0),
+        Some(SVar(params[1].0)),
+        match params.length() {
+          3 => Some(SVar(params[2].0))
+          _ => None
+        },
+      )
+    }
+    "%bytesview.unsafe_view" => {
+      if !is_receiver("BytesView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on BytesView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SUnsafeView(SVar(params[0].0), SVar(params[1].0), SVar(params[2].0))
+    }
+    "%array.unsafe_get" => {
+      // Core `Array::unsafe_get`: shares the `SUnsafeGet` form;
+      // bounds are relative to the container itself.
+      if !is_receiver("Array") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SUnsafeGet(SVar(params[0].0), SVar(params[1].0))
+    }
+    "%array.unsafe_set" => {
+      if !is_receiver("Array") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SUnsafeSet(SVar(params[0].0), SVar(params[1].0), SVar(params[2].0))
+    }
+    "%array.unsafe_view" => {
+      // Core `Array::unsafe_view`: bounds relative to the
+      // container; shares the `SUnsafeView` form.
+      if !is_receiver("Array") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SUnsafeView(SVar(params[0].0), SVar(params[1].0), SVar(params[2].0))
+    }
+    "%array.unsafe_mut_view" | "%mutarrayview.unsafe_mut_view" => {
+      if !is_receiver("Array") && !is_receiver("MutArrayView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array or MutArrayView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SUnsafeMutView(SVar(params[0].0), SVar(params[1].0), SVar(params[2].0))
+    }
     _ =>
       raise error_at(
         loc,
-        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class, 13 C-class and 8 FixedArray blit-class intrinsics are supported in the subset",
+        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class, 13 C-class, 8 FixedArray blit-class and 24 bytes/unsafe-class intrinsics are supported in the subset",
       )
+  }
+}
+
+///|
+/// Width/byte-order kind of a `%bytes.unsafe_read_uint*` /
+/// `%bytes.unsafe_write_uint*` intrinsic name (`"16le"`, `"32be"`,
+/// ...), used by `SBytesReadInt` / `SBytesWriteInt` to pick the
+/// runtime helper.
+fn bytes_int_kind(intrinsic : String) -> String {
+  match intrinsic {
+    "%bytes.unsafe_read_uint16_le" | "%bytes.unsafe_write_uint16_le" => "16le"
+    "%bytes.unsafe_read_uint16_be" | "%bytes.unsafe_write_uint16_be" => "16be"
+    "%bytes.unsafe_read_uint32_le" | "%bytes.unsafe_write_uint32_le" => "32le"
+    "%bytes.unsafe_read_uint32_be" | "%bytes.unsafe_write_uint32_be" => "32be"
+    "%bytes.unsafe_read_uint64_le" | "%bytes.unsafe_write_uint64_le" => "64le"
+    _ => "64be"
   }
 }
 
@@ -8637,11 +9036,31 @@ fn intrinsic_return_type(
   params : Array[(String, Ty)],
   loc : @basic.Location,
 ) -> Ty raise FrontendError {
-  // `%char.to_string` is a plain function (no receiver); every
-  // other intrinsic is method-style. The body mapping has already
-  // validated the name/receiver pair, so this only dispatches.
+  // `%char.to_string` is a plain function (no receiver); the
+  // `fixedarray_read_*` helpers are plain functions too, sharing
+  // the `%bytes.unsafe_read_uint*` intrinsic names. The body
+  // mapping has already validated the name/receiver pair, so this
+  // only dispatches.
   if intrinsic == "%char.to_string" {
     return TyString
+  }
+  match intrinsic {
+    "%bytes.unsafe_read_uint16_le" | "%bytes.unsafe_read_uint16_be" =>
+      match receiver {
+        None => return TyUInt16
+        _ => ()
+      }
+    "%bytes.unsafe_read_uint32_le" | "%bytes.unsafe_read_uint32_be" =>
+      match receiver {
+        None => return TyUInt
+        _ => ()
+      }
+    "%bytes.unsafe_read_uint64_le" | "%bytes.unsafe_read_uint64_be" =>
+      match receiver {
+        None => return TyUInt64
+        _ => ()
+      }
+    _ => ()
   }
   let receiver_name = match receiver {
     Some(name) => name
@@ -8834,6 +9253,114 @@ fn intrinsic_return_type(
           "intrinsic '\{intrinsic}' is only defined on FixedArray or UninitializedArray in the subset, found receiver '\{receiver_name}'",
         )
       }
+    "%bytes.unsafe_read_uint16_le" | "%bytes.unsafe_read_uint16_be" =>
+      if receiver_name == "Bytes" || receiver_name == "FixedArray" {
+        TyUInt16
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Bytes or FixedArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%bytes.unsafe_read_uint32_le" | "%bytes.unsafe_read_uint32_be" =>
+      if receiver_name == "Bytes" || receiver_name == "FixedArray" {
+        TyUInt
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Bytes or FixedArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%bytes.unsafe_read_uint64_le" | "%bytes.unsafe_read_uint64_be" =>
+      if receiver_name == "Bytes" || receiver_name == "FixedArray" {
+        TyUInt64
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Bytes or FixedArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%bytes.unsafe_write_uint16_le"
+    | "%bytes.unsafe_write_uint16_be"
+    | "%bytes.unsafe_write_uint32_le"
+    | "%bytes.unsafe_write_uint32_be"
+    | "%bytes.unsafe_write_uint64_le"
+    | "%bytes.unsafe_write_uint64_be" =>
+      if receiver_name == "FixedArray" {
+        TyUnit
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on FixedArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%bytes.unsafe_range_equal" =>
+      if receiver_name == "Bytes" {
+        TyBool
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Bytes in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%bytesview.get_opt" =>
+      if receiver_name == "BytesView" {
+        TyNamedArgs("Option", [TyByte])
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on BytesView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%bytes.view"
+    | "%bytesview.view"
+    | "%bytes.clamped_view"
+    | "%bytesview.clamped_view"
+    | "%bytesview.unsafe_view" =>
+      if receiver_name == "Bytes" || receiver_name == "BytesView" {
+        TyBytesView
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Bytes or BytesView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%array.unsafe_get" =>
+      if receiver_name == "Array" {
+        elem_of("elem")
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%array.unsafe_set" =>
+      if receiver_name == "Array" {
+        TyUnit
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%array.unsafe_view" =>
+      if receiver_name == "Array" {
+        elem_of("view")
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%array.unsafe_mut_view" | "%mutarrayview.unsafe_mut_view" =>
+      if receiver_name == "Array" || receiver_name == "MutArrayView" {
+        elem_of("mut_view")
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array or MutArrayView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
     "%char.to_string" =>
       match receiver {
         None => TyString
@@ -8846,7 +9373,7 @@ fn intrinsic_return_type(
     _ =>
       raise error_at(
         loc,
-        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class, 13 C-class and 8 FixedArray blit-class intrinsics are supported in the subset",
+        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class, 13 C-class, 8 FixedArray blit-class and 24 bytes/unsafe-class intrinsics are supported in the subset",
       )
   }
 }

@@ -288,6 +288,172 @@ void *mb_array_append_ref(void **dst, void **src) {
   return new_payload;
 }
 
+/* Unchecked multi-byte reads/writes on an `i8` payload
+ * (`Bytes` / `FixedArray[Byte]` share the layout). No bounds
+ * check (the unsafe core contract); bytes are assembled one at
+ * a time, little-endian putting the first byte in the least
+ * significant position, big-endian the first byte in the most
+ * significant position. The payload pointer is not decref'd —
+ * the lowering drops the receiver's owned reference. */
+uint16_t mb_bytes_read_16le(const uint8_t *p, int32_t index) {
+  return (uint16_t)p[index] | ((uint16_t)p[index + 1] << 8);
+}
+uint16_t mb_bytes_read_16be(const uint8_t *p, int32_t index) {
+  return ((uint16_t)p[index] << 8) | (uint16_t)p[index + 1];
+}
+uint32_t mb_bytes_read_32le(const uint8_t *p, int32_t index) {
+  return (uint32_t)p[index] | ((uint32_t)p[index + 1] << 8) |
+         ((uint32_t)p[index + 2] << 16) | ((uint32_t)p[index + 3] << 24);
+}
+uint32_t mb_bytes_read_32be(const uint8_t *p, int32_t index) {
+  return ((uint32_t)p[index] << 24) | ((uint32_t)p[index + 1] << 16) |
+         ((uint32_t)p[index + 2] << 8) | (uint32_t)p[index + 3];
+}
+uint64_t mb_bytes_read_64le(const uint8_t *p, int32_t index) {
+  return (uint64_t)p[index] | ((uint64_t)p[index + 1] << 8) |
+         ((uint64_t)p[index + 2] << 16) | ((uint64_t)p[index + 3] << 24) |
+         ((uint64_t)p[index + 4] << 32) | ((uint64_t)p[index + 5] << 40) |
+         ((uint64_t)p[index + 6] << 48) | ((uint64_t)p[index + 7] << 56);
+}
+uint64_t mb_bytes_read_64be(const uint8_t *p, int32_t index) {
+  return ((uint64_t)p[index] << 56) | ((uint64_t)p[index + 1] << 48) |
+         ((uint64_t)p[index + 2] << 40) | ((uint64_t)p[index + 3] << 32) |
+         ((uint64_t)p[index + 4] << 24) | ((uint64_t)p[index + 5] << 16) |
+         ((uint64_t)p[index + 6] << 8) | (uint64_t)p[index + 7];
+}
+void mb_bytes_write_16le(uint8_t *p, int32_t index, uint16_t value) {
+  p[index] = (uint8_t)(value & 0xFF);
+  p[index + 1] = (uint8_t)((value >> 8) & 0xFF);
+}
+void mb_bytes_write_16be(uint8_t *p, int32_t index, uint16_t value) {
+  p[index] = (uint8_t)((value >> 8) & 0xFF);
+  p[index + 1] = (uint8_t)(value & 0xFF);
+}
+void mb_bytes_write_32le(uint8_t *p, int32_t index, uint32_t value) {
+  p[index] = (uint8_t)(value & 0xFF);
+  p[index + 1] = (uint8_t)((value >> 8) & 0xFF);
+  p[index + 2] = (uint8_t)((value >> 16) & 0xFF);
+  p[index + 3] = (uint8_t)((value >> 24) & 0xFF);
+}
+void mb_bytes_write_32be(uint8_t *p, int32_t index, uint32_t value) {
+  p[index] = (uint8_t)((value >> 24) & 0xFF);
+  p[index + 1] = (uint8_t)((value >> 16) & 0xFF);
+  p[index + 2] = (uint8_t)((value >> 8) & 0xFF);
+  p[index + 3] = (uint8_t)(value & 0xFF);
+}
+void mb_bytes_write_64le(uint8_t *p, int32_t index, uint64_t value) {
+  for (int32_t k = 0; k < 8; k++) {
+    p[index + k] = (uint8_t)((value >> (8 * k)) & 0xFF);
+  }
+}
+void mb_bytes_write_64be(uint8_t *p, int32_t index, uint64_t value) {
+  for (int32_t k = 0; k < 8; k++) {
+    p[index + k] = (uint8_t)((value >> (8 * (7 - k))) & 0xFF);
+  }
+}
+
+/* Unchecked multi-byte reads/writes on a `FixedArray[Byte]`
+ * payload. Unlike `Bytes` (shift-0 byte array), the frontend
+ * stores `FixedArray[Byte]` as an `int32_t` array: each element
+ * occupies one 4-byte slot holding the byte value. Reads take
+ * the low byte of each consecutive slot and assemble the same
+ * way as the `mb_bytes_read_*` helpers; writes store each byte
+ * piece as the slot's whole value. No bounds check (the unsafe
+ * core contract); the payload pointer is not decref'd — the
+ * lowering drops the receiver's owned reference. */
+uint16_t mb_fixedarray_read_16le(const int32_t *p, int32_t index) {
+  return (uint16_t)(p[index] & 0xFF) |
+         ((uint16_t)(p[index + 1] & 0xFF) << 8);
+}
+uint16_t mb_fixedarray_read_16be(const int32_t *p, int32_t index) {
+  return ((uint16_t)(p[index] & 0xFF) << 8) |
+         (uint16_t)(p[index + 1] & 0xFF);
+}
+uint32_t mb_fixedarray_read_32le(const int32_t *p, int32_t index) {
+  return (uint32_t)(p[index] & 0xFF) |
+         ((uint32_t)(p[index + 1] & 0xFF) << 8) |
+         ((uint32_t)(p[index + 2] & 0xFF) << 16) |
+         ((uint32_t)(p[index + 3] & 0xFF) << 24);
+}
+uint32_t mb_fixedarray_read_32be(const int32_t *p, int32_t index) {
+  return ((uint32_t)(p[index] & 0xFF) << 24) |
+         ((uint32_t)(p[index + 1] & 0xFF) << 16) |
+         ((uint32_t)(p[index + 2] & 0xFF) << 8) |
+         (uint32_t)(p[index + 3] & 0xFF);
+}
+uint64_t mb_fixedarray_read_64le(const int32_t *p, int32_t index) {
+  return (uint64_t)(p[index] & 0xFF) |
+         ((uint64_t)(p[index + 1] & 0xFF) << 8) |
+         ((uint64_t)(p[index + 2] & 0xFF) << 16) |
+         ((uint64_t)(p[index + 3] & 0xFF) << 24) |
+         ((uint64_t)(p[index + 4] & 0xFF) << 32) |
+         ((uint64_t)(p[index + 5] & 0xFF) << 40) |
+         ((uint64_t)(p[index + 6] & 0xFF) << 48) |
+         ((uint64_t)(p[index + 7] & 0xFF) << 56);
+}
+uint64_t mb_fixedarray_read_64be(const int32_t *p, int32_t index) {
+  return ((uint64_t)(p[index] & 0xFF) << 56) |
+         ((uint64_t)(p[index + 1] & 0xFF) << 48) |
+         ((uint64_t)(p[index + 2] & 0xFF) << 40) |
+         ((uint64_t)(p[index + 3] & 0xFF) << 32) |
+         ((uint64_t)(p[index + 4] & 0xFF) << 24) |
+         ((uint64_t)(p[index + 5] & 0xFF) << 16) |
+         ((uint64_t)(p[index + 6] & 0xFF) << 8) |
+         (uint64_t)(p[index + 7] & 0xFF);
+}
+void mb_fixedarray_write_16le(int32_t *p, int32_t index, uint16_t value) {
+  p[index] = (int32_t)(value & 0xFF);
+  p[index + 1] = (int32_t)((value >> 8) & 0xFF);
+}
+void mb_fixedarray_write_16be(int32_t *p, int32_t index, uint16_t value) {
+  p[index] = (int32_t)((value >> 8) & 0xFF);
+  p[index + 1] = (int32_t)(value & 0xFF);
+}
+void mb_fixedarray_write_32le(int32_t *p, int32_t index, uint32_t value) {
+  p[index] = (int32_t)(value & 0xFF);
+  p[index + 1] = (int32_t)((value >> 8) & 0xFF);
+  p[index + 2] = (int32_t)((value >> 16) & 0xFF);
+  p[index + 3] = (int32_t)((value >> 24) & 0xFF);
+}
+void mb_fixedarray_write_32be(int32_t *p, int32_t index, uint32_t value) {
+  p[index] = (int32_t)((value >> 24) & 0xFF);
+  p[index + 1] = (int32_t)((value >> 16) & 0xFF);
+  p[index + 2] = (int32_t)((value >> 8) & 0xFF);
+  p[index + 3] = (int32_t)(value & 0xFF);
+}
+void mb_fixedarray_write_64le(int32_t *p, int32_t index, uint64_t value) {
+  for (int32_t k = 0; k < 8; k++) {
+    p[index + k] = (int32_t)((value >> (8 * k)) & 0xFF);
+  }
+}
+void mb_fixedarray_write_64be(int32_t *p, int32_t index, uint64_t value) {
+  for (int32_t k = 0; k < 8; k++) {
+    p[index + k] = (int32_t)((value >> (8 * (7 - k))) & 0xFF);
+  }
+}
+
+/* `int mb_bytes_range_equal(...)` — 1 when the `len` bytes of `a`
+ * starting at `a_start` equal those of `b` starting at `b_start`.
+ * Takes ownership of both owned references and decrefs them;
+ * aborts on negative offsets/length or out-of-bounds ranges. */
+int mb_bytes_range_equal(const uint8_t *a, int32_t a_start,
+                         const uint8_t *b, int32_t b_start, int32_t len) {
+  int equal = 1;
+  if (len < 0 || a_start < 0 || b_start < 0 ||
+      a_start + len > mb_length(a) || b_start + len > mb_length(b)) {
+    abort();
+  }
+  for (int32_t i = 0; i < len; i++) {
+    if (a[a_start + i] != b[b_start + i]) {
+      equal = 0;
+      break;
+    }
+  }
+  moonbit_decref((void *)a);
+  moonbit_decref((void *)b);
+  return equal;
+}
+
 /* `int mb_string_range_equal(...)` — 1 when the `len` code units of
  * `a` starting at `a_start` equal those of `b` starting at `b_start`.
  * Takes ownership of both owned references and decrefs them. */
@@ -1234,6 +1400,56 @@ void * mb_array_append_ref_a64(void **a, void **b) __asm__("_" "mb_array_append_
 void * mb_array_append_ref_a64(void **a, void **b) { return mb_array_append_ref(a, b); }
 int mb_string_range_equal_a64(const uint16_t *a, int32_t b, const uint16_t *c, int32_t d, int32_t e) __asm__("_" "mb_string_range_equal");
 int mb_string_range_equal_a64(const uint16_t *a, int32_t b, const uint16_t *c, int32_t d, int32_t e) { return mb_string_range_equal(a, b, c, d, e); }
+int mb_bytes_range_equal_a64(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d, int32_t e) __asm__("_" "mb_bytes_range_equal");
+int mb_bytes_range_equal_a64(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d, int32_t e) { return mb_bytes_range_equal(a, b, c, d, e); }
+uint16_t mb_bytes_read_16le_a64(const uint8_t *a, int32_t b) __asm__("_" "mb_bytes_read_16le");
+uint16_t mb_bytes_read_16le_a64(const uint8_t *a, int32_t b) { return mb_bytes_read_16le(a, b); }
+uint16_t mb_bytes_read_16be_a64(const uint8_t *a, int32_t b) __asm__("_" "mb_bytes_read_16be");
+uint16_t mb_bytes_read_16be_a64(const uint8_t *a, int32_t b) { return mb_bytes_read_16be(a, b); }
+uint32_t mb_bytes_read_32le_a64(const uint8_t *a, int32_t b) __asm__("_" "mb_bytes_read_32le");
+uint32_t mb_bytes_read_32le_a64(const uint8_t *a, int32_t b) { return mb_bytes_read_32le(a, b); }
+uint32_t mb_bytes_read_32be_a64(const uint8_t *a, int32_t b) __asm__("_" "mb_bytes_read_32be");
+uint32_t mb_bytes_read_32be_a64(const uint8_t *a, int32_t b) { return mb_bytes_read_32be(a, b); }
+uint64_t mb_bytes_read_64le_a64(const uint8_t *a, int32_t b) __asm__("_" "mb_bytes_read_64le");
+uint64_t mb_bytes_read_64le_a64(const uint8_t *a, int32_t b) { return mb_bytes_read_64le(a, b); }
+uint64_t mb_bytes_read_64be_a64(const uint8_t *a, int32_t b) __asm__("_" "mb_bytes_read_64be");
+uint64_t mb_bytes_read_64be_a64(const uint8_t *a, int32_t b) { return mb_bytes_read_64be(a, b); }
+void mb_bytes_write_16le_a64(uint8_t *a, int32_t b, uint16_t c) __asm__("_" "mb_bytes_write_16le");
+void mb_bytes_write_16le_a64(uint8_t *a, int32_t b, uint16_t c) { mb_bytes_write_16le(a, b, c); }
+void mb_bytes_write_16be_a64(uint8_t *a, int32_t b, uint16_t c) __asm__("_" "mb_bytes_write_16be");
+void mb_bytes_write_16be_a64(uint8_t *a, int32_t b, uint16_t c) { mb_bytes_write_16be(a, b, c); }
+void mb_bytes_write_32le_a64(uint8_t *a, int32_t b, uint32_t c) __asm__("_" "mb_bytes_write_32le");
+void mb_bytes_write_32le_a64(uint8_t *a, int32_t b, uint32_t c) { mb_bytes_write_32le(a, b, c); }
+void mb_bytes_write_32be_a64(uint8_t *a, int32_t b, uint32_t c) __asm__("_" "mb_bytes_write_32be");
+void mb_bytes_write_32be_a64(uint8_t *a, int32_t b, uint32_t c) { mb_bytes_write_32be(a, b, c); }
+void mb_bytes_write_64le_a64(uint8_t *a, int32_t b, uint64_t c) __asm__("_" "mb_bytes_write_64le");
+void mb_bytes_write_64le_a64(uint8_t *a, int32_t b, uint64_t c) { mb_bytes_write_64le(a, b, c); }
+void mb_bytes_write_64be_a64(uint8_t *a, int32_t b, uint64_t c) __asm__("_" "mb_bytes_write_64be");
+void mb_bytes_write_64be_a64(uint8_t *a, int32_t b, uint64_t c) { mb_bytes_write_64be(a, b, c); }
+uint16_t mb_fixedarray_read_16le_a64(const int32_t *a, int32_t b) __asm__("_" "mb_fixedarray_read_16le");
+uint16_t mb_fixedarray_read_16le_a64(const int32_t *a, int32_t b) { return mb_fixedarray_read_16le(a, b); }
+uint16_t mb_fixedarray_read_16be_a64(const int32_t *a, int32_t b) __asm__("_" "mb_fixedarray_read_16be");
+uint16_t mb_fixedarray_read_16be_a64(const int32_t *a, int32_t b) { return mb_fixedarray_read_16be(a, b); }
+uint32_t mb_fixedarray_read_32le_a64(const int32_t *a, int32_t b) __asm__("_" "mb_fixedarray_read_32le");
+uint32_t mb_fixedarray_read_32le_a64(const int32_t *a, int32_t b) { return mb_fixedarray_read_32le(a, b); }
+uint32_t mb_fixedarray_read_32be_a64(const int32_t *a, int32_t b) __asm__("_" "mb_fixedarray_read_32be");
+uint32_t mb_fixedarray_read_32be_a64(const int32_t *a, int32_t b) { return mb_fixedarray_read_32be(a, b); }
+uint64_t mb_fixedarray_read_64le_a64(const int32_t *a, int32_t b) __asm__("_" "mb_fixedarray_read_64le");
+uint64_t mb_fixedarray_read_64le_a64(const int32_t *a, int32_t b) { return mb_fixedarray_read_64le(a, b); }
+uint64_t mb_fixedarray_read_64be_a64(const int32_t *a, int32_t b) __asm__("_" "mb_fixedarray_read_64be");
+uint64_t mb_fixedarray_read_64be_a64(const int32_t *a, int32_t b) { return mb_fixedarray_read_64be(a, b); }
+void mb_fixedarray_write_16le_a64(int32_t *a, int32_t b, uint16_t c) __asm__("_" "mb_fixedarray_write_16le");
+void mb_fixedarray_write_16le_a64(int32_t *a, int32_t b, uint16_t c) { mb_fixedarray_write_16le(a, b, c); }
+void mb_fixedarray_write_16be_a64(int32_t *a, int32_t b, uint16_t c) __asm__("_" "mb_fixedarray_write_16be");
+void mb_fixedarray_write_16be_a64(int32_t *a, int32_t b, uint16_t c) { mb_fixedarray_write_16be(a, b, c); }
+void mb_fixedarray_write_32le_a64(int32_t *a, int32_t b, uint32_t c) __asm__("_" "mb_fixedarray_write_32le");
+void mb_fixedarray_write_32le_a64(int32_t *a, int32_t b, uint32_t c) { mb_fixedarray_write_32le(a, b, c); }
+void mb_fixedarray_write_32be_a64(int32_t *a, int32_t b, uint32_t c) __asm__("_" "mb_fixedarray_write_32be");
+void mb_fixedarray_write_32be_a64(int32_t *a, int32_t b, uint32_t c) { mb_fixedarray_write_32be(a, b, c); }
+void mb_fixedarray_write_64le_a64(int32_t *a, int32_t b, uint64_t c) __asm__("_" "mb_fixedarray_write_64le");
+void mb_fixedarray_write_64le_a64(int32_t *a, int32_t b, uint64_t c) { mb_fixedarray_write_64le(a, b, c); }
+void mb_fixedarray_write_64be_a64(int32_t *a, int32_t b, uint64_t c) __asm__("_" "mb_fixedarray_write_64be");
+void mb_fixedarray_write_64be_a64(int32_t *a, int32_t b, uint64_t c) { mb_fixedarray_write_64be(a, b, c); }
 uint16_t * mb_string_substring_a64(const uint16_t *a, int32_t b, int32_t c) __asm__("_" "mb_string_substring");
 uint16_t * mb_string_substring_a64(const uint16_t *a, int32_t b, int32_t c) { return mb_string_substring(a, b, c); }
 int32_t mb_string_index_of_a64(const uint16_t *a, const uint16_t *b) __asm__("_" "mb_string_index_of");

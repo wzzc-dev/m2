@@ -309,6 +309,12 @@ priv enum TeKind {
   /// to the current view window (view receivers) or the FixedArray
   /// start. No bounds check.
   TEUnsafeView(TypedExpr, TypedExpr, TypedExpr)
+  /// `v.unsafe_mut_view(start, end)` (core `Array::unsafe_mut_view` /
+  /// `MutArrayView::unsafe_mut_view`) — an unchecked writable
+  /// `MutArrayView[T]` sub-view; bounds are relative to the
+  /// container (`Array`) or the current view window
+  /// (`MutArrayView`). No bounds check.
+  TEUnsafeMutView(TypedExpr, TypedExpr, TypedExpr)
   /// `v.blit_from_array(source, dst_offset?)` (core
   /// `MutArrayView::blit_from_array`) — copy every element of the
   /// `ArrayView` `source` into the `MutArrayView` receiver at
@@ -406,6 +412,39 @@ priv enum TeKind {
   /// `start` of `s` vs `other_start` of `other`; lowers to
   /// `mb_string_range_equal`. Result Bool.
   TEStringRangeEqual(TypedExpr, TypedExpr, TypedExpr, TypedExpr, TypedExpr)
+  /// `bs.unsafe_range_equal(start, other, other_start, len)` (core
+  /// `Bytes::unsafe_range_equal`) — `len` bytes at `start` of `bs`
+  /// vs `other_start` of `other`; lowers to
+  /// `mb_bytes_range_equal` (takes ownership of both, aborts out of
+  /// range). Result Bool.
+  TEBytesRangeEqual(TypedExpr, TypedExpr, TypedExpr, TypedExpr, TypedExpr)
+  /// `bs.exact_view(start?, end?)` (core `Bytes::exact_view` /
+  /// `BytesView::exact_view`) — bounds-checked `BytesView`
+  /// sub-window; out-of-bounds traps.
+  TEBytesExactView(TypedExpr, TypedExpr?, TypedExpr?)
+  /// `bs.clamped_view(start?, end?)` (core `Bytes::clamped_view`) —
+  /// clamped `BytesView` sub-window (length via `header_meta_ptr`,
+  /// fresh owned reference transferred).
+  TEBytesArrayClampedView(TypedExpr, TypedExpr?, TypedExpr?)
+  /// `v.clamped_view(start?, end?)` (core
+  /// `BytesView::clamped_view`) — clamped `BytesView` sub-window
+  /// (rebased onto the backing `Bytes`, source view dropped).
+  TEBytesClampedView(TypedExpr, TypedExpr?, TypedExpr?)
+  /// `v.unsafe_view(start, end)` (core `BytesView::unsafe_view`) —
+  /// unchecked `BytesView` sub-view (bounds relative to the
+  /// current window). No bounds check.
+  TEBytesUnsafeView(TypedExpr, TypedExpr, TypedExpr)
+  /// `bs.unsafe_read_uint{16,32,64}_{be,le}(index)` (core
+  /// `Bytes::unsafe_read_uint*` / `fixedarray_read_*` on
+  /// `FixedArray[Byte]`) — unchecked multi-byte read; the kind
+  /// string names the width and byte order (`"16le"`, ...).
+  /// Result `UInt16` / `UInt` / `UInt64`.
+  TEBytesReadInt(TypedExpr, TypedExpr, String)
+  /// `fa.unsafe_write_uint{16,32,64}_{be,le}(index, value)` (core
+  /// `FixedArray::unsafe_write_uint*` on `FixedArray[Byte]`) —
+  /// unchecked multi-byte write; the kind string names the width
+  /// and byte order. Result Unit.
+  TEBytesWriteInt(TypedExpr, TypedExpr, TypedExpr, String)
   /// `s.find(sub)` / `s.index_of(sub)` — first UTF-16 code-unit
   /// offset or `None`; result `Option[Int]`.
   TEStringFind(TypedExpr, TypedExpr)
@@ -3519,6 +3558,47 @@ fn collect_break_types(
       sub(start)
       sub(end)
     }
+    TEUnsafeMutView(target, start, end) => {
+      sub(target)
+      sub(start)
+      sub(end)
+    }
+    TEBytesRangeEqual(target, start, other, other_start, len) => {
+      sub(target)
+      sub(start)
+      sub(other)
+      sub(other_start)
+      sub(len)
+    }
+    TEBytesExactView(target, start_opt, end_opt) => {
+      sub(target)
+      opt(start_opt)
+      opt(end_opt)
+    }
+    TEBytesArrayClampedView(target, start_opt, end_opt) => {
+      sub(target)
+      opt(start_opt)
+      opt(end_opt)
+    }
+    TEBytesClampedView(target, start_opt, end_opt) => {
+      sub(target)
+      opt(start_opt)
+      opt(end_opt)
+    }
+    TEBytesUnsafeView(target, start, end) => {
+      sub(target)
+      sub(start)
+      sub(end)
+    }
+    TEBytesReadInt(target, index, _) => {
+      sub(target)
+      sub(index)
+    }
+    TEBytesWriteInt(target, index, value, _) => {
+      sub(target)
+      sub(index)
+      sub(value)
+    }
     TEBlitFromArray(target, source, dst_offset_opt) => {
       sub(target)
       sub(source)
@@ -4181,6 +4261,29 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(start_expr, target) ||
       expr_contains_break_to(end_expr, target)
+    SUnsafeMutView(target_expr, start_expr, end_expr) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(start_expr, target) ||
+      expr_contains_break_to(end_expr, target)
+    SBytesRangeEqual(
+      target_expr,
+      start_expr,
+      other_expr,
+      other_start_expr,
+      len_expr,
+    ) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(start_expr, target) ||
+      expr_contains_break_to(other_expr, target) ||
+      expr_contains_break_to(other_start_expr, target) ||
+      expr_contains_break_to(len_expr, target)
+    SBytesReadInt(target_expr, index_expr, _) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(index_expr, target)
+    SBytesWriteInt(target_expr, index_expr, value_expr, _) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(index_expr, target) ||
+      expr_contains_break_to(value_expr, target)
     SBlitFromArray(target_expr, source, dst_offset_opt) => {
       let mut found = expr_contains_break_to(target_expr, target) ||
         expr_contains_break_to(source, target)
@@ -8735,11 +8838,31 @@ fn check_expr_mut_try(
           ensure_instance("Option", false, [res_to_ty(elem)], ctx)
           mk(TEGet(target_typed, index_typed), ResEnum(instance_name))
         }
+        // `BytesView::get` (core `%bytesview.get_opt`): the byte
+        // at `start + index`, `None` out of range. `lower_get`
+        // already carries the ResBytesView some/none branch.
+        ResBytesView => {
+          let elem_ty = ResByte
+          let index_typed = check_expr_mut_try(
+            index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          match index_typed.ty {
+            ResInt | ResByte => ()
+            _ =>
+              raise FrontendError(
+                "operand of '.get()' index: expected Int, found \{res_name(index_typed.ty)}",
+              )
+          }
+          let instance_name = instance_key("Option", [res_to_ty(elem_ty)])
+          ensure_instance("Option", false, [res_to_ty(elem_ty)], ctx)
+          mk(TEGet(target_typed, index_typed), ResEnum(instance_name))
+        }
         ResNever =>
           raise FrontendError("'.get()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.get()' target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes, String, StringView, ReadOnlyArray or HashMap type, found \{res_name(other)}",
+            "'.get()' target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes, BytesView, String, StringView, ReadOnlyArray or HashMap type, found \{res_name(other)}",
           )
       }
     }
@@ -9263,28 +9386,37 @@ fn check_expr_mut_try(
     SExactView(target, start_opt, end_opt) => {
       // Core `Array::exact_view` / `ArrayView::exact_view` /
       // `MutArrayView::exact_view` / `FixedArray::exact_view` (the
-      // deprecated `view`/`sub` aliases land here too): a
-      // bounds-checked read-only window; `start`/`end` are relative
-      // to the receiver (the array's own indices for `Array` and
-      // `FixedArray`, the current view's window for the two view
-      // kinds). Out-of-bounds traps at lowering.
+      // deprecated `view`/`sub` aliases land here too) and
+      // `Bytes::exact_view` / `BytesView::exact_view` (`%bytes.view`
+      // / `%bytesview.view`): a bounds-checked read-only window;
+      // `start`/`end` are relative to the receiver (the array's own
+      // indices for `Array`/`FixedArray`/`Bytes`, the current view's
+      // window for the view kinds). Out-of-bounds traps at lowering.
+      // Bytes receivers route to `TEBytesExactView` (result
+      // `BytesView`); the shared `lower_view` skeleton handles both
+      // with the matching layout key.
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
+      let is_bytes = match target_typed.ty {
+        ResBytes | ResBytesView => true
+        _ => false
+      }
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
         ResFixedArray(elem) => elem
         ResReadOnlyArray(elem) => elem
         ResArrayView(elem) => elem
         ResMutArrayView(elem) => elem
+        ResBytes | ResBytesView => ResByte
         ResNever =>
           raise FrontendError(
             "'.exact_view()' target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'.exact_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView or ReadOnlyArray type, found \{res_name(other)}",
+            "'.exact_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView, ReadOnlyArray, Bytes or BytesView type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {
@@ -9309,10 +9441,14 @@ fn check_expr_mut_try(
         }
         None => None
       }
-      mk(
-        TEExactView(target_typed, start_typed, end_typed),
-        ResArrayView(elem_ty),
-      )
+      if is_bytes {
+        mk(TEBytesExactView(target_typed, start_typed, end_typed), ResBytesView)
+      } else {
+        mk(
+          TEExactView(target_typed, start_typed, end_typed),
+          ResArrayView(elem_ty),
+        )
+      }
     }
     SClampedView(target, start_opt, end_opt) => {
       // Core `ArrayView::clamped_view` / `Array::clamped_view` /
@@ -9326,6 +9462,15 @@ fn check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
+      // `Bytes`/`BytesView` receivers (`%bytes.clamped_view` /
+      // `%bytesview.clamped_view`) share the clamp math but build a
+      // `BytesView` instead; `is_bytes` routes them to the byte
+      // nodes below (length via `header_meta_ptr` for `Bytes`,
+      // field 2 + rebase for `BytesView`).
+      let is_bytes = match target_typed.ty {
+        ResBytes | ResBytesView => true
+        _ => false
+      }
       let (elem_ty, from_array, from_mut) = match target_typed.ty {
         ResArray(elem) => (elem, true, false)
         // FixedArray / ReadOnlyArray share Array's headed layout, so
@@ -9337,13 +9482,14 @@ fn check_expr_mut_try(
         ResReadOnlyArray(elem) => (elem, true, false)
         ResArrayView(elem) => (elem, false, false)
         ResMutArrayView(elem) => (elem, false, true)
+        ResBytes | ResBytesView => (ResByte, false, false)
         ResNever =>
           raise FrontendError(
             "'.clamped_view()' target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'.clamped_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView or ReadOnlyArray type, found \{res_name(other)}",
+            "'.clamped_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView, ReadOnlyArray, Bytes or BytesView type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {
@@ -9368,14 +9514,29 @@ fn check_expr_mut_try(
         }
         None => None
       }
-      let typed_expr = if from_array {
-        TEArrayClampedView(target_typed, start_typed, end_typed)
-      } else if from_mut {
-        TEMutClampedView(target_typed, start_typed, end_typed)
+      if is_bytes {
+        match target_typed.ty {
+          ResBytes =>
+            mk(
+              TEBytesArrayClampedView(target_typed, start_typed, end_typed),
+              ResBytesView,
+            )
+          _ =>
+            mk(
+              TEBytesClampedView(target_typed, start_typed, end_typed),
+              ResBytesView,
+            )
+        }
       } else {
-        TEClampedView(target_typed, start_typed, end_typed)
+        let typed_expr = if from_array {
+          TEArrayClampedView(target_typed, start_typed, end_typed)
+        } else if from_mut {
+          TEMutClampedView(target_typed, start_typed, end_typed)
+        } else {
+          TEClampedView(target_typed, start_typed, end_typed)
+        }
+        mk(typed_expr, ResArrayView(elem_ty))
       }
-      mk(typed_expr, ResArrayView(elem_ty))
     }
     SStartOffset(target) => {
       // Core `ArrayView::start_offset` / `MutArrayView::start_offset`:
@@ -9399,15 +9560,16 @@ fn check_expr_mut_try(
     }
     SUnsafeGet(target, index) => {
       // Core `ArrayView::unsafe_get(index : Int32)` /
-      // `MutArrayView::unsafe_get` / `BytesView::unsafe_get`:
-      // unchecked `buf[start + index]` load, no bounds check
-      // (out-of-bounds is UB).
+      // `MutArrayView::unsafe_get` / `BytesView::unsafe_get` /
+      // `Array::unsafe_get` (`%array.unsafe_get`): unchecked load
+      // at `buf[start + index]` (view receivers) or `buf[index]`
+      // (`Array`), no bounds check (out-of-bounds is UB).
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match target_typed.ty {
-        ResArrayView(elem) | ResMutArrayView(elem) => elem
+        ResArray(elem) | ResArrayView(elem) | ResMutArrayView(elem) => elem
         ResBytesView => ResByte
         ResStringView => ResUInt16
         ResNever =>
@@ -9416,7 +9578,7 @@ fn check_expr_mut_try(
           )
         other =>
           raise FrontendError(
-            "'.unsafe_get()' target: expected an ArrayView, MutArrayView, BytesView or StringView type, found \{res_name(other)}",
+            "'.unsafe_get()' target: expected an Array, ArrayView, MutArrayView, BytesView or StringView type, found \{res_name(other)}",
           )
       }
       let index_typed = check_expr_mut_try(
@@ -9437,23 +9599,25 @@ fn check_expr_mut_try(
       mk(TEUnsafeGet(target_typed, index_typed), elem_ty)
     }
     SUnsafeSet(target, index, value) => {
-      // Core `MutArrayView::unsafe_set(index : Int32, value : T)`:
-      // unchecked store at `buf[start + index]`, no bounds check.
-      // Expression-level like `v[i] = x` — any `MutArrayView[T]`
-      // expression is a valid receiver, no `let mut` slot needed.
+      // Core `MutArrayView::unsafe_set(index : Int32, value : T)` /
+      // `Array::unsafe_set` (`%array.unsafe_set`): unchecked store
+      // at `buf[start + index]` (view receiver) or `buf[index]`
+      // (`Array`), no bounds check. Expression-level like `v[i] = x`
+      // — any receiver expression is valid, no `let mut` slot
+      // needed.
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match target_typed.ty {
-        ResMutArrayView(elem) => elem
+        ResMutArrayView(elem) | ResArray(elem) => elem
         ResNever =>
           raise FrontendError(
             "'.unsafe_set()' target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'.unsafe_set()' target: expected a MutArrayView type, found \{res_name(other)}",
+            "'.unsafe_set()' target: expected an Array or MutArrayView type, found \{res_name(other)}",
           )
       }
       let index_typed = check_expr_mut_try(
@@ -9470,24 +9634,36 @@ fn check_expr_mut_try(
     }
     SUnsafeView(target, start, end) => {
       // Core `ArrayView::unsafe_view(start~ : Int32, end~ : Int32)` /
-      // `MutArrayView::unsafe_view` / `FixedArray::unsafe_view`:
+      // `MutArrayView::unsafe_view` / `FixedArray::unsafe_view` /
+      // `Array::unsafe_view` (`%array.unsafe_view`) /
+      // `BytesView::unsafe_view` (`%bytesview.unsafe_view`):
       // unchecked sub-view (both bounds required labelled, enforced
       // at extraction). Bounds are relative to the current view
-      // window for view receivers, to the FixedArray start for a
-      // `FixedArray` receiver. No bounds check at lowering.
+      // window for view receivers, to the container start for
+      // `Array` / `FixedArray` receivers. No bounds check at
+      // lowering. A `BytesView` receiver routes to
+      // `TEBytesUnsafeView` (result `BytesView`).
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
+      let is_bytes_view = match target_typed.ty {
+        ResBytesView => true
+        _ => false
+      }
       let elem_ty = match target_typed.ty {
-        ResArrayView(elem) | ResMutArrayView(elem) | ResFixedArray(elem) => elem
+        ResArray(elem)
+        | ResArrayView(elem)
+        | ResMutArrayView(elem)
+        | ResFixedArray(elem) => elem
+        ResBytesView => ResByte
         ResNever =>
           raise FrontendError(
             "'.unsafe_view()' target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'.unsafe_view()' target: expected an ArrayView, MutArrayView or FixedArray type, found \{res_name(other)}",
+            "'.unsafe_view()' target: expected an Array, ArrayView, MutArrayView, FixedArray or BytesView type, found \{res_name(other)}",
           )
       }
       let start_typed = check_expr_mut_try(
@@ -9500,9 +9676,53 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       require_int(end_typed.ty, "'.unsafe_view()' end")
+      if is_bytes_view {
+        mk(
+          TEBytesUnsafeView(target_typed, start_typed, end_typed),
+          ResBytesView,
+        )
+      } else {
+        mk(
+          TEUnsafeView(target_typed, start_typed, end_typed),
+          ResArrayView(elem_ty),
+        )
+      }
+    }
+    SUnsafeMutView(target, start, end) => {
+      // Core `Array::unsafe_mut_view(start~ : Int32, end~ : Int32)` /
+      // `MutArrayView::unsafe_mut_view`: unchecked writable
+      // sub-view (both bounds required labelled, enforced at
+      // extraction). Bounds are relative to the container for an
+      // `Array` receiver, to the current view window for a
+      // `MutArrayView` receiver. No bounds check at lowering.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let elem_ty = match target_typed.ty {
+        ResArray(elem) | ResMutArrayView(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "'.unsafe_mut_view()' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.unsafe_mut_view()' target: expected an Array or MutArrayView type, found \{res_name(other)}",
+          )
+      }
+      let start_typed = check_expr_mut_try(
+        start, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(start_typed.ty, "'.unsafe_mut_view()' start")
+      let end_typed = check_expr_mut_try(
+        end, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(end_typed.ty, "'.unsafe_mut_view()' end")
       mk(
-        TEUnsafeView(target_typed, start_typed, end_typed),
-        ResArrayView(elem_ty),
+        TEUnsafeMutView(target_typed, start_typed, end_typed),
+        ResMutArrayView(elem_ty),
       )
     }
     SBlitFromArray(target, source, dst_offset_opt) => {
@@ -9976,6 +10196,186 @@ fn check_expr_mut_try(
           )
       }
       mk(TEStringCase(target_typed, to_lower), ResString)
+    }
+    SBytesRangeEqual(target, start, other, other_start, len) => {
+      // Synthesized only for `#intrinsic("%bytes.unsafe_range_equal")`:
+      // `mb_bytes_range_equal` compares `len` bytes at `start` /
+      // `other_start` of the two `Bytes`, aborting out of range
+      // (the intrinsic is `unsafe` in core). Both operands take
+      // ownership (mirrors `SStringRangeEqual`).
+      fn check_bytes(
+        expr : SubExpr,
+        what : String,
+      ) -> TypedExpr raise FrontendError {
+        let typed = check_expr_mut_try(
+          expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+          resume_ty, ctx, expected, in_try,
+        )
+        match typed.ty {
+          ResBytes => ()
+          ResNever =>
+            raise FrontendError(
+              "'.unsafe_range_equal()' \{what}: expression never returns",
+            )
+          other =>
+            raise FrontendError(
+              "'.unsafe_range_equal()' \{what}: expected a Bytes, found \{res_name(other)}",
+            )
+        }
+        typed
+      }
+      fn check_int(
+        expr : SubExpr,
+        what : String,
+      ) -> TypedExpr raise FrontendError {
+        let typed = check_expr_mut_try(
+          expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+          resume_ty, ctx, expected, in_try,
+        )
+        require_int(typed.ty, "'.unsafe_range_equal()' \{what}")
+        typed
+      }
+      let target_typed = check_bytes(target, "target")
+      let start_typed = check_int(start, "start")
+      let other_typed = check_bytes(other, "other")
+      let other_start_typed = check_int(other_start, "other_start")
+      let len_typed = check_int(len, "len")
+      mk(
+        TEBytesRangeEqual(
+          target_typed, start_typed, other_typed, other_start_typed, len_typed,
+        ),
+        ResBool,
+      )
+    }
+    SBytesReadInt(target, index, kind) => {
+      // Synthesized only for `#intrinsic("%bytes.unsafe_read_uint*")`
+      // declarations: unchecked multi-byte read from a `Bytes` or
+      // `FixedArray[Byte]` payload. The kind string picks the
+      // width / byte order; the result is the matching unsigned
+      // scalar. No bounds check (unsafe contract).
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match target_typed.ty {
+        ResBytes => ()
+        ResFixedArray(elem) =>
+          match elem {
+            ResByte => ()
+            _ =>
+              raise FrontendError(
+                "'.unsafe_read_uint*' target: expected a FixedArray[Byte], found FixedArray[\{res_name(elem)}]",
+              )
+          }
+        ResNever =>
+          raise FrontendError(
+            "'.unsafe_read_uint*' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.unsafe_read_uint*' target: expected a Bytes or FixedArray[Byte], found \{res_name(other)}",
+          )
+      }
+      // No `expected` hint: the enclosing function's result type
+      // must not leak into the index literal.
+      let index_typed = check_expr_mut_try(
+        index,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      require_int(index_typed.ty, "'.unsafe_read_uint*' index")
+      let res_ty = match kind {
+        "16le" | "16be" => ResUInt16
+        "32le" | "32be" => ResUInt
+        _ => ResUInt64
+      }
+      mk(TEBytesReadInt(target_typed, index_typed, kind), res_ty)
+    }
+    SBytesWriteInt(target, index, value, kind) => {
+      // Synthesized only for `#intrinsic("%bytes.unsafe_write_uint*")`
+      // declarations: unchecked multi-byte write into a
+      // `FixedArray[Byte]` payload. The value's type must match
+      // the width named by the kind string. No bounds check.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match target_typed.ty {
+        ResFixedArray(elem) =>
+          match elem {
+            ResByte => ()
+            _ =>
+              raise FrontendError(
+                "'.unsafe_write_uint*' target: expected a FixedArray[Byte], found FixedArray[\{res_name(elem)}]",
+              )
+          }
+        ResNever =>
+          raise FrontendError(
+            "'.unsafe_write_uint*' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.unsafe_write_uint*' target: expected a FixedArray[Byte], found \{res_name(other)}",
+          )
+      }
+      // No `expected` hint for the index; the width hint for the
+      // value so plain literals truncate to `UInt16` (16-bit) or
+      // keep their `UInt`/`UInt64` typing as the kind requires.
+      let index_typed = check_expr_mut_try(
+        index,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      require_int(index_typed.ty, "'.unsafe_write_uint*' index")
+      let expected_ty = match kind {
+        "16le" | "16be" => ResUInt16
+        "32le" | "32be" => ResUInt
+        _ => ResUInt64
+      }
+      let value_typed = check_expr_mut_try(
+        value,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(expected_ty),
+        in_try,
+      )
+      expect_res(
+        value_typed.ty,
+        expected_ty,
+        "argument of '.unsafe_write_uint*'",
+      )
+      mk(TEBytesWriteInt(target_typed, index_typed, value_typed, kind), ResUnit)
     }
     SStringRangeEqual(target, start, other, other_start, len) => {
       // Synthesized only for `#intrinsic("%string.unsafe_range_equal")`
@@ -12557,6 +12957,27 @@ fn collect_free_vars(
       collect_free_vars(start, bound, out)
       collect_free_vars(end, bound, out)
     }
+    SUnsafeMutView(target, start, end) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(start, bound, out)
+      collect_free_vars(end, bound, out)
+    }
+    SBytesRangeEqual(target, start, other, other_start, len) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(start, bound, out)
+      collect_free_vars(other, bound, out)
+      collect_free_vars(other_start, bound, out)
+      collect_free_vars(len, bound, out)
+    }
+    SBytesReadInt(target, index, _) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(index, bound, out)
+    }
+    SBytesWriteInt(target, index, value, _) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(index, bound, out)
+      collect_free_vars(value, bound, out)
+    }
     SBlitFromArray(target, source, dst_offset_opt) => {
       collect_free_vars(target, bound, out)
       collect_free_vars(source, bound, out)
@@ -14741,6 +15162,27 @@ fn collect_name_refs(
       collect_name_refs(start, bound, out)
       collect_name_refs(end, bound, out)
     }
+    SUnsafeMutView(target, start, end) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(start, bound, out)
+      collect_name_refs(end, bound, out)
+    }
+    SBytesRangeEqual(target, start, other, other_start, len) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(start, bound, out)
+      collect_name_refs(other, bound, out)
+      collect_name_refs(other_start, bound, out)
+      collect_name_refs(len, bound, out)
+    }
+    SBytesReadInt(target, index, _) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(index, bound, out)
+    }
+    SBytesWriteInt(target, index, value, _) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(index, bound, out)
+      collect_name_refs(value, bound, out)
+    }
     SBlitFromArray(target, source, dst_offset_opt) => {
       collect_name_refs(target, bound, out)
       collect_name_refs(source, bound, out)
@@ -15821,6 +16263,33 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(target, bound, table),
         rewrite_reexport_refs(start, bound, table),
         rewrite_reexport_refs(end, bound, table),
+      )
+    SUnsafeMutView(target, start, end) =>
+      SUnsafeMutView(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(start, bound, table),
+        rewrite_reexport_refs(end, bound, table),
+      )
+    SBytesRangeEqual(target, start, other, other_start, len) =>
+      SBytesRangeEqual(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(start, bound, table),
+        rewrite_reexport_refs(other, bound, table),
+        rewrite_reexport_refs(other_start, bound, table),
+        rewrite_reexport_refs(len, bound, table),
+      )
+    SBytesReadInt(target, index, kind) =>
+      SBytesReadInt(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(index, bound, table),
+        kind,
+      )
+    SBytesWriteInt(target, index, value, kind) =>
+      SBytesWriteInt(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(index, bound, table),
+        rewrite_reexport_refs(value, bound, table),
+        kind,
       )
     SBlitFromArray(target, source, dst_offset_opt) =>
       SBlitFromArray(
@@ -16929,6 +17398,59 @@ fn rewrite_variant_refs(
         rewrite_variant_refs(
           end, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
+      )
+    SUnsafeMutView(target, start, end) =>
+      SUnsafeMutView(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          start, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          end, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SBytesRangeEqual(target, start, other, other_start, len) =>
+      SBytesRangeEqual(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          start, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          other, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          other_start, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SBytesReadInt(target, index, kind) =>
+      SBytesReadInt(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          index, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        kind,
+      )
+    SBytesWriteInt(target, index, value, kind) =>
+      SBytesWriteInt(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          index, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        kind,
       )
     SBlitFromArray(target, source, dst_offset_opt) =>
       SBlitFromArray(
@@ -19165,6 +19687,65 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(other_start)
         walk(len)
       }
+      TEBytesRangeEqual(target, start, other, other_start, len) => {
+        walk(target)
+        walk(start)
+        walk(other)
+        walk(other_start)
+        walk(len)
+      }
+      TEBytesExactView(target, start_opt, end_opt) => {
+        walk(target)
+        match start_opt {
+          Some(start) => walk(start)
+          None => ()
+        }
+        match end_opt {
+          Some(end) => walk(end)
+          None => ()
+        }
+      }
+      TEBytesArrayClampedView(target, start_opt, end_opt) => {
+        walk(target)
+        match start_opt {
+          Some(start) => walk(start)
+          None => ()
+        }
+        match end_opt {
+          Some(end) => walk(end)
+          None => ()
+        }
+      }
+      TEBytesClampedView(target, start_opt, end_opt) => {
+        walk(target)
+        match start_opt {
+          Some(start) => walk(start)
+          None => ()
+        }
+        match end_opt {
+          Some(end) => walk(end)
+          None => ()
+        }
+      }
+      TEBytesUnsafeView(target, start, end) => {
+        walk(target)
+        walk(start)
+        walk(end)
+      }
+      TEBytesReadInt(target, index, _) => {
+        walk(target)
+        walk(index)
+      }
+      TEBytesWriteInt(target, index, value, _) => {
+        walk(target)
+        walk(index)
+        walk(value)
+      }
+      TEUnsafeMutView(target, start, end) => {
+        walk(target)
+        walk(start)
+        walk(end)
+      }
       TEStringGetView(target, start_opt, end_opt) => {
         walk(target)
         match start_opt {
@@ -20620,6 +21201,65 @@ fn collect_container_types(
           walk(other_start)
           walk(len)
         }
+        TEBytesRangeEqual(target, start, other, other_start, len) => {
+          walk(target)
+          walk(start)
+          walk(other)
+          walk(other_start)
+          walk(len)
+        }
+        TEBytesExactView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEBytesArrayClampedView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEBytesClampedView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEBytesUnsafeView(target, start, end) => {
+          walk(target)
+          walk(start)
+          walk(end)
+        }
+        TEBytesReadInt(target, index, _) => {
+          walk(target)
+          walk(index)
+        }
+        TEBytesWriteInt(target, index, value, _) => {
+          walk(target)
+          walk(index)
+          walk(value)
+        }
+        TEUnsafeMutView(target, start, end) => {
+          walk(target)
+          walk(start)
+          walk(end)
+        }
         TEStringGetView(target, start_opt, end_opt) => {
           walk(target)
           match start_opt {
@@ -21425,6 +22065,65 @@ fn collect_tuple_types(
           walk(other)
           walk(other_start)
           walk(len)
+        }
+        TEBytesRangeEqual(target, start, other, other_start, len) => {
+          walk(target)
+          walk(start)
+          walk(other)
+          walk(other_start)
+          walk(len)
+        }
+        TEBytesExactView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEBytesArrayClampedView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEBytesClampedView(target, start_opt, end_opt) => {
+          walk(target)
+          match start_opt {
+            Some(start) => walk(start)
+            None => ()
+          }
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
+        TEBytesUnsafeView(target, start, end) => {
+          walk(target)
+          walk(start)
+          walk(end)
+        }
+        TEBytesReadInt(target, index, _) => {
+          walk(target)
+          walk(index)
+        }
+        TEBytesWriteInt(target, index, value, _) => {
+          walk(target)
+          walk(index)
+          walk(value)
+        }
+        TEUnsafeMutView(target, start, end) => {
+          walk(target)
+          walk(start)
+          walk(end)
         }
         TEStringGetView(target, start_opt, end_opt) => {
           walk(target)
