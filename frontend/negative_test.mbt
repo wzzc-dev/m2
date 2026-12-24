@@ -104,11 +104,11 @@ test "errors: unsupported function declarations and modifiers" {
   expect_failure(
     "fn f(x : Int, x : Bool) -> Int { 0 }", "duplicate parameter 'x'",
   )
+  // Labelled and optional parameters are supported on top-level
+  // functions (see labelled_test.mbt); function literals stay
+  // positional-only.
   expect_failure(
-    "fn f(x~ : Int) -> Int { x }", "labelled parameters are not supported in the subset",
-  )
-  expect_failure(
-    "fn f(opt? : Int = 0) -> Int { opt }", "optional parameters are not supported in the subset",
+    "fn f() -> Int { let g = fn(x~ : Int) { x }; g(x=1) }", "labelled parameters are not supported in the subset",
   )
 }
 
@@ -246,9 +246,10 @@ test "errors: unsupported expression constructs" {
   let labelled_call =
     #|fn g(x : Int) -> Int { x }
     #|fn f() -> Int { g(x=1) }
-  expect_failure(
-    labelled_call, "labelled/optional arguments are not supported in the subset",
-  )
+  // Labelled arguments on a positional parameter are rejected by
+  // name (labelled parameters themselves are supported; see
+  // labelled_test.mbt).
+  expect_failure(labelled_call, "parameter 'x~' is not a labelled parameter")
 }
 
 ///|

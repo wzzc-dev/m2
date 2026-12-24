@@ -275,6 +275,16 @@ priv enum SubExpr {
   SUnitLit
   SVar(String)
   SCall(String, Array[SubExpr])
+  /// A call with labelled/optional arguments (`f(x, name=v, name~,
+  /// name?=v)`): the positional arguments in order, then the
+  /// labelled ones as `(label, value, is_question_form)` triples.
+  /// `is_question_form` is true for the `name?` / `name?=v` spellings
+  /// targeting a `?` parameter (the value is an `Option[T]` as-is);
+  /// `name=` on a `?` parameter wraps the value in `Some` (see
+  /// typecheck). Typecheck resolves the labels against the callee
+  /// signature and rewrites to a plain `SCall` with defaults
+  /// filled, so lowering never sees this form.
+  SLabelledCall(String, Array[SubExpr], Array[(String, SubExpr, Bool)])
   SBin(String, SubExpr, SubExpr)
   SUn(String, SubExpr)
   SLet(String, SubExpr, SubExpr)
@@ -772,7 +782,10 @@ priv enum SubExpr {
   SHashMapValues(SubExpr)
   /// `x.method(args...)` trait method call (only when `x`'s type is a
   /// named struct/enum type; `length`/`push`/etc. stay dedicated).
-  SMethodCall(SubExpr, String, Array[SubExpr])
+  /// The labelled list (see `SLabelledCall`) is non-empty only for
+  /// builtin `Type::method` calls; typecheck rejects it for impl
+  /// methods.
+  SMethodCall(SubExpr, String, Array[SubExpr], Array[(String, SubExpr, Bool)])
   /// `xs.iter()` (core `Array::iter`): a lazy single-pass `Iter[T]`
   /// over the array. Never bound or returned; consumed by
   /// `.map`/`.filter`/`.collect()`/`.count()`. (Also
@@ -882,6 +895,26 @@ priv enum SubExpr {
 }
 
 ///|
+/// How one parameter is bound at a call site, parallel to
+/// `SubFunc.params` / `SubImpl.params`. Positional parameters are
+/// filled only by positional arguments, in order. A `Labelled`
+/// parameter (`name~ : T`, no default) is filled only by a
+/// `name=...` (or `name~` pun) argument and is required. An
+/// `Optional` parameter (`name~ : T = default`) is likewise
+/// label-bound but falls back to the stored default expression
+/// when omitted. A `QuestionOptional` parameter (`name? : T`)
+/// is label-bound, may be omitted (filled with `None`), and
+/// inside the body sees an `Option[T]`: `name=v` wraps in
+/// `Some`, `name?=v` passes an `Option[T]` as-is, and the
+/// `name?` pun forwards a local `Option[T]` variable.
+priv enum SubParamKind {
+  Positional
+  Labelled
+  Optional(SubExpr)
+  QuestionOptional
+}
+
+///|
 priv struct SubHandlerClause {
   op : String
   binders : Array[String]
@@ -898,6 +931,15 @@ priv struct SubFunc {
   /// `[T : Trait, ...]`; checked at generic call sites.
   constraints : Array[(String, String)]
   params : Array[(String, Ty)]
+  /// Per-parameter binding kind, parallel to `params` (see
+  /// `SubParamKind`). All `Positional` for positional-only
+  /// declarations (intrinsics, inline primitives, trait methods,
+  /// impl methods); ordinary functions carry the real kinds so
+  /// typecheck can resolve `SLabelledCall` arguments and fill
+  /// defaults. For a `QuestionOptional` parameter the `params`
+  /// entry keeps the declared inner type `T`; the body-visible
+  /// type is `Option[T]`, computed from the kind.
+  param_kinds : Array[SubParamKind]
   ret : Ty
   /// Declared error type: `Some(TyNamed("Failure"))` for a bare
   /// `raise` clause (`-> T raise`) or `raise Failure`; `None` when
@@ -2822,10 +2864,114 @@ fn extract_quantifiers(
 }
 
 ///|
-/// Extract a positional parameter list. Used for both top-level
-/// functions and function literals; parameters must carry explicit
-/// annotations, must not be discarded, labelled or optional, and must
-/// not repeat a name.
+/// Extract a parameter list, returning the `(name, type)` pairs
+/// in declaration order and the parallel binding kinds. Used for
+/// top-level functions; function literals keep the stricter
+/// positional-only `extract_params` (labelled/optional closures
+/// are not part of this round). Parameters must carry explicit
+/// annotations and must not repeat a name; labelled (`name~`),
+/// defaulted (`name~ : T = default`, parsed as `Optional`) and
+/// question-optional (`name? : T`) spellings are accepted and
+/// recorded in the kinds. A `QuestionOptional` parameter keeps
+/// its declared inner type `T` here; the body-visible type is
+/// `Option[T]`, computed from the kind at typecheck time. A
+/// default expression is extracted with no parameters bound:
+/// defaults in core builtin are literals, and a default
+/// referencing an earlier parameter is rejected by the bound-name
+/// check (the name is unbound at extraction).
+fn extract_fun_params(
+  parameters : @list.List[@syntax.Parameter],
+  type_params : Array[String],
+  what : String,
+  ctx : ExtractCtx,
+) -> (Array[(String, Ty)], Array[SubParamKind]) raise FrontendError {
+  let params : Array[(String, Ty)] = []
+  let kinds : Array[SubParamKind] = []
+  let check_dup = fn(
+    name : String,
+    loc : @basic.Location,
+  ) -> Unit raise FrontendError {
+    if name == "_" {
+      raise error_at(
+        loc, "discarded parameter '_' is not supported in the subset",
+      )
+    }
+    for pair in params {
+      let (existing, _) = pair
+      if existing == name {
+        raise error_at(loc, "duplicate parameter '\{name}'")
+      }
+    }
+  }
+  for param in parameters.to_array() {
+    match param {
+      @syntax.Positional(binder~, ty~) => {
+        let param_ty = match ty {
+          Some(ty) => extract_type(ty, type_params, ctx)
+          None =>
+            raise error_at(
+              binder.loc,
+              "parameter '\{binder.name}' needs an explicit type annotation in the subset",
+            )
+        }
+        check_dup(binder.name, binder.loc)
+        params.push((binder.name, param_ty))
+        kinds.push(Positional)
+      }
+      @syntax.Labelled(binder~, ty~) => {
+        let param_ty = match ty {
+          Some(ty) => extract_type(ty, type_params, ctx)
+          None =>
+            raise error_at(
+              binder.loc,
+              "labelled parameter '\{binder.name}' needs an explicit type annotation in the subset",
+            )
+        }
+        check_dup(binder.name, binder.loc)
+        params.push((binder.name, param_ty))
+        kinds.push(Labelled)
+      }
+      @syntax.Optional(binder~, default~, ty~) => {
+        let param_ty = match ty {
+          Some(ty) => extract_type(ty, type_params, ctx)
+          None =>
+            raise error_at(
+              binder.loc,
+              "optional parameter '\{binder.name}' needs an explicit type annotation in the subset",
+            )
+        }
+        check_dup(binder.name, binder.loc)
+        params.push((binder.name, param_ty))
+        kinds.push(Optional(extract_expr(default, ctx)))
+      }
+      @syntax.QuestionOptional(binder~, ty~) => {
+        let param_ty = match ty {
+          Some(ty) => extract_type(ty, type_params, ctx)
+          None =>
+            raise error_at(
+              binder.loc,
+              "optional parameter '\{binder.name}' needs an explicit type annotation in the subset",
+            )
+        }
+        check_dup(binder.name, binder.loc)
+        params.push((binder.name, param_ty))
+        kinds.push(QuestionOptional)
+      }
+      @syntax.DiscardPositional(loc~, ..) =>
+        raise error_at(
+          loc, "discarded parameters are not supported in the subset",
+        )
+    }
+  }
+  let _ = what
+  (params, kinds)
+}
+
+///|
+/// Extract a positional parameter list. Used for function
+/// literals; parameters must carry explicit annotations, must
+/// not be discarded, labelled or optional, and must not repeat
+/// a name.
 fn extract_params(
   parameters : @list.List[@syntax.Parameter],
   type_params : Array[String],
@@ -3244,24 +3390,54 @@ fn extract_case(
 }
 
 ///|
-/// Extract a call's positional arguments, rejecting labelled /
-/// optional arguments (the subset's usual rule).
+/// Extract a call's arguments, splitting positional arguments
+/// from labelled / optional ones. `labelled` holds
+/// `(label, value, is_question_form)` triples in source order:
+/// `Labelled` / `LabelledPun` (`name=v` / `name~`) give
+/// `is_question_form = false`, `LabelledOption` /
+/// `LabelledOptionPun` (`name?=v` / `name?`) give `true` — the
+/// parser fills a pun's value with an `Ident` of the label, so
+/// `name~` / `name?` arrive as ordinary `Ident` expressions
+/// here. Callers for the fixed-shape builtin forms keep
+/// rejecting the labelled list; only the generic call paths
+/// (`Apply`, `DotApply` fallthrough) route it into
+/// `SLabelledCall` for signature resolution at typecheck time.
 fn extract_call_args(
   args : @list.List[@syntax.Argument],
   loc : @basic.Location,
   ctx : ExtractCtx,
-) -> Array[SubExpr] raise FrontendError {
-  let arguments : Array[SubExpr] = []
+) -> (Array[SubExpr], Array[(String, SubExpr, Bool)]) raise FrontendError {
+  let positional : Array[SubExpr] = []
+  let labelled : Array[(String, SubExpr, Bool)] = []
   for arg in args.to_array() {
     match arg.kind {
-      Positional => arguments.push(extract_expr(arg.value, ctx))
-      _ =>
-        raise error_at(
-          loc, "labelled/optional arguments are not supported in the subset",
-        )
+      Positional => positional.push(extract_expr(arg.value, ctx))
+      Labelled(label) =>
+        labelled.push((label.name, extract_expr(arg.value, ctx), false))
+      LabelledPun(label) =>
+        labelled.push((label.name, extract_expr(arg.value, ctx), false))
+      LabelledOption(label~) =>
+        labelled.push((label.name, extract_expr(arg.value, ctx), true))
+      LabelledOptionPun(label~) =>
+        labelled.push((label.name, extract_expr(arg.value, ctx), true))
     }
   }
-  arguments
+  let _ = loc
+  (positional, labelled)
+}
+
+///|
+/// Reject a non-empty labelled list at a call site whose
+/// builtin form only takes positional arguments.
+fn reject_labelled(
+  labelled : Array[(String, SubExpr, Bool)],
+  loc : @basic.Location,
+) -> Unit raise FrontendError {
+  if labelled.length() != 0 {
+    raise error_at(
+      loc, "labelled/optional arguments are not supported in the subset",
+    )
+  }
 }
 
 ///|
@@ -3346,16 +3522,13 @@ fn extract_expr(
       }
     }
     Apply(func~, args~, loc~) => {
-      let arguments : Array[SubExpr] = []
-      for arg in args.to_array() {
-        match arg.kind {
-          Positional => arguments.push(extract_expr(arg.value, ctx))
-          _ =>
-            raise error_at(
-              loc, "labelled/optional arguments are not supported in the subset",
-            )
-        }
-      }
+      let (arguments, labelled) = extract_call_args(args, loc, ctx)
+      // Labelled/optional arguments only make sense on a named
+      // function or method declaration, whose signature typecheck
+      // can resolve. Fixed-shape builtin spellings below keep
+      // their positional checks; anything else with a labelled
+      // argument routes to `SLabelledCall` (the callee's own
+      // shape is re-examined there by name).
       match func {
         Ident(id~, ..) => {
           // Qualified call `@alias.name(args...)`: the parser
@@ -3370,6 +3543,9 @@ fn extract_expr(
               raise error_at(
                 loc, "qualified identifiers are not supported in the subset",
               )
+          }
+          if labelled.length() != 0 {
+            return SLabelledCall(name, arguments, labelled)
           }
           if name == "resume" {
             match arguments.length() {
@@ -3734,6 +3910,10 @@ fn extract_expr(
               }
               if fname == "__mb_clause" {
                 extract_mb_clause(arguments, loc)
+              } else if labelled.length() != 0 && fname.contains("__") {
+                // Imported (mangled) function with labelled args:
+                // resolve against its signature at typecheck.
+                SLabelledCall(fname, arguments, labelled)
               } else if fname.contains("__") {
                 SCall(fname, arguments)
               } else {
@@ -3984,7 +4164,9 @@ fn extract_expr(
           // not `DotApply`.) The variant resolves in the namespace
           // of the resolved type name, like the bare-`Constr` arm.
           match constr.extra_info {
-            TypeName(type_name) =>
+            TypeName(type_name) => {
+              let (positional, labelled) = extract_call_args(args, loc, ctx)
+              reject_labelled(labelled, loc)
               return SMethodCall(
                 SEnumConstr(
                   variant_name_for_type(
@@ -3994,31 +4176,40 @@ fn extract_expr(
                   [],
                 ),
                 method_name.name,
-                extract_call_args(args, loc, ctx),
-              )
-            TypeNameWithConstrPackage(type_name~, pkg~) => {
-              let _ = pkg
-              return SMethodCall(
-                SEnumConstr(
-                  variant_name_for_type(
-                    resolve_type_name(type_name.name, ctx, type_name.loc),
-                    constr.name.name,
-                  ),
-                  [],
-                ),
-                method_name.name,
-                extract_call_args(args, loc, ctx),
+                positional,
+                [],
               )
             }
-            Package(pkg) =>
+            TypeNameWithConstrPackage(type_name~, pkg~) => {
+              let _ = pkg
+              let (positional, labelled) = extract_call_args(args, loc, ctx)
+              reject_labelled(labelled, loc)
+              return SMethodCall(
+                SEnumConstr(
+                  variant_name_for_type(
+                    resolve_type_name(type_name.name, ctx, type_name.loc),
+                    constr.name.name,
+                  ),
+                  [],
+                ),
+                method_name.name,
+                positional,
+                [],
+              )
+            }
+            Package(pkg) => {
+              let (positional, labelled) = extract_call_args(args, loc, ctx)
+              reject_labelled(labelled, loc)
               return SMethodCall(
                 SEnumConstr(
                   resolve_qualified_variant(ctx, pkg, constr.name.name, loc),
                   [],
                 ),
                 method_name.name,
-                extract_call_args(args, loc, ctx),
+                positional,
+                [],
               )
+            }
             _ => ()
           }
           // `Bytes::make` / `Bytes::from_array` -- core constructors
@@ -5671,38 +5862,39 @@ fn extract_expr(
             let mut start : SubExpr? = None
             let mut end : SubExpr? = None
             for arg in args.to_array() {
-              match arg.kind {
-                Labelled(label, ..) =>
-                  match label.name {
-                    "start" =>
-                      if start is Some(_) {
-                        raise error_at(
-                          loc, "duplicate 'start~' argument for '.unsafe_view()' in the subset",
-                        )
-                      } else {
-                        start = Some(extract_expr(arg.value, ctx))
-                      }
-                    "end" =>
-                      if end is Some(_) {
-                        raise error_at(
-                          loc, "duplicate 'end~' argument for '.unsafe_view()' in the subset",
-                        )
-                      } else {
-                        end = Some(extract_expr(arg.value, ctx))
-                      }
-                    _ =>
-                      raise error_at(
-                        loc,
-                        "'.unsafe_view()' only takes 'start~' and 'end~' labelled arguments in the subset, got '\{label.name}~'",
-                      )
+              // `start~`/`end~` pun (`LabelledPun`, value is the
+              // parser-filled Ident of the label) and `start=v`/
+              // `end=v` (`Labelled`) both bind by name.
+              let label_name = match arg.kind {
+                Labelled(l, ..) => Some(l.name)
+                LabelledPun(l) => Some(l.name)
+                _ => None
+              }
+              match label_name {
+                Some("start") =>
+                  if start is Some(_) {
+                    raise error_at(
+                      loc, "duplicate 'start~' argument for '.unsafe_view()' in the subset",
+                    )
+                  } else {
+                    start = Some(extract_expr(arg.value, ctx))
                   }
-                Positional =>
+                Some("end") =>
+                  if end is Some(_) {
+                    raise error_at(
+                      loc, "duplicate 'end~' argument for '.unsafe_view()' in the subset",
+                    )
+                  } else {
+                    end = Some(extract_expr(arg.value, ctx))
+                  }
+                Some(other) =>
+                  raise error_at(
+                    loc,
+                    "'.unsafe_view()' only takes 'start~' and 'end~' labelled arguments in the subset, got '\{other}~'",
+                  )
+                None =>
                   raise error_at(
                     loc, "'.unsafe_view()' takes only labelled 'start~'/'end~' arguments in the subset",
-                  )
-                _ =>
-                  raise error_at(
-                    loc, "labelled/optional arguments are not supported in the subset",
                   )
               }
             }
@@ -5720,38 +5912,38 @@ fn extract_expr(
             let mut start : SubExpr? = None
             let mut end : SubExpr? = None
             for arg in args.to_array() {
-              match arg.kind {
-                Labelled(label, ..) =>
-                  match label.name {
-                    "start" =>
-                      if start is Some(_) {
-                        raise error_at(
-                          loc, "duplicate 'start~' argument for '.unsafe_mut_view()' in the subset",
-                        )
-                      } else {
-                        start = Some(extract_expr(arg.value, ctx))
-                      }
-                    "end" =>
-                      if end is Some(_) {
-                        raise error_at(
-                          loc, "duplicate 'end~' argument for '.unsafe_mut_view()' in the subset",
-                        )
-                      } else {
-                        end = Some(extract_expr(arg.value, ctx))
-                      }
-                    _ =>
-                      raise error_at(
-                        loc,
-                        "'.unsafe_mut_view()' only takes 'start~' and 'end~' labelled arguments in the subset, got '\{label.name}~'",
-                      )
+              // As in `.unsafe_view()`: `start~`/`end~` puns and
+              // `start=v`/`end=v` both bind by name.
+              let label_name = match arg.kind {
+                Labelled(l, ..) => Some(l.name)
+                LabelledPun(l) => Some(l.name)
+                _ => None
+              }
+              match label_name {
+                Some("start") =>
+                  if start is Some(_) {
+                    raise error_at(
+                      loc, "duplicate 'start~' argument for '.unsafe_mut_view()' in the subset",
+                    )
+                  } else {
+                    start = Some(extract_expr(arg.value, ctx))
                   }
-                Positional =>
+                Some("end") =>
+                  if end is Some(_) {
+                    raise error_at(
+                      loc, "duplicate 'end~' argument for '.unsafe_mut_view()' in the subset",
+                    )
+                  } else {
+                    end = Some(extract_expr(arg.value, ctx))
+                  }
+                Some(other) =>
+                  raise error_at(
+                    loc,
+                    "'.unsafe_mut_view()' only takes 'start~' and 'end~' labelled arguments in the subset, got '\{other}~'",
+                  )
+                None =>
                   raise error_at(
                     loc, "'.unsafe_mut_view()' takes only labelled 'start~'/'end~' arguments in the subset",
-                  )
-                _ =>
-                  raise error_at(
-                    loc, "labelled/optional arguments are not supported in the subset",
                   )
               }
             }
@@ -5872,18 +6064,18 @@ fn extract_expr(
             // receiver's concrete type. A call on a struct field
             // whose name is also a function value (`h.f(5)`) is
             // rejected at typecheck time when no impl exists, so
-            // the extractor keeps it a method call here.
-            let arguments : Array[SubExpr] = []
-            for arg in args.to_array() {
-              match arg.kind {
-                Positional => arguments.push(extract_expr(arg.value, ctx))
-                _ =>
-                  raise error_at(
-                    loc, "labelled/optional arguments are not supported in the subset",
-                  )
-              }
-            }
-            SMethodCall(extract_expr(self, ctx), method_name.name, arguments)
+            // the extractor keeps it a method call here. Labelled
+            // arguments route to `SMethodCall` with a non-empty
+            // labelled list; typecheck resolves them only for
+            // builtin `Type::method` declarations (impl methods
+            // keep the positional rule).
+            let (arguments, labelled) = extract_call_args(args, loc, ctx)
+            SMethodCall(
+              extract_expr(self, ctx),
+              method_name.name,
+              arguments,
+              labelled,
+            )
           }
       }
     }
@@ -6484,15 +6676,15 @@ fn extract_fun(
     fun_decl.loc,
     ctx,
   )
-  let params = match fun_decl.decl_params {
+  let (params, param_kinds) = match fun_decl.decl_params {
     Some(parameter_list) =>
-      extract_params(
+      extract_fun_params(
         parameter_list,
         type_params,
         "function '\{fun_decl.name.name}'",
         ctx,
       )
-    None => []
+    None => ([], [])
   }
   // A builtin `Type::method` takes its receiver as its first
   // parameter (whatever it is named — core spells `Char::to_hex`
@@ -6615,6 +6807,7 @@ fn extract_fun(
     type_params,
     constraints,
     params,
+    param_kinds,
     ret,
     err_ty,
     body,
@@ -9847,6 +10040,10 @@ fn extract_intrinsic_fun(
   // return-type computation only ever runs on a validated mapping.
   let body = intrinsic_body(intrinsic, receiver, params, fun_decl.loc)
   let ret = intrinsic_return_type(intrinsic, receiver, params, fun_decl.loc)
+  let param_kinds : Array[SubParamKind] = []
+  for _ in params {
+    param_kinds.push(Positional)
+  }
   {
     // Method-style intrinsics share bare names across receivers
     // (`Array::get` vs `ArrayView::get`), so the synthesized
@@ -9871,6 +10068,7 @@ fn extract_intrinsic_fun(
     type_params,
     constraints,
     params,
+    param_kinds,
     ret,
     err_ty: None,
     body,
@@ -9989,6 +10187,13 @@ fn extract_inline_prim_fun(
     type_params,
     constraints,
     params,
+    param_kinds: {
+      let kinds : Array[SubParamKind] = []
+      for _ in params {
+        kinds.push(Positional)
+      }
+      kinds
+    },
     ret,
     err_ty: None,
     body: SPrim(name, args),

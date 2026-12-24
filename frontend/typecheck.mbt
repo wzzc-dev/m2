@@ -725,6 +725,278 @@ priv struct TypedExpr {
 }
 
 ///|
+/// Resolve a labelled/optional call against a callee signature.
+/// `names` are the parameter names parallel to `sig.params` /
+/// `sig.param_kinds`. Positional arguments fill `Positional`
+/// parameters in order only; labelled arguments match by name
+/// (any order). A `QuestionOptional` parameter's stored type is
+/// the inner `T`; the body-visible type is `Option[T]`: an
+/// omitted parameter is filled with `None`, `name=v` wraps the
+/// value in `Some`, and `name?=v` (or the `name?` pun) passes
+/// an `Option[T]` value as-is. Missing required `Labelled`
+/// parameters, unknown or duplicate labels, and positionals
+/// beyond the `Positional` parameters are rejected. The result
+/// is one `(expr, kind, param_index)` per parameter, in
+/// declaration order, where `kind` is `"positional"` (check the
+/// expression against the parameter type), `"option_value"`
+/// (check against `Option[T]`), `"option_wrap"` (check against
+/// `T`, then wrap in `Some`), `"default"` (the stored default
+/// expression, check against `T`) or `"none"` (synthesize
+/// `None`).
+fn resolve_labelled_args(
+  names : Array[String],
+  sig : FuncSig,
+  positional : Array[SubExpr],
+  labelled : Array[(String, SubExpr, Bool)],
+  callee_desc : String,
+) -> Array[(SubExpr, String, Int32)] raise FrontendError {
+  let resolved : Array[(SubExpr, String, Int32)] = []
+  let used : Array[Bool] = []
+  for _ in names {
+    used.push(false)
+  }
+  let mut pos_index = 0
+  for arg in positional {
+    // Advance past labelled/optional parameters: positionals
+    // never fill them.
+    while pos_index < names.length() {
+      match sig.param_kinds[pos_index] {
+        Positional => break
+        _ => pos_index = pos_index + 1
+      }
+    }
+    if pos_index >= names.length() {
+      raise FrontendError(
+        "call to '\{callee_desc}' has too many positional arguments: expected at most \{positional.length()} positionals for the positional parameters",
+      )
+    }
+    resolved.push((arg, "positional", pos_index))
+    used[pos_index] = true
+    pos_index = pos_index + 1
+  }
+  for (label, value, is_question) in labelled {
+    let mut found : Int32? = None
+    let mut i = 0
+    while i < names.length() {
+      if names[i] == label {
+        found = Some(i)
+      }
+      i = i + 1
+    }
+    match found {
+      None =>
+        raise FrontendError(
+          "call to '\{callee_desc}' has no parameter with label '\{label}~'",
+        )
+      Some(idx) => {
+        if used[idx] {
+          raise FrontendError(
+            "call to '\{callee_desc}' supplies parameter '\{label}~' more than once",
+          )
+        }
+        match sig.param_kinds[idx] {
+          Positional =>
+            raise FrontendError(
+              "call to '\{callee_desc}': parameter '\{label}~' is not a labelled parameter",
+            )
+          Labelled => {
+            if is_question {
+              raise FrontendError(
+                "call to '\{callee_desc}': parameter '\{label}~' does not take the '?' form",
+              )
+            }
+            resolved.push((value, "positional", idx))
+            used[idx] = true
+          }
+          Optional(_) => {
+            if is_question {
+              raise FrontendError(
+                "call to '\{callee_desc}': parameter '\{label}~' does not take the '?' form",
+              )
+            }
+            resolved.push((value, "positional", idx))
+            used[idx] = true
+          }
+          QuestionOptional => {
+            if is_question {
+              resolved.push((value, "option_value", idx))
+            } else {
+              resolved.push((value, "option_wrap", idx))
+            }
+            used[idx] = true
+          }
+        }
+      }
+    }
+  }
+  // Fill the gaps in declaration order.
+  let mut i = 0
+  while i < names.length() {
+    if !used[i] {
+      match sig.param_kinds[i] {
+        Positional =>
+          raise FrontendError(
+            "call to '\{callee_desc}' is missing positional argument '\{names[i]}'",
+          )
+        Labelled =>
+          raise FrontendError(
+            "call to '\{callee_desc}' is missing required labelled argument '\{names[i]}~'",
+          )
+        Optional(default) => resolved.push((default, "default", i))
+        QuestionOptional => resolved.push((SEnumConstr("None", []), "none", i))
+      }
+      used[i] = true
+    }
+    i = i + 1
+  }
+  resolved.sort_by(fn(a, b) { compare(a.2, b.2) })
+  resolved
+}
+
+///|
+
+///|
+/// Whether a signature declares any `Optional` / `QuestionOptional`
+/// parameter (whose gaps `resolve_labelled_args` fills with the
+/// stored default / `None`), so a positional-only call may still
+/// need labelled-argument resolution.
+fn has_optional_param(sig : FuncSig) -> Bool {
+  sig.param_kinds.any(fn(kind) {
+    match kind {
+      Optional(_) | QuestionOptional => true
+      _ => false
+    }
+  })
+}
+
+///|
+/// Check the ordered arguments produced by `resolve_labelled_args`
+/// against a callee's (already resolved) parameter types. Each
+/// parameter type is re-resolved through `resolve_decl_ty` so a
+/// `TyNamedArgs("Option", [T])` hint becomes the materialized
+/// `TyEnum("Option__T")` instance (via `ensure_instance`) instead
+/// of reaching `ty_to_res` unresolved. `QuestionOptional`
+/// parameters are checked against the body-visible `Option[T]`
+/// type; `option_wrap` values are wrapped in `Some`, `none`
+/// entries synthesize a `None` constructor.
+fn check_resolved_labelled_args(
+  ordered : Array[(SubExpr, String, Int32)],
+  sig : FuncSig,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  in_try : Bool,
+  callee_desc : String,
+) -> Array[TypedExpr] raise FrontendError {
+  let typed_args : Array[TypedExpr] = []
+  for (arg, kind, param_index) in ordered {
+    let inner = resolve_decl_ty(sig.params[param_index], ctx)
+    match kind {
+      "positional" | "default" => {
+        let typed = check_expr_mut_try(
+          arg,
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          Some(ty_to_res(inner)),
+          in_try,
+        )
+        expect_strict(
+          typed.ty,
+          inner,
+          "argument \{param_index + 1} of call to '\{callee_desc}'",
+        )
+        typed_args.push(typed)
+      }
+      "option_value" => {
+        let option_ty = TyNamedArgs("Option", [inner])
+        let resolved_option = resolve_decl_ty(option_ty, ctx)
+        let typed = check_expr_mut_try(
+          arg,
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          Some(ty_to_res(resolved_option)),
+          in_try,
+        )
+        expect_strict(
+          typed.ty,
+          resolved_option,
+          "argument \{param_index + 1} of call to '\{callee_desc}'",
+        )
+        typed_args.push(typed)
+      }
+      "option_wrap" => {
+        let typed = check_expr_mut_try(
+          arg,
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          Some(ty_to_res(inner)),
+          in_try,
+        )
+        expect_strict(
+          typed.ty,
+          inner,
+          "argument \{param_index + 1} of call to '\{callee_desc}'",
+        )
+        let instance = instance_key("Option", [inner])
+        typed_args.push(
+          mk(TEEnumConstr(instance, "Some", [typed]), ResEnum(instance)),
+        )
+      }
+      "none" => {
+        let resolved_option = resolve_decl_ty(
+          TyNamedArgs("Option", [inner]),
+          ctx,
+        )
+        let instance = match resolved_option {
+          TyEnum(name) => name
+          _ => instance_key("Option", [inner])
+        }
+        typed_args.push(
+          mk(TEEnumConstr(instance, "None", []), ResEnum(instance)),
+        )
+      }
+      _ => ()
+    }
+  }
+  typed_args
+}
+
+///|
 /// A function's signature as collected for call checking. `params` and
 /// `ret` may mention `TyVar`s for generic functions; `type_params` lists
 /// the declared variables in declaration order.
@@ -733,6 +1005,15 @@ priv struct FuncSig {
   /// Trait constraints `(type parameter, trait name)`.
   constraints : Array[(String, String)]
   params : Array[Ty]
+  /// Parameter names, parallel to `params` / `param_kinds`, for
+  /// labelled-argument resolution.
+  param_names : Array[String]
+  /// Per-parameter binding kinds, parallel to `params` (see
+  /// `SubParamKind`): a `QuestionOptional` parameter's `params`
+  /// entry keeps the declared inner type `T` while the body sees
+  /// `Option[T]`. Call resolution uses this to accept labelled
+  /// arguments and fill defaults / `None`.
+  param_kinds : Array[SubParamKind]
   ret : Ty
   /// Declared error type (`Some(TyNamed("Failure"))` for a `raise`
   /// clause, `None` otherwise). Calls to a function with `err_ty`
@@ -2492,6 +2773,8 @@ fn instantiate(
     type_params: [],
     constraints: [],
     params,
+    param_names: sig.param_names,
+    param_kinds: sig.param_kinds,
     ret: subst_ty(sig.ret, sig.type_params, values),
     err_ty: match sig.err_ty {
       Some(ty) => Some(subst_ty(ty, sig.type_params, values))
@@ -2828,6 +3111,8 @@ fn instantiate_concrete(
     type_params: [],
     constraints: [],
     params: resolved_params,
+    param_names: sig.param_names,
+    param_kinds: sig.param_kinds,
     ret: resolved_ret,
     err_ty: resolved_err_ty,
   }
@@ -4114,6 +4399,9 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SSortBy(_, cmp) => expr_contains_break_to(cmp, target)
     SSortByKey(_, map) => expr_contains_break_to(map, target)
     SCall(_, arguments) => subexprs_contain_break_to(arguments, target)
+    SLabelledCall(_, positional, labelled) =>
+      subexprs_contain_break_to(positional, target) ||
+      subexprs_contain_break_to(labelled.map(fn(triple) { triple.1 }), target)
     SCallExpr(callee, arguments) =>
       expr_contains_break_to(callee, target) ||
       subexprs_contain_break_to(arguments, target)
@@ -4185,9 +4473,10 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       false
     }
     SEnumConstr(_, arguments) => subexprs_contain_break_to(arguments, target)
-    SMethodCall(receiver, _, arguments) =>
+    SMethodCall(receiver, _, arguments, labelled) =>
       expr_contains_break_to(receiver, target) ||
-      subexprs_contain_break_to(arguments, target)
+      subexprs_contain_break_to(arguments, target) ||
+      subexprs_contain_break_to(labelled.map(fn(triple) { triple.1 }), target)
     SIndexGet(array, index) =>
       expr_contains_break_to(array, target) ||
       expr_contains_break_to(index, target)
@@ -4730,6 +5019,7 @@ fn check_builtin_method_call(
   method : String,
   receiver_typed : TypedExpr,
   arguments : Array[SubExpr],
+  labelled : Array[(String, SubExpr, Bool)],
   env : Map[String, Ty],
   mut_env : Map[String, Ty],
   loops : Array[JumpCtx],
@@ -4768,6 +5058,55 @@ fn check_builtin_method_call(
         )
       }
     None => ()
+  }
+  // With labelled arguments the receiver is parameter 0 and the
+  // rest of the signature is resolved by `resolve_labelled_args`
+  // (positionals fill `Positional` parameters in order, labels
+  // match by name, defaults / `None` fill the gaps). The
+  // positional-only path below is unchanged.
+  if labelled.length() != 0 || has_optional_param(raw_sig) {
+    let ordered = resolve_labelled_args(
+      raw_sig.param_names,
+      raw_sig,
+      arguments,
+      labelled,
+      raw_sig.param_names[0] + "." + method,
+    )
+    // The receiver slot (parameter 0) is the already-checked
+    // receiver value, not a source argument.
+    let rest : Array[(SubExpr, String, Int32)] = []
+    for entry in ordered {
+      if entry.2 != 0 {
+        rest.push(entry)
+      }
+    }
+    let checked_rest = check_resolved_labelled_args(
+      rest,
+      raw_sig,
+      env,
+      mut_env,
+      loops,
+      sigs,
+      ret_ty,
+      generic,
+      records,
+      seen,
+      effects,
+      resume_ty,
+      ctx,
+      in_try,
+      raw_sig.param_names[0] + "." + method,
+    )
+    let typed_args : Array[TypedExpr] = [receiver_typed]
+    for checked in checked_rest {
+      typed_args.push(checked)
+    }
+    if typed_args.length() != raw_sig.params.length() {
+      raise FrontendError(
+        "internal typecheck error: labelled method call '\{method}' resolved to \{typed_args.length()} argument(s) for \{raw_sig.params.length()} parameter(s)",
+      )
+    }
+    return mk(TECall(func.name, typed_args), ty_to_res(raw_sig.ret))
   }
   if arguments.length() + 1 != raw_sig.params.length() {
     raise FrontendError(
@@ -4889,6 +5228,7 @@ fn try_declared_builtin_method(
             recv,
             method,
             receiver_typed,
+            [],
             [],
             env,
             mut_env,
@@ -6735,78 +7075,129 @@ fn check_expr_mut_try(
           }
         None => ()
       }
-      if arguments.length() != raw_sig.params.length() {
-        raise FrontendError(
-          "call to '\{name}' expects \{raw_sig.params.length()} argument(s), got \{arguments.length()}",
+      // A callee with `Optional` / `QuestionOptional` parameters
+      // may be called positionally with fewer arguments: the
+      // missing trailing parameters are filled with their
+      // defaults / `None` by `resolve_labelled_args`. (Extraction
+      // only builds `SLabelledCall` when a labelled argument is
+      // present; a plain `scaled(21)` stays an `SCall`.)
+      if has_optional_param(raw_sig) && raw_sig.type_params.length() == 0 {
+        let ordered = resolve_labelled_args(
+          raw_sig.param_names,
+          raw_sig,
+          arguments,
+          [],
+          name,
         )
-      }
-      if raw_sig.type_params.length() == 0 {
-        let sig = raw_sig
-        let typed_args : Array[TypedExpr] = []
-        let mut index = 0
-        for arg in arguments {
-          let typed = check_expr_mut_try(
-            arg,
-            env,
-            mut_env,
-            loops,
-            sigs,
-            ret_ty,
-            generic,
-            records,
-            seen,
-            effects,
-            resume_ty,
-            ctx,
-            Some(ty_to_res(sig.params[index])),
-            in_try,
-          )
-          expect_strict(
-            typed.ty,
-            sig.params[index],
-            "argument \{index + 1} of call to '\{name}'",
-          )
-          typed_args.push(typed)
-          index = index + 1
-        }
-        mk(TECall(name, typed_args), ty_to_res(sig.ret))
+        let typed_args = check_resolved_labelled_args(
+          ordered, raw_sig, env, mut_env, loops, sigs, ret_ty, generic, records,
+          seen, effects, resume_ty, ctx, in_try, name,
+        )
+        mk(TECall(name, typed_args), ty_to_res(raw_sig.ret))
       } else {
-        // Generic call: typecheck arguments, unify their concrete
-        // types against the parameter patterns, then instantiate.
-        let bindings : Map[String, Ty] = Map([])
-        let typed_args : Array[TypedExpr] = []
-        let mut index = 0
-        for arg in arguments {
-          let typed = check_expr_mut_try(
-            arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
+        if arguments.length() != raw_sig.params.length() {
+          raise FrontendError(
+            "call to '\{name}' expects \{raw_sig.params.length()} argument(s), got \{arguments.length()}",
           )
-          let context = "argument \{index + 1} of call to '\{name}'"
-          match typed.ty {
-            ResNever =>
-              raise FrontendError(
-                "\{context}: expected \{ty_name(raw_sig.params[index])}, but the expression never returns (it always returns)",
-              )
-            _ => {
-              let actual_ty = res_to_ty(typed.ty)
-              unify_ty(raw_sig.params[index], actual_ty, bindings, context)
-            }
+        }
+        if raw_sig.type_params.length() == 0 {
+          let sig = raw_sig
+          let typed_args : Array[TypedExpr] = []
+          let mut index = 0
+          for arg in arguments {
+            let typed = check_expr_mut_try(
+              arg,
+              env,
+              mut_env,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              Some(ty_to_res(sig.params[index])),
+              in_try,
+            )
+            expect_strict(
+              typed.ty,
+              sig.params[index],
+              "argument \{index + 1} of call to '\{name}'",
+            )
+            typed_args.push(typed)
+            index = index + 1
           }
-          typed_args.push(typed)
-          index = index + 1
+          mk(TECall(name, typed_args), ty_to_res(sig.ret))
+        } else {
+          // Generic call: typecheck arguments, unify their concrete
+          // types against the parameter patterns, then instantiate.
+          let bindings : Map[String, Ty] = Map([])
+          let typed_args : Array[TypedExpr] = []
+          let mut index = 0
+          for arg in arguments {
+            let typed = check_expr_mut_try(
+              arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              resume_ty, ctx, expected, in_try,
+            )
+            let context = "argument \{index + 1} of call to '\{name}'"
+            match typed.ty {
+              ResNever =>
+                raise FrontendError(
+                  "\{context}: expected \{ty_name(raw_sig.params[index])}, but the expression never returns (it always returns)",
+                )
+              _ => {
+                let actual_ty = res_to_ty(typed.ty)
+                unify_ty(raw_sig.params[index], actual_ty, bindings, context)
+              }
+            }
+            typed_args.push(typed)
+            index = index + 1
+          }
+          let sig = instantiate_concrete(raw_sig, bindings, name, ctx)
+          check_constraints(raw_sig.constraints, bindings, name, ctx)
+          // Record the instantiation so `check_program` typechecks and
+          // lowers a monomorphized copy under `name__T1_T2`; the call
+          // itself is rewritten to that instance.
+          let values : Array[Ty] = []
+          for type_param in raw_sig.type_params {
+            values.push(bindings.get(type_param).unwrap())
+          }
+          record_instantiation(records, seen, name, values)
+          mk(TECall(instance_key(name, values), typed_args), ty_to_res(sig.ret))
         }
-        let sig = instantiate_concrete(raw_sig, bindings, name, ctx)
-        check_constraints(raw_sig.constraints, bindings, name, ctx)
-        // Record the instantiation so `check_program` typechecks and
-        // lowers a monomorphized copy under `name__T1_T2`; the call
-        // itself is rewritten to that instance.
-        let values : Array[Ty] = []
-        for type_param in raw_sig.type_params {
-          values.push(bindings.get(type_param).unwrap())
-        }
-        record_instantiation(records, seen, name, values)
-        mk(TECall(instance_key(name, values), typed_args), ty_to_res(sig.ret))
       }
+    }
+    SLabelledCall(name, positional, labelled) => {
+      let raw_sig = match sigs.get(name) {
+        Some(sig) => sig
+        None => raise FrontendError("unknown function '\{name}' in call")
+      }
+      match raw_sig.err_ty {
+        Some(_) =>
+          if !in_try {
+            raise FrontendError(
+              "call to '\{name}' can raise 'Failure'; call it inside a 'try' block or a function declared with 'raise' in the subset",
+            )
+          }
+        None => ()
+      }
+      // Resolve the labelled call to one argument per parameter,
+      // then check each against its parameter type (a
+      // `QuestionOptional` parameter against `Option[T]`).
+      let ordered = resolve_labelled_args(
+        raw_sig.param_names,
+        raw_sig,
+        positional,
+        labelled,
+        name,
+      )
+      let typed_args = check_resolved_labelled_args(
+        ordered, raw_sig, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx, in_try, name,
+      )
+      mk(TECall(name, typed_args), ty_to_res(raw_sig.ret))
     }
     SCallExpr(callee, arguments) => {
       let callee_typed = check_expr_mut_try(
@@ -13731,7 +14122,7 @@ fn check_expr_mut_try(
         }
       }
     }
-    SMethodCall(receiver, method, arguments) => {
+    SMethodCall(receiver, method, arguments, labelled) => {
       let receiver_typed = check_expr_mut_try(
         receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
@@ -13750,10 +14141,16 @@ fn check_expr_mut_try(
       match builtin_receiver_of(receiver_typed.ty) {
         Some(recv) =>
           return check_builtin_method_call(
-            recv, method, receiver_typed, arguments, env, mut_env, loops, sigs, ret_ty,
-            generic, records, seen, effects, resume_ty, ctx, expected, in_try,
+            recv, method, receiver_typed, arguments, labelled, env, mut_env, loops,
+            sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx, expected,
+            in_try,
           )
         None => ()
+      }
+      if labelled.length() != 0 {
+        raise FrontendError(
+          "labelled/optional arguments for impl method '\{method}' are not supported in the subset",
+        )
       }
       let type_name = match receiver_typed.ty {
         ResStruct(name) => name
@@ -13917,6 +14314,8 @@ fn check_expr_mut_try(
             type_params: impl_decl.type_params + impl_decl.impl_type_params,
             constraints: impl_decl.constraints,
             params: [],
+            param_names: [],
+            param_kinds: [],
             ret: TyUnit,
             err_ty: None,
           },
@@ -14107,6 +14506,15 @@ fn collect_free_vars(
         collect_free_vars(arg, bound, out)
       }
     }
+    SLabelledCall(name, positional, labelled) => {
+      record(name)
+      for arg in positional {
+        collect_free_vars(arg, bound, out)
+      }
+      for triple in labelled {
+        collect_free_vars(triple.1, bound, out)
+      }
+    }
     SCallExpr(callee, arguments) => {
       collect_free_vars(callee, bound, out)
       for arg in arguments {
@@ -14174,10 +14582,13 @@ fn collect_free_vars(
       for arg in arguments {
         collect_free_vars(arg, bound, out)
       }
-    SMethodCall(receiver, _, arguments) => {
+    SMethodCall(receiver, _, arguments, labelled) => {
       collect_free_vars(receiver, bound, out)
       for arg in arguments {
         collect_free_vars(arg, bound, out)
+      }
+      for triple in labelled {
+        collect_free_vars(triple.1, bound, out)
       }
     }
     SRaise(_, _, args) =>
@@ -14790,11 +15201,16 @@ fn instantiate_func(func : SubFunc, values : Array[Ty]) -> SubFunc {
     let (name, param_ty) = pair
     params.push((name, subst_ty(param_ty, func.type_params, values)))
   }
+  // Defaults are carried verbatim: a default expression is
+  // checked against the (already substituted) parameter type at
+  // each call site, and core builtin defaults are literals.
+  let param_kinds = func.param_kinds
   {
     name: func.name,
     type_params: [],
     constraints: [],
     params,
+    param_kinds,
     ret: subst_ty(func.ret, func.type_params, values),
     err_ty: match func.err_ty {
       Some(ty) => Some(subst_ty(ty, func.type_params, values))
@@ -15234,9 +15650,32 @@ fn check_one_func(
   ctx : CheckCtx,
 ) -> TypedFunc raise FrontendError {
   let env : Map[String, Ty] = Map([])
+  let mut param_index = 0
   for pair in func.params {
     let (param_name, param_ty) = pair
-    env.set(param_name, resolve_decl_ty(param_ty, ctx))
+    // A `QuestionOptional` parameter is body-visible as
+    // `Option[T]`; `params` keeps the declared inner `T`.
+    let resolved_ty = match func.param_kinds.get(param_index) {
+      Some(QuestionOptional) => {
+        // Materialize `Option[T]` (e.g. `Option__Int`) before the
+        // body is checked: the `match` on the parameter resolves
+        // constructor patterns against `ctx.enums`. `resolve_decl_ty`
+        // on `TyNamedArgs("Option", ..)` does this via
+        // `ensure_instance`; a bare `instance_key` does not.
+        let inner = resolve_decl_ty(param_ty, ctx)
+        let option_ty = resolve_decl_ty(TyNamedArgs("Option", [inner]), ctx)
+        match option_ty {
+          TyEnum(_) => option_ty
+          _ =>
+            raise FrontendError(
+              "internal typecheck error: '?' parameter did not resolve to Option",
+            )
+        }
+      }
+      _ => resolve_decl_ty(param_ty, ctx)
+    }
+    env.set(param_name, resolved_ty)
+    param_index = param_index + 1
   }
   let ret = resolve_decl_ty(func.ret, ctx)
   // Synthesized `#intrinsic` bodies write through their receiver
@@ -15282,9 +15721,19 @@ fn check_one_func(
   )
   expect_function_result(body.ty, ret, func.name)
   let resolved_params : Array[(String, Ty)] = []
+  let mut rp_index = 0
   for pair in func.params {
     let (param_name, param_ty) = pair
-    resolved_params.push((param_name, resolve_decl_ty(param_ty, ctx)))
+    let resolved_ty = match func.param_kinds.get(rp_index) {
+      Some(QuestionOptional) =>
+        resolve_decl_ty(
+          TyNamedArgs("Option", [resolve_decl_ty(param_ty, ctx)]),
+          ctx,
+        )
+      _ => resolve_decl_ty(param_ty, ctx)
+    }
+    resolved_params.push((param_name, resolved_ty))
+    rp_index = rp_index + 1
   }
   { name: func.name, params: resolved_params, ret, err_ty: func.err_ty, body, }
 }
@@ -15552,6 +16001,13 @@ fn check_impl_with_name(
     type_params: [],
     constraints: [],
     params,
+    param_kinds: {
+      let kinds : Array[SubParamKind] = []
+      for _ in params {
+        kinds.push(Positional)
+      }
+      kinds
+    },
     ret,
     err_ty: None,
     body: impl_decl.body,
@@ -16363,6 +16819,15 @@ fn collect_name_refs(
         collect_name_refs(arg, bound, out)
       }
     }
+    SLabelledCall(name, positional, labelled) => {
+      record(name)
+      for arg in positional {
+        collect_name_refs(arg, bound, out)
+      }
+      for triple in labelled {
+        collect_name_refs(triple.1, bound, out)
+      }
+    }
     SCallExpr(callee, arguments) => {
       collect_name_refs(callee, bound, out)
       for arg in arguments {
@@ -16436,10 +16901,13 @@ fn collect_name_refs(
         collect_name_refs(arg, bound, out)
       }
     }
-    SMethodCall(receiver, _, arguments) => {
+    SMethodCall(receiver, _, arguments, labelled) => {
       collect_name_refs(receiver, bound, out)
       for arg in arguments {
         collect_name_refs(arg, bound, out)
+      }
+      for triple in labelled {
+        collect_name_refs(triple.1, bound, out)
       }
     }
     SRaise(_, _, args) =>
@@ -17548,6 +18016,14 @@ fn rewrite_reexport_refs(
   match expr {
     SVar(name) => SVar(rewrite_name(name))
     SCall(name, arguments) => SCall(rewrite_name(name), rewrite_each(arguments))
+    SLabelledCall(name, positional, labelled) =>
+      SLabelledCall(
+        rewrite_name(name),
+        rewrite_each(positional),
+        labelled.map(fn(triple) {
+          (triple.0, rewrite_reexport_refs(triple.1, bound, table), triple.2)
+        }),
+      )
     SCallExpr(callee, arguments) =>
       SCallExpr(
         rewrite_reexport_refs(callee, bound, table),
@@ -18210,11 +18686,14 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(target, bound, table),
         rewrite_reexport_refs(fun, bound, table),
       )
-    SMethodCall(receiver, method, arguments) =>
+    SMethodCall(receiver, method, arguments, labelled) =>
       SMethodCall(
         rewrite_reexport_refs(receiver, bound, table),
         method,
         rewrite_each(arguments),
+        labelled.map(fn(triple) {
+          (triple.0, rewrite_reexport_refs(triple.1, bound, table), triple.2)
+        }),
       )
     SStructLit(name, fields) => {
       let new_fields : Array[(String, SubExpr)] = []
@@ -18498,6 +18977,24 @@ fn rewrite_variant_refs(
         SCall(name, rewrite_each(arguments))
       }
     }
+    SLabelledCall(name, positional, labelled) =>
+      SLabelledCall(
+        name,
+        rewrite_each(positional),
+        labelled.map(fn(triple) {
+          (
+            triple.0,
+            rewrite_variant_refs(
+              triple.1,
+              bound,
+              variant_aliases,
+              qualified_variants,
+              reexported_variant_forms,
+            ),
+            triple.2,
+          )
+        }),
+      )
     SCallExpr(callee, arguments) =>
       SCallExpr(
         rewrite_variant_refs(
@@ -19728,13 +20225,26 @@ fn rewrite_variant_refs(
           target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
-    SMethodCall(receiver, method, arguments) =>
+    SMethodCall(receiver, method, arguments, labelled) =>
       SMethodCall(
         rewrite_variant_refs(
           receiver, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
         method,
         rewrite_each(arguments),
+        labelled.map(fn(triple) {
+          (
+            triple.0,
+            rewrite_variant_refs(
+              triple.1,
+              bound,
+              variant_aliases,
+              qualified_variants,
+              reexported_variant_forms,
+            ),
+            triple.2,
+          )
+        }),
       )
     SStructLit(name, fields) => {
       let new_fields : Array[(String, SubExpr)] = []
@@ -20422,6 +20932,7 @@ fn check_program_with_imports(
       type_params: func.type_params,
       constraints: func.constraints,
       params,
+      param_kinds: func.param_kinds,
       ret: rewrite_ty_reexports(func.ret, reexport_aliases),
       err_ty: match func.err_ty {
         Some(ty) => Some(rewrite_ty_reexports(ty, reexport_aliases))
@@ -22147,6 +22658,8 @@ fn check_program(
       type_params: func.type_params,
       constraints: func.constraints,
       params: param_tys,
+      param_names: func.params.map(fn(pair) { pair.0 }),
+      param_kinds: func.param_kinds,
       ret: resolve_named_ty_with_generic(
         func.ret,
         structs,
@@ -22259,6 +22772,7 @@ fn check_program(
         type_params: [],
         constraints: [],
         params: instance.params,
+        param_kinds: instance.param_kinds,
         ret: instance.ret,
         err_ty: instance.err_ty,
         body: instance.body,
@@ -22277,6 +22791,8 @@ fn check_program(
         type_params: [],
         constraints: [],
         params: instance_param_tys,
+        param_names: renamed.params.map(fn(pair) { pair.0 }),
+        param_kinds: renamed.param_kinds,
         ret: renamed.ret,
         err_ty: renamed.err_ty,
       })

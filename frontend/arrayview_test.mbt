@@ -1194,6 +1194,8 @@ test "unsafe_get/unsafe_set/unsafe_view reject bad receivers and arguments" {
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs[0:1].unsafe_get(index=0) }", "labelled/optional arguments are not supported in the subset",
   )
+  // (`.unsafe_get()` keeps rejecting labelled arguments: it is a
+  // fixed-shape builtin form, not a declared signature.)
   // unsafe_set accepts Array and MutArrayView only.
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let v = xs[0:2]; v.unsafe_set(0, 9); v.length() }",
@@ -1251,6 +1253,6 @@ test "unsafe_get/unsafe_set/unsafe_view reject bad receivers and arguments" {
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs[0:2].unsafe_view(start?=0, end=1).length() }",
-    "labelled/optional arguments are not supported in the subset",
+    "'.unsafe_view()' takes only labelled 'start~'/'end~' arguments in the subset",
   )
 }
