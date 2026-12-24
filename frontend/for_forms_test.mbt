@@ -408,11 +408,10 @@ test "iterator form evaluates a side-effecting init once on first entry" {
 }
 
 ///|
-test "a bare Iter value cannot be named in an annotation" {
-  // Iter values are single-pass expression values: they cannot be
-  // bound to a parameter, so `for x in it` over a bare Iter (or
-  // `for x = iter.next()`) is unreachable in the subset; only
-  // chain-root/stage expressions (`.iter()`, `.map()`, ...) lower.
+test "an Iter parameter is rejected: Iter values are local cursors" {
+  // `Iter[T]` annotations are accepted for `let` bindings, but an
+  // Iter cannot cross a function boundary: it is a persistent
+  // cursor over its source, not a heap value that can be passed.
   let source =
     #|fn f(it : Iter[Int]) -> Int {
     #|  let mut total = 0
@@ -422,6 +421,6 @@ test "a bare Iter value cannot be named in an annotation" {
     #|  total
     #|}
   expect_failure(
-    source, "Iter[...] cannot appear in a type annotation in the subset",
+    source, "has an Iter parameter 'it'; Iter values are local cursors",
   )
 }

@@ -483,7 +483,7 @@ test "errors: returns, bodies and let bindings that never return" {
     #|  x
     #|}
   expect_failure(
-    never_let, "let 'x': cannot bind or discard an expression that never returns",
+    never_let, "let 'x': cannot bind an expression that never returns",
   )
   let never_discard =
     #|fn f() -> Int {

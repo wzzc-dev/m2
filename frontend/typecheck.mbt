@@ -2548,6 +2548,47 @@ fn ty_mentions_var(ty : Ty, name : String) -> Bool {
 }
 
 ///|
+/// Does `ty` mention `Iter[...]` anywhere (including nested)?
+fn ty_contains_iter(ty : Ty) -> Bool {
+  match ty {
+    TyIter(_) => true
+    TyArray(elem) => ty_contains_iter(elem)
+    TyFixedArray(elem) => ty_contains_iter(elem)
+    TyArrayView(elem) => ty_contains_iter(elem)
+    TyMutArrayView(elem) => ty_contains_iter(elem)
+    TyReadOnlyArray(elem) => ty_contains_iter(elem)
+    TyUninitializedArray(elem) => ty_contains_iter(elem)
+    TyMap(key, value) => ty_contains_iter(key) || ty_contains_iter(value)
+    TySet(elem) => ty_contains_iter(elem)
+    TyNamedArgs(_, args) => {
+      for arg in args {
+        if ty_contains_iter(arg) {
+          return true
+        }
+      }
+      false
+    }
+    TyFn(params, ret) => {
+      for param in params {
+        if ty_contains_iter(param) {
+          return true
+        }
+      }
+      ty_contains_iter(ret)
+    }
+    TyTuple(elems) => {
+      for elem in elems {
+        if ty_contains_iter(elem) {
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
 /// Does `ty` mention any type variable?
 fn ty_contains_var(ty : Ty) -> Bool {
   match ty {
@@ -8754,6 +8795,11 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
+        // `it.to_array()` on a bound Iter variable: the extract
+        // routes `SVar` receivers to `SHashMapToArray`, so
+        // dispatch on the type here and collect through the
+        // binding's cursor.
+        ResIter(elem) => mk(TEIterCollect(typed), ResArray(elem))
         ResMap(key_ty, value_ty) =>
           mk(
             TEHashMapToArray(typed, key_ty, value_ty),
@@ -9182,6 +9228,9 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
+        // `Iter::length` (alias of `count`): a bound Iter variable
+        // drains through the binding's persistent cursor.
+        ResIter(_) => mk(TEIterCount(typed), ResInt)
         ResArray(_)
         | ResFixedArray(_)
         | ResUninitializedArray(_)
@@ -9237,6 +9286,31 @@ fn check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
+      // `it.map(f)` on a bound Iter variable: the extract routes
+      // `SVar` receivers to `SMap`, so dispatch on the type here.
+      match target_typed.ty {
+        ResIter(elem) => {
+          let fun_typed = check_expr_mut_try(
+            fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          match fun_typed.ty {
+            ResFn(params, ret) => {
+              if params.length() != 1 || !res_eq(params[0], elem) {
+                raise FrontendError(
+                  "'.map()' function must take one \{res_name(elem)} argument, found \{res_name(fun_typed.ty)}",
+                )
+              }
+              return mk(TEIterMap(target_typed, fun_typed), ResIter(ret))
+            }
+            other =>
+              raise FrontendError(
+                "'.map()' function must be a function value, found \{res_name(other)}",
+              )
+          }
+        }
+        _ => ()
+      }
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
         ResNever =>
@@ -9274,6 +9348,31 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
+        // `it.filter(f)` on a bound Iter variable: the extract
+        // routes `SVar` receivers to `SHashMapFilter`, so dispatch
+        // on the type here and produce the lazy Iter stage.
+        ResIter(elem) => {
+          let fun_typed = check_expr_mut_try(
+            fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          match fun_typed.ty {
+            ResFn(params, ret) => {
+              if params.length() != 1 ||
+                !res_eq(params[0], elem) ||
+                !res_eq(ret, ResBool) {
+                raise FrontendError(
+                  "'.filter()' predicate must be a ( \{res_name(elem)} ) -> Bool function, found \{res_name(fun_typed.ty)}",
+                )
+              }
+              mk(TEIterFilter(target_typed, fun_typed), ResIter(elem))
+            }
+            other =>
+              raise FrontendError(
+                "'.filter()' predicate must be a function value, found \{res_name(other)}",
+              )
+          }
+        }
         ResArray(elem) => {
           let fun_typed = check_expr_mut_try(
             fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -9373,21 +9472,24 @@ fn check_expr_mut_try(
     }
     SIterRev(target) => {
       // `v.rev_iter()` (core `ArrayView::rev_iter` /
-      // `MutArrayView::rev_iter`): lazy `Iter[T]` over the view in
-      // reverse order. `Array` is rejected (core has no
-      // `Array::rev_iter` in this spelling).
+      // `MutArrayView::rev_iter` / `Array::rev_iter` /
+      // `BytesView::rev_iter`): lazy `Iter[T]` over the receiver in
+      // reverse order. `Array` delegates to the view form in core,
+      // `BytesView` yields `Byte`.
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
+        ResArray(elem) => mk(TEIterRev(target_typed), ResIter(elem))
         ResArrayView(elem) => mk(TEIterRev(target_typed), ResIter(elem))
         ResMutArrayView(elem) => mk(TEIterRev(target_typed), ResIter(elem))
+        ResBytesView => mk(TEIterRev(target_typed), ResIter(ResByte))
         ResNever =>
           raise FrontendError("'.rev_iter()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.rev_iter()' target: expected an ArrayView or MutArrayView type, found \{res_name(other)}",
+            "'.rev_iter()' target: expected an Array, ArrayView, MutArrayView or BytesView type, found \{res_name(other)}",
           )
       }
     }
@@ -11532,21 +11634,49 @@ fn check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
-      let elem_ty = match target_typed.ty {
-        ResArray(elem) => elem
-        ResNever =>
-          raise FrontendError("'.concat()' target: expression never returns")
-        other =>
-          raise FrontendError(
-            "'.concat()' target: expected an Array type, found \{res_name(other)}",
+      // A `SVar` receiver reaches here as the array form; a bound
+      // Iter (`it.concat(other)`) is dispatched on its type.
+      match target_typed.ty {
+        ResIter(elem) => {
+          let other_typed = check_iter_receiver(
+            other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, "'.concat()' argument",
           )
+          match other_typed.ty {
+            ResIter(other_elem) =>
+              if res_eq(other_elem, elem) {
+                mk(TEIterConcat(target_typed, other_typed), ResIter(elem))
+              } else {
+                raise FrontendError(
+                  "'.concat()' argument element type \{res_name(other_elem)} does not match the receiver element type \{res_name(elem)}",
+                )
+              }
+            _ =>
+              raise FrontendError(
+                "internal typecheck error: '.concat()' argument is not an Iter",
+              )
+          }
+        }
+        _ => {
+          let elem_ty = match target_typed.ty {
+            ResArray(elem) => elem
+            ResNever =>
+              raise FrontendError(
+                "'.concat()' target: expression never returns",
+              )
+            other =>
+              raise FrontendError(
+                "'.concat()' target: expected an Array type, found \{res_name(other)}",
+              )
+          }
+          let other_typed = check_expr_mut_try(
+            other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          expect_res(other_typed.ty, ResArray(elem_ty), "argument of '.concat'")
+          mk(TEConcat(target_typed, other_typed), ResArray(elem_ty))
+        }
       }
-      let other_typed = check_expr_mut_try(
-        other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
-      )
-      expect_res(other_typed.ty, ResArray(elem_ty), "argument of '.concat'")
-      mk(TEConcat(target_typed, other_typed), ResArray(elem_ty))
     }
     SArrayView(target, start_opt, end_opt) => {
       let target_typed = check_expr_mut_try(
@@ -12864,7 +12994,20 @@ fn check_expr_mut_try(
         rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
-      expect_bindable(rhs_typed.ty, "let '\{name}'")
+      // A bound `Iter` is allowed: the binding owns a persistent
+      // cursor over the source (lowering builds it once in
+      // `TELet` and cleans it up with the binding's scope), so
+      // `for x in it` / `it.next()` / `it.collect()` pull from the
+      // same single-pass state. A `ResNever` RHS still never
+      // returns; an Iter RHS is bindable but not assignable (the
+      // binding is immutable, so the cursor is never replaced).
+      match rhs_typed.ty {
+        ResNever =>
+          raise FrontendError(
+            "let '\{name}': cannot bind an expression that never returns",
+          )
+        _ => ()
+      }
       let binding_ty = res_to_ty(rhs_typed.ty)
       let body_env = env.copy()
       body_env.set(name, binding_ty)
@@ -14515,10 +14658,28 @@ fn check_expr_mut_try(
         rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, ann_res,
       )
-      expect_bindable(rhs_typed.ty, "let mut '\{name}'")
+      // A `let mut` Iter binding is rejected: reassigning a
+      // single-pass cursor would have to drop the old cursor and
+      // build a fresh one, which the `let mut` slot model does not
+      // represent. Use a plain `let` for bound iterators.
+      match rhs_typed.ty {
+        ResNever =>
+          raise FrontendError(
+            "let mut '\{name}': cannot bind an expression that never returns",
+          )
+        ResIter(_) =>
+          raise FrontendError(
+            "let mut '\{name}': Iter bindings must be immutable 'let' bindings in the subset",
+          )
+        _ => ()
+      }
       match ann_res {
         Some(expected) =>
-          expect_res(rhs_typed.ty, expected, "annotation of 'let mut \{name}'")
+          if !res_eq(rhs_typed.ty, expected) {
+            raise FrontendError(
+              "annotation of 'let mut \{name}': expected \{res_name(expected)}, found \{res_name(rhs_typed.ty)}",
+            )
+          }
         None => ()
       }
       let binding_ty = res_to_ty(rhs_typed.ty)
@@ -16760,6 +16921,23 @@ fn check_one_func(
     param_index = param_index + 1
   }
   let ret = resolve_decl_ty(func.ret, ctx)
+  // A bound Iter is a local cursor only: it may not cross a
+  // function boundary, so a `TyIter` anywhere in a parameter or
+  // return type (including nested, e.g. `Array[Iter[Int]]`) is
+  // rejected here (the `TyIter` form is accepted in annotations,
+  // but only `let` bindings materialize it).
+  if ty_contains_iter(ret) {
+    raise FrontendError(
+      "function '\{func.name}' has an Iter return type; Iter values are local cursors and cannot be returned in the subset",
+    )
+  }
+  for (param_name, param_ty) in func.params {
+    if ty_contains_iter(resolve_decl_ty(param_ty, ctx)) {
+      raise FrontendError(
+        "function '\{func.name}' has an Iter parameter '\{param_name}'; Iter values are local cursors and cannot be passed in the subset",
+      )
+    }
+  }
   // Synthesized `#intrinsic` bodies write through their receiver
   // parameter (`%mutarrayview.set` -> `self[i] = v`); the receiver
   // is a parameter, not a `let mut` binding, but the `SIndexSet`

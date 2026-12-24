@@ -114,8 +114,8 @@ test "iter chain assembles on both architectures" {
 }
 
 ///|
-test "binding an Iter value is rejected" {
-  let message = failure_of(
+test "binding an Iter value lowers through a persistent cursor" {
+  let ir = ir_of(
     (
       #|fn f() -> Int {
       #|  let it = [1, 2, 3].iter()
@@ -123,7 +123,7 @@ test "binding an Iter value is rejected" {
       #|}
     ),
   )
-  assert_has(message, "single-pass")
+  assert_has(ir, "iter_count_cond")
 }
 
 ///|
@@ -306,7 +306,7 @@ test "iter take on a non-iterator is rejected" {
       #|}
     ),
   )
-  assert_has(message, "non-iterator")
+  assert_has(message, "'.take()' on an iterator: expected an Iter type")
 }
 
 ///|
@@ -716,7 +716,7 @@ test "iter map_while on a non-iterator is rejected" {
       #|}
     ),
   )
-  assert_has(message, "non-iterator")
+  assert_has(message, "'.map_while()' on an iterator: expected an Iter type")
 }
 
 ///|
@@ -926,7 +926,7 @@ test "iter2 next with an argument is rejected" {
 ///|
 test "next on a non-iterator receiver is rejected" {
   expect_failure(
-    "fn f() -> Int { let xs = [1, 2, 3]\n xs.next() }", "'.next()' on a non-iterator receiver",
+    "fn f() -> Int { let xs = [1, 2, 3]\n xs.next() }", "'.next()' on an iterator: expected an Iter type",
   )
 }
 

@@ -1890,6 +1890,40 @@ pub fn acceptance_source() -> String {
     #|  xs[0].length() * 10 + xs[1].length()
     #|}
     #|
+    #|fn array_rev_iter_collect() -> Int {
+    #|  let xs = [1, 2, 3, 4, 5].rev_iter().collect()
+    #|  xs[0] * 100 + xs[1] * 10 + xs[2]
+    #|}
+    #|
+    #|fn bytes_view_rev_iter_collect() -> Byte {
+    #|  match b"\x01\x02\x03".get_view(0, 3) {
+    #|    Some(v) => v.rev_iter().collect()[0]
+    #|    None => b'0'
+    #|  }
+    #|}
+    #|
+    #|fn bound_iter_for_each() -> Int {
+    #|  let it = [1, 2, 3, 4].iter()
+    #|  let mut total = 0
+    #|  for x in it {
+    #|    total = total + x
+    #|  }
+    #|  total
+    #|}
+    #|
+    #|fn bound_iter_next_then_for() -> Int {
+    #|  let it : Iter[Int] = [10, 20, 30].iter()
+    #|  let first = match it.next() {
+    #|    Some(v) => v
+    #|    None => 0
+    #|  }
+    #|  let mut total = first
+    #|  for x in it {
+    #|    total = total + x
+    #|  }
+    #|  total
+    #|}
+    #|
     #|fn array_iter2_collect() -> Int {
     #|  let xs = [10, 20, 30].iter2().collect()
     #|  xs[0].0 * 1000 + xs[1].0 * 100 + xs[2].0 * 10 + xs[2].1

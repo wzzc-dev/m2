@@ -34,6 +34,13 @@ priv struct Lowerer {
   effect_ids : Map[String, Int32]
   /// Open `let`/`let mut` scopes of counted bindings (see `OwnedBinding`).
   mut drop_scopes : Array[Array[OwnedBinding]]
+  /// In-scope bound Iter cursors, innermost last: name -> the
+  /// persistent cursor its `TELet` built. A `TEVar` of an Iter
+  /// type borrows the cursor through `build_iter_cursor`; the
+  /// binding's scope cleans it up when the `let` ends. Saved and
+  /// restored by `lower_function` so nested function lowering
+  /// never sees another function's bindings.
+  mut iter_bindings : Array[(String, IterCursor)]
   /// Open `handle` frames on the global handler stack (see
   /// `HandleState`). Early exits (`return`/`break`/`continue`) restore
   /// the saved stack head and release the frames they unwind through
@@ -167,6 +174,12 @@ priv struct OwnedBinding {
   ty : ResTy
   value : &@IR.Value?
   slot : &@IR.Value?
+  /// A bound Iter's persistent cursor, owned by this binding's
+  /// scope. Dropping the binding cleans the cursor up (releasing
+  /// the source references it took at setup); consumers that pull
+  /// through the binding borrow the cursor instead (see
+  /// `BorrowedCursor`).
+  cursor : IterCursor?
 }
 
 ///|
@@ -570,6 +583,10 @@ fn Lowerer::drop_value(
 fn Lowerer::drop_binding(self : Lowerer, binding : OwnedBinding) -> Unit raise {
   if self.block_terminated() {
     return
+  }
+  match binding.cursor {
+    Some(cursor) => self.iter_cursor_cleanup(cursor)
+    None => ()
   }
   match binding.slot {
     Some(slot) => {
@@ -2255,6 +2272,7 @@ fn bind_constr_pattern(
             ty: field_res,
             value: Some((value : &@IR.Value)),
             slot: None,
+            cursor: None,
           })
         }
         self.incref(field_res, value)
@@ -2791,7 +2809,7 @@ fn Lowerer::bind_pattern(
   match pattern {
     SPBind(name) => {
       if is_counted_ty(ty) {
-        scope.push({ ty, value: Some(value), slot: None, })
+        scope.push({ ty, value: Some(value), slot: None, cursor: None, })
       }
       self.incref(ty, value)
       env.set(name, value)
@@ -2923,7 +2941,12 @@ fn Lowerer::bind_pattern(
                 prefix.length(),
                 suffix.length(),
               )
-              scope.push({ ty, value: Some(rest_ptr), slot: None, })
+              scope.push({
+                ty,
+                value: Some(rest_ptr),
+                slot: None,
+                cursor: None,
+              })
               env.set(name, rest_ptr)
             }
             None => ()
@@ -4160,77 +4183,11 @@ fn Lowerer::lower_expr(
           )
       }
     }
-    TELet(name, rhs, body) => {
-      let stored : &@IR.Value = match rhs.ty {
-        ResUnit => {
-          let _ = self.lower_expr(rhs, env, mut_env, loops)
-          self.unit_value()
-        }
-        ResInt
-        | ResInt64
-        | ResUInt
-        | ResUInt64
-        | ResInt16
-        | ResUInt16
-        | ResByte
-        | ResChar
-        | ResFloat
-        | ResDouble
-        | ResBool
-        | ResArray(_)
-        | ResFixedArray(_)
-        | ResUninitializedArray(_)
-        | ResArrayView(_)
-        | ResMutArrayView(_)
-        | ResMap(_, _)
-        | ResSet(_)
-        | ResString
-        | ResBytes
-        | ResBytesView
-        | ResStringView
-        | ResV128
-        | ResReadOnlyArray(_)
-        | ResFn(_, _)
-        | ResStruct(_)
-        | ResEnum(_)
-        | ResTuple(_)
-        | ResError
-        | ResSourceLoc =>
-          self.lower_as_value(rhs, env, mut_env, loops, "let binding value")
-        ResNever =>
-          raise FrontendError(
-            "internal lowering error: let binding value never returns",
-          )
-        ResIter(_) =>
-          raise FrontendError(
-            "internal lowering error: Iter value reached lowering as a materialized value",
-          )
+    TELet(name, rhs, body) =>
+      match rhs.ty {
+        ResIter(_) => self.lower_let_iter(name, rhs, body, env, mut_env, loops)
+        _ => self.lower_let_value(name, rhs, body, env, mut_env, loops)
       }
-      let body_env = env.copy()
-      body_env.set(name, stored)
-      // An immutable `let` shadows any outer `let mut` of the same name.
-      let body_mut = mut_env.copy()
-      body_mut.remove(name)
-      // The binding owns `stored`; it is dropped when the body ends
-      // normally. Early exits unwind through `unwind_scopes`.
-      let scope : Array[OwnedBinding] = []
-      if is_counted_ty(rhs.ty) {
-        scope.push({ ty: rhs.ty, value: Some(stored), slot: None, })
-      }
-      let depth_before = self.drop_scopes.length()
-      self.drop_scopes.push(scope)
-      let result = self.lower_expr(body, body_env, body_mut, loops)
-      // `return`/`break`/`continue` inside the body unwind scopes
-      // themselves (see `unwind_scopes`) and terminate the block; only
-      // the fall-through path needs its normal drop here.
-      if !self.block_terminated() {
-        self.drop_scope(scope)
-      }
-      if self.drop_scopes.length() > depth_before {
-        let _ = self.pop_scope()
-      }
-      result
-    }
     TELetPattern(pattern, rhs, body) => {
       // Lower the scrutinee, then bind the pattern's names from it
       // (the binding helper tests nothing: a `let` pattern always
@@ -6710,7 +6667,7 @@ fn Lowerer::lower_expr(
       }
       let scope : Array[OwnedBinding] = []
       if is_counted_ty(rhs.ty) {
-        scope.push({ ty: rhs.ty, value: None, slot, })
+        scope.push({ ty: rhs.ty, value: None, slot, cursor: None, })
       }
       let depth_before = self.drop_scopes.length()
       self.drop_scopes.push(scope)
@@ -7144,6 +7101,7 @@ fn Lowerer::lower_closure(
             ty: ty_to_res(param_ty),
             value: Some(value),
             slot: None,
+            cursor: None,
           })
         None => ()
       }
@@ -7347,6 +7305,7 @@ fn Lowerer::call_closure_value(
 ///|
 fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
   self.drop_scopes = []
+  self.iter_bindings = []
   self.handle_frames = []
   self.try_handlers = []
   let llvm_func = match self.funcs.get(func.name) {
@@ -7435,6 +7394,7 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
             ty: ty_to_res(param_ty),
             value: Some(value),
             slot: None,
+            cursor: None,
           })
         None => ()
       }
@@ -7771,6 +7731,7 @@ fn lower_program(
     top_let_globals: Map([]),
     effect_ids: Map([]),
     drop_scopes: [],
+    iter_bindings: [],
     handle_frames: [],
     try_handlers: [],
     raising_funcs: Map([]),
@@ -19491,8 +19452,10 @@ fn Lowerer::container_slot_value(
 /// `Iter` source state, built once by `setup_iter_source` and driven
 /// by `iter_pull_source`. `len` is the array length cached at setup.
 priv enum IterSource {
-  /// Owned array reference (from `TEIter`): released by the drain.
-  IterArray(&@IR.Value, &@IR.Value, &@IR.Value)
+  /// Owned array reference (from `TEIter` / `TEIterRev` on an
+  /// `Array`): released by the drain. `reverse` walks the payload
+  /// from `len - 1 - idx` (ascending `idx`, like `IterView`).
+  IterArray(&@IR.Value, &@IR.Value, &@IR.Value, Bool)
   /// Borrowed child array (`HashSet::iter`, `HashMap::keys`,
   /// `HashMap::values`): the container owns the array, so the drain
   /// releases nothing for the array itself. `owner` is the fresh
@@ -19637,14 +19600,16 @@ fn Lowerer::setup_iter_source(
             elem_ty,
           )
         }
-        _ => (IterArray(array_ptr, len_value, idx_slot), elem_ty)
+        _ => (IterArray(array_ptr, len_value, idx_slot, false), elem_ty)
       }
     }
     TEIterRev(target) => {
       // `ArrayView::rev_iter` (core `builtin/arrayview.mbt`) /
-      // `MutArrayView::rev_iter` (core `builtin/mutarrayview.mbt`):
+      // `MutArrayView::rev_iter` (core `builtin/mutarrayview.mbt`)
+      // / `BytesView::rev_iter` (core `builtin/bytesview.mbt`):
       // the same `IterView` source as `ArrayView::iter`, walked in
-      // reverse (`reverse=true` in `iter_pull_source`).
+      // reverse (`reverse=true` in `iter_pull_source`); `Array`
+      // walks its payload in reverse through `IterArray`.
       let elem_ty = match source.ty {
         ResIter(elem) => elem
         _ =>
@@ -19652,33 +19617,63 @@ fn Lowerer::setup_iter_source(
             "internal lowering error: '.rev_iter()' chain root is not an Iter",
           )
       }
-      let view_ptr = self.lower_as_value(
-        target, env, mut_env, loops, "'.rev_iter()' target",
-      )
-      let buf_ptr = self.builder.createLoad(
-        self.ptr_ty,
-        self.view_field_ptr(view_ptr, 0, self.ptr_ty),
-      )
-      let start = self.builder.createLoad(
-        self.i32_ty,
-        self.view_field_ptr(view_ptr, 1, self.i32_ty),
-      )
-      let view_len = self.builder.createLoad(
-        self.i32_ty,
-        self.view_field_ptr(view_ptr, 2, self.i32_ty),
-      )
-      let idx_slot = self.builder.createAlloca(
-        self.i32_ty,
-        name=self.fresh_name("iter_idx"),
-      )
-      let _ = self.builder.createStore(
-        (self.ctx.getConstInt32(0) : &@IR.Value),
-        idx_slot,
-      )
-      (
-        IterView(view_ptr, buf_ptr, start, view_len, idx_slot, true, target.ty),
-        elem_ty,
-      )
+      match target.ty {
+        ResArray(_) => {
+          let array_ptr = self.lower_as_value(
+            target, env, mut_env, loops, "'.rev_iter()' target",
+          )
+          let len_value = self.builder.createLoad(
+            self.i32_ty,
+            self.header_meta_ptr(array_ptr),
+          )
+          let idx_slot = self.builder.createAlloca(
+            self.i32_ty,
+            name=self.fresh_name("iter_idx"),
+          )
+          let _ = self.builder.createStore(
+            (self.ctx.getConstInt32(0) : &@IR.Value),
+            idx_slot,
+          )
+          (IterArray(array_ptr, len_value, idx_slot, true), elem_ty)
+        }
+        _ => {
+          let view_ptr = self.lower_as_value(
+            target, env, mut_env, loops, "'.rev_iter()' target",
+          )
+          let buf_ptr = self.builder.createLoad(
+            self.ptr_ty,
+            self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+          )
+          let start = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(view_ptr, 1, self.i32_ty),
+          )
+          let view_len = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(view_ptr, 2, self.i32_ty),
+          )
+          let idx_slot = self.builder.createAlloca(
+            self.i32_ty,
+            name=self.fresh_name("iter_idx"),
+          )
+          let _ = self.builder.createStore(
+            (self.ctx.getConstInt32(0) : &@IR.Value),
+            idx_slot,
+          )
+          (
+            IterView(
+              view_ptr,
+              buf_ptr,
+              start,
+              view_len,
+              idx_slot,
+              true,
+              target.ty,
+            ),
+            elem_ty,
+          )
+        }
+      }
     }
     TEIter2(target) => {
       // `xs.iter2()` (core `Array::iter2` / `ArrayView::iter2` /
@@ -19960,6 +19955,62 @@ fn Lowerer::make_index_pair(
 /// advanced and a fresh owned reference for counted types) or to
 /// `merge_bb` on exhaustion. Returns `Some(element)` on success,
 /// `None` on exhaustion.
+
+///|
+/// Pull one element from an owned or borrowed array payload.
+/// `idx` counts up from 0 either way; forward reads
+/// `payload[idx]`, reverse reads `payload[len - 1 - idx]`, so a
+/// single ascending cursor covers both orders.
+fn Lowerer::iter_pull_array(
+  self : Lowerer,
+  array_ptr : &@IR.Value,
+  len_value : &@IR.Value,
+  idx_slot : &@IR.Value,
+  reverse : Bool,
+  elem_ty : ResTy,
+  elem_bb : @IR.BasicBlock,
+  merge_bb : @IR.BasicBlock,
+) -> &@IR.Value? raise {
+  let cond_bb = self.add_block(
+    self.builder.getInsertFunction(),
+    "iter_array_cond",
+  )
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, idx_slot)
+  let in_range = self.builder.createICmpSLT(current, len_value)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, elem_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(elem_bb)
+  let idx_value = self.builder.createLoad(self.i32_ty, idx_slot)
+  let next_idx = self.builder.createAdd(
+    idx_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(next_idx, idx_slot)
+  let read_index = if reverse {
+    self.builder.createSub(
+      self.builder.createSub(
+        len_value,
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      ),
+      idx_value,
+    )
+  } else {
+    idx_value
+  }
+  let elem_ptr = self.element_ptr(
+    array_ptr,
+    self.elem_type(elem_ty),
+    read_index,
+  )
+  let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
+  self.incref(elem_ty, element)
+  Some(element)
+}
+
+///|
 fn Lowerer::iter_pull_source(
   self : Lowerer,
   source : IterSource,
@@ -19968,37 +20019,14 @@ fn Lowerer::iter_pull_source(
   merge_bb : @IR.BasicBlock,
 ) -> &@IR.Value? raise {
   match source {
-    IterArray(array_ptr, len_value, idx_slot)
-    | IterArrayBorrowed(array_ptr, len_value, idx_slot, _, _) => {
-      let cond_bb = self.add_block(
-        self.builder.getInsertFunction(),
-        "iter_array_cond",
+    IterArray(array_ptr, len_value, idx_slot, reverse) =>
+      self.iter_pull_array(
+        array_ptr, len_value, idx_slot, reverse, elem_ty, elem_bb, merge_bb,
       )
-      let _ = self.builder.createBr(cond_bb)
-      self.builder.setInsertPoint(cond_bb)
-      let current = self.builder.createLoad(self.i32_ty, idx_slot)
-      let cmp_lhs = current
-      let cmp_rhs = len_value
-      let in_range = self.builder.createICmpSLT(cmp_lhs, cmp_rhs)
-      if self.builder.getInsertBlock().getTerminator() is None {
-        let _ = self.builder.createCondBr(in_range, elem_bb, merge_bb)
-      }
-      self.builder.setInsertPoint(elem_bb)
-      let idx_value = self.builder.createLoad(self.i32_ty, idx_slot)
-      let next_idx = self.builder.createAdd(
-        idx_value,
-        (self.ctx.getConstInt32(1) : &@IR.Value),
+    IterArrayBorrowed(array_ptr, len_value, idx_slot, _, _) =>
+      self.iter_pull_array(
+        array_ptr, len_value, idx_slot, false, elem_ty, elem_bb, merge_bb,
       )
-      let _ = self.builder.createStore(next_idx, idx_slot)
-      let elem_ptr = self.element_ptr(
-        array_ptr,
-        self.elem_type(elem_ty),
-        idx_value,
-      )
-      let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
-      self.incref(elem_ty, element)
-      Some(element)
-    }
     IterView(_, buf_ptr, start, len_value, idx_slot, reverse, _) => {
       // `ArrayView::iter` / `rev_iter` (core `builtin/arrayview.mbt`):
       // `idx` counts up from 0 either way; forward reads
@@ -20039,13 +20067,32 @@ fn Lowerer::iter_pull_source(
         // `start + idx`
         self.builder.createAdd(start, idx_value)
       }
-      let elem_ptr = self.element_ptr(
-        buf_ptr,
-        self.elem_type(elem_ty),
-        back_index,
-      )
-      let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
-      self.incref(elem_ty, element)
+      let element = match elem_ty {
+        // `BytesView::rev_iter` (core `builtin/bytesview.mbt`):
+        // the payload is `i8` and is zero-extended to the `Byte`
+        // `i32` container, like `TEIndexGet` on `BytesView`.
+        ResByte => {
+          let byte = self.builder.createLoad(
+            (self.ctx.getInt8Ty() : &@IR.Type),
+            self.element_ptr(
+              buf_ptr,
+              (self.ctx.getInt8Ty() : &@IR.Type),
+              back_index,
+            ),
+          )
+          self.builder.createZExt(byte, (self.i32_ty : &@IR.IntegerType))
+        }
+        _ => {
+          let elem_ptr = self.element_ptr(
+            buf_ptr,
+            self.elem_type(elem_ty),
+            back_index,
+          )
+          let elem = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
+          self.incref(elem_ty, elem)
+          elem
+        }
+      }
       Some(element)
     }
     IterIndexed(base_ptr, len_value, idx_slot, _, elem_ty) => {
@@ -20394,6 +20441,13 @@ fn Lowerer::iter_pull_source(
 priv enum IterCursor {
   /// A single source with no stages.
   IterSourceCursor(IterSource, ResTy)
+  /// A bound Iter variable's persistent cursor, borrowed by a
+  /// consumer (`for x in it`, `it.next()`, `it.collect()`, ...).
+  /// The binding's scope owns the cleanup; `iter_cursor_cleanup`
+  /// is a no-op here, so a drain never releases the source
+  /// references early. Stages stacked on a borrowed cursor still
+  /// own their own closures and slots.
+  BorrowedCursor(IterCursor)
   /// `take(n)`: pull through `inner` while the remaining slot is `> 0`.
   IterTakeCursor(&@IR.Value, IterCursor)
   /// `drop(n)`: on the first pull, skip `remaining` elements of
@@ -20447,6 +20501,142 @@ priv enum IterCursor {
 }
 
 ///|
+/// Find the innermost bound Iter cursor for `name` (see
+/// `Lowerer.iter_bindings`).
+fn Lowerer::lookup_iter_binding(self : Lowerer, name : String) -> IterCursor? {
+  let mut i = self.iter_bindings.length()
+  while i > 0 {
+    i = i - 1
+    if self.iter_bindings[i].0 == name {
+      return Some(self.iter_bindings[i].1)
+    }
+  }
+  None
+}
+
+///|
+/// Lower `let name = <Iter expression>`: build the cursor once
+/// and bind it for the body. The binding owns the cursor through
+/// its scope entry, so normal completion and early exits
+/// (`return`/`break`/`continue`, via `unwind_scopes`) release the
+/// source references exactly once. Consumers borrow the cursor
+/// through `BorrowedCursor` and never clean it up.
+fn Lowerer::lower_let_iter(
+  self : Lowerer,
+  name : String,
+  rhs : TypedExpr,
+  body : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let cursor = self.build_iter_cursor(rhs, env, mut_env, loops)
+  let body_env = env.copy()
+  // An immutable `let` shadows any outer `let mut` of the same name.
+  let body_mut = mut_env.copy()
+  body_mut.remove(name)
+  let scope : Array[OwnedBinding] = [
+    { ty: rhs.ty, value: None, slot: None, cursor: Some(cursor), },
+  ]
+  let depth_before = self.drop_scopes.length()
+  self.drop_scopes.push(scope)
+  self.iter_bindings.push((name, cursor))
+  let result = self.lower_expr(body, body_env, body_mut, loops)
+  let _ = self.iter_bindings.pop()
+  if !self.block_terminated() {
+    self.drop_scope(scope)
+  }
+  if self.drop_scopes.length() > depth_before {
+    let _ = self.pop_scope()
+  }
+  result
+}
+
+///|
+/// Lower `let name = <value>`: materialize the RHS and bind the
+/// owned value for the body, dropping it when the body ends
+/// normally (early exits unwind through `unwind_scopes`).
+fn Lowerer::lower_let_value(
+  self : Lowerer,
+  name : String,
+  rhs : TypedExpr,
+  body : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let stored : &@IR.Value = match rhs.ty {
+    ResUnit => {
+      let _ = self.lower_expr(rhs, env, mut_env, loops)
+      self.unit_value()
+    }
+    ResInt
+    | ResInt64
+    | ResUInt
+    | ResUInt64
+    | ResInt16
+    | ResUInt16
+    | ResByte
+    | ResChar
+    | ResFloat
+    | ResDouble
+    | ResBool
+    | ResArray(_)
+    | ResFixedArray(_)
+    | ResUninitializedArray(_)
+    | ResArrayView(_)
+    | ResMutArrayView(_)
+    | ResMap(_, _)
+    | ResSet(_)
+    | ResString
+    | ResBytes
+    | ResBytesView
+    | ResStringView
+    | ResV128
+    | ResReadOnlyArray(_)
+    | ResFn(_, _)
+    | ResStruct(_)
+    | ResEnum(_)
+    | ResTuple(_)
+    | ResError
+    | ResSourceLoc =>
+      self.lower_as_value(rhs, env, mut_env, loops, "let binding value")
+    ResNever =>
+      raise FrontendError(
+        "internal lowering error: let binding value never returns",
+      )
+    ResIter(_) =>
+      raise FrontendError(
+        "internal lowering error: Iter value reached lowering as a materialized value",
+      )
+  }
+  let body_env = env.copy()
+  body_env.set(name, stored)
+  // An immutable `let` shadows any outer `let mut` of the same name.
+  let body_mut = mut_env.copy()
+  body_mut.remove(name)
+  // The binding owns `stored`; it is dropped when the body ends
+  // normally. Early exits unwind through `unwind_scopes`.
+  let scope : Array[OwnedBinding] = []
+  if is_counted_ty(rhs.ty) {
+    scope.push({ ty: rhs.ty, value: Some(stored), slot: None, cursor: None, })
+  }
+  let depth_before = self.drop_scopes.length()
+  self.drop_scopes.push(scope)
+  let result = self.lower_expr(body, body_env, body_mut, loops)
+  // `return`/`break`/`continue` inside the body unwind scopes
+  // themselves (see `unwind_scopes`) and terminate the block; only
+  // the fall-through path needs its normal drop here.
+  if !self.block_terminated() {
+    self.drop_scope(scope)
+  }
+  if self.drop_scopes.length() > depth_before {
+    let _ = self.pop_scope()
+  }
+  result
+}
+
+///|
 /// Build the `IterCursor` for a chain, evaluating sources and
 /// closures exactly once, in source order (innermost first).
 /// `take`/`drop` counts are evaluated here, at chain setup, and
@@ -20460,6 +20650,18 @@ fn Lowerer::build_iter_cursor(
   loops : Array[LoopTarget],
 ) -> IterCursor raise {
   match chain.kind {
+    TEVar(name) =>
+      // A bound Iter variable: borrow the persistent cursor its
+      // binding owns. The borrower must never clean the cursor up
+      // (the binding's scope does), so wrap it in `BorrowedCursor`;
+      // stages stacked on top still own their own closures/slots.
+      match self.lookup_iter_binding(name) {
+        Some(cursor) => BorrowedCursor(cursor)
+        None =>
+          raise FrontendError(
+            "internal lowering error: iterator variable '\{name}' has no bound cursor",
+          )
+      }
     TEIter(_)
     | TEIterRev(_)
     | TEIter2(_)
@@ -20756,7 +20958,7 @@ fn Lowerer::iter_cursor_cleanup(
   match cursor {
     IterSourceCursor(source, elem_ty) =>
       match source {
-        IterArray(ptr, _, _) => self.drop_value(ResArray(elem_ty), ptr)
+        IterArray(ptr, _, _, _) => self.drop_value(ResArray(elem_ty), ptr)
         // Borrowed child arrays stay owned by the container, so the
         // drain releases nothing for them. `HashMap::iter`'s pair
         // drain keeps the map alive in its `let mut` slot; a
@@ -20793,6 +20995,7 @@ fn Lowerer::iter_cursor_cleanup(
         IterIndexedView(view_ptr, _, _, _, _, view_ty, _) =>
           self.drop_value(view_ty, view_ptr)
       }
+    BorrowedCursor(_) => ()
     IterTakeCursor(_, inner) => self.iter_cursor_cleanup(inner)
     IterDropCursor(_, _, inner, _) => self.iter_cursor_cleanup(inner)
     IterZipCursor(left, right, _, _) => {
@@ -20857,6 +21060,8 @@ fn Lowerer::iter_pull_cursor(
   match cursor {
     IterSourceCursor(source, elem_ty) =>
       self.iter_pull_source(source, elem_ty, elem_bb, merge_bb)
+    BorrowedCursor(inner) =>
+      self.iter_pull_cursor(inner, elem_bb, merge_bb, env, mut_env, loops)
     IterTakeCursor(slot, inner) => {
       let func = self.builder.getInsertFunction()
       let cond_bb = self.add_block(func, "iter_take_cond")
@@ -21608,7 +21813,12 @@ fn Lowerer::materialize_flat_map_inner(
   body_env.set(param_name, outer_value)
   let param_scope : Array[OwnedBinding] = []
   if is_counted_ty(inner_ty) {
-    param_scope.push({ ty: inner_ty, value: Some(outer_value), slot: None, })
+    param_scope.push({
+      ty: inner_ty,
+      value: Some(outer_value),
+      slot: None,
+      cursor: None,
+    })
   }
   let depth_before = self.drop_scopes.length()
   self.drop_scopes.push(param_scope)

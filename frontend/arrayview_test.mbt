@@ -743,9 +743,18 @@ test "array view iter chains with map filter take and fold" {
 
 ///|
 test "array view iter and rev_iter reject bad receivers and arguments" {
-  // `Array` has no `rev_iter`; `iter` keeps the `Array` dispatch.
+  // `Array::rev_iter` (core `builtin/array.mbt`, delegating to the
+  // view form) lowers through the reverse array pull.
+  let array_rev_ir = ir_of(
+    (
+      #|fn f(xs : Array[Int]) -> Int { xs.rev_iter().count() }
+    ),
+  )
+  assert_has(array_rev_ir, "iter_array_cond")
+  assert_has(array_rev_ir, "iter_count_cond")
+  // A non-iterable `rev_iter` receiver is still rejected.
   expect_failure(
-    "fn f(xs : Array[Int]) -> Int { xs.rev_iter().count() }", "'.rev_iter()' target: expected an ArrayView or MutArrayView type, found Array[Int]",
+    "fn f() -> Int { let n = 0; n.rev_iter().count() }", "'.rev_iter()' target: expected an Array, ArrayView, MutArrayView or BytesView type, found Int",
   )
   // A non-iterable `let mut` binding is still rejected.
   expect_failure(

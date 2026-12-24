@@ -143,11 +143,12 @@ pub enum Ty {
   TyStruct(String)
   /// A named `enum` type (heap object, see `object-model-design.md`).
   TyEnum(String)
-  /// Single-pass iterator (core `Iter[T]`). Never appears in a
-  /// signature: Iter values exist only as intermediate expressions
-  /// (`xs.iter()`, `lo..<hi`, `.map`/`.filter` chains) and are consumed
-  /// exactly once by `.collect()`/`.to_array()`/`.count()`/`.length()`
-  /// (see `SIter*`).
+  /// Single-pass iterator (core `Iter[T]`). A bound iterator
+  /// (`let it : Iter[T] = xs.iter()`) is a persistent cursor over
+  /// its source, consumed by `for x in it`, `.next()`, `.collect()`
+  /// and friends; it may not appear in a function signature
+  /// (parameters and return values are rejected at typecheck) and
+  /// is never materialized as a heap value (see `SIter*`).
   TyIter(Ty)
   /// A named type whose kind (struct or enum) is resolved against the
   /// program's declarations at typecheck time.
@@ -2928,14 +2929,22 @@ fn extract_type(
           }
           TySet(extract_type(elems[0], type_params, ctx))
         }
-        "Iter" =>
-          // `Iter[T]` never appears in a signature (iterators are
-          // single-pass expression values only, see `TyIter`); reject
-          // it here with a clear diagnostic instead of resolving it
-          // as a named type.
-          raise error_at(
-            loc, "Iter[...] cannot appear in a type annotation in the subset; iterators are single-pass expression values consumed by '.collect()' or '.count()'",
-          )
+        "Iter" => {
+          // `Iter[T]` is accepted as a type annotation: a bound
+          // iterator is a persistent cursor over its source (see
+          // `TyIter` and the `TELet` lowering). It may still not
+          // appear in a function signature (parameters and return
+          // values are rejected at typecheck, where the typed
+          // boundary is known).
+          let elems = tys.to_array()
+          if elems.length() != 1 {
+            raise error_at(
+              loc,
+              "Iter requires exactly one type argument in the subset, got \{elems.length()}",
+            )
+          }
+          TyIter(extract_type(elems[0], type_params, ctx))
+        }
         "String" => {
           if tys.length() != 0 {
             raise error_at(
@@ -4839,6 +4848,10 @@ fn extract_expr(
               | SContainerIter(_)
               | SHashMapKeys(_)
               | SHashMapValues(_) => SIterCount(receiver)
+              // A `SVar` receiver may be a bound Iter (`it.length()`)
+              // or a container (`xs.length()`); the receiver's
+              // type decides at typecheck (`SLength` handles
+              // `ResIter`).
               _ => SLength(receiver)
             }
           } else if method_name.name == "collect" {
@@ -4861,10 +4874,10 @@ fn extract_expr(
               raise error_at(loc, "'.next()' takes no arguments in the subset")
             }
             let receiver = extract_expr(self, ctx)
-            // `Iter::next` / `Iter2::next` only make sense on an Iter
-            // chain expression; a variable receiver is never an Iter
-            // (Iter values cannot be bound), so anything else is a
-            // parse-time rejection.
+            // `Iter::next` / `Iter2::next`: chain receivers and
+            // bound Iter variables (`let it = ...; it.next()`) both
+            // route here; the receiver's type is checked at
+            // typecheck, where a non-Iter receiver is rejected.
             match receiver {
               SIter(_)
               | SIterRev(_)
@@ -4883,7 +4896,8 @@ fn extract_expr(
               | SIterMapWhile(_, _)
               | SContainerIter(_)
               | SHashMapKeys(_)
-              | SHashMapValues(_) => SIterNext(receiver)
+              | SHashMapValues(_)
+              | SVar(_) => SIterNext(receiver)
               _ =>
                 raise error_at(
                   loc, "'.next()' on a non-iterator receiver is not supported in the subset",
@@ -4917,7 +4931,8 @@ fn extract_expr(
                   | SIterMapWhile(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
-                  | SHashMapValues(_) =>
+                  | SHashMapValues(_)
+                  | SVar(_) =>
                     match method_name.name {
                       "take" =>
                         SIterTake(receiver, extract_expr(only.value, ctx))
@@ -4962,8 +4977,8 @@ fn extract_expr(
                   | SIterMapWhile(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
-                  | SHashMapValues(_) =>
-                    SIterZip(receiver, extract_expr(only.value, ctx))
+                  | SHashMapValues(_)
+                  | SVar(_) => SIterZip(receiver, extract_expr(only.value, ctx))
                   _ =>
                     raise error_at(
                       loc, "'.zip()' on a non-iterator receiver is not supported in the subset",
@@ -5005,6 +5020,11 @@ fn extract_expr(
                   | SHashMapKeys(_)
                   | SHashMapValues(_) =>
                     SIterConcat(receiver, extract_expr(only.value, ctx))
+                  // A `SVar` receiver may be a bound Iter
+                  // (`it.concat(other)`) or an Array variable
+                  // (`xs.concat(ys)`); the array form carries the
+                  // receiver and is dispatched on its type at
+                  // typecheck (`SConcat` handles `ResIter`).
                   _ =>
                     // `Array::concat` (frontend extension, see
                     // `SConcat`): the array form.
@@ -5044,7 +5064,8 @@ fn extract_expr(
                   | SIterMapWhile(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
-                  | SHashMapValues(_) =>
+                  | SHashMapValues(_)
+                  | SVar(_) =>
                     SIterFindFirst(receiver, extract_expr(only.value, ctx))
                   _ =>
                     raise error_at(
@@ -5085,7 +5106,8 @@ fn extract_expr(
                   | SIterMapWhile(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
-                  | SHashMapValues(_) =>
+                  | SHashMapValues(_)
+                  | SVar(_) =>
                     match method_name.name {
                       "any" => SIterAny(receiver, extract_expr(only.value, ctx))
                       _ => SIterAll(receiver, extract_expr(only.value, ctx))
@@ -5147,8 +5169,8 @@ fn extract_expr(
                   | SIterMapWhile(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
-                  | SHashMapValues(_) =>
-                    SIterFold(receiver, init_expr, fun_expr)
+                  | SHashMapValues(_)
+                  | SVar(_) => SIterFold(receiver, init_expr, fun_expr)
                   _ =>
                     raise error_at(
                       loc, "'.fold()' on a non-iterator receiver is not supported in the subset",
@@ -5192,7 +5214,8 @@ fn extract_expr(
                   | SIterMapWhile(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
-                  | SHashMapValues(_) =>
+                  | SHashMapValues(_)
+                  | SVar(_) =>
                     match method_name.name {
                       "take_while" =>
                         SIterTakeWhile(receiver, extract_expr(only.value, ctx))
@@ -5323,6 +5346,10 @@ fn extract_expr(
                       _ => SIterFilter(receiver, extract_expr(only.value, ctx))
                     }
                   _ =>
+                    // A `SVar` receiver may be a bound Iter
+                    // (`it.map(f)` / `it.filter(f)`) or a container;
+                    // the receiver's type decides at typecheck
+                    // (`SMap` / `SHashMapFilter` handle `ResIter`).
                     match method_name.name {
                       "map" => SMap(receiver, extract_expr(only.value, ctx))
                       // `HashMap::filter` vs `Array::filter`: the
@@ -5911,6 +5938,10 @@ fn extract_expr(
               | SContainerIter(_)
               | SHashMapKeys(_)
               | SHashMapValues(_) => SIterCollect(receiver)
+              // A `SVar` receiver may be a bound Iter
+              // (`it.to_array()`) or a container; the type
+              // decides at typecheck (`SHashMapToArray` handles
+              // `ResIter`).
               _ => SHashMapToArray(receiver)
             }
           } else if method_name.name == "remove" {
