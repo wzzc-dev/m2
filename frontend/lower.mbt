@@ -6013,6 +6013,8 @@ fn Lowerer::lower_expr(
       self.lower_bytes_read_int(target, index, kind, env, mut_env, loops)
     TEV128(intrinsic, args) =>
       self.lower_v128(intrinsic, args, env, mut_env, loops)
+    TEPrim(name, args) =>
+      self.lower_prim(name, args, expr.ty, env, mut_env, loops)
     TEBytesWriteInt(target, index, value, kind) =>
       self.lower_bytes_write_int(
         target, index, value, kind, env, mut_env, loops,
@@ -7360,6 +7362,7 @@ fn lower_program(
     // Core-compatibility extern C entry points (runtime/mb_helpers.c).
     ("mb_print_string", (void_ty : &@IR.Type), [ptr_as_type]),
     ("mb_println_string", (void_ty : &@IR.Type), [ptr_as_type]),
+    ("mb_eprintln_string", (void_ty : &@IR.Type), [ptr_as_type]),
     ("mb_int_to_string", ptr_as_type, [i32_as_type]),
     ("mb_int64_to_string", ptr_as_type, [i64_as_type]),
     ("mb_uint_to_string", ptr_as_type, [i32_as_type]),
@@ -7511,6 +7514,20 @@ fn lower_program(
       ptr_as_type,
       [i32_as_type, i32_as_type, i32_as_type],
     ),
+    // Inline `= "%name"` primitive helpers (see `lower_prim`):
+    // leading/trailing-zero counts and popcount (the submodule's
+    // `moonbit_clz*` family is not exported), sqrt, and Bytes
+    // equality. Returns follow the argument widths (i32 helpers
+    // return i32, i64 helpers i64).
+    ("mb_clz32", i32_as_type, [i32_as_type]),
+    ("mb_clz64", i32_as_type, [i64_as_type]),
+    ("mb_ctz32", i32_as_type, [i32_as_type]),
+    ("mb_ctz64", i32_as_type, [i64_as_type]),
+    ("mb_popcnt32", i32_as_type, [i32_as_type]),
+    ("mb_popcnt64", i32_as_type, [i64_as_type]),
+    ("mb_sqrt64", f64_as_type, [f64_as_type]),
+    ("mb_bytes_equal", (i1_ty : &@IR.Type), [ptr_as_type, ptr_as_type]),
+    ("mb_f64_to_u64", i64_as_type, [f64_as_type]),
   ]
   for (name, return_type, param_types) in runtime_decls {
     let function_type = ctx.getFunctionType(return_type, param_types)
@@ -12564,6 +12581,1352 @@ fn Lowerer::lane_mask_or(
     (self.ctx.getConstInt32(shift) : &@IR.Value),
   )
   self.builder.createMul(shifted, cond_bit)
+}
+
+///|
+/// Lower a `TEPrim` (an inline `fn ... = "%name"` primitive stub).
+/// Dispatches on the primitive name, reusing the same lowering
+/// helpers as the source-level constructs they model: integer
+/// arithmetic through `lower_integer_binop` / `lower_float_binop`,
+/// comparisons through `lower_float_compare` and the integer
+/// `ICmp` family, container access through `element_ptr` /
+/// `view_element_ptr`, and view construction through
+/// `construct_view` / `construct_string_view`. Only the handful of
+/// operations the IR builder cannot express directly get a runtime
+/// helper (`mb_clz32` / `mb_ctz32` / `mb_popcnt32` and the 64-bit
+/// twins, `mb_sqrt64`, `mb_bytes_equal`, `mb_eprintln_string`).
+/// The result type comes from the checked `expr.ty`; every
+/// operation below drops the fresh owned references its arguments
+/// produced, except where the value transfers into the result
+/// (`%identity`, view constructions, `%bytesview.bytes`,
+/// `%stringview.str`, `%string_add`, `%bytes_make`).
+fn Lowerer::lower_prim(
+  self : Lowerer,
+  name : String,
+  args : Array[TypedExpr],
+  result_ty : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  fn lower_arg(expr : TypedExpr, what : String) -> &@IR.Value raise {
+    self.lower_as_value(expr, env, mut_env, loops, "'\{name}' \{what}")
+  }
+  fn drop_arg(expr : TypedExpr, value : &@IR.Value) -> Unit raise {
+    if !self.block_terminated() {
+      self.drop_value(expr.ty, value)
+    }
+  }
+  fn drop_operands(
+    a : (TypedExpr, &@IR.Value),
+    b : (TypedExpr, &@IR.Value),
+  ) -> Unit raise {
+    drop_arg(a.0, a.1)
+    drop_arg(b.0, b.1)
+  }
+  // Lower a binary integer/float operator on already-lowered
+  // operands, then release the operand references.
+  fn binop(
+    op : String,
+    a : TypedExpr,
+    b : TypedExpr,
+    lhs : &@IR.Value,
+    rhs : &@IR.Value,
+  ) -> &@IR.Value raise {
+    let result = if is_float_ty(a.ty) {
+      self.lower_float_binop(op, lhs, rhs, a.ty)
+    } else {
+      self.lower_integer_binop(op, lhs, rhs, a.ty)
+    }
+    drop_operands((a, lhs), (b, rhs))
+    result
+  }
+  // Integer/float comparison on already-lowered operands, then
+  // release the operand references. Signedness follows the
+  // operand type (`Char`/`Byte`/`UInt16` compare unsigned in
+  // core's container model, like `TEBin`).
+  fn compare(
+    op : String,
+    a : TypedExpr,
+    b : TypedExpr,
+    lhs : &@IR.Value,
+    rhs : &@IR.Value,
+  ) -> &@IR.Value raise {
+    let result = if is_float_ty(a.ty) {
+      self.lower_float_compare(op, lhs, rhs)
+    } else {
+      match (op, a.ty) {
+        ("==", _) => self.builder.createICmpEQ(lhs, rhs)
+        ("!=", _) => self.builder.createICmpNE(lhs, rhs)
+        ("<", ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar) =>
+          self.builder.createICmpULT(lhs, rhs)
+        ("<", _) => self.builder.createICmpSLT(lhs, rhs)
+        ("<=", ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar) =>
+          self.builder.createICmpULE(lhs, rhs)
+        ("<=", _) => self.builder.createICmpSLE(lhs, rhs)
+        (">", ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar) =>
+          self.builder.createICmpUGT(lhs, rhs)
+        (">", _) => self.builder.createICmpSGT(lhs, rhs)
+        (">=", ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar) =>
+          self.builder.createICmpUGE(lhs, rhs)
+        (">=", _) => self.builder.createICmpSGE(lhs, rhs)
+        _ =>
+          raise FrontendError(
+            "internal lowering error: unsupported primitive comparison '\{op}'",
+          )
+      }
+    }
+    drop_operands((a, lhs), (b, rhs))
+    result
+  }
+  // `(cond ? then_value : else_value) : i32` for `-1` / `0` / `1`
+  // compare results, built branch-free: the `i1` conditions are
+  // zero-extended and subtracted. `SelectInst` is unimplemented in
+  // MoonMIR, so no `createSelect` here (same idiom as
+  // `lane_mask_or`).
+  fn compare_result(
+    less : &@IR.Value,
+    greater : &@IR.Value,
+  ) -> &@IR.Value raise {
+    let less_bit = self.builder.createZExt(
+      less,
+      (self.i32_ty : &@IR.IntegerType),
+    )
+    let greater_bit = self.builder.createZExt(
+      greater,
+      (self.i32_ty : &@IR.IntegerType),
+    )
+    self.builder.createSub(greater_bit, less_bit)
+  }
+  match name {
+    "%identity" =>
+      // Fresh owned reference transfers into the result unchanged
+      // (scalar identities keep the value, container reinterprets
+      // keep the pointer under the declared return type).
+      Some(lower_arg(args[0], "argument"))
+    "%ignore" => {
+      drop_arg(args[0], lower_arg(args[0], "argument"))
+      None
+    }
+    "%println" | "%eprintln" => {
+      let value = lower_arg(args[0], "argument")
+      let string_value = self.show_value(args[0].ty, value)
+      if !self.block_terminated() {
+        let _ = self.call_runtime(
+          if name == "%eprintln" {
+            "mb_eprintln_string"
+          } else {
+            "mb_println_string"
+          },
+          [string_value],
+        )
+      }
+      None
+    }
+    "%bool_not" => {
+      let value = lower_arg(args[0], "argument")
+      Some(
+        self.builder.createXor(value, (self.ctx.getConstTrue() : &@IR.Value)),
+      )
+    }
+    "%bool_eq" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare("==", args[0], args[1], a, b))
+    }
+    "%bool_compare" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      let less = self.builder.createICmpSLT(a, b)
+      let greater = self.builder.createICmpSGT(a, b)
+      drop_operands((args[0], a), (args[1], b))
+      Some(compare_result(less, greater))
+    }
+    "%bool_default" => Some((self.ctx.getConstBool(false) : &@IR.Value))
+    "%char_to_int" => Some(lower_arg(args[0], "argument"))
+    "%char_from_int" => Some(lower_arg(args[0], "argument"))
+    "%char_eq" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare("==", args[0], args[1], a, b))
+    }
+    "%char_compare" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      let less = self.builder.createICmpSLT(a, b)
+      let greater = self.builder.createICmpSGT(a, b)
+      drop_operands((args[0], a), (args[1], b))
+      Some(compare_result(less, greater))
+    }
+    "%char_default" => Some((self.ctx.getConstInt32(0) : &@IR.Value))
+    "%byte_to_int" | "%byte_to_u16" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.normalize_int16(value, result_ty))
+    }
+    "%i32_neg" | "%i64_neg" => {
+      let value = lower_arg(args[0], "argument")
+      let zero = match args[0].ty {
+        ResInt64 => (self.ctx.getConstInt64(0) : &@IR.Value)
+        _ => (self.ctx.getConstInt32(0) : &@IR.Value)
+      }
+      Some(
+        self.normalize_int16(self.builder.createSub(zero, value), args[0].ty),
+      )
+    }
+    "%f64_neg" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createFNeg(value))
+    }
+    "%i32_add" | "%i64_add" | "%f64_add" | "%u32.add" | "%u64.add" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(binop("+", args[0], args[1], a, b))
+    }
+    "%i32_sub" | "%i64_sub" | "%f64_sub" | "%u32.sub" | "%u64.sub" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(binop("-", args[0], args[1], a, b))
+    }
+    "%i32_mul" | "%i64_mul" | "%f64_mul" | "%u32.mul" | "%u64.mul" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(binop("*", args[0], args[1], a, b))
+    }
+    "%i32_div" | "%i64_div" | "%f64_div" | "%u32.div" | "%u64.div" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(binop("/", args[0], args[1], a, b))
+    }
+    "%i32_mod" | "%i64_mod" | "%u32.mod" | "%u64.mod" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(binop("%", args[0], args[1], a, b))
+    }
+    "%i32_lnot" | "%i64_lnot" | "%u32.bitnot" | "%u64.bitnot" => {
+      let value = lower_arg(args[0], "argument")
+      let all_ones = match args[0].ty {
+        ResInt64 | ResUInt64 => (self.ctx.getConstInt64(-1) : &@IR.Value)
+        _ => (self.ctx.getConstInt32(-1) : &@IR.Value)
+      }
+      Some(
+        self.normalize_int16(
+          self.builder.createXor(value, all_ones),
+          args[0].ty,
+        ),
+      )
+    }
+    "%i32_land" | "%i64_land" | "%u32.bitand" | "%u64.bitand" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(binop("&", args[0], args[1], a, b))
+    }
+    "%i32_lor" | "%i64_lor" | "%u32.bitor" | "%u64.bitor" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(binop("|", args[0], args[1], a, b))
+    }
+    "%i32_lxor" | "%i64_lxor" | "%u32.bitxor" | "%u64.bitxor" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(binop("^", args[0], args[1], a, b))
+    }
+    "%i32_shl" | "%i64_shl" | "%u32.shl" | "%u64.shl" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(binop("<<", args[0], args[1], a, b))
+    }
+    "%i32_shr" | "%i64_shr" | "%u32.shr" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      // `lower_integer_binop` picks AShr/LShr from the left
+      // operand type — exactly the semantics here (arithmetic for
+      // signed types, logical for unsigned types).
+      Some(binop(">>", args[0], args[1], a, b))
+    }
+    "%u64.shr" => {
+      // Logical shift for both `UInt64` and `Int64` receivers
+      // (core's `Int64::lsr` spells it `%u64.shr`). Mask the amount
+      // to 63, widen to i64, LShr regardless of signedness.
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      let amount = self.builder.createAnd(
+        self.builder.createZExt(b, (self.i64_ty : &@IR.IntegerType)),
+        (self.ctx.getConstInt64(63) : &@IR.Value),
+      )
+      let result = self.builder.createLShr(a, amount)
+      drop_operands((args[0], a), (args[1], b))
+      Some(result)
+    }
+    "%i32_ctz" | "%u32.ctz" | "%i64_ctz" | "%u64.ctz" => {
+      let value = lower_arg(args[0], "argument")
+      let result = match args[0].ty {
+        ResInt64 | ResUInt64 => self.call_runtime("mb_ctz64", [value])
+        _ => self.call_runtime("mb_ctz32", [value])
+      }
+      drop_arg(args[0], value)
+      Some(result)
+    }
+    "%i32_clz" | "%u32.clz" | "%i64_clz" | "%u64.clz" => {
+      let value = lower_arg(args[0], "argument")
+      let result = match args[0].ty {
+        ResInt64 | ResUInt64 => self.call_runtime("mb_clz64", [value])
+        _ => self.call_runtime("mb_clz32", [value])
+      }
+      drop_arg(args[0], value)
+      Some(result)
+    }
+    "%i32_popcnt" | "%u32.popcnt" | "%i64_popcnt" | "%u64.popcnt" => {
+      let value = lower_arg(args[0], "argument")
+      let result = match args[0].ty {
+        ResInt64 | ResUInt64 => self.call_runtime("mb_popcnt64", [value])
+        _ => self.call_runtime("mb_popcnt32", [value])
+      }
+      drop_arg(args[0], value)
+      Some(result)
+    }
+    "%i32_eq" | "%i64_eq" | "%u32.eq" | "%u64.eq" | "%f64_eq" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare("==", args[0], args[1], a, b))
+    }
+    "%i32_ne" | "%i64_ne" | "%u32.ne" | "%u64.ne" | "%f64_ne" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare("!=", args[0], args[1], a, b))
+    }
+    "%i32_compare" | "%i64_compare" | "%u32.compare" | "%u64.compare" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      let less = self.builder.createICmpSLT(a, b)
+      let greater = self.builder.createICmpSGT(a, b)
+      drop_operands((args[0], a), (args[1], b))
+      Some(compare_result(less, greater))
+    }
+    "%f64_compare" => {
+      // Ordered comparisons with NaN: core `Compare` excludes NaN
+      // from its domain, so `OLT`/`OGT` (false for NaN) with the
+      // -1/0/1 join is the accepted approximation.
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      let less = self.builder.createFCmpOLT(a, b)
+      let greater = self.builder.createFCmpOGT(a, b)
+      drop_operands((args[0], a), (args[1], b))
+      Some(compare_result(less, greater))
+    }
+    "%i32.lt" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare("<", args[0], args[1], a, b))
+    }
+    "%i32.le" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare("<=", args[0], args[1], a, b))
+    }
+    "%i32.gt" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare(">", args[0], args[1], a, b))
+    }
+    "%i32.ge" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare(">=", args[0], args[1], a, b))
+    }
+    "%i64.lt" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare("<", args[0], args[1], a, b))
+    }
+    "%i64.le" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare("<=", args[0], args[1], a, b))
+    }
+    "%i64.gt" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare(">", args[0], args[1], a, b))
+    }
+    "%i64.ge" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare(">=", args[0], args[1], a, b))
+    }
+    "%u32.lt" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare("<", args[0], args[1], a, b))
+    }
+    "%u32.le" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare("<=", args[0], args[1], a, b))
+    }
+    "%u32.gt" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare(">", args[0], args[1], a, b))
+    }
+    "%u32.ge" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare(">=", args[0], args[1], a, b))
+    }
+    "%u64.lt" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare("<", args[0], args[1], a, b))
+    }
+    "%u64.le" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare("<=", args[0], args[1], a, b))
+    }
+    "%u64.gt" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare(">", args[0], args[1], a, b))
+    }
+    "%u64.ge" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare(">=", args[0], args[1], a, b))
+    }
+    "%f64.lt" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare("<", args[0], args[1], a, b))
+    }
+    "%f64.le" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare("<=", args[0], args[1], a, b))
+    }
+    "%f64.gt" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare(">", args[0], args[1], a, b))
+    }
+    "%f64.ge" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare(">=", args[0], args[1], a, b))
+    }
+    "%i32_is_pos" => {
+      let value = lower_arg(args[0], "argument")
+      Some(
+        self.builder.createICmpSGT(
+          value,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        ),
+      )
+    }
+    "%i32_is_neg" => {
+      let value = lower_arg(args[0], "argument")
+      Some(
+        self.builder.createICmpSLT(
+          value,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        ),
+      )
+    }
+    "%i32_is_non_pos" => {
+      let value = lower_arg(args[0], "argument")
+      Some(
+        self.builder.createICmpSLE(
+          value,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        ),
+      )
+    }
+    "%i32_is_non_neg" => {
+      let value = lower_arg(args[0], "argument")
+      Some(
+        self.builder.createICmpSGE(
+          value,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        ),
+      )
+    }
+    "%i32_default" => Some((self.ctx.getConstInt32(0) : &@IR.Value))
+    "%i64_default" => Some((self.ctx.getConstInt64(0) : &@IR.Value))
+    "%f64_default" => Some((self.ctx.getConstDouble(0.0) : &@IR.Value))
+    "%i32_to_f64" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createSIToFP(value, self.f64_ty))
+    }
+    "%i32_to_i64" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createSExt(value, (self.i64_ty : &@IR.IntegerType)))
+    }
+    "%i32_to_byte" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.normalize_int16(value, ResByte))
+    }
+    "%i32_to_u16" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.normalize_int16(value, ResUInt16))
+    }
+    "%i32.to_u32_reinterpret" => Some(lower_arg(args[0], "argument"))
+    "%i64_to_i32" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createTrunc(value, (self.i32_ty : &@IR.IntegerType)))
+    }
+    "%i64_to_f64" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createSIToFP(value, self.f64_ty))
+    }
+    "%i64_to_f64_reinterpret" => {
+      // BitCast Int64/UInt64 -> Double (the runtime representation
+      // is identical).
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createBitCast(value, self.f64_ty))
+    }
+    "%i64_to_byte" => {
+      let value = lower_arg(args[0], "argument")
+      let truncated = self.builder.createTrunc(
+        value,
+        (self.i32_ty : &@IR.IntegerType),
+      )
+      Some(self.normalize_int16(truncated, ResByte))
+    }
+    "%i64_to_u16" => {
+      let value = lower_arg(args[0], "argument")
+      let truncated = self.builder.createTrunc(
+        value,
+        (self.i32_ty : &@IR.IntegerType),
+      )
+      Some(self.normalize_int16(truncated, ResUInt16))
+    }
+    "%i64.to_u64_reinterpret" => Some(lower_arg(args[0], "argument"))
+    "%u64.to_i64_reinterpret" => Some(lower_arg(args[0], "argument"))
+    "%u64.to_f64" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createUIToFP(value, self.f64_ty))
+    }
+    "%u64.to_i32" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createTrunc(value, (self.i32_ty : &@IR.IntegerType)))
+    }
+    "%u64.to_u32" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createTrunc(value, (self.i32_ty : &@IR.IntegerType)))
+    }
+    "%u32.to_u64" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createZExt(value, (self.i64_ty : &@IR.IntegerType)))
+    }
+    "%u32.to_f64" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createUIToFP(value, self.f64_ty))
+    }
+    "%u32.to_i32_reinterpret" => Some(lower_arg(args[0], "argument"))
+    "%u16_to_i32" => Some(lower_arg(args[0], "argument"))
+    "%u16_to_byte" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.normalize_int16(value, ResByte))
+    }
+    "%u16_to_i64" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createZExt(value, (self.i64_ty : &@IR.IntegerType)))
+    }
+    "%f64.abs" => {
+      // No `fabs` IR builder: clear the sign bit via an i64
+      // bitcast, mask, and bitcast back.
+      let value = lower_arg(args[0], "argument")
+      let bits = self.builder.createBitCast(value, self.i64_ty)
+      let masked = self.builder.createAnd(
+        bits,
+        (self.ctx.getConstInt64(0x7FFFFFFFFFFFFFFF) : &@IR.Value),
+      )
+      Some(self.builder.createBitCast(masked, self.f64_ty))
+    }
+    "%f64_sqrt" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.call_runtime("mb_sqrt64", [value]))
+    }
+    "%f64_to_i32" => {
+      let value = lower_arg(args[0], "argument")
+      // Unchecked truncation (core's `trunc_double`: out-of-range
+      // and NaN are UB, matching `FPToSI`'s poison semantics).
+      Some(self.builder.createFPToSI(value, (self.i32_ty : &@IR.IntegerType)))
+    }
+    "%f64_to_i32_saturate" => {
+      let value = lower_arg(args[0], "argument")
+      // Saturating: NaN -> 0, below Int32::MIN -> MIN, above
+      // Int32::MAX -> MAX. `SelectInst` is unimplemented in
+      // MoonMIR (see `lane_mask_or`), so build the clamp with a
+      // branch chain joined by a PHI (each predecessor block
+      // contributes exactly one incoming value).
+      let func = self.builder.getInsertFunction()
+      let mid_bb = self.add_block(func, "prim_sat_i32_mid")
+      let zero_bb = self.add_block(func, "prim_sat_i32_zero")
+      let min_bb = self.add_block(func, "prim_sat_i32_min")
+      let hi_bb = self.add_block(func, "prim_sat_i32_hi")
+      let max_bb = self.add_block(func, "prim_sat_i32_max")
+      let merge_bb = self.add_block(func, "prim_sat_i32_merge")
+      // NaN test without `FCmpUNO` (MoonMIR's FCmp translation
+      // rejects it): `x != x` is true exactly for NaN under the
+      // ordered `ONE` predicate.
+      let is_nan = self.builder.createFCmpONE(value, value)
+      let entry_block = self.builder.getInsertBlock()
+      if entry_block.getTerminator() is None {
+        let _ = self.builder.createCondBr(is_nan, zero_bb, mid_bb)
+      }
+      self.builder.setInsertPoint(mid_bb)
+      let below = self.builder.createFCmpOLT(
+        value,
+        (self.ctx.getConstDouble(-2147483648.0) : &@IR.Value),
+      )
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(below, min_bb, hi_bb)
+      }
+      self.builder.setInsertPoint(hi_bb)
+      let above = self.builder.createFCmpOGT(
+        value,
+        (self.ctx.getConstDouble(2147483647.0) : &@IR.Value),
+      )
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(above, max_bb, merge_bb)
+      }
+      self.builder.setInsertPoint(zero_bb)
+      let _ = self.builder.createBr(merge_bb)
+      self.builder.setInsertPoint(min_bb)
+      let _ = self.builder.createBr(merge_bb)
+      self.builder.setInsertPoint(max_bb)
+      let _ = self.builder.createBr(merge_bb)
+      self.builder.setInsertPoint(merge_bb)
+      let phi = self.builder.createPHI(
+        self.i32_ty,
+        name=self.fresh_name("prim_sat_i32"),
+      )
+      let _ = phi.addIncoming((self.ctx.getConstInt32(0) : &@IR.Value), zero_bb)
+      let _ = phi.addIncoming(
+        (self.ctx.getConstInt32(-2147483648) : &@IR.Value),
+        min_bb,
+      )
+      let _ = phi.addIncoming(
+        self.builder.createFPToSI(value, (self.i32_ty : &@IR.IntegerType)),
+        hi_bb,
+      )
+      let _ = phi.addIncoming(
+        (self.ctx.getConstInt32(2147483647) : &@IR.Value),
+        max_bb,
+      )
+      Some(phi)
+    }
+    "%f64_to_i64" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createFPToSI(value, (self.i64_ty : &@IR.IntegerType)))
+    }
+    "%f64_to_i64_saturate" => {
+      let value = lower_arg(args[0], "argument")
+      // Saturating: NaN -> 0, below Int64::MIN -> MIN, above
+      // Int64::MAX -> MAX. Branch chain joined by a PHI (no
+      // `SelectInst` in MoonMIR).
+      let func = self.builder.getInsertFunction()
+      let mid_bb = self.add_block(func, "prim_sat_i64_mid")
+      let zero_bb = self.add_block(func, "prim_sat_i64_zero")
+      let min_bb = self.add_block(func, "prim_sat_i64_min")
+      let hi_bb = self.add_block(func, "prim_sat_i64_hi")
+      let max_bb = self.add_block(func, "prim_sat_i64_max")
+      let merge_bb = self.add_block(func, "prim_sat_i64_merge")
+      // NaN test without `FCmpUNO` (MoonMIR's FCmp translation
+      // rejects it): `x != x` is true exactly for NaN under the
+      // ordered `ONE` predicate.
+      let is_nan = self.builder.createFCmpONE(value, value)
+      let entry_block = self.builder.getInsertBlock()
+      if entry_block.getTerminator() is None {
+        let _ = self.builder.createCondBr(is_nan, zero_bb, mid_bb)
+      }
+      self.builder.setInsertPoint(mid_bb)
+      let below = self.builder.createFCmpOLT(
+        value,
+        (self.ctx.getConstDouble(-9223372036854775808.0) : &@IR.Value),
+      )
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(below, min_bb, hi_bb)
+      }
+      self.builder.setInsertPoint(hi_bb)
+      let above = self.builder.createFCmpOGT(
+        value,
+        (self.ctx.getConstDouble(9223372036854775807.0) : &@IR.Value),
+      )
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(above, max_bb, merge_bb)
+      }
+      self.builder.setInsertPoint(zero_bb)
+      let _ = self.builder.createBr(merge_bb)
+      self.builder.setInsertPoint(min_bb)
+      let _ = self.builder.createBr(merge_bb)
+      self.builder.setInsertPoint(max_bb)
+      let _ = self.builder.createBr(merge_bb)
+      self.builder.setInsertPoint(merge_bb)
+      let phi = self.builder.createPHI(
+        self.i64_ty,
+        name=self.fresh_name("prim_sat_i64"),
+      )
+      let _ = phi.addIncoming((self.ctx.getConstInt64(0) : &@IR.Value), zero_bb)
+      let _ = phi.addIncoming(
+        (self.ctx.getConstInt64(-9223372036854775808) : &@IR.Value),
+        min_bb,
+      )
+      let _ = phi.addIncoming(
+        self.builder.createFPToSI(value, (self.i64_ty : &@IR.IntegerType)),
+        hi_bb,
+      )
+      let _ = phi.addIncoming(
+        (self.ctx.getConstInt64(9223372036854775807) : &@IR.Value),
+        max_bb,
+      )
+      Some(phi)
+    }
+    "%f64.to_u32" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createFPToUI(value, (self.i32_ty : &@IR.IntegerType)))
+    }
+    "%f64.to_u32_saturate" => {
+      let value = lower_arg(args[0], "argument")
+      // Saturating: NaN or negative -> 0, above UInt32::MAX -> MAX.
+      let func = self.builder.getInsertFunction()
+      let mid_bb = self.add_block(func, "prim_sat_u32_mid")
+      let zero_bb = self.add_block(func, "prim_sat_u32_zero")
+      let hi_bb = self.add_block(func, "prim_sat_u32_hi")
+      let max_bb = self.add_block(func, "prim_sat_u32_max")
+      let merge_bb = self.add_block(func, "prim_sat_u32_merge")
+      // NaN test without `FCmpUNO` (MoonMIR's FCmp translation
+      // rejects it): `x != x` is true exactly for NaN under the
+      // ordered `ONE` predicate.
+      let is_nan = self.builder.createFCmpONE(value, value)
+      let entry_block = self.builder.getInsertBlock()
+      if entry_block.getTerminator() is None {
+        let _ = self.builder.createCondBr(is_nan, zero_bb, mid_bb)
+      }
+      self.builder.setInsertPoint(mid_bb)
+      let below = self.builder.createFCmpOLT(
+        value,
+        (self.ctx.getConstDouble(0.0) : &@IR.Value),
+      )
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(below, zero_bb, hi_bb)
+      }
+      self.builder.setInsertPoint(hi_bb)
+      let above = self.builder.createFCmpOGT(
+        value,
+        (self.ctx.getConstDouble(4294967295.0) : &@IR.Value),
+      )
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(above, max_bb, merge_bb)
+      }
+      self.builder.setInsertPoint(zero_bb)
+      let _ = self.builder.createBr(merge_bb)
+      self.builder.setInsertPoint(max_bb)
+      let _ = self.builder.createBr(merge_bb)
+      self.builder.setInsertPoint(merge_bb)
+      let phi = self.builder.createPHI(
+        self.i32_ty,
+        name=self.fresh_name("prim_sat_u32"),
+      )
+      let _ = phi.addIncoming((self.ctx.getConstInt32(0) : &@IR.Value), zero_bb)
+      let _ = phi.addIncoming(
+        self.builder.createFPToUI(value, (self.i32_ty : &@IR.IntegerType)),
+        hi_bb,
+      )
+      let _ = phi.addIncoming((self.ctx.getConstInt32(-1) : &@IR.Value), max_bb)
+      Some(phi)
+    }
+    "%f64.to_u64" => {
+      let value = lower_arg(args[0], "argument")
+      // Runtime helper: the riscv64 backend has no `FPToUI(64,64)`
+      // cast, and the helper is correct on all three backends.
+      Some(self.call_runtime("mb_f64_to_u64", [value]))
+    }
+    "%f64.to_u64_saturate" => {
+      let value = lower_arg(args[0], "argument")
+      // Saturating: NaN or negative -> 0, above UInt64::MAX -> MAX.
+      let func = self.builder.getInsertFunction()
+      let mid_bb = self.add_block(func, "prim_sat_u64_mid")
+      let zero_bb = self.add_block(func, "prim_sat_u64_zero")
+      let hi_bb = self.add_block(func, "prim_sat_u64_hi")
+      let max_bb = self.add_block(func, "prim_sat_u64_max")
+      let merge_bb = self.add_block(func, "prim_sat_u64_merge")
+      // NaN test without `FCmpUNO` (MoonMIR's FCmp translation
+      // rejects it): `x != x` is true exactly for NaN under the
+      // ordered `ONE` predicate.
+      let is_nan = self.builder.createFCmpONE(value, value)
+      let entry_block = self.builder.getInsertBlock()
+      if entry_block.getTerminator() is None {
+        let _ = self.builder.createCondBr(is_nan, zero_bb, mid_bb)
+      }
+      self.builder.setInsertPoint(mid_bb)
+      let below = self.builder.createFCmpOLT(
+        value,
+        (self.ctx.getConstDouble(0.0) : &@IR.Value),
+      )
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(below, zero_bb, hi_bb)
+      }
+      self.builder.setInsertPoint(hi_bb)
+      let above = self.builder.createFCmpOGT(
+        value,
+        (self.ctx.getConstDouble(18446744073709551615.0) : &@IR.Value),
+      )
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(above, max_bb, merge_bb)
+      }
+      self.builder.setInsertPoint(zero_bb)
+      let _ = self.builder.createBr(merge_bb)
+      self.builder.setInsertPoint(max_bb)
+      let _ = self.builder.createBr(merge_bb)
+      self.builder.setInsertPoint(merge_bb)
+      let phi = self.builder.createPHI(
+        self.i64_ty,
+        name=self.fresh_name("prim_sat_u64"),
+      )
+      let _ = phi.addIncoming((self.ctx.getConstInt64(0) : &@IR.Value), zero_bb)
+      // `hi_bb` is the in-range `[0, 2^64)` path: use the runtime
+      // helper instead of `FPToUI(64,64)`, which the riscv64
+      // backend cannot emit.
+      let _ = phi.addIncoming(
+        self.call_runtime("mb_f64_to_u64", [value]),
+        hi_bb,
+      )
+      let _ = phi.addIncoming((self.ctx.getConstInt64(-1) : &@IR.Value), max_bb)
+      Some(phi)
+    }
+    "%f64_to_i64_reinterpret" => {
+      // BitCast Double -> Int64/UInt64 (dispatch on the result
+      // type is a no-op: both share the i64 container).
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createBitCast(value, self.i64_ty))
+    }
+    "%bytes_get" => {
+      // Bounds-checked `Bytes::at`: trap out of range.
+      let target = lower_arg(args[0], "target")
+      let index = lower_arg(args[1], "index")
+      let length_value = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(target),
+      )
+      let in_range = self.builder.createAnd(
+        self.builder.createICmpSGE(
+          index,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        ),
+        self.builder.createICmpSLT(index, length_value),
+      )
+      let func = self.builder.getInsertFunction()
+      let ok_bb = self.add_block(func, "bytes_get_ok")
+      let trap_bb = self.add_block(func, "bytes_get_trap")
+      let entry_block = self.builder.getInsertBlock()
+      if entry_block.getTerminator() is None {
+        let _ = self.builder.createCondBr(in_range, ok_bb, trap_bb)
+      }
+      self.builder.setInsertPoint(trap_bb)
+      self.trap_ret()
+      self.builder.setInsertPoint(ok_bb)
+      let byte = self.builder.createLoad(
+        (self.ctx.getInt8Ty() : &@IR.Type),
+        self.element_ptr(target, (self.ctx.getInt8Ty() : &@IR.Type), index),
+      )
+      drop_arg(args[0], target)
+      Some(self.builder.createZExt(byte, (self.i32_ty : &@IR.IntegerType)))
+    }
+    "%bytes.unsafe_get" => {
+      let target = lower_arg(args[0], "target")
+      let index = lower_arg(args[1], "index")
+      let byte = self.builder.createLoad(
+        (self.ctx.getInt8Ty() : &@IR.Type),
+        self.element_ptr(target, (self.ctx.getInt8Ty() : &@IR.Type), index),
+      )
+      drop_arg(args[0], target)
+      Some(self.builder.createZExt(byte, (self.i32_ty : &@IR.IntegerType)))
+    }
+    "%bytes_length" => {
+      let target = lower_arg(args[0], "target")
+      let length_value = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(target),
+      )
+      drop_arg(args[0], target)
+      Some(length_value)
+    }
+    "%bytes_make" => {
+      // Delegate to the `TEBytesMake` lowering by re-entering with
+      // a synthesized node: same negative-length handling and
+      // fill loop.
+      let node : TypedExpr = {
+        kind: TEBytesMake(args[0], args[1]),
+        ty: ResBytes,
+      }
+      match self.lower_expr(node, env, mut_env, loops) {
+        Some(value) => Some(value)
+        None =>
+          raise FrontendError(
+            "internal lowering error: '%bytes_make' produced no value",
+          )
+      }
+    }
+    "%bytes.equal" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      let result = self.call_runtime("mb_bytes_equal", [a, b])
+      drop_operands((args[0], a), (args[1], b))
+      Some(result)
+    }
+    "%bytesview.bytes" => {
+      // Fresh owned reference transfers into the result.
+      let target = lower_arg(args[0], "target")
+      Some(
+        self.builder.createLoad(
+          self.ptr_ty,
+          self.view_field_ptr(target, 0, self.ptr_ty),
+        ),
+      )
+    }
+    "%bytesview.start" => {
+      let target = lower_arg(args[0], "target")
+      let start_value = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target, 1, self.i32_ty),
+      )
+      drop_arg(args[0], target)
+      Some(start_value)
+    }
+    "%bytesview.end" => {
+      let target = lower_arg(args[0], "target")
+      let start_value = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target, 1, self.i32_ty),
+      )
+      let length_value = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target, 2, self.i32_ty),
+      )
+      drop_arg(args[0], target)
+      Some(self.builder.createAdd(start_value, length_value))
+    }
+    "%bytesview.make_view" => {
+      // `Bytes::unsafe_view(start~, end~)`: bounds are absolute
+      // (relative to the Bytes start), so the fresh owned
+      // reference transfers into field 0 and the length is
+      // `end - start` (mirrors `lower_unsafe_view`'s container arm).
+      let target = lower_arg(args[0], "target")
+      let start_value = lower_arg(args[1], "start")
+      let end_value = lower_arg(args[2], "end")
+      Some(
+        self.construct_view(
+          "BytesView",
+          target,
+          start_value,
+          self.builder.createSub(end_value, start_value),
+        ),
+      )
+    }
+    "%string_length" => {
+      let target = lower_arg(args[0], "target")
+      let length_value = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(target),
+      )
+      drop_arg(args[0], target)
+      Some(length_value)
+    }
+    "%string_get" | "%string.unsafe_get" => {
+      // Unchecked `i16` code unit load. Mask to the declared
+      // `UInt16` result via `normalize_int16` (a no-op for the
+      // `Int32` spelling).
+      let target = lower_arg(args[0], "target")
+      let index = lower_arg(args[1], "index")
+      let unit = self.builder.createLoad(
+        (self.i16_ty : &@IR.Type),
+        self.element_ptr(target, (self.i16_ty : &@IR.Type), index),
+      )
+      let value = self.zero_extend_i16(unit)
+      drop_arg(args[0], target)
+      Some(self.normalize_int16(value, result_ty))
+    }
+    "%string_add" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      let result = self.call_runtime_ptr("moonbit_add_string", [a, b])
+      drop_operands((args[0], a), (args[1], b))
+      Some(result)
+    }
+    "%string_eq" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      let cmp = self.call_runtime("mb_string_compare", [a, b])
+      let cmp = self.builder.createSExt(cmp, (self.i64_ty : &@IR.IntegerType))
+      let result = self.builder.createICmpEQ(
+        cmp,
+        (self.ctx.getConstInt64(0) : &@IR.Value),
+      )
+      drop_operands((args[0], a), (args[1], b))
+      Some(result)
+    }
+    "%fixedarray.get" | "%fixedarray.unsafe_get" => {
+      let target = lower_arg(args[0], "target")
+      let index = lower_arg(args[1], "index")
+      let elem_ty = match args[0].ty {
+        ResFixedArray(elem) | ResUninitializedArray(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '%\{name}' target is not a FixedArray or UninitializedArray",
+          )
+      }
+      let element = self.builder.createLoad(
+        self.elem_type(elem_ty),
+        self.element_ptr(target, self.elem_type(elem_ty), index),
+      )
+      self.incref(elem_ty, element)
+      drop_arg(args[0], target)
+      Some(element)
+    }
+    "%fixedarray.set" | "%fixedarray.unsafe_set" => {
+      // Direct payload store (no bounds check: core's
+      // `FixedArray::unsafe_set` is unchecked; `set` is guarded
+      // by the caller's own `guard!` in core's fallback body).
+      // The value's fresh owned reference transfers into the slot.
+      let target = lower_arg(args[0], "target")
+      let index = lower_arg(args[1], "index")
+      let elem_ty = match args[0].ty {
+        ResFixedArray(elem) | ResUninitializedArray(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '%\{name}' target is not a FixedArray or UninitializedArray",
+          )
+      }
+      let elem_ptr = self.element_ptr(target, self.elem_type(elem_ty), index)
+      let value_value = lower_arg(args[2], "value")
+      let _ = self.builder.createStore(value_value, elem_ptr)
+      drop_arg(args[0], target)
+      None
+    }
+    "%fixedarray.length" => {
+      let target = lower_arg(args[0], "target")
+      let length_value = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(target),
+      )
+      drop_arg(args[0], target)
+      Some(length_value)
+    }
+    "%fixedarray.make" => {
+      let elem_ty = match result_ty {
+        ResFixedArray(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '%\{name}' result is not a FixedArray",
+          )
+      }
+      match
+        self.lower_fixed_array_make(
+          args[0],
+          args[1],
+          elem_ty,
+          env,
+          mut_env,
+          loops,
+        ) {
+        Some(value) => Some(value)
+        None =>
+          raise FrontendError(
+            "internal lowering error: '%\{name}' produced no value",
+          )
+      }
+    }
+    "%fixedarray.make_uninit" => {
+      let elem_ty = match result_ty {
+        ResUninitializedArray(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '%\{name}' result is not an UninitializedArray",
+          )
+      }
+      let len_value = lower_arg(args[0], "length")
+      let count = self.clamp_fixed_array_length(len_value)
+      let result_ptr = self.alloc_array_payload(elem_ty, count)
+      Some(result_ptr)
+    }
+    "%arrayview.buf" => {
+      // Fresh owned reference transfers into the result.
+      let target = lower_arg(args[0], "target")
+      Some(
+        self.builder.createLoad(
+          self.ptr_ty,
+          self.view_field_ptr(target, 0, self.ptr_ty),
+        ),
+      )
+    }
+    "%arrayview.start" => {
+      let target = lower_arg(args[0], "target")
+      let start_value = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target, 1, self.i32_ty),
+      )
+      drop_arg(args[0], target)
+      Some(start_value)
+    }
+    "%arrayview.end" => {
+      let target = lower_arg(args[0], "target")
+      let start_value = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target, 1, self.i32_ty),
+      )
+      let length_value = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target, 2, self.i32_ty),
+      )
+      drop_arg(args[0], target)
+      Some(self.builder.createAdd(start_value, length_value))
+    }
+    "%arrayview.make_view" => {
+      // Container receivers (`FixedArray` / `ReadOnlyArray` /
+      // `UninitializedArray` / `Array`): bounds relative to the
+      // container start, fresh owned reference transfers into the
+      // view (mirrors `lower_unsafe_view`'s container arm). The
+      // layout key follows the checked result type
+      // (`MutArrayView` only for an `UninitializedArray` receiver
+      // declared as `MutArrayView[T]`).
+      let target = lower_arg(args[0], "target")
+      let start_value = lower_arg(args[1], "start")
+      let end_value = lower_arg(args[2], "end")
+      let layout_key = match result_ty {
+        ResMutArrayView(_) => "MutArrayView"
+        _ => "ArrayView"
+      }
+      Some(
+        self.construct_view(
+          layout_key,
+          target,
+          start_value,
+          self.builder.createSub(end_value, start_value),
+        ),
+      )
+    }
+    "%stringview.str" => {
+      // Fresh owned reference transfers into the result.
+      let target = lower_arg(args[0], "target")
+      Some(
+        self.builder.createLoad(
+          self.ptr_ty,
+          self.view_field_ptr(target, 0, self.ptr_ty),
+        ),
+      )
+    }
+    "%stringview.start" => {
+      let target = lower_arg(args[0], "target")
+      let start_value = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target, 1, self.i32_ty),
+      )
+      drop_arg(args[0], target)
+      Some(start_value)
+    }
+    "%stringview.end" => {
+      // Field 2 of a `StringView` is the *absolute* end, unlike
+      // `ArrayView`/`BytesView` where it is a length.
+      let target = lower_arg(args[0], "target")
+      let end_value = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target, 2, self.i32_ty),
+      )
+      drop_arg(args[0], target)
+      Some(end_value)
+    }
+    "%stringview.make" => {
+      // `String::unsafe_view(start~, end~)`: bounds are absolute
+      // (relative to the String start), so the fresh owned
+      // reference transfers into field 0 and field 2 stores the
+      // absolute `end`.
+      let target = lower_arg(args[0], "target")
+      let start_value = lower_arg(args[1], "start")
+      let end_value = lower_arg(args[2], "end")
+      Some(self.construct_string_view(target, start_value, end_value))
+    }
+    "%v128.make" => {
+      // Two `UInt64` halves recombined into four `i32` words:
+      // `lo` occupies words 0..1, `hi` words 2..3 (little-endian
+      // word order, matching the `V128` layout used by
+      // `lower_v128`).
+      let lo = lower_arg(args[0], "lo argument")
+      let hi = lower_arg(args[1], "hi argument")
+      let w0 = self.builder.createTrunc(lo, (self.i32_ty : &@IR.IntegerType))
+      let w1 = self.builder.createTrunc(
+        self.builder.createLShr(lo, (self.ctx.getConstInt64(32) : &@IR.Value)),
+        (self.i32_ty : &@IR.IntegerType),
+      )
+      let w2 = self.builder.createTrunc(hi, (self.i32_ty : &@IR.IntegerType))
+      let w3 = self.builder.createTrunc(
+        self.builder.createLShr(hi, (self.ctx.getConstInt64(32) : &@IR.Value)),
+        (self.i32_ty : &@IR.IntegerType),
+      )
+      Some(self.make_v128([w0, w1, w2, w3]))
+    }
+    "%v128.lo" | "%v128.hi" => {
+      let vec = lower_arg(args[0], "argument")
+      let words = self.load_v128_words(vec)
+      let result = if name == "%v128.lo" {
+        let hi32 = self.builder.createSExt(
+          words[1],
+          (self.i64_ty : &@IR.IntegerType),
+        )
+        let lo32 = self.builder.createZExt(
+          words[0],
+          (self.i64_ty : &@IR.IntegerType),
+        )
+        self.builder.createOr(
+          self.builder.createShl(
+            hi32,
+            (self.ctx.getConstInt64(32) : &@IR.Value),
+          ),
+          lo32,
+        )
+      } else {
+        let hi32 = self.builder.createSExt(
+          words[3],
+          (self.i64_ty : &@IR.IntegerType),
+        )
+        let lo32 = self.builder.createZExt(
+          words[2],
+          (self.i64_ty : &@IR.IntegerType),
+        )
+        self.builder.createOr(
+          self.builder.createShl(
+            hi32,
+            (self.ctx.getConstInt64(32) : &@IR.Value),
+          ),
+          lo32,
+        )
+      }
+      drop_arg(args[0], vec)
+      Some(result)
+    }
+    "%refeq" => {
+      // Heap objects compare by pointer (physical identity);
+      // scalars compare by value. Both arguments share one `ResTy`
+      // (enforced in `check_prim`). MoonLLVM's `createICmp` only
+      // accepts integer operands, so pointers go through `ptrtoint`.
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      let result = if is_counted_ty(args[0].ty) {
+        let a_int = self.builder.createPtrToInt(a, self.i64_ty)
+        let b_int = self.builder.createPtrToInt(b, self.i64_ty)
+        let eq = self.builder.createICmpEQ(a_int, b_int)
+        drop_operands((args[0], a), (args[1], b))
+        eq
+      } else {
+        compare("==", args[0], args[1], a, b)
+      }
+      Some(result)
+    }
+    "%string.unsafe_from_uint16_fixedarray" => {
+      // Copy the `UInt16` code units into a fresh `String` payload
+      // (the source array is dropped once copied; the string takes
+      // ownership of the copy). Mirrors `char_to_string`'s
+      // raw-string build: `moonbit_make_string_raw(len)` returns a
+      // `uint16_t *`. Slots are `i32` containers holding a 16-bit
+      // value; `Trunc` narrows each to an `i16` unit.
+      let target = lower_arg(args[0], "argument")
+      let count = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(target),
+      )
+      let str_ptr = self.call_runtime_ptr("moonbit_make_string_raw", [count])
+      let func = self.builder.getInsertFunction()
+      let index_ptr = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("u16_str_idx"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        index_ptr,
+      )
+      let cond_bb = self.add_block(func, "u16_str_cond")
+      let body_bb = self.add_block(func, "u16_str_body")
+      let step_bb = self.add_block(func, "u16_str_step")
+      let merge_bb = self.add_block(func, "u16_str_merge")
+      let _ = self.builder.createBr(cond_bb)
+      self.builder.setInsertPoint(cond_bb)
+      let current = self.builder.createLoad(self.i32_ty, index_ptr)
+      let in_range = self.builder.createICmpSLT(current, count)
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+      }
+      self.builder.setInsertPoint(body_bb)
+      let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+      let unit = self.builder.createLoad(
+        self.i32_ty,
+        self.element_ptr(target, self.i32_ty, index_value),
+      )
+      // Store the two bytes separately: `createTrunc` to `i16`
+      // masks with `andi 65535`, which GAS rejects (12-bit
+      // immediate range), and `createStore` sizes by the value
+      // type, so an `i32` value through an `i16` pointer would
+      // emit a 4-byte store at a 2-byte stride. Byte stores are
+      // safe on every backend (same byte-mask idiom as
+      // `char_to_string`'s raw-string build).
+      let byte_index = self.builder.createMul(
+        index_value,
+        (self.ctx.getConstInt32(2) : &@IR.Value),
+      )
+      let i8_ty = self.ctx.getInt8Ty()
+      let _ = self.builder.createStore(
+        self.builder.createTrunc(
+          self.builder.createAnd(
+            unit,
+            (self.ctx.getConstInt32(0xFF) : &@IR.Value),
+          ),
+          (i8_ty : &@IR.IntegerType),
+        ),
+        self.element_ptr(str_ptr, (i8_ty : &@IR.Type), byte_index),
+      )
+      let _ = self.builder.createStore(
+        self.builder.createTrunc(
+          self.builder.createAnd(
+            self.builder.createLShr(
+              unit,
+              (self.ctx.getConstInt32(8) : &@IR.Value),
+            ),
+            (self.ctx.getConstInt32(0xFF) : &@IR.Value),
+          ),
+          (i8_ty : &@IR.IntegerType),
+        ),
+        self.element_ptr(
+          str_ptr,
+          (i8_ty : &@IR.Type),
+          self.builder.createAdd(
+            byte_index,
+            (self.ctx.getConstInt32(1) : &@IR.Value),
+          ),
+        ),
+      )
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createBr(step_bb)
+      }
+      self.builder.setInsertPoint(step_bb)
+      let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+      let _ = self.builder.createStore(
+        self.builder.createAdd(
+          next_value,
+          (self.ctx.getConstInt32(1) : &@IR.Value),
+        ),
+        index_ptr,
+      )
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createBr(cond_bb)
+      }
+      self.builder.setInsertPoint(merge_bb)
+      drop_arg(args[0], target)
+      Some(str_ptr)
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: unsupported inline primitive '\{name}'",
+      )
+  }
 }
 
 ///|

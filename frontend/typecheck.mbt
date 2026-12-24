@@ -453,6 +453,13 @@ priv enum TeKind {
   /// four `i32` words of the `V128` object. Result is `V128`,
   /// `Int` (bitmask), `Bool` (reductions) or `Unit` (store).
   TEV128(String, Array[TypedExpr])
+  /// An inline `fn ... = "%name"` primitive (see `SPrim`): the
+  /// primitive name and the checked argument expressions, in
+  /// declared order. Typecheck computes the result type from the
+  /// name and argument types (and, for `%identity`, the enclosing
+  /// return type); lowering dispatches on (name, argument types,
+  /// result type).
+  TEPrim(String, Array[TypedExpr])
   /// `fa.unsafe_write_uint{16,32,64}_{be,le}(index, value)` (core
   /// `FixedArray::unsafe_write_uint*` on `FixedArray[Byte]`) —
   /// unchecked multi-byte write; the kind string names the width
@@ -3640,6 +3647,10 @@ fn collect_break_types(
       for arg in args {
         sub(arg)
       }
+    TEPrim(_, args) =>
+      for arg in args {
+        sub(arg)
+      }
     TEBytesWriteInt(target, index, value, _) => {
       sub(target)
       sub(index)
@@ -4327,6 +4338,15 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(index_expr, target)
     SV128(_, arg_exprs) => {
+      let mut found = false
+      for arg_expr in arg_exprs {
+        if expr_contains_break_to(arg_expr, target) {
+          found = true
+        }
+      }
+      found
+    }
+    SPrim(_, arg_exprs) => {
       let mut found = false
       for arg_expr in arg_exprs {
         if expr_contains_break_to(arg_expr, target) {
@@ -5624,6 +5644,930 @@ fn check_expr_mut(
     expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty,
     ctx, expected, false,
   )
+}
+
+///|
+/// Check an `SPrim` body (an inline `fn ... = "%name"` primitive
+/// stub). The declared argument expressions are checked first; the
+/// result type is then computed from the primitive name and the
+/// argument types — never from the declared return type alone,
+/// since names are reused across receivers (`%u64.shr` on `Int64`
+/// is a logical shift, `%i32.lt` serves `Int32`/`Char`/`UInt16`).
+/// `%identity` is the one exception: its result is the enclosing
+/// return type (`ret_ty`, resolved through `ty_to_res`), because
+/// core uses it for container reinterprets whose declared return
+/// type differs from the argument type. Unknown names raise the
+/// precise `unsupported inline primitive '%name'` diagnostic
+/// (extraction already rejects them; this is defense in depth).
+fn check_prim(
+  name : String,
+  arg_exprs : Array[SubExpr],
+  ret_ty : Ty,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  in_try : Bool,
+) -> TypedExpr raise FrontendError {
+  fn check_arg(expr : SubExpr, hint : ResTy?) -> TypedExpr raise FrontendError {
+    check_expr_mut_try(
+      expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty,
+      ctx, hint, in_try,
+    )
+  }
+  fn require_arity(n : Int32) -> Unit raise FrontendError {
+    if arg_exprs.length() != n {
+      raise FrontendError(
+        "inline primitive '\{name}' takes exactly \{n} argument(s) in the subset, got \{arg_exprs.length()}",
+      )
+    }
+  }
+  fn same_int(
+    a : TypedExpr,
+    b : TypedExpr,
+    what : String,
+  ) -> Unit raise FrontendError {
+    if !is_integer_ty(a.ty) {
+      raise FrontendError(
+        "inline primitive '\{name}' \{what}: expected an integer type, found \{res_name(a.ty)}",
+      )
+    }
+    require_same_integer(a.ty, b.ty, name)
+  }
+  fn same_float(
+    a : TypedExpr,
+    b : TypedExpr,
+    what : String,
+  ) -> Unit raise FrontendError {
+    if !is_float_ty(a.ty) {
+      raise FrontendError(
+        "inline primitive '\{name}' \{what}: expected a floating-point type, found \{res_name(a.ty)}",
+      )
+    }
+    require_same_float(a.ty, b.ty, name)
+  }
+  let result = match name {
+    "%identity" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      if arg.ty is ResNever {
+        raise FrontendError(
+          "inline primitive '\{name}': argument never returns",
+        )
+      }
+      // The declared return type drives the result (container
+      // reinterprets change the type, scalar identities keep it).
+      // `ret_ty` may still mention `TyVar`s only when the enclosing
+      // generic was not instantiated, which cannot happen for a
+      // checked function body.
+      mk(TEPrim(name, [arg]), ty_to_res(ret_ty))
+    }
+    "%ignore" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      mk(TEPrim(name, [arg]), ResUnit)
+    }
+    "%println" | "%eprintln" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      if !is_show_ty(arg.ty) {
+        raise FrontendError(
+          "inline primitive '\{name}' only supports integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found \{res_name(arg.ty)}",
+        )
+      }
+      mk(TEPrim(name, [arg]), ResUnit)
+    }
+    "%bool_not" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResBool, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResBool)
+    }
+    "%bool_eq" | "%bool_compare" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      expect_res(a.ty, ResBool, "inline primitive '\{name}' first argument")
+      expect_res(b.ty, ResBool, "inline primitive '\{name}' second argument")
+      mk(
+        TEPrim(name, [a, b]),
+        if name == "%bool_eq" {
+          ResBool
+        } else {
+          ResInt
+        },
+      )
+    }
+    "%bool_default" => {
+      require_arity(0)
+      mk(TEPrim(name, []), ResBool)
+    }
+    "%char_to_int" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResChar, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResInt)
+    }
+    "%char_from_int" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResChar)
+    }
+    "%char_eq" | "%char_compare" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      expect_res(a.ty, ResChar, "inline primitive '\{name}' first argument")
+      expect_res(b.ty, ResChar, "inline primitive '\{name}' second argument")
+      mk(
+        TEPrim(name, [a, b]),
+        if name == "%char_eq" {
+          ResBool
+        } else {
+          ResInt
+        },
+      )
+    }
+    "%char_default" => {
+      require_arity(0)
+      mk(TEPrim(name, []), ResChar)
+    }
+    "%byte_to_int" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResByte, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResInt)
+    }
+    "%byte_to_u16" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResByte, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResUInt16)
+    }
+    "%i32_neg" | "%i64_neg" | "%f64_neg" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      match name {
+        "%i32_neg" =>
+          expect_res(arg.ty, ResInt, "inline primitive '\{name}' argument")
+        "%i64_neg" =>
+          expect_res(arg.ty, ResInt64, "inline primitive '\{name}' argument")
+        _ =>
+          expect_res(arg.ty, ResDouble, "inline primitive '\{name}' argument")
+      }
+      mk(TEPrim(name, [arg]), arg.ty)
+    }
+    "%i32_add" | "%i64_add" | "%f64_add" | "%u32.add" | "%u64.add" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      if name == "%f64_add" {
+        same_float(a, b, "operands")
+      } else {
+        same_int(a, b, "operands")
+      }
+      mk(TEPrim(name, [a, b]), a.ty)
+    }
+    "%i32_sub" | "%i64_sub" | "%f64_sub" | "%u32.sub" | "%u64.sub" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      if name == "%f64_sub" {
+        same_float(a, b, "operands")
+      } else {
+        same_int(a, b, "operands")
+      }
+      mk(TEPrim(name, [a, b]), a.ty)
+    }
+    "%i32_mul" | "%i64_mul" | "%f64_mul" | "%u32.mul" | "%u64.mul" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      if name == "%f64_mul" {
+        same_float(a, b, "operands")
+      } else {
+        same_int(a, b, "operands")
+      }
+      mk(TEPrim(name, [a, b]), a.ty)
+    }
+    "%i32_div" | "%i64_div" | "%f64_div" | "%u32.div" | "%u64.div" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      if name == "%f64_div" {
+        same_float(a, b, "operands")
+      } else {
+        same_int(a, b, "operands")
+      }
+      mk(TEPrim(name, [a, b]), a.ty)
+    }
+    "%i32_mod" | "%i64_mod" | "%u32.mod" | "%u64.mod" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      same_int(a, b, "operands")
+      mk(TEPrim(name, [a, b]), a.ty)
+    }
+    "%i32_lnot" | "%i64_lnot" | "%u32.bitnot" | "%u64.bitnot" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      if !is_integer_ty(arg.ty) {
+        raise FrontendError(
+          "inline primitive '\{name}' argument: expected an integer type, found \{res_name(arg.ty)}",
+        )
+      }
+      mk(TEPrim(name, [arg]), arg.ty)
+    }
+    "%i32_land" | "%i64_land" | "%u32.bitand" | "%u64.bitand" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      same_int(a, b, "operands")
+      mk(TEPrim(name, [a, b]), a.ty)
+    }
+    "%i32_lor" | "%i64_lor" | "%u32.bitor" | "%u64.bitor" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      same_int(a, b, "operands")
+      mk(TEPrim(name, [a, b]), a.ty)
+    }
+    "%i32_lxor" | "%i64_lxor" | "%u32.bitxor" | "%u64.bitxor" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      same_int(a, b, "operands")
+      mk(TEPrim(name, [a, b]), a.ty)
+    }
+    "%i32_shl" | "%i64_shl" | "%u32.shl" | "%u64.shl" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      if !is_integer_ty(a.ty) {
+        raise FrontendError(
+          "inline primitive '\{name}' left operand: expected an integer type, found \{res_name(a.ty)}",
+        )
+      }
+      require_shift_amount(b.ty, name)
+      mk(TEPrim(name, [a, b]), a.ty)
+    }
+    // `%i64_shr` is arithmetic on `Int64`; `%u64.shr` is logical
+    // on `UInt64` *and* on `Int64` (core's `Int64::lsr` spells it
+    // with `%u64.shr`). The result type is the left operand's type;
+    // lowering picks AShr/LShr from the result type and the name.
+    "%i32_shr" | "%i64_shr" | "%u32.shr" | "%u64.shr" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      if !is_integer_ty(a.ty) {
+        raise FrontendError(
+          "inline primitive '\{name}' left operand: expected an integer type, found \{res_name(a.ty)}",
+        )
+      }
+      require_shift_amount(b.ty, name)
+      mk(TEPrim(name, [a, b]), a.ty)
+    }
+    "%i32_ctz" | "%i64_ctz" | "%u32.ctz" | "%u64.ctz" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      if !is_integer_ty(arg.ty) {
+        raise FrontendError(
+          "inline primitive '\{name}' argument: expected an integer type, found \{res_name(arg.ty)}",
+        )
+      }
+      mk(TEPrim(name, [arg]), ResInt)
+    }
+    "%i32_clz" | "%i64_clz" | "%u32.clz" | "%u64.clz" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      if !is_integer_ty(arg.ty) {
+        raise FrontendError(
+          "inline primitive '\{name}' argument: expected an integer type, found \{res_name(arg.ty)}",
+        )
+      }
+      mk(TEPrim(name, [arg]), ResInt)
+    }
+    "%i32_popcnt" | "%i64_popcnt" | "%u32.popcnt" | "%u64.popcnt" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      if !is_integer_ty(arg.ty) {
+        raise FrontendError(
+          "inline primitive '\{name}' argument: expected an integer type, found \{res_name(arg.ty)}",
+        )
+      }
+      mk(TEPrim(name, [arg]), ResInt)
+    }
+    "%i32_eq" | "%i64_eq" | "%u32.eq" | "%u64.eq" | "%f64_eq" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      if name == "%f64_eq" {
+        same_float(a, b, "operands")
+      } else {
+        same_int(a, b, "operands")
+      }
+      mk(TEPrim(name, [a, b]), ResBool)
+    }
+    "%i32_ne" | "%i64_ne" | "%u32.ne" | "%u64.ne" | "%f64_ne" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      if name == "%f64_ne" {
+        same_float(a, b, "operands")
+      } else {
+        same_int(a, b, "operands")
+      }
+      mk(TEPrim(name, [a, b]), ResBool)
+    }
+    "%i32_compare"
+    | "%i64_compare"
+    | "%u32.compare"
+    | "%u64.compare"
+    | "%f64_compare"
+    | "%char_compare" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      match name {
+        "%f64_compare" => same_float(a, b, "operands")
+        "%char_compare" => {
+          expect_res(a.ty, ResChar, "inline primitive '\{name}' first argument")
+          expect_res(
+            b.ty,
+            ResChar,
+            "inline primitive '\{name}' second argument",
+          )
+        }
+        _ => same_int(a, b, "operands")
+      }
+      mk(TEPrim(name, [a, b]), ResInt)
+    }
+    "%i32.lt" | "%i32.le" | "%i32.gt" | "%i32.ge" => {
+      // Shared by `Int32`, `Char` and `UInt16` impls: signedness
+      // comes from the argument type at lowering.
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      if res_eq(a.ty, ResChar) {
+        expect_res(b.ty, ResChar, "inline primitive '\{name}' second argument")
+      } else if res_eq(a.ty, ResUInt16) {
+        expect_res(
+          b.ty,
+          ResUInt16,
+          "inline primitive '\{name}' second argument",
+        )
+      } else {
+        same_int(a, b, "operands")
+      }
+      mk(TEPrim(name, [a, b]), ResBool)
+    }
+    "%i64.lt" | "%i64.le" | "%i64.gt" | "%i64.ge" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      same_int(a, b, "operands")
+      mk(TEPrim(name, [a, b]), ResBool)
+    }
+    "%u32.lt" | "%u32.le" | "%u32.gt" | "%u32.ge" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      same_int(a, b, "operands")
+      mk(TEPrim(name, [a, b]), ResBool)
+    }
+    "%u64.lt" | "%u64.le" | "%u64.gt" | "%u64.ge" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      same_int(a, b, "operands")
+      mk(TEPrim(name, [a, b]), ResBool)
+    }
+    "%f64.lt" | "%f64.le" | "%f64.gt" | "%f64.ge" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      same_float(a, b, "operands")
+      mk(TEPrim(name, [a, b]), ResBool)
+    }
+    "%i32_is_pos" | "%i32_is_neg" | "%i32_is_non_pos" | "%i32_is_non_neg" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResBool)
+    }
+    "%i32_default" => {
+      require_arity(0)
+      mk(TEPrim(name, []), ResInt)
+    }
+    "%i64_default" => {
+      require_arity(0)
+      mk(TEPrim(name, []), ResInt64)
+    }
+    "%f64_default" => {
+      require_arity(0)
+      mk(TEPrim(name, []), ResDouble)
+    }
+    "%i32_to_f64" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResDouble)
+    }
+    "%i32_to_i64" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResInt64)
+    }
+    "%i32_to_byte" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResByte)
+    }
+    "%i32_to_u16" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResUInt16)
+    }
+    "%i32.to_u32_reinterpret" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResUInt)
+    }
+    "%i64_to_i32" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt64, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResInt)
+    }
+    "%i64_to_f64" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt64, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResDouble)
+    }
+    "%i64_to_f64_reinterpret" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      if !res_eq(arg.ty, ResInt64) && !res_eq(arg.ty, ResUInt64) {
+        raise FrontendError(
+          "inline primitive '\{name}' argument: expected Int64 or UInt64, found \{res_name(arg.ty)}",
+        )
+      }
+      mk(TEPrim(name, [arg]), ResDouble)
+    }
+    "%i64_to_byte" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt64, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResByte)
+    }
+    "%i64_to_u16" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt64, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResUInt16)
+    }
+    "%i64.to_u64_reinterpret" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt64, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResUInt64)
+    }
+    "%u64.to_i64_reinterpret" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResUInt64, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResInt64)
+    }
+    "%u64.to_f64" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResUInt64, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResDouble)
+    }
+    "%u64.to_i32" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResUInt64, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResInt)
+    }
+    "%u64.to_u32" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResUInt64, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResUInt)
+    }
+    "%u32.to_u64" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResUInt, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResUInt64)
+    }
+    "%u32.to_f64" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResUInt, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResDouble)
+    }
+    "%u32.to_i32_reinterpret" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResUInt, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResInt)
+    }
+    "%u16_to_i32" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResUInt16, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResInt)
+    }
+    "%u16_to_byte" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResUInt16, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResByte)
+    }
+    "%u16_to_i64" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResUInt16, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResInt64)
+    }
+    "%f64.abs" | "%f64_sqrt" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResDouble, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResDouble)
+    }
+    "%f64_to_i32" | "%f64_to_i32_saturate" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResDouble, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResInt)
+    }
+    "%f64_to_i64" | "%f64_to_i64_saturate" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResDouble, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResInt64)
+    }
+    "%f64.to_u32" | "%f64.to_u32_saturate" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResDouble, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResUInt)
+    }
+    "%f64.to_u64" | "%f64.to_u64_saturate" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResDouble, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResUInt64)
+    }
+    "%f64_to_i64_reinterpret" => {
+      // Shared by `Double::reinterpret_as_i64` (Int64) and
+      // `Double::reinterpret_as_u64` (UInt64): dispatch on the
+      // declared return type.
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResDouble, "inline primitive '\{name}' argument")
+      let declared = match ret_ty {
+        TyInt64 => ResInt64
+        TyUInt64 => ResUInt64
+        other =>
+          raise FrontendError(
+            "inline primitive '\{name}' must be declared with return type Int64 or UInt64, found \{ty_name(other)}",
+          )
+      }
+      mk(TEPrim(name, [arg]), declared)
+    }
+    "%bytes_get" | "%bytes.unsafe_get" => {
+      require_arity(2)
+      let target = check_arg(arg_exprs[0], None)
+      let index = check_arg(arg_exprs[1], None)
+      expect_res(target.ty, ResBytes, "inline primitive '\{name}' target")
+      require_int(index.ty, "inline primitive '\{name}' index")
+      mk(TEPrim(name, [target, index]), ResByte)
+    }
+    "%bytes_length" => {
+      require_arity(1)
+      let target = check_arg(arg_exprs[0], None)
+      expect_res(target.ty, ResBytes, "inline primitive '\{name}' target")
+      mk(TEPrim(name, [target]), ResInt)
+    }
+    "%bytes_make" => {
+      require_arity(2)
+      let len = check_arg(arg_exprs[0], None)
+      let init = check_arg(arg_exprs[1], None)
+      require_int(len.ty, "inline primitive '\{name}' length")
+      expect_res(init.ty, ResByte, "inline primitive '\{name}' initial value")
+      mk(TEPrim(name, [len, init]), ResBytes)
+    }
+    "%bytes.equal" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      expect_res(a.ty, ResBytes, "inline primitive '\{name}' first argument")
+      expect_res(b.ty, ResBytes, "inline primitive '\{name}' second argument")
+      mk(TEPrim(name, [a, b]), ResBool)
+    }
+    "%bytesview.bytes" => {
+      require_arity(1)
+      let target = check_arg(arg_exprs[0], None)
+      expect_res(target.ty, ResBytesView, "inline primitive '\{name}' target")
+      mk(TEPrim(name, [target]), ResBytes)
+    }
+    "%bytesview.start" => {
+      require_arity(1)
+      let target = check_arg(arg_exprs[0], None)
+      expect_res(target.ty, ResBytesView, "inline primitive '\{name}' target")
+      mk(TEPrim(name, [target]), ResInt)
+    }
+    "%bytesview.end" => {
+      require_arity(1)
+      let target = check_arg(arg_exprs[0], None)
+      expect_res(target.ty, ResBytesView, "inline primitive '\{name}' target")
+      mk(TEPrim(name, [target]), ResInt)
+    }
+    "%bytesview.make_view" => {
+      // `Bytes::unsafe_view`: the fresh view transfers the
+      // receiver's owned reference into field 0; bounds are
+      // absolute (relative to the Bytes start), unlike
+      // `BytesView::unsafe_view` whose bounds are relative to the
+      // current window.
+      require_arity(3)
+      let target = check_arg(arg_exprs[0], None)
+      let start = check_arg(arg_exprs[1], None)
+      let end = check_arg(arg_exprs[2], None)
+      expect_res(target.ty, ResBytes, "inline primitive '\{name}' target")
+      require_int(start.ty, "inline primitive '\{name}' start")
+      require_int(end.ty, "inline primitive '\{name}' end")
+      mk(TEPrim(name, [target, start, end]), ResBytesView)
+    }
+    "%string_length" => {
+      require_arity(1)
+      let target = check_arg(arg_exprs[0], None)
+      expect_res(target.ty, ResString, "inline primitive '\{name}' target")
+      mk(TEPrim(name, [target]), ResInt)
+    }
+    "%string_get" | "%string.unsafe_get" => {
+      require_arity(2)
+      let target = check_arg(arg_exprs[0], None)
+      let index = check_arg(arg_exprs[1], None)
+      expect_res(target.ty, ResString, "inline primitive '\{name}' target")
+      require_int(index.ty, "inline primitive '\{name}' index")
+      // `unsafe_charcode_at` spells the result `Int32`; `at` and
+      // `unsafe_get` spell `UInt16`. The declared return type
+      // drives the result (both are i32 containers; UInt16 results
+      // are masked at lowering through the declared type).
+      let declared = match ret_ty {
+        TyUInt16 => ResUInt16
+        _ => ResInt
+      }
+      mk(TEPrim(name, [target, index]), declared)
+    }
+    "%string_add" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      expect_res(a.ty, ResString, "inline primitive '\{name}' first argument")
+      expect_res(b.ty, ResString, "inline primitive '\{name}' second argument")
+      mk(TEPrim(name, [a, b]), ResString)
+    }
+    "%string_eq" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      expect_res(a.ty, ResString, "inline primitive '\{name}' first argument")
+      expect_res(b.ty, ResString, "inline primitive '\{name}' second argument")
+      mk(TEPrim(name, [a, b]), ResBool)
+    }
+    "%fixedarray.get" | "%fixedarray.unsafe_get" => {
+      require_arity(2)
+      let target = check_arg(arg_exprs[0], None)
+      let index = check_arg(arg_exprs[1], None)
+      let elem = match target.ty {
+        ResFixedArray(elem) | ResUninitializedArray(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "inline primitive '\{name}' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "inline primitive '\{name}' target: expected FixedArray or UninitializedArray, found \{res_name(other)}",
+          )
+      }
+      require_int(index.ty, "inline primitive '\{name}' index")
+      mk(TEPrim(name, [target, index]), elem)
+    }
+    "%fixedarray.set" | "%fixedarray.unsafe_set" => {
+      require_arity(3)
+      let target = check_arg(arg_exprs[0], None)
+      let index = check_arg(arg_exprs[1], None)
+      let elem = match target.ty {
+        ResFixedArray(elem) | ResUninitializedArray(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "inline primitive '\{name}' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "inline primitive '\{name}' target: expected FixedArray or UninitializedArray, found \{res_name(other)}",
+          )
+      }
+      require_int(index.ty, "inline primitive '\{name}' index")
+      let value = check_arg(arg_exprs[2], Some(elem))
+      expect_res(value.ty, elem, "inline primitive '\{name}' value")
+      mk(TEPrim(name, [target, index, value]), ResUnit)
+    }
+    "%fixedarray.length" => {
+      require_arity(1)
+      let target = check_arg(arg_exprs[0], None)
+      match target.ty {
+        ResFixedArray(_) | ResUninitializedArray(_) => ()
+        ResNever =>
+          raise FrontendError(
+            "inline primitive '\{name}' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "inline primitive '\{name}' target: expected FixedArray or UninitializedArray, found \{res_name(other)}",
+          )
+      }
+      mk(TEPrim(name, [target]), ResInt)
+    }
+    "%fixedarray.make" => {
+      require_arity(2)
+      let len = check_arg(arg_exprs[0], None)
+      require_int(len.ty, "inline primitive '\{name}' length")
+      // The element type comes from the declared return type
+      // (`FixedArray::make` is generic over T).
+      let elem = match ret_ty {
+        TyFixedArray(elem) => ty_to_res(elem)
+        other =>
+          raise FrontendError(
+            "inline primitive '\{name}' must be declared with return type FixedArray[T], found \{ty_name(other)}",
+          )
+      }
+      let init = check_arg(arg_exprs[1], Some(elem))
+      expect_res(init.ty, elem, "inline primitive '\{name}' initial value")
+      mk(TEPrim(name, [len, init]), ResFixedArray(elem))
+    }
+    "%fixedarray.make_uninit" => {
+      require_arity(1)
+      let len = check_arg(arg_exprs[0], None)
+      require_int(len.ty, "inline primitive '\{name}' length")
+      let elem = match ret_ty {
+        TyUninitializedArray(elem) => ty_to_res(elem)
+        other =>
+          raise FrontendError(
+            "inline primitive '\{name}' must be declared with return type UninitializedArray[T], found \{ty_name(other)}",
+          )
+      }
+      mk(TEPrim(name, [len]), ResUninitializedArray(elem))
+    }
+    "%arrayview.buf" => {
+      require_arity(1)
+      let target = check_arg(arg_exprs[0], None)
+      let elem = match target.ty {
+        ResArrayView(elem) | ResMutArrayView(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "inline primitive '\{name}' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "inline primitive '\{name}' target: expected ArrayView or MutArrayView, found \{res_name(other)}",
+          )
+      }
+      mk(TEPrim(name, [target]), ResUninitializedArray(elem))
+    }
+    "%arrayview.start" | "%arrayview.end" => {
+      require_arity(1)
+      let target = check_arg(arg_exprs[0], None)
+      match target.ty {
+        ResArrayView(_) | ResMutArrayView(_) => ()
+        ResNever =>
+          raise FrontendError(
+            "inline primitive '\{name}' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "inline primitive '\{name}' target: expected ArrayView or MutArrayView, found \{res_name(other)}",
+          )
+      }
+      mk(TEPrim(name, [target]), ResInt)
+    }
+    "%arrayview.make_view" => {
+      // Four receivers, two return kinds: `FixedArray` /
+      // `ReadOnlyArray` / `UninitializedArray` / `Array` receivers
+      // build an `ArrayView[T]` (transferring the container's
+      // owned reference); an `UninitializedArray` receiver with
+      // return type `MutArrayView[T]` builds a writable view.
+      require_arity(3)
+      let target = check_arg(arg_exprs[0], None)
+      let start = check_arg(arg_exprs[1], None)
+      let end = check_arg(arg_exprs[2], None)
+      require_int(start.ty, "inline primitive '\{name}' start")
+      require_int(end.ty, "inline primitive '\{name}' end")
+      let elem = match target.ty {
+        ResFixedArray(elem)
+        | ResReadOnlyArray(elem)
+        | ResUninitializedArray(elem)
+        | ResArray(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "inline primitive '\{name}' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "inline primitive '\{name}' target: expected FixedArray, ReadOnlyArray, UninitializedArray or Array, found \{res_name(other)}",
+          )
+      }
+      let result = match ret_ty {
+        TyMutArrayView(_) => ResMutArrayView(elem)
+        _ => ResArrayView(elem)
+      }
+      mk(TEPrim(name, [target, start, end]), result)
+    }
+    "%stringview.str" => {
+      require_arity(1)
+      let target = check_arg(arg_exprs[0], None)
+      expect_res(target.ty, ResStringView, "inline primitive '\{name}' target")
+      mk(TEPrim(name, [target]), ResString)
+    }
+    "%stringview.start" | "%stringview.end" => {
+      require_arity(1)
+      let target = check_arg(arg_exprs[0], None)
+      expect_res(target.ty, ResStringView, "inline primitive '\{name}' target")
+      mk(TEPrim(name, [target]), ResInt)
+    }
+    "%stringview.make" => {
+      require_arity(3)
+      let target = check_arg(arg_exprs[0], None)
+      let start = check_arg(arg_exprs[1], None)
+      let end = check_arg(arg_exprs[2], None)
+      expect_res(target.ty, ResString, "inline primitive '\{name}' target")
+      require_int(start.ty, "inline primitive '\{name}' start")
+      require_int(end.ty, "inline primitive '\{name}' end")
+      mk(TEPrim(name, [target, start, end]), ResStringView)
+    }
+    "%v128.make" => {
+      require_arity(2)
+      let lo = check_arg(arg_exprs[0], None)
+      let hi = check_arg(arg_exprs[1], None)
+      expect_res(lo.ty, ResUInt64, "inline primitive '\{name}' lo argument")
+      expect_res(hi.ty, ResUInt64, "inline primitive '\{name}' hi argument")
+      mk(TEPrim(name, [lo, hi]), ResV128)
+    }
+    "%v128.lo" | "%v128.hi" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResV128, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResUInt64)
+    }
+    "%refeq" => {
+      // `physical_equal`: identity for heap objects (pointer
+      // equality), value equality for scalars. The generic is
+      // instantiated, so both arguments have one concrete `ResTy`.
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      if !res_eq(a.ty, b.ty) {
+        raise FrontendError(
+          "inline primitive '\{name}' arguments must have the same type, found \{res_name(a.ty)} and \{res_name(b.ty)}",
+        )
+      }
+      mk(TEPrim(name, [a, b]), ResBool)
+    }
+    "%string.unsafe_from_uint16_fixedarray" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      match arg.ty {
+        ResFixedArray(ResUInt16) => mk(TEPrim(name, [arg]), ResString)
+        other =>
+          raise FrontendError(
+            "inline primitive '\{name}' expects a FixedArray[UInt16], found \{res_name(other)}",
+          )
+      }
+    }
+    _ =>
+      raise FrontendError(
+        "unsupported inline primitive '\{name}' in the subset",
+      )
+  }
+  result
 }
 
 ///|
@@ -10808,6 +11752,11 @@ fn check_expr_mut_try(
         _ => raise FrontendError("unsupported intrinsic '\{intrinsic}'")
       }
     }
+    SPrim(name, arg_exprs) =>
+      check_prim(
+        name, arg_exprs, ret_ty, env, mut_env, loops, sigs, generic, records, seen,
+        effects, resume_ty, ctx, expected, in_try,
+      )
     SBytesWriteInt(target, index, value, kind) => {
       // Synthesized only for `#intrinsic("%bytes.unsafe_write_uint*")`
       // declarations: unchecked multi-byte write into a
@@ -13502,6 +14451,10 @@ fn collect_free_vars(
       for arg_expr in arg_exprs {
         collect_free_vars(arg_expr, bound, out)
       }
+    SPrim(_, arg_exprs) =>
+      for arg_expr in arg_exprs {
+        collect_free_vars(arg_expr, bound, out)
+      }
     SBytesWriteInt(target, index, value, _) => {
       collect_free_vars(target, bound, out)
       collect_free_vars(index, bound, out)
@@ -14390,8 +15343,40 @@ fn impl_self_base(impl_decl : SubImpl) -> String raise FrontendError {
     TyNamedArgs(name, _) => name
     TyStruct(name) | TyEnum(name) => name
     other =>
+      if impl_decl.is_prim {
+        // Primitive self types key by their bare name (`Int32`,
+        // `UInt16`, ...), matching how trait method calls on
+        // primitives resolve (`find_impl` / `builtin_methods`).
+        prim_ty_name(other)
+      } else {
+        raise FrontendError(
+          "internal typecheck error: impl self type is not a named type: \{ty_name(other)}",
+        )
+      }
+  }
+}
+
+///|
+/// Bare display name of a primitive `Ty` (`TyInt` -> `Int32`,
+/// `TyUInt16` -> `UInt16`, ...). Raises for non-primitive types;
+/// callers gate on `is_prim`.
+fn prim_ty_name(ty : Ty) -> String raise FrontendError {
+  match ty {
+    TyBool => "Bool"
+    TyByte => "Byte"
+    TyChar => "Char"
+    TyInt => "Int32"
+    TyInt64 => "Int64"
+    TyUInt => "UInt32"
+    TyUInt64 => "UInt64"
+    TyInt16 => "Int16"
+    TyUInt16 => "UInt16"
+    TyFloat => "Float"
+    TyDouble => "Double"
+    TyString => "String"
+    other =>
       raise FrontendError(
-        "internal typecheck error: impl self type is not a named type: \{ty_name(other)}",
+        "internal typecheck error: impl self type is not a primitive type: \{ty_name(other)}",
       )
   }
 }
@@ -14484,6 +15469,7 @@ fn instantiate_impl(decl : SubImpl, values : Array[Ty]) -> SubImpl {
     params,
     ret: subst_ty(decl.ret, decl.type_params + decl.impl_type_params, values),
     body: decl.body,
+    is_prim: decl.is_prim,
   }
 }
 
@@ -14520,8 +15506,14 @@ fn check_impl_with_name(
   effects : Map[String, SubEffect],
   ctx : CheckCtx,
 ) -> TypedFunc raise FrontendError {
-  let self_name = impl_self_name(impl_decl)
-  let self_ty = TyNamed(self_name)
+  // Primitive impls (`impl Trait for Primitive` stubs) keep the
+  // primitive `Ty` as the `self` parameter type; named impls use
+  // the concrete `TyNamed` spelling of the self type.
+  let self_ty = if impl_decl.is_prim {
+    impl_decl.self_ty
+  } else {
+    TyNamed(impl_self_name(impl_decl))
+  }
   let params : Array[(String, Ty)] = []
   params.push(("self", self_ty))
   for pair in impl_decl.params {
@@ -15715,6 +16707,10 @@ fn collect_name_refs(
       for arg_expr in arg_exprs {
         collect_name_refs(arg_expr, bound, out)
       }
+    SPrim(_, arg_exprs) =>
+      for arg_expr in arg_exprs {
+        collect_name_refs(arg_expr, bound, out)
+      }
     SBytesWriteInt(target, index, value, _) => {
       collect_name_refs(target, bound, out)
       collect_name_refs(index, bound, out)
@@ -16827,6 +17823,13 @@ fn rewrite_reexport_refs(
         rewritten.push(rewrite_reexport_refs(arg_expr, bound, table))
       }
       SV128(intrinsic, rewritten)
+    }
+    SPrim(name, arg_exprs) => {
+      let rewritten : Array[SubExpr] = []
+      for arg_expr in arg_exprs {
+        rewritten.push(rewrite_reexport_refs(arg_expr, bound, table))
+      }
+      SPrim(name, rewritten)
     }
     SBytesWriteInt(target, index, value, kind) =>
       SBytesWriteInt(
@@ -17993,6 +18996,17 @@ fn rewrite_variant_refs(
         )
       }
       SV128(intrinsic, rewritten)
+    }
+    SPrim(name, arg_exprs) => {
+      let rewritten : Array[SubExpr] = []
+      for arg_expr in arg_exprs {
+        rewritten.push(
+          rewrite_variant_refs(
+            arg_expr, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+          ),
+        )
+      }
+      SPrim(name, rewritten)
     }
     SBytesWriteInt(target, index, value, kind) =>
       SBytesWriteInt(
@@ -19445,6 +20459,7 @@ fn check_program_with_imports(
         qualified_variants,
         reexported_variant_forms,
       ),
+      is_prim: decl.is_prim,
     })
   }
   let rewritten_consts : Array[SubConstDecl] = []
@@ -20296,6 +21311,10 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         for arg in args {
           walk(arg)
         }
+      TEPrim(_, args) =>
+        for arg in args {
+          walk(arg)
+        }
       TEBytesWriteInt(target, index, value, _) => {
         walk(target)
         walk(index)
@@ -20883,6 +21902,28 @@ fn check_program(
   let impls : Map[String, SubImpl] = Map([])
   let impl_func_names : Map[String, Bool] = Map([])
   for impl_decl in program.impls {
+    // Primitive impls (`impl Trait for Primitive with fn m(...) =
+    // "%name"`) skip the trait/declared-type validation: their
+    // signatures are resolved explicitly at extraction
+    // (`prim_impl_sig`/`prim_impl_ret`), and per-file builtin
+    // compiles may not have the trait file in scope. They are
+    // registered under the primitive's bare name so trait method
+    // calls on primitives dispatch through `find_impl`.
+    if impl_decl.is_prim {
+      let key = impl_key(impl_self_base(impl_decl), impl_decl.method)
+      if impls.contains(key) {
+        raise FrontendError(
+          "duplicate impl of method '\{impl_decl.method}' for type '\{impl_self_base(impl_decl)}'",
+        )
+      }
+      impls.set(key, impl_decl)
+      let lowered = impl_func_name(impl_decl)
+      if impl_func_names.contains(lowered) {
+        raise FrontendError("duplicate impl function '\{lowered}'")
+      }
+      impl_func_names.set(lowered, true)
+      continue
+    }
     let trait_decl = match traits.get(impl_decl.trait_name) {
       Some(decl) => decl
       None =>
@@ -21841,6 +22882,10 @@ fn collect_container_types(
           for arg in args {
             walk(arg)
           }
+        TEPrim(_, args) =>
+          for arg in args {
+            walk(arg)
+          }
         TEBytesWriteInt(target, index, value, _) => {
           walk(target)
           walk(index)
@@ -22708,6 +23753,10 @@ fn collect_tuple_types(
           walk(index)
         }
         TEV128(_, args) =>
+          for arg in args {
+            walk(arg)
+          }
+        TEPrim(_, args) =>
           for arg in args {
             walk(arg)
           }

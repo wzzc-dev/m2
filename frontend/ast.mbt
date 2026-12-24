@@ -868,6 +868,17 @@ priv enum SubExpr {
   /// pair with the two components split, `f : (X, Y) -> Unit`.
   /// Terminal: consumes the iterator.
   SIterEach(SubExpr, SubExpr)
+  /// An inline `fn ... = "%name"` primitive declaration (core
+  /// `builtin`'s `= "%..."` stubs): the primitive name (including
+  /// the leading `%`) and the declared argument expressions, in
+  /// declared order. Synthesized only for the family table in
+  /// `extract_inline_prim_fun` / `extract_inline_prim_impl`; the
+  /// declared parameter names of the stub become `SVar`s here, so
+  /// typecheck sees the declared signature and lowering dispatches
+  /// on (name, argument types, result type) without re-deriving the
+  /// declaration. Unknown names never reach here: extraction raises
+  /// `unsupported inline primitive '%name'`.
+  SPrim(String, Array[SubExpr])
 }
 
 ///|
@@ -1025,6 +1036,13 @@ priv struct SubImpl {
   params : Array[(String, Ty)]
   ret : Ty
   body : SubExpr
+  /// True for an `impl Trait for Primitive with fn m(...) = "%name"`
+  /// stub synthesized by `extract_inline_prim_impl`: the self type
+  /// is a primitive `Ty` (not a named struct/enum) and the return
+  /// type is resolved explicitly by `prim_impl_ret` rather than
+  /// inherited from the trait declaration (per-file builtin
+  /// compiles may not have the trait file in scope).
+  is_prim : Bool
 }
 
 ///|
@@ -6427,6 +6445,19 @@ fn extract_fun(
       )
     None => ()
   }
+  // An inline `fn ... = "%name"` primitive stub is intercepted
+  // before parameter extraction: its parameters may be labelled or
+  // optional (`start~` / `end~`), which the ordinary `extract_params`
+  // rejects. `extract_inline_prim_fun` extracts the signature with
+  // `extract_intrinsic_params` and synthesizes the `SPrim` body.
+  match decl_body {
+    DeclStubs(stubs) =>
+      match inline_prim_name(stubs) {
+        Some(name) => return extract_inline_prim_fun(fun_decl, name, loc, ctx)
+        None => ()
+      }
+    _ => ()
+  }
   let (type_params, constraints) = extract_quantifiers(
     fun_decl.quantifiers,
     fun_decl.loc,
@@ -6517,6 +6548,12 @@ fn extract_fun(
     Some(ty) => extract_type(ty, type_params, ctx)
     None => TyUnit
   }
+  // An inline `fn ... = "%name"` primitive stub (core's
+  // `builtin` declarations) is synthesized from the family table
+  // in `extract_inline_prim_fun` (see the interception above, before
+  // parameter extraction): its parameters are the declared names
+  // (labelled/optional spellings included) and the body is
+  // `SPrim(name, [SVar...])`. Non-`%` stubs keep the rejection.
   let body = match decl_body {
     DeclBody(expr~) => {
       for (param_name, _) in params {
@@ -7373,6 +7410,7 @@ fn extract_impl(
     params: rest,
     ret,
     body: body_expr,
+    is_prim: false,
   }
 }
 
@@ -7667,20 +7705,62 @@ fn extract_program_with_prefix(
         loc~,
         ..
       ) =>
-        impl_decls.push(
-          extract_impl(
-            self_ty~,
-            trait_~,
-            method_name~,
-            quantifiers~,
-            method_quantifiers~,
-            params~,
-            ret_ty~,
-            body~,
-            loc~,
-            ctx,
-          ),
-        )
+        // An `impl Trait for Primitive with fn m(...) = "%name"` stub
+        // is synthesized from the family table in
+        // `extract_inline_prim_impl` (self type from the primitive
+        // name, parameters/return type from the per-op table keyed
+        // on trait + method). Non-`%` stubs keep `extract_impl`'s
+        // rejection.
+        match body {
+          DeclStubs(stubs) =>
+            match inline_prim_name(stubs) {
+              Some(name) =>
+                impl_decls.push(
+                  extract_inline_prim_impl(
+                    self_ty~,
+                    trait_~,
+                    method_name~,
+                    quantifiers,
+                    method_quantifiers,
+                    params~,
+                    ret_ty~,
+                    name,
+                    loc,
+                    ctx,
+                  ),
+                )
+              None =>
+                impl_decls.push(
+                  extract_impl(
+                    self_ty~,
+                    trait_~,
+                    method_name~,
+                    quantifiers~,
+                    method_quantifiers~,
+                    params~,
+                    ret_ty~,
+                    body~,
+                    loc~,
+                    ctx,
+                  ),
+                )
+            }
+          _ =>
+            impl_decls.push(
+              extract_impl(
+                self_ty~,
+                trait_~,
+                method_name~,
+                quantifiers~,
+                method_quantifiers~,
+                params~,
+                ret_ty~,
+                body~,
+                loc~,
+                ctx,
+              ),
+            )
+        }
       // Import/using declarations were consumed by
       // `collect_import_ctx` above; they contribute no AST node
       // of their own (qualified and `using`-bound calls are
@@ -9470,6 +9550,737 @@ fn extract_intrinsic_fun(
     },
     intrinsic: Some(intrinsic),
     receiver: None,
+  }
+}
+
+///|
+/// The inline `= "%name"` primitive stub of a `DeclStubs`, or `None`
+/// when the stub is not the plain `Embedded(None, CodeString(name))`
+/// form with a `%`-prefixed name (`extern "C"`/`"js"` language
+/// stubs, `Import` two-string stubs and multiline embedded code keep
+/// the ordinary rejection). `StringLiteral` is `String`, and the
+/// parser keeps the raw literal text (`%i32_add` arrives verbatim).
+fn inline_prim_name(stubs : @syntax.FuncStubs) -> String? {
+  match stubs {
+    @syntax.Embedded(language~, code~) =>
+      match language {
+        None =>
+          match code {
+            @syntax.CodeString(name) =>
+              if name.starts_with("%") {
+                Some(name)
+              } else {
+                None
+              }
+            _ => None
+          }
+        Some(_) => None
+      }
+    _ => None
+  }
+}
+
+///|
+/// The `Ty` of a builtin primitive self type by its core spelling
+/// (`Int32`/`Int` -> `TyInt`, `UInt32`/`UInt` -> `TyUInt`, ...);
+/// `None` for container spellings and non-primitive names.
+fn prim_self_ty(name : String) -> Ty? {
+  match name {
+    "Bool" => Some(TyBool)
+    "Byte" => Some(TyByte)
+    "Char" => Some(TyChar)
+    "Int" | "Int32" => Some(TyInt)
+    "Int64" => Some(TyInt64)
+    "UInt" | "UInt32" => Some(TyUInt)
+    "UInt64" => Some(TyUInt64)
+    "Int16" => Some(TyInt16)
+    "UInt16" => Some(TyUInt16)
+    "Float" => Some(TyFloat)
+    "Double" => Some(TyDouble)
+    _ => None
+  }
+}
+
+///|
+/// Extract an inline `fn ... = "%name"` primitive declaration as an
+/// ordinary function whose body is `SPrim(name, [SVar...])` over the
+/// declared parameters. The signature is the declared one (names
+/// plus types, extracted by `extract_fun`); labelled/optional
+/// parameters use `extract_intrinsic_params` like `#intrinsic`
+/// declarations. The name must be in the family table
+/// (`inline_prim_known`): unknown names raise
+/// `unsupported inline primitive '%name'` here, never a synthesized
+/// body.
+fn extract_inline_prim_fun(
+  fun_decl : @syntax.FunDecl,
+  name : String,
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubFunc raise FrontendError {
+  if !inline_prim_known(name) {
+    raise error_at(loc, "unsupported inline primitive '\{name}' in the subset")
+  }
+  let (type_params, constraints) = extract_quantifiers(
+    fun_decl.quantifiers,
+    fun_decl.loc,
+  )
+  let params = match fun_decl.decl_params {
+    Some(parameter_list) =>
+      extract_intrinsic_params(parameter_list, type_params, ctx)
+    None => []
+  }
+  let ret = match fun_decl.return_type {
+    Some(ty) => extract_type(ty, type_params, ctx)
+    None => TyUnit
+  }
+  let args : Array[SubExpr] = []
+  for pair in params {
+    let (param_name, _) = pair
+    args.push(SVar(param_name))
+  }
+  let bare_name = match fun_decl.type_name {
+    Some(type_name) =>
+      match builtin_receiver_name(type_name) {
+        Some(recv) => recv + "::" + fun_decl.name.name
+        None => fun_decl.name.name
+      }
+    None => fun_decl.name.name
+  }
+  {
+    name: match ctx.name_prefix {
+      Some(alias_) => imported_name(alias_, bare_name)
+      None => bare_name
+    },
+    type_params,
+    constraints,
+    params,
+    ret,
+    err_ty: None,
+    body: SPrim(name, args),
+    is_pub: match fun_decl.vis {
+      Pub(..) => true
+      _ => false
+    },
+    // `intrinsic: Some(_)` only drives two behaviours in
+    // typecheck: mut_env seeding for the receiver parameter (the
+    // `SPrim` body never writes through it) and the generic
+    // `Int` eager instantiation of #intrinsic declarations. Inline
+    // primitives are ordinary functions (generic ones like
+    // `fn[T] FixedArray::at` reach the same instantiation path as
+    // user generics), so keep `None` here.
+    intrinsic: None,
+    receiver: None,
+  }
+}
+
+///|
+/// Extract an `impl Trait for Primitive with fn m(...) = "%name"`
+/// stub as a `SubImpl` whose body is `SPrim(name, [SVar...])`. The
+/// impl method's parameters in core are unannotated (`self`,
+/// `other`, `x`, `y`) and the return type is inherited from the
+/// trait declaration (stored as `TyUnit`, like `extract_impl`'s
+/// placeholder); the per-op table `prim_impl_sig` keyed on
+/// (trait, method) supplies the parameter types relative to the
+/// primitive self type. Impl-level type parameters are rejected
+/// (no inline primitive is generic over its self type); the
+/// method's quantifier is not present in core's primitive impls.
+fn extract_inline_prim_impl(
+  self_ty~ : @syntax.Type?,
+  trait_~ : @syntax.TypeName,
+  method_name~ : @syntax.Binder,
+  quantifiers : @list.List[@syntax.TypeVarBinder],
+  _method_quantifiers : @list.List[@syntax.TypeVarBinder],
+  params~ : @list.List[@syntax.Parameter],
+  ret_ty~ : @syntax.Type?,
+  name : String,
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubImpl raise FrontendError {
+  if !inline_prim_known(name) {
+    raise error_at(loc, "unsupported inline primitive '\{name}' in the subset")
+  }
+  let (impl_type_params, _) = extract_quantifiers(quantifiers, loc)
+  if impl_type_params.length() != 0 {
+    raise error_at(
+      loc,
+      "generic impl of inline primitive '\{name}' is not supported in the subset",
+    )
+  }
+  let self_ty = match self_ty {
+    Some(ty) =>
+      match ty {
+        @syntax.Name(constr_id~, tys~, ..) =>
+          match constr_id.id {
+            Ident(name~) =>
+              match tys.length() {
+                0 =>
+                  match prim_self_ty(name) {
+                    Some(ty) => ty
+                    None =>
+                      raise error_at(
+                        loc,
+                        "inline primitive '\{name}' impl type must be a primitive type in the subset, got '\{name}'",
+                      )
+                  }
+                _ =>
+                  raise error_at(
+                    loc,
+                    "inline primitive '\{name}' impl type must be a primitive type in the subset",
+                  )
+              }
+            _ =>
+              raise error_at(
+                loc,
+                "inline primitive '\{name}' impl type must be a primitive type in the subset",
+              )
+          }
+        _ =>
+          raise error_at(
+            loc,
+            "inline primitive '\{name}' impl type must be a primitive type in the subset",
+          )
+      }
+    None =>
+      raise error_at(
+        loc, "impl without a 'for' type is not supported in the subset",
+      )
+  }
+  let trait_name = match trait_.name {
+    Ident(name~) => decl_type_prefix(ctx) + name
+    Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, trait_.loc)
+    _ =>
+      raise error_at(
+        trait_.loc,
+        "qualified trait name is not supported in the subset",
+      )
+  }
+  let param_list = params.to_array()
+  if param_list.length() == 0 {
+    raise error_at(
+      loc,
+      "impl method '\{method_name.name}' must take 'self' as its first parameter",
+    )
+  }
+  // `prim_impl_sig` validates (trait, method) against the
+  // primitive self type and returns the rest parameter types; the
+  // declared names come from the source (unannotated).
+  let rest_types = prim_impl_sig(trait_name, method_name.name, self_ty, loc)
+  let rest : Array[(String, Ty)] = []
+  let mut i = 1
+  while i < param_list.length() {
+    match param_list[i] {
+      @syntax.Positional(binder~, ty~) => {
+        let _ = ty
+        rest.push((binder.name, rest_types[i - 1]))
+      }
+      _ =>
+        raise error_at(
+          loc,
+          "impl method '\{method_name.name}' parameters must be positional in the subset",
+        )
+    }
+    i = i + 1
+  }
+  if rest.length() != rest_types.length() {
+    raise error_at(
+      loc,
+      "impl method '\{method_name.name}' has \{rest.length()} parameter(s) after 'self', expected \{rest_types.length()}",
+    )
+  }
+  let args : Array[SubExpr] = [SVar("self")]
+  for pair in rest {
+    let (param_name, _) = pair
+    args.push(SVar(param_name))
+  }
+  // The return type is resolved explicitly from the (trait,
+  // method) pair (`prim_impl_ret`), not inherited from the trait
+  // declaration: per-file builtin compiles may not have the
+  // trait file in scope. A declared return type is ignored in
+  // favour of the table (core's primitive impls all omit it).
+  let _ = ret_ty
+  let ret = prim_impl_ret(trait_name, method_name.name, self_ty, loc)
+  {
+    trait_name,
+    self_ty,
+    method: method_name.name,
+    type_params: [],
+    constraints: [],
+    impl_type_params: [],
+    impl_constraints: [],
+    params: rest,
+    ret,
+    body: SPrim(name, args),
+    is_prim: true,
+  }
+}
+
+///|
+/// Whether `name` is in the inline-primitive family table
+/// (`check_prim`'s dispatch in typecheck.mbt). Kept as an
+/// explicit enumeration so extraction rejects unknown names with
+/// the precise `unsupported inline primitive` diagnostic before
+/// any signature work.
+fn inline_prim_known(name : String) -> Bool {
+  match name {
+    "%identity"
+    | "%ignore"
+    | "%println"
+    | "%eprintln"
+    | "%bool_not"
+    | "%bool_eq"
+    | "%bool_compare"
+    | "%bool_default"
+    | "%char_to_int"
+    | "%char_from_int"
+    | "%char_eq"
+    | "%char_compare"
+    | "%char_default"
+    | "%byte_to_int"
+    | "%byte_to_u16"
+    | "%i32_neg"
+    | "%i32_add"
+    | "%i32_sub"
+    | "%i32_mul"
+    | "%i32_div"
+    | "%i32_mod"
+    | "%i32_lnot"
+    | "%i32_land"
+    | "%i32_lor"
+    | "%i32_lxor"
+    | "%i32_shl"
+    | "%i32_shr"
+    | "%i32_ctz"
+    | "%i32_clz"
+    | "%i32_popcnt"
+    | "%i32_eq"
+    | "%i32_ne"
+    | "%i32_compare"
+    | "%i32.lt"
+    | "%i32.le"
+    | "%i32.gt"
+    | "%i32.ge"
+    | "%i32_is_pos"
+    | "%i32_is_neg"
+    | "%i32_is_non_pos"
+    | "%i32_is_non_neg"
+    | "%i32_default"
+    | "%i32_to_f64"
+    | "%i32_to_i64"
+    | "%i32_to_byte"
+    | "%i32_to_u16"
+    | "%i32.to_u32_reinterpret"
+    | "%i64_neg"
+    | "%i64_add"
+    | "%i64_sub"
+    | "%i64_mul"
+    | "%i64_div"
+    | "%i64_mod"
+    | "%i64_lnot"
+    | "%i64_land"
+    | "%i64_lor"
+    | "%i64_lxor"
+    | "%i64_shl"
+    | "%i64_shr"
+    | "%i64_ctz"
+    | "%i64_clz"
+    | "%i64_popcnt"
+    | "%i64_eq"
+    | "%i64_ne"
+    | "%i64_compare"
+    | "%i64.lt"
+    | "%i64.le"
+    | "%i64.gt"
+    | "%i64.ge"
+    | "%i64_default"
+    | "%i64_to_i32"
+    | "%i64_to_f64"
+    | "%i64_to_f64_reinterpret"
+    | "%i64_to_byte"
+    | "%i64_to_u16"
+    | "%i64.to_u64_reinterpret"
+    | "%u32.add"
+    | "%u32.sub"
+    | "%u32.mul"
+    | "%u32.div"
+    | "%u32.mod"
+    | "%u32.eq"
+    | "%u32.ne"
+    | "%u32.compare"
+    | "%u32.lt"
+    | "%u32.le"
+    | "%u32.gt"
+    | "%u32.ge"
+    | "%u32.bitand"
+    | "%u32.bitor"
+    | "%u32.bitxor"
+    | "%u32.bitnot"
+    | "%u32.shl"
+    | "%u32.shr"
+    | "%u32.clz"
+    | "%u32.ctz"
+    | "%u32.popcnt"
+    | "%u32.to_u64"
+    | "%u32.to_f64"
+    | "%u32.to_i32_reinterpret"
+    | "%u64.add"
+    | "%u64.sub"
+    | "%u64.mul"
+    | "%u64.div"
+    | "%u64.mod"
+    | "%u64.eq"
+    | "%u64.ne"
+    | "%u64.compare"
+    | "%u64.lt"
+    | "%u64.le"
+    | "%u64.gt"
+    | "%u64.ge"
+    | "%u64.bitand"
+    | "%u64.bitor"
+    | "%u64.bitxor"
+    | "%u64.bitnot"
+    | "%u64.shl"
+    | "%u64.shr"
+    | "%u64.clz"
+    | "%u64.ctz"
+    | "%u64.popcnt"
+    | "%u64.to_f64"
+    | "%u64.to_i32"
+    | "%u64.to_u32"
+    | "%u64.to_i64_reinterpret"
+    | "%u16_to_i32"
+    | "%u16_to_byte"
+    | "%u16_to_i64"
+    | "%f64.abs"
+    | "%f64_neg"
+    | "%f64_add"
+    | "%f64_sub"
+    | "%f64_mul"
+    | "%f64_div"
+    | "%f64_sqrt"
+    | "%f64_eq"
+    | "%f64_ne"
+    | "%f64_compare"
+    | "%f64.lt"
+    | "%f64.le"
+    | "%f64.gt"
+    | "%f64.ge"
+    | "%f64_default"
+    | "%f64_to_i32"
+    | "%f64_to_i64"
+    | "%f64_to_i32_saturate"
+    | "%f64_to_i64_saturate"
+    | "%f64.to_u32"
+    | "%f64.to_u64"
+    | "%f64.to_u32_saturate"
+    | "%f64.to_u64_saturate"
+    | "%f64_to_i64_reinterpret"
+    | "%refeq"
+    | "%string.unsafe_from_uint16_fixedarray"
+    | "%bytes_get"
+    | "%bytes.unsafe_get"
+    | "%bytes_length"
+    | "%bytes_make"
+    | "%bytes.equal"
+    | "%bytesview.bytes"
+    | "%bytesview.start"
+    | "%bytesview.end"
+    | "%bytesview.make_view"
+    | "%string_length"
+    | "%string_get"
+    | "%string.unsafe_get"
+    | "%string_add"
+    | "%string_eq"
+    | "%fixedarray.get"
+    | "%fixedarray.unsafe_get"
+    | "%fixedarray.set"
+    | "%fixedarray.unsafe_set"
+    | "%fixedarray.length"
+    | "%fixedarray.make"
+    | "%fixedarray.make_uninit"
+    | "%arrayview.buf"
+    | "%arrayview.start"
+    | "%arrayview.end"
+    | "%arrayview.make_view"
+    | "%stringview.str"
+    | "%stringview.start"
+    | "%stringview.end"
+    | "%stringview.make"
+    | "%v128.make"
+    | "%v128.lo"
+    | "%v128.hi" => true
+    _ => false
+  }
+}
+
+///|
+/// The rest-parameter types of an `impl Trait for Primitive with
+/// fn m(...) = "%name"` stub, keyed on (trait, method) and
+/// validated against the primitive self type. Trait names arrive
+/// already prefixed by `decl_type_prefix` for imported packages,
+/// so the match strips the prefix by testing the last component:
+/// bare names are the common case for the local package; the
+/// comparison uses `ends_with` on `"." + method` style keys only
+/// for trait matching, so an imported prefix cannot mask a wrong
+/// trait. The self type is the primitive `Ty` itself (`TyInt`,
+/// `TyInt64`, `TyUInt`, `TyUInt64`, `TyBool`, `TyChar`, `TyDouble`,
+/// `TyUInt16`); an operation on the wrong self type (e.g. `Add`
+/// for `Int32` spelled `%i64_add`) raises here.
+fn prim_impl_sig(
+  trait_name : String,
+  method : String,
+  self_ty : Ty,
+  loc : @basic.Location,
+) -> Array[Ty] raise FrontendError {
+  // The trait name is the bare trait for the local package and
+  // `alias__Add` style for imported packages (`decl_type_prefix`
+  // prepends `alias + "__"`); compare the trailing segment.
+  let mut base = trait_name
+  let mut i = trait_name.length() - 2
+  while i >= 0 {
+    match (trait_name.get(i), trait_name.get(i + 1)) {
+      (Some(95), Some(95)) => {
+        base = trait_name.substring(start=i + 2)
+        break
+      }
+      _ => ()
+    }
+    i = i - 1
+  }
+  let is_trait = (expected : String) => base == expected
+  match (method, self_ty) {
+    ("add", TyInt)
+    | ("add", TyInt64)
+    | ("add", TyUInt)
+    | ("add", TyUInt64)
+    | ("add", TyDouble) if is_trait("Add") => [self_ty]
+    ("sub", TyInt)
+    | ("sub", TyInt64)
+    | ("sub", TyUInt)
+    | ("sub", TyUInt64)
+    | ("sub", TyDouble) if is_trait("Sub") => [self_ty]
+    ("mul", TyInt)
+    | ("mul", TyInt64)
+    | ("mul", TyUInt)
+    | ("mul", TyUInt64)
+    | ("mul", TyDouble) if is_trait("Mul") => [self_ty]
+    ("div", TyInt)
+    | ("div", TyInt64)
+    | ("div", TyUInt)
+    | ("div", TyUInt64)
+    | ("div", TyDouble) if is_trait("Div") => [self_ty]
+    ("mod", TyInt) | ("mod", TyInt64) | ("mod", TyUInt) | ("mod", TyUInt64) if is_trait(
+        "Mod",
+      ) => [self_ty]
+    ("neg", TyInt) | ("neg", TyInt64) | ("neg", TyDouble) if is_trait("Neg") =>
+      []
+    ("land", TyInt)
+    | ("land", TyInt64)
+    | ("land", TyUInt)
+    | ("land", TyUInt64) if is_trait("BitAnd") => [self_ty]
+    ("lor", TyInt) | ("lor", TyInt64) | ("lor", TyUInt) | ("lor", TyUInt64) if is_trait(
+        "BitOr",
+      ) => [self_ty]
+    ("lxor", TyInt)
+    | ("lxor", TyInt64)
+    | ("lxor", TyUInt)
+    | ("lxor", TyUInt64) if is_trait("BitXOr") => [self_ty]
+    ("shl", TyInt) | ("shl", TyInt64) | ("shl", TyUInt) | ("shl", TyUInt64) if is_trait(
+        "Shl",
+      ) => [TyInt]
+    ("shr", TyInt) | ("shr", TyInt64) | ("shr", TyUInt) | ("shr", TyUInt64) if is_trait(
+        "Shr",
+      ) => [TyInt]
+    ("equal", TyInt)
+    | ("equal", TyInt64)
+    | ("equal", TyUInt)
+    | ("equal", TyUInt64)
+    | ("equal", TyDouble)
+    | ("equal", TyBool)
+    | ("equal", TyChar) if is_trait("Eq") => [self_ty]
+    ("not_equal", TyInt)
+    | ("not_equal", TyInt64)
+    | ("not_equal", TyUInt)
+    | ("not_equal", TyUInt64)
+    | ("not_equal", TyDouble)
+    | ("not_equal", TyChar) if is_trait("Eq") => [self_ty]
+    ("compare", TyInt)
+    | ("compare", TyInt64)
+    | ("compare", TyUInt)
+    | ("compare", TyUInt64)
+    | ("compare", TyDouble)
+    | ("compare", TyBool)
+    | ("compare", TyChar) if is_trait("Compare") => [self_ty]
+    ("lt", TyInt)
+    | ("lt", TyInt64)
+    | ("lt", TyUInt)
+    | ("lt", TyUInt64)
+    | ("lt", TyDouble)
+    | ("lt", TyChar)
+    | ("lt", TyUInt16) if is_trait("Compare") => [self_ty]
+    ("le", TyInt)
+    | ("le", TyInt64)
+    | ("le", TyUInt)
+    | ("le", TyUInt64)
+    | ("le", TyDouble)
+    | ("le", TyChar)
+    | ("le", TyUInt16) if is_trait("Compare") => [self_ty]
+    ("gt", TyInt)
+    | ("gt", TyInt64)
+    | ("gt", TyUInt)
+    | ("gt", TyUInt64)
+    | ("gt", TyDouble)
+    | ("gt", TyChar)
+    | ("gt", TyUInt16) if is_trait("Compare") => [self_ty]
+    ("ge", TyInt)
+    | ("ge", TyInt64)
+    | ("ge", TyUInt)
+    | ("ge", TyUInt64)
+    | ("ge", TyDouble)
+    | ("ge", TyChar)
+    | ("ge", TyUInt16) if is_trait("Compare") => [self_ty]
+    ("default", TyInt)
+    | ("default", TyInt64)
+    | ("default", TyDouble)
+    | ("default", TyBool)
+    | ("default", TyChar) if is_trait("Default") => []
+    ("add", TyString) if is_trait("Add") => [TyString]
+    _ =>
+      raise error_at(
+        loc,
+        "inline primitive impl '\{trait_name}.\{method}' for \{ty_name(self_ty)} is not in the inline-primitive table",
+      )
+  }
+}
+
+///|
+/// The return type of an `impl Trait for Primitive` inline-primitive
+/// stub, resolved explicitly from (trait, method, self type) so
+/// typecheck never has to inherit it from a trait declaration
+/// (per-file builtin compiles may not have the trait file in
+/// scope). Mirrors `prim_impl_sig`'s validation: the same
+/// (method, self_ty) pairs, the same trait guards.
+fn prim_impl_ret(
+  trait_name : String,
+  method : String,
+  self_ty : Ty,
+  loc : @basic.Location,
+) -> Ty raise FrontendError {
+  // Same trailing-segment comparison as `prim_impl_sig`.
+  let mut base = trait_name
+  let mut i = trait_name.length() - 2
+  while i >= 0 {
+    match (trait_name.get(i), trait_name.get(i + 1)) {
+      (Some(95), Some(95)) => {
+        base = trait_name.substring(start=i + 2)
+        break
+      }
+      _ => ()
+    }
+    i = i - 1
+  }
+  let is_trait = (expected : String) => base == expected
+  match (method, self_ty) {
+    ("add", TyInt)
+    | ("add", TyInt64)
+    | ("add", TyUInt)
+    | ("add", TyUInt64)
+    | ("add", TyDouble)
+    | ("add", TyString) if is_trait("Add") => self_ty
+    ("sub", TyInt)
+    | ("sub", TyInt64)
+    | ("sub", TyUInt)
+    | ("sub", TyUInt64)
+    | ("sub", TyDouble) if is_trait("Sub") => self_ty
+    ("mul", TyInt)
+    | ("mul", TyInt64)
+    | ("mul", TyUInt)
+    | ("mul", TyUInt64)
+    | ("mul", TyDouble) if is_trait("Mul") => self_ty
+    ("div", TyInt)
+    | ("div", TyInt64)
+    | ("div", TyUInt)
+    | ("div", TyUInt64)
+    | ("div", TyDouble) if is_trait("Div") => self_ty
+    ("mod", TyInt) | ("mod", TyInt64) | ("mod", TyUInt) | ("mod", TyUInt64) if is_trait(
+        "Mod",
+      ) => self_ty
+    ("neg", TyInt) | ("neg", TyInt64) | ("neg", TyDouble) if is_trait("Neg") =>
+      self_ty
+    ("land", TyInt)
+    | ("land", TyInt64)
+    | ("land", TyUInt)
+    | ("land", TyUInt64) if is_trait("BitAnd") => self_ty
+    ("lor", TyInt) | ("lor", TyInt64) | ("lor", TyUInt) | ("lor", TyUInt64) if is_trait(
+        "BitOr",
+      ) => self_ty
+    ("lxor", TyInt)
+    | ("lxor", TyInt64)
+    | ("lxor", TyUInt)
+    | ("lxor", TyUInt64) if is_trait("BitXOr") => self_ty
+    ("shl", TyInt) | ("shl", TyInt64) | ("shl", TyUInt) | ("shl", TyUInt64) if is_trait(
+        "Shl",
+      ) => self_ty
+    ("shr", TyInt) | ("shr", TyInt64) | ("shr", TyUInt) | ("shr", TyUInt64) if is_trait(
+        "Shr",
+      ) => self_ty
+    ("equal", TyInt)
+    | ("equal", TyInt64)
+    | ("equal", TyUInt)
+    | ("equal", TyUInt64)
+    | ("equal", TyDouble)
+    | ("equal", TyBool)
+    | ("equal", TyChar) if is_trait("Eq") => TyBool
+    ("not_equal", TyInt)
+    | ("not_equal", TyInt64)
+    | ("not_equal", TyUInt)
+    | ("not_equal", TyUInt64)
+    | ("not_equal", TyDouble)
+    | ("not_equal", TyChar) if is_trait("Eq") => TyBool
+    ("compare", TyInt)
+    | ("compare", TyInt64)
+    | ("compare", TyUInt)
+    | ("compare", TyUInt64)
+    | ("compare", TyDouble)
+    | ("compare", TyBool)
+    | ("compare", TyChar) if is_trait("Compare") => TyInt
+    ("lt", TyInt)
+    | ("lt", TyInt64)
+    | ("lt", TyUInt)
+    | ("lt", TyUInt64)
+    | ("lt", TyDouble)
+    | ("lt", TyChar)
+    | ("lt", TyUInt16) if is_trait("Compare") => TyBool
+    ("le", TyInt)
+    | ("le", TyInt64)
+    | ("le", TyUInt)
+    | ("le", TyUInt64)
+    | ("le", TyDouble)
+    | ("le", TyChar)
+    | ("le", TyUInt16) if is_trait("Compare") => TyBool
+    ("gt", TyInt)
+    | ("gt", TyInt64)
+    | ("gt", TyUInt)
+    | ("gt", TyUInt64)
+    | ("gt", TyDouble)
+    | ("gt", TyChar)
+    | ("gt", TyUInt16) if is_trait("Compare") => TyBool
+    ("ge", TyInt)
+    | ("ge", TyInt64)
+    | ("ge", TyUInt)
+    | ("ge", TyUInt64)
+    | ("ge", TyDouble)
+    | ("ge", TyChar)
+    | ("ge", TyUInt16) if is_trait("Compare") => TyBool
+    ("default", TyInt)
+    | ("default", TyInt64)
+    | ("default", TyDouble)
+    | ("default", TyBool)
+    | ("default", TyChar) if is_trait("Default") => self_ty
+    _ =>
+      raise error_at(
+        loc,
+        "inline primitive impl '\{trait_name}.\{method}' for \{ty_name(self_ty)} is not in the inline-primitive table",
+      )
   }
 }
 

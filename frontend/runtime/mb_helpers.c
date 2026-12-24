@@ -178,6 +178,94 @@ int64_t mb_urem64(int64_t a, int64_t b) {
 float mb_fmod32(float a, float b) { return (float)fmod((double)a, (double)b); }
 double mb_fmod64(double a, double b) { return fmod(a, b); }
 
+/* Leading/trailing-zero counts and popcount for the inline
+ * `= "%i32_clz"` / `"%i32_ctz"` / `"%i32_popcnt"` (and i64/u32/u64)
+ * primitives. Plain shifts only — no `__builtin_*` dependency, so
+ * the helpers compile under every cross compiler. Results follow
+ * the argument widths: 32 for the i32 helpers, 64 for the i64
+ * helpers, and `0` counts as 32/64. */
+int32_t mb_clz32(int32_t a) {
+  uint32_t x = (uint32_t)a;
+  if (x == 0) return 32;
+  int32_t n = 0;
+  if (x <= 0xFFFFu) { n += 16; x <<= 16; }
+  if (x <= 0xFFu) { n += 8; x <<= 8; }
+  if (x <= 0xFu) { n += 4; x <<= 4; }
+  if (x <= 0x3u) { n += 2; x <<= 2; }
+  if (x <= 0x1u) { n += 1; }
+  return n;
+}
+int32_t mb_clz64(int64_t a) {
+  uint64_t x = (uint64_t)a;
+  if (x == 0) return 64;
+  int32_t n = 0;
+  if (x <= 0xFFFFFFFFull) { n += 32; x <<= 32; }
+  if (x <= 0xFFFFull) { n += 16; x <<= 16; }
+  if (x <= 0xFFull) { n += 8; x <<= 8; }
+  if (x <= 0xFull) { n += 4; x <<= 4; }
+  if (x <= 0x3ull) { n += 2; x <<= 2; }
+  if (x <= 0x1ull) { n += 1; }
+  return n;
+}
+int32_t mb_ctz32(int32_t a) {
+  uint32_t x = (uint32_t)a;
+  if (x == 0) return 32;
+  int32_t n = 0;
+  if ((x & 0xFFFFu) == 0) { n += 16; x >>= 16; }
+  if ((x & 0xFFu) == 0) { n += 8; x >>= 8; }
+  if ((x & 0xFu) == 0) { n += 4; x >>= 4; }
+  if ((x & 0x3u) == 0) { n += 2; x >>= 2; }
+  if ((x & 0x1u) == 0) { n += 1; }
+  return n;
+}
+int32_t mb_ctz64(int64_t a) {
+  uint64_t x = (uint64_t)a;
+  if (x == 0) return 64;
+  int32_t n = 0;
+  if ((x & 0xFFFFFFFFull) == 0) { n += 32; x >>= 32; }
+  if ((x & 0xFFFFull) == 0) { n += 16; x >>= 16; }
+  if ((x & 0xFFull) == 0) { n += 8; x >>= 8; }
+  if ((x & 0xFull) == 0) { n += 4; x >>= 4; }
+  if ((x & 0x3ull) == 0) { n += 2; x >>= 2; }
+  if ((x & 0x1ull) == 0) { n += 1; }
+  return n;
+}
+int32_t mb_popcnt32(int32_t a) {
+  uint32_t x = (uint32_t)a;
+  int32_t n = 0;
+  while (x != 0) { n += (int32_t)(x & 1u); x >>= 1; }
+  return n;
+}
+int32_t mb_popcnt64(int64_t a) {
+  uint64_t x = (uint64_t)a;
+  int32_t n = 0;
+  while (x != 0) { n += (int32_t)(x & 1ull); x >>= 1; }
+  return n;
+}
+
+/* `double mb_sqrt64(double)` for the inline `"%f64_sqrt"`
+ * primitive (MoonLLVM has no `createSqrt`). */
+double mb_sqrt64(double a) { return sqrt(a); }
+
+/* `uint64_t mb_f64_to_u64(double)` for the inline `"%f64.to_u64"`
+ * primitive (the riscv64 backend has no `FPToUI(64,64)` cast).
+ * Plain C conversion: out-of-range/NaN inputs are the caller's
+ * responsibility (the saturating variant guards them in IR). */
+uint64_t mb_f64_to_u64(double a) { return (uint64_t)a; }
+
+/* `int mb_bytes_equal(uint8_t *a, uint8_t *b)` — byte-wise
+ * equality of two `Bytes` payloads (both owned references; the
+ * caller drops them). */
+int mb_bytes_equal(const uint8_t *a, const uint8_t *b) {
+  int32_t len_a = mb_length(a);
+  int32_t len_b = mb_length(b);
+  if (len_a != len_b) return 0;
+  for (int32_t i = 0; i < len_a; i++) {
+    if (a[i] != b[i]) return 0;
+  }
+  return 1;
+}
+
 /* Grow `payload` (VAL_ARRAY or REF_ARRAY) to `new_len` and return the
  * new array, transferring the old elements. Takes ownership of the
  * caller's owned reference to `payload`. For REF_ARRAY the old shell
@@ -1335,6 +1423,35 @@ void mb_println_string(const uint16_t *s) {
   fflush(stdout);
 }
 
+/* UTF-8 writer for stderr, mirroring `mb_write_utf16_unit`. */
+static void mb_write_utf16_unit_stderr(uint16_t unit) {
+  if (unit < 0x80) {
+    fputc((int)unit, stderr);
+  } else if (unit < 0x800) {
+    fputc(0xC0 | (unit >> 6), stderr);
+    fputc(0x80 | (unit & 0x3F), stderr);
+  } else {
+    fputc(0xE0 | (unit >> 12), stderr);
+    fputc(0x80 | ((unit >> 6) & 0x3F), stderr);
+    fputc(0x80 | (unit & 0x3F), stderr);
+  }
+}
+
+/* `void mb_eprintln_string(uint16_t *s)` — write `s` to stderr
+ * with a newline and flush, then decref `s` (the inline
+ * `"%eprintln"` primitive). */
+void mb_eprintln_string(const uint16_t *s) {
+  if (s != NULL) {
+    int32_t len = mb_length(s);
+    for (int32_t i = 0; i < len; i++) {
+      mb_write_utf16_unit_stderr(s[i]);
+    }
+  }
+  fputc('\n', stderr);
+  fflush(stderr);
+  moonbit_decref((void *)s);
+}
+
 #if defined(__aarch64__)
 /* MoonMIR prefixes every AArch64 symbol with a leading underscore,
  * so the generated assembly calls `_mb_*` / `_moonbit_*` names
@@ -1374,6 +1491,26 @@ float mb_fmod32_a64(float a, float b) __asm__("_" "mb_fmod32");
 float mb_fmod32_a64(float a, float b) { return mb_fmod32(a, b); }
 double mb_fmod64_a64(double a, double b) __asm__("_" "mb_fmod64");
 double mb_fmod64_a64(double a, double b) { return mb_fmod64(a, b); }
+int32_t mb_clz32_a64(int32_t a) __asm__("_" "mb_clz32");
+int32_t mb_clz32_a64(int32_t a) { return mb_clz32(a); }
+int32_t mb_clz64_a64(int64_t a) __asm__("_" "mb_clz64");
+int32_t mb_clz64_a64(int64_t a) { return mb_clz64(a); }
+int32_t mb_ctz32_a64(int32_t a) __asm__("_" "mb_ctz32");
+int32_t mb_ctz32_a64(int32_t a) { return mb_ctz32(a); }
+int32_t mb_ctz64_a64(int64_t a) __asm__("_" "mb_ctz64");
+int32_t mb_ctz64_a64(int64_t a) { return mb_ctz64(a); }
+int32_t mb_popcnt32_a64(int32_t a) __asm__("_" "mb_popcnt32");
+int32_t mb_popcnt32_a64(int32_t a) { return mb_popcnt32(a); }
+int32_t mb_popcnt64_a64(int64_t a) __asm__("_" "mb_popcnt64");
+int32_t mb_popcnt64_a64(int64_t a) { return mb_popcnt64(a); }
+double mb_sqrt64_a64(double a) __asm__("_" "mb_sqrt64");
+double mb_sqrt64_a64(double a) { return mb_sqrt64(a); }
+int mb_bytes_equal_a64(const uint8_t *a, const uint8_t *b) __asm__("_" "mb_bytes_equal");
+int mb_bytes_equal_a64(const uint8_t *a, const uint8_t *b) { return mb_bytes_equal(a, b); }
+uint64_t mb_f64_to_u64_a64(double a) __asm__("_" "mb_f64_to_u64");
+uint64_t mb_f64_to_u64_a64(double a) { return mb_f64_to_u64(a); }
+void mb_eprintln_string_a64(const uint16_t *a) __asm__("_" "mb_eprintln_string");
+void  mb_eprintln_string_a64(const uint16_t *a) { mb_eprintln_string(a); }
 void * mb_array_push_int_a64(int32_t *a, int32_t b) __asm__("_" "mb_array_push_int");
 void * mb_array_push_int_a64(int32_t *a, int32_t b) { return mb_array_push_int(a, b); }
 void * mb_array_push_int64_a64(int64_t *a, int64_t b) __asm__("_" "mb_array_push_int64");
