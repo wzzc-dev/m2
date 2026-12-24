@@ -123,6 +123,13 @@ pub enum Ty {
   /// `FixedArray[T]` in core (`%identity`), so the view intrinsics
   /// route through the same lowerings.
   TyReadOnlyArray(Ty)
+  /// Uninitialized array (core `UninitializedArray[T]`). Shares
+  /// `FixedArray[T]`'s heap layout exactly (header `meta` = length,
+  /// same payload constructors); distinct type only for identity,
+  /// mirroring `TyReadOnlyArray` vs `TyFixedArray`. Slots may hold
+  /// garbage until written, so the subset only reads them through
+  /// the `#intrinsic` blit/fill entry points or after `unsafe_set`.
+  TyUninitializedArray(Ty)
   TyVar(String)
   TyFn(Array[Ty], Ty)
   /// A named `struct` type (heap object, see `object-model-design.md`).
@@ -456,6 +463,35 @@ priv enum SubExpr {
   /// (memmove order). Result `Unit`; bounds violations trap via
   /// `mb_abort`.
   SBlitFromArray(SubExpr, SubExpr, SubExpr?)
+  /// `#intrinsic("%fixedarray.fill")` ranged fill: write `value` into
+  /// `target[start .. start+len)` (core `FixedArray::unchecked_fill`
+  /// and `UninitializedArray::unchecked_fill`). No bounds check
+  /// (unsafe core contract); reference elements are incref'd per
+  /// slot and any previously stored reference element is released.
+  /// Result `Unit`.
+  SFixedArrayFill(SubExpr, SubExpr, SubExpr, SubExpr)
+  /// `#intrinsic("%fixedarray.copy")`: bulk copy of `len` elements
+  /// from `src[src_offset .. src_offset+len)` into
+  /// `dst[dst_offset .. dst_offset+len)` (core
+  /// `FixedArray::unsafe_blit` and
+  /// `UninitializedArray::unsafe_blit_fixed`). Memmove order when
+  /// `dst` and `src` alias; no bounds check. Result `Unit`.
+  SFixedArrayCopy(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
+  /// `#intrinsic("%fixedarray.make_with_blit")` with an
+  /// `UninitializedArray[T]` source: allocate a fresh
+  /// `UninitializedArray[T]` of `allocate_len` and blit `blit_len`
+  /// elements from `src[src_offset ..)` into it at `dst_offset`
+  /// (core `UninitializedArray::unsafe_make_and_blit` /
+  /// `unsafe_make_and_blit_from_fixed`). The fresh payload is
+  /// uninitialized outside the blit range; no bounds check.
+  SUninitMakeWithBlit(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
+  /// `#intrinsic("%fixedarray.make_with_init_blit")` with an
+  /// `UninitializedArray[T]` source: allocate a fresh
+  /// `UninitializedArray[T]` of `allocate_len`, fill it with `init`,
+  /// then blit `blit_len` elements from `src[src_offset ..)` into
+  /// it at `dst_offset` (core
+  /// `UninitializedArray::unsafe_make_and_blit_with_init`).
+  SUninitMakeWithInitBlit(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
   /// `v.clamped_view(start~, end?)` (core `ArrayView::clamped_view` /
   /// `Array::clamped_view` / `MutArrayView::clamped_view`) — a
   /// sub-view with `start`/`end` each clamped to `[0, length]` and
@@ -2219,6 +2255,7 @@ fn extract_type(
             | TyArrayView(_)
             | TyMutArrayView(_)
             | TyReadOnlyArray(_)
+            | TyUninitializedArray(_)
             | TyVar(_)
             | TyNamed(_)
             | TyNamedArgs(_, _)
@@ -2260,6 +2297,7 @@ fn extract_type(
             | TyArrayView(_)
             | TyMutArrayView(_)
             | TyReadOnlyArray(_)
+            | TyUninitializedArray(_)
             | TyVar(_)
             | TyNamed(_)
             | TyNamedArgs(_, _)
@@ -2301,6 +2339,7 @@ fn extract_type(
             | TyArrayView(_)
             | TyMutArrayView(_)
             | TyReadOnlyArray(_)
+            | TyUninitializedArray(_)
             | TyVar(_)
             | TyNamed(_)
             | TyNamedArgs(_, _)
@@ -2342,6 +2381,7 @@ fn extract_type(
             | TyArrayView(_)
             | TyMutArrayView(_)
             | TyReadOnlyArray(_)
+            | TyUninitializedArray(_)
             | TyVar(_)
             | TyNamed(_)
             | TyNamedArgs(_, _)
@@ -2449,6 +2489,7 @@ fn extract_type(
             | TyArrayView(_)
             | TyMutArrayView(_)
             | TyReadOnlyArray(_)
+            | TyUninitializedArray(_)
             | TyVar(_)
             | TyNamed(_)
             | TyNamedArgs(_, _)
@@ -2460,6 +2501,48 @@ fn extract_type(
               raise error_at(
                 loc,
                 "unsupported ReadOnlyArray element type in the subset, got ReadOnlyArray[\{ty_name(other)}]",
+              )
+          }
+        }
+        "UninitializedArray" => {
+          let elems = tys.to_array()
+          if elems.length() != 1 {
+            raise error_at(
+              loc,
+              "UninitializedArray requires exactly one type argument in the subset, got \{elems.length()}",
+            )
+          }
+          let elem = extract_type(elems[0], type_params, ctx)
+          match elem {
+            TyInt
+            | TyInt64
+            | TyUInt
+            | TyUInt64
+            | TyInt16
+            | TyUInt16
+            | TyByte
+            | TyChar
+            | TyFloat
+            | TyDouble
+            | TyBool
+            | TyString
+            | TyArray(_)
+            | TyFixedArray(_)
+            | TyArrayView(_)
+            | TyMutArrayView(_)
+            | TyReadOnlyArray(_)
+            | TyUninitializedArray(_)
+            | TyVar(_)
+            | TyNamed(_)
+            | TyNamedArgs(_, _)
+            | TyStruct(_)
+            | TyEnum(_)
+            | TyTuple(_)
+            | TyFn(_, _) => TyUninitializedArray(elem)
+            other =>
+              raise error_at(
+                loc,
+                "unsupported UninitializedArray element type in the subset, got UninitializedArray[\{ty_name(other)}]",
               )
           }
         }
@@ -2546,6 +2629,8 @@ fn subst_ty(ty : Ty, names : Array[String], values : Array[Ty]) -> Ty {
     TyArrayView(elem) => TyArrayView(subst_ty(elem, names, values))
     TyMutArrayView(elem) => TyMutArrayView(subst_ty(elem, names, values))
     TyReadOnlyArray(elem) => TyReadOnlyArray(subst_ty(elem, names, values))
+    TyUninitializedArray(elem) =>
+      TyUninitializedArray(subst_ty(elem, names, values))
     TyBytesView => TyBytesView
     TyStringView => TyStringView
     TyMap(key, value) =>
@@ -3588,8 +3673,17 @@ fn extract_expr(
       }
       SMatch(extract_expr(expr, ctx), extracted)
     }
-    Let(pattern~, expr~, body~, loc~) =>
-      match pattern {
+    Let(pattern~, expr~, body~, loc~) => {
+      // A type annotation on the binding (`let x : T = e`) parses
+      // as `Constraint(Var(binder), ty)`: the annotation is only
+      // documentation for the subset's inference (constructors
+      // such as `FixedArray::from_array` infer from their
+      // argument), so unwrap it and bind the bare name.
+      let unwrapped = match pattern {
+        Constraint(pat~, ..) => pat
+        _ => pattern
+      }
+      match unwrapped {
         Var(binder) => {
           let rhs = extract_expr(expr, ctx)
           ctx.bound_names.push(binder.name)
@@ -3600,19 +3694,20 @@ fn extract_expr(
         Any(..) => SLetDiscard(extract_expr(expr, ctx), extract_expr(body, ctx))
         _ => {
           let rhs = extract_expr(expr, ctx)
-          let pat = extract_pattern(pattern, ctx)
-          for bound in pattern_bound_names(pattern) {
+          let pat = extract_pattern(unwrapped, ctx)
+          for bound in pattern_bound_names(unwrapped) {
             ctx.bound_names.push(bound)
           }
           let body_expr = extract_expr(body, ctx)
           let mut i = 0
-          while i < pattern_bound_names(pattern).length() {
+          while i < pattern_bound_names(unwrapped).length() {
             let _ = ctx.bound_names.pop()
             i = i + 1
           }
           SLetPattern(pat, rhs, body_expr)
         }
       }
+    }
     Sequence(exprs~, last_expr~, loc~) => {
       let _ = loc
       let front : Array[SubExpr] = []
@@ -8062,7 +8157,7 @@ fn intrinsic_body(
     None =>
       raise error_at(
         loc,
-        "unsupported intrinsic '\{intrinsic}': only the 36 A-class, 2 B-class and 13 C-class intrinsics are supported in the subset",
+        "unsupported intrinsic '\{intrinsic}': only the 36 A-class, 2 B-class, 13 C-class and 8 FixedArray blit-class intrinsics are supported in the subset",
       )
   }
   let is_receiver = (name : String) => receiver_name == name
@@ -8387,10 +8482,81 @@ fn intrinsic_body(
         },
       )
     }
+    "%fixedarray.fill" => {
+      // Core `FixedArray::unchecked_fill(self, start, value, len)`
+      // and `UninitializedArray::unchecked_fill`: ranged fill.
+      if !is_receiver("FixedArray") && !is_receiver("UninitializedArray") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on FixedArray or UninitializedArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SFixedArrayFill(
+        SVar(params[0].0),
+        SVar(params[1].0),
+        SVar(params[2].0),
+        SVar(params[3].0),
+      )
+    }
+    "%fixedarray.copy" => {
+      // Core `FixedArray::unsafe_blit(dst, dst_offset, src,
+      // src_offset, len)` and `UninitializedArray::unsafe_blit_fixed`
+      // (same parameter order).
+      if !is_receiver("FixedArray") && !is_receiver("UninitializedArray") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on FixedArray or UninitializedArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SFixedArrayCopy(
+        SVar(params[0].0),
+        SVar(params[1].0),
+        SVar(params[2].0),
+        SVar(params[3].0),
+        SVar(params[4].0),
+      )
+    }
+    "%fixedarray.make_with_blit" => {
+      // Core `UninitializedArray::unsafe_make_and_blit(src,
+      // allocate_len, src_offset, dst_offset, blit_len)` and
+      // `unsafe_make_and_blit_from_fixed` (same parameter order).
+      if !is_receiver("UninitializedArray") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on UninitializedArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SUninitMakeWithBlit(
+        SVar(params[0].0),
+        SVar(params[1].0),
+        SVar(params[2].0),
+        SVar(params[3].0),
+        SVar(params[4].0),
+      )
+    }
+    "%fixedarray.make_with_init_blit" => {
+      // Core `UninitializedArray::unsafe_make_and_blit_with_init(src,
+      // allocate_len, init, src_offset, dst_offset, blit_len)` and
+      // `FixedArray::unsafe_make_and_blit` (same parameter order).
+      if !is_receiver("UninitializedArray") && !is_receiver("FixedArray") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on FixedArray or UninitializedArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SUninitMakeWithInitBlit(
+        SVar(params[0].0),
+        SVar(params[1].0),
+        SVar(params[2].0),
+        SVar(params[3].0),
+        SVar(params[4].0),
+        SVar(params[5].0),
+      )
+    }
     _ =>
       raise error_at(
         loc,
-        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class and 13 C-class intrinsics are supported in the subset",
+        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class, 13 C-class and 8 FixedArray blit-class intrinsics are supported in the subset",
       )
   }
 }
@@ -8495,7 +8661,8 @@ fn intrinsic_return_type(
       | TyFixedArray(t)
       | TyArrayView(t)
       | TyMutArrayView(t)
-      | TyReadOnlyArray(t) =>
+      | TyReadOnlyArray(t)
+      | TyUninitializedArray(t) =>
         if kind == "view" {
           TyArrayView(t)
         } else if kind == "mut_view" {
@@ -8638,6 +8805,35 @@ fn intrinsic_return_type(
           "intrinsic '\{intrinsic}' is only defined on ReadOnlyArray in the subset, found receiver '\{receiver_name}'",
         )
       }
+    "%fixedarray.fill" | "%fixedarray.copy" =>
+      if receiver_name == "FixedArray" || receiver_name == "UninitializedArray" {
+        TyUnit
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on FixedArray or UninitializedArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%fixedarray.make_with_blit" =>
+      if receiver_name == "UninitializedArray" {
+        TyUninitializedArray(elem_of("elem"))
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on UninitializedArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%fixedarray.make_with_init_blit" =>
+      if receiver_name == "UninitializedArray" {
+        TyUninitializedArray(elem_of("elem"))
+      } else if receiver_name == "FixedArray" {
+        TyFixedArray(elem_of("elem"))
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on FixedArray or UninitializedArray in the subset, found receiver '\{receiver_name}'",
+        )
+      }
     "%char.to_string" =>
       match receiver {
         None => TyString
@@ -8650,7 +8846,7 @@ fn intrinsic_return_type(
     _ =>
       raise error_at(
         loc,
-        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class and 13 C-class intrinsics are supported in the subset",
+        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class, 13 C-class and 8 FixedArray blit-class intrinsics are supported in the subset",
       )
   }
 }

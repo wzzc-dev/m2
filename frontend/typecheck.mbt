@@ -62,6 +62,11 @@ priv enum ResTy {
   /// distinct type. Reinterprets to `FixedArray[T]` in core, so the
   /// view lowerings are shared with `ResFixedArray` / `ResArray`.
   ResReadOnlyArray(ResTy)
+  /// Uninitialized array (core `UninitializedArray[T]`); same heap
+  /// layout as `ResFixedArray` (header `meta` = length) but a
+  /// distinct type. Slots may be uninitialized; only the blit/fill
+  /// intrinsics and `unsafe_set` write them.
+  ResUninitializedArray(ResTy)
   ResFn(Array[ResTy], ResTy)
   /// A `struct` heap object (named type, see `object-model-design.md`).
   ResStruct(String)
@@ -309,6 +314,32 @@ priv enum TeKind {
   /// `ArrayView` `source` into the `MutArrayView` receiver at
   /// relative offset `dst_offset` (`None` = 0). Result `Unit`.
   TEBlitFromArray(TypedExpr, TypedExpr, TypedExpr?)
+  /// `#intrinsic("%fixedarray.fill")`: write `value` into
+  /// `target[start .. start+len)` (`FixedArray` /
+  /// `UninitializedArray` receiver). Result `Unit`.
+  TEFixedArrayFill(TypedExpr, TypedExpr, TypedExpr, TypedExpr)
+  /// `#intrinsic("%fixedarray.copy")`: copy `len` elements from
+  /// `src[src_offset ..)` into `dst[dst_offset ..)` (`FixedArray`
+  /// or `UninitializedArray` on either side). Result `Unit`.
+  TEFixedArrayCopy(TypedExpr, TypedExpr, TypedExpr, TypedExpr, TypedExpr)
+  /// `#intrinsic("%fixedarray.make_with_blit")`: fresh
+  /// `UninitializedArray` of `allocate_len` with `blit_len`
+  /// elements blit from `src` (`UninitializedArray` or `FixedArray`
+  /// source). Returns the fresh array.
+  TEUninitMakeWithBlit(TypedExpr, TypedExpr, TypedExpr, TypedExpr, TypedExpr)
+  /// `#intrinsic("%fixedarray.make_with_init_blit")`: fresh array
+  /// of `allocate_len` filled with `init`, then `blit_len` elements
+  /// blit from `src` (`UninitializedArray` source or, for the
+  /// `FixedArray` receiver, `FixedArray` source). Returns the fresh
+  /// array of the receiver's type.
+  TEUninitMakeWithInitBlit(
+    TypedExpr,
+    TypedExpr,
+    TypedExpr,
+    TypedExpr,
+    TypedExpr,
+    TypedExpr,
+  )
   /// `v.to_owned()` (core `ArrayView::to_owned`) — a fresh owned
   /// `Array[T]` holding the view's elements.
   TEToOwned(TypedExpr)
@@ -731,9 +762,8 @@ fn ty_name(ty : Ty) -> String {
     TyBytes => "Bytes"
     TyBytesView => "BytesView"
     TyStringView => "StringView"
-    TyReadOnlyArray(elem) => "ReadOnlyArray__" + encode_ty_key(elem)
-    TyStringView => "StringView"
     TyReadOnlyArray(elem) => "ReadOnlyArray[\{ty_name(elem)}]"
+    TyUninitializedArray(elem) => "UninitializedArray[\{ty_name(elem)}]"
     TyVar(name) => name
     TyStruct(name) => name
     TyEnum(name) => name
@@ -790,6 +820,7 @@ fn res_name(ty : ResTy) -> String {
     ResBytesView => "BytesView"
     ResStringView => "StringView"
     ResReadOnlyArray(elem) => "ReadOnlyArray[\{res_name(elem)}]"
+    ResUninitializedArray(elem) => "UninitializedArray[\{res_name(elem)}]"
     ResStruct(name) => name
     ResEnum(name) => name
     ResFn(params, ret) => {
@@ -933,6 +964,7 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
     TyBytesView => ResBytesView
     TyStringView => ResStringView
     TyReadOnlyArray(elem) => ResReadOnlyArray(ty_to_res(elem))
+    TyUninitializedArray(elem) => ResUninitializedArray(ty_to_res(elem))
     TyStruct(name) => ResStruct(name)
     TyEnum(name) => ResEnum(name)
     TyNamed(name) =>
@@ -991,6 +1023,7 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
     ResBytesView => TyBytesView
     ResStringView => TyStringView
     ResReadOnlyArray(elem) => TyReadOnlyArray(res_to_ty(elem))
+    ResUninitializedArray(elem) => TyUninitializedArray(res_to_ty(elem))
     ResStruct(name) => TyStruct(name)
     ResEnum(name) => TyEnum(name)
     ResFn(params, ret) => {
@@ -1137,6 +1170,11 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
     ResReadOnlyArray(elem) =>
       match b {
         ResReadOnlyArray(other) => res_eq(elem, other)
+        _ => false
+      }
+    ResUninitializedArray(elem) =>
+      match b {
+        ResUninitializedArray(other) => res_eq(elem, other)
         _ => false
       }
     ResStruct(name) =>
@@ -1313,6 +1351,11 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
         TyReadOnlyArray(other) => ty_eq(elem, other)
         _ => false
       }
+    TyUninitializedArray(elem) =>
+      match b {
+        TyUninitializedArray(other) => ty_eq(elem, other)
+        _ => false
+      }
     TyStruct(name) =>
       match b {
         TyStruct(other) => name == other
@@ -1450,6 +1493,10 @@ fn resolve_named_ty(
       TyMutArrayView(
         resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
       )
+    TyUninitializedArray(elem) =>
+      TyUninitializedArray(
+        resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
+      )
     TyBytesView => TyBytesView
     TyStringView => TyStringView
     TyReadOnlyArray(elem) =>
@@ -1582,6 +1629,12 @@ fn resolve_named_ty_with_generic(
       )
     TyMutArrayView(elem) =>
       TyMutArrayView(
+        resolve_named_ty_with_generic(
+          elem, structs, enums, generic_structs, generic_enums,
+        ),
+      )
+    TyUninitializedArray(elem) =>
+      TyUninitializedArray(
         resolve_named_ty_with_generic(
           elem, structs, enums, generic_structs, generic_enums,
         ),
@@ -1775,6 +1828,7 @@ fn materialize_type_instances(
       TyBytesView => ()
       TyStringView => ()
       TyReadOnlyArray(elem) => scan_ty(elem)
+      TyUninitializedArray(elem) => scan_ty(elem)
       TyFn(params, ret) => {
         for param in params {
           scan_ty(param)
@@ -1969,6 +2023,8 @@ fn resolve_decl_ty(ty : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
     TyBytesView => TyBytesView
     TyStringView => TyStringView
     TyReadOnlyArray(elem) => TyReadOnlyArray(resolve_decl_ty(elem, ctx))
+    TyUninitializedArray(elem) =>
+      TyUninitializedArray(resolve_decl_ty(elem, ctx))
     TyMap(key, value) =>
       TyMap(resolve_decl_ty(key, ctx), resolve_decl_ty(value, ctx))
     TySet(elem) => TySet(resolve_decl_ty(elem, ctx))
@@ -2021,6 +2077,7 @@ fn ensure_in_ty(ty : Ty, ctx : CheckCtx) -> Unit raise FrontendError {
     TyBytesView => ()
     TyStringView => ()
     TyReadOnlyArray(elem) => ensure_in_ty(elem, ctx)
+    TyUninitializedArray(elem) => ensure_in_ty(elem, ctx)
     TyMap(key, value) => {
       ensure_in_ty(key, ctx)
       ensure_in_ty(value, ctx)
@@ -2051,6 +2108,7 @@ fn ty_mentions_var(ty : Ty, name : String) -> Bool {
     TyArrayView(elem) => ty_mentions_var(elem, name)
     TyMutArrayView(elem) => ty_mentions_var(elem, name)
     TyReadOnlyArray(elem) => ty_mentions_var(elem, name)
+    TyUninitializedArray(elem) => ty_mentions_var(elem, name)
     TyMap(key, value) =>
       ty_mentions_var(key, name) || ty_mentions_var(value, name)
     TySet(elem) => ty_mentions_var(elem, name)
@@ -2098,6 +2156,7 @@ fn ty_contains_var(ty : Ty) -> Bool {
     TyBytesView => false
     TyStringView => false
     TyReadOnlyArray(elem) => ty_contains_var(elem)
+    TyUninitializedArray(elem) => ty_contains_var(elem)
     TyMap(key, value) => ty_contains_var(key) || ty_contains_var(value)
     TySet(elem) => ty_contains_var(elem)
     TyNamedArgs(_, args) => {
@@ -2204,6 +2263,14 @@ fn unify_ty(
     TyReadOnlyArray(elem) =>
       match actual {
         TyReadOnlyArray(other) => unify_ty(elem, other, bindings, context)
+        _ =>
+          raise FrontendError(
+            "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
+          )
+      }
+    TyUninitializedArray(elem) =>
+      match actual {
+        TyUninitializedArray(other) => unify_ty(elem, other, bindings, context)
         _ =>
           raise FrontendError(
             "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
@@ -2854,6 +2921,7 @@ fn is_counted_ty(ty : ResTy) -> Bool {
     | ResBytesView
     | ResStringView
     | ResReadOnlyArray(_)
+    | ResUninitializedArray(_)
     | ResStruct(_)
     | ResEnum(_)
     | ResTuple(_)
@@ -3458,6 +3526,41 @@ fn collect_break_types(
         Some(dst_offset) => sub(dst_offset)
         None => ()
       }
+    }
+    TEFixedArrayFill(target, start, value, len) => {
+      sub(target)
+      sub(start)
+      sub(value)
+      sub(len)
+    }
+    TEFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
+      sub(dst)
+      sub(dst_offset)
+      sub(src)
+      sub(src_offset)
+      sub(len)
+    }
+    TEUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) => {
+      sub(src)
+      sub(allocate_len)
+      sub(src_offset)
+      sub(dst_offset)
+      sub(blit_len)
+    }
+    TEUninitMakeWithInitBlit(
+      src,
+      allocate_len,
+      init,
+      src_offset,
+      dst_offset,
+      blit_len,
+    ) => {
+      sub(src)
+      sub(allocate_len)
+      sub(init)
+      sub(src_offset)
+      sub(dst_offset)
+      sub(blit_len)
     }
     TEToOwned(target) => sub(target)
     TEBytesSubbytes(target, start, end_opt) => {
@@ -4088,6 +4191,37 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       }
       found
     }
+    SFixedArrayFill(target_expr, start, value, len) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(start, target) ||
+      expr_contains_break_to(value, target) ||
+      expr_contains_break_to(len, target)
+    SFixedArrayCopy(dst, dst_offset, src, src_offset, len) =>
+      expr_contains_break_to(dst, target) ||
+      expr_contains_break_to(dst_offset, target) ||
+      expr_contains_break_to(src, target) ||
+      expr_contains_break_to(src_offset, target) ||
+      expr_contains_break_to(len, target)
+    SUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) =>
+      expr_contains_break_to(src, target) ||
+      expr_contains_break_to(allocate_len, target) ||
+      expr_contains_break_to(src_offset, target) ||
+      expr_contains_break_to(dst_offset, target) ||
+      expr_contains_break_to(blit_len, target)
+    SUninitMakeWithInitBlit(
+      src,
+      allocate_len,
+      init,
+      src_offset,
+      dst_offset,
+      blit_len,
+    ) =>
+      expr_contains_break_to(src, target) ||
+      expr_contains_break_to(allocate_len, target) ||
+      expr_contains_break_to(init, target) ||
+      expr_contains_break_to(src_offset, target) ||
+      expr_contains_break_to(dst_offset, target) ||
+      expr_contains_break_to(blit_len, target)
     STOOwned(target_expr) => expr_contains_break_to(target_expr, target)
     SBytesSubbytes(target_expr, start, end_opt) => {
       let mut found = expr_contains_break_to(target_expr, target) ||
@@ -6581,6 +6715,7 @@ fn check_expr_mut_try(
       let elem_ty = match array_typed.ty {
         ResArray(elem)
         | ResFixedArray(elem)
+        | ResUninitializedArray(elem)
         | ResArrayView(elem)
         | ResMutArrayView(elem) => elem
         // `Bytes[i]` (core `Bytes::at`) yields a `Byte`; the lowering
@@ -6748,6 +6883,7 @@ fn check_expr_mut_try(
       match typed.ty {
         ResArray(_)
         | ResFixedArray(_)
+        | ResUninitializedArray(_)
         | ResArrayView(_)
         | ResMutArrayView(_)
         | ResReadOnlyArray(_)
@@ -9423,6 +9559,263 @@ fn check_expr_mut_try(
         None => None
       }
       mk(TEBlitFromArray(target_typed, source_typed, dst_offset_typed), ResUnit)
+    }
+    SFixedArrayFill(target, start, value, len) => {
+      // `#intrinsic("%fixedarray.fill")`: `FixedArray` /
+      // `UninitializedArray` receiver; write `value` into
+      // `target[start .. start+len)` unchecked (unsafe contract).
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let elem_ty = match target_typed.ty {
+        ResFixedArray(elem) | ResUninitializedArray(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "'%fixedarray.fill' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'%fixedarray.fill' target: expected a FixedArray or UninitializedArray type, found \{res_name(other)}",
+          )
+      }
+      let start_typed = check_expr_mut_try(
+        start, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(start_typed.ty, "'%fixedarray.fill' start")
+      let value_typed = check_expr_mut_try(
+        value,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(elem_ty),
+        in_try,
+      )
+      expect_res(value_typed.ty, elem_ty, "'%fixedarray.fill' value")
+      let len_typed = check_expr_mut_try(
+        len, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(len_typed.ty, "'%fixedarray.fill' len")
+      mk(
+        TEFixedArrayFill(target_typed, start_typed, value_typed, len_typed),
+        ResUnit,
+      )
+    }
+    SFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
+      // `#intrinsic("%fixedarray.copy")`: bulk copy between
+      // `FixedArray` / `UninitializedArray` buffers unchecked.
+      let dst_typed = check_expr_mut_try(
+        dst, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let elem_ty = match dst_typed.ty {
+        ResFixedArray(elem) | ResUninitializedArray(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "'%fixedarray.copy' destination: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'%fixedarray.copy' destination: expected a FixedArray or UninitializedArray type, found \{res_name(other)}",
+          )
+      }
+      let dst_offset_typed = check_expr_mut_try(
+        dst_offset, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(dst_offset_typed.ty, "'%fixedarray.copy' dst_offset")
+      let src_typed = check_expr_mut_try(
+        src, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match src_typed.ty {
+        ResFixedArray(src_elem) | ResUninitializedArray(src_elem) =>
+          if !res_eq(src_elem, elem_ty) {
+            raise FrontendError(
+              "'%fixedarray.copy' source: expected element type \{res_name(elem_ty)}, found \{res_name(src_elem)}",
+            )
+          }
+        ResNever =>
+          raise FrontendError(
+            "'%fixedarray.copy' source: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'%fixedarray.copy' source: expected a FixedArray or UninitializedArray type, found \{res_name(other)}",
+          )
+      }
+      let src_offset_typed = check_expr_mut_try(
+        src_offset, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(src_offset_typed.ty, "'%fixedarray.copy' src_offset")
+      let len_typed = check_expr_mut_try(
+        len, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(len_typed.ty, "'%fixedarray.copy' len")
+      mk(
+        TEFixedArrayCopy(
+          dst_typed, dst_offset_typed, src_typed, src_offset_typed, len_typed,
+        ),
+        ResUnit,
+      )
+    }
+    SUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) => {
+      // `#intrinsic("%fixedarray.make_with_blit")`: fresh
+      // `UninitializedArray` of `allocate_len`, blit `blit_len`
+      // elements from `src` (`UninitializedArray` or `FixedArray`)
+      // unchecked.
+      let src_typed = check_expr_mut_try(
+        src, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let elem_ty = match src_typed.ty {
+        ResUninitializedArray(elem) | ResFixedArray(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "'%fixedarray.make_with_blit' source: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'%fixedarray.make_with_blit' source: expected an UninitializedArray or FixedArray type, found \{res_name(other)}",
+          )
+      }
+      let allocate_len_typed = check_expr_mut_try(
+        allocate_len, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx, expected, in_try,
+      )
+      require_int(
+        allocate_len_typed.ty,
+        "'%fixedarray.make_with_blit' allocate_len",
+      )
+      let src_offset_typed = check_expr_mut_try(
+        src_offset, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(
+        src_offset_typed.ty,
+        "'%fixedarray.make_with_blit' src_offset",
+      )
+      let dst_offset_typed = check_expr_mut_try(
+        dst_offset, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(
+        dst_offset_typed.ty,
+        "'%fixedarray.make_with_blit' dst_offset",
+      )
+      let blit_len_typed = check_expr_mut_try(
+        blit_len, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(blit_len_typed.ty, "'%fixedarray.make_with_blit' blit_len")
+      mk(
+        TEUninitMakeWithBlit(
+          src_typed, allocate_len_typed, src_offset_typed, dst_offset_typed, blit_len_typed,
+        ),
+        ResUninitializedArray(elem_ty),
+      )
+    }
+    SUninitMakeWithInitBlit(
+      src,
+      allocate_len,
+      init,
+      src_offset,
+      dst_offset,
+      blit_len,
+    ) => {
+      // `#intrinsic("%fixedarray.make_with_init_blit")`: fresh array
+      // of `allocate_len` filled with `init`, then `blit_len`
+      // elements blit from `src` unchecked. The `FixedArray`
+      // receiver returns `FixedArray[T]`; the `UninitializedArray`
+      // receiver returns `UninitializedArray[T]`.
+      let src_typed = check_expr_mut_try(
+        src, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let (elem_ty, ret_ty_) = match src_typed.ty {
+        ResUninitializedArray(elem) => (elem, ResUninitializedArray(elem))
+        ResFixedArray(elem) => (elem, ResFixedArray(elem))
+        ResNever =>
+          raise FrontendError(
+            "'%fixedarray.make_with_init_blit' source: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'%fixedarray.make_with_init_blit' source: expected an UninitializedArray or FixedArray type, found \{res_name(other)}",
+          )
+      }
+      let allocate_len_typed = check_expr_mut_try(
+        allocate_len, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx, expected, in_try,
+      )
+      require_int(
+        allocate_len_typed.ty,
+        "'%fixedarray.make_with_init_blit' allocate_len",
+      )
+      let init_typed = check_expr_mut_try(
+        init,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(elem_ty),
+        in_try,
+      )
+      expect_res(
+        init_typed.ty,
+        elem_ty,
+        "'%fixedarray.make_with_init_blit' init",
+      )
+      let src_offset_typed = check_expr_mut_try(
+        src_offset, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(
+        src_offset_typed.ty,
+        "'%fixedarray.make_with_init_blit' src_offset",
+      )
+      let dst_offset_typed = check_expr_mut_try(
+        dst_offset, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(
+        dst_offset_typed.ty,
+        "'%fixedarray.make_with_init_blit' dst_offset",
+      )
+      let blit_len_typed = check_expr_mut_try(
+        blit_len, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(
+        blit_len_typed.ty,
+        "'%fixedarray.make_with_init_blit' blit_len",
+      )
+      mk(
+        TEUninitMakeWithInitBlit(
+          src_typed, allocate_len_typed, init_typed, src_offset_typed, dst_offset_typed,
+          blit_len_typed,
+        ),
+        ret_ty_,
+      )
     }
     STOOwned(target) => {
       // Core `ArrayView::to_owned`: materialize a fresh owned
@@ -12172,6 +12565,41 @@ fn collect_free_vars(
         None => ()
       }
     }
+    SFixedArrayFill(target, start, value, len) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(start, bound, out)
+      collect_free_vars(value, bound, out)
+      collect_free_vars(len, bound, out)
+    }
+    SFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
+      collect_free_vars(dst, bound, out)
+      collect_free_vars(dst_offset, bound, out)
+      collect_free_vars(src, bound, out)
+      collect_free_vars(src_offset, bound, out)
+      collect_free_vars(len, bound, out)
+    }
+    SUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) => {
+      collect_free_vars(src, bound, out)
+      collect_free_vars(allocate_len, bound, out)
+      collect_free_vars(src_offset, bound, out)
+      collect_free_vars(dst_offset, bound, out)
+      collect_free_vars(blit_len, bound, out)
+    }
+    SUninitMakeWithInitBlit(
+      src,
+      allocate_len,
+      init,
+      src_offset,
+      dst_offset,
+      blit_len,
+    ) => {
+      collect_free_vars(src, bound, out)
+      collect_free_vars(allocate_len, bound, out)
+      collect_free_vars(init, bound, out)
+      collect_free_vars(src_offset, bound, out)
+      collect_free_vars(dst_offset, bound, out)
+      collect_free_vars(blit_len, bound, out)
+    }
     STOOwned(target) => collect_free_vars(target, bound, out)
     SBytesSubbytes(target, start, end_opt) => {
       collect_free_vars(target, bound, out)
@@ -12536,6 +12964,7 @@ fn encode_ty_key(ty : Ty) -> String {
     TyBytesView => "BytesView"
     TyStringView => "StringView"
     TyReadOnlyArray(elem) => "ReadOnlyArray__" + encode_ty_key(elem)
+    TyUninitializedArray(elem) => "UninitializedArray__" + encode_ty_key(elem)
     TyArray(elem) => "Array__" + encode_ty_key(elem)
     TyFixedArray(elem) => "FixedArray__" + encode_ty_key(elem)
     TyArrayView(elem) => "ArrayView__" + encode_ty_key(elem)
@@ -12763,6 +13192,11 @@ fn parse_ty_key(s : String, pos : Int32) -> (Ty, Int32)? {
   } else if has_prefix_at(s, pos, "ReadOnlyArray__") {
     match parse_ty_key(s, pos + 16) {
       Some((elem, next)) => Some((TyReadOnlyArray(elem), next))
+      None => None
+    }
+  } else if has_prefix_at(s, pos, "UninitializedArray__") {
+    match parse_ty_key(s, pos + 22) {
+      Some((elem, next)) => Some((TyUninitializedArray(elem), next))
       None => None
     }
   } else if has_prefix_at(s, pos, "Array__") {
@@ -14315,6 +14749,41 @@ fn collect_name_refs(
         None => ()
       }
     }
+    SFixedArrayFill(target, start, value, len) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(start, bound, out)
+      collect_name_refs(value, bound, out)
+      collect_name_refs(len, bound, out)
+    }
+    SFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
+      collect_name_refs(dst, bound, out)
+      collect_name_refs(dst_offset, bound, out)
+      collect_name_refs(src, bound, out)
+      collect_name_refs(src_offset, bound, out)
+      collect_name_refs(len, bound, out)
+    }
+    SUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) => {
+      collect_name_refs(src, bound, out)
+      collect_name_refs(allocate_len, bound, out)
+      collect_name_refs(src_offset, bound, out)
+      collect_name_refs(dst_offset, bound, out)
+      collect_name_refs(blit_len, bound, out)
+    }
+    SUninitMakeWithInitBlit(
+      src,
+      allocate_len,
+      init,
+      src_offset,
+      dst_offset,
+      blit_len,
+    ) => {
+      collect_name_refs(src, bound, out)
+      collect_name_refs(allocate_len, bound, out)
+      collect_name_refs(init, bound, out)
+      collect_name_refs(src_offset, bound, out)
+      collect_name_refs(dst_offset, bound, out)
+      collect_name_refs(blit_len, bound, out)
+    }
     STOOwned(target) => collect_name_refs(target, bound, out)
     SBytesSubbytes(target, start, end_opt) => {
       collect_name_refs(target, bound, out)
@@ -15361,6 +15830,45 @@ fn rewrite_reexport_refs(
           Some(d) => Some(rewrite_reexport_refs(d, bound, table))
           None => None
         },
+      )
+    SFixedArrayFill(target, start, value, len) =>
+      SFixedArrayFill(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(start, bound, table),
+        rewrite_reexport_refs(value, bound, table),
+        rewrite_reexport_refs(len, bound, table),
+      )
+    SFixedArrayCopy(dst, dst_offset, src, src_offset, len) =>
+      SFixedArrayCopy(
+        rewrite_reexport_refs(dst, bound, table),
+        rewrite_reexport_refs(dst_offset, bound, table),
+        rewrite_reexport_refs(src, bound, table),
+        rewrite_reexport_refs(src_offset, bound, table),
+        rewrite_reexport_refs(len, bound, table),
+      )
+    SUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) =>
+      SUninitMakeWithBlit(
+        rewrite_reexport_refs(src, bound, table),
+        rewrite_reexport_refs(allocate_len, bound, table),
+        rewrite_reexport_refs(src_offset, bound, table),
+        rewrite_reexport_refs(dst_offset, bound, table),
+        rewrite_reexport_refs(blit_len, bound, table),
+      )
+    SUninitMakeWithInitBlit(
+      src,
+      allocate_len,
+      init,
+      src_offset,
+      dst_offset,
+      blit_len,
+    ) =>
+      SUninitMakeWithInitBlit(
+        rewrite_reexport_refs(src, bound, table),
+        rewrite_reexport_refs(allocate_len, bound, table),
+        rewrite_reexport_refs(init, bound, table),
+        rewrite_reexport_refs(src_offset, bound, table),
+        rewrite_reexport_refs(dst_offset, bound, table),
+        rewrite_reexport_refs(blit_len, bound, table),
       )
     STOOwned(target) => STOOwned(rewrite_reexport_refs(target, bound, table))
     SBytesSubbytes(target, start, end_opt) =>
@@ -16439,6 +16947,85 @@ fn rewrite_variant_refs(
             )
           None => None
         },
+      )
+    SFixedArrayFill(target, start, value, len) =>
+      SFixedArrayFill(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          start, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SFixedArrayCopy(dst, dst_offset, src, src_offset, len) =>
+      SFixedArrayCopy(
+        rewrite_variant_refs(
+          dst, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          dst_offset, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          src, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          src_offset, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) =>
+      SUninitMakeWithBlit(
+        rewrite_variant_refs(
+          src, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          allocate_len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          src_offset, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          dst_offset, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          blit_len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SUninitMakeWithInitBlit(
+      src,
+      allocate_len,
+      init,
+      src_offset,
+      dst_offset,
+      blit_len,
+    ) =>
+      SUninitMakeWithInitBlit(
+        rewrite_variant_refs(
+          src, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          allocate_len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          init, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          src_offset, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          dst_offset, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          blit_len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
       )
     STOOwned(target) =>
       STOOwned(
@@ -18515,6 +19102,41 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
           None => ()
         }
       }
+      TEFixedArrayFill(target, start, value, len) => {
+        walk(target)
+        walk(start)
+        walk(value)
+        walk(len)
+      }
+      TEFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
+        walk(dst)
+        walk(dst_offset)
+        walk(src)
+        walk(src_offset)
+        walk(len)
+      }
+      TEUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) => {
+        walk(src)
+        walk(allocate_len)
+        walk(src_offset)
+        walk(dst_offset)
+        walk(blit_len)
+      }
+      TEUninitMakeWithInitBlit(
+        src,
+        allocate_len,
+        init,
+        src_offset,
+        dst_offset,
+        blit_len,
+      ) => {
+        walk(src)
+        walk(allocate_len)
+        walk(init)
+        walk(src_offset)
+        walk(dst_offset)
+        walk(blit_len)
+      }
       TEToOwned(target) => walk(target)
       TEBytesSubbytes(target, start, end_opt) => {
         walk(target)
@@ -19929,6 +20551,47 @@ fn collect_container_types(
             None => ()
           }
         }
+        TEFixedArrayFill(target, start, value, len) => {
+          walk(target)
+          walk(start)
+          walk(value)
+          walk(len)
+        }
+        TEFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
+          walk(dst)
+          walk(dst_offset)
+          walk(src)
+          walk(src_offset)
+          walk(len)
+        }
+        TEUninitMakeWithBlit(
+          src,
+          allocate_len,
+          src_offset,
+          dst_offset,
+          blit_len,
+        ) => {
+          walk(src)
+          walk(allocate_len)
+          walk(src_offset)
+          walk(dst_offset)
+          walk(blit_len)
+        }
+        TEUninitMakeWithInitBlit(
+          src,
+          allocate_len,
+          init,
+          src_offset,
+          dst_offset,
+          blit_len,
+        ) => {
+          walk(src)
+          walk(allocate_len)
+          walk(init)
+          walk(src_offset)
+          walk(dst_offset)
+          walk(blit_len)
+        }
         TEToOwned(target) => walk(target)
         TEBytesSubbytes(target, start, end_opt) => {
           walk(target)
@@ -20255,6 +20918,8 @@ fn resolve_decl_ty_safe(ty : Ty) -> Ty {
     TyBytesView => TyBytesView
     TyStringView => TyStringView
     TyReadOnlyArray(elem) => TyReadOnlyArray(resolve_decl_ty_safe(elem))
+    TyUninitializedArray(elem) =>
+      TyUninitializedArray(resolve_decl_ty_safe(elem))
     TyMap(key, value) =>
       TyMap(resolve_decl_ty_safe(key), resolve_decl_ty_safe(value))
     TySet(elem) => TySet(resolve_decl_ty_safe(elem))
@@ -20691,6 +21356,47 @@ fn collect_tuple_types(
             Some(dst_offset) => walk(dst_offset)
             None => ()
           }
+        }
+        TEFixedArrayFill(target, start, value, len) => {
+          walk(target)
+          walk(start)
+          walk(value)
+          walk(len)
+        }
+        TEFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
+          walk(dst)
+          walk(dst_offset)
+          walk(src)
+          walk(src_offset)
+          walk(len)
+        }
+        TEUninitMakeWithBlit(
+          src,
+          allocate_len,
+          src_offset,
+          dst_offset,
+          blit_len,
+        ) => {
+          walk(src)
+          walk(allocate_len)
+          walk(src_offset)
+          walk(dst_offset)
+          walk(blit_len)
+        }
+        TEUninitMakeWithInitBlit(
+          src,
+          allocate_len,
+          init,
+          src_offset,
+          dst_offset,
+          blit_len,
+        ) => {
+          walk(src)
+          walk(allocate_len)
+          walk(init)
+          walk(src_offset)
+          walk(dst_offset)
+          walk(blit_len)
         }
         TEToOwned(target) => walk(target)
         TEBytesSubbytes(target, start, end_opt) => {
