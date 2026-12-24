@@ -196,6 +196,7 @@ fn Lowerer::return_type_for_ty(
     | TyBytes
     | TyBytesView
     | TyStringView
+    | TyV128
     | TyReadOnlyArray(_)
     | TyUninitializedArray(_)
     | TyFn(_, _)
@@ -244,6 +245,7 @@ fn Lowerer::param_type_for_ty(
     | TyBytes
     | TyBytesView
     | TyStringView
+    | TyV128
     | TyReadOnlyArray(_)
     | TyUninitializedArray(_)
     | TyFn(_, _)
@@ -292,6 +294,7 @@ fn Lowerer::phi_type(
     | ResBytes
     | ResBytesView
     | ResStringView
+    | ResV128
     | ResReadOnlyArray(_)
     | ResFn(_, _)
     | ResStruct(_)
@@ -328,6 +331,7 @@ fn Lowerer::value_type(
     | ResBytes
     | ResBytesView
     | ResStringView
+    | ResV128
     | ResReadOnlyArray(_)
     | ResFn(_, _)
     | ResStruct(_)
@@ -360,6 +364,7 @@ fn Lowerer::elem_type(
     | ResBytes
     | ResBytesView
     | ResStringView
+    | ResV128
     | ResReadOnlyArray(_)
     | ResFn(_, _)
     | ResStruct(_)
@@ -512,6 +517,7 @@ fn is_ref_elem(ty : ResTy) -> Bool {
     | ResMutArrayView(_)
     | ResBytesView
     | ResStringView
+    | ResV128
     | ResReadOnlyArray(_)
     | ResStruct(_)
     | ResEnum(_)
@@ -1719,6 +1725,7 @@ fn Lowerer::alloca_type(
     | ResBytes
     | ResBytesView
     | ResStringView
+    | ResV128
     | ResReadOnlyArray(_)
     | ResFn(_, _)
     | ResStruct(_)
@@ -1857,6 +1864,7 @@ fn Lowerer::join_branches(
     | ResBytes
     | ResBytesView
     | ResStringView
+    | ResV128
     | ResReadOnlyArray(_)
     | ResFn(_, _)
     | ResStruct(_)
@@ -3637,6 +3645,7 @@ fn Lowerer::lower_expr(
             | ResBytes
             | ResBytesView
             | ResStringView
+            | ResV128
             | ResReadOnlyArray(_)
             | ResFn(_, _)
             | ResStruct(_)
@@ -3703,6 +3712,7 @@ fn Lowerer::lower_expr(
                 | ResBytes
                 | ResBytesView
                 | ResStringView
+                | ResV128
                 | ResReadOnlyArray(_)
                 | ResFn(_, _)
                 | ResStruct(_)
@@ -3769,6 +3779,7 @@ fn Lowerer::lower_expr(
           | ResBytes
           | ResBytesView
           | ResStringView
+          | ResV128
           | ResReadOnlyArray(_)
           | ResFn(_, _)
           | ResStruct(_)
@@ -3851,6 +3862,7 @@ fn Lowerer::lower_expr(
         | ResBytes
         | ResBytesView
         | ResStringView
+        | ResV128
         | ResReadOnlyArray(_)
         | ResFn(_, _)
         | ResStruct(_)
@@ -4143,6 +4155,7 @@ fn Lowerer::lower_expr(
         | ResBytes
         | ResBytesView
         | ResStringView
+        | ResV128
         | ResReadOnlyArray(_)
         | ResFn(_, _)
         | ResStruct(_)
@@ -4516,6 +4529,7 @@ fn Lowerer::lower_expr(
               | ResBytes
               | ResBytesView
               | ResStringView
+              | ResV128
               | ResReadOnlyArray(_)
               | ResFn(_, _)
               | ResStruct(_)
@@ -5338,6 +5352,7 @@ fn Lowerer::lower_expr(
         | ResBytes
         | ResBytesView
         | ResStringView
+        | ResV128
         | ResReadOnlyArray(_)
         | ResFn(_, _)
         | ResStruct(_)
@@ -5996,6 +6011,8 @@ fn Lowerer::lower_expr(
       )
     TEBytesReadInt(target, index, kind) =>
       self.lower_bytes_read_int(target, index, kind, env, mut_env, loops)
+    TEV128(intrinsic, args) =>
+      self.lower_v128(intrinsic, args, env, mut_env, loops)
     TEBytesWriteInt(target, index, value, kind) =>
       self.lower_bytes_write_int(
         target, index, value, kind, env, mut_env, loops,
@@ -6196,6 +6213,7 @@ fn Lowerer::lower_expr(
         | ResBytes
         | ResBytesView
         | ResStringView
+        | ResV128
         | ResReadOnlyArray(_)
         | ResFn(_, _)
         | ResStruct(_)
@@ -6238,6 +6256,7 @@ fn Lowerer::lower_expr(
         | ResBytes
         | ResBytesView
         | ResStringView
+        | ResV128
         | ResReadOnlyArray(_)
         | ResFn(_, _)
         | ResStruct(_)
@@ -6374,6 +6393,7 @@ fn Lowerer::closure_struct_type(
         | TyBytes
         | TyBytesView
         | TyStringView
+        | TyV128
         | TyReadOnlyArray(_)
         | TyUninitializedArray(_)
         | TyFn(_, _)
@@ -6565,6 +6585,7 @@ fn Lowerer::lower_closure(
       | TyBytes
       | TyBytesView
       | TyStringView
+      | TyV128
       | TyReadOnlyArray(_)
       | TyUninitializedArray(_)
       | TyFn(_, _)
@@ -6639,6 +6660,7 @@ fn Lowerer::lower_closure(
         | TyBytes
         | TyBytesView
         | TyStringView
+        | TyV128
         | TyReadOnlyArray(_)
         | TyUninitializedArray(_)
         | TyFn(_, _)
@@ -6726,6 +6748,7 @@ fn Lowerer::lower_closure(
       | TyBytes
       | TyBytesView
       | TyStringView
+      | TyV128
       | TyReadOnlyArray(_)
       | TyUninitializedArray(_)
       | TyFn(_, _)
@@ -6817,6 +6840,7 @@ fn Lowerer::call_closure_value(
       | ResBytes
       | ResBytesView
       | ResStringView
+      | ResV128
       | ResReadOnlyArray(_)
       | ResFn(_, _)
       | ResStruct(_)
@@ -6924,6 +6948,7 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyBytes
       | TyBytesView
       | TyStringView
+      | TyV128
       | TyReadOnlyArray(_)
       | TyUninitializedArray(_)
       | TyFn(_, _)
@@ -7049,6 +7074,7 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyBytes
       | TyBytesView
       | TyStringView
+      | TyV128
       | TyReadOnlyArray(_)
       | TyUninitializedArray(_)
       | TyFn(_, _)
@@ -7628,6 +7654,10 @@ fn lower_program(
     lowerer.layout_ids.set(key, layout_offset)
     layout_offset = layout_offset + entry_words([0])
   }
+  // The `V128` vector type gets one entry too: four `i32` words,
+  // no child objects.
+  lowerer.layout_ids.set("V128", layout_offset)
+  layout_offset = layout_offset + entry_words([])
   // `HashMap[K, V]` / `HashSet[T]` instantiations (collected in
   // `check_program`) get one entry each, in first-seen order,
   // after the built-in view entries.
@@ -7781,6 +7811,7 @@ fn Lowerer::lower_layout_table(
   for key in ["ArrayView", "MutArrayView", "BytesView", "StringView"] {
     record(self.layout_id_of(key), self.view_payload_type(), [0])
   }
+  record(self.layout_id_of("V128"), self.v128_payload_type(), [])
   for container_ty in container_types {
     match container_ty {
       ResMap(key_ty, value_ty) =>
@@ -12422,6 +12453,552 @@ fn Lowerer::lower_bytes_write_int(
     self.drop_value(target.ty, target_ptr)
   }
   None
+}
+
+///|
+/// Payload type of a `V128` object: four `i32` words (`w0..w3`),
+/// no child objects. The `i8` lanes are the four bytes of each
+/// word (little-endian, lane 0 in the lowest byte of `w0`) and
+/// the `i16` lanes are the two 16-bit halves of each word.
+fn Lowerer::v128_payload_type(self : Lowerer) -> @IR.StructType raise {
+  self.ctx.getStructType([
+    (self.i32_ty : &@IR.Type),
+    (self.i32_ty : &@IR.Type),
+    (self.i32_ty : &@IR.Type),
+    (self.i32_ty : &@IR.Type),
+  ])
+}
+
+///|
+/// Address of word `index` (`0..=3`) of a `V128` object.
+fn Lowerer::v128_word_ptr(
+  self : Lowerer,
+  vec : &@IR.Value,
+  index : Int32,
+) -> &@IR.Value raise {
+  self.struct_field_ptr(vec, self.v128_payload_type(), index)
+}
+
+///|
+/// Allocate a fresh `V128` object under the `"V128"` layout id
+/// and store the four words.
+fn Lowerer::make_v128(
+  self : Lowerer,
+  words : Array[&@IR.Value],
+) -> &@IR.Value raise {
+  let payload_ty = self.v128_payload_type()
+  let ptr = self.call_runtime_ptr("mb_regular_make_raw", [
+    (self.ctx.getConstInt32(self.layout_id_of("V128")) : &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((payload_ty : &@IR.Type)),
+    ),
+  ])
+  let mut i = 0
+  while i < 4 {
+    let _ = self.builder.createStore(words[i], self.v128_word_ptr(ptr, i))
+    i = i + 1
+  }
+  ptr
+}
+
+///|
+/// Load the four words of a `V128` object.
+fn Lowerer::load_v128_words(
+  self : Lowerer,
+  vec : &@IR.Value,
+) -> Array[&@IR.Value] raise {
+  let words : Array[&@IR.Value] = []
+  let mut i = 0
+  while i < 4 {
+    words.push(self.builder.createLoad(self.i32_ty, self.v128_word_ptr(vec, i)))
+    i = i + 1
+  }
+  words
+}
+
+///|
+/// `x & mask` (i32).
+fn Lowerer::mask(
+  self : Lowerer,
+  value : &@IR.Value,
+  mask : Int32,
+) -> &@IR.Value raise {
+  self.builder.createAnd(value, (self.ctx.getConstInt32(mask) : &@IR.Value))
+}
+
+///|
+/// `(x >> shift) & mask` (logical shift, i32).
+fn Lowerer::lane_of(
+  self : Lowerer,
+  word : &@IR.Value,
+  shift : Int32,
+  mask : Int32,
+) -> &@IR.Value raise {
+  self.mask(
+    self.builder.createLShr(word, (self.ctx.getConstInt32(shift) : &@IR.Value)),
+    mask,
+  )
+}
+
+///|
+/// `(cond ? mask_value : 0) << shift` in i32, for lane masks
+/// (`0xFF` / `0xFFFF`). Computed as `mask_value << shift` scaled
+/// by the condition bit: `createICmp` yields an `i1`, and
+/// zero-extending it to `i32` gives 0 or 1; multiplying the
+/// shifted mask by that bit selects the mask or 0. Pure value
+/// computation; no branches, no traps. (`SelectInst` translation
+/// is unimplemented in MoonMIR, so no `createSelect` here.)
+fn Lowerer::lane_mask_or(
+  self : Lowerer,
+  cond : &@IR.Value,
+  mask_value : Int32,
+  shift : Int32,
+) -> &@IR.Value raise {
+  let cond_bit = self.builder.createZExt(cond, (self.i32_ty : &@IR.IntegerType))
+  let shifted = self.builder.createShl(
+    (self.ctx.getConstInt32(mask_value) : &@IR.Value),
+    (self.ctx.getConstInt32(shift) : &@IR.Value),
+  )
+  self.builder.createMul(shifted, cond_bit)
+}
+
+///|
+/// Lower one of the 17 `%v128.*` SIMD intrinsics (core
+/// `builtin/simd.mbt`) as a scalar simulation over the four `i32`
+/// words of the `V128` object. `i8` lanes are the four bytes of
+/// each word (little-endian, lane 0 in the lowest byte of `w0`);
+/// `i16` lanes are the two 16-bit halves of each word (lane 0 in
+/// the low half of `w0`). Every argument is lowered through
+/// `lower_as_value` (fresh owned references) and dropped before
+/// returning; results are fresh `V128` objects, scalars, or
+/// `None` for the store. FixedArray slots are `i32` containers:
+/// loads mask with `0xFF` / `0xFFFF` per lane and the store
+/// normalizes with `normalize_int16`. String `i16` slots use
+/// `element_ptr(i16_ty)` + `zero_extend_i16`. No vector
+/// instructions are emitted anywhere.
+fn Lowerer::lower_v128(
+  self : Lowerer,
+  intrinsic : String,
+  args : Array[TypedExpr],
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  fn lower_arg(expr : TypedExpr) -> &@IR.Value raise {
+    self.lower_as_value(expr, env, mut_env, loops, "'\{intrinsic}' argument")
+  }
+  fn drop_arg(expr : TypedExpr, value : &@IR.Value) -> Unit raise {
+    if !self.block_terminated() {
+      self.drop_value(expr.ty, value)
+    }
+  }
+  fn drop_all(values : Array[(TypedExpr, &@IR.Value)]) -> Unit raise {
+    for (expr, value) in values {
+      drop_arg(expr, value)
+    }
+  }
+  match intrinsic {
+    "%v128.i8x16_splat" => {
+      let value = self.mask(lower_arg(args[0]), 0xFF)
+      let word = self.builder.createOr(
+        self.builder.createOr(
+          self.builder.createOr(
+            value,
+            self.builder.createShl(
+              value,
+              (self.ctx.getConstInt32(8) : &@IR.Value),
+            ),
+          ),
+          self.builder.createShl(
+            value,
+            (self.ctx.getConstInt32(16) : &@IR.Value),
+          ),
+        ),
+        self.builder.createShl(value, (self.ctx.getConstInt32(24) : &@IR.Value)),
+      )
+      Some(self.make_v128([word, word, word, word]))
+    }
+    "%v128.i16x8_splat" => {
+      let value = self.mask(lower_arg(args[0]), 0xFFFF)
+      let word = self.builder.createOr(
+        value,
+        self.builder.createShl(value, (self.ctx.getConstInt32(16) : &@IR.Value)),
+      )
+      Some(self.make_v128([word, word, word, word]))
+    }
+    "%v128.v128_load" => {
+      // 16 bytes at `offset`: byte lane `k` is `bytes[offset + k]`
+      // (word `k / 4`, byte `k % 4` within the word).
+      let target = lower_arg(args[0])
+      let offset = lower_arg(args[1])
+      let words : Array[&@IR.Value] = []
+      let mut wi = 0
+      while wi < 4 {
+        let mut word = (self.ctx.getConstInt32(0) : &@IR.Value)
+        let mut bi = 0
+        while bi < 4 {
+          let idx = self.builder.createAdd(
+            offset,
+            (self.ctx.getConstInt32(wi * 4 + bi) : &@IR.Value),
+          )
+          // FixedArray[Byte] slots are i32 containers (see
+          // `elem_type`); mask the loaded word down to its byte.
+          let byte = self.mask(
+            self.builder.createLoad(
+              self.i32_ty,
+              self.element_ptr(target, self.i32_ty, idx),
+            ),
+            0xFF,
+          )
+          let shifted = self.builder.createShl(
+            byte,
+            (self.ctx.getConstInt32(bi * 8) : &@IR.Value),
+          )
+          word = self.builder.createOr(word, shifted)
+          bi = bi + 1
+        }
+        words.push(word)
+        wi = wi + 1
+      }
+      drop_all([(args[0], target), (args[1], offset)])
+      Some(self.make_v128(words))
+    }
+    "%v128.v128_load_i16x8" => {
+      // 8 consecutive `UInt16` lanes at `offset`: lane `k` is word
+      // `k / 2`, half `k % 2` within the word.
+      let target = lower_arg(args[0])
+      let offset = lower_arg(args[1])
+      let lane_value = fn(k : Int32) -> &@IR.Value raise {
+        let idx = self.builder.createAdd(
+          offset,
+          (self.ctx.getConstInt32(k) : &@IR.Value),
+        )
+        match args[0].ty {
+          ResString => {
+            let unit = self.builder.createLoad(
+              (self.i16_ty : &@IR.Type),
+              self.element_ptr(target, (self.i16_ty : &@IR.Type), idx),
+            )
+            self.zero_extend_i16(unit)
+          }
+          ResFixedArray(ResUInt16) =>
+            self.mask(
+              self.builder.createLoad(
+                self.i32_ty,
+                self.element_ptr(target, self.i32_ty, idx),
+              ),
+              0xFFFF,
+            )
+          _ =>
+            raise FrontendError(
+              "internal lowering error: '%v128.v128_load_i16x8' target is not a String or FixedArray[UInt16]",
+            )
+        }
+      }
+      let words : Array[&@IR.Value] = []
+      let mut wi = 0
+      while wi < 4 {
+        words.push(
+          self.builder.createOr(
+            lane_value(wi * 2),
+            self.builder.createShl(
+              lane_value(wi * 2 + 1),
+              (self.ctx.getConstInt32(16) : &@IR.Value),
+            ),
+          ),
+        )
+        wi = wi + 1
+      }
+      drop_all([(args[0], target), (args[1], offset)])
+      Some(self.make_v128(words))
+    }
+    "%v128.v128_store_i16x8" => {
+      let target = lower_arg(args[0])
+      let offset = lower_arg(args[1])
+      let value_ptr = lower_arg(args[2])
+      let words = self.load_v128_words(value_ptr)
+      let mut k = 0
+      while k < 8 {
+        let idx = self.builder.createAdd(
+          offset,
+          (self.ctx.getConstInt32(k) : &@IR.Value),
+        )
+        let lane = self.lane_of(words[k / 2], k % 2 * 16, 0xFFFF)
+        let _ = self.builder.createStore(
+          self.normalize_int16(lane, ResUInt16),
+          self.element_ptr(target, self.i32_ty, idx),
+        )
+        k = k + 1
+      }
+      drop_all([(args[0], target), (args[1], offset), (args[2], value_ptr)])
+      None
+    }
+    "%v128.v128_and" | "%v128.v128_or" => {
+      let a_ptr = lower_arg(args[0])
+      let b_ptr = lower_arg(args[1])
+      let a_words = self.load_v128_words(a_ptr)
+      let b_words = self.load_v128_words(b_ptr)
+      let words : Array[&@IR.Value] = []
+      let mut i = 0
+      while i < 4 {
+        words.push(
+          if intrinsic == "%v128.v128_and" {
+            self.builder.createAnd(a_words[i], b_words[i])
+          } else {
+            self.builder.createOr(a_words[i], b_words[i])
+          },
+        )
+        i = i + 1
+      }
+      drop_all([(args[0], a_ptr), (args[1], b_ptr)])
+      Some(self.make_v128(words))
+    }
+    "%v128.v128_any_true" => {
+      let ptr = lower_arg(args[0])
+      let words = self.load_v128_words(ptr)
+      let mut result = self.builder.createICmpNE(
+        words[0],
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+      let mut wi = 1
+      while wi < 4 {
+        result = self.builder.createOr(
+          result,
+          self.builder.createICmpNE(
+            words[wi],
+            (self.ctx.getConstInt32(0) : &@IR.Value),
+          ),
+        )
+        wi = wi + 1
+      }
+      drop_all([(args[0], ptr)])
+      Some(result)
+    }
+    "%v128.i16x8_add" | "%v128.i16x8_sub" => {
+      // Per-lane 16-bit wrapping: operate on each 16-bit half and
+      // repack, discarding the carry into the neighbouring half.
+      let a_ptr = lower_arg(args[0])
+      let b_ptr = lower_arg(args[1])
+      let a_words = self.load_v128_words(a_ptr)
+      let b_words = self.load_v128_words(b_ptr)
+      let words : Array[&@IR.Value] = []
+      let mut i = 0
+      while i < 4 {
+        let mut word = (self.ctx.getConstInt32(0) : &@IR.Value)
+        for half in [0, 16] {
+          let a_lane = self.lane_of(a_words[i], half, 0xFFFF)
+          let b_lane = self.lane_of(b_words[i], half, 0xFFFF)
+          let summed = if intrinsic == "%v128.i16x8_add" {
+            self.builder.createAdd(a_lane, b_lane)
+          } else {
+            self.builder.createSub(a_lane, b_lane)
+          }
+          word = self.builder.createOr(
+            word,
+            self.builder.createShl(
+              self.mask(summed, 0xFFFF),
+              (self.ctx.getConstInt32(half) : &@IR.Value),
+            ),
+          )
+        }
+        words.push(word)
+        i = i + 1
+      }
+      drop_all([(args[0], a_ptr), (args[1], b_ptr)])
+      Some(self.make_v128(words))
+    }
+    "%v128.i16x8_le_u" => {
+      // Unsigned `<=` per 16-bit lane; the lane becomes `0xFFFF`
+      // when true.
+      let a_ptr = lower_arg(args[0])
+      let b_ptr = lower_arg(args[1])
+      let a_words = self.load_v128_words(a_ptr)
+      let b_words = self.load_v128_words(b_ptr)
+      let words : Array[&@IR.Value] = []
+      let mut i = 0
+      while i < 4 {
+        let mut word = (self.ctx.getConstInt32(0) : &@IR.Value)
+        for half in [0, 16] {
+          let cond = self.builder.createICmpULE(
+            self.lane_of(a_words[i], half, 0xFFFF),
+            self.lane_of(b_words[i], half, 0xFFFF),
+          )
+          word = self.builder.createOr(
+            word,
+            self.lane_mask_or(cond, 0xFFFF, half),
+          )
+        }
+        words.push(word)
+        i = i + 1
+      }
+      drop_all([(args[0], a_ptr), (args[1], b_ptr)])
+      Some(self.make_v128(words))
+    }
+    "%v128.i8x16_eq" => {
+      let a_ptr = lower_arg(args[0])
+      let b_ptr = lower_arg(args[1])
+      let a_words = self.load_v128_words(a_ptr)
+      let b_words = self.load_v128_words(b_ptr)
+      let words : Array[&@IR.Value] = []
+      let mut i = 0
+      while i < 4 {
+        let mut word = (self.ctx.getConstInt32(0) : &@IR.Value)
+        for shift in [0, 8, 16, 24] {
+          let cond = self.builder.createICmpEQ(
+            self.lane_of(a_words[i], shift, 0xFF),
+            self.lane_of(b_words[i], shift, 0xFF),
+          )
+          word = self.builder.createOr(
+            word,
+            self.lane_mask_or(cond, 0xFF, shift),
+          )
+        }
+        words.push(word)
+        i = i + 1
+      }
+      drop_all([(args[0], a_ptr), (args[1], b_ptr)])
+      Some(self.make_v128(words))
+    }
+    "%v128.i16x8_eq" => {
+      let a_ptr = lower_arg(args[0])
+      let b_ptr = lower_arg(args[1])
+      let a_words = self.load_v128_words(a_ptr)
+      let b_words = self.load_v128_words(b_ptr)
+      let words : Array[&@IR.Value] = []
+      let mut i = 0
+      while i < 4 {
+        let mut word = (self.ctx.getConstInt32(0) : &@IR.Value)
+        for half in [0, 16] {
+          let cond = self.builder.createICmpEQ(
+            self.lane_of(a_words[i], half, 0xFFFF),
+            self.lane_of(b_words[i], half, 0xFFFF),
+          )
+          word = self.builder.createOr(
+            word,
+            self.lane_mask_or(cond, 0xFFFF, half),
+          )
+        }
+        words.push(word)
+        i = i + 1
+      }
+      drop_all([(args[0], a_ptr), (args[1], b_ptr)])
+      Some(self.make_v128(words))
+    }
+    "%v128.i8x16_bitmask" => {
+      // Bit `i` of the result is bit 7 of byte lane `i`.
+      let ptr = lower_arg(args[0])
+      let words = self.load_v128_words(ptr)
+      let mut result = (self.ctx.getConstInt32(0) : &@IR.Value)
+      let mut lane = 0
+      while lane < 16 {
+        let word = words[lane / 4]
+        let bit = self.builder.createAnd(
+          self.builder.createLShr(
+            word,
+            (self.ctx.getConstInt32(lane % 4 * 8 + 7) : &@IR.Value),
+          ),
+          (self.ctx.getConstInt32(1) : &@IR.Value),
+        )
+        result = self.builder.createOr(
+          result,
+          self.builder.createShl(
+            bit,
+            (self.ctx.getConstInt32(lane) : &@IR.Value),
+          ),
+        )
+        lane = lane + 1
+      }
+      drop_all([(args[0], ptr)])
+      Some(result)
+    }
+    "%v128.i16x8_bitmask" => {
+      // Bit `i` of the result is bit 15 of 16-bit lane `i`.
+      let ptr = lower_arg(args[0])
+      let words = self.load_v128_words(ptr)
+      let mut result = (self.ctx.getConstInt32(0) : &@IR.Value)
+      let mut lane = 0
+      while lane < 8 {
+        let word = words[lane / 2]
+        let bit = self.builder.createAnd(
+          self.builder.createLShr(
+            word,
+            (self.ctx.getConstInt32(lane % 2 * 16 + 15) : &@IR.Value),
+          ),
+          (self.ctx.getConstInt32(1) : &@IR.Value),
+        )
+        result = self.builder.createOr(
+          result,
+          self.builder.createShl(
+            bit,
+            (self.ctx.getConstInt32(lane) : &@IR.Value),
+          ),
+        )
+        lane = lane + 1
+      }
+      drop_all([(args[0], ptr)])
+      Some(result)
+    }
+    "%v128.i8x16_all_true" => {
+      // Every byte lane is non-zero.
+      let ptr = lower_arg(args[0])
+      let words = self.load_v128_words(ptr)
+      let mut result = self.builder.createICmpNE(
+        self.lane_of(words[0], 0, 0xFF),
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+      let mut wi = 0
+      while wi < 4 {
+        for shift in [0, 8, 16, 24] {
+          if !(wi == 0 && shift == 0) {
+            result = self.builder.createAnd(
+              result,
+              self.builder.createICmpNE(
+                self.lane_of(words[wi], shift, 0xFF),
+                (self.ctx.getConstInt32(0) : &@IR.Value),
+              ),
+            )
+          }
+        }
+        wi = wi + 1
+      }
+      drop_all([(args[0], ptr)])
+      Some(result)
+    }
+    "%v128.i16x8_all_true" => {
+      // Every 16-bit lane is non-zero.
+      let ptr = lower_arg(args[0])
+      let words = self.load_v128_words(ptr)
+      let mut result = self.builder.createICmpNE(
+        self.lane_of(words[0], 0, 0xFFFF),
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+      let mut wi = 0
+      while wi < 4 {
+        for half in [0, 16] {
+          if !(wi == 0 && half == 0) {
+            result = self.builder.createAnd(
+              result,
+              self.builder.createICmpNE(
+                self.lane_of(words[wi], half, 0xFFFF),
+                (self.ctx.getConstInt32(0) : &@IR.Value),
+              ),
+            )
+          }
+        }
+        wi = wi + 1
+      }
+      drop_all([(args[0], ptr)])
+      Some(result)
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: unsupported v128 intrinsic '\{intrinsic}'",
+      )
+  }
 }
 
 ///|
@@ -19096,6 +19673,7 @@ fn Lowerer::lower_effect_call(
       | ResBytes
       | ResBytesView
       | ResStringView
+      | ResV128
       | ResReadOnlyArray(_)
       | ResFn(_, _)
       | ResStruct(_)
@@ -19183,6 +19761,7 @@ fn Lowerer::lower_effect_call(
     | ResBytes
     | ResBytesView
     | ResStringView
+    | ResV128
     | ResReadOnlyArray(_)
     | ResFn(_, _)
     | ResStruct(_)
@@ -19218,6 +19797,7 @@ fn Lowerer::lower_effect_call(
       | ResBytes
       | ResBytesView
       | ResStringView
+      | ResV128
       | ResReadOnlyArray(_)
       | ResFn(_, _)
       | ResStruct(_)
@@ -19297,6 +19877,7 @@ fn Lowerer::lower_resume(
           | ResBytes
           | ResBytesView
           | ResStringView
+          | ResV128
           | ResReadOnlyArray(_)
           | ResFn(_, _)
           | ResStruct(_)

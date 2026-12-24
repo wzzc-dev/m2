@@ -116,6 +116,13 @@ pub enum Ty {
   /// length field. `#valtype` in core: the view owns one reference
   /// to the string.
   TyStringView
+  /// 128-bit SIMD vector (core `V128`); represented as a counted
+  /// heap object holding four `i32` words (`w0..w3`), no child
+  /// objects. The `i8` lanes are the four bytes of each word
+  /// (little-endian, lane 0 in the lowest byte of `w0`) and the
+  /// `i16` lanes are the two 16-bit halves of each word. All
+  /// operations are scalar simulations over the four words.
+  TyV128
   /// Fixed-length immutable array (core `ReadOnlyArray[T]`). Shares
   /// `FixedArray[T]`'s heap layout exactly (header `meta` = length,
   /// same payload constructors); distinct type only for identity,
@@ -559,6 +566,18 @@ priv enum SubExpr {
   /// `[0, length)`, a `StringView` receiver views its own window.
   /// Synthesized only for the two `#intrinsic` declarations.
   SStringCodeUnits(SubExpr)
+  /// A `%v128.*` SIMD intrinsic call (core `builtin/simd.mbt`):
+  /// the intrinsic name and the argument expressions, in declared
+  /// order. Synthesized only for the 17 plain-function
+  /// `#intrinsic` declarations (`i8x16_splat`, `i16x8_splat`,
+  /// `v128_load`, `v128_load_i16x8`, `v128_store_i16x8`,
+  /// `v128_and`, `v128_or`, `v128_any_true`, `i16x8_add`,
+  /// `i16x8_sub`, `i16x8_le_u`, `i8x16_eq`, `i16x8_eq`,
+  /// `i8x16_bitmask`, `i16x8_bitmask`, `i8x16_all_true`,
+  /// `i16x8_all_true`); typecheck validates arity and argument
+  /// types strictly per op, lowering simulates every op on the
+  /// four `i32` words of the `V128` object.
+  SV128(String, Array[SubExpr])
   /// `x.to_string()` for `Int`/`Bool`/`String` (core `Show::to_string`)
   SToString(SubExpr)
   /// `println(x)` / `print(x)` for `Int`/`Bool`/`String` (core
@@ -2489,6 +2508,14 @@ fn extract_type(
           }
           TyStringView
         }
+        "V128" => {
+          if tys.length() != 0 {
+            raise error_at(
+              loc, "V128 does not take type arguments in the subset",
+            )
+          }
+          TyV128
+        }
         "ReadOnlyArray" => {
           let elems = tys.to_array()
           if elems.length() != 1 {
@@ -2660,6 +2687,7 @@ fn subst_ty(ty : Ty, names : Array[String], values : Array[Ty]) -> Ty {
       TyUninitializedArray(subst_ty(elem, names, values))
     TyBytesView => TyBytesView
     TyStringView => TyStringView
+    TyV128 => TyV128
     TyMap(key, value) =>
       TyMap(subst_ty(key, names, values), subst_ty(value, names, values))
     TySet(elem) => TySet(subst_ty(elem, names, values))
@@ -8384,12 +8412,25 @@ fn intrinsic_body(
       }
     _ => ()
   }
+  // The `%v128.*` SIMD intrinsics are plain functions (core
+  // `builtin/simd.mbt`): no `Type::` receiver. A receiver present
+  // is an error, like `%char.to_string`.
+  if is_v128_intrinsic(intrinsic) {
+    match receiver {
+      None => return SV128(intrinsic, params.map(fn(pair) { SVar(pair.0) }))
+      Some(recv) =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
+        )
+    }
+  }
   let receiver_name = match receiver {
     Some(name) => name
     None =>
       raise error_at(
         loc,
-        "unsupported intrinsic '\{intrinsic}': only the 36 A-class, 2 B-class, 13 C-class, 8 FixedArray blit-class and 24 bytes/unsafe-class intrinsics are supported in the subset",
+        "unsupported intrinsic '\{intrinsic}': only the 36 A-class, 2 B-class, 13 C-class, 8 FixedArray blit-class, 24 bytes/unsafe-class and 17 v128-class intrinsics are supported in the subset",
       )
   }
   let is_receiver = (name : String) => receiver_name == name
@@ -8939,8 +8980,34 @@ fn intrinsic_body(
     _ =>
       raise error_at(
         loc,
-        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class, 13 C-class, 8 FixedArray blit-class and 24 bytes/unsafe-class intrinsics are supported in the subset",
+        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class, 13 C-class, 8 FixedArray blit-class, 24 bytes/unsafe-class and 17 v128-class intrinsics are supported in the subset",
       )
+  }
+}
+
+///|
+/// Whether `intrinsic` is one of the 17 `%v128.*` SIMD names
+/// (core `builtin/simd.mbt`, all plain functions).
+fn is_v128_intrinsic(intrinsic : String) -> Bool {
+  match intrinsic {
+    "%v128.i8x16_splat"
+    | "%v128.i16x8_splat"
+    | "%v128.v128_load"
+    | "%v128.v128_load_i16x8"
+    | "%v128.v128_store_i16x8"
+    | "%v128.v128_and"
+    | "%v128.v128_or"
+    | "%v128.v128_any_true"
+    | "%v128.i16x8_add"
+    | "%v128.i16x8_sub"
+    | "%v128.i16x8_le_u"
+    | "%v128.i8x16_eq"
+    | "%v128.i16x8_eq"
+    | "%v128.i8x16_bitmask"
+    | "%v128.i16x8_bitmask"
+    | "%v128.i8x16_all_true"
+    | "%v128.i16x8_all_true" => true
+    _ => false
   }
 }
 
@@ -9043,6 +9110,27 @@ fn intrinsic_return_type(
   // only dispatches.
   if intrinsic == "%char.to_string" {
     return TyString
+  }
+  // The `%v128.*` SIMD intrinsics are plain functions; the body
+  // mapping has already validated the name and the absent
+  // receiver. Return types are fixed per op (the `load_i16x8`
+  // overload is distinguished by argument type at typecheck).
+  if is_v128_intrinsic(intrinsic) {
+    match receiver {
+      None => ()
+      Some(recv) =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
+        )
+    }
+    return match intrinsic {
+      "%v128.v128_any_true" | "%v128.i8x16_all_true" | "%v128.i16x8_all_true" =>
+        TyBool
+      "%v128.i8x16_bitmask" | "%v128.i16x8_bitmask" => TyInt
+      "%v128.v128_store_i16x8" => TyUnit
+      _ => TyV128
+    }
   }
   match intrinsic {
     "%bytes.unsafe_read_uint16_le" | "%bytes.unsafe_read_uint16_be" =>
@@ -9373,7 +9461,7 @@ fn intrinsic_return_type(
     _ =>
       raise error_at(
         loc,
-        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class, 13 C-class, 8 FixedArray blit-class and 24 bytes/unsafe-class intrinsics are supported in the subset",
+        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class, 13 C-class, 8 FixedArray blit-class, 24 bytes/unsafe-class and 17 v128-class intrinsics are supported in the subset",
       )
   }
 }

@@ -57,6 +57,12 @@ priv enum ResTy {
   /// `start`/`end` are UTF-16 code-unit offsets into the backing
   /// `String` (see `lower_string_get_view`).
   ResStringView
+  /// 128-bit SIMD vector (core `V128`); a counted heap object of
+  /// four `i32` words (`w0..w3`), no child objects. The `i8`
+  /// lanes are the four bytes of each word (little-endian) and
+  /// the `i16` lanes are the two 16-bit halves of each word;
+  /// every op is a scalar simulation over the four words.
+  ResV128
   /// Fixed-length immutable array (core `ReadOnlyArray[T]`); same
   /// heap layout as `ResFixedArray` (header `meta` = length) but a
   /// distinct type. Reinterprets to `FixedArray[T]` in core, so the
@@ -440,6 +446,13 @@ priv enum TeKind {
   /// string names the width and byte order (`"16le"`, ...).
   /// Result `UInt16` / `UInt` / `UInt64`.
   TEBytesReadInt(TypedExpr, TypedExpr, String)
+  /// A `%v128.*` SIMD intrinsic call (core `builtin/simd.mbt`):
+  /// the intrinsic name and the checked argument expressions, in
+  /// declared order. Typecheck validates arity and argument
+  /// types strictly per op; lowering simulates every op on the
+  /// four `i32` words of the `V128` object. Result is `V128`,
+  /// `Int` (bitmask), `Bool` (reductions) or `Unit` (store).
+  TEV128(String, Array[TypedExpr])
   /// `fa.unsafe_write_uint{16,32,64}_{be,le}(index, value)` (core
   /// `FixedArray::unsafe_write_uint*` on `FixedArray[Byte]`) —
   /// unchecked multi-byte write; the kind string names the width
@@ -801,6 +814,7 @@ fn ty_name(ty : Ty) -> String {
     TyBytes => "Bytes"
     TyBytesView => "BytesView"
     TyStringView => "StringView"
+    TyV128 => "V128"
     TyReadOnlyArray(elem) => "ReadOnlyArray[\{ty_name(elem)}]"
     TyUninitializedArray(elem) => "UninitializedArray[\{ty_name(elem)}]"
     TyVar(name) => name
@@ -858,6 +872,7 @@ fn res_name(ty : ResTy) -> String {
     ResBytes => "Bytes"
     ResBytesView => "BytesView"
     ResStringView => "StringView"
+    ResV128 => "V128"
     ResReadOnlyArray(elem) => "ReadOnlyArray[\{res_name(elem)}]"
     ResUninitializedArray(elem) => "UninitializedArray[\{res_name(elem)}]"
     ResStruct(name) => name
@@ -1002,6 +1017,7 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
     TyBytes => ResBytes
     TyBytesView => ResBytesView
     TyStringView => ResStringView
+    TyV128 => ResV128
     TyReadOnlyArray(elem) => ResReadOnlyArray(ty_to_res(elem))
     TyUninitializedArray(elem) => ResUninitializedArray(ty_to_res(elem))
     TyStruct(name) => ResStruct(name)
@@ -1061,6 +1077,7 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
     ResBytes => TyBytes
     ResBytesView => TyBytesView
     ResStringView => TyStringView
+    ResV128 => TyV128
     ResReadOnlyArray(elem) => TyReadOnlyArray(res_to_ty(elem))
     ResUninitializedArray(elem) => TyUninitializedArray(res_to_ty(elem))
     ResStruct(name) => TyStruct(name)
@@ -1204,6 +1221,11 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
     ResStringView =>
       match b {
         ResStringView => true
+        _ => false
+      }
+    ResV128 =>
+      match b {
+        ResV128 => true
         _ => false
       }
     ResReadOnlyArray(elem) =>
@@ -1385,6 +1407,11 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
         TyStringView => true
         _ => false
       }
+    TyV128 =>
+      match b {
+        TyV128 => true
+        _ => false
+      }
     TyReadOnlyArray(elem) =>
       match b {
         TyReadOnlyArray(other) => ty_eq(elem, other)
@@ -1538,6 +1565,7 @@ fn resolve_named_ty(
       )
     TyBytesView => TyBytesView
     TyStringView => TyStringView
+    TyV128 => TyV128
     TyReadOnlyArray(elem) =>
       TyReadOnlyArray(
         resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
@@ -1680,6 +1708,7 @@ fn resolve_named_ty_with_generic(
       )
     TyBytesView => TyBytesView
     TyStringView => TyStringView
+    TyV128 => TyV128
     TyReadOnlyArray(elem) =>
       TyReadOnlyArray(
         resolve_named_ty_with_generic(
@@ -1866,6 +1895,7 @@ fn materialize_type_instances(
       TyMutArrayView(elem) => scan_ty(elem)
       TyBytesView => ()
       TyStringView => ()
+      TyV128 => ()
       TyReadOnlyArray(elem) => scan_ty(elem)
       TyUninitializedArray(elem) => scan_ty(elem)
       TyFn(params, ret) => {
@@ -2061,6 +2091,7 @@ fn resolve_decl_ty(ty : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
     TyMutArrayView(elem) => TyMutArrayView(resolve_decl_ty(elem, ctx))
     TyBytesView => TyBytesView
     TyStringView => TyStringView
+    TyV128 => TyV128
     TyReadOnlyArray(elem) => TyReadOnlyArray(resolve_decl_ty(elem, ctx))
     TyUninitializedArray(elem) =>
       TyUninitializedArray(resolve_decl_ty(elem, ctx))
@@ -2115,6 +2146,7 @@ fn ensure_in_ty(ty : Ty, ctx : CheckCtx) -> Unit raise FrontendError {
     TyMutArrayView(elem) => ensure_in_ty(elem, ctx)
     TyBytesView => ()
     TyStringView => ()
+    TyV128 => ()
     TyReadOnlyArray(elem) => ensure_in_ty(elem, ctx)
     TyUninitializedArray(elem) => ensure_in_ty(elem, ctx)
     TyMap(key, value) => {
@@ -2194,6 +2226,7 @@ fn ty_contains_var(ty : Ty) -> Bool {
     TyMutArrayView(elem) => ty_contains_var(elem)
     TyBytesView => false
     TyStringView => false
+    TyV128 => false
     TyReadOnlyArray(elem) => ty_contains_var(elem)
     TyUninitializedArray(elem) => ty_contains_var(elem)
     TyMap(key, value) => ty_contains_var(key) || ty_contains_var(value)
@@ -2294,6 +2327,14 @@ fn unify_ty(
     TyStringView =>
       match actual {
         TyStringView => ()
+        _ =>
+          raise FrontendError(
+            "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
+          )
+      }
+    TyV128 =>
+      match actual {
+        TyV128 => ()
         _ =>
           raise FrontendError(
             "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
@@ -2959,6 +3000,7 @@ fn is_counted_ty(ty : ResTy) -> Bool {
     | ResMutArrayView(_)
     | ResBytesView
     | ResStringView
+    | ResV128
     | ResReadOnlyArray(_)
     | ResUninitializedArray(_)
     | ResStruct(_)
@@ -3594,6 +3636,10 @@ fn collect_break_types(
       sub(target)
       sub(index)
     }
+    TEV128(_, args) =>
+      for arg in args {
+        sub(arg)
+      }
     TEBytesWriteInt(target, index, value, _) => {
       sub(target)
       sub(index)
@@ -4280,6 +4326,15 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SBytesReadInt(target_expr, index_expr, _) =>
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(index_expr, target)
+    SV128(_, arg_exprs) => {
+      let mut found = false
+      for arg_expr in arg_exprs {
+        if expr_contains_break_to(arg_expr, target) {
+          found = true
+        }
+      }
+      found
+    }
     SBytesWriteInt(target_expr, index_expr, value_expr, _) =>
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(index_expr, target) ||
@@ -6914,8 +6969,20 @@ fn check_expr_mut_try(
       match aug_op {
         None => {
           let value_typed = check_expr_mut_try(
-            value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
+            value,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            Some(elem_ty),
+            in_try,
           )
           expect_res(value_typed.ty, elem_ty, "assigned array element")
           mk(TEIndexSet(array_typed, index_typed, value_typed, None), ResUnit)
@@ -6929,8 +6996,20 @@ fn check_expr_mut_try(
                 )
               }
               let value_typed = check_expr_mut_try(
-                value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected, in_try,
+                value,
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                Some(elem_ty),
+                in_try,
               )
               if is_float_ty(elem_ty) {
                 require_same_float(elem_ty, value_typed.ty, op)
@@ -10302,6 +10381,133 @@ fn check_expr_mut_try(
       }
       mk(TEBytesReadInt(target_typed, index_typed, kind), res_ty)
     }
+    SV128(intrinsic, arg_exprs) => {
+      // Synthesized only for the 17 `%v128.*` `#intrinsic`
+      // declarations (core `builtin/simd.mbt`): plain functions,
+      // no receiver. Arity and argument types are validated
+      // strictly per op; the `v128_load_i16x8` overload is
+      // distinguished by the first argument's type (`String` vs
+      // `FixedArray[UInt16]`).
+      fn check_arg(
+        expr : SubExpr,
+        expected : ResTy,
+        what : String,
+      ) -> TypedExpr raise FrontendError {
+        let typed = check_expr_mut_try(
+          expr,
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          None,
+          in_try,
+        )
+        expect_res(typed.ty, expected, "'\{intrinsic}' \{what}")
+        typed
+      }
+      fn check_v128_arg(
+        expr : SubExpr,
+        what : String,
+      ) -> TypedExpr raise FrontendError {
+        check_arg(expr, ResV128, what)
+      }
+      fn require_arity(n : Int32) -> Unit raise FrontendError {
+        if arg_exprs.length() != n {
+          raise FrontendError(
+            "'\{intrinsic}' takes exactly \{n} argument(s) in the subset, got \{arg_exprs.length()}",
+          )
+        }
+      }
+      match intrinsic {
+        "%v128.i8x16_splat" => {
+          require_arity(1)
+          let arg = check_arg(arg_exprs[0], ResByte, "value")
+          mk(TEV128(intrinsic, [arg]), ResV128)
+        }
+        "%v128.i16x8_splat" => {
+          require_arity(1)
+          let arg = check_arg(arg_exprs[0], ResUInt16, "value")
+          mk(TEV128(intrinsic, [arg]), ResV128)
+        }
+        "%v128.v128_load" => {
+          require_arity(2)
+          let target = check_arg(arg_exprs[0], ResFixedArray(ResByte), "bytes")
+          let offset = check_arg(arg_exprs[1], ResInt, "offset")
+          mk(TEV128(intrinsic, [target, offset]), ResV128)
+        }
+        "%v128.v128_load_i16x8" => {
+          require_arity(2)
+          let target = check_expr_mut_try(
+            arg_exprs[0],
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+            in_try,
+          )
+          match target.ty {
+            ResString | ResFixedArray(ResUInt16) => ()
+            ResNever =>
+              raise FrontendError(
+                "'\{intrinsic}' target: expression never returns",
+              )
+            other =>
+              raise FrontendError(
+                "'\{intrinsic}' target: expected a String or FixedArray[UInt16], found \{res_name(other)}",
+              )
+          }
+          let offset = check_arg(arg_exprs[1], ResInt, "offset")
+          mk(TEV128(intrinsic, [target, offset]), ResV128)
+        }
+        "%v128.v128_store_i16x8" => {
+          require_arity(3)
+          let target = check_arg(arg_exprs[0], ResFixedArray(ResUInt16), "data")
+          let offset = check_arg(arg_exprs[1], ResInt, "offset")
+          let value = check_v128_arg(arg_exprs[2], "value")
+          mk(TEV128(intrinsic, [target, offset, value]), ResUnit)
+        }
+        "%v128.v128_and"
+        | "%v128.v128_or"
+        | "%v128.i16x8_add"
+        | "%v128.i16x8_sub"
+        | "%v128.i16x8_le_u"
+        | "%v128.i8x16_eq"
+        | "%v128.i16x8_eq" => {
+          require_arity(2)
+          let a = check_v128_arg(arg_exprs[0], "a")
+          let b = check_v128_arg(arg_exprs[1], "b")
+          mk(TEV128(intrinsic, [a, b]), ResV128)
+        }
+        "%v128.v128_any_true"
+        | "%v128.i8x16_all_true"
+        | "%v128.i16x8_all_true" => {
+          require_arity(1)
+          let arg = check_v128_arg(arg_exprs[0], "value")
+          mk(TEV128(intrinsic, [arg]), ResBool)
+        }
+        "%v128.i8x16_bitmask" | "%v128.i16x8_bitmask" => {
+          require_arity(1)
+          let arg = check_v128_arg(arg_exprs[0], "value")
+          mk(TEV128(intrinsic, [arg]), ResInt)
+        }
+        _ => raise FrontendError("unsupported intrinsic '\{intrinsic}'")
+      }
+    }
     SBytesWriteInt(target, index, value, kind) => {
       // Synthesized only for `#intrinsic("%bytes.unsafe_write_uint*")`
       // declarations: unchecked multi-byte write into a
@@ -12973,6 +13179,10 @@ fn collect_free_vars(
       collect_free_vars(target, bound, out)
       collect_free_vars(index, bound, out)
     }
+    SV128(_, arg_exprs) =>
+      for arg_expr in arg_exprs {
+        collect_free_vars(arg_expr, bound, out)
+      }
     SBytesWriteInt(target, index, value, _) => {
       collect_free_vars(target, bound, out)
       collect_free_vars(index, bound, out)
@@ -13384,6 +13594,7 @@ fn encode_ty_key(ty : Ty) -> String {
     TyBytes => "Bytes"
     TyBytesView => "BytesView"
     TyStringView => "StringView"
+    TyV128 => "V128"
     TyReadOnlyArray(elem) => "ReadOnlyArray__" + encode_ty_key(elem)
     TyUninitializedArray(elem) => "UninitializedArray__" + encode_ty_key(elem)
     TyArray(elem) => "Array__" + encode_ty_key(elem)
@@ -13683,6 +13894,7 @@ fn parse_ty_key(s : String, pos : Int32) -> (Ty, Int32)? {
       "Bytes" => Some((TyBytes, end))
       "BytesView" => Some((TyBytesView, end))
       "StringView" => Some((TyStringView, end))
+      "V128" => Some((TyV128, end))
       "Unit" => Some((TyUnit, end))
       _ => Some((TyNamed(word), end))
     }
@@ -15178,6 +15390,10 @@ fn collect_name_refs(
       collect_name_refs(target, bound, out)
       collect_name_refs(index, bound, out)
     }
+    SV128(_, arg_exprs) =>
+      for arg_expr in arg_exprs {
+        collect_name_refs(arg_expr, bound, out)
+      }
     SBytesWriteInt(target, index, value, _) => {
       collect_name_refs(target, bound, out)
       collect_name_refs(index, bound, out)
@@ -16284,6 +16500,13 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(index, bound, table),
         kind,
       )
+    SV128(intrinsic, arg_exprs) => {
+      let rewritten : Array[SubExpr] = []
+      for arg_expr in arg_exprs {
+        rewritten.push(rewrite_reexport_refs(arg_expr, bound, table))
+      }
+      SV128(intrinsic, rewritten)
+    }
     SBytesWriteInt(target, index, value, kind) =>
       SBytesWriteInt(
         rewrite_reexport_refs(target, bound, table),
@@ -17439,6 +17662,17 @@ fn rewrite_variant_refs(
         ),
         kind,
       )
+    SV128(intrinsic, arg_exprs) => {
+      let rewritten : Array[SubExpr] = []
+      for arg_expr in arg_exprs {
+        rewritten.push(
+          rewrite_variant_refs(
+            arg_expr, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+          ),
+        )
+      }
+      SV128(intrinsic, rewritten)
+    }
     SBytesWriteInt(target, index, value, kind) =>
       SBytesWriteInt(
         rewrite_variant_refs(
@@ -19736,6 +19970,10 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(target)
         walk(index)
       }
+      TEV128(_, args) =>
+        for arg in args {
+          walk(arg)
+        }
       TEBytesWriteInt(target, index, value, _) => {
         walk(target)
         walk(index)
@@ -21250,6 +21488,10 @@ fn collect_container_types(
           walk(target)
           walk(index)
         }
+        TEV128(_, args) =>
+          for arg in args {
+            walk(arg)
+          }
         TEBytesWriteInt(target, index, value, _) => {
           walk(target)
           walk(index)
@@ -21557,6 +21799,7 @@ fn resolve_decl_ty_safe(ty : Ty) -> Ty {
     TyMutArrayView(elem) => TyMutArrayView(resolve_decl_ty_safe(elem))
     TyBytesView => TyBytesView
     TyStringView => TyStringView
+    TyV128 => TyV128
     TyReadOnlyArray(elem) => TyReadOnlyArray(resolve_decl_ty_safe(elem))
     TyUninitializedArray(elem) =>
       TyUninitializedArray(resolve_decl_ty_safe(elem))
@@ -22115,6 +22358,10 @@ fn collect_tuple_types(
           walk(target)
           walk(index)
         }
+        TEV128(_, args) =>
+          for arg in args {
+            walk(arg)
+          }
         TEBytesWriteInt(target, index, value, _) => {
           walk(target)
           walk(index)

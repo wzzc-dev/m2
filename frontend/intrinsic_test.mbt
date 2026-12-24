@@ -234,14 +234,99 @@ test "unknown intrinsic is rejected naming the intrinsic" {
 }
 
 ///|
-test "C-class intrinsic %v128.i8x16_splat is rejected naming the intrinsic" {
+test "v128 intrinsic %v128.i8x16_splat synthesizes a V128 splat" {
+  let source =
+    #|#intrinsic("%v128.i8x16_splat")
+    #|fn i8x16_splat(value : Byte) -> V128 {
+    #|  0
+    #|}
+    #|fn main() -> Int {
+    #|  let _ = i8x16_splat(b'A')
+    #|  0
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @i8x16_splat(i32 %value)")
+  // The result is a fresh V128 object under the "V128" layout id.
+  assert_has(ir, "call ptr @mb_regular_make_raw")
+}
+
+///|
+test "v128 intrinsic with a receiver is rejected naming the intrinsic" {
   let src =
     #|#intrinsic("%v128.i8x16_splat")
-    #|fn splat() -> Int {
+    #|pub fn V128::splat(value : Byte) -> V128 {
     #|  0
     #|}
     #|fn main() -> Int { 0 }
-  expect_failure(src, "unsupported intrinsic '%v128.i8x16_splat'")
+  expect_failure(
+    src, "intrinsic '%v128.i8x16_splat' is a plain function in the subset, found receiver 'V128'",
+  )
+}
+
+///|
+test "v128 intrinsic with a wrong argument type is rejected" {
+  let src =
+    #|#intrinsic("%v128.i8x16_splat")
+    #|fn i8x16_splat(value : Byte) -> V128 {
+    #|  0
+    #|}
+    #|fn main() -> Int {
+    #|  let _ = i8x16_splat("A")
+    #|  0
+    #|}
+  expect_failure(
+    src, "argument 1 of call to 'i8x16_splat': expected Byte, found String",
+  )
+}
+
+///|
+test "v128 intrinsic with the wrong arity is rejected" {
+  let src =
+    #|#intrinsic("%v128.i8x16_splat")
+    #|fn i8x16_splat(value : Byte) -> V128 {
+    #|  0
+    #|}
+    #|#intrinsic("%v128.v128_and")
+    #|fn v128_and(a : V128, b : V128) -> V128 {
+    #|  a
+    #|}
+    #|fn main() -> Int {
+    #|  let v = i8x16_splat(b'A')
+    #|  let _ = v128_and(v)
+    #|  0
+    #|}
+  expect_failure(src, "call to 'v128_and' expects 2 argument(s), got 1")
+}
+
+///|
+test "v128_load_i16x8 accepts a String target and rejects other targets" {
+  // A String target is the valid overload; this source must check.
+  let src =
+    #|#intrinsic("%v128.v128_load_i16x8")
+    #|fn v128_load_i16x8(data : String, offset : Int32) -> V128 {
+    #|  0
+    #|}
+    #|fn main() -> Int {
+    #|  let xs = "abcdefgh"
+    #|  let _ = v128_load_i16x8(xs, 0)
+    #|  0
+    #|}
+  let _ = ir_of(src)
+  // The String overload declaration rejects a FixedArray[UInt16]
+  // target at the call site before the SV128 target check runs.
+  let bad =
+    #|#intrinsic("%v128.v128_load_i16x8")
+    #|fn v128_load_i16x8(data : String, offset : Int32) -> V128 {
+    #|  0
+    #|}
+    #|fn main() -> Int {
+    #|  let mut xs : FixedArray[UInt16] = FixedArray::make(16, 0)
+    #|  let _ = v128_load_i16x8(xs, 0)
+    #|  0
+    #|}
+  expect_failure(
+    bad, "argument 1 of call to 'v128_load_i16x8': expected String, found FixedArray[UInt16]",
+  )
 }
 
 ///|
