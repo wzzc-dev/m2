@@ -14611,12 +14611,18 @@ fn check_expr_mut_try(
       mk(TEBytesReadInt(target_typed, index_typed, kind), res_ty)
     }
     SV128(intrinsic, arg_exprs) => {
-      // Synthesized only for the 17 `%v128.*` `#intrinsic`
-      // declarations (core `builtin/simd.mbt`): plain functions,
-      // no receiver. Arity and argument types are validated
-      // strictly per op; the `v128_load_i16x8` overload is
-      // distinguished by the first argument's type (`String` vs
-      // `FixedArray[UInt16]`).
+      // Synthesized only for supported `%v128.*` `#intrinsic`
+      // declarations: plain functions, no receiver. Arity and
+      // argument types are validated strictly from the signature
+      // table in `v128_table.mbt`; the `v128_load_i16x8` overload
+      // is distinguished by the first argument's type (`String`
+      // vs `FixedArray[UInt16]`). `offset` / `lane` / `shift`
+      // parameters are checked as `ResInt` (core's `Int32` is the
+      // `Int` alias; see the table doc).
+      let spec = match v128_spec(intrinsic) {
+        Some(spec) => spec
+        None => raise FrontendError("unsupported intrinsic '\{intrinsic}'")
+      }
       fn check_arg(
         expr : SubExpr,
         expected : ResTy,
@@ -14641,101 +14647,73 @@ fn check_expr_mut_try(
         expect_res(typed.ty, expected, "'\{intrinsic}' \{what}")
         typed
       }
-      fn check_v128_arg(
+      fn check_plain(
         expr : SubExpr,
+        kind : V128ArgKind,
         what : String,
       ) -> TypedExpr raise FrontendError {
-        check_arg(expr, ResV128, what)
+        check_arg(expr, v128_arg_res(kind), what)
       }
-      fn require_arity(n : Int32) -> Unit raise FrontendError {
-        if arg_exprs.length() != n {
-          raise FrontendError(
-            "'\{intrinsic}' takes exactly \{n} argument(s) in the subset, got \{arg_exprs.length()}",
-          )
+      fn check_overloaded_target(
+        expr : SubExpr,
+      ) -> TypedExpr raise FrontendError {
+        let typed = check_expr_mut_try(
+          expr,
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          None,
+          in_try,
+        )
+        match typed.ty {
+          ResString | ResFixedArray(ResUInt16) => ()
+          ResNever =>
+            raise FrontendError(
+              "'\{intrinsic}' target: expression never returns",
+            )
+          other =>
+            raise FrontendError(
+              "'\{intrinsic}' target: expected a String or FixedArray[UInt16], found \{res_name(other)}",
+            )
         }
+        typed
       }
-      match intrinsic {
-        "%v128.i8x16_splat" => {
-          require_arity(1)
-          let arg = check_arg(arg_exprs[0], ResByte, "value")
-          mk(TEV128(intrinsic, [arg]), ResV128)
-        }
-        "%v128.i16x8_splat" => {
-          require_arity(1)
-          let arg = check_arg(arg_exprs[0], ResUInt16, "value")
-          mk(TEV128(intrinsic, [arg]), ResV128)
-        }
-        "%v128.v128_load" => {
-          require_arity(2)
-          let target = check_arg(arg_exprs[0], ResFixedArray(ResByte), "bytes")
-          let offset = check_arg(arg_exprs[1], ResInt, "offset")
-          mk(TEV128(intrinsic, [target, offset]), ResV128)
-        }
-        "%v128.v128_load_i16x8" => {
-          require_arity(2)
-          let target = check_expr_mut_try(
-            arg_exprs[0],
-            env,
-            mut_env,
-            loops,
-            sigs,
-            ret_ty,
-            generic,
-            records,
-            seen,
-            effects,
-            resume_ty,
-            ctx,
-            None,
-            in_try,
-          )
-          match target.ty {
-            ResString | ResFixedArray(ResUInt16) => ()
-            ResNever =>
-              raise FrontendError(
-                "'\{intrinsic}' target: expression never returns",
-              )
-            other =>
-              raise FrontendError(
-                "'\{intrinsic}' target: expected a String or FixedArray[UInt16], found \{res_name(other)}",
-              )
-          }
-          let offset = check_arg(arg_exprs[1], ResInt, "offset")
-          mk(TEV128(intrinsic, [target, offset]), ResV128)
-        }
-        "%v128.v128_store_i16x8" => {
-          require_arity(3)
-          let target = check_arg(arg_exprs[0], ResFixedArray(ResUInt16), "data")
-          let offset = check_arg(arg_exprs[1], ResInt, "offset")
-          let value = check_v128_arg(arg_exprs[2], "value")
-          mk(TEV128(intrinsic, [target, offset, value]), ResUnit)
-        }
-        "%v128.v128_and"
-        | "%v128.v128_or"
-        | "%v128.i16x8_add"
-        | "%v128.i16x8_sub"
-        | "%v128.i16x8_le_u"
-        | "%v128.i8x16_eq"
-        | "%v128.i16x8_eq" => {
-          require_arity(2)
-          let a = check_v128_arg(arg_exprs[0], "a")
-          let b = check_v128_arg(arg_exprs[1], "b")
-          mk(TEV128(intrinsic, [a, b]), ResV128)
-        }
-        "%v128.v128_any_true"
-        | "%v128.i8x16_all_true"
-        | "%v128.i16x8_all_true" => {
-          require_arity(1)
-          let arg = check_v128_arg(arg_exprs[0], "value")
-          mk(TEV128(intrinsic, [arg]), ResBool)
-        }
-        "%v128.i8x16_bitmask" | "%v128.i16x8_bitmask" => {
-          require_arity(1)
-          let arg = check_v128_arg(arg_exprs[0], "value")
-          mk(TEV128(intrinsic, [arg]), ResInt)
-        }
-        _ => raise FrontendError("unsupported intrinsic '\{intrinsic}'")
+      if arg_exprs.length() != spec.args.length() {
+        raise FrontendError(
+          "'\{intrinsic}' takes exactly \{spec.args.length()} argument(s) in the subset, got \{arg_exprs.length()}",
+        )
       }
+      let checked : Array[TypedExpr] = []
+      let mut i = 0
+      while i < arg_exprs.length() {
+        let kind = spec.args[i]
+        let what = match kind {
+          ParamLoadI16x8 => "target"
+          _ =>
+            if i == 0 {
+              "value"
+            } else if i == 1 {
+              "other"
+            } else {
+              "argument"
+            }
+        }
+        let typed = match kind {
+          ParamLoadI16x8 => check_overloaded_target(arg_exprs[i])
+          _ => check_plain(arg_exprs[i], kind, what)
+        }
+        checked.push(typed)
+        i = i + 1
+      }
+      mk(TEV128(intrinsic, checked), v128_ret_res(spec.ret))
     }
     SPrim(name, arg_exprs) =>
       check_prim(

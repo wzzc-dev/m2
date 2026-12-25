@@ -1,0 +1,447 @@
+///|
+/// Signature table for the `%v128.*` SIMD intrinsics supported by
+/// the subset (#436's 17 names plus the #491 batch-1 integer core
+/// family: 109 names total, of which 106 are the batch-1 set and
+/// the other 3 are the #436 memory names `v128_load` /
+/// `v128_load_i16x8` / `v128_store_i16x8`).
+///
+/// The three consumers (`is_v128_intrinsic` / `intrinsic_return_type`
+/// in `ast.mbt`, the `SV128` branch in `typecheck.mbt`, and
+/// `lower_v128` in `lower.mbt`) all dispatch through this table so a
+/// new name is registered in exactly one place: lane prefix x
+/// suffix -> lane width / lane count, argument kinds, return kind,
+/// and a template key for lowering.
+///
+/// Lane prefix mapping (core `simd/*.mbt` declarations, pinned
+/// `c08494f`): `i8x16` = 8-bit x 16, `i16x8` = 16-bit x 8,
+/// `i32x4` = 32-bit x 4, `i64x2` = 64-bit x 2; `v128` is whole-word
+/// (no lane). `v128_const_*` consts are keyed by their lane prefix
+/// (`i8x16` / `i16x8` / `i32x4` / `i64x2` / `f32x4` / `f64x2`).
+///
+/// Argument kinds are the resolved parameter types, not the source
+/// spelling: core's `Int32` is `Int` (`ResInt`), `UInt32` is `UInt`
+/// (`ResUInt`), `UInt64` is `ResUInt64`, `Byte` is `ResByte`,
+/// `UInt16` is `ResUInt16`, `Float` is `ResFloat`, `Double` is
+/// `ResDouble`. The `Int32`/`UInt32` spellings are aliases of
+/// `Int`/`UInt` in core and resolve to the same `Ty`/`ResTy`, so
+/// accepting the declaration signature here is exact, not a
+/// loosening: a `UInt` argument is not interchangeable with `Int`
+/// (`res_eq` keeps them distinct).
+///
+/// `ParamLoadI16x8` marks the overloaded first parameter of
+/// `v128_load_i16x8` (`String` or `FixedArray[UInt16]`,
+/// distinguished by argument type at typecheck).
+priv enum V128ArgKind {
+  V128
+  Int32
+  Byte
+  UInt16
+  UInt
+  UInt64
+  Float
+  Double
+  FixedArrayByte
+  FixedArrayUInt16
+  ParamLoadI16x8
+}
+
+///|
+/// Return kinds of a supported `%v128.*` intrinsic.
+priv enum V128RetKind {
+  V128
+  Bool
+  Int32
+  UInt
+  UInt64
+  Unit
+}
+
+///|
+/// One row of the `%v128.*` signature table.
+priv struct V128Spec {
+  /// Lane prefix (`"i8x16"`, `"i16x8"`, `"i32x4"`, `"i64x2"`,
+  /// `"f32x4"`, `"f64x2"` or `"v128"` for whole-word ops).
+  lane : String
+  /// Lane width in bits (0 for whole-word `v128` ops).
+  lane_bits : Int32
+  /// Number of lanes (1 for whole-word `v128` ops).
+  lane_count : Int32
+  /// Argument kinds, in declaration order.
+  args : Array[V128ArgKind]
+  /// Return kind.
+  ret : V128RetKind
+  /// Lowering template key (see `lower_v128`).
+  template : String
+}
+
+///|
+/// Lane geometry for a lane prefix. `None` for whole-word `v128`
+/// ops and unknown prefixes.
+fn v128_lane_shape(prefix : String) -> (Int32, Int32)? {
+  match prefix {
+    "i8x16" => Some((8, 16))
+    "i16x8" => Some((16, 8))
+    "i32x4" => Some((32, 4))
+    "i64x2" => Some((64, 2))
+    "f32x4" => Some((32, 4))
+    "f64x2" => Some((64, 2))
+    _ => None
+  }
+}
+
+///|
+/// Build the spec for a lane-family name (`%v128.<lane>_<suffix>`)
+/// from the suffix alone. Returns `None` when the suffix is not part
+/// of batch 0/1 (saturation, float arithmetic, extend, narrow,
+/// shuffle, dot, ... stay unsupported).
+fn v128_lane_spec(lane : String, suffix : String) -> V128Spec? {
+  let shape = match v128_lane_shape(lane) {
+    Some(shape) => shape
+    None => return None
+  }
+  let (lane_bits, lane_count) = shape
+  let is_int = lane == "i8x16" ||
+    lane == "i16x8" ||
+    lane == "i32x4" ||
+    lane == "i64x2"
+  let is_64 = lane_bits == 64
+  let splat_arg = match lane {
+    "i8x16" => Byte
+    "i16x8" => UInt16
+    "i32x4" => UInt
+    "i64x2" => UInt64
+    "f32x4" => Float
+    "f64x2" => Double
+    _ => return None
+  }
+  let extract_ret = if is_64 { V128RetKind::UInt64 } else { V128RetKind::UInt }
+  match suffix {
+    "add" | "sub" | "mul" =>
+      if !is_int || (lane == "i8x16" && suffix == "mul") {
+        None
+      } else {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128],
+          ret: V128,
+          template: suffix,
+        })
+      }
+    "neg" | "abs" =>
+      if !is_int {
+        None
+      } else {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128],
+          ret: V128,
+          template: suffix,
+        })
+      }
+    "eq" | "ne" =>
+      if !is_int {
+        None
+      } else {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128],
+          ret: V128,
+          template: suffix,
+        })
+      }
+    "lt_s" | "le_s" | "gt_s" | "ge_s" | "lt_u" | "le_u" | "gt_u" | "ge_u" =>
+      // i64x2 is signed-only in core's declarations.
+      if !is_int || (is_64 && suffix.has_suffix("_u")) {
+        None
+      } else {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128],
+          ret: V128,
+          template: suffix,
+        })
+      }
+    "splat" =>
+      Some({
+        lane,
+        lane_bits,
+        lane_count,
+        args: [splat_arg],
+        ret: V128,
+        template: "splat",
+      })
+    "extract_lane" =>
+      if lane == "i32x4" || lane == "i64x2" {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, Int32],
+          ret: extract_ret,
+          template: "extract_lane",
+        })
+      } else {
+        None
+      }
+    "extract_lane_s" | "extract_lane_u" =>
+      if lane == "i8x16" || lane == "i16x8" {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, Int32],
+          ret: UInt,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    "replace_lane" =>
+      if is_int {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, if is_64 { UInt64 } else { UInt }, Int32],
+          ret: V128,
+          template: "replace_lane",
+        })
+      } else {
+        None
+      }
+    "shl" | "shr_s" | "shr_u" =>
+      if !is_int {
+        None
+      } else {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, Int32],
+          ret: V128,
+          template: suffix,
+        })
+      }
+    "all_true" =>
+      if !is_int {
+        None
+      } else {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128],
+          ret: Bool,
+          template: "all_true",
+        })
+      }
+    "bitmask" =>
+      if !is_int {
+        None
+      } else {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128],
+          ret: Int32,
+          template: "bitmask",
+        })
+      }
+    "relaxed_laneselect" =>
+      if !is_int {
+        None
+      } else {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128, V128],
+          ret: V128,
+          template: "relaxed_laneselect",
+        })
+      }
+    _ => None
+  }
+}
+
+///|
+/// Build the spec for a whole-word `%v128.<op>` name.
+fn v128_word_spec(op : String) -> V128Spec? {
+  match op {
+    "and" | "or" | "xor" | "andnot" =>
+      Some({
+        lane: "v128",
+        lane_bits: 0,
+        lane_count: 1,
+        args: [V128, V128],
+        ret: V128,
+        template: op,
+      })
+    "bitselect" =>
+      Some({
+        lane: "v128",
+        lane_bits: 0,
+        lane_count: 1,
+        args: [V128, V128, V128],
+        ret: V128,
+        template: "bitselect",
+      })
+    "not" =>
+      Some({
+        lane: "v128",
+        lane_bits: 0,
+        lane_count: 1,
+        args: [V128],
+        ret: V128,
+        template: "not",
+      })
+    "any_true" =>
+      Some({
+        lane: "v128",
+        lane_bits: 0,
+        lane_count: 1,
+        args: [V128],
+        ret: Bool,
+        template: "any_true",
+      })
+    "load" =>
+      Some({
+        lane: "v128",
+        lane_bits: 0,
+        lane_count: 1,
+        args: [FixedArrayByte, Int32],
+        ret: V128,
+        template: "load",
+      })
+    "load_i16x8" =>
+      Some({
+        lane: "v128",
+        lane_bits: 0,
+        lane_count: 1,
+        args: [ParamLoadI16x8, Int32],
+        ret: V128,
+        template: "load_i16x8",
+      })
+    "store_i16x8" =>
+      Some({
+        lane: "v128",
+        lane_bits: 0,
+        lane_count: 1,
+        args: [FixedArrayUInt16, Int32, V128],
+        ret: Unit,
+        template: "store_i16x8",
+      })
+    _ => None
+  }
+}
+
+///|
+/// Build the spec for a `%v128.v128_const_<lane>` constructor.
+fn v128_const_spec(lane : String) -> V128Spec? {
+  let shape = match v128_lane_shape(lane) {
+    Some(shape) => shape
+    None => return None
+  }
+  let (lane_bits, lane_count) = shape
+  let arg = match lane {
+    "i8x16" => Byte
+    "i16x8" => UInt16
+    "i32x4" => UInt
+    "i64x2" => UInt64
+    "f32x4" => Float
+    "f64x2" => Double
+    _ => return None
+  }
+  let args : Array[V128ArgKind] = []
+  for _ in 0..<lane_count {
+    args.push(arg)
+  }
+  Some({ lane, lane_bits, lane_count, args, ret: V128, template: "const", })
+}
+
+///|
+/// Look up the signature-table entry for a `%v128.*` intrinsic
+/// name. Returns `None` for names outside the supported set
+/// (batch 2-5 families, unknown names, non-`%v128.` names).
+fn v128_spec(intrinsic : String) -> V128Spec? {
+  if !intrinsic.has_prefix("%v128.") {
+    return None
+  }
+  let rest = intrinsic[6:].to_owned()
+  // `%v128.v128_const_<lane>`
+  if rest.has_prefix("v128_const_") {
+    return v128_const_spec(rest[11:].to_owned())
+  }
+  // `%v128.v128_<op>`
+  if rest.has_prefix("v128_") {
+    return v128_word_spec(rest[5:].to_owned())
+  }
+  // `%v128.<lane>_<suffix>`
+  for prefix in ["i8x16", "i16x8", "i32x4", "i64x2", "f32x4", "f64x2"] {
+    if rest.has_prefix(prefix + "_") {
+      return v128_lane_spec(prefix, rest[prefix.length() + 1:].to_owned())
+    }
+  }
+  None
+}
+
+///|
+/// Whether `intrinsic` is one of the supported `%v128.*` SIMD
+/// names: the 17 #436 names plus the 92 batch-1 names (106 of
+/// which form the #491 batch-1 set, the other 3 being the #436
+/// memory names). Defined in `ast.mbt` next to the intrinsic
+/// dispatch; the signature lookup itself lives here.
+
+///|
+/// The `Ty` corresponding to a `V128RetKind`.
+fn v128_ret_ty(ret : V128RetKind) -> Ty {
+  match ret {
+    V128 => TyV128
+    Bool => TyBool
+    Int32 => TyInt
+    UInt => TyUInt
+    UInt64 => TyUInt64
+    Unit => TyUnit
+  }
+}
+
+///|
+/// The `ResTy` corresponding to a `V128RetKind`.
+fn v128_ret_res(ret : V128RetKind) -> ResTy {
+  match ret {
+    V128 => ResV128
+    Bool => ResBool
+    Int32 => ResInt
+    UInt => ResUInt
+    UInt64 => ResUInt64
+    Unit => ResUnit
+  }
+}
+
+///|
+/// The `ResTy` corresponding to a `V128ArgKind` (except
+/// `ParamLoadI16x8`, which is overloaded and handled specially).
+fn v128_arg_res(kind : V128ArgKind) -> ResTy {
+  match kind {
+    V128 => ResV128
+    Int32 => ResInt
+    Byte => ResByte
+    UInt16 => ResUInt16
+    UInt => ResUInt
+    UInt64 => ResUInt64
+    Float => ResFloat
+    Double => ResDouble
+    FixedArrayByte => ResFixedArray(ResByte)
+    FixedArrayUInt16 => ResFixedArray(ResUInt16)
+    ParamLoadI16x8 => ResString
+  }
+}

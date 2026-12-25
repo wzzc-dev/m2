@@ -12734,7 +12734,7 @@ fn intrinsic_body(
     None =>
       raise error_at(
         loc,
-        "unsupported intrinsic '\{intrinsic}': only the 36 A-class, 2 B-class, 13 C-class, 8 FixedArray blit-class, 24 bytes/unsafe-class and 17 v128-class intrinsics are supported in the subset",
+        "unsupported intrinsic '\{intrinsic}': only the 36 A-class, 2 B-class, 13 C-class, 8 FixedArray blit-class, 24 bytes/unsafe-class and supported v128-class intrinsics are supported in the subset",
       )
   }
   let is_receiver = (name : String) => receiver_name == name
@@ -13372,35 +13372,17 @@ fn intrinsic_body(
     _ =>
       raise error_at(
         loc,
-        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class, 13 C-class, 8 FixedArray blit-class, 24 bytes/unsafe-class and 17 v128-class intrinsics are supported in the subset",
+        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class, 13 C-class, 8 FixedArray blit-class, 24 bytes/unsafe-class and supported v128-class intrinsics are supported in the subset",
       )
   }
 }
 
 ///|
-/// Whether `intrinsic` is one of the 17 `%v128.*` SIMD names
-/// (core `builtin/simd.mbt`, all plain functions).
+/// Whether `intrinsic` is one of the supported `%v128.*` SIMD
+/// names. Delegates to the signature table in `v128_table.mbt`
+/// (the 17 #436 names plus the 92 #491 batch-1 names).
 fn is_v128_intrinsic(intrinsic : String) -> Bool {
-  match intrinsic {
-    "%v128.i8x16_splat"
-    | "%v128.i16x8_splat"
-    | "%v128.v128_load"
-    | "%v128.v128_load_i16x8"
-    | "%v128.v128_store_i16x8"
-    | "%v128.v128_and"
-    | "%v128.v128_or"
-    | "%v128.v128_any_true"
-    | "%v128.i16x8_add"
-    | "%v128.i16x8_sub"
-    | "%v128.i16x8_le_u"
-    | "%v128.i8x16_eq"
-    | "%v128.i16x8_eq"
-    | "%v128.i8x16_bitmask"
-    | "%v128.i16x8_bitmask"
-    | "%v128.i8x16_all_true"
-    | "%v128.i16x8_all_true" => true
-    _ => false
-  }
+  v128_spec(intrinsic) is Some(_)
 }
 
 ///|
@@ -14372,8 +14354,9 @@ fn intrinsic_return_type(
   }
   // The `%v128.*` SIMD intrinsics are plain functions; the body
   // mapping has already validated the name and the absent
-  // receiver. Return types are fixed per op (the `load_i16x8`
-  // overload is distinguished by argument type at typecheck).
+  // receiver. The return type comes from the signature table in
+  // `v128_table.mbt` (the `load_i16x8` overload is distinguished
+  // by argument type at typecheck).
   if is_v128_intrinsic(intrinsic) {
     match receiver {
       None => ()
@@ -14383,12 +14366,13 @@ fn intrinsic_return_type(
           "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
         )
     }
-    return match intrinsic {
-      "%v128.v128_any_true" | "%v128.i8x16_all_true" | "%v128.i16x8_all_true" =>
-        TyBool
-      "%v128.i8x16_bitmask" | "%v128.i16x8_bitmask" => TyInt
-      "%v128.v128_store_i16x8" => TyUnit
-      _ => TyV128
+    match v128_spec(intrinsic) {
+      Some(spec) => return v128_ret_ty(spec.ret)
+      None =>
+        raise error_at(
+          loc,
+          "internal error: supported v128 intrinsic '\{intrinsic}' has no signature-table entry",
+        )
     }
   }
   match intrinsic {
@@ -14757,7 +14741,7 @@ fn intrinsic_return_type(
     _ =>
       raise error_at(
         loc,
-        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class, 13 C-class, 8 FixedArray blit-class, 24 bytes/unsafe-class and 17 v128-class intrinsics are supported in the subset",
+        "unsupported intrinsic '\{intrinsic}' on receiver '\{receiver_name}': only the 36 A-class, 2 B-class, 13 C-class, 8 FixedArray blit-class, 24 bytes/unsafe-class and supported v128-class intrinsics are supported in the subset",
       )
   }
 }
