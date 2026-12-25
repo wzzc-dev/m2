@@ -3157,6 +3157,30 @@ fn extract_type(
           }
           TyIter(extract_type(elems[0], type_params, ctx))
         }
+        "Iter2" => {
+          // `Iter2[X, Y]` is the two-variable iterator spelling of
+          // `Iter[(X, Y)]` (core `struct Iter2[X, Y](Iter[(X, Y)])`):
+          // degraded to a plain `Iter` of pairs, exactly like the
+          // `SIter2` chain root. The `Iter2::*` method declarations
+          // keep the receiver rejection, so signatures mentioning
+          // `Iter2` only surface through generic declarations that
+          // are instantiated lazily; the degraded form keeps their
+          // annotations resolvable instead of reporting `unknown
+          // type 'Iter2'`.
+          let elems = tys.to_array()
+          if elems.length() != 2 {
+            raise error_at(
+              loc,
+              "Iter2 requires exactly two type arguments in the subset, got \{elems.length()}",
+            )
+          }
+          TyIter(
+            TyTuple([
+              extract_type(elems[0], type_params, ctx),
+              extract_type(elems[1], type_params, ctx),
+            ]),
+          )
+        }
         "String" => {
           if tys.length() != 0 {
             raise error_at(
@@ -10336,6 +10360,7 @@ fn is_builtin_type_name(name : String) -> Bool {
     | "HashMap"
     | "HashSet"
     | "Iter"
+    | "Iter2"
     | "String"
     | "Error"
     | "SourceLoc"
@@ -10400,7 +10425,15 @@ fn is_builtin_abstract_type(name : String) -> Bool {
 /// builtin `Abstract` spelling. Any other tuple struct has no
 /// representation in the subset and keeps the rejection.
 fn is_builtin_tuple_struct_decl(decl : @syntax.TypeDecl) -> Bool {
-  if decl.tycon != "UninitializedArray" {
+  // `Iter2[X, Y](Iter[(X, Y)])` (core `iterator.mbt`): a single-
+  // field tuple struct wrapping an `Iter` of pairs. Like
+  // `UninitializedArray` the declaration is accepted and ignored:
+  // `extract_type` resolves `Iter2[X, Y]` through its dedicated arm
+  // to the degraded `TyIter(TyTuple([X, Y]))`, and the `Iter2::*`
+  // method declarations keep the receiver rejection (their bodies
+  // read `self.0`, which has no representation on a degraded
+  // `ResIter` receiver).
+  if decl.tycon != "UninitializedArray" && decl.tycon != "Iter2" {
     return false
   }
   match decl.components {

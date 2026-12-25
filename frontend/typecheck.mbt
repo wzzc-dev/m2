@@ -427,6 +427,8 @@ priv enum TeKind {
   /// `c.to_int()` — `Char` code point -> `Int` (identity on the
   /// `i32` container).
   TECharToInt(TypedExpr)
+  /// `b.to_int()` — `Bool` -> `Int` (0/1, core `Bool::to_int`).
+  TEBoolToInt(TypedExpr)
   /// `c.to_uint()` — `Char` code point -> `UInt` (identity on the
   /// `i32` container).
   TECharToUInt(TypedExpr)
@@ -482,6 +484,23 @@ priv enum TeKind {
   /// `mb_bytes_range_equal` (takes ownership of both, aborts out of
   /// range). Result Bool.
   TEBytesRangeEqual(TypedExpr, TypedExpr, TypedExpr, TypedExpr, TypedExpr)
+  /// `s` viewed as a `StringView` over the whole string (core's
+  /// implicit `String` -> `StringView` coercion, e.g. `impl
+  /// ToStringView for String { self }`): the view takes ownership
+  /// of the string's fresh owned reference. Result `StringView`.
+  TEStringToView(TypedExpr)
+  /// `a == b` / `a != b` on `BytesView` (core `Eq for BytesView`):
+  /// length mismatch is `false`; otherwise byte-wise equality of
+  /// the two windows' backing ranges. Lowers by extracting each
+  /// view's `buf`/`start`/`length` and calling
+  /// `mb_bytes_range_equal` on fresh owned references.
+  TEBytesViewEq(TypedExpr, TypedExpr)
+  /// `a == b` / `a != b` between two containers of the same scalar
+  /// element type (`Array`, `FixedArray`, `ArrayView`,
+  /// `MutArrayView`, `ReadOnlyArray` in any combination): length
+  /// mismatch is `false`, otherwise element-wise equality. Result
+  /// Bool.
+  TEContainerEq(TypedExpr, TypedExpr)
   /// `bs.exact_view(start?, end?)` (core `Bytes::exact_view` /
   /// `BytesView::exact_view`) — bounds-checked `BytesView`
   /// sub-window; out-of-bounds traps.
@@ -3654,6 +3673,42 @@ fn require_int(actual : ResTy, op : String) -> Unit raise FrontendError {
 /// `UInt`, `UInt64`, `Int16`, `UInt16`). `Char` is a code point
 /// container, not an arithmetic integer: it supports comparisons
 /// but not `+`/`-`/`*`/`/`/`%`/shifts/bitwise ops.
+/// Whether `ty` is one of the container families whose `==` the
+/// subset lowers element-wise (headed arrays and their views).
+fn is_container_ty(ty : ResTy) -> Bool {
+  match ty {
+    ResArray(_)
+    | ResFixedArray(_)
+    | ResArrayView(_)
+    | ResMutArrayView(_)
+    | ResReadOnlyArray(_) => true
+    _ => false
+  }
+}
+
+///|
+/// Whether a container element type can be compared directly by
+/// `==` in the subset's scalar lowering (integers, floats, Bool,
+/// Char). Reference-typed elements would need per-element `Eq`
+/// dispatch, which the subset does not model.
+fn is_container_eq_elem(ty : ResTy) -> Bool {
+  match ty {
+    ResInt
+    | ResInt64
+    | ResUInt
+    | ResUInt64
+    | ResInt16
+    | ResUInt16
+    | ResByte
+    | ResChar
+    | ResFloat
+    | ResDouble
+    | ResBool => true
+    _ => false
+  }
+}
+
+///|
 fn is_integer_ty(ty : ResTy) -> Bool {
   match ty {
     ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 | ResByte =>
@@ -4315,6 +4370,7 @@ fn collect_break_types(
     TELNot(target_expr) => sub(target_expr)
     TECharFromInt(target_expr) => sub(target_expr)
     TECharToInt(target_expr) => sub(target_expr)
+    TEBoolToInt(target_expr) => sub(target_expr)
     TECharToUInt(target_expr) => sub(target_expr)
     TEBytesMake(len, init) => {
       sub(len)
@@ -4387,6 +4443,15 @@ fn collect_break_types(
       sub(other)
       sub(other_start)
       sub(len)
+    }
+    TEStringToView(target_expr) => sub(target_expr)
+    TEBytesViewEq(lhs, rhs) => {
+      sub(lhs)
+      sub(rhs)
+    }
+    TEContainerEq(lhs, rhs) => {
+      sub(lhs)
+      sub(rhs)
     }
     TEBytesExactView(target, start_opt, end_opt) => {
       sub(target)
@@ -8109,7 +8174,19 @@ fn check_expr_mut_try(
     SUnitLit => mk(TEUnitLit, ResUnit)
     SVar(name) =>
       match env.get(name) {
-        Some(ty) => mk(TEVar(name), ty_to_res(ty))
+        Some(ty) => {
+          let typed = mk(TEVar(name), ty_to_res(ty))
+          // Core's implicit `String` -> `StringView` coercion: a
+          // `String` value in a `StringView` expected position
+          // (the `impl ToStringView for String` body `self`)
+          // becomes a whole-string view, taking ownership of the
+          // fresh owned reference.
+          match (typed.ty, expected) {
+            (ResString, Some(ResStringView)) =>
+              mk(TEStringToView(typed), ResStringView)
+            _ => typed
+          }
+        }
         None =>
           match ctx.consts.get(name) {
             Some(decl) =>
@@ -8705,6 +8782,46 @@ fn check_expr_mut_try(
               // `Char` compares by code point (core `Eq`/`Compare`
               // for `Char`); both operands must be `Char`.
               expect_strict(rhs_typed.ty, TyChar, "right operand of '\{op}'")
+            ResBytesView =>
+              // `BytesView == BytesView` (core `Eq for BytesView`):
+              // window contents, not identity.
+              expect_strict(
+                rhs_typed.ty,
+                TyBytesView,
+                "right operand of '\{op}'",
+              )
+            ResArray(elem)
+            | ResFixedArray(elem)
+            | ResArrayView(elem)
+            | ResMutArrayView(elem)
+            | ResReadOnlyArray(elem) => {
+              // Container equality across the headed/view families
+              // (core `Eq` impls compare window contents): both
+              // operands must be containers of the same element
+              // type, and the element must be a scalar the subset
+              // can compare directly (integer, float, Bool, Char).
+              match rhs_typed.ty {
+                ResArray(other)
+                | ResFixedArray(other)
+                | ResArrayView(other)
+                | ResMutArrayView(other)
+                | ResReadOnlyArray(other) =>
+                  if !res_eq(elem, other) {
+                    raise FrontendError(
+                      "operator '\{op}' requires both operands to have the same element type, found \{res_name(lhs_typed.ty)} and \{res_name(rhs_typed.ty)}",
+                    )
+                  }
+                _ =>
+                  raise FrontendError(
+                    "operator '\{op}' requires both operands to be containers, found \{res_name(lhs_typed.ty)} and \{res_name(rhs_typed.ty)}",
+                  )
+              }
+              if !is_container_eq_elem(elem) {
+                raise FrontendError(
+                  "operator '\{op}' on containers with non-scalar elements is not supported in the subset, found \{res_name(lhs_typed.ty)}",
+                )
+              }
+            }
             _ => {
               if !is_integer_ty(lhs_typed.ty) {
                 raise FrontendError(
@@ -8723,7 +8840,28 @@ fn check_expr_mut_try(
               }
             }
           }
-          mk(TEBin(op, lhs_typed, rhs_typed), ResBool)
+          if res_eq(lhs_typed.ty, ResBytesView) {
+            // `BytesView` equality is window-content equality;
+            // `!=` is its negation. `TEBytesViewEq` always computes
+            // `==`, so `!=` wraps it in a negation.
+            let eq = mk(TEBytesViewEq(lhs_typed, rhs_typed), ResBool)
+            if op == "!=" {
+              mk(TEUn("!", eq), ResBool)
+            } else {
+              eq
+            }
+          } else if is_container_ty(lhs_typed.ty) {
+            // Container equality (see the arm above): `TEContainerEq`
+            // always computes `==`; `!=` negates it.
+            let eq = mk(TEContainerEq(lhs_typed, rhs_typed), ResBool)
+            if op == "!=" {
+              mk(TEUn("!", eq), ResBool)
+            } else {
+              eq
+            }
+          } else {
+            mk(TEBin(op, lhs_typed, rhs_typed), ResBool)
+          }
         }
         "<" | "<=" | ">" | ">=" => {
           // Core coerces a numeric *literal* to the other operand's
@@ -8881,9 +9019,15 @@ fn check_expr_mut_try(
     SStringLit(units) => mk(TEStringLit(units), ResString)
     SArrayLit(elements) => {
       if elements.length() == 0 {
-        raise FrontendError(
-          "empty array literal has no element type in the subset; annotate it with a 'let mut' type, e.g. 'let mut xs : Array[Int] = []', or give it a non-empty initial value",
-        )
+        // `[]` as a `Bytes` value (core `Bytes::make`'s
+        // `return []` for `len < 0`): an empty byte sequence.
+        match expected {
+          Some(ResBytes) => return mk(TEBytesLit([]), ResBytes)
+          _ =>
+            raise FrontendError(
+              "empty array literal has no element type in the subset; annotate it with a 'let mut' type, e.g. 'let mut xs : Array[Int] = []', or give it a non-empty initial value",
+            )
+        }
       }
       // An expected `Array[elem]` type (from a call argument, a field
       // value or an annotation) guides the first element: a
@@ -9829,16 +9973,15 @@ fn check_expr_mut_try(
               )
           }
         ResFixedArray(_) =>
+          // Core `FixedArray` values are mutable through any
+          // binding (`let arr = FixedArray::make(...); arr[i] =
+          // ...`); lowering writes the payload in place, so only
+          // a variable receiver is required, not a `let mut` one.
           match array {
-            SVar(name) =>
-              if !mut_env.contains(name) {
-                raise FrontendError(
-                  "index assignment target: FixedArray '\{name}' must be a 'let mut' variable in the subset",
-                )
-              }
+            SVar(_) => ()
             _ =>
               raise FrontendError(
-                "index assignment target: FixedArray receiver must be a 'let mut' variable in the subset",
+                "index assignment target: FixedArray receiver must be a variable in the subset",
               )
           }
         _ => ()
@@ -11120,13 +11263,25 @@ fn check_expr_mut_try(
     }
     SCharToInt(argument) => {
       // `c.to_int()` (core `Char::to_int`): identity on the code
-      // point container.
+      // point container. `b.to_int()` (core `Bool::to_int`, a plain
+      // `if self { 1 } else { 0 }` in core): 0/1 widening of the
+      // `i1` value. A declared `Bool::to_int` in the package wins
+      // over the built-in form (checked first, as for Char).
       let typed = check_expr_mut_try(
         argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
         ResChar => mk(TECharToInt(typed), ResInt)
+        ResBool =>
+          match
+            try_declared_builtin_method(
+              "to_int", typed, env, mut_env, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx, expected, in_try,
+            ) {
+            Some(declared) => declared
+            None => mk(TEBoolToInt(typed), ResInt)
+          }
         ResNever =>
           raise FrontendError("'.to_int()' argument: expression never returns")
         other =>
@@ -11138,7 +11293,7 @@ fn check_expr_mut_try(
             Some(declared) => declared
             None =>
               raise FrontendError(
-                "'.to_int()' is only supported on Char in the subset, found \{res_name(other)}",
+                "'.to_int()' is only supported on Char and Bool in the subset, found \{res_name(other)}",
               )
           }
       }
@@ -11489,14 +11644,12 @@ fn check_expr_mut_try(
       // `FixedArray::make(len, init)`: `len` copies of `init`. The
       // element type comes from the `expected` `FixedArray[T]`
       // context (annotation / return type); without one it is
-      // inferred from the initializer.
+      // inferred from the initializer. A non-`FixedArray` outer
+      // `expected` (e.g. `Unit` from a statement position) is not
+      // a type context for this constructor and is ignored.
       let elem_ty = match expected {
         Some(ResFixedArray(elem)) => Some(elem)
-        Some(other) =>
-          raise FrontendError(
-            "'FixedArray::make' expects a FixedArray type context, found \{res_name(other)}",
-          )
-        None => None
+        _ => None
       }
       let len_typed = check_expr_mut_try(
         len,
@@ -11568,14 +11721,12 @@ fn check_expr_mut_try(
     SFixedArrayMakei(len, fun) => {
       // `FixedArray::makei(len, f)`: element `i` is `f(i)`. The
       // element type comes from the `expected` `FixedArray[T]`
-      // context or from the function's own return type.
+      // context or from the function's own return type. A
+      // non-`FixedArray` outer `expected` (statement position) is
+      // not a type context here and is ignored.
       let elem_ty = match expected {
         Some(ResFixedArray(elem)) => Some(elem)
-        Some(other) =>
-          raise FrontendError(
-            "'FixedArray::makei' expects a FixedArray type context, found \{res_name(other)}",
-          )
-        None => None
+        _ => None
       }
       let len_typed = check_expr_mut_try(
         len,
@@ -12924,6 +13075,15 @@ fn check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
+      // Core `_[_:_]` on `Bytes`/`BytesView` is the `BytesView`
+      // clamped slice (e.g. `Bytes::find`'s `target[:]`): route to
+      // the byte clamped-view nodes, which build a `BytesView`.
+      // `Bytes` transfers its fresh owned reference; a `BytesView`
+      // rebases onto the backing bytes.
+      let is_bytes_slice = match target_typed.ty {
+        ResBytes | ResBytesView => true
+        _ => false
+      }
       // Core `_[_:_]` alias of `clamped_view`: `MutArrayView` is
       // also a valid receiver (its result is still a read-only
       // `ArrayView[T]`, clamped against the current window).
@@ -12932,11 +13092,12 @@ fn check_expr_mut_try(
         ResFixedArray(elem) => elem
         ResArrayView(elem) => elem
         ResMutArrayView(elem) => elem
+        ResBytes | ResBytesView => ResByte
         ResNever =>
           raise FrontendError("array view target: expression never returns")
         other =>
           raise FrontendError(
-            "array view target: expected an Array, FixedArray, ArrayView or MutArrayView type, found \{res_name(other)}",
+            "array view target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes or BytesView type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {
@@ -12961,10 +13122,25 @@ fn check_expr_mut_try(
         }
         None => None
       }
-      mk(
-        TEArrayView(target_typed, start_typed, end_typed),
-        ResArrayView(elem_ty),
-      )
+      if is_bytes_slice {
+        match target_typed.ty {
+          ResBytes =>
+            mk(
+              TEBytesArrayClampedView(target_typed, start_typed, end_typed),
+              ResBytesView,
+            )
+          _ =>
+            mk(
+              TEBytesClampedView(target_typed, start_typed, end_typed),
+              ResBytesView,
+            )
+        }
+      } else {
+        mk(
+          TEArrayView(target_typed, start_typed, end_typed),
+          ResArrayView(elem_ty),
+        )
+      }
     }
     SMutArrayView(target, start_opt, end_opt) => {
       // Core `Array::mut_view` / `MutArrayView::mut_view`. Both
@@ -13196,14 +13372,18 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
-        ResArrayView(_) | ResMutArrayView(_) => ()
+        // `StringView` and `BytesView` share the `{ buf, start,
+        // end }` view layout, so the same field-1 load serves
+        // their `start_offset()` too (core delegates to `start()`).
+        ResArrayView(_) | ResMutArrayView(_) | ResStringView | ResBytesView =>
+          ()
         ResNever =>
           raise FrontendError(
             "'.start_offset()' target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'.start_offset()' target: expected an ArrayView or MutArrayView type, found \{res_name(other)}",
+            "'.start_offset()' target: expected an ArrayView, MutArrayView, StringView or BytesView type, found \{res_name(other)}",
           )
       }
       mk(TEStartOffset(target_typed), ResInt)
@@ -13218,22 +13398,56 @@ fn check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
+      // `FixedArray::unsafe_get` / `UninitializedArray::unsafe_get`
+      // (core intrinsic `%fixedarray.unsafe_get`): unchecked load
+      // at `buf[index]`, lowered through the intrinsic's own
+      // `TEPrim` arm.
+      match target_typed.ty {
+        ResFixedArray(elem) | ResUninitializedArray(elem) => {
+          let index_typed = check_expr_mut_try(
+            index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          require_int(index_typed.ty, "'.unsafe_get()' index")
+          return mk(
+            TEPrim("%fixedarray.unsafe_get", [target_typed, index_typed]),
+            elem,
+          )
+        }
+        _ => ()
+      }
       let elem_ty = match target_typed.ty {
         ResArray(elem) | ResArrayView(elem) | ResMutArrayView(elem) => elem
         ResBytesView => ResByte
-        ResStringView => ResUInt16
+        ResStringView | ResString => ResUInt16
         ResNever =>
           raise FrontendError(
             "'.unsafe_get()' target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'.unsafe_get()' target: expected an Array, ArrayView, MutArrayView, BytesView or StringView type, found \{res_name(other)}",
+            "'.unsafe_get()' target: expected an Array, ArrayView, MutArrayView, BytesView, String, StringView, FixedArray or UninitializedArray type, found \{res_name(other)}",
           )
       }
+      // The index is an `Int` offset: it is checked without the
+      // enclosing `expected` (the element type must not retype a
+      // literal index, e.g. `str.unsafe_get(0)` in a `UInt16`
+      // context).
       let index_typed = check_expr_mut_try(
-        index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        index,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
       )
       // A `Byte` index is accepted as its `i32` container value,
       // like `SIndexGet` / `SGet` (the `expected` hint can type a
@@ -13851,6 +14065,46 @@ fn check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
+      // `BytesView::find` / `Bytes::find` (core `bytes_find.mbt`):
+      // a declared builtin-receiver method in this package wins
+      // over the String-only intrinsic form; its body delegates to
+      // `find_index`. A `Bytes` receiver reaches here through
+      // `Bytes::find` only when the declaration is present, so a
+      // missing declaration falls through to the String rejection.
+      match target_typed.ty {
+        ResBytes | ResBytesView => {
+          let recv = match target_typed.ty {
+            ResBytes => "Bytes"
+            _ => "BytesView"
+          }
+          if ctx.builtin_methods.contains(builtin_method_key(recv, "find")) {
+            return check_builtin_method_call(
+              recv,
+              "find",
+              target_typed,
+              [sub],
+              [],
+              env,
+              mut_env,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              expected,
+              in_try,
+            )
+          }
+          raise FrontendError(
+            "'.find()' target: expected a String, found \{res_name(target_typed.ty)}",
+          )
+        }
+        _ => ()
+      }
       match target_typed.ty {
         ResString => ()
         ResNever =>
@@ -14525,9 +14779,25 @@ fn check_expr_mut_try(
       mk(TELetDiscard(rhs_typed, body_typed), body_typed.ty)
     }
     SIf(cond, then_expr, else_opt) => {
+      // The condition is always `Bool`: the enclosing `expected`
+      // (the if-expression's own result type, e.g. the function's
+      // return type) must not leak into it — a numeric literal in
+      // `n > 1023` would otherwise be coerced to the result type.
       let cond_typed = check_expr_mut_try(
-        cond, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        cond,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
       )
       require_bool(cond_typed.ty, "if condition")
       match else_opt {
@@ -14539,28 +14809,62 @@ fn check_expr_mut_try(
           // first; if that fails, check the else-branch and retry
           // the then-branch guided by its type (the mirror image
           // guides the else-branch when the then-branch succeeded).
+          // The then-branch is checked without the enclosing
+          // `expected` first: it types a numeric literal against
+          // the *other* branch (e.g. `if c { index } else { 0 }`
+          // in a `UInt16` context must keep `0` as `Int` to match
+          // `index`, not widen it to `UInt16`).
           let then_attempt : TypedExpr? = Some(
             check_expr_mut_try(
-              then_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-              effects, resume_ty, ctx, expected, in_try,
+              then_expr,
+              env,
+              mut_env,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              None,
+              in_try,
             ),
           ) catch {
             FrontendError(_) => None
           }
           match then_attempt {
             Some(then_typed) => {
-              let else_expected = match expected {
-                Some(_) => expected
-                None =>
-                  match then_typed.ty {
-                    ResNever => None
-                    _ => Some(then_typed.ty)
-                  }
+              let else_expected = match then_typed.ty {
+                ResNever => expected
+                _ => Some(then_typed.ty)
               }
               let else_typed = check_expr_mut_try(
                 else_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
                 effects, resume_ty, ctx, else_expected, in_try,
               )
+              // A branch whose literal widened past the other
+              // branch (e.g. `if c { 0 } else { 9223372036854775807L }`
+              // in an `Int64` function: the unhinted `0` stayed
+              // `Int` while the `L` literal is `Int64`) retries
+              // the then-branch under the enclosing `expected`,
+              // which types the literal to the shared width.
+              if !res_eq(then_typed.ty, else_typed.ty) &&
+                expected is Some(_) &&
+                !res_eq(then_typed.ty, ResNever) &&
+                !res_eq(else_typed.ty, ResNever) {
+                let then_retried = check_expr_mut_try(
+                  then_expr, env, mut_env, loops, sigs, ret_ty, generic, records,
+                  seen, effects, resume_ty, ctx, expected, in_try,
+                )
+                if res_eq(then_retried.ty, else_typed.ty) {
+                  return mk(
+                    TEIf(cond_typed, then_retried, Some(else_typed)),
+                    else_typed.ty,
+                  )
+                }
+              }
               let result_ty = loose_unify(
                 then_typed.ty,
                 else_typed.ty,
@@ -15285,6 +15589,9 @@ fn check_expr_mut_try(
     SReturn(value_opt) =>
       match value_opt {
         Some(value) => {
+          // Guide the value by the function's return type so a
+          // parameterless variant (`return None` in a
+          // `-> UInt16?` function) infers its enum instantiation.
           let typed = check_expr_mut_try(
             value,
             env,
@@ -15298,7 +15605,7 @@ fn check_expr_mut_try(
             effects,
             resume_ty,
             ctx,
-            None,
+            Some(ty_to_res(ret_ty)),
             in_try,
           )
           expect_loose(typed.ty, ret_ty, "return value")
@@ -16121,9 +16428,26 @@ fn check_expr_mut_try(
       }
       match aug_op {
         None => {
+          // Type the right-hand side against the target's own
+          // type, not the enclosing `expected`: a literal in
+          // `n = 1023` inside a `Double` function body must stay
+          // `Int` (the then-branch inherits the if-expression's
+          // expected type).
           let rhs_typed = check_expr_mut_try(
-            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
+            rhs,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            Some(ty_to_res(resolve_decl_ty(target_ty, ctx))),
+            in_try,
           )
           expect_strict(rhs_typed.ty, target_ty, "assigned value to '\{name}'")
           mk(TEAssign(name, rhs_typed, None), ResUnit)
@@ -16137,9 +16461,25 @@ fn check_expr_mut_try(
                   "augmented assignment '\{op}=' requires an integer or floating-point variable in the subset, got '\{name}' of type \{ty_name(target_ty)}",
                 )
               }
+              // The right-hand side is typed against the target's
+              // own type, not the enclosing `expected`: a numeric
+              // literal in `n += 1022 - 53` inside a `Double`
+              // function body must stay `Int`.
               let rhs_typed = check_expr_mut_try(
-                rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-                resume_ty, ctx, expected, in_try,
+                rhs,
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                Some(target_res),
+                in_try,
               )
               if is_float_ty(target_res) {
                 require_same_float(target_res, rhs_typed.ty, op)
@@ -16850,9 +17190,25 @@ fn check_expr_mut_try(
       )
     }
     SMethodCall(receiver, method, arguments, labelled) => {
+      // The receiver is typed without the enclosing `expected`:
+      // the method result's type must not retype a numeric
+      // literal inside the receiver expression (`(0x3ff + n)
+      // .to_uint64()` must keep `n`'s `Int` type).
       let receiver_typed = check_expr_mut_try(
-        receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        receiver,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
       )
       // A builtin-typed receiver (`true.to_int()`, `xs.push(1)`)
       // dispatches to an ordinary `Type::method` declaration
@@ -25324,6 +25680,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       TELNot(argument) => walk(argument)
       TECharFromInt(argument) => walk(argument)
       TECharToInt(argument) => walk(argument)
+      TEBoolToInt(argument) => walk(argument)
       TECharToUInt(argument) => walk(argument)
       TEBytesMake(len, init) => {
         walk(len)
@@ -25522,6 +25879,15 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(other)
         walk(other_start)
         walk(len)
+      }
+      TEStringToView(target) => walk(target)
+      TEBytesViewEq(lhs, rhs) => {
+        walk(lhs)
+        walk(rhs)
+      }
+      TEContainerEq(lhs, rhs) => {
+        walk(lhs)
+        walk(rhs)
       }
       TEBytesExactView(target, start_opt, end_opt) => {
         walk(target)
@@ -27120,6 +27486,7 @@ fn collect_container_types(
         TELNot(argument) => walk(argument)
         TECharFromInt(argument) => walk(argument)
         TECharToInt(argument) => walk(argument)
+        TEBoolToInt(argument) => walk(argument)
         TECharToUInt(argument) => walk(argument)
         TEBytesMake(len, init) => {
           walk(len)
@@ -27325,6 +27692,15 @@ fn collect_container_types(
           walk(other_start)
           walk(len)
         }
+        TEBytesViewEq(lhs, rhs) => {
+          walk(lhs)
+          walk(rhs)
+        }
+        TEContainerEq(lhs, rhs) => {
+          walk(lhs)
+          walk(rhs)
+        }
+        TEStringToView(target) => walk(target)
         TEBytesExactView(target, start_opt, end_opt) => {
           walk(target)
           match start_opt {
@@ -28054,6 +28430,7 @@ fn collect_tuple_types(
         TELNot(argument) => walk(argument)
         TECharFromInt(argument) => walk(argument)
         TECharToInt(argument) => walk(argument)
+        TEBoolToInt(argument) => walk(argument)
         TECharToUInt(argument) => walk(argument)
         TEBytesMake(len, init) => {
           walk(len)
@@ -28259,6 +28636,15 @@ fn collect_tuple_types(
           walk(other_start)
           walk(len)
         }
+        TEBytesViewEq(lhs, rhs) => {
+          walk(lhs)
+          walk(rhs)
+        }
+        TEContainerEq(lhs, rhs) => {
+          walk(lhs)
+          walk(rhs)
+        }
+        TEStringToView(target) => walk(target)
         TEBytesExactView(target, start_opt, end_opt) => {
           walk(target)
           match start_opt {

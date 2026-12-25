@@ -174,8 +174,11 @@ test "FixedArray slicing produces an ArrayView" {
 
 ///|
 test "FixedArray rejects writes through immutable bindings" {
+  // Index writes through a `let` binding are allowed (core
+  // `FixedArray` values are mutable through any binding); only a
+  // non-variable receiver is rejected.
   expect_failure(
-    "fn f(xs : FixedArray[Int]) -> Int { xs[0] = 9; xs[0] }", "index assignment target: FixedArray 'xs' must be a 'let mut' variable in the subset",
+    "fn f(xs : Array[FixedArray[Int]]) -> Int { xs[0][0] = 9; xs[0][0] }", "index assignment target: FixedArray receiver must be a variable in the subset",
   )
   // `.set()` on a FixedArray is allowed only through a `let mut`
   // binding (its lowering bounds-checks, unlike plain `Array::set`).

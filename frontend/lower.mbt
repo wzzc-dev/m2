@@ -3288,6 +3288,17 @@ fn Lowerer::lower_expr(
           argument, env, mut_env, loops, "'.to_int()' argument",
         ),
       )
+    TEBoolToInt(argument) =>
+      // `b.to_int()` (core `Bool::to_int`): widen the `i1` value
+      // to `i32` (0/1).
+      Some(
+        self.builder.createZExt(
+          self.lower_as_value(
+            argument, env, mut_env, loops, "'.to_int()' argument",
+          ),
+          (self.i32_ty : &@IR.IntegerType),
+        ),
+      )
     TECharToUInt(argument) =>
       // `c.to_uint()` (core `Char::to_uint`): identity on the code
       // point container, reinterpreted as unsigned.
@@ -6275,6 +6286,10 @@ fn Lowerer::lower_expr(
       self.lower_bytes_range_equal(
         target, start, other, other_start, len, env, mut_env, loops,
       )
+    TEBytesViewEq(lhs, rhs) =>
+      self.lower_bytes_view_eq(lhs, rhs, env, mut_env, loops)
+    TEContainerEq(lhs, rhs) =>
+      self.lower_container_eq(lhs, rhs, env, mut_env, loops)
     TEBytesReadInt(target, index, kind) =>
       self.lower_bytes_read_int(target, index, kind, env, mut_env, loops)
     TEV128(intrinsic, args) =>
@@ -6305,6 +6320,8 @@ fn Lowerer::lower_expr(
       self.lower_string_get_view(
         target, start_opt, end_opt, env, mut_env, loops,
       )
+    TEStringToView(target) =>
+      self.lower_string_to_view(target, env, mut_env, loops)
     TEStringViewGetView(target, start_opt, end_opt) =>
       self.lower_string_view_get_view(
         target, start_opt, end_opt, env, mut_env, loops,
@@ -12150,6 +12167,26 @@ fn Lowerer::lower_unsafe_get(
       }
       return Some(element)
     }
+    ResString => {
+      // `String::unsafe_get`: unchecked `i16` code unit at the
+      // absolute index (the backing string is the `String`
+      // itself, `start == 0`), zero-extended; no bounds check.
+      let string_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'.unsafe_get()' target",
+      )
+      let index_value = self.lower_as_value(
+        index, env, mut_env, loops, "'.unsafe_get()' index",
+      )
+      let unit = self.builder.createLoad(
+        (self.i16_ty : &@IR.Type),
+        self.element_ptr(string_ptr, (self.i16_ty : &@IR.Type), index_value),
+      )
+      let element = self.zero_extend_i16(unit)
+      if !self.block_terminated() {
+        self.drop_value(target.ty, string_ptr)
+      }
+      return Some(element)
+    }
     _ => ()
   }
   match target.ty {
@@ -12395,6 +12432,32 @@ fn Lowerer::lower_string_get_view(
   let _ = result.addIncoming(some_result, some_end)
   let _ = result.addIncoming(none_result, none_end)
   Some((result : &@IR.Value))
+}
+
+///|
+/// Lower a `String` viewed as a `StringView` over the whole
+/// string: `construct_string_view` over `[0, length)`, taking
+/// ownership of the string's fresh owned reference (the view
+/// holds it in field 0, as in `lower_array_view`'s non-view
+/// branch).
+fn Lowerer::lower_string_to_view(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let str_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.to_string_view()' target",
+  )
+  let len = self.builder.createLoad(self.i32_ty, self.header_meta_ptr(str_ptr))
+  Some(
+    self.construct_string_view(
+      str_ptr,
+      (self.ctx.getConstInt32(0) : &@IR.Value),
+      len,
+    ),
+  )
 }
 
 ///|
@@ -15348,6 +15411,266 @@ fn Lowerer::lower_bytes_range_equal(
       target_ptr, start_value, other_ptr, other_start_value, len_value,
     ]),
   )
+}
+
+///|
+/// Lower `a == b` on `BytesView` (core `Eq for BytesView`): a
+/// length mismatch is `false` without touching the buffers;
+/// otherwise the two windows' bytes are compared through
+/// `mb_bytes_range_equal` on fresh owned references to the backing
+/// `Bytes` (incref'd here, consumed by the runtime). Both view
+/// objects themselves are dropped once their fields are read.
+fn Lowerer::lower_bytes_view_eq(
+  self : Lowerer,
+  lhs : TypedExpr,
+  rhs : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let lhs_ptr = self.lower_as_value(
+    lhs, env, mut_env, loops, "BytesView '==' target",
+  )
+  let rhs_ptr = self.lower_as_value(
+    rhs, env, mut_env, loops, "BytesView '==' argument",
+  )
+  let lhs_buf = self.builder.createLoad(
+    self.ptr_ty,
+    self.view_field_ptr(lhs_ptr, 0, self.ptr_ty),
+  )
+  let lhs_start = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(lhs_ptr, 1, self.i32_ty),
+  )
+  let lhs_len = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(lhs_ptr, 2, self.i32_ty),
+  )
+  let rhs_buf = self.builder.createLoad(
+    self.ptr_ty,
+    self.view_field_ptr(rhs_ptr, 0, self.ptr_ty),
+  )
+  let rhs_start = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(rhs_ptr, 1, self.i32_ty),
+  )
+  let rhs_len = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(rhs_ptr, 2, self.i32_ty),
+  )
+  let func = self.builder.getInsertFunction()
+  let equal_bb = self.add_block(func, "bytesview_eq_equal")
+  let diff_bb = self.add_block(func, "bytesview_eq_diff")
+  let merge_bb = self.add_block(func, "bytesview_eq_merge")
+  let same_len = self.builder.createICmpEQ(lhs_len, rhs_len)
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(same_len, equal_bb, diff_bb)
+  }
+  self.builder.setInsertPoint(equal_bb)
+  // `mb_bytes_range_equal` takes ownership of both backing
+  // references and aborts out of range; give it fresh ones. The
+  // windows are in-bounds by construction, so this cannot trap.
+  let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [lhs_buf])
+  let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [rhs_buf])
+  let equal = self.call_runtime("mb_bytes_range_equal", [
+    lhs_buf, lhs_start, rhs_buf, rhs_start, lhs_len,
+  ])
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(diff_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createPHI(
+    self.i1_ty,
+    name=self.fresh_name("bytesview_eq"),
+  )
+  let _ = result.addIncoming(equal, equal_bb)
+  let _ = result.addIncoming(
+    (self.ctx.getConstBool(false) : &@IR.Value),
+    diff_bb,
+  )
+  self.drop_value(lhs.ty, lhs_ptr)
+  self.drop_value(rhs.ty, rhs_ptr)
+  Some(result)
+}
+
+///|
+/// Lower `a == b` between two containers of the same scalar element
+/// type (`Array`/`FixedArray`/`ArrayView`/`MutArrayView`/
+/// `ReadOnlyArray`): a length mismatch is `false`; otherwise the
+/// elements are compared in order, stopping at the first mismatch.
+/// Headed containers read their length from the header and index
+/// the payload directly; views read `start`/`length` fields and
+/// index `buf[start + i]`. Elements are scalars, so no incref/drop
+/// is owed per element.
+fn Lowerer::lower_container_eq(
+  self : Lowerer,
+  lhs : TypedExpr,
+  rhs : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match lhs.ty {
+    ResArray(elem)
+    | ResFixedArray(elem)
+    | ResArrayView(elem)
+    | ResMutArrayView(elem)
+    | ResReadOnlyArray(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: container equality target is not a container",
+      )
+  }
+  let lhs_ptr = self.lower_as_value(
+    lhs, env, mut_env, loops, "container '==' target",
+  )
+  let rhs_ptr = self.lower_as_value(
+    rhs, env, mut_env, loops, "container '==' argument",
+  )
+  let (lhs_len, lhs_buf, lhs_base) = match lhs.ty {
+    ResArrayView(_) | ResMutArrayView(_) =>
+      (
+        self.builder.createLoad(
+          self.i32_ty,
+          self.view_field_ptr(lhs_ptr, 2, self.i32_ty),
+        ),
+        self.builder.createLoad(
+          self.ptr_ty,
+          self.view_field_ptr(lhs_ptr, 0, self.ptr_ty),
+        ),
+        self.builder.createLoad(
+          self.i32_ty,
+          self.view_field_ptr(lhs_ptr, 1, self.i32_ty),
+        ),
+      )
+    _ =>
+      (
+        self.builder.createLoad(self.i32_ty, self.header_meta_ptr(lhs_ptr)),
+        lhs_ptr,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+  }
+  let (rhs_len, rhs_buf, rhs_base) = match rhs.ty {
+    ResArrayView(_) | ResMutArrayView(_) =>
+      (
+        self.builder.createLoad(
+          self.i32_ty,
+          self.view_field_ptr(rhs_ptr, 2, self.i32_ty),
+        ),
+        self.builder.createLoad(
+          self.ptr_ty,
+          self.view_field_ptr(rhs_ptr, 0, self.ptr_ty),
+        ),
+        self.builder.createLoad(
+          self.i32_ty,
+          self.view_field_ptr(rhs_ptr, 1, self.i32_ty),
+        ),
+      )
+    _ =>
+      (
+        self.builder.createLoad(self.i32_ty, self.header_meta_ptr(rhs_ptr)),
+        rhs_ptr,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+  }
+  let func = self.builder.getInsertFunction()
+  let equal_bb = self.add_block(func, "container_eq_equal")
+  let diff_bb = self.add_block(func, "container_eq_diff")
+  let merge_bb = self.add_block(func, "container_eq_merge")
+  let same_len = self.builder.createICmpEQ(lhs_len, rhs_len)
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(same_len, equal_bb, diff_bb)
+  }
+  // Equal-length branch: walk `i` from 0 to `lhs_len`, exiting to
+  // the diff merge block on the first element mismatch.
+  self.builder.setInsertPoint(equal_bb)
+  let index = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("container_eq_i"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index,
+  )
+  let cond_bb = self.add_block(func, "container_eq_cond")
+  let body_bb = self.add_block(func, "container_eq_body")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let i_value = self.builder.createLoad(self.i32_ty, index)
+  let in_range = self.builder.createICmpSLT(i_value, lhs_len)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let elem_ir_ty = self.elem_type(elem_ty)
+  let lhs_elem = self.builder.createLoad(
+    elem_ir_ty,
+    self.element_ptr(
+      lhs_buf,
+      elem_ir_ty,
+      self.builder.createAdd(lhs_base, i_value),
+    ),
+  )
+  let rhs_elem = self.builder.createLoad(
+    elem_ir_ty,
+    self.element_ptr(
+      rhs_buf,
+      elem_ir_ty,
+      self.builder.createAdd(rhs_base, i_value),
+    ),
+  )
+  let elems_eq = match elem_ty {
+    ResFloat => self.builder.createFCmpOEQ(lhs_elem, rhs_elem)
+    ResDouble => self.builder.createFCmpOEQ(lhs_elem, rhs_elem)
+    _ => self.builder.createICmpEQ(lhs_elem, rhs_elem)
+  }
+  let next_bb = self.add_block(func, "container_eq_next")
+  let mismatch_bb = self.add_block(func, "container_eq_mismatch")
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(elems_eq, next_bb, mismatch_bb)
+  }
+  self.builder.setInsertPoint(next_bb)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(i_value, (self.ctx.getConstInt32(1) : &@IR.Value)),
+    index,
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(mismatch_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(diff_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createPHI(
+    self.i1_ty,
+    name=self.fresh_name("container_eq"),
+  )
+  let _ = result.addIncoming(
+    (self.ctx.getConstBool(true) : &@IR.Value),
+    cond_bb,
+  )
+  let _ = result.addIncoming(
+    (self.ctx.getConstBool(false) : &@IR.Value),
+    mismatch_bb,
+  )
+  let _ = result.addIncoming(
+    (self.ctx.getConstBool(false) : &@IR.Value),
+    diff_bb,
+  )
+  self.drop_value(lhs.ty, lhs_ptr)
+  self.drop_value(rhs.ty, rhs_ptr)
+  Some(result)
 }
 
 ///|

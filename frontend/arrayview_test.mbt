@@ -117,7 +117,7 @@ test "array view rejects writes, mutation and iteration" {
     "fn f(xs : Array[Int]) -> Int { let mut v = xs[0:1]; v[0] = 9; v[0] }", "index assignment target: expected an Array, FixedArray or MutArrayView type, found ArrayView[Int]",
   )
   expect_failure(
-    "fn f(xs : Int) -> Int { xs[0:1].length() }", "array view target: expected an Array, FixedArray, ArrayView or MutArrayView type",
+    "fn f(xs : Int) -> Int { xs[0:1].length() }", "array view target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes or BytesView type",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs[true:1].length() }", "operand of 'array view start': expected Int, found Bool",
@@ -623,6 +623,9 @@ test "array view methods reject wrong receivers and bad arguments" {
   expect_failure(
     "fn f(n : Int) -> Int { n.clamped_view().length() }", "'.clamped_view()' target: expected an Array, FixedArray, ArrayView, MutArrayView, ReadOnlyArray, Bytes, BytesView, String or StringView type, found Int",
   )
+  expect_failure(
+    "fn f(s : String) -> Int { s.start_offset() }", "'.start_offset()' target: expected an ArrayView, MutArrayView, StringView or BytesView type, found String",
+  )
   // `Array` receivers are now accepted for `get_view`/`clamped_view`
   // (core `Array::get_view` / `Array::clamped_view`); `Array` is
   // still rejected for `start_offset` / `to_owned`.
@@ -634,7 +637,7 @@ test "array view methods reject wrong receivers and bad arguments" {
     "fn f(xs : Array[Int]) -> Int { xs.clamped_view(end=\"x\").length() }", "operand of ''.clamped_view()' end': expected Int, found String",
   )
   expect_failure(
-    "fn f(xs : Array[Int]) -> Int { xs.start_offset() }", "'.start_offset()' target: expected an ArrayView or MutArrayView type, found Array[Int]",
+    "fn f(xs : Array[Int]) -> Int { xs.start_offset() }", "'.start_offset()' target: expected an ArrayView, MutArrayView, StringView or BytesView type, found Array[Int]",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs.to_owned().length() }", "'.to_owned()' target: expected an ArrayView type, found Array[Int]",
@@ -1171,13 +1174,13 @@ test "unsafe_view lowers without checks, rebasing view sources" {
 
 ///|
 test "unsafe_get/unsafe_set/unsafe_view reject bad receivers and arguments" {
-  // Array::unsafe_get is valid now; the remaining receivers are rejected.
+  // Array, FixedArray, String and view receivers are valid now;
+  // unrelated receivers are still rejected.
   expect_failure(
-    "fn f() -> Int { let mut xs : FixedArray[Int] = [1, 2]; xs.unsafe_get(0) }",
-    "'.unsafe_get()' target: expected an Array, ArrayView, MutArrayView, BytesView or StringView type, found FixedArray[Int]",
+    "fn f(n : Int) -> Int { n.unsafe_get(0) }", "'.unsafe_get()' target: expected an Array, ArrayView, MutArrayView, BytesView, String, StringView, FixedArray or UninitializedArray type, found Int",
   )
   expect_failure(
-    "fn f(s : String) -> Int { s.unsafe_get(0) }", "'.unsafe_get()' target: expected an Array, ArrayView, MutArrayView, BytesView or StringView type, found String",
+    "fn f(b : Bool) -> Int { b.unsafe_get(0) }", "'.unsafe_get()' target: expected an Array, ArrayView, MutArrayView, BytesView, String, StringView, FixedArray or UninitializedArray type, found Bool",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs[0:1].unsafe_get(\"x\") }", "operand of ''.unsafe_get()' index': expected Int, found String",
