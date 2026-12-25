@@ -6188,6 +6188,10 @@ fn Lowerer::lower_expr(
       self.lower_uninit_make_with_blit(
         src, allocate_len, src_offset, dst_offset, blit_len, env, mut_env, loops,
       )
+    TEUninitMakeAndBlit(src, allocate_len, len, src_offset, dst_offset) =>
+      self.lower_uninit_make_and_blit(
+        src, allocate_len, len, src_offset, dst_offset, env, mut_env, loops,
+      )
     TEUninitMakeWithInitBlit(
       src,
       allocate_len,
@@ -17044,6 +17048,140 @@ fn Lowerer::lower_uninit_make_with_blit(
     false,
     false,
     "ua_make_blit",
+    entry_bb,
+    merge_bb,
+  )
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(src.ty, src_ptr)
+  Some(result_ptr)
+}
+
+///|
+/// Lower the checked `UninitializedArray::make_and_blit`: evaluate
+/// the five arguments, trap via `mb_abort` when any core bound
+/// fails (`allocate_len >= 0`, `len >= 0`, `src_offset >= 0`,
+/// `dst_offset >= 0`, `src_offset + len <= src.length()`,
+/// `dst_offset + len <= allocate_len`), then allocate a fresh
+/// `UninitializedArray` of `allocate_len` and blit `len` elements
+/// from `src` into it at `dst_offset` (the unchecked
+/// `lower_uninit_make_with_blit` tail). The source pointer is
+/// loaded once, so a failing check never drops it; on the passing
+/// path the source is dropped after the blit, exactly like the
+/// unsafe form.
+fn Lowerer::lower_uninit_make_and_blit(
+  self : Lowerer,
+  src : TypedExpr,
+  allocate_len : TypedExpr,
+  len : TypedExpr,
+  src_offset : TypedExpr,
+  dst_offset : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match src.ty {
+    ResUninitializedArray(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: 'UninitializedArray::make_and_blit' source is not an UninitializedArray",
+      )
+  }
+  let src_ptr = self.lower_as_value(
+    src, env, mut_env, loops, "'UninitializedArray::make_and_blit' source",
+  )
+  let allocate_len_value = self.lower_as_value(
+    allocate_len, env, mut_env, loops, "'UninitializedArray::make_and_blit' allocate_len",
+  )
+  let len_value = self.lower_as_value(
+    len, env, mut_env, loops, "'UninitializedArray::make_and_blit' len",
+  )
+  let src_offset_value = self.lower_as_value(
+    src_offset, env, mut_env, loops, "'UninitializedArray::make_and_blit' src_offset",
+  )
+  let dst_offset_value = self.lower_as_value(
+    dst_offset, env, mut_env, loops, "'UninitializedArray::make_and_blit' dst_offset",
+  )
+  let zero = (self.ctx.getConstInt32(0) : &@IR.Value)
+  let src_length = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(src_ptr),
+  )
+  let src_end = self.builder.createAdd(src_offset_value, len_value)
+  let dst_end = self.builder.createAdd(dst_offset_value, len_value)
+  let ok = self.builder.createAnd(
+    self.builder.createAnd(
+      self.builder.createAnd(
+        self.builder.createICmpSGE(allocate_len_value, zero),
+        self.builder.createICmpSGE(len_value, zero),
+      ),
+      self.builder.createICmpSGE(src_offset_value, zero),
+    ),
+    self.builder.createAnd(
+      self.builder.createAnd(
+        self.builder.createICmpSGE(dst_offset_value, zero),
+        self.builder.createICmpSLE(src_end, src_length),
+      ),
+      self.builder.createICmpSLE(dst_end, allocate_len_value),
+    ),
+  )
+  let func = self.builder.getInsertFunction()
+  let ok_bb = self.add_block(func, "ua_make_and_blit_ok")
+  let trap_bb = self.add_block(func, "ua_make_and_blit_trap")
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(ok, ok_bb, trap_bb)
+  }
+  self.builder.setInsertPoint(trap_bb)
+  let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
+  match func.getReturnType().asTypeEnum() {
+    VoidType(_) => {
+      let _ = self.builder.createRetVoid()
+    }
+    Int1Type(_) => {
+      let _ = self.builder.createRet(
+        (self.ctx.getConstBool(false) : &@IR.Value),
+      )
+    }
+    Int32Type(_) => {
+      let _ = self.builder.createRet((self.ctx.getConstInt32(0) : &@IR.Value))
+    }
+    Int64Type(_) => {
+      let _ = self.builder.createRet((self.ctx.getConstInt64(0) : &@IR.Value))
+    }
+    FloatType(_) => {
+      let _ = self.builder.createRet((self.ctx.getConstFloat(0.0) : &@IR.Value))
+    }
+    DoubleType(_) => {
+      let _ = self.builder.createRet(
+        (self.ctx.getConstDouble(0.0) : &@IR.Value),
+      )
+    }
+    PointerType(_) => {
+      let _ = self.builder.createRet(
+        (self.ctx.getConstPointerNull(self.ptr_ty) : &@IR.Value),
+      )
+    }
+    _ => {
+      let _ = self.builder.createRet((self.ctx.getConstInt32(0) : &@IR.Value))
+    }
+  }
+  self.builder.setInsertPoint(ok_bb)
+  let result_ptr = self.alloc_array_payload(elem_ty, allocate_len_value)
+  let merge_bb = self.add_block(func, "ua_make_and_blit_merge")
+  let entry_bb = self.add_block(func, "ua_make_and_blit_entry")
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(entry_bb)
+  }
+  self.blit_copy_loop(
+    result_ptr,
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    dst_offset_value,
+    src_ptr,
+    src_offset_value,
+    len_value,
+    elem_ty,
+    false,
+    false,
+    "ua_make_and_blit",
     entry_bb,
     merge_bb,
   )

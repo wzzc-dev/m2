@@ -380,6 +380,11 @@ priv enum TeKind {
   /// elements blit from `src` (`UninitializedArray` or `FixedArray`
   /// source). Returns the fresh array.
   TEUninitMakeWithBlit(TypedExpr, TypedExpr, TypedExpr, TypedExpr, TypedExpr)
+  /// Checked `UninitializedArray::make_and_blit`: like
+  /// `TEUninitMakeWithBlit` but bounds-checked first (see
+  /// `SUninitMakeAndBlit`). Arguments in checked order
+  /// (`src, allocate_len, len, src_offset, dst_offset`).
+  TEUninitMakeAndBlit(TypedExpr, TypedExpr, TypedExpr, TypedExpr, TypedExpr)
   /// `#intrinsic("%fixedarray.make_with_init_blit")`: fresh array
   /// of `allocate_len` filled with `init`, then `blit_len` elements
   /// blit from `src` (`UninitializedArray` source or, for the
@@ -4436,6 +4441,13 @@ fn collect_break_types(
       sub(dst_offset)
       sub(blit_len)
     }
+    TEUninitMakeAndBlit(src, allocate_len, len, src_offset, dst_offset) => {
+      sub(src)
+      sub(allocate_len)
+      sub(len)
+      sub(src_offset)
+      sub(dst_offset)
+    }
     TEUninitMakeWithInitBlit(
       src,
       allocate_len,
@@ -5223,6 +5235,12 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(src_offset, target) ||
       expr_contains_break_to(dst_offset, target) ||
       expr_contains_break_to(blit_len, target)
+    SUninitMakeAndBlit(src, allocate_len, len, src_offset, dst_offset) =>
+      expr_contains_break_to(src, target) ||
+      expr_contains_break_to(allocate_len, target) ||
+      expr_contains_break_to(len, target) ||
+      expr_contains_break_to(src_offset, target) ||
+      expr_contains_break_to(dst_offset, target)
     SUninitMakeWithInitBlit(
       src,
       allocate_len,
@@ -13278,6 +13296,62 @@ fn check_expr_mut_try(
         ResUninitializedArray(elem_ty),
       )
     }
+    SUninitMakeAndBlit(src, allocate_len, len, src_offset, dst_offset) => {
+      // Checked `UninitializedArray::make_and_blit`: the source
+      // must be an `UninitializedArray` (a `FixedArray` source
+      // keeps the unchecked spelling), and every argument must be
+      // an integer; the bounds themselves are checked at lowering.
+      let src_typed = check_expr_mut_try(
+        src, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let elem_ty = match src_typed.ty {
+        ResUninitializedArray(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "'UninitializedArray::make_and_blit' source: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'UninitializedArray::make_and_blit' source: expected an UninitializedArray type, found \{res_name(other)}",
+          )
+      }
+      let allocate_len_typed = check_expr_mut_try(
+        allocate_len, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx, expected, in_try,
+      )
+      require_int(
+        allocate_len_typed.ty,
+        "'UninitializedArray::make_and_blit' allocate_len",
+      )
+      let len_typed = check_expr_mut_try(
+        len, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(len_typed.ty, "'UninitializedArray::make_and_blit' len")
+      let src_offset_typed = check_expr_mut_try(
+        src_offset, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(
+        src_offset_typed.ty,
+        "'UninitializedArray::make_and_blit' src_offset",
+      )
+      let dst_offset_typed = check_expr_mut_try(
+        dst_offset, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(
+        dst_offset_typed.ty,
+        "'UninitializedArray::make_and_blit' dst_offset",
+      )
+      mk(
+        TEUninitMakeAndBlit(
+          src_typed, allocate_len_typed, len_typed, src_offset_typed, dst_offset_typed,
+        ),
+        ResUninitializedArray(elem_ty),
+      )
+    }
     SUninitMakeWithInitBlit(
       src,
       allocate_len,
@@ -17383,6 +17457,13 @@ fn collect_free_vars(
       collect_free_vars(dst_offset, bound, out)
       collect_free_vars(blit_len, bound, out)
     }
+    SUninitMakeAndBlit(src, allocate_len, len, src_offset, dst_offset) => {
+      collect_free_vars(src, bound, out)
+      collect_free_vars(allocate_len, bound, out)
+      collect_free_vars(len, bound, out)
+      collect_free_vars(src_offset, bound, out)
+      collect_free_vars(dst_offset, bound, out)
+    }
     SUninitMakeWithInitBlit(
       src,
       allocate_len,
@@ -20031,6 +20112,13 @@ fn collect_name_refs(
       collect_name_refs(dst_offset, bound, out)
       collect_name_refs(blit_len, bound, out)
     }
+    SUninitMakeAndBlit(src, allocate_len, len, src_offset, dst_offset) => {
+      collect_name_refs(src, bound, out)
+      collect_name_refs(allocate_len, bound, out)
+      collect_name_refs(len, bound, out)
+      collect_name_refs(src_offset, bound, out)
+      collect_name_refs(dst_offset, bound, out)
+    }
     SUninitMakeWithInitBlit(
       src,
       allocate_len,
@@ -21276,6 +21364,14 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(src_offset, bound, table),
         rewrite_reexport_refs(dst_offset, bound, table),
         rewrite_reexport_refs(blit_len, bound, table),
+      )
+    SUninitMakeAndBlit(src, allocate_len, len, src_offset, dst_offset) =>
+      SUninitMakeAndBlit(
+        rewrite_reexport_refs(src, bound, table),
+        rewrite_reexport_refs(allocate_len, bound, table),
+        rewrite_reexport_refs(len, bound, table),
+        rewrite_reexport_refs(src_offset, bound, table),
+        rewrite_reexport_refs(dst_offset, bound, table),
       )
     SUninitMakeWithInitBlit(
       src,
@@ -22658,6 +22754,24 @@ fn rewrite_variant_refs(
         ),
         rewrite_variant_refs(
           blit_len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SUninitMakeAndBlit(src, allocate_len, len, src_offset, dst_offset) =>
+      SUninitMakeAndBlit(
+        rewrite_variant_refs(
+          src, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          allocate_len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          src_offset, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          dst_offset, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
     SUninitMakeWithInitBlit(
@@ -24914,6 +25028,13 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(dst_offset)
         walk(blit_len)
       }
+      TEUninitMakeAndBlit(src, allocate_len, len, src_offset, dst_offset) => {
+        walk(src)
+        walk(allocate_len)
+        walk(len)
+        walk(src_offset)
+        walk(dst_offset)
+      }
       TEUninitMakeWithInitBlit(
         src,
         allocate_len,
@@ -26671,6 +26792,13 @@ fn collect_container_types(
           walk(dst_offset)
           walk(blit_len)
         }
+        TEUninitMakeAndBlit(src, allocate_len, len, src_offset, dst_offset) => {
+          walk(src)
+          walk(allocate_len)
+          walk(len)
+          walk(src_offset)
+          walk(dst_offset)
+        }
         TEUninitMakeWithInitBlit(
           src,
           allocate_len,
@@ -27592,6 +27720,13 @@ fn collect_tuple_types(
           walk(src_offset)
           walk(dst_offset)
           walk(blit_len)
+        }
+        TEUninitMakeAndBlit(src, allocate_len, len, src_offset, dst_offset) => {
+          walk(src)
+          walk(allocate_len)
+          walk(len)
+          walk(src_offset)
+          walk(dst_offset)
         }
         TEUninitMakeWithInitBlit(
           src,

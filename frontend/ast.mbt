@@ -618,6 +618,18 @@ priv enum SubExpr {
   /// `unsafe_make_and_blit_from_fixed`). The fresh payload is
   /// uninitialized outside the blit range; no bounds check.
   SUninitMakeWithBlit(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
+  /// Checked variant of `SUninitMakeWithBlit` (core
+  /// `UninitializedArray::make_and_blit`): like the unsafe form,
+  /// but the bounds are checked first — `allocate_len >= 0`,
+  /// `len >= 0`, `src_offset >= 0` and `dst_offset >= 0`, and
+  /// both ranges fit (`src_offset + len <= src.length()`,
+  /// `dst_offset + len <= allocate_len`) — trapping via
+  /// `mb_abort` when any check fails. Arguments are in the
+  /// checked declaration's order (`src, allocate_len, len,
+  /// src_offset, dst_offset`); the source must be an
+  /// `UninitializedArray` (a `FixedArray` source keeps the
+  /// unchecked spelling).
+  SUninitMakeAndBlit(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
   /// `#intrinsic("%fixedarray.make_with_init_blit")` with an
   /// `UninitializedArray[T]` source: allocate a fresh
   /// `UninitializedArray[T]` of `allocate_len`, fill it with `init`,
@@ -5020,6 +5032,97 @@ fn extract_expr(
                       arguments[4],
                     )
                   }
+                  "make_and_blit" => {
+                    // Core `UninitializedArray::make_and_blit(src,
+                    // allocate_len~, len~, src_offset~=0,
+                    // dst_offset~=0)`: the checked variant of
+                    // `unsafe_make_and_blit`. The source is the only
+                    // positional argument; `allocate_len` and `len`
+                    // are required labelled arguments, `src_offset`
+                    // and `dst_offset` are optional labelled
+                    // arguments defaulting to `0`. Duplicated or
+                    // unknown labels keep the rejection.
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'UninitializedArray::make_and_blit' takes exactly one positional source argument in the subset",
+                      )
+                    }
+                    let mut allocate_len : SubExpr? = None
+                    let mut len : SubExpr? = None
+                    let mut src_offset : SubExpr? = None
+                    let mut dst_offset : SubExpr? = None
+                    for (label, value, is_option) in labelled {
+                      match label {
+                        "allocate_len" | "len" | "src_offset" | "dst_offset" =>
+                          if is_option {
+                            raise error_at(
+                              loc,
+                              "'UninitializedArray::make_and_blit' does not take optional '\{label}?' arguments in the subset",
+                            )
+                          } else {
+                            match label {
+                              "allocate_len" =>
+                                if allocate_len is Some(_) {
+                                  raise error_at(
+                                    loc, "duplicate 'allocate_len~' argument for 'UninitializedArray::make_and_blit' in the subset",
+                                  )
+                                } else {
+                                  allocate_len = Some(value)
+                                }
+                              "len" =>
+                                if len is Some(_) {
+                                  raise error_at(
+                                    loc, "duplicate 'len~' argument for 'UninitializedArray::make_and_blit' in the subset",
+                                  )
+                                } else {
+                                  len = Some(value)
+                                }
+                              "src_offset" =>
+                                if src_offset is Some(_) {
+                                  raise error_at(
+                                    loc, "duplicate 'src_offset~' argument for 'UninitializedArray::make_and_blit' in the subset",
+                                  )
+                                } else {
+                                  src_offset = Some(value)
+                                }
+                              _ =>
+                                if dst_offset is Some(_) {
+                                  raise error_at(
+                                    loc, "duplicate 'dst_offset~' argument for 'UninitializedArray::make_and_blit' in the subset",
+                                  )
+                                } else {
+                                  dst_offset = Some(value)
+                                }
+                            }
+                          }
+                        _ =>
+                          raise error_at(
+                            loc,
+                            "'UninitializedArray::make_and_blit' does not take a '\{label}~' argument in the subset",
+                          )
+                      }
+                    }
+                    match (allocate_len, len) {
+                      (Some(allocate_len), Some(len)) =>
+                        SUninitMakeAndBlit(
+                          arguments[0],
+                          allocate_len,
+                          len,
+                          match src_offset {
+                            Some(offset) => offset
+                            None => SIntLit(0)
+                          },
+                          match dst_offset {
+                            Some(offset) => offset
+                            None => SIntLit(0)
+                          },
+                        )
+                      _ =>
+                        raise error_at(
+                          loc, "'UninitializedArray::make_and_blit' requires 'allocate_len~' and 'len~' arguments in the subset",
+                        )
+                    }
+                  }
                   _ =>
                     raise error_at(
                       loc,
@@ -8107,6 +8210,45 @@ fn extract_expr(
       let _ = loc
       SLabelledBlock(label.name, extract_expr(body, ctx))
     }
+    LetFn(name~, func~, body~, loc~) => {
+      // A named inner function (`fn name(...) { ... }` as a
+      // statement) with explicit parameter annotations and a
+      // return-type annotation lowers to a closure binding: the
+      // body may not call the inner function by name (recursion
+      // is rejected by typecheck, which sees the binding only
+      // after the closure is checked), and a generic or `raise`
+      // inner function keeps the rejection. A non-`Lambda` kind
+      // (e.g. an arrow-notation spelling) is rejected too.
+      match func.kind {
+        Lambda => ()
+        Arrow =>
+          raise error_at(
+            loc, "arrow-kind inner functions are not supported in the subset",
+          )
+      }
+      // The closure extraction enforces the same annotation rules
+      // as a function literal (params, explicit return type is
+      // re-checked below so a missing `-> T` is rejected with the
+      // inner-function message instead of silently defaulting to
+      // `Unit`).
+      match func.return_type {
+        Some(_) => ()
+        None =>
+          raise error_at(
+            loc,
+            "inner function '\{name.name}' needs an explicit return type annotation in the subset",
+          )
+      }
+      // The closure is checked before the name is bound, so a
+      // recursive self-reference falls through to the free-name
+      // check instead of capturing itself; the binding is in scope
+      // for the continuation only, like `let`.
+      let closure = extract_closure(func, loc, ctx)
+      ctx.bound_names.push(name.name)
+      let body_expr = extract_expr(body, ctx)
+      let _ = ctx.bound_names.pop()
+      SLet(name.name, None, closure, body_expr)
+    }
     _ => raise FrontendError("unsupported expression construct in the subset")
   }
 }
@@ -10747,6 +10889,13 @@ fn extract_program_with_prefix(
       // in the `with` blocks extracted as `TopImpl`. Ignore it like
       // `TopImport`/`TopUsing` (no attribute check).
       TopImplRelation(..) => ()
+      // `pub extend T with Trait::{m1, m2}` is a relation-only
+      // promotion: it names methods already implemented elsewhere
+      // (a `TopImpl` in another file of the package) and carries
+      // no method bodies. The impls are extracted from their own
+      // declarations, so the promotion itself contributes nothing
+      // to the program; ignore it like `TopImplRelation`.
+      TopExtend(..) => ()
       // Top-level constants were collected in the first pass above.
       TopLetDef(..) => ()
       _ =>
