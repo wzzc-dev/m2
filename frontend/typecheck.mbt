@@ -13320,21 +13320,27 @@ fn check_expr_mut_try(
       }
     }
     SFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
-      // `#intrinsic("%fixedarray.copy")`: bulk copy between
-      // `FixedArray` / `UninitializedArray` buffers unchecked.
+      // `#intrinsic("%fixedarray.copy")` / `Array::unsafe_blit`:
+      // bulk copy between array buffers unchecked. The destination
+      // family decides the source family: an `Array` destination
+      // (core `Array::unsafe_blit`, via `buffer().0`) requires an
+      // `Array` source; `FixedArray` / `UninitializedArray`
+      // destinations require a `FixedArray` / `UninitializedArray`
+      // source — the families never mix.
       let dst_typed = check_expr_mut_try(
         dst, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
-      let elem_ty = match dst_typed.ty {
-        ResFixedArray(elem) | ResUninitializedArray(elem) => elem
+      let (elem_ty, dst_is_array) = match dst_typed.ty {
+        ResArray(elem) => (elem, true)
+        ResFixedArray(elem) | ResUninitializedArray(elem) => (elem, false)
         ResNever =>
           raise FrontendError(
             "'%fixedarray.copy' destination: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'%fixedarray.copy' destination: expected a FixedArray or UninitializedArray type, found \{res_name(other)}",
+            "'%fixedarray.copy' destination: expected an Array, FixedArray or UninitializedArray type, found \{res_name(other)}",
           )
       }
       let dst_offset_typed = check_expr_mut_try(
@@ -13347,8 +13353,22 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match src_typed.ty {
-        ResFixedArray(src_elem) | ResUninitializedArray(src_elem) =>
+        ResArray(src_elem) if dst_is_array =>
           if !res_eq(src_elem, elem_ty) {
+            raise FrontendError(
+              "'%fixedarray.copy' source: expected element type \{res_name(elem_ty)}, found \{res_name(src_elem)}",
+            )
+          }
+        ResArray(_) =>
+          raise FrontendError(
+            "'%fixedarray.copy' source: expected a FixedArray or UninitializedArray type, found Array",
+          )
+        ResFixedArray(src_elem) | ResUninitializedArray(src_elem) =>
+          if dst_is_array {
+            raise FrontendError(
+              "'%fixedarray.copy' source: expected an Array type, found \{res_name(src_typed.ty)}",
+            )
+          } else if !res_eq(src_elem, elem_ty) {
             raise FrontendError(
               "'%fixedarray.copy' source: expected element type \{res_name(elem_ty)}, found \{res_name(src_elem)}",
             )
@@ -13359,7 +13379,7 @@ fn check_expr_mut_try(
           )
         other =>
           raise FrontendError(
-            "'%fixedarray.copy' source: expected a FixedArray or UninitializedArray type, found \{res_name(other)}",
+            "'%fixedarray.copy' source: expected an Array, FixedArray or UninitializedArray type, found \{res_name(other)}",
           )
       }
       let src_offset_typed = check_expr_mut_try(

@@ -17019,18 +17019,21 @@ fn Lowerer::lower_fixed_array_copy(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
+  // `Array` destination/source pairs (`Array::unsafe_blit`, via
+  // `buffer().0`) share the payload layout; typecheck has already
+  // enforced the family pairing.
   let elem_ty = match dst.ty {
-    ResFixedArray(elem) | ResUninitializedArray(elem) => elem
+    ResArray(elem) | ResFixedArray(elem) | ResUninitializedArray(elem) => elem
     _ =>
       raise FrontendError(
-        "internal lowering error: '%fixedarray.copy' destination is not a FixedArray or UninitializedArray",
+        "internal lowering error: '%fixedarray.copy' destination is not an Array, FixedArray or UninitializedArray",
       )
   }
   match src.ty {
-    ResFixedArray(_) | ResUninitializedArray(_) => ()
+    ResArray(_) | ResFixedArray(_) | ResUninitializedArray(_) => ()
     _ =>
       raise FrontendError(
-        "internal lowering error: '%fixedarray.copy' source is not a FixedArray or UninitializedArray",
+        "internal lowering error: '%fixedarray.copy' source is not an Array, FixedArray or UninitializedArray",
       )
   }
   let dst_ptr = self.lower_as_value(

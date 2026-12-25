@@ -606,8 +606,10 @@ priv enum SubExpr {
   /// `#intrinsic("%fixedarray.copy")`: bulk copy of `len` elements
   /// from `src[src_offset .. src_offset+len)` into
   /// `dst[dst_offset .. dst_offset+len)` (core
-  /// `FixedArray::unsafe_blit` and
-  /// `UninitializedArray::unsafe_blit_fixed`). Memmove order when
+  /// `FixedArray::unsafe_blit`,
+  /// `UninitializedArray::unsafe_blit_fixed` and
+  /// `Array::unsafe_blit`, the latter delegating through
+  /// `dst.buffer().0` / `src.buffer().0`). Memmove order when
   /// `dst` and `src` alias; no bounds check. Result `Unit`.
   SFixedArrayCopy(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
   /// `FixedArray::is_sorted(arr)` (core `builtin/array_sort.mbt`):
@@ -5002,6 +5004,30 @@ fn extract_expr(
                       )
                     }
                     SArrayFromFixedArray(arguments[0])
+                  }
+                  "unsafe_blit" => {
+                    // Core `Array::unsafe_blit` (`builtin/array_block.mbt`):
+                    // reads `dst.buffer().0` / `src.buffer().0` and
+                    // delegates to `FixedArray::unsafe_blit` — no
+                    // growth or reallocation, and the source must
+                    // also be an `Array` (checked at typecheck).
+                    // Five positional arguments in declaration order
+                    // (dst, dst_offset, src, src_offset, len); the
+                    // same `SFixedArrayCopy` node the
+                    // `%fixedarray.copy` intrinsic spelling lowers
+                    // through.
+                    if arguments.length() != 5 {
+                      raise error_at(
+                        loc, "'Array::unsafe_blit' takes exactly five arguments in the subset",
+                      )
+                    }
+                    SFixedArrayCopy(
+                      arguments[0],
+                      arguments[1],
+                      arguments[2],
+                      arguments[3],
+                      arguments[4],
+                    )
                   }
                   _ =>
                     raise error_at(

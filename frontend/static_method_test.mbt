@@ -65,7 +65,7 @@ test "UninitializedArray::unsafe_blit copies unchecked via %fixedarray.copy" {
     #|  dst.length()
     #|}
   expect_failure(
-    bad_src, "'%fixedarray.copy' source: expected a FixedArray or UninitializedArray type",
+    bad_src, "'%fixedarray.copy' source: expected an Array, FixedArray or UninitializedArray type",
   )
 }
 
@@ -87,7 +87,7 @@ test "UninitializedArray::unsafe_blit_fixed copies from a FixedArray" {
     #|  dst.length()
     #|}
   expect_failure(
-    bad_src, "'%fixedarray.copy' source: expected a FixedArray or UninitializedArray type",
+    bad_src, "'%fixedarray.copy' source: expected an Array, FixedArray or UninitializedArray type",
   )
 }
 
