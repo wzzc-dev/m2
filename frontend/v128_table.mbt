@@ -1,9 +1,10 @@
 ///|
 /// Signature table for the `%v128.*` SIMD intrinsics supported by
 /// the subset (#436's 17 names, the #491 batch-1 integer core
-/// family, and the #491 batch-2 saturation/float family: 189 names
-/// total — 106 batch-1 + 80 batch-2 + the 3 #436 memory names
-/// `v128_load` / `v128_load_i16x8` / `v128_store_i16x8`).
+/// family, the #491 batch-2 saturation/float family, and the #491
+/// batch-3 memory family: 210 names total — 106 batch-1 + 80
+/// batch-2 + 21 batch-3 + the 3 #436 memory names `v128_load` /
+/// `v128_load_i16x8` / `v128_store_i16x8`).
 ///
 /// The three consumers (`is_v128_intrinsic` / `intrinsic_return_type`
 /// in `ast.mbt`, the `SV128` branch in `typecheck.mbt`, and
@@ -504,6 +505,58 @@ fn v128_word_spec(op : String) -> V128Spec? {
         ret: Unit,
         template: "store_i16x8",
       })
+    // Batch 3: memory family over `FixedArray[Byte]`. Loads take
+    // `bytes` and a byte `offset`; `*_lane` loads/stores also take
+    // the destination `value` (loads) and a `lane` index, and
+    // stores return `Unit`. Template keys carry the lane width
+    // (8/16/32/64) and the access kind for `lower_v128_memory`.
+    "load8_splat"
+    | "load16_splat"
+    | "load32_splat"
+    | "load64_splat"
+    | "load8x8_s"
+    | "load8x8_u"
+    | "load16x4_s"
+    | "load16x4_u"
+    | "load32x2_s"
+    | "load32x2_u"
+    | "load32_zero"
+    | "load64_zero" =>
+      Some({
+        lane: "v128",
+        lane_bits: 0,
+        lane_count: 1,
+        args: [FixedArrayByte, Int32],
+        ret: V128,
+        template: op,
+      })
+    "load8_lane" | "load16_lane" | "load32_lane" | "load64_lane" =>
+      Some({
+        lane: "v128",
+        lane_bits: 0,
+        lane_count: 1,
+        args: [FixedArrayByte, Int32, V128, Int32],
+        ret: V128,
+        template: op,
+      })
+    "store" =>
+      Some({
+        lane: "v128",
+        lane_bits: 0,
+        lane_count: 1,
+        args: [FixedArrayByte, Int32, V128],
+        ret: Unit,
+        template: "store",
+      })
+    "store8_lane" | "store16_lane" | "store32_lane" | "store64_lane" =>
+      Some({
+        lane: "v128",
+        lane_bits: 0,
+        lane_count: 1,
+        args: [FixedArrayByte, Int32, V128, Int32],
+        ret: Unit,
+        template: op,
+      })
     _ => None
   }
 }
@@ -535,7 +588,7 @@ fn v128_const_spec(lane : String) -> V128Spec? {
 ///|
 /// Look up the signature-table entry for a `%v128.*` intrinsic
 /// name. Returns `None` for names outside the supported set
-/// (batch 3-5 families, unknown names, non-`%v128.` names).
+/// (batch 4-5 families, unknown names, non-`%v128.` names).
 fn v128_spec(intrinsic : String) -> V128Spec? {
   if !intrinsic.has_prefix("%v128.") {
     return None
@@ -560,9 +613,10 @@ fn v128_spec(intrinsic : String) -> V128Spec? {
 
 ///|
 /// Whether `intrinsic` is one of the supported `%v128.*` SIMD
-/// names: the 17 #436 names, the 92 batch-1 names and the 80
-/// batch-2 names (189 total). Defined in `ast.mbt` next to the
-/// intrinsic dispatch; the signature lookup itself lives here.
+/// names: the 17 #436 names, the 92 batch-1 names, the 80
+/// batch-2 names and the 21 batch-3 names (210 total). Defined
+/// in `ast.mbt` next to the intrinsic dispatch; the signature
+/// lookup itself lives here.
 
 ///|
 /// The `Ty` corresponding to a `V128RetKind`.

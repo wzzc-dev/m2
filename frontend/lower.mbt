@@ -16472,6 +16472,12 @@ fn Lowerer::lower_v128_template(
   if (spec.lane == "f32x4" || spec.lane == "f64x2") && spec.template != "const" {
     return self.lower_v128_float_template(spec, args, env, mut_env, loops)
   }
+  // Batch-3 memory family (`v128_load*` / `v128_store*` over
+  // `FixedArray[Byte]`): whole-word templates with no lane
+  // geometry, handled by the dedicated memory lowering.
+  if spec.template.has_prefix("load") || spec.template.has_prefix("store") {
+    return self.lower_v128_memory(spec, args, env, mut_env, loops)
+  }
   match spec.template {
     "add"
     | "sub"
@@ -17858,6 +17864,610 @@ fn Lowerer::lower_v128_float_template(
     _ =>
       raise FrontendError(
         "internal lowering error: unsupported float v128 template '\{spec.template}' for '\{spec.lane}'",
+      )
+  }
+}
+
+///|
+/// Batch-3 memory lowering for the `%v128.v128_load*` /
+/// `%v128.v128_store*` names over `FixedArray[Byte]`. Bounds
+/// contract: identical to the pre-existing `v128_load` /
+/// `v128_store_i16x8` arms — raw unchecked `element_ptr` access
+/// with no trap and no clamping (core's declarations are
+/// `#borrow` unchecked reads/writes; out-of-bounds behaviour is
+/// whatever the generated unchecked access does, matching
+/// `v128_load`). `FixedArray[Byte]` slots are i32 containers
+/// (see `elem_type`), so loads mask the slot to `0xFF` and
+/// stores write the low byte into the i32 slot, exactly like
+/// `v128_store_i16x8`. Lane loads/stores follow Wasm
+/// semantics: an out-of-range lane leaves `value` unchanged
+/// (loads) / performs no store, mirroring the `replace_lane`
+/// range check rather than core's wrapping `*_lane` fallback
+/// helpers. The widening loads (`8x8`/`16x4`/`32x2` `_s`/`_u`)
+/// reproduce core's `lanes.mbt` helpers: 8 bytes widen to eight
+/// 16-bit lanes, 16-bit lanes to four 32-bit lanes, and 32-bit
+/// lanes to two 64-bit lanes (sign-extended for `_s`, zero
+/// extended for `_u`); `make(lo, hi)` packs the first half into
+/// words 0..1 and the second into words 2..3, so `32x2` fills
+/// words 0..1 only and words 2..3 stay zero.
+fn Lowerer::lower_v128_memory(
+  self : Lowerer,
+  spec : V128Spec,
+  args : Array[TypedExpr],
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  fn lower_arg(expr : TypedExpr) -> &@IR.Value raise {
+    self.lower_as_value(
+      expr,
+      env,
+      mut_env,
+      loops,
+      "'\{spec.template}' argument",
+    )
+  }
+  fn drop_arg(expr : TypedExpr, value : &@IR.Value) -> Unit raise {
+    if !self.block_terminated() {
+      self.drop_value(expr.ty, value)
+    }
+  }
+  fn drop_all(values : Array[(TypedExpr, &@IR.Value)]) -> Unit raise {
+    for (expr, value) in values {
+      drop_arg(expr, value)
+    }
+  }
+  // Unchecked byte at `base + k` (masked down from its i32 slot).
+  fn byte_at(
+    base : &@IR.Value,
+    offset : &@IR.Value,
+    k : Int32,
+  ) -> &@IR.Value raise {
+    let idx = self.builder.createAdd(
+      offset,
+      (self.ctx.getConstInt32(k) : &@IR.Value),
+    )
+    self.mask(
+      self.builder.createLoad(
+        self.i32_ty,
+        self.element_ptr(base, self.i32_ty, idx),
+      ),
+      0xFF,
+    )
+  }
+  // Little-endian lane-sized load of `width` bytes at `offset`,
+  // accumulated in i64 (width 8 needs all 64 bits; callers with
+  // width <= 4 truncate to i32).
+  fn load_lane_value(
+    base : &@IR.Value,
+    offset : &@IR.Value,
+    width : Int32,
+  ) -> &@IR.Value raise {
+    let mut acc = (self.ctx.getConstInt64(0) : &@IR.Value)
+    let mut bi = 0
+    while bi < width {
+      acc = self.builder.createOr(
+        acc,
+        self.builder.createShl(
+          self.builder.createZExt(
+            byte_at(base, offset, bi),
+            (self.i64_ty : &@IR.IntegerType),
+          ),
+          (self.ctx.getConstInt64((bi * 8).to_int64()) : &@IR.Value),
+        ),
+      )
+      bi = bi + 1
+    }
+    acc
+  }
+  // Little-endian lane-sized store of `width` bytes from the low
+  // `width` bytes of `value` at `offset`.
+  fn store_lane_value(
+    base : &@IR.Value,
+    offset : &@IR.Value,
+    value : &@IR.Value,
+    width : Int32,
+  ) -> Unit raise {
+    let mut bi = 0
+    while bi < width {
+      let idx = self.builder.createAdd(
+        offset,
+        (self.ctx.getConstInt32(bi) : &@IR.Value),
+      )
+      let byte = self.lane_of(value, bi * 8, 0xFF)
+      let _ = self.builder.createStore(
+        byte,
+        self.element_ptr(base, self.i32_ty, idx),
+      )
+      bi = bi + 1
+    }
+  }
+  // Widen the 8 bytes at `offset` to eight 16-bit lanes in
+  // `words[0..4]` (lanes 0..3 in words 0..1, lanes 4..7 in
+  // words 2..3). `sign` sign-extends each byte (0x80/0xFF
+  // become 0xFF80/0xFFFF in its 16-bit slot).
+  fn widen_8x8(
+    base : &@IR.Value,
+    offset : &@IR.Value,
+    sign : Bool,
+  ) -> Array[&@IR.Value] raise {
+    let bytes : Array[&@IR.Value] = []
+    let mut k = 0
+    while k < 8 {
+      bytes.push(byte_at(base, offset, k))
+      k = k + 1
+    }
+    let out : Array[&@IR.Value] = []
+    let mut wi = 0
+    while wi < 4 {
+      let mut word = (self.ctx.getConstInt32(0) : &@IR.Value)
+      let mut li = 0
+      while li < 2 {
+        let byte = bytes[wi * 2 + li]
+        let lane = if sign { self.sign_extend_lane(byte, 8) } else { byte }
+        word = self.builder.createOr(
+          word,
+          self.builder.createShl(
+            self.mask(lane, 0xFFFF),
+            (self.ctx.getConstInt32(li * 16) : &@IR.Value),
+          ),
+        )
+        li = li + 1
+      }
+      out.push(word)
+      wi = wi + 1
+    }
+    out
+  }
+  // Widen the 8 bytes at `offset` to four 32-bit lanes in
+  // `words[0..4]` (lanes 0..1 in words 0..1, lanes 2..3 in
+  // words 2..3). `sign` sign-extends each 16-bit half.
+  fn widen_16x4(
+    base : &@IR.Value,
+    offset : &@IR.Value,
+    sign : Bool,
+  ) -> Array[&@IR.Value] raise {
+    let out : Array[&@IR.Value] = []
+    let mut lane = 0
+    while lane < 4 {
+      let lane_offset = self.builder.createAdd(
+        offset,
+        (self.ctx.getConstInt32(lane * 2) : &@IR.Value),
+      )
+      let half = self.builder.createTrunc(
+        load_lane_value(base, lane_offset, 2),
+        (self.i32_ty : &@IR.IntegerType),
+      )
+      out.push(if sign { self.sign_extend_lane(half, 16) } else { half })
+      lane = lane + 1
+    }
+    out
+  }
+  match spec.template {
+    "load8_splat" | "load16_splat" | "load32_splat" | "load64_splat" => {
+      let width = match spec.template {
+        "load8_splat" => 1
+        "load16_splat" => 2
+        "load32_splat" => 4
+        _ => 8
+      }
+      let base = lower_arg(args[0])
+      let offset = lower_arg(args[1])
+      let value64 = load_lane_value(base, offset, width)
+      let result = if width == 8 {
+        self.make_v128_from_i64_lanes([value64, value64])
+      } else {
+        let value = self.builder.createTrunc(
+          value64,
+          (self.i32_ty : &@IR.IntegerType),
+        )
+        let lane_mask = if width == 4 { -1 } else { (1 << (width * 8)) - 1 }
+        let words : Array[&@IR.Value] = []
+        let mut wi = 0
+        while wi < 4 {
+          let mut word = (self.ctx.getConstInt32(0) : &@IR.Value)
+          let mut li = 0
+          while li * width < 4 {
+            word = self.builder.createOr(
+              word,
+              self.builder.createShl(
+                self.mask(value, lane_mask),
+                (self.ctx.getConstInt32(li * width * 8) : &@IR.Value),
+              ),
+            )
+            li = li + 1
+          }
+          words.push(word)
+          wi = wi + 1
+        }
+        self.make_v128(words)
+      }
+      drop_all([(args[0], base), (args[1], offset)])
+      Some(result)
+    }
+    "load8x8_s" | "load8x8_u" => {
+      let base = lower_arg(args[0])
+      let offset = lower_arg(args[1])
+      let result = self.make_v128(
+        widen_8x8(base, offset, spec.template.has_suffix("_s")),
+      )
+      drop_all([(args[0], base), (args[1], offset)])
+      Some(result)
+    }
+    "load16x4_s" | "load16x4_u" => {
+      let base = lower_arg(args[0])
+      let offset = lower_arg(args[1])
+      let result = self.make_v128(
+        widen_16x4(base, offset, spec.template.has_suffix("_s")),
+      )
+      drop_all([(args[0], base), (args[1], offset)])
+      Some(result)
+    }
+    "load32x2_s" | "load32x2_u" => {
+      let base = lower_arg(args[0])
+      let offset = lower_arg(args[1])
+      let lo = self.builder.createTrunc(
+        load_lane_value(base, offset, 4),
+        (self.i32_ty : &@IR.IntegerType),
+      )
+      let hi_offset = self.builder.createAdd(
+        offset,
+        (self.ctx.getConstInt32(4) : &@IR.Value),
+      )
+      let hi = self.builder.createTrunc(
+        load_lane_value(base, hi_offset, 4),
+        (self.i32_ty : &@IR.IntegerType),
+      )
+      // Core `make(sign_extend_u32_to_u64(lo), sign_extend_u32_to_u64(hi))`:
+      // word 0 = lo, word 2 = hi; words 1 and 3 are all-ones
+      // exactly when the corresponding 32-bit value has its sign
+      // bit set (and zero for `_u`), word 3 stays zero for `_u`.
+      fn sign_word(value : &@IR.Value) -> &@IR.Value raise {
+        self.builder.createMul(
+          (self.ctx.getConstInt32(-1) : &@IR.Value),
+          self.builder.createZExt(
+            self.builder.createICmpNE(
+              self.mask(value, 0x80000000),
+              (self.ctx.getConstInt32(0) : &@IR.Value),
+            ),
+            (self.i32_ty : &@IR.IntegerType),
+          ),
+        )
+      }
+      let signed = spec.template.has_suffix("_s")
+      drop_all([(args[0], base), (args[1], offset)])
+      Some(
+        self.make_v128([
+          lo,
+          if signed {
+            sign_word(lo)
+          } else {
+            (self.ctx.getConstInt32(0) : &@IR.Value)
+          },
+          hi,
+          if signed {
+            sign_word(hi)
+          } else {
+            (self.ctx.getConstInt32(0) : &@IR.Value)
+          },
+        ]),
+      )
+    }
+    "load32_zero" => {
+      let base = lower_arg(args[0])
+      let offset = lower_arg(args[1])
+      let value = self.builder.createTrunc(
+        load_lane_value(base, offset, 4),
+        (self.i32_ty : &@IR.IntegerType),
+      )
+      drop_all([(args[0], base), (args[1], offset)])
+      Some(
+        self.make_v128([
+          value,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        ]),
+      )
+    }
+    "load64_zero" => {
+      let base = lower_arg(args[0])
+      let offset = lower_arg(args[1])
+      let value = load_lane_value(base, offset, 8)
+      drop_all([(args[0], base), (args[1], offset)])
+      Some(
+        self.make_v128_from_i64_lanes([
+          value,
+          (self.ctx.getConstInt64(0) : &@IR.Value),
+        ]),
+      )
+    }
+    "load8_lane" | "load16_lane" | "load32_lane" | "load64_lane" => {
+      let (lane_bits, lane_count) = match spec.template {
+        "load8_lane" => (8, 16)
+        "load16_lane" => (16, 8)
+        "load32_lane" => (32, 4)
+        _ => (64, 2)
+      }
+      let base = lower_arg(args[0])
+      let offset = lower_arg(args[1])
+      let value_ptr = lower_arg(args[2])
+      let lane = lower_arg(args[3])
+      let loaded64 = load_lane_value(base, offset, lane_bits / 8)
+      let words = self.load_v128_words(value_ptr)
+      let in_range = self.builder.createAnd(
+        self.builder.createICmpSGE(
+          lane,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        ),
+        self.builder.createICmpSLT(
+          lane,
+          (self.ctx.getConstInt32(lane_count) : &@IR.Value),
+        ),
+      )
+      let result = if lane_bits == 64 {
+        let lanes = self.v128_i64_lanes(words)
+        let lo_lane = self.select_i64(
+          self.builder.createAnd(
+            in_range,
+            self.builder.createICmpEQ(
+              lane,
+              (self.ctx.getConstInt32(0) : &@IR.Value),
+            ),
+          ),
+          loaded64,
+          lanes[0],
+        )
+        let hi_lane = self.select_i64(
+          self.builder.createAnd(
+            in_range,
+            self.builder.createICmpEQ(
+              lane,
+              (self.ctx.getConstInt32(1) : &@IR.Value),
+            ),
+          ),
+          loaded64,
+          lanes[1],
+        )
+        self.make_v128_from_i64_lanes([lo_lane, hi_lane])
+      } else {
+        let lanes_per_word = 32 / lane_bits
+        // `1 << 32` wraps in Int32, so 32-bit lanes need the
+        // explicit all-ones mask (cf. `lower_v128_template`).
+        let lane_mask = if lane_bits == 32 { -1 } else { (1 << lane_bits) - 1 }
+        let masked = self.builder.createAnd(
+          lane,
+          (self.ctx.getConstInt32(lane_count - 1) : &@IR.Value),
+        )
+        let shift_value = self.builder.createMul(
+          self.builder.createAnd(
+            masked,
+            (self.ctx.getConstInt32(lanes_per_word - 1) : &@IR.Value),
+          ),
+          (self.ctx.getConstInt32(lane_bits) : &@IR.Value),
+        )
+        let out : Array[&@IR.Value] = []
+        let mut wi = 0
+        while wi < 4 {
+          let cleared = self.builder.createAnd(
+            words[wi],
+            self.builder.createNot(
+              self.builder.createShl(
+                (self.ctx.getConstInt32(lane_mask) : &@IR.Value),
+                shift_value,
+              ),
+            ),
+          )
+          let patched = self.builder.createOr(
+            cleared,
+            self.builder.createShl(
+              self.mask(
+                self.builder.createTrunc(
+                  loaded64,
+                  (self.i32_ty : &@IR.IntegerType),
+                ),
+                lane_mask,
+              ),
+              shift_value,
+            ),
+          )
+          let is_word = self.builder.createAnd(
+            self.builder.createICmpUGE(
+              masked,
+              (self.ctx.getConstInt32(wi * lanes_per_word) : &@IR.Value),
+            ),
+            self.builder.createICmpULT(
+              masked,
+              (self.ctx.getConstInt32((wi + 1) * lanes_per_word) : &@IR.Value),
+            ),
+          )
+          out.push(
+            self.select_i32(
+              self.builder.createAnd(in_range, is_word),
+              patched,
+              words[wi],
+            ),
+          )
+          wi = wi + 1
+        }
+        self.make_v128(out)
+      }
+      drop_all([
+        (args[0], base),
+        (args[1], offset),
+        (args[2], value_ptr),
+        (args[3], lane),
+      ])
+      Some(result)
+    }
+    "store" => {
+      let base = lower_arg(args[0])
+      let offset = lower_arg(args[1])
+      let value_ptr = lower_arg(args[2])
+      let words = self.load_v128_words(value_ptr)
+      let mut wi = 0
+      while wi < 4 {
+        let mut bi = 0
+        while bi < 4 {
+          let idx = self.builder.createAdd(
+            offset,
+            (self.ctx.getConstInt32(wi * 4 + bi) : &@IR.Value),
+          )
+          let byte = self.lane_of(words[wi], bi * 8, 0xFF)
+          let _ = self.builder.createStore(
+            byte,
+            self.element_ptr(base, self.i32_ty, idx),
+          )
+          bi = bi + 1
+        }
+        wi = wi + 1
+      }
+      drop_all([(args[0], base), (args[1], offset), (args[2], value_ptr)])
+      None
+    }
+    "store8_lane" | "store16_lane" | "store32_lane" | "store64_lane" => {
+      let (lane_bits, lane_count) = match spec.template {
+        "store8_lane" => (8, 16)
+        "store16_lane" => (16, 8)
+        "store32_lane" => (32, 4)
+        _ => (64, 2)
+      }
+      let base = lower_arg(args[0])
+      let offset = lower_arg(args[1])
+      let value_ptr = lower_arg(args[2])
+      let lane = lower_arg(args[3])
+      let words = self.load_v128_words(value_ptr)
+      let in_range = self.builder.createAnd(
+        self.builder.createICmpSGE(
+          lane,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        ),
+        self.builder.createICmpSLT(
+          lane,
+          (self.ctx.getConstInt32(lane_count) : &@IR.Value),
+        ),
+      )
+      // Out-of-range lane: Wasm semantics, no store. Branch
+      // around the stores so the side effect is conditional.
+      let func = self.builder.getInsertFunction()
+      let body_bb = self.add_block(func, "v128_store_lane_body")
+      let merge_bb = self.add_block(func, "v128_store_lane_merge")
+      let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+      self.builder.setInsertPoint(body_bb)
+      if lane_bits == 64 {
+        let lanes = self.v128_i64_lanes(words)
+        let masked = self.builder.createAnd(
+          lane,
+          (self.ctx.getConstInt32(1) : &@IR.Value),
+        )
+        let selected = self.select_i64(
+          self.builder.createICmpNE(
+            masked,
+            (self.ctx.getConstInt32(0) : &@IR.Value),
+          ),
+          lanes[1],
+          lanes[0],
+        )
+        let low = self.builder.createTrunc(
+          selected,
+          (self.i32_ty : &@IR.IntegerType),
+        )
+        let high = self.builder.createTrunc(
+          self.builder.createLShr(
+            selected,
+            (self.ctx.getConstInt64(32) : &@IR.Value),
+          ),
+          (self.i32_ty : &@IR.IntegerType),
+        )
+        let mut wi = 0
+        while wi < 2 {
+          let word = if wi == 0 { low } else { high }
+          let mut bi = 0
+          while bi < 4 {
+            let idx = self.builder.createAdd(
+              offset,
+              (self.ctx.getConstInt32(wi * 4 + bi) : &@IR.Value),
+            )
+            let byte = self.lane_of(word, bi * 8, 0xFF)
+            let _ = self.builder.createStore(
+              byte,
+              self.element_ptr(base, self.i32_ty, idx),
+            )
+            bi = bi + 1
+          }
+          wi = wi + 1
+        }
+      } else {
+        let lanes_per_word = 32 / lane_bits
+        // `1 << 32` wraps in Int32 (see `load*_lane` above).
+        let lane_mask = if lane_bits == 32 { -1 } else { (1 << lane_bits) - 1 }
+        let masked = self.builder.createAnd(
+          lane,
+          (self.ctx.getConstInt32(lane_count - 1) : &@IR.Value),
+        )
+        let shift_value = self.builder.createMul(
+          self.builder.createAnd(
+            masked,
+            (self.ctx.getConstInt32(lanes_per_word - 1) : &@IR.Value),
+          ),
+          (self.ctx.getConstInt32(lane_bits) : &@IR.Value),
+        )
+        // The lane lives in exactly one word: extract its field
+        // from each word and select the one whose range the
+        // masked lane falls in (branch-free, like
+        // `v128_extract_lane_i32`).
+        let mut lane_value : &@IR.Value? = None
+        let mut wi = 0
+        while wi < 4 {
+          let field = self.mask(
+            self.builder.createLShr(words[wi], shift_value),
+            lane_mask,
+          )
+          match lane_value {
+            None => lane_value = Some(field)
+            Some(acc) =>
+              lane_value = Some(
+                self.select_i32(
+                  self.builder.createAnd(
+                    self.builder.createICmpUGE(
+                      masked,
+                      (self.ctx.getConstInt32(wi * lanes_per_word) : &@IR.Value),
+                    ),
+                    self.builder.createICmpULT(
+                      masked,
+                      (
+                        self.ctx.getConstInt32((wi + 1) * lanes_per_word) :
+                        &@IR.Value),
+                    ),
+                  ),
+                  field,
+                  acc,
+                ),
+              )
+          }
+          wi = wi + 1
+        }
+        match lane_value {
+          Some(value) => store_lane_value(base, offset, value, lane_bits / 8)
+          None =>
+            raise FrontendError(
+              "internal lowering error: v128 store lane extraction produced no value",
+            )
+        }
+      }
+      let _ = self.builder.createBr(merge_bb)
+      self.builder.setInsertPoint(merge_bb)
+      drop_all([
+        (args[0], base),
+        (args[1], offset),
+        (args[2], value_ptr),
+        (args[3], lane),
+      ])
+      None
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: unsupported v128 memory template '\{spec.template}'",
       )
   }
 }

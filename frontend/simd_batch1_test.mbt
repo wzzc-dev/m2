@@ -296,11 +296,14 @@ test "batch1 relaxed_laneselect and v128_const constructors" {
 }
 
 ///|
-test "batch1 table rejects batch 3-5 names" {
+test "batch1 table rejects batch 4-5 names" {
+  // `v128_load8_splat` moved out of this reject list with
+  // batch 3 (see simd_batch3_test.mbt); batch-4/5 names stay
+  // unsupported.
   for
     intrinsic in [
       "%v128.i16x8_extend_low_i8x16_s", "%v128.v128_shuffle", "%v128.i8x16_popcnt",
-      "%v128.v128_load8_splat", "%v128.f32x4_convert_i32x4_s", "%v128.f64x2_promote_low_f32x4",
+      "%v128.f32x4_convert_i32x4_s", "%v128.f64x2_promote_low_f32x4",
     ] {
     expect_failure(
       batch1_decl(
