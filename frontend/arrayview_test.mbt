@@ -48,8 +48,9 @@ test "array view of a view rebases onto the original backing array" {
   let ir = ir_of(source)
   // Inner view construction incref's the shared backing buffer.
   assert_has(ir, "call void @moonbit_incref(ptr")
-  // Two view allocations.
-  let parts = ir.split("call ptr @mb_regular_make_raw(i32 ")
+  // Two view allocations (layout id 0), plus the Array shell
+  // allocation (layout id 14) for the array literal.
+  let parts = ir.split("call ptr @mb_regular_make_raw(i32 0, i32 16)")
   if parts.count() != 3 {
     fail("expected 2 ArrayView allocations, got {parts.count() - 1}")
   }

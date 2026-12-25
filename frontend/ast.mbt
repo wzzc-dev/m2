@@ -1507,6 +1507,18 @@ priv struct ExtractCtx {
   /// type. Filled by `extract_program_with_prefix` before any
   /// function is extracted, so uses may precede the declaration.
   valtype_tuples : Map[String, Array[Ty]]
+  /// Positional (tuple) struct declarations (`struct Pair(Int, Int)`
+  /// / newtype `struct Meters(Int)`), keyed by effective internal
+  /// name (`<alias>__Name` when extracted under a prefix, else the
+  /// bare name) to their field count. They are extracted as
+  /// ordinary record structs with positional field names `"0"`,
+  /// `"1"`, ... (see `extract_struct_decl`), so construction
+  /// desugars to `SStructLit` and `.i` / `._` access desugars to
+  /// `SField`; this table lets the construction site find the
+  /// declaration before any function is extracted. Filled by
+  /// `extract_program_with_prefix` in a first pass, like
+  /// `valtype_tuples`.
+  tuple_structs : Map[String, Int32]
   /// MoonBit compile target the source is being extracted for
   /// (`"native"`, `"wasm"`, `"js"` or `"wasm-gc"`). Used to
   /// evaluate `#cfg` predicates: a declaration guarded by a
@@ -4300,16 +4312,38 @@ fn extract_pipe(
 }
 
 ///|
-/// Desugar `Iter(size_hint=...) < | next` (the reverse pipe, core
-/// `Iter::Iter(f : () -> X?, size_hint? : Int32)`): the left-hand
-/// side is the `Iter` constructor call and the right-hand side is
-/// its first positional argument — the opposite direction from
-/// `|>`, which prepends the left side as an argument. Only the
-/// `Iter(...)` constructor form is supported: any other left side
-/// or a non-function right side keeps the rejection, and
-/// `size_hint` is the only accepted argument (labelled, at most
-/// one). The desugared `SIterConstr` is checked by typecheck as a
-/// cursor root whose next-closure returns `Option[T]`.
+/// Whether a callee identifier names the `Iter` constructor
+/// (bare `Iter` or a `Constr` spelling of it).
+fn is_iter_constructor_name(id : @syntax.Var) -> Bool {
+  match id.name {
+    Ident(name~) => name == "Iter"
+    _ => false
+  }
+}
+
+///|
+/// Whether a `Constr` callee names the `Iter` constructor.
+fn is_iter_constr_name(c : @syntax.Constructor) -> Bool {
+  c.name.name == "Iter"
+}
+
+///|
+/// Desugar `lhs < | rhs` (the reverse pipe). Two forms:
+///
+/// - `Iter(size_hint=...) < | next` (core `Iter::Iter(f, size_hint?)`):
+///   the left-hand side is the `Iter` constructor call and the
+///   right-hand side is its first positional argument — the
+///   opposite direction from `|>`, which prepends the left side as
+///   an argument. `size_hint` is the only accepted argument
+///   (labelled, at most one). The desugared `SIterConstr` is
+///   checked by typecheck as a cursor root whose next-closure
+///   returns `Option[T]`.
+/// - General continuation form (#490): `expr < | fn(x) => ...`
+///   desugars to `fn(expr)` — the right-hand side is a function
+///   literal (or a function-valued expression) applied to the
+///   left-hand side. This is the `%async.suspend` /
+///   `%async.run` shape (`async_suspend() < | cont => { ... }`).
+///   A non-function right-hand side keeps the rejection.
 fn extract_rev_pipe(
   lhs : @syntax.Expr,
   rhs : @syntax.Expr,
@@ -4319,7 +4353,12 @@ fn extract_rev_pipe(
   match lhs {
     Apply(func~, args~, ..) =>
       match func {
-        Ident(..) | Constr(..) =>
+        // The `Iter(...) < | next` shape is recognized by the
+        // callee name, not the rhs shape: its rhs is always a
+        // function literal, same as the general continuation
+        // form (#490). Only the `Iter` constructor desugars to
+        // `SIterConstr`; every other call goes general.
+        Ident(id~, ..) if is_iter_constructor_name(id) =>
           match args.to_array() {
             [] => SIterConstr(None, extract_expr(rhs, ctx))
             [arg] =>
@@ -4344,14 +4383,71 @@ fn extract_rev_pipe(
                 loc, "reverse pipe 'Iter(...)' accepts at most one 'size_hint~' argument in the subset",
               )
           }
+        Constr(constr~, ..) if is_iter_constr_name(constr) =>
+          match args.to_array() {
+            [] => SIterConstr(None, extract_expr(rhs, ctx))
+            [arg] =>
+              match arg.kind {
+                Labelled(label, ..) if label.name == "size_hint" =>
+                  SIterConstr(
+                    Some(extract_expr(arg.value, ctx)),
+                    extract_expr(rhs, ctx),
+                  )
+                Labelled(label, ..) =>
+                  raise error_at(
+                    loc,
+                    "reverse pipe 'Iter(...)' accepts only a 'size_hint~' argument in the subset, found '\{label.name}~'",
+                  )
+                _ =>
+                  raise error_at(
+                    loc, "reverse pipe 'Iter(...)' accepts only a 'size_hint~' argument in the subset",
+                  )
+              }
+            _ =>
+              raise error_at(
+                loc, "reverse pipe 'Iter(...)' accepts at most one 'size_hint~' argument in the subset",
+              )
+          }
+        _ => extract_rev_pipe_general(lhs, rhs, loc, ctx)
+      }
+    _ => extract_rev_pipe_general(lhs, rhs, loc, ctx)
+  }
+}
+
+///|
+/// General continuation reverse pipe: `call(...) < | fn(x) => body`
+/// desugars to `call(..., fn(x) => body)` — the right-hand side
+/// is appended as the last positional argument of the left-hand
+/// call (the `%async.suspend` / `%async.run` shape:
+/// `async_suspend() < | cont => { ... }`). Synthesizing the
+/// `Apply` and re-extracting it lets the continuation inherit
+/// every `Apply` special case. Only a function literal on the
+/// right and a call on the left are accepted.
+fn extract_rev_pipe_general(
+  lhs : @syntax.Expr,
+  rhs : @syntax.Expr,
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubExpr raise FrontendError {
+  match rhs {
+    Function(..) =>
+      match lhs {
+        Apply(func~, args~, ..) => {
+          let all_args = args.to_array()
+          all_args.push({ value: rhs, kind: Positional, })
+          extract_expr(
+            @syntax.Apply(func~, args=@list.List::from_array(all_args), loc~),
+            ctx,
+          )
+        }
         _ =>
           raise error_at(
-            loc, "reverse pipe left-hand side must be an 'Iter(...)' constructor call in the subset",
+            loc, "reverse pipe left-hand side must be a call in the subset",
           )
       }
     _ =>
       raise error_at(
-        loc, "reverse pipe left-hand side must be an 'Iter(...)' constructor call in the subset",
+        loc, "reverse pipe right-hand side must be a function literal in the subset",
       )
   }
 }
@@ -4878,6 +4974,30 @@ fn extract_expr(
                   )
                 }
                 STupleLit(arguments)
+              } else if (match ctx.tuple_structs.get(variant_name) {
+                  Some(_) => true
+                  None => false
+                }) {
+                // Positional struct construction (`Pair(3, 4)` /
+                // `Meters(42)`): desugar to a struct literal with
+                // positional field names, matching the synthetic
+                // fields `extract_struct_decl` registered. Generic
+                // instantiations infer from the field values via
+                // the ordinary `SStructLit` path.
+                let arity = ctx.tuple_structs.get(variant_name).unwrap()
+                if arguments.length() != arity {
+                  raise error_at(
+                    loc,
+                    "'\{constr.name.name}' takes exactly \{arity} argument(s) in the subset",
+                  )
+                }
+                let fields : Array[(String, SubExpr)] = []
+                let mut index = 0
+                for argument in arguments {
+                  fields.push((index.to_string(), argument))
+                  index = index + 1
+                }
+                SStructLit(variant_name, fields)
               } else if constr.name.name == "Byte" {
                 // The parser treats capitalized calls as constructors
                 // (see above); `Byte(x)` is the `Int32::to_byte`
@@ -7994,9 +8114,12 @@ fn extract_expr(
           STupleField(extract_expr(record, ctx), tuple_index)
         }
         Newtype(..) =>
-          raise error_at(
-            loc, "newtype field access is not supported in the subset",
-          )
+          // `x._` (parser `Accessor::Newtype`) reads the sole field
+          // of a single-field positional struct (newtype); the
+          // synthetic field name is `"0"`, so this is a plain field
+          // read and typecheck rejects non-struct / multi-field
+          // receivers.
+          SField(extract_expr(record, ctx), "0")
       }
     Mutate(record~, accessor~, field~, augmented_by~, loc~) =>
       match accessor {
@@ -8910,7 +9033,14 @@ fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
         // through the same path and dispatch on
         // `ResStruct("Hasher")`.
         | "Hasher" => Some(name)
-        _ => None
+        // User-defined struct/enum types also spell methods as
+        // `Type::method` in core (`Coroutine::wake`, `Cond::wait`):
+        // the declaration extracts as an ordinary function named
+        // `Type::method` and dot calls dispatch through
+        // `builtin_methods` only when such a declaration exists
+        // (see `builtin_receiver_of`); every other struct keeps
+        // the impl path.
+        _ => Some(name)
       }
     _ => None
   }
@@ -9185,7 +9315,16 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
         TyNamed(name) if name == "Hasher" => true
         _ => false
       }
-    _ => false
+    // A user-defined struct/enum receiver (`Coroutine::wake`):
+    // the parameter spells the declared type by name (still
+    // unresolved `TyNamed` at extraction time).
+    _ =>
+      match self_ty {
+        TyNamed(name) if name == receiver => true
+        TyStruct(name) if name == receiver => true
+        TyNamedArgs(name, _) if name == receiver => true
+        _ => false
+      }
   }
 }
 
@@ -9268,10 +9407,53 @@ fn extract_struct_decl(
         },
       }
     }
+    TupleStruct(field_tys) => {
+      // A `#valtype` tuple struct with a non-scalar field never
+      // reaches here through the dispatch guard (all-scalar
+      // spellings degrade to `TyTuple`); a remaining `#valtype`
+      // spelling is by-value storage the subset does not model,
+      // so it keeps the rejection.
+      if has_attr_named(decl.attrs, "valtype") {
+        raise error_at(
+          decl.loc,
+          "only 'struct' and 'enum' type declarations are supported in the subset, got '\{decl.tycon}'",
+        )
+      }
+      // Positional struct (`struct Pair(Int, Int)`) / newtype
+      // (`struct Meters(Int)`): extracted as an ordinary record
+      // struct whose fields are named by position (`"0"`, `"1"`,
+      // ...). Construction desugars to `SStructLit` with those
+      // names and `.i` / `._` access desugars to `SField`, so
+      // generic instantiation, layout and drop reuse the record
+      // machinery unchanged. Positional fields are immutable.
+      // `#valtype` tuple structs are filtered out before this
+      // function is called (they degrade to `TyTuple`); the
+      // builtin single-field spellings (`UninitializedArray`,
+      // `Iter2`) are likewise accepted and ignored upstream.
+      let extracted : Array[SubStructField] = []
+      let mut index = 0
+      for field_ty in field_tys.iter() {
+        extracted.push({
+          name: index.to_string(),
+          ty: extract_type(field_ty, type_params, ctx),
+          mut_: false,
+        })
+        index = index + 1
+      }
+      {
+        name: decl_type_prefix(ctx) + decl.tycon,
+        type_params,
+        fields: extracted,
+        is_pub: match decl.type_vis {
+          Pub(..) => true
+          _ => false
+        },
+      }
+    }
     _ =>
       raise error_at(
         decl.loc,
-        "only named record structs are supported in the subset, got '\{decl.tycon}'",
+        "only named record structs and positional (tuple) structs are supported in the subset, got '\{decl.tycon}'",
       )
   }
 }
@@ -11109,6 +11291,7 @@ fn extract_program_with_prefix(
     builtin_method_arities,
     type_aliases: Map([]),
     valtype_tuples: Map([]),
+    tuple_structs: Map([]),
     target,
   }
   // `#valtype` tuple structs are collected in a first pass (like
@@ -11122,6 +11305,31 @@ fn extract_program_with_prefix(
         if cfg_accepted(decl.attrs, target) &&
           is_valtype_tuple_struct_decl(decl) {
           register_valtype_tuple_struct(decl, ctx)
+        }
+      _ => ()
+    }
+  }
+  // Positional (tuple) struct declarations are collected in a
+  // first pass so construction may precede the declaration: the
+  // constructor site desugars `Name(args...)` to an `SStructLit`
+  // only when the name is registered here. `#valtype` tuple structs
+  // and the builtin single-field spellings keep their dedicated
+  // handling and are not registered.
+  for impl_ in impls {
+    match impl_ {
+      TopTypeDef(decl) =>
+        if cfg_accepted(decl.attrs, target) {
+          match decl.components {
+            TupleStruct(fields) =>
+              if !is_valtype_tuple_struct_decl(decl) &&
+                !is_builtin_tuple_struct_decl(decl) {
+                ctx.tuple_structs.set(
+                  decl_type_prefix(ctx) + decl.tycon,
+                  fields.length(),
+                )
+              }
+            _ => ()
+          }
         }
       _ => ()
     }
@@ -11325,6 +11533,15 @@ fn extract_program_with_prefix(
         if cfg_accepted(decl.attrs, target) {
           match decl.components {
             Record(..) => structs.push(extract_struct_decl(decl, ctx))
+            // Tuple structs (`struct Name[T](fields...)` and
+            // single-field newtypes) are extracted as structs with
+            // fields named "0", "1", ... (#496). `#valtype` tuple
+            // structs (degraded to plain tuples) and builtin tuple
+            // structs (`UninitializedArray`, ...) keep their
+            // dedicated accept-and-ignore arms below.
+            TupleStruct(_) if !is_valtype_tuple_struct_decl(decl) &&
+              !is_builtin_tuple_struct_decl(decl) =>
+              structs.push(extract_struct_decl(decl, ctx))
             Variant(_) =>
               // The exact core spellings of the built-in `Option` /
               // `Result` enums are accepted and ignored: typecheck
@@ -12487,6 +12704,7 @@ fn collect_import_ctx(
     builtin_method_arities: Map([]),
     type_aliases: Map([]),
     valtype_tuples: Map([]),
+    tuple_structs: Map([]),
     target: "native",
   }
 }

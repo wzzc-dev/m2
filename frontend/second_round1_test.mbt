@@ -290,11 +290,16 @@ test "default trait impl without a 'for' type stays rejected (belongs to #496)" 
 }
 
 ///|
-test "method block on the non-builtin Logger receiver stays rejected (belongs to #496)" {
+test "method block on a user-defined receiver with a wrong first parameter is rejected" {
+  // #490: user-defined struct/enum receivers dispatch like the
+  // builtins; a first parameter that does not spell the receiver
+  // type keeps the rejection.
   let source =
     #|pub fn &Logger::write_object(self : &Logger, obj : Int) -> Unit {
     #|  ()
     #|}
     #|fn main() -> Int { 1 }
-  expect_failure(source, "receiver 'Logger' is not a supported builtin type")
+  expect_failure(
+    source, "method 'Logger::write_object' first parameter must be 'Logger'",
+  )
 }

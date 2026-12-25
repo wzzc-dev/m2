@@ -26,7 +26,7 @@ test "Array[Struct] literal, indexing, length and for-in lower" {
   assert_has(ir, "define i32 @point_array_sum()")
   assert_has(ir, "define i32 @point_array_second()")
   assert_has(ir, "define i32 @point_array_replace()")
-  assert_has(ir, "call ptr @moonbit_make_ref_array_raw")
+  assert_has(ir, "call ptr @mb_ref_valtype_array_make_raw")
   assert_has(ir, "call void @moonbit_decref(ptr")
   let riscv = riscv_of(source)
   assert_has(riscv, ".global point_array_sum")
@@ -84,8 +84,8 @@ test "Array[Struct] push and append lower" {
   let ir = ir_of(source)
   assert_has(ir, "define i32 @point_push()")
   assert_has(ir, "define i32 @point_append()")
-  assert_has(ir, "call ptr @mb_array_push_ref")
-  assert_has(ir, "call ptr @mb_array_append_ref")
+  assert_has(ir, "call void @mb_array_push_inplace")
+  assert_has(ir, "call void @mb_array_append_inplace")
 }
 
 ///|

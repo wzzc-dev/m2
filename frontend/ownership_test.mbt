@@ -90,7 +90,7 @@ test "mutable capture of a counted value increfs the cell" {
   let ir = ir_of(source)
   assert_has(ir, "define ptr @make_appender()")
   assert_has(ir, "define i32 @run_appender()")
-  assert_has(ir, "call ptr @mb_array_push_int")
+  assert_has(ir, "call void @mb_array_push_inplace")
   assert_has(ir, "call ptr @mb_regular_make_raw")
 }
 
@@ -110,8 +110,7 @@ test "self-append lowers through the append runtime entry" {
   let ir = ir_of(source)
   assert_has(ir, "define i32 @self_append_int()")
   assert_has(ir, "define i32 @self_append_ref()")
-  assert_has(ir, "call ptr @mb_array_append_int")
-  assert_has(ir, "call ptr @mb_array_append_ref")
+  assert_has(ir, "call void @mb_array_append_inplace")
 }
 
 ///|
@@ -125,5 +124,5 @@ test "append of a shared array lowers through the append runtime entry" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define i32 @append_shared()")
-  assert_has(ir, "call ptr @mb_array_append_int")
+  assert_has(ir, "call void @mb_array_append_inplace")
 }

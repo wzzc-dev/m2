@@ -969,6 +969,84 @@ fn Lowerer::view_element_ptr(
 }
 
 ///|
+/// Payload type of an `Array[T]` object: `{ ptr buf, i32 len }`
+/// (core `builtin/array.mbt`: `mut buf : UninitializedArray[T]`,
+/// `mut len : Int32`). `buf` is the backing raw-array payload
+/// pointer (an `UninitializedArray[T]`-shaped heap object owned by
+/// the shell); `len` is the observable length, which may be
+/// smaller than the capacity encoded in `buf`'s header `meta`.
+fn Lowerer::array_shell_payload_type(self : Lowerer) -> @IR.StructType raise {
+  self.ctx.getStructType([(self.ptr_ty : &@IR.Type), (self.i32_ty : &@IR.Type)])
+}
+
+///|
+/// Address of field `index` (`0` = `buf`, `1` = `len`) of an
+/// `Array[T]` shell object.
+fn Lowerer::array_shell_field_ptr(
+  self : Lowerer,
+  shell : &@IR.Value,
+  index : Int32,
+) -> &@IR.Value raise {
+  self.struct_field_ptr(shell, self.array_shell_payload_type(), index)
+}
+
+///|
+/// The backing `buf` payload pointer of an `Array[T]` shell
+/// (a borrow: the caller must not drop it).
+fn Lowerer::array_buf_ptr(
+  self : Lowerer,
+  shell : &@IR.Value,
+) -> &@IR.Value raise {
+  self.builder.createLoad(self.ptr_ty, self.array_shell_field_ptr(shell, 0))
+}
+
+///|
+/// The observable `len` of an `Array[T]` shell.
+fn Lowerer::array_len_value(
+  self : Lowerer,
+  shell : &@IR.Value,
+) -> &@IR.Value raise {
+  self.builder.createLoad(self.i32_ty, self.array_shell_field_ptr(shell, 1))
+}
+
+///|
+/// Address of element `index` of an `Array[T]` shell, through its
+/// `buf` payload.
+fn Lowerer::array_element_ptr(
+  self : Lowerer,
+  shell : &@IR.Value,
+  elem_ty : &@IR.Type,
+  index : &@IR.Value,
+) -> &@IR.Value raise {
+  self.element_ptr(self.array_buf_ptr(shell), elem_ty, index)
+}
+
+///|
+/// Allocate a fresh `Array[T]` shell `{ buf, len }` under the
+/// `"Array"` layout id, transferring ownership of the `buf`
+/// payload reference into the shell.
+fn Lowerer::make_array_shell(
+  self : Lowerer,
+  buf : &@IR.Value,
+  len : &@IR.Value,
+) -> &@IR.Value raise {
+  let payload_ty = self.array_shell_payload_type()
+  let shell = self.call_runtime_ptr("mb_regular_make_raw", [
+    (self.ctx.getConstInt32(self.layout_id_of("Array")) : &@IR.Value),
+    self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((payload_ty : &@IR.Type)),
+    ),
+  ])
+  let _ = self.builder.createStore(buf, self.array_shell_field_ptr(shell, 0))
+  let _ = self.builder.createStore(len, self.array_shell_field_ptr(shell, 1))
+  shell
+}
+
+///|
 /// Normalize an `i32` value to a signed `i64` before a comparison.
 /// MoonMIR's AArch64 backend emits 64-bit compares for standalone ICmp
 /// instructions, and AArch64 C ABI leaves the upper 32 bits of `int` argument
@@ -1435,7 +1513,15 @@ fn Lowerer::show_array_value(
       )
   }
   let func = self.builder.getInsertFunction()
-  let length = self.builder.createLoad(self.i32_ty, self.header_meta_ptr(value))
+  let is_shell = match ty {
+    ResArray(_) => true
+    _ => false
+  }
+  let length = if is_shell {
+    self.array_len_value(value)
+  } else {
+    self.builder.createLoad(self.i32_ty, self.header_meta_ptr(value))
+  }
   let index_ptr = self.builder.createAlloca(
     self.i32_ty,
     name=self.fresh_name("show_array_idx"),
@@ -1500,7 +1586,11 @@ fn Lowerer::show_array_value(
   let separated = self.builder.createLoad(self.ptr_ty, acc_ptr)
   let element = self.builder.createLoad(
     self.elem_type(elem),
-    self.element_ptr(value, self.elem_type(elem), index_value),
+    if is_shell {
+      self.array_element_ptr(value, self.elem_type(elem), index_value)
+    } else {
+      self.element_ptr(value, self.elem_type(elem), index_value)
+    },
   )
   // A raw load borrows the array's element: reference elements
   // need an incref to become the fresh owned reference the
@@ -2705,10 +2795,7 @@ fn Lowerer::test_pattern(
     SPArray(prefix, suffix, _) =>
       match ty {
         ResArray(elem) => {
-          let length_value = self.builder.createLoad(
-            self.i32_ty,
-            self.header_meta_ptr(value),
-          )
+          let length_value = self.array_len_value(value)
           let needed = prefix.length() + suffix.length()
           let func = self.builder.getInsertFunction()
           let ok_bb = self.add_block(func, "pat_test_ok")
@@ -2925,7 +3012,7 @@ fn Lowerer::bind_pattern(
           for subpat in prefix {
             let element_value = self.builder.createLoad(
               self.elem_type(elem),
-              self.element_ptr(
+              self.array_element_ptr(
                 value,
                 self.elem_type(elem),
                 (self.ctx.getConstInt32(i) : &@IR.Value),
@@ -2934,10 +3021,7 @@ fn Lowerer::bind_pattern(
             self.bind_pattern(subpat, elem, element_value, env, scope, loops)
             i = i + 1
           }
-          let length_value = self.builder.createLoad(
-            self.i32_ty,
-            self.header_meta_ptr(value),
-          )
+          let length_value = self.array_len_value(value)
           let mut j = 0
           while j < suffix.length() {
             let index = self.builder.createSub(
@@ -2946,7 +3030,7 @@ fn Lowerer::bind_pattern(
             )
             let element_value = self.builder.createLoad(
               self.elem_type(elem),
-              self.element_ptr(value, self.elem_type(elem), index),
+              self.array_element_ptr(value, self.elem_type(elem), index),
             )
             self.bind_pattern(suffix[j], elem, element_value, env, scope, loops)
             j = j + 1
@@ -2990,10 +3074,11 @@ fn Lowerer::build_rest_slice(
   head_count : Int32,
   tail_count : Int32,
 ) -> &@IR.Value raise {
-  let length_value = self.builder.createLoad(
-    self.i32_ty,
-    self.header_meta_ptr(source),
-  )
+  // `source` is an `Array[T]` shell; read `len` from the shell
+  // and copy through its `buf` payload. The result is a fresh
+  // shell wrapping a raw payload of the middle range.
+  let buf = self.array_buf_ptr(source)
+  let length_value = self.array_len_value(source)
   let count = self.builder.createSub(
     length_value,
     (self.ctx.getConstInt32(head_count + tail_count) : &@IR.Value),
@@ -3038,7 +3123,7 @@ fn Lowerer::build_rest_slice(
   )
   let element = self.builder.createLoad(
     self.elem_type(elem),
-    self.element_ptr(source, self.elem_type(elem), src_index),
+    self.element_ptr(buf, self.elem_type(elem), src_index),
   )
   self.incref(elem, element)
   let _ = self.builder.createStore(
@@ -3055,7 +3140,7 @@ fn Lowerer::build_rest_slice(
   let _ = self.builder.createStore(incremented, index_ptr)
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(merge_bb)
-  (result_ptr : &@IR.Value)
+  self.make_array_shell(result_ptr, count)
 }
 
 ///|
@@ -3450,10 +3535,7 @@ fn Lowerer::lower_expr(
       let array_ptr = self.lower_as_value(
         argument, env, mut_env, loops, "'Bytes::from_array' argument",
       )
-      let len_value = self.builder.createLoad(
-        self.i32_ty,
-        self.header_meta_ptr(array_ptr),
-      )
+      let len_value = self.array_len_value(array_ptr)
       let ptr = self.call_runtime_ptr("moonbit_make_bytes_raw", [len_value])
       let i32_as_type = (self.i32_ty : &@IR.Type)
       let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
@@ -3476,7 +3558,7 @@ fn Lowerer::lower_expr(
       self.builder.setInsertPoint(body_bb)
       let src_elem = self.builder.createLoad(
         i32_as_type,
-        self.element_ptr(array_ptr, i32_as_type, (i_phi : &@IR.Value)),
+        self.array_element_ptr(array_ptr, i32_as_type, (i_phi : &@IR.Value)),
       )
       let dst_elem = self.element_ptr(ptr, i8_as_type, (i_phi : &@IR.Value))
       let _ = self.builder.createStore(
@@ -3615,7 +3697,7 @@ fn Lowerer::lower_expr(
       if !self.block_terminated() {
         self.drop_value(target.ty, bytes_ptr)
       }
-      Some(ptr)
+      Some(self.make_array_shell(ptr, len_value))
     }
     TEBytesAdd(lhs, rhs) => {
       // `Bytes + Bytes`: runtime concatenates into a fresh object;
@@ -5185,30 +5267,112 @@ fn Lowerer::lower_expr(
           )
       }
       let len_value = (self.ctx.getConstInt32(values.length()) : &@IR.Value)
-      let ptr = match elem_res {
-        ResInt64 | ResUInt64 =>
-          self.call_runtime_ptr("moonbit_make_int64_array_raw", [len_value])
-        ResFloat =>
-          self.call_runtime_ptr("moonbit_make_float_array_raw", [len_value])
-        ResDouble =>
-          self.call_runtime_ptr("moonbit_make_double_array_raw", [len_value])
-        _ =>
-          if is_ref_elem(elem_res) {
-            self.call_runtime_ptr("moonbit_make_ref_array_raw", [len_value])
-          } else {
-            self.call_runtime_ptr("moonbit_make_int32_array_raw", [len_value])
+      match elem_res {
+        // Struct elements are value types with reference fields:
+        // store them inline in a kind-3 REF_VALTYPE_ARRAY whose
+        // extended header carries the element layout meta
+        // (`(INDEXED << 30) | (layout_offset << 8)`, tag 0 — the
+        // same stamp `mb_regular_make_raw` writes). The runtime's
+        // `visit_children` scans each inline element through that
+        // layout, so dropping the array releases every element's
+        // reference fields exactly once.
+        ResStruct(name) => {
+          let payload_ty = self.struct_payload_type(name)
+          let data_layout = self.builder
+            .getInsertFunction()
+            .getModule()
+            .getDataLayout()
+          let elem_size = data_layout.getTypeAllocSize((payload_ty : &@IR.Type))
+          let elem_header = (1 << 30) | (self.layout_id_of(name) << 8)
+          let ptr = self.call_runtime_ptr("mb_ref_valtype_array_make_raw", [
+            len_value,
+            (self.ctx.getConstInt32(elem_size) : &@IR.Value),
+            (self.ctx.getConstInt32(elem_header) : &@IR.Value),
+          ])
+          let fields = match self.struct_fields.get(name) {
+            Some(fields) => fields
+            None =>
+              raise FrontendError(
+                "internal lowering error: unknown struct '\{name}'",
+              )
           }
+          for i, value in values {
+            // Copy the struct payload inline field by field: the
+            // element value is a fresh owned struct object whose
+            // fields move into the array slot. Reference fields
+            // are incref'd for the slot (the source shell is
+            // dropped below, releasing its own reference), so the
+            // array's drop through the element layout releases
+            // each reference exactly once.
+            let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
+            let dst_base = self.element_ptr(
+              ptr,
+              (payload_ty : &@IR.Type),
+              index_value,
+            )
+            let mut field_index = 0
+            for field in fields {
+              let field_res = self.res_of_decl_ty(field.ty)
+              let loaded = self.builder.createLoad(
+                self.value_type(field_res),
+                self.struct_field_ptr(value, payload_ty, field_index),
+              )
+              self.incref(field_res, loaded)
+              let _ = self.builder.createStore(
+                loaded,
+                self.struct_field_ptr(dst_base, payload_ty, field_index),
+              )
+              field_index = field_index + 1
+            }
+            self.drop_value(ResStruct(name), value)
+          }
+          // `Array[T]` gets the `{ buf, len }` shell around the
+          // kind-3 payload; `FixedArray`/`ReadOnlyArray` keep the
+          // raw payload pointer (their header meta carries the
+          // length, as before).
+          match expr.ty {
+            ResArray(_) => Some(self.make_array_shell(ptr, len_value))
+            _ => Some(ptr)
+          }
+        }
+        _ => {
+          // `Array[T]` literal: allocate the backing raw payload,
+          // fill it, then wrap it in the `{ buf, len }` shell.
+          // The shell takes ownership of the payload reference.
+          let buf = match elem_res {
+            ResInt64 | ResUInt64 =>
+              self.call_runtime_ptr("moonbit_make_int64_array_raw", [len_value])
+            ResFloat =>
+              self.call_runtime_ptr("moonbit_make_float_array_raw", [len_value])
+            ResDouble =>
+              self.call_runtime_ptr("moonbit_make_double_array_raw", [len_value])
+            _ =>
+              if is_ref_elem(elem_res) {
+                self.call_runtime_ptr("moonbit_make_ref_array_raw", [len_value])
+              } else {
+                self.call_runtime_ptr("moonbit_make_int32_array_raw", [
+                  len_value,
+                ])
+              }
+          }
+          let elem_ty = self.elem_type(elem_res)
+          for i, value in values {
+            let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
+            let elem_ptr = self.element_ptr(buf, elem_ty, index_value)
+            let _ = self.builder.createStore(
+              self.normalize_int16(value, elem_res),
+              elem_ptr,
+            )
+          }
+          // Only `Array[T]` gets the `{ buf, len }` shell;
+          // `FixedArray`/`ReadOnlyArray`/`UninitializedArray`
+          // keep the raw payload pointer (header meta = length).
+          match expr.ty {
+            ResArray(_) => Some(self.make_array_shell(buf, len_value))
+            _ => Some(buf)
+          }
+        }
       }
-      let elem_ty = self.elem_type(elem_res)
-      for i, value in values {
-        let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
-        let elem_ptr = self.element_ptr(ptr, elem_ty, index_value)
-        let _ = self.builder.createStore(
-          self.normalize_int16(value, elem_res),
-          elem_ptr,
-        )
-      }
-      Some(ptr)
     }
     TEStructLit(type_name, fields) => {
       let payload_ty = self.struct_payload_type(type_name)
@@ -5341,6 +5505,36 @@ fn Lowerer::lower_expr(
       }
       Some(loaded)
     }
+    TEArrayBuf(receiver) => {
+      // `xs.buf` reads the backing `UninitializedArray[T]` payload
+      // out of the shell. The read transfers ownership of the
+      // payload reference to the result, so the shell's own `buf`
+      // field is cleared after the read to keep the shell's
+      // refcount consistent; the shell object itself is then
+      // released.
+      let shell = self.lower_as_value(
+        receiver, env, mut_env, loops, "Array buf access target",
+      )
+      let buf = self.array_buf_ptr(shell)
+      let _ = self.builder.createStore(
+        (self.ctx.getConstPointerNull(self.ptr_ty) : &@IR.Value),
+        self.array_shell_field_ptr(shell, 0),
+      )
+      if !self.block_terminated() {
+        self.drop_value(receiver.ty, shell)
+      }
+      Some(buf)
+    }
+    TEArrayLen(receiver) => {
+      let shell = self.lower_as_value(
+        receiver, env, mut_env, loops, "Array len access target",
+      )
+      let len = self.array_len_value(shell)
+      if !self.block_terminated() {
+        self.drop_value(receiver.ty, shell)
+      }
+      Some(len)
+    }
     TEFieldSet(receiver, field_name, value, aug_op) => {
       // Typecheck guarantees the receiver is a `let mut` variable.
       let variable = match receiver.kind {
@@ -5356,6 +5550,37 @@ fn Lowerer::lower_expr(
           raise FrontendError(
             "internal lowering error: field assignment on unbound mutable '\{variable}'",
           )
+      }
+      // `Array[T]` field assignment writes into the `{ buf, len }`
+      // shell payload directly (typecheck rejects augmented ops and
+      // unknown fields). `buf` replaces the backing payload: the new
+      // value transfers ownership into the shell and the old payload
+      // is released. `len` is a plain `i32` store.
+      match receiver.ty {
+        ResArray(elem) if field_name == "buf" || field_name == "len" => {
+          let shell = self.builder.createLoad(self.ptr_ty, slot)
+          let value_value = self.lower_as_value(
+            value, env, mut_env, loops, "assigned Array field value",
+          )
+          if field_name == "buf" {
+            let old_buf = self.builder.createLoad(
+              self.ptr_ty,
+              self.array_shell_field_ptr(shell, 0),
+            )
+            let _ = self.builder.createStore(
+              value_value,
+              self.array_shell_field_ptr(shell, 0),
+            )
+            self.drop_value(ResUninitializedArray(elem), old_buf)
+          } else {
+            let _ = self.builder.createStore(
+              value_value,
+              self.array_shell_field_ptr(shell, 1),
+            )
+          }
+          return None
+        }
+        _ => ()
       }
       let type_name = match receiver.ty {
         ResStruct(name) => name
@@ -5635,14 +5860,62 @@ fn Lowerer::lower_expr(
           )
           self.zero_extend_i16(unit)
         }
+        ResArray(ResStruct(name)) => {
+          // Kind-3 inline storage: copy the struct payload out of
+          // the array slot into a fresh struct object (incref'ing
+          // reference fields for the new owner), then release the
+          // array below.
+          let payload_ty = self.struct_payload_type(name)
+          let slot_ptr = self.array_element_ptr(
+            array_ptr,
+            (payload_ty : &@IR.Type),
+            index_value,
+          )
+          let fresh = self.call_runtime_ptr("mb_regular_make_raw", [
+            (self.ctx.getConstInt32(self.layout_id_of(name)) : &@IR.Value),
+            (
+              self.ctx.getConstInt32(
+                self.builder
+                .getInsertFunction()
+                .getModule()
+                .getDataLayout()
+                .getTypeAllocSize((payload_ty : &@IR.Type)),
+              ) : &@IR.Value),
+          ])
+          let fields = match self.struct_fields.get(name) {
+            Some(fields) => fields
+            None =>
+              raise FrontendError(
+                "internal lowering error: unknown struct '\{name}'",
+              )
+          }
+          let mut field_index = 0
+          for field in fields {
+            let field_res = self.res_of_decl_ty(field.ty)
+            let loaded_field = self.builder.createLoad(
+              self.value_type(field_res),
+              self.struct_field_ptr(slot_ptr, payload_ty, field_index),
+            )
+            self.incref(field_res, loaded_field)
+            let _ = self.builder.createStore(
+              loaded_field,
+              self.struct_field_ptr(fresh, payload_ty, field_index),
+            )
+            field_index = field_index + 1
+          }
+          fresh
+        }
         _ => {
           let elem_ty = self.elem_type(expr.ty)
           // A view indexes the backing array at `start + index` (no
           // bounds check, like `Array::at` on a plain array); the view
-          // object itself is dropped below.
+          // object itself is dropped below. An `Array[T]` shell
+          // indexes through its `buf` payload.
           let elem_ptr = match array.ty {
             ResArrayView(_) | ResMutArrayView(_) =>
               self.view_element_ptr(array_ptr, elem_ty, index_value)
+            ResArray(_) =>
+              self.array_element_ptr(array_ptr, elem_ty, index_value)
             _ => self.element_ptr(array_ptr, elem_ty, index_value)
           }
           self.builder.createLoad(elem_ty, elem_ptr)
@@ -5677,6 +5950,74 @@ fn Lowerer::lower_expr(
           raise FrontendError(
             "internal lowering error: index assignment target is not an Array, FixedArray or MutArrayView",
           )
+      }
+      if (match array.ty {
+          ResArray(ResStruct(_)) => true
+          _ => false
+        }) {
+        // Kind-3 inline struct element: write the new struct's
+        // fields into the array slot field by field (incref'ing
+        // reference fields for the slot), release the slot's
+        // previous reference fields, then drop the source struct
+        // object whose references the slot now owns a copy of.
+        let name = match array.ty {
+          ResArray(ResStruct(name)) => name
+          _ =>
+            raise FrontendError("internal lowering error: not a struct array")
+        }
+        let payload_ty = self.struct_payload_type(name)
+        let fields = match self.struct_fields.get(name) {
+          Some(fields) => fields
+          None =>
+            raise FrontendError(
+              "internal lowering error: unknown struct '\{name}'",
+            )
+        }
+        let slot_ptr = self.array_element_ptr(
+          array_ptr,
+          (payload_ty : &@IR.Type),
+          index_value,
+        )
+        let new_value = self.lower_as_value(
+          value, env, mut_env, loops, "assigned struct array element",
+        )
+        let old_fields : Array[(ResTy, &@IR.Value)] = []
+        let mut field_index = 0
+        for field in fields {
+          let field_res = self.res_of_decl_ty(field.ty)
+          if is_counted_ty(field_res) {
+            old_fields.push(
+              (
+                field_res,
+                self.builder.createLoad(
+                  self.value_type(field_res),
+                  self.struct_field_ptr(slot_ptr, payload_ty, field_index),
+                ),
+              ),
+            )
+          }
+          field_index = field_index + 1
+        }
+        field_index = 0
+        for field in fields {
+          let field_res = self.res_of_decl_ty(field.ty)
+          let loaded = self.builder.createLoad(
+            self.value_type(field_res),
+            self.struct_field_ptr(new_value, payload_ty, field_index),
+          )
+          self.incref(field_res, loaded)
+          let _ = self.builder.createStore(
+            loaded,
+            self.struct_field_ptr(slot_ptr, payload_ty, field_index),
+          )
+          field_index = field_index + 1
+        }
+        for (old_res, old_value) in old_fields {
+          self.drop_value(old_res, old_value)
+        }
+        self.drop_value(ResStruct(name), new_value)
+        self.drop_value(array.ty, array_ptr)
+        return None
       }
       let elem_ty = self.elem_type(elem_res)
       // A `MutArrayView` write is bounds-checked against the view's
@@ -5741,6 +6082,12 @@ fn Lowerer::lower_expr(
         self.trap_ret()
         self.builder.setInsertPoint(ok_bb)
         self.element_ptr(array_ptr, elem_ty, index_value)
+      } else if (match array.ty {
+          ResArray(_) => true
+          _ => false
+        }) {
+        // An `Array[T]` shell writes through its `buf` payload.
+        self.array_element_ptr(array_ptr, elem_ty, index_value)
       } else {
         self.element_ptr(array_ptr, elem_ty, index_value)
       }
@@ -5789,6 +6136,7 @@ fn Lowerer::lower_expr(
       // A map's length is its `keys` array's `meta`; a set's is
       // its `elems` array's `meta`.
       let length_value = match target.ty {
+        ResArray(_) => self.array_len_value(ptr)
         ResArrayView(_) | ResMutArrayView(_) | ResBytesView =>
           self.builder.createLoad(
             self.i32_ty,
@@ -6234,7 +6582,8 @@ fn Lowerer::lower_expr(
       self.lower_rev_in_place(name, elem_ty, env, mut_env, loops)
     TERevInPlaceView(receiver, elem_ty) =>
       self.lower_rev_in_place_view(receiver, elem_ty, env, mut_env, loops)
-    TESort(name, elem_ty) => self.lower_sort(name, elem_ty, env, mut_env, loops)
+    TESort(name, elem_ty, is_fixed) =>
+      self.lower_sort(name, elem_ty, is_fixed, env, mut_env, loops)
     TESortView(receiver, elem_ty) =>
       self.lower_sort_view(
         receiver,
@@ -6245,8 +6594,8 @@ fn Lowerer::lower_expr(
         loops,
         "sort",
       )
-    TESortBy(name, elem_ty, cmp) =>
-      self.lower_sort_by(name, elem_ty, cmp, env, mut_env, loops)
+    TESortBy(name, elem_ty, is_fixed, cmp) =>
+      self.lower_sort_by(name, elem_ty, is_fixed, cmp, env, mut_env, loops)
     TESortByView(receiver, elem_ty, cmp) =>
       self.lower_sort_view(
         receiver,
@@ -6257,8 +6606,10 @@ fn Lowerer::lower_expr(
         loops,
         "sort_by",
       )
-    TESortByKey(name, elem_ty, key_ty, map) =>
-      self.lower_sort_by_key(name, elem_ty, key_ty, map, env, mut_env, loops)
+    TESortByKey(name, elem_ty, key_ty, is_fixed, map) =>
+      self.lower_sort_by_key(
+        name, elem_ty, key_ty, is_fixed, map, env, mut_env, loops,
+      )
     TESortByKeyView(receiver, elem_ty, key_ty, map) =>
       self.lower_sort_view(
         receiver,
@@ -6538,8 +6889,15 @@ fn Lowerer::lower_expr(
               )
               (buf, start, len)
             }
-            ResArray(_)
-            | ResFixedArray(_)
+            ResArray(_) =>
+              // The shell's `buf` payload is the backing array;
+              // `len` is the shell's length field.
+              (
+                self.array_buf_ptr(array_ptr),
+                (self.ctx.getConstInt32(0) : &@IR.Value),
+                self.array_len_value(array_ptr),
+              )
+            ResFixedArray(_)
             | ResReadOnlyArray(_)
             | ResUninitializedArray(_)
             | ResBytes
@@ -6605,6 +6963,51 @@ fn Lowerer::lower_expr(
                 ),
               )
               self.zero_extend_i16(unit)
+            }
+            ResArray(ResStruct(name)) => {
+              // Kind-3 inline storage: copy the struct payload out
+              // of the array slot into a fresh struct object
+              // (incref'ing reference fields for the new owner),
+              // mirroring `TEIndexGet` for struct arrays.
+              let payload_ty = self.struct_payload_type(name)
+              let slot_ptr = self.element_ptr(
+                base_ptr,
+                (payload_ty : &@IR.Type),
+                backing_index,
+              )
+              let fresh = self.call_runtime_ptr("mb_regular_make_raw", [
+                (self.ctx.getConstInt32(self.layout_id_of(name)) : &@IR.Value),
+                (
+                  self.ctx.getConstInt32(
+                    self.builder
+                    .getInsertFunction()
+                    .getModule()
+                    .getDataLayout()
+                    .getTypeAllocSize((payload_ty : &@IR.Type)),
+                  ) : &@IR.Value),
+              ])
+              let fields = match self.struct_fields.get(name) {
+                Some(fields) => fields
+                None =>
+                  raise FrontendError(
+                    "internal lowering error: unknown struct '\{name}'",
+                  )
+              }
+              let mut field_index = 0
+              for field in fields {
+                let field_res = self.res_of_decl_ty(field.ty)
+                let loaded_field = self.builder.createLoad(
+                  self.value_type(field_res),
+                  self.struct_field_ptr(slot_ptr, payload_ty, field_index),
+                )
+                self.incref(field_res, loaded_field)
+                let _ = self.builder.createStore(
+                  loaded_field,
+                  self.struct_field_ptr(fresh, payload_ty, field_index),
+                )
+                field_index = field_index + 1
+              }
+              fresh
             }
             _ => {
               let elem_ty = match iterable.ty {
@@ -7887,6 +8290,11 @@ fn lower_program(
     ("moonbit_malloc", ptr_as_type, [i64_as_type]),
     ("moonbit_deferred_free", (void_ty : &@IR.Type), [ptr_as_type]),
     ("mb_regular_make_raw", ptr_as_type, [i32_as_type, i32_as_type]),
+    (
+      "mb_ref_valtype_array_make_raw",
+      ptr_as_type,
+      [i32_as_type, i32_as_type, i32_as_type],
+    ),
     ("mb_abort", (void_ty : &@IR.Type), []),
     ("moonbit_panic", (void_ty : &@IR.Type), []),
     ("moonbit_is_unique_ptr", i32_as_type, [ptr_as_type]),
@@ -7949,6 +8357,16 @@ fn lower_program(
     ("mb_udiv64", i64_as_type, [i64_as_type, i64_as_type]),
     ("mb_urem64", i64_as_type, [i64_as_type, i64_as_type]),
     ("moonbit_make_int64_array_raw", ptr_as_type, [i32_as_type]),
+    (
+      "mb_array_push_inplace",
+      (void_ty : &@IR.Type),
+      [ptr_as_type, ptr_as_type, i32_as_type, i32_as_type],
+    ),
+    (
+      "mb_array_append_inplace",
+      (void_ty : &@IR.Type),
+      [ptr_as_type, ptr_as_type, i32_as_type, i32_as_type],
+    ),
     ("mb_array_push_int", ptr_as_type, [ptr_as_type, i32_as_type]),
     ("mb_array_push_int64", ptr_as_type, [ptr_as_type, i64_as_type]),
     ("mb_array_push_bool", ptr_as_type, [ptr_as_type, i32_as_type]),
@@ -8225,13 +8643,29 @@ fn lower_program(
     lowerer.layout_ids.set(key, layout_offset)
     layout_offset = layout_offset + entry_words([0])
   }
-  // The `V128` vector type gets one entry too: four `i32` words,
-  // no child objects.
   lowerer.layout_ids.set("V128", layout_offset)
   layout_offset = layout_offset + entry_words([])
+  // The `Array` shell (`{ buf, len }`) gets one entry too: only the
+  // `buf` child is counted. A single layout suffices for every
+  // element type because `buf` is always a heap payload pointer.
+  // It is assigned before the container entries to match the
+  // emission order in `lower_layout_table` (structs, enums,
+  // tuples, views, V128, Array, containers).
+  lowerer.layout_ids.set("Array", layout_offset)
+  // Publish the offset as a generated zero-argument getter so C
+  // drivers that hand-build Array shells (frontend/c/main.c) stamp
+  // the same layout id `make_array_shell` uses. A function, not a
+  // global: the backends only emit `.global` for functions, so a
+  // data global would stay local and unlinkable from C.
+  let getter_ty = ctx.getFunctionType(i32_ty, [])
+  let getter = module_.addFunction(getter_ty, "mb_array_layout_offset")
+  let getter_entry = getter.addBasicBlock(name="entry")
+  lowerer.builder.setInsertPoint(getter_entry)
+  let _ = lowerer.builder.createRet(ctx.getConstInt32(layout_offset))
+  layout_offset = layout_offset + entry_words([0])
   // `HashMap[K, V]` / `HashSet[T]` instantiations (collected in
   // `check_program`) get one entry each, in first-seen order,
-  // after the built-in view entries.
+  // after the `Array` entry.
   for container_ty in program.container_types {
     match container_ty {
       ResMap(key, value) => {
@@ -8383,6 +8817,7 @@ fn Lowerer::lower_layout_table(
     record(self.layout_id_of(key), self.view_payload_type(), [0])
   }
   record(self.layout_id_of("V128"), self.v128_payload_type(), [])
+  record(self.layout_id_of("Array"), self.array_shell_payload_type(), [0])
   for container_ty in container_types {
     match container_ty {
       ResMap(key_ty, value_ty) =>
@@ -9521,7 +9956,7 @@ fn Lowerer::lower_hashset_to_array(
   }
   self.builder.setInsertPoint(merge_bb)
   self.drop_value(target.ty, set_ptr)
-  Some(result_ptr)
+  Some(self.make_array_shell(result_ptr, length_value))
 }
 
 ///|
@@ -11177,6 +11612,7 @@ fn Lowerer::lower_get(
     target, env, mut_env, loops, "'.get()' target",
   )
   let length_value = match target.ty {
+    ResArray(_) => self.array_len_value(array_ptr)
     ResArrayView(_) | ResMutArrayView(_) | ResBytesView =>
       self.builder.createLoad(
         self.i32_ty,
@@ -11263,6 +11699,11 @@ fn Lowerer::lower_get(
     _ => {
       let elem_ptr = if is_view {
         self.view_element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
+      } else if (match target.ty {
+          ResArray(_) => true
+          _ => false
+        }) {
+        self.array_element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
       } else {
         self.element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
       }
@@ -11372,7 +11813,10 @@ fn Lowerer::lower_set(
       self.view_field_ptr(current, 2, self.i32_ty),
     )
   } else {
-    self.builder.createLoad(self.i32_ty, self.header_meta_ptr(current))
+    match receiver_ty {
+      ResArray(_) => self.array_len_value(current)
+      _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(current))
+    }
   }
   let index_value = self.lower_as_value(
     index, env, mut_env, loops, "'.set()' index",
@@ -11408,11 +11852,73 @@ fn Lowerer::lower_set(
     // payload in place (bounds-checked above, like `Array::set`).
     self.element_ptr(current, (self.ctx.getInt8Ty() : &@IR.Type), index_value)
   } else {
-    self.element_ptr(current, self.elem_type(elem_ty), index_value)
+    match receiver_ty {
+      ResArray(_) =>
+        self.array_element_ptr(current, self.elem_type(elem_ty), index_value)
+      _ => self.element_ptr(current, self.elem_type(elem_ty), index_value)
+    }
   }
   let value_value = self.lower_as_value(
     value, env, mut_env, loops, "'.set()' value",
   )
+  match receiver_ty {
+    ResArray(ResStruct(name)) => {
+      // Kind-3 inline storage: write the struct payload field by
+      // field into the slot (incref'ing new counted fields), drop
+      // the slot's previous counted fields, then drop the source
+      // struct object.
+      let payload_ty = self.struct_payload_type(name)
+      let fields = match self.struct_fields.get(name) {
+        Some(fields) => fields
+        None =>
+          raise FrontendError(
+            "internal lowering error: unknown struct '\{name}'",
+          )
+      }
+      let old_fields : Array[(ResTy, &@IR.Value)] = []
+      let mut field_index = 0
+      for field in fields {
+        let field_res = self.res_of_decl_ty(field.ty)
+        if is_counted_ty(field_res) {
+          old_fields.push(
+            (
+              field_res,
+              self.builder.createLoad(
+                self.value_type(field_res),
+                self.struct_field_ptr(elem_ptr, payload_ty, field_index),
+              ),
+            ),
+          )
+        }
+        field_index = field_index + 1
+      }
+      field_index = 0
+      for field in fields {
+        let field_res = self.res_of_decl_ty(field.ty)
+        let loaded = self.builder.createLoad(
+          self.value_type(field_res),
+          self.struct_field_ptr(value_value, payload_ty, field_index),
+        )
+        self.incref(field_res, loaded)
+        let _ = self.builder.createStore(
+          loaded,
+          self.struct_field_ptr(elem_ptr, payload_ty, field_index),
+        )
+        field_index = field_index + 1
+      }
+      for (old_res, old_value) in old_fields {
+        self.drop_value(old_res, old_value)
+      }
+      self.drop_value(ResStruct(name), value_value)
+      let ok_end = self.builder.getInsertBlock()
+      if ok_end.getTerminator() is None {
+        let _ = self.builder.createBr(merge_bb)
+      }
+      self.builder.setInsertPoint(merge_bb)
+      return None
+    }
+    _ => ()
+  }
   let old_value : &@IR.Value? = if is_ref_elem(elem_ty) {
     Some(self.builder.createLoad(self.elem_type(elem_ty), elem_ptr))
   } else {
@@ -11479,6 +11985,7 @@ fn Lowerer::lower_array_contains(
         self.i32_ty,
         self.view_field_ptr(array_ptr, 2, self.i32_ty),
       )
+    ResArray(_) => self.array_len_value(array_ptr)
     _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(array_ptr))
   }
   let needle = self.lower_as_value(
@@ -11513,7 +12020,11 @@ fn Lowerer::lower_array_contains(
   let elem_ptr = if is_view {
     self.view_element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
   } else {
-    self.element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
+    match target.ty {
+      ResArray(_) =>
+        self.array_element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
+      _ => self.element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
+    }
   }
   let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
   let is_match = match elem_ty {
@@ -11624,6 +12135,7 @@ fn Lowerer::lower_array_view(
         self.i32_ty,
         self.view_field_ptr(target_ptr, 2, self.i32_ty),
       )
+    ResArray(_) => self.array_len_value(target_ptr)
     _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(target_ptr))
   }
   let start_value = match start_opt {
@@ -11685,6 +12197,18 @@ fn Lowerer::lower_array_view(
     // `buf` is an `Array[T]` payload pointer: take a fresh owned
     // reference for the new view (the source view's reference is
     // released by the drop below).
+    let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
+    self.drop_value(target.ty, target_ptr)
+    Some(view_ptr)
+  } else if (match target.ty {
+      ResArray(_) => true
+      _ => false
+    }) {
+    // An `Array[T]` shell's view borrows the shell's backing `buf`
+    // payload (the shell itself is released below; the view takes
+    // its own reference to the payload).
+    let buf = self.array_buf_ptr(target_ptr)
+    let view_ptr = self.construct_view("ArrayView", buf, lo, view_length)
     let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
     self.drop_value(target.ty, target_ptr)
     Some(view_ptr)
@@ -12039,6 +12563,7 @@ fn Lowerer::lower_view(
         self.i32_ty,
         self.view_field_ptr(target_ptr, 2, self.i32_ty),
       )
+    ResArray(_) => self.array_len_value(target_ptr)
     _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(target_ptr))
   }
   let start_value = match start_opt {
@@ -12094,6 +12619,20 @@ fn Lowerer::lower_view(
     // `buf` is an `Array[T]` payload pointer: take a fresh owned
     // reference for the new view (the source view's reference is
     // released by the drop below).
+    let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
+    self.drop_value(target.ty, target_ptr)
+    Some(view_ptr)
+  } else if (match target.ty {
+      ResArray(_) => true
+      _ => false
+    }) {
+    // An `Array[T]` shell's view borrows the shell's backing `buf`
+    // payload (the shell itself is released below; the view takes
+    // its own reference to the payload).
+    let buf = self.array_buf_ptr(target_ptr)
+    let view_ptr = self.construct_view(
+      layout_key, buf, start_value, view_length,
+    )
     let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
     self.drop_value(target.ty, target_ptr)
     Some(view_ptr)
@@ -18082,10 +18621,10 @@ fn Lowerer::lower_array_get_view(
   let array_ptr = self.lower_as_value(
     target, env, mut_env, loops, "'.get_view()' target",
   )
-  let length_value = self.builder.createLoad(
-    self.i32_ty,
-    self.header_meta_ptr(array_ptr),
-  )
+  let length_value = match target.ty {
+    ResArray(_) => self.array_len_value(array_ptr)
+    _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(array_ptr))
+  }
   let start_value = match start_opt {
     Some(start_expr) =>
       self.lower_as_value(
@@ -18134,6 +18673,43 @@ fn Lowerer::lower_array_get_view(
   }
   self.builder.setInsertPoint(some_bb)
   let view_length = self.builder.createSub(end_value, start_value)
+  // An `Array[T]` shell's view borrows the shell's backing `buf`
+  // payload (the shell itself is released below; the view takes
+  // its own reference to the payload).
+  match target.ty {
+    ResArray(_) => {
+      let buf = self.array_buf_ptr(array_ptr)
+      let sub_view = self.construct_view(
+        "ArrayView", buf, start_value, view_length,
+      )
+      let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
+      self.drop_value(target.ty, array_ptr)
+      let some_result = self.make_option_value(
+        ResArrayView(elem_ty),
+        Some(sub_view),
+      )
+      let some_end = self.builder.getInsertBlock()
+      if some_end.getTerminator() is None {
+        let _ = self.builder.createBr(merge_bb)
+      }
+      self.builder.setInsertPoint(none_bb)
+      self.drop_value(target.ty, array_ptr)
+      let none_result = self.make_option_value(ResArrayView(elem_ty), None)
+      let none_end = self.builder.getInsertBlock()
+      if none_end.getTerminator() is None {
+        let _ = self.builder.createBr(merge_bb)
+      }
+      self.builder.setInsertPoint(merge_bb)
+      let result = self.builder.createPHI(
+        self.ptr_ty,
+        name=self.fresh_name("array_get_view_result"),
+      )
+      let _ = result.addIncoming(some_result, some_end)
+      let _ = result.addIncoming(none_result, none_end)
+      return Some((result : &@IR.Value))
+    }
+    _ => ()
+  }
   let sub_view = self.construct_view(
     "ArrayView", array_ptr, start_value, view_length,
   )
@@ -18181,10 +18757,10 @@ fn Lowerer::lower_array_clamped_view(
   let array_ptr = self.lower_as_value(
     target, env, mut_env, loops, "'.clamped_view()' target",
   )
-  let length_value = self.builder.createLoad(
-    self.i32_ty,
-    self.header_meta_ptr(array_ptr),
-  )
+  let length_value = match target.ty {
+    ResArray(_) => self.array_len_value(array_ptr)
+    _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(array_ptr))
+  }
   let start_value = match start_opt {
     Some(start_expr) =>
       self.lower_as_value(
@@ -18227,7 +18803,18 @@ fn Lowerer::lower_array_clamped_view(
   let _ = hi.addIncoming(hi_raw, hi_bb)
   let _ = hi.addIncoming(lo, lo_bb)
   let view_length = self.builder.createSub(hi, lo)
-  Some(self.construct_view("ArrayView", array_ptr, lo, view_length))
+  match target.ty {
+    ResArray(_) => {
+      // Borrow the shell's backing `buf` payload; the shell itself
+      // is released, the view takes its own reference to the payload.
+      let buf = self.array_buf_ptr(array_ptr)
+      let view_ptr = self.construct_view("ArrayView", buf, lo, view_length)
+      let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
+      self.drop_value(target.ty, array_ptr)
+      Some(view_ptr)
+    }
+    _ => Some(self.construct_view("ArrayView", array_ptr, lo, view_length))
+  }
 }
 
 ///|
@@ -18757,7 +19344,7 @@ fn Lowerer::lower_array_view_to_owned(
   }
   self.builder.setInsertPoint(merge_bb)
   self.drop_value(target.ty, view_ptr)
-  Some(result_ptr)
+  Some(self.make_array_shell(result_ptr, length_value))
 }
 
 ///|
@@ -18785,10 +19372,7 @@ fn Lowerer::lower_slice(
   let array_ptr = self.lower_as_value(
     target, env, mut_env, loops, "'.slice()' target",
   )
-  let length_value = self.builder.createLoad(
-    self.i32_ty,
-    self.header_meta_ptr(array_ptr),
-  )
+  let length_value = self.array_len_value(array_ptr)
   let start_value = self.lower_as_value(
     start, env, mut_env, loops, "'.slice()' start",
   )
@@ -18857,7 +19441,7 @@ fn Lowerer::lower_slice(
   self.builder.setInsertPoint(body_bb)
   let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
   let src_index = self.builder.createAdd(index_value, start_value)
-  let src_elem_ptr = self.element_ptr(
+  let src_elem_ptr = self.array_element_ptr(
     array_ptr,
     self.elem_type(elem_ty),
     src_index,
@@ -18888,7 +19472,7 @@ fn Lowerer::lower_slice(
   }
   self.builder.setInsertPoint(merge_bb)
   self.drop_value(target.ty, array_ptr)
-  Some(result_ptr)
+  Some(self.make_array_shell(result_ptr, count))
 }
 
 ///|
@@ -20196,7 +20780,11 @@ fn Lowerer::lower_makei_impl(
   }
   self.builder.setInsertPoint(merge_bb)
   self.drop_value(fun.ty, closure_ptr)
-  Some(result_ptr)
+  if spelling == "Array::makei" {
+    Some(self.make_array_shell(result_ptr, count))
+  } else {
+    Some(result_ptr)
+  }
 }
 
 ///|
@@ -20217,11 +20805,17 @@ fn Lowerer::copy_container_to_fresh_payload(
     ResArrayView(_) | ResMutArrayView(_) => true
     _ => false
   }
+  let is_array_shell = match src_kind {
+    ResArray(_) => true
+    _ => false
+  }
   let length_value = if is_view {
     self.builder.createLoad(
       self.i32_ty,
       self.view_field_ptr(src_ptr, 2, self.i32_ty),
     )
+  } else if is_array_shell {
+    self.array_len_value(src_ptr)
   } else {
     self.builder.createLoad(self.i32_ty, self.header_meta_ptr(src_ptr))
   }
@@ -20252,6 +20846,8 @@ fn Lowerer::copy_container_to_fresh_payload(
   let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
   let elem_ptr = if is_view {
     self.view_element_ptr(src_ptr, self.elem_type(elem_ty), index_value)
+  } else if is_array_shell {
+    self.array_element_ptr(src_ptr, self.elem_type(elem_ty), index_value)
   } else {
     self.element_ptr(src_ptr, self.elem_type(elem_ty), index_value)
   }
@@ -20307,7 +20903,7 @@ fn Lowerer::lower_fixed_array_from_array(
 
 ///|
 /// Lower `Array::from_fixed_array(xs)`: copy the `FixedArray`
-/// elements into a fresh `Array` payload.
+/// elements into a fresh `Array` shell wrapping a raw payload.
 fn Lowerer::lower_array_from_fixed_array(
   self : Lowerer,
   target : TypedExpr,
@@ -20319,14 +20915,17 @@ fn Lowerer::lower_array_from_fixed_array(
   let src_ptr = self.lower_as_value(
     target, env, mut_env, loops, "'Array::from_fixed_array' argument",
   )
-  Some(
-    self.copy_container_to_fresh_payload(
-      src_ptr,
-      target.ty,
-      elem_ty,
-      "arr_from_fa",
-    ),
+  let result_ptr = self.copy_container_to_fresh_payload(
+    src_ptr,
+    target.ty,
+    elem_ty,
+    "arr_from_fa",
   )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(result_ptr),
+  )
+  Some(self.make_array_shell(result_ptr, length_value))
 }
 
 ///|
@@ -20349,7 +20948,8 @@ fn Lowerer::lower_is_empty(
         self.i32_ty,
         self.view_field_ptr(ptr, 2, self.i32_ty),
       )
-    ResArray(_) | ResFixedArray(_) | ResUninitializedArray(_) | ResBytes =>
+    ResArray(_) => self.array_len_value(ptr)
+    ResFixedArray(_) | ResUninitializedArray(_) | ResBytes =>
       self.builder.createLoad(self.i32_ty, self.header_meta_ptr(ptr))
     _ =>
       raise FrontendError(
@@ -20385,10 +20985,7 @@ fn Lowerer::lower_rev(
   let array_ptr = self.lower_as_value(
     target, env, mut_env, loops, "'.rev()' target",
   )
-  let length_value = self.builder.createLoad(
-    self.i32_ty,
-    self.header_meta_ptr(array_ptr),
-  )
+  let length_value = self.array_len_value(array_ptr)
   let result_ptr = self.alloc_array_payload(elem_ty, length_value)
   let func = self.builder.getInsertFunction()
   let index_ptr = self.builder.createAlloca(
@@ -20423,7 +21020,7 @@ fn Lowerer::lower_rev(
   )
   let element = self.builder.createLoad(
     self.elem_type(elem_ty),
-    self.element_ptr(array_ptr, self.elem_type(elem_ty), src_index),
+    self.array_element_ptr(array_ptr, self.elem_type(elem_ty), src_index),
   )
   self.incref(elem_ty, element)
   let _ = self.builder.createStore(
@@ -20447,7 +21044,7 @@ fn Lowerer::lower_rev(
   }
   self.builder.setInsertPoint(merge_bb)
   self.drop_value(target.ty, array_ptr)
-  Some(result_ptr)
+  Some(self.make_array_shell(result_ptr, length_value))
 }
 
 ///|
@@ -20473,10 +21070,7 @@ fn Lowerer::lower_rev_in_place(
       )
   }
   let array_ptr = self.builder.createLoad(self.ptr_ty, slot)
-  let length_value = self.builder.createLoad(
-    self.i32_ty,
-    self.header_meta_ptr(array_ptr),
-  )
+  let length_value = self.array_len_value(array_ptr)
   self.lower_rev_in_place_ptr(SortArrayBase(array_ptr), length_value, elem_ty)
 }
 
@@ -20517,11 +21111,14 @@ fn Lowerer::lower_rev_in_place_view(
 /// `element_ptr` on the array; for the view form it adds `start`).
 
 ///|
-/// Base storage for an in-place sort / reverse: a plain array or a
-/// `MutArrayView`'s backing range (indices are view-relative for
-/// views; `view_element_ptr` adds the view's `start`).
+/// Base storage for an in-place sort / reverse: an `Array[T]`
+/// `{ buf, len }` shell, a raw `FixedArray`/`ReadOnlyArray`
+/// payload, or a `MutArrayView`'s backing range (indices are
+/// view-relative for views; `view_element_ptr` adds the view's
+/// `start`).
 priv enum SortBase {
   SortArrayBase(&@IR.Value)
+  SortRawBase(&@IR.Value)
   SortViewBase(&@IR.Value)
 }
 
@@ -20534,6 +21131,8 @@ fn Lowerer::sort_base_elem_ptr(
 ) -> &@IR.Value raise {
   match base {
     SortArrayBase(array_ptr) =>
+      self.array_element_ptr(array_ptr, self.elem_type(elem_ty), index)
+    SortRawBase(array_ptr) =>
       self.element_ptr(array_ptr, self.elem_type(elem_ty), index)
     SortViewBase(view_ptr) =>
       self.view_element_ptr(view_ptr, self.elem_type(elem_ty), index)
@@ -20629,10 +21228,7 @@ fn Lowerer::lower_copy(
   let array_ptr = self.lower_as_value(
     target, env, mut_env, loops, "'.copy()' target",
   )
-  let length_value = self.builder.createLoad(
-    self.i32_ty,
-    self.header_meta_ptr(array_ptr),
-  )
+  let length_value = self.array_len_value(array_ptr)
   let result_ptr = self.alloc_array_payload(elem_ty, length_value)
   let func = self.builder.getInsertFunction()
   let index_ptr = self.builder.createAlloca(
@@ -20660,7 +21256,7 @@ fn Lowerer::lower_copy(
   let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
   let element = self.builder.createLoad(
     self.elem_type(elem_ty),
-    self.element_ptr(array_ptr, self.elem_type(elem_ty), index_value),
+    self.array_element_ptr(array_ptr, self.elem_type(elem_ty), index_value),
   )
   self.incref(elem_ty, element)
   let _ = self.builder.createStore(
@@ -20684,7 +21280,7 @@ fn Lowerer::lower_copy(
   }
   self.builder.setInsertPoint(merge_bb)
   self.drop_value(target.ty, array_ptr)
-  Some(result_ptr)
+  Some(self.make_array_shell(result_ptr, length_value))
 }
 
 ///|
@@ -20720,7 +21316,7 @@ fn Lowerer::concat_copy_pass(
   let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
   let element = self.builder.createLoad(
     self.elem_type(elem_ty),
-    self.element_ptr(src_ptr, self.elem_type(elem_ty), index_value),
+    self.array_element_ptr(src_ptr, self.elem_type(elem_ty), index_value),
   )
   self.incref(elem_ty, element)
   let offset = self.builder.createLoad(self.i32_ty, offset_ptr)
@@ -20776,14 +21372,8 @@ fn Lowerer::lower_concat(
   let second_ptr = self.lower_as_value(
     other, env, mut_env, loops, "'.concat()' argument",
   )
-  let first_len = self.builder.createLoad(
-    self.i32_ty,
-    self.header_meta_ptr(first_ptr),
-  )
-  let second_len = self.builder.createLoad(
-    self.i32_ty,
-    self.header_meta_ptr(second_ptr),
-  )
+  let first_len = self.array_len_value(first_ptr)
+  let second_len = self.array_len_value(second_ptr)
   let total = self.builder.createAdd(first_len, second_len)
   let result_ptr = self.alloc_array_payload(elem_ty, total)
   let index_ptr = self.builder.createAlloca(
@@ -20814,7 +21404,7 @@ fn Lowerer::lower_concat(
   )
   self.drop_value(target.ty, first_ptr)
   self.drop_value(other.ty, second_ptr)
-  Some(result_ptr)
+  Some(self.make_array_shell(result_ptr, total))
 }
 
 ///|
@@ -20858,6 +21448,7 @@ fn Lowerer::lower_contains_all(
         self.i32_ty,
         self.view_field_ptr(target_ptr, 2, self.i32_ty),
       )
+    ResArray(_) => self.array_len_value(target_ptr)
     _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(target_ptr))
   }
   let other_len = match other.ty {
@@ -20866,6 +21457,7 @@ fn Lowerer::lower_contains_all(
         self.i32_ty,
         self.view_field_ptr(other_ptr, 2, self.i32_ty),
       )
+    ResArray(_) => self.array_len_value(other_ptr)
     _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(other_ptr))
   }
   let func = self.builder.getInsertFunction()
@@ -20899,6 +21491,11 @@ fn Lowerer::lower_contains_all(
       self.builder.createLoad(
         self.elem_type(elem_ty),
         self.view_element_ptr(other_ptr, self.elem_type(elem_ty), needle_index),
+      )
+    ResArray(_) =>
+      self.builder.createLoad(
+        self.elem_type(elem_ty),
+        self.array_element_ptr(other_ptr, self.elem_type(elem_ty), needle_index),
       )
     _ =>
       self.builder.createLoad(
@@ -20935,6 +21532,11 @@ fn Lowerer::lower_contains_all(
       self.builder.createLoad(
         self.elem_type(elem_ty),
         self.view_element_ptr(target_ptr, self.elem_type(elem_ty), inner_index),
+      )
+    ResArray(_) =>
+      self.builder.createLoad(
+        self.elem_type(elem_ty),
+        self.array_element_ptr(target_ptr, self.elem_type(elem_ty), inner_index),
       )
     _ =>
       self.builder.createLoad(
@@ -21042,6 +21644,7 @@ fn Lowerer::lower_sort(
   self : Lowerer,
   name : String,
   elem_ty : ResTy,
+  is_fixed : Bool,
   env : Map[String, &@IR.Value],
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
@@ -21049,6 +21652,7 @@ fn Lowerer::lower_sort(
   self.lower_insertion_sort(
     name,
     elem_ty,
+    is_fixed,
     SortBuiltin,
     env,
     mut_env,
@@ -21066,6 +21670,7 @@ fn Lowerer::lower_sort_by(
   self : Lowerer,
   name : String,
   elem_ty : ResTy,
+  is_fixed : Bool,
   cmp : TypedExpr,
   env : Map[String, &@IR.Value],
   mut_env : Map[String, &@IR.Value],
@@ -21074,6 +21679,7 @@ fn Lowerer::lower_sort_by(
   self.lower_insertion_sort(
     name,
     elem_ty,
+    is_fixed,
     SortCmp(cmp),
     env,
     mut_env,
@@ -21109,6 +21715,7 @@ fn Lowerer::lower_sort_by_key(
   name : String,
   elem_ty : ResTy,
   key_ty : ResTy,
+  is_fixed : Bool,
   map : TypedExpr,
   env : Map[String, &@IR.Value],
   mut_env : Map[String, &@IR.Value],
@@ -21117,6 +21724,7 @@ fn Lowerer::lower_sort_by_key(
   self.lower_insertion_sort(
     name,
     elem_ty,
+    is_fixed,
     SortKey(map, key_ty),
     env,
     mut_env,
@@ -21146,6 +21754,7 @@ fn Lowerer::lower_insertion_sort(
   self : Lowerer,
   name : String,
   elem_ty : ResTy,
+  is_fixed : Bool,
   mode : SortMode,
   env : Map[String, &@IR.Value],
   mut_env : Map[String, &@IR.Value],
@@ -21160,19 +21769,16 @@ fn Lowerer::lower_insertion_sort(
       )
   }
   let array_ptr = self.builder.createLoad(self.ptr_ty, slot)
-  let length_value = self.builder.createLoad(
-    self.i32_ty,
-    self.header_meta_ptr(array_ptr),
-  )
+  let (base, length_value) = if is_fixed {
+    (
+      SortRawBase(array_ptr),
+      self.builder.createLoad(self.i32_ty, self.header_meta_ptr(array_ptr)),
+    )
+  } else {
+    (SortArrayBase(array_ptr), self.array_len_value(array_ptr))
+  }
   self.lower_insertion_sort_ptr(
-    SortArrayBase(array_ptr),
-    length_value,
-    elem_ty,
-    mode,
-    env,
-    mut_env,
-    loops,
-    verb,
+    base, length_value, elem_ty, mode, env, mut_env, loops, verb,
   )
 }
 
@@ -21729,7 +22335,12 @@ fn Lowerer::lower_string_split(
   let result = self.call_runtime_ptr("mb_string_split", [
     source, separator, count_slot,
   ])
-  Some(result)
+  Some(
+    self.make_array_shell(
+      result,
+      self.builder.createLoad(self.i32_ty, count_slot),
+    ),
+  )
 }
 
 ///|
@@ -21819,48 +22430,92 @@ fn Lowerer::lower_push(
       )
   }
   // Typecheck guaranteed `value.ty` is the binding's element type.
+  // The `Array[T]` binding is a `{ buf, len }` shell: push updates
+  // the shell's `buf`/`len` in place (copy-on-write when the
+  // backing payload is shared), so aliases of the binding observe
+  // the push and the binding slot itself never changes.
   let elem_ty = value.ty
   let current = self.builder.createLoad(self.ptr_ty, slot)
   let value_value = self.lower_as_value(
     value, env, mut_env, loops, "'.push()' value",
   )
-  let new_ptr = match elem_ty {
-    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
-      self.call_runtime_ptr("mb_array_push_int", [
+  match elem_ty {
+    ResStruct(name) => {
+      // Kind-3 inline storage: copy the struct payload field by
+      // field into a stack slot (counted fields transfer their
+      // references to the slot copy), push the slot, then drop
+      // the source struct object.
+      let payload_ty = self.struct_payload_type(name)
+      let value_slot = self.builder.createAlloca((payload_ty : &@IR.Type))
+      let fields = match self.struct_fields.get(name) {
+        Some(fields) => fields
+        None =>
+          raise FrontendError(
+            "internal lowering error: unknown struct '\{name}'",
+          )
+      }
+      let mut field_index = 0
+      for field in fields {
+        let field_res = self.res_of_decl_ty(field.ty)
+        let _ = self.builder.createStore(
+          self.builder.createLoad(
+            self.value_type(field_res),
+            self.struct_field_ptr(value_value, payload_ty, field_index),
+          ),
+          self.struct_field_ptr(value_slot, payload_ty, field_index),
+        )
+        field_index = field_index + 1
+      }
+      let _ = self.call_runtime("mb_array_push_inplace", [
         current,
-        self.normalize_int16(value_value, elem_ty),
+        (value_slot : &@IR.Value),
+        (self.ctx.getConstInt32(3) : &@IR.Value),
+        (
+          self.ctx.getConstInt32(
+            self.builder
+            .getInsertFunction()
+            .getModule()
+            .getDataLayout()
+            .getTypeAllocSize((payload_ty : &@IR.Type)),
+          ) : &@IR.Value),
       ])
-    ResInt64 | ResUInt64 =>
-      self.call_runtime_ptr("mb_array_push_int64", [current, value_value])
-    ResFloat =>
-      self.call_runtime_ptr("mb_array_push_float", [current, value_value])
-    ResDouble =>
-      self.call_runtime_ptr("mb_array_push_double", [current, value_value])
-    ResBool => {
-      let int_value = self.builder.createZExt(value_value, self.i32_ty)
-      self.call_runtime_ptr("mb_array_push_bool", [current, int_value])
+      self.drop_value(ResStruct(name), value_value)
+      None
     }
-    ResString
-    | ResArray(_)
-    | ResFixedArray(_)
-    | ResUninitializedArray(_)
-    | ResArrayView(_)
-    | ResMutArrayView(_)
-    | ResBytesView
-    | ResStruct(_)
-    | ResEnum(_)
-    | ResTuple(_)
-    | ResFn(_, _) =>
-      self.call_runtime_ptr("mb_array_push_ref", [current, value_value])
-    _ =>
-      raise FrontendError(
-        "internal lowering error: '.push()' element type \{res_name(elem_ty)}",
-      )
+    _ => {
+      let (elem_kind, elem_size, stored) = match elem_ty {
+        ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
+          (1, 4, self.normalize_int16(value_value, elem_ty))
+        ResInt64 | ResUInt64 => (1, 8, value_value)
+        ResFloat => (1, 4, value_value)
+        ResDouble => (1, 8, value_value)
+        ResBool => (1, 1, self.builder.createZExt(value_value, self.i32_ty))
+        ResString
+        | ResArray(_)
+        | ResFixedArray(_)
+        | ResUninitializedArray(_)
+        | ResArrayView(_)
+        | ResMutArrayView(_)
+        | ResBytesView
+        | ResEnum(_)
+        | ResTuple(_)
+        | ResFn(_, _) => (2, 8, value_value)
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.push()' element type \{res_name(elem_ty)}",
+          )
+      }
+      let value_slot = self.builder.createAlloca(self.value_type(elem_ty))
+      let _ = self.builder.createStore(stored, value_slot)
+      let _ = self.call_runtime("mb_array_push_inplace", [
+        current,
+        (value_slot : &@IR.Value),
+        (self.ctx.getConstInt32(elem_kind) : &@IR.Value),
+        (self.ctx.getConstInt32(elem_size) : &@IR.Value),
+      ])
+      None
+    }
   }
-  if !self.block_terminated() {
-    let _ = self.builder.createStore(new_ptr, slot)
-  }
-  None
 }
 
 ///|
@@ -21893,17 +22548,25 @@ fn Lowerer::lower_append(
   let other_value = self.lower_as_value(
     other, env, mut_env, loops, "'.append()' argument",
   )
-  let new_ptr = match elem_ty {
-    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
-      self.call_runtime_ptr("mb_array_append_int", [current, other_value])
-    ResInt64 | ResUInt64 =>
-      self.call_runtime_ptr("mb_array_append_int64", [current, other_value])
-    ResFloat =>
-      self.call_runtime_ptr("mb_array_append_float", [current, other_value])
-    ResDouble =>
-      self.call_runtime_ptr("mb_array_append_double", [current, other_value])
-    ResBool =>
-      self.call_runtime_ptr("mb_array_append_bool", [current, other_value])
+  // The receiver is a `{ buf, len }` shell: `mb_array_append_inplace`
+  // copies the argument's elements into the receiver's backing
+  // payload and updates the shell in place, so aliases observe the
+  // append and the slot itself never changes.
+  let (elem_kind, elem_size) = match elem_ty {
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar => (1, 4)
+    ResInt64 | ResUInt64 => (1, 8)
+    ResFloat => (1, 4)
+    ResDouble => (1, 8)
+    ResBool => (1, 1)
+    ResStruct(name) =>
+      (
+        3,
+        self.builder
+        .getInsertFunction()
+        .getModule()
+        .getDataLayout()
+        .getTypeAllocSize((self.struct_payload_type(name) : &@IR.Type)),
+      )
     ResString
     | ResArray(_)
     | ResFixedArray(_)
@@ -21911,19 +22574,20 @@ fn Lowerer::lower_append(
     | ResArrayView(_)
     | ResMutArrayView(_)
     | ResBytesView
-    | ResStruct(_)
     | ResEnum(_)
     | ResTuple(_)
-    | ResFn(_, _) =>
-      self.call_runtime_ptr("mb_array_append_ref", [current, other_value])
+    | ResFn(_, _) => (2, 8)
     _ =>
       raise FrontendError(
         "internal lowering error: '.append()' element type \{res_name(elem_ty)}",
       )
   }
-  if !self.block_terminated() {
-    let _ = self.builder.createStore(new_ptr, slot)
-  }
+  let _ = self.call_runtime("mb_array_append_inplace", [
+    current,
+    other_value,
+    (self.ctx.getConstInt32(elem_kind) : &@IR.Value),
+    (self.ctx.getConstInt32(elem_size) : &@IR.Value),
+  ])
   None
 }
 
@@ -21952,10 +22616,7 @@ fn Lowerer::lower_map(
   let array_ptr = self.lower_as_value(
     target, env, mut_env, loops, "'.map()' target",
   )
-  let length_value = self.builder.createLoad(
-    self.i32_ty,
-    self.header_meta_ptr(array_ptr),
-  )
+  let length_value = self.array_len_value(array_ptr)
   let closure_ptr = self.lower_as_value(
     fun, env, mut_env, loops, "'.map()' function",
   )
@@ -22004,7 +22665,7 @@ fn Lowerer::lower_map(
         "internal lowering error: '.map()' target is not an Array",
       )
   }
-  let elem_ptr = self.element_ptr(
+  let elem_ptr = self.array_element_ptr(
     array_ptr,
     self.elem_type(src_elem_ty_),
     index_value,
@@ -22049,7 +22710,7 @@ fn Lowerer::lower_map(
   // (`lower_as_value` above); release it once the loop is done.
   self.drop_value(fun.ty, closure_ptr)
   self.drop_value(target.ty, array_ptr)
-  Some(result_ptr)
+  Some(self.make_array_shell(result_ptr, length_value))
 }
 
 ///|
@@ -22075,10 +22736,7 @@ fn Lowerer::lower_filter(
   let array_ptr = self.lower_as_value(
     target, env, mut_env, loops, "'.filter()' target",
   )
-  let length_value = self.builder.createLoad(
-    self.i32_ty,
-    self.header_meta_ptr(array_ptr),
-  )
+  let length_value = self.array_len_value(array_ptr)
   let closure_ptr = self.lower_as_value(
     fun, env, mut_env, loops, "'.filter()' predicate",
   )
@@ -22138,7 +22796,7 @@ fn Lowerer::lower_filter(
   }
   self.builder.setInsertPoint(body_bb)
   let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
-  let elem_ptr = self.element_ptr(
+  let elem_ptr = self.array_element_ptr(
     array_ptr,
     self.elem_type(elem_ty),
     index_value,
@@ -22207,7 +22865,16 @@ fn Lowerer::lower_filter(
   // (`lower_as_value` above); release it once the loop is done.
   self.drop_value(fun.ty, closure_ptr)
   self.drop_value(target.ty, array_ptr)
-  Some(self.builder.createLoad(self.ptr_ty, result_slot))
+  let result_len = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(self.builder.createLoad(self.ptr_ty, result_slot)),
+  )
+  Some(
+    self.make_array_shell(
+      self.builder.createLoad(self.ptr_ty, result_slot),
+      result_len,
+    ),
+  )
 }
 
 ///|
@@ -22340,10 +23007,15 @@ fn Lowerer::setup_iter_source(
       let array_ptr = self.lower_as_value(
         target, env, mut_env, loops, "'.iter()' target",
       )
-      let len_value = self.builder.createLoad(
-        self.i32_ty,
-        self.header_meta_ptr(array_ptr),
-      )
+      let is_array_shell = match target.ty {
+        ResArray(_) => true
+        _ => false
+      }
+      let len_value = if is_array_shell {
+        self.array_len_value(array_ptr)
+      } else {
+        self.builder.createLoad(self.i32_ty, self.header_meta_ptr(array_ptr))
+      }
       let idx_slot = self.builder.createAlloca(
         self.i32_ty,
         name=self.fresh_name("iter_idx"),
@@ -22391,6 +23063,13 @@ fn Lowerer::setup_iter_source(
             elem_ty,
           )
         }
+        ResArray(_) =>
+          // The shell's `buf` payload is the backing array; the
+          // shell itself is dropped by the drain via `ResArray`.
+          (
+            IterArray(self.array_buf_ptr(array_ptr), len_value, idx_slot, false),
+            elem_ty,
+          )
         _ => (IterArray(array_ptr, len_value, idx_slot, false), elem_ty)
       }
     }
@@ -22413,10 +23092,7 @@ fn Lowerer::setup_iter_source(
           let array_ptr = self.lower_as_value(
             target, env, mut_env, loops, "'.rev_iter()' target",
           )
-          let len_value = self.builder.createLoad(
-            self.i32_ty,
-            self.header_meta_ptr(array_ptr),
-          )
+          let len_value = self.array_len_value(array_ptr)
           let idx_slot = self.builder.createAlloca(
             self.i32_ty,
             name=self.fresh_name("iter_idx"),
@@ -22425,7 +23101,10 @@ fn Lowerer::setup_iter_source(
             (self.ctx.getConstInt32(0) : &@IR.Value),
             idx_slot,
           )
-          (IterArray(array_ptr, len_value, idx_slot, true), elem_ty)
+          (
+            IterArray(self.array_buf_ptr(array_ptr), len_value, idx_slot, true),
+            elem_ty,
+          )
         }
         _ => {
           let view_ptr = self.lower_as_value(
@@ -22551,7 +23230,18 @@ fn Lowerer::setup_iter_source(
             pair_ty,
           )
         }
-        ResArray(_) | ResFixedArray(_) | ResUninitializedArray(_) | ResBytes => {
+        ResArray(_) =>
+          (
+            IterIndexed(
+              self.array_buf_ptr(base_ptr),
+              self.array_len_value(base_ptr),
+              idx_slot,
+              target.ty,
+              elem_ty,
+            ),
+            pair_ty,
+          )
+        ResFixedArray(_) | ResUninitializedArray(_) | ResBytes => {
           let len_value = self.builder.createLoad(
             self.i32_ty,
             self.header_meta_ptr(base_ptr),
@@ -24015,8 +24705,11 @@ fn Lowerer::build_iter_cursor(
       // only guard: the pull checks `has_inner` first, and the
       // empty placeholder is dropped when the first real inner
       // array replaces it.
-      let placeholder = self.alloc_array_payload(
-        out_elem,
+      let placeholder = self.make_array_shell(
+        self.alloc_array_payload(
+          out_elem,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        ),
         (self.ctx.getConstInt32(0) : &@IR.Value),
       )
       let _ = self.builder.createStore(placeholder, array_slot)
@@ -24875,10 +25568,7 @@ fn Lowerer::iter_pull_cursor(
       // Yield path: idx < length of the current inner array?
       self.builder.setInsertPoint(yield_bb)
       let array_ptr = self.builder.createLoad(self.ptr_ty, array_slot)
-      let len_value = self.builder.createLoad(
-        self.i32_ty,
-        self.header_meta_ptr(array_ptr),
-      )
+      let len_value = self.array_len_value(array_ptr)
       let idx_value = self.builder.createLoad(self.i32_ty, idx_slot)
       let cmp_lhs = idx_value
       let cmp_rhs = len_value
@@ -24893,7 +25583,7 @@ fn Lowerer::iter_pull_cursor(
       let _ = self.builder.createStore(next_idx, idx_slot)
       let element = self.builder.createLoad(
         self.elem_type(out_ty),
-        self.element_ptr(array_ptr, self.elem_type(out_ty), idx_value),
+        self.array_element_ptr(array_ptr, self.elem_type(out_ty), idx_value),
       )
       self.incref(out_ty, element)
       let _ = self.builder.createStore(element, value_slot)
@@ -25026,8 +25716,11 @@ fn Lowerer::lower_iter_collect(
   }
   let cursor = self.build_iter_cursor(target, env, mut_env, loops)
   let func = self.builder.getInsertFunction()
-  let result_ptr = self.alloc_array_payload(
-    elem_ty,
+  // Start from an empty shell; each pulled element is pushed
+  // in place with `mb_array_push_inplace` (copy-on-write), so
+  // the result is a `{ buf, len }` shell throughout.
+  let result_ptr = self.make_array_shell(
+    self.alloc_array_payload(elem_ty, (self.ctx.getConstInt32(0) : &@IR.Value)),
     (self.ctx.getConstInt32(0) : &@IR.Value),
   )
   let result_slot = self.builder.createAlloca(
@@ -25047,8 +25740,7 @@ fn Lowerer::lower_iter_collect(
     Some(value) => {
       self.builder.setInsertPoint(body_bb)
       let current = self.builder.createLoad(self.ptr_ty, result_slot)
-      let new_result = self.iter_push_element(elem_ty, current, value)
-      let _ = self.builder.createStore(new_result, result_slot)
+      self.iter_push_element_inplace(elem_ty, current, value)
       let _ = self.builder.createBr(cond_bb)
     }
     None => ()
@@ -25507,44 +26199,85 @@ fn Lowerer::lower_iter_fold(
 }
 
 ///|
-/// Push one drained element onto an `Array[T]`, taking ownership of
-/// `value` (mirrors `lower_push`).
-fn Lowerer::iter_push_element(
+/// Push one pulled element into a `{ buf, len }` shell in place
+/// (mirrors `lower_push`'s kind dispatch; the shell slot never
+/// changes).
+fn Lowerer::iter_push_element_inplace(
   self : Lowerer,
   elem_ty : ResTy,
   current : &@IR.Value,
   value : &@IR.Value,
-) -> &@IR.Value raise {
+) -> Unit raise {
   match elem_ty {
-    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
-      self.call_runtime_ptr("mb_array_push_int", [
+    ResStruct(name) => {
+      let payload_ty = self.struct_payload_type(name)
+      let value_slot = self.builder.createAlloca((payload_ty : &@IR.Type))
+      let fields = match self.struct_fields.get(name) {
+        Some(fields) => fields
+        None =>
+          raise FrontendError(
+            "internal lowering error: unknown struct '\{name}'",
+          )
+      }
+      let mut field_index = 0
+      for field in fields {
+        let field_res = self.res_of_decl_ty(field.ty)
+        let _ = self.builder.createStore(
+          self.builder.createLoad(
+            self.value_type(field_res),
+            self.struct_field_ptr(value, payload_ty, field_index),
+          ),
+          self.struct_field_ptr(value_slot, payload_ty, field_index),
+        )
+        field_index = field_index + 1
+      }
+      let _ = self.call_runtime("mb_array_push_inplace", [
         current,
-        self.normalize_int16(value, elem_ty),
+        (value_slot : &@IR.Value),
+        (self.ctx.getConstInt32(3) : &@IR.Value),
+        (
+          self.ctx.getConstInt32(
+            self.builder
+            .getInsertFunction()
+            .getModule()
+            .getDataLayout()
+            .getTypeAllocSize((payload_ty : &@IR.Type)),
+          ) : &@IR.Value),
       ])
-    ResInt64 | ResUInt64 =>
-      self.call_runtime_ptr("mb_array_push_int64", [current, value])
-    ResFloat => self.call_runtime_ptr("mb_array_push_float", [current, value])
-    ResDouble => self.call_runtime_ptr("mb_array_push_double", [current, value])
-    ResBool => {
-      let int_value = self.builder.createZExt(value, self.i32_ty)
-      self.call_runtime_ptr("mb_array_push_bool", [current, int_value])
+      self.drop_value(ResStruct(name), value)
     }
-    ResString
-    | ResArray(_)
-    | ResFixedArray(_)
-    | ResUninitializedArray(_)
-    | ResArrayView(_)
-    | ResMutArrayView(_)
-    | ResBytesView
-    | ResStruct(_)
-    | ResEnum(_)
-    | ResTuple(_)
-    | ResFn(_, _) =>
-      self.call_runtime_ptr("mb_array_push_ref", [current, value])
-    _ =>
-      raise FrontendError(
-        "internal lowering error: '.collect()' element type \{res_name(elem_ty)}",
-      )
+    _ => {
+      let (elem_kind, elem_size, stored) = match elem_ty {
+        ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
+          (1, 4, self.normalize_int16(value, elem_ty))
+        ResInt64 | ResUInt64 => (1, 8, value)
+        ResFloat => (1, 4, value)
+        ResDouble => (1, 8, value)
+        ResBool => (1, 1, self.builder.createZExt(value, self.i32_ty))
+        ResString
+        | ResArray(_)
+        | ResFixedArray(_)
+        | ResUninitializedArray(_)
+        | ResArrayView(_)
+        | ResMutArrayView(_)
+        | ResBytesView
+        | ResEnum(_)
+        | ResTuple(_)
+        | ResFn(_, _) => (2, 8, value)
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '.collect()' element type \{res_name(elem_ty)}",
+          )
+      }
+      let value_slot = self.builder.createAlloca(self.value_type(elem_ty))
+      let _ = self.builder.createStore(stored, value_slot)
+      let _ = self.call_runtime("mb_array_push_inplace", [
+        current,
+        (value_slot : &@IR.Value),
+        (self.ctx.getConstInt32(elem_kind) : &@IR.Value),
+        (self.ctx.getConstInt32(elem_size) : &@IR.Value),
+      ])
+    }
   }
 }
 
@@ -26963,7 +27696,7 @@ fn Lowerer::lower_hashmap_to_array(
   }
   self.builder.setInsertPoint(merge_bb)
   self.drop_value(target.ty, map_ptr)
-  Some(result_ptr)
+  Some(self.make_array_shell(result_ptr, length_value))
 }
 
 ///|

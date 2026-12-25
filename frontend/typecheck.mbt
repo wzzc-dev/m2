@@ -251,7 +251,7 @@ priv enum TeKind {
   TERevInPlaceView(TypedExpr, ResTy)
   /// `xs.sort()` — `let mut` array receiver of `Compare` scalars;
   /// result Unit. The element type rides along.
-  TESort(String, ResTy)
+  TESort(String, ResTy, Bool)
   /// `v.sort()` — `MutArrayView[T]` receiver expression (e.g.
   /// `self.mut_view().sort()`); result Unit. The checked receiver
   /// expression and the element type ride along.
@@ -259,7 +259,7 @@ priv enum TeKind {
   /// `xs.sort_by(cmp)` — `let mut` array receiver of scalar elements;
   /// result Unit. The element type and the checked comparator
   /// (`(T, T) -> Int`, core's `Int32`) ride along.
-  TESortBy(String, ResTy, TypedExpr)
+  TESortBy(String, ResTy, Bool, TypedExpr)
   /// `v.sort_by(cmp)` — `MutArrayView[T]` receiver expression;
   /// result Unit. The checked receiver expression, element type and
   /// comparator ride along.
@@ -268,7 +268,7 @@ priv enum TeKind {
   /// arbitrary element type; result Unit. The element type, the
   /// ordered-scalar key type and the checked key function
   /// (`(T) -> K`) ride along.
-  TESortByKey(String, ResTy, ResTy, TypedExpr)
+  TESortByKey(String, ResTy, ResTy, Bool, TypedExpr)
   /// `v.sort_by_key(map)` — `MutArrayView[T]` receiver expression;
   /// result Unit. The checked receiver expression, element type,
   /// key type and key function ride along.
@@ -602,6 +602,12 @@ priv enum TeKind {
   TEStructLit(String, Array[(String, TypedExpr)])
   /// `x.field` struct field read.
   TEField(TypedExpr, String, String)
+  /// `xs.buf` — the backing `UninitializedArray[T]` of an
+  /// `Array[T]` shell.
+  TEArrayBuf(TypedExpr)
+  /// `xs.len` — the observable `Int32` length of an `Array[T]`
+  /// shell.
+  TEArrayLen(TypedExpr)
   /// `x.field = v` / `x.field op= v`.
   TEFieldSet(TypedExpr, String, TypedExpr, String?)
   /// `Variant(args...)` enum construction; the enum type name is
@@ -4097,18 +4103,21 @@ fn mut_array_elem_ty(
 ///|
 /// Element type of the `let mut` array binding `name`, for the
 /// in-place `sort`/`sort_by`/`sort_by_key` methods: `Array` and
-/// `FixedArray` receivers are both accepted (their heap layout is
-/// identical, so the lowering is shared). The other `mut_array_elem_ty`
-/// callers stay `Array`-only.
+/// `FixedArray` receivers are both accepted. The lowering is
+/// shared, but an `Array` receiver is a `{ buf, len }` shell while
+/// a `FixedArray` receiver is a raw payload, so the second tuple
+/// element reports whether the receiver is a `FixedArray`. The
+/// other `mut_array_elem_ty` callers stay `Array`-only.
 fn mut_sort_elem_ty(
   name : String,
   mut_env : Map[String, Ty],
   verb : String,
-) -> ResTy raise FrontendError {
+) -> (ResTy, Bool) raise FrontendError {
   match mut_env.get(name) {
     Some(ty) =>
       match ty {
-        TyArray(elem) | TyFixedArray(elem) => ty_to_res(elem)
+        TyArray(elem) => (ty_to_res(elem), false)
+        TyFixedArray(elem) => (ty_to_res(elem), true)
         _ =>
           raise FrontendError(
             "'.\{verb}()' receiver '\{name}' must be an Array or FixedArray in the subset, found \{ty_name(ty)}",
@@ -4357,6 +4366,7 @@ fn collect_break_types(
       sub(value)
     }
     TEField(receiver, _, _) => sub(receiver)
+    TEArrayBuf(receiver) | TEArrayLen(receiver) => sub(receiver)
     TEFieldSet(receiver, _, value, _) => {
       sub(receiver)
       sub(value)
@@ -4421,15 +4431,15 @@ fn collect_break_types(
     }
     TERev(target_expr) => sub(target_expr)
     TERevInPlace(_, _) => ()
-    TESort(_, _) => ()
+    TESort(_, _, _) => ()
     TERevInPlaceView(receiver, _) => sub(receiver)
     TESortView(receiver, _) => sub(receiver)
-    TESortBy(_, _, cmp) => sub(cmp)
+    TESortBy(_, _, _, cmp) => sub(cmp)
     TESortByView(receiver, _, cmp) => {
       sub(receiver)
       sub(cmp)
     }
-    TESortByKey(_, _, _, map) => sub(map)
+    TESortByKey(_, _, _, _, map) => sub(map)
     TESortByKeyView(receiver, _, _, map) => {
       sub(receiver)
       sub(map)
@@ -5767,15 +5777,11 @@ fn builtin_receiver_of(ty : ResTy) -> String? {
     ResSourceLoc => Some("SourceLoc")
     ResV128 => Some("V128")
     ResStruct(name) =>
-      // `StringBuilder` and `Hasher` are plain structs whose
-      // `Type::method` declarations dispatch through
-      // `builtin_methods` like the scalar builtins; every other
-      // struct uses the impl path.
-      if name == "StringBuilder" || name == "Hasher" {
-        Some(name)
-      } else {
-        None
-      }
+      // Every struct may declare `Type::method` functions
+      // (`Coroutine::wake`, `Cond::wait`); dot calls dispatch
+      // through `builtin_methods` only when such a declaration
+      // exists, and fall back to the impl path otherwise.
+      Some(name)
     ResEnum(instance_name) =>
       // `Result[T, E]` instances dispatch to `Result::method`
       // declarations; other enums use the impl path.
@@ -12960,16 +12966,16 @@ fn check_expr_mut_try(
       mk(TERevInPlace(name, elem_ty), ResUnit)
     }
     SSort(name) => {
-      let elem_ty = mut_sort_elem_ty(name, mut_env, "sort")
+      let (elem_ty, is_fixed) = mut_sort_elem_ty(name, mut_env, "sort")
       if !is_sortable_elem(elem_ty) {
         raise FrontendError(
           "'.sort()' is only supported on Int, Int64, UInt, UInt64, Int16, UInt16, Byte, Char, Float and Double arrays in the subset, found Array[\{res_name(elem_ty)}]",
         )
       }
-      mk(TESort(name, elem_ty), ResUnit)
+      mk(TESort(name, elem_ty, is_fixed), ResUnit)
     }
     SSortBy(name, cmp) => {
-      let elem_ty = mut_sort_elem_ty(name, mut_env, "sort_by")
+      let (elem_ty, is_fixed) = mut_sort_elem_ty(name, mut_env, "sort_by")
       if !is_sortable_elem(elem_ty) {
         raise FrontendError(
           "'.sort_by()' is only supported on Int, Int64, UInt, UInt64, Int16, UInt16, Byte, Char, Float and Double arrays in the subset, found Array[\{res_name(elem_ty)}]",
@@ -13002,7 +13008,7 @@ fn check_expr_mut_try(
             res_eq(params[0], elem_ty) &&
             res_eq(params[1], elem_ty) &&
             res_eq(ret, ResInt) {
-            mk(TESortBy(name, elem_ty, cmp_typed), ResUnit)
+            mk(TESortBy(name, elem_ty, is_fixed, cmp_typed), ResUnit)
           } else {
             raise FrontendError(
               "'.sort_by()' comparator must be a ( \{res_name(elem_ty)}, \{res_name(elem_ty)} ) -> Int function, found \{res_name(cmp_typed.ty)}",
@@ -13015,7 +13021,7 @@ fn check_expr_mut_try(
       }
     }
     SSortByKey(name, map) => {
-      let elem_ty = mut_sort_elem_ty(name, mut_env, "sort_by_key")
+      let (elem_ty, is_fixed) = mut_sort_elem_ty(name, mut_env, "sort_by_key")
       // The element type is unrestricted: the key function maps each
       // element to an ordered-scalar key. The key type cannot be
       // projected into the expected signature up front (it is
@@ -13043,7 +13049,7 @@ fn check_expr_mut_try(
         ResFn(params, ret) =>
           if params.length() == 1 && res_eq(params[0], elem_ty) {
             if is_sortable_elem(ret) {
-              mk(TESortByKey(name, elem_ty, ret, map_typed), ResUnit)
+              mk(TESortByKey(name, elem_ty, ret, is_fixed, map_typed), ResUnit)
             } else {
               raise FrontendError(
                 "'.sort_by_key()' key type must be Int, Int64, UInt, UInt64, Int16, UInt16, Byte, Char, Float or Double in the subset, found \{res_name(ret)}",
@@ -15053,6 +15059,29 @@ fn check_expr_mut_try(
           } else {
             mk(TETupleField(receiver_typed, index), elems[index])
           }
+        ResStruct(name) => {
+          // Positional struct (`struct Pair(Int, Int)`): fields are
+          // named by position, so `.i` reads field `"i"` through
+          // the ordinary struct-field path.
+          let decl = match ctx.structs.get(name) {
+            Some(decl) => decl
+            None =>
+              raise FrontendError(
+                "internal typecheck error: unknown struct '\{name}'",
+              )
+          }
+          let field_decl = match find_struct_field(decl, index.to_string()) {
+            Some(field_decl) => field_decl
+            None =>
+              raise FrontendError(
+                "tuple field index \{index} out of bounds for struct '\{name}' of length \{decl.fields.length()}",
+              )
+          }
+          mk(
+            TEField(receiver_typed, index.to_string(), name),
+            ty_to_res(resolve_decl_ty(field_decl.ty, ctx)),
+          )
+        }
         _ =>
           raise FrontendError(
             "tuple field access '\{index}' requires a tuple scrutinee, found \{res_name(receiver_typed.ty)}",
@@ -17050,31 +17079,42 @@ fn check_expr_mut_try(
         receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
-      let type_name = match receiver_typed.ty {
-        ResStruct(name) => name
+      match receiver_typed.ty {
+        ResArray(elem) =>
+          // `Array[T]` is the struct `{ mut buf : UninitializedArray[T];
+          // mut len : Int32 }` (core `builtin/array.mbt`): `.buf`
+          // reads the backing payload, `.len` the observable length.
+          match field_name {
+            "buf" => mk(TEArrayBuf(receiver_typed), ResUninitializedArray(elem))
+            "len" => mk(TEArrayLen(receiver_typed), ResInt)
+            _ =>
+              raise FrontendError("struct 'Array' has no field '\{field_name}'")
+          }
+        ResStruct(name) => {
+          let decl = match ctx.structs.get(name) {
+            Some(decl) => decl
+            None =>
+              raise FrontendError(
+                "internal typecheck error: unknown struct '\{name}'",
+              )
+          }
+          let field_decl = match find_struct_field(decl, field_name) {
+            Some(field_decl) => field_decl
+            None =>
+              raise FrontendError(
+                "struct '\{name}' has no field '\{field_name}'",
+              )
+          }
+          mk(
+            TEField(receiver_typed, field_name, name),
+            ty_to_res(resolve_decl_ty(field_decl.ty, ctx)),
+          )
+        }
         _ =>
           raise FrontendError(
             "field access '.\{field_name}' on a non-struct value of type \{res_name(receiver_typed.ty)}",
           )
       }
-      let decl = match ctx.structs.get(type_name) {
-        Some(decl) => decl
-        None =>
-          raise FrontendError(
-            "internal typecheck error: unknown struct '\{type_name}'",
-          )
-      }
-      let field_decl = match find_struct_field(decl, field_name) {
-        Some(field_decl) => field_decl
-        None =>
-          raise FrontendError(
-            "struct '\{type_name}' has no field '\{field_name}'",
-          )
-      }
-      mk(
-        TEField(receiver_typed, field_name, type_name),
-        ty_to_res(resolve_decl_ty(field_decl.ty, ctx)),
-      )
     }
     SFieldSet(receiver, field_name, value, aug_op) => {
       let variable = match receiver {
@@ -17094,6 +17134,61 @@ fn check_expr_mut_try(
           } else {
             raise FrontendError("unknown variable '\{variable}'")
           }
+      }
+      // `Array[T]` is the struct `{ mut buf : UninitializedArray[T];
+      // mut len : Int32 }` (pinned core builtin/array.mbt). Its two
+      // fields accept plain (non-augmented) assignment through the
+      // same `TEFieldSet` node the struct case produces, with the
+      // receiver typed as `ResArray`; lowering stores into the
+      // `{ ptr, i32 }` shell payload directly.
+      match (target_ty, field_name) {
+        (TyArray(elem), "buf") => {
+          if aug_op.is_some() {
+            raise FrontendError(
+              "augmented field assignment on 'buf' of an Array is not supported in the subset",
+            )
+          }
+          let value_typed = check_expr_mut_try(
+            value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          expect_strict(
+            value_typed.ty,
+            TyUninitializedArray(elem),
+            "field 'buf' of struct 'Array'",
+          )
+          let receiver_typed = check_expr_mut_try(
+            receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected, in_try,
+          )
+          return mk(
+            TEFieldSet(receiver_typed, "buf", value_typed, None),
+            ResUnit,
+          )
+        }
+        (TyArray(elem), "len") => {
+          if aug_op.is_some() {
+            raise FrontendError(
+              "augmented field assignment on 'len' of an Array is not supported in the subset",
+            )
+          }
+          let value_typed = check_expr_mut_try(
+            value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          expect_strict(value_typed.ty, TyInt, "field 'len' of struct 'Array'")
+          let receiver_typed = check_expr_mut_try(
+            receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected, in_try,
+          )
+          return mk(
+            TEFieldSet(receiver_typed, "len", value_typed, None),
+            ResUnit,
+          )
+        }
+        (TyArray(_), _) =>
+          raise FrontendError("struct 'Array' has no field '\{field_name}'")
+        _ => ()
       }
       let type_name = match target_ty {
         TyStruct(name) => name
@@ -26380,6 +26475,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
           walk(field_expr)
         }
       TEField(receiver, _, _) => walk(receiver)
+      TEArrayBuf(receiver) | TEArrayLen(receiver) => walk(receiver)
       TEFieldSet(receiver, _, value, _) => {
         walk(receiver)
         walk(value)
@@ -26577,18 +26673,18 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       | TEUnitLit
       | TEStringLit(_)
       | TERevInPlace(_, _)
-      | TESort(_, _)
+      | TESort(_, _, _)
       | TEByteLit(_)
       | TECharLit(_)
       | TEBytesLit(_) => ()
       TERevInPlaceView(receiver, _) => walk(receiver)
       TESortView(receiver, _) => walk(receiver)
-      TESortBy(_, _, cmp) => walk(cmp)
+      TESortBy(_, _, _, cmp) => walk(cmp)
       TESortByView(receiver, _, cmp) => {
         walk(receiver)
         walk(cmp)
       }
-      TESortByKey(_, _, _, map) => walk(map)
+      TESortByKey(_, _, _, _, map) => walk(map)
       TESortByKeyView(receiver, _, _, map) => {
         walk(receiver)
         walk(map)
@@ -28192,6 +28288,7 @@ fn collect_container_types(
             walk(field_expr)
           }
         TEField(receiver, _, _) => walk(receiver)
+        TEArrayBuf(receiver) | TEArrayLen(receiver) => walk(receiver)
         TEFieldSet(receiver, _, value, _) => {
           walk(receiver)
           walk(value)
@@ -28389,18 +28486,18 @@ fn collect_container_types(
         | TEVar(_)
         | TEStringLit(_)
         | TERevInPlace(_, _)
-        | TESort(_, _)
+        | TESort(_, _, _)
         | TEByteLit(_)
         | TECharLit(_)
         | TEBytesLit(_) => ()
         TERevInPlaceView(receiver, _) => walk(receiver)
         TESortView(receiver, _) => walk(receiver)
-        TESortBy(_, _, cmp) => walk(cmp)
+        TESortBy(_, _, _, cmp) => walk(cmp)
         TESortByView(receiver, _, cmp) => {
           walk(receiver)
           walk(cmp)
         }
-        TESortByKey(_, _, _, map) => walk(map)
+        TESortByKey(_, _, _, _, map) => walk(map)
         TESortByKeyView(receiver, _, _, map) => {
           walk(receiver)
           walk(map)
@@ -29136,6 +29233,7 @@ fn collect_tuple_types(
             walk(field_expr)
           }
         TEField(receiver, _, _) => walk(receiver)
+        TEArrayBuf(receiver) | TEArrayLen(receiver) => walk(receiver)
         TEFieldSet(receiver, _, value, _) => {
           walk(receiver)
           walk(value)
@@ -29333,18 +29431,18 @@ fn collect_tuple_types(
         | TEVar(_)
         | TEStringLit(_)
         | TERevInPlace(_, _)
-        | TESort(_, _)
+        | TESort(_, _, _)
         | TEByteLit(_)
         | TECharLit(_)
         | TEBytesLit(_) => ()
         TERevInPlaceView(receiver, _) => walk(receiver)
         TESortView(receiver, _) => walk(receiver)
-        TESortBy(_, _, cmp) => walk(cmp)
+        TESortBy(_, _, _, cmp) => walk(cmp)
         TESortByView(receiver, _, cmp) => {
           walk(receiver)
           walk(cmp)
         }
-        TESortByKey(_, _, _, map) => walk(map)
+        TESortByKey(_, _, _, _, map) => walk(map)
         TESortByKeyView(receiver, _, _, map) => {
           walk(receiver)
           walk(map)

@@ -4,6 +4,40 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "moonbit.h"
+#include "moonbit_runtime.h"
+
+/* Build an `Array[T]` shell `{ buf, len }` for the frontend's
+ * Array struct model (see `make_array_shell` in lower.mbt): a
+ * REGULAR (kind 0) object whose meta is the generated INDEXED
+ * layout stamp for the "Array" layout, field 0 = the backing raw
+ * payload pointer, field 1 = the element count. `payload` is the
+ * backing array's element pointer (the `+1` past its own header);
+ * `refcount` counts the references the shell's `buf` field will
+ * hold. Returns the payload pointer (header + 1), like every
+ * generated allocation: the runtime locates the header with
+ * `Moonbit_object_header`, so callers must not pass the header
+ * itself. The shell is allocated with libc malloc and is freed
+ * by the runtime when the generated code decrefs it to zero. */
+extern const uint32_t *moonbit_layout_table;
+extern int32_t mb_array_layout_offset(void);
+static void *mb_make_array_shell(void *payload, int32_t len, int32_t refcount) {
+  int32_t offset = mb_array_layout_offset();
+  struct {
+    int32_t rc;
+    uint32_t meta;
+    void *buf;
+    int32_t len;
+  } *shell = (void *)malloc(sizeof(*shell));
+  shell->rc = Moonbit_make_rc_header(moonbit_BLOCK_KIND_REGULAR, refcount);
+  shell->meta = Moonbit_make_regular_object_header(
+      MOONBIT_REGULAR_LAYOUT_CLASS_INDEXED, offset, 0);
+  shell->buf = payload;
+  shell->len = len;
+  // Payload pointer: past the 8-byte { rc, meta } header only.
+  return (void *)((char *)shell + sizeof(shell->rc) + sizeof(shell->meta));
+}
+
 // MoonMIR prefixes AArch64 function symbols with '_' on this target.
 #if defined(__aarch64__)
 extern int fib(int) __asm__("_fib");
@@ -1982,10 +2016,14 @@ int main(void) {
     arr->rc = (3 << 5) | 1;
     arr->len = 5;
     memcpy(arr + 1, data, sizeof(data));
-    printf("array_length(5 elems)=%d\n", array_length((int32_t *)(arr + 1)));
-    printf("array_for_in_sum(5 elems)=%d\n",
-           array_for_in_sum((int32_t *)(arr + 1)));
-    free(arr);
+    // Wrap the raw payload in an Array shell: the frontend reads
+    // `len` from the shell and `buf` for element access. Each call
+    // drops the shell (and its `buf` reference), so grant one
+    // reference per call; the C-owned references keep the raw
+    // payload alive until `free`.
+    void *shell = mb_make_array_shell((int32_t *)(arr + 1), 5, 2);
+    printf("array_length(5 elems)=%d\n", array_length(shell));
+    printf("array_for_in_sum(5 elems)=%d\n", array_for_in_sum(shell));
   }
   // [n, n+1, n+2] summed: 3n + 3.
   printf("array_make_and_sum(10)=%d\n", array_make_and_sum(10));
@@ -2037,8 +2075,8 @@ int main(void) {
     arr->rc = (2 << 5) | 1;
     arr->len = 2;
     memcpy(arr + 1, data, sizeof(data));
-    printf("first_of_or([9,8],42)=%d\n", first_of_or((int32_t *)(arr + 1), 42));
-    free(arr);
+    void *shell = mb_make_array_shell((int32_t *)(arr + 1), 2, 1);
+    printf("first_of_or([9,8],42)=%d\n", first_of_or(shell, 42));
   }
   // Closures: environment capture by value and by alloca pointer,
   // higher-order parameters and returned function values.
@@ -2099,18 +2137,14 @@ int main(void) {
     arr->rc = (1 << 5) | 2;
     arr->len = 2;
     memcpy(arr + 1, elems, sizeof(elems));
-    // string_array_first_length drops its borrowed xs, but the caller
-    // still owns the array and both strings: bump each count so the
-    // frontend's decrefs only cancel its own borrows.
-    arr->rc += 1 << 5;
-    s1->rc += 1 << 5;
-    s2->rc += 1 << 5;
+    // Wrap the raw REF_ARRAY payload in an Array shell. The
+    // frontend indexes through the shell's `buf`, so the
+    // shell's buf reference replaces the direct array reference.
+    void *shell = mb_make_array_shell((uint16_t **)(arr + 1), 2, 1);
     printf("string_array_first_length(hello,world)=%d\n",
-           string_array_first_length((uint16_t **)(arr + 1)));
-    arr->rc -= 1 << 5;
-    s1->rc -= 1 << 5;
-    s2->rc -= 1 << 5;
-    free(arr);
+           string_array_first_length(shell));
+    // The shell's buf decref released the raw payload; the string
+    // headers keep one C-owned reference each.
     free(s1);
     free(s2);
   }
@@ -2277,9 +2311,9 @@ int main(void) {
     arr->rc = (3 << 5) | 1;
     arr->len = 3;
     memcpy(arr + 1, data, sizeof(data));
-    printf("array_get_first()=%d\n", array_get_first((int32_t *)(arr + 1)));
-    printf("array_get_last()=%d\n", array_get_last((int32_t *)(arr + 1)));
-    free(arr);
+    void *shell = mb_make_array_shell((int32_t *)(arr + 1), 3, 2);
+    printf("array_get_first()=%d\n", array_get_first(shell));
+    printf("array_get_last()=%d\n", array_get_last(shell));
   }
   printf("array_get_oob()=%d\n", array_get_oob());
   printf("array_get_negative()=%d\n", array_get_negative());
@@ -3140,8 +3174,10 @@ int main(void) {
     arr->rc = (2 << 5) | 1;
     arr->len = 5;
     memcpy(arr + 1, data, sizeof(data));
-    printf("array_valued(5 elems)=%d\n", array_valued((int32_t *)(arr + 1)));
-    free(arr);
+    // Wrap the raw payload in an Array shell; the frontend drops
+    // the shell (and its `buf` reference) on the call.
+    void *shell = mb_make_array_shell((int32_t *)(arr + 1), 5, 1);
+    printf("array_valued(5 elems)=%d\n", array_valued(shell));
   }
   printf("while_valued_string(10)=%d\n", while_valued_string(10));
   printf("while_valued_string(1)=%d\n", while_valued_string(1));

@@ -24,14 +24,21 @@ test "UninitializedArray tuple struct declaration is accepted and ignored" {
 }
 
 ///|
-test "non-builtin tuple structs are still rejected" {
-  expect_failure(
-    "struct Pair[T](T)\nfn f() -> Int { 1 }", "only 'struct' and 'enum' type declarations are supported in the subset, got 'Pair'",
-  )
-  expect_failure(
-    "struct UninitializedArray[T](FixedArray[UnsafeMaybeUninit[T]], Int)\nfn f() -> Int { 1 }",
-    "only 'struct' and 'enum' type declarations are supported in the subset, got 'UninitializedArray'",
-  )
+test "generic tuple structs are extracted; UninitializedArray stays ignored" {
+  // #496: a generic positional struct is extracted and
+  // constructed by position.
+  let source =
+    #|struct Pair[T](T, Int)
+    #|fn first(p : Pair[Int]) -> Int { p.0 }
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @first")
+  // The builtin `UninitializedArray` spelling keeps its
+  // accept-and-ignore handling (its layout is a dedicated
+  // `TyUninitializedArray`, not an extracted struct).
+  let ignored =
+    #|struct UninitializedArray[T](FixedArray[UnsafeMaybeUninit[T]], Int)
+    #|fn f() -> Int { 1 }
+  let _ = ir_of(ignored)
 }
 
 ///|

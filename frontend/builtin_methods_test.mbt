@@ -132,7 +132,7 @@ test "method on a receiver without a Ty representation is rejected" {
       #|  0
       #|}
     ),
-    "methods/impl blocks are not supported in the subset",
+    "method 'SourceLocRepr::parse' first parameter must be 'SourceLocRepr'",
   )
   // `Error` gained a `Ty` representation (`TyError`) in the
   // Result/Error round, so an `Error::method` declaration with a
@@ -215,18 +215,17 @@ test "method with a non-receiver first parameter and non-receiver return is reje
 }
 
 ///|
-test "method on a user-defined struct type is rejected" {
-  expect_failure(
-    (
-      #|struct Point {
-      #|  x : Int32
-      #|}
-      #|pub fn Point::get_x(self : Point) -> Int32 {
-      #|  self.x
-      #|}
-    ),
-    "methods/impl blocks are not supported in the subset",
-  )
+test "method on a user-defined struct type is accepted" {
+  // #490: user-defined struct receivers dispatch like builtins.
+  let source =
+    #|struct Point {
+    #|  x : Int32
+    #|}
+    #|pub fn Point::get_x(self : Point) -> Int32 {
+    #|  self.x
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @Point__get_x(ptr %self)")
 }
 
 ///|

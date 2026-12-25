@@ -132,8 +132,7 @@ test "float and double arrays use width-aware storage" {
   let ir = ir_of(source)
   assert_has(ir, "call ptr @moonbit_make_float_array_raw(i32 3)")
   assert_has(ir, "call ptr @moonbit_make_double_array_raw(i32 2)")
-  assert_has(ir, "call ptr @mb_array_push_float(ptr %")
-  assert_has(ir, "call ptr @mb_array_push_double(ptr %")
+  assert_has(ir, "call void @mb_array_push_inplace")
 }
 
 ///|

@@ -32,8 +32,10 @@ test "errors: unsupported top-level declarations" {
   // struct, enum, trait and impl declarations are now supported
   // (see structs_test.mbt / enums_test.mbt / traits_test.mbt); the
   // shapes below are still rejected.
+  // Positional struct declarations (`struct S(Int)`) are
+  // supported (#496); a `Variant` shape still rejects below.
   expect_failure(
-    "struct S(Int)", "only 'struct' and 'enum' type declarations are supported in the subset",
+    "struct S { f : Int\n f : Int }", "duplicate field 'f' in struct 'S'",
   )
   expect_failure("enum E { A; A }", "duplicate variant name 'A'")
   expect_failure("enum E { A; A }", "duplicate variant name 'A'")
@@ -86,7 +88,7 @@ test "errors: unsupported function declarations and modifiers" {
     unknown_attr, "unsupported attribute 'frobnicate' on function 'f'",
   )
   expect_failure(
-    "fn Foo::bar(x : Int) -> Int { x }", "methods/impl blocks are not supported in the subset",
+    "fn Foo::bar(x : Int) -> Int { x }", "method 'Foo::bar' first parameter must be 'Foo'",
   )
   expect_failure(
     "fn f(x : Int) -> Int where { proof: true } { x }", "where clauses are not supported in the subset",
@@ -251,7 +253,13 @@ test "errors: unsupported expression constructs" {
     "fn f(x : Int) -> Int { x |> y => { y } }", "pipeline right-hand side must be a function, a call or '_.method(...)' in the subset",
   )
   expect_failure(
-    "fn f(x : Int) -> Int { x<|g(1) }", "reverse pipe left-hand side must be an 'Iter(...)' constructor call in the subset",
+    (
+      #|fn f(x : Int) -> Int {
+      #|  g()<|1
+      #|  x
+      #|}
+    ),
+    "reverse pipe right-hand side must be a function literal in the subset",
   )
   let labelled_call =
     #|fn g(x : Int) -> Int { x }

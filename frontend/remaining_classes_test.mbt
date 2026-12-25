@@ -173,13 +173,14 @@ test "methods-block: Hasher associated constructor in qualified spelling" {
 
 ///|
 test "methods-block: undeclared receiver keeps the rejection" {
+  // The first parameter must spell the receiver type.
   expect_failure(
     (
       #|pub fn Map::Map(arr : ArrayView[(Int32, Int32)]) -> Int32 {
       #|  0
       #|}
     ),
-    "methods/impl blocks are not supported in the subset (receiver 'Map'",
+    "method 'Map::Map' first parameter must be 'Map'",
   )
 }
 

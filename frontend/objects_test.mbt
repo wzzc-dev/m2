@@ -27,9 +27,10 @@ test "array literal, index read/write, length lower to runtime calls and GEP" {
   assert_has(ir, "store i32 40, ptr")
   assert_has(ir, "load i32, ptr")
   assert_has(ir, "store i32 %n, ptr")
-  // length reads the header meta (struct { i32, i32 } field 1 after -8 step)
-  assert_has(ir, "getelementptr i8, ptr %xs, i32 -8")
-  assert_has(ir, "getelementptr { i32, i32 }, ptr")
+  // length reads the `len` field (field 1) of the `{ ptr, i32 }`
+  // Array shell (#496), not the backing payload's header meta.
+  assert_has(ir, "getelementptr { ptr, i32 }, ptr %xs, i32 0, i32 1")
+  assert_has(ir, "call ptr @mb_regular_make_raw")
   assert_has(ir, "ret i32")
 }
 

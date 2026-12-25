@@ -32,14 +32,15 @@ test "iter2: Iter2 with wrong arity is rejected" {
 }
 
 ///|
-test "iter2: non-Iter2 tuple struct is still rejected" {
-  expect_failure(
-    (
-      #|struct Pair(Int, Int)
-      #|fn bad(p : Pair) -> Int { 0 }
-    ),
-    "only 'struct' and 'enum'",
-  )
+test "iter2: non-Iter2 tuple struct is accepted as a positional struct" {
+  // #496: positional struct declarations are extracted as structs
+  // with fields named "0", "1", ...; only builtin/#valtype
+  // spellings keep their dedicated handling.
+  let source =
+    #|struct Pair(Int, Int)
+    #|fn bad(p : Pair) -> Int { p.0 + p.1 }
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @bad")
 }
 
 ///|

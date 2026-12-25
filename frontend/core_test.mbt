@@ -120,16 +120,14 @@ test "push and append lower to the runtime grow helpers" {
     #|  xs.length()
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "call ptr @mb_array_push_int(ptr")
-  assert_has(ir, "call ptr @mb_array_append_int(ptr")
-  assert_has(ir, "call ptr @mb_array_push_ref(ptr")
-  assert_has(ir, "call ptr @mb_array_append_bool(ptr")
+  assert_has(ir, "call void @mb_array_push_inplace")
+  assert_has(ir, "call void @mb_array_append_inplace")
   let riscv = riscv_of(source)
-  assert_has(riscv, "call mb_array_push_int")
-  assert_has(riscv, "call mb_array_append_int")
+  assert_has(riscv, "call mb_array_push_inplace")
+  assert_has(riscv, "call mb_array_append_inplace")
   let aarch64 = aarch64_of(source)
-  assert_has(aarch64, "bl _mb_array_push_ref")
-  assert_has(aarch64, "bl _mb_array_append_bool")
+  assert_has(aarch64, "bl _mb_array_push_inplace")
+  assert_has(aarch64, "bl _mb_array_append_inplace")
 }
 
 ///|
