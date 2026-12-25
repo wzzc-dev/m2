@@ -316,13 +316,14 @@ test "batch2 float splat / extract_lane / replace_lane signatures" {
 }
 
 ///|
-test "batch2 table rejects cross-width float/int conversions" {
+test "batch2 table rejects unknown names" {
+  // The float<->int convert / promote / demote names moved
+  // out of this reject list with batch 4 (see
+  // simd_batch4_test.mbt), and the batch-5 index names with
+  // batch 5 (simd_batch5_test.mbt). Only the bogus
+  // `v128_shuffle` name stays unsupported.
   let prelude = "#intrinsic(\"%v128.f32x4_splat\")\nfn f32x4_splat(value : Float) -> V128 {\n  0\n}\n"
-  for
-    intrinsic in [
-      "%v128.f32x4_convert_i32x4_s", "%v128.f32x4_convert_i32x4_u", "%v128.f32x4_demote_f64x2_zero",
-      "%v128.f64x2_promote_low_f32x4", "%v128.f64x2_convert_low_i32x4_s", "%v128.f64x2_convert_low_i32x4_u",
-    ] {
+  for intrinsic in ["%v128.v128_shuffle"] {
     expect_failure(
       prelude +
       batch1_decl(

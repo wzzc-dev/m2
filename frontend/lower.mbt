@@ -16466,6 +16466,14 @@ fn Lowerer::lower_v128_template(
   ) -> &@IR.Value raise {
     self.builder.createOr(word, self.lane_mask_select(cond, lane_mask, shift))
   }
+  // Batch-4 cross-width moves (extend/extmul/extadd/narrow,
+  // dot products, float<->int convert and saturating trunc):
+  // intercepted before the float-lane dispatch below, because
+  // `f32x4_convert_*` / `f64x2_promote_low_*` share the float
+  // lane geometry but change lane width.
+  if v128_is_cross_template(spec.template) {
+    return self.lower_v128_cross(spec, args, env, mut_env, loops)
+  }
   // Batch-2 float lanes: dispatched before the integer arm
   // below, which would otherwise treat f64x2 lanes as i64.
   // (`const` stays with the shared constructor arm.)
@@ -17873,6 +17881,841 @@ fn Lowerer::lower_v128_float_template(
     _ =>
       raise FrontendError(
         "internal lowering error: unsupported float v128 template '\{spec.template}' for '\{spec.lane}'",
+      )
+  }
+}
+
+///|
+/// Whether `template` is one of the 47 batch-4 cross-width
+/// templates registered in `v128_table.mbt`. `lower_v128_template`
+/// routes these to `lower_v128_cross` before the float-lane
+/// dispatch, because the float-lane convert/demote/promote names
+/// change lane width rather than staying in `f32x4`/`f64x2`.
+fn v128_is_cross_template(template : String) -> Bool {
+  match template {
+    "extend_low_i8x16_s"
+    | "extend_low_i8x16_u"
+    | "extend_high_i8x16_s"
+    | "extend_high_i8x16_u"
+    | "extmul_low_i8x16_s"
+    | "extmul_low_i8x16_u"
+    | "extmul_high_i8x16_s"
+    | "extmul_high_i8x16_u"
+    | "extadd_pairwise_i8x16_s"
+    | "extadd_pairwise_i8x16_u"
+    | "extend_low_i16x8_s"
+    | "extend_low_i16x8_u"
+    | "extend_high_i16x8_s"
+    | "extend_high_i16x8_u"
+    | "extmul_low_i16x8_s"
+    | "extmul_low_i16x8_u"
+    | "extmul_high_i16x8_s"
+    | "extmul_high_i16x8_u"
+    | "extadd_pairwise_i16x8_s"
+    | "extadd_pairwise_i16x8_u"
+    | "extend_low_i32x4_s"
+    | "extend_low_i32x4_u"
+    | "extend_high_i32x4_s"
+    | "extend_high_i32x4_u"
+    | "extmul_low_i32x4_s"
+    | "extmul_low_i32x4_u"
+    | "extmul_high_i32x4_s"
+    | "extmul_high_i32x4_u"
+    | "narrow_i16x8_s"
+    | "narrow_i16x8_u"
+    | "narrow_i32x4_s"
+    | "narrow_i32x4_u"
+    | "dot_i16x8_s"
+    | "relaxed_dot_s_i8x16"
+    | "relaxed_dot_add_s_i16x8"
+    | "trunc_sat_f32x4_s"
+    | "trunc_sat_f32x4_u"
+    | "relaxed_trunc_f32x4_s"
+    | "relaxed_trunc_f32x4_u"
+    | "trunc_sat_f64x2_s_zero"
+    | "trunc_sat_f64x2_u_zero"
+    | "relaxed_trunc_f64x2_s_zero"
+    | "relaxed_trunc_f64x2_u_zero"
+    | "convert_i32x4_s"
+    | "convert_i32x4_u"
+    | "demote_f64x2_zero"
+    | "convert_low_i32x4_s"
+    | "convert_low_i32x4_u"
+    | "promote_low_f32x4" => true
+    _ => false
+  }
+}
+
+///|
+/// Batch-4 cross-width lowering for the 47 `%v128.*` extend /
+/// extmul / extadd_pairwise / narrow / dot / float<->int
+/// convert / saturating-trunc names. All of them are per-lane
+/// scalar over the 4x-i32-word layout (MoonMIR has no vector
+/// lowering), mirroring pinned core's `simd_int_extend.mbt` /
+/// `simd_float.mbt` fallbacks:
+///
+/// - `extend_low/high` take the low/high half of the source
+///   lanes, sign- or zero-extend each to the target width, and
+///   leave the upper result lanes zero (the widening is a
+///   half-vector copy, so there are no lanes above the half).
+/// - `extmul_low/high` extend both operands and multiply lane
+///   wise in the target width (core's definition is literally
+///   `target_mul(extend(a), extend(b))`).
+/// - `extadd_pairwise` sums adjacent source pairs after
+///   extension.
+/// - `narrow_*_s` clamps the signed source value to the target
+///   lane range; `narrow_*_u` maps negative sources to 0 and
+///   clamps above the target maximum (core's `narrow_*_u`
+///   helpers saturate — they do not wrap). First operand fills
+///   the low half, second the high half.
+/// - `dot_i16x8_s` / `relaxed_dot_s_i8x16` sum the products of
+///   adjacent sign-extended source pairs; the relaxed dot
+///   accumulates the i16x8 pairwise dot into the third
+///   (accumulator) operand after an `extadd_pairwise_i16x8_s`.
+/// - `trunc_sat_*` / `relaxed_trunc_*`: core's `relaxed_trunc_*`
+///   delegate to the `trunc_sat_*` helpers, so both share the
+///   saturating behaviour here (NaN -> 0, overflow clamps to
+///   the lane min/max, negatives clamp to 0 for `_u`). The
+///   `*_zero` forms convert only the low two lanes and zero
+///   the upper two. The in-range conversion goes through
+///   `FPToSI`/`FPToUI` (branch-guarded, like the scalar
+///   `%f64_to_i32_saturate` paths) because RISC-V `fcvt.w`
+///   saturates out-of-range inputs to `INT_MIN` rather than
+///   raising.
+/// - `convert_*_s` uses `SIToFP` on the sign-extended lane;
+///   `convert_*_u` splits the 32-bit lane into high/low 16-bit
+///   halves and adds the exact `hi * 65536 + lo` (both halves
+///   are exactly representable in f32/f64, and the single
+///   addition rounds once — the same result as a correctly
+///   rounded `UIToFP`, which the RISC-V backend has no
+///   translation for). `promote_low` is `fpext` of the low two
+///   lanes; `demote_f64x2_zero` is `fptrunc` of the low two
+///   lanes with zero upper lanes; `convert_low_*` converts
+///   only the low two i32 lanes.
+fn Lowerer::lower_v128_cross(
+  self : Lowerer,
+  spec : V128Spec,
+  args : Array[TypedExpr],
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  fn lower_arg(expr : TypedExpr) -> &@IR.Value raise {
+    self.lower_as_value(
+      expr,
+      env,
+      mut_env,
+      loops,
+      "'\{spec.template}' argument",
+    )
+  }
+  fn drop_arg(expr : TypedExpr, value : &@IR.Value) -> Unit raise {
+    if !self.block_terminated() {
+      self.drop_value(expr.ty, value)
+    }
+  }
+  fn drop_all(values : Array[(TypedExpr, &@IR.Value)]) -> Unit raise {
+    for (expr, value) in values {
+      drop_arg(expr, value)
+    }
+  }
+  // Masked source lane `k` (width `src_bits`) of a loaded
+  // V128 word array.
+  fn src_lane(
+    words : Array[&@IR.Value],
+    k : Int32,
+    src_bits : Int32,
+  ) -> &@IR.Value raise {
+    let per_word = 32 / src_bits
+    let mask = if src_bits == 32 { -1 } else { (1 << src_bits) - 1 }
+    self.lane_of(words[k / per_word], k % per_word * src_bits, mask)
+  }
+  // Extend a masked source lane to the target width (i32 value
+  // for targets <= 32 bits; for i64 targets the caller wraps
+  // this into an i64 lane via `extend_i64_lane`).
+  fn extend_i32(
+    lane : &@IR.Value,
+    src_bits : Int32,
+    signed : Bool,
+  ) -> &@IR.Value raise {
+    if signed && src_bits < 32 {
+      self.sign_extend_lane(lane, src_bits)
+    } else {
+      lane
+    }
+  }
+  // Extend a masked 32-bit source lane to an i64 lane.
+  fn extend_i64_lane(lane : &@IR.Value, signed : Bool) -> &@IR.Value raise {
+    if signed {
+      self.builder.createSExt(lane, (self.i64_ty : &@IR.IntegerType))
+    } else {
+      self.builder.createZExt(lane, (self.i64_ty : &@IR.IntegerType))
+    }
+  }
+  // Materialise an f32 constant from its bit pattern. A
+  // `getConstFloat` / folded `bitcast(i32 const)` constant is
+  // stored as a `Double` whose int64 bit pattern MoonMIR
+  // reinterprets verbatim for f32 operands (IRTranslate's
+  // FCmp / binary paths), so the double pattern would be
+  // loaded instead of the f32 one. Routing the bits through
+  // an alloca defeats constant folding: the load is a real
+  // instruction and `translate_bitcast`'s register form
+  // (`fmove` from ireg) preserves the 32-bit pattern.
+  fn f32_const_from_bits(bits : Int32) -> &@IR.Value raise {
+    let slot = self.builder.createAlloca(self.i32_ty)
+    let _ = self.builder.createStore(
+      (self.ctx.getConstInt32(bits) : &@IR.Value),
+      (slot : &@IR.Value),
+    )
+    self.builder.createBitCast(
+      self.builder.createLoad(self.i32_ty, (slot : &@IR.Value)),
+      self.f32_ty,
+    )
+  }
+  // Saturating float -> i32 conversion, branch-guarded like
+  // `%f64_to_i32_saturate`: NaN -> 0; signed clamps at
+  // [-2^31, 2^31 - 1], unsigned clamps at [0, 2^32 - 1].
+  // `is_64` selects the f64 input and bound constants; the
+  // in-range path uses `FPToSI`/`FPToUI` directly (the
+  // fcvt.w / fcvt.wu forms).
+  fn trunc_sat_i32(
+    value : &@IR.Value,
+    is_64 : Bool,
+    signed : Bool,
+  ) -> &@IR.Value raise {
+    // Per-lane chain: mid (below test) -> lo/hi; hi (above
+    // test) -> max/merge. Each lane's PHI incoming value is
+    // computed in the CURRENT block, so the in-range
+    // FPToSI/FPToUI MUST be emitted while positioned in
+    // hi_bb (not after setInsertPoint(merge_bb)).
+    let func = self.builder.getInsertFunction()
+    let mid_bb = self.add_block(func, "v128_trunc_sat_mid")
+    let zero_bb = self.add_block(func, "v128_trunc_sat_zero")
+    let lo_bb = self.add_block(func, "v128_trunc_sat_lo")
+    let hi_bb = self.add_block(func, "v128_trunc_sat_hi")
+    let max_bb = self.add_block(func, "v128_trunc_sat_max")
+    let merge_bb = self.add_block(func, "v128_trunc_sat_merge")
+    let is_nan = self.builder.createFCmpONE(value, value)
+    let entry_block = self.builder.getInsertBlock()
+    if entry_block.getTerminator() is None {
+      let _ = self.builder.createCondBr(is_nan, zero_bb, mid_bb)
+    }
+    self.builder.setInsertPoint(mid_bb)
+    let below = self.builder.createFCmpOLT(
+      value,
+      if is_64 {
+        if signed {
+          (self.ctx.getConstDouble(-2147483648.0) : &@IR.Value)
+        } else {
+          (self.ctx.getConstDouble(0.0) : &@IR.Value)
+        }
+      } else if signed {
+        f32_const_from_bits(0xCF000000)
+      } else {
+        f32_const_from_bits(0)
+      },
+    )
+    if self.builder.getInsertBlock().getTerminator() is None {
+      let _ = self.builder.createCondBr(below, lo_bb, hi_bb)
+    }
+    self.builder.setInsertPoint(hi_bb)
+    let in_range = if signed {
+      self.builder.createFPToSI(value, (self.i32_ty : &@IR.IntegerType))
+    } else {
+      self.builder.createFPToUI(value, (self.i32_ty : &@IR.IntegerType))
+    }
+    // `>= 2^31` / `>= 2^32` (not `> MAX`): in f32, 2147483647.0
+    // rounds to 2^31 and 4294967295.0 to 2^32, so an OGT test
+    // would let exactly the boundary fall through to the
+    // saturating FPToSI/FPToUI path (fcvt.w maps overflow to
+    // INT_MIN, not INT_MAX). The bound is exactly representable
+    // in both f32 and f64, so one OGE test serves both widths.
+    let above = self.builder.createFCmpOGE(
+      value,
+      if is_64 {
+        if signed {
+          (self.ctx.getConstDouble(2147483648.0) : &@IR.Value)
+        } else {
+          (self.ctx.getConstDouble(4294967296.0) : &@IR.Value)
+        }
+      } else if signed {
+        f32_const_from_bits(0x4F000000)
+      } else {
+        f32_const_from_bits(0x4F800000)
+      },
+    )
+    if self.builder.getInsertBlock().getTerminator() is None {
+      let _ = self.builder.createCondBr(above, max_bb, merge_bb)
+    }
+    self.builder.setInsertPoint(zero_bb)
+    let _ = self.builder.createBr(merge_bb)
+    self.builder.setInsertPoint(lo_bb)
+    let _ = self.builder.createBr(merge_bb)
+    self.builder.setInsertPoint(max_bb)
+    let _ = self.builder.createBr(merge_bb)
+    self.builder.setInsertPoint(merge_bb)
+    let phi = self.builder.createPHI(
+      self.i32_ty,
+      name=self.fresh_name("v128_trunc_sat"),
+    )
+    let _ = phi.addIncoming((self.ctx.getConstInt32(0) : &@IR.Value), zero_bb)
+    let _ = phi.addIncoming(
+      if signed {
+        (self.ctx.getConstInt32(-2147483648) : &@IR.Value)
+      } else {
+        (self.ctx.getConstInt32(0) : &@IR.Value)
+      },
+      lo_bb,
+    )
+    let _ = phi.addIncoming(in_range, hi_bb)
+    let _ = phi.addIncoming(
+      if signed {
+        (self.ctx.getConstInt32(2147483647) : &@IR.Value)
+      } else {
+        (self.ctx.getConstInt32(-1) : &@IR.Value)
+      },
+      max_bb,
+    )
+    phi
+  }
+  // Unsigned 32-bit lane -> float (f32 or f64) via the exact
+  // hi/lo-16 split (see the function doc). Signed lanes use
+  // `SIToFP` directly.
+  fn convert_u32_to_float(lane : &@IR.Value, is_64 : Bool) -> &@IR.Value raise {
+    // The MoonMIR RISC-V backend emits 64-bit `srli` for i32
+    // shifts, so the high half carries the lane's upper bits
+    // (for a negative lane, all ones) into bits 32+; mask it
+    // back to 16 bits before converting, or `fcvt` reads the
+    // low 32 bits as a negative value.
+    let hi = self.mask(
+      self.builder.createLShr(lane, (self.ctx.getConstInt32(16) : &@IR.Value)),
+      0xFFFF,
+    )
+    let lo = self.mask(lane, 0xFFFF)
+    let hi_f = if is_64 {
+      self.builder.createSIToFP(hi, self.f64_ty)
+    } else {
+      self.builder.createSIToFP(hi, self.f32_ty)
+    }
+    let lo_f = if is_64 {
+      self.builder.createSIToFP(lo, self.f64_ty)
+    } else {
+      self.builder.createSIToFP(lo, self.f32_ty)
+    }
+    let scaled = if is_64 {
+      self.builder.createFMul(
+        hi_f,
+        (self.ctx.getConstDouble(65536.0) : &@IR.Value),
+      )
+    } else {
+      self.builder.createFMul(hi_f, f32_const_from_bits(0x47800000))
+    }
+    self.builder.createFAdd(scaled, lo_f)
+  }
+  fn convert_i32_to_float(
+    lane : &@IR.Value,
+    signed : Bool,
+    is_64 : Bool,
+  ) -> &@IR.Value raise {
+    if signed {
+      if is_64 {
+        self.builder.createSIToFP(lane, self.f64_ty)
+      } else {
+        self.builder.createSIToFP(lane, self.f32_ty)
+      }
+    } else {
+      convert_u32_to_float(lane, is_64)
+    }
+  }
+  // Pack i32 target lanes (count `target_count`, width
+  // `target_bits`) into a V128: lane `k` at word
+  // `k / lanes_per_word`, shift `(k % lanes_per_word) * bits`.
+  fn pack_i32_lanes(
+    lanes : Array[&@IR.Value],
+    target_bits : Int32,
+  ) -> &@IR.Value raise {
+    let per_word = 32 / target_bits
+    let mask = if target_bits == 32 { -1 } else { (1 << target_bits) - 1 }
+    let out : Array[&@IR.Value] = []
+    let mut wi = 0
+    while wi < 4 {
+      let mut word = (self.ctx.getConstInt32(0) : &@IR.Value)
+      let mut li = 0
+      while li < per_word {
+        let k = wi * per_word + li
+        if k < lanes.length() {
+          word = self.builder.createOr(
+            word,
+            self.builder.createShl(
+              self.mask(lanes[k], mask),
+              (self.ctx.getConstInt32(li * target_bits) : &@IR.Value),
+            ),
+          )
+        }
+        li = li + 1
+      }
+      out.push(word)
+      wi = wi + 1
+    }
+    self.make_v128(out)
+  }
+  let t = spec.template
+  match t {
+    // --- extend_low / extend_high ---
+    "extend_low_i8x16_s"
+    | "extend_low_i8x16_u"
+    | "extend_high_i8x16_s"
+    | "extend_high_i8x16_u"
+    | "extend_low_i16x8_s"
+    | "extend_low_i16x8_u"
+    | "extend_high_i16x8_s"
+    | "extend_high_i16x8_u"
+    | "extend_low_i32x4_s"
+    | "extend_low_i32x4_u"
+    | "extend_high_i32x4_s"
+    | "extend_high_i32x4_u" => {
+      let (src_bits, target_bits) = match t {
+        "extend_low_i8x16_s"
+        | "extend_low_i8x16_u"
+        | "extend_high_i8x16_s"
+        | "extend_high_i8x16_u" => (8, 16)
+        "extend_low_i16x8_s"
+        | "extend_low_i16x8_u"
+        | "extend_high_i16x8_s"
+        | "extend_high_i16x8_u" => (16, 32)
+        _ => (32, 64)
+      }
+      let signed = t.has_suffix("_s")
+      let offset = if t.contains("high".to_string_view()) {
+        spec.lane_count
+      } else {
+        0
+      }
+      // The source lane count is twice the target count; the
+      // half offset is the target lane count.
+      let ptr = lower_arg(args[0])
+      let words = self.load_v128_words(ptr)
+      let result = if target_bits == 64 {
+        let lanes : Array[&@IR.Value] = []
+        let mut i = 0
+        while i < 2 {
+          lanes.push(
+            extend_i64_lane(src_lane(words, offset + i, src_bits), signed),
+          )
+          i = i + 1
+        }
+        self.make_v128_from_i64_lanes(lanes)
+      } else {
+        let lanes : Array[&@IR.Value] = []
+        let mut i = 0
+        while i < spec.lane_count {
+          lanes.push(
+            extend_i32(src_lane(words, offset + i, src_bits), src_bits, signed),
+          )
+          i = i + 1
+        }
+        pack_i32_lanes(lanes, target_bits)
+      }
+      drop_all([(args[0], ptr)])
+      Some(result)
+    }
+    // --- extmul_low / extmul_high ---
+    "extmul_low_i8x16_s"
+    | "extmul_low_i8x16_u"
+    | "extmul_high_i8x16_s"
+    | "extmul_high_i8x16_u"
+    | "extmul_low_i16x8_s"
+    | "extmul_low_i16x8_u"
+    | "extmul_high_i16x8_s"
+    | "extmul_high_i16x8_u"
+    | "extmul_low_i32x4_s"
+    | "extmul_low_i32x4_u"
+    | "extmul_high_i32x4_s"
+    | "extmul_high_i32x4_u" => {
+      let (src_bits, target_bits) = match t {
+        "extmul_low_i8x16_s"
+        | "extmul_low_i8x16_u"
+        | "extmul_high_i8x16_s"
+        | "extmul_high_i8x16_u" => (8, 16)
+        "extmul_low_i16x8_s"
+        | "extmul_low_i16x8_u"
+        | "extmul_high_i16x8_s"
+        | "extmul_high_i16x8_u" => (16, 32)
+        _ => (32, 64)
+      }
+      let signed = t.has_suffix("_s")
+      let offset = if t.contains("high".to_string_view()) {
+        spec.lane_count
+      } else {
+        0
+      }
+      let a = lower_arg(args[0])
+      let b = lower_arg(args[1])
+      let a_words = self.load_v128_words(a)
+      let b_words = self.load_v128_words(b)
+      let result = if target_bits == 64 {
+        let lanes : Array[&@IR.Value] = []
+        let mut i = 0
+        while i < 2 {
+          lanes.push(
+            self.builder.createMul(
+              extend_i64_lane(src_lane(a_words, offset + i, src_bits), signed),
+              extend_i64_lane(src_lane(b_words, offset + i, src_bits), signed),
+            ),
+          )
+          i = i + 1
+        }
+        self.make_v128_from_i64_lanes(lanes)
+      } else {
+        let lanes : Array[&@IR.Value] = []
+        let mut i = 0
+        while i < spec.lane_count {
+          lanes.push(
+            self.builder.createMul(
+              extend_i32(
+                src_lane(a_words, offset + i, src_bits),
+                src_bits,
+                signed,
+              ),
+              extend_i32(
+                src_lane(b_words, offset + i, src_bits),
+                src_bits,
+                signed,
+              ),
+            ),
+          )
+          i = i + 1
+        }
+        pack_i32_lanes(lanes, target_bits)
+      }
+      drop_all([(args[0], a), (args[1], b)])
+      Some(result)
+    }
+    // --- extadd_pairwise ---
+    "extadd_pairwise_i8x16_s"
+    | "extadd_pairwise_i8x16_u"
+    | "extadd_pairwise_i16x8_s"
+    | "extadd_pairwise_i16x8_u" => {
+      let (src_bits, target_bits) = if t.contains("i8x16".to_string_view()) {
+        (8, 16)
+      } else {
+        (16, 32)
+      }
+      let signed = t.has_suffix("_s")
+      let ptr = lower_arg(args[0])
+      let words = self.load_v128_words(ptr)
+      let lanes : Array[&@IR.Value] = []
+      let mut i = 0
+      while i < spec.lane_count {
+        lanes.push(
+          self.builder.createAdd(
+            extend_i32(src_lane(words, i * 2, src_bits), src_bits, signed),
+            extend_i32(src_lane(words, i * 2 + 1, src_bits), src_bits, signed),
+          ),
+        )
+        i = i + 1
+      }
+      drop_all([(args[0], ptr)])
+      Some(pack_i32_lanes(lanes, target_bits))
+    }
+    // --- narrow ---
+    "narrow_i16x8_s" | "narrow_i16x8_u" | "narrow_i32x4_s" | "narrow_i32x4_u" => {
+      let (src_bits, target_bits) = if t.contains("i16x8".to_string_view()) {
+        (16, 8)
+      } else {
+        (32, 16)
+      }
+      let signed = t.has_suffix("_s")
+      let a = lower_arg(args[0])
+      let b = lower_arg(args[1])
+      let a_words = self.load_v128_words(a)
+      let b_words = self.load_v128_words(b)
+      // Clamp a masked source lane (already sign-extended for
+      // `_s`, zero-extended for `_u`) to the target lane range.
+      fn narrow_lane(lane : &@IR.Value) -> &@IR.Value raise {
+        if signed {
+          let max_s = if target_bits == 8 { 127 } else { 32767 }
+          let min_s = if target_bits == 8 { -128 } else { -32768 }
+          let hi = self.builder.createICmpSGT(
+            lane,
+            (self.ctx.getConstInt32(max_s) : &@IR.Value),
+          )
+          let lo = self.builder.createICmpSLT(
+            lane,
+            (self.ctx.getConstInt32(min_s) : &@IR.Value),
+          )
+          self.select_i32(
+            hi,
+            (self.ctx.getConstInt32(max_s) : &@IR.Value),
+            self.select_i32(
+              lo,
+              (self.ctx.getConstInt32(min_s) : &@IR.Value),
+              lane,
+            ),
+          )
+        } else {
+          let target_max = if target_bits == 8 { 255 } else { 65535 }
+          let neg = self.builder.createICmpSLT(
+            self.sign_extend_lane(lane, src_bits),
+            (self.ctx.getConstInt32(0) : &@IR.Value),
+          )
+          let over = self.builder.createICmpUGT(
+            lane,
+            (self.ctx.getConstInt32(target_max) : &@IR.Value),
+          )
+          // Negativity wins over the upper clamp (core's
+          // `narrow_*_u` helpers check `signed < 0` first), so
+          // a negative source maps to 0 even though its bit
+          // pattern exceeds the target maximum.
+          self.select_i32(
+            neg,
+            (self.ctx.getConstInt32(0) : &@IR.Value),
+            self.select_i32(
+              over,
+              (self.ctx.getConstInt32(target_max) : &@IR.Value),
+              lane,
+            ),
+          )
+        }
+      }
+      // The result has twice as many lanes as each source
+      // vector, so the first `spec.lane_count / 2` lanes come
+      // from `a` and the rest from `b`.
+      let lanes : Array[&@IR.Value] = []
+      let mut i = 0
+      while i < spec.lane_count {
+        let lane = if i < spec.lane_count / 2 {
+          src_lane(a_words, i, src_bits)
+        } else {
+          src_lane(b_words, i - spec.lane_count / 2, src_bits)
+        }
+        let extended = extend_i32(lane, src_bits, signed)
+        lanes.push(narrow_lane(extended))
+        i = i + 1
+      }
+      drop_all([(args[0], a), (args[1], b)])
+      Some(pack_i32_lanes(lanes, target_bits))
+    }
+    // --- dot products ---
+    "dot_i16x8_s" => {
+      let a = lower_arg(args[0])
+      let b = lower_arg(args[1])
+      let a_words = self.load_v128_words(a)
+      let b_words = self.load_v128_words(b)
+      let lanes : Array[&@IR.Value] = []
+      let mut i = 0
+      while i < 4 {
+        let lo = self.builder.createAdd(
+          self.builder.createMul(
+            extend_i32(src_lane(a_words, i * 2, 16), 16, true),
+            extend_i32(src_lane(b_words, i * 2, 16), 16, true),
+          ),
+          self.builder.createMul(
+            extend_i32(src_lane(a_words, i * 2 + 1, 16), 16, true),
+            extend_i32(src_lane(b_words, i * 2 + 1, 16), 16, true),
+          ),
+        )
+        lanes.push(lo)
+        i = i + 1
+      }
+      drop_all([(args[0], a), (args[1], b)])
+      Some(pack_i32_lanes(lanes, 32))
+    }
+    "relaxed_dot_s_i8x16" => {
+      let a = lower_arg(args[0])
+      let b = lower_arg(args[1])
+      let a_words = self.load_v128_words(a)
+      let b_words = self.load_v128_words(b)
+      let lanes : Array[&@IR.Value] = []
+      let mut i = 0
+      while i < 8 {
+        let sum = self.builder.createAdd(
+          self.builder.createMul(
+            extend_i32(src_lane(a_words, i * 2, 8), 8, true),
+            extend_i32(src_lane(b_words, i * 2, 8), 8, true),
+          ),
+          self.builder.createMul(
+            extend_i32(src_lane(a_words, i * 2 + 1, 8), 8, true),
+            extend_i32(src_lane(b_words, i * 2 + 1, 8), 8, true),
+          ),
+        )
+        lanes.push(sum)
+        i = i + 1
+      }
+      drop_all([(args[0], a), (args[1], b)])
+      Some(pack_i32_lanes(lanes, 16))
+    }
+    "relaxed_dot_add_s_i16x8" => {
+      // i32x4_add(extadd_pairwise_i16x8_s(relaxed_dot_s_i8x16(a, b)), acc)
+      let a = lower_arg(args[0])
+      let b = lower_arg(args[1])
+      let acc = lower_arg(args[2])
+      let a_words = self.load_v128_words(a)
+      let b_words = self.load_v128_words(b)
+      let acc_words = self.load_v128_words(acc)
+      // Pairwise dot into eight i16 lanes, then fold adjacent
+      // pairs into four i32 lanes, then add the accumulator.
+      let dot_lanes : Array[&@IR.Value] = []
+      let mut i = 0
+      while i < 8 {
+        dot_lanes.push(
+          self.builder.createAdd(
+            self.builder.createMul(
+              extend_i32(src_lane(a_words, i * 2, 8), 8, true),
+              extend_i32(src_lane(b_words, i * 2, 8), 8, true),
+            ),
+            self.builder.createMul(
+              extend_i32(src_lane(a_words, i * 2 + 1, 8), 8, true),
+              extend_i32(src_lane(b_words, i * 2 + 1, 8), 8, true),
+            ),
+          ),
+        )
+        i = i + 1
+      }
+      let lanes : Array[&@IR.Value] = []
+      let mut k = 0
+      while k < 4 {
+        let pair_sum = self.builder.createAdd(
+          dot_lanes[k * 2],
+          dot_lanes[k * 2 + 1],
+        )
+        lanes.push(self.builder.createAdd(pair_sum, acc_words[k]))
+        k = k + 1
+      }
+      drop_all([(args[0], a), (args[1], b), (args[2], acc)])
+      Some(pack_i32_lanes(lanes, 32))
+    }
+    // --- trunc_sat / relaxed_trunc ---
+    "trunc_sat_f32x4_s"
+    | "trunc_sat_f32x4_u"
+    | "relaxed_trunc_f32x4_s"
+    | "relaxed_trunc_f32x4_u" => {
+      let signed = t.has_suffix("_s")
+      let ptr = lower_arg(args[0])
+      let words = self.load_v128_words(ptr)
+      let lanes : Array[&@IR.Value] = []
+      for word in words {
+        lanes.push(
+          trunc_sat_i32(
+            self.builder.createBitCast(word, self.f32_ty),
+            false,
+            signed,
+          ),
+        )
+      }
+      drop_all([(args[0], ptr)])
+      Some(pack_i32_lanes(lanes, 32))
+    }
+    "trunc_sat_f64x2_s_zero"
+    | "trunc_sat_f64x2_u_zero"
+    | "relaxed_trunc_f64x2_s_zero"
+    | "relaxed_trunc_f64x2_u_zero" => {
+      // `_s` / `_u` precede the `_zero` suffix, so test
+      // containment, not the end of the template string.
+      // (`contains("_s")` alone would also match `trunc_sat`.)
+      let signed = t.contains("_s_zero".to_string_view())
+      let ptr = lower_arg(args[0])
+      let lanes64 = self.v128_i64_lanes(self.load_v128_words(ptr))
+      let lanes : Array[&@IR.Value] = [
+        trunc_sat_i32(
+          self.builder.createBitCast(lanes64[0], self.f64_ty),
+          true,
+          signed,
+        ),
+        trunc_sat_i32(
+          self.builder.createBitCast(lanes64[1], self.f64_ty),
+          true,
+          signed,
+        ),
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ]
+      drop_all([(args[0], ptr)])
+      Some(pack_i32_lanes(lanes, 32))
+    }
+    // --- convert / promote / demote ---
+    "convert_i32x4_s" | "convert_i32x4_u" => {
+      let signed = t.has_suffix("_s")
+      let ptr = lower_arg(args[0])
+      let words = self.load_v128_words(ptr)
+      let out : Array[&@IR.Value] = []
+      for word in words {
+        out.push(
+          self.builder.createBitCast(
+            convert_i32_to_float(word, signed, false),
+            self.i32_ty,
+          ),
+        )
+      }
+      drop_all([(args[0], ptr)])
+      Some(self.make_v128(out))
+    }
+    "convert_low_i32x4_s" | "convert_low_i32x4_u" => {
+      let signed = t.has_suffix("_s")
+      let ptr = lower_arg(args[0])
+      let words = self.load_v128_words(ptr)
+      let lanes : Array[&@IR.Value] = [
+        self.builder.createBitCast(
+          convert_i32_to_float(words[0], signed, true),
+          self.i64_ty,
+        ),
+        self.builder.createBitCast(
+          convert_i32_to_float(words[1], signed, true),
+          self.i64_ty,
+        ),
+      ]
+      drop_all([(args[0], ptr)])
+      Some(self.make_v128_from_i64_lanes(lanes))
+    }
+    "promote_low_f32x4" => {
+      let ptr = lower_arg(args[0])
+      let words = self.load_v128_words(ptr)
+      let lanes : Array[&@IR.Value] = [
+        self.builder.createBitCast(
+          self.builder.createFPExt(
+            self.builder.createBitCast(words[0], self.f32_ty),
+            self.f64_ty,
+          ),
+          self.i64_ty,
+        ),
+        self.builder.createBitCast(
+          self.builder.createFPExt(
+            self.builder.createBitCast(words[1], self.f32_ty),
+            self.f64_ty,
+          ),
+          self.i64_ty,
+        ),
+      ]
+      drop_all([(args[0], ptr)])
+      Some(self.make_v128_from_i64_lanes(lanes))
+    }
+    "demote_f64x2_zero" => {
+      let ptr = lower_arg(args[0])
+      let lanes64 = self.v128_i64_lanes(self.load_v128_words(ptr))
+      let out : Array[&@IR.Value] = [
+        self.builder.createBitCast(
+          self.builder.createFPTrunc(
+            self.builder.createBitCast(lanes64[0], self.f64_ty),
+            self.f32_ty,
+          ),
+          self.i32_ty,
+        ),
+        self.builder.createBitCast(
+          self.builder.createFPTrunc(
+            self.builder.createBitCast(lanes64[1], self.f64_ty),
+            self.f32_ty,
+          ),
+          self.i32_ty,
+        ),
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ]
+      drop_all([(args[0], ptr)])
+      Some(self.make_v128(out))
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: unsupported cross-width v128 template '\{t}' for '\{spec.lane}'",
       )
   }
 }

@@ -2,9 +2,11 @@
 /// Signature table for the `%v128.*` SIMD intrinsics supported by
 /// the subset (#436's 17 names, the #491 batch-1 integer core
 /// family, the #491 batch-2 saturation/float family, the #491
-/// batch-3 memory family, and the #491 batch-5 i8x16
-/// index/counting family: 214 names total — 106 batch-1 + 80
-/// batch-2 + 21 batch-3 + 4 batch-5 + the 3 #436 memory names
+/// batch-3 memory family, the #491 batch-4
+/// cross-width family, and the #491 batch-5 i8x16
+/// index/counting family: 261 names total — 106 batch-1 +
+/// 80 batch-2 + 21 batch-3 + 47 batch-4 + 4 batch-5 + the 3
+/// #436 memory names
 /// `v128_load` / `v128_load_i16x8` / `v128_store_i16x8`).
 ///
 /// The three consumers (`is_v128_intrinsic` / `intrinsic_return_type`
@@ -482,6 +484,249 @@ fn v128_lane_spec(lane : String, suffix : String) -> V128Spec? {
       } else {
         None
       }
+    // Batch 4: cross-width moves. Extend / extmul / extadd
+    // widen a half of a narrower source into this lane; narrow
+    // packs two wider vectors into this lane. The template key
+    // carries the source lane so `lower_v128_cross` can decode
+    // (source width, target width, signed, half). Core declares
+    // only the three widening steps below; there is no
+    // i8x16<->i32x4 or i16x8<->i64x2 step.
+    "extend_low_i8x16_s"
+    | "extend_low_i8x16_u"
+    | "extend_high_i8x16_s"
+    | "extend_high_i8x16_u"
+    | "extmul_low_i8x16_s"
+    | "extmul_low_i8x16_u"
+    | "extmul_high_i8x16_s"
+    | "extmul_high_i8x16_u"
+    | "extadd_pairwise_i8x16_s"
+    | "extadd_pairwise_i8x16_u" =>
+      if lane == "i16x8" {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: if suffix.has_prefix("extmul") {
+            [V128, V128]
+          } else {
+            [V128]
+          },
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    "extend_low_i16x8_s"
+    | "extend_low_i16x8_u"
+    | "extend_high_i16x8_s"
+    | "extend_high_i16x8_u"
+    | "extmul_low_i16x8_s"
+    | "extmul_low_i16x8_u"
+    | "extmul_high_i16x8_s"
+    | "extmul_high_i16x8_u"
+    | "extadd_pairwise_i16x8_s"
+    | "extadd_pairwise_i16x8_u" =>
+      if lane == "i32x4" {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: if suffix.has_prefix("extmul") {
+            [V128, V128]
+          } else {
+            [V128]
+          },
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    "extend_low_i32x4_s"
+    | "extend_low_i32x4_u"
+    | "extend_high_i32x4_s"
+    | "extend_high_i32x4_u"
+    | "extmul_low_i32x4_s"
+    | "extmul_low_i32x4_u"
+    | "extmul_high_i32x4_s"
+    | "extmul_high_i32x4_u" =>
+      if lane == "i64x2" {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: if suffix.has_prefix("extmul") {
+            [V128, V128]
+          } else {
+            [V128]
+          },
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    // Batch 4: narrow packs two wider vectors into this lane
+    // (first operand in the low half, second in the high half).
+    "narrow_i16x8_s" | "narrow_i16x8_u" =>
+      if lane == "i8x16" {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    "narrow_i32x4_s" | "narrow_i32x4_u" =>
+      if lane == "i16x8" {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    // Batch 4: dot products over sign-extended pairs.
+    // `relaxed_dot_add_s_i16x8` accumulates the pairwise
+    // i16x8 dot into the i32x4 accumulator (third argument,
+    // core's `i32x4_relaxed_dot_i8x16_i7x16_add_s`).
+    "dot_i16x8_s" =>
+      if lane == "i32x4" {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    "relaxed_dot_s_i8x16" =>
+      if lane == "i16x8" {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    "relaxed_dot_add_s_i16x8" =>
+      if lane == "i32x4" {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128, V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    // Batch 4: float <-> int conversion and truncation. The
+    // `relaxed_trunc_*` names delegate to the `trunc_sat_*`
+    // helpers in pinned core, so they share the saturating
+    // (NaN -> 0) behaviour; `lower_v128_cross` documents the
+    // choice.
+    "trunc_sat_f32x4_s"
+    | "trunc_sat_f32x4_u"
+    | "relaxed_trunc_f32x4_s"
+    | "relaxed_trunc_f32x4_u" =>
+      if lane == "i32x4" {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    "trunc_sat_f64x2_s_zero"
+    | "trunc_sat_f64x2_u_zero"
+    | "relaxed_trunc_f64x2_s_zero"
+    | "relaxed_trunc_f64x2_u_zero" =>
+      if lane == "i32x4" {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    "convert_i32x4_s" | "convert_i32x4_u" =>
+      if lane == "f32x4" {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    "demote_f64x2_zero" =>
+      if lane == "f32x4" {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    "convert_low_i32x4_s" | "convert_low_i32x4_u" =>
+      if lane == "f64x2" {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    "promote_low_f32x4" =>
+      if lane == "f64x2" {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
     _ => None
   }
 }
@@ -636,7 +881,7 @@ fn v128_const_spec(lane : String) -> V128Spec? {
 ///|
 /// Look up the signature-table entry for a `%v128.*` intrinsic
 /// name. Returns `None` for names outside the supported set
-/// (batch-4 families, unknown names, non-`%v128.` names).
+/// (unknown names, non-`%v128.` names).
 fn v128_spec(intrinsic : String) -> V128Spec? {
   if !intrinsic.has_prefix("%v128.") {
     return None
@@ -662,8 +907,9 @@ fn v128_spec(intrinsic : String) -> V128Spec? {
 ///|
 /// Whether `intrinsic` is one of the supported `%v128.*` SIMD
 /// names: the 17 #436 names, the 92 batch-1 names, the 80
-/// batch-2 names, the 21 batch-3 names and the 4 batch-5 names
-/// (214 total). Defined in `ast.mbt` next to the intrinsic
+/// batch-2 names, the 21 batch-3 names, the 47 batch-4
+/// names and the 4 batch-5 names (261 total). Defined in
+/// `ast.mbt` next to the intrinsic
 /// dispatch; the signature lookup itself lives here.
 
 ///|
