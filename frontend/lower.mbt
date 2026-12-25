@@ -8200,6 +8200,15 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
   }
   let body_value : &@IR.Value? = match func.body {
     Some(body) if func.intrinsic is Some(_) && is_iter_chain_root(body) => None
+    Some(body) if func.ret is TyIter(_) =>
+      // Closure-ified Iter return: the body is a single
+      // `Iter < | next` construction (or an `if`/`return` spine of
+      // them). Lower it as its next-closure value directly: the
+      // closure is a counted function value, so returning it
+      // through the declared `ptr` signature is safe. The caller
+      // rebuilds the cursor with `IterConstrCursor` from this
+      // value (`build_iter_cursor`'s `TECall` arm).
+      self.lower_iter_constr_value(body, env, Map([]), [])
     Some(body) => self.lower_expr(body, env, body_mut_env, [])
     None => None
   }
@@ -8294,14 +8303,32 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
         raise FrontendError(
           "internal lowering error: return type of '\{func.name}' has uninstantiated type parameter '\{name}'",
         )
-      TyIter(_) => {
+      TyIter(_) =>
         // A `#intrinsic` chain-root declaration is never called as
         // a value (consumers build the cursor from its body), so
         // emit a dummy null return for its declared ptr signature.
-        let _ = self.builder.createRet(
-          (self.ctx.getConstPointerNull((self.ptr_ty : &@IR.Type)) : &@IR.Value),
-        )
-      }
+        // A closure-ified `Iter[T]` function returns its
+        // next-closure through this same `ptr` signature
+        // (`lower_iter_constr_value` computed it above).
+        match func.intrinsic {
+          Some(_) => {
+            let _ = self.builder.createRet(
+              (
+                self.ctx.getConstPointerNull((self.ptr_ty : &@IR.Type)) :
+                &@IR.Value),
+            )
+          }
+          None =>
+            match body_value {
+              Some(value) => {
+                let _ = self.builder.createRet(value)
+              }
+              None =>
+                raise FrontendError(
+                  "internal lowering error: Iter-returning function produced no next-closure",
+                )
+            }
+        }
     }
   }
 }
@@ -8383,6 +8410,12 @@ fn Lowerer::lower_top_lets(
         )
     }
     let _ = self.builder.createStore(value, (global : &@IR.Value))
+    if is_counted_ty(top_let.ty) {
+      // Register the slot value as a permanent root so the
+      // cycle collector never reclaims a counted global; the
+      // slot keeps its own reference and reads incref it.
+      let _ = self.call_runtime("moonbit_push_root", [value])
+    }
   }
   if !self.block_terminated() {
     let _ = self.builder.createRetVoid()
@@ -8561,6 +8594,7 @@ fn lower_program(
     ("moonbit_is_unique_ptr", i32_as_type, [ptr_as_type]),
     ("moonbit_incref", (void_ty : &@IR.Type), [ptr_as_type]),
     ("moonbit_decref", (void_ty : &@IR.Type), [ptr_as_type]),
+    ("moonbit_push_root", (void_ty : &@IR.Type), [ptr_as_type]),
     ("mb_init_layouts", (void_ty : &@IR.Type), [ptr_as_type]),
     ("moonbit_flush_cycles", (void_ty : &@IR.Type), []),
     // Core-compatibility extern C entry points (runtime/mb_helpers.c).
@@ -15303,6 +15337,26 @@ fn Lowerer::lower_prim(
       let b = lower_arg(args[1], "second argument")
       Some(compare(">=", args[0], args[1], a, b))
     }
+    "%f32.lt" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare("<", args[0], args[1], a, b))
+    }
+    "%f32.le" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare("<=", args[0], args[1], a, b))
+    }
+    "%f32.gt" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare(">", args[0], args[1], a, b))
+    }
+    "%f32.ge" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      Some(compare(">=", args[0], args[1], a, b))
+    }
     "%i32_is_pos" => {
       let value = lower_arg(args[0], "argument")
       Some(
@@ -15706,9 +15760,18 @@ fn Lowerer::lower_prim(
       let value = lower_arg(args[0], "argument")
       Some(self.builder.createFPTrunc(value, self.f32_ty))
     }
+    "%byte.to_f32" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createUIToFP(value, self.f32_ty))
+    }
     "%i32.to_f32" => {
       let value = lower_arg(args[0], "argument")
       Some(self.builder.createSIToFP(value, self.f32_ty))
+    }
+    "%i32.to_f32_reinterpret" => {
+      // BitCast i32 -> Float (Int32/UInt32 share the i32 container).
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createBitCast(value, self.f32_ty))
     }
     "%i64.to_f32" => {
       let value = lower_arg(args[0], "argument")
@@ -27301,9 +27364,75 @@ fn Lowerer::lower_let_mut_value(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
+  // Bind the RHS into a heap cell via the shared helper, then lower
+  // the body in the extended environment. The cell (not the value)
+  // is dropped when the binding's own scope ends normally.
+  match self.bind_let_mut_value(name, rhs, env, mut_env) {
+    Some((body_env, body_mut)) => {
+      let scope : Array[OwnedBinding] = []
+      // The cell pointer lives in `body_mut` for every non-`ResUnit`
+      // binding; the drop path keys off its presence.
+      match (rhs.ty, body_mut.get(name)) {
+        (ResUnit, _) | (_, None) => ()
+        (_, Some(cell_ptr)) =>
+          // The placeholder type only selects the counted drop path
+          // (`moonbit_decref` on the cell pointer); the runtime reads
+          // the cell's own header/layout, not this ResTy.
+          scope.push({
+            ty: ResFn([], ResUnit, false),
+            value: Some(cell_ptr),
+            slot: None,
+            cursor: None,
+          })
+      }
+      let depth_before = self.drop_scopes.length()
+      self.drop_scopes.push(scope)
+      let result = self.lower_expr(body, body_env, body_mut, loops)
+      if !self.block_terminated() {
+        self.drop_scope(scope)
+      }
+      if self.drop_scopes.length() > depth_before {
+        let _ = self.pop_scope()
+      }
+      result
+    }
+    None =>
+      match rhs.ty {
+        ResNever =>
+          raise FrontendError(
+            "internal lowering error: let mut binding value never returns",
+          )
+        ResIter(_) =>
+          raise FrontendError(
+            "internal lowering error: Iter value reached lowering as a materialized value",
+          )
+        _ =>
+          raise FrontendError(
+            "internal lowering error: let mut binding value is not a value",
+          )
+      }
+  }
+}
+
+///|
+/// Materialize a `let name = <value>` RHS and extend `env`/`mut_env`
+/// with the binding (an immutable `let` shadows any outer `let mut`
+/// of the same name). Returns `None` only for `ResIter`/`ResNever`
+/// RHS values, which have no materialized value form. The binding
+/// owns the value; the caller decides when to drop it. Used by
+/// `lower_let_value` and by the Iter-returning-function spine, which
+/// must keep lowering the body as a constructor spine instead of
+/// treating the whole `let` as a value expression.
+fn Lowerer::bind_let_value(
+  self : Lowerer,
+  name : String,
+  rhs : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+) -> (Map[String, &@IR.Value], Map[String, &@IR.Value])? raise {
   let stored : &@IR.Value = match rhs.ty {
     ResUnit => {
-      let _ = self.lower_expr(rhs, env, mut_env, loops)
+      let _ = self.lower_expr(rhs, env, mut_env, [])
       self.unit_value()
     }
     ResInt
@@ -27338,30 +27467,36 @@ fn Lowerer::lower_let_mut_value(
     | ResSourceLoc
     | ResAny
     | ResObject(_) =>
-      self.lower_as_value(rhs, env, mut_env, loops, "let mut binding value")
-    ResNever =>
-      raise FrontendError(
-        "internal lowering error: let mut binding value never returns",
-      )
-    ResIter(_) =>
-      raise FrontendError(
-        "internal lowering error: Iter value reached lowering as a materialized value",
-      )
+      self.lower_as_value(rhs, env, mut_env, [], "let binding value")
+    ResNever => return None
+    ResIter(_) => return None
   }
   let body_env = env.copy()
+  body_env.set(name, stored)
+  // An immutable `let` shadows any outer `let mut` of the same name.
   let body_mut = mut_env.copy()
-  // A `let mut` binding lives in a heap cell (a one-field INDEXED
-  // REGULAR object), not a stack alloca: a closure may capture the
-  // binding and outlive this function, and a stack slot would dangle
-  // once the parent returns. `body_mut` maps the name to the cell's
-  // payload pointer, which is also field 0's address, so every
-  // existing load/store path works unchanged. The cell takes the
-  // binding's owned reference; the scope below drops the cell (not
-  // the value) when the binding's own scope ends, and the layout
-  // entry for the cell's type releases the contained value.
-  let mut cell : &@IR.Value? = None
-  match rhs.ty {
-    ResUnit => body_env.set(name, stored)
+  body_mut.remove(name)
+  Some((body_env, body_mut))
+}
+
+///|
+/// Materialize a `let mut name = <value>` RHS into a heap cell (a
+/// one-field INDEXED REGULAR object) and extend `env`/`mut_env` with
+/// the binding, mirroring `lower_let_mut_value` minus the body
+/// lowering and scope drop. Returns `None` only for `ResIter` /
+/// `ResNever` RHS values. Used by the Iter-returning-function spine.
+fn Lowerer::bind_let_mut_value(
+  self : Lowerer,
+  name : String,
+  rhs : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+) -> (Map[String, &@IR.Value], Map[String, &@IR.Value])? raise {
+  let stored : &@IR.Value = match rhs.ty {
+    ResUnit => {
+      let _ = self.lower_expr(rhs, env, mut_env, [])
+      self.unit_value()
+    }
     ResInt
     | ResInt64
     | ResUInt
@@ -27393,7 +27528,17 @@ fn Lowerer::lower_let_mut_value(
     | ResError
     | ResSourceLoc
     | ResAny
-    | ResObject(_) => {
+    | ResObject(_) =>
+      self.lower_as_value(rhs, env, mut_env, [], "let mut binding value")
+    ResNever => return None
+    ResIter(_) => return None
+  }
+  let body_env = env.copy()
+  let body_mut = mut_env.copy()
+  match rhs.ty {
+    ResUnit => body_env.set(name, stored)
+    ResNever | ResIter(_) => ()
+    _ => {
       let layout_id = self.cell_layout_id(rhs.ty)
       let cell_size = self.builder
         .getInsertFunction()
@@ -27406,35 +27551,9 @@ fn Lowerer::lower_let_mut_value(
       ])
       let _ = self.builder.createStore(stored, cell_ptr)
       body_mut.set(name, cell_ptr)
-      cell = Some(cell_ptr)
     }
-    ResNever => ()
-    ResIter(_) => ()
   }
-  let scope : Array[OwnedBinding] = []
-  match cell {
-    Some(cell_ptr) =>
-      // The placeholder type only selects the counted drop path
-      // (`moonbit_decref` on the cell pointer); the runtime reads
-      // the cell's own header/layout, not this ResTy.
-      scope.push({
-        ty: ResFn([], ResUnit, false),
-        value: Some(cell_ptr),
-        slot: None,
-        cursor: None,
-      })
-    None => ()
-  }
-  let depth_before = self.drop_scopes.length()
-  self.drop_scopes.push(scope)
-  let result = self.lower_expr(body, body_env, body_mut, loops)
-  if !self.block_terminated() {
-    self.drop_scope(scope)
-  }
-  if self.drop_scopes.length() > depth_before {
-    let _ = self.pop_scope()
-  }
-  result
+  Some((body_env, body_mut))
 }
 
 ///|
@@ -27450,77 +27569,52 @@ fn Lowerer::lower_let_value(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
-  let stored : &@IR.Value = match rhs.ty {
-    ResUnit => {
-      let _ = self.lower_expr(rhs, env, mut_env, loops)
-      self.unit_value()
+  // Bind the RHS via the shared helper, then lower the body in the
+  // extended environment. The binding owns `stored`; it is dropped
+  // when the body ends normally. Early exits unwind through
+  // `unwind_scopes`.
+  match self.bind_let_value(name, rhs, env, mut_env) {
+    Some((body_env, body_mut)) => {
+      let scope : Array[OwnedBinding] = []
+      if is_counted_ty(rhs.ty) {
+        match body_env.get(name) {
+          Some(stored) =>
+            scope.push({
+              ty: rhs.ty,
+              value: Some(stored),
+              slot: None,
+              cursor: None,
+            })
+          None => ()
+        }
+      }
+      let depth_before = self.drop_scopes.length()
+      self.drop_scopes.push(scope)
+      let result = self.lower_expr(body, body_env, body_mut, loops)
+      if !self.block_terminated() {
+        self.drop_scope(scope)
+      }
+      if self.drop_scopes.length() > depth_before {
+        let _ = self.pop_scope()
+      }
+      result
     }
-    ResInt
-    | ResInt64
-    | ResUInt
-    | ResUInt64
-    | ResInt16
-    | ResUInt16
-    | ResByte
-    | ResChar
-    | ResFloat
-    | ResDouble
-    | ResBool
-    | ResArray(_)
-    | ResFixedArray(_)
-    | ResUninitializedArray(_)
-    | ResArrayView(_)
-    | ResMutArrayView(_)
-    | ResMap(_, _)
-    | ResSet(_)
-    | ResString
-    | ResBytes
-    | ResBytesView
-    | ResStringView
-    | ResV128
-    | ResReadOnlyArray(_)
-    | ResFn(_, _, _)
-    | ResStruct(_)
-    | ResEnum(_)
-    | ResTuple(_)
-    | ResError
-    | ResSourceLoc
-    | ResAny
-    | ResObject(_) =>
-      self.lower_as_value(rhs, env, mut_env, loops, "let binding value")
-    ResNever =>
-      raise FrontendError(
-        "internal lowering error: let binding value never returns",
-      )
-    ResIter(_) =>
-      raise FrontendError(
-        "internal lowering error: Iter value reached lowering as a materialized value",
-      )
+    None =>
+      match rhs.ty {
+        ResNever =>
+          raise FrontendError(
+            "internal lowering error: let binding value never returns",
+          )
+        ResIter(_) =>
+          raise FrontendError(
+            "internal lowering error: Iter value reached lowering as a materialized value",
+          )
+        _ =>
+          raise FrontendError(
+            "internal lowering error: let binding value is not a value",
+          )
+      }
   }
-  let body_env = env.copy()
-  body_env.set(name, stored)
-  // An immutable `let` shadows any outer `let mut` of the same name.
-  let body_mut = mut_env.copy()
-  body_mut.remove(name)
-  // The binding owns `stored`; it is dropped when the body ends
-  // normally. Early exits unwind through `unwind_scopes`.
-  let scope : Array[OwnedBinding] = []
-  if is_counted_ty(rhs.ty) {
-    scope.push({ ty: rhs.ty, value: Some(stored), slot: None, cursor: None, })
-  }
-  let depth_before = self.drop_scopes.length()
-  self.drop_scopes.push(scope)
-  let result = self.lower_expr(body, body_env, body_mut, loops)
-  // `return`/`break`/`continue` inside the body unwind scopes
-  // themselves (see `unwind_scopes`) and terminate the block; only
-  // the fall-through path needs its normal drop here.
-  if !self.block_terminated() {
-    self.drop_scope(scope)
-  }
-  if self.drop_scopes.length() > depth_before {
-    let _ = self.pop_scope()
-  }
-  result
 }
 
 ///|
@@ -27558,6 +27652,220 @@ fn is_iter_chain_root(expr : TypedExpr) -> Bool {
   match expr.kind {
     TEIter(_) | TEIterRev(_) | TEIter2(_) | TEStringViewIter(_) => true
     _ => false
+  }
+}
+
+///|
+/// Lower the body of a closure-ified `Iter[T]`-returning function
+/// to the next-closure value: the body is a single `Iter < | next`
+/// construction (or an `if`/`return` spine of them), and each
+/// `TEIterConstr` lowers to its next-closure (the `size_hint` is
+/// evaluated and discarded, exactly as in `build_iter_cursor`).
+/// The caller rebuilds the cursor from this value.
+fn Lowerer::lower_iter_constr_value(
+  self : Lowerer,
+  expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  match expr.kind {
+    TEIterConstr(hint, next, _) => {
+      match hint {
+        Some(hint_expr) => {
+          let _ = self.lower_as_value(
+            hint_expr, env, mut_env, loops, "reverse pipe 'Iter(...)' size_hint",
+          )
+        }
+        None => ()
+      }
+      Some(
+        self.lower_as_value(
+          next, env, mut_env, loops, "iterator constructor function",
+        ),
+      )
+    }
+    TEIf(_, then_expr, else_opt) =>
+      // An `if` spine whose branches are both constructors: lower
+      // each branch to its next-closure and join by the condition.
+      // (The typed body uses `TEIf` for both `if` and `match`-free
+      // conditionals; a missing else is `Unit`, not a constructor.)
+      match else_opt {
+        Some(else_expr) =>
+          self.lower_iter_constr_if(
+            expr, then_expr, else_expr, env, mut_env, loops,
+          )
+        None =>
+          raise FrontendError(
+            "internal lowering error: Iter-returning function body has an 'if' without an 'else' constructor branch",
+          )
+      }
+    TESeq(_, last) => self.lower_iter_constr_value(last, env, mut_env, loops)
+    TEReturn(Some(value)) =>
+      self.lower_iter_constr_value(value, env, mut_env, loops)
+    TELet(name, rhs, body) => {
+      // Bind the RHS like `lower_let_value`, then keep lowering the
+      // spine in the extended environment. A `let` of an Iter value
+      // cannot appear here: the `ResIter` check below is the guard
+      // that keeps the body spine honest. The binding owns the RHS
+      // value (a counted value is dropped when the spine ends
+      // normally, mirroring `lower_let_value`'s scope), so the
+      // scope is pushed here and popped after the recursive call.
+      match rhs.ty {
+        ResIter(_) =>
+          raise FrontendError(
+            "internal lowering error: Iter-returning function body binds an Iter value",
+          )
+        ResNever =>
+          raise FrontendError(
+            "internal lowering error: Iter-returning function 'let' binding never returns",
+          )
+        _ => ()
+      }
+      match self.bind_let_value(name, rhs, env, mut_env) {
+        Some((body_env, body_mut)) => {
+          let scope : Array[OwnedBinding] = []
+          if is_counted_ty(rhs.ty) {
+            match body_env.get(name) {
+              Some(stored) =>
+                scope.push({
+                  ty: rhs.ty,
+                  value: Some(stored),
+                  slot: None,
+                  cursor: None,
+                })
+              None => ()
+            }
+          }
+          let depth_before = self.drop_scopes.length()
+          self.drop_scopes.push(scope)
+          let result = self.lower_iter_constr_value(
+            body, body_env, body_mut, loops,
+          )
+          if !self.block_terminated() {
+            self.drop_scope(scope)
+          }
+          if self.drop_scopes.length() > depth_before {
+            let _ = self.pop_scope()
+          }
+          result
+        }
+        None =>
+          raise FrontendError(
+            "internal lowering error: Iter-returning function 'let' binding is not a value",
+          )
+      }
+    }
+    TELetMut(name, rhs, body) => {
+      match rhs.ty {
+        ResIter(_) =>
+          raise FrontendError(
+            "internal lowering error: Iter-returning function body binds an Iter value",
+          )
+        ResNever =>
+          raise FrontendError(
+            "internal lowering error: Iter-returning function 'let mut' binding never returns",
+          )
+        _ => ()
+      }
+      match self.bind_let_mut_value(name, rhs, env, mut_env) {
+        Some((body_env, body_mut)) => {
+          // The cell pointer lives in `body_mut` for every
+          // non-`ResUnit` binding; dropping the cell releases the
+          // captured value once the spine ends normally.
+          let scope : Array[OwnedBinding] = []
+          match (rhs.ty, body_mut.get(name)) {
+            (ResUnit, _) | (_, None) => ()
+            (_, Some(cell_ptr)) =>
+              scope.push({
+                ty: ResFn([], ResUnit, false),
+                value: Some(cell_ptr),
+                slot: None,
+                cursor: None,
+              })
+          }
+          let depth_before = self.drop_scopes.length()
+          self.drop_scopes.push(scope)
+          let result = self.lower_iter_constr_value(
+            body, body_env, body_mut, loops,
+          )
+          if !self.block_terminated() {
+            self.drop_scope(scope)
+          }
+          if self.drop_scopes.length() > depth_before {
+            let _ = self.pop_scope()
+          }
+          result
+        }
+        None =>
+          raise FrontendError(
+            "internal lowering error: Iter-returning function 'let mut' binding is not a value",
+          )
+      }
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: Iter-returning function body is not an 'Iter < | next' construction",
+      )
+  }
+}
+
+///|
+/// Lower an `if` whose branches are both `Iter < | next`
+/// constructions to the joined next-closure value.
+fn Lowerer::lower_iter_constr_if(
+  self : Lowerer,
+  expr : TypedExpr,
+  then_expr : TypedExpr,
+  else_expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let func = self.builder.getInsertFunction()
+  let cond = match expr.kind {
+    TEIf(cond_expr, _, _) =>
+      self.lower_as_value(
+        cond_expr, env, mut_env, loops, "Iter-returning 'if' condition",
+      )
+    _ =>
+      raise FrontendError(
+        "internal lowering error: expected an 'if' in an Iter-returning function",
+      )
+  }
+  let then_bb = self.add_block(func, "iter_constr_then")
+  let else_bb = self.add_block(func, "iter_constr_else")
+  let merge_bb = self.add_block(func, "iter_constr_merge")
+  if !self.block_terminated() {
+    let _ = self.builder.createCondBr(cond, then_bb, else_bb)
+  }
+  self.builder.setInsertPoint(then_bb)
+  let then_value = self.lower_iter_constr_value(then_expr, env, mut_env, loops)
+  let then_end = self.builder.getInsertBlock()
+  if !self.block_terminated() {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(else_bb)
+  let else_value = self.lower_iter_constr_value(else_expr, env, mut_env, loops)
+  let else_end = self.builder.getInsertBlock()
+  if !self.block_terminated() {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  match (then_value, else_value) {
+    (Some(then_v), Some(else_v)) => {
+      let phi = self.builder.createPHI(
+        self.ptr_ty,
+        name=self.fresh_name("iter_constr_phi"),
+      )
+      let _ = phi.addIncoming(then_v, then_end)
+      let _ = phi.addIncoming(else_v, else_end)
+      Some((phi : &@IR.Value))
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: Iter-returning 'if' branch produced no next-closure",
+      )
   }
 }
 
@@ -27929,10 +28237,47 @@ fn Lowerer::build_iter_cursor(
       // body with the receiver argument substituted for `self`.
       match self.iter_intrinsic_body(name, args) {
         Some(body) => return self.build_iter_cursor(body, env, mut_env, loops)
-        None =>
-          raise FrontendError(
-            "internal lowering error: iterator chain call '\{name}' is not an Iter chain root",
+        None => {
+          // A closure-ified `Iter[T]`-returning function returns
+          // its heap-allocated next-closure through the declared
+          // `ptr` signature: call it as a value and wrap the
+          // result in an `IterConstrCursor` (the call's return is
+          // the owned closure reference; the drain drops it in
+          // `iter_cursor_cleanup`, like a direct `Iter < | next`
+          // root).
+          let elem_ty = match chain.ty {
+            ResIter(elem) => elem
+            _ =>
+              raise FrontendError(
+                "internal lowering error: iterator chain call '\{name}' does not return an Iter",
+              )
+          }
+          let callee = match self.funcs.get(name) {
+            Some(f) => f
+            None =>
+              raise FrontendError(
+                "internal lowering error: unknown function '\{name}'",
+              )
+          }
+          let arg_values : Array[&@IR.Value] = []
+          for arg in args {
+            arg_values.push(
+              self.lower_as_value(
+                arg, env, mut_env, loops, "Iter-returning call argument",
+              ),
+            )
+          }
+          let closure = self.builder.createCall(callee, arg_values)
+          IterConstrCursor(
+            closure,
+            elem_ty,
+            ResFn(
+              [],
+              ResEnum("Option__" + encode_ty_key(res_to_ty(elem_ty))),
+              false,
+            ),
           )
+        }
       }
     _ =>
       raise FrontendError(

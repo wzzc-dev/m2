@@ -302,14 +302,15 @@ test "top_let: assignment to a folded let is rejected" {
 }
 
 ///|
-test "top_let: reference-counted let initializer is rejected" {
-  // `"a" + "b"` folds to a literal; a call initializer degrades and
-  // hits the counted-type restriction (no runtime root for the
-  // global slot).
-  expect_failure(
+test "top_let: reference-counted let initializer registers as a root" {
+  // A call initializer degrades to a runtime global slot; counted
+  // slot values are registered with `moonbit_push_root` (a
+  // permanent root in the cycle collector) so they are never
+  // reclaimed, and reads incref the slot value.
+  let ir = ir_of(
     "fn mk() -> String { \"a\" }\nlet s : String = mk()\nfn use_s() -> String { s }",
-    "reference-counted type",
   )
+  assert_has(ir, "moonbit_push_root")
 }
 
 ///|

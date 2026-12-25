@@ -180,7 +180,10 @@ pub fn test_riscv64_assembly_with_imports_for_target(
     @riscv64.compile(module_).to_string()
   } catch {
     FrontendError(message) => raise FrontendError(message)
-    e => raise FrontendError("MoonMIR riscv64 backend error: \{e.to_string()}")
+    e =>
+      raise FrontendError(
+        "MoonMIR riscv64 backend error: \{Show::to_string(e)}",
+      )
   }
 }
 
@@ -220,7 +223,10 @@ pub fn test_aarch64_assembly_with_imports_for_target(
     @aarch64.compile(module_).to_string()
   } catch {
     FrontendError(message) => raise FrontendError(message)
-    e => raise FrontendError("MoonMIR aarch64 backend error: \{e.to_string()}")
+    e =>
+      raise FrontendError(
+        "MoonMIR aarch64 backend error: \{Show::to_string(e)}",
+      )
   }
 }
 
@@ -258,7 +264,8 @@ pub fn test_x86_64_assembly_with_imports_for_target(
     @x86_64.compile(module_).to_string()
   } catch {
     FrontendError(message) => raise FrontendError(message)
-    e => raise FrontendError("MoonMIR x86_64 backend error: \{e.to_string()}")
+    e =>
+      raise FrontendError("MoonMIR x86_64 backend error: \{Show::to_string(e)}")
   }
 }
 
@@ -294,7 +301,10 @@ pub fn riscv64_assembly_with_imports_for_target(
     @riscv64.compile(module_).to_string()
   } catch {
     FrontendError(message) => raise FrontendError(message)
-    e => raise FrontendError("MoonMIR riscv64 backend error: \{e.to_string()}")
+    e =>
+      raise FrontendError(
+        "MoonMIR riscv64 backend error: \{Show::to_string(e)}",
+      )
   }
 }
 
@@ -330,7 +340,8 @@ pub fn x86_64_assembly_with_imports_for_target(
     @x86_64.compile(module_).to_string()
   } catch {
     FrontendError(message) => raise FrontendError(message)
-    e => raise FrontendError("MoonMIR x86_64 backend error: \{e.to_string()}")
+    e =>
+      raise FrontendError("MoonMIR x86_64 backend error: \{Show::to_string(e)}")
   }
 }
 
@@ -366,6 +377,9 @@ pub fn aarch64_assembly_with_imports_for_target(
     @aarch64.compile(module_).to_string()
   } catch {
     FrontendError(message) => raise FrontendError(message)
-    e => raise FrontendError("MoonMIR aarch64 backend error: \{e.to_string()}")
+    e =>
+      raise FrontendError(
+        "MoonMIR aarch64 backend error: \{Show::to_string(e)}",
+      )
   }
 }

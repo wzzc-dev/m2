@@ -3679,6 +3679,47 @@ fn is_res_iter_root(ty : ResTy) -> Bool {
 }
 
 ///|
+/// Whether a function body is "iterator-constructor-only": its
+/// result is produced by a single `Iter < | next` construction
+/// (possibly behind an `if`/`return`/`SSeq` spine). Such a function
+/// returns the heap-allocated next-closure itself, so the `Iter`
+/// crosses the function boundary as a plain counted function value
+/// and `build_iter_cursor` rebuilds the cursor at the call site.
+/// Source iterators (`xs.iter()`) and staged chains do not qualify:
+/// they hold cursor state that only exists in the callee.
+fn subexpr_is_iter_constr_only(expr : SubExpr?) -> Bool {
+  match expr {
+    Some(SIterConstr(_, _)) => true
+    Some(SIf(_, then_expr, else_expr)) => {
+      let then_ok = subexpr_is_iter_constr_only(Some(then_expr))
+      let else_ok = match else_expr {
+        Some(e) => subexpr_is_iter_constr_only(Some(e))
+        None => false
+      }
+      then_ok && else_ok
+    }
+    Some(SReturn(Some(value))) => subexpr_is_iter_constr_only(Some(value))
+    Some(SLet(_, _, _, body))
+    | Some(SLetMut(_, _, _, body))
+    | Some(SLetDiscard(_, body)) => subexpr_is_iter_constr_only(Some(body))
+    Some(SSeq(_, last)) => subexpr_is_iter_constr_only(Some(last))
+    _ => false
+  }
+}
+
+///|
+/// Whether a `return` value is an iterator constructor (`Iter < | next`
+/// or the desugared `[||]` empty iterator). A `return` of such a value
+/// from an `Iter[T]`-returning function is the closure-ification case:
+/// the value is a heap-allocated next-closure, not cursor state.
+fn is_iter_constr_return_value(value : SubExpr) -> Bool {
+  match value {
+    SIterConstr(_, _) => true
+    _ => false
+  }
+}
+
+///|
 fn require_not_iter(ty : ResTy, context : String) -> Unit raise FrontendError {
   match ty {
     ResIter(_) =>
@@ -6258,6 +6299,9 @@ fn primitive_method_prim(
     ("UInt64", "reinterpret_as_int64") =>
       Some(("%u64.to_i64_reinterpret", [], ResInt64))
     ("UInt64", "to_uint16") => Some(("%u64.to_u16", [], ResUInt16))
+    // `UInt64::to_uint` (core `int64.mbt`): truncate the low
+    // 32 bits (`%u64.to_u32`).
+    ("UInt64", "to_uint") => Some(("%u64.to_u32", [], ResUInt))
     // `Byte::to_uint64` (core `byte.mbt`): zero-extend through
     // `Int32` then reinterpret as `UInt64`.
     ("Byte", "to_uint64") => Some(("%byte_to_u64", [], ResUInt64))
@@ -6270,6 +6314,10 @@ fn primitive_method_prim(
     // `UInt16::unsafe_to_char` (core `uint16.mbt`):
     // `self.to_int().unsafe_to_char()`, i.e. the unchecked
     // code-point reinterpret.
+    // `UInt::to_uint64` (core `intrinsics.mbt`): zero-extend
+    // through `Int64`; the receiver container is already `i32`,
+    // so the widening is a `ZExt` (`%u32.to_u64`).
+    ("UInt32", "to_uint64") => Some(("%u32.to_u64", [], ResUInt64))
     ("UInt16", "unsafe_to_char") => Some(("%u16_to_char", [], ResChar))
     ("Int32", "unsafe_to_char") => Some(("%char_from_int", [], ResChar))
     // `Int32::to_uint64` (core `int32.mbt`): sign-extend
@@ -6337,6 +6385,7 @@ fn is_primitive_method_name(method : String) -> Bool {
     | "bytes"
     | "start"
     | "to_int"
+    | "to_uint"
     | "to_uint16"
     | "to_uint64"
     | "unsafe_to_char"
@@ -8059,6 +8108,13 @@ fn check_prim(
       same_float(a, b, "operands")
       mk(TEPrim(name, [a, b]), ResBool)
     }
+    "%f32.lt" | "%f32.le" | "%f32.gt" | "%f32.ge" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      same_float(a, b, "operands")
+      mk(TEPrim(name, [a, b]), ResBool)
+    }
     "%i32_is_pos" | "%i32_is_neg" | "%i32_is_non_pos" | "%i32_is_non_neg" => {
       require_arity(1)
       let arg = check_arg(arg_exprs[0], None)
@@ -8469,6 +8525,25 @@ fn check_prim(
       require_arity(1)
       let arg = check_arg(arg_exprs[0], None)
       expect_res(arg.ty, ResInt, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResFloat)
+    }
+    "%i32.to_f32_reinterpret" => {
+      // Shared by `Float::reinterpret_from_int` (Int32) and
+      // `Float::reinterpret_from_uint` (UInt32): both widths share
+      // the i32 container, so the bit pattern passes through.
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      if !res_eq(arg.ty, ResInt) && !res_eq(arg.ty, ResUInt) {
+        raise FrontendError(
+          "inline primitive '\{name}' argument: expected Int32 or UInt32, found \{res_name(arg.ty)}",
+        )
+      }
+      mk(TEPrim(name, [arg]), ResFloat)
+    }
+    "%byte.to_f32" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResByte, "inline primitive '\{name}' argument")
       mk(TEPrim(name, [arg]), ResFloat)
     }
     "%i64.to_f32" => {
@@ -11018,6 +11093,7 @@ fn check_expr_mut_try(
         ResArray(elem)
         | ResFixedArray(elem)
         | ResUninitializedArray(elem)
+        | ResReadOnlyArray(elem)
         | ResArrayView(elem)
         | ResMutArrayView(elem) => elem
         // `Bytes[i]` (core `Bytes::at`) yields a `Byte`; the lowering
@@ -11483,6 +11559,12 @@ fn check_expr_mut_try(
             "empty iterator literal '[||]' needs an expected iterator type, e.g. a function declared to return 'Iter[T]'",
           )
       }
+      // Materialize the `Option[T]` instance the synthesized next
+      // closure constructs (lowering's TEIterEmpty arm): a bare
+      // `instance_key` does not register the enum in the lowering
+      // table, unlike the `resolve_decl_ty` path used for the
+      // `SIterConstr` next-closure expectation.
+      let _ = resolve_decl_ty(TyNamedArgs("Option", [res_to_ty(elem_ty)]), ctx)
       mk(TEIterEmpty(elem_ty), ResIter(elem_ty))
     }
     SIterConstr(size_hint, next) => {
@@ -11492,21 +11574,18 @@ fn check_expr_mut_try(
       // checked without an expected signature so `Some`/`None`
       // infer the instance from the body, like `SClosure`'s
       // unannotated return.
+      let next_expected = match expected {
+        Some(ResIter(elem)) =>
+          Some(
+            ty_to_res(
+              resolve_decl_ty(TyNamedArgs("Option", [res_to_ty(elem)]), ctx),
+            ),
+          )
+        _ => None
+      }
       let next_typed = check_expr_mut_try(
-        next,
-        env,
-        mut_env,
-        loops,
-        sigs,
-        ret_ty,
-        generic,
-        records,
-        seen,
-        effects,
-        resume_ty,
-        ctx,
-        None,
-        in_try,
+        next, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, next_expected, in_try,
       )
       let elem_ty = match next_typed.ty {
         ResFn(params, ret, raising) =>
@@ -12504,9 +12583,24 @@ fn check_expr_mut_try(
             ) {
             Some(declared) => declared
             None =>
-              raise FrontendError(
-                "'.to_uint()' is only supported on Char in the subset, found \{res_name(other)}",
-              )
+              // Intrinsic `to_uint` spellings (core
+              // `UInt64::to_uint` = `"%u64.to_u32"`) resolve
+              // through the primitive-method table.
+              match
+                primitive_method_prim(
+                  match builtin_receiver_of(other) {
+                    Some(recv) => recv
+                    None => ""
+                  },
+                  "to_uint",
+                ) {
+                Some((prim, [], result_ty)) =>
+                  mk(TEPrim(prim, [typed]), result_ty)
+                _ =>
+                  raise FrontendError(
+                    "'.to_uint()' is only supported on Char in the subset, found \{res_name(other)}",
+                  )
+              }
           }
       }
     }
@@ -17068,7 +17162,25 @@ fn check_expr_mut_try(
             Some(ty_to_res(ret_ty)),
             in_try,
           )
-          expect_loose(typed.ty, ret_ty, "return value")
+          let typed_is_iter = match typed.ty {
+            ResIter(_) => true
+            _ => false
+          }
+          let is_iter_constr_return = is_iter_constr_return_value(value) &&
+            typed_is_iter
+          if is_iter_constr_return {
+            // Closure-ified `Iter` return (`return [||]` / `return
+            // Iter(() => ...)`): the value is a heap-allocated
+            // next-closure, so the single-pass binding guard does not
+            // apply; only the type must match the declared return.
+            if !res_eq(typed.ty, ty_to_res(ret_ty)) {
+              raise FrontendError(
+                "return value: expected \{ty_name(ret_ty)}, found \{res_name(typed.ty)}",
+              )
+            }
+          } else {
+            expect_loose(typed.ty, ret_ty, "return value")
+          }
           mk(TEReturn(Some(typed)), ResNever)
         }
         None => {
@@ -20728,12 +20840,21 @@ fn check_one_func(
   // function boundary, so a `TyIter` anywhere in a parameter or
   // return type (including nested, e.g. `Array[Iter[Int]]`) is
   // rejected here (the `TyIter` form is accepted in annotations,
-  // but only `let` bindings materialize it). Synthesized
-  // `#intrinsic` declarations are the exception: their bodies
-  // produce a chain-root Iter directly (e.g.
+  // but only `let` bindings materialize it). Two exceptions: a
+  // synthesized `#intrinsic` declaration, whose body produces a
+  // chain-root Iter directly (e.g.
   // `#intrinsic("%stringview.code_unit_iter")` -> `Iter[UInt16]`),
-  // and callers consume it as a chain root in place.
-  if ty_contains_iter(ret) && func.intrinsic is None {
+  // and a function whose body is a single `Iter < | next`
+  // constructor (or a `return [||]` empty iterator). The latter
+  // returns the heap-allocated next-closure itself — a counted
+  // function value with no cursor state — so it crosses the
+  // boundary safely: the callee emits the closure as its `ptr`
+  // return and `build_iter_cursor` wraps it in an
+  // `IterConstrCursor` at the call site. Source iterators
+  // (`xs.iter()`) stay rejected.
+  if ty_contains_iter(ret) &&
+    func.intrinsic is None &&
+    !subexpr_is_iter_constr_only(func.body) {
     raise FrontendError(
       "function '\{func.name}' has an Iter return type; Iter values are local cursors and cannot be returned in the subset",
     )
@@ -20826,6 +20947,16 @@ fn check_one_func(
         // Iter directly (e.g. `%stringview.code_unit_iter`); the
         // caller consumes it in place as a chain root, so the
         // single-pass binding guard does not apply to the body.
+        if !res_eq(body_typed.ty, ty_to_res(ret)) {
+          raise FrontendError(
+            "body of function '\{func.name}': expected \{ty_name(ret)}, found \{res_name(body_typed.ty)}",
+          )
+        }
+      } else if is_res_iter_root(body_typed.ty) &&
+        subexpr_is_iter_constr_only(Some(body_expr)) {
+        // An `Iter < | next` constructor body returns the
+        // next-closure as a plain counted function value; the
+        // single-pass binding guard does not apply.
         if !res_eq(body_typed.ty, ty_to_res(ret)) {
           raise FrontendError(
             "body of function '\{func.name}': expected \{ty_name(ret)}, found \{res_name(body_typed.ty)}",
@@ -27333,11 +27464,14 @@ fn check_top_lets(
         )
     }
     let res_ty = ty_to_res(resolve_decl_ty(decl.ty, ctx))
-    if is_counted_ty(res_ty) {
-      raise FrontendError(
-        "top-level let '\{decl.name}' of reference-counted type \{res_name(res_ty)} is not supported in the subset; global variables holding counted objects have no runtime root registration",
-      )
-    }
+    // A reference-counted top-level `let` is admitted: the global
+    // slot keeps the object alive via a permanent `moonbit_push_root`
+    // registration emitted by `mb_init_top_lets()` after the store
+    // (the root list only grows; `moonbit_push_root` never removes
+    // entries), and every read increfs the slot value. The slot's
+    // own reference is never decref'd — it is a root, not an owned
+    // binding.
+    let _ = res_ty
     let init = check_expr_mut_try(
       raw_init,
       Map([]),

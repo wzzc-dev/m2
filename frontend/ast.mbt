@@ -1607,6 +1607,22 @@ fn fresh_range_hi_name(ctx : ExtractCtx, loop_var : String) -> String {
 }
 
 ///|
+/// A hidden binder for a discarded `for _ in ...` loop variable:
+/// the iteration still needs a name to bind the counter to, but
+/// the body must not see a usable `_` (a body reference to `_`
+/// stays a free name, as in core). Derived and bumped until it is
+/// not already in scope.
+fn fresh_for_discard_name(ctx : ExtractCtx) -> String {
+  let mut candidate = "__for_discard"
+  let mut suffix = 1
+  while ctx.bound_names.contains(candidate) {
+    suffix = suffix + 1
+    candidate = "__for_discard_\{suffix}"
+  }
+  candidate
+}
+
+///|
 fn format_parse_report(report : @basic.Report) -> String {
   let loc = report.loc
   let start = loc.start
@@ -3255,6 +3271,7 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyV128
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -3444,6 +3461,7 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyV128
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -5185,6 +5203,23 @@ fn extract_expr(
                     None => ()
                   }
                 }
+                // A bare capitalized call (`Adler32()`, `StringBuilder()`)
+                // parses as `Constr` with `NoExtraInfo`, not as a
+                // `Type::method` — but a declared zero-parameter
+                // `Type::Type()` constructor on a builtin receiver is
+                // still a function call, not an enum variant. When the
+                // constructor's own name matches a declared method
+                // whose receiver is the same spelling, route to it;
+                // otherwise fall through to enum construction.
+                NoExtraInfo =>
+                  match
+                    ctx.builtin_methods.get(
+                      constr.name.name + "::" + constr.name.name,
+                    ) {
+                    Some(internal) if arguments.length() == 0 =>
+                      return SCall(internal, arguments)
+                    _ => ()
+                  }
                 _ => ()
               }
               // A `#valtype` tuple struct construction
@@ -5281,8 +5316,24 @@ fn extract_expr(
               // spelling: route to the synthesized function (the
               // instance key resolves the generic form at
               // typecheck, exactly like a bare call).
-              let type_name = extract_long_ident(type_name.name) catch {
-                FrontendError(message) => raise error_at(loc, message)
+              let type_name = match type_name.name {
+                Ident(name~) => name
+                Dot(pkg~, id~) =>
+                  resolve_qualified_name(ctx, pkg, id, loc) catch {
+                    FrontendError(message) => raise error_at(loc, message)
+                  }
+                _ =>
+                  raise error_at(
+                    loc, "qualified identifiers are not supported in the subset",
+                  )
+              }
+              // A qualified `@alias.Type::method` names an imported
+              // package's declaration directly: the merged typecheck
+              // resolves the mangled `alias__Type::method` name from
+              // the imported surface (the local `ctx` tables only
+              // hold this package's own declarations).
+              if type_name.contains("__") {
+                return SCall(type_name + "::" + method_name.name, arguments)
               }
               // A qualified `@alias.Type::method` call indexes the
               // bare `Type::method` spelling: the declaring
@@ -7924,24 +7975,29 @@ fn extract_expr(
               positional[0],
               positional[1],
             )
-          } else if method_name.name == "update" {
-            if args.length() != 2 {
-              raise error_at(
-                loc, "'.update()' takes exactly two arguments in the subset",
-              )
-            }
-            let positional : Array[SubExpr] = []
-            for arg in args.to_array() {
-              match arg.kind {
-                Positional => positional.push(extract_expr(arg.value, ctx))
-                _ =>
-                  raise error_at(
-                    loc, "labelled/optional arguments are not supported in the subset",
-                  )
-              }
-            }
+          } else if method_name.name == "update" && args.length() == 2 {
+            // The HashMap form (`m.update(key, f)`) only applies
+            // when the receiver is a `let mut` variable; a
+            // one-argument user method named `update` (e.g.
+            // `self.engine.update(data)` on a struct field) falls
+            // through to the generic `SMethodCall` dispatch, which
+            // resolves it through the receiver's impl. A two-
+            // argument call on a non-variable receiver keeps the
+            // HashMap shape error below.
             match extract_expr(self, ctx) {
-              SVar(name) => SHashMapUpdate(name, positional[0], positional[1])
+              SVar(name) => {
+                let positional : Array[SubExpr] = []
+                for arg in args.to_array() {
+                  match arg.kind {
+                    Positional => positional.push(extract_expr(arg.value, ctx))
+                    _ =>
+                      raise error_at(
+                        loc, "labelled/optional arguments are not supported in the subset",
+                      )
+                  }
+                }
+                SHashMapUpdate(name, positional[0], positional[1])
+              }
               _ =>
                 raise error_at(
                   loc, "'.update()' receiver must be a 'let mut' variable in the subset",
@@ -8930,19 +8986,18 @@ fn extract_expr(
       }
       let pattern_names : Array[String] = []
       for pattern in patterns_list {
-        let binder = match pattern {
-          Var(binder) => binder
+        // A discarded `_` loop variable still iterates: bind the
+        // counter to a hidden name the body cannot spell, so the
+        // loop runs the right number of times without exposing
+        // the value.
+        match pattern {
+          Var(binder) if binder.name != "_" => pattern_names.push(binder.name)
+          Var(_) | Any(..) => pattern_names.push(fresh_for_discard_name(ctx))
           _ =>
             raise error_at(
               loc, "for x in ... only supports variable patterns in the subset",
             )
         }
-        if binder.name == "_" {
-          raise error_at(
-            loc, "discarded for x in ... variable '_' is not supported in the subset",
-          )
-        }
-        pattern_names.push(binder.name)
       }
       match expr {
         Infix(op~, lhs~, rhs~, ..) => {
@@ -9464,6 +9519,10 @@ fn extract_fun(
   // A method with no parameters, or whose first parameter is a
   // different builtin type and whose return type is not the
   // receiver type, is rejected here rather than mis-dispatching.
+  // A zero-parameter constructor (`Type::Type() -> Type`, e.g.
+  // core `Adler32::Adler32()` / `Sha512::Sha512()`) is an
+  // associated function with no data parameters: it is accepted
+  // when its return type is the receiver type itself.
   match receiver {
     Some(recv) =>
       match params.get(0) {
@@ -15135,6 +15194,31 @@ fn inline_prim_known(name : String) -> Bool {
     | "%f64.to_u32_saturate"
     | "%f64.to_u64_saturate"
     | "%f64_to_i64_reinterpret"
+    | "%f32.abs"
+    | "%f32.neg"
+    | "%f32.add"
+    | "%f32.sub"
+    | "%f32.mul"
+    | "%f32.div"
+    | "%f32.sqrt"
+    | "%f32.eq"
+    | "%f32.ne"
+    | "%f32.compare"
+    | "%f32.lt"
+    | "%f32.le"
+    | "%f32.gt"
+    | "%f32.ge"
+    | "%f32.to_f64"
+    | "%f32.to_i32"
+    | "%f32.to_i32_reinterpret"
+    | "%f32.to_i32_saturate"
+    | "%i32.to_f32_reinterpret"
+    | "%i32.to_f32"
+    | "%byte.to_f32"
+    | "%f64.to_f32"
+    | "%u32.to_f32"
+    | "%u64.to_f32"
+    | "%i64.to_f32"
     | "%refeq"
     | "%string.unsafe_from_uint16_fixedarray"
     | "%bytes_get"
