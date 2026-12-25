@@ -369,10 +369,20 @@ priv enum SubExpr {
   SMatch(SubExpr, Array[SubMatchCase])
   SReturn(SubExpr?)
   SSeq(Array[SubExpr], SubExpr)
+  /// `defer expr; body`: `expr` is captured as a zero-argument
+  /// closure at the defer point and runs (LIFO) when the enclosing
+  /// function returns normally or via `return`.
+  SDefer(SubExpr, SubExpr)
   /// `while cond { body } nobreak { else }?` (else is the `nobreak`
   /// block; present only when the loop yields a value — see
   /// typecheck. Without it the result is Unit; `else` rejected)
   SWhile(SubExpr, SubExpr, SubExpr?, String?)
+  /// `while scrutinee is pattern { body } nobreak { else }?`: the
+  /// scrutinee is re-evaluated at the loop head each iteration and
+  /// the body runs (with the pattern's bindings in scope) only when
+  /// the pattern matches; a non-match exits to the `nobreak` block
+  /// (or Unit). `continue` re-evaluates the scrutinee.
+  SWhileIs(SubExpr, SubPattern, SubExpr, SubExpr?, String?)
   /// `for binder = init, ...; cond?; step, ... { body } nobreak { else }?`
   /// (`is_iterator` marks the semicolon-less iterator form
   /// `for x = expr { body }`: no condition, no step block; the body
@@ -1213,6 +1223,22 @@ priv struct SubFunc {
   /// resolve to this declaration with `self` as the first
   /// argument; lowering treats it like any other function.
   receiver : String?
+  /// The C symbol for an `extern "C" fn ... = "symbol"`
+  /// declaration, or `None` for a function with a MoonBit body.
+  /// Lowering registers the declaration under the raw symbol
+  /// name (no body, no mangling) and calls it directly; the
+  /// signature is restricted to scalar shapes (see
+  /// `check_extern_c_shape`).
+  extern_symbol : String?
+  /// Declared `async fn`: the function may suspend. Lowering
+  /// treats it like an ordinary function whose returns are
+  /// funnelled through `mb_async_finish` (see `lower_function`);
+  /// the `async` marker itself has no IR shape.
+  is_async : Bool
+  /// Declared `+ nocancel`: the function must not be interrupted
+  /// by cancellation. Recorded for the runtime shield checks in
+  /// `mb_async.c`; no IR shape of its own.
+  nocancel_ : Bool
 }
 
 ///|
@@ -1236,6 +1262,7 @@ priv struct SubStructField {
   name : String
   ty : Ty
   mut_ : Bool
+  is_priv : Bool
 }
 
 ///|
@@ -1360,6 +1387,11 @@ priv struct SubImpl {
   /// binding in `mut_env` when this is set, mirroring the
   /// `#intrinsic` receiver seed in `check_one_func`.
   self_mutable : Bool
+  /// True for a blanket impl (`impl Trait with fn m(self) { ... }`,
+  /// no `for` clause): the self type is the `Self` placeholder and
+  /// typecheck instantiates the impl per concrete receiver at each
+  /// call site.
+  is_blanket : Bool
 }
 
 ///|
@@ -3595,6 +3627,20 @@ fn extract_type(
       // A `raise` clause makes the function type a raising one
       // (carried by `TyFn`'s flag); the specific error type is not
       // distinguished downstream, only that a call may raise.
+      let raising = match err {
+        NoErrorType | Noraise(..) => false
+        ErrorType(..) | DefaultErrorType(..) => true
+        MaybeError(..) =>
+          raise error_at(
+            loc, "only a named error type is supported in the subset (no '?' error suffix)",
+          )
+      }
+      // `async () -> X` / `+ nocancel` function types are accepted
+      // (#490): the async marker has no distinct `Ty` shape in the
+      // subset (calls lower as ordinary calls), and `nocancel`
+      // only shields the runtime cancellation checks.
+      let _ = is_async
+      let _ = nocancel_
       let fn_err = match err {
         NoErrorType => None
         Noraise(..) => None
@@ -3613,20 +3659,6 @@ fn extract_type(
           raise error_at(
             loc, "only the 'Failure' error type or a user suberror type is supported in the subset (no '?' error suffix)",
           )
-      }
-      match is_async {
-        Some(loc) =>
-          raise error_at(
-            loc, "async function types are not supported in the subset",
-          )
-        None => ()
-      }
-      match nocancel_ {
-        Some(loc) =>
-          raise error_at(
-            loc, "nocancel function types are not supported in the subset",
-          )
-        None => ()
       }
       let param_tys : Array[Ty] = []
       for arg in args.to_array() {
@@ -6387,6 +6419,19 @@ fn extract_expr(
       }
       SSeq(front, extract_expr(last_expr, ctx))
     }
+    Defer(expr~, body~, loc~) => {
+      let _ = loc
+      // `defer expr; body` registers `expr` to run when the
+      // enclosing function exits; the body continues immediately.
+      // `errdefer` (error-path only) has no distinct runtime in the
+      // subset: it registers the same way and is rejected below.
+      SDefer(extract_expr(expr, ctx), extract_expr(body, ctx))
+    }
+    ErrDefer(expr~, body~, loc~) => {
+      let _ = expr
+      let _ = body
+      raise error_at(loc, "errdefer is not supported in the subset")
+    }
     Return(return_value~, loc~) => {
       let _ = loc
       SReturn(
@@ -6404,18 +6449,71 @@ fn extract_expr(
       // not the desugared range loop.
       let saved_continue = ctx.continue_init_names.val
       ctx.continue_init_names.val = None
-      let result = SWhile(
-        extract_expr(loop_cond, ctx),
-        extract_expr(loop_body, ctx),
-        match while_else {
-          Some(else_expr) => Some(extract_expr(else_expr, ctx))
-          None => None
-        },
-        match label {
-          Some(l) => Some(l.name)
-          None => None
-        },
-      )
+      // `while expr is pattern { body }` binds the pattern's names
+      // in the body, so it cannot desugar to a Bool condition: the
+      // scrutinee is re-tested at the loop head each iteration.
+      // (A bare `_` / binding pattern always matches; keep it a
+      // plain infinite `while true` loop.)
+      let result = match loop_cond {
+        Is(expr~, pat~, ..) =>
+          match pat {
+            Any(..) | Var(_) => {
+              let _ = extract_expr(expr, ctx)
+              SWhile(
+                SBoolLit(true),
+                extract_expr(loop_body, ctx),
+                match while_else {
+                  Some(else_expr) => Some(extract_expr(else_expr, ctx))
+                  None => None
+                },
+                match label {
+                  Some(l) => Some(l.name)
+                  None => None
+                },
+              )
+            }
+            _ => {
+              let scrutinee = extract_expr(expr, ctx)
+              let pattern = extract_pattern(pat, ctx)
+              let bound = pattern_bound_names(pat)
+              for name in bound {
+                ctx.bound_names.push(name)
+              }
+              let body_expr = extract_expr(loop_body, ctx)
+              let mut i = 0
+              while i < bound.length() {
+                let _ = ctx.bound_names.pop()
+                i = i + 1
+              }
+              SWhileIs(
+                scrutinee,
+                pattern,
+                body_expr,
+                match while_else {
+                  Some(else_expr) => Some(extract_expr(else_expr, ctx))
+                  None => None
+                },
+                match label {
+                  Some(l) => Some(l.name)
+                  None => None
+                },
+              )
+            }
+          }
+        _ =>
+          SWhile(
+            extract_expr(loop_cond, ctx),
+            extract_expr(loop_body, ctx),
+            match while_else {
+              Some(else_expr) => Some(extract_expr(else_expr, ctx))
+              None => None
+            },
+            match label {
+              Some(l) => Some(l.name)
+              None => None
+            },
+          )
+      }
       ctx.continue_init_names.val = saved_continue
       result
     }
@@ -7999,10 +8097,22 @@ fn extract_expr(
                 match extract_expr(self, ctx) {
                   SVar(name) =>
                     SContainerRemove(name, extract_expr(only.value, ctx))
-                  _ =>
-                    raise error_at(
-                      loc, "'.remove()' receiver must be a 'let mut' variable in the subset",
+                  // A non-variable receiver (a field access such as
+                  // `self.waiters.remove(waiter)`) is a declared
+                  // `Queue::remove` / `Type::remove` call, not the
+                  // builtin HashMap/HashSet removal: fall through
+                  // to the generic `SMethodCall` dispatch below.
+                  _ => {
+                    let (arguments, labelled) = extract_call_args(
+                      args, loc, ctx,
                     )
+                    SMethodCall(
+                      extract_expr(self, ctx),
+                      method_name.name,
+                      arguments,
+                      labelled,
+                    )
+                  }
                 }
               _ =>
                 raise error_at(
@@ -8021,10 +8131,22 @@ fn extract_expr(
                 match extract_expr(self, ctx) {
                   SVar(name) =>
                     SHashSetInsert(name, extract_expr(only.value, ctx))
-                  _ =>
-                    raise error_at(
-                      loc, "'.insert()' receiver must be a 'let mut' variable in the subset",
+                  // A non-variable receiver (a field access such as
+                  // `target.downstream.insert(coro)`) is a declared
+                  // `Set::insert` / `Type::insert` call, not the
+                  // builtin HashSet insertion: fall through to the
+                  // generic `SMethodCall` dispatch below.
+                  _ => {
+                    let (arguments, labelled) = extract_call_args(
+                      args, loc, ctx,
                     )
+                    SMethodCall(
+                      extract_expr(self, ctx),
+                      method_name.name,
+                      arguments,
+                      labelled,
+                    )
+                  }
                 }
               _ =>
                 raise error_at(
@@ -9414,18 +9536,11 @@ fn extract_expr(
           )
       }
       // The closure extraction enforces the same annotation rules
-      // as a function literal (params, explicit return type is
-      // re-checked below so a missing `-> T` is rejected with the
-      // inner-function message instead of silently defaulting to
-      // `Unit`).
-      match func.return_type {
-        Some(_) => ()
-        None =>
-          raise error_at(
-            loc,
-            "inner function '\{name.name}' needs an explicit return type annotation in the subset",
-          )
-      }
+      // as a function literal; the return type may be omitted:
+      // like a function literal, it defaults to `Unit` (core's
+      // `fn run(_) { ... }` trampoline is unannotated), and a
+      // discarded `_` parameter is accepted through
+      // `extract_params`' inner-function branch.
       // The closure is checked before the name is bound, so a
       // recursive self-reference falls through to the free-name
       // check instead of capturing itself; the binding is in scope
@@ -9449,20 +9564,11 @@ fn extract_closure(
   loc : @basic.Location,
   ctx : ExtractCtx,
 ) -> SubExpr raise FrontendError {
-  match func.is_async {
-    Some(async_loc) =>
-      raise error_at(
-        async_loc, "async function literals are not supported in the subset",
-      )
-    None => ()
-  }
-  match func.nocancel_ {
-    Some(cancel_loc) =>
-      raise error_at(
-        cancel_loc, "nocancel function literals are not supported in the subset",
-      )
-    None => ()
-  }
+  // `async` / `+ nocancel` function literals are accepted (#490):
+  // they lower as ordinary closures; the `%async.run` wrapper
+  // marks its closure async via `lower_prim`.
+  let _ = func.is_async
+  let _ = func.nocancel_
   // A `raise` clause on a function literal makes it a raising
   // closure: the body is checked with `in_try = true` (like a
   // `raise`-declared top-level function) and the closure's call
@@ -9606,20 +9712,12 @@ fn extract_fun(
       }
     None => None
   }
-  match fun_decl.is_async {
-    Some(async_loc) =>
-      raise error_at(
-        async_loc, "async functions are not supported in the subset",
-      )
-    None => ()
-  }
-  match fun_decl.nocancel_ {
-    Some(cancel_loc) =>
-      raise error_at(
-        cancel_loc, "nocancel functions are not supported in the subset",
-      )
-    None => ()
-  }
+  // `async fn` and `+ nocancel` are accepted and recorded on the
+  // `SubFunc` (see `is_async` / `nocancel`): async functions lower
+  // like ordinary functions whose returns funnel through
+  // `mb_async_finish`, and nocancel only shields the runtime
+  // cancellation checks. The `%async.*` primitives go through
+  // `extract_inline_prim_fun` below.
   // An inline `fn ... = "%name"` primitive stub is intercepted
   // before parameter extraction: its parameters may be labelled or
   // optional (`start~` / `end~`), which the ordinary `extract_params`
@@ -9633,11 +9731,26 @@ fn extract_fun(
       }
     _ => ()
   }
-  let (type_params, constraints) = extract_quantifiers(
+  let (type_params, constraints_raw) = extract_quantifiers(
     fun_decl.quantifiers,
     fun_decl.loc,
     ctx,
   )
+  // A bare trait name in a function constraint is the extracting
+  // package's own trait, prefixed like type declarations when the
+  // package is imported under an alias (mirroring the impl-level
+  // constraint handling in `extract_impl`).
+  let constraints : Array[(String, String)] = []
+  for (param, trait_name) in constraints_raw {
+    // A qualified constraint trait already carries its `pkg__`
+    // mangling from `extract_quantifiers`; only bare names are
+    // this package's own traits.
+    if trait_name.contains("__") {
+      constraints.push((param, trait_name))
+    } else {
+      constraints.push((param, decl_type_prefix(ctx) + trait_name))
+    }
+  }
   // `#cfg` was already evaluated by the dispatch loop; other
   // attributes are accepted (ignored) or rejected by name.
   check_attrs_accepted(
@@ -9661,6 +9774,9 @@ fn extract_fun(
       )
     None => ([], [])
   }
+  // Set by the `DeclStubs` arm below for `extern "C"` declarations;
+  // read by the `SubFunc` literal at the end of this function.
+  let mut extern_symbol : String? = None
   // A builtin `Type::method` is one of two shapes. A method
   // takes its receiver as its first parameter (whatever it is
   // named — core spells `Char::to_hex` with a `char` parameter,
@@ -9793,16 +9909,22 @@ fn extract_fun(
       Some(body_expr)
     }
     DeclStubs(stubs) =>
-      if is_fma_extern_stub(stubs) {
-        // The whitelisted `extern "C" fn fused_multiply_add = "fma"`
-        // declaration: the signature is registered and callers may
-        // call it; the body is supplied by the platform C runtime.
-        // Like a `declare fn` stub, it lowers to a default return.
-        None
-      } else {
-        raise error_at(
-          loc, "external/embedded function stubs are not supported in the subset",
-        )
+      match extern_c_symbol(stubs) {
+        Some(symbol) => {
+          // `extern "C" fn ... = "symbol"`: the signature is
+          // registered under the raw C symbol and callers call it
+          // directly; the body is supplied by the linked C code.
+          // Only scalar shapes cross the boundary (see
+          // `check_extern_c_shape`); anything else is an explicit
+          // error here, never a silently wrong signature.
+          check_extern_c_shape(fun_decl.name.name, params, ret, loc)
+          extern_symbol = Some(symbol)
+          None
+        }
+        None =>
+          raise error_at(
+            loc, "external/embedded function stubs are not supported in the subset",
+          )
       }
     DeclNone =>
       // A `declare fn` stub (core `bytes_find.mbt`): the signature
@@ -9849,6 +9971,9 @@ fn extract_fun(
     intrinsic: None,
     self_mutable: false,
     receiver,
+    extern_symbol,
+    is_async: fun_decl.is_async is Some(_),
+    nocancel_: fun_decl.nocancel_ is Some(_),
   }
 }
 
@@ -10210,9 +10335,11 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
       }
     "Hasher" =>
       match self_ty {
-        // Same `TyNamed` / `TyStruct` spellings as `StringBuilder`.
-        TyStruct(name) if name == "Hasher" => true
-        TyNamed(name) if name == "Hasher" => true
+        // Same `TyNamed` / `TyStruct` spellings as `StringBuilder`,
+        // plus alias-prefixed spellings (`coroutine__Hasher` when
+        // extracting an imported package).
+        TyStruct(name) if name == "Hasher" || name.ends_with("__Hasher") => true
+        TyNamed(name) if name == "Hasher" || name.ends_with("__Hasher") => true
         _ => false
       }
     // A user-defined struct/enum receiver (`Coroutine::wake`):
@@ -10224,13 +10351,49 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
     // the receiver matches.
     _ =>
       match self_ty {
-        TyNamed(name) => name == receiver || name.ends_with("__" + receiver)
-        TyStruct(name) => name == receiver || name.ends_with("__" + receiver)
-        TyNamedArgs(name, _) =>
-          name == receiver || name.ends_with("__" + receiver)
+        TyNamed(name) if receiver_matches_instance(name, receiver) => true
+        TyStruct(name) if receiver_matches_instance(name, receiver) => true
+        TyNamedArgs(name, _) if receiver_matches_instance(name, receiver) =>
+          true
         _ => false
       }
   }
+}
+
+///|
+/// Whether a declared type name (`TyNamed`/`TyStruct` spelling)
+/// belongs to the `Type::method` receiver `receiver`: the bare
+/// name, a `<prefix>__<recv>` import alias, or a monomorphized
+/// instance key whose declaration name appears as a `__`-separated
+/// prefix segment (`cancellable_queue__Queue__Waiter` belongs to
+/// receiver `Queue`). Instance keys end in the type arguments, so
+/// a plain `ends_with` test misses them.
+fn receiver_matches_instance(name : String, receiver : String) -> Bool {
+  if name == receiver {
+    return true
+  }
+  // A monomorphized instance key carries the declaration name as
+  // a middle segment (`cancellable_queue__Queue__Waiter` belongs
+  // to receiver `Queue`), so any `__`-separated segment matching
+  // the receiver counts, not only the final one.
+  let mut rest = name
+  while true {
+    match find_substring(rest, "__") {
+      Some(pos) => {
+        if rest.substring(start=0, end=pos) == receiver {
+          return true
+        }
+        rest = rest.substring(start=pos + 2, end=rest.length())
+      }
+      None => {
+        if rest == receiver {
+          return true
+        }
+        break
+      }
+    }
+  }
+  false
 }
 
 ///|
@@ -10290,17 +10453,22 @@ fn extract_struct_decl(
       }
       let extracted : Array[SubStructField] = []
       for field in fields.to_array() {
-        // `priv` fields of an imported struct are not visible to
-        // the importing package: keep them out of the merged
-        // declaration (mirroring how non-`pub` functions are
-        // skipped), so field access resolves only through `pub`
-        // fields. Local declarations keep every field (the
-        // historical behaviour).
-        if ctx.name_prefix is Some(_) && field.vis is Priv(_) {
-          continue
-        }
+        // `priv` fields are kept in the declaration: a function of
+        // the declaring package accesses them through the merged
+        // `SubStruct` (its body was extracted under the same
+        // prefix). Typecheck rejects direct field access from an
+        // importing package for mangled types instead (see
+        // `SField`/`SFieldSet`), so the layout stays whole.
         let ty = extract_type(field.ty, type_params, ctx)
-        extracted.push({ name: field.name.label, ty, mut_: field.mut_, })
+        extracted.push({
+          name: field.name.label,
+          ty,
+          mut_: field.mut_,
+          is_priv: match field.vis {
+            Priv(_) => true
+            _ => false
+          },
+        })
       }
       {
         name: decl_type_prefix(ctx) + decl.tycon,
@@ -10342,6 +10510,7 @@ fn extract_struct_decl(
           name: index.to_string(),
           ty: extract_type(field_ty, type_params, ctx),
           mut_: false,
+          is_priv: false,
         })
         index = index + 1
       }
@@ -10829,9 +10998,14 @@ fn extract_impl(
           )
       }
     None =>
-      raise error_at(
-        loc, "impl without a 'for' type is not supported in the subset",
-      )
+      // A blanket impl (`impl Trait with fn m(self) { ... }`): the
+      // self type is the `Self` placeholder, instantiated per
+      // concrete receiver by typecheck.
+      (TyNamed("Self"), false)
+  }
+  let is_blanket = match self_ty {
+    TyNamed(name) => name == "Self"
+    _ => false
   }
   // The self type's arguments may only mention impl-level
   // quantifier parameters (validated against the base declaration
@@ -11067,6 +11241,7 @@ fn extract_impl(
     // zero-parameter impl as receiver-less.
     has_self_param: true,
     self_mutable,
+    is_blanket,
   }
 }
 
@@ -12687,19 +12862,6 @@ fn extract_program_with_prefix(
         if !cfg_accepted(attrs, target) {
           continue
         }
-        // `#skip(...)` marks a test the runner must not execute
-        // (bench's slow benchmarking tests): dropping it at
-        // extraction matches the official runner's behaviour, so
-        // its body is never extracted or typechecked.
-        let mut skipped = false
-        for attr in attrs.to_array() {
-          if attr.name() == Some("skip") {
-            skipped = true
-          }
-        }
-        if skipped {
-          continue
-        }
         match is_async {
           Some(async_loc) =>
             raise error_at(
@@ -14034,23 +14196,34 @@ fn extract_intrinsic_params(
   parameters : @list.List[@syntax.Parameter],
   type_params : Array[String],
   ctx : ExtractCtx,
-) -> Array[(String, Ty)] raise FrontendError {
+) -> (Array[(String, Ty)], Array[SubParamKind]) raise FrontendError {
   let params : Array[(String, Ty)] = []
+  let kinds : Array[SubParamKind] = []
   for param in parameters.to_array() {
     match param {
-      @syntax.Optional(binder~, ty~, ..) =>
+      @syntax.Optional(binder~, default~, ty~) => {
         extract_intrinsic_param(binder, ty, type_params, params, ctx)
-      @syntax.Positional(binder~, ty~)
-      | @syntax.Labelled(binder~, ty~)
-      | @syntax.QuestionOptional(binder~, ty~) =>
+        kinds.push(Optional(extract_expr(default, ctx)))
+      }
+      @syntax.Positional(binder~, ty~) => {
         extract_intrinsic_param(binder, ty, type_params, params, ctx)
+        kinds.push(Positional)
+      }
+      @syntax.Labelled(binder~, ty~) => {
+        extract_intrinsic_param(binder, ty, type_params, params, ctx)
+        kinds.push(Labelled)
+      }
+      @syntax.QuestionOptional(binder~, ty~) => {
+        extract_intrinsic_param(binder, ty, type_params, params, ctx)
+        kinds.push(QuestionOptional)
+      }
       @syntax.DiscardPositional(loc~, ..) =>
         raise error_at(
           loc, "discarded parameters are not supported in the subset",
         )
     }
   }
-  params
+  (params, kinds)
 }
 
 ///|
@@ -14098,8 +14271,42 @@ fn intrinsic_body(
   intrinsic : String,
   receiver : String?,
   params : Array[(String, Ty)],
+  param_kinds : Array[SubParamKind],
   loc : @basic.Location,
 ) -> SubExpr raise FrontendError {
+  // The view families below take an `end? : Int32` third parameter
+  // when the declaration spells one. `check_one_func` makes such a
+  // parameter body-visible as `Option[Int]`, so the synthesized body
+  // must unwrap it instead of feeding the `Option` straight to the
+  // `Int` `end` slot of the view node. `make_view` centralises that:
+  // for a `QuestionOptional` third parameter it matches on the
+  // parameter, building the view with the unwrapped bound on `Some`
+  // and with no bound on `None`; any other third-parameter kind
+  // (a required `end~` on `unsafe_view`, or no third parameter at
+  // all) passes through directly. `start` is `Optional` (defaulted),
+  // which stays plain `Int` in the body, so it never needs this.
+  fn make_view(build : (SubExpr?) -> SubExpr) -> SubExpr {
+    match params.length() {
+      3 =>
+        match param_kinds.get(2) {
+          Some(QuestionOptional) =>
+            SMatch(SVar(params[2].0), [
+              {
+                pattern: SPConstr("Some", [SPBind("__intrinsic_end")]),
+                guard_: None,
+                body: build(Some(SVar("__intrinsic_end"))),
+              },
+              {
+                pattern: SPConstr("None", []),
+                guard_: None,
+                body: build(None),
+              },
+            ])
+          _ => build(Some(SVar(params[2].0)))
+        }
+      _ => build(None)
+    }
+  }
   // `%char.to_string` is a plain function (`char_to_string`), not a
   // method: it has no receiver. Every other intrinsic is
   // method-style; a plain function with any other name is rejected
@@ -14263,14 +14470,9 @@ fn intrinsic_body(
           "intrinsic '\{intrinsic}' is only defined on Array, ArrayView, FixedArray or MutArrayView in the subset, found receiver '\{receiver_name}'",
         )
       }
-      SExactView(
-        SVar(params[0].0),
-        Some(SVar(params[1].0)),
-        match params.length() {
-          3 => Some(SVar(params[2].0))
-          _ => None
-        },
-      )
+      make_view(end => {
+        SExactView(SVar(params[0].0), Some(SVar(params[1].0)), end)
+      })
     }
     "%array.view_opt"
     | "%arrayview.view_opt"
@@ -14287,14 +14489,7 @@ fn intrinsic_body(
           "intrinsic '\{intrinsic}' is only defined on Array, ArrayView, Bytes, BytesView or FixedArray in the subset, found receiver '\{receiver_name}'",
         )
       }
-      SGetView(
-        SVar(params[0].0),
-        Some(SVar(params[1].0)),
-        match params.length() {
-          3 => Some(SVar(params[2].0))
-          _ => None
-        },
-      )
+      make_view(end => SGetView(SVar(params[0].0), Some(SVar(params[1].0)), end))
     }
     "%array.clamped_view"
     | "%arrayview.clamped_view"
@@ -14309,14 +14504,9 @@ fn intrinsic_body(
           "intrinsic '\{intrinsic}' is only defined on Array, ArrayView, FixedArray or MutArrayView in the subset, found receiver '\{receiver_name}'",
         )
       }
-      SClampedView(
-        SVar(params[0].0),
-        Some(SVar(params[1].0)),
-        match params.length() {
-          3 => Some(SVar(params[2].0))
-          _ => None
-        },
-      )
+      make_view(end => {
+        SClampedView(SVar(params[0].0), Some(SVar(params[1].0)), end)
+      })
     }
     "%array.mut_view" | "%mutarrayview.mut_view" => {
       if !is_receiver("Array") && !is_receiver("MutArrayView") {
@@ -14325,14 +14515,9 @@ fn intrinsic_body(
           "intrinsic '\{intrinsic}' is only defined on Array or MutArrayView in the subset, found receiver '\{receiver_name}'",
         )
       }
-      SMutArrayView(
-        SVar(params[0].0),
-        Some(SVar(params[1].0)),
-        match params.length() {
-          3 => Some(SVar(params[2].0))
-          _ => None
-        },
-      )
+      make_view(end => {
+        SMutArrayView(SVar(params[0].0), Some(SVar(params[1].0)), end)
+      })
     }
     "%fixedarray.mut_view" => {
       // Core `FixedArray::mut_view(start~, end?)`: writable
@@ -14346,14 +14531,9 @@ fn intrinsic_body(
           "intrinsic '\{intrinsic}' is only defined on FixedArray in the subset, found receiver '\{receiver_name}'",
         )
       }
-      SMutArrayView(
-        SVar(params[0].0),
-        Some(SVar(params[1].0)),
-        match params.length() {
-          3 => Some(SVar(params[2].0))
-          _ => None
-        },
-      )
+      make_view(end => {
+        SMutArrayView(SVar(params[0].0), Some(SVar(params[1].0)), end)
+      })
     }
     "%string.view" | "%stringview.view" => {
       // Core `String::exact_view` / `StringView::exact_view`:
@@ -14366,14 +14546,9 @@ fn intrinsic_body(
           "intrinsic '\{intrinsic}' is only defined on String or StringView in the subset, found receiver '\{receiver_name}'",
         )
       }
-      SExactView(
-        SVar(params[0].0),
-        Some(SVar(params[1].0)),
-        match params.length() {
-          3 => Some(SVar(params[2].0))
-          _ => None
-        },
-      )
+      make_view(end => {
+        SExactView(SVar(params[0].0), Some(SVar(params[1].0)), end)
+      })
     }
     "%string.clamped_view" | "%stringview.clamped_view" => {
       // Core `String::clamped_view` / `StringView::clamped_view`:
@@ -14386,14 +14561,9 @@ fn intrinsic_body(
           "intrinsic '\{intrinsic}' is only defined on String or StringView in the subset, found receiver '\{receiver_name}'",
         )
       }
-      SClampedView(
-        SVar(params[0].0),
-        Some(SVar(params[1].0)),
-        match params.length() {
-          3 => Some(SVar(params[2].0))
-          _ => None
-        },
-      )
+      make_view(end => {
+        SClampedView(SVar(params[0].0), Some(SVar(params[1].0)), end)
+      })
     }
     "%arrayview.unsafe_view" | "%mutarrayview.unsafe_view" => {
       if !is_receiver("ArrayView") && !is_receiver("MutArrayView") {
@@ -14485,14 +14655,7 @@ fn intrinsic_body(
           "intrinsic '\{intrinsic}' is only defined on String or StringView in the subset, found receiver '\{receiver_name}'",
         )
       }
-      SGetView(
-        SVar(params[0].0),
-        Some(SVar(params[1].0)),
-        match params.length() {
-          3 => Some(SVar(params[2].0))
-          _ => None
-        },
-      )
+      make_view(end => SGetView(SVar(params[0].0), Some(SVar(params[1].0)), end))
     }
     "%string.code_units" | "%stringview.code_units" => {
       if !is_receiver("String") && !is_receiver("StringView") {
@@ -14544,14 +14707,9 @@ fn intrinsic_body(
           "intrinsic '\{intrinsic}' is only defined on ReadOnlyArray in the subset, found receiver '\{receiver_name}'",
         )
       }
-      SExactView(
-        SVar(params[0].0),
-        Some(SVar(params[1].0)),
-        match params.length() {
-          3 => Some(SVar(params[2].0))
-          _ => None
-        },
-      )
+      make_view(end => {
+        SExactView(SVar(params[0].0), Some(SVar(params[1].0)), end)
+      })
     }
     "%readonlyarray.view_opt" => {
       if !is_receiver("ReadOnlyArray") {
@@ -14560,14 +14718,7 @@ fn intrinsic_body(
           "intrinsic '\{intrinsic}' is only defined on ReadOnlyArray in the subset, found receiver '\{receiver_name}'",
         )
       }
-      SGetView(
-        SVar(params[0].0),
-        Some(SVar(params[1].0)),
-        match params.length() {
-          3 => Some(SVar(params[2].0))
-          _ => None
-        },
-      )
+      make_view(end => SGetView(SVar(params[0].0), Some(SVar(params[1].0)), end))
     }
     "%readonlyarray.clamped_view" => {
       if !is_receiver("ReadOnlyArray") {
@@ -14576,14 +14727,9 @@ fn intrinsic_body(
           "intrinsic '\{intrinsic}' is only defined on ReadOnlyArray in the subset, found receiver '\{receiver_name}'",
         )
       }
-      SClampedView(
-        SVar(params[0].0),
-        Some(SVar(params[1].0)),
-        match params.length() {
-          3 => Some(SVar(params[2].0))
-          _ => None
-        },
-      )
+      make_view(end => {
+        SClampedView(SVar(params[0].0), Some(SVar(params[1].0)), end)
+      })
     }
     "%fixedarray.fill" => {
       // Core `FixedArray::unchecked_fill(self, start, value, len)`
@@ -14733,14 +14879,9 @@ fn intrinsic_body(
           "intrinsic '\{intrinsic}' is only defined on Bytes or BytesView in the subset, found receiver '\{receiver_name}'",
         )
       }
-      SExactView(
-        SVar(params[0].0),
-        Some(SVar(params[1].0)),
-        match params.length() {
-          3 => Some(SVar(params[2].0))
-          _ => None
-        },
-      )
+      make_view(end => {
+        SExactView(SVar(params[0].0), Some(SVar(params[1].0)), end)
+      })
     }
     "%bytes.clamped_view" | "%bytesview.clamped_view" => {
       if !is_receiver("Bytes") && !is_receiver("BytesView") {
@@ -14749,14 +14890,9 @@ fn intrinsic_body(
           "intrinsic '\{intrinsic}' is only defined on Bytes or BytesView in the subset, found receiver '\{receiver_name}'",
         )
       }
-      SClampedView(
-        SVar(params[0].0),
-        Some(SVar(params[1].0)),
-        match params.length() {
-          3 => Some(SVar(params[2].0))
-          _ => None
-        },
-      )
+      make_view(end => {
+        SClampedView(SVar(params[0].0), Some(SVar(params[1].0)), end)
+      })
     }
     "%bytesview.unsafe_view" => {
       if !is_receiver("BytesView") {
@@ -14863,15 +14999,21 @@ fn extract_intrinsic_fun(
     fun_decl.loc,
     ctx,
   )
-  let params = match fun_decl.decl_params {
+  let (params, param_kinds) = match fun_decl.decl_params {
     Some(parameter_list) =>
       extract_intrinsic_params(parameter_list, type_params, ctx)
-    None => []
+    None => ([], [])
   }
   // Body mapping first: it validates the intrinsic name and the
   // receiver strictly (unknown/C-class names fail here), so the
   // return-type computation only ever runs on a validated mapping.
-  let body = intrinsic_body(intrinsic, receiver, params, fun_decl.loc)
+  let body = intrinsic_body(
+    intrinsic,
+    receiver,
+    params,
+    param_kinds,
+    fun_decl.loc,
+  )
   let ret = intrinsic_return_type(
     intrinsic,
     receiver,
@@ -14880,10 +15022,6 @@ fn extract_intrinsic_fun(
     fun_decl,
     ctx,
   )
-  let param_kinds : Array[SubParamKind] = []
-  for _ in params {
-    param_kinds.push(Positional)
-  }
   // Only chain-root (Iter-returning) intrinsics dispatch through
   // `builtin_methods`; see the `receiver` field below.
   let intrinsic_receiver : String? = match ret {
@@ -14932,6 +15070,9 @@ fn extract_intrinsic_fun(
     // their synthesized bodies (`SToString` etc.) instead of
     // recursing into the declaration itself.
     receiver: intrinsic_receiver,
+    extern_symbol: None,
+    is_async: false,
+    nocancel_: false,
   }
 }
 
@@ -14963,24 +15104,81 @@ fn inline_prim_name(stubs : @syntax.FuncStubs) -> String? {
 }
 
 ///|
-/// Whether a `DeclStubs` is the whitelisted
-/// `extern "C" fn ... = "fma"` declaration (core
-/// `double_fma_native.mbt`): the only `extern "C"` stub in the
-/// builtin package. Every other language/embedded stub (`"js"`
-/// stubs, other `extern "C"` names, `Import` two-string stubs)
-/// keeps the ordinary rejection.
-fn is_fma_extern_stub(stubs : @syntax.FuncStubs) -> Bool {
+/// The C symbol of an `extern "C" fn ... = "symbol"` stub, or
+/// `None` for any other stub shape. Only the plain
+/// `Embedded("C", CodeString(symbol))` form qualifies: `"js"`
+/// stubs, `Import` two-string stubs and multiline embedded code
+/// keep the ordinary rejection. The symbol is taken verbatim —
+/// the parser keeps the raw literal text (`"fma"` arrives as
+/// `fma`) — and the declaration lowers to a direct external
+/// reference under exactly that name.
+fn extern_c_symbol(stubs : @syntax.FuncStubs) -> String? {
   match stubs {
     @syntax.Embedded(language~, code~) =>
       match language {
         Some("C") =>
           match code {
-            @syntax.CodeString("fma") => true
-            _ => false
+            @syntax.CodeString(symbol) => Some(symbol)
+            _ => None
           }
-        _ => false
+        _ => None
       }
+    _ => None
+  }
+}
+
+///|
+/// Whether an `extern "C"` parameter/return type crosses the C
+/// boundary in this subset: the scalar widths (`Int`/`UInt`/
+/// `Int16`/`UInt16`/`Byte`/`Char` -> `i32`, `Int64`/`UInt64` ->
+/// `i64`, `Float` -> `f32`, `Double` -> `f64`, `Bool` -> `i1`,
+/// `Unit` -> `void` on the return side). Heap objects (String,
+/// containers, structs, enums, functions) and generic/type
+/// parameters have no agreed C representation here, so they are
+/// rejected explicitly instead of silently miscompiling.
+fn is_extern_c_scalar(ty : Ty) -> Bool {
+  match ty {
+    TyInt
+    | TyUInt
+    | TyInt16
+    | TyUInt16
+    | TyByte
+    | TyChar
+    | TyInt64
+    | TyUInt64
+    | TyFloat
+    | TyDouble
+    | TyBool
+    | TyUnit => true
     _ => false
+  }
+}
+
+///|
+/// Reject an `extern "C"` declaration whose signature leaves the
+/// scalar set. The diagnostic names the function and the
+/// offending position so a core declaration needing a heap
+/// representation (e.g. `extern "C" fn foo(s : String)`) fails
+/// loudly at extraction rather than at link time.
+fn check_extern_c_shape(
+  name : String,
+  params : Array[(String, Ty)],
+  ret : Ty,
+  loc : @basic.Location,
+) -> Unit raise FrontendError {
+  for (param_name, param_ty) in params {
+    if !is_extern_c_scalar(param_ty) {
+      raise error_at(
+        loc,
+        "unsupported extern \"C\" shape for '\{name}': parameter '\{param_name}' has type \{ty_name(param_ty)} (only scalar types cross the C boundary in the subset)",
+      )
+    }
+  }
+  if !is_extern_c_scalar(ret) {
+    raise error_at(
+      loc,
+      "unsupported extern \"C\" shape for '\{name}': return type \{ty_name(ret)} (only scalar types cross the C boundary in the subset)",
+    )
   }
 }
 
@@ -15039,10 +15237,10 @@ fn extract_inline_prim_fun(
     fun_decl.loc,
     ctx,
   )
-  let params = match fun_decl.decl_params {
+  let (params, param_kinds) = match fun_decl.decl_params {
     Some(parameter_list) =>
       extract_intrinsic_params(parameter_list, type_params, ctx)
-    None => []
+    None => ([], [])
   }
   let ret = match fun_decl.return_type {
     Some(ty) => extract_type(ty, type_params, ctx)
@@ -15089,13 +15287,7 @@ fn extract_inline_prim_fun(
     type_params,
     constraints,
     params,
-    param_kinds: {
-      let kinds : Array[SubParamKind] = []
-      for _ in params {
-        kinds.push(Positional)
-      }
-      kinds
-    },
+    param_kinds,
     ret,
     err_ty: None,
     body: Some(SPrim(name, args)),
@@ -15119,6 +15311,9 @@ fn extract_inline_prim_fun(
     // primitives such as `UInt32::trunc_double(val : Double)`
     // only ever resolve through the qualified spelling).
     receiver: recv,
+    extern_symbol: None,
+    is_async: fun_decl.is_async is Some(_),
+    nocancel_: fun_decl.nocancel_ is Some(_),
   }
 }
 
@@ -15268,6 +15463,7 @@ fn extract_inline_prim_impl(
     self_binder_name: "self",
     has_self_param,
     self_mutable: false,
+    is_blanket: false,
   }
 }
 
@@ -15540,7 +15736,11 @@ fn inline_prim_known(name : String) -> Bool {
     | "%unsafe_is_unique_ref"
     | "%error.to_string"
     | "%error.to_repr"
-    | "%loc_to_string" => true
+    | "%loc_to_string"
+    | "%async.suspend"
+    | "%async.run"
+    | "%async.raise_cancellation_signal"
+    | "%async.capture_cancellation" => true
     _ => false
   }
 }

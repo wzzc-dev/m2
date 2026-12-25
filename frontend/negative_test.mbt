@@ -42,9 +42,7 @@ test "errors: unsupported top-level declarations" {
   expect_failure(
     "trait T { m(self : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
   )
-  expect_failure(
-    "impl T with f(self) { self }", "impl without a 'for' type is not supported",
-  )
+  expect_failure("impl T with f(self) { self }", "impl for unknown trait 'T'")
   // `import` / `using` are now supported (see import_test.mbt);
   // without an `import_sources` entry the import is rejected at
   // typecheck time, and a `using` of an unimported package is
@@ -57,12 +55,15 @@ test "errors: unsupported top-level declarations" {
 
 ///|
 test "errors: unsupported function declarations and modifiers" {
-  expect_failure(
-    "async fn f(x : Int) -> Int { x }", "async functions are not supported in the subset",
-  )
-  expect_failure(
-    "fn f(x : Int) -> Int nocancel { x }", "nocancel functions are not supported in the subset",
-  )
+  // `async fn` is accepted now: it brackets the body with the
+  // coroutine frame counters and marks the function as async.
+  let ir = ir_of("async fn f(x : Int) -> Int { x }")
+  assert_has(ir, "mb_async_enter")
+  // `nocancel` is accepted now: it shields the innermost
+  // coroutine frame so cancellation raises inside it are
+  // suppressed.
+  let ir2 = ir_of("fn f(x : Int) -> Int nocancel { x }")
+  assert_has(ir2, "mb_async_shield")
   // `noraise` is accepted as a no-error declaration, bare `raise`
   // declares `Failure`, and named error types extract as their
   // declaration (see raise_try_test.mbt); an undeclared error
@@ -98,9 +99,11 @@ test "errors: unsupported function declarations and modifiers" {
   expect_failure(
     "fn f(x : Int) -> Int where { proof: true } { x }", "where clauses are not supported in the subset",
   )
-  expect_failure(
-    "extern \"C\" fn foo(x : Int) = \"foo\"", "external/embedded function stubs are not supported in the subset",
-  )
+  // `extern "C"` stubs lower to plain `declare`s (see
+  // second_round4_test.mbt); only non-C embedded stubs stay
+  // rejected below.
+  let ir3 = ir_of("extern \"C\" fn foo(x : Int) = \"foo\"")
+  assert_has(ir3, "declare void @foo(i32)")
   // A bare `declare fn` is now released as a no-body stub whose
   // body comes from a cfg-gated implementation (see
   // new_exposed_test.mbt); the remaining `DeclStubs` shapes stay
@@ -551,9 +554,11 @@ test "errors: match shape, exhaustiveness and patterns" {
   expect_failure(
     "fn f(x : Int) -> Int { match x { } }", "match requires at least one case",
   )
-  expect_failure(
-    "fn f(u : Unit) -> Int { match u { _ => 1 } }", "match in the subset only supports integer, Bool, String, Bytes, Float, Double, enum, tuple and Array scrutinees, found Unit",
-  )
+  // A `Unit` scrutinee is accepted (the only shape `check_pattern`
+  // admits is a wildcard/binding); the catch-all body runs
+  // unconditionally.
+  let ir = ir_of("fn f(u : Unit) -> Int { match u { _ => 1 } }")
+  assert_has(ir, "define i32 @f")
   let int_bool_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {

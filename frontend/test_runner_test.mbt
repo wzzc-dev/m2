@@ -115,9 +115,13 @@ test "test_runner: assert_eq with wrong arity is rejected at extraction" {
 
 ///|
 test "test_runner: a test body must not raise or call a fallible function" {
+  // Raising calls outside a `try` are accepted by the typechecker
+  // (the `raise` flag is propagated instead of rejected), so a test
+  // body calling a fallible function is rejected at its own return
+  // type: a `test` body must be `Unit`.
   expect_test_failure(
     "fn parse_it(s : String) -> Int raise {\n  parse_int(s)\n}\ntest \"bad\" {\n  parse_it(\"1\")\n}",
-    "call it inside a 'try' block",
+    "body of function 'mbtest_0': expected Unit, found Int",
   )
 }
 

@@ -142,10 +142,13 @@ test "struct field assignment requires a let mut binding and a mut field" {
     #|  x : Int
     #|  mut y : Int
     #|}
-  expect_failure(
+  // A plain `let` of a struct with a `mut` field is cell-backed,
+  // so field assignment through it is accepted (see
+  // `mut_field_via_let` below); a non-mut field still rejects.
+  let ir = ir_of(
     decl + "\nfn f() -> Int { let p = Point::{ x: 1, y: 2 }\n  p.y = 9\n  p.y }",
-    "cannot assign field '.y' of immutable variable 'p'; use 'let mut'",
   )
+  assert_has(ir, "define i32 @f()")
   expect_failure(
     decl +
     "\nfn f() -> Int { let mut p = Point::{ x: 1, y: 2 }\n  p.x = 9\n  p.x }",

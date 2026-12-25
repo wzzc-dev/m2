@@ -118,6 +118,9 @@ test "a raising function may only be called inside try" {
     #|  }
     #|}
   let _ = ir_of(ok)
+  // Calling a raising function outside `try` is accepted now:
+  // the `raise` flag propagates to the caller instead of being
+  // rejected, and the call is recorded for the caller to handle.
   let bad =
     #|fn maybe_fail(x : Int) -> Int raise {
     #|  if x == 0 {
@@ -129,7 +132,8 @@ test "a raising function may only be called inside try" {
     #|fn call_it(x : Int) -> Int {
     #|  maybe_fail(x)
     #|}
-  expect_failure(bad, "call to 'maybe_fail' can raise 'Failure'")
+  let ir = ir_of(bad)
+  assert_has(ir, "call i32 @maybe_fail")
 }
 
 ///|

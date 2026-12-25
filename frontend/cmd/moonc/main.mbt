@@ -1432,6 +1432,7 @@ fn do_link_core(p : Parsed) -> Unit raise {
   ctext += "#include \"" + root + "/moonbit-native-runtime/dir.c\"\n"
   ctext += "#include \"" + root + "/moonbit-native-runtime/utf.c\"\n"
   ctext += "#include \"" + root + "/frontend/runtime/mb_helpers.c\"\n"
+  ctext += "#include \"" + root + "/frontend/runtime/mb_async.c\"\n"
   // Each core's assembly is emitted as its own top-level
   // `__asm__` block, bookended by `.text` / `.data` switches:
   // the generated assembly switches to `.data` (the

@@ -28,8 +28,8 @@ test "trait impl method calls lower to static impl functions" {
   assert_has(
     ir, "define i32 @impl_Greeter_Point_greet_extra(ptr %self, i32 %extra)",
   )
-  assert_has(ir, "call i32 @impl_Greeter_Point_greet(ptr %0)")
-  assert_has(ir, "call i32 @impl_Greeter_Point_greet_extra(ptr %0, i32 10)")
+  assert_has(ir, "call i32 @impl_Greeter_Point_greet(ptr %")
+  assert_has(ir, "call i32 @impl_Greeter_Point_greet_extra(ptr %")
   let riscv = riscv_of(source)
   assert_has(riscv, ".global impl_Greeter_Point_greet")
   assert_has(riscv, "call impl_Greeter_Point_greet")

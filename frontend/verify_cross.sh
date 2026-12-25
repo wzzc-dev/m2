@@ -43,6 +43,7 @@ riscv64-linux-gnu-gcc -static -DMOONBIT_TRIAL_DELETION=1 -I "$workspace_root/moo
   "$workspace_root/moonbit-native-runtime/runtime.c" \
   "$workspace_root/moonbit-native-runtime/runtime_core.c" \
   "$frontend_dir/runtime/mb_helpers.c" \
+  "$frontend_dir/runtime/mb_async.c" \
   "$workspace_root/moonbit-native-runtime/env.c" \
   "$workspace_root/moonbit-native-runtime/dir.c" \
   "$workspace_root/moonbit-native-runtime/utf.c" \
@@ -52,6 +53,7 @@ aarch64-linux-gnu-gcc -static -DMOONBIT_TRIAL_DELETION=1 -I "$workspace_root/moo
   "$workspace_root/moonbit-native-runtime/runtime.c" \
   "$workspace_root/moonbit-native-runtime/runtime_core.c" \
   "$frontend_dir/runtime/mb_helpers.c" \
+  "$frontend_dir/runtime/mb_async.c" \
   "$workspace_root/moonbit-native-runtime/env.c" \
   "$workspace_root/moonbit-native-runtime/dir.c" \
   "$workspace_root/moonbit-native-runtime/utf.c" \
@@ -61,6 +63,7 @@ x86_64-linux-gnu-gcc -static -DMOONBIT_TRIAL_DELETION=1 -I "$workspace_root/moon
   "$workspace_root/moonbit-native-runtime/runtime.c" \
   "$workspace_root/moonbit-native-runtime/runtime_core.c" \
   "$frontend_dir/runtime/mb_helpers.c" \
+  "$frontend_dir/runtime/mb_async.c" \
   "$workspace_root/moonbit-native-runtime/env.c" \
   "$workspace_root/moonbit-native-runtime/dir.c" \
   "$workspace_root/moonbit-native-runtime/utf.c" \
@@ -117,6 +120,7 @@ riscv64-linux-gnu-gcc -static -DMOONBIT_TRIAL_DELETION=1 -I "$workspace_root/moo
   "$workspace_root/moonbit-native-runtime/runtime.c" \
   "$workspace_root/moonbit-native-runtime/runtime_core.c" \
   "$frontend_dir/runtime/mb_helpers.c" \
+  "$frontend_dir/runtime/mb_async.c" \
   "$workspace_root/moonbit-native-runtime/env.c" \
   "$workspace_root/moonbit-native-runtime/dir.c" \
   "$workspace_root/moonbit-native-runtime/utf.c" \
@@ -126,6 +130,7 @@ aarch64-linux-gnu-gcc -static -DMOONBIT_TRIAL_DELETION=1 -I "$workspace_root/moo
   "$workspace_root/moonbit-native-runtime/runtime.c" \
   "$workspace_root/moonbit-native-runtime/runtime_core.c" \
   "$frontend_dir/runtime/mb_helpers.c" \
+  "$frontend_dir/runtime/mb_async.c" \
   "$workspace_root/moonbit-native-runtime/env.c" \
   "$workspace_root/moonbit-native-runtime/dir.c" \
   "$workspace_root/moonbit-native-runtime/utf.c" \
@@ -135,6 +140,7 @@ x86_64-linux-gnu-gcc -static -DMOONBIT_TRIAL_DELETION=1 -I "$workspace_root/moon
   "$workspace_root/moonbit-native-runtime/runtime.c" \
   "$workspace_root/moonbit-native-runtime/runtime_core.c" \
   "$frontend_dir/runtime/mb_helpers.c" \
+  "$frontend_dir/runtime/mb_async.c" \
   "$workspace_root/moonbit-native-runtime/env.c" \
   "$workspace_root/moonbit-native-runtime/dir.c" \
   "$workspace_root/moonbit-native-runtime/utf.c" \
