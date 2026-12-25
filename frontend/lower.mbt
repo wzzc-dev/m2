@@ -6131,6 +6131,10 @@ fn Lowerer::lower_expr(
       self.lower_uninit_make(len, elem_ty, env, mut_env, loops)
     TEFixedArrayMakei(len, fun, elem_ty) =>
       self.lower_fixed_array_makei(len, fun, elem_ty, env, mut_env, loops)
+    TEArrayMakei(len, fun, elem_ty) =>
+      self.lower_makei_impl(
+        len, fun, elem_ty, env, mut_env, loops, "Array::makei",
+      )
     TEBytesMakei(len, fun) =>
       self.lower_bytes_makei(len, fun, env, mut_env, loops)
     TEBytesGetView(target, start_opt, end_opt) =>
@@ -17819,12 +17823,45 @@ fn Lowerer::lower_fixed_array_makei(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
+  self.lower_makei_impl(
+    len, fun, elem_ty, env, mut_env, loops, "FixedArray::makei",
+  )
+}
+
+///|
+/// Shared `makei` loop for `FixedArray::makei` and `Array::makei`:
+/// allocate a fresh payload of `max(len, 0)` and store `f(i)` in
+/// slot `i` for `i` in `0..<len`, calling the closure once per
+/// index. The payload kind comes from `elem_ty` alone, so both
+/// spellings share this loop; the returned pointer is a fresh
+/// owned heap array whose header `meta` is the length. The
+/// closure's return value is already a fresh owned reference, so
+/// it is stored directly (no incref), and the closure itself is
+/// dropped once the loop ends.
+fn Lowerer::lower_makei_impl(
+  self : Lowerer,
+  len : TypedExpr,
+  fun : TypedExpr,
+  elem_ty : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+  spelling : String,
+) -> &@IR.Value? raise {
   let len_value = self.lower_as_value(
-    len, env, mut_env, loops, "'FixedArray::makei' length",
+    len,
+    env,
+    mut_env,
+    loops,
+    "'\{spelling}' length",
   )
   let count = self.clamp_fixed_array_length(len_value)
   let closure_ptr = self.lower_as_value(
-    fun, env, mut_env, loops, "'FixedArray::makei' function",
+    fun,
+    env,
+    mut_env,
+    loops,
+    "'\{spelling}' function",
   )
   let result_ptr = self.alloc_array_payload(elem_ty, count)
   let func = self.builder.getInsertFunction()
@@ -17856,7 +17893,7 @@ fn Lowerer::lower_fixed_array_makei(
     Some(value) => value
     None =>
       raise FrontendError(
-        "internal lowering error: 'FixedArray::makei' function produced no value",
+        "internal lowering error: '\{spelling}' function produced no value",
       )
   }
   let _ = self.builder.createStore(

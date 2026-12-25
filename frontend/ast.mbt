@@ -861,6 +861,13 @@ priv enum SubExpr {
   /// function type comes from `expected` or from `f`'s own
   /// annotation.
   SFixedArrayMakei(SubExpr, SubExpr)
+  /// `Array::makei(len, f)` (core): element `i` is `f(i)` for
+  /// `i` in `0..<len`; `len <= 0` yields the empty array. The
+  /// function type comes from `expected` or from `f`'s own
+  /// annotation. Core's signature is `raise?`, but the subset
+  /// only accepts non-raising closures (the same restriction as
+  /// `FixedArray::makei`).
+  SArrayMakei(SubExpr, SubExpr)
   /// `FixedArray::from_array(xs)` (core): an independent
   /// `FixedArray[T]` copy of an `Array[T]` (or `ArrayView` /
   /// `MutArrayView` / `FixedArray` source).
@@ -4980,6 +4987,14 @@ fn extract_expr(
                 }
               } else if type_name == "Array" {
                 match method_name.name {
+                  "makei" => {
+                    if arguments.length() != 2 {
+                      raise error_at(
+                        loc, "'Array::makei' takes exactly two arguments in the subset",
+                      )
+                    }
+                    SArrayMakei(arguments[0], arguments[1])
+                  }
                   "from_fixed_array" => {
                     if arguments.length() != 1 {
                       raise error_at(
@@ -5036,6 +5051,31 @@ fn extract_expr(
                       arguments[2],
                       arguments[3],
                       arguments[4],
+                    )
+                  }
+                  "unsafe_make_and_blit_with_init" => {
+                    // Core `UninitializedArray::unsafe_make_and_blit_with_init`
+                    // (`%fixedarray.make_with_init_blit`): allocate a
+                    // fresh array of `allocate_len` filled with `init`,
+                    // then blit `blit_len` elements from `src` into it
+                    // at `dst_offset`, unchecked. Six positional
+                    // arguments in declaration order (src,
+                    // allocate_len, init, src_offset, dst_offset,
+                    // blit_len); the same node the
+                    // `%fixedarray.make_with_init_blit` intrinsic
+                    // spelling already lowers through.
+                    if arguments.length() != 6 {
+                      raise error_at(
+                        loc, "'UninitializedArray::unsafe_make_and_blit_with_init' takes exactly six arguments in the subset",
+                      )
+                    }
+                    SUninitMakeWithInitBlit(
+                      arguments[0],
+                      arguments[1],
+                      arguments[2],
+                      arguments[3],
+                      arguments[4],
+                      arguments[5],
                     )
                   }
                   "unsafe_make_and_blit_from_fixed" => {

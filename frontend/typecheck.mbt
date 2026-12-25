@@ -291,6 +291,10 @@ priv enum TeKind {
   /// `i` in `0..<len`; `len <= 0` yields the empty array. The
   /// element type rides along.
   TEFixedArrayMakei(TypedExpr, TypedExpr, ResTy)
+  /// `Array::makei(len, f)` — element `i` is `f(i)` for
+  /// `i` in `0..<len`; `len <= 0` yields the empty array. The
+  /// element type rides along.
+  TEArrayMakei(TypedExpr, TypedExpr, ResTy)
   /// `FixedArray::from_array(xs)` — independent copy of an
   /// `Array`/`ArrayView`/`MutArrayView`/`FixedArray` source.
   TEFixedArrayFromArray(TypedExpr, ResTy)
@@ -4281,6 +4285,10 @@ fn collect_break_types(
       sub(len)
       sub(fun)
     }
+    TEArrayMakei(len, fun, _) => {
+      sub(len)
+      sub(fun)
+    }
     TEFixedArrayFromArray(target_expr, _) => sub(target_expr)
     TEArrayFromFixedArray(target_expr, _) => sub(target_expr)
     TEIsEmpty(target_expr) => sub(target_expr)
@@ -5278,6 +5286,8 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     STraitStaticCall(_, _, arguments) =>
       subexprs_contain_break_to(arguments, target)
     SFixedArrayMakei(len, fun) =>
+      expr_contains_break_to(len, target) || expr_contains_break_to(fun, target)
+    SArrayMakei(len, fun) =>
       expr_contains_break_to(len, target) || expr_contains_break_to(fun, target)
     SFixedArrayFromArray(target_expr) =>
       expr_contains_break_to(target_expr, target)
@@ -11490,6 +11500,87 @@ fn check_expr_mut_try(
         ResFixedArray(ret_ty_),
       )
     }
+    SArrayMakei(len, fun) => {
+      // `Array::makei(len, f)`: element `i` is `f(i)`. The
+      // element type comes from the `expected` `Array[T]`
+      // context or from the function's own return type. Core's
+      // signature is `raise?`; the subset accepts only
+      // non-raising closures, as for `FixedArray::makei`.
+      let elem_ty = match expected {
+        Some(ResArray(elem)) => Some(elem)
+        // An unannotated `let` falls back to the enclosing
+        // `expected` hint (e.g. the function return type), which
+        // is not an `Array` context here — ignore it and infer
+        // from the closure, as `FixedArray::makei` does for a
+        // missing context.
+        Some(_) => None
+        None => None
+      }
+      let len_typed = check_expr_mut_try(
+        len,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      require_int(len_typed.ty, "'Array::makei' length")
+      let fun_typed = check_expr_mut_try(
+        fun,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      let (param_ty, ret_ty_) = match fun_typed.ty {
+        ResFn(params, ret) =>
+          if params.length() == 1 {
+            (params[0], ret)
+          } else {
+            raise FrontendError(
+              "'Array::makei' function must take exactly one argument, found \{res_name(fun_typed.ty)}",
+            )
+          }
+        ResNever =>
+          raise FrontendError(
+            "'Array::makei' function: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'Array::makei' second argument must be a function value, found \{res_name(other)}",
+          )
+      }
+      match param_ty {
+        ResInt => ()
+        _ =>
+          raise FrontendError(
+            "'Array::makei' function must take an Int index, found \{res_name(param_ty)}",
+          )
+      }
+      match elem_ty {
+        Some(elem) =>
+          expect_res(ret_ty_, elem, "return type of 'Array::makei' function")
+        None => ()
+      }
+      mk(TEArrayMakei(len_typed, fun_typed, ret_ty_), ResArray(ret_ty_))
+    }
     SFixedArrayFromArray(argument) => {
       let typed = check_expr_mut_try(
         argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -17546,6 +17637,10 @@ fn collect_free_vars(
       collect_free_vars(len, bound, out)
       collect_free_vars(fun, bound, out)
     }
+    SArrayMakei(len, fun) => {
+      collect_free_vars(len, bound, out)
+      collect_free_vars(fun, bound, out)
+    }
     SFixedArrayFromArray(target) => collect_free_vars(target, bound, out)
     SArrayFromFixedArray(target) => collect_free_vars(target, bound, out)
     SIsEmpty(target) => collect_free_vars(target, bound, out)
@@ -20202,6 +20297,10 @@ fn collect_name_refs(
       collect_name_refs(len, bound, out)
       collect_name_refs(fun, bound, out)
     }
+    SArrayMakei(len, fun) => {
+      collect_name_refs(len, bound, out)
+      collect_name_refs(fun, bound, out)
+    }
     SFixedArrayFromArray(target) => collect_name_refs(target, bound, out)
     SArrayFromFixedArray(target) => collect_name_refs(target, bound, out)
     SIsEmpty(target) => collect_name_refs(target, bound, out)
@@ -21459,6 +21558,11 @@ fn rewrite_reexport_refs(
     SUninitMake(len) => SUninitMake(rewrite_reexport_refs(len, bound, table))
     SFixedArrayMakei(len, fun) =>
       SFixedArrayMakei(
+        rewrite_reexport_refs(len, bound, table),
+        rewrite_reexport_refs(fun, bound, table),
+      )
+    SArrayMakei(len, fun) =>
+      SArrayMakei(
         rewrite_reexport_refs(len, bound, table),
         rewrite_reexport_refs(fun, bound, table),
       )
@@ -22901,6 +23005,15 @@ fn rewrite_variant_refs(
       )
     SFixedArrayMakei(len, fun) =>
       SFixedArrayMakei(
+        rewrite_variant_refs(
+          len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SArrayMakei(len, fun) =>
+      SArrayMakei(
         rewrite_variant_refs(
           len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
@@ -24964,6 +25077,10 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(len)
         walk(fun)
       }
+      TEArrayMakei(len, fun, _) => {
+        walk(len)
+        walk(fun)
+      }
       TEFixedArrayFromArray(target, _) => walk(target)
       TEArrayFromFixedArray(target, _) => walk(target)
       TEIsEmpty(target) => walk(target)
@@ -26723,6 +26840,10 @@ fn collect_container_types(
           walk(len)
           walk(fun)
         }
+        TEArrayMakei(len, fun, _) => {
+          walk(len)
+          walk(fun)
+        }
         TEFixedArrayFromArray(target, _) => walk(target)
         TEArrayFromFixedArray(target, _) => walk(target)
         TEIsEmpty(target) => walk(target)
@@ -27650,6 +27771,10 @@ fn collect_tuple_types(
         }
         TEUninitMake(len, _) => walk(len)
         TEFixedArrayMakei(len, fun, _) => {
+          walk(len)
+          walk(fun)
+        }
+        TEArrayMakei(len, fun, _) => {
           walk(len)
           walk(fun)
         }
