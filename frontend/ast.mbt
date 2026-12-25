@@ -1239,6 +1239,13 @@ priv struct SubTraitMethod {
 ///|
 priv struct SubTrait {
   name : String
+  /// Super-traits named by `trait T : A, B { ... }`, resolved to
+  /// their effective internal names (package-prefixed when
+  /// extracted under an import alias). Surface-only: typecheck
+  /// validates that each super-trait is declared and the chain is
+  /// acyclic, but sub-trait constraints do not yet imply super-
+  /// trait impls (that dispatch is #496's generic trait model).
+  supers : Array[String]
   methods : Array[SubTraitMethod]
   /// Declared `pub` (cross-package visibility). Local declarations
   /// ignore it; imported declarations must be `pub` to be merged
@@ -9250,11 +9257,38 @@ fn extract_trait_decl(
       "declared trait '\{decl.name.name}' has no body in the subset",
     )
   }
-  if decl.supers.length() != 0 {
-    raise error_at(
-      decl.loc,
-      "trait super-traits are not supported in the subset",
-    )
+  // Super-traits are recorded, not rejected: `trait Compare:
+  // Eq` is core's spelling of "a `Compare` impl also satisfies
+  // `Eq`". The subset keeps the surface (existence + acyclicity
+  // validated in typecheck); constraint implication stays with
+  // #496's generic trait dispatch. A bare super-trait name is
+  // this package's own trait (prefixed under an import alias);
+  // a qualified `@alias.Trait` resolves through the import
+  // context, mirroring `extract_impl`'s trait resolution.
+  let supers : Array[String] = []
+  for super in decl.supers.to_array() {
+    let resolved = match super.trait_ {
+      Ident(name~) => decl_type_prefix(ctx) + name
+      Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, super.loc)
+      _ =>
+        raise error_at(
+          super.loc,
+          "qualified super-trait name is not supported in the subset",
+        )
+    }
+    if resolved == decl_type_prefix(ctx) + decl.name.name {
+      raise error_at(
+        super.loc,
+        "trait '\{decl.name.name}' cannot be its own super-trait",
+      )
+    }
+    if supers.contains(resolved) {
+      raise error_at(
+        super.loc,
+        "trait '\{decl.name.name}' lists super-trait '\{resolved}' twice",
+      )
+    }
+    supers.push(resolved)
   }
   check_attrs_accepted(decl.attrs, "trait '\{decl.name.name}'", decl.loc)
   let methods : Array[SubTraitMethod] = []
@@ -9378,6 +9412,7 @@ fn extract_trait_decl(
   }
   {
     name: decl_type_prefix(ctx) + decl.name.name,
+    supers,
     methods,
     is_pub: match decl.vis {
       Pub(..) => true
@@ -10557,6 +10592,132 @@ fn extract_program(
   source : String,
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
   extract_program_with_prefix(source, None, "native")
+}
+
+///|
+/// Whether a file's `options(targets)` list (moon.pkg file-level
+/// target gating, e.g. `["not", "js"]` or `["js"]`) includes
+/// `target`. The list is a single predicate: a leading `"not"`
+/// negates the rest (`["not", "js"]` holds for every target
+/// except `js`), otherwise the list is a positive disjunction
+/// (`["native", "llvm"]` holds for `native` and `llvm`). Atoms
+/// follow the `#cfg` predicate semantics (`eval_cfg_predicate`):
+/// `"debug"` holds only for the `native` target (this frontend
+/// builds debug native binaries by default; wasm/js builds are
+/// release) and `"release"` holds for every non-native target;
+/// every other atom is compared against `target` as a string.
+/// An empty list holds for every target.
+fn file_targets_include(targets : Array[String], target : String) -> Bool {
+  fn atom_holds(atom : String) -> Bool {
+    match atom {
+      "debug" => target == "native"
+      "release" => target != "native"
+      _ => atom == target
+    }
+  }
+  match targets.get(0) {
+    Some("not") => {
+      for atom in targets[1:] {
+        if atom_holds(atom) {
+          return false
+        }
+      }
+      true
+    }
+    _ => {
+      for atom in targets {
+        if atom_holds(atom) {
+          return true
+        }
+      }
+      false
+    }
+  }
+}
+
+///|
+/// Drop the files of a `// __FILE__ <basename>`-delimited
+/// concatenated source (the census / cold-cache harness splice
+/// several package files into one text unit) whose
+/// `options(targets)` list excludes `target`. Excluded files are
+/// replaced by the same number of blank lines, so every surviving
+/// declaration keeps its original line number and downstream
+/// diagnostics still map to the concatenated text. A file with no
+/// entry in `file_targets` is kept unconditionally, and a source
+/// without any `// __FILE__` marker is returned unchanged, so
+/// single-file compiles and ordinary concatenated sources behave
+/// exactly as before. Only the main package is filtered here:
+/// imported packages go through their own `moon.pkg` target
+/// selection upstream and are extracted unchanged.
+fn filter_source_by_file_targets(
+  source : String,
+  file_targets : Map[String, Array[String]],
+  target : String,
+) -> String {
+  if file_targets.length() == 0 {
+    return source
+  }
+  let segments : Array[(String?, Array[String])] = []
+  let mut current_name : String? = None
+  let mut current_lines : Array[String] = []
+  for line in source.split("\n") {
+    let owned = line.to_owned()
+    if owned.has_prefix("// __FILE__ ") {
+      segments.push((current_name, current_lines))
+      current_name = Some(owned[12:].to_owned())
+      // The marker line belongs to its file: keeping it in
+      // `lines` makes an excluded file blank out exactly its own
+      // line count (marker included), so surviving declarations
+      // keep their original line numbers.
+      current_lines = [owned]
+    } else {
+      current_lines.push(owned)
+    }
+  }
+  segments.push((current_name, current_lines))
+  // The first segment is the preamble before the first marker;
+  // it has no file name and is always kept.
+  let out : Array[String] = []
+  for (name, lines) in segments {
+    let keep = match name {
+      None => true
+      Some(file_name) =>
+        match file_targets.get(file_name) {
+          Some(targets) => file_targets_include(targets, target)
+          None => true
+        }
+    }
+    if keep {
+      for line in lines {
+        out.push(line)
+      }
+    } else {
+      for _ in lines {
+        out.push("")
+      }
+    }
+  }
+  out.join("\n")
+}
+
+///|
+/// `extract_program_with_prefix` after applying
+/// `filter_source_by_file_targets`: the main package's
+/// `// __FILE__`-delimited files whose `options(targets)` list
+/// excludes `target` are blanked out before parsing, so their
+/// declarations never reach any pre-pass or the main loop. An
+/// empty `file_targets` map is a no-op, keeping the historical
+/// single-file behaviour.
+fn extract_program_with_file_targets(
+  source : String,
+  file_targets : Map[String, Array[String]],
+  target : String,
+) -> (SubProgram, ExtractCtx) raise FrontendError {
+  extract_program_with_prefix(
+    filter_source_by_file_targets(source, file_targets, target),
+    None,
+    target,
+  )
 }
 
 ///|

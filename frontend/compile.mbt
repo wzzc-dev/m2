@@ -49,8 +49,39 @@ pub fn compile_ir_with_imports_for_target(
   import_sources : Map[String, String],
   target : String,
 ) -> @IR.Module raise FrontendError {
+  compile_ir_with_imports_for_target_with_files(
+    source,
+    import_sources,
+    target,
+    Map([]),
+  )
+}
+
+///|
+/// Like `compile_ir_with_imports_for_target`, additionally
+/// applying file-level target gating to the main package: when
+/// `source` is a `// __FILE__ <basename>`-delimited concatenation
+/// of package files, `file_targets` maps each basename to its
+/// `options(targets)` list from the package's `moon.pkg`, and
+/// files whose list excludes `target` are blanked out (same line
+/// count) before extraction. This is the census / cold-cache
+/// harness path: builtin's `stringbuilder_buffer.mbt` (`["not",
+/// "js"]`) and `stringbuilder_concat.mbt` (`["js"]`) both declare
+/// `struct StringBuilder`, so an unfiltered concatenation collides
+/// at typecheck; gating by file keeps exactly the one declaration
+/// the current target compiles. Imported packages are unaffected
+/// (their own `moon.pkg` selection happens upstream). An empty
+/// map disables gating entirely.
+pub fn compile_ir_with_imports_for_target_with_files(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+  file_targets : Map[String, Array[String]],
+) -> @IR.Module raise FrontendError {
   try {
-    let (program, ctx) = extract_program_with_prefix(source, None, target)
+    let (program, ctx) = extract_program_with_file_targets(
+      source, file_targets, target,
+    )
     let typed = check_program_with_imports(program, import_sources, ctx, false)
     lower_program(typed, false)
   } catch {

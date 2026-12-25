@@ -25907,6 +25907,39 @@ fn check_program(
     }
     traits.set(decl.name, decl)
   }
+  // Super-trait surface validation: every named super-trait must
+  // be declared, and the chain must be acyclic. Sub-trait
+  // constraints do not imply super-trait impls yet (#496), so
+  // this is the only super-trait check the subset performs.
+  for decl in program.traits {
+    for super_name in decl.supers {
+      if !traits.contains(super_name) {
+        raise FrontendError(
+          "trait '\{decl.name}' extends unknown super-trait '\{super_name}'",
+        )
+      }
+    }
+  }
+  fn visit_super_chain(
+    name : String,
+    stack : Array[String],
+  ) -> Unit raise FrontendError {
+    if stack.contains(name) {
+      raise FrontendError(
+        "trait super-trait cycle detected: \{stack.join(" -> ")} -> \{name}",
+      )
+    }
+    match traits.get(name) {
+      Some(decl) =>
+        for super_name in decl.supers {
+          visit_super_chain(super_name, stack + [name])
+        }
+      None => ()
+    }
+  }
+  for decl in program.traits {
+    visit_super_chain(decl.name, [])
+  }
   // Top-level constants: validate the declared type, the folded
   // initializer's type, and name uniqueness. The folded initializer
   // is a literal, so it is checked with an empty environment (no
