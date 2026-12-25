@@ -1498,6 +1498,15 @@ priv struct ExtractCtx {
   /// template. Filled by `extract_program_with_prefix` before any
   /// function is extracted, so uses may precede the declaration.
   type_aliases : Map[String, SubTypeAlias]
+  /// `#valtype` by-value tuple structs (`Umul128(UInt64, UInt64)`),
+  /// keyed by effective internal name (`<alias>__Name` when extracted
+  /// under a prefix, else the bare name) to the field types in
+  /// declaration order. `extract_type` degrades a use to the plain
+  /// `TyTuple` of those fields, and construction / destructuring
+  /// desugar to the tuple forms; the declaration itself produces no
+  /// type. Filled by `extract_program_with_prefix` before any
+  /// function is extracted, so uses may precede the declaration.
+  valtype_tuples : Map[String, Array[Ty]]
   /// MoonBit compile target the source is being extracted for
   /// (`"native"`, `"wasm"`, `"js"` or `"wasm-gc"`). Used to
   /// evaluate `#cfg` predicates: a declaration guarded by a
@@ -3347,13 +3356,16 @@ fn extract_type(
           }
         }
         _ =>
-          // Named struct/enum types are resolved against the program's
-          // declarations at typecheck time; extraction only records
-          // the name (or, with type arguments, `TyNamedArgs`). When
-          // extracting an imported package, a bare name is the
-          // package's own type and takes the package prefix.
+          // A `#valtype` by-value tuple struct (`Umul128(UInt64,
+          // UInt64)`) degrades to the plain `TyTuple` of its scalar
+          // fields, registered in the first pass (`ctx.valtype_tuples`).
+          // It takes no type arguments; construction and destructuring
+          // desugar to the tuple forms at their own sites.
           if tys.length() == 0 {
-            TyNamed(prefix_named_type(name, ctx))
+            match ctx.valtype_tuples.get(prefix_named_type(name, ctx)) {
+              Some(fields) => TyTuple(fields)
+              None => TyNamed(prefix_named_type(name, ctx))
+            }
           } else {
             let args : Array[Ty] = []
             for arg in tys.to_array() {
@@ -3922,7 +3934,21 @@ fn extract_pattern(
           }
         None => ()
       }
-      SPConstr(name, arg_pats)
+      // A `#valtype` tuple struct destructuring (`let Umul128(lo,
+      // hi) = ...`) degrades to the plain tuple pattern of the same
+      // arity; the declaration was registered in `ctx.valtype_tuples`.
+      if ctx.valtype_tuples.contains(name) {
+        let arity = ctx.valtype_tuples.get(name).unwrap().length()
+        if arg_pats.length() != arity {
+          raise error_at(
+            loc,
+            "'\{constr.name.name}' pattern expects \{arity} field(s) in the subset, got \{arg_pats.length()}",
+          )
+        }
+        SPTuple(arg_pats)
+      } else {
+        SPConstr(name, arg_pats)
+      }
     }
     ConstrAny(loc~, ..) =>
       raise error_at(
@@ -4834,7 +4860,25 @@ fn extract_expr(
                 }
                 _ => ()
               }
-              if constr.name.name == "Byte" {
+              // A `#valtype` tuple struct construction
+              // (`Umul128(lo, hi)`) degrades to the plain tuple
+              // literal of the same arity: the declaration was
+              // registered in `ctx.valtype_tuples`, so a use with
+              // the wrong arity is rejected here rather than
+              // mis-typed as an enum construction.
+              if ctx.valtype_tuples.contains(variant_name) {
+                let arity = ctx.valtype_tuples
+                  .get(variant_name)
+                  .unwrap()
+                  .length()
+                if arguments.length() != arity {
+                  raise error_at(
+                    loc,
+                    "'\{constr.name.name}' takes exactly \{arity} argument(s) in the subset",
+                  )
+                }
+                STupleLit(arguments)
+              } else if constr.name.name == "Byte" {
                 // The parser treats capitalized calls as constructors
                 // (see above); `Byte(x)` is the `Int32::to_byte`
                 // conversion, like the `Ident` arm's `Byte` case.
@@ -8670,53 +8714,49 @@ fn extract_fun(
       }
     None => ()
   }
-  // Materialize a `Self` / `Self[T]` first parameter to the
-  // receiver's own type, keeping the element arguments of the
-  // `Self[...]` spelling (`Self[T]` -> `Array[T]`). The rest of
-  // the pipeline only knows the concrete `Ty` variants. Only a
-  // receiver-shaped first parameter is rewritten: an associated
-  // function's first parameter is a data parameter and may spell
-  // a non-receiver type.
-  let params = match receiver {
+  // Materialize `Self` / `Self[T]` at every position of a
+  // receiver-shaped `Type::method` signature (parameters and the
+  // return type, including nested positions such as `Array[Self]`)
+  // to the receiver's own type, keeping the element arguments of
+  // the `Self[...]` spelling (`Self[T]` -> `Array[T]`). The rest
+  // of the pipeline only knows the concrete `Ty` variants. The
+  // rewrite is gated on the first parameter being receiver-shaped:
+  // an associated function's first parameter is a data parameter
+  // and may spell a non-receiver type, and its `Self` occurrences
+  // keep the ordinary rejection.
+  let self_materialized = match receiver {
     Some(recv) =>
       match params.get(0) {
-        Some((param_name, self_ty)) =>
-          if !is_receiver_type(recv, self_ty) {
-            params
-          } else {
-            match self_ty {
-              TyNamed(name) if name == "Self" => {
-                let rewritten : Array[(String, Ty)] = [
-                  (param_name, receiver_ty(recv)),
-                ]
-                let mut i = 1
-                while i < params.length() {
-                  rewritten.push(params[i])
-                  i = i + 1
-                }
-                rewritten
-              }
-              TyNamedArgs(name, args) if name == "Self" => {
-                let rewritten : Array[(String, Ty)] = [
-                  (param_name, receiver_ty_args(recv, args)),
-                ]
-                let mut i = 1
-                while i < params.length() {
-                  rewritten.push(params[i])
-                  i = i + 1
-                }
-                rewritten
-              }
-              _ => params
-            }
-          }
-        None => params
+        Some((_, self_ty)) => is_receiver_type(recv, self_ty)
+        None => false
       }
-    None => params
+    None => false
+  }
+  let params = if self_materialized {
+    match receiver {
+      Some(recv) => {
+        let rewritten : Array[(String, Ty)] = []
+        for (param_name, param_ty) in params {
+          rewritten.push((param_name, materialize_self_ty(param_ty, recv)))
+        }
+        rewritten
+      }
+      None => params
+    }
+  } else {
+    params
   }
   let ret = match fun_decl.return_type {
     Some(ty) => extract_type(ty, type_params, ctx)
     None => TyUnit
+  }
+  let ret = if self_materialized {
+    match receiver {
+      Some(recv) => materialize_self_ty(ret, recv)
+      None => ret
+    }
+  } else {
+    ret
   }
   // An inline `fn ... = "%name"` primitive stub (core's
   // `builtin` declarations) is synthesized from the family table
@@ -8737,10 +8777,18 @@ fn extract_fun(
       }
       Some(body_expr)
     }
-    DeclStubs(_) =>
-      raise error_at(
-        loc, "external/embedded function stubs are not supported in the subset",
-      )
+    DeclStubs(stubs) =>
+      if is_fma_extern_stub(stubs) {
+        // The whitelisted `extern "C" fn fused_multiply_add = "fma"`
+        // declaration: the signature is registered and callers may
+        // call it; the body is supplied by the platform C runtime.
+        // Like a `declare fn` stub, it lowers to a default return.
+        None
+      } else {
+        raise error_at(
+          loc, "external/embedded function stubs are not supported in the subset",
+        )
+      }
     DeclNone =>
       // A `declare fn` stub (core `bytes_find.mbt`): the signature
       // is registered and callers may call it; the body is
@@ -8922,6 +8970,63 @@ fn receiver_ty_args(receiver : String, args : Array[Ty]) -> Ty {
     // type arguments in order.
     "Result" => TyNamedArgs("Result", args)
     _ => receiver_ty(receiver)
+  }
+}
+
+///|
+/// Materialize every `Self` / `Self[...]` occurrence in a
+/// `Type::method` signature (parameters and return type, including
+/// nested positions such as `Array[Self]` and `(Self, Self)`) to
+/// the receiver's own type, keeping the element arguments of the
+/// `Self[...]` spelling (`Self[T]` -> `Array[T]`, `Self` on a scalar
+/// receiver -> its `Ty`). Only called once the first parameter has
+/// been confirmed receiver-shaped (`is_receiver_type`): an
+/// associated function's first parameter is a data parameter and
+/// may spell a non-receiver type, so its `Self` occurrences keep
+/// the ordinary rejection. The first parameter's existing
+/// rewrite is the special case of this pass at position 0.
+fn materialize_self_ty(ty : Ty, receiver : String) -> Ty {
+  match ty {
+    TyNamed(name) if name == "Self" => receiver_ty(receiver)
+    TyNamedArgs(name, args) if name == "Self" =>
+      receiver_ty_args(receiver, args)
+    TyArray(elem) => TyArray(materialize_self_ty(elem, receiver))
+    TyFixedArray(elem) => TyFixedArray(materialize_self_ty(elem, receiver))
+    TyArrayView(elem) => TyArrayView(materialize_self_ty(elem, receiver))
+    TyMutArrayView(elem) => TyMutArrayView(materialize_self_ty(elem, receiver))
+    TyReadOnlyArray(elem) =>
+      TyReadOnlyArray(materialize_self_ty(elem, receiver))
+    TyUninitializedArray(elem) =>
+      TyUninitializedArray(materialize_self_ty(elem, receiver))
+    TyMap(key, value) =>
+      TyMap(
+        materialize_self_ty(key, receiver),
+        materialize_self_ty(value, receiver),
+      )
+    TySet(elem) => TySet(materialize_self_ty(elem, receiver))
+    TyNamedArgs(name, args) => {
+      let substituted : Array[Ty] = []
+      for arg in args {
+        substituted.push(materialize_self_ty(arg, receiver))
+      }
+      TyNamedArgs(name, substituted)
+    }
+    TyFn(params, ret) => {
+      let substituted : Array[Ty] = []
+      for param in params {
+        substituted.push(materialize_self_ty(param, receiver))
+      }
+      TyFn(substituted, materialize_self_ty(ret, receiver))
+    }
+    TyTuple(elems) => {
+      let substituted : Array[Ty] = []
+      for elem in elems {
+        substituted.push(materialize_self_ty(elem, receiver))
+      }
+      TyTuple(substituted)
+    }
+    TyIter(elem) => TyIter(materialize_self_ty(elem, receiver))
+    _ => ty
   }
 }
 
@@ -10417,6 +10522,78 @@ fn is_builtin_abstract_type(name : String) -> Bool {
 }
 
 ///|
+/// Whether a `TupleStruct` declaration is a `#valtype` by-value
+/// tuple struct (core `double_ryu_nonjs.mbt`'s `priv struct
+/// Umul128(UInt64, UInt64)` / `Pow5Pair` / `MulShiftAll64Result`):
+/// every field is a scalar value type, so the name degrades to the
+/// plain `TyTuple` of its fields (see `register_valtype_tuple_struct`
+/// and the `ctx.valtype_tuples` lookup in `extract_type`). A
+/// non-`#valtype` tuple struct, one with a type parameter, or one
+/// with a non-scalar field keeps the rejection. The `priv` spelling
+/// is irrelevant: registration is scoped to the extracting package
+/// and degrades to a tuple, which carries no visibility of its own.
+fn is_valtype_tuple_struct_decl(decl : @syntax.TypeDecl) -> Bool {
+  if decl.params.length() != 0 {
+    return false
+  }
+  if !has_attr_named(decl.attrs, "valtype") {
+    return false
+  }
+  match decl.components {
+    TupleStruct(fields) => {
+      if fields.length() < 2 {
+        return false
+      }
+      let mut all_scalar = true
+      for field_ty in fields.iter() {
+        if !is_valtype_scalar_field(field_ty) {
+          all_scalar = false
+          break
+        }
+      }
+      all_scalar
+    }
+    _ => false
+  }
+}
+
+///|
+/// Whether a `TupleStruct` field type is one of the scalar value
+/// types a `#valtype` tuple struct may hold (`UInt64` / `Int32` /
+/// `Bool` / ...). Only bare scalar spellings qualify; containers,
+/// named types and type parameters keep the declaration rejected.
+fn is_valtype_scalar_field(ty : @syntax.Type) -> Bool {
+  match ty {
+    Name(constr_id~, tys~, ..) =>
+      if tys.length() != 0 {
+        false
+      } else {
+        match constr_id.id {
+          @syntax.Ident(name~) =>
+            match name {
+              "Bool"
+              | "Byte"
+              | "Char"
+              | "Int"
+              | "Int32"
+              | "Int64"
+              | "UInt"
+              | "UInt32"
+              | "UInt64"
+              | "Int16"
+              | "UInt16"
+              | "Float"
+              | "Double" => true
+              _ => false
+            }
+          _ => false
+        }
+      }
+    _ => false
+  }
+}
+
+///|
 /// Whether a `TupleStruct` declaration is a builtin spelling whose
 /// name `extract_type` already resolves through a dedicated arm:
 /// the single-field tuple struct `struct UninitializedArray[T](...)`
@@ -10440,6 +10617,43 @@ fn is_builtin_tuple_struct_decl(decl : @syntax.TypeDecl) -> Bool {
     TupleStruct(fields) => fields.length() == 1
     _ => false
   }
+}
+
+///|
+/// Register a `#valtype` by-value tuple struct in
+/// `ctx.valtype_tuples`, keyed by its effective internal name, so
+/// `extract_type` degrades a use to the plain `TyTuple` of the
+/// field types. The declaration itself produces no type. A
+/// duplicate registration (the same name declared twice) is
+/// rejected; the first-occurrence order is source order.
+fn register_valtype_tuple_struct(
+  decl : @syntax.TypeDecl,
+  ctx : ExtractCtx,
+) -> Unit raise FrontendError {
+  if decl.is_declare {
+    raise error_at(
+      decl.loc,
+      "declared type '\{decl.tycon}' has no body in the subset",
+    )
+  }
+  check_attrs_accepted(decl.attrs, "type '\{decl.tycon}'", decl.loc)
+  let internal = decl_type_prefix(ctx) + decl.tycon
+  if ctx.valtype_tuples.contains(internal) {
+    raise error_at(decl.loc, "duplicate type definition '\{internal}'")
+  }
+  let fields : Array[Ty] = []
+  match decl.components {
+    TupleStruct(field_tys) =>
+      for field_ty in field_tys.iter() {
+        fields.push(extract_type(field_ty, [], ctx))
+      }
+    _ =>
+      raise error_at(
+        decl.loc,
+        "only 'struct' and 'enum' type declarations are supported in the subset, got '\{decl.tycon}'",
+      )
+  }
+  ctx.valtype_tuples.set(internal, fields)
 }
 
 ///|
@@ -10894,7 +11108,23 @@ fn extract_program_with_prefix(
     builtin_methods,
     builtin_method_arities,
     type_aliases: Map([]),
+    valtype_tuples: Map([]),
     target,
+  }
+  // `#valtype` tuple structs are collected in a first pass (like
+  // type aliases) so a function may use one declared after it.
+  // Each degrades to the plain `TyTuple` of its scalar fields;
+  // `extract_type` consults `ctx.valtype_tuples` and construction /
+  // destructuring desugar to the tuple forms.
+  for impl_ in impls {
+    match impl_ {
+      TopTypeDef(decl) =>
+        if cfg_accepted(decl.attrs, target) &&
+          is_valtype_tuple_struct_decl(decl) {
+          register_valtype_tuple_struct(decl, ctx)
+        }
+      _ => ()
+    }
   }
   // Type aliases are collected in a first pass (like constants) so
   // a function may use an alias declared after it. Each target is
@@ -11167,6 +11397,12 @@ fn extract_program_with_prefix(
               }
               check_attrs_accepted(decl.attrs, "type '\{decl.tycon}'", decl.loc)
             }
+            // A `#valtype` by-value tuple struct was registered in
+            // the first pass (`register_valtype_tuple_struct`); the
+            // declaration itself produces no type, so it is accepted
+            // and ignored here. Uses degrade to the plain `TyTuple`
+            // of its scalar fields.
+            TupleStruct(_) if is_valtype_tuple_struct_decl(decl) => ()
             // The exact core spelling of the `Failure` suberror is
             // accepted and ignored: typecheck registers that shape
             // itself (`builtin_failure_decl`), so extracting it
@@ -12250,6 +12486,7 @@ fn collect_import_ctx(
     builtin_methods: Map([]),
     builtin_method_arities: Map([]),
     type_aliases: Map([]),
+    valtype_tuples: Map([]),
     target: "native",
   }
 }
@@ -13304,6 +13541,28 @@ fn inline_prim_name(stubs : @syntax.FuncStubs) -> String? {
 }
 
 ///|
+/// Whether a `DeclStubs` is the whitelisted
+/// `extern "C" fn ... = "fma"` declaration (core
+/// `double_fma_native.mbt`): the only `extern "C"` stub in the
+/// builtin package. Every other language/embedded stub (`"js"`
+/// stubs, other `extern "C"` names, `Import` two-string stubs)
+/// keeps the ordinary rejection.
+fn is_fma_extern_stub(stubs : @syntax.FuncStubs) -> Bool {
+  match stubs {
+    @syntax.Embedded(language~, code~) =>
+      match language {
+        Some("C") =>
+          match code {
+            @syntax.CodeString("fma") => true
+            _ => false
+          }
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
 /// The `Ty` of a builtin primitive self type by its core spelling
 /// (`Int32`/`Int` -> `TyInt`, `UInt32`/`UInt` -> `TyUInt`, ...);
 /// `None` for container spellings and non-primitive names.
@@ -13370,43 +13629,25 @@ fn extract_inline_prim_fun(
     Some(type_name) => builtin_receiver_name(type_name)
     None => None
   }
-  // Materialize a `Self` / `Self[T]` first parameter to the
-  // receiver's own type, mirroring `extract_fun`: an inline
-  // primitive stub's `self : Self` (core `SourceLoc::repr`)
-  // resolves only through the known receiver. Without a
-  // receiver, `Self` stays unresolved and typecheck rejects it.
+  // Materialize `Self` / `Self[...]` at every position of the
+  // signature (parameters and return type) to the receiver's own
+  // type, mirroring `extract_fun`: an inline primitive stub's
+  // `self : Self` (core `SourceLoc::repr`) resolves only through
+  // the known receiver. Without a receiver, `Self` stays
+  // unresolved and typecheck rejects it.
   let params = match recv {
-    Some(recv_) =>
-      match params.get(0) {
-        Some((param_name, self_ty)) =>
-          match self_ty {
-            TyNamed(name) if name == "Self" => {
-              let rewritten : Array[(String, Ty)] = [
-                (param_name, receiver_ty(recv_)),
-              ]
-              let mut i = 1
-              while i < params.length() {
-                rewritten.push(params[i])
-                i = i + 1
-              }
-              rewritten
-            }
-            TyNamedArgs(name, args_) if name == "Self" => {
-              let rewritten : Array[(String, Ty)] = [
-                (param_name, receiver_ty_args(recv_, args_)),
-              ]
-              let mut i = 1
-              while i < params.length() {
-                rewritten.push(params[i])
-                i = i + 1
-              }
-              rewritten
-            }
-            _ => params
-          }
-        None => params
+    Some(recv_) => {
+      let rewritten : Array[(String, Ty)] = []
+      for (param_name, param_ty) in params {
+        rewritten.push((param_name, materialize_self_ty(param_ty, recv_)))
       }
+      rewritten
+    }
     None => params
+  }
+  let ret = match recv {
+    Some(recv_) => materialize_self_ty(ret, recv_)
+    None => ret
   }
   let args : Array[SubExpr] = []
   for pair in params {

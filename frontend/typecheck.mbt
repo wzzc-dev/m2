@@ -842,13 +842,21 @@ fn resolve_labelled_args(
   positional : Array[SubExpr],
   labelled : Array[(String, SubExpr, Bool)],
   callee_desc : String,
+  skip_receiver : Bool,
 ) -> Array[(SubExpr, String, Int32)] raise FrontendError {
   let resolved : Array[(SubExpr, String, Int32)] = []
   let used : Array[Bool] = []
   for _ in names {
     used.push(false)
   }
-  let mut pos_index = 0
+  // A builtin dot call's first parameter is the receiver itself,
+  // supplied by the call site rather than by an argument: positionals
+  // start at parameter 1 and parameter 0 counts as used, so the
+  // gap-fill below does not demand a source argument for `self`.
+  let mut pos_index = if skip_receiver { 1 } else { 0 }
+  if skip_receiver {
+    used[0] = true
+  }
   for arg in positional {
     // Advance past labelled/optional parameters: positionals
     // never fill them.
@@ -5762,6 +5770,7 @@ fn check_builtin_method_call(
       arguments,
       labelled,
       raw_sig.param_names[0] + "." + method,
+      true,
     )
     // The receiver slot (parameter 0) is the already-checked
     // receiver value, not a source argument.
@@ -8298,6 +8307,7 @@ fn check_expr_mut_try(
           arguments,
           [],
           name,
+          false,
         )
         let typed_args = check_resolved_labelled_args(
           ordered, raw_sig, env, mut_env, loops, sigs, ret_ty, generic, records,
@@ -8465,6 +8475,7 @@ fn check_expr_mut_try(
         positional,
         labelled,
         name,
+        false,
       )
       let typed_args = check_resolved_labelled_args(
         ordered, raw_sig, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
