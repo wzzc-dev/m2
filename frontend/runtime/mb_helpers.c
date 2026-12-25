@@ -247,6 +247,54 @@ int32_t mb_popcnt64(int64_t a) {
  * primitive (MoonLLVM has no `createSqrt`). */
 double mb_sqrt64(double a) { return sqrt(a); }
 
+/* `int32_t mb_string_unsafe_char_at(uint16_t *, int32_t)` for
+ * the inline `"%string.unsafe_char_at"` primitive: the
+ * unchecked code point at a UTF-16 index, joining a
+ * leading+trailing surrogate pair (core `String::unsafe_char_at`
+ * via `code_point_of_surrogate_pair`). Out-of-range access is
+ * UB, matching core's `#unsafe` contract. */
+int32_t mb_string_unsafe_char_at(const uint16_t *s, int32_t index) {
+  uint16_t c1 = s[index];
+  if (c1 >= 0xD800 && c1 <= 0xDBFF) {
+    uint16_t c2 = s[index + 1];
+    return (int32_t)((c1 - 0xD800) * 0x400 + (c2 - 0xDC00) + 0x10000);
+  }
+  return (int32_t)c1;
+}
+
+/* `int32_t mb_string_char_length(uint16_t *)` for the inline
+ * `"%string.char_length"` primitive: the whole-string form of
+ * core `String::char_length` (start 0, end length). A
+ * leading+trailing surrogate pair counts as one code point; a
+ * leading surrogate followed (in range) by any other unit aborts
+ * with the same message as core, and every other unit (including a
+ * lone trailing surrogate or a leading surrogate as the last unit)
+ * counts as one. */
+int32_t mb_string_char_length(const uint16_t *s) {
+  int32_t len = mb_length(s);
+  int32_t count = 0;
+  for (int32_t i = 0; i < len; ) {
+    uint16_t c1 = s[i];
+    if (c1 >= 0xD800 && c1 <= 0xDBFF && i + 1 < len) {
+      uint16_t c2 = s[i + 1];
+      if (c2 >= 0xDC00 && c2 <= 0xDFFF) {
+        count++;
+        i += 2;
+        continue;
+      }
+      fprintf(stderr, "invalid surrogate pair\n");
+      abort();
+    }
+    count++;
+    i++;
+  }
+  return count;
+}
+
+/* `double mb_floor64(double)` for the inline `"%f64_floor"`
+ * primitive (MoonMIR has no floor IR builder). */
+double mb_floor64(double a) { return floor(a); }
+
 /* `uint64_t mb_f64_to_u64(double)` for the inline `"%f64.to_u64"`
  * primitive (the riscv64 backend has no `FPToUI(64,64)` cast).
  * Plain C conversion: out-of-range/NaN inputs are the caller's
@@ -1570,6 +1618,12 @@ int32_t mb_popcnt64_a64(int64_t a) __asm__("_" "mb_popcnt64");
 int32_t mb_popcnt64_a64(int64_t a) { return mb_popcnt64(a); }
 double mb_sqrt64_a64(double a) __asm__("_" "mb_sqrt64");
 double mb_sqrt64_a64(double a) { return mb_sqrt64(a); }
+double mb_floor64_a64(double a) __asm__("_" "mb_floor64");
+double mb_floor64_a64(double a) { return mb_floor64(a); }
+int32_t mb_string_char_length_a64(const uint16_t *a) __asm__("_" "mb_string_char_length");
+int32_t mb_string_char_length_a64(const uint16_t *a) { return mb_string_char_length(a); }
+int32_t mb_string_unsafe_char_at_a64(const uint16_t *a, int32_t b) __asm__("_" "mb_string_unsafe_char_at");
+int32_t mb_string_unsafe_char_at_a64(const uint16_t *a, int32_t b) { return mb_string_unsafe_char_at(a, b); }
 int mb_bytes_equal_a64(const uint8_t *a, const uint8_t *b) __asm__("_" "mb_bytes_equal");
 int mb_bytes_equal_a64(const uint8_t *a, const uint8_t *b) { return mb_bytes_equal(a, b); }
 uint64_t mb_f64_to_u64_a64(double a) __asm__("_" "mb_f64_to_u64");

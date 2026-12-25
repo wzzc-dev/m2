@@ -8015,6 +8015,9 @@ fn lower_program(
     ("mb_popcnt32", i32_as_type, [i32_as_type]),
     ("mb_popcnt64", i32_as_type, [i64_as_type]),
     ("mb_sqrt64", f64_as_type, [f64_as_type]),
+    ("mb_floor64", f64_as_type, [f64_as_type]),
+    ("mb_string_char_length", i32_as_type, [ptr_as_type]),
+    ("mb_string_unsafe_char_at", i32_as_type, [ptr_as_type, i32_as_type]),
     ("mb_bytes_equal", (i1_ty : &@IR.Type), [ptr_as_type, ptr_as_type]),
     ("mb_f64_to_u64", i64_as_type, [f64_as_type]),
   ]
@@ -13792,6 +13795,53 @@ fn Lowerer::lower_prim(
       let b = lower_arg(args[1], "second argument")
       Some(compare("!=", args[0], args[1], a, b))
     }
+    "%string.char_length" => {
+      let value = lower_arg(args[0], "argument")
+      let count = self.call_runtime("mb_string_char_length", [value])
+      if !self.block_terminated() {
+        self.drop_value(args[0].ty, value)
+      }
+      Some(count)
+    }
+    "%string.unsafe_char_at" => {
+      let value = lower_arg(args[0], "argument")
+      let index = lower_arg(args[1], "index")
+      let code_point = self.call_runtime("mb_string_unsafe_char_at", [
+        value, index,
+      ])
+      if !self.block_terminated() {
+        self.drop_value(args[0].ty, value)
+      }
+      Some(code_point)
+    }
+    "%f64_floor" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.call_runtime("mb_floor64", [value]))
+    }
+    "%i32.is_leading_surrogate"
+    | "%i32.is_trailing_surrogate"
+    | "%u16.is_leading_surrogate"
+    | "%u16.is_trailing_surrogate" => {
+      // Range test `lo <= u <= hi` as two unsigned compares
+      // (the receiver's container is `i32` for both widths;
+      // `UInt16` values are already normalized to the low 16
+      // bits on store).
+      let value = lower_arg(args[0], "argument")
+      let (lo, hi) = match name {
+        "%i32.is_leading_surrogate" | "%u16.is_leading_surrogate" =>
+          (0xD800, 0xDBFF)
+        _ => (0xDC00, 0xDFFF)
+      }
+      let ge = self.builder.createICmpUGE(
+        value,
+        (self.ctx.getConstInt32(lo) : &@IR.Value),
+      )
+      let le = self.builder.createICmpULE(
+        value,
+        (self.ctx.getConstInt32(hi) : &@IR.Value),
+      )
+      Some(self.builder.createAnd(ge, le))
+    }
     "%f64.is_nan" => {
       // NaN is the only double unordered with itself.
       let value = lower_arg(args[0], "argument")
@@ -14016,6 +14066,19 @@ fn Lowerer::lower_prim(
       let value = lower_arg(args[0], "argument")
       Some(self.builder.createTrunc(value, (self.i32_ty : &@IR.IntegerType)))
     }
+    "%u64.to_u16" => {
+      let value = lower_arg(args[0], "argument")
+      let truncated = self.builder.createTrunc(
+        value,
+        (self.i32_ty : &@IR.IntegerType),
+      )
+      Some(self.normalize_int16(truncated, ResUInt16))
+    }
+    "%i32_to_u64" => {
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createSExt(value, (self.i64_ty : &@IR.IntegerType)))
+    }
+    "%u16_to_char" => Some(lower_arg(args[0], "argument"))
     "%u32.to_u64" => {
       let value = lower_arg(args[0], "argument")
       Some(self.builder.createZExt(value, (self.i64_ty : &@IR.IntegerType)))

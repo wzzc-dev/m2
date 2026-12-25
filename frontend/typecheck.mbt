@@ -3879,6 +3879,106 @@ fn is_integer_literal(expr : SubExpr) -> Bool {
 }
 
 ///|
+/// Re-check a numeric-literal operand of an arithmetic operator
+/// against its partner's type when the two came out with
+/// different numeric types. The enclosing `expected` hint may
+/// have retyped the literal to a type that disagrees with the
+/// other operand (`(0x1UL << 11) - 1` in an `Int`-returning
+/// function: the `1` must stay `UInt64`, not become `Int`).
+/// Non-literal operands and already-agreeing pairs pass through
+/// unchanged; the existing `require_same_*` validation then
+/// reports any genuine mismatch.
+fn coerce_literal_operand(
+  lhs : SubExpr,
+  rhs : SubExpr,
+  lhs_typed : TypedExpr,
+  rhs_typed : TypedExpr,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  in_try : Bool,
+) -> (TypedExpr, TypedExpr) raise FrontendError {
+  if is_numeric_literal(lhs) &&
+    !res_eq(lhs_typed.ty, rhs_typed.ty) &&
+    (is_integer_ty(rhs_typed.ty) || is_float_ty(rhs_typed.ty)) {
+    (
+      check_expr_mut_try(
+        lhs,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(rhs_typed.ty),
+        in_try,
+      ),
+      rhs_typed,
+    )
+  } else if is_numeric_literal(rhs) &&
+    !res_eq(lhs_typed.ty, rhs_typed.ty) &&
+    (is_integer_ty(lhs_typed.ty) || is_float_ty(lhs_typed.ty)) {
+    (
+      lhs_typed,
+      check_expr_mut_try(
+        rhs,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(lhs_typed.ty),
+        in_try,
+      ),
+    )
+  } else {
+    (lhs_typed, rhs_typed)
+  }
+}
+
+///|
+/// Whether `expr` is a numeric literal (`Int`/`Int64`/`UInt`/
+/// `UInt64`/`Float`/`Double`) whose type a numeric context can
+/// still coerce (the `SIntLit`/`SDoubleLit` expected arms). Used
+/// by the arithmetic arms to re-check a literal operand against
+/// the other operand's type when the enclosing `expected` hint
+/// does not apply.
+fn is_numeric_literal(expr : SubExpr) -> Bool {
+  match expr {
+    SIntLit(_)
+    | SIntWideLit(_)
+    | SIntOverflowLit
+    | SIntUInt64Lit(_)
+    | SInt64Lit(_)
+    | SUIntLit(_)
+    | SUInt64Lit(_)
+    | SFloatLit(_)
+    | SDoubleLit(_) => true
+    _ => false
+  }
+}
+
+///|
+/// The `Double` value of an integer literal expression. The///|
 /// The `Double` value of an integer literal expression. The
 /// `2^63` overflow sentinel is the parser-folded `-9223372036854775808`
 /// (negative), converted through `Int64` minimum.
@@ -5987,6 +6087,48 @@ fn primitive_method_prim(
     ("BytesView", "start") => Some(("%bytesview.start", [], ResInt))
     ("Int64", "reinterpret_as_uint64") =>
       Some(("%i64.to_u64_reinterpret", [], ResUInt64))
+    ("UInt64", "to_int") => Some(("%u64.to_i32", [], ResInt))
+    ("UInt64", "reinterpret_as_int64") =>
+      Some(("%u64.to_i64_reinterpret", [], ResInt64))
+    ("UInt64", "to_uint16") => Some(("%u64.to_u16", [], ResUInt16))
+    // `UInt16::to_uint64` (core `uint16.mbt`): zero-extend
+    // through `Int64` (`self.to_int().to_uint64()`); the
+    // container is already `i32`, so the widening is a `ZExt`.
+    ("UInt16", "to_uint64") => Some(("%u16_to_i64", [], ResUInt64))
+    // `UInt16::unsafe_to_char` (core `uint16.mbt`):
+    // `self.to_int().unsafe_to_char()`, i.e. the unchecked
+    // code-point reinterpret.
+    ("UInt16", "unsafe_to_char") => Some(("%u16_to_char", [], ResChar))
+    ("Int32", "unsafe_to_char") => Some(("%char_from_int", [], ResChar))
+    // `Int32::to_uint64` (core `int32.mbt`): sign-extend
+    // through `Int64` then reinterpret.
+    ("Int32", "to_uint64") => Some(("%i32_to_u64", [], ResUInt64))
+    // Zero-argument `String::char_length` (core `string.mbt` with
+    // `start=0`, `end=length`): the UTF-16 surrogate-pair walk
+    // itself, lowered through the `mb_string_char_length` runtime
+    // helper. The labelled `start~`/`end?` forms stay out of
+    // scope (see the header comment).
+    ("String", "char_length") => Some(("%string.char_length", [], ResInt))
+    // `String::unsafe_char_at(index : Int32) -> Char` (core
+    // `string.mbt`): the unchecked code point at a UTF-16
+    // index, joining a surrogate pair when needed. Lowered
+    // through `mb_string_unsafe_char_at`.
+    ("String", "unsafe_char_at") =>
+      Some(("%string.unsafe_char_at", [ResInt], ResChar))
+    ("Double", "floor") => Some(("%f64_floor", [], ResDouble))
+    // UTF-16 surrogate range tests (core `Int32` / `UInt16`):
+    // a code unit is a leading surrogate iff `0xD800 <= u <=
+    // 0xDBFF` and a trailing surrogate iff `0xDC00 <= u <=
+    // 0xDFFF`. The check_prim arms lower them as two unsigned
+    // compares joined by `&&`.
+    ("Int32", "is_leading_surrogate") =>
+      Some(("%i32.is_leading_surrogate", [], ResBool))
+    ("Int32", "is_trailing_surrogate") =>
+      Some(("%i32.is_trailing_surrogate", [], ResBool))
+    ("UInt16", "is_leading_surrogate") =>
+      Some(("%u16.is_leading_surrogate", [], ResBool))
+    ("UInt16", "is_trailing_surrogate") =>
+      Some(("%u16.is_trailing_surrogate", [], ResBool))
     _ => None
   }
 }
@@ -6008,7 +6150,16 @@ fn is_primitive_method_name(method : String) -> Bool {
     | "land"
     | "str"
     | "bytes"
-    | "start" => true
+    | "start"
+    | "to_int"
+    | "to_uint16"
+    | "to_uint64"
+    | "unsafe_to_char"
+    | "floor"
+    | "is_leading_surrogate"
+    | "is_trailing_surrogate"
+    | "char_length"
+    | "unsafe_char_at" => true
     _ => false
   }
 }
@@ -7599,6 +7750,30 @@ fn check_prim(
       expect_res(arg.ty, ResUInt64, "inline primitive '\{name}' argument")
       mk(TEPrim(name, [arg]), ResUInt)
     }
+    "%u64.to_u16" => {
+      // Truncate the low 16 bits (core `UInt64::to_uint16`,
+      // `self.reinterpret_as_int64().to_uint16()`).
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResUInt64, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResUInt16)
+    }
+    "%i32_to_u64" => {
+      // `Int32::to_uint64` (core `int32.mbt`):
+      // `self.to_int64().reinterpret_as_uint64()`.
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResUInt64)
+    }
+    "%u16_to_char" => {
+      // `UInt16::unsafe_to_char` (core `uint16.mbt`): the
+      // code-point container is the same `i32`.
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResUInt16, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResChar)
+    }
     "%u32.to_u64" => {
       require_arity(1)
       let arg = check_arg(arg_exprs[0], None)
@@ -7640,6 +7815,58 @@ fn check_prim(
       let arg = check_arg(arg_exprs[0], None)
       expect_res(arg.ty, ResDouble, "inline primitive '\{name}' argument")
       mk(TEPrim(name, [arg]), ResDouble)
+    }
+    "%string.unsafe_char_at" => {
+      // `String::unsafe_char_at(index)` (core `string.mbt`):
+      // unchecked code point at a UTF-16 index, joining a
+      // leading+trailing surrogate pair. Lowered through
+      // `mb_string_unsafe_char_at` (out-of-range is UB, as in
+      // core's `#unsafe`).
+      require_arity(2)
+      let arg = check_arg(arg_exprs[0], None)
+      let index = check_arg(arg_exprs[1], None)
+      expect_res(arg.ty, ResString, "inline primitive '\{name}' argument")
+      expect_res(index.ty, ResInt, "inline primitive '\{name}' index")
+      mk(TEPrim(name, [arg, index]), ResChar)
+    }
+    "%string.char_length" => {
+      // `String::char_length` with no arguments (core
+      // `string.mbt`): counts code points over the whole string,
+      // a leading+trailing surrogate pair counting as one and a
+      // leading surrogate followed (in range) by any other unit
+      // aborting. Lowered through `mb_string_char_length`.
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResString, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResInt)
+    }
+    "%f64_floor" => {
+      // `Double::floor` (core `double_round.mbt`): the largest
+      // integer not greater than the argument, lowered through
+      // the `mb_floor64` runtime helper (MoonMIR has no floor
+      // IR builder, mirroring `mb_sqrt64`).
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResDouble, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResDouble)
+    }
+    "%i32.is_leading_surrogate"
+    | "%i32.is_trailing_surrogate"
+    | "%u16.is_leading_surrogate"
+    | "%u16.is_trailing_surrogate" => {
+      // UTF-16 surrogate range tests (core `Int32` / `UInt16`
+      // `is_leading_surrogate` / `is_trailing_surrogate`): the
+      // receiver's container is `i32` for both widths, so the
+      // arm dispatches on the prim name.
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      match name {
+        "%i32.is_leading_surrogate" | "%i32.is_trailing_surrogate" =>
+          expect_res(arg.ty, ResInt, "inline primitive '\{name}' argument")
+        _ =>
+          expect_res(arg.ty, ResUInt16, "inline primitive '\{name}' argument")
+      }
+      mk(TEPrim(name, [arg]), ResBool)
     }
     "%f64.is_nan" => {
       // `Double::is_nan` (core `double.mbt`): a value is NaN iff
@@ -8247,6 +8474,19 @@ fn check_expr_mut_try(
           }
       }
     SCall(name, arguments) => {
+      // Core's `fn[T] abort(msg : String) -> T = "%abort"` is a
+      // declaration in another file when a package calls it
+      // without registering it. Resolve the bare spelling
+      // directly to the inline primitive (exactly what a
+      // registered declaration produces), so `abort("...")` in a
+      // checked body aborts with `ResNever` like the declared
+      // form. A local binding named `abort` shadows it.
+      if name == "abort" && !env.contains(name) && !sigs.contains(name) {
+        return check_prim(
+          "%abort", arguments, ret_ty, env, mut_env, loops, sigs, generic, records,
+          seen, effects, resume_ty, ctx, expected, in_try,
+        )
+      }
       // A bare name that is not a top-level function may be a local
       // function value (e.g. `let add = make_adder(10); add(5)`); the
       // extractor cannot tell the difference, so fall back to a
@@ -8665,6 +8905,14 @@ fn check_expr_mut_try(
     SBin(op, lhs, rhs) =>
       match op {
         "+" => {
+          // Operands are checked with `expected` first so a
+          // numeric literal coerces to the enclosing context
+          // (`x + 0.5` in a `Float` function), but a literal
+          // operand that came out with a different numeric type
+          // than its partner is re-checked against the partner's
+          // type: the enclosing hint must not retype a literal
+          // that belongs to the other operand (`(0x1UL << 11) - 1`
+          // keeps the `1` as `UInt64`).
           let lhs_typed = check_expr_mut_try(
             lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected, in_try,
@@ -8672,6 +8920,10 @@ fn check_expr_mut_try(
           let rhs_typed = check_expr_mut_try(
             rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected, in_try,
+          )
+          let (lhs_typed, rhs_typed) = coerce_literal_operand(
+            lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
+            records, seen, effects, resume_ty, ctx, in_try,
           )
           match lhs_typed.ty {
             ResString => {
@@ -8694,6 +8946,9 @@ fn check_expr_mut_try(
           }
         }
         "-" | "*" | "/" => {
+          // As in `+`: the enclosing hint may coerce a literal
+          // operand, but a literal that disagrees with its
+          // partner is re-checked against the partner's type.
           let lhs_typed = check_expr_mut_try(
             lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected, in_try,
@@ -8701,6 +8956,10 @@ fn check_expr_mut_try(
           let rhs_typed = check_expr_mut_try(
             rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected, in_try,
+          )
+          let (lhs_typed, rhs_typed) = coerce_literal_operand(
+            lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
+            records, seen, effects, resume_ty, ctx, in_try,
           )
           if is_float_ty(lhs_typed.ty) {
             require_same_float(lhs_typed.ty, rhs_typed.ty, op)
@@ -8717,6 +8976,10 @@ fn check_expr_mut_try(
           let rhs_typed = check_expr_mut_try(
             rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected, in_try,
+          )
+          let (lhs_typed, rhs_typed) = coerce_literal_operand(
+            lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
+            records, seen, effects, resume_ty, ctx, in_try,
           )
           // `Float`/`Double` `%` is `frem` (truncated remainder,
           // sign of the dividend); integers keep the existing path.
@@ -8760,6 +9023,10 @@ fn check_expr_mut_try(
           mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
         }
         "&" | "|" | "^" => {
+          // As in `+`: the enclosing hint may coerce a literal
+          // operand, but a literal that disagrees with its
+          // partner is re-checked against the partner's type
+          // (`(a >> shift) & 0xFF` keeps the `0xFF` as `UInt64`).
           let lhs_typed = check_expr_mut_try(
             lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected, in_try,
@@ -8767,6 +9034,10 @@ fn check_expr_mut_try(
           let rhs_typed = check_expr_mut_try(
             rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected, in_try,
+          )
+          let (lhs_typed, rhs_typed) = coerce_literal_operand(
+            lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
+            records, seen, effects, resume_ty, ctx, in_try,
           )
           require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
           mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
@@ -11303,9 +11574,25 @@ fn check_expr_mut_try(
             ) {
             Some(declared) => declared
             None =>
-              raise FrontendError(
-                "'.to_int()' is only supported on Char and Bool in the subset, found \{res_name(other)}",
-              )
+              // Intrinsic `to_int` spellings (core
+              // `UInt64::to_int` = `"%u64.to_i32"`) resolve
+              // through the primitive-method table, mirroring
+              // the `SMethodCall` fallback.
+              match
+                primitive_method_prim(
+                  match builtin_receiver_of(other) {
+                    Some(recv) => recv
+                    None => ""
+                  },
+                  "to_int",
+                ) {
+                Some((prim, [], result_ty)) =>
+                  mk(TEPrim(prim, [typed]), result_ty)
+                _ =>
+                  raise FrontendError(
+                    "'.to_int()' is only supported on Char and Bool in the subset, found \{res_name(other)}",
+                  )
+              }
           }
       }
     }
@@ -14624,31 +14911,48 @@ fn check_expr_mut_try(
       // A `let x : T = rhs` annotation drives the RHS `expected`
       // hint (anonymous record literals resolve through it) and
       // the RHS must match it strictly, mirroring `SLetMut`. An
-      // unannotated `let` falls back to the enclosing `expected`
-      // hint (e.g. the function return type for a body-position
-      // binding), which keeps `UninitializedArray::make` and
-      // anonymous record literals resolving as before.
+      // unannotated `let` gets no hint from the enclosing context
+      // (see below).
       let ann_res : ResTy? = match ann_opt {
         Some(ann) => Some(ty_to_res(resolve_decl_ty(ann, ctx)))
         None => None
       }
+      // An unannotated `let` does not inherit the enclosing
+      // `expected` hint for ordinary RHS expressions: the binding's
+      // type comes from its RHS, and leaking the function return
+      // type (or an enclosing operand's type) into a numeric
+      // literal retypes the binding — e.g. `let shift = 8 * i` in
+      // a `UInt64` function must stay `Int`, not become `UInt64`
+      // and fail the shift-amount check. The hint is only kept
+      // for RHS forms that need it to be typed at all: an empty
+      // array literal, `UninitializedArray::make`, and a bare
+      // integer literal (whose type the enclosing context may
+      // legitimately denote, e.g. `let x = 4` in a `UInt64`
+      // function). Arithmetic operands are protected by
+      // `coerce_literal_operand` in the `SBin` arms, so a
+      // `let buf = UninitializedArray::make(4)` in an `Int`
+      // function still reports the missing context.
+      let rhs_hint = match ann_res {
+        Some(_) => ann_res
+        None =>
+          match rhs {
+            SArrayLit(elements) if elements.length() == 0 => expected
+            SUninitMake(_) => expected
+            SIntLit(_)
+            | SIntWideLit(_)
+            | SIntOverflowLit
+            | SIntUInt64Lit(_)
+            | SInt64Lit(_)
+            | SUIntLit(_)
+            | SUInt64Lit(_)
+            | SFloatLit(_)
+            | SDoubleLit(_) => expected
+            _ => None
+          }
+      }
       let rhs_typed = check_expr_mut_with_expected(
-        rhs,
-        env,
-        mut_env,
-        loops,
-        sigs,
-        ret_ty,
-        generic,
-        records,
-        seen,
-        effects,
-        resume_ty,
-        ctx,
-        match ann_res {
-          Some(_) => ann_res
-          None => expected
-        },
+        rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, rhs_hint,
       )
       match ann_res {
         Some(expected_ann) =>
@@ -15706,8 +16010,20 @@ fn check_expr_mut_try(
       let loop_mut = mut_env.copy()
       for (name, init) in binder_exprs {
         let init_typed = check_expr_mut_try(
-          init, loop_env, loop_mut, loops, sigs, ret_ty, generic, records, seen,
-          effects, resume_ty, ctx, expected, in_try,
+          init,
+          loop_env,
+          loop_mut,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          None,
+          in_try,
         )
         expect_bindable(init_typed.ty, "for loop variable '\{name}'")
         let binding_ty = res_to_ty(init_typed.ty)
@@ -15725,8 +16041,20 @@ fn check_expr_mut_try(
       let cond_typed = match cond_opt {
         Some(cond) => {
           let typed = check_expr_mut_try(
-            cond, loop_env, loop_mut, loops, sigs, ret_ty, generic, records, seen,
-            effects, resume_ty, ctx, expected, in_try,
+            cond,
+            loop_env,
+            loop_mut,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+            in_try,
           )
           require_bool(typed.ty, "for condition")
           Some(typed)
@@ -15734,14 +16062,38 @@ fn check_expr_mut_try(
         None => None
       }
       let body_typed = check_expr_mut_try(
-        body, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen,
-        effects, resume_ty, ctx, expected, in_try,
+        body,
+        loop_env,
+        loop_mut,
+        body_loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
       )
       let step_typed : Array[(String, TypedExpr)] = []
       for (name, step) in step_exprs {
         let typed = check_expr_mut_try(
-          step, loop_env, loop_mut, body_loops, sigs, ret_ty, generic, records, seen,
-          effects, resume_ty, ctx, expected, in_try,
+          step,
+          loop_env,
+          loop_mut,
+          body_loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          None,
+          in_try,
         )
         match loop_env.get(name) {
           Some(expected_ty) =>
@@ -15754,8 +16106,20 @@ fn check_expr_mut_try(
         Some(else_expr) =>
           Some(
             check_expr_mut_try(
-              else_expr, loop_env, loop_mut, loops, sigs, ret_ty, generic, records,
-              seen, effects, resume_ty, ctx, expected, in_try,
+              else_expr,
+              loop_env,
+              loop_mut,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              None,
+              in_try,
             ),
           )
         None => None
