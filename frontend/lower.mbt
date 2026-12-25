@@ -16478,6 +16478,15 @@ fn Lowerer::lower_v128_template(
   if spec.template.has_prefix("load") || spec.template.has_prefix("store") {
     return self.lower_v128_memory(spec, args, env, mut_env, loops)
   }
+  // Batch-5 i8x16 index / counting (`shuffle` / `swizzle` /
+  // `relaxed_swizzle` / `popcnt`): dynamic byte-lane selection,
+  // handled by the dedicated index lowering.
+  if spec.template == "shuffle" ||
+    spec.template == "swizzle" ||
+    spec.template == "relaxed_swizzle" ||
+    spec.template == "popcnt" {
+    return self.lower_v128_index(spec, args, env, mut_env, loops)
+  }
   match spec.template {
     "add"
     | "sub"
@@ -17890,6 +17899,412 @@ fn Lowerer::lower_v128_float_template(
 /// extended for `_u`); `make(lo, hi)` packs the first half into
 /// words 0..1 and the second into words 2..3, so `32x2` fills
 /// words 0..1 only and words 2..3 stay zero.
+
+///|
+/// Batch-5 lowering for the four i8x16 index / counting names
+/// (`shuffle` / `swizzle` / `relaxed_swizzle` / `popcnt`).
+/// Byte-lane selection is dynamic (runtime index bytes / lane
+/// indices), so each output byte is selected branch-free from
+/// the 16 input bytes with `select_i32` and packed into the
+/// 4 x i32 word layout.
+///
+/// Semantics follow the pinned core fallbacks (verified against
+/// the official moon at `c08494f`, not the Wasm definition):
+/// `shuffle_lane` uses `u8_lane`, whose `lane < 8 ? lo : hi`
+/// plus `lane % 8` (MoonBit's Euclidean modulo) makes the index
+/// wrap every 8 lanes — `shuffle` therefore takes from `value`
+/// for indices congruent to `0..7` mod 16 in the first half,
+/// from `other` for the second half, and folds negative and
+/// `>= 32` indices back into `0..31` instead of yielding zero
+/// (e.g. `36 -> other[4]`, `-1 -> value[7]`, `1000 -> other[8]`).
+/// `swizzle` reads `u8_lane(indices, i).to_int()` (a byte, so
+/// always `0..255`) and yields zero for indices `>= 16`;
+/// `relaxed_swizzle` falls back to `swizzle` verbatim in core,
+/// so it shares the template. `popcnt` counts set bits per byte
+/// lane via the existing `mb_popcnt32` runtime helper.
+fn Lowerer::lower_v128_index(
+  self : Lowerer,
+  spec : V128Spec,
+  args : Array[TypedExpr],
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  fn lower_arg(expr : TypedExpr) -> &@IR.Value raise {
+    self.lower_as_value(
+      expr,
+      env,
+      mut_env,
+      loops,
+      "'\{spec.template}' argument",
+    )
+  }
+  fn drop_arg(expr : TypedExpr, value : &@IR.Value) -> Unit raise {
+    if !self.block_terminated() {
+      self.drop_value(expr.ty, value)
+    }
+  }
+  fn drop_all(values : Array[(TypedExpr, &@IR.Value)]) -> Unit raise {
+    for (expr, value) in values {
+      drop_arg(expr, value)
+    }
+  }
+  // Byte `lane` (0..15) of a word array, as an i32 in `0..255`.
+  fn byte_lane(words : Array[&@IR.Value], lane : Int32) -> &@IR.Value raise {
+    self.lane_of(words[lane / 4], lane % 4 * 8, 0xFF)
+  }
+  // Dynamic-shift byte extract: `(word >> shift) & 0xFF` with
+  // a runtime `shift` (the constant-shift `lane_of` cannot take
+  // one).
+  fn lane_of_dyn(word : &@IR.Value, shift : &@IR.Value) -> &@IR.Value raise {
+    self.mask(self.builder.createLShr(word, shift), 0xFF)
+  }
+  // One shared scratch slot for every `select_branch` below:
+  // each arm stores its value here and the merge block loads
+  // it back. A single `var_stack` slot keeps the frame tiny
+  // (a `PHI` per select instead spilled one reg_stack slot
+  // per value and pushed the shuffle frame past the RISC-V
+  // `addi` immediate range).
+  let select_scratch = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("v128_index_select"),
+  )
+  // `cond ? a : b` for i32 values via a conditional branch into
+  // the shared scratch slot (MoonMIR has no `SelectInst`
+  // translation). The values are computed before the branch —
+  // in this helper they are pure extracts / arithmetic, so
+  // evaluating both arms is cheap.
+  fn select_branch(
+    cond : &@IR.Value,
+    a : &@IR.Value,
+    b : &@IR.Value,
+    prefix : String,
+  ) -> &@IR.Value raise {
+    let func = self.builder.getInsertFunction()
+    let a_bb = self.add_block(func, prefix + "_a")
+    let b_bb = self.add_block(func, prefix + "_b")
+    let merge_bb = self.add_block(func, prefix + "_merge")
+    if self.builder.getInsertBlock().getTerminator() is None {
+      let _ = self.builder.createCondBr(cond, a_bb, b_bb)
+    }
+    self.builder.setInsertPoint(a_bb)
+    let _ = self.builder.createStore(a, select_scratch)
+    if self.builder.getInsertBlock().getTerminator() is None {
+      let _ = self.builder.createBr(merge_bb)
+    }
+    self.builder.setInsertPoint(b_bb)
+    let _ = self.builder.createStore(b, select_scratch)
+    if self.builder.getInsertBlock().getTerminator() is None {
+      let _ = self.builder.createBr(merge_bb)
+    }
+    self.builder.setInsertPoint(merge_bb)
+    self.builder.createLoad(self.i32_ty, select_scratch)
+  }
+  // Pack 16 i32 bytes (each already in `0..255`) into a V128.
+  fn pack_bytes(bytes : Array[&@IR.Value]) -> &@IR.Value raise {
+    let out : Array[&@IR.Value] = []
+    let mut wi = 0
+    while wi < 4 {
+      let mut word = (self.ctx.getConstInt32(0) : &@IR.Value)
+      let mut bi = 0
+      while bi < 4 {
+        word = self.builder.createOr(
+          word,
+          self.builder.createShl(
+            bytes[wi * 4 + bi],
+            (self.ctx.getConstInt32(bi * 8) : &@IR.Value),
+          ),
+        )
+        bi = bi + 1
+      }
+      out.push(word)
+      wi = wi + 1
+    }
+    self.make_v128(out)
+  }
+  match spec.template {
+    "shuffle" => {
+      let value_ptr = lower_arg(args[0])
+      let other_ptr = lower_arg(args[1])
+      // `u8_byte` loads the words it needs inside its branch
+      // arms, and the pointers are dropped only after
+      // `make_v128`: keeping all 8 word registers live across
+      // all 16 lanes made the interference graph spill
+      // hundreds of values (frame > 3 KiB, past the RISC-V
+      // `addi` immediate range). The 16 index parameters are
+      // likewise lowered and consumed one lane at a time, so
+      // no index lives across another lane's branch blocks
+      // either.
+      // `index % 8` in MoonBit's Euclidean sense: `srem` then add
+      // 8 when negative, so `-1 -> 7`, `-16 -> 0`, `36 -> 4`,
+      // `1000 -> 0`.
+      fn mod8(index : &@IR.Value) -> &@IR.Value raise {
+        let r = self.builder.createSRem(
+          index,
+          (self.ctx.getConstInt32(8) : &@IR.Value),
+        )
+        let is_neg = self.builder.createICmpSLT(
+          r,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        )
+        select_branch(
+          is_neg,
+          self.builder.createAdd(r, (self.ctx.getConstInt32(8) : &@IR.Value)),
+          r,
+          "shuffle_mod8",
+        )
+      }
+      // Word `a_idx` when `cond` holds, else word `b_idx` of
+      // `vec`, loading inside the arm: pre-loading all four
+      // words before the branch let the MoonMIR allocator
+      // put the wrong word's load in the `a` arm (the
+      // `words[1]` load was overwritten by the `words[0]`
+      // load's register), while a mask-select here added
+      // ~20 `var_stack` slots per call and blew the frame
+      // past the RISC-V `addi` range.
+      fn select_word_branch(
+        cond : &@IR.Value,
+        vec : &@IR.Value,
+        a_idx : Int32,
+        b_idx : Int32,
+        prefix : String,
+      ) -> &@IR.Value raise {
+        let func = self.builder.getInsertFunction()
+        let a_bb = self.add_block(func, prefix + "_a")
+        let b_bb = self.add_block(func, prefix + "_b")
+        let merge_bb = self.add_block(func, prefix + "_merge")
+        if self.builder.getInsertBlock().getTerminator() is None {
+          let _ = self.builder.createCondBr(cond, a_bb, b_bb)
+        }
+        self.builder.setInsertPoint(a_bb)
+        let _ = self.builder.createStore(
+          self.builder.createLoad(self.i32_ty, self.v128_word_ptr(vec, a_idx)),
+          select_scratch,
+        )
+        if self.builder.getInsertBlock().getTerminator() is None {
+          let _ = self.builder.createBr(merge_bb)
+        }
+        self.builder.setInsertPoint(b_bb)
+        let _ = self.builder.createStore(
+          self.builder.createLoad(self.i32_ty, self.v128_word_ptr(vec, b_idx)),
+          select_scratch,
+        )
+        if self.builder.getInsertBlock().getTerminator() is None {
+          let _ = self.builder.createBr(merge_bb)
+        }
+        self.builder.setInsertPoint(merge_bb)
+        self.builder.createLoad(self.i32_ty, select_scratch)
+      }
+      // Dynamic byte `index` of one vector, reproducing
+      // core's `u8_lane` exactly: `lane < 8` reads `lo` (words
+      // 0..1), otherwise `hi` (words 2..3), and the shift is
+      // `(lane % 8) * 8` inside that 64-bit half. The half is
+      // chosen by `is_hi`; the word within the half by
+      // `mod8(index) >= 4`; the in-word shift is
+      // `(mod8(index) % 4) * 8`. Pass `index >= 24` as `is_hi`
+      // when reading `other` (whose `u8_lane` index is
+      // `index - 16`).
+      fn u8_byte(
+        vec : &@IR.Value,
+        index : &@IR.Value,
+        is_hi : &@IR.Value,
+      ) -> &@IR.Value raise {
+        let m = mod8(index)
+        // `<< 3`, not `* 8`: the MoonMIR backend misallocates the
+        // two-operand `mulw` here (the constant load clobbers the
+        // masked operand's register, leaving shift == 64 -> 0).
+        let shift = self.builder.createShl(
+          self.builder.createAnd(m, (self.ctx.getConstInt32(3) : &@IR.Value)),
+          (self.ctx.getConstInt32(3) : &@IR.Value),
+        )
+        let high_word = self.builder.createICmpSGE(
+          m,
+          (self.ctx.getConstInt32(4) : &@IR.Value),
+        )
+        let lo_word = select_word_branch(high_word, vec, 1, 0, "shuffle_lo")
+        let hi_word = select_word_branch(high_word, vec, 3, 2, "shuffle_hi")
+        let word = select_branch(is_hi, hi_word, lo_word, "shuffle_half")
+        lane_of_dyn(word, shift)
+      }
+      // Accumulate the 4 output words directly, one lane at a
+      // time, so only the current word and the two index
+      // candidates are live at any point.
+      let out : Array[&@IR.Value] = []
+      let mut wi = 0
+      while wi < 4 {
+        let mut word = (self.ctx.getConstInt32(0) : &@IR.Value)
+        let mut bi = 0
+        while bi < 4 {
+          let index = lower_arg(args[2 + wi * 4 + bi])
+          // `u8_byte` loads the words it needs inside its
+          // branch arms, so nothing is kept live across lanes.
+          // `shuffle_lane`: `index < 16` reads `value` at
+          // `index`, otherwise `other` at `index - 16`; signed
+          // compares so negative indices read `value` (never
+          // the huge unsigned reading of a negative `i32`).
+          let from_value = u8_byte(
+            value_ptr,
+            index,
+            self.builder.createICmpSGE(
+              index,
+              (self.ctx.getConstInt32(8) : &@IR.Value),
+            ),
+          )
+          let from_other = u8_byte(
+            other_ptr,
+            self.builder.createSub(
+              index,
+              (self.ctx.getConstInt32(16) : &@IR.Value),
+            ),
+            self.builder.createICmpSGE(
+              index,
+              (self.ctx.getConstInt32(24) : &@IR.Value),
+            ),
+          )
+          let byte = select_branch(
+            self.builder.createICmpSLT(
+              index,
+              (self.ctx.getConstInt32(16) : &@IR.Value),
+            ),
+            from_value,
+            from_other,
+            "shuffle_src",
+          )
+          drop_arg(args[2 + wi * 4 + bi], index)
+          word = self.builder.createOr(
+            word,
+            self.builder.createShl(
+              byte,
+              (self.ctx.getConstInt32(bi * 8) : &@IR.Value),
+            ),
+          )
+          bi = bi + 1
+        }
+        out.push(word)
+        wi = wi + 1
+      }
+      let result = self.make_v128(out)
+      drop_all([(args[0], value_ptr), (args[1], other_ptr)])
+      Some(result)
+    }
+    "swizzle" | "relaxed_swizzle" => {
+      let value_ptr = lower_arg(args[0])
+      let indices_ptr = lower_arg(args[1])
+      let value_words = self.load_v128_words(value_ptr)
+      let indices_words = self.load_v128_words(indices_ptr)
+      // Dropped after `make_v128` below, for the same
+      // reg_stack reason as the `shuffle` arm.
+      // Accumulate the 4 output words directly (see the
+      // `shuffle` arm for why the pointers are dropped first).
+      let out : Array[&@IR.Value] = []
+      let mut wi = 0
+      while wi < 4 {
+        let mut word = (self.ctx.getConstInt32(0) : &@IR.Value)
+        let mut bi = 0
+        while bi < 4 {
+          let j = wi * 4 + bi
+          // Index byte (always `0..255`); `>= 16` yields zero.
+          let index = byte_lane(indices_words, j)
+          let in_range = self.builder.createICmpULT(
+            index,
+            (self.ctx.getConstInt32(16) : &@IR.Value),
+          )
+          // Dynamic byte of `value`: word `index / 4`, shift
+          // `(index % 4) * 8` (as `<< 3`: see the `u8_byte`
+          // note on the misallocated two-operand `mulw`).
+          // The word chain leaves `picked` as the byte of
+          // `index % 16` when the index is out of range, so
+          // the `>= 16` zeroing happens here, once per output
+          // byte.
+          let shift = self.builder.createShl(
+            self.builder.createAnd(
+              index,
+              (self.ctx.getConstInt32(3) : &@IR.Value),
+            ),
+            (self.ctx.getConstInt32(3) : &@IR.Value),
+          )
+          let mut picked : &@IR.Value? = None
+          let mut k = 0
+          while k < 4 {
+            let cand = lane_of_dyn(value_words[k], shift)
+            match picked {
+              None => picked = Some(cand)
+              Some(acc) =>
+                picked = Some(
+                  select_branch(
+                    self.builder.createAnd(
+                      self.builder.createICmpUGE(
+                        index,
+                        (self.ctx.getConstInt32(k * 4) : &@IR.Value),
+                      ),
+                      self.builder.createICmpULT(
+                        index,
+                        (self.ctx.getConstInt32((k + 1) * 4) : &@IR.Value),
+                      ),
+                    ),
+                    cand,
+                    acc,
+                    "swizzle_word",
+                  ),
+                )
+            }
+            k = k + 1
+          }
+          let byte = match picked {
+            Some(value) =>
+              select_branch(
+                in_range,
+                value,
+                (self.ctx.getConstInt32(0) : &@IR.Value),
+                "swizzle_range",
+              )
+            None =>
+              raise FrontendError(
+                "internal lowering error: swizzle produced no byte",
+              )
+          }
+          word = self.builder.createOr(
+            word,
+            self.builder.createShl(
+              byte,
+              (self.ctx.getConstInt32(bi * 8) : &@IR.Value),
+            ),
+          )
+          bi = bi + 1
+        }
+        out.push(word)
+        wi = wi + 1
+      }
+      let result = self.make_v128(out)
+      drop_all([(args[0], value_ptr), (args[1], indices_ptr)])
+      Some(result)
+    }
+    "popcnt" => {
+      let ptr = lower_arg(args[0])
+      let words = self.load_v128_words(ptr)
+      let out_bytes : Array[&@IR.Value] = []
+      let mut j = 0
+      while j < 16 {
+        out_bytes.push(
+          self.mask(
+            self.call_runtime("mb_popcnt32", [byte_lane(words, j)]),
+            0xFF,
+          ),
+        )
+        j = j + 1
+      }
+      let result = pack_bytes(out_bytes)
+      drop_all([(args[0], ptr)])
+      Some(result)
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: unsupported v128 index template '\{spec.template}'",
+      )
+  }
+}
+
+///|
 fn Lowerer::lower_v128_memory(
   self : Lowerer,
   spec : V128Spec,

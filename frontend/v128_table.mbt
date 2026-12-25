@@ -1,10 +1,11 @@
 ///|
 /// Signature table for the `%v128.*` SIMD intrinsics supported by
 /// the subset (#436's 17 names, the #491 batch-1 integer core
-/// family, the #491 batch-2 saturation/float family, and the #491
-/// batch-3 memory family: 210 names total — 106 batch-1 + 80
-/// batch-2 + 21 batch-3 + the 3 #436 memory names `v128_load` /
-/// `v128_load_i16x8` / `v128_store_i16x8`).
+/// family, the #491 batch-2 saturation/float family, the #491
+/// batch-3 memory family, and the #491 batch-5 i8x16
+/// index/counting family: 214 names total — 106 batch-1 + 80
+/// batch-2 + 21 batch-3 + 4 batch-5 + the 3 #436 memory names
+/// `v128_load` / `v128_load_i16x8` / `v128_store_i16x8`).
 ///
 /// The three consumers (`is_v128_intrinsic` / `intrinsic_return_type`
 /// in `ast.mbt`, the `SV128` branch in `typecheck.mbt`, and
@@ -95,8 +96,8 @@ fn v128_lane_shape(prefix : String) -> (Int32, Int32)? {
 ///|
 /// Build the spec for a lane-family name (`%v128.<lane>_<suffix>`)
 /// from the suffix alone. Returns `None` when the suffix is not part
-/// of batch 0/1/2 (extend, narrow, shuffle, dot, float<->int
-/// cross-width conversions, ... stay unsupported).
+/// of batch 0/1/2/5 (extend, narrow, dot, float<->int cross-width
+/// conversions, ... stay unsupported).
 fn v128_lane_spec(lane : String, suffix : String) -> V128Spec? {
   let shape = match v128_lane_shape(lane) {
     Some(shape) => shape
@@ -325,6 +326,53 @@ fn v128_lane_spec(lane : String, suffix : String) -> V128Spec? {
           args: [V128, V128, V128],
           ret: V128,
           template: "relaxed_laneselect",
+        })
+      }
+    // Batch 5: i8x16 index / counting. `shuffle` takes 16 Int32
+    // lane indices (18 params total); `swizzle` / `relaxed_swizzle`
+    // take a `V128` of index bytes; `popcnt` counts set bits per
+    // byte lane. All four are i8x16-only in core.
+    "shuffle" =>
+      if lane != "i8x16" {
+        None
+      } else {
+        let args : Array[V128ArgKind] = [V128, V128]
+        for _ in 0..<16 {
+          args.push(Int32)
+        }
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args,
+          ret: V128,
+          template: "shuffle",
+        })
+      }
+    "swizzle" | "relaxed_swizzle" =>
+      if lane != "i8x16" {
+        None
+      } else {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128],
+          ret: V128,
+          template: suffix,
+        })
+      }
+    "popcnt" =>
+      if lane != "i8x16" {
+        None
+      } else {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128],
+          ret: V128,
+          template: "popcnt",
         })
       }
     // Batch 2: integer saturation / averaging / min-max.
@@ -588,7 +636,7 @@ fn v128_const_spec(lane : String) -> V128Spec? {
 ///|
 /// Look up the signature-table entry for a `%v128.*` intrinsic
 /// name. Returns `None` for names outside the supported set
-/// (batch 4-5 families, unknown names, non-`%v128.` names).
+/// (batch-4 families, unknown names, non-`%v128.` names).
 fn v128_spec(intrinsic : String) -> V128Spec? {
   if !intrinsic.has_prefix("%v128.") {
     return None
@@ -614,9 +662,9 @@ fn v128_spec(intrinsic : String) -> V128Spec? {
 ///|
 /// Whether `intrinsic` is one of the supported `%v128.*` SIMD
 /// names: the 17 #436 names, the 92 batch-1 names, the 80
-/// batch-2 names and the 21 batch-3 names (210 total). Defined
-/// in `ast.mbt` next to the intrinsic dispatch; the signature
-/// lookup itself lives here.
+/// batch-2 names, the 21 batch-3 names and the 4 batch-5 names
+/// (214 total). Defined in `ast.mbt` next to the intrinsic
+/// dispatch; the signature lookup itself lives here.
 
 ///|
 /// The `Ty` corresponding to a `V128RetKind`.

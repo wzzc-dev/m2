@@ -261,13 +261,12 @@ test "batch3 memory intrinsics reject wrong argument kinds" {
     ),
     "call to 'f' expects 4 argument(s), got 3",
   )
-  // Batch-4/5 names stay unsupported (`v128_not` / `v128_xor`
+  // Batch-4 names stay unsupported (`v128_not` / `v128_xor`
   // are in fact implemented since batch 1; they are not in
-  // this batch's scope).
-  for
-    intrinsic in [
-      "%v128.i8x16_shuffle", "%v128.i8x16_popcnt", "%v128.i16x8_extend_low_i8x16_s",
-    ] {
+  // this batch's scope). The batch-5 `i8x16_shuffle` /
+  // `i8x16_popcnt` names moved out with batch 5 (see
+  // simd_batch5_test.mbt).
+  for intrinsic in ["%v128.i16x8_extend_low_i8x16_s"] {
     expect_failure(
       batch3_prelude() +
       batch3_decl(
