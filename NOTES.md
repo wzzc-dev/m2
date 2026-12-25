@@ -264,3 +264,34 @@ fork HEAD `3795d9d Fix MoonBit RC1 warnings`，与 upstream master 一致，无�
 - `moon test --target native -p wzzc-dev/frontend`：511/511（新增 `generic_impl_test.mbt` 9 个用例：本地单态化、字段读取、impl+方法级组合、impl 级约束、未决定参数/裸 self 类型拒绝、导入泛型 impl 前缀单态化、主包 impl for 导入泛型类型、导入泛型 enum）。
 - `frontend/verify_cross.sh`：riscv64 与 aarch64 两架构输出均与 `c/expected.txt` 的 901 行手工计算一致（原 898 行不回退；新增 `imported_box_rank_int(7)=42`、`imported_box_rank_string(x)=42`、`imported_box_describe_int(7)=43`）。
 - 未改 MoonLLVM/MoonMIR/either 代码；未 commit/push。
+
+## 许可证与文档卫生基线（2026-12-25 核查，#495）
+
+- HEAD（实测 `git log -1`）：根仓库 `7bef0b1`（2026-12-25）；MoonMIR
+  `d830cd2`（2026-12-24）；MoonLLVM `e354751`（2026-12-22）；either
+  `3795d9d`；moonbit-native-runtime `4d24a89`；core
+  `c08494f31adb8cffed2eea1ce6842c4568e29552`（`frontend/cold_cache/
+  fetch_core.sh` 钉死，`MOON_CORE_OVERRIDE` 机制）。
+- MoonLLVM 与 MoonMIR **不是未修改的上游**：实测 `git diff
+  --shortstat upstream/master..HEAD`——MoonLLVM 88 文件
+  (+1463/-597)，3 个提交，基线 `upstream/master` `c544958`
+  （2026-10-29）；MoonMIR 29 文件 (+3469/-309)，11 个提交，基线
+  `ca528b4`（2026-10-29），含新增 x86_64 后端（#430）。修改说明见
+  各 submodule 的 `MODIFICATIONS.md`（Apache §4(b)）。either 在钉死
+  提交 `3795d9d` 与 `upstream/master` 完全一致（0 个提交 ahead）。
+- 上游 PR（2026-12-25 `gh pr list` 实测，全部 OPEN）：
+  moonbitlang/MoonLLVM #3/#6/#7/#8/#14；moonbitlang/MoonMIR
+  #3/#6/#7/#8；moonbit-community/either #3。
+- 计数口径纠正：`frontend/README.md` 的 "882/882" 与 "913 行" 为
+  历史快照，已过期。实测（2026-12-25）`frontend/*_test.mbt` 中
+  `^test` 块共 1167 个、83 个测试文件；`frontend/c/expected.txt`
+  实际 1096 行，`c/test_expected.txt` 4 行。历史记录中的 882/913
+  等数字保留在各阶段条目中仅作当时记录，不代表当前状态。
+- 许可证：根目录与 `frontend/` 新增 Apache-2.0 `LICENSE`（取自
+  `MoonLLVM/LICENSE`，与 `MoonMIR/LICENSE`、`either/LICENSE`
+  逐字节一致）；根与 `frontend/` 的 `NOTICE` 列出全部第三方组件。
+  prettyprinter 许可证未核实（GitHub license 元数据为 null，
+  `.mooncakes` 检出无 LICENSE 文件，仅 moon.mod 声明 Apache-2.0）；
+  详见 `docs/licensing.md`。core 的 fdlibm/V8/Go NOTICE 原文见
+  `licenses/core-NOTICE.txt`。无 `moon.lock` 机制（`moon lock`
+  子命令不存在），钉死策略见 `docs/licensing.md`。

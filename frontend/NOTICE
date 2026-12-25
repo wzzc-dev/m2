@@ -1,0 +1,46 @@
+wzzc-dev/frontend (frontend/)
+Copyright (c) 2026 wzzc-dev. Licensed under the Apache License, Version 2.0
+(see frontend/LICENSE).
+
+The frontend package itself is original code. It depends on the
+third-party components listed below; each retains its own license.
+License facts were verified from the files in each submodule /
+.mooncakes checkout and from the upstream repositories on GitHub.
+
+Direct dependencies (frontend/moon.mod):
+
+- Kaida-Amethyst/MoonLLVM 0.1.15 — Apache License 2.0. In this workspace
+  the registry dependency is overridden by the local MoonLLVM submodule
+  (a modified fork of moonbitlang/MoonLLVM; see MoonLLVM/MODIFICATIONS.md).
+- Kaida-Amethyst/MoonMIR 0.1.0 — Apache License 2.0. In this workspace
+  the registry dependency is overridden by the local MoonMIR submodule
+  (a modified fork of moonbitlang/MoonMIR; see MoonMIR/MODIFICATIONS.md).
+- moonbitlang/lexer 0.4.5 — Apache License 2.0
+  (license = "Apache-2.0" in .mooncakes/moonbitlang/lexer/moon.mod).
+- moonbitlang/parser 0.4.10 — Apache License 2.0
+  (license = "Apache-2.0" in .mooncakes/moonbitlang/parser/moon.mod;
+  LICENSE file present in that checkout).
+
+Transitive dependencies of moonbitlang/parser (and of the MoonLLVM /
+MoonMIR members):
+
+- moonbitlang/moon_config 0.4.6 — Apache License 2.0
+  (license = "Apache-2.0" in .mooncakes/moonbitlang/moon_config/moon.mod).
+- moonbitlang/x 0.5.10 (workspace members use 0.5.6) — Apache License 2.0
+  (license = "Apache-2.0" in .mooncakes/moonbitlang/x/moon.mod).
+- moonbit-community/prettyprinter 0.4.12 — license UNVERIFIED.
+  Its .mooncakes checkout declares license = "Apache-2.0" in moon.mod,
+  but the upstream GitHub repository (moonbit-community/prettyprinter)
+  reports no license metadata (license: null) and no LICENSE file is
+  present in the vendored checkout. Do not rely on the moon.mod
+  declaration until the upstream license is confirmed; see
+  docs/licensing.md.
+
+The MoonBit core library is not vendored here; it is selected at build
+time via MOON_CORE_OVERRIDE. Its NOTICE (fdlibm / V8 / Go / musl
+adaptations) is reproduced verbatim in licenses/core-NOTICE.txt.
+
+C bridge code in frontend/runtime/ is original code licensed under the
+Apache License, Version 2.0. Upstream-derived C code is not present in
+frontend/; the C runtime used at link time comes from the
+moonbit-native-runtime submodule.
