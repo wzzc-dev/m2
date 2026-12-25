@@ -8822,6 +8822,7 @@ fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
         | "Result"
         | "Error"
         | "SourceLoc"
+        | "V128"
         // `StringBuilder` is a plain (non-generic) struct declared
         // in the package itself (`struct StringBuilder { mut val :
         // String }`); its methods extract like other builtin
@@ -8852,6 +8853,7 @@ fn receiver_ty(receiver : String) -> Ty {
   match receiver {
     "Error" => TyError
     "SourceLoc" => TySourceLoc
+    "V128" => TyV128
     // A plain struct declared in the package: the receiver's own
     // `TyStruct` spelling (the struct declaration is ordinary).
     "StringBuilder" => TyStruct("StringBuilder")
@@ -9500,7 +9502,20 @@ fn extract_impl(
       | "ArrayView"
       | "MutArrayView"
       | "ReadOnlyArray"
-      | "UninitializedArray" => true
+      | "UninitializedArray"
+      // Opaque builtin types (`TyError`, `TySourceLoc`): their
+      // declarations are accepted and ignored by
+      // `is_builtin_abstract_type`, so an `impl Trait for Error`
+      // / `impl Trait for SourceLoc` self type must resolve
+      // through `receiver_ty` to the dedicated `Ty` instead of
+      // being demanded as a declared struct/enum. They stay
+      // opaque: no layout or construction is synthesized.
+      | "Error"
+      | "SourceLoc"
+      // `V128` likewise has a dedicated `TyV128` and no layout
+      // declaration; its `impl Eq`/`impl Show` self types resolve
+      // through `receiver_ty` the same way.
+      | "V128" => true
       _ => false
     }
   }

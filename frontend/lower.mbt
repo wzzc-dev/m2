@@ -13729,6 +13729,11 @@ fn Lowerer::lower_prim(
       let b = lower_arg(args[1], "second argument")
       Some(compare("!=", args[0], args[1], a, b))
     }
+    "%f64.is_nan" => {
+      // NaN is the only double unordered with itself.
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createFCmpUNE(value, value))
+    }
     "%i32_compare" | "%i64_compare" | "%u32.compare" | "%u64.compare" => {
       let a = lower_arg(args[0], "first argument")
       let b = lower_arg(args[1], "second argument")

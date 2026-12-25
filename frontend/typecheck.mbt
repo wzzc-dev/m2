@@ -5592,6 +5592,7 @@ fn builtin_receiver_of(ty : ResTy) -> String? {
     ResUninitializedArray(_) => Some("UninitializedArray")
     ResError => Some("Error")
     ResSourceLoc => Some("SourceLoc")
+    ResV128 => Some("V128")
     ResStruct(name) =>
       // `StringBuilder` and `Hasher` are plain structs whose
       // `Type::method` declarations dispatch through
@@ -5875,6 +5876,142 @@ fn try_declared_builtin_method(
       }
     None => None
   }
+}
+
+///|
+/// The intrinsic behind a core `Type::method` primitive spelling
+/// that the caller file does not itself declare (e.g.
+/// `x.reinterpret_as_uint64()` on a `Double` in `double_round.mbt`,
+/// whose declaration lives in `int64.mbt`). Returns `None` when
+/// the (receiver, method) pair has no intrinsic spelling, so
+/// callers keep their existing fallthrough / error. The receiver
+/// names are the `builtin_receiver_of` spellings (`Int32`,
+/// `UInt32`, ...). `String::char_length` is deliberately absent:
+/// it is a UTF-16 surrogate-pair loop, not an intrinsic.
+fn primitive_method_prim(
+  receiver : String,
+  method : String,
+) -> (String, Array[ResTy], ResTy)? {
+  match (receiver, method) {
+    ("Double", "abs") => Some(("%f64.abs", [], ResDouble))
+    ("Double", "reinterpret_as_uint64") =>
+      Some(("%f64_to_i64_reinterpret", [], ResUInt64))
+    ("Double", "reinterpret_as_int64") =>
+      Some(("%f64_to_i64_reinterpret", [], ResInt64))
+    ("Double", "is_nan") => Some(("%f64.is_nan", [], ResBool))
+    ("Int32", "clz") => Some(("%i32_clz", [], ResInt))
+    ("Int32", "to_int64") => Some(("%i32_to_i64", [], ResInt64))
+    ("UInt32", "reinterpret_as_int") =>
+      Some(("%u32.to_i32_reinterpret", [], ResInt))
+    ("UInt32", "land") => Some(("%u32.bitand", [ResUInt], ResUInt))
+    ("Int64", "reinterpret_as_double") =>
+      Some(("%i64_to_f64_reinterpret", [], ResDouble))
+    ("UInt64", "reinterpret_as_double") =>
+      Some(("%i64_to_f64_reinterpret", [], ResDouble))
+    ("StringView", "str") => Some(("%stringview.str", [], ResString))
+    ("BytesView", "bytes") => Some(("%bytesview.bytes", [], ResBytes))
+    ("BytesView", "start") => Some(("%bytesview.start", [], ResInt))
+    ("Int64", "reinterpret_as_uint64") =>
+      Some(("%i64.to_u64_reinterpret", [], ResUInt64))
+    _ => None
+  }
+}
+
+///|
+/// Whether `method` is covered by `primitive_method_prim` for
+/// some receiver (used to gate the hint-free receiver re-check
+/// in `SMethodCall`).
+fn is_primitive_method_name(method : String) -> Bool {
+  match method {
+    "abs"
+    | "reinterpret_as_uint64"
+    | "reinterpret_as_int64"
+    | "reinterpret_as_int"
+    | "reinterpret_as_double"
+    | "is_nan"
+    | "clz"
+    | "to_int64"
+    | "land"
+    | "str"
+    | "bytes"
+    | "start" => true
+    _ => false
+  }
+}
+
+///|
+/// Fallback for a dot call on a builtin receiver with no declared
+/// `Type::method` and no body impl: when the method is a core
+/// intrinsic spelling in `primitive_method_prim`, lower it
+/// directly as a `TEPrim` (reusing `check_prim`'s / lowering's
+/// existing arms), strictly checking the receiver type and each
+/// argument type and arity. Returns `None` for pairs outside the
+/// table so the caller keeps the `method call ... on a
+/// non-struct/non-enum value` error. Labelled arguments are not
+/// accepted here (none of the table entries takes any).
+fn try_primitive_method(
+  method : String,
+  receiver_typed : TypedExpr,
+  arguments : Array[SubExpr],
+  labelled : Array[(String, SubExpr, Bool)],
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  in_try : Bool,
+) -> TypedExpr? raise FrontendError {
+  if labelled.length() != 0 {
+    return None
+  }
+  let recv = match builtin_receiver_of(receiver_typed.ty) {
+    Some(recv) => recv
+    None => return None
+  }
+  let (prim, arg_tys, result_ty) = match primitive_method_prim(recv, method) {
+    Some(entry) => entry
+    None => return None
+  }
+  if arguments.length() != arg_tys.length() {
+    raise FrontendError(
+      "method call '.\{method}()' on a \{res_name(receiver_typed.ty)} value expects \{arg_tys.length()} argument(s), got \{arguments.length()}",
+    )
+  }
+  let typed_args : Array[TypedExpr] = []
+  let mut i = 0
+  for arg in arguments {
+    let typed = check_expr_mut_try(
+      arg,
+      env,
+      mut_env,
+      loops,
+      sigs,
+      ret_ty,
+      generic,
+      records,
+      seen,
+      effects,
+      resume_ty,
+      ctx,
+      None,
+      in_try,
+    )
+    expect_res(typed.ty, arg_tys[i], "argument \{i + 1} of method '\{method}'")
+    typed_args.push(typed)
+    i = i + 1
+  }
+  // The `%f64_to_i64_reinterpret` check_prim arm dispatches on
+  // the declared `ret_ty`; here the table already fixed the
+  // result, so the receiver is the only operand.
+  let all_args : Array[TypedExpr] = [receiver_typed] + typed_args
+  Some(mk(TEPrim(prim, all_args), result_ty))
 }
 
 ///|
@@ -7429,6 +7566,16 @@ fn check_prim(
       let arg = check_arg(arg_exprs[0], None)
       expect_res(arg.ty, ResDouble, "inline primitive '\{name}' argument")
       mk(TEPrim(name, [arg]), ResDouble)
+    }
+    "%f64.is_nan" => {
+      // `Double::is_nan` (core `double.mbt`): a value is NaN iff
+      // it is unordered with itself. Lowering emits a single
+      // `fcmp une` on the receiver, so the operand is evaluated
+      // exactly once.
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResDouble, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResBool)
     }
     "%f64_to_i32" | "%f64_to_i32_saturate" => {
       require_arity(1)
@@ -11668,9 +11815,54 @@ fn check_expr_mut_try(
           if is_show_ty(typed.ty) {
             mk(TETostring(typed), ResString)
           } else {
-            raise FrontendError(
-              "'.to_string()' is only supported on integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found \{res_name(typed.ty)}",
-            )
+            // An opaque builtin receiver (`SourceLoc`, `Error`)
+            // with a body `Show` impl (`impl Show for SourceLoc
+            // with fn to_string(self)`) dispatches through the
+            // impl path, like any other builtin impl.
+            match builtin_receiver_of(typed.ty) {
+              Some(recv) =>
+                match find_impl(ctx, recv, "to_string") {
+                  Some(impl_decl) if impl_decl.params.length() == 0 &&
+                    impl_decl.type_params.length() == 0 &&
+                    impl_decl.impl_type_params.length() == 0 => {
+                    let call_ret : Ty = match impl_decl.ret {
+                      TyUnit => {
+                        let trait_decl = match
+                          ctx.traits.get(impl_decl.trait_name) {
+                          Some(decl) => decl
+                          None =>
+                            raise FrontendError(
+                              "internal typecheck error: unknown trait '\{impl_decl.trait_name}'",
+                            )
+                        }
+                        let trait_method = match
+                          find_trait_method(trait_decl, impl_decl.method) {
+                          Some(method_) => method_
+                          None =>
+                            raise FrontendError(
+                              "internal typecheck error: trait '\{impl_decl.trait_name}' has no method '\{impl_decl.method}'",
+                            )
+                        }
+                        let ret : Ty = trait_method.ret
+                        ret
+                      }
+                      other => other
+                    }
+                    mk(
+                      TEImplCall(impl_func_name(impl_decl), typed, []),
+                      ty_to_res(resolve_decl_ty(call_ret, ctx)),
+                    )
+                  }
+                  _ =>
+                    raise FrontendError(
+                      "'.to_string()' is only supported on integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found \{res_name(typed.ty)}",
+                    )
+                }
+              None =>
+                raise FrontendError(
+                  "'.to_string()' is only supported on integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found \{res_name(typed.ty)}",
+                )
+            }
           }
       }
     }
@@ -16690,6 +16882,49 @@ fn check_expr_mut_try(
         // distinct namespaces.
         None => ()
       }
+      // No declared method: a core intrinsic spelling
+      // (e.g. `.reinterpret_as_uint64()` whose declaration
+      // lives in another file) still resolves through the
+      // primitive-method table. Re-check the receiver with no
+      // expected hint first: a surrounding `let x : Double =`
+      // annotation must not retype an integer literal receiver
+      // (the `SInt64Lit` expected arm) into the result type.
+      // Only for table-covered method names: which receiver
+      // types the table covers is only known after the
+      // hint-free typing, and other dot calls keep the
+      // hint-typed receiver exactly as before.
+      let receiver_typed = if is_primitive_method_name(method) {
+        check_expr_mut_try(
+          receiver,
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          None,
+          in_try,
+        )
+      } else {
+        receiver_typed
+      }
+      // No declared method or body impl: a core intrinsic
+      // spelling (e.g. `.reinterpret_as_uint64()` whose
+      // declaration lives in another file) still resolves
+      // through the primitive-method table.
+      match
+        try_primitive_method(
+          method, receiver_typed, arguments, labelled, env, mut_env, loops, sigs,
+          ret_ty, generic, records, seen, effects, resume_ty, ctx, expected, in_try,
+        ) {
+        Some(prim_call) => return prim_call
+        None => ()
+      }
       if labelled.length() != 0 {
         raise FrontendError(
           "labelled/optional arguments for impl method '\{method}' are not supported in the subset",
@@ -18649,6 +18884,13 @@ fn prim_ty_name(ty : Ty) -> String raise FrontendError {
     TyStringView => "StringView"
     TyBytes => "Bytes"
     TyBytesView => "BytesView"
+    // Opaque builtin self types (`impl Show for Error` /
+    // `impl Show for SourceLoc`) key by their bare name, like
+    // the scalar builtins, so `find_impl` resolves trait
+    // method calls on them.
+    TyError => "Error"
+    TySourceLoc => "SourceLoc"
+    TyV128 => "V128"
     other =>
       raise FrontendError(
         "internal typecheck error: impl self type is not a primitive type: \{ty_name(other)}",
