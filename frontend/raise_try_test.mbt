@@ -95,10 +95,10 @@ test "raise Failure inside a raising function lowers via the raise channel" {
 ///|
 test "raise with a non-String payload is rejected" {
   expect_failure(
-    "fn f() -> Int raise { try { raise 42 } catch { _ => 0 } }", "'raise' expects a 'Failure' (String) value",
+    "fn f() -> Int raise { try { raise 42 } catch { _ => 0 } }", "'raise' expects a String-payload error value in the subset, found Int",
   )
   expect_failure(
-    "fn f() -> Int raise { try { raise Failure(42) } catch { _ => 0 } }", "'raise Failure(...)' expects a String message",
+    "fn f() -> Int raise { try { raise Failure(42) } catch { _ => 0 } }", "'raise Failure(...)' expects a String message in the subset, found Int",
   )
 }
 
@@ -133,9 +133,15 @@ test "a raising function may only be called inside try" {
 }
 
 ///|
-test "non-Failure error types are rejected" {
+test "named error types are accepted, undeclared ones rejected" {
+  // A `suberror` declaration extracts as an enum, so `raise
+  // InspectError` signatures are accepted; an error name with no
+  // declaration is still rejected at typecheck.
+  let _ = ir_of(
+    "suberror InspectError {\n  InspectError(String)\n}\nfn f() -> Int raise InspectError { 1 }",
+  )
   expect_failure(
-    "fn f() -> Int raise MyError { 1 }", "only the 'Failure' error type is supported",
+    "fn f() -> Int raise MyError { 1 }", "unknown type 'MyError' (no struct or enum declaration)",
   )
 }
 
@@ -148,9 +154,12 @@ test "try/catch without a catch-all is rejected" {
 }
 
 ///|
-test "try/noraise clauses are rejected" {
+test "try ... noraise clauses are accepted" {
+  let ir = ir_of("fn f() -> Int { try 1 catch { _ => 0 } noraise { _ => 0 } }")
+  assert_has(ir, "define i32 @f")
+  // An empty `noraise` clause list is still rejected.
   expect_failure(
-    "fn f() -> Int { try 1 catch { _ => 0 } noraise { _ => 0 } }", "try/noraise clauses are not supported",
+    "fn f() -> Int { try 1 catch { _ => 0 } noraise { } }", "'try ... noraise' needs at least one case",
   )
 }
 

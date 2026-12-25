@@ -621,7 +621,7 @@ test "array view methods reject wrong receivers and bad arguments" {
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); v.to_owned().length() }",
-    "'.to_owned()' target: expected an ArrayView type, found MutArrayView[Int]",
+    "'.to_owned()' target: expected an ArrayView or StringView type, found MutArrayView[Int]",
   )
   // `String` is now a valid clamped-view receiver
   // (`%string.clamped_view`); unrelated receivers are still rejected.
@@ -645,7 +645,7 @@ test "array view methods reject wrong receivers and bad arguments" {
     "fn f(xs : Array[Int]) -> Int { xs.start_offset() }", "'.start_offset()' target: expected an ArrayView, MutArrayView, StringView or BytesView type, found Array[Int]",
   )
   expect_failure(
-    "fn f(xs : Array[Int]) -> Int { xs.to_owned().length() }", "'.to_owned()' target: expected an ArrayView type, found Array[Int]",
+    "fn f(xs : Array[Int]) -> Int { xs.to_owned().length() }", "'.to_owned()' target: expected an ArrayView or StringView type, found Array[Int]",
   )
   // Bounds must be Int.
   let bad_start =

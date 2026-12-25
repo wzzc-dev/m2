@@ -173,13 +173,14 @@ test "UInt64::reinterpret_as_int64 is a container identity" {
 }
 
 ///|
-test "Double::ceil and trunc stay out of scope" {
-  expect_failure(
-    "fn f(x : Double) -> Double { x.ceil() }", "method call '.ceil()' on a non-struct/non-enum value of type Double",
-  )
-  expect_failure(
-    "fn f(x : Double) -> Double { x.trunc() }", "method call '.trunc()' on a non-struct/non-enum value of type Double",
-  )
+test "Double::ceil and trunc lower through mb_ceil64/mb_trunc64" {
+  // `Double::ceil`/`trunc` are prelude-injected builtin methods;
+  // the subset lowers the dot spellings through the `%f64.ceil` /
+  // `%f64.trunc` prims.
+  let ir = ir_of("fn f(x : Double) -> Double { x.ceil() }")
+  assert_has(ir, "call double @mb_ceil64")
+  let ir_trunc = ir_of("fn f(x : Double) -> Double { x.trunc() }")
+  assert_has(ir_trunc, "call double @mb_trunc64")
   expect_failure(
     "fn f(u : UInt16) -> Bool { u.is_surrogate() }", "method call '.is_surrogate()' on a non-struct/non-enum value of type UInt16",
   )

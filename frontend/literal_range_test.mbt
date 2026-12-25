@@ -56,7 +56,13 @@ test "plain integer literal outside Int range is rejected without annotation" {
   expect_failure(
     "fn bad() -> Int { 9223372036854775807 }", "outside the Int range",
   )
-  expect_failure("fn bad() -> Int { 0x9E3779B1 }", "outside the Int range")
+  // `0x9E3779B1` denotes the low-32-bit pattern `-1640531535`,
+  // which fits `Int`; `0x80000000` is `Int` minimum. Hex
+  // payloads are bit patterns, not magnitudes.
+  let ir = ir_of("fn f() -> Int { 0x9E3779B1 }")
+  assert_has(ir, "ret i32 -1640531535")
+  let ir_min = ir_of("fn f() -> Int { 0x80000000 }")
+  assert_has(ir_min, "ret i32 -2147483648")
   expect_failure(
     "fn bad() -> Int { 9223372036854775808 }", "outside the Int range",
   )

@@ -340,6 +340,11 @@ int32_t mb_string_char_length(const uint16_t *s) {
  * primitive (MoonMIR has no floor IR builder). */
 double mb_floor64(double a) { return floor(a); }
 
+/* `double mb_pow64(double, double)` for the inline `"%f64.pow"`
+ * primitive (core `Double::pow`, the fdlibm port). The C library
+ * `pow` implements the same IEEE 754 semantics. */
+double mb_pow64(double a, double b) { return pow(a, b); }
+
 /* Batch-2 v128 float unary helpers: MoonLLVM has no ceil/floor/
  * nearest/trunc/sqrt IR builders for either width (the f64 sqrt
  * and floor twins above exist for the scalar `%f64_*` prims).
@@ -2044,6 +2049,8 @@ double mb_sqrt64_a64(double a) __asm__("_" "mb_sqrt64");
 double mb_sqrt64_a64(double a) { return mb_sqrt64(a); }
 double mb_floor64_a64(double a) __asm__("_" "mb_floor64");
 double mb_floor64_a64(double a) { return mb_floor64(a); }
+double mb_pow64_a64(double a, double b) __asm__("_" "mb_pow64");
+double mb_pow64_a64(double a, double b) { return mb_pow64(a, b); }
 float mb_sqrt32_a64(float a) __asm__("_" "mb_sqrt32");
 float mb_sqrt32_a64(float a) { return mb_sqrt32(a); }
 float mb_floor32_a64(float a) __asm__("_" "mb_floor32");

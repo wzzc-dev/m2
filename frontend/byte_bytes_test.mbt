@@ -208,7 +208,7 @@ test "byte match accepts byte literal patterns" {
 ///|
 test "byte / bytes typing rejects bad shapes" {
   expect_failure(
-    "fn f() -> Byte { 1.5.to_byte() }", "'Byte(...)' / '.to_byte()' only supports Int or Byte arguments",
+    "fn f() -> Byte { 1.5.to_byte() }", "'Byte(...)' / '.to_byte()' only supports integer arguments in the subset, found Double",
   )
   expect_failure(
     "fn f(x : Int) -> Bytes { Bytes::make(2, x) }", "'Bytes::make' initial value must be a Byte",

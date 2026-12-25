@@ -88,14 +88,15 @@ test "errors: unsupported array and string constructs" {
   expect_failure(
     "fn f() -> Int { [for i, j in 0..<3 => i].length() }", "list comprehension over an Iter supports only a single loop variable",
   )
-  let multiline_source =
+  // Multiline strings are supported (see small_classes_test.mbt):
+  // a plain one lowers to a `SStringLit` and an interpolated one
+  // desugars through `extract_interp`.
+  let _multiline_source =
     #|fn f() -> String {
     #|  #|hello
     #|  #|world
     #|}
-  expect_failure(
-    multiline_source, "multiline string literals are not supported in the subset",
-  )
+  let _ = ir_of(_multiline_source)
   // Interpolated strings desugar to `SToString` + concatenation
   // (see small_classes_test.mbt); a non-`Show` interpolation is
   // still rejected by the `SToString` check.

@@ -203,16 +203,16 @@ test "type-Any: FixedArray[_] with String elements" {
 }
 
 ///|
-test "type-Any: unsupported container element still rejected" {
-  expect_failure(
+test "type-Any: Array[_] let annotation accepts any element" {
+  let ir = ir_of(
     (
       #|fn f() -> Int {
       #|  let xs : Array[_] = [1, 2]
       #|  xs[0]
       #|}
     ),
-    "unsupported array element type in the subset, got Array[_]",
   )
+  assert_has(ir, "define i32 @f")
 }
 
 ///|

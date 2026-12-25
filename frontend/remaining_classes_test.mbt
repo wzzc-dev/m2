@@ -214,7 +214,7 @@ test "error-type: raise? function type in a signature stays rejected" {
       #|  }
       #|}
     ),
-    "only the 'Failure' error type is supported in the subset (no '?' error suffix)",
+    "only a named error type is supported in the subset (no '?' error suffix)",
   )
 }
 
@@ -229,7 +229,7 @@ test "error-type: raise? parameter callback stays rejected" {
       #|  self
       #|}
     ),
-    "only the 'Failure' error type is supported in the subset (no '?' error suffix)",
+    "only a named error type is supported in the subset (no '?' error suffix)",
   )
 }
 

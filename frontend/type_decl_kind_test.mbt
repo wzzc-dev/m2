@@ -155,20 +155,21 @@ test "Failure suberror declaration is accepted and ignored" {
 }
 
 ///|
-test "non-builtin suberror declarations are still rejected" {
-  // `InspectError` needs `raise InspectError` signatures and
-  // cross-function error propagation; a differently-shaped
-  // `Failure` is not the builtin spelling either.
-  expect_failure(
+test "non-builtin suberror declarations extract as enums" {
+  // A `suberror` with any name extracts as an ordinary enum, so a
+  // declaration and its single-`String`-payload constructor are
+  // usable; redeclaring the builtin `Failure` still collides with
+  // the prelude-injected declaration at typecheck.
+  let ir = ir_of(
     "pub(all) suberror InspectError {\n  InspectError(String)\n}\nfn f() -> Int { 1 }",
-    "only 'struct' and 'enum' type declarations are supported in the subset, got 'InspectError'",
   )
+  assert_has(ir, "define i32 @f")
   expect_failure(
-    "pub(all) suberror Failure {\n  Failure(Int)\n}\nfn f() -> Int { 1 }", "only 'struct' and 'enum' type declarations are supported in the subset, got 'Failure'",
+    "pub(all) suberror Failure {\n  Failure(Int)\n}\nfn f() -> Int { 1 }", "duplicate type definition 'Failure'",
   )
   expect_failure(
     "pub(all) suberror Failure {\n  Failure(String)\n  Other(String)\n}\nfn f() -> Int { 1 }",
-    "only 'struct' and 'enum' type declarations are supported in the subset, got 'Failure'",
+    "duplicate type definition 'Failure'",
   )
 }
 

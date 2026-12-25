@@ -63,14 +63,19 @@ test "errors: unsupported function declarations and modifiers" {
   expect_failure(
     "fn f(x : Int) -> Int nocancel { x }", "nocancel functions are not supported in the subset",
   )
-  // `noraise` is accepted as a no-error declaration and bare `raise`
-  // declares `Failure` (see raise_try_test.mbt); only non-`Failure`
-  // error types and the `'?'` suffix are rejected.
+  // `noraise` is accepted as a no-error declaration, bare `raise`
+  // declares `Failure`, and named error types extract as their
+  // declaration (see raise_try_test.mbt); an undeclared error
+  // name is rejected at typecheck, and the `'?'` suffix is
+  // rejected at extraction.
   expect_failure(
-    "fn f() -> Int raise E { 1 }", "only the 'Failure' error type is supported",
+    "fn f() -> Int raise E { 1 }", "unknown type 'E' (no struct or enum declaration)",
   )
+  // `raise E?` parses as an optional-type spelling (`E?`), so it
+  // reaches typecheck as an unknown type rather than an extract
+  // rejection.
   expect_failure(
-    "fn f() -> Int raise E? { 1 }", "only the 'Failure' error type is supported",
+    "fn f() -> Int raise E? { 1 }", "unknown type 'E?' (no struct or enum declaration)",
   )
   // Generic functions and trait constraints are supported (see
   // traits_test.mbt); a constraint naming an undeclared trait is
@@ -106,7 +111,12 @@ test "errors: unsupported function declarations and modifiers" {
   expect_failure(
     "fn f(x) -> Int { 0 }", "parameter 'x' needs an explicit type annotation in the subset",
   )
-  expect_failure("fn f(_ : Int) -> Int { 1 }", "discarded parameter")
+  // A bare `_` positional binder (`fn f(_ : Int)`) binds under a
+  // synthetic name and is accepted (see closures_test.mbt); the
+  // parser's discard form (`fn f(_)`) is still rejected.
+  expect_failure(
+    "fn f(_) -> Int { 1 }", "discarded parameters are not supported in the subset",
+  )
   expect_failure(
     "fn f(x : Int, x : Bool) -> Int { 0 }", "duplicate parameter 'x'",
   )
@@ -136,13 +146,11 @@ test "errors: unsupported types in signatures" {
   // Function types are now supported (see closures_test.mbt).
   // `fn f(x : _) -> Int` is released as a wildcard-typed parameter
   // and `&T` object types lower as opaque pointers (see
-  // new_exposed_test.mbt); lowercase object names and `Array[_]`
-  // remain rejected.
+  // new_exposed_test.mbt); lowercase object names remain
+  // rejected. `Array[_]` is accepted like `FixedArray[_]` (see
+  // new_exposed_test.mbt).
   expect_failure(
     "fn f(x : &foo) -> Int { 0 }", "expected uppercase identifier in object type",
-  )
-  expect_failure(
-    "fn f(x : Array[_]) -> Int { 0 }", "unsupported array element type in the subset, got Array[_]",
   )
 }
 

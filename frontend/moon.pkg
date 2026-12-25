@@ -9,4 +9,5 @@ import {
   "moonbitlang/lexer/basic",
   "moonbitlang/core/string",
   "moonbitlang/core/list",
+  "moonbitlang/core/env",
 }
