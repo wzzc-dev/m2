@@ -8066,6 +8066,17 @@ fn lower_program(
     ("mb_popcnt64", i32_as_type, [i64_as_type]),
     ("mb_sqrt64", f64_as_type, [f64_as_type]),
     ("mb_floor64", f64_as_type, [f64_as_type]),
+    // Batch-2 v128 float unary ops (MoonLLVM has no ceil/floor/
+    // nearest/trunc/sqrt IR builders for either width; f32x4
+    // needs its own sqrt/floor). `nearest` is round-half-to-even.
+    ("mb_sqrt32", f32_as_type, [f32_as_type]),
+    ("mb_floor32", f32_as_type, [f32_as_type]),
+    ("mb_ceil32", f32_as_type, [f32_as_type]),
+    ("mb_ceil64", f64_as_type, [f64_as_type]),
+    ("mb_trunc32", f32_as_type, [f32_as_type]),
+    ("mb_trunc64", f64_as_type, [f64_as_type]),
+    ("mb_nearest32", f32_as_type, [f32_as_type]),
+    ("mb_nearest64", f64_as_type, [f64_as_type]),
     ("mb_string_char_length", i32_as_type, [ptr_as_type]),
     ("mb_string_unsafe_char_at", i32_as_type, [ptr_as_type, i32_as_type]),
     ("mb_bytes_equal", (i1_ty : &@IR.Type), [ptr_as_type, ptr_as_type]),
@@ -15197,6 +15208,47 @@ fn Lowerer::select_i64(
 }
 
 ///|
+/// `cond ? a : b` for float values, branch-free: the integer
+/// mask selected by `cond` (`i64_lane_mask_select`, all-ones when
+/// true) is bitcast to the float width and used as a bitwise
+/// selector, mirroring `select_i32`/`select_i64`.
+fn Lowerer::select_float(
+  self : Lowerer,
+  cond : &@IR.Value,
+  a : &@IR.Value,
+  b : &@IR.Value,
+  is_64 : Bool,
+) -> &@IR.Value raise {
+  // `createAnd`/`createOr` only accept integer operands, so the
+  // bitwise selection runs in the integer domain (width-matched
+  // all-ones mask when `cond` holds) and bitcasts back.
+  let a_int = if is_64 {
+    self.builder.createBitCast(a, self.i64_ty)
+  } else {
+    self.builder.createBitCast(a, self.i32_ty)
+  }
+  let b_int = if is_64 {
+    self.builder.createBitCast(b, self.i64_ty)
+  } else {
+    self.builder.createBitCast(b, self.i32_ty)
+  }
+  let m = if is_64 {
+    self.i64_lane_mask_select(cond)
+  } else {
+    self.lane_mask_select(cond, -1, 0)
+  }
+  let result = self.builder.createOr(
+    self.builder.createAnd(a_int, m),
+    self.builder.createAnd(b_int, self.builder.createNot(m)),
+  )
+  if is_64 {
+    self.builder.createBitCast(result, self.f64_ty)
+  } else {
+    self.builder.createBitCast(result, self.f32_ty)
+  }
+}
+
+///|
 /// Extract lane `lane` from `words` for lane widths 8, 16 and
 /// 32 bits. The index wraps modulo the lane count (core's
 /// `u8_lane`/`u16_lane`/`u32_lane` fallbacks take `lane < 2 ?
@@ -15875,6 +15927,12 @@ fn Lowerer::lower_v128_template(
   ) -> &@IR.Value raise {
     self.builder.createOr(word, self.lane_mask_select(cond, lane_mask, shift))
   }
+  // Batch-2 float lanes: dispatched before the integer arm
+  // below, which would otherwise treat f64x2 lanes as i64.
+  // (`const` stays with the shared constructor arm.)
+  if (spec.lane == "f32x4" || spec.lane == "f64x2") && spec.template != "const" {
+    return self.lower_v128_float_template(spec, args, env, mut_env, loops)
+  }
   match spec.template {
     "add"
     | "sub"
@@ -16502,9 +16560,765 @@ fn Lowerer::lower_v128_template(
       }
       Some(result)
     }
+    "add_sat_s" | "add_sat_u" | "sub_sat_s" | "sub_sat_u" | "avgr_u" =>
+      self.lower_v128_sat(spec, args, env, mut_env, loops)
+    "min_s" | "min_u" | "max_s" | "max_u" =>
+      self.lower_v128_int_minmax(spec, args, env, mut_env, loops)
+    "q15mulr_sat_s" | "relaxed_q15mulr_s" =>
+      self.lower_v128_q15mulr(spec, args, env, mut_env, loops)
     _ =>
       raise FrontendError(
         "internal lowering error: unsupported v128 template '\{spec.template}' for '\{intrinsic}'",
+      )
+  }
+}
+
+///|
+/// Batch-2 integer saturation / rounding-average lowering
+/// (`add_sat_s/u`, `sub_sat_s/u`, `avgr_u` on i8x16/i16x8): the
+/// per-lane signed/unsigned value is computed in i32 from the
+/// zero-extended masked lane, clamped to the lane's min/max, and
+/// re-masked on pack. `avgr_u` is `(a + b + 1) >> 1` (logical,
+/// unsigned lanes). Semantics match pinned core's `lanes.mbt`
+/// scalar helpers (`i8_add_sat_s`, `i8_avgr_u`, ...).
+fn Lowerer::lower_v128_sat(
+  self : Lowerer,
+  spec : V128Spec,
+  args : Array[TypedExpr],
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  fn lower_arg(expr : TypedExpr) -> &@IR.Value raise {
+    self.lower_as_value(
+      expr,
+      env,
+      mut_env,
+      loops,
+      "'\{spec.template}' argument",
+    )
+  }
+  fn drop_arg(expr : TypedExpr, value : &@IR.Value) -> Unit raise {
+    if !self.block_terminated() {
+      self.drop_value(expr.ty, value)
+    }
+  }
+  fn drop_all(values : Array[(TypedExpr, &@IR.Value)]) -> Unit raise {
+    for (expr, value) in values {
+      drop_arg(expr, value)
+    }
+  }
+  let lane_bits = spec.lane_bits
+  let lane_mask = if lane_bits == 32 { -1 } else { (1 << lane_bits) - 1 }
+  let lanes_per_word = 32 / lane_bits
+  let min_s = if lane_bits == 8 { -128 } else { -32768 }
+  let max_s = if lane_bits == 8 { 127 } else { 32767 }
+  let a = lower_arg(args[0])
+  let b = lower_arg(args[1])
+  let a_words = self.load_v128_words(a)
+  let b_words = self.load_v128_words(b)
+  let out : Array[&@IR.Value] = []
+  let mut wi = 0
+  while wi < 4 {
+    let mut word = (self.ctx.getConstInt32(0) : &@IR.Value)
+    let mut li = 0
+    while li < lanes_per_word {
+      let shift = li * lane_bits
+      let a_lane = self.lane_of(a_words[wi], shift, lane_mask)
+      let b_lane = self.lane_of(b_words[wi], shift, lane_mask)
+      // Signed templates compare the sign-extended lanes; unsigned
+      // ones use the zero-extended masked lanes directly.
+      let signed = spec.template.has_suffix("_s")
+      let a_val = if signed {
+        self.sign_extend_lane(a_lane, lane_bits)
+      } else {
+        a_lane
+      }
+      let b_val = if signed {
+        self.sign_extend_lane(b_lane, lane_bits)
+      } else {
+        b_lane
+      }
+      let raw = match spec.template {
+        "add_sat_s" | "add_sat_u" => self.builder.createAdd(a_val, b_val)
+        "sub_sat_s" | "sub_sat_u" => self.builder.createSub(a_val, b_val)
+        // `(a + b + 1) >> 1` on unsigned lanes; the sum fits in
+        // i32 (max 2 * 65535 + 1), so the logical shift is exact.
+        _ =>
+          self.builder.createLShr(
+            self.builder.createAdd(
+              self.builder.createAdd(a_val, b_val),
+              (self.ctx.getConstInt32(1) : &@IR.Value),
+            ),
+            (self.ctx.getConstInt32(1) : &@IR.Value),
+          )
+      }
+      let clamped = if spec.template == "avgr_u" {
+        raw
+      } else if signed {
+        let hi = self.builder.createICmpSGT(
+          raw,
+          (self.ctx.getConstInt32(max_s) : &@IR.Value),
+        )
+        let lo = self.builder.createICmpSLT(
+          raw,
+          (self.ctx.getConstInt32(min_s) : &@IR.Value),
+        )
+        self.select_i32(
+          hi,
+          (self.ctx.getConstInt32(max_s) : &@IR.Value),
+          self.select_i32(lo, (self.ctx.getConstInt32(min_s) : &@IR.Value), raw),
+        )
+      } else if spec.template.has_prefix("add_sat") {
+        let hi = self.builder.createICmpUGT(
+          raw,
+          (self.ctx.getConstInt32(lane_mask) : &@IR.Value),
+        )
+        self.select_i32(
+          hi,
+          (self.ctx.getConstInt32(lane_mask) : &@IR.Value),
+          raw,
+        )
+      } else {
+        // sub_sat_u: clamp at 0 (a borrow makes the wrapped raw
+        // value large, so `a < b` is the exact underflow test).
+        let under = self.builder.createICmpULT(a_val, b_val)
+        self.select_i32(under, (self.ctx.getConstInt32(0) : &@IR.Value), raw)
+      }
+      word = self.builder.createOr(
+        word,
+        self.builder.createShl(
+          self.mask(clamped, lane_mask),
+          (self.ctx.getConstInt32(shift) : &@IR.Value),
+        ),
+      )
+      li = li + 1
+    }
+    out.push(word)
+    wi = wi + 1
+  }
+  drop_all([(args[0], a), (args[1], b)])
+  Some(self.make_v128(out))
+}
+
+///|
+/// Batch-2 integer min/max lowering (`min_s/u`, `max_s/u` on
+/// i8x16/i16x8/i32x4): per-lane signed/unsigned comparison selects
+/// the winning lane. i32x4 lanes compare directly in i32; narrower
+/// signed lanes are sign-extended first (as in `cmp_cond`).
+fn Lowerer::lower_v128_int_minmax(
+  self : Lowerer,
+  spec : V128Spec,
+  args : Array[TypedExpr],
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  fn lower_arg(expr : TypedExpr) -> &@IR.Value raise {
+    self.lower_as_value(
+      expr,
+      env,
+      mut_env,
+      loops,
+      "'\{spec.template}' argument",
+    )
+  }
+  fn drop_arg(expr : TypedExpr, value : &@IR.Value) -> Unit raise {
+    if !self.block_terminated() {
+      self.drop_value(expr.ty, value)
+    }
+  }
+  fn drop_all(values : Array[(TypedExpr, &@IR.Value)]) -> Unit raise {
+    for (expr, value) in values {
+      drop_arg(expr, value)
+    }
+  }
+  let lane_bits = spec.lane_bits
+  let lane_mask = if lane_bits == 32 { -1 } else { (1 << lane_bits) - 1 }
+  let lanes_per_word = 32 / lane_bits
+  let signed = spec.template.has_suffix("_s")
+  let is_min = spec.template.has_prefix("min")
+  let a = lower_arg(args[0])
+  let b = lower_arg(args[1])
+  let a_words = self.load_v128_words(a)
+  let b_words = self.load_v128_words(b)
+  let out : Array[&@IR.Value] = []
+  let mut wi = 0
+  while wi < 4 {
+    let mut word = (self.ctx.getConstInt32(0) : &@IR.Value)
+    let mut li = 0
+    while li < lanes_per_word {
+      let shift = li * lane_bits
+      let a_lane = self.lane_of(a_words[wi], shift, lane_mask)
+      let b_lane = self.lane_of(b_words[wi], shift, lane_mask)
+      let a_val = if signed && lane_bits < 32 {
+        self.sign_extend_lane(a_lane, lane_bits)
+      } else {
+        a_lane
+      }
+      let b_val = if signed && lane_bits < 32 {
+        self.sign_extend_lane(b_lane, lane_bits)
+      } else {
+        b_lane
+      }
+      let a_wins = if is_min {
+        if signed {
+          self.builder.createICmpSLE(a_val, b_val)
+        } else {
+          self.builder.createICmpULE(a_val, b_val)
+        }
+      } else if signed {
+        self.builder.createICmpSGE(a_val, b_val)
+      } else {
+        self.builder.createICmpUGE(a_val, b_val)
+      }
+      let picked = self.select_i32(a_wins, a_lane, b_lane)
+      word = self.builder.createOr(
+        word,
+        self.builder.createShl(
+          self.mask(picked, lane_mask),
+          (self.ctx.getConstInt32(shift) : &@IR.Value),
+        ),
+      )
+      li = li + 1
+    }
+    out.push(word)
+    wi = wi + 1
+  }
+  drop_all([(args[0], a), (args[1], b)])
+  Some(self.make_v128(out))
+}
+
+///|
+/// Batch-2 Q15 multiply-round-saturate (`i16x8_q15mulr_sat_s` and
+/// its relaxed twin, which pinned core implements identically):
+/// `((a * b + 0x4000) >> 15)` on sign-extended 16-bit lanes,
+/// clamped to [-32768, 32767]. The product fits in i32
+/// (32768 * 32768 = 2^30), so the arithmetic shift is exact.
+fn Lowerer::lower_v128_q15mulr(
+  self : Lowerer,
+  spec : V128Spec,
+  args : Array[TypedExpr],
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  fn lower_arg(expr : TypedExpr) -> &@IR.Value raise {
+    self.lower_as_value(
+      expr,
+      env,
+      mut_env,
+      loops,
+      "'\{spec.template}' argument",
+    )
+  }
+  fn drop_arg(expr : TypedExpr, value : &@IR.Value) -> Unit raise {
+    if !self.block_terminated() {
+      self.drop_value(expr.ty, value)
+    }
+  }
+  fn drop_all(values : Array[(TypedExpr, &@IR.Value)]) -> Unit raise {
+    for (expr, value) in values {
+      drop_arg(expr, value)
+    }
+  }
+  let a = lower_arg(args[0])
+  let b = lower_arg(args[1])
+  let a_words = self.load_v128_words(a)
+  let b_words = self.load_v128_words(b)
+  let out : Array[&@IR.Value] = []
+  let mut wi = 0
+  while wi < 4 {
+    let mut word = (self.ctx.getConstInt32(0) : &@IR.Value)
+    for half in [0, 16] {
+      let a_val = self.sign_extend_lane(
+        self.lane_of(a_words[wi], half, 0xFFFF),
+        16,
+      )
+      let b_val = self.sign_extend_lane(
+        self.lane_of(b_words[wi], half, 0xFFFF),
+        16,
+      )
+      let rounded = self.builder.createAShr(
+        self.builder.createAdd(
+          self.builder.createMul(a_val, b_val),
+          (self.ctx.getConstInt32(0x4000) : &@IR.Value),
+        ),
+        (self.ctx.getConstInt32(15) : &@IR.Value),
+      )
+      let hi = self.builder.createICmpSGT(
+        rounded,
+        (self.ctx.getConstInt32(32767) : &@IR.Value),
+      )
+      let lo = self.builder.createICmpSLT(
+        rounded,
+        (self.ctx.getConstInt32(-32768) : &@IR.Value),
+      )
+      let clamped = self.select_i32(
+        hi,
+        (self.ctx.getConstInt32(32767) : &@IR.Value),
+        self.select_i32(
+          lo,
+          (self.ctx.getConstInt32(-32768) : &@IR.Value),
+          rounded,
+        ),
+      )
+      word = self.builder.createOr(
+        word,
+        self.builder.createShl(
+          self.mask(clamped, 0xFFFF),
+          (self.ctx.getConstInt32(half) : &@IR.Value),
+        ),
+      )
+    }
+    out.push(word)
+    wi = wi + 1
+  }
+  drop_all([(args[0], a), (args[1], b)])
+  Some(self.make_v128(out))
+}
+
+///|
+/// Batch-2 float lowering for the `f32x4` / `f64x2` lanes.
+/// Float lanes reuse the 4x-i32-word layout: f32 lanes are the i32
+/// words directly (bitcast to `float`), f64 lanes are the i64
+/// pairs from `v128_i64_lanes` (bitcast to `double`). Unary ops
+/// use IR `FNeg` / `FAdd` (`abs`) or C helpers (`sqrt`/`ceil`/
+/// `floor`/`trunc`/`nearest` — MoonLLVM has no such IR builders).
+/// Binary ops use IR `FAdd`/`FSub`/`FMul`/`FDiv` / ordered
+/// `FCmp` predicates. `min`/`max` are the strict Wasm rules
+/// (NaN propagates, signed-zero tie broken by bit OR/AND);
+/// `pmin`/`pmax` are the pseudo variants (first operand wins on
+/// ties and NaN, i.e. `other < value ? other : value` /
+/// `value < other ? other : value`). `relaxed_min`/`relaxed_max`/
+/// `relaxed_madd`/`relaxed_nmadd` implement the same rules as
+/// the strict counterparts (pinned core's relaxed fallbacks
+/// delegate to the strict helpers); relaxed NaN behavior is
+/// implementation-defined in Wasm, so only non-NaN inputs are
+/// differentially tested and one NaN case pins the chosen rule.
+fn Lowerer::lower_v128_float_template(
+  self : Lowerer,
+  spec : V128Spec,
+  args : Array[TypedExpr],
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  fn lower_arg(expr : TypedExpr) -> &@IR.Value raise {
+    self.lower_as_value(
+      expr,
+      env,
+      mut_env,
+      loops,
+      "'\{spec.template}' argument",
+    )
+  }
+  fn drop_arg(expr : TypedExpr, value : &@IR.Value) -> Unit raise {
+    if !self.block_terminated() {
+      self.drop_value(expr.ty, value)
+    }
+  }
+  fn drop_all(values : Array[(TypedExpr, &@IR.Value)]) -> Unit raise {
+    for (expr, value) in values {
+      drop_arg(expr, value)
+    }
+  }
+  let is_64 = spec.lane == "f64x2"
+  // Convert a stored integer lane (i32 word for f32x4, i64 pair
+  // for f64x2) into its float value.
+  fn to_float(lane : &@IR.Value) -> &@IR.Value raise {
+    if is_64 {
+      self.builder.createBitCast(lane, self.f64_ty)
+    } else {
+      self.builder.createBitCast(lane, self.f32_ty)
+    }
+  }
+  // Convert a float lane back into its stored integer form.
+  fn from_float(value : &@IR.Value) -> &@IR.Value raise {
+    if is_64 {
+      self.builder.createBitCast(value, self.i64_ty)
+    } else {
+      self.builder.createBitCast(value, self.i32_ty)
+    }
+  }
+  // Strict min/max: NaN propagates (first NaN wins), signed-zero
+  // ties resolve by bit OR (min) / AND (max); otherwise the
+  // smaller/larger operand. `relaxed_min`/`relaxed_max` reuse it.
+  fn float_minmax(
+    a : &@IR.Value,
+    b : &@IR.Value,
+    is_max : Bool,
+  ) -> &@IR.Value raise {
+    let a_nan = self.builder.createFCmpUNE(a, a)
+    let b_nan = self.builder.createFCmpUNE(b, b)
+    let equal = self.builder.createFCmpOEQ(a, b)
+    let a_wins = if is_max {
+      self.builder.createFCmpOGT(a, b)
+    } else {
+      self.builder.createFCmpOLT(a, b)
+    }
+    // Bit-level tie break on the integer representations.
+    let a_bits = from_float(a)
+    let b_bits = from_float(b)
+    let tie_bits = if is_max {
+      self.builder.createAnd(a_bits, b_bits)
+    } else {
+      self.builder.createOr(a_bits, b_bits)
+    }
+    let picked = self.select_float(a_wins, a, b, is_64)
+    let tied = self.select_float(equal, to_float(tie_bits), picked, is_64)
+    let b_nan_value = self.select_float(b_nan, b, tied, is_64)
+    self.select_float(a_nan, a, b_nan_value, is_64)
+  }
+  // Pseudo min/max: `other < value ? other : value` /
+  // `value < other ? other : value` (first operand wins on ties
+  // and NaN, since the ordered comparison is false for NaN).
+  fn float_pminmax(
+    a : &@IR.Value,
+    b : &@IR.Value,
+    is_max : Bool,
+  ) -> &@IR.Value raise {
+    let cond = if is_max {
+      self.builder.createFCmpOLT(a, b)
+    } else {
+      self.builder.createFCmpOLT(b, a)
+    }
+    self.select_float(cond, b, a, is_64)
+  }
+  fn float_cmp_cond(
+    a : &@IR.Value,
+    b : &@IR.Value,
+    template : String,
+  ) -> &@IR.Value raise {
+    match template {
+      "eq" => self.builder.createFCmpOEQ(a, b)
+      // `ne` is the unordered not-equal (`x != y` in core's
+      // fallback), so NaN lanes compare true; the ordered ONE
+      // predicate would return false for NaN.
+      "ne" => self.builder.createFCmpUNE(a, b)
+      "lt" => self.builder.createFCmpOLT(a, b)
+      "le" => self.builder.createFCmpOLE(a, b)
+      "gt" => self.builder.createFCmpOGT(a, b)
+      "ge" => self.builder.createFCmpOGE(a, b)
+      _ =>
+        raise FrontendError(
+          "internal lowering error: unknown float comparison template '\{template}'",
+        )
+    }
+  }
+  fn float_binop(
+    a : &@IR.Value,
+    b : &@IR.Value,
+    template : String,
+  ) -> &@IR.Value raise {
+    match template {
+      "add" => self.builder.createFAdd(a, b)
+      "sub" => self.builder.createFSub(a, b)
+      "mul" => self.builder.createFMul(a, b)
+      "div" => self.builder.createFDiv(a, b)
+      _ =>
+        raise FrontendError(
+          "internal lowering error: unknown float binary template '\{template}'",
+        )
+    }
+  }
+  fn float_unary(value : &@IR.Value, template : String) -> &@IR.Value raise {
+    match (template, is_64) {
+      ("neg", _) => self.builder.createFNeg(value)
+      ("sqrt", true) => self.call_runtime("mb_sqrt64", [value])
+      ("sqrt", false) => self.call_runtime("mb_sqrt32", [value])
+      ("floor", true) => self.call_runtime("mb_floor64", [value])
+      ("floor", false) => self.call_runtime("mb_floor32", [value])
+      ("ceil", true) => self.call_runtime("mb_ceil64", [value])
+      ("ceil", false) => self.call_runtime("mb_ceil32", [value])
+      ("trunc", true) => self.call_runtime("mb_trunc64", [value])
+      ("trunc", false) => self.call_runtime("mb_trunc32", [value])
+      ("nearest", true) => self.call_runtime("mb_nearest64", [value])
+      ("nearest", false) => self.call_runtime("mb_nearest32", [value])
+      _ =>
+        raise FrontendError(
+          "internal lowering error: unknown float unary template '\{template}'",
+        )
+    }
+  }
+  // `abs` clears the sign bit of the stored lane directly.
+  fn float_abs_bits(lane : &@IR.Value) -> &@IR.Value raise {
+    let clear_sign = if is_64 {
+      (self.ctx.getConstInt64(0x7FFFFFFFFFFFFFFF) : &@IR.Value)
+    } else {
+      (self.ctx.getConstInt32(0x7FFFFFFF) : &@IR.Value)
+    }
+    self.builder.createAnd(lane, clear_sign)
+  }
+  // Split a computed float lane into stored words (f32x4: one i32
+  // word; f64x2: the i64 pair via make_v128_from_i64_lanes).
+  match spec.template {
+    "add"
+    | "sub"
+    | "mul"
+    | "div"
+    | "min"
+    | "max"
+    | "pmin"
+    | "pmax"
+    | "relaxed_min"
+    | "relaxed_max"
+    | "eq"
+    | "ne"
+    | "lt"
+    | "le"
+    | "gt"
+    | "ge" => {
+      let a = lower_arg(args[0])
+      let b = lower_arg(args[1])
+      let a_words = self.load_v128_words(a)
+      let b_words = self.load_v128_words(b)
+      let result = if is_64 {
+        let a_lanes = self.v128_i64_lanes(a_words)
+        let b_lanes = self.v128_i64_lanes(b_words)
+        let out : Array[&@IR.Value] = []
+        for i in 0..<2 {
+          let fa = to_float(a_lanes[i])
+          let fb = to_float(b_lanes[i])
+          let value = match spec.template {
+            "add" | "sub" | "mul" | "div" => float_binop(fa, fb, spec.template)
+            "min" | "relaxed_min" => float_minmax(fa, fb, false)
+            "max" | "relaxed_max" => float_minmax(fa, fb, true)
+            "pmin" => float_pminmax(fa, fb, false)
+            "pmax" => float_pminmax(fa, fb, true)
+            _ => {
+              // Comparison: all-ones i64 mask when true.
+              let cond = float_cmp_cond(fa, fb, spec.template)
+              self.i64_lane_mask_select(cond)
+            }
+          }
+          out.push(
+            if spec.template == "eq" ||
+              spec.template == "ne" ||
+              spec.template == "lt" ||
+              spec.template == "le" ||
+              spec.template == "gt" ||
+              spec.template == "ge" {
+              value
+            } else {
+              from_float(value)
+            },
+          )
+        }
+        self.make_v128_from_i64_lanes(out)
+      } else {
+        let out : Array[&@IR.Value] = []
+        for wi in 0..<4 {
+          let fa = to_float(a_words[wi])
+          let fb = to_float(b_words[wi])
+          let value = match spec.template {
+            "add" | "sub" | "mul" | "div" => float_binop(fa, fb, spec.template)
+            "min" | "relaxed_min" => float_minmax(fa, fb, false)
+            "max" | "relaxed_max" => float_minmax(fa, fb, true)
+            "pmin" => float_pminmax(fa, fb, false)
+            "pmax" => float_pminmax(fa, fb, true)
+            _ => {
+              let cond = float_cmp_cond(fa, fb, spec.template)
+              self.lane_mask_select(cond, -1, 0)
+            }
+          }
+          out.push(
+            if spec.template == "eq" ||
+              spec.template == "ne" ||
+              spec.template == "lt" ||
+              spec.template == "le" ||
+              spec.template == "gt" ||
+              spec.template == "ge" {
+              value
+            } else {
+              from_float(value)
+            },
+          )
+        }
+        self.make_v128(out)
+      }
+      drop_all([(args[0], a), (args[1], b)])
+      Some(result)
+    }
+    "relaxed_madd" | "relaxed_nmadd" => {
+      let a = lower_arg(args[0])
+      let b = lower_arg(args[1])
+      let addend = lower_arg(args[2])
+      let a_words = self.load_v128_words(a)
+      let b_words = self.load_v128_words(b)
+      let c_words = self.load_v128_words(addend)
+      let madd = fn(
+        x : &@IR.Value,
+        y : &@IR.Value,
+        z : &@IR.Value,
+      ) -> &@IR.Value raise {
+        if spec.template == "relaxed_madd" {
+          self.builder.createFAdd(self.builder.createFMul(x, y), z)
+        } else {
+          self.builder.createFSub(z, self.builder.createFMul(x, y))
+        }
+      }
+      let result = if is_64 {
+        let a_lanes = self.v128_i64_lanes(a_words)
+        let b_lanes = self.v128_i64_lanes(b_words)
+        let c_lanes = self.v128_i64_lanes(c_words)
+        let out : Array[&@IR.Value] = []
+        for i in 0..<2 {
+          out.push(
+            from_float(
+              madd(
+                to_float(a_lanes[i]),
+                to_float(b_lanes[i]),
+                to_float(c_lanes[i]),
+              ),
+            ),
+          )
+        }
+        self.make_v128_from_i64_lanes(out)
+      } else {
+        let out : Array[&@IR.Value] = []
+        for wi in 0..<4 {
+          out.push(
+            from_float(
+              madd(
+                to_float(a_words[wi]),
+                to_float(b_words[wi]),
+                to_float(c_words[wi]),
+              ),
+            ),
+          )
+        }
+        self.make_v128(out)
+      }
+      drop_all([(args[0], a), (args[1], b), (args[2], addend)])
+      Some(result)
+    }
+    "neg" | "abs" | "sqrt" | "ceil" | "floor" | "nearest" | "trunc" => {
+      let ptr = lower_arg(args[0])
+      let words = self.load_v128_words(ptr)
+      let result = if is_64 {
+        let lanes = self.v128_i64_lanes(words)
+        let out : Array[&@IR.Value] = []
+        for lane in lanes {
+          out.push(
+            if spec.template == "abs" {
+              float_abs_bits(lane)
+            } else {
+              from_float(float_unary(to_float(lane), spec.template))
+            },
+          )
+        }
+        self.make_v128_from_i64_lanes(out)
+      } else {
+        let out : Array[&@IR.Value] = []
+        for word in words {
+          out.push(
+            if spec.template == "abs" {
+              float_abs_bits(word)
+            } else {
+              from_float(float_unary(to_float(word), spec.template))
+            },
+          )
+        }
+        self.make_v128(out)
+      }
+      drop_all([(args[0], ptr)])
+      Some(result)
+    }
+    "splat" => {
+      let value = lower_arg(args[0])
+      let result = if is_64 {
+        self.make_v128_from_i64_lanes([from_float(value), from_float(value)])
+      } else {
+        self.make_v128([
+          from_float(value),
+          from_float(value),
+          from_float(value),
+          from_float(value),
+        ])
+      }
+      drop_all([(args[0], value)])
+      Some(result)
+    }
+    "extract_lane" => {
+      let ptr = lower_arg(args[0])
+      let lane = lower_arg(args[1])
+      let words = self.load_v128_words(ptr)
+      let result = if is_64 {
+        let lanes = self.v128_i64_lanes(words)
+        let masked = self.builder.createAnd(
+          lane,
+          (self.ctx.getConstInt32(1) : &@IR.Value),
+        )
+        let is_zero = self.builder.createICmpEQ(
+          masked,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        )
+        to_float(self.select_i64(is_zero, lanes[0], lanes[1]))
+      } else {
+        to_float(self.v128_extract_lane_i32(words, lane, 32, 4, false))
+      }
+      drop_all([(args[0], ptr), (args[1], lane)])
+      Some(result)
+    }
+    "replace_lane" => {
+      let ptr = lower_arg(args[0])
+      let replacement = lower_arg(args[1])
+      let lane = lower_arg(args[2])
+      let words = self.load_v128_words(ptr)
+      let result = if is_64 {
+        let lanes = self.v128_i64_lanes(words)
+        let is_zero = self.builder.createICmpEQ(
+          lane,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        )
+        let is_one = self.builder.createICmpEQ(
+          lane,
+          (self.ctx.getConstInt32(1) : &@IR.Value),
+        )
+        let lo_lane = self.select_i64(
+          is_zero,
+          from_float(replacement),
+          lanes[0],
+        )
+        let hi_lane = self.select_i64(is_one, from_float(replacement), lanes[1])
+        self.make_v128_from_i64_lanes([lo_lane, hi_lane])
+      } else {
+        // f32x4 lanes are whole i32 words, so replacement is a
+        // per-word select on the replacement's bit pattern.
+        let repl_bits = from_float(replacement)
+        let in_range = self.builder.createAnd(
+          self.builder.createICmpSGE(
+            lane,
+            (self.ctx.getConstInt32(0) : &@IR.Value),
+          ),
+          self.builder.createICmpSLT(
+            lane,
+            (self.ctx.getConstInt32(4) : &@IR.Value),
+          ),
+        )
+        let out : Array[&@IR.Value] = []
+        for wi in 0..<4 {
+          let is_word = self.builder.createICmpEQ(
+            lane,
+            (self.ctx.getConstInt32(wi) : &@IR.Value),
+          )
+          out.push(
+            self.select_i32(
+              self.builder.createAnd(in_range, is_word),
+              repl_bits,
+              words[wi],
+            ),
+          )
+        }
+        self.make_v128(out)
+      }
+      drop_all([(args[0], ptr), (args[1], replacement), (args[2], lane)])
+      Some(result)
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: unsupported float v128 template '\{spec.template}' for '\{spec.lane}'",
       )
   }
 }

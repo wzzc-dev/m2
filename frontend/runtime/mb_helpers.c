@@ -295,6 +295,21 @@ int32_t mb_string_char_length(const uint16_t *s) {
  * primitive (MoonMIR has no floor IR builder). */
 double mb_floor64(double a) { return floor(a); }
 
+/* Batch-2 v128 float unary helpers: MoonLLVM has no ceil/floor/
+ * nearest/trunc/sqrt IR builders for either width (the f64 sqrt
+ * and floor twins above exist for the scalar `%f64_*` prims).
+ * `nearest` is round-half-to-even (`nearbyint`); `trunc` rounds
+ * toward zero. NaN and infinities pass through unchanged, as the
+ * C functions preserve them. */
+float mb_sqrt32(float a) { return sqrtf(a); }
+float mb_floor32(float a) { return floorf(a); }
+float mb_ceil32(float a) { return ceilf(a); }
+double mb_ceil64(double a) { return ceil(a); }
+float mb_trunc32(float a) { return truncf(a); }
+double mb_trunc64(double a) { return trunc(a); }
+float mb_nearest32(float a) { return nearbyintf(a); }
+double mb_nearest64(double a) { return nearbyint(a); }
+
 /* `uint64_t mb_f64_to_u64(double)` for the inline `"%f64.to_u64"`
  * primitive (the riscv64 backend has no `FPToUI(64,64)` cast).
  * Plain C conversion: out-of-range/NaN inputs are the caller's
@@ -1714,6 +1729,22 @@ double mb_sqrt64_a64(double a) __asm__("_" "mb_sqrt64");
 double mb_sqrt64_a64(double a) { return mb_sqrt64(a); }
 double mb_floor64_a64(double a) __asm__("_" "mb_floor64");
 double mb_floor64_a64(double a) { return mb_floor64(a); }
+float mb_sqrt32_a64(float a) __asm__("_" "mb_sqrt32");
+float mb_sqrt32_a64(float a) { return mb_sqrt32(a); }
+float mb_floor32_a64(float a) __asm__("_" "mb_floor32");
+float mb_floor32_a64(float a) { return mb_floor32(a); }
+float mb_ceil32_a64(float a) __asm__("_" "mb_ceil32");
+float mb_ceil32_a64(float a) { return mb_ceil32(a); }
+double mb_ceil64_a64(double a) __asm__("_" "mb_ceil64");
+double mb_ceil64_a64(double a) { return mb_ceil64(a); }
+float mb_trunc32_a64(float a) __asm__("_" "mb_trunc32");
+float mb_trunc32_a64(float a) { return mb_trunc32(a); }
+double mb_trunc64_a64(double a) __asm__("_" "mb_trunc64");
+double mb_trunc64_a64(double a) { return mb_trunc64(a); }
+float mb_nearest32_a64(float a) __asm__("_" "mb_nearest32");
+float mb_nearest32_a64(float a) { return mb_nearest32(a); }
+double mb_nearest64_a64(double a) __asm__("_" "mb_nearest64");
+double mb_nearest64_a64(double a) { return mb_nearest64(a); }
 int32_t mb_string_char_length_a64(const uint16_t *a) __asm__("_" "mb_string_char_length");
 int32_t mb_string_char_length_a64(const uint16_t *a) { return mb_string_char_length(a); }
 int32_t mb_string_unsafe_char_at_a64(const uint16_t *a, int32_t b) __asm__("_" "mb_string_unsafe_char_at");

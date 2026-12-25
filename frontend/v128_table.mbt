@@ -1,9 +1,9 @@
 ///|
 /// Signature table for the `%v128.*` SIMD intrinsics supported by
-/// the subset (#436's 17 names plus the #491 batch-1 integer core
-/// family: 109 names total, of which 106 are the batch-1 set and
-/// the other 3 are the #436 memory names `v128_load` /
-/// `v128_load_i16x8` / `v128_store_i16x8`).
+/// the subset (#436's 17 names, the #491 batch-1 integer core
+/// family, and the #491 batch-2 saturation/float family: 189 names
+/// total — 106 batch-1 + 80 batch-2 + the 3 #436 memory names
+/// `v128_load` / `v128_load_i16x8` / `v128_store_i16x8`).
 ///
 /// The three consumers (`is_v128_intrinsic` / `intrinsic_return_type`
 /// in `ast.mbt`, the `SV128` branch in `typecheck.mbt`, and
@@ -53,6 +53,8 @@ priv enum V128RetKind {
   Int32
   UInt
   UInt64
+  Float
+  Double
   Unit
 }
 
@@ -92,8 +94,8 @@ fn v128_lane_shape(prefix : String) -> (Int32, Int32)? {
 ///|
 /// Build the spec for a lane-family name (`%v128.<lane>_<suffix>`)
 /// from the suffix alone. Returns `None` when the suffix is not part
-/// of batch 0/1 (saturation, float arithmetic, extend, narrow,
-/// shuffle, dot, ... stay unsupported).
+/// of batch 0/1/2 (extend, narrow, shuffle, dot, float<->int
+/// cross-width conversions, ... stay unsupported).
 fn v128_lane_spec(lane : String, suffix : String) -> V128Spec? {
   let shape = match v128_lane_shape(lane) {
     Some(shape) => shape
@@ -104,6 +106,7 @@ fn v128_lane_spec(lane : String, suffix : String) -> V128Spec? {
     lane == "i16x8" ||
     lane == "i32x4" ||
     lane == "i64x2"
+  let is_float = lane == "f32x4" || lane == "f64x2"
   let is_64 = lane_bits == 64
   let splat_arg = match lane {
     "i8x16" => Byte
@@ -114,10 +117,29 @@ fn v128_lane_spec(lane : String, suffix : String) -> V128Spec? {
     "f64x2" => Double
     _ => return None
   }
-  let extract_ret = if is_64 { V128RetKind::UInt64 } else { V128RetKind::UInt }
+  let extract_ret = if is_float {
+    if is_64 {
+      V128RetKind::Double
+    } else {
+      V128RetKind::Float
+    }
+  } else if is_64 {
+    V128RetKind::UInt64
+  } else {
+    V128RetKind::UInt
+  }
   match suffix {
     "add" | "sub" | "mul" =>
-      if !is_int || (lane == "i8x16" && suffix == "mul") {
+      if is_float {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else if !is_int || (lane == "i8x16" && suffix == "mul") {
         None
       } else {
         Some({
@@ -129,10 +151,21 @@ fn v128_lane_spec(lane : String, suffix : String) -> V128Spec? {
           template: suffix,
         })
       }
-    "neg" | "abs" =>
-      if !is_int {
-        None
+    "div" =>
+      if is_float {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128],
+          ret: V128,
+          template: suffix,
+        })
       } else {
+        None
+      }
+    "neg" | "abs" =>
+      if is_float || is_int {
         Some({
           lane,
           lane_bits,
@@ -141,11 +174,11 @@ fn v128_lane_spec(lane : String, suffix : String) -> V128Spec? {
           ret: V128,
           template: suffix,
         })
+      } else {
+        None
       }
     "eq" | "ne" =>
-      if !is_int {
-        None
-      } else {
+      if is_float || is_int {
         Some({
           lane,
           lane_bits,
@@ -154,6 +187,21 @@ fn v128_lane_spec(lane : String, suffix : String) -> V128Spec? {
           ret: V128,
           template: suffix,
         })
+      } else {
+        None
+      }
+    "lt" | "le" | "gt" | "ge" =>
+      if is_float {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
       }
     "lt_s" | "le_s" | "gt_s" | "ge_s" | "lt_u" | "le_u" | "gt_u" | "ge_u" =>
       // i64x2 is signed-only in core's declarations.
@@ -179,7 +227,7 @@ fn v128_lane_spec(lane : String, suffix : String) -> V128Spec? {
         template: "splat",
       })
     "extract_lane" =>
-      if lane == "i32x4" || lane == "i64x2" {
+      if lane == "i32x4" || lane == "i64x2" || is_float {
         Some({
           lane,
           lane_bits,
@@ -205,7 +253,16 @@ fn v128_lane_spec(lane : String, suffix : String) -> V128Spec? {
         None
       }
     "replace_lane" =>
-      if is_int {
+      if is_float {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, if is_64 { Double } else { Float }, Int32],
+          ret: V128,
+          template: "replace_lane",
+        })
+      } else if is_int {
         Some({
           lane,
           lane_bits,
@@ -268,6 +325,113 @@ fn v128_lane_spec(lane : String, suffix : String) -> V128Spec? {
           ret: V128,
           template: "relaxed_laneselect",
         })
+      }
+    // Batch 2: integer saturation / averaging / min-max.
+    "add_sat_s" | "add_sat_u" | "sub_sat_s" | "sub_sat_u" =>
+      if !is_int || lane == "i32x4" || lane == "i64x2" {
+        None
+      } else {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128],
+          ret: V128,
+          template: suffix,
+        })
+      }
+    "avgr_u" =>
+      if !is_int || lane == "i32x4" || lane == "i64x2" {
+        None
+      } else {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128],
+          ret: V128,
+          template: "avgr_u",
+        })
+      }
+    "min_s" | "min_u" | "max_s" | "max_u" =>
+      if !is_int || lane == "i64x2" {
+        None
+      } else {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128],
+          ret: V128,
+          template: suffix,
+        })
+      }
+    "q15mulr_sat_s" | "relaxed_q15mulr_s" =>
+      if lane == "i16x8" {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    // Batch 2: float min/max family (add/sub/mul/div, neg/abs,
+    // eq/ne/lt/le/gt/ge are handled by the shared arms above).
+    "min" | "max" | "pmin" | "pmax" =>
+      if is_float {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    "sqrt" | "ceil" | "floor" | "nearest" | "trunc" =>
+      if is_float {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    "relaxed_min" | "relaxed_max" =>
+      if is_float {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
+      }
+    "relaxed_madd" | "relaxed_nmadd" =>
+      if is_float {
+        Some({
+          lane,
+          lane_bits,
+          lane_count,
+          args: [V128, V128, V128],
+          ret: V128,
+          template: suffix,
+        })
+      } else {
+        None
       }
     _ => None
   }
@@ -371,7 +535,7 @@ fn v128_const_spec(lane : String) -> V128Spec? {
 ///|
 /// Look up the signature-table entry for a `%v128.*` intrinsic
 /// name. Returns `None` for names outside the supported set
-/// (batch 2-5 families, unknown names, non-`%v128.` names).
+/// (batch 3-5 families, unknown names, non-`%v128.` names).
 fn v128_spec(intrinsic : String) -> V128Spec? {
   if !intrinsic.has_prefix("%v128.") {
     return None
@@ -396,10 +560,9 @@ fn v128_spec(intrinsic : String) -> V128Spec? {
 
 ///|
 /// Whether `intrinsic` is one of the supported `%v128.*` SIMD
-/// names: the 17 #436 names plus the 92 batch-1 names (106 of
-/// which form the #491 batch-1 set, the other 3 being the #436
-/// memory names). Defined in `ast.mbt` next to the intrinsic
-/// dispatch; the signature lookup itself lives here.
+/// names: the 17 #436 names, the 92 batch-1 names and the 80
+/// batch-2 names (189 total). Defined in `ast.mbt` next to the
+/// intrinsic dispatch; the signature lookup itself lives here.
 
 ///|
 /// The `Ty` corresponding to a `V128RetKind`.
@@ -410,6 +573,8 @@ fn v128_ret_ty(ret : V128RetKind) -> Ty {
     Int32 => TyInt
     UInt => TyUInt
     UInt64 => TyUInt64
+    Float => TyFloat
+    Double => TyDouble
     Unit => TyUnit
   }
 }
@@ -423,6 +588,8 @@ fn v128_ret_res(ret : V128RetKind) -> ResTy {
     Int32 => ResInt
     UInt => ResUInt
     UInt64 => ResUInt64
+    Float => ResFloat
+    Double => ResDouble
     Unit => ResUnit
   }
 }
