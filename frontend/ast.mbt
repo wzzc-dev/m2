@@ -3510,17 +3510,20 @@ fn subst_ty(ty : Ty, names : Array[String], values : Array[Ty]) -> Ty {
 
 ///|
 /// Collect the names and trait constraints declared by a
-/// `fn [T, ...]` / `fn [T : Trait, ...]` quantifier list. Each
-/// constraint must name an unqualified trait; `T : A + B` pushes one
-/// `(T, trait)` pair per constraint (in source order), and
-/// typecheck's `check_constraints` validates them independently.
-/// Qualified `T : pkg::Trait` spellings are rejected; whether the
-/// trait is declared and whether a concrete instantiation satisfies
-/// each constraint is checked at typecheck time (generic call sites
-/// and impl bodies).
+/// `fn [T, ...]` / `fn [T : Trait, ...]` quantifier list. `T : A + B`
+/// pushes one `(T, trait)` pair per constraint (in source order), and
+/// typecheck's `check_constraints` validates them independently. A
+/// qualified `T : pkg::Trait` constraint resolves through the import
+/// context to the mangled `pkg__Trait` name (like trait super-traits
+/// and impl trait names); bare constraint names are left as written,
+/// and `extract_impl` adds the package prefix for bare impl-level
+/// names. Whether the trait is declared and whether a concrete
+/// instantiation satisfies each constraint is checked at typecheck
+/// time (generic call sites and impl bodies).
 fn extract_quantifiers(
   quantifiers : @list.List[@syntax.TypeVarBinder],
   loc : @basic.Location,
+  ctx : ExtractCtx,
 ) -> (Array[String], Array[(String, String)]) raise FrontendError {
   let _ = loc
   let names : Array[String] = []
@@ -3536,10 +3539,7 @@ fn extract_quantifiers(
       let trait_name = match constraint.trait_ {
         @syntax.Ident(name~) => name
         @syntax.Dot(pkg~, id~) =>
-          raise error_at(
-            constraint.loc,
-            "qualified trait constraint '\{pkg}::\{id}' is not supported in the subset",
-          )
+          resolve_qualified_name(ctx, pkg, id, constraint.loc)
       }
       constraints.push((binder.name, trait_name))
     }
@@ -8765,6 +8765,7 @@ fn extract_fun(
   let (type_params, constraints) = extract_quantifiers(
     fun_decl.quantifiers,
     fun_decl.loc,
+    ctx,
   )
   // `#cfg` was already evaluated by the dispatch loop; other
   // attributes are accepted (ignored) or rejected by name.
@@ -9623,6 +9624,7 @@ fn extract_trait_decl(
     let (method_type_params, method_constraints) = extract_quantifiers(
       method.quantifiers,
       method.loc,
+      ctx,
     )
     match method.error_type {
       NoErrorType => ()
@@ -9753,18 +9755,23 @@ fn extract_impl(
 ) -> SubImpl raise FrontendError {
   let _ = loc
   let (impl_type_params, impl_constraints_raw) = extract_quantifiers(
-    quantifiers, loc,
+    quantifiers, loc, ctx,
   )
-  // Impl-level constraints name traits like method-level ones, but a
-  // bare trait name in an imported package is the package's own
-  // trait (prefixed at extraction); a qualified constraint trait is
-  // already rejected by `extract_quantifiers`.
+  // Impl-level constraints name traits like method-level ones: a bare
+  // trait name in an imported package is the package's own trait
+  // (prefixed at extraction); a qualified constraint trait already
+  // carries its `pkg__` mangling from `extract_quantifiers` and must
+  // not be prefixed again.
   let impl_constraints : Array[(String, String)] = []
   for (param, trait_name) in impl_constraints_raw {
-    impl_constraints.push((param, decl_type_prefix(ctx) + trait_name))
+    if trait_name.contains("__") {
+      impl_constraints.push((param, trait_name))
+    } else {
+      impl_constraints.push((param, decl_type_prefix(ctx) + trait_name))
+    }
   }
   let (method_type_params, method_constraints) = extract_quantifiers(
-    method_quantifiers, loc,
+    method_quantifiers, loc, ctx,
   )
   // Bare trait names are the importing package's own traits; when
   // extracting an imported package, its trait names take the
@@ -13641,6 +13648,7 @@ fn extract_intrinsic_fun(
   let (type_params, constraints) = extract_quantifiers(
     fun_decl.quantifiers,
     fun_decl.loc,
+    ctx,
   )
   let params = match fun_decl.decl_params {
     Some(parameter_list) =>
@@ -13815,6 +13823,7 @@ fn extract_inline_prim_fun(
   let (type_params, constraints) = extract_quantifiers(
     fun_decl.quantifiers,
     fun_decl.loc,
+    ctx,
   )
   let params = match fun_decl.decl_params {
     Some(parameter_list) =>
@@ -13924,7 +13933,7 @@ fn extract_inline_prim_impl(
   if !inline_prim_known(name) {
     raise error_at(loc, "unsupported inline primitive '\{name}' in the subset")
   }
-  let (impl_type_params, _) = extract_quantifiers(quantifiers, loc)
+  let (impl_type_params, _) = extract_quantifiers(quantifiers, loc, ctx)
   if impl_type_params.length() != 0 {
     raise error_at(
       loc,
