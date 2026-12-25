@@ -102,6 +102,16 @@ priv enum ResTy {
   /// placeholder heap-object `ptr` with no payload layout in the
   /// subset, never incref/decref'd (see `TySourceLoc`).
   ResSourceLoc
+  /// The wildcard type (parser `Type::Any`, `_`). Only reachable as
+  /// a container element type from an annotation (`FixedArray[_]`);
+  /// `SLet`'s annotation check treats it as matching any actual
+  /// type, so it never materializes into a binding or a lowered
+  /// value.
+  ResAny
+  /// A reference/object type `&T` (parser `Type::Object`), threaded
+  /// as an opaque heap-object `ptr` like `ResError`/`ResSourceLoc`
+  /// (see `TyObject`).
+  ResObject(String)
 }
 
 ///|
@@ -235,18 +245,34 @@ priv enum TeKind {
   /// The element type rides along (the lowering needs it to pick
   /// the payload kind).
   TERevInPlace(String, ResTy)
+  /// `v.rev_in_place()` — `MutArrayView[T]` receiver expression
+  /// (e.g. `arr.mut_view(..).rev_in_place()`); result Unit. The
+  /// checked receiver expression and the element type ride along.
+  TERevInPlaceView(TypedExpr, ResTy)
   /// `xs.sort()` — `let mut` array receiver of `Compare` scalars;
   /// result Unit. The element type rides along.
   TESort(String, ResTy)
+  /// `v.sort()` — `MutArrayView[T]` receiver expression (e.g.
+  /// `self.mut_view().sort()`); result Unit. The checked receiver
+  /// expression and the element type ride along.
+  TESortView(TypedExpr, ResTy)
   /// `xs.sort_by(cmp)` — `let mut` array receiver of scalar elements;
   /// result Unit. The element type and the checked comparator
   /// (`(T, T) -> Int`, core's `Int32`) ride along.
   TESortBy(String, ResTy, TypedExpr)
+  /// `v.sort_by(cmp)` — `MutArrayView[T]` receiver expression;
+  /// result Unit. The checked receiver expression, element type and
+  /// comparator ride along.
+  TESortByView(TypedExpr, ResTy, TypedExpr)
   /// `xs.sort_by_key(map)` — `let mut` Array or FixedArray receiver of
   /// arbitrary element type; result Unit. The element type, the
   /// ordered-scalar key type and the checked key function
   /// (`(T) -> K`) ride along.
   TESortByKey(String, ResTy, ResTy, TypedExpr)
+  /// `v.sort_by_key(map)` — `MutArrayView[T]` receiver expression;
+  /// result Unit. The checked receiver expression, element type,
+  /// key type and key function ride along.
+  TESortByKeyView(TypedExpr, ResTy, ResTy, TypedExpr)
   /// `xs.copy()` — fresh `Array[T]` copy of every element; result
   /// Array[T].
   TECopy(TypedExpr)
@@ -420,6 +446,10 @@ priv enum TeKind {
   /// receiver's UTF-16 code units, materialized into a fresh
   /// `i32`-slot array (see `lower_string_code_units`).
   TEStringCodeUnits(TypedExpr)
+  /// `v.code_unit_iter()` (core `StringView::code_unit_iter`, an
+  /// `#intrinsic("%stringview.code_unit_iter")` declaration) —
+  /// `Iter[UInt16]` over the view's UTF-16 code units; a chain root.
+  TEStringViewIter(TypedExpr)
   /// `bs.subbytes(start, end?)` (frontend extension — core has no
   /// `subbytes`) — a fresh owned `Bytes` copy of `bs[start..end]`;
   /// out-of-bounds traps.
@@ -661,7 +691,15 @@ priv enum TeKind {
   /// The child is `TEArrayIterChild`; lowering holds the array and
   /// walks it by index on demand.
   TEIter(TypedExpr)
-  /// `v.rev_iter()` (core `ArrayView::rev_iter` /
+  /// `Iter(size_hint=...) < | next` (core `Iter::Iter`): lazy
+  /// `Iter[T]` driven by a zero-argument `() -> T?` closure. The
+  /// `size_hint` (advisory, `Int`, evaluated once) and the element
+  /// type ride along; lowering calls the closure per pull and
+  /// discriminates the `Option` by header tag.
+  TEIterConstr(TypedExpr?, TypedExpr, ResTy)
+  /// `(expr : Type)` type ascription: transparent at lowering
+  /// (the checked operand already has the ascribed type).
+  TEAscribe(TypedExpr)
   /// `MutArrayView::rev_iter`): lazy `Iter[T]` over the view in
   /// reverse order. The receiver must be `ArrayView[T]` or
   /// `MutArrayView[T]`; lowering walks `buf[start + (len - 1 - idx)]`
@@ -1055,7 +1093,13 @@ priv struct TypedFunc {
   /// its whole body and call sites check the global raise flag after
   /// the call (see `lower_function` / `TECall` in lower.mbt).
   err_ty : Ty?
-  body : TypedExpr
+  /// `None` for a `declare fn` stub: lowering emits a default
+  /// return (see `lower_function`).
+  body : TypedExpr?
+  /// The `#intrinsic` name for synthesized declarations, else
+  /// `None`; lowering skips the dummy definition of a chain-root
+  /// intrinsic (see `lower_function`).
+  intrinsic : String?
 }
 
 ///|
@@ -1156,6 +1200,8 @@ fn ty_name(ty : Ty) -> String {
     TyIter(elem) => "Iter[\{ty_name(elem)}]"
     TyError => "Error"
     TySourceLoc => "SourceLoc"
+    TyAny => "_"
+    TyObject(name) => "&\{name}"
   }
 }
 
@@ -1207,6 +1253,8 @@ fn res_name(ty : ResTy) -> String {
     ResIter(elem) => "Iter[\{res_name(elem)}]"
     ResError => "Error"
     ResSourceLoc => "SourceLoc"
+    ResAny => "_"
+    ResObject(name) => "&\{name}"
   }
 }
 
@@ -1366,6 +1414,8 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
     TyIter(elem) => ResIter(ty_to_res(elem))
     TyError => ResError
     TySourceLoc => ResSourceLoc
+    TyAny => ResAny
+    TyObject(name) => ResObject(name)
   }
 }
 
@@ -1416,6 +1466,8 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
     ResIter(elem) => TyIter(res_to_ty(elem))
     ResError => TyError
     ResSourceLoc => TySourceLoc
+    ResAny => TyAny
+    ResObject(name) => TyObject(name)
     ResNever =>
       raise FrontendError(
         "internal typecheck error: Never cannot be bound as a value",
@@ -1425,6 +1477,12 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
 
 ///|
 fn res_eq(a : ResTy, b : ResTy) -> Bool {
+  // A wildcard (`_`) on either side matches any concrete type:
+  // `FixedArray[_]` annotations accept any element type.
+  match (a, b) {
+    (ResAny, _) | (_, ResAny) => return true
+    _ => ()
+  }
   match a {
     ResInt =>
       match b {
@@ -1614,11 +1672,25 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
         ResSourceLoc => true
         _ => false
       }
+    ResAny =>
+      // A wildcard annotation element (`FixedArray[_]`) matches any
+      // concrete type: the binding takes the RHS's concrete type.
+      true
+    ResObject(name) =>
+      match b {
+        ResObject(other) => name == other
+        _ => false
+      }
   }
 }
 
 ///|
 fn ty_eq(a : Ty, b : Ty) -> Bool {
+  // A wildcard (`_`) on either side matches any concrete type.
+  match (a, b) {
+    (TyAny, _) | (_, TyAny) => return true
+    _ => ()
+  }
   match a {
     TyInt =>
       match b {
@@ -1749,6 +1821,14 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
     TySourceLoc =>
       match b {
         TySourceLoc => true
+        _ => false
+      }
+    TyAny =>
+      // A wildcard type argument (`FixedArray[_]`) matches any type.
+      true
+    TyObject(name) =>
+      match b {
+        TyObject(other) => name == other
         _ => false
       }
     TyReadOnlyArray(elem) =>
@@ -1945,6 +2025,8 @@ fn resolve_named_ty(
       TyIter(
         resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
       )
+    TyAny => TyAny
+    TyObject(name) => TyObject(name)
     _ => ty
   }
 }
@@ -2102,6 +2184,8 @@ fn resolve_named_ty_with_generic(
           elem, structs, enums, generic_structs, generic_enums,
         ),
       )
+    TyAny => TyAny
+    TyObject(name) => TyObject(name)
     _ => resolve_named_ty(ty, structs, enums, generic_structs, generic_enums)
   }
 }
@@ -3500,6 +3584,14 @@ fn mk(kind : TeKind, ty : ResTy) -> TypedExpr {
 /// single consumption structural: every iterator is consumed exactly
 /// once by the `.collect()`/`.to_array()`/`.count()`/`.length()`
 /// chain that terminates it.
+fn is_res_iter_root(ty : ResTy) -> Bool {
+  match ty {
+    ResIter(_) => true
+    _ => false
+  }
+}
+
+///|
 fn require_not_iter(ty : ResTy, context : String) -> Unit raise FrontendError {
   match ty {
     ResIter(_) =>
@@ -4154,8 +4246,18 @@ fn collect_break_types(
     TERev(target_expr) => sub(target_expr)
     TERevInPlace(_, _) => ()
     TESort(_, _) => ()
+    TERevInPlaceView(receiver, _) => sub(receiver)
+    TESortView(receiver, _) => sub(receiver)
     TESortBy(_, _, cmp) => sub(cmp)
+    TESortByView(receiver, _, cmp) => {
+      sub(receiver)
+      sub(cmp)
+    }
     TESortByKey(_, _, _, map) => sub(map)
+    TESortByKeyView(receiver, _, _, map) => {
+      sub(receiver)
+      sub(map)
+    }
     TECopy(target_expr) => sub(target_expr)
     TEContainsAll(target_expr, other) => {
       sub(target_expr)
@@ -4382,6 +4484,7 @@ fn collect_break_types(
       opt(end_opt)
     }
     TEStringCodeUnits(target_expr) => sub(target_expr)
+    TEStringViewIter(target_expr) => sub(target_expr)
     TEStringFind(target_expr, sub_expr) => {
       sub(target_expr)
       sub(sub_expr)
@@ -4466,6 +4569,14 @@ fn collect_break_types(
     TEHashMapValues(target_expr) => sub(target_expr)
     TEHashSetIter(_) => ()
     TEIter(target_expr) => sub(target_expr)
+    TEIterConstr(hint, next, _) => {
+      match hint {
+        Some(h) => sub(h)
+        None => ()
+      }
+      sub(next)
+    }
+    TEAscribe(inner) => sub(inner)
     TEIterRev(target_expr) => sub(target_expr)
     TEIter2(target_expr) => sub(target_expr)
     TERange(lo, hi, _, _, _) => {
@@ -4787,10 +4898,18 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     | SStringLit(_)
     | SRevInPlace(_)
     | SSort(_)
+    | SRevInPlaceView(_)
+    | SSortView(_)
     | SClear(_)
     | SContainerIter(_) => false
     SSortBy(_, cmp) => expr_contains_break_to(cmp, target)
+    SSortByView(receiver, cmp) =>
+      expr_contains_break_to(receiver, target) ||
+      expr_contains_break_to(cmp, target)
     SSortByKey(_, map) => expr_contains_break_to(map, target)
+    SSortByKeyView(receiver, map) =>
+      expr_contains_break_to(receiver, target) ||
+      expr_contains_break_to(map, target)
     SCall(_, arguments) => subexprs_contain_break_to(arguments, target)
     SLabelledCall(_, positional, labelled) =>
       subexprs_contain_break_to(positional, target) ||
@@ -4921,6 +5040,14 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(fun, target)
     SIter(target_expr) => expr_contains_break_to(target_expr, target)
+    SIterConstr(size_hint, next) => {
+      let hint_found = match size_hint {
+        Some(hint) => expr_contains_break_to(hint, target)
+        None => false
+      }
+      hint_found || expr_contains_break_to(next, target)
+    }
+    SAscribe(expr, _) => expr_contains_break_to(expr, target)
     SIterRev(target_expr) => expr_contains_break_to(target_expr, target)
     SIter2(target_expr) => expr_contains_break_to(target_expr, target)
     SRange(lo, hi, _, _) =>
@@ -5289,6 +5416,7 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     }
     SStringCase(target_expr, _) => expr_contains_break_to(target_expr, target)
     SStringCodeUnits(target_expr) => expr_contains_break_to(target_expr, target)
+    SStringViewIter(target_expr) => expr_contains_break_to(target_expr, target)
     SStringRangeEqual(s, start, other, other_start, len) => {
       let mut found = expr_contains_break_to(s, target)
       found = found || expr_contains_break_to(start, target)
@@ -7719,6 +7847,11 @@ fn check_expr_mut_try(
                 // `UInt32` (core's from-Int conversion), so
                 // `0x27D4EB2F : UInt32` keeps its bit pattern.
                 Some(ResUInt) => mk(TEUIntLit(value.to_uint()), ResUInt)
+                // A plain literal in a `UInt64`/`Int64` context
+                // widens (core's from-Int conversion), so an
+                // ascribed `(0 : UInt64)` keeps its type.
+                Some(ResUInt64) => mk(TEUInt64Lit(value.to_uint64()), ResUInt64)
+                Some(ResInt64) => mk(TEInt64Lit(value.to_int64()), ResInt64)
                 // A plain literal in a float context converts to
                 // that float (the C6 comparison rewrite).
                 Some(ResFloat) =>
@@ -9843,6 +9976,123 @@ fn check_expr_mut_try(
             "'.filter()' target: expected an Array or HashMap type, found \{res_name(other)}",
           )
       }
+    }
+    SAscribe(expr, ann) => {
+      // `(expr : Type)`: check the operand against the ascribed
+      // type (a plain literal in a `UInt64`/`Int64` context narrows
+      // through the expected hint) and require the result to match.
+      let ann_res = ty_to_res(resolve_decl_ty(ann, ctx))
+      let typed = check_expr_mut_try(
+        expr,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(ann_res),
+        in_try,
+      )
+      if !res_eq(typed.ty, ann_res) {
+        raise FrontendError(
+          "type ascription: expected \{res_name(ann_res)}, found \{res_name(typed.ty)}",
+        )
+      }
+      mk(TEAscribe(typed), ann_res)
+    }
+    SIterConstr(size_hint, next) => {
+      // `Iter(size_hint=...) < | next` (core `Iter::Iter`): the
+      // next-closure is a zero-argument `() -> T?`; its `Option`
+      // payload type fixes the element type `T`. The closure is
+      // checked without an expected signature so `Some`/`None`
+      // infer the instance from the body, like `SClosure`'s
+      // unannotated return.
+      let next_typed = check_expr_mut_try(
+        next,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      let elem_ty = match next_typed.ty {
+        ResFn(params, ret) =>
+          if params.length() != 0 {
+            raise FrontendError(
+              "reverse pipe 'Iter(...)' next function must take no arguments, found \{res_name(next_typed.ty)}",
+            )
+          } else {
+            match ret {
+              ResEnum(instance_name) =>
+                match decode_instance_key(instance_name) {
+                  Some((base, values)) if base == "Option" &&
+                    values.length() == 1 =>
+                    ty_to_res(
+                      resolve_named_ty_with_generic(
+                        values[0],
+                        ctx.structs,
+                        ctx.enums,
+                        ctx.generic_structs,
+                        ctx.generic_enums,
+                      ),
+                    )
+                  _ =>
+                    raise FrontendError(
+                      "reverse pipe 'Iter(...)' next function must return an Option, found \{res_name(ret)}",
+                    )
+                }
+              _ =>
+                raise FrontendError(
+                  "reverse pipe 'Iter(...)' next function must return an Option, found \{res_name(ret)}",
+                )
+            }
+          }
+        other =>
+          raise FrontendError(
+            "reverse pipe 'Iter(...)' next function must be a function value, found \{res_name(other)}",
+          )
+      }
+      let hint_typed = match size_hint {
+        Some(hint) => {
+          let typed = check_expr_mut_try(
+            hint,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+            in_try,
+          )
+          expect_res(
+            typed.ty,
+            ResInt,
+            "reverse pipe 'Iter(...)' size_hint argument",
+          )
+          Some(typed)
+        }
+        None => None
+      }
+      mk(TEIterConstr(hint_typed, next_typed, elem_ty), ResIter(elem_ty))
     }
     SIter(target) => {
       // `xs.iter()` (core `Array::iter`): a lazy `Iter[T]` over the
@@ -12042,6 +12292,203 @@ fn check_expr_mut_try(
           )
       }
     }
+    SRevInPlaceView(receiver) => {
+      let receiver_typed = check_expr_mut_try(
+        receiver,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      match receiver_typed.ty {
+        ResMutArrayView(elem) =>
+          mk(TERevInPlaceView(receiver_typed, elem), ResUnit)
+        ResNever =>
+          raise FrontendError(
+            "'.rev_in_place()' receiver: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.rev_in_place()' on a non-'let mut' receiver requires a MutArrayView type in the subset, found \{res_name(other)}",
+          )
+      }
+    }
+    SSortView(receiver) => {
+      let receiver_typed = check_expr_mut_try(
+        receiver,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      match receiver_typed.ty {
+        ResMutArrayView(elem) =>
+          if is_sortable_elem(elem) {
+            mk(TESortView(receiver_typed, elem), ResUnit)
+          } else {
+            raise FrontendError(
+              "'.sort()' is only supported on Int, Int64, UInt, UInt64, Int16, UInt16, Byte, Char, Float and Double arrays in the subset, found MutArrayView[\{res_name(elem)}]",
+            )
+          }
+        ResNever =>
+          raise FrontendError("'.sort()' receiver: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.sort()' on a non-'let mut' receiver requires a MutArrayView type in the subset, found \{res_name(other)}",
+          )
+      }
+    }
+    SSortByView(receiver, cmp) => {
+      let receiver_typed = check_expr_mut_try(
+        receiver,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      let elem_ty = match receiver_typed.ty {
+        ResMutArrayView(elem) => elem
+        ResNever =>
+          raise FrontendError("'.sort_by()' receiver: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.sort_by()' on a non-'let mut' receiver requires a MutArrayView type in the subset, found \{res_name(other)}",
+          )
+      }
+      if !is_sortable_elem(elem_ty) {
+        raise FrontendError(
+          "'.sort_by()' is only supported on Int, Int64, UInt, UInt64, Int16, UInt16, Byte, Char, Float and Double arrays in the subset, found MutArrayView[\{res_name(elem_ty)}]",
+        )
+      }
+      let cmp_typed = check_expr_mut_try(
+        cmp,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(ResFn([elem_ty, elem_ty], ResInt)),
+        in_try,
+      )
+      match cmp_typed.ty {
+        ResFn(params, ret) =>
+          if params.length() == 2 &&
+            res_eq(params[0], elem_ty) &&
+            res_eq(params[1], elem_ty) &&
+            res_eq(ret, ResInt) {
+            mk(TESortByView(receiver_typed, elem_ty, cmp_typed), ResUnit)
+          } else {
+            raise FrontendError(
+              "'.sort_by()' comparator must be a ( \{res_name(elem_ty)}, \{res_name(elem_ty)} ) -> Int function, found \{res_name(cmp_typed.ty)}",
+            )
+          }
+        other =>
+          raise FrontendError(
+            "'.sort_by()' comparator must be a function value, found \{res_name(other)}",
+          )
+      }
+    }
+    SSortByKeyView(receiver, map) => {
+      let receiver_typed = check_expr_mut_try(
+        receiver,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      let elem_ty = match receiver_typed.ty {
+        ResMutArrayView(elem) => elem
+        ResNever =>
+          raise FrontendError(
+            "'.sort_by_key()' receiver: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.sort_by_key()' on a non-'let mut' receiver requires a MutArrayView type in the subset, found \{res_name(other)}",
+          )
+      }
+      let map_typed = check_expr_mut_try(
+        map,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      match map_typed.ty {
+        ResFn(params, ret) =>
+          if params.length() == 1 && res_eq(params[0], elem_ty) {
+            if is_sortable_elem(ret) {
+              mk(
+                TESortByKeyView(receiver_typed, elem_ty, ret, map_typed),
+                ResUnit,
+              )
+            } else {
+              raise FrontendError(
+                "'.sort_by_key()' key type must be Int, Int64, UInt, UInt64, Int16, UInt16, Byte, Char, Float or Double in the subset, found \{res_name(ret)}",
+              )
+            }
+          } else {
+            raise FrontendError(
+              "'.sort_by_key()' key function must be a ( \{res_name(elem_ty)} ) -> Int, Int64, UInt, UInt64, Int16, UInt16, Byte, Char, Float or Double function, found \{res_name(map_typed.ty)}",
+            )
+          }
+        other =>
+          raise FrontendError(
+            "'.sort_by_key()' key function must be a function value, found \{res_name(other)}",
+          )
+      }
+    }
     SCopy(target) => {
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -13463,6 +13910,25 @@ fn check_expr_mut_try(
           )
       }
       mk(TEStringCodeUnits(target_typed), ResArrayView(ResUInt16))
+    }
+    SStringViewIter(target) => {
+      // Synthesized only for `#intrinsic("%stringview.code_unit_iter")`:
+      // a lazy `Iter[UInt16]` over the receiver's code units.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match target_typed.ty {
+        ResStringView => mk(TEStringViewIter(target_typed), ResIter(ResUInt16))
+        ResNever =>
+          raise FrontendError(
+            "'.code_unit_iter()' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.code_unit_iter()' target: expected a StringView, found \{res_name(other)}",
+          )
+      }
     }
     SLet(name, ann_opt, rhs, body) => {
       // A `let x : T = rhs` annotation drives the RHS `expected`
@@ -16722,6 +17188,14 @@ fn collect_free_vars(
       collect_free_vars(fun, bound, out)
     }
     SIter(target) => collect_free_vars(target, bound, out)
+    SIterConstr(size_hint, next) => {
+      match size_hint {
+        Some(hint) => collect_free_vars(hint, bound, out)
+        None => ()
+      }
+      collect_free_vars(next, bound, out)
+    }
+    SAscribe(expr, _) => collect_free_vars(expr, bound, out)
     SIterRev(target) => collect_free_vars(target, bound, out)
     SIter2(target) => collect_free_vars(target, bound, out)
     SRange(lo, hi, _, _) => {
@@ -17076,12 +17550,22 @@ fn collect_free_vars(
     SRev(target) => collect_free_vars(target, bound, out)
     SRevInPlace(name) => record(name)
     SSort(name) => record(name)
+    SRevInPlaceView(receiver) => collect_free_vars(receiver, bound, out)
+    SSortView(receiver) => collect_free_vars(receiver, bound, out)
     SSortBy(name, cmp) => {
       record(name)
       collect_free_vars(cmp, bound, out)
     }
+    SSortByView(receiver, cmp) => {
+      collect_free_vars(receiver, bound, out)
+      collect_free_vars(cmp, bound, out)
+    }
     SSortByKey(name, map) => {
       record(name)
+      collect_free_vars(map, bound, out)
+    }
+    SSortByKeyView(receiver, map) => {
+      collect_free_vars(receiver, bound, out)
       collect_free_vars(map, bound, out)
     }
     SCopy(target) => collect_free_vars(target, bound, out)
@@ -17151,6 +17635,7 @@ fn collect_free_vars(
     }
     SStringCase(target, _) => collect_free_vars(target, bound, out)
     SStringCodeUnits(target) => collect_free_vars(target, bound, out)
+    SStringViewIter(target) => collect_free_vars(target, bound, out)
     SStringRangeEqual(s, start, other, other_start, len) => {
       collect_free_vars(s, bound, out)
       collect_free_vars(start, bound, out)
@@ -17300,6 +17785,8 @@ fn encode_ty_key(ty : Ty) -> String {
     TyV128 => "V128"
     TyError => "Error"
     TySourceLoc => "SourceLoc"
+    TyAny => "Any"
+    TyObject(name) => "Object__" + name
     TyReadOnlyArray(elem) => "ReadOnlyArray__" + encode_ty_key(elem)
     TyUninitializedArray(elem) => "UninitializedArray__" + encode_ty_key(elem)
     TyArray(elem) => "Array__" + encode_ty_key(elem)
@@ -17700,8 +18187,12 @@ fn check_one_func(
   // function boundary, so a `TyIter` anywhere in a parameter or
   // return type (including nested, e.g. `Array[Iter[Int]]`) is
   // rejected here (the `TyIter` form is accepted in annotations,
-  // but only `let` bindings materialize it).
-  if ty_contains_iter(ret) {
+  // but only `let` bindings materialize it). Synthesized
+  // `#intrinsic` declarations are the exception: their bodies
+  // produce a chain-root Iter directly (e.g.
+  // `#intrinsic("%stringview.code_unit_iter")` -> `Iter[UInt16]`),
+  // and callers consume it as a chain root in place.
+  if ty_contains_iter(ret) && func.intrinsic is None {
     raise FrontendError(
       "function '\{func.name}' has an Iter return type; Iter values are local cursors and cannot be returned in the subset",
     )
@@ -17738,23 +18229,46 @@ fn check_one_func(
   // propagate through the global raise channel to the nearest
   // enclosing `try` at a call site (see lower.mbt), so the body is
   // checked with `in_try = true`.
-  let body = check_expr_mut_try(
-    func.body,
-    env,
-    mut_env,
-    [],
-    sigs,
-    ret,
-    generic,
-    records,
-    seen,
-    effects,
-    None,
-    ctx,
-    Some(ty_to_res(ret)),
-    func.err_ty is Some(_),
-  )
-  expect_function_result(body.ty, ret, func.name)
+  // A `declare fn` stub has no body to check: the signature has
+  // already been registered (and the return type validated above),
+  // and the body comes from a cfg-gated implementation elsewhere
+  // in the package (or from a default return when no implementation
+  // is extracted). The stub's `TypedFunc.body` stays `None`.
+  let body : TypedExpr? = match func.body {
+    Some(body_expr) => {
+      let body_typed = check_expr_mut_try(
+        body_expr,
+        env,
+        mut_env,
+        [],
+        sigs,
+        ret,
+        generic,
+        records,
+        seen,
+        effects,
+        None,
+        ctx,
+        Some(ty_to_res(ret)),
+        func.err_ty is Some(_),
+      )
+      if func.intrinsic is Some(_) && is_res_iter_root(body_typed.ty) {
+        // A synthesized `#intrinsic` body may produce a chain-root
+        // Iter directly (e.g. `%stringview.code_unit_iter`); the
+        // caller consumes it in place as a chain root, so the
+        // single-pass binding guard does not apply to the body.
+        if !res_eq(body_typed.ty, ty_to_res(ret)) {
+          raise FrontendError(
+            "body of function '\{func.name}': expected \{ty_name(ret)}, found \{res_name(body_typed.ty)}",
+          )
+        }
+      } else {
+        expect_function_result(body_typed.ty, ret, func.name)
+      }
+      Some(body_typed)
+    }
+    None => None
+  }
   let resolved_params : Array[(String, Ty)] = []
   let mut rp_index = 0
   for pair in func.params {
@@ -17770,7 +18284,14 @@ fn check_one_func(
     resolved_params.push((param_name, resolved_ty))
     rp_index = rp_index + 1
   }
-  { name: func.name, params: resolved_params, ret, err_ty: func.err_ty, body, }
+  {
+    name: func.name,
+    params: resolved_params,
+    ret,
+    err_ty: func.err_ty,
+    body,
+    intrinsic: func.intrinsic,
+  }
 }
 
 ///|
@@ -17812,7 +18333,14 @@ fn check_test_body(
     false,
   )
   expect_function_result(body.ty, TyUnit, name)
-  { name, params: [], ret: TyUnit, err_ty: None, body, }
+  {
+    name,
+    params: [],
+    ret: TyUnit,
+    err_ty: None,
+    body: Some(body),
+    intrinsic: None,
+  }
 }
 
 ///|
@@ -18174,7 +18702,7 @@ fn check_impl_with_name(
     },
     ret,
     err_ty: None,
-    body: impl_decl.body,
+    body: Some(impl_decl.body),
     is_pub: false,
     intrinsic: None,
     receiver: None,
@@ -19308,6 +19836,14 @@ fn collect_name_refs(
       collect_name_refs(fun, bound, out)
     }
     SIter(target) => collect_name_refs(target, bound, out)
+    SIterConstr(size_hint, next) => {
+      match size_hint {
+        Some(hint) => collect_name_refs(hint, bound, out)
+        None => ()
+      }
+      collect_name_refs(next, bound, out)
+    }
+    SAscribe(expr, _) => collect_name_refs(expr, bound, out)
     SIterRev(target) => collect_name_refs(target, bound, out)
     SIter2(target) => collect_name_refs(target, bound, out)
     SRange(lo, hi, _, _) => {
@@ -19625,12 +20161,22 @@ fn collect_name_refs(
     SRev(target) => collect_name_refs(target, bound, out)
     SRevInPlace(name) => record(name)
     SSort(name) => record(name)
+    SRevInPlaceView(receiver) => collect_name_refs(receiver, bound, out)
+    SSortView(receiver) => collect_name_refs(receiver, bound, out)
     SSortBy(name, cmp) => {
       record(name)
       collect_name_refs(cmp, bound, out)
     }
+    SSortByView(receiver, cmp) => {
+      collect_name_refs(receiver, bound, out)
+      collect_name_refs(cmp, bound, out)
+    }
     SSortByKey(name, map) => {
       record(name)
+      collect_name_refs(map, bound, out)
+    }
+    SSortByKeyView(receiver, map) => {
+      collect_name_refs(receiver, bound, out)
       collect_name_refs(map, bound, out)
     }
     SCopy(target) => collect_name_refs(target, bound, out)
@@ -19743,6 +20289,7 @@ fn collect_name_refs(
     }
     SStringCase(target, _) => collect_name_refs(target, bound, out)
     SStringCodeUnits(target) => collect_name_refs(target, bound, out)
+    SStringViewIter(target) => collect_name_refs(target, bound, out)
     SStringRangeEqual(s, start, other, other_start, len) => {
       collect_name_refs(s, bound, out)
       collect_name_refs(start, bound, out)
@@ -20046,7 +20593,10 @@ fn merge_dependencies(
   // `merge_reexports`.
   let queue : Array[SubExpr] = []
   for func in surface.funcs {
-    queue.push(func.body)
+    match func.body {
+      Some(body) => queue.push(body)
+      None => ()
+    }
   }
   for decl in surface.impls {
     queue.push(decl.body)
@@ -20068,7 +20618,10 @@ fn merge_dependencies(
   // without a prefix and reference only their own package.
   for func in merged {
     if func.name.contains("__") {
-      queue.push(func.body)
+      match func.body {
+        Some(body) => queue.push(body)
+        None => ()
+      }
     }
   }
   for decl in merged_impls {
@@ -20083,7 +20636,10 @@ fn merge_dependencies(
     for func in surface.funcs {
       if func.name == name {
         if merge_func(func) {
-          queue.push(func.body)
+          match func.body {
+            Some(body) => queue.push(body)
+            None => ()
+          }
         }
         return true
       }
@@ -20095,7 +20651,10 @@ fn merge_dependencies(
     for func in surface.private_funcs {
       if func.name == name {
         if merge_func(func) {
-          queue.push(func.body)
+          match func.body {
+            Some(body) => queue.push(body)
+            None => ()
+          }
         }
         return true
       }
@@ -20881,10 +21440,24 @@ fn rewrite_reexport_refs(
     SRev(target) => SRev(rewrite_reexport_refs(target, bound, table))
     SRevInPlace(name) => SRevInPlace(rewrite_name(name))
     SSort(name) => SSort(rewrite_name(name))
+    SRevInPlaceView(receiver) =>
+      SRevInPlaceView(rewrite_reexport_refs(receiver, bound, table))
+    SSortView(receiver) =>
+      SSortView(rewrite_reexport_refs(receiver, bound, table))
     SSortBy(name, cmp) =>
       SSortBy(rewrite_name(name), rewrite_reexport_refs(cmp, bound, table))
+    SSortByView(receiver, cmp) =>
+      SSortByView(
+        rewrite_reexport_refs(receiver, bound, table),
+        rewrite_reexport_refs(cmp, bound, table),
+      )
     SSortByKey(name, map) =>
       SSortByKey(rewrite_name(name), rewrite_reexport_refs(map, bound, table))
+    SSortByKeyView(receiver, map) =>
+      SSortByKeyView(
+        rewrite_reexport_refs(receiver, bound, table),
+        rewrite_reexport_refs(map, bound, table),
+      )
     SCopy(target) => SCopy(rewrite_reexport_refs(target, bound, table))
     SContainsAll(target, other) =>
       SContainsAll(
@@ -20958,6 +21531,16 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(value, bound, table),
       )
     SIter(target) => SIter(rewrite_reexport_refs(target, bound, table))
+    SIterConstr(size_hint, next) =>
+      SIterConstr(
+        match size_hint {
+          Some(hint) => Some(rewrite_reexport_refs(hint, bound, table))
+          None => None
+        },
+        rewrite_reexport_refs(next, bound, table),
+      )
+    SAscribe(expr, ty) =>
+      SAscribe(rewrite_reexport_refs(expr, bound, table), ty)
     SIterRev(target) => SIterRev(rewrite_reexport_refs(target, bound, table))
     SIter2(target) => SIter2(rewrite_reexport_refs(target, bound, table))
     SRange(lo, hi, reverse, inclusive) =>
@@ -21185,6 +21768,8 @@ fn rewrite_reexport_refs(
       SStringCase(rewrite_reexport_refs(target, bound, table), flag)
     SStringCodeUnits(target) =>
       SStringCodeUnits(rewrite_reexport_refs(target, bound, table))
+    SStringViewIter(target) =>
+      SStringViewIter(rewrite_reexport_refs(target, bound, table))
     SStringRangeEqual(s, start, other, other_start, len) =>
       SStringRangeEqual(
         rewrite_reexport_refs(s, bound, table),
@@ -22415,6 +23000,18 @@ fn rewrite_variant_refs(
       )
     SRevInPlace(name) => SRevInPlace(name)
     SSort(name) => SSort(name)
+    SRevInPlaceView(receiver) =>
+      SRevInPlaceView(
+        rewrite_variant_refs(
+          receiver, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SSortView(receiver) =>
+      SSortView(
+        rewrite_variant_refs(
+          receiver, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
     SSortBy(name, cmp) =>
       SSortBy(
         name,
@@ -22422,9 +23019,27 @@ fn rewrite_variant_refs(
           cmp, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
+    SSortByView(receiver, cmp) =>
+      SSortByView(
+        rewrite_variant_refs(
+          receiver, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          cmp, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
     SSortByKey(name, map) =>
       SSortByKey(
         name,
+        rewrite_variant_refs(
+          map, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SSortByKeyView(receiver, map) =>
+      SSortByKeyView(
+        rewrite_variant_refs(
+          receiver, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
         rewrite_variant_refs(
           map, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
@@ -22603,6 +23218,12 @@ fn rewrite_variant_refs(
       )
     SStringCodeUnits(target) =>
       SStringCodeUnits(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SStringViewIter(target) =>
+      SStringViewIter(
         rewrite_variant_refs(
           target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
@@ -22853,6 +23474,28 @@ fn rewrite_variant_refs(
         rewrite_variant_refs(
           target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
+      )
+    SIterConstr(size_hint, next) =>
+      SIterConstr(
+        match size_hint {
+          Some(hint) =>
+            Some(
+              rewrite_variant_refs(
+                hint, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+        rewrite_variant_refs(
+          next, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SAscribe(expr, ty) =>
+      SAscribe(
+        rewrite_variant_refs(
+          expr, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        ty,
       )
     SIterRev(target) =>
       SIterRev(
@@ -23392,7 +24035,10 @@ fn check_program_with_imports(
       for (param_name, _) in func.params {
         bound.push(param_name)
       }
-      check_hidden_body(func.body, bound)
+      match func.body {
+        Some(body) => check_hidden_body(body, bound)
+        None => ()
+      }
       for (_, param_ty) in func.params {
         check_hidden_ty(param_ty)
       }
@@ -23449,13 +24095,19 @@ fn check_program_with_imports(
         Some(ty) => Some(rewrite_ty_reexports(ty, reexport_aliases))
         None => None
       },
-      body: rewrite_variant_refs(
-        rewrite_reexport_refs(func.body, param_names, reexport_aliases),
-        param_names,
-        variant_aliases,
-        qualified_variants,
-        reexported_variant_forms,
-      ),
+      body: match func.body {
+        Some(body) =>
+          Some(
+            rewrite_variant_refs(
+              rewrite_reexport_refs(body, param_names, reexport_aliases),
+              param_names,
+              variant_aliases,
+              qualified_variants,
+              reexported_variant_forms,
+            ),
+          )
+        None => None
+      },
       is_pub: func.is_pub,
       intrinsic: func.intrinsic,
       receiver: func.receiver,
@@ -24395,6 +25047,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         }
       }
       TEStringCodeUnits(target) => walk(target)
+      TEStringViewIter(target) => walk(target)
       TEStringFind(target, sub) => {
         walk(target)
         walk(sub)
@@ -24553,6 +25206,14 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       TEHashMapValues(target) => walk(target)
       TEHashSetIter(_) => ()
       TEIter(target) => walk(target)
+      TEIterConstr(hint, next, _) => {
+        match hint {
+          Some(h) => walk(h)
+          None => ()
+        }
+        walk(next)
+      }
+      TEAscribe(inner) => walk(inner)
       TEIterRev(target) => walk(target)
       TEIter2(target) => walk(target)
       TERange(lo, hi, _, _, _) => {
@@ -24642,8 +25303,18 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       | TEByteLit(_)
       | TECharLit(_)
       | TEBytesLit(_) => ()
+      TERevInPlaceView(receiver, _) => walk(receiver)
+      TESortView(receiver, _) => walk(receiver)
       TESortBy(_, _, cmp) => walk(cmp)
+      TESortByView(receiver, _, cmp) => {
+        walk(receiver)
+        walk(cmp)
+      }
       TESortByKey(_, _, _, map) => walk(map)
+      TESortByKeyView(receiver, _, _, map) => {
+        walk(receiver)
+        walk(map)
+      }
       TEBreak(value_opt, _) =>
         match value_opt {
           Some(value) => walk(value)
@@ -25270,9 +25941,26 @@ fn check_program(
   let sigs : Map[String, FuncSig] = Map([])
   let generic : Map[String, SubFunc] = Map([])
   let plain : Array[SubFunc] = []
+  // A `declare fn` stub (body `None`) may be followed by a
+  // cfg-gated implementation of the same name in the same package
+  // (core `bytes_find.mbt`): the stub only registers the signature
+  // (first occurrence wins) and the implementation is checked and
+  // lowered instead. A stub alone lowers to a default return.
+  let stub_names : Map[String, Bool] = Map([])
+  let stubs : Array[SubFunc] = []
+  let implemented_names : Map[String, Bool] = Map([])
   for func in program.funcs {
-    if sigs.contains(func.name) {
+    if func.body is None {
+      stub_names.set(func.name, true)
+      if sigs.contains(func.name) {
+        raise FrontendError("duplicate function definition '\{func.name}'")
+      }
+    } else if sigs.contains(func.name) && !stub_names.contains(func.name) {
       raise FrontendError("duplicate function definition '\{func.name}'")
+    } else if sigs.contains(func.name) {
+      // Implementation of a previously declared stub: keep the
+      // stub's registered signature, check the body below.
+      implemented_names.set(func.name, true)
     }
     let param_tys : Array[Ty] = []
     for pair in func.params {
@@ -25306,10 +25994,21 @@ fn check_program(
         None => None
       },
     })
-    if func.type_params.length() == 0 {
+    if func.body is None {
+      // Defer stub lowering until all declarations have been seen:
+      // a later same-named implementation supersedes the stub.
+      stubs.push(func)
+    } else if func.type_params.length() == 0 {
       plain.push(func)
     } else {
       generic.set(func.name, func)
+    }
+  }
+  // Lower a `declare fn` stub only when no implementation of the
+  // same name followed it in the package.
+  for stub in stubs {
+    if !implemented_names.contains(stub.name) {
+      plain.push(stub)
     }
   }
   let records : Array[(String, String, Array[Ty])] = []
@@ -26105,6 +26804,7 @@ fn collect_container_types(
           }
         }
         TEStringCodeUnits(target) => walk(target)
+        TEStringViewIter(target) => walk(target)
         TEStringFind(target, sub) => {
           walk(target)
           walk(sub)
@@ -26263,6 +26963,14 @@ fn collect_container_types(
         TEHashMapValues(target) => walk(target)
         TEHashSetIter(_) => ()
         TEIter(target) => walk(target)
+        TEIterConstr(hint, next, _) => {
+          match hint {
+            Some(h) => walk(h)
+            None => ()
+          }
+          walk(next)
+        }
+        TEAscribe(inner) => walk(inner)
         TEIterRev(target) => walk(target)
         TEIter2(target) => walk(target)
         TERange(lo, hi, _, _, _) => {
@@ -26352,8 +27060,18 @@ fn collect_container_types(
         | TEByteLit(_)
         | TECharLit(_)
         | TEBytesLit(_) => ()
+        TERevInPlaceView(receiver, _) => walk(receiver)
+        TESortView(receiver, _) => walk(receiver)
         TESortBy(_, _, cmp) => walk(cmp)
+        TESortByView(receiver, _, cmp) => {
+          walk(receiver)
+          walk(cmp)
+        }
         TESortByKey(_, _, _, map) => walk(map)
+        TESortByKeyView(receiver, _, _, map) => {
+          walk(receiver)
+          walk(map)
+        }
         TEBreak(value_opt, _) =>
           match value_opt {
             Some(value) => walk(value)
@@ -26361,7 +27079,10 @@ fn collect_container_types(
           }
       }
     }
-    walk(func.body)
+    match func.body {
+      Some(body) => walk(body)
+      None => ()
+    }
   }
   out
 }
@@ -27005,6 +27726,7 @@ fn collect_tuple_types(
           }
         }
         TEStringCodeUnits(target) => walk(target)
+        TEStringViewIter(target) => walk(target)
         TEStringFind(target, sub) => {
           walk(target)
           walk(sub)
@@ -27163,6 +27885,14 @@ fn collect_tuple_types(
         TEHashMapValues(target) => walk(target)
         TEHashSetIter(_) => ()
         TEIter(target) => walk(target)
+        TEIterConstr(hint, next, _) => {
+          match hint {
+            Some(h) => walk(h)
+            None => ()
+          }
+          walk(next)
+        }
+        TEAscribe(inner) => walk(inner)
         TEIterRev(target) => walk(target)
         TEIter2(target) => walk(target)
         TERange(lo, hi, _, _, _) => {
@@ -27252,8 +27982,18 @@ fn collect_tuple_types(
         | TEByteLit(_)
         | TECharLit(_)
         | TEBytesLit(_) => ()
+        TERevInPlaceView(receiver, _) => walk(receiver)
+        TESortView(receiver, _) => walk(receiver)
         TESortBy(_, _, cmp) => walk(cmp)
+        TESortByView(receiver, _, cmp) => {
+          walk(receiver)
+          walk(cmp)
+        }
         TESortByKey(_, _, _, map) => walk(map)
+        TESortByKeyView(receiver, _, _, map) => {
+          walk(receiver)
+          walk(map)
+        }
         TEBreak(value_opt, _) =>
           match value_opt {
             Some(value) => walk(value)
@@ -27261,7 +28001,10 @@ fn collect_tuple_types(
           }
       }
     }
-    walk(func.body)
+    match func.body {
+      Some(body) => walk(body)
+      None => ()
+    }
   }
   out
 }

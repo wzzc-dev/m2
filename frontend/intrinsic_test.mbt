@@ -997,8 +997,8 @@ test "intrinsic %u64.mul_wide rejects non-UInt64 operands" {
     #|fn uint64_mul_wide(a : UInt64, b : UInt64) -> UInt64MulWide {
     #|  { lo: a * b, hi: 0 }
     #|}
-    #|fn bad(a : UInt64) -> UInt64 {
-    #|  uint64_mul_wide(a, 1).hi
+    #|fn bad(a : UInt64, one : Int) -> UInt64 {
+    #|  uint64_mul_wide(a, one).hi
     #|}
   expect_failure(
     source, "argument 2 of call to 'uint64_mul_wide': expected UInt64, found Int",

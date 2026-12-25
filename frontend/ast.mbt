@@ -178,6 +178,23 @@ pub enum Ty {
   /// through signatures); `%loc_to_string` returns a fixed
   /// placeholder string, not a real file/line/column rendering.
   TySourceLoc
+  /// The wildcard type (parser `Type::Any`, spelled `_` in type
+  /// position). Only ever appears nested inside a generic container
+  /// spelling (`FixedArray[_]`, `Array[_]`, ...); typecheck's
+  /// `SLet` annotation check treats `ResAny` as matching any actual
+  /// element type, and the binding keeps the concrete type of the
+  /// RHS. A standalone `_` annotation (or `_` as a parameter/return
+  /// type) has no concrete type to thread and is rejected there.
+  TyAny
+  /// A reference/object type `&T` (parser `Type::Object`). Only the
+  /// reference is threaded in the subset: values are never
+  /// constructed or field-accessed through it (the corpus `&Logger`
+  /// parameters are only passed to functions or used as method
+  /// receivers through the same opaque `ptr` representation as
+  /// `TyError`). The named head is recorded for diagnostics; like
+  /// `TyError` it is a placeholder heap-object `ptr` with no
+  /// payload layout.
+  TyObject(String)
 }
 
 ///|
@@ -462,6 +479,11 @@ priv enum SubExpr {
   /// `subbytes`): a fresh owned `Bytes` copy of `bs[start..end]`
   /// (defaults: start 0, end the length; out-of-bounds traps).
   SBytesSubbytes(SubExpr, SubExpr, SubExpr?)
+  /// `v.code_unit_iter()` (core `StringView::code_unit_iter`, an
+  /// `#intrinsic("%stringview.code_unit_iter")` declaration) — lazy
+  /// `Iter[UInt16]` over the view's UTF-16 code units. Synthesized
+  /// only for that one `#intrinsic` declaration.
+  SStringViewIter(SubExpr)
   /// `s.to_bytes()` (core `String::to_bytes`: UTF-16LE bytes).
   SStringToBytes(SubExpr)
   /// `xs.set(i, v)` (core `Array::set`; receiver must be `let mut`,
@@ -480,22 +502,38 @@ priv enum SubExpr {
   /// `xs.rev_in_place()` (core `Array::rev_in_place`; receiver must be
   /// `let mut`) — reverse in place, result `Unit`.
   SRevInPlace(String)
+  /// `v.rev_in_place()` on a `MutArrayView[T]` receiver expression
+  /// (core `MutArrayView::rev_in_place`, e.g. `arr.mut_view(..).rev_in_place()`):
+  /// the view's backing range is reversed in place; result `Unit`.
+  SRevInPlaceView(SubExpr)
   /// `xs.sort()` (core `Array::sort`; receiver must be `let mut`) —
   /// in-place ascending sort of `Compare` scalar elements, result
   /// `Unit`. (Frontend extension names `reverse`/`sort` are rejected;
   /// core has no such methods.)
   SSort(String)
+  /// `v.sort()` on a `MutArrayView[T]` receiver expression (core
+  /// `MutArrayView::sort`, e.g. `self.mut_view().sort()`): the view's
+  /// backing range is sorted in place; result `Unit`.
+  SSortView(SubExpr)
   /// `xs.sort_by(cmp)` (core `Array::sort_by`; receiver must be
   /// `let mut`) — in-place unstable sort ordered by the comparator
   /// `cmp : (T, T) -> Int` (negative/zero/positive means `<`/`=`/`>`),
   /// result `Unit`.
   SSortBy(String, SubExpr)
+  /// `v.sort_by(cmp)` on a `MutArrayView[T]` receiver expression
+  /// (core `MutArrayView::sort_by`): the view's backing range is
+  /// sorted in place; result `Unit`.
+  SSortByView(SubExpr, SubExpr)
   /// `xs.sort_by_key(map)` (core `Array::sort_by_key` /
   /// `FixedArray::sort_by_key`; receiver must be `let mut`) — in-place
   /// unstable sort ordered by the key `map : (T) -> K` (the element
   /// type is unrestricted; the key type is narrowed to ordered
   /// scalars in the subset), result `Unit`.
   SSortByKey(String, SubExpr)
+  /// `v.sort_by_key(map)` on a `MutArrayView[T]` receiver expression
+  /// (core `MutArrayView::sort_by_key`): the view's backing range is
+  /// sorted in place; result `Unit`.
+  SSortByKeyView(SubExpr, SubExpr)
   /// `xs.copy()` (core `Array::copy`) — a fresh `Array[T]` holding a
   /// copy of every element; reference elements are incref'd, not
   /// transferred.
@@ -903,6 +941,15 @@ priv enum SubExpr {
   /// `ArrayView::iter` / `MutArrayView::iter` when the receiver is
   /// a view expression.)
   SIter(SubExpr)
+  /// `Iter(size_hint=...) < | next` (core `Iter::Iter`, the
+  /// reverse-pipe spelling): a lazy single-pass `Iter[T]` driven by
+  /// a zero-argument `() -> T?` closure. `size_hint` is advisory
+  /// only (evaluated once, validated as `Int`, ignored for
+  /// exhaustion). The closure's `Option` payload type fixes `T`.
+  SIterConstr(SubExpr?, SubExpr)
+  /// `(expr : Type)` type ascription: the operand is checked
+  /// against the annotation and must match it.
+  SAscribe(SubExpr, Ty)
   /// `v.rev_iter()` (core `ArrayView::rev_iter` /
   /// `MutArrayView::rev_iter`): a lazy single-pass `Iter[T]` over
   /// the view in reverse order. `ArrayView[T]` or `MutArrayView[T]`
@@ -1060,7 +1107,12 @@ priv struct SubFunc {
   /// `parse_*` calls and may be called only inside a `STry`
   /// (typecheck enforces the enclosing `try`).
   err_ty : Ty?
-  body : SubExpr
+  /// `None` for a `declare fn` stub (see `extract_fun`'s
+  /// `DeclNone` arm): the signature is registered and the body
+  /// comes from a cfg-gated implementation elsewhere in the
+  /// package, or from a default return when no implementation is
+  /// extracted.
+  body : SubExpr?
   /// Declared `pub` (cross-package visibility). Local functions
   /// ignore it; imported functions must be `pub` to be callable
   /// from the importing package (see `check_program_with_imports`).
@@ -2935,7 +2987,8 @@ fn extract_type(
             | TyStruct(_)
             | TyEnum(_)
             | TyTuple(_)
-            | TyFn(_, _) => TyFixedArray(elem)
+            | TyFn(_, _)
+            | TyAny => TyFixedArray(elem)
             other =>
               raise error_at(
                 loc,
@@ -3251,7 +3304,7 @@ fn extract_type(
           }
       }
     }
-    Any(loc~) => raise error_at(loc, "type Any is not supported in the subset")
+    Any(..) => TyAny
     Arrow(args~, res~, err~, is_async~, nocancel_~, loc~) => {
       match err {
         NoErrorType => ()
@@ -3295,8 +3348,14 @@ fn extract_type(
       // same `TyNamedArgs("Option", ...)` the `Name` fallback arm
       // produces for `Option[T]`, so typecheck/lower need no change.
       TyNamedArgs("Option", [extract_type(ty, type_params, ctx)])
-    Object(_) =>
-      raise FrontendError("object types are not supported in the subset")
+    Object(constr_id) =>
+      match constr_id.id {
+        @syntax.LongIdent::Ident(name~) => TyObject(name)
+        _ =>
+          raise FrontendError(
+            "only named object types ('&T') are supported in the subset",
+          )
+      }
   }
 }
 
@@ -4151,6 +4210,63 @@ fn extract_pipe(
     _ =>
       raise error_at(
         loc, "pipeline right-hand side must be a function, a call or '_.method(...)' in the subset",
+      )
+  }
+}
+
+///|
+/// Desugar `Iter(size_hint=...) < | next` (the reverse pipe, core
+/// `Iter::Iter(f : () -> X?, size_hint? : Int32)`): the left-hand
+/// side is the `Iter` constructor call and the right-hand side is
+/// its first positional argument — the opposite direction from
+/// `|>`, which prepends the left side as an argument. Only the
+/// `Iter(...)` constructor form is supported: any other left side
+/// or a non-function right side keeps the rejection, and
+/// `size_hint` is the only accepted argument (labelled, at most
+/// one). The desugared `SIterConstr` is checked by typecheck as a
+/// cursor root whose next-closure returns `Option[T]`.
+fn extract_rev_pipe(
+  lhs : @syntax.Expr,
+  rhs : @syntax.Expr,
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubExpr raise FrontendError {
+  match lhs {
+    Apply(func~, args~, ..) =>
+      match func {
+        Ident(..) | Constr(..) =>
+          match args.to_array() {
+            [] => SIterConstr(None, extract_expr(rhs, ctx))
+            [arg] =>
+              match arg.kind {
+                Labelled(label, ..) if label.name == "size_hint" =>
+                  SIterConstr(
+                    Some(extract_expr(arg.value, ctx)),
+                    extract_expr(rhs, ctx),
+                  )
+                Labelled(label, ..) =>
+                  raise error_at(
+                    loc,
+                    "reverse pipe 'Iter(...)' accepts only a 'size_hint~' argument in the subset, found '\{label.name}~'",
+                  )
+                _ =>
+                  raise error_at(
+                    loc, "reverse pipe 'Iter(...)' accepts only a 'size_hint~' argument in the subset",
+                  )
+              }
+            _ =>
+              raise error_at(
+                loc, "reverse pipe 'Iter(...)' accepts at most one 'size_hint~' argument in the subset",
+              )
+          }
+        _ =>
+          raise error_at(
+            loc, "reverse pipe left-hand side must be an 'Iter(...)' constructor call in the subset",
+          )
+      }
+    _ =>
+      raise error_at(
+        loc, "reverse pipe left-hand side must be an 'Iter(...)' constructor call in the subset",
       )
   }
 }
@@ -6495,10 +6611,7 @@ fn extract_expr(
             if method_name.name == "rev_in_place" {
               match receiver {
                 SVar(name) => SRevInPlace(name)
-                _ =>
-                  raise error_at(
-                    loc, "'.rev_in_place()' receiver must be a 'let mut' variable in the subset",
-                  )
+                _ => SRevInPlaceView(receiver)
               }
             } else {
               SRev(receiver)
@@ -6509,10 +6622,7 @@ fn extract_expr(
             }
             match extract_expr(self, ctx) {
               SVar(name) => SSort(name)
-              _ =>
-                raise error_at(
-                  loc, "'.sort()' receiver must be a 'let mut' variable in the subset",
-                )
+              receiver => SSortView(receiver)
             }
           } else if method_name.name == "sort_by" {
             if args.length() != 1 {
@@ -6530,10 +6640,7 @@ fn extract_expr(
             }
             match extract_expr(self, ctx) {
               SVar(name) => SSortBy(name, cmp)
-              _ =>
-                raise error_at(
-                  loc, "'.sort_by()' receiver must be a 'let mut' variable in the subset",
-                )
+              receiver => SSortByView(receiver, cmp)
             }
           } else if method_name.name == "sort_by_key" {
             if args.length() != 1 {
@@ -6551,10 +6658,7 @@ fn extract_expr(
             }
             match extract_expr(self, ctx) {
               SVar(name) => SSortByKey(name, map)
-              _ =>
-                raise error_at(
-                  loc, "'.sort_by_key()' receiver must be a 'let mut' variable in the subset",
-                )
+              receiver => SSortByKeyView(receiver, map)
             }
           } else if method_name.name == "copy" {
             if args.length() != 0 {
@@ -7425,8 +7529,11 @@ fn extract_expr(
     Interp(elems~, loc~) => extract_interp(elems, loc, ctx)
     BytesInterp(loc~, ..) =>
       raise error_at(loc, "interpolated bytes are not supported in the subset")
-    Constraint(loc~, ..) =>
-      raise error_at(loc, "type constraints are not supported in the subset")
+    Constraint(expr~, ty~, ..) =>
+      // Type ascription `(expr : Type)`: the annotation is a
+      // declaration-level type; typecheck checks the operand
+      // against it and requires the result to match.
+      SAscribe(extract_expr(expr, ctx), extract_type(ty, [], ctx))
     Constr(constr~, loc~) =>
       // A bare uppercase identifier parses as `Constr` with
       // `NoExtraInfo`, not `Ident` — that is either a zero-argument
@@ -7635,10 +7742,7 @@ fn extract_expr(
     TryOperator(loc~, ..) =>
       raise error_at(loc, "'try!' is not supported in the subset")
     Pipe(lhs~, rhs~, loc~) => extract_pipe(lhs, rhs, loc, ctx)
-    RevPipe(loc~, ..) =>
-      raise error_at(
-        loc, "reverse pipeline '< |' is not supported in the subset",
-      )
+    RevPipe(lhs~, rhs~, loc~) => extract_rev_pipe(lhs, rhs, loc, ctx)
     For(
       binders~,
       condition~,
@@ -8326,16 +8430,19 @@ fn extract_fun(
         let _ = ctx.bound_names.pop()
         i = i + 1
       }
-      body_expr
+      Some(body_expr)
     }
     DeclStubs(_) =>
       raise error_at(
         loc, "external/embedded function stubs are not supported in the subset",
       )
     DeclNone =>
-      raise error_at(
-        loc, "function declarations without a body are not supported in the subset",
-      )
+      // A `declare fn` stub (core `bytes_find.mbt`): the signature
+      // is registered and callers may call it; the body is
+      // supplied by a cfg-gated implementation elsewhere in the
+      // package. When no implementation is extracted (e.g. a
+      // per-file compile), the stub lowers to a default return.
+      None
   }
   // A `Type::method` declaration on a builtin receiver keeps the
   // self parameter (first) and takes the qualified internal name
@@ -12184,6 +12291,15 @@ fn intrinsic_body(
       }
       SStringCodeUnits(SVar(params[0].0))
     }
+    "%stringview.code_unit_iter" => {
+      if !is_receiver("StringView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SStringViewIter(SVar(params[0].0))
+    }
     "%readonlyarray.get_opt" => {
       if !is_receiver("ReadOnlyArray") {
         raise error_at(
@@ -12557,6 +12673,12 @@ fn extract_intrinsic_fun(
   for _ in params {
     param_kinds.push(Positional)
   }
+  // Only chain-root (Iter-returning) intrinsics dispatch through
+  // `builtin_methods`; see the `receiver` field below.
+  let intrinsic_receiver : String? = match ret {
+    TyIter(_) => receiver
+    _ => None
+  }
   {
     // Method-style intrinsics share bare names across receivers
     // (`Array::get` vs `ArrayView::get`), so the synthesized
@@ -12584,13 +12706,20 @@ fn extract_intrinsic_fun(
     param_kinds,
     ret,
     err_ty: None,
-    body,
+    body: Some(body),
     is_pub: match fun_decl.vis {
       Pub(..) => true
       _ => false
     },
     intrinsic: Some(intrinsic),
-    receiver: None,
+    // Only chain-root intrinsics (Iter-returning, e.g.
+    // `StringView::code_unit_iter`) dispatch through
+    // `builtin_methods`: their synthesized body is consumed in
+    // place by the iterator machinery. Other intrinsics keep
+    // `receiver: None` so dot-notation calls keep going through
+    // their synthesized bodies (`SToString` etc.) instead of
+    // recursing into the declaration itself.
+    receiver: intrinsic_receiver,
   }
 }
 
@@ -12638,6 +12767,11 @@ fn prim_self_ty(name : String) -> Ty? {
     "UInt16" => Some(TyUInt16)
     "Float" => Some(TyFloat)
     "Double" => Some(TyDouble)
+    // `String` is a builtin heap type, not a scalar primitive, but
+    // its `Add`/`Eq` impls are inline primitives (`%string_add` /
+    // `%string_eq`) handled by `check_prim` / lowering, so it is
+    // accepted as an inline-primitive impl target.
+    "String" => Some(TyString)
     _ => None
   }
 }
@@ -12747,7 +12881,7 @@ fn extract_inline_prim_fun(
     },
     ret,
     err_ty: None,
-    body: SPrim(name, args),
+    body: Some(SPrim(name, args)),
     is_pub: match fun_decl.vis {
       Pub(..) => true
       _ => false
@@ -13253,6 +13387,8 @@ fn prim_impl_sig(
     | ("default", TyBool)
     | ("default", TyChar) if is_trait("Default") => []
     ("add", TyString) if is_trait("Add") => [TyString]
+    ("equal", TyString) if is_trait("Eq") => [TyString]
+    ("not_equal", TyString) if is_trait("Eq") => [TyString]
     _ =>
       raise error_at(
         loc,
@@ -13338,13 +13474,15 @@ fn prim_impl_ret(
     | ("equal", TyUInt64)
     | ("equal", TyDouble)
     | ("equal", TyBool)
-    | ("equal", TyChar) if is_trait("Eq") => TyBool
+    | ("equal", TyChar)
+    | ("equal", TyString) if is_trait("Eq") => TyBool
     ("not_equal", TyInt)
     | ("not_equal", TyInt64)
     | ("not_equal", TyUInt)
     | ("not_equal", TyUInt64)
     | ("not_equal", TyDouble)
-    | ("not_equal", TyChar) if is_trait("Eq") => TyBool
+    | ("not_equal", TyChar)
+    | ("not_equal", TyString) if is_trait("Eq") => TyBool
     ("compare", TyInt)
     | ("compare", TyInt64)
     | ("compare", TyUInt)
@@ -13629,6 +13767,15 @@ fn intrinsic_return_type(
         raise error_at(
           loc,
           "intrinsic '\{intrinsic}' is only defined on String or StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%stringview.code_unit_iter" =>
+      if receiver_name == "StringView" {
+        TyIter(TyUInt16)
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on StringView in the subset, found receiver '\{receiver_name}'",
         )
       }
     "%readonlyarray.get_opt" =>

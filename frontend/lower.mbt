@@ -85,6 +85,9 @@ priv struct Lowerer {
   /// `TECall` to one of these checks the global raise flag after
   /// the call (see `lower_function`).
   raising_funcs : Map[String, Bool]
+  /// Typed functions by name, for `#intrinsic` chain-root
+  /// substitution in `build_iter_cursor` (see `iter_intrinsic_body`).
+  func_bodies : Map[String, TypedFunc]
 }
 
 ///|
@@ -228,7 +231,9 @@ fn Lowerer::return_type_for_ty(
     | TyEnum(_)
     | TyTuple(_)
     | TyError
-    | TySourceLoc => (self.ptr_ty : &@IR.Type)
+    | TySourceLoc
+    | TyAny
+    | TyObject(_) => (self.ptr_ty : &@IR.Type)
     TyNamed(name) =>
       raise FrontendError(
         "internal lowering error: unresolved named type '\{name}' reached lowering",
@@ -241,10 +246,11 @@ fn Lowerer::return_type_for_ty(
       raise FrontendError(
         "internal lowering error: uninstantiated type parameter '\{name}' reached lowering",
       )
-    TyIter(_) =>
-      raise FrontendError(
-        "internal lowering error: Iter type reached lowering as a value type",
-      )
+    // A `#intrinsic` chain-root declaration (`Iter[T]` return) is
+    // declared as a `ptr`-returning function that lowering never
+    // emits a call for: consumers build the cursor directly from
+    // the synthesized body instead (see `build_iter_cursor`).
+    TyIter(_) => (self.ptr_ty : &@IR.Type)
   }
 }
 
@@ -279,7 +285,9 @@ fn Lowerer::param_type_for_ty(
     | TyEnum(_)
     | TyTuple(_)
     | TyError
-    | TySourceLoc => (self.ptr_ty : &@IR.Type)
+    | TySourceLoc
+    | TyAny
+    | TyObject(_) => (self.ptr_ty : &@IR.Type)
     TyNamed(name) =>
       raise FrontendError(
         "internal lowering error: unresolved named type '\{name}' reached lowering",
@@ -329,7 +337,9 @@ fn Lowerer::phi_type(
     | ResEnum(_)
     | ResTuple(_)
     | ResError
-    | ResSourceLoc => (self.ptr_ty : &@IR.Type)
+    | ResSourceLoc
+    | ResAny
+    | ResObject(_) => (self.ptr_ty : &@IR.Type)
     _ =>
       raise FrontendError(
         "internal lowering error: no PHI type for \{res_name(ty)}",
@@ -368,7 +378,9 @@ fn Lowerer::value_type(
     | ResEnum(_)
     | ResTuple(_)
     | ResError
-    | ResSourceLoc => (self.ptr_ty : &@IR.Type)
+    | ResSourceLoc
+    | ResAny
+    | ResObject(_) => (self.ptr_ty : &@IR.Type)
     _ =>
       raise FrontendError(
         "internal lowering error: no value type for \{res_name(ty)}",
@@ -404,6 +416,8 @@ fn Lowerer::elem_type(
     | ResTuple(_)
     | ResError
     | ResSourceLoc
+    | ResAny
+    | ResObject(_)
     | ResMap(_, _)
     | ResSet(_) => (self.ptr_ty : &@IR.Type)
     _ =>
@@ -1770,7 +1784,9 @@ fn Lowerer::alloca_type(
     | ResEnum(_)
     | ResTuple(_)
     | ResError
-    | ResSourceLoc => (self.ptr_ty : &@IR.Type)
+    | ResSourceLoc
+    | ResAny
+    | ResObject(_) => (self.ptr_ty : &@IR.Type)
     _ =>
       raise FrontendError(
         "internal lowering error: no alloca type for \{res_name(ty)}",
@@ -1911,7 +1927,9 @@ fn Lowerer::join_branches(
     | ResEnum(_)
     | ResTuple(_)
     | ResError
-    | ResSourceLoc => {
+    | ResSourceLoc
+    | ResAny
+    | ResObject(_) => {
       if reaching_ends.length() == 1 {
         self.builder.setInsertPoint(merge_bb)
         return Some(reaching_vals[0])
@@ -3202,6 +3220,7 @@ fn Lowerer::lower_expr(
     return None
   }
   match expr.kind {
+    TEAscribe(inner) => self.lower_expr(inner, env, mut_env, loops)
     TEIntLit(value) => Some((self.ctx.getConstInt32(value) : &@IR.Value))
     TEInt64Lit(value) => Some((self.ctx.getConstInt64(value) : &@IR.Value))
     TEUIntLit(value) =>
@@ -3700,7 +3719,9 @@ fn Lowerer::lower_expr(
             | ResEnum(_)
             | ResTuple(_)
             | ResError
-            | ResSourceLoc => {
+            | ResSourceLoc
+            | ResAny
+            | ResObject(_) => {
               let value = self.builder.createLoad(
                 self.alloca_type(expr.ty),
                 ptr,
@@ -3769,7 +3790,9 @@ fn Lowerer::lower_expr(
                 | ResEnum(_)
                 | ResTuple(_)
                 | ResError
-                | ResSourceLoc =>
+                | ResSourceLoc
+                | ResAny
+                | ResObject(_) =>
                   match env.get(name) {
                     Some(value) => {
                       // `env` values are owned by their binding (let RHS
@@ -3838,7 +3861,9 @@ fn Lowerer::lower_expr(
           | ResEnum(_)
           | ResTuple(_)
           | ResError
-          | ResSourceLoc =>
+          | ResSourceLoc
+          | ResAny
+          | ResObject(_) =>
             // The fresh owned reference transfers to the callee, which
             // drops it via its parameter scope.
             arg_values.push(
@@ -3923,7 +3948,9 @@ fn Lowerer::lower_expr(
         | ResEnum(_)
         | ResTuple(_)
         | ResError
-        | ResSourceLoc => Some((call : &@IR.Value))
+        | ResSourceLoc
+        | ResAny
+        | ResObject(_) => Some((call : &@IR.Value))
         ResNever =>
           raise FrontendError("internal lowering error: call has type Never")
         ResIter(_) =>
@@ -4528,7 +4555,9 @@ fn Lowerer::lower_expr(
               | ResEnum(_)
               | ResTuple(_)
               | ResError
-              | ResSourceLoc => {
+              | ResSourceLoc
+              | ResAny
+              | ResObject(_) => {
                 let value = match lowered {
                   Some(value) => value
                   None =>
@@ -5505,7 +5534,9 @@ fn Lowerer::lower_expr(
         | ResEnum(_)
         | ResTuple(_)
         | ResError
-        | ResSourceLoc => Some((call : &@IR.Value))
+        | ResSourceLoc
+        | ResAny
+        | ResObject(_) => Some((call : &@IR.Value))
         ResNever =>
           raise FrontendError(
             "internal lowering error: impl call has type Never",
@@ -5874,6 +5905,8 @@ fn Lowerer::lower_expr(
     TEIter(_)
     | TEIterRev(_)
     | TEIter2(_)
+    | TEStringViewIter(_)
+    | TEIterConstr(_, _, _)
     | TERange(_, _, _, _, _)
     | TEIterMap(_, _)
     | TEIterFilter(_, _)
@@ -6178,11 +6211,43 @@ fn Lowerer::lower_expr(
     TERev(target) => self.lower_rev(target, env, mut_env, loops)
     TERevInPlace(name, elem_ty) =>
       self.lower_rev_in_place(name, elem_ty, env, mut_env, loops)
+    TERevInPlaceView(receiver, elem_ty) =>
+      self.lower_rev_in_place_view(receiver, elem_ty, env, mut_env, loops)
     TESort(name, elem_ty) => self.lower_sort(name, elem_ty, env, mut_env, loops)
+    TESortView(receiver, elem_ty) =>
+      self.lower_sort_view(
+        receiver,
+        elem_ty,
+        SortBuiltin,
+        env,
+        mut_env,
+        loops,
+        "sort",
+      )
     TESortBy(name, elem_ty, cmp) =>
       self.lower_sort_by(name, elem_ty, cmp, env, mut_env, loops)
+    TESortByView(receiver, elem_ty, cmp) =>
+      self.lower_sort_view(
+        receiver,
+        elem_ty,
+        SortCmp(cmp),
+        env,
+        mut_env,
+        loops,
+        "sort_by",
+      )
     TESortByKey(name, elem_ty, key_ty, map) =>
       self.lower_sort_by_key(name, elem_ty, key_ty, map, env, mut_env, loops)
+    TESortByKeyView(receiver, elem_ty, key_ty, map) =>
+      self.lower_sort_view(
+        receiver,
+        elem_ty,
+        SortKey(map, key_ty),
+        env,
+        mut_env,
+        loops,
+        "sort_by_key",
+      )
     TECopy(target) => self.lower_copy(target, env, mut_env, loops)
     TEContainsAll(target, other) =>
       self.lower_contains_all(target, other, env, mut_env, loops)
@@ -6742,6 +6807,8 @@ fn Lowerer::closure_struct_type(
         | TyTuple(_)
         | TyError
         | TySourceLoc
+        | TyAny
+        | TyObject(_)
         | TyNamed(_)
         | TyNamedArgs(_, _) => fields.push((self.ptr_ty : &@IR.Type))
         TyVar(name) =>
@@ -6935,7 +7002,9 @@ fn Lowerer::lower_closure(
       | TyEnum(_)
       | TyTuple(_)
       | TyError
-      | TySourceLoc => body_env.set(param_name, (arg : &@IR.Value))
+      | TySourceLoc
+      | TyAny
+      | TyObject(_) => body_env.set(param_name, (arg : &@IR.Value))
       TyNamed(name) =>
         raise FrontendError(
           "internal lowering error: closure parameter has unresolved named type '\{name}'",
@@ -7013,6 +7082,8 @@ fn Lowerer::lower_closure(
         | TyTuple(_)
         | TyError
         | TySourceLoc
+        | TyAny
+        | TyObject(_)
         | TyNamed(_)
         | TyNamedArgs(_, _) => {
           let value = self.builder.createLoad(self.ptr_ty, field_ptr)
@@ -7103,7 +7174,9 @@ fn Lowerer::lower_closure(
       | TyEnum(_)
       | TyTuple(_)
       | TyError
-      | TySourceLoc => {
+      | TySourceLoc
+      | TyAny
+      | TyObject(_) => {
         let value = match body_value {
           Some(v) => v
           None =>
@@ -7196,7 +7269,9 @@ fn Lowerer::call_closure_value(
       | ResEnum(_)
       | ResTuple(_)
       | ResError
-      | ResSourceLoc =>
+      | ResSourceLoc
+      | ResAny
+      | ResObject(_) =>
         // Fresh owned references transfer to the closure, which drops
         // them via its parameter scope.
         arg_values.push(
@@ -7308,7 +7383,9 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyEnum(_)
       | TyTuple(_)
       | TyError
-      | TySourceLoc => env.set(param_name, (arg : &@IR.Value))
+      | TySourceLoc
+      | TyAny
+      | TyObject(_) => env.set(param_name, (arg : &@IR.Value))
       TyNamed(name) =>
         raise FrontendError(
           "internal lowering error: parameter '\{param_name}' of '\{func.name}' has unresolved named type '\{name}'",
@@ -7370,7 +7447,22 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
     }
     None => None
   }
-  let body_value = self.lower_expr(func.body, env, Map([]), [])
+  // A `declare fn` stub has no body: the fall-through path below
+  // emits the default return for `func.ret` (Unit -> `ret void`,
+  // anything else -> zero value), matching the stub's registered
+  // signature. A stub with an error type still installs the
+  // `raise_exit` handler above; the exit block is filled by the
+  // same `match raise_exit_bb` below.
+  // A `#intrinsic` chain-root declaration (e.g.
+  // `%stringview.code_unit_iter`) is never called as a value:
+  // consumers build the cursor from its synthesized body directly
+  // (see `iter_intrinsic_body`), so its definition is a dummy null
+  // return for the declared `ptr` signature.
+  let body_value : &@IR.Value? = match func.body {
+    Some(body) if func.intrinsic is Some(_) && is_iter_chain_root(body) => None
+    Some(body) => self.lower_expr(body, env, Map([]), [])
+    None => None
+  }
   match raise_exit_bb {
     Some(exit_bb) => {
       let _ = self.try_handlers.pop()
@@ -7437,16 +7529,19 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyEnum(_)
       | TyTuple(_)
       | TyError
-      | TySourceLoc => {
-        let value = match body_value {
-          Some(value) => value
-          None =>
-            raise FrontendError(
-              "internal lowering error: function '\{func.name}' produced no return value",
-            )
+      | TySourceLoc
+      | TyAny
+      | TyObject(_) =>
+        match body_value {
+          Some(value) => {
+            let _ = self.builder.createRet(self.materialize_float_return(value))
+          }
+          // A `declare fn` stub has no body; emit the zero value
+          // for its declared return type.
+          None => {
+            let _ = self.builder.createRet(self.zero_value_for(func.ret))
+          }
         }
-        let _ = self.builder.createRet(self.materialize_float_return(value))
-      }
       TyNamed(name) =>
         raise FrontendError(
           "internal lowering error: function '\{func.name}' has unresolved named return type '\{name}'",
@@ -7459,10 +7554,14 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
         raise FrontendError(
           "internal lowering error: return type of '\{func.name}' has uninstantiated type parameter '\{name}'",
         )
-      TyIter(_) =>
-        raise FrontendError(
-          "internal lowering error: Iter type reached lowering as a value type",
+      TyIter(_) => {
+        // A `#intrinsic` chain-root declaration is never called as
+        // a value (consumers build the cursor from its body), so
+        // emit a dummy null return for its declared ptr signature.
+        let _ = self.builder.createRet(
+          (self.ctx.getConstPointerNull((self.ptr_ty : &@IR.Type)) : &@IR.Value),
         )
+      }
     }
   }
 }
@@ -7683,6 +7782,7 @@ fn lower_program(
     handle_frames: [],
     try_handlers: [],
     raising_funcs: Map([]),
+    func_bodies: Map([]),
     struct_fields: Map([]),
     enum_variants: Map([]),
     layout_ids: Map([]),
@@ -7917,6 +8017,7 @@ fn lower_program(
     let symbol_name = func.name.replace(old="::", new="__")
     let llvm_func = module_.addFunction(function_type, symbol_name)
     funcs.set(func.name, llvm_func)
+    lowerer.func_bodies.set(func.name, func)
     match func.err_ty {
       Some(_) => lowerer.raising_funcs.set(func.name, true)
       None => ()
@@ -17796,6 +17897,76 @@ fn Lowerer::lower_rev_in_place(
     self.i32_ty,
     self.header_meta_ptr(array_ptr),
   )
+  self.lower_rev_in_place_ptr(SortArrayBase(array_ptr), length_value, elem_ty)
+}
+
+///|
+/// Lower `v.rev_in_place()` on a `MutArrayView[T]` receiver expression
+/// (e.g. `arr.mut_view(..).rev_in_place()`): evaluate the receiver to a
+/// fresh owned view reference, then swap pairs through the view's
+/// backing range (`view_element_ptr` adds the view's `start`). The
+/// owned view reference is dropped at the end.
+fn Lowerer::lower_rev_in_place_view(
+  self : Lowerer,
+  receiver : TypedExpr,
+  elem_ty : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let view_ptr = self.lower_as_value(
+    receiver, env, mut_env, loops, "'.rev_in_place()' receiver",
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view_ptr, 2, self.i32_ty),
+  )
+  let result = self.lower_rev_in_place_ptr(
+    SortViewBase(view_ptr),
+    length_value,
+    elem_ty,
+  )
+  self.drop_value(receiver.ty, view_ptr)
+  result
+}
+
+///|
+/// The pair-swap loop shared by `lower_rev_in_place` (plain `let mut`
+/// array) and the view form: `elem_ptr_at` resolves a view-relative
+/// index to the element's address (for the array form it is a direct
+/// `element_ptr` on the array; for the view form it adds `start`).
+
+///|
+/// Base storage for an in-place sort / reverse: a plain array or a
+/// `MutArrayView`'s backing range (indices are view-relative for
+/// views; `view_element_ptr` adds the view's `start`).
+priv enum SortBase {
+  SortArrayBase(&@IR.Value)
+  SortViewBase(&@IR.Value)
+}
+
+///|
+fn Lowerer::sort_base_elem_ptr(
+  self : Lowerer,
+  base : SortBase,
+  elem_ty : ResTy,
+  index : &@IR.Value,
+) -> &@IR.Value raise {
+  match base {
+    SortArrayBase(array_ptr) =>
+      self.element_ptr(array_ptr, self.elem_type(elem_ty), index)
+    SortViewBase(view_ptr) =>
+      self.view_element_ptr(view_ptr, self.elem_type(elem_ty), index)
+  }
+}
+
+///|
+fn Lowerer::lower_rev_in_place_ptr(
+  self : Lowerer,
+  base : SortBase,
+  length_value : &@IR.Value,
+  elem_ty : ResTy,
+) -> &@IR.Value? raise {
   let half = self.builder.createSDiv(
     length_value,
     (self.ctx.getConstInt32(2) : &@IR.Value),
@@ -17831,16 +18002,8 @@ fn Lowerer::lower_rev_in_place(
     ),
     index_value,
   )
-  let first_ptr = self.element_ptr(
-    array_ptr,
-    self.elem_type(elem_ty),
-    index_value,
-  )
-  let second_ptr = self.element_ptr(
-    array_ptr,
-    self.elem_type(elem_ty),
-    other_index,
-  )
+  let first_ptr = self.sort_base_elem_ptr(base, elem_ty, index_value)
+  let second_ptr = self.sort_base_elem_ptr(base, elem_ty, other_index)
   let first = self.builder.createLoad(self.elem_type(elem_ty), first_ptr)
   let second = self.builder.createLoad(self.elem_type(elem_ty), second_ptr)
   let _ = self.builder.createStore(second, first_ptr)
@@ -18421,6 +18584,72 @@ fn Lowerer::lower_insertion_sort(
     self.i32_ty,
     self.header_meta_ptr(array_ptr),
   )
+  self.lower_insertion_sort_ptr(
+    SortArrayBase(array_ptr),
+    length_value,
+    elem_ty,
+    mode,
+    env,
+    mut_env,
+    loops,
+    verb,
+  )
+}
+
+///|
+/// Lower `v.sort()` / `v.sort_by(cmp)` / `v.sort_by_key(map)` on a
+/// `MutArrayView[T]` receiver expression (e.g. `self.mut_view().sort()`):
+/// evaluate the receiver to a fresh owned view reference, then run the
+/// insertion-sort skeleton over the view's backing range through
+/// `view_element_ptr` (which adds the view's `start`). The owned view
+/// reference is dropped at the end.
+fn Lowerer::lower_sort_view(
+  self : Lowerer,
+  receiver : TypedExpr,
+  elem_ty : ResTy,
+  mode : SortMode,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+  verb : String,
+) -> &@IR.Value? raise {
+  let view_ptr = self.lower_as_value(
+    receiver,
+    env,
+    mut_env,
+    loops,
+    "'.\{verb}()' receiver",
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view_ptr, 2, self.i32_ty),
+  )
+  let result = self.lower_insertion_sort_ptr(
+    SortViewBase(view_ptr),
+    length_value,
+    elem_ty,
+    mode,
+    env,
+    mut_env,
+    loops,
+    verb,
+  )
+  self.drop_value(receiver.ty, view_ptr)
+  result
+}
+
+///|
+fn Lowerer::lower_insertion_sort_ptr(
+  self : Lowerer,
+  base : SortBase,
+  length_value : &@IR.Value,
+  elem_ty : ResTy,
+  mode : SortMode,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+  verb : String,
+) -> &@IR.Value? raise {
   let closure_expr : TypedExpr? = match mode {
     SortCmp(cmp) | SortKey(cmp, _) => Some(cmp)
     SortBuiltin => None
@@ -18466,7 +18695,7 @@ fn Lowerer::lower_insertion_sort(
   let _ = self.builder.createStore(i_value, inner_index_ptr)
   let key = self.builder.createLoad(
     self.elem_type(elem_ty),
-    self.element_ptr(array_ptr, self.elem_type(elem_ty), i_value),
+    self.sort_base_elem_ptr(base, elem_ty, i_value),
   )
   let _ = self.builder.createStore(key, tmp_ptr)
   let inner_cond_bb = self.add_block(func, verb + "_inner_cond")
@@ -18489,7 +18718,7 @@ fn Lowerer::lower_insertion_sort(
   )
   let prev = self.builder.createLoad(
     self.elem_type(elem_ty),
-    self.element_ptr(array_ptr, self.elem_type(elem_ty), prev_index),
+    self.sort_base_elem_ptr(base, elem_ty, prev_index),
   )
   let key_now = self.builder.createLoad(self.elem_type(elem_ty), tmp_ptr)
   let should_shift = match mode {
@@ -18589,11 +18818,11 @@ fn Lowerer::lower_insertion_sort(
   )
   let prev2 = self.builder.createLoad(
     self.elem_type(elem_ty),
-    self.element_ptr(array_ptr, self.elem_type(elem_ty), prev_index2),
+    self.sort_base_elem_ptr(base, elem_ty, prev_index2),
   )
   let _ = self.builder.createStore(
     prev2,
-    self.element_ptr(array_ptr, self.elem_type(elem_ty), j_now),
+    self.sort_base_elem_ptr(base, elem_ty, j_now),
   )
   let _ = self.builder.createStore(
     self.builder.createSub(j_now, (self.ctx.getConstInt32(1) : &@IR.Value)),
@@ -18608,7 +18837,7 @@ fn Lowerer::lower_insertion_sort(
   let key_final = self.builder.createLoad(self.elem_type(elem_ty), tmp_ptr)
   let _ = self.builder.createStore(
     key_final,
-    self.element_ptr(array_ptr, self.elem_type(elem_ty), j_final),
+    self.sort_base_elem_ptr(base, elem_ty, j_final),
   )
   let done_end = self.builder.getInsertBlock()
   if done_end.getTerminator() is None {
@@ -19467,6 +19696,15 @@ priv enum IterSource {
     Bool,
     ResTy,
   )
+  /// `v.code_unit_iter()` (core `StringView::code_unit_iter`):
+  /// walk the view's UTF-16 code units. `view_ptr` is the owned
+  /// StringView reference (released by the drain via
+  /// `drop_value(ResStringView, ...)`); `str_ptr` is the backing
+  /// string cached from view field 0, `start` / `len_value` the
+  /// view fields 1 and 2. `idx_slot` counts up from 0; each pull
+  /// reads `str_ptr[start + idx]` as an `i16` and zero-extends it
+  /// to the `UInt16` `i32` container, like `StringView::unsafe_get`.
+  IterStringView(&@IR.Value, &@IR.Value, &@IR.Value, &@IR.Value, &@IR.Value)
   /// `xs.iter2()` on an owned `Array[T]` / `FixedArray[T]` /
   /// `Bytes`: released by the drain via `drop_value(base_ty, ...)`
   /// (`ResArray` / `ResFixedArray` / `ResBytes` — all drop through
@@ -19647,6 +19885,35 @@ fn Lowerer::setup_iter_source(
           )
         }
       }
+    }
+    TEStringViewIter(target) => {
+      // `StringView::code_unit_iter`: lazy `Iter[UInt16]` over the
+      // view's UTF-16 code units; the view fields are cached at
+      // setup and each pull reads `buf[start + idx]` as an `i16`.
+      let view_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'.code_unit_iter()' target",
+      )
+      let str_ptr = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+      )
+      let start = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(view_ptr, 1, self.i32_ty),
+      )
+      let view_len = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(view_ptr, 2, self.i32_ty),
+      )
+      let idx_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_idx"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        idx_slot,
+      )
+      (IterStringView(view_ptr, str_ptr, start, view_len, idx_slot), ResUInt16)
     }
     TEIter2(target) => {
       // `xs.iter2()` (core `Array::iter2` / `ArrayView::iter2` /
@@ -20000,6 +20267,39 @@ fn Lowerer::iter_pull_source(
       self.iter_pull_array(
         array_ptr, len_value, idx_slot, false, elem_ty, elem_bb, merge_bb,
       )
+    IterStringView(_, str_ptr, start, len_value, idx_slot) => {
+      // `StringView::code_unit_iter`: `idx` counts up from 0; each
+      // pull reads the `i16` code unit at `str[start + idx]` and
+      // zero-extends it to the `UInt16` container, like
+      // `StringView::unsafe_get`.
+      let cond_bb = self.add_block(
+        self.builder.getInsertFunction(),
+        "iter_string_view_cond",
+      )
+      let _ = self.builder.createBr(cond_bb)
+      self.builder.setInsertPoint(cond_bb)
+      let current = self.builder.createLoad(self.i32_ty, idx_slot)
+      let in_range = self.builder.createICmpSLT(current, len_value)
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(in_range, elem_bb, merge_bb)
+      }
+      self.builder.setInsertPoint(elem_bb)
+      let idx_value = self.builder.createLoad(self.i32_ty, idx_slot)
+      let next_idx = self.builder.createAdd(
+        idx_value,
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      )
+      let _ = self.builder.createStore(next_idx, idx_slot)
+      let unit = self.builder.createLoad(
+        self.i16_ty,
+        self.element_ptr(
+          str_ptr,
+          (self.i16_ty : &@IR.Type),
+          self.builder.createAdd(start, idx_value),
+        ),
+      )
+      Some(self.zero_extend_i16(unit))
+    }
     IterView(_, buf_ptr, start, len_value, idx_slot, reverse, _) => {
       // `ArrayView::iter` / `rev_iter` (core `builtin/arrayview.mbt`):
       // `idx` counts up from 0 either way; forward reads
@@ -20471,6 +20771,11 @@ priv enum IterCursor {
     &@IR.Value,
     &@IR.Value,
   )
+  /// `Iter(size_hint=...) < | next` root: each pull calls the
+  /// zero-argument next-closure and yields its `Option` payload
+  /// (`None` exhausts). The closure's `ResTy` rides along for
+  /// cleanup; the element type is the `Option` payload type.
+  IterConstrCursor(&@IR.Value, ResTy, ResTy)
 }
 
 ///|
@@ -20592,7 +20897,9 @@ fn Lowerer::lower_let_mut_value(
     | ResEnum(_)
     | ResTuple(_)
     | ResError
-    | ResSourceLoc =>
+    | ResSourceLoc
+    | ResAny
+    | ResObject(_) =>
       self.lower_as_value(rhs, env, mut_env, loops, "let mut binding value")
     ResNever =>
       raise FrontendError(
@@ -20637,7 +20944,9 @@ fn Lowerer::lower_let_mut_value(
     | ResEnum(_)
     | ResTuple(_)
     | ResError
-    | ResSourceLoc => {
+    | ResSourceLoc
+    | ResAny
+    | ResObject(_) => {
       let ptr = self.builder.createAlloca(
         self.alloca_type(rhs.ty),
         name=self.fresh_name(name),
@@ -20712,7 +21021,9 @@ fn Lowerer::lower_let_value(
     | ResEnum(_)
     | ResTuple(_)
     | ResError
-    | ResSourceLoc =>
+    | ResSourceLoc
+    | ResAny
+    | ResObject(_) =>
       self.lower_as_value(rhs, env, mut_env, loops, "let binding value")
     ResNever =>
       raise FrontendError(
@@ -20755,6 +21066,53 @@ fn Lowerer::lower_let_value(
 /// `take`/`drop` counts are evaluated here, at chain setup, and
 /// stored in fresh slots; `zip`/`concat` recurse into their second
 /// chain so nested chains compose.
+
+///|
+/// When `name` is a `#intrinsic` chain-root declaration (its
+/// synthesized body is an Iter chain root, e.g.
+/// `%stringview.code_unit_iter` -> `TEStringViewIter(self)`),
+/// return that body with the call's receiver argument substituted
+/// for the body's `self` parameter. Ordinary functions return
+/// `None` and lower as regular calls.
+fn Lowerer::iter_intrinsic_body(
+  self : Lowerer,
+  name : String,
+  args : Array[TypedExpr],
+) -> TypedExpr? {
+  match self.func_bodies.get(name) {
+    Some(func) =>
+      match func.body {
+        Some(body) if is_iter_chain_root(body) && args.length() == 1 =>
+          Some(substitute_self(body, args[0]))
+        _ => None
+      }
+    None => None
+  }
+}
+
+///|
+fn is_iter_chain_root(expr : TypedExpr) -> Bool {
+  match expr.kind {
+    TEIter(_) | TEIterRev(_) | TEIter2(_) | TEStringViewIter(_) => true
+    _ => false
+  }
+}
+
+///|
+fn substitute_self(expr : TypedExpr, replacement : TypedExpr) -> TypedExpr {
+  match expr.kind {
+    TEVar("self") => replacement
+    TEStringViewIter(_) => {
+      // Rebuild with the receiver argument as the target; the
+      // original `self` var would have no binding in the caller.
+      let _ = expr
+      { kind: TEStringViewIter(replacement), ty: expr.ty, }
+    }
+    _ => expr
+  }
+}
+
+///|
 fn Lowerer::build_iter_cursor(
   self : Lowerer,
   chain : TypedExpr,
@@ -20775,9 +21133,27 @@ fn Lowerer::build_iter_cursor(
             "internal lowering error: iterator variable '\{name}' has no bound cursor",
           )
       }
+    TEIterConstr(hint, next, elem_ty) => {
+      // `size_hint` is advisory only: evaluate it once (it may
+      // mention captured state) and validate the `Int` result, but
+      // exhaustion is driven by the next-closure's `None`.
+      match hint {
+        Some(hint_expr) => {
+          let _ = self.lower_as_value(
+            hint_expr, env, mut_env, loops, "reverse pipe 'Iter(...)' size_hint",
+          )
+        }
+        None => ()
+      }
+      let closure = self.lower_as_value(
+        next, env, mut_env, loops, "iterator constructor function",
+      )
+      IterConstrCursor(closure, elem_ty, next.ty)
+    }
     TEIter(_)
     | TEIterRev(_)
     | TEIter2(_)
+    | TEStringViewIter(_)
     | TERange(_, _, _, _, _)
     | TEHashMapIter(_)
     | TEHashMapKeys(_)
@@ -21053,6 +21429,18 @@ fn Lowerer::build_iter_cursor(
         idx_slot,
       )
     }
+    TECall(name, args) =>
+      // A `#intrinsic` chain-root declaration (e.g.
+      // `StringView::code_unit_iter`) returns an Iter but is never
+      // called as a value: build the cursor from its synthesized
+      // body with the receiver argument substituted for `self`.
+      match self.iter_intrinsic_body(name, args) {
+        Some(body) => return self.build_iter_cursor(body, env, mut_env, loops)
+        None =>
+          raise FrontendError(
+            "internal lowering error: iterator chain call '\{name}' is not an Iter chain root",
+          )
+      }
     _ =>
       raise FrontendError(
         "internal lowering error: iterator chain has no source",
@@ -21095,6 +21483,11 @@ fn Lowerer::iter_cursor_cleanup(
         // layout entry.
         IterView(view_ptr, _, _, _, _, _, view_ty) =>
           self.drop_value(view_ty, view_ptr)
+        // The `code_unit_iter` drain holds its own fresh StringView
+        // reference (taken by `lower_as_value` in setup); releasing
+        // it decref's the view's backing string.
+        IterStringView(view_ptr, _, _, _, _) =>
+          self.drop_value(ResStringView, view_ptr)
         // The `TEIter2` owned drain holds its own fresh reference to
         // the array / FixedArray / Bytes (taken by `lower_as_value`
         // in setup); release it here via the exact receiver type,
@@ -21151,6 +21544,8 @@ fn Lowerer::iter_cursor_cleanup(
       self.drop_value(ResArray(out_elem), current)
       self.iter_cursor_cleanup(inner)
     }
+    IterConstrCursor(closure, _, closure_ty) =>
+      self.drop_value(closure_ty, closure)
   }
 }
 
@@ -21173,6 +21568,51 @@ fn Lowerer::iter_pull_cursor(
   match cursor {
     IterSourceCursor(source, elem_ty) =>
       self.iter_pull_source(source, elem_ty, elem_bb, merge_bb)
+    IterConstrCursor(closure, elem_ty, _) => {
+      // Call the next-closure once: `Some(x)` (header tag 0) yields
+      // `x` in `elem_bb`; `None` (tag 1) exhausts in `merge_bb`.
+      // The `Option` shell is dropped on both paths.
+      let func = self.builder.getInsertFunction()
+      let call_bb = self.add_block(func, "iter_constr_call")
+      let _ = self.builder.createBr(call_bb)
+      self.builder.setInsertPoint(call_bb)
+      let option_ty = ResEnum("Option__" + encode_ty_key(res_to_ty(elem_ty)))
+      let result = match
+        self.call_closure_value_with(closure, [], [], option_ty) {
+        Some(v) => v
+        None =>
+          raise FrontendError(
+            "internal lowering error: iterator constructor produced no value",
+          )
+      }
+      let tag = self.meta_tag_value(result)
+      let is_some = self.builder.createICmpEQ(
+        tag,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+      let some_bb = self.add_block(func, "iter_constr_some")
+      let none_bb = self.add_block(func, "iter_constr_none")
+      if !self.block_terminated() {
+        let _ = self.builder.createCondBr(is_some, some_bb, none_bb)
+      }
+      self.builder.setInsertPoint(some_bb)
+      let payload_ty = self.variant_payload_type([res_to_ty(elem_ty)])
+      let payload = self.builder.createLoad(
+        self.value_type(elem_ty),
+        self.struct_field_ptr(result, payload_ty, 0),
+      )
+      self.drop_value(option_ty, result)
+      if !self.block_terminated() {
+        let _ = self.builder.createBr(elem_bb)
+      }
+      self.builder.setInsertPoint(none_bb)
+      self.drop_value(option_ty, result)
+      if !self.block_terminated() {
+        let _ = self.builder.createBr(merge_bb)
+      }
+      self.builder.setInsertPoint(elem_bb)
+      Some(payload)
+    }
     BorrowedCursor(inner) =>
       self.iter_pull_cursor(inner, elem_bb, merge_bb, env, mut_env, loops)
     IterTakeCursor(slot, inner) => {
@@ -22604,7 +23044,9 @@ fn Lowerer::lower_effect_call(
       | ResEnum(_)
       | ResTuple(_)
       | ResError
-      | ResSourceLoc =>
+      | ResSourceLoc
+      | ResAny
+      | ResObject(_) =>
         arg_values.push(
           self.lower_as_value(arg, env, mut_env, loops, "effect argument"),
         )
@@ -22694,7 +23136,9 @@ fn Lowerer::lower_effect_call(
     | ResEnum(_)
     | ResTuple(_)
     | ResError
-    | ResSourceLoc => (self.ptr_ty : &@IR.Type)
+    | ResSourceLoc
+    | ResAny
+    | ResObject(_) => (self.ptr_ty : &@IR.Type)
     ResNever =>
       raise FrontendError(
         "internal lowering error: effect operation returns Never",
@@ -22732,7 +23176,9 @@ fn Lowerer::lower_effect_call(
       | ResEnum(_)
       | ResTuple(_)
       | ResError
-      | ResSourceLoc => ir_param_types.push((self.ptr_ty : &@IR.Type))
+      | ResSourceLoc
+      | ResAny
+      | ResObject(_) => ir_param_types.push((self.ptr_ty : &@IR.Type))
       ResNever =>
         raise FrontendError(
           "internal lowering error: never-returning effect argument",
@@ -22814,7 +23260,9 @@ fn Lowerer::lower_resume(
           | ResEnum(_)
           | ResTuple(_)
           | ResError
-          | ResSourceLoc => {
+          | ResSourceLoc
+          | ResAny
+          | ResObject(_) => {
             let value = match lowered {
               Some(value) => value
               None =>

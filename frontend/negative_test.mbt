@@ -94,8 +94,12 @@ test "errors: unsupported function declarations and modifiers" {
   expect_failure(
     "extern \"C\" fn foo(x : Int) = \"foo\"", "external/embedded function stubs are not supported in the subset",
   )
+  // A bare `declare fn` is now released as a no-body stub whose
+  // body comes from a cfg-gated implementation (see
+  // new_exposed_test.mbt); the remaining `DeclStubs` shapes stay
+  // rejected.
   expect_failure(
-    "declare fn foo(x : Int) -> Int", "function declarations without a body are not supported in the subset",
+    "fn foo() -> Int = \"embedded\"", "external/embedded function stubs are not supported in the subset",
   )
   expect_failure(
     "fn f(x) -> Int { 0 }", "parameter 'x' needs an explicit type annotation in the subset",
@@ -128,11 +132,15 @@ test "errors: unsupported types in signatures" {
   // `T?` is supported as sugar for `Option[T]` (see
   // option_top_impl_test.mbt).
   // Function types are now supported (see closures_test.mbt).
+  // `fn f(x : _) -> Int` is released as a wildcard-typed parameter
+  // and `&T` object types lower as opaque pointers (see
+  // new_exposed_test.mbt); lowercase object names and `Array[_]`
+  // remain rejected.
   expect_failure(
-    "fn f(x : _) -> Int { 0 }", "type Any is not supported in the subset",
+    "fn f(x : &foo) -> Int { 0 }", "expected uppercase identifier in object type",
   )
   expect_failure(
-    "fn f(x : &Foo) -> Int { 0 }", "object types are not supported in the subset",
+    "fn f(x : Array[_]) -> Int { 0 }", "unsupported array element type in the subset, got Array[_]",
   )
 }
 
@@ -243,7 +251,7 @@ test "errors: unsupported expression constructs" {
     "fn f(x : Int) -> Int { x |> y => { y } }", "pipeline right-hand side must be a function, a call or '_.method(...)' in the subset",
   )
   expect_failure(
-    "fn f(x : Int) -> Int { x<|g(1) }", "reverse pipeline '< |' is not supported in the subset",
+    "fn f(x : Int) -> Int { x<|g(1) }", "reverse pipe left-hand side must be an 'Iter(...)' constructor call in the subset",
   )
   let labelled_call =
     #|fn g(x : Int) -> Int { x }
