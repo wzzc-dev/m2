@@ -174,7 +174,11 @@ test "mut array view of a mut array view rebases onto the backing array" {
   let ir = ir_of(source)
   // Rebasing incref's the shared backing buffer for the new view.
   assert_has(ir, "call void @moonbit_incref(ptr")
-  let parts = ir.split("call ptr @mb_regular_make_raw(i32 ")
+  // Two MutArrayView allocations (layout id 3, after the four
+  // built-in view entries); the `let mut` bindings' heap cells use
+  // the same entry point under their own layout ids, so count only
+  // id 3.
+  let parts = ir.split("call ptr @mb_regular_make_raw(i32 3, ")
   if parts.count() != 3 {
     fail("expected 2 MutArrayView allocations, got {parts.count() - 1}")
   }

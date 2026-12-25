@@ -40,9 +40,10 @@ test "labelled block break after let mut modification keeps the value" {
   let ir = ir_of(source)
   assert_has(ir, "define i32 @block_mut(i1 %c)")
   assert_has(ir, "br label %labelled_block_merge_")
-  // The `let mut y` alloca lives inside the block; its store to `x`
-  // happens before the break branch.
-  assert_has(ir, "%y_")
+  // The `let mut y` heap cell is allocated inside the block; its
+  // store to `x` happens before the break branch.
+  assert_has(ir, "call ptr @mb_regular_make_raw")
+  assert_has(ir, "store i32 10, ptr %")
   assert_has(ir, "store i32 %")
 }
 

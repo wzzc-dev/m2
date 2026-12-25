@@ -12,12 +12,13 @@ test "while loop lowers to cond/body/merge blocks with back edge" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define i32 @sum_to(i32 %n)")
-  assert_has(ir, "%total_1 = alloca i32")
-  assert_has(ir, "%i_2 = alloca i32")
+  // `let mut` bindings live in heap cells (see ownership_test.mbt),
+  // not alloca slots.
+  assert_has(ir, "call ptr @mb_regular_make_raw")
   assert_has(ir, "while_cond_")
   assert_has(ir, "while_body_")
   assert_has(ir, "while_merge_")
-  assert_has(ir, "load i32, ptr %total_1")
+  assert_has(ir, "load i32, ptr %")
   assert_has(ir, "store i32 %")
   assert_has(ir, "br i1 %")
   assert_has(ir, "br label %while_cond_")
@@ -25,7 +26,7 @@ test "while loop lowers to cond/body/merge blocks with back edge" {
 }
 
 ///|
-test "let mut Bool uses i1 alloca and load/store" {
+test "let mut Bool uses a heap cell with i1 load/store" {
   let source =
     #|fn toggle(flag : Bool) -> Bool {
     #|  let mut seen = flag
@@ -33,9 +34,11 @@ test "let mut Bool uses i1 alloca and load/store" {
     #|  seen
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "%seen_1 = alloca i1")
-  assert_has(ir, "store i1 %flag, ptr %seen_1")
-  assert_has(ir, "load i1, ptr %seen_1")
+  // The Bool lives in a heap cell (layout id 14, a 4-byte payload);
+  // loads and stores still use the i1 shape.
+  assert_has(ir, "call ptr @mb_regular_make_raw(i32 14, i32 4)")
+  assert_has(ir, "store i1 %flag, ptr %")
+  assert_has(ir, "load i1, ptr %")
   assert_has(ir, "store i1 %")
   assert_has(ir, "ret i1 %")
 }
@@ -54,7 +57,7 @@ test "augmented assignment lowers to load, op, store" {
     #|  total
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "load i32, ptr %total_1")
+  assert_has(ir, "load i32, ptr %")
   assert_has(ir, "add i32 %")
   assert_has(ir, "mul i32 %")
   assert_has(ir, "add i32 %")
@@ -73,13 +76,15 @@ test "C-style for loop lowers to init/cond/body/step blocks" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define i32 @sum_range(i32 %n)")
-  assert_has(ir, "%for_i_2 = alloca i32")
-  assert_has(ir, "store i32 1, ptr %for_i_2")
+  // The loop binder still uses an alloca; `let mut total` is a heap
+  // cell, so the binder's SSA number shifted.
+  assert_has(ir, "alloca i32")
+  assert_has(ir, "store i32 1, ptr %")
   assert_has(ir, "for_cond_")
   assert_has(ir, "for_body_")
   assert_has(ir, "for_step_")
   assert_has(ir, "for_merge_")
-  assert_has(ir, "load i32, ptr %for_i_2")
+  assert_has(ir, "load i32, ptr %")
   assert_has(ir, "br i1 %")
   assert_has(ir, "br label %for_cond_")
 }

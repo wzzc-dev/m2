@@ -314,11 +314,27 @@ int mb_bytes_equal(const uint8_t *a, const uint8_t *b) {
   return 1;
 }
 
+/* Refcount raw-rc classification, mirroring the official runtime
+ * (`runtime_core.c` / `runtime.c`): the count occupies the upper bits
+ * of `rc` shifted by MOONBIT_RC_COUNT_SHIFT, so a raw rc of
+ * `1 << MOONBIT_RC_COUNT_SHIFT` decodes to count 1 (unique) and
+ * `2 << MOONBIT_RC_COUNT_SHIFT` decodes to count 2 (shared). Only a
+ * unique shell may be dropped directly; a shared shell still has other
+ * owners, so it must be released with `moonbit_decref` (which only
+ * decrements the count) after any transferred elements have been
+ * retained. The static singletons (empty arrays) decode to count -1,
+ * i.e. a negative raw rc, and are never heap shells. */
+#define MB_RC_UNIT ((int32_t)(1u << MOONBIT_RC_COUNT_SHIFT))
+#define mb_raw_rc_is_dynamic(rc) ((int32_t)(rc) >= MB_RC_UNIT)
+#define mb_raw_rc_is_shared(rc) ((int32_t)(rc) >= (MB_RC_UNIT * 2))
+
 /* Grow `payload` (VAL_ARRAY or REF_ARRAY) to `new_len` and return the
  * new array, transferring the old elements. Takes ownership of the
  * caller's owned reference to `payload`. For REF_ARRAY the old shell
- * is freed without decref'ing the transferred elements; for
- * VAL_ARRAY the old shell is decref'd (it holds no children). */
+ * is released with `moonbit_decref` after the transferred elements
+ * have been retained (shared shell) or their slots nulled (unique
+ * shell, so the drop sees no children); for VAL_ARRAY the old shell
+ * is decref'd (it holds no children). */
 static void *mb_grow_array(void *payload, int32_t new_len, int32_t kind,
                            size_t elem_size) {
   struct moonbit_object *header = (struct moonbit_object *)payload - 1;
@@ -327,12 +343,25 @@ static void *mb_grow_array(void *payload, int32_t new_len, int32_t kind,
   if (kind == moonbit_BLOCK_KIND_REF_ARRAY) {
     new_payload = moonbit_make_ref_array_raw(new_len);
     memcpy(new_payload, payload, (size_t)old_len * sizeof(void *));
-    /* The empty REF_ARRAY is the runtime's static singleton
-     * (rc count decodes to -1, below 1 << MOONBIT_RC_COUNT_SHIFT), not a
-     * malloc'd shell: freeing it corrupts the heap. Only heap
-     * shells (dynamic rc) are freed; elements were transferred. */
-    if ((int32_t)header->rc >= (1 << MOONBIT_RC_COUNT_SHIFT) /* MOONBIT_RC_COUNT_UNIT */)
-      free(header);
+    if (mb_raw_rc_is_shared(header->rc)) {
+      /* Another owner still holds this shell: retain every element
+       * in the new array, then drop only our reference. Freeing the
+       * shell here (the old `>= MB_RC_UNIT` test) would free memory
+       * the other owner still reads. */
+      for (int32_t i = 0; i < old_len; i++) {
+        if (((void **)payload)[i]) moonbit_incref(((void **)payload)[i]);
+      }
+      moonbit_decref(payload);
+    } else if (mb_raw_rc_is_dynamic(header->rc)) {
+      /* Unique shell: the elements move into the new array, so null
+       * the old slots before decref'ing — the drop path walks every
+       * slot and must not see the transferred elements again. */
+      for (int32_t i = 0; i < old_len; i++) {
+        ((void **)payload)[i] = NULL;
+      }
+      moonbit_decref(payload);
+    }
+    /* Static singleton (negative raw rc): nothing to release. */
   } else {
     new_payload = moonbit_malloc_array((enum moonbit_block_kind)kind,
                                        elem_size == 1 ? 0 : elem_size == 2 ? 1
@@ -392,8 +421,22 @@ void *mb_array_push_ref(void **payload, void *value) {
         dst_len + src_len);                                                   \
     memcpy(new_payload, dst, (size_t)dst_len * sizeof(elem_ty));              \
     memcpy(new_payload + dst_len, src, (size_t)src_len * sizeof(elem_ty));    \
-    moonbit_decref(dst);                                                      \
-    moonbit_decref(src);                                                      \
+    if (dst == src) {                                                         \
+      /* Self-append: the caller handed over two references to the   \
+       * same shell. Decrementing it twice unconditionally would     \
+       * drop a unique shell and then decref freed memory; a shared  \
+       * shell (count >= 2) is decremented once per reference. */    \
+      struct moonbit_object *header = (struct moonbit_object *)dst - 1;       \
+      if (mb_raw_rc_is_shared(header->rc)) {                                  \
+        moonbit_decref(dst);                                                  \
+        moonbit_decref(src);                                                  \
+      } else if (mb_raw_rc_is_dynamic(header->rc)) {                          \
+        moonbit_decref(dst);                                                  \
+      }                                                                       \
+    } else {                                                                  \
+      moonbit_decref(dst);                                                    \
+      moonbit_decref(src);                                                    \
+    }                                                                         \
     return new_payload;                                                       \
   }
 
@@ -403,24 +446,75 @@ MB_ARRAY_APPEND(mb_array_append_float, float)
 MB_ARRAY_APPEND(mb_array_append_double, double)
 MB_ARRAY_APPEND(mb_array_append_bool, uint8_t)
 
-/* Reference variant: elements are transferred (not incref'd) from
- * both source arrays into the fresh result; the source shells are
- * freed without decref'ing their elements. The empty REF_ARRAY is
- * the runtime's static singleton (rc count decodes to -1, below
- * MOONBIT_RC_COUNT_UNIT), not a malloc'd shell, so only heap
- * shells are freed. */
+/* Release one REF_ARRAY shell after its elements have been copied
+ * into a fresh array. A shared shell (count >= 2) is only
+ * decremented: the other owner still reads it, and every copied
+ * element must be retained first. A unique shell is dropped after
+ * its slots are nulled, so the drop path sees no children. Static
+ * singletons (negative raw rc) need nothing. */
+static void mb_release_ref_array_shell(void **payload, int32_t len,
+                                       int32_t copies) {
+  struct moonbit_object *header = (struct moonbit_object *)payload - 1;
+  if (mb_raw_rc_is_shared(header->rc)) {
+    for (int32_t i = 0; i < len; i++) {
+      if (payload[i]) {
+        for (int32_t c = 0; c < copies; c++) moonbit_incref(payload[i]);
+      }
+    }
+    moonbit_decref(payload);
+  } else if (mb_raw_rc_is_dynamic(header->rc)) {
+    for (int32_t i = 0; i < len; i++) {
+      payload[i] = NULL;
+    }
+    moonbit_decref(payload);
+  }
+}
+
+/* Reference variant: elements are transferred from both source
+ * arrays into the fresh result. A shell with other owners keeps
+ * its elements (each copy is retained); a unique shell's elements
+ * move outright. Self-append (`dst == src`) copies every element
+ * twice and must release the shell once per handed-over reference
+ * without double-dropping a unique shell. */
 void *mb_array_append_ref(void **dst, void **src) {
   int32_t dst_len = mb_length(dst);
   int32_t src_len = mb_length(src);
   void **new_payload = moonbit_make_ref_array_raw(dst_len + src_len);
   memcpy(new_payload, dst, (size_t)dst_len * sizeof(void *));
   memcpy(new_payload + dst_len, src, (size_t)src_len * sizeof(void *));
-  struct moonbit_object *dst_header = (struct moonbit_object *)dst - 1;
-  if ((int32_t)dst_header->rc >= (1 << MOONBIT_RC_COUNT_SHIFT) /* MOONBIT_RC_COUNT_UNIT */)
-    free(dst_header);
-  struct moonbit_object *src_header = (struct moonbit_object *)src - 1;
-  if ((int32_t)src_header->rc >= (1 << MOONBIT_RC_COUNT_SHIFT) /* MOONBIT_RC_COUNT_UNIT */)
-    free(src_header);
+  if (dst == src) {
+    struct moonbit_object *header = (struct moonbit_object *)dst - 1;
+    if (mb_raw_rc_is_shared(header->rc)) {
+      /* Two copies of every element, two references handed over:
+       * retain each element twice, then decrement twice. */
+      for (int32_t i = 0; i < dst_len; i++) {
+        if (dst[i]) {
+          moonbit_incref(dst[i]);
+          moonbit_incref(dst[i]);
+        }
+      }
+      moonbit_decref(dst);
+      moonbit_decref(src);
+    } else if (mb_raw_rc_is_dynamic(header->rc)) {
+      /* Unique shell: the single counted reference is consumed
+       * once, but `new_payload` holds each element twice, so each
+       * element needs one extra reference for the second copy
+       * before the shell is dropped (net: 1 + 2 - 1 = 2). */
+      for (int32_t i = 0; i < dst_len; i++) {
+        if (dst[i]) {
+          moonbit_incref(dst[i]);
+          moonbit_incref(dst[i]);
+        }
+      }
+      for (int32_t i = 0; i < dst_len; i++) {
+        dst[i] = NULL;
+      }
+      moonbit_decref(dst);
+    }
+    return new_payload;
+  }
+  mb_release_ref_array_shell(dst, dst_len, 1);
+  mb_release_ref_array_shell(src, src_len, 1);
   return new_payload;
 }
 

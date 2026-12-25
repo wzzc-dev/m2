@@ -6880,7 +6880,10 @@ fn Lowerer::closure_layout_id(
       let mut index = 1
       for capture in captures {
         let (_, capture_ty, mutable) = capture
-        if !mutable && is_counted_ty(ty_to_res(capture_ty)) {
+        // Immutable counted captures are owned by the environment;
+        // mutable captures hold a heap-cell pointer, which is also
+        // counted (the environment's drop decrefs the cell).
+        if mutable || is_counted_ty(ty_to_res(capture_ty)) {
           counted.push((index, ty_to_res(capture_ty)))
         }
         index = index + 1
@@ -6888,6 +6891,48 @@ fn Lowerer::closure_layout_id(
       let id = self.next_closure_layout_id
       self.next_closure_layout_id = id + counted.length() + 2
       self.closure_layouts.set(key, (id, struct_ty, counted))
+      id
+    }
+  }
+}
+
+///|
+/// Payload type of a `let mut` heap cell: one field holding the
+/// binding's value, in the same IR shape `alloca_type` used for the
+/// old stack slot. `Bool` is widened to `i32` so the cell's alloc
+/// size is at least 4 bytes (the layout's `size_in_word` would
+/// otherwise round to 0); the load/store paths still use
+/// `alloca_type` (`i1`), which reads/writes the low byte.
+fn Lowerer::cell_payload_type(
+  self : Lowerer,
+  ty : ResTy,
+) -> @IR.StructType raise {
+  match ty {
+    ResBool => self.ctx.getStructType([(self.i32_ty : &@IR.Type)])
+    _ => self.ctx.getStructType([(self.alloca_type(ty) : &@IR.Type)])
+  }
+}
+
+///|
+/// Word offset of the layout entry for cells of type `ty`, allocating
+/// one on first use. Counted values register field 0 as a child so
+/// `moonbit_drop_object` releases the contained reference when the
+/// cell's last owner drops it. Keyed `"cell:<ty>"` in
+/// `closure_layouts`, sharing the offset allocator with closure
+/// environments (entries are emitted by `lower_layout_table`).
+fn Lowerer::cell_layout_id(self : Lowerer, ty : ResTy) -> Int32 raise {
+  let key = "cell:" + res_name(ty)
+  match self.closure_layouts.get(key) {
+    Some((id, _, _)) => id
+    None => {
+      let counted : Array[(Int32, ResTy)] = if is_counted_ty(ty) {
+        [(0, ty)]
+      } else {
+        []
+      }
+      let id = self.next_closure_layout_id
+      self.next_closure_layout_id = id + counted.length() + 2
+      self.closure_layouts.set(key, (id, self.cell_payload_type(ty), counted))
       id
     }
   }
@@ -6942,14 +6987,19 @@ fn Lowerer::lower_closure(
       (self.ctx.getConstInt32(field_index) : &@IR.Value),
     ])
     if mutable {
-      let slot = match mut_env.get(capture_name) {
+      // The cell pointer, not a stack alloca: `let mut` bindings
+      // live in heap cells, so the environment stays valid after
+      // the parent returns. The environment takes its own counted
+      // reference to the cell; the binding's scope keeps its own.
+      let cell = match mut_env.get(capture_name) {
         Some(ptr) => ptr
         None =>
           raise FrontendError(
-            "internal lowering error: mutable capture '\{capture_name}' has no alloca slot",
+            "internal lowering error: mutable capture '\{capture_name}' has no cell",
           )
       }
-      let _ = self.builder.createStore((slot : &@IR.Value), field_ptr)
+      self.incref(ResFn([], ResUnit), cell)
+      let _ = self.builder.createStore((cell : &@IR.Value), field_ptr)
     } else {
       let value = match env.get(capture_name) {
         Some(v) => v
@@ -22628,7 +22678,16 @@ fn Lowerer::lower_let_mut_value(
   }
   let body_env = env.copy()
   let body_mut = mut_env.copy()
-  let mut slot : &@IR.Value? = None
+  // A `let mut` binding lives in a heap cell (a one-field INDEXED
+  // REGULAR object), not a stack alloca: a closure may capture the
+  // binding and outlive this function, and a stack slot would dangle
+  // once the parent returns. `body_mut` maps the name to the cell's
+  // payload pointer, which is also field 0's address, so every
+  // existing load/store path works unchanged. The cell takes the
+  // binding's owned reference; the scope below drops the cell (not
+  // the value) when the binding's own scope ends, and the layout
+  // entry for the cell's type releases the contained value.
+  let mut cell : &@IR.Value? = None
   match rhs.ty {
     ResUnit => body_env.set(name, stored)
     ResInt
@@ -22663,20 +22722,36 @@ fn Lowerer::lower_let_mut_value(
     | ResSourceLoc
     | ResAny
     | ResObject(_) => {
-      let ptr = self.builder.createAlloca(
-        self.alloca_type(rhs.ty),
-        name=self.fresh_name(name),
-      )
-      let _ = self.builder.createStore(stored, ptr)
-      body_mut.set(name, ptr)
-      slot = Some(ptr)
+      let layout_id = self.cell_layout_id(rhs.ty)
+      let cell_size = self.builder
+        .getInsertFunction()
+        .getModule()
+        .getDataLayout()
+        .getTypeAllocSize((self.cell_payload_type(rhs.ty) : &@IR.Type))
+      let cell_ptr = self.call_runtime_ptr("mb_regular_make_raw", [
+        (self.ctx.getConstInt32(layout_id) : &@IR.Value),
+        (self.ctx.getConstInt32(cell_size) : &@IR.Value),
+      ])
+      let _ = self.builder.createStore(stored, cell_ptr)
+      body_mut.set(name, cell_ptr)
+      cell = Some(cell_ptr)
     }
     ResNever => ()
     ResIter(_) => ()
   }
   let scope : Array[OwnedBinding] = []
-  if is_counted_ty(rhs.ty) {
-    scope.push({ ty: rhs.ty, value: None, slot, cursor: None, })
+  match cell {
+    Some(cell_ptr) =>
+      // The placeholder type only selects the counted drop path
+      // (`moonbit_decref` on the cell pointer); the runtime reads
+      // the cell's own header/layout, not this ResTy.
+      scope.push({
+        ty: ResFn([], ResUnit),
+        value: Some(cell_ptr),
+        slot: None,
+        cursor: None,
+      })
+    None => ()
   }
   let depth_before = self.drop_scopes.length()
   self.drop_scopes.push(scope)
