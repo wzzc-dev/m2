@@ -73,7 +73,7 @@ priv enum ResTy {
   /// distinct type. Slots may be uninitialized; only the blit/fill
   /// intrinsics and `unsafe_set` write them.
   ResUninitializedArray(ResTy)
-  ResFn(Array[ResTy], ResTy, Bool)
+  ResFn(Array[ResTy], ResTy, ResTy?)
   /// A `struct` heap object (named type, see `object-model-design.md`).
   ResStruct(String)
   /// An `enum` heap object (named type, see `object-model-design.md`).
@@ -381,10 +381,30 @@ priv enum TeKind {
   /// `target[start .. start+len)` (`FixedArray` /
   /// `UninitializedArray` receiver). Result `Unit`.
   TEFixedArrayFill(TypedExpr, TypedExpr, TypedExpr, TypedExpr)
+  /// `FixedArray::fill(self, value, start~, end?)` (core
+  /// `builtin/fixedarray.mbt`): guarded range fill of
+  /// `target[start .. end)` (`end` defaults to the length). The
+  /// bounds are checked at lowering (`guard!` traps on
+  /// violation); an empty target is a no-op. Result `Unit`.
+  TEFixedArrayFillChecked(TypedExpr, TypedExpr, TypedExpr, TypedExpr?)
   /// `#intrinsic("%fixedarray.copy")`: copy `len` elements from
   /// `src[src_offset ..)` into `dst[dst_offset ..)` (`FixedArray`
   /// or `UninitializedArray` on either side). Result `Unit`.
   TEFixedArrayCopy(TypedExpr, TypedExpr, TypedExpr, TypedExpr, TypedExpr)
+  /// `FixedArray::blit_from_bytes(self, bytes_offset, src,
+  /// src_offset, length)`: guarded bulk copy of `length` bytes
+  /// from `src` (`Bytes`) into a `FixedArray[Byte]` receiver.
+  /// Result `Unit`.
+  TEFixedArrayBlitFromBytes(
+    TypedExpr,
+    TypedExpr,
+    TypedExpr,
+    TypedExpr,
+    TypedExpr,
+  )
+  /// `FixedArray::copy(self)`: a fresh `FixedArray` holding a
+  /// copy of every element. Result `FixedArray[T]`.
+  TEFixedArrayCopySelf(TypedExpr)
   /// `FixedArray::is_sorted(arr)` (core `builtin/array_sort.mbt`):
   /// adjacent-pair `prev <= next` scan over a `FixedArray` of a
   /// sortable scalar element type. Returns `Bool`.
@@ -513,6 +533,12 @@ priv enum TeKind {
   /// ToStringView for String { self }`): the view takes ownership
   /// of the string's fresh owned reference. Result `StringView`.
   TEStringToView(TypedExpr)
+  /// `b` viewed as a `BytesView` over the whole bytes (core's
+  /// implicit `Bytes` -> `BytesView` coercion, e.g. passing
+  /// `Bytes::from_array(...)` where a `BytesView` parameter is
+  /// expected): the view takes ownership of the bytes' fresh
+  /// owned reference. Result `BytesView`.
+  TEBytesToView(TypedExpr)
   /// `a == b` / `a != b` on `BytesView` (core `Eq for BytesView`):
   /// length mismatch is `false`; otherwise byte-wise equality of
   /// the two windows' backing ranges. Lowers by extracting each
@@ -1265,7 +1291,7 @@ fn ty_name(ty : Ty) -> String {
       }
       "\{name}[\{arg_names.join(", ")}]"
     }
-    TyFn(params, ret, raising) => {
+    TyFn(params, ret, err_ty) => {
       let names : Array[String] = []
       for param in params {
         names.push(ty_name(param))
@@ -1318,7 +1344,7 @@ fn res_name(ty : ResTy) -> String {
     ResUninitializedArray(elem) => "UninitializedArray[\{res_name(elem)}]"
     ResStruct(name) => name
     ResEnum(name) => name
-    ResFn(params, ret, raising) => {
+    ResFn(params, ret, err_ty) => {
       let names : Array[String] = []
       for param in params {
         names.push(res_name(param))
@@ -1479,12 +1505,19 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
       raise FrontendError(
         "unresolved type parameter '\{name}': generic function was not instantiated",
       )
-    TyFn(params, ret, raising) => {
+    TyFn(params, ret, err_ty) => {
       let converted : Array[ResTy] = []
       for param in params {
         converted.push(ty_to_res(param))
       }
-      ResFn(converted, ty_to_res(ret), raising)
+      ResFn(
+        converted,
+        ty_to_res(ret),
+        match err_ty {
+          Some(e) => Some(ty_to_res(e))
+          None => None
+        },
+      )
     }
     TyTuple(elems) => {
       let converted : Array[ResTy] = []
@@ -1531,12 +1564,19 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
     ResUninitializedArray(elem) => TyUninitializedArray(res_to_ty(elem))
     ResStruct(name) => TyStruct(name)
     ResEnum(name) => TyEnum(name)
-    ResFn(params, ret, raising) => {
+    ResFn(params, ret, err_ty) => {
       let converted : Array[Ty] = []
       for param in params {
         converted.push(res_to_ty(param))
       }
-      TyFn(converted, res_to_ty(ret), raising)
+      TyFn(
+        converted,
+        res_to_ty(ret),
+        match err_ty {
+          Some(e) => Some(res_to_ty(e))
+          None => None
+        },
+      )
     }
     ResTuple(elems) => {
       let converted : Array[Ty] = []
@@ -1554,6 +1594,15 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
       raise FrontendError(
         "internal typecheck error: Never cannot be bound as a value",
       )
+  }
+}
+
+///|
+fn res_eq_opt(a : ResTy?, b : ResTy?) -> Bool {
+  match (a, b) {
+    (None, None) => true
+    (Some(x), Some(y)) => res_eq(x, y)
+    _ => false
   }
 }
 
@@ -1723,10 +1772,10 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
           }
         _ => false
       }
-    ResFn(params, ret, raising) =>
+    ResFn(params, ret, err_ty) =>
       match b {
-        ResFn(other_params, other_ret, other_raising) =>
-          if raising != other_raising ||
+        ResFn(other_params, other_ret, other_err_ty) =>
+          if !res_eq_opt(err_ty, other_err_ty) ||
             params.length() != other_params.length() {
             false
           } else {
@@ -1764,6 +1813,15 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
         ResObject(other) => name == other
         _ => false
       }
+  }
+}
+
+///|
+fn ty_eq_opt(a : Ty?, b : Ty?) -> Bool {
+  match (a, b) {
+    (None, None) => true
+    (Some(x), Some(y)) => ty_eq(x, y)
+    _ => false
   }
 }
 
@@ -1960,10 +2018,10 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
         TyVar(other) => name == other
         _ => false
       }
-    TyFn(params, ret, raising) =>
+    TyFn(params, ret, err_ty) =>
       match b {
-        TyFn(other_params, other_ret, other_raising) =>
-          if raising != other_raising ||
+        TyFn(other_params, other_ret, other_err_ty) =>
+          if !ty_eq_opt(err_ty, other_err_ty) ||
             params.length() != other_params.length() {
             false
           } else {
@@ -2082,7 +2140,7 @@ fn resolve_named_ty(
       TySet(
         resolve_named_ty(elem, structs, enums, generic_structs, generic_enums),
       )
-    TyFn(params, ret, raising) => {
+    TyFn(params, ret, err_ty) => {
       let resolved : Array[Ty] = []
       for param in params {
         resolved.push(
@@ -2094,7 +2152,15 @@ fn resolve_named_ty(
       TyFn(
         resolved,
         resolve_named_ty(ret, structs, enums, generic_structs, generic_enums),
-        raising,
+        match err_ty {
+          Some(e) =>
+            Some(
+              resolve_named_ty(
+                e, structs, enums, generic_structs, generic_enums,
+              ),
+            )
+          None => None
+        },
       )
     }
     TyTuple(elems) => {
@@ -2236,7 +2302,7 @@ fn resolve_named_ty_with_generic(
           elem, structs, enums, generic_structs, generic_enums,
         ),
       )
-    TyFn(params, ret, raising) => {
+    TyFn(params, ret, err_ty) => {
       let resolved : Array[Ty] = []
       for param in params {
         resolved.push(
@@ -2250,7 +2316,15 @@ fn resolve_named_ty_with_generic(
         resolve_named_ty_with_generic(
           ret, structs, enums, generic_structs, generic_enums,
         ),
-        raising,
+        match err_ty {
+          Some(e) =>
+            Some(
+              resolve_named_ty_with_generic(
+                e, structs, enums, generic_structs, generic_enums,
+              ),
+            )
+          None => None
+        },
       )
     }
     TyTuple(elems) => {
@@ -2407,7 +2481,7 @@ fn materialize_type_instances(
       TyV128 => ()
       TyReadOnlyArray(elem) => scan_ty(elem)
       TyUninitializedArray(elem) => scan_ty(elem)
-      TyFn(params, ret, raising) => {
+      TyFn(params, ret, err_ty) => {
         for param in params {
           scan_ty(param)
         }
@@ -2511,7 +2585,7 @@ fn ensure_instance(
         }
         TyArray(elem) => ensure_in_ty(elem, ctx)
         TyFixedArray(elem) => ensure_in_ty(elem, ctx)
-        TyFn(params, ret, raising) => {
+        TyFn(params, ret, err_ty) => {
           for param in params {
             ensure_in_ty(param, ctx)
           }
@@ -2551,7 +2625,7 @@ fn ensure_instance(
           }
           TyArray(elem) => ensure_in_ty(elem, ctx)
           TyFixedArray(elem) => ensure_in_ty(elem, ctx)
-          TyFn(params, ret, raising) => {
+          TyFn(params, ret, err_ty) => {
             for param in params {
               ensure_in_ty(param, ctx)
             }
@@ -2607,12 +2681,19 @@ fn resolve_decl_ty(ty : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
     TyMap(key, value) =>
       TyMap(resolve_decl_ty(key, ctx), resolve_decl_ty(value, ctx))
     TySet(elem) => TySet(resolve_decl_ty(elem, ctx))
-    TyFn(params, ret, raising) => {
+    TyFn(params, ret, err_ty) => {
       let resolved : Array[Ty] = []
       for param in params {
         resolved.push(resolve_decl_ty(param, ctx))
       }
-      TyFn(resolved, resolve_decl_ty(ret, ctx), raising)
+      TyFn(
+        resolved,
+        resolve_decl_ty(ret, ctx),
+        match err_ty {
+          Some(e) => Some(resolve_decl_ty(e, ctx))
+          None => None
+        },
+      )
     }
     TyTuple(elems) => {
       let resolved : Array[Ty] = []
@@ -2663,7 +2744,7 @@ fn ensure_in_ty(ty : Ty, ctx : CheckCtx) -> Unit raise FrontendError {
       ensure_in_ty(value, ctx)
     }
     TySet(elem) => ensure_in_ty(elem, ctx)
-    TyFn(params, ret, raising) => {
+    TyFn(params, ret, err_ty) => {
       for param in params {
         ensure_in_ty(param, ctx)
       }
@@ -2700,7 +2781,7 @@ fn ty_mentions_var(ty : Ty, name : String) -> Bool {
       }
       false
     }
-    TyFn(params, ret, raising) =>
+    TyFn(params, ret, err_ty) =>
       if ty_mentions_var(ret, name) {
         true
       } else {
@@ -2709,7 +2790,10 @@ fn ty_mentions_var(ty : Ty, name : String) -> Bool {
             return true
           }
         }
-        false
+        match err_ty {
+          Some(e) => ty_mentions_var(e, name)
+          None => false
+        }
       }
     TyTuple(elems) => {
       for elem in elems {
@@ -2745,7 +2829,7 @@ fn ty_contains_iter(ty : Ty) -> Bool {
       }
       false
     }
-    TyFn(params, ret, raising) => {
+    TyFn(params, ret, err_ty) => {
       for param in params {
         if ty_contains_iter(param) {
           return true
@@ -2791,7 +2875,7 @@ fn ty_contains_var(ty : Ty) -> Bool {
       }
       false
     }
-    TyFn(params, ret, raising) =>
+    TyFn(params, ret, err_ty) =>
       if ty_contains_var(ret) {
         true
       } else {
@@ -2800,7 +2884,10 @@ fn ty_contains_var(ty : Ty) -> Bool {
             return true
           }
         }
-        false
+        match err_ty {
+          Some(e) => ty_contains_var(e)
+          None => false
+        }
       }
     TyTuple(elems) => {
       for elem in elems {
@@ -2954,11 +3041,10 @@ fn unify_ty(
             "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
           )
       }
-    TyFn(params, ret, raising) =>
+    TyFn(params, ret, err_ty) =>
       match actual {
-        TyFn(other_params, other_ret, other_raising) => {
-          if raising != other_raising ||
-            params.length() != other_params.length() {
+        TyFn(other_params, other_ret, other_err_ty) => {
+          if params.length() != other_params.length() {
             raise FrontendError(
               "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
             )
@@ -2969,6 +3055,14 @@ fn unify_ty(
             i = i + 1
           }
           unify_ty(ret, other_ret, bindings, context)
+          match (err_ty, other_err_ty) {
+            (Some(e), Some(o)) => unify_ty(e, o, bindings, context)
+            (None, None) => ()
+            _ =>
+              raise FrontendError(
+                "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
+              )
+          }
         }
         _ =>
           raise FrontendError(
@@ -3274,7 +3368,7 @@ fn check_heap_field_type(
       check_heap_field_type(
         elem, structs, enums, generic_structs, generic_enums, context,
       )
-    TyFn(params, ret, raising) => {
+    TyFn(params, ret, err_ty) => {
       for param in params {
         check_heap_field_type(
           param, structs, enums, generic_structs, generic_enums, context,
@@ -3283,6 +3377,13 @@ fn check_heap_field_type(
       check_heap_field_type(
         ret, structs, enums, generic_structs, generic_enums, context,
       )
+      match err_ty {
+        Some(e) =>
+          check_heap_field_type(
+            e, structs, enums, generic_structs, generic_enums, context,
+          )
+        None => ()
+      }
     }
     TyTuple(elems) =>
       for elem in elems {
@@ -3377,7 +3478,7 @@ fn check_decl_type_vars(
       check_decl_type_vars(
         elem, params, structs, enums, generic_structs, generic_enums, context,
       )
-    TyFn(fn_params, ret, raising) => {
+    TyFn(fn_params, ret, err_ty) => {
       for param in fn_params {
         check_decl_type_vars(
           param, params, structs, enums, generic_structs, generic_enums, context,
@@ -3386,6 +3487,13 @@ fn check_decl_type_vars(
       check_decl_type_vars(
         ret, params, structs, enums, generic_structs, generic_enums, context,
       )
+      match err_ty {
+        Some(e) =>
+          check_decl_type_vars(
+            e, params, structs, enums, generic_structs, generic_enums, context,
+          )
+        None => ()
+      }
     }
     TyTuple(elems) =>
       for elem in elems {
@@ -3929,7 +4037,9 @@ fn narrow_wide_literal(
       mk(TEUInt64Lit(value.to_uint64()), ResUInt64)
     }
     (SIntWideLit(value), Some(ResUInt)) =>
-      mk(TEUIntLit(value.to_uint()), ResUInt)
+      // Keep the low 32 bits (core's `UInt32` from-Int conversion),
+      // so `0xFFFFFFFF : UInt32` keeps its bit pattern.
+      mk(TEUIntLit((value & 0xFFFFFFFFL).to_uint()), ResUInt)
     (SIntWideLit(value), Some(ResByte)) =>
       mk(TEByteLit((value & 255L).to_int()), ResByte)
     (SIntWideLit(value), Some(ResInt16)) =>
@@ -4654,6 +4764,7 @@ fn collect_break_types(
       sub(len)
     }
     TEStringToView(target_expr) => sub(target_expr)
+    TEBytesToView(target_expr) => sub(target_expr)
     TEBytesViewEq(lhs, rhs) => {
       sub(lhs)
       sub(rhs)
@@ -4713,6 +4824,15 @@ fn collect_break_types(
       sub(value)
       sub(len)
     }
+    TEFixedArrayFillChecked(target, start, value, end_opt) => {
+      sub(target)
+      sub(start)
+      sub(value)
+      match end_opt {
+        Some(end) => sub(end)
+        None => ()
+      }
+    }
     TEIsSorted(target_expr, _) => sub(target_expr)
     TEFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
       sub(dst)
@@ -4721,6 +4841,14 @@ fn collect_break_types(
       sub(src_offset)
       sub(len)
     }
+    TEFixedArrayBlitFromBytes(target, bytes_offset, src, src_offset, length) => {
+      sub(target)
+      sub(bytes_offset)
+      sub(src)
+      sub(src_offset)
+      sub(length)
+    }
+    TEFixedArrayCopySelf(target) => sub(target)
     TEUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) => {
       sub(src)
       sub(allocate_len)
@@ -5539,6 +5667,16 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(start, target) ||
       expr_contains_break_to(value, target) ||
       expr_contains_break_to(len, target)
+    SFixedArrayFillChecked(target_expr, start, value, end_opt) => {
+      let mut found = expr_contains_break_to(target_expr, target) ||
+        expr_contains_break_to(start, target) ||
+        expr_contains_break_to(value, target)
+      match end_opt {
+        Some(end) => found = found || expr_contains_break_to(end, target)
+        None => ()
+      }
+      found
+    }
     SIsSorted(target_expr) => expr_contains_break_to(target_expr, target)
     SFixedArrayCopy(dst, dst_offset, src, src_offset, len) =>
       expr_contains_break_to(dst, target) ||
@@ -5546,6 +5684,12 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(src, target) ||
       expr_contains_break_to(src_offset, target) ||
       expr_contains_break_to(len, target)
+    SFixedArrayBlitFromBytes(target_expr, bytes_offset, src, src_offset, length) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(bytes_offset, target) ||
+      expr_contains_break_to(src, target) ||
+      expr_contains_break_to(src_offset, target) ||
+      expr_contains_break_to(length, target)
     SUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) =>
       expr_contains_break_to(src, target) ||
       expr_contains_break_to(allocate_len, target) ||
@@ -6099,6 +6243,15 @@ fn check_builtin_method_call(
         Some(ty_to_res(raw_sig.params[index])),
         in_try,
       )
+      // Core's implicit `Bytes` -> `BytesView` coercion: a `Bytes`
+      // value in a `BytesView` parameter position becomes a
+      // whole-bytes view, taking ownership of the fresh owned
+      // reference (mirrors the `String` -> `StringView` coercion
+      // in the `SVar` arm).
+      let typed = match (typed.ty, raw_sig.params[index]) {
+        (ResBytes, TyBytesView) => mk(TEBytesToView(typed), ResBytesView)
+        _ => typed
+      }
       expect_strict(
         typed.ty,
         raw_sig.params[index],
@@ -6246,6 +6399,10 @@ fn primitive_method_prim(
     ("Double", "reinterpret_as_int64") =>
       Some(("%f64_to_i64_reinterpret", [], ResInt64))
     ("Double", "is_nan") => Some(("%f64.is_nan", [], ResBool))
+    // `Int32::min(self, other)` (core `builtin/int.mbt`): dot
+    // spelling of the qualified form, which extracts directly to
+    // the `%int.min` primitive.
+    ("Int32", "min") => Some(("%int.min", [ResInt], ResInt))
     ("Float", "is_nan") => Some(("%f32.is_nan", [], ResBool))
     ("Float", "from_int") => Some(("%i32.to_f32", [], ResFloat))
     ("Float", "from_double") => Some(("%f64.to_f32", [], ResFloat))
@@ -6310,6 +6467,21 @@ fn primitive_method_prim(
     // `UInt16::to_uint64` (core `uint16.mbt`): zero-extend
     // through `Int64` (`self.to_int().to_uint64()`); the
     // container is already `i32`, so the widening is a `ZExt`.
+    // `Byte::to_uint` / `Byte::to_uint64` (core `byte.mbt`):
+    // the byte container is already the zero-extended `i32`
+    // value, so `to_uint` is an identity reinterpret and
+    // `to_uint64` a zero-extend. `Byte::to_int64` (core
+    // `intrinsics.mbt`: `self.to_int().to_int64()`) is the same
+    // zero-extend.
+    ("Byte", "to_uint") => Some(("%identity", [], ResUInt))
+    // `UInt64::to_uint` (core `int64.mbt`): truncate to the low
+    // 32 bits.
+    ("UInt64", "to_uint") => Some(("%u64.to_u32", [], ResUInt))
+    ("Byte", "to_uint64") => Some(("%u32.to_u64", [], ResUInt64))
+    // `UInt32::to_uint64` (core `intrinsics.mbt`): zero-extend
+    // to `UInt64`.
+    ("UInt32", "to_uint64") => Some(("%u32.to_u64", [], ResUInt64))
+    ("Byte", "to_int64") => Some(("%u32.to_u64", [], ResInt64))
     ("UInt16", "to_uint64") => Some(("%u16_to_i64", [], ResUInt64))
     // `UInt16::unsafe_to_char` (core `uint16.mbt`):
     // `self.to_int().unsafe_to_char()`, i.e. the unchecked
@@ -6371,7 +6543,8 @@ fn primitive_method_prim(
 /// in `SMethodCall`).
 fn is_primitive_method_name(method : String) -> Bool {
   match method {
-    "abs"
+    "min"
+    | "abs"
     | "reinterpret_as_uint64"
     | "reinterpret_as_int64"
     | "reinterpret_as_int"
@@ -6606,7 +6779,7 @@ fn try_primitive_method(
       effects,
       resume_ty,
       ctx,
-      None,
+      Some(arg_tys[i]),
       in_try,
     )
     expect_res(typed.ty, arg_tys[i], "argument \{i + 1} of method '\{method}'")
@@ -7412,11 +7585,11 @@ fn check_hashmap_each(
     effects,
     resume_ty,
     ctx,
-    Some(ResFn([key_ty, value_ty], ResUnit, false)),
+    Some(ResFn([key_ty, value_ty], ResUnit, None)),
     in_try,
   )
   match fun_typed.ty {
-    ResFn(params, ret, raising) =>
+    ResFn(params, ret, err_ty) =>
       if params.length() == 2 &&
         res_eq(params[0], key_ty) &&
         res_eq(params[1], value_ty) &&
@@ -7497,11 +7670,11 @@ fn check_bound_iter_each(
     effects,
     resume_ty,
     ctx,
-    Some(ResFn([first_ty, second_ty], ResUnit, false)),
+    Some(ResFn([first_ty, second_ty], ResUnit, None)),
     in_try,
   )
   match fun_typed.ty {
-    ResFn(params, ret, raising) =>
+    ResFn(params, ret, err_ty) =>
       if params.length() == 2 &&
         res_eq(params[0], first_ty) &&
         res_eq(params[1], second_ty) &&
@@ -7576,7 +7749,7 @@ fn check_iter_predicate(
     ctx, expected,
   )
   match typed.ty {
-    ResFn(params, ret, raising) => {
+    ResFn(params, ret, err_ty) => {
       if params.length() != 1 ||
         !res_eq(params[0], elem_ty) ||
         !res_eq(ret, ResBool) {
@@ -8181,6 +8354,12 @@ fn check_prim(
       expect_res(arg.ty, ResInt, "inline primitive '\{name}' argument")
       mk(TEPrim(name, [arg]), ResUInt16)
     }
+    "%i32_to_i16" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResInt16)
+    }
     "%i32.to_u32_reinterpret" => {
       require_arity(1)
       let arg = check_arg(arg_exprs[0], None)
@@ -8244,6 +8423,12 @@ fn check_prim(
       let arg = check_arg(arg_exprs[0], None)
       expect_res(arg.ty, ResInt64, "inline primitive '\{name}' argument")
       mk(TEPrim(name, [arg]), ResUInt16)
+    }
+    "%i64_to_i16" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt64, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResInt16)
     }
     "%i64.to_u64_reinterpret" => {
       require_arity(1)
@@ -8323,16 +8508,34 @@ fn check_prim(
       expect_res(arg.ty, ResUInt16, "inline primitive '\{name}' argument")
       mk(TEPrim(name, [arg]), ResInt)
     }
+    "%i16_to_i32" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt16, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResInt)
+    }
     "%u16_to_byte" => {
       require_arity(1)
       let arg = check_arg(arg_exprs[0], None)
       expect_res(arg.ty, ResUInt16, "inline primitive '\{name}' argument")
       mk(TEPrim(name, [arg]), ResByte)
     }
+    "%i16_to_byte" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt16, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResByte)
+    }
     "%u16_to_i64" => {
       require_arity(1)
       let arg = check_arg(arg_exprs[0], None)
       expect_res(arg.ty, ResUInt16, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResInt64)
+    }
+    "%i16_to_i64" => {
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResInt16, "inline primitive '\{name}' argument")
       mk(TEPrim(name, [arg]), ResInt64)
     }
     "%f64.abs" | "%f64_sqrt" => {
@@ -9296,7 +9499,7 @@ fn check_expr_mut_try(
       // A local function value shadows a top-level function of the
       // same name (e.g. `let bump = () => ...` vs `fn bump(n : Int)`).
       match env.get(name) {
-        Some(TyFn(_, _, raising)) =>
+        Some(TyFn(_, _, _)) =>
           return check_expr_mut_try(
             SCallExpr(SVar(name), arguments),
             env,
@@ -9423,7 +9626,7 @@ fn check_expr_mut_try(
               partial_bindings_values(raw_sig.type_params, bindings),
             )
             let param_hint : ResTy? = match substituted {
-              TyFn(param_tys, ret, raising) => {
+              TyFn(param_tys, ret, err_ty) => {
                 let hint_params : Array[ResTy] = []
                 let mut hint_ok = true
                 for param_ty in param_tys {
@@ -9442,7 +9645,16 @@ fn check_expr_mut_try(
                 match hint_ok {
                   true => {
                     let ret_res : ResTy = ty_to_res(ret) catch { _ => ResUnit }
-                    Some(ResFn(hint_params, ret_res, raising))
+                    Some(
+                      ResFn(
+                        hint_params,
+                        ret_res,
+                        match err_ty {
+                          Some(e) => Some(ty_to_res(e))
+                          None => None
+                        },
+                      ),
+                    )
                   }
                   false => expected
                 }
@@ -9554,7 +9766,7 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       let (param_tys, ret_res, callee_raising) = match callee_typed.ty {
-        ResFn(params, ret, raising) => (params, ret, raising)
+        ResFn(params, ret, err_ty) => (params, ret, err_ty is Some(_))
         ResNever =>
           raise FrontendError(
             "cannot call a value that never returns (it always returns)",
@@ -9628,7 +9840,7 @@ fn check_expr_mut_try(
       // is rejected by `ty_to_res` below as an unresolved type
       // parameter.
       let expected_param_tys : Array[Ty]? = match expected {
-        Some(ResFn(param_res, _, raising)) => {
+        Some(ResFn(param_res, _, _)) => {
           let filled : Array[Ty] = []
           for param in param_res {
             filled.push(res_to_ty(param))
@@ -9663,7 +9875,7 @@ fn check_expr_mut_try(
       // result type, so bare `None`/`Some` in the body infer the
       // `Option[V]` instance.
       let body_expected = match expected {
-        Some(ResFn(_, ret, raising)) => Some(ret)
+        Some(ResFn(_, ret, _)) => Some(ret)
         _ => expected
       }
       let body_typed = check_expr_mut_try(
@@ -9734,7 +9946,15 @@ fn check_expr_mut_try(
       }
       mk(
         TEClosure(resolved_params, ret_ty_, raising, body_typed, captures),
-        ResFn(param_res, ty_to_res(ret_ty_), raising),
+        ResFn(
+          param_res,
+          ty_to_res(ret_ty_),
+          if raising {
+            Some(ResEnum("Failure"))
+          } else {
+            None
+          },
+        ),
       )
     }
     SBin(op, lhs, rhs) =>
@@ -10006,7 +10226,10 @@ fn check_expr_mut_try(
               lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
               resume_ty, ctx, expected, in_try,
             )
-            let rt = if is_float_ty(lt.ty) {
+            let rt = if is_integer_ty(lt.ty) || is_float_ty(lt.ty) {
+              // Hint the literal with the other operand's type so
+              // a wide literal narrows to it (`len - position >=
+              // 0xfffffff0` keeps the low 32 bits as `Int`).
               check_expr_mut_try(
                 rhs,
                 env,
@@ -10035,7 +10258,7 @@ fn check_expr_mut_try(
               rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
               resume_ty, ctx, expected, in_try,
             )
-            let lt = if is_float_ty(rt.ty) {
+            let lt = if is_integer_ty(rt.ty) || is_float_ty(rt.ty) {
               check_expr_mut_try(
                 lhs,
                 env,
@@ -10557,11 +10780,11 @@ fn check_expr_mut_try(
         effects,
         resume_ty,
         ctx,
-        Some(ResFn([ResEnum(option_instance)], ResEnum(option_instance), false)),
+        Some(ResFn([ResEnum(option_instance)], ResEnum(option_instance), None)),
         in_try,
       )
       match fun_typed.ty {
-        ResFn(params, ret, raising) => {
+        ResFn(params, ret, err_ty) => {
           // The callback's parameter and result are `Option[V]`;
           // `instance_key` works on declaration-level `Ty`, so the
           // expected instances are spelled through `res_to_ty`.
@@ -10622,11 +10845,11 @@ fn check_expr_mut_try(
         effects,
         resume_ty,
         ctx,
-        Some(ResFn([], value_ty, false)),
+        Some(ResFn([], value_ty, None)),
         in_try,
       )
       match fun_typed.ty {
-        ResFn(params, ret, raising) =>
+        ResFn(params, ret, err_ty) =>
           if params.length() == 0 && res_eq(ret, value_ty) {
             mk(
               TEHashMapGetOrInit(name, key_ty, value_ty, key_typed, fun_typed),
@@ -10668,11 +10891,11 @@ fn check_expr_mut_try(
         effects,
         resume_ty,
         ctx,
-        Some(ResFn([value_ty], value_ty, false)),
+        Some(ResFn([value_ty], value_ty, None)),
         in_try,
       )
       match fun_typed.ty {
-        ResFn(params, ret, raising) =>
+        ResFn(params, ret, err_ty) =>
           if params.length() == 1 &&
             res_eq(params[0], value_ty) &&
             res_eq(ret, value_ty) {
@@ -11016,11 +11239,11 @@ fn check_expr_mut_try(
             effects,
             resume_ty,
             ctx,
-            Some(ResFn([key_res, value_res], ResBool, false)),
+            Some(ResFn([key_res, value_res], ResBool, None)),
             in_try,
           )
           match fun_typed.ty {
-            ResFn(params, ret, raising) =>
+            ResFn(params, ret, err_ty) =>
               if params.length() == 2 &&
                 res_eq(params[0], key_res) &&
                 res_eq(params[1], value_res) &&
@@ -11055,11 +11278,11 @@ fn check_expr_mut_try(
             effects,
             resume_ty,
             ctx,
-            Some(ResFn([elem_res], ResBool, false)),
+            Some(ResFn([elem_res], ResBool, None)),
             in_try,
           )
           match fun_typed.ty {
-            ResFn(params, ret, raising) =>
+            ResFn(params, ret, err_ty) =>
               if params.length() == 1 &&
                 res_eq(params[0], elem_res) &&
                 res_eq(ret, ResBool) {
@@ -11373,7 +11596,7 @@ fn check_expr_mut_try(
             resume_ty, ctx, expected, in_try,
           )
           match fun_typed.ty {
-            ResFn(params, ret, raising) => {
+            ResFn(params, ret, err_ty) => {
               if params.length() != 1 || !res_eq(params[0], elem) {
                 raise FrontendError(
                   "'.map()' function must take one \{res_name(elem)} argument, found \{res_name(fun_typed.ty)}",
@@ -11403,7 +11626,7 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match fun_typed.ty {
-        ResFn(params, ret, raising) => {
+        ResFn(params, ret, err_ty) => {
           if params.length() != 1 || !res_eq(params[0], elem_ty) {
             raise FrontendError(
               "'.map()' function must take one \{res_name(elem_ty)} argument, found \{res_name(fun_typed.ty)}",
@@ -11435,7 +11658,7 @@ fn check_expr_mut_try(
             resume_ty, ctx, expected, in_try,
           )
           match fun_typed.ty {
-            ResFn(params, ret, raising) => {
+            ResFn(params, ret, err_ty) => {
               if params.length() != 1 ||
                 !res_eq(params[0], elem) ||
                 !res_eq(ret, ResBool) {
@@ -11457,7 +11680,7 @@ fn check_expr_mut_try(
             resume_ty, ctx, expected, in_try,
           )
           match fun_typed.ty {
-            ResFn(params, ret, raising) => {
+            ResFn(params, ret, err_ty) => {
               if params.length() != 1 ||
                 !res_eq(params[0], elem) ||
                 !res_eq(ret, ResBool) {
@@ -11487,11 +11710,11 @@ fn check_expr_mut_try(
             effects,
             resume_ty,
             ctx,
-            Some(ResFn([key_ty, value_ty], ResBool, false)),
+            Some(ResFn([key_ty, value_ty], ResBool, None)),
             in_try,
           )
           match fun_typed.ty {
-            ResFn(params, ret, raising) =>
+            ResFn(params, ret, err_ty) =>
               if params.length() == 2 &&
                 res_eq(params[0], key_ty) &&
                 res_eq(params[1], value_ty) &&
@@ -11588,7 +11811,7 @@ fn check_expr_mut_try(
         resume_ty, ctx, next_expected, in_try,
       )
       let elem_ty = match next_typed.ty {
-        ResFn(params, ret, raising) =>
+        ResFn(params, ret, err_ty) =>
           if params.length() != 0 {
             raise FrontendError(
               "reverse pipe 'Iter(...)' next function must take no arguments, found \{res_name(next_typed.ty)}",
@@ -11788,7 +12011,7 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match fun_typed.ty {
-        ResFn(params, ret, raising) => {
+        ResFn(params, ret, err_ty) => {
           if params.length() != 1 || !res_eq(params[0], elem_ty) {
             raise FrontendError(
               "'.map()' function must take one \{res_name(elem_ty)} argument, found \{res_name(fun_typed.ty)}",
@@ -11820,7 +12043,7 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match fun_typed.ty {
-        ResFn(params, ret, raising) => {
+        ResFn(params, ret, err_ty) => {
           if params.length() != 1 ||
             !res_eq(params[0], elem_ty) ||
             !res_eq(ret, ResBool) {
@@ -12027,7 +12250,7 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match fun_typed.ty {
-        ResFn(params, ret, raising) => {
+        ResFn(params, ret, err_ty) => {
           if params.length() != 2 ||
             !res_eq(params[0], acc_ty) ||
             !res_eq(params[1], elem_ty) ||
@@ -12063,7 +12286,7 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match fun_typed.ty {
-        ResFn(params, ret, raising) => {
+        ResFn(params, ret, err_ty) => {
           if params.length() != 1 ||
             !res_eq(params[0], elem_ty) ||
             !res_eq(ret, ResBool) {
@@ -12098,7 +12321,7 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match fun_typed.ty {
-        ResFn(params, ret, raising) => {
+        ResFn(params, ret, err_ty) => {
           if params.length() != 1 ||
             !res_eq(params[0], elem_ty) ||
             !res_eq(ret, ResBool) {
@@ -12134,7 +12357,7 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match fun_typed.ty {
-        ResFn(params, ret, raising) => {
+        ResFn(params, ret, err_ty) => {
           if params.length() != 1 || !res_eq(params[0], elem_ty) {
             raise FrontendError(
               "'.filter_map()' function must take one \{res_name(elem_ty)} argument, found \{res_name(fun_typed.ty)}",
@@ -12200,7 +12423,7 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match fun_typed.ty {
-        ResFn(params, ret, raising) => {
+        ResFn(params, ret, err_ty) => {
           if params.length() != 1 || !res_eq(params[0], elem_ty) {
             raise FrontendError(
               "'.flat_map()' function must take one \{res_name(elem_ty)} argument, found \{res_name(fun_typed.ty)}",
@@ -12247,7 +12470,7 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match fun_typed.ty {
-        ResFn(params, ret, raising) => {
+        ResFn(params, ret, err_ty) => {
           if params.length() != 1 || !res_eq(params[0], elem_ty) {
             raise FrontendError(
               "'.map_while()' function must take one \{res_name(elem_ty)} argument, found \{res_name(fun_typed.ty)}",
@@ -12384,11 +12607,11 @@ fn check_expr_mut_try(
         effects,
         resume_ty,
         ctx,
-        Some(ResFn([first_ty, second_ty], ResUnit, false)),
+        Some(ResFn([first_ty, second_ty], ResUnit, None)),
         in_try,
       )
       match fun_typed.ty {
-        ResFn(params, ret, raising) =>
+        ResFn(params, ret, err_ty) =>
           if params.length() == 2 &&
             res_eq(params[0], first_ty) &&
             res_eq(params[1], second_ty) &&
@@ -12653,14 +12876,18 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
-        ResArray(ResByte) => mk(TEBytesFromArray(typed), ResBytes)
+        // A slice of an `Array[Byte]` (`data[position:end]`)
+        // yields an `ArrayView[Byte]`; copying it into `Bytes`
+        // is the same element copy, rebased through the view.
+        ResArray(ResByte) | ResArrayView(ResByte) | ResMutArrayView(ResByte) =>
+          mk(TEBytesFromArray(typed), ResBytes)
         ResNever =>
           raise FrontendError(
             "'Bytes::from_array' argument: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'Bytes::from_array' requires an Array[Byte] in the subset, found \{res_name(other)}",
+            "'Bytes::from_array' requires an Array[Byte], ArrayView[Byte] or MutArrayView[Byte] in the subset, found \{res_name(other)}",
           )
       }
     }
@@ -12703,7 +12930,7 @@ fn check_expr_mut_try(
         in_try,
       )
       match fun_typed.ty {
-        ResFn(params, ret, raising) =>
+        ResFn(params, ret, err_ty) =>
           if params.length() == 1 {
             match params[0] {
               ResInt => ()
@@ -13043,7 +13270,7 @@ fn check_expr_mut_try(
         in_try,
       )
       let (param_ty, ret_ty_) = match fun_typed.ty {
-        ResFn(params, ret, raising) =>
+        ResFn(params, ret, err_ty) =>
           if params.length() == 1 {
             (params[0], ret)
           } else {
@@ -13129,7 +13356,7 @@ fn check_expr_mut_try(
         in_try,
       )
       let (param_ty, ret_ty_) = match fun_typed.ty {
-        ResFn(params, ret, raising) =>
+        ResFn(params, ret, err_ty) =>
           if params.length() == 1 {
             (params[0], ret)
           } else {
@@ -14054,11 +14281,11 @@ fn check_expr_mut_try(
         effects,
         resume_ty,
         ctx,
-        Some(ResFn([elem_ty, elem_ty], ResInt, false)),
+        Some(ResFn([elem_ty, elem_ty], ResInt, None)),
         in_try,
       )
       match cmp_typed.ty {
-        ResFn(params, ret, raising) =>
+        ResFn(params, ret, err_ty) =>
           if params.length() == 2 &&
             res_eq(params[0], elem_ty) &&
             res_eq(params[1], elem_ty) &&
@@ -14101,7 +14328,7 @@ fn check_expr_mut_try(
         in_try,
       )
       match map_typed.ty {
-        ResFn(params, ret, raising) =>
+        ResFn(params, ret, err_ty) =>
           if params.length() == 1 && res_eq(params[0], elem_ty) {
             if is_sortable_elem(ret) {
               mk(TESortByKey(name, elem_ty, ret, is_fixed, map_typed), ResUnit)
@@ -14229,11 +14456,11 @@ fn check_expr_mut_try(
         effects,
         resume_ty,
         ctx,
-        Some(ResFn([elem_ty, elem_ty], ResInt, false)),
+        Some(ResFn([elem_ty, elem_ty], ResInt, None)),
         in_try,
       )
       match cmp_typed.ty {
-        ResFn(params, ret, raising) =>
+        ResFn(params, ret, err_ty) =>
           if params.length() == 2 &&
             res_eq(params[0], elem_ty) &&
             res_eq(params[1], elem_ty) &&
@@ -14295,7 +14522,7 @@ fn check_expr_mut_try(
         in_try,
       )
       match map_typed.ty {
-        ResFn(params, ret, raising) =>
+        ResFn(params, ret, err_ty) =>
           if params.length() == 1 && res_eq(params[0], elem_ty) {
             if is_sortable_elem(ret) {
               mk(
@@ -14325,13 +14552,36 @@ fn check_expr_mut_try(
       )
       match target_typed.ty {
         ResArray(elem) => mk(TECopy(target_typed), ResArray(elem))
+        ResFixedArray(elem) =>
+          mk(TEFixedArrayCopySelf(target_typed), ResFixedArray(elem))
         ResMap(_, _) => mk(TEHashMapCopy(target_typed), target_typed.ty)
         ResSet(_) => mk(TEHashSetCopy(target_typed), target_typed.ty)
         ResNever =>
           raise FrontendError("'.copy()' target: expression never returns")
+        ResStruct(_) | ResEnum(_) =>
+          // A user struct/enum may declare its own `Type::copy`
+          // (e.g. `State::copy` in crypto/md5); route it through
+          // the generic method machinery instead of the container
+          // copies above.
+          check_expr_mut_try(
+            SMethodCall(target, "copy", [], []),
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
+            in_try,
+          )
         other =>
           raise FrontendError(
-            "'.copy()' target: expected an Array, HashMap or HashSet type, found \{res_name(other)}",
+            "'.copy()' target: expected an Array, FixedArray, HashMap or HashSet type, found \{res_name(other)}",
           )
       }
     }
@@ -14758,11 +15008,14 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       // `FixedArray::unsafe_get` / `UninitializedArray::unsafe_get`
-      // (core intrinsic `%fixedarray.unsafe_get`): unchecked load
-      // at `buf[index]`, lowered through the intrinsic's own
-      // `TEPrim` arm.
+      // / `ReadOnlyArray::unsafe_get` (core intrinsic
+      // `%fixedarray.unsafe_get`): unchecked load at `buf[index]`,
+      // lowered through the intrinsic's own `TEPrim` arm. All
+      // three are absolute-index payload containers.
       match target_typed.ty {
-        ResFixedArray(elem) | ResUninitializedArray(elem) => {
+        ResFixedArray(elem)
+        | ResUninitializedArray(elem)
+        | ResReadOnlyArray(elem) => {
           let index_typed = check_expr_mut_try(
             index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected, in_try,
@@ -14832,6 +15085,31 @@ fn check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
+      // `FixedArray::unsafe_set` (core intrinsic
+      // `%fixedarray.unsafe_set`): unchecked store at
+      // `buf[index]`, lowered through the intrinsic's own
+      // `TEPrim` arm.
+      match target_typed.ty {
+        ResFixedArray(elem) => {
+          let index_typed = check_expr_mut_try(
+            index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          require_int(index_typed.ty, "'.unsafe_set()' index")
+          let value_typed = check_expr_mut_try(
+            value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          expect_res(value_typed.ty, elem, "argument of '.unsafe_set'")
+          return mk(
+            TEPrim("%fixedarray.unsafe_set", [
+              target_typed, index_typed, value_typed,
+            ]),
+            ResUnit,
+          )
+        }
+        _ => ()
+      }
       let elem_ty = match target_typed.ty {
         ResMutArrayView(elem) | ResArray(elem) => elem
         ResNever =>
@@ -14840,7 +15118,7 @@ fn check_expr_mut_try(
           )
         other =>
           raise FrontendError(
-            "'.unsafe_set()' target: expected an Array or MutArrayView type, found \{res_name(other)}",
+            "'.unsafe_set()' target: expected an Array, MutArrayView or FixedArray type, found \{res_name(other)}",
           )
       }
       let index_typed = check_expr_mut_try(
@@ -15054,6 +15332,87 @@ fn check_expr_mut_try(
         ResUnit,
       )
     }
+    SFixedArrayFillChecked(target, start, value, end_opt) => {
+      // `FixedArray::fill(self, value, start~, end?)` (core
+      // `builtin/fixedarray.mbt`): guarded fill of
+      // `target[start .. end)`; bounds checked at lowering.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let elem_ty = match target_typed.ty {
+        ResFixedArray(elem) | ResUninitializedArray(elem) => elem
+        ResNever =>
+          raise FrontendError("'.fill()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.fill()' target: expected a FixedArray or UninitializedArray type, found \{res_name(other)}",
+          )
+      }
+      let start_typed = check_expr_mut_try(
+        start,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      require_int(start_typed.ty, "'.fill()' start")
+      let value_typed = check_expr_mut_try(
+        value,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(elem_ty),
+        in_try,
+      )
+      expect_res(value_typed.ty, elem_ty, "'.fill()' value")
+      let end_typed = match end_opt {
+        Some(end) => {
+          let typed = check_expr_mut_try(
+            end,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+            in_try,
+          )
+          require_int(typed.ty, "'.fill()' end")
+          Some(typed)
+        }
+        None => None
+      }
+      mk(
+        TEFixedArrayFillChecked(
+          target_typed, start_typed, value_typed, end_typed,
+        ),
+        ResUnit,
+      )
+    }
     SIsSorted(target) => {
       // `FixedArray::is_sorted(arr)` (core `builtin/array_sort.mbt`):
       // delegates to the `ArrayView` form — every adjacent pair
@@ -15160,6 +15519,69 @@ fn check_expr_mut_try(
       mk(
         TEFixedArrayCopy(
           dst_typed, dst_offset_typed, src_typed, src_offset_typed, len_typed,
+        ),
+        ResUnit,
+      )
+    }
+    SFixedArrayBlitFromBytes(target, bytes_offset, src, src_offset, length) => {
+      // Core `FixedArray::blit_from_bytes(self : FixedArray[Byte],
+      // bytes_offset, src : Bytes, src_offset, length)`: a guarded
+      // bulk byte copy; the guard traps on any out-of-range range,
+      // so lowering only needs the range check + unchecked blit.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match target_typed.ty {
+        ResFixedArray(ResByte) => ()
+        ResNever =>
+          raise FrontendError(
+            "'FixedArray::blit_from_bytes' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'FixedArray::blit_from_bytes' target: expected a FixedArray[Byte] type, found \{res_name(other)}",
+          )
+      }
+      let bytes_offset_typed = check_expr_mut_try(
+        bytes_offset, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx, expected, in_try,
+      )
+      require_int(
+        bytes_offset_typed.ty,
+        "'FixedArray::blit_from_bytes' bytes_offset",
+      )
+      let src_typed = check_expr_mut_try(
+        src, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match src_typed.ty {
+        ResBytes => ()
+        ResNever =>
+          raise FrontendError(
+            "'FixedArray::blit_from_bytes' source: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'FixedArray::blit_from_bytes' source: expected a Bytes type, found \{res_name(other)}",
+          )
+      }
+      let src_offset_typed = check_expr_mut_try(
+        src_offset, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(
+        src_offset_typed.ty,
+        "'FixedArray::blit_from_bytes' src_offset",
+      )
+      let length_typed = check_expr_mut_try(
+        length, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(length_typed.ty, "'FixedArray::blit_from_bytes' length")
+      mk(
+        TEFixedArrayBlitFromBytes(
+          target_typed, bytes_offset_typed, src_typed, src_offset_typed, length_typed,
         ),
         ResUnit,
       )
@@ -17096,7 +17518,7 @@ fn check_expr_mut_try(
               handler_typed,
               captures,
             ),
-            ResFn(clause_param_res, ty_to_res(signature.ret), false),
+            ResFn(clause_param_res, ty_to_res(signature.ret), None),
           ),
         )
       }
@@ -19965,6 +20387,15 @@ fn collect_free_vars(
       collect_free_vars(value, bound, out)
       collect_free_vars(len, bound, out)
     }
+    SFixedArrayFillChecked(target, start, value, end_opt) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(start, bound, out)
+      collect_free_vars(value, bound, out)
+      match end_opt {
+        Some(end) => collect_free_vars(end, bound, out)
+        None => ()
+      }
+    }
     SIsSorted(target_expr) => collect_free_vars(target_expr, bound, out)
     SFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
       collect_free_vars(dst, bound, out)
@@ -19972,6 +20403,13 @@ fn collect_free_vars(
       collect_free_vars(src, bound, out)
       collect_free_vars(src_offset, bound, out)
       collect_free_vars(len, bound, out)
+    }
+    SFixedArrayBlitFromBytes(target, bytes_offset, src, src_offset, length) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(bytes_offset, bound, out)
+      collect_free_vars(src, bound, out)
+      collect_free_vars(src_offset, bound, out)
+      collect_free_vars(length, bound, out)
     }
     SUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) => {
       collect_free_vars(src, bound, out)
@@ -20445,7 +20883,7 @@ fn encode_ty_key(ty : Ty) -> String {
       }
       result
     }
-    TyFn(params, ret, raising) =>
+    TyFn(params, ret, err_ty) =>
       // A raising function type carries a `Raise_` suffix so it
       // never collides with the non-raising spelling. Zero
       // parameters encode as `Fn_<ret>` (a single `_` separator);
@@ -20453,7 +20891,7 @@ fn encode_ty_key(ty : Ty) -> String {
       // separator before the return type, so the two forms never
       // collide.
       if params.length() == 0 {
-        let suffix = if raising { "_Raise" } else { "" }
+        let suffix = if err_ty is Some(_) { "_Raise" } else { "" }
         "Fn_" + encode_ty_key(ret) + suffix
       } else {
         let mut result = "Fn_"
@@ -20465,7 +20903,7 @@ fn encode_ty_key(ty : Ty) -> String {
           first = false
           result = result + encode_ty_key(param)
         }
-        let suffix = if raising { "_Raise" } else { "" }
+        let suffix = if err_ty is Some(_) { "_Raise" } else { "" }
         result + "__" + encode_ty_key(ret) + suffix
       }
     TyTuple(elems) => {
@@ -20678,9 +21116,9 @@ fn parse_ty_key(s : String, pos : Int32) -> (Ty, Int32)? {
         match parse_ty_key(s, pos + 3) {
           Some((ret, after)) =>
             if has_prefix_at(s, after, "_Raise") {
-              Some((TyFn([], ret, true), after + 6))
+              Some((TyFn([], ret, Some(TyNamed("Failure"))), after + 6))
             } else {
-              Some((TyFn([], ret, false), after))
+              Some((TyFn([], ret, None), after))
             }
           None => None
         }
@@ -20773,9 +21211,9 @@ fn parse_fn_params(s : String, pos : Int32) -> (Ty, Int32)? {
       // (the return type parse stopped at its `_`).
       if has_prefix_at(s, after, "_Raise") &&
         (after + 6 == s.length() || code_at(s, after + 6) == 95) {
-        Some((TyFn(params, ret, true), after + 6))
+        Some((TyFn(params, ret, Some(TyNamed("Failure"))), after + 6))
       } else {
-        Some((TyFn(params, ret, false), after))
+        Some((TyFn(params, ret, None), after))
       }
     None => None
   }
@@ -20836,6 +21274,17 @@ fn check_one_func(
     param_index = param_index + 1
   }
   let ret = resolve_decl_ty(func.ret, ctx)
+  // Resolve the declared error type like the return type: a user
+  // `suberror` name (`raise Malformed`) becomes the enum's
+  // `TyEnum`, which `SUserRaise` / `STry` use to accept the
+  // single-variant constructor and bind its payload. A `Failure`
+  // error type stays `TyNamed("Failure")` (the builtin enum is
+  // registered by `check_program`, and the `raise` handling keeps
+  // its dedicated string-payload path).
+  let resolved_err_ty : Ty? = match func.err_ty {
+    Some(ty) => Some(resolve_decl_ty(ty, ctx))
+    None => None
+  }
   // A bound Iter is a local cursor only: it may not cross a
   // function boundary, so a `TyIter` anywhere in a parameter or
   // return type (including nested, e.g. `Array[Iter[Int]]`) is
@@ -20874,43 +21323,28 @@ fn check_one_func(
   // functions — user functions keep the empty `mut_env` entry
   // point, so `v[i] = x` on a parameter stays rejected there.
   let mut_env : Map[String, Ty] = Map([])
-  if func.intrinsic is Some(_) {
-    match func.params {
-      [(first_name, _), ..] =>
-        mut_env.set(first_name, env.get(first_name).unwrap())
-      [] => ()
-    }
-  } else {
-    // Body impls whose body writes through the receiver
-    // (`self_mutable` from `SubImpl.self_mutable`) seed the
-    // receiver parameter the same way: core infers `mut self`
-    // from such writes.
-    if func.self_mutable {
+  match func.intrinsic {
+    Some(_) =>
       match func.params {
         [(first_name, _), ..] =>
           mut_env.set(first_name, env.get(first_name).unwrap())
         [] => ()
       }
-    }
-    // A `Type::method` declaration's receiver parameter is an
-    // owned, mutable reference (core `Buffer::clear(buf : Buffer)`
-    // writes `buf.buf = []`): seed it in `mut_env` so field
-    // assignment on the receiver resolves, whatever the
-    // parameter is named. Plain functions keep the empty
-    // `mut_env` entry point, so field assignment on an ordinary
-    // parameter stays rejected.
-    match func.receiver {
-      Some(recv) =>
-        match func.params {
-          [(first_name, first_ty), ..] =>
-            if is_receiver_type(recv, first_ty) {
-              mut_env.set(first_name, env.get(first_name).unwrap())
-            }
-          [] => ()
-        }
-      None => ()
+    None => ()
+  }
+  // A struct-typed parameter is a local binding whose heap object
+  // the body may write through a `mut` field: core treats a
+  // parameter like a `let mut` for field mutation of the heap
+  // object it points to. Seed every struct parameter into
+  // `mut_env` so `SFieldSet` accepts the write; lowering
+  // cell-allocates such parameters (see `lower_function`).
+  for (param_name, param_ty) in func.params {
+    match resolve_decl_ty(param_ty, ctx) {
+      TyStruct(_) => mut_env.set(param_name, env.get(param_name).unwrap())
+      _ => ()
     }
   }
+
   // The return type is threaded as `expected` so a bare plain
   // integer literal in an `Int16`/`UInt16` return position truncates
   // (mirroring `Int16::from_int`); other expression forms ignore it.
@@ -21780,6 +22214,15 @@ priv struct ImportedSurface {
   /// Kept so the top-level caller can merge declarations behind
   /// re-exports; never merged directly otherwise.
   nested : Map[String, ImportedSurface]
+  /// `Type::method` declarations of this package (any visibility),
+  /// keyed by bare `Type::method` spelling, values the mangled
+  /// internal name. The importing package's own bodies may call
+  /// them in the `@alias.Type::method` spelling (see the
+  /// `Method` arm of `Apply` in extraction); the declarations
+  /// themselves merge through `funcs` / `private_funcs` as usual.
+  builtin_methods : Map[String, String]
+  /// Positional parameter counts of the `builtin_methods` entries.
+  builtin_method_arities : Map[String, Int32]
 }
 
 ///|
@@ -21816,6 +22259,7 @@ fn resolve_imported_package(
     Some(alias_),
     target,
     import_sources,
+    Map([]),
   )
   if imported.effects.length() != 0 {
     raise FrontendError(
@@ -22081,6 +22525,8 @@ fn resolve_imported_package(
     reexported_variants,
     nested,
     usings: all_usings,
+    builtin_methods: imported_ctx.builtin_methods,
+    builtin_method_arities: imported_ctx.builtin_method_arities,
   }
 }
 
@@ -22844,6 +23290,15 @@ fn collect_name_refs(
       collect_name_refs(value, bound, out)
       collect_name_refs(len, bound, out)
     }
+    SFixedArrayFillChecked(target, start, value, end_opt) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(start, bound, out)
+      collect_name_refs(value, bound, out)
+      match end_opt {
+        Some(end) => collect_name_refs(end, bound, out)
+        None => ()
+      }
+    }
     SIsSorted(target_expr) => collect_name_refs(target_expr, bound, out)
     SFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
       collect_name_refs(dst, bound, out)
@@ -22851,6 +23306,13 @@ fn collect_name_refs(
       collect_name_refs(src, bound, out)
       collect_name_refs(src_offset, bound, out)
       collect_name_refs(len, bound, out)
+    }
+    SFixedArrayBlitFromBytes(target, bytes_offset, src, src_offset, length) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(bytes_offset, bound, out)
+      collect_name_refs(src, bound, out)
+      collect_name_refs(src_offset, bound, out)
+      collect_name_refs(length, bound, out)
     }
     SUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) => {
       collect_name_refs(src, bound, out)
@@ -23232,7 +23694,7 @@ fn collect_ty_names(ty : Ty, out : Array[String]) -> Unit {
       collect_ty_names(key, out)
       collect_ty_names(value, out)
     }
-    TyFn(params, ret, raising) => {
+    TyFn(params, ret, err_ty) => {
       for param in params {
         collect_ty_names(param, out)
       }
@@ -24108,6 +24570,16 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(value, bound, table),
         rewrite_reexport_refs(len, bound, table),
       )
+    SFixedArrayFillChecked(target, start, value, end_opt) =>
+      SFixedArrayFillChecked(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(start, bound, table),
+        rewrite_reexport_refs(value, bound, table),
+        match end_opt {
+          Some(end) => Some(rewrite_reexport_refs(end, bound, table))
+          None => None
+        },
+      )
     SIsSorted(target_expr) =>
       SIsSorted(rewrite_reexport_refs(target_expr, bound, table))
     SFixedArrayCopy(dst, dst_offset, src, src_offset, len) =>
@@ -24117,6 +24589,14 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(src, bound, table),
         rewrite_reexport_refs(src_offset, bound, table),
         rewrite_reexport_refs(len, bound, table),
+      )
+    SFixedArrayBlitFromBytes(target, bytes_offset, src, src_offset, length) =>
+      SFixedArrayBlitFromBytes(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(bytes_offset, bound, table),
+        rewrite_reexport_refs(src, bound, table),
+        rewrite_reexport_refs(src_offset, bound, table),
+        rewrite_reexport_refs(length, bound, table),
       )
     SUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) =>
       SUninitMakeWithBlit(
@@ -25522,6 +26002,27 @@ fn rewrite_variant_refs(
           len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
+    SFixedArrayFillChecked(target, start, value, end_opt) =>
+      SFixedArrayFillChecked(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          start, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match end_opt {
+          Some(end) =>
+            Some(
+              rewrite_variant_refs(
+                end, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+      )
     SIsSorted(target_expr) =>
       SIsSorted(
         rewrite_variant_refs(
@@ -25544,6 +26045,24 @@ fn rewrite_variant_refs(
         ),
         rewrite_variant_refs(
           len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SFixedArrayBlitFromBytes(target, bytes_offset, src, src_offset, length) =>
+      SFixedArrayBlitFromBytes(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          bytes_offset, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          src, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          src_offset, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          length, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
     SUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) =>
@@ -26694,12 +27213,19 @@ fn rewrite_ty_reexports(ty : Ty, table : Map[String, String]) -> Ty {
         rewrite_ty_reexports(key, table),
         rewrite_ty_reexports(value, table),
       )
-    TyFn(params, ret, raising) => {
+    TyFn(params, ret, err_ty) => {
       let new_params : Array[Ty] = []
       for param in params {
         new_params.push(rewrite_ty_reexports(param, table))
       }
-      TyFn(new_params, rewrite_ty_reexports(ret, table), raising)
+      TyFn(
+        new_params,
+        rewrite_ty_reexports(ret, table),
+        match err_ty {
+          Some(e) => Some(rewrite_ty_reexports(e, table))
+          None => None
+        },
+      )
     }
     TyTuple(elements) => {
       let new_elements : Array[Ty] = []
@@ -26713,6 +27239,35 @@ fn rewrite_ty_reexports(ty : Ty, table : Map[String, String]) -> Ty {
 }
 
 ///|
+/// Build the `alias__Type::method` index of every direct import's
+/// `Type::method` declarations (see `ExtractCtx.imported_methods`),
+/// resolving each import against `import_sources`. The compile
+/// entry points run this before extracting the importing package
+/// so `@alias.Type::method(...)` calls route to the imported
+/// declarations at extraction time.
+fn collect_imported_methods(
+  imports : Array[SubImport],
+  import_sources : Map[String, String],
+  target : String,
+  stack : Array[String],
+) -> Map[String, String] raise FrontendError {
+  let index : Map[String, String] = Map([])
+  for imp in imports {
+    let surface = resolve_imported_package(
+      imp.path,
+      imp.alias_,
+      import_sources,
+      stack,
+      target,
+    )
+    for (key, internal) in surface.builtin_methods.to_array() {
+      index.set(imp.alias_ + "__" + key, internal)
+    }
+  }
+  index
+}
+
+///|
 fn check_program_with_imports(
   program : SubProgram,
   import_sources : Map[String, String],
@@ -26722,6 +27277,11 @@ fn check_program_with_imports(
   if ctx.imports.length() == 0 && import_sources.length() == 0 {
     return check_program(program, check_tests)
   }
+  // The importing package's own bodies were extracted with the
+  // imports' `Type::method` index seeded in `ctx.imported_methods`
+  // by the compile entry points (see `collect_imported_methods`),
+  // so `@alias.Type::method` calls already routed to the imported
+  // declarations at extraction time.
   let merged : Array[SubFunc] = []
   let merged_structs : Array[SubStruct] = []
   let merged_enums : Array[SubEnum] = []
@@ -26744,6 +27304,13 @@ fn check_program_with_imports(
   // through `pub using` from a nested package.
   let reexported_variant_forms : Map[String, String] = Map([])
   let resolved_surfaces : Map[String, ImportedSurface] = Map([])
+  // `Type::method` declarations of direct imports, keyed by
+  // `alias__Type::method` so the importing package's own bodies can
+  // resolve `@alias.Type::method(...)` calls at extraction time
+  // (the `Method` arm looks up `alias__Type::method` in the
+  // merged index; see `rewrite_imported_method_refs` below).
+  let imported_method_index : Map[String, String] = Map([])
+  let imported_method_arities : Map[String, Int32] = Map([])
   for imp in ctx.imports {
     let surface = resolve_imported_package(
       imp.path,
@@ -26753,6 +27320,12 @@ fn check_program_with_imports(
       ctx.target,
     )
     resolved_surfaces.set(imp.alias_, surface)
+    for (key, internal) in surface.builtin_methods.to_array() {
+      imported_method_index.set(imp.alias_ + "__" + key, internal)
+    }
+    for (key, arity) in surface.builtin_method_arities.to_array() {
+      imported_method_arities.set(imp.alias_ + "__" + key, arity)
+    }
     for (local_name, target) in surface.reexported_funcs {
       let _ = reexport_aliases.set(
         imported_name(imp.alias_, local_name),
@@ -27891,6 +28464,15 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(value)
         walk(len)
       }
+      TEFixedArrayFillChecked(target, start, value, end_opt) => {
+        walk(target)
+        walk(start)
+        walk(value)
+        match end_opt {
+          Some(end) => walk(end)
+          None => ()
+        }
+      }
       TEIsSorted(target_expr, _) => walk(target_expr)
       TEFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
         walk(dst)
@@ -27899,6 +28481,14 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(src_offset)
         walk(len)
       }
+      TEFixedArrayBlitFromBytes(target, bytes_offset, src, src_offset, length) => {
+        walk(target)
+        walk(bytes_offset)
+        walk(src)
+        walk(src_offset)
+        walk(length)
+      }
+      TEFixedArrayCopySelf(target) => walk(target)
       TEUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) => {
         walk(src)
         walk(allocate_len)
@@ -27979,6 +28569,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(len)
       }
       TEStringToView(target) => walk(target)
+      TEBytesToView(target) => walk(target)
       TEBytesViewEq(lhs, rhs) => {
         walk(lhs)
         walk(rhs)
@@ -28494,6 +29085,8 @@ fn check_program(
           TyInt
           | TyBool
           | TyString
+          | TyStringView
+          | TyBytesView
           | TyArray(_)
           | TyTuple(_)
           | TyMap(_, _)
@@ -29399,7 +29992,7 @@ fn collect_container_types(
       ResFixedArray(elem) => add_ty(elem)
       ResArrayView(elem) => add_ty(elem)
       ResMutArrayView(elem) => add_ty(elem)
-      ResFn(params, ret, raising) => {
+      ResFn(params, ret, err_ty) => {
         for param in params {
           add_ty(param)
         }
@@ -29799,6 +30392,15 @@ fn collect_container_types(
           walk(value)
           walk(len)
         }
+        TEFixedArrayFillChecked(target, start, value, end_opt) => {
+          walk(target)
+          walk(start)
+          walk(value)
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
         TEIsSorted(target_expr, _) => walk(target_expr)
         TEFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
           walk(dst)
@@ -29807,6 +30409,14 @@ fn collect_container_types(
           walk(src_offset)
           walk(len)
         }
+        TEFixedArrayBlitFromBytes(target, bytes_offset, src, src_offset, length) => {
+          walk(target)
+          walk(bytes_offset)
+          walk(src)
+          walk(src_offset)
+          walk(length)
+        }
+        TEFixedArrayCopySelf(target) => walk(target)
         TEUninitMakeWithBlit(
           src,
           allocate_len,
@@ -29901,6 +30511,7 @@ fn collect_container_types(
           walk(rhs)
         }
         TEStringToView(target) => walk(target)
+        TEBytesToView(target) => walk(target)
         TEBytesExactView(target, start_opt, end_opt) => {
           walk(target)
           match start_opt {
@@ -30307,12 +30918,19 @@ fn resolve_decl_ty_safe(ty : Ty) -> Ty {
     TyMap(key, value) =>
       TyMap(resolve_decl_ty_safe(key), resolve_decl_ty_safe(value))
     TySet(elem) => TySet(resolve_decl_ty_safe(elem))
-    TyFn(params, ret, raising) => {
+    TyFn(params, ret, err_ty) => {
       let resolved : Array[Ty] = []
       for param in params {
         resolved.push(resolve_decl_ty_safe(param))
       }
-      TyFn(resolved, resolve_decl_ty_safe(ret), raising)
+      TyFn(
+        resolved,
+        resolve_decl_ty_safe(ret),
+        match err_ty {
+          Some(e) => Some(resolve_decl_ty_safe(e))
+          None => None
+        },
+      )
     }
     TyTuple(elems) => {
       let resolved : Array[Ty] = []
@@ -30353,7 +30971,7 @@ fn collect_tuple_types(
       }
       ResArray(elem) => add_ty(elem)
       ResFixedArray(elem) => add_ty(elem)
-      ResFn(params, ret, raising) => {
+      ResFn(params, ret, err_ty) => {
         for param in params {
           add_ty(param)
         }
@@ -30390,7 +31008,7 @@ fn collect_tuple_types(
         for arg in args {
           add_ty_decl(arg)
         }
-      TyFn(params, ret, raising) => {
+      TyFn(params, ret, err_ty) => {
         for param in params {
           add_ty_decl(param)
         }
@@ -30776,6 +31394,15 @@ fn collect_tuple_types(
           walk(value)
           walk(len)
         }
+        TEFixedArrayFillChecked(target, start, value, end_opt) => {
+          walk(target)
+          walk(start)
+          walk(value)
+          match end_opt {
+            Some(end) => walk(end)
+            None => ()
+          }
+        }
         TEIsSorted(target_expr, _) => walk(target_expr)
         TEFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
           walk(dst)
@@ -30784,6 +31411,14 @@ fn collect_tuple_types(
           walk(src_offset)
           walk(len)
         }
+        TEFixedArrayBlitFromBytes(target, bytes_offset, src, src_offset, length) => {
+          walk(target)
+          walk(bytes_offset)
+          walk(src)
+          walk(src_offset)
+          walk(length)
+        }
+        TEFixedArrayCopySelf(target) => walk(target)
         TEUninitMakeWithBlit(
           src,
           allocate_len,
@@ -30878,6 +31513,7 @@ fn collect_tuple_types(
           walk(rhs)
         }
         TEStringToView(target) => walk(target)
+        TEBytesToView(target) => walk(target)
         TEBytesExactView(target, start_opt, end_opt) => {
           walk(target)
           match start_opt {

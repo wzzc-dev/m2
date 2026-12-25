@@ -260,6 +260,28 @@ test "anno: unannotated two-parameter closure fills both parameters" {
 }
 
 ///|
+test "closure literal without an explicit error-type clause extracts" {
+  // A bare `x => ...` literal parses with `DefaultErrorType`
+  // (the parser's default `raise` clause), as do `impl` method
+  // bodies in core's debug package (`self[:].map(x => Repr(x))`).
+  // Closures carry no error type in `SClosure`, so the default
+  // clause is accepted; a named error type still rejects.
+  let source =
+    #|fn [T, K] map_like(xs : Array[T], f : (T) -> K) -> Int32 {
+    #|  0
+    #|}
+    #|fn use_it(xs : Array[Int]) -> Int32 {
+    #|  map_like(xs, x => x + 1)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @use_it(ptr %xs)")
+  expect_failure(
+    "fn f(xs : Array[Int]) -> Int32 { map_like(xs, fn(x : Int) raise MyErr { x }) }",
+    "error types are not supported in the subset",
+  )
+}
+
+///|
 test "anno: unannotated closure parameter with no expected type stays rejected" {
   expect_failure(
     (

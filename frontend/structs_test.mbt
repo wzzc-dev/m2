@@ -71,6 +71,71 @@ test "struct literals require the exact field set and matching types" {
 }
 
 ///|
+test "wide literal in a comparison narrows to the other operand" {
+  // `len - position >= 0xfffffff0` (crc32): a wide literal
+  // compared against an `Int` takes the low 32 bits as `Int`
+  // (-16), not an out-of-range rejection.
+  let source =
+    #|fn remains(len : Int, position : Int) -> Bool {
+    #|  len - position >= 0xfffffff0
+    #|}
+    #|fn aligned(len : Int, position : Int) -> Bool {
+    #|  len - position >= 0xfffffc00
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i1 @remains(i32 %len, i32 %position)")
+  assert_has(ir, "define i1 @aligned(i32 %len, i32 %position)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "struct literal field narrows a wide literal to the field type" {
+  // `{ state: 0xFFFFFFFF }` for a `UInt32` field: the field
+  // expression is hinted with the declared field type, so the
+  // wide literal keeps its low 32 bits (crc32's `Crc32()`).
+  let source =
+    #|struct Crc32 {
+    #|  mut state : UInt32
+    #|}
+    #|fn Crc32::Crc32() -> Crc32 { { state: 0xFFFFFFFF, } }
+    #|fn Crc32::finish(self : Crc32) -> UInt32 { self.state ^ 0xFFFFFFFF }
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @Crc32__Crc32()")
+  assert_has(ir, "define i32 @Crc32__finish(ptr %self)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "struct parameter field writes reach the shared heap object" {
+  // Core mutates the receiver's `mut` fields directly in a
+  // method body (`self.buf_len += 1`, `self.state = ...` in
+  // `Md5::update`): a struct parameter is a local binding whose
+  // heap object is shared with the caller, so the write must be
+  // accepted and reach the same object.
+  let source =
+    #|struct Acc {
+    #|  mut count : Int
+    #|  mut total : Int
+    #|}
+    #|fn bump(acc : Acc, by : Int) -> Unit {
+    #|  acc.count += 1
+    #|  acc.total += by
+    #|}
+    #|fn main_acc() -> Int {
+    #|  let mut acc = Acc::{ count: 0, total: 0 }
+    #|  bump(acc, 7)
+    #|  acc.count * 100 + acc.total
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @bump(ptr %acc, i32 %by)")
+  assert_has(ir, "define i32 @main_acc()")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
 test "struct field assignment requires a let mut binding and a mut field" {
   let decl =
     #|struct Point {

@@ -3,6 +3,76 @@
 /// `c/expected.txt` carry the hand-computed numeric expectations; these
 /// tests pin the IR shape (normalization, unsigned compares, `i8`
 /// payload addressing, runtime helper calls) and the rejection rules.
+test "bytesview data() is the bytes() alias" {
+  let source =
+    #|fn backing(v : BytesView) -> Bytes {
+    #|  v.data()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @backing(ptr %v)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "UInt64::to_uint truncates to the low 32 bits" {
+  // `UInt64::to_uint` (core `int64.mbt`): truncate.
+  let source =
+    #|fn trunc_u64(x : UInt64) -> UInt {
+    #|  x.to_uint()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @trunc_u64(i64 %x)")
+  assert_has(ir, "trunc i64")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "UInt32::to_uint64 zero-extends to UInt64" {
+  // `UInt32::to_uint64` (core `intrinsics.mbt`): zero-extend.
+  let source =
+    #|fn widen_u32(x : UInt32) -> UInt64 {
+    #|  x.to_uint64()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i64 @widen_u32(i32 %x)")
+  assert_has(ir, "zext i32")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "byte unsigned widenings are container identities and zero-extends" {
+  // `Byte::to_uint` (core `byte.mbt`): the container is already
+  // the zero-extended value; `to_uint64` / `to_int64` zero-extend.
+  let ir_uint = ir_of(
+    (
+      #|fn widen(b : Byte) -> UInt {
+      #|  b.to_uint()
+      #|}
+    ),
+  )
+  assert_has(ir_uint, "define i32 @widen")
+  let ir_u64 = ir_of(
+    (
+      #|fn widen64(b : Byte) -> UInt64 {
+      #|  b.to_uint64()
+      #|}
+    ),
+  )
+  assert_has(ir_u64, "zext i32")
+  let ir_i64 = ir_of(
+    (
+      #|fn widen_i64(b : Byte) -> Int64 {
+      #|  b.to_int64()
+      #|}
+    ),
+  )
+  assert_has(ir_i64, "zext i32")
+}
+
+///|
 test "byte arithmetic normalizes to 8 bits" {
   // Constant operands fold in the IR printer, so use parameters to
   // keep the `and 255` mask visible.
@@ -155,6 +225,16 @@ test "bytes make / from_array / to_array / to_bytes helpers" {
     ),
   )
   assert_has(ir_from, "moonbit_make_bytes_raw")
+  // A slice of an `Array[Byte]` is an `ArrayView[Byte]`; the copy
+  // is the same element loop, rebased through the view.
+  let ir_from_view = ir_of(
+    (
+      #|fn f(xs : Array[Byte], lo : Int, hi : Int) -> Bytes {
+      #|  Bytes::from_array(xs[lo:hi])
+      #|}
+    ),
+  )
+  assert_has(ir_from_view, "moonbit_make_bytes_raw")
   let ir_to = ir_of(
     (
       #|fn f(bs : Bytes) -> Array[Byte] {
@@ -214,7 +294,7 @@ test "byte / bytes typing rejects bad shapes" {
     "fn f(x : Int) -> Bytes { Bytes::make(2, x) }", "'Bytes::make' initial value must be a Byte",
   )
   expect_failure(
-    "fn f(xs : Array[Int]) -> Bytes { Bytes::from_array(xs) }", "'Bytes::from_array' requires an Array[Byte]",
+    "fn f(xs : Array[Int]) -> Bytes { Bytes::from_array(xs) }", "'Bytes::from_array' requires an Array[Byte], ArrayView[Byte] or MutArrayView[Byte]",
   )
   expect_failure(
     "fn f(n : Int) -> Bytes { n.to_bytes() }", "'.to_bytes()' is only supported on String",

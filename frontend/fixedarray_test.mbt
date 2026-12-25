@@ -6,6 +6,92 @@
 /// `moonbit_make_int32_array_raw` family and header `meta` — but the type stays
 /// distinct from `Array[T]` (no unification). Writes through a
 /// `let mut` binding are bounds-checked and trap out of range.
+test "FixedArray::copy returns a fresh FixedArray of the same elements" {
+  // Core `FixedArray::copy(self)`: a fresh `FixedArray[T]` of the
+  // receiver's length, blitted element-for-element.
+  let source =
+    #|fn dup(xs : FixedArray[UInt64]) -> FixedArray[UInt64] {
+    #|  xs.copy()
+    #|}
+    #|fn dup_bytes(xs : FixedArray[Byte]) -> FixedArray[Byte] {
+    #|  xs.copy()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @dup(ptr %xs)")
+  assert_has(ir, "define ptr @dup_bytes(ptr %xs)")
+  assert_has(ir, "fa_copy_self")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+  expect_failure(
+    "fn f(s : String) -> Unit { let _ = s.copy() }", "'.copy()' target: expected an Array, FixedArray, HashMap or HashSet type, found String",
+  )
+  // A user struct's own `Type::copy` dispatches through the generic
+  // method machinery, not the container copy nodes.
+  let struct_source =
+    #|struct State {
+    #|  a : UInt32
+    #|  b : UInt32
+    #|}
+    #|fn State::copy(self : State) -> State {
+    #|  { a: self.a, b: self.b }
+    #|}
+    #|fn clone_it(s : State) -> State { s.copy() }
+  let struct_ir = ir_of(struct_source)
+  assert_has(struct_ir, "define ptr @clone_it(ptr %s)")
+}
+
+///|
+test "FixedArray::blit_from_bytes guards its ranges and copies bytes" {
+  // Core `FixedArray::blit_from_bytes(self : FixedArray[Byte],
+  // bytes_offset, src : Bytes, src_offset, length)`: guarded bulk
+  // byte copy; out-of-range ranges trap.
+  let source =
+    #|fn blit(dst : FixedArray[Byte], src : Bytes) -> Unit {
+    #|  dst.blit_from_bytes(1, src, 2, 3)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @blit(ptr %dst, ptr %src)")
+  assert_has(ir, "call void @mb_abort()")
+  assert_has(ir, "fa_blit_bytes")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+  expect_failure(
+    "fn f(xs : FixedArray[Int], src : Bytes) -> Unit { xs.blit_from_bytes(0, src, 0, 1) }",
+    "'FixedArray::blit_from_bytes' target: expected a FixedArray[Byte] type, found FixedArray[Int]",
+  )
+  expect_failure(
+    "fn f(xs : FixedArray[Byte], src : BytesView) -> Unit { xs.blit_from_bytes(0, src, 0, 1) }",
+    "'FixedArray::blit_from_bytes' source: expected a Bytes type, found BytesView",
+  )
+}
+
+///|
+test "FixedArray::fill guards its range and fills from start to end" {
+  // Core `FixedArray::fill(self, value, start~, end?)`: guarded
+  // (out-of-range traps), `end` defaults to the length, an empty
+  // target is a no-op.
+  let source =
+    #|fn fill_all(xs : FixedArray[Byte]) -> Unit {
+    #|  xs.fill(b'\x00')
+    #|}
+    #|fn fill_range(xs : FixedArray[Byte], lo : Int, hi : Int) -> Unit {
+    #|  xs.fill(b'\xFF', start=lo, end=hi)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @fill_all(ptr %xs)")
+  assert_has(ir, "call void @mb_abort()")
+  assert_has(ir, "fa_fill_checked")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+  expect_failure(
+    "fn f(xs : FixedArray[Byte]) -> Unit { xs.fill(true) }", "'.fill()' value: expected Byte, found Bool",
+  )
+  expect_failure(
+    "fn f(xs : Array[Byte]) -> Unit { xs.fill(b'\\x00') }", "'.fill()' target: expected a FixedArray or UninitializedArray type, found Array[Byte]",
+  )
+}
+
+///|
 test "FixedArray[Int] literal reads and writes through a let mut binding" {
   let source =
     #|fn fa_int_lit() -> Int {

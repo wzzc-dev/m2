@@ -1198,15 +1198,24 @@ test "unsafe_get/unsafe_set/unsafe_view reject bad receivers and arguments" {
   )
   // (`.unsafe_get()` keeps rejecting labelled arguments: it is a
   // fixed-shape builtin form, not a declared signature.)
-  // unsafe_set accepts Array and MutArrayView only.
+  // unsafe_set accepts Array, MutArrayView and FixedArray.
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let v = xs[0:2]; v.unsafe_set(0, 9); v.length() }",
-    "'.unsafe_set()' target: expected an Array or MutArrayView type, found ArrayView[Int]",
+    "'.unsafe_set()' target: expected an Array, MutArrayView or FixedArray type, found ArrayView[Int]",
   )
   expect_failure(
-    "fn f() -> Int { let mut xs : FixedArray[Int] = [1, 2]; xs.unsafe_set(0, 9); xs[0] }",
-    "'.unsafe_set()' target: expected an Array or MutArrayView type, found FixedArray[Int]",
+    "fn f(xs : Array[Int]) -> Int { let v = xs[0:2]; v.unsafe_set(0, true); v.length() }",
+    "'.unsafe_set()' target: expected an Array, MutArrayView or FixedArray type, found ArrayView[Int]",
   )
+  let fa_set = ir_of(
+    (
+      #|fn f(xs : FixedArray[Int]) -> Int {
+      #|  xs.unsafe_set(0, 9)
+      #|  xs[0]
+      #|}
+    ),
+  )
+  assert_has(fa_set, "store i32")
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(); v.unsafe_set(0, true); v.length() }",
     "argument of '.unsafe_set': expected Int, found Bool",

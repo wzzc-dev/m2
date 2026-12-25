@@ -217,15 +217,26 @@ test "Type::method receiver field assignment with self" {
 }
 
 ///|
-test "ordinary parameter field assignment stays rejected" {
-  let bad =
+test "struct parameter field assignment reaches the shared heap object" {
+  // Batch 1: a struct-typed parameter is a local binding whose
+  // heap object is shared with the caller, so writing through a
+  // `mut` field is accepted (cell-allocated at lowering).
+  let source =
     #|struct Point {
     #|  mut x : Int32
     #|}
     #|fn reset(p : Point) -> Unit {
     #|  p.x = 0
     #|}
-  expect_failure(bad, "cannot assign field '.x' of immutable variable 'p'")
+    #|fn main_point() -> Int32 {
+    #|  let mut p = Point::{ x: 7 }
+    #|  reset(p)
+    #|  p.x
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @reset(ptr %p)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
 }
 
 ///|

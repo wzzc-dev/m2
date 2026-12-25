@@ -45,7 +45,7 @@ test "qualified trait constraint on a generic function resolves and checks" {
     #|}
   let ir = qualified_eq_ir(source)
   assert_has(ir, "define ptr @probe__eqpkg__Counter(ptr %x)")
-  assert_has(ir, "call ptr @probe__eqpkg__Counter(ptr %c)")
+  assert_has(ir, "call ptr @probe__eqpkg__Counter(ptr %")
 }
 
 ///|

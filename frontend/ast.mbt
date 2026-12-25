@@ -138,7 +138,7 @@ pub enum Ty {
   /// the `#intrinsic` blit/fill entry points or after `unsafe_set`.
   TyUninitializedArray(Ty)
   TyVar(String)
-  TyFn(Array[Ty], Ty, Bool)
+  TyFn(Array[Ty], Ty, Ty?)
   /// A named `struct` type (heap object, see `object-model-design.md`).
   TyStruct(String)
   /// A named `enum` type (heap object, see `object-model-design.md`).
@@ -619,6 +619,11 @@ priv enum SubExpr {
   /// slot and any previously stored reference element is released.
   /// Result `Unit`.
   SFixedArrayFill(SubExpr, SubExpr, SubExpr, SubExpr)
+  /// `FixedArray::fill(self, value, start~, end?)` (core
+  /// `builtin/fixedarray.mbt`): guarded fill of
+  /// `target[start .. end)` (`end` defaults to the length).
+  /// Result `Unit`.
+  SFixedArrayFillChecked(SubExpr, SubExpr, SubExpr, SubExpr?)
   /// `#intrinsic("%fixedarray.copy")`: bulk copy of `len` elements
   /// from `src[src_offset .. src_offset+len)` into
   /// `dst[dst_offset .. dst_offset+len)` (core
@@ -628,6 +633,15 @@ priv enum SubExpr {
   /// `dst.buffer().0` / `src.buffer().0`). Memmove order when
   /// `dst` and `src` alias; no bounds check. Result `Unit`.
   SFixedArrayCopy(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
+  /// `FixedArray::blit_from_bytes(self, bytes_offset, src,
+  /// src_offset, length)` (core `builtin/bytes.mbt`): guarded bulk
+  /// copy of `length` bytes from `src` (`Bytes`) into a
+  /// `FixedArray[Byte]` receiver; out-of-range ranges trap.
+  /// Result `Unit`.
+  SFixedArrayBlitFromBytes(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
+  /// `FixedArray::copy(self)` (core `builtin/fixedarray.mbt`):
+  /// a fresh `FixedArray` holding a copy of every element.
+  /// Result `FixedArray[T]`.
   /// `FixedArray::is_sorted(arr)` (core `builtin/array_sort.mbt`):
   /// `true` iff every adjacent pair satisfies `prev <= next` under
   /// the element `Compare` order (empty / singleton arrays are
@@ -1527,6 +1541,15 @@ priv struct ExtractCtx {
   /// types come from the use site's expected function type.
   /// Filled alongside `builtin_methods`.
   builtin_method_arities : Map[String, Int32]
+  /// `Type::method` declarations of direct imports, keyed by
+  /// `alias__Type::method` (the `Dot(pkg, id)` head of an
+  /// `@alias.Type::method` call folded to the bare type name by
+  /// the `Method` arm). Pre-seeded by
+  /// `extract_program_with_file_targets_imported` /
+  /// `extract_program_with_prefix_imported` after the import
+  /// surfaces are resolved; empty during the initial extraction
+  /// of imported packages themselves.
+  imported_methods : Map[String, String]
   /// Bare source names of every top-level function declared by this
   /// package (`TopFuncDef` binders, `pub` and non-`pub` alike).
   /// `resolve_using_name` consults it when extracting an imported
@@ -1708,6 +1731,27 @@ fn parse_plain_int_literal(text : String) -> SubExpr raise FrontendError {
   }
   if value >= -2147483648L && value <= 2147483647L {
     SIntLit(value.to_int())
+  } else if (
+      text.has_prefix("0x") ||
+      text.has_prefix("0X") ||
+      text.has_prefix("0b") ||
+      text.has_prefix("0o")
+    ) &&
+    value >= 0L &&
+    value <= 0xFFFFFFFFL &&
+    (value & 0xF) == 0L &&
+    (value & 0xFFFF0000L) == 0xFFFF0000L {
+    // A 32-bit all-ones high-half mask (`0xfffffff0`, `0xfffffc00`):
+    // core writes alignment masks this way and the `Int` operand is
+    // the mask's two's-complement value. Other 32-bit hex literals
+    // stay wide so an unannotated `Int` use is rejected.
+    SIntLit(
+      if value >= 0x80000000L {
+        (value - 0x100000000L).to_int()
+      } else {
+        value.to_int()
+      },
+    )
   } else {
     SIntWideLit(value)
   }
@@ -3229,6 +3273,8 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyBytes
+            | TyBytesView
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -3549,12 +3595,23 @@ fn extract_type(
       // A `raise` clause makes the function type a raising one
       // (carried by `TyFn`'s flag); the specific error type is not
       // distinguished downstream, only that a call may raise.
-      let raising = match err {
-        NoErrorType | Noraise(..) => false
-        ErrorType(..) | DefaultErrorType(..) => true
+      let fn_err = match err {
+        NoErrorType => None
+        Noraise(..) => None
+        DefaultErrorType(..) => Some(TyNamed("Failure"))
+        ErrorType(ty~) =>
+          match extract_type(ty, type_params, ctx) {
+            TyNamed(name) => Some(TyNamed(name))
+            TyVar(name) if type_params.contains(name) => Some(TyVar(name))
+            other =>
+              raise error_at(
+                loc,
+                "only the 'Failure' error type or a user suberror type is supported in the subset, got \{ty_name(other)}",
+              )
+          }
         MaybeError(..) =>
           raise error_at(
-            loc, "only a named error type is supported in the subset (no '?' error suffix)",
+            loc, "only the 'Failure' error type or a user suberror type is supported in the subset (no '?' error suffix)",
           )
       }
       match is_async {
@@ -3575,7 +3632,7 @@ fn extract_type(
       for arg in args.to_array() {
         param_tys.push(extract_type(arg, type_params, ctx))
       }
-      TyFn(param_tys, extract_type(res, type_params, ctx), raising)
+      TyFn(param_tys, extract_type(res, type_params, ctx), fn_err)
     }
     Tuple(tys~, loc~) => {
       let elems : Array[Ty] = []
@@ -3653,12 +3710,19 @@ fn subst_ty(ty : Ty, names : Array[String], values : Array[Ty]) -> Ty {
       }
       TyNamedArgs(name, substituted)
     }
-    TyFn(params, ret, raising) => {
+    TyFn(params, ret, err_ty) => {
       let substituted : Array[Ty] = []
       for param in params {
         substituted.push(subst_ty(param, names, values))
       }
-      TyFn(substituted, subst_ty(ret, names, values), raising)
+      TyFn(
+        substituted,
+        subst_ty(ret, names, values),
+        match err_ty {
+          Some(e) => Some(subst_ty(e, names, values))
+          None => None
+        },
+      )
     }
     TyTuple(elems) => {
       let substituted : Array[Ty] = []
@@ -5316,24 +5380,13 @@ fn extract_expr(
               // spelling: route to the synthesized function (the
               // instance key resolves the generic form at
               // typecheck, exactly like a bare call).
-              let type_name = match type_name.name {
-                Ident(name~) => name
-                Dot(pkg~, id~) =>
-                  resolve_qualified_name(ctx, pkg, id, loc) catch {
-                    FrontendError(message) => raise error_at(loc, message)
-                  }
+              let (type_name, qualified_pkg) = match type_name.name {
+                Dot(pkg~, id~) => (id, Some(pkg))
+                Ident(name~) => (name, None)
                 _ =>
                   raise error_at(
                     loc, "qualified identifiers are not supported in the subset",
                   )
-              }
-              // A qualified `@alias.Type::method` names an imported
-              // package's declaration directly: the merged typecheck
-              // resolves the mangled `alias__Type::method` name from
-              // the imported surface (the local `ctx` tables only
-              // hold this package's own declarations).
-              if type_name.contains("__") {
-                return SCall(type_name + "::" + method_name.name, arguments)
               }
               // A qualified `@alias.Type::method` call indexes the
               // bare `Type::method` spelling: the declaring
@@ -5357,6 +5410,26 @@ fn extract_expr(
               match
                 ctx.builtin_methods.get(bare_receiver + "::" + method_name.name) {
                 Some(internal) => return SCall(internal, arguments)
+                None => ()
+              }
+              // A `Type::method` declaration of an imported package,
+              // spelled `@alias.Type::method` in the importing
+              // package's bodies. The `Dot(pkg, id)` head above was
+              // folded to the bare type name, so the imported index
+              // (filled by `check_program_with_imports` once the
+              // import surfaces are resolved) is keyed by
+              // `alias__Type::method`; try each direct import alias
+              // in turn. Bare local `Type::method` spellings keep
+              // the constructor fallbacks below.
+              match qualified_pkg {
+                Some(alias_) =>
+                  match
+                    ctx.imported_methods.get(
+                      alias_ + "__" + type_name + "::" + method_name.name,
+                    ) {
+                    Some(internal) => return SCall(internal, arguments)
+                    None => ()
+                  }
                 None => ()
               }
               // `Bytes::make` / `Bytes::from_array` -- core
@@ -7545,6 +7618,32 @@ fn extract_expr(
                   loc, "'.blit_from_array()' takes exactly one positional source argument in the subset",
                 )
             }
+          } else if method_name.name == "blit_from_bytes" {
+            // `FixedArray::blit_from_bytes(self, bytes_offset, src,
+            // src_offset, length)`: exactly four positional
+            // arguments; labelled arguments are rejected.
+            if args.length() != 4 {
+              raise error_at(
+                loc, "'.blit_from_bytes()' takes exactly four arguments in the subset",
+              )
+            }
+            let positional : Array[SubExpr] = []
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => positional.push(extract_expr(arg.value, ctx))
+                _ =>
+                  raise error_at(
+                    loc, "'.blit_from_bytes()' takes only positional arguments in the subset",
+                  )
+              }
+            }
+            SFixedArrayBlitFromBytes(
+              extract_expr(self, ctx),
+              positional[0],
+              positional[1],
+              positional[2],
+              positional[3],
+            )
           } else if method_name.name == "slice" {
             if args.length() != 1 && args.length() != 2 {
               raise error_at(
@@ -8520,6 +8619,58 @@ fn extract_expr(
               )
             }
             STOOwned(extract_expr(self, ctx))
+          } else if method_name.name == "fill" {
+            // `FixedArray::fill(self, value, start~ = 0, end?)`
+            // (core `builtin/fixedarray.mbt`): the first positional
+            // argument is the value, `start~` / `end?` are labelled.
+            // Other receivers (`Array::fill`, `String::fill`) fall
+            // through to the generic `SMethodCall` arm.
+            let (positional, labelled) = extract_call_args(args, loc, ctx)
+            if positional.length() != 1 {
+              raise error_at(
+                loc, "'.fill()' takes exactly one positional argument in the subset",
+              )
+            }
+            let mut start : SubExpr? = None
+            let mut end : SubExpr? = None
+            for (label, expr, is_option) in labelled {
+              match label {
+                "start" =>
+                  if is_option {
+                    raise error_at(
+                      loc, "'.fill()' 'start~' must be a plain labelled argument in the subset",
+                    )
+                  } else if start.is_some() {
+                    raise error_at(
+                      loc, "duplicate 'start~' argument in '.fill()' in the subset",
+                    )
+                  } else {
+                    start = Some(expr)
+                  }
+                "end" =>
+                  if end.is_some() {
+                    raise error_at(
+                      loc, "duplicate 'end?' argument in '.fill()' in the subset",
+                    )
+                  } else {
+                    end = Some(expr)
+                  }
+                _ =>
+                  raise error_at(
+                    loc,
+                    "unsupported labelled argument '\{label}' in '.fill()' in the subset",
+                  )
+              }
+            }
+            SFixedArrayFillChecked(
+              extract_expr(self, ctx),
+              match start {
+                Some(s) => s
+                None => SIntLit(0)
+              },
+              positional[0],
+              end,
+            )
           } else if method_name.name == "is_empty" {
             if args.length() != 0 {
               raise error_at(
@@ -9319,7 +9470,16 @@ fn extract_closure(
   // distinguished, only the raising flag.
   let raising = match func.error_type {
     NoErrorType | Noraise(..) => false
-    ErrorType(..) | DefaultErrorType(..) => true
+    // A bare `raise` clause (`DefaultErrorType`) is the parser's
+    // default and is accepted like `NoErrorType`: closures carry
+    // only the raising flag, not a distinguished error type.
+    DefaultErrorType(..) => false
+    // A named error type on a function literal is not carried
+    // by `SClosure` (only the raising flag), so it is rejected
+    // here; a bare `raise` clause is the parser default and is
+    // accepted above.
+    ErrorType(..) =>
+      raise error_at(loc, "error types are not supported in the subset")
     MaybeError(..) =>
       raise error_at(
         loc, "only a named error type is supported in the subset (no '?' error suffix)",
@@ -9874,12 +10034,19 @@ fn materialize_self_ty(ty : Ty, receiver : String) -> Ty {
       }
       TyNamedArgs(name, substituted)
     }
-    TyFn(params, ret, raising) => {
+    TyFn(params, ret, err_ty) => {
       let substituted : Array[Ty] = []
       for param in params {
         substituted.push(materialize_self_ty(param, receiver))
       }
-      TyFn(substituted, materialize_self_ty(ret, receiver), raising)
+      TyFn(
+        substituted,
+        materialize_self_ty(ret, receiver),
+        match err_ty {
+          Some(e) => Some(materialize_self_ty(e, receiver))
+          None => None
+        },
+      )
     }
     TyTuple(elems) => {
       let substituted : Array[Ty] = []
@@ -10050,12 +10217,17 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
       }
     // A user-defined struct/enum receiver (`Coroutine::wake`):
     // the parameter spells the declared type by name (still
-    // unresolved `TyNamed` at extraction time).
+    // unresolved `TyNamed` at extraction time). When extracting an
+    // imported package the declaration-level spelling carries the
+    // alias prefix (`crc64__Table`), while the receiver head is the
+    // bare `Ident` name; any `__`-prefixed spelling whose tail is
+    // the receiver matches.
     _ =>
       match self_ty {
-        TyNamed(name) if name == receiver => true
-        TyStruct(name) if name == receiver => true
-        TyNamedArgs(name, _) if name == receiver => true
+        TyNamed(name) => name == receiver || name.ends_with("__" + receiver)
+        TyStruct(name) => name == receiver || name.ends_with("__" + receiver)
+        TyNamedArgs(name, _) =>
+          name == receiver || name.ends_with("__" + receiver)
         _ => false
       }
   }
@@ -10226,7 +10398,16 @@ fn extract_enum_decl(
       "declared enum '\{decl.tycon}' has no body in the subset",
     )
   }
-  if decl.deriving.length() != 0 || has_attr_named(decl.attrs, "derive") {
+  // A user `suberror` may carry `#derive(...)` / `#visibility(...)`
+  // (core's `encoding/hex` `Malformed` does): the payload channel
+  // carries no trait obligations in the subset, so those attributes
+  // are accepted there. Ordinary enums keep the rejection.
+  let is_suberror = match decl.components {
+    Error(_) => true
+    _ => false
+  }
+  if !is_suberror &&
+    (decl.deriving.length() != 0 || has_attr_named(decl.attrs, "derive")) {
     raise error_at(
       decl.loc,
       "deriving on enum '\{decl.tycon}' is not supported in the subset",
@@ -11344,7 +11525,7 @@ fn collect_tyvars(ty : Ty, out : Array[String]) -> Unit {
       for arg in args {
         collect_tyvars(arg, out)
       }
-    TyFn(params, ret, raising) => {
+    TyFn(params, ret, err_ty) => {
       for param in params {
         collect_tyvars(param, out)
       }
@@ -11405,7 +11586,7 @@ fn check_alias_target(
       for elem in elems {
         check_alias_target(elem, params, bad)
       }
-    TyFn(params_, ret, raising) => {
+    TyFn(params_, ret, err_ty) => {
       for param in params_ {
         check_alias_target(param, params, bad)
       }
@@ -11786,6 +11967,43 @@ fn is_builtin_suberror_decl(decl : @syntax.TypeDecl) -> Bool {
 }
 
 ///|
+/// Whether `decl` is a user `suberror` the subset can degrade to
+/// the string-channel `raise`: exactly one constructor, named
+/// after the type (`Malformed` in `Malformed(StringView)`), with
+/// exactly one heap payload argument (`String`, `StringView` or
+/// `BytesView`). The declaration extracts as an ordinary
+/// single-variant enum (see `extract_enum_decl`); `raise
+/// Name(payload)` then lowers to a `String` channel store and
+/// catch patterns bind the payload. Any other shape (multiple
+/// constructors, a differently-named constructor, zero or
+/// multiple arguments, a scalar payload) keeps the rejection.
+fn is_user_suberror_decl(decl : @syntax.TypeDecl) -> Bool {
+  if decl.is_declare || decl.params.length() != 0 {
+    return false
+  }
+  match decl.components {
+    Error(EnumPayload(constrs)) => {
+      let variants = constrs.to_array()
+      if variants.length() != 1 ||
+        variants[0].name.name != decl.tycon ||
+        variants[0].tag is Some(_) {
+        return false
+      }
+      match variants[0].args {
+        Some(args) => {
+          let params = args.to_array()
+          (params.length() == 1 && is_bare_type_name(params[0].ty, "String")) ||
+          is_bare_type_name(params[0].ty, "StringView") ||
+          is_bare_type_name(params[0].ty, "BytesView")
+        }
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+///|
 /// Whether `a` and `b` hold the same strings in the same order.
 fn string_array_eq(a : Array[String], b : Array[String]) -> Bool {
   if a.length() != b.length() {
@@ -11914,7 +12132,7 @@ fn is_builtin_enum_decl(decl : @syntax.TypeDecl) -> Bool {
 fn extract_program(
   source : String,
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
-  extract_program_with_prefix(source, None, "native", Map([]))
+  extract_program_with_prefix(source, None, "native", Map([]), Map([]))
 }
 
 ///|
@@ -12031,17 +12249,41 @@ fn filter_source_by_file_targets(
 /// declarations never reach any pre-pass or the main loop. An
 /// empty `file_targets` map is a no-op, keeping the historical
 /// single-file behaviour.
+
+///|
+/// The main package's direct import declarations, parsed without
+/// extracting any body: the compile entry points use this to build
+/// the `alias__Type::method` index (`collect_imported_methods`)
+/// before extracting the package, so `@alias.Type::method(...)`
+/// calls resolve at extraction time. Applying
+/// `filter_source_by_file_targets` first keeps `#cfg`-excluded
+/// files out of the import list exactly as they are out of the
+/// extraction.
+fn import_decls_of(
+  source : String,
+  file_targets : Map[String, Array[String]],
+  target : String,
+) -> Array[SubImport] raise FrontendError {
+  let (_, rewritten) = parse_effect_declarations(
+    filter_source_by_file_targets(source, file_targets, target),
+  )
+  collect_import_ctx(parse_impls(rewritten)).imports
+}
+
+///|
 fn extract_program_with_file_targets(
   source : String,
   file_targets : Map[String, Array[String]],
   target : String,
   import_sources : Map[String, String],
+  imported_methods : Map[String, String],
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
   extract_program_with_prefix(
     filter_source_by_file_targets(source, file_targets, target),
     None,
     target,
     import_sources,
+    imported_methods,
   )
 }
 
@@ -12066,6 +12308,7 @@ fn extract_program_with_prefix(
   prefix : String?,
   target : String,
   import_sources : Map[String, String],
+  imported_methods : Map[String, String],
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
   let (effects, rewritten) = parse_effect_declarations(source)
   let impls = parse_impls(rewritten)
@@ -12226,6 +12469,7 @@ fn extract_program_with_prefix(
     intrinsic_methods,
     builtin_methods,
     builtin_method_arities,
+    imported_methods,
     type_aliases: Map([]),
     valtype_tuples: Map([]),
     tuple_structs: Map([]),
@@ -12441,6 +12685,19 @@ fn extract_program_with_prefix(
       // are supported.
       TopTest(expr~, name~, params~, is_async~, loc~, attrs~, ..) => {
         if !cfg_accepted(attrs, target) {
+          continue
+        }
+        // `#skip(...)` marks a test the runner must not execute
+        // (bench's slow benchmarking tests): dropping it at
+        // extraction matches the official runner's behaviour, so
+        // its body is never extracted or typechecked.
+        let mut skipped = false
+        for attr in attrs.to_array() {
+          if attr.name() == Some("skip") {
+            skipped = true
+          }
+        }
+        if skipped {
           continue
         }
         match is_async {
@@ -13243,6 +13500,29 @@ fn fold_const_expr_with_consts(
       }
     }
     Group(expr~, ..) => fold_const_expr_with_consts(expr, ctx, folded)
+    Array(exprs~, is_iter~, ..) =>
+      if is_iter {
+        NotFoldable
+      } else {
+        // A literal array of folded elements (`let crc32_s0 :
+        // ReadOnlyArray[UInt32] = [ ... ]`) folds to an `SArrayLit`
+        // like a scalar literal: the declaration then keeps the
+        // folded-literal path instead of degrading to a global
+        // variable, which counted array types cannot use (no
+        // runtime root registration). Elements may reference
+        // already-folded constants; an unresolved reference
+        // defers the whole array, a non-foldable element (a call)
+        // rejects it.
+        let folded_elems : Array[SubExpr] = []
+        for e in exprs.to_array() {
+          match fold_const_expr_with_consts(e, ctx, folded) {
+            Folded(v) => folded_elems.push(v)
+            UnresolvedRef => return UnresolvedRef
+            NotFoldable => return NotFoldable
+          }
+        }
+        Folded(SArrayLit(folded_elems))
+      }
     Ident(id~, ..) =>
       match id.name {
         Ident(name~) =>
@@ -13641,6 +13921,7 @@ fn collect_import_ctx(
     intrinsic_methods: Map([]),
     builtin_methods: Map([]),
     builtin_method_arities: Map([]),
+    imported_methods: Map([]),
     type_aliases: Map([]),
     valtype_tuples: Map([]),
     tuple_structs: Map([]),
@@ -15079,6 +15360,7 @@ fn inline_prim_known(name : String) -> Bool {
     | "%i64_to_f64_reinterpret"
     | "%i64_to_byte"
     | "%i64_to_u16"
+    | "%i64_to_i16"
     | "%i64.to_u64_reinterpret"
     | "%u32.add"
     | "%u32.sub"
@@ -16028,6 +16310,13 @@ fn resolve_qualified_name(
   name : String,
   loc : @basic.Location,
 ) -> String raise FrontendError {
+  // `builtin` is the prelude package: its functions (`fail`,
+  // `abort`, ...) are surface builtins resolved by bare name at
+  // typecheck, never imported sources, so `@builtin.fail` is the
+  // bare `fail` spelling even when the import block is skipped.
+  if alias_ == "builtin" {
+    return name
+  }
   let mut found = false
   for imp in ctx.imports {
     if imp.alias_ == alias_ {

@@ -142,6 +142,33 @@ test "Int32::min rejects wrong arity" {
 }
 
 ///|
+test "Int32::min dot form picks the smaller operand" {
+  let source =
+    #|fn pick_min_dot(a : Int32, b : Int32) -> Int32 { a.min(b) }
+  let ir = ir_of(source)
+  assert_has(ir, "int_min_merge")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "Int32::min dot form binds plain literals as Int32" {
+  let source =
+    #|fn pick_min_dot_lit(x : Int32) -> Int32 { x.min(7) }
+  let ir = ir_of(source)
+  assert_has(ir, "int_min_merge")
+}
+
+///|
+test "Int32::min dot form rejects wrong arity" {
+  let bad =
+    #|fn bad(a : Int32) -> Int32 { a.min() }
+  expect_failure(
+    bad, "method call '.min()' on a Int value expects 1 argument(s), got 0",
+  )
+}
+
+///|
 test "Int32::min rejects non-Int32 operands" {
   let bad_double =
     #|fn bad(a : Double, b : Double) -> Double { Int32::min(a, b) }

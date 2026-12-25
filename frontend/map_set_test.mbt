@@ -603,7 +603,7 @@ test "HashMap and HashSet: remove_and_get and copy on wrong receivers are reject
       #|  n.copy()
       #|}
     ),
-    "'.copy()' target: expected an Array, HashMap or HashSet type",
+    "'.copy()' target: expected an Array, FixedArray, HashMap or HashSet type",
   )
 }
 

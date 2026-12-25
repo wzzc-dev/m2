@@ -528,3 +528,49 @@ test "import: acceptance testpkg_source stays in sync with the member package" {
   assert_true(acceptance.contains("pub trait Sized".to_string_view()))
   assert_true(acceptance.contains("impl[T] Sized for Box[T]".to_string_view()))
 }
+
+///|
+let statepkg_source : String =
+  #|pub struct State {
+  #|  mut count : Int
+  #|}
+  #|
+  #|pub fn State::new() -> State {
+  #|  { count: 0 }
+  #|}
+  #|
+  #|pub fn State::reset(self : State) -> Unit {
+  #|  self.count = 0
+  #|}
+  #|
+  #|pub fn State::bump(self : State) -> Unit {
+  #|  self.count += 1
+  #|}
+
+///|
+test "imported package Type::method resolves through the import index" {
+  // `@statepkg.State::new()` / `@statepkg.State::reset(s)` must find
+  // the imported package's `Type::method` declarations even though
+  // the main package's own `builtin_methods` table does not contain
+  // them; the two-phase extraction pre-seeds the index from the
+  // import declarations before the main package is extracted.
+  let source =
+    #|import { "wzzc-dev/statepkg" }
+    #|
+    #|fn use_it() -> Int {
+    #|  let s = @statepkg.State::new()
+    #|  @statepkg.State::bump(s)
+    #|  @statepkg.State::reset(s)
+    #|  s.count
+    #|}
+  let ir = @frontend.compile_ir_with_imports(
+    source,
+    Map([("wzzc-dev/statepkg", statepkg_source)]),
+  ).to_string() catch {
+    FrontendError(message) => fail("unexpected FrontendError: " + message)
+  }
+  assert_has(ir, "define ptr @statepkg__State__new()")
+  assert_has(ir, "define void @statepkg__State__reset(ptr %self)")
+  assert_has(ir, "define void @statepkg__State__bump(ptr %self)")
+  assert_has(ir, "define i32 @use_it()")
+}

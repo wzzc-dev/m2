@@ -20,7 +20,10 @@ test "generic function with trait constraint monomorphizes per type" {
   let ir = ir_of(source)
   assert_has(ir, "define i32 @greet_of__Point(ptr %t)")
   assert_has(ir, "define i32 @greet_point_via_constraint()")
-  assert_has(ir, "call i32 @impl_Greeter_Point_greet(ptr %t)")
+  // Struct-typed parameters are cell-allocated (a `mut` field
+  // write through a parameter must reach the shared heap object),
+  // so the trait dispatch loads the parameter from its cell.
+  assert_has(ir, "call i32 @impl_Greeter_Point_greet(ptr %2)")
   assert_has(ir, "call i32 @greet_of__Point(ptr %0)")
 }
 

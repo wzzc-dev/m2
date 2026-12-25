@@ -1004,3 +1004,43 @@ test "intrinsic %u64.mul_wide rejects non-UInt64 operands" {
     source, "argument 2 of call to 'uint64_mul_wide': expected UInt64, found Int",
   )
 }
+
+///|
+test "intrinsic Int16 conversions narrow and widen like the UInt16 family" {
+  // Core's `int16.mbt` declares these as one-line intrinsics;
+  // `%i16_to_i32` / `%i16_to_byte` are identities through the
+  // sign-normalized i32 payload, `%i16_to_i64` sign-extends, and
+  // the `to_i16` prims mask through `normalize_int16`.
+  let source =
+    #|pub fn Int16::to_int(self : Int16) -> Int = "%i16_to_i32"
+    #|
+    #|pub fn Int16::to_int64(self : Int16) -> Int64 = "%i16_to_i64"
+    #|
+    #|pub fn Int16::to_byte(self : Int16) -> Byte = "%i16_to_byte"
+    #|
+    #|pub fn Int16::from_int(self : Int32) -> Int16 = "%i32_to_i16"
+    #|
+    #|pub fn Int16::from_int64(self : Int64) -> Int16 = "%i64_to_i16"
+    #|
+    #|pub fn Int16::from_byte(self : Byte) -> Int16 = "%byte_to_i16"
+    #|
+    #|fn widen(x : Int16) -> Int {
+    #|  x.to_int()
+    #|}
+    #|
+    #|fn widen64(x : Int16) -> Int64 {
+    #|  x.to_int64()
+    #|}
+    #|
+    #|fn narrow(x : Int) -> Int16 {
+    #|  Int16::from_int(x)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @Int16__to_int(i32 %self)")
+  assert_has(ir, "define i64 @Int16__to_int64(i32 %self)")
+  assert_has(ir, "sext i32")
+  assert_has(ir, "define i32 @Int16__from_int(i32 %self)")
+  assert_has(ir, "define i32 @Int16__from_int64(i64 %self)")
+  assert_has(ir, "define i32 @Int16__from_byte(i32 %self)")
+  assert_has(ir, "and i32")
+}

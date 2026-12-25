@@ -174,6 +174,18 @@ test "string unsafe_get: String::unsafe_get reads an absolute code unit" {
 }
 
 ///|
+test "bytes unsafe_get: Bytes::unsafe_get reads an absolute byte" {
+  let source =
+    #|fn byte(b : Bytes, i : Int) -> Byte {
+    #|  b.unsafe_get(i)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @byte")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
 test "stringview start_offset: StringView::start_offset loads field 1" {
   let ir = ir_of(
     (

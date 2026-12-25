@@ -9,6 +9,25 @@
 /// lowered IR shape (binder slots, condition, step, nobreak).
 
 ///|
+test "discarded range loop variable binds a hidden name" {
+  // `for _ in 0..<8` (crc64's bitwise reference): the body reads
+  // no loop variable, so the loop binds a hidden fresh name.
+  let source =
+    #|fn spin8(x : Int) -> Int {
+    #|  let mut acc = x
+    #|  for _ in 0..<8 {
+    #|    acc = acc + 1
+    #|  }
+    #|  acc
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @spin8(i32 %x)")
+  assert_has(ir, "%for___for_discard_")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
 test "range for with init desugars to SFor binder slots" {
   let source =
     #|fn accumulate(n : Int) -> Int {
