@@ -6184,6 +6184,8 @@ fn Lowerer::lower_expr(
       self.lower_fixed_array_copy(
         dst, dst_offset, src, src_offset, len, env, mut_env, loops,
       )
+    TEIsSorted(target, elem_ty) =>
+      self.lower_fixed_array_is_sorted(target, elem_ty, env, mut_env, loops)
     TEUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) =>
       self.lower_uninit_make_with_blit(
         src, allocate_len, src_offset, dst_offset, blit_len, env, mut_env, loops,
@@ -13528,6 +13530,30 @@ fn Lowerer::lower_prim(
       }
       None
     }
+    "%int.min" => {
+      // `Int32::min(a, b)`: `a` when `a < b`, else `b` — a branch
+      // on the already-lowered operands so each is evaluated once.
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      let less = self.builder.createICmpSLT(a, b)
+      let func = self.builder.getInsertFunction()
+      let a_bb = self.add_block(func, "int_min_a")
+      let b_bb = self.add_block(func, "int_min_b")
+      let merge_bb = self.add_block(func, "int_min_merge")
+      let _ = self.builder.createCondBr(less, a_bb, b_bb)
+      self.builder.setInsertPoint(a_bb)
+      let _ = self.builder.createBr(merge_bb)
+      self.builder.setInsertPoint(b_bb)
+      let _ = self.builder.createBr(merge_bb)
+      self.builder.setInsertPoint(merge_bb)
+      let phi = self.builder.createPHI(
+        (self.i32_ty : &@IR.IntegerType),
+        name=self.fresh_name("int_min_result"),
+      )
+      let _ = phi.addIncoming(a, a_bb)
+      let _ = phi.addIncoming(b, b_bb)
+      Some((phi : &@IR.Value))
+    }
     "%bool_not" => {
       let value = lower_arg(args[0], "argument")
       Some(
@@ -16880,6 +16906,104 @@ fn Lowerer::lower_fixed_array_fill(
 /// value copy, not an ownership transfer, matching how the
 /// frontend already models `#owned` call arguments as fresh owned
 /// references that are dropped at the end.
+
+///|
+/// Lower `FixedArray::is_sorted(arr)`: scan adjacent pairs of the
+/// `FixedArray` payload and return `false` at the first `prev > next`
+/// (under the element `Compare` order), `true` when the scan
+/// completes (empty / singleton arrays are sorted). The element
+/// type is one of the sortable scalar types, so the comparison is
+/// a plain signed/unsigned integer or float compare on the loaded
+/// elements; reference elements never reach here (typecheck
+/// restricts the element set).
+fn Lowerer::lower_fixed_array_is_sorted(
+  self : Lowerer,
+  target : TypedExpr,
+  elem_ty : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let target_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'FixedArray::is_sorted' argument",
+  )
+  let length = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(target_ptr),
+  )
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("is_sorted_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let func = self.builder.getInsertFunction()
+  let cond_bb = self.add_block(func, "is_sorted_cond")
+  let body_bb = self.add_block(func, "is_sorted_body")
+  let step_bb = self.add_block(func, "is_sorted_step")
+  let sorted_bb = self.add_block(func, "is_sorted_sorted")
+  let unsorted_bb = self.add_block(func, "is_sorted_unsorted")
+  let merge_bb = self.add_block(func, "is_sorted_merge")
+  // Adjacent pairs only: the scan runs while `idx + 1 < length`
+  // (empty / singleton arrays fall straight through to `sorted`).
+  let last_idx = self.builder.createSub(
+    length,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let in_range = self.builder.createICmpSLT(current, last_idx)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, sorted_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let idx_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let next_idx = self.builder.createAdd(
+    idx_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(next_idx, index_ptr)
+  let elem_type = self.elem_type(elem_ty)
+  let prev = self.builder.createLoad(
+    elem_type,
+    self.element_ptr(target_ptr, elem_type, idx_value),
+  )
+  let next = self.builder.createLoad(
+    elem_type,
+    self.element_ptr(target_ptr, elem_type, next_idx),
+  )
+  let gt = if is_float_ty(elem_ty) {
+    self.lower_float_compare(">", prev, next)
+  } else {
+    match elem_ty {
+      ResUInt | ResUInt64 | ResUInt16 | ResByte | ResChar =>
+        self.builder.createICmpUGT(prev, next)
+      _ => self.builder.createICmpSGT(prev, next)
+    }
+  }
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(gt, unsorted_bb, step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(sorted_bb)
+  let _ = self.builder.createBr(merge_bb)
+  self.builder.setInsertPoint(unsorted_bb)
+  let _ = self.builder.createBr(merge_bb)
+  self.builder.setInsertPoint(merge_bb)
+  let phi = self.builder.createPHI(
+    (self.i1_ty : &@IR.IntegerType),
+    name=self.fresh_name("is_sorted_result"),
+  )
+  let _ = phi.addIncoming((self.ctx.getConstTrue() : &@IR.Value), sorted_bb)
+  let _ = phi.addIncoming((self.ctx.getConstFalse() : &@IR.Value), unsorted_bb)
+  Some((phi : &@IR.Value))
+}
+
+///|
 fn Lowerer::lower_fixed_array_copy(
   self : Lowerer,
   dst : TypedExpr,
@@ -21245,6 +21369,13 @@ fn substitute_self(expr : TypedExpr, replacement : TypedExpr) -> TypedExpr {
       // original `self` var would have no binding in the caller.
       let _ = expr
       { kind: TEStringViewIter(replacement), ty: expr.ty, }
+    }
+    TEIterRev(_) => {
+      // `%bytesview.rev_iter` chain root: same substitution, so a
+      // `.rev_iter()` call on the intrinsic declaration walks the
+      // caller's receiver instead of the unbound `self`.
+      let _ = expr
+      { kind: TEIterRev(replacement), ty: expr.ty, }
     }
     _ => expr
   }

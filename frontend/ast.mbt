@@ -610,6 +610,13 @@ priv enum SubExpr {
   /// `UninitializedArray::unsafe_blit_fixed`). Memmove order when
   /// `dst` and `src` alias; no bounds check. Result `Unit`.
   SFixedArrayCopy(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
+  /// `FixedArray::is_sorted(arr)` (core `builtin/array_sort.mbt`):
+  /// `true` iff every adjacent pair satisfies `prev <= next` under
+  /// the element `Compare` order (empty / singleton arrays are
+  /// sorted). The element type must be one of the sortable scalar
+  /// types (`sort`'s set); generic `Compare` impls over user
+  /// types are not dispatched in the subset.
+  SIsSorted(SubExpr)
   /// `#intrinsic("%fixedarray.make_with_blit")` with an
   /// `UninitializedArray[T]` source: allocate a fresh
   /// `UninitializedArray[T]` of `allocate_len` and blit `blit_len`
@@ -4949,6 +4956,22 @@ fn extract_expr(
                       arguments[4],
                     )
                   }
+                  "is_sorted" => {
+                    // Core `FixedArray::is_sorted(arr)`
+                    // (core `builtin/array_sort.mbt`): delegates to
+                    // the `ArrayView` form, i.e. every adjacent
+                    // pair satisfies `prev <= next` under the
+                    // element `Compare` order. Lowered as an
+                    // adjacent-pair scan over the `FixedArray`
+                    // payload restricted to the sortable scalar
+                    // element set (the same set `sort` accepts).
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'FixedArray::is_sorted' takes exactly one argument in the subset",
+                      )
+                    }
+                    SIsSorted(arguments[0])
+                  }
                   _ =>
                     raise error_at(
                       loc,
@@ -5005,6 +5028,28 @@ fn extract_expr(
                     if arguments.length() != 5 {
                       raise error_at(
                         loc, "'UninitializedArray::unsafe_make_and_blit' takes exactly five arguments in the subset",
+                      )
+                    }
+                    SUninitMakeWithBlit(
+                      arguments[0],
+                      arguments[1],
+                      arguments[2],
+                      arguments[3],
+                      arguments[4],
+                    )
+                  }
+                  "unsafe_make_and_blit_from_fixed" => {
+                    // Core `UninitializedArray::unsafe_make_and_blit_from_fixed`
+                    // (`%fixedarray.make_with_blit`): the
+                    // `unsafe_make_and_blit` form whose source is a
+                    // `FixedArray[T]`; same five-argument order
+                    // (src, allocate_len, src_offset, dst_offset,
+                    // blit_len) and the same node — typecheck and
+                    // lowering already accept a `FixedArray` source
+                    // for `SUninitMakeWithBlit`.
+                    if arguments.length() != 5 {
+                      raise error_at(
+                        loc, "'UninitializedArray::unsafe_make_and_blit_from_fixed' takes exactly five arguments in the subset",
                       )
                     }
                     SUninitMakeWithBlit(
@@ -5155,6 +5200,27 @@ fn extract_expr(
                     raise error_at(
                       loc,
                       "unsupported '\{type_name}::\{method_name.name}' in the subset",
+                    )
+                }
+              } else if type_name == "Int32" {
+                // Core `Int32::min(self, other)` (core
+                // `builtin/int.mbt`): the smaller of two `Int32`s.
+                // Desugared to the `%int.min` primitive so each
+                // operand is evaluated once (an `SIf` rewrite
+                // would re-evaluate the operands in the branches).
+                match method_name.name {
+                  "min" => {
+                    if arguments.length() != 2 {
+                      raise error_at(
+                        loc, "'Int32::min' takes exactly two arguments in the subset",
+                      )
+                    }
+                    SPrim("%int.min", arguments)
+                  }
+                  _ =>
+                    raise error_at(
+                      loc,
+                      "unsupported 'Int32::\{method_name.name}' in the subset",
                     )
                 }
               } else if type_name == "Hash" || type_name == "Compare" {
@@ -10229,6 +10295,36 @@ fn is_builtin_tuple_struct_decl(decl : @syntax.TypeDecl) -> Bool {
 
 ///|
 /// Whether `decl` is exactly the core builtin spelling of the
+/// private abstract placeholder `priv type UnsafeMaybeUninit[_]`
+/// (core `builtin/intrinsics.mbt`): a `priv` abstract type with a
+/// single unnamed (`_`) type parameter and no body. It is only
+/// ever used as the element type of the `UninitializedArray`
+/// tuple-struct spelling (`struct UninitializedArray[T](...)`),
+/// which `is_builtin_tuple_struct_decl` already accepts and
+/// ignores, so the declaration itself carries no layout and is
+/// accepted and ignored the same way. Any other shape — a
+/// different name, visibility, parameter count, or a non-abstract
+/// body — keeps the rejection.
+fn is_builtin_unsafe_maybe_uninit_decl(decl : @syntax.TypeDecl) -> Bool {
+  if decl.tycon != "UnsafeMaybeUninit" || decl.is_declare {
+    return false
+  }
+  match decl.type_vis {
+    @syntax.Priv(..) => ()
+    _ => return false
+  }
+  let params = decl.params.to_array()
+  if params.length() != 1 || params[0].name is Some(_) {
+    return false
+  }
+  match decl.components {
+    @syntax.Abstract => true
+    _ => false
+  }
+}
+
+///|
+/// Whether `decl` is exactly the core builtin spelling of the
 /// `Failure` suberror (`failure.mbt`):
 /// `pub(all) suberror Failure { Failure(String) }`. Typecheck
 /// registers that single-variant `String`-payload enum itself
@@ -10748,6 +10844,23 @@ fn extract_program_with_prefix(
             // rejects uses of it, see its `FuncRef` arm). Any
             // other abstract type has no representation in the
             // subset.
+            // The exact core spelling of the private placeholder
+            // `priv type UnsafeMaybeUninit[_]` (core
+            // `builtin/intrinsics.mbt`): accepted and ignored like
+            // a builtin abstract spelling — it only ever names the
+            // element type of the ignored `UninitializedArray`
+            // tuple-struct declaration, so it carries no layout.
+            // Other `priv type` / generic abstract spellings keep
+            // the rejection.
+            @syntax.Abstract if is_builtin_unsafe_maybe_uninit_decl(decl) => {
+              if decl.is_declare {
+                raise error_at(
+                  decl.loc,
+                  "declared type '\{decl.tycon}' has no body in the subset",
+                )
+              }
+              check_attrs_accepted(decl.attrs, "type '\{decl.tycon}'", decl.loc)
+            }
             @syntax.Abstract if is_builtin_abstract_type(decl.tycon) => {
               if decl.is_declare {
                 raise error_at(
@@ -12449,6 +12562,22 @@ fn intrinsic_body(
       }
       SStringViewIter(SVar(params[0].0))
     }
+    "%bytesview.rev_iter" => {
+      // Core `BytesView::rev_iter` (core `builtin/bytesview.mbt`):
+      // the chain-root intrinsic spelling of the ordinary
+      // `.rev_iter()` method. Desugared to the same `SIterRev`
+      // node the dot spelling produces, so typecheck/lowering
+      // (including the `ResByte` `i8` payload pull) are shared;
+      // the intrinsic declaration itself becomes an Iter-returning
+      // chain root via `intrinsic_receiver`.
+      if !is_receiver("BytesView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on BytesView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SIterRev(SVar(params[0].0))
+    }
     "%readonlyarray.get_opt" => {
       if !is_receiver("ReadOnlyArray") {
         raise error_at(
@@ -13925,6 +14054,15 @@ fn intrinsic_return_type(
         raise error_at(
           loc,
           "intrinsic '\{intrinsic}' is only defined on StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%bytesview.rev_iter" =>
+      if receiver_name == "BytesView" {
+        TyIter(TyByte)
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on BytesView in the subset, found receiver '\{receiver_name}'",
         )
       }
     "%readonlyarray.get_opt" =>

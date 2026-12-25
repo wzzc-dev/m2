@@ -375,6 +375,10 @@ priv enum TeKind {
   /// `src[src_offset ..)` into `dst[dst_offset ..)` (`FixedArray`
   /// or `UninitializedArray` on either side). Result `Unit`.
   TEFixedArrayCopy(TypedExpr, TypedExpr, TypedExpr, TypedExpr, TypedExpr)
+  /// `FixedArray::is_sorted(arr)` (core `builtin/array_sort.mbt`):
+  /// adjacent-pair `prev <= next` scan over a `FixedArray` of a
+  /// sortable scalar element type. Returns `Bool`.
+  TEIsSorted(TypedExpr, ResTy)
   /// `#intrinsic("%fixedarray.make_with_blit")`: fresh
   /// `UninitializedArray` of `allocate_len` with `blit_len`
   /// elements blit from `src` (`UninitializedArray` or `FixedArray`
@@ -4427,6 +4431,7 @@ fn collect_break_types(
       sub(value)
       sub(len)
     }
+    TEIsSorted(target_expr, _) => sub(target_expr)
     TEFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
       sub(dst)
       sub(dst_offset)
@@ -5223,6 +5228,7 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(start, target) ||
       expr_contains_break_to(value, target) ||
       expr_contains_break_to(len, target)
+    SIsSorted(target_expr) => expr_contains_break_to(target_expr, target)
     SFixedArrayCopy(dst, dst_offset, src, src_offset, len) =>
       expr_contains_break_to(dst, target) ||
       expr_contains_break_to(dst_offset, target) ||
@@ -7015,6 +7021,18 @@ fn check_prim(
           expect_res(arg.ty, ResDouble, "inline primitive '\{name}' argument")
       }
       mk(TEPrim(name, [arg]), arg.ty)
+    }
+    "%int.min" => {
+      // `Int32::min(self, other)` (core `builtin/int.mbt`): the
+      // smaller of two `Int32`s, both operands evaluated once.
+      // Hint both operands as `Int` so plain integer literals
+      // (which would otherwise infer `Int`) bind as `Int32`.
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], Some(ResInt))
+      let b = check_arg(arg_exprs[1], Some(ResInt))
+      expect_res(a.ty, ResInt, "inline primitive '\{name}' first argument")
+      expect_res(b.ty, ResInt, "inline primitive '\{name}' second argument")
+      mk(TEPrim(name, [a, b]), ResInt)
     }
     "%i32_add" | "%i64_add" | "%f64_add" | "%u32.add" | "%u64.add" => {
       require_arity(2)
@@ -13180,6 +13198,36 @@ fn check_expr_mut_try(
         ResUnit,
       )
     }
+    SIsSorted(target) => {
+      // `FixedArray::is_sorted(arr)` (core `builtin/array_sort.mbt`):
+      // delegates to the `ArrayView` form — every adjacent pair
+      // satisfies `prev <= next` under the element `Compare`
+      // order. Only the sortable scalar element set (`sort`'s set)
+      // is dispatched; generic `Compare` impls over user types
+      // have no vtable in the subset.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match target_typed.ty {
+        ResFixedArray(elem) =>
+          if is_sortable_elem(elem) {
+            mk(TEIsSorted(target_typed, elem), ResBool)
+          } else {
+            raise FrontendError(
+              "'FixedArray::is_sorted' is only supported on Int, Int64, UInt, UInt64, Int16, UInt16, Byte, Char, Float and Double arrays in the subset, found FixedArray[\{res_name(elem)}]",
+            )
+          }
+        ResNever =>
+          raise FrontendError(
+            "'FixedArray::is_sorted' argument: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'FixedArray::is_sorted' argument: expected a FixedArray type, found \{res_name(other)}",
+          )
+      }
+    }
     SFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
       // `#intrinsic("%fixedarray.copy")`: bulk copy between
       // `FixedArray` / `UninitializedArray` buffers unchecked.
@@ -17443,6 +17491,7 @@ fn collect_free_vars(
       collect_free_vars(value, bound, out)
       collect_free_vars(len, bound, out)
     }
+    SIsSorted(target_expr) => collect_free_vars(target_expr, bound, out)
     SFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
       collect_free_vars(dst, bound, out)
       collect_free_vars(dst_offset, bound, out)
@@ -20098,6 +20147,7 @@ fn collect_name_refs(
       collect_name_refs(value, bound, out)
       collect_name_refs(len, bound, out)
     }
+    SIsSorted(target_expr) => collect_name_refs(target_expr, bound, out)
     SFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
       collect_name_refs(dst, bound, out)
       collect_name_refs(dst_offset, bound, out)
@@ -21349,6 +21399,8 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(value, bound, table),
         rewrite_reexport_refs(len, bound, table),
       )
+    SIsSorted(target_expr) =>
+      SIsSorted(rewrite_reexport_refs(target_expr, bound, table))
     SFixedArrayCopy(dst, dst_offset, src, src_offset, len) =>
       SFixedArrayCopy(
         rewrite_reexport_refs(dst, bound, table),
@@ -22718,6 +22770,12 @@ fn rewrite_variant_refs(
         ),
         rewrite_variant_refs(
           len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SIsSorted(target_expr) =>
+      SIsSorted(
+        rewrite_variant_refs(
+          target_expr, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
     SFixedArrayCopy(dst, dst_offset, src, src_offset, len) =>
@@ -25014,6 +25072,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(value)
         walk(len)
       }
+      TEIsSorted(target_expr, _) => walk(target_expr)
       TEFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
         walk(dst)
         walk(dst_offset)
@@ -26772,6 +26831,7 @@ fn collect_container_types(
           walk(value)
           walk(len)
         }
+        TEIsSorted(target_expr, _) => walk(target_expr)
         TEFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
           walk(dst)
           walk(dst_offset)
@@ -27701,6 +27761,7 @@ fn collect_tuple_types(
           walk(value)
           walk(len)
         }
+        TEIsSorted(target_expr, _) => walk(target_expr)
         TEFixedArrayCopy(dst, dst_offset, src, src_offset, len) => {
           walk(dst)
           walk(dst_offset)
