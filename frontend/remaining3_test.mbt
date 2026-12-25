@@ -262,8 +262,12 @@ test "Show::output stays rejected (logger trait-object dispatch)" {
 test "TemplateWriting <+ stays rejected (char.mbt / v128.mbt trigger)" {
   let bad_plain =
     #|fn f(logger : &Logger) -> Unit { logger <+ "hi" }
-  expect_failure(bad_plain, "unsupported expression construct in the subset")
+  expect_failure(
+    bad_plain, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
+  )
   let bad_interp =
     #|fn f(logger : &Logger, x : Int) -> Unit { logger <+ "v=\{x}" }
-  expect_failure(bad_interp, "unsupported expression construct in the subset")
+  expect_failure(
+    bad_interp, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
+  )
 }

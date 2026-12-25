@@ -88,6 +88,16 @@ priv struct Lowerer {
   /// Typed functions by name, for `#intrinsic` chain-root
   /// substitution in `build_iter_cursor` (see `iter_intrinsic_body`).
   func_bodies : Map[String, TypedFunc]
+  /// Parameter values seeded as direct-pointer `mut_env` entries
+  /// for the function currently being lowered: the first parameter
+  /// of a `Type::method` declaration (struct/array receivers).
+  /// `TEFieldSet` tells a parameter entry (use the pointer as-is)
+  /// from a `let mut` heap-cell slot (load it) by pointer
+  /// identity against this list; a `let mut` that shadows the
+  /// parameter replaces the `mut_env` entry with a fresh cell, so
+  /// its pointer is absent here. Saved and restored around
+  /// `lower_closure`, like `drop_scopes`.
+  mut receiver_params : Array[&@IR.Value]
 }
 
 ///|
@@ -5536,7 +5546,8 @@ fn Lowerer::lower_expr(
       Some(len)
     }
     TEFieldSet(receiver, field_name, value, aug_op) => {
-      // Typecheck guarantees the receiver is a `let mut` variable.
+      // Typecheck guarantees the receiver is a `let mut` variable,
+      // or the `self` parameter of a `Type::method` declaration.
       let variable = match receiver.kind {
         TEVar(name) => name
         _ =>
@@ -5551,6 +5562,22 @@ fn Lowerer::lower_expr(
             "internal lowering error: field assignment on unbound mutable '\{variable}'",
           )
       }
+      // `mut_env` holds a heap-cell slot for `let mut` bindings and
+      // the parameter's own owned pointer for a `self` receiver
+      // (seeded by `lower_function`); the struct pointer is loaded
+      // from a slot, or used directly for a parameter.
+      // A receiver parameter seeded by `lower_function` holds its
+      // own owned pointer directly (no heap-cell slot); `let mut`
+      // bindings hold a slot that must be loaded. The two are told
+      // apart by pointer identity against `receiver_params`: a
+      // `let mut` that shadows the parameter replaces the `mut_env`
+      // entry with a fresh heap cell, whose pointer is not in the
+      // list, so the load path applies to it.
+      let receiver_ptr = match variable {
+        _ if self.receiver_params.contains(slot) &&
+          (receiver.ty is ResStruct(_) || receiver.ty is ResArray(_)) => slot
+        _ => self.builder.createLoad(self.ptr_ty, slot)
+      }
       // `Array[T]` field assignment writes into the `{ buf, len }`
       // shell payload directly (typecheck rejects augmented ops and
       // unknown fields). `buf` replaces the backing payload: the new
@@ -5558,7 +5585,7 @@ fn Lowerer::lower_expr(
       // is released. `len` is a plain `i32` store.
       match receiver.ty {
         ResArray(elem) if field_name == "buf" || field_name == "len" => {
-          let shell = self.builder.createLoad(self.ptr_ty, slot)
+          let shell = receiver_ptr
           let value_value = self.lower_as_value(
             value, env, mut_env, loops, "assigned Array field value",
           )
@@ -5591,11 +5618,7 @@ fn Lowerer::lower_expr(
       }
       let payload_ty = self.struct_payload_type(type_name)
       let index = self.struct_field_index(type_name, field_name)
-      let field_ptr = self.struct_field_ptr(
-        self.builder.createLoad(self.ptr_ty, slot),
-        payload_ty,
-        index,
-      )
+      let field_ptr = self.struct_field_ptr(receiver_ptr, payload_ty, index)
       match aug_op {
         None => {
           let value_value = self.lower_as_value(
@@ -6369,6 +6392,68 @@ fn Lowerer::lower_expr(
           },
           [string_value],
         )
+      }
+      None
+    }
+    TEInspect(target, content) => {
+      // `inspect(value)` prints the Show formatting; `inspect(
+      // value, content="...")` compares it against the expected
+      // string and traps on a mismatch (the test driver names the
+      // failing test, as for `assert_eq`). The value itself is
+      // dropped after formatting, as for `TEPrint`.
+      let value = self.lower_as_value(
+        target, env, mut_env, loops, "'inspect' argument",
+      )
+      let string_value = self.show_value(target.ty, value)
+      match content {
+        Some(expected) => {
+          // Materialize the expected string the same way as a
+          // `TEStringLit`, then compare by code-unit content.
+          let len_value = (
+            self.ctx.getConstInt32(expected.length()) : &@IR.Value)
+          let expected_ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
+            len_value,
+          ])
+          let i16_as_type = (self.i16_ty : &@IR.Type)
+          for i, unit in expected {
+            let _ = self.builder.createStore(
+              (
+                self.ctx.getConstInt16(Int16::from_int(unit.to_int())) :
+                &@IR.Value),
+              self.element_ptr(
+                expected_ptr,
+                i16_as_type,
+                (self.ctx.getConstInt32(i) : &@IR.Value),
+              ),
+            )
+          }
+          let func = self.builder.getInsertFunction()
+          let pass_bb = self.add_block(func, "inspect_pass")
+          let trap_bb = self.add_block(func, "inspect_trap")
+          let cmp = self.call_runtime("mb_string_compare", [
+            string_value, expected_ptr,
+          ])
+          let equal = self.builder.createICmpEQ(
+            self.builder.createSExt(cmp, (self.i64_ty : &@IR.IntegerType)),
+            (self.ctx.getConstInt64(0) : &@IR.Value),
+          )
+          let _ = self.builder.createCondBr(equal, pass_bb, trap_bb)
+          self.builder.setInsertPoint(trap_bb)
+          self.drop_value(ResString, string_value)
+          self.drop_value(ResString, expected_ptr)
+          self.trap_ret()
+          self.builder.setInsertPoint(pass_bb)
+          if !self.block_terminated() {
+            self.drop_value(ResString, string_value)
+          }
+          if !self.block_terminated() {
+            self.drop_value(ResString, expected_ptr)
+          }
+        }
+        None =>
+          if !self.block_terminated() {
+            let _ = self.call_runtime("mb_println_string", [string_value])
+          }
       }
       None
     }
@@ -7428,6 +7513,8 @@ fn Lowerer::lower_closure(
   self.handle_frames = []
   let saved_trys = self.try_handlers
   self.try_handlers = []
+  let saved_receiver_params = self.receiver_params
+  self.receiver_params = []
   let caller_block = self.builder.getInsertBlock()
   let entry = closure_func.addBasicBlock(name="entry")
   self.builder.setInsertPoint(entry)
@@ -7687,6 +7774,7 @@ fn Lowerer::lower_closure(
   self.drop_scopes = saved_scopes
   self.handle_frames = saved_handles
   self.try_handlers = saved_trys
+  self.receiver_params = saved_receiver_params
   self.builder.setInsertPoint(caller_block)
   (env_ptr : &@IR.Value)
 }
@@ -7938,9 +8026,43 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
   // consumers build the cursor from its synthesized body directly
   // (see `iter_intrinsic_body`), so its definition is a dummy null
   // return for the declared `ptr` signature.
+  // A `self` parameter of a `Type::method` declaration is the
+  // mutable receiver: `self.field = ...` writes through its own
+  // owned reference (the caller incref'd it, and the drop scope
+  // below releases it at return), so the body runs with `self`
+  // seeded in `mut_env` pointing at the parameter itself — the
+  // `TEFieldSet` path loads the struct pointer directly instead
+  // of dereferencing a heap-cell slot.
+  let body_mut_env : Map[String, &@IR.Value] = Map([])
+  // A `Type::method` declaration's first parameter is the mutable
+  // receiver (whatever it is named — core `Buffer::clear(buf :
+  // Buffer)` writes `buf.buf = []`): seed it in `mut_env` so
+  // `TEFieldSet` writes through the parameter's own owned pointer.
+  // Only struct/array receivers use the direct-pointer form; other
+  // receiver kinds never reach `TEFieldSet`.
+  self.receiver_params = []
+  match func.params.get(0) {
+    Some((name, param_ty)) =>
+      match func.receiver {
+        Some(_) =>
+          match param_ty {
+            TyStruct(_) | TyArray(_) =>
+              match env.get(name) {
+                Some(value) => {
+                  body_mut_env.set(name, value)
+                  self.receiver_params.push(value)
+                }
+                None => ()
+              }
+            _ => ()
+          }
+        None => ()
+      }
+    None => ()
+  }
   let body_value : &@IR.Value? = match func.body {
     Some(body) if func.intrinsic is Some(_) && is_iter_chain_root(body) => None
-    Some(body) => self.lower_expr(body, env, Map([]), [])
+    Some(body) => self.lower_expr(body, env, body_mut_env, [])
     None => None
   }
   match raise_exit_bb {
@@ -8262,6 +8384,7 @@ fn lower_program(
     handle_frames: [],
     try_handlers: [],
     raising_funcs: Map([]),
+    receiver_params: [],
     func_bodies: Map([]),
     struct_fields: Map([]),
     enum_variants: Map([]),
@@ -12770,6 +12893,33 @@ fn Lowerer::lower_unsafe_get(
       }
       return Some(element)
     }
+    ResBytes => {
+      // `Bytes::unsafe_get`: unchecked `i8` payload at the
+      // absolute index (the backing bytes are the `Bytes`
+      // itself, `start == 0`), zero-extended; no bounds check.
+      let bytes_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'.unsafe_get()' target",
+      )
+      let index_value = self.lower_as_value(
+        index, env, mut_env, loops, "'.unsafe_get()' index",
+      )
+      let byte = self.builder.createLoad(
+        (self.ctx.getInt8Ty() : &@IR.Type),
+        self.element_ptr(
+          bytes_ptr,
+          (self.ctx.getInt8Ty() : &@IR.Type),
+          index_value,
+        ),
+      )
+      let element = self.builder.createZExt(
+        byte,
+        (self.i32_ty : &@IR.IntegerType),
+      )
+      if !self.block_terminated() {
+        self.drop_value(target.ty, bytes_ptr)
+      }
+      return Some(element)
+    }
     ResString => {
       // `String::unsafe_get`: unchecked `i16` code unit at the
       // absolute index (the backing string is the `String`
@@ -14264,6 +14414,23 @@ fn Lowerer::lower_prim(
       let value = lower_arg(args[0], "argument")
       Some(self.normalize_int16(value, result_ty))
     }
+    "%byte_to_u32" =>
+      // `Byte::to_uint`: the byte value is already an `i32`
+      // container; zero-extension is the identity.
+      Some(lower_arg(args[0], "argument"))
+    "%byte_to_u64" => {
+      // `Byte::to_uint64`: zero-extend the `i32` byte container
+      // to `i64`.
+      let value = lower_arg(args[0], "argument")
+      Some(self.builder.createZExt(value, (self.i64_ty : &@IR.IntegerType)))
+    }
+    "%byte_popcnt" => {
+      // `Byte::popcnt`: popcount of the `i32` byte container.
+      let value = lower_arg(args[0], "argument")
+      let result = self.call_runtime("mb_popcnt32", [value])
+      drop_arg(args[0], value)
+      Some(result)
+    }
     "%i32_neg" | "%i64_neg" => {
       let value = lower_arg(args[0], "argument")
       let zero = match args[0].ty {
@@ -15072,6 +15239,38 @@ fn Lowerer::lower_prim(
       )
       drop_arg(args[0], target)
       Some(self.builder.createAdd(start_value, length_value))
+    }
+    "%bytesview.length" => {
+      let target = lower_arg(args[0], "target")
+      let length_value = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target, 2, self.i32_ty),
+      )
+      drop_arg(args[0], target)
+      Some(length_value)
+    }
+    "%bytesview.unsafe_get" => {
+      // `bytes.unsafe_get(start + index)`: load the backing Bytes
+      // (incref'd for the read, dropped after) and index from the
+      // absolute offset.
+      let target = lower_arg(args[0], "target")
+      let index = lower_arg(args[1], "index")
+      let backing = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(target, 0, self.ptr_ty),
+      )
+      let start_value = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target, 1, self.i32_ty),
+      )
+      let absolute = self.builder.createAdd(start_value, index)
+      let byte = self.builder.createLoad(
+        (self.ctx.getInt8Ty() : &@IR.Type),
+        self.element_ptr(backing, (self.ctx.getInt8Ty() : &@IR.Type), absolute),
+      )
+      drop_arg(args[0], target)
+      self.decref(ResBytes, backing)
+      Some(self.builder.createZExt(byte, (self.i32_ty : &@IR.IntegerType)))
     }
     "%bytesview.make_view" => {
       // `Bytes::unsafe_view(start~, end~)`: bounds are absolute

@@ -1182,10 +1182,10 @@ test "unsafe_get/unsafe_set/unsafe_view reject bad receivers and arguments" {
   // Array, FixedArray, String and view receivers are valid now;
   // unrelated receivers are still rejected.
   expect_failure(
-    "fn f(n : Int) -> Int { n.unsafe_get(0) }", "'.unsafe_get()' target: expected an Array, ArrayView, MutArrayView, BytesView, String, StringView, FixedArray or UninitializedArray type, found Int",
+    "fn f(n : Int) -> Int { n.unsafe_get(0) }", "'.unsafe_get()' target: expected an Array, ArrayView, MutArrayView, BytesView, Bytes, String, StringView, FixedArray or UninitializedArray type, found Int",
   )
   expect_failure(
-    "fn f(b : Bool) -> Int { b.unsafe_get(0) }", "'.unsafe_get()' target: expected an Array, ArrayView, MutArrayView, BytesView, String, StringView, FixedArray or UninitializedArray type, found Bool",
+    "fn f(b : Bool) -> Int { b.unsafe_get(0) }", "'.unsafe_get()' target: expected an Array, ArrayView, MutArrayView, BytesView, Bytes, String, StringView, FixedArray or UninitializedArray type, found Bool",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs[0:1].unsafe_get(\"x\") }", "operand of ''.unsafe_get()' index': expected Int, found String",

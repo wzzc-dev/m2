@@ -257,5 +257,7 @@ test "<+ stays rejected (no &Logger dispatch)" {
     #|fn write_demo(logger : &Logger, msg : String) -> Unit {
     #|  logger <+ "value: \{msg}"
     #|}
-  expect_failure(bad, "unsupported expression construct")
+  expect_failure(
+    bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
+  )
 }

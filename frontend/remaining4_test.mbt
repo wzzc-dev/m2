@@ -163,7 +163,7 @@ test "Array::blit_to stays rejected" {
     #|  dst.blit_to(src, 0, 0, 1)
     #|}
   expect_failure(
-    bad, "method call '.blit_to()' on a non-struct/non-enum value of type Array[Int]",
+    bad, "'.blit_to()' takes exactly one positional 'dst' argument in the subset",
   )
 }
 
@@ -194,5 +194,7 @@ test "TemplateWriting <+ stays rejected" {
     #|  let logger = 1
     #|  logger <+ "x"
     #|}
-  expect_failure(bad, "unsupported")
+  expect_failure(
+    bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found Int",
+  )
 }

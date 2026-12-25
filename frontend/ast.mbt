@@ -411,6 +411,13 @@ priv enum SubExpr {
   SLabelledBlock(String, SubExpr)
   /// String literal, already escape-decoded into UTF-16 code units.
   SStringLit(Array[Int32])
+  /// `builder <+ template` (parser `TemplateWriting`): append the
+  /// interpolated template to a `StringBuilder` receiver. `parts`
+  /// are the template's elements in order — `SStringLit` fragments
+  /// and `SToString` holes (the same desugaring as `extract_interp`).
+  /// Typecheck requires a `StringBuilder` receiver; other
+  /// receivers keep the rejection.
+  STemplateWrite(SubExpr, Array[SubExpr])
   /// Function literal `fn(params) -> Ret { body }` or `(params) => body`.
   /// Parameters carry explicit annotations; the return type is optional
   /// (omitted means `Unit`). The body is an ordinary subset expression;
@@ -729,6 +736,13 @@ priv enum SubExpr {
   /// `println(x)` / `print(x)` for `Int`/`Bool`/`String` (core
   /// `println`/`print` via `println_mono`/`print_mono`)
   SPrint(SubExpr, Bool)
+  /// `inspect(value)` / `inspect(value, content="...")`: the
+  /// test-only `inspect` builtin. The value is formatted via
+  /// `Show`; with `content~`, the formatted string must equal
+  /// the expected string (as UTF-16 code units), else the test
+  /// traps. `Some(expected)` for the content form, `None` for
+  /// the print-only form.
+  SInspect(SubExpr, Array[Int32]?)
   /// `assert_eq(a, b)` in a `test` block: both operands must be of
   /// one scalar type (`Int`/`Int64`/`UInt`/`UInt64`/`Int16`/
   /// `UInt16`/`Byte`/`Char`/`Float`/`Double`/`Bool`/`String`);
@@ -4749,10 +4763,43 @@ fn extract_expr(
                 loc, "qualified identifiers are not supported in the subset",
               )
           }
-          if labelled.length() != 0 {
+          if name == "inspect" {
+            // `inspect(value)` prints the value; `inspect(value,
+            // content="expected")` asserts the Show formatting.
+            // Checked before the labelled-call early return below:
+            // `content~` is an `SInspect` argument, not a
+            // `SLabelledCall` parameter.
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'inspect' takes exactly one positional argument in the subset",
+              )
+            }
+            let mut content : Array[Int32]? = None
+            for (label_name, label_value, _) in labelled {
+              if label_name != "content" {
+                raise error_at(
+                  loc, "'inspect' argument must be labelled 'content~' in the subset",
+                )
+              }
+              match content {
+                Some(_) =>
+                  raise error_at(
+                    loc, "'inspect' takes at most one 'content~' argument in the subset",
+                  )
+                None => ()
+              }
+              match label_value {
+                SStringLit(units) => content = Some(units)
+                _ =>
+                  raise error_at(
+                    loc, "'inspect' 'content~' must be a string literal in the subset",
+                  )
+              }
+            }
+            SInspect(arguments[0], content)
+          } else if labelled.length() != 0 {
             return SLabelledCall(name, arguments, labelled)
-          }
-          if name == "resume" {
+          } else if name == "resume" {
             match arguments.length() {
               0 => SResume(None)
               1 => SResume(Some(arguments[0]))
@@ -5025,6 +5072,19 @@ fn extract_expr(
                 } else {
                   SHashSetNew(arguments[0])
                 }
+              } else if constr.name.name == "StringBuilder" {
+                // The builtin `StringBuilder` constructor is spelled
+                // bare (`StringBuilder()` / `StringBuilder(capacity=5)`)
+                // but parses as a constructor; route it to the
+                // synthesized qualified declaration instead of an
+                // enum variant.
+                match labelled {
+                  [] => SCall("StringBuilder::StringBuilder", arguments)
+                  _ =>
+                    SLabelledCall(
+                      "StringBuilder::StringBuilder", arguments, labelled,
+                    )
+                }
               } else {
                 // `Variant(args...)` or `TypeName::Variant(args...)`
                 // enum construction.
@@ -5159,6 +5219,68 @@ fn extract_expr(
                       arguments[3],
                       arguments[4],
                     )
+                  }
+                  "blit_to" => {
+                    // Core `FixedArray::blit_to(self, dst, len~,
+                    // src_offset~?, dst_offset~?)`: the qualified
+                    // spelling of the dot form above.
+                    let mut src : SubExpr? = None
+                    let mut dst : SubExpr? = None
+                    let mut len : SubExpr? = None
+                    let mut src_offset : SubExpr? = None
+                    let mut dst_offset : SubExpr? = None
+                    for arg in args.to_array() {
+                      match arg.kind {
+                        Positional =>
+                          match (src, dst) {
+                            (None, _) =>
+                              src = Some(extract_expr(arg.value, ctx))
+                            (_, None) =>
+                              dst = Some(extract_expr(arg.value, ctx))
+                            _ =>
+                              raise error_at(
+                                loc, "'FixedArray::blit_to' takes exactly two positional arguments in the subset",
+                              )
+                          }
+                        Labelled(label) =>
+                          match label.name {
+                            "len" => len = Some(extract_expr(arg.value, ctx))
+                            "src_offset" =>
+                              src_offset = Some(extract_expr(arg.value, ctx))
+                            "dst_offset" =>
+                              dst_offset = Some(extract_expr(arg.value, ctx))
+                            _ =>
+                              raise error_at(
+                                loc,
+                                "'FixedArray::blit_to' only takes 'len~', 'src_offset~' and 'dst_offset~' labelled arguments in the subset, got '\{label.name}~'",
+                              )
+                          }
+                        _ =>
+                          raise error_at(
+                            loc, "labelled/optional arguments are not supported in the subset",
+                          )
+                      }
+                    }
+                    match (src, dst, len) {
+                      (Some(src_expr), Some(dst_expr), Some(len_expr)) =>
+                        SFixedArrayCopy(
+                          dst_expr,
+                          match dst_offset {
+                            Some(offset) => offset
+                            None => SIntLit(0)
+                          },
+                          src_expr,
+                          match src_offset {
+                            Some(offset) => offset
+                            None => SIntLit(0)
+                          },
+                          len_expr,
+                        )
+                      _ =>
+                        raise error_at(
+                          loc, "'FixedArray::blit_to' requires two positional arguments and 'len~' in the subset",
+                        )
+                    }
                   }
                   "is_sorted" => {
                     // Core `FixedArray::is_sorted(arr)`
@@ -7090,6 +7212,89 @@ fn extract_expr(
               SVar(name) => SSortByKey(name, map)
               receiver => SSortByKeyView(receiver, map)
             }
+          } else if method_name.name == "blit_to" {
+            // Core `FixedArray::blit_to(self, dst, len~, src_offset~?,
+            // dst_offset~?)`: bounds-checked bulk copy, desugared to
+            // the unchecked `SFixedArrayCopy` (dst, dst_offset, self,
+            // src_offset, len) — the bounds guard is the caller's
+            // responsibility in the subset, mirroring the
+            // `unsafe_blit` spellings. `len~` is required; offsets
+            // default to 0. `Array::blit_to` (which grows the
+            // destination) stays rejected at typecheck: the copy
+            // node requires a `FixedArray`/`UninitializedArray`
+            // destination family here.
+            let mut dst : SubExpr? = None
+            let mut len : SubExpr? = None
+            let mut src_offset : SubExpr? = None
+            let mut dst_offset : SubExpr? = None
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional =>
+                  if dst is Some(_) {
+                    raise error_at(
+                      loc, "'.blit_to()' takes exactly one positional 'dst' argument in the subset",
+                    )
+                  } else {
+                    dst = Some(extract_expr(arg.value, ctx))
+                  }
+                Labelled(label) =>
+                  match label.name {
+                    "len" =>
+                      if len is Some(_) {
+                        raise error_at(
+                          loc, "duplicate 'len~' argument for '.blit_to()' in the subset",
+                        )
+                      } else {
+                        len = Some(extract_expr(arg.value, ctx))
+                      }
+                    "src_offset" =>
+                      if src_offset is Some(_) {
+                        raise error_at(
+                          loc, "duplicate 'src_offset~' argument for '.blit_to()' in the subset",
+                        )
+                      } else {
+                        src_offset = Some(extract_expr(arg.value, ctx))
+                      }
+                    "dst_offset" =>
+                      if dst_offset is Some(_) {
+                        raise error_at(
+                          loc, "duplicate 'dst_offset~' argument for '.blit_to()' in the subset",
+                        )
+                      } else {
+                        dst_offset = Some(extract_expr(arg.value, ctx))
+                      }
+                    _ =>
+                      raise error_at(
+                        loc,
+                        "'.blit_to()' only takes 'len~', 'src_offset~' and 'dst_offset~' labelled arguments in the subset, got '\{label.name}~'",
+                      )
+                  }
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            match (dst, len) {
+              (Some(dst_expr), Some(len_expr)) =>
+                SFixedArrayCopy(
+                  dst_expr,
+                  match dst_offset {
+                    Some(offset) => offset
+                    None => SIntLit(0)
+                  },
+                  extract_expr(self, ctx),
+                  match src_offset {
+                    Some(offset) => offset
+                    None => SIntLit(0)
+                  },
+                  len_expr,
+                )
+              _ =>
+                raise error_at(
+                  loc, "'.blit_to()' requires a positional 'dst' and 'len~' in the subset",
+                )
+            }
           } else if method_name.name == "copy" {
             if args.length() != 0 {
               raise error_at(loc, "'.copy()' takes no arguments in the subset")
@@ -7950,6 +8155,56 @@ fn extract_expr(
               labelled,
             )
           }
+      }
+    }
+    TemplateWriting(expr~, template~, is_conditional~, loc~) => {
+      // `builder <+ "..."` (core `TemplateWriting` for `Logger`):
+      // only the `StringBuilder` receiver is modeled — the
+      // template's elements are extracted like an interpolated
+      // string and typecheck appends them via `write_string` /
+      // `write_char`. Conditional `<+?` forms and non-`StringBuilder`
+      // receivers (e.g. `&Logger` trait objects) keep the
+      // rejection, as before.
+      if is_conditional {
+        raise error_at(
+          loc, "conditional template writing '<+?' is not supported in the subset",
+        )
+      }
+      match template {
+        Interp(elems~, ..) => {
+          let parts : Array[SubExpr] = []
+          for elem in elems.to_array() {
+            let part = match elem {
+              @syntax.Literal(repr~, loc~) =>
+                SStringLit(decode_string_literal(repr, loc))
+              @syntax.Expr(expr~, ..) => SToString(extract_expr(expr, ctx))
+              @syntax.Source({ source, loc: hole_loc, }) =>
+                SToString(extract_interp_source(source, hole_loc, ctx))
+            }
+            parts.push(part)
+          }
+          if parts.length() == 0 {
+            raise error_at(loc, "empty template in '<+' in the subset")
+          }
+          STemplateWrite(extract_expr(expr, ctx), parts)
+        }
+        // A plain (non-interpolated) string template: one literal
+        // part, e.g. `builder <+ "\r"`.
+        Constant(c~, ..) =>
+          match c {
+            String(text) =>
+              STemplateWrite(extract_expr(expr, ctx), [
+                SStringLit(decode_string_literal(text, loc)),
+              ])
+            _ =>
+              raise error_at(
+                loc, "template writing '<+' requires an interpolated string template in the subset",
+              )
+          }
+        _ =>
+          raise error_at(
+            loc, "template writing '<+' requires an interpolated string template in the subset",
+          )
       }
     }
     MultilineString(loc~, ..) =>
@@ -8831,10 +9086,26 @@ fn extract_fun(
             }
           }
         None =>
-          raise error_at(
-            fun_decl.loc,
-            "method '\{recv}::\{fun_decl.name.name}' requires a first parameter of type '\{recv}'",
-          )
+          // A zero-parameter declaration is an associated
+          // constructor (`Fnv32a::Fnv32a() -> Fnv32a`): allowed
+          // when the return type is the receiver type itself;
+          // otherwise the declaration cannot be a method.
+          match fun_decl.return_type {
+            Some(ret_syntax) =>
+              match extract_type(ret_syntax, type_params, ctx) {
+                ret_ty if is_receiver_type(recv, ret_ty) => ()
+                _ =>
+                  raise error_at(
+                    fun_decl.loc,
+                    "method '\{recv}::\{fun_decl.name.name}' requires a first parameter of type '\{recv}'",
+                  )
+              }
+            None =>
+              raise error_at(
+                fun_decl.loc,
+                "method '\{recv}::\{fun_decl.name.name}' requires a first parameter of type '\{recv}'",
+              )
+          }
       }
     None => ()
   }
@@ -10182,6 +10453,7 @@ fn eval_cfg_predicate(
         "all" => eval_cfg_args(props, target, loc, "all", 0)
         "and" => eval_cfg_args(props, target, loc, "and", 0)
         "target" => eval_cfg_target_apply(props, target, loc)
+        "platform" => eval_cfg_platform_apply(props, target, loc)
         _ =>
           raise error_at(
             loc,
@@ -10214,6 +10486,14 @@ fn eval_cfg_operand(
           _ =>
             raise error_at(
               loc, "#cfg 'target' takes exactly one string operand in the subset",
+            )
+        }
+      } else if name == "platform" {
+        match inner {
+          @attribute.String(value) => cfg_platform_is(value, target)
+          _ =>
+            raise error_at(
+              loc, "#cfg 'platform' takes exactly one string operand in the subset",
             )
         }
       } else {
@@ -10293,6 +10573,50 @@ fn eval_cfg_target_apply(
     _ =>
       raise error_at(
         loc, "#cfg 'target' takes exactly one string operand in the subset",
+      )
+  }
+}
+
+///|
+/// Whether the current compile `target` is the host platform
+/// named by `value` (`"windows"` / `"linux"` / `"macos"` /
+/// `"wasm"` / `"js"`). The subset builds host binaries for the
+/// native target only, on the Linux host this toolchain runs
+/// on; `native` declarations gated on `platform="windows"` or
+/// `platform="macos"` are excluded, and `not(platform="windows")`
+/// holds. Non-native targets name their own platform, and any
+/// other value never matches.
+fn cfg_platform_is(value : String, target : String) -> Bool {
+  match target {
+    "native" => value == "linux"
+    "wasm" | "wasm-gc" => value == "wasm"
+    "js" => value == "js"
+    _ => false
+  }
+}
+
+///|
+/// Evaluate a `platform(...)` application form (the usual
+/// `platform="..."` spelling arrives as a `Labeled` operand
+/// handled by `eval_cfg_operand`): exactly one labelled
+/// `platform` property carrying a string literal.
+fn eval_cfg_platform_apply(
+  props : @list.List[@attribute.Prop],
+  target : String,
+  loc : @basic.Location,
+) -> Bool raise FrontendError {
+  let props_arr = props.to_array()
+  if props_arr.length() != 1 {
+    raise error_at(
+      loc, "#cfg 'platform' takes exactly one string operand in the subset",
+    )
+  }
+  match props_arr[0] {
+    @attribute.Labeled(name, @attribute.String(value)) if name == "platform" =>
+      cfg_platform_is(value, target)
+    _ =>
+      raise error_at(
+        loc, "#cfg 'platform' takes exactly one string operand in the subset",
       )
   }
 }
@@ -10436,7 +10760,7 @@ fn accepted_attr_names() -> Array[String] {
   [
     "doc", "deprecated", "internal", "inline", "warnings", "coverage.skip", "label_migration",
     "locals", "borrow", "owned", "unsafe", "callsite", "alias", "builtin", "builtin.valtype",
-    "valtype", "unsafe_cycle_free", "must_implement_one",
+    "valtype", "unsafe_cycle_free", "must_implement_one", "as_free_fn",
   ]
 }
 

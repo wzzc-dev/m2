@@ -195,6 +195,12 @@ priv enum TeKind {
   TETostringRadix(TypedExpr, TypedExpr)
   /// `println(x)` / `print(x)` — Int/Bool/String -> Unit.
   TEPrint(TypedExpr, Bool)
+  /// `inspect(value)` / `inspect(value, content="...")` — formats
+  /// the value via `Show` (same approximation as `println`);
+  /// with a `content` expectation the formatted string must
+  /// equal it (as UTF-16 code units) or the test traps (see
+  /// `compile_test_main*`).
+  TEInspect(TypedExpr, Array[Int32]?)
   /// `assert_eq(a, b)` in a `test` block — Unit; traps when the
   /// operands differ (see `compile_test_main*`).
   TEAssertEq(TypedExpr, TypedExpr)
@@ -1146,6 +1152,10 @@ priv struct TypedFunc {
   /// `None`; lowering skips the dummy definition of a chain-root
   /// intrinsic (see `lower_function`).
   intrinsic : String?
+  /// Receiver type name for a `Type::method` declaration, else
+  /// `None`; lowering seeds the first parameter as the mutable
+  /// receiver when present (see `lower_function`).
+  receiver : String?
 }
 
 ///|
@@ -4389,6 +4399,7 @@ fn collect_break_types(
       sub(radix_expr)
     }
     TEPrint(target_expr, _) => sub(target_expr)
+    TEInspect(target_expr, _) => sub(target_expr)
     TEAssertEq(lhs, rhs) => {
       sub(lhs)
       sub(rhs)
@@ -5526,6 +5537,14 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SHashMapKeys(target_expr) => expr_contains_break_to(target_expr, target)
     SHashMapValues(target_expr) => expr_contains_break_to(target_expr, target)
     SPrint(target_expr, _) => expr_contains_break_to(target_expr, target)
+    SInspect(target_expr, _) => expr_contains_break_to(target_expr, target)
+    STemplateWrite(target_expr, parts) => {
+      let mut found = expr_contains_break_to(target_expr, target)
+      for part in parts {
+        found = found || expr_contains_break_to(part, target)
+      }
+      found
+    }
     SAssertEq(lhs, rhs) =>
       expr_contains_break_to(lhs, target) || expr_contains_break_to(rhs, target)
     SAssertTrue(target_expr) => expr_contains_break_to(target_expr, target)
@@ -5715,6 +5734,14 @@ priv struct CheckCtx {
   /// never build a `Failure` value keep their layout-table word
   /// offsets unchanged.
   mut failure_enum_used : Bool
+  /// Whether any checked body used the synthesized builtin
+  /// `StringBuilder` (constructor / dot method / `<+`). Set by the
+  /// `SCall`/`SLabelledCall` redirection and the `STemplateWrite`
+  /// check; `check_program` appends the synthesized declaration to
+  /// `concrete_structs` only when this is true, so programs that
+  /// never touch a `StringBuilder` keep their layout-table word
+  /// offsets unchanged.
+  mut stringbuilder_used : Bool
   /// Concrete struct instances materialized by
   /// `materialize_type_instances` / `ensure_instance`, in
   /// discovery order (after the base declarations). `check_program`
@@ -5834,6 +5861,9 @@ fn check_builtin_method_call(
       raise FrontendError(
         "method call '.\{method}()' on a non-struct/non-enum value of type \{res_name(receiver_typed.ty)}",
       )
+  }
+  if recv == "StringBuilder" {
+    ctx.stringbuilder_used = true
   }
   // The declared signature (already resolved by `check_program`
   // into `sigs` under the qualified internal name).
@@ -6090,13 +6120,22 @@ fn primitive_method_prim(
       Some(("%i64_to_f64_reinterpret", [], ResDouble))
     ("StringView", "str") => Some(("%stringview.str", [], ResString))
     ("BytesView", "bytes") => Some(("%bytesview.bytes", [], ResBytes))
+    ("BytesView", "data") => Some(("%bytesview.bytes", [], ResBytes))
     ("BytesView", "start") => Some(("%bytesview.start", [], ResInt))
+    ("BytesView", "start_offset") => Some(("%bytesview.start", [], ResInt))
+    ("BytesView", "unsafe_get") =>
+      Some(("%bytesview.unsafe_get", [ResInt], ResByte))
     ("Int64", "reinterpret_as_uint64") =>
       Some(("%i64.to_u64_reinterpret", [], ResUInt64))
     ("UInt64", "to_int") => Some(("%u64.to_i32", [], ResInt))
     ("UInt64", "reinterpret_as_int64") =>
       Some(("%u64.to_i64_reinterpret", [], ResInt64))
     ("UInt64", "to_uint16") => Some(("%u64.to_u16", [], ResUInt16))
+    // `Byte::to_uint64` (core `byte.mbt`): zero-extend through
+    // `Int32` then reinterpret as `UInt64`.
+    ("Byte", "to_uint64") => Some(("%byte_to_u64", [], ResUInt64))
+    // `Byte::popcnt` (core `byte.mbt`): `self.to_uint().popcnt()`.
+    ("Byte", "popcnt") => Some(("%byte_popcnt", [], ResInt))
     // `UInt16::to_uint64` (core `uint16.mbt`): zero-extend
     // through `Int64` (`self.to_int().to_uint64()`); the
     // container is already `i32`, so the widening is a `ZExt`.
@@ -6165,7 +6204,8 @@ fn is_primitive_method_name(method : String) -> Bool {
     | "is_leading_surrogate"
     | "is_trailing_surrogate"
     | "char_length"
-    | "unsafe_char_at" => true
+    | "unsafe_char_at"
+    | "popcnt" => true
     _ => false
   }
 }
@@ -7674,6 +7714,30 @@ fn check_prim(
       expect_res(arg.ty, ResInt, "inline primitive '\{name}' argument")
       mk(TEPrim(name, [arg]), ResInt64)
     }
+    "%byte_to_u32" => {
+      // `Byte::to_uint` (core `byte.mbt`): the byte value
+      // zero-extended to `UInt32` (same container as `Int32`).
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResByte, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResUInt)
+    }
+    "%byte_to_u64" => {
+      // `Byte::to_uint64` (core `byte.mbt`): zero-extend through
+      // `Int32` then reinterpret as `UInt64`.
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResByte, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResUInt64)
+    }
+    "%byte_popcnt" => {
+      // `Byte::popcnt` (core `byte.mbt`): popcount of the byte
+      // value as an `Int32`.
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResByte, "inline primitive '\{name}' argument")
+      mk(TEPrim(name, [arg]), ResInt)
+    }
     "%i32_to_byte" => {
       require_arity(1)
       let arg = check_arg(arg_exprs[0], None)
@@ -7972,6 +8036,24 @@ fn check_prim(
       let target = check_arg(arg_exprs[0], None)
       expect_res(target.ty, ResBytesView, "inline primitive '\{name}' target")
       mk(TEPrim(name, [target]), ResInt)
+    }
+    "%bytesview.length" => {
+      // `BytesView::length`: `end() - start()`, i.e. field 2.
+      require_arity(1)
+      let target = check_arg(arg_exprs[0], None)
+      expect_res(target.ty, ResBytesView, "inline primitive '\{name}' target")
+      mk(TEPrim(name, [target]), ResInt)
+    }
+    "%bytesview.unsafe_get" => {
+      // `BytesView::unsafe_get(index)`: `bytes.unsafe_get(start +
+      // index)` (core `bytesview.mbt`); index is relative to the
+      // view window.
+      require_arity(2)
+      let target = check_arg(arg_exprs[0], None)
+      let index = check_arg(arg_exprs[1], None)
+      expect_res(target.ty, ResBytesView, "inline primitive '\{name}' target")
+      require_int(index.ty, "inline primitive '\{name}' index")
+      mk(TEPrim(name, [target, index]), ResByte)
     }
     "%bytesview.make_view" => {
       // `Bytes::unsafe_view`: the fresh view transfers the
@@ -8480,6 +8562,32 @@ fn check_expr_mut_try(
           }
       }
     SCall(name, arguments) => {
+      // The builtin `StringBuilder` constructor is spelled bare in
+      // core (`StringBuilder()` / `StringBuilder(capacity=5)`); the
+      // synthesized declaration is registered under the qualified
+      // name, so redirect the bare spelling there. A local binding
+      // or a user function named `StringBuilder` shadows it.
+      if name == "StringBuilder" &&
+        !env.contains(name) &&
+        !sigs.contains("StringBuilder") {
+        ctx.stringbuilder_used = true
+        return check_expr_mut_try(
+          SCall("StringBuilder::StringBuilder", arguments),
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          expected,
+          in_try,
+        )
+      }
       // Core's `fn[T] abort(msg : String) -> T = "%abort"` is a
       // declaration in another file when a package calls it
       // without registering it. Resolve the bare spelling
@@ -8699,6 +8807,29 @@ fn check_expr_mut_try(
       }
     }
     SLabelledCall(name, positional, labelled) => {
+      // Bare `StringBuilder(capacity=...)` redirects to the
+      // synthesized qualified constructor, as in `SCall`.
+      if name == "StringBuilder" &&
+        !env.contains(name) &&
+        !sigs.contains("StringBuilder") {
+        ctx.stringbuilder_used = true
+        return check_expr_mut_try(
+          SLabelledCall("StringBuilder::StringBuilder", positional, labelled),
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          expected,
+          in_try,
+        )
+      }
       let raw_sig = match sigs.get(name) {
         Some(sig) => sig
         None => raise FrontendError("unknown function '\{name}' in call")
@@ -9309,8 +9440,18 @@ fn check_expr_mut_try(
       if elements.length() == 0 {
         // `[]` as a `Bytes` value (core `Bytes::make`'s
         // `return []` for `len < 0`): an empty byte sequence.
+        // A container `expected` (field assignment, argument, ...)
+        // likewise fixes the element type, e.g. `buf.buf = []` for
+        // a `FixedArray[Byte]` field.
         match expected {
           Some(ResBytes) => return mk(TEBytesLit([]), ResBytes)
+          Some(ResArray(elem)) => return mk(TEArrayLit([]), ResArray(elem))
+          Some(ResFixedArray(elem)) =>
+            return mk(TEArrayLit([]), ResFixedArray(elem))
+          Some(ResReadOnlyArray(elem)) =>
+            return mk(TEArrayLit([]), ResReadOnlyArray(elem))
+          Some(ResUninitializedArray(elem)) =>
+            return mk(TEArrayLit([]), ResUninitializedArray(elem))
           _ =>
             raise FrontendError(
               "empty array literal has no element type in the subset; annotate it with a 'let mut' type, e.g. 'let mut xs : Array[Int] = []', or give it a non-empty initial value",
@@ -11553,14 +11694,25 @@ fn check_expr_mut_try(
       // `c.to_int()` (core `Char::to_int`): identity on the code
       // point container. `b.to_int()` (core `Bool::to_int`, a plain
       // `if self { 1 } else { 0 }` in core): 0/1 widening of the
-      // `i1` value. A declared `Bool::to_int` in the package wins
-      // over the built-in form (checked first, as for Char).
+      // `i1` value. `b.to_int()` (core `Byte::to_int`): the byte
+      // value zero-extended to `Int32`. A declared `Bool::to_int`
+      // in the package wins over the built-in form (checked first,
+      // as for Char).
       let typed = check_expr_mut_try(
         argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
         ResChar => mk(TECharToInt(typed), ResInt)
+        ResByte =>
+          match
+            try_declared_builtin_method(
+              "to_int", typed, env, mut_env, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx, expected, in_try,
+            ) {
+            Some(declared) => declared
+            None => mk(TEPrim("%byte_to_int", [typed]), ResInt)
+          }
         ResBool =>
           match
             try_declared_builtin_method(
@@ -11604,13 +11756,24 @@ fn check_expr_mut_try(
     }
     SCharToUInt(argument) => {
       // `c.to_uint()` (core `Char::to_uint`): identity on the code
-      // point container, reinterpreted as unsigned.
+      // point container, reinterpreted as unsigned. `b.to_uint()`
+      // (core `Byte::to_uint`): the byte value zero-extended to
+      // `UInt32` through `%byte_to_int` then `%i32_to_u32`.
       let typed = check_expr_mut_try(
         argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
         ResChar => mk(TECharToUInt(typed), ResUInt)
+        ResByte =>
+          match
+            try_declared_builtin_method(
+              "to_uint", typed, env, mut_env, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx, expected, in_try,
+            ) {
+            Some(declared) => declared
+            None => mk(TEPrim("%byte_to_u32", [typed]), ResUInt)
+          }
         ResNever =>
           raise FrontendError("'.to_uint()' argument: expression never returns")
         other =>
@@ -12370,6 +12533,19 @@ fn check_expr_mut_try(
         )
       }
     }
+    SInspect(target, content) => {
+      let typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      if is_show_ty(typed.ty) {
+        mk(TEInspect(typed, content), ResUnit)
+      } else {
+        raise FrontendError(
+          "'inspect' only supports integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found \{res_name(typed.ty)}",
+        )
+      }
+    }
     SAssertEq(lhs, rhs) => {
       let lhs_typed = check_expr_mut_try(
         lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -12390,6 +12566,71 @@ fn check_expr_mut_try(
         )
       }
       mk(TEAssertEq(lhs_typed, rhs_typed), ResUnit)
+    }
+    STemplateWrite(target, parts) => {
+      // `builder <+ "..."` appends the template to a `StringBuilder`
+      // (core `TemplateWriting` for `Logger`). Each part is a
+      // literal `SStringLit` or a `SToString` hole; both lower to a
+      // `String`, so each part appends through the synthesized
+      // `StringBuilder::write_string`. Any other receiver type
+      // (e.g. an `&Logger` trait object) stays rejected.
+      let receiver_typed = check_expr_mut_try(
+        target,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      match receiver_typed.ty {
+        ResStruct(name) if name == "StringBuilder" =>
+          ctx.stringbuilder_used = true
+        _ =>
+          raise FrontendError(
+            "template writing '<+' requires a 'StringBuilder' receiver in the subset, found \{res_name(receiver_typed.ty)}",
+          )
+      }
+      let calls : Array[TypedExpr] = []
+      for part in parts {
+        let part_typed = check_expr_mut_try(
+          part,
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          None,
+          in_try,
+        )
+        match part_typed.ty {
+          ResString => ()
+          _ =>
+            raise FrontendError(
+              "template writing '<+' part must be a string in the subset, found \{res_name(part_typed.ty)}",
+            )
+        }
+        calls.push(
+          mk(
+            TECall("StringBuilder::write_string", [receiver_typed, part_typed]),
+            ResUnit,
+          ),
+        )
+      }
+      mk(TESeq(calls, mk(TEUnitLit, ResUnit)), ResUnit)
     }
     SAssertTrue(target) => {
       let typed = check_expr_mut_try(
@@ -13722,7 +13963,7 @@ fn check_expr_mut_try(
       }
       let elem_ty = match target_typed.ty {
         ResArray(elem) | ResArrayView(elem) | ResMutArrayView(elem) => elem
-        ResBytesView => ResByte
+        ResBytesView | ResBytes => ResByte
         ResStringView | ResString => ResUInt16
         ResNever =>
           raise FrontendError(
@@ -13730,7 +13971,7 @@ fn check_expr_mut_try(
           )
         other =>
           raise FrontendError(
-            "'.unsafe_get()' target: expected an Array, ArrayView, MutArrayView, BytesView, String, StringView, FixedArray or UninitializedArray type, found \{res_name(other)}",
+            "'.unsafe_get()' target: expected an Array, ArrayView, MutArrayView, BytesView, Bytes, String, StringView, FixedArray or UninitializedArray type, found \{res_name(other)}",
           )
       }
       // The index is an `Int` offset: it is checked without the
@@ -17053,13 +17294,26 @@ fn check_expr_mut_try(
                   "struct '\{type_name}' has no field '\{field_name}'",
                 )
             }
+            let resolved_field_ty = resolve_decl_ty(field_decl.ty, ctx)
             let typed = check_expr_mut_try(
-              field_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-              effects, resume_ty, ctx, expected, in_try,
+              field_expr,
+              env,
+              mut_env,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              Some(ty_to_res(resolved_field_ty)),
+              in_try,
             )
             expect_strict(
               typed.ty,
-              resolve_decl_ty(field_decl.ty, ctx),
+              resolved_field_ty,
               "field '\{field_name}' of struct '\{type_name}'",
             )
             typed_fields.push((field_name, typed))
@@ -17127,7 +17381,16 @@ fn check_expr_mut_try(
       let target_ty = match mut_env.get(variable) {
         Some(ty) => ty
         None =>
-          if env.contains(variable) {
+          // A `self` parameter of a `Type::method` declaration is
+          // an owned, mutable receiver: core methods mutate their
+          // fields in place (`Buffer::clear` sets `buf.buf = []`).
+          // Field assignment on the receiver parameter is allowed
+          // (the receiver's declared type must be a struct with a
+          // mutable field, checked below); plain `let`/`fn`
+          // parameters stay immutable.
+          if variable == "self" && env.contains(variable) {
+            env.get(variable).unwrap()
+          } else if env.contains(variable) {
             raise FrontendError(
               "cannot assign field '.\{field_name}' of immutable variable '\{variable}'; use 'let mut'",
             )
@@ -17218,13 +17481,30 @@ fn check_expr_mut_try(
       }
       match aug_op {
         None => {
+          // The field's own declared type guides the value (an
+          // empty `[]` takes its element type from the field, e.g.
+          // `buf.buf = []` for `FixedArray[Byte]`), not the
+          // enclosing `expected`.
+          let resolved_field_ty = resolve_decl_ty(field_decl.ty, ctx)
           let value_typed = check_expr_mut_try(
-            value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
+            value,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            Some(ty_to_res(resolved_field_ty)),
+            in_try,
           )
           expect_strict(
             value_typed.ty,
-            resolve_decl_ty(field_decl.ty, ctx),
+            resolved_field_ty,
             "field '\{field_name}' of struct '\{type_name}'",
           )
           let receiver_typed = check_expr_mut_try(
@@ -18787,6 +19067,13 @@ fn collect_free_vars(
     SHashMapKeys(target) => collect_free_vars(target, bound, out)
     SHashMapValues(target) => collect_free_vars(target, bound, out)
     SPrint(target, _) => collect_free_vars(target, bound, out)
+    SInspect(target, _) => collect_free_vars(target, bound, out)
+    STemplateWrite(target, parts) => {
+      collect_free_vars(target, bound, out)
+      for part in parts {
+        collect_free_vars(part, bound, out)
+      }
+    }
     SAssertEq(lhs, rhs) => {
       collect_free_vars(lhs, bound, out)
       collect_free_vars(rhs, bound, out)
@@ -19503,7 +19790,25 @@ fn check_one_func(
           mut_env.set(first_name, env.get(first_name).unwrap())
         [] => ()
       }
-    None => ()
+    None =>
+      // A `Type::method` declaration's receiver parameter is an
+      // owned, mutable reference (core `Buffer::clear(buf : Buffer)`
+      // writes `buf.buf = []`): seed it in `mut_env` so field
+      // assignment on the receiver resolves, whatever the
+      // parameter is named. Plain functions keep the empty
+      // `mut_env` entry point, so field assignment on an ordinary
+      // parameter stays rejected.
+      match func.receiver {
+        Some(recv) =>
+          match func.params {
+            [(first_name, first_ty), ..] =>
+              if is_receiver_type(recv, first_ty) {
+                mut_env.set(first_name, env.get(first_name).unwrap())
+              }
+            [] => ()
+          }
+        None => ()
+      }
   }
   // The return type is threaded as `expected` so a bare plain
   // integer literal in an `Int16`/`UInt16` return position truncates
@@ -19575,6 +19880,7 @@ fn check_one_func(
     err_ty: func.err_ty,
     body,
     intrinsic: func.intrinsic,
+    receiver: func.receiver,
   }
 }
 
@@ -19624,6 +19930,7 @@ fn check_test_body(
     err_ty: None,
     body: Some(body),
     intrinsic: None,
+    receiver: None,
   }
 }
 
@@ -20165,6 +20472,103 @@ fn builtin_result_decl() -> SubEnum {
     ],
     is_pub: false,
   }
+}
+
+///|
+/// Built-in `StringBuilder` struct (core `builtin/stringbuilder_buffer.mbt`):
+/// synthesized by `check_program` because `builtin` sources are never
+/// merged into importing packages, yet core packages call
+/// `StringBuilder()` and append through dot methods / `<+`. The
+/// subset model keeps a single mutable `String` field (`val`) instead
+/// of core's `UninitializedArray[UInt16]` + `len` buffer; appends
+/// concatenate, which preserves the observable behaviour for the
+/// subset's use sites (append-only, read once via `to_string`).
+fn builtin_stringbuilder_decl() -> SubStruct {
+  {
+    name: "StringBuilder",
+    type_params: [],
+    fields: [{ name: "val", ty: TyString, mut_: true, }],
+    is_pub: false,
+  }
+}
+
+///|
+/// The synthesized `StringBuilder` functions (see
+/// `builtin_stringbuilder_decl`): the zero-parameter / `capacity~`
+/// constructor, `write_string`, `write_char` and `to_string`, as
+/// ordinary `Type::method` declarations so dot-call dispatch and
+/// `SFieldSet` receiver seeding apply unchanged. `write_char` goes
+/// through `Char::to_string` (`SToString`), whose lowering handles
+/// surrogate pairs; `capacity~` is accepted and ignored.
+fn builtin_stringbuilder_funcs() -> Array[SubFunc] {
+  let empty = SStringLit([])
+  let make = {
+    name: "StringBuilder::StringBuilder",
+    type_params: [],
+    constraints: [],
+    params: [("capacity", TyInt)],
+    param_kinds: [Optional(SIntLit(8))],
+    ret: TyNamed("StringBuilder"),
+    err_ty: None,
+    body: Some(SStructLit("StringBuilder", [("val", empty)])),
+    is_pub: false,
+    intrinsic: None,
+    receiver: Some("StringBuilder"),
+  }
+  let write_string = {
+    name: "StringBuilder::write_string",
+    type_params: [],
+    constraints: [],
+    params: [("self", TyNamed("StringBuilder")), ("str", TyString)],
+    param_kinds: [Positional, Positional],
+    ret: TyUnit,
+    err_ty: None,
+    body: Some(
+      SFieldSet(
+        SVar("self"),
+        "val",
+        SBin("+", SField(SVar("self"), "val"), SVar("str")),
+        None,
+      ),
+    ),
+    is_pub: false,
+    intrinsic: None,
+    receiver: Some("StringBuilder"),
+  }
+  let write_char = {
+    name: "StringBuilder::write_char",
+    type_params: [],
+    constraints: [],
+    params: [("self", TyNamed("StringBuilder")), ("ch", TyChar)],
+    param_kinds: [Positional, Positional],
+    ret: TyUnit,
+    err_ty: None,
+    body: Some(
+      SFieldSet(
+        SVar("self"),
+        "val",
+        SBin("+", SField(SVar("self"), "val"), SToString(SVar("ch"))),
+        None,
+      ),
+    ),
+    is_pub: false,
+    intrinsic: None,
+    receiver: Some("StringBuilder"),
+  }
+  let to_string = {
+    name: "StringBuilder::to_string",
+    type_params: [],
+    constraints: [],
+    params: [("self", TyNamed("StringBuilder"))],
+    param_kinds: [Positional],
+    ret: TyString,
+    err_ty: None,
+    body: Some(SField(SVar("self"), "val")),
+    is_pub: false,
+    intrinsic: None,
+    receiver: Some("StringBuilder"),
+  }
+  [make, write_string, write_char, to_string]
 }
 
 ///|
@@ -23036,6 +23440,15 @@ fn rewrite_reexport_refs(
       )
     SPrint(target, is_println) =>
       SPrint(rewrite_reexport_refs(target, bound, table), is_println)
+    SInspect(target, content) =>
+      SInspect(rewrite_reexport_refs(target, bound, table), content)
+    STemplateWrite(target, parts) => {
+      let rewritten : Array[SubExpr] = []
+      for part in parts {
+        rewritten.push(rewrite_reexport_refs(part, bound, table))
+      }
+      STemplateWrite(rewrite_reexport_refs(target, bound, table), rewritten)
+    }
     SAssertEq(lhs, rhs) =>
       SAssertEq(
         rewrite_reexport_refs(lhs, bound, table),
@@ -24601,6 +25014,29 @@ fn rewrite_variant_refs(
         ),
         is_println,
       )
+    SInspect(target, content) =>
+      SInspect(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        content,
+      )
+    STemplateWrite(target, parts) => {
+      let rewritten : Array[SubExpr] = []
+      for part in parts {
+        rewritten.push(
+          rewrite_variant_refs(
+            part, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+          ),
+        )
+      }
+      STemplateWrite(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewritten,
+      )
+    }
     SAssertEq(lhs, rhs) =>
       SAssertEq(
         rewrite_variant_refs(
@@ -26038,6 +26474,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(radix)
       }
       TEPrint(target, _) => walk(target)
+      TEInspect(target, _) => walk(target)
       TEAssertEq(lhs, rhs) => {
         walk(lhs)
         walk(rhs)
@@ -26705,6 +27142,36 @@ fn check_program(
   program : SubProgram,
   check_tests : Bool,
 ) -> TypedProgram raise FrontendError {
+  // Synthesize the builtin `StringBuilder` functions (core
+  // `builtin` package, never merged into importing packages): the
+  // constructor and append/read methods used through dot calls and
+  // `<+` template writing. Skipped when the program declares its
+  // own `StringBuilder` struct (its own methods then serve).
+  // The struct declaration itself is registered directly in the
+  // `structs` table below (not appended to `program.structs`), and
+  // only enters `concrete_structs` when a body actually uses it —
+  // mirroring `Failure` — so programs that never touch a
+  // `StringBuilder` keep their layout-table word offsets unchanged.
+  let mut has_user_stringbuilder = false
+  for decl in program.structs {
+    if decl.name == "StringBuilder" {
+      has_user_stringbuilder = true
+    }
+  }
+  let program = {
+    funcs: if has_user_stringbuilder {
+      program.funcs
+    } else {
+      program.funcs + builtin_stringbuilder_funcs()
+    },
+    effects: program.effects,
+    structs: program.structs,
+    enums: program.enums,
+    traits: program.traits,
+    impls: program.impls,
+    consts: program.consts,
+    tests: program.tests,
+  }
   let effects : Map[String, SubEffect] = Map([])
   for effect in program.effects {
     effects.set(effect.name, effect)
@@ -26716,6 +27183,14 @@ fn check_program(
   // dropped, exactly like an uncalled generic function.
   let structs : Map[String, SubStruct] = Map([])
   let generic_structs : Map[String, SubStruct] = Map([])
+  // Built-in `StringBuilder` (see `builtin_stringbuilder_decl`):
+  // registered only when the program does not declare its own
+  // `StringBuilder` (a package may spell the struct itself, as
+  // `stringbuilder_concat.mbt` does); a user declaration then
+  // flows through the ordinary table and duplicate checks.
+  if !has_user_stringbuilder {
+    structs.set("StringBuilder", builtin_stringbuilder_decl())
+  }
   for decl in program.structs {
     if structs.contains(decl.name) || generic_structs.contains(decl.name) {
       raise FrontendError("duplicate type definition '\{decl.name}'")
@@ -27036,6 +27511,7 @@ fn check_program(
       materialized_enums: [],
       builtin_methods: Map([]),
       failure_enum_used: false,
+      stringbuilder_used: false,
     })
   }
   let impls : Map[String, SubImpl] = Map([])
@@ -27344,10 +27820,16 @@ fn check_program(
     materialized_enums,
     builtin_methods,
     failure_enum_used: false,
+    stringbuilder_used: false,
   }
   let sigs : Map[String, FuncSig] = Map([])
   let generic : Map[String, SubFunc] = Map([])
   let plain : Array[SubFunc] = []
+  // Synthesized builtin `StringBuilder` functions: registered for
+  // signature lookup but checked only when a body actually uses
+  // them (see the `typed_funcs` loop), so unused programs emit no
+  // `StringBuilder` definitions at all.
+  let synthesized : Array[SubFunc] = []
   // A `declare fn` stub (body `None`) may be followed by a
   // cfg-gated implementation of the same name in the same package
   // (core `bytes_find.mbt`): the stub only registers the signature
@@ -27405,6 +27887,9 @@ fn check_program(
       // Defer stub lowering until all declarations have been seen:
       // a later same-named implementation supersedes the stub.
       stubs.push(func)
+    } else if !has_user_stringbuilder &&
+      func.name.starts_with("StringBuilder::") {
+      synthesized.push(func)
     } else if func.type_params.length() == 0 {
       plain.push(func)
     } else {
@@ -27453,6 +27938,17 @@ fn check_program(
     typed_funcs.push(
       check_one_func(func, sigs, generic, records, seen, effects, ctx),
     )
+  }
+  // Synthesized `StringBuilder` functions are checked only when a
+  // body actually used them (the flag is set by the constructor
+  // redirection, dot dispatch and `<+`); unused programs emit no
+  // `StringBuilder` definitions, keeping layout offsets stable.
+  if ctx.stringbuilder_used {
+    for func in synthesized {
+      typed_funcs.push(
+        check_one_func(func, sigs, generic, records, seen, effects, ctx),
+      )
+    }
   }
   // `test` blocks are checked only for the `compile_test_main*`
   // entry points (`check_tests`); the regular `compile_ir*` path
@@ -27577,6 +28073,15 @@ fn check_program(
   }
   for decl in ctx.materialized_structs {
     concrete_structs.push(decl)
+  }
+  // The synthesized `StringBuilder` struct is not a program
+  // declaration; append it only when a checked body actually used
+  // it (recorded in `ctx.stringbuilder_used`), like `Failure`
+  // below, so unused programs keep their layout-table offsets.
+  // A user-declared `StringBuilder` is already in
+  // `program.structs` above and must not be duplicated.
+  if ctx.stringbuilder_used && !has_user_stringbuilder {
+    concrete_structs.push(builtin_stringbuilder_decl())
   }
   let concrete_enums : Array[SubEnum] = []
   for decl in program.enums {
@@ -27845,6 +28350,7 @@ fn collect_container_types(
           walk(radix)
         }
         TEPrint(target, _) => walk(target)
+        TEInspect(target, _) => walk(target)
         TEAssertEq(lhs, rhs) => {
           walk(lhs)
           walk(rhs)
@@ -28790,6 +29296,7 @@ fn collect_tuple_types(
           walk(radix)
         }
         TEPrint(target, _) => walk(target)
+        TEInspect(target, _) => walk(target)
         TEAssertEq(lhs, rhs) => {
           walk(lhs)
           walk(rhs)
