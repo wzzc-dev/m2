@@ -472,6 +472,19 @@ priv enum SubExpr {
   /// Typecheck requires a `StringBuilder` receiver; other
   /// receivers keep the rejection.
   STemplateWrite(SubExpr, Array[SubExpr])
+  /// `lexmatch scrutinee { ... }` / `lexscan scrutinee with longest? { ... }`
+  /// (parser `Expr::LexScan`). `streaming` is true for `lexscan`
+  /// (scrutinee is a `@lexbuf.Scannable` value whose cursor advances
+  /// past the match) and false for `lexmatch` (scrutinee is a
+  /// `String`/`StringView`). `longest` selects the longest match
+  /// instead of the first declared case. Each case's pattern is
+  /// pre-compiled into the regex bytecode described by
+  /// `LexPattern` (see `extract_regex_pattern`); the case also
+  /// carries the `before=`/`after=` bindings (binder `None` for
+  /// `_`) and the body. Typecheck checks bodies as ordinary
+  /// expressions with the captures in scope and lowers through
+  /// the `mb_lexmatch` runtime helper.
+  SLexScan(Bool, Bool, SubExpr, Array[SubLexCase])
   /// Function literal `fn(params) -> Ret { body }` or `(params) => body`.
   /// Parameters carry explicit annotations; the return type is optional
   /// (omitted means `Unit`). The body is an ordinary subset expression;
@@ -1187,6 +1200,71 @@ priv enum SubExpr {
   /// declaration. Unknown names never reach here: extraction raises
   /// `unsupported inline primitive '%name'`.
   SPrim(String, Array[SubExpr])
+}
+
+///|
+/// One compiled `lexmatch`/`lexscan` case: the case pattern (a
+/// compiled regex bytecode program, or a catch-all) plus the
+/// bindings and body. `program` is `None` for a catch-all case
+/// (`_` or a bare binder, which binds the whole input); `binder`
+/// names the catch-all binding, when present.
+priv struct SubLexCase {
+  /// Compiled regex bytecode, or `None` for a catch-all case.
+  program : LexProgram?
+  /// Capture slots, in `as` declaration order: `(binder name, is_single_char)`.
+  /// A single-character capture binds a `Char`; any other capture
+  /// binds a `StringView`.
+  captures : Array[(String, Bool)]
+  /// The catch-all binder name for a `_` / binder case, or `None`.
+  catch_all_binder : String?
+  /// `before=` / `after=` bindings as `(kind, binder?)` pairs;
+  /// `kind` is `"before"` or `"after"`, and a `None` binder means
+  /// the `after=_` / `before=_` discard form.
+  bindings : Array[(String, String?)]
+  body : SubExpr
+}
+
+///|
+/// A compiled regex program: a flat instruction array for the
+/// `mb_lexmatch` runtime helper. Instructions are encoded as
+/// `Int32` tuples in a single array (see `LexOp` below for the
+/// opcode table); the helper walks the program with backtracking
+/// and reports the match end plus the capture spans.
+priv struct LexProgram {
+  /// Flat instruction encoding: each instruction is a fixed run of
+  /// `Int32`s led by an opcode (see `lex_op`).
+  instrs : Array[Int32]
+  /// Number of capture slots (`as` captures), in declaration order.
+  capture_count : Int32
+}
+
+///|
+/// Opcodes for `LexProgram` instructions. Each opcode consumes a
+/// fixed number of following `Int32` operands:
+/// - `LEX_CHAR`: one UTF-16 code unit to match exactly.
+/// - `LEX_ANY`: no operands; any single code unit (including newline).
+/// - `LEX_CLASS`: one flag word (see `lex_class_flags`) plus a
+///   sorted, deduplicated array of `Int32` ranges `(lo, hi)` as
+///   two consecutive words per range, terminated by a `-1` lo.
+/// - `LEX_SPLIT`: two targets (first tried, second on backtrack).
+/// - `LEX_JMP`: one target.
+/// - `LEX_BOL` / `LEX_EOL` / `LEX_WORD_B`: no operands; zero-width
+///   assertions against the match start / input end / word boundary.
+/// - `LEX_CAPTURE`: one slot index; records the current position
+///   when the slot is entered or exited (the helper alternates).
+/// - `LEX_MATCH`: no operands; success.
+priv enum LexOp {
+  LEX_CHAR
+  LEX_ANY
+  LEX_CLASS
+  LEX_SPLIT
+  LEX_JMP
+  LEX_BOL
+  LEX_EOL
+  LEX_WORD_B
+  LEX_NOT_WORD_B
+  LEX_CAPTURE
+  LEX_MATCH
 }
 
 ///|
@@ -5077,6 +5155,1239 @@ fn guard_bang_message() -> Array[Int32] {
 }
 
 ///|
+/// Compile a parser `RegexPattern` (the `re"..."` literal family)
+/// into a `LexProgram` for `mb_lexmatch`. The compiler emits a
+/// Thompson-style bytecode with backtracking splits: `*` / `+` /
+/// `?` / `{n,m}` become split loops, alternation becomes a split,
+/// and `as` captures become `LEX_CAPTURE` markers bracketing the
+/// sub-pattern. The whole pattern is anchored at the match start
+/// by the caller (`mb_lexmatch` starts at the cursor); a leading
+/// `^` compiles to a zero-width `LEX_BOL` which is always true
+/// there, and a trailing `$` to `LEX_EOL` (the helper reports a
+/// match only if the pattern reaches `LEX_MATCH`, so `$` inside
+/// the program is honoured wherever it appears).
+///
+/// The `re"..."` literal text is the raw, escape-encoded source
+/// (the parser does not decode regex escapes): `\n` means the
+/// newline escape, `\\` a literal backslash, `\.` a literal dot,
+/// and so on. This function decodes those escapes itself.
+fn extract_regex_pattern(
+  pat : @syntax.RegexPattern,
+  ctx : ExtractCtx,
+) -> (LexProgram, Array[(String, Bool)]) raise FrontendError {
+  let instrs : Array[Int32] = []
+  let captures : Array[(String, Bool)] = []
+  let capture_count = [0]
+  emit_regex_pattern(pat, instrs, captures, capture_count, ctx)
+  // The runtime backtrack frame snapshots 64 capture slots
+  // (32 captures); reject patterns beyond that at extraction.
+  if capture_count[0] > 32 {
+    raise error_at(
+      pat_loc(pat),
+      "lexmatch/lexscan pattern has more than 32 'as' captures in the subset",
+    )
+  }
+  instrs.push(lex_op_code(LexOp::LEX_MATCH))
+  ({ instrs, capture_count: capture_count[0], }, captures)
+}
+
+///|
+/// Opcode number for a `lex_op` (the C helper's table order).
+fn lex_op_code(op : LexOp) -> Int32 {
+  match op {
+    LEX_CHAR => 0
+    LEX_ANY => 1
+    LEX_CLASS => 2
+    LEX_SPLIT => 3
+    LEX_JMP => 4
+    LEX_BOL => 5
+    LEX_EOL => 6
+    LEX_WORD_B => 7
+    LEX_NOT_WORD_B => 8
+    LEX_CAPTURE => 9
+    LEX_MATCH => 10
+  }
+}
+
+///|
+/// Emit the bytecode for one `RegexPattern` node into `instrs`.
+/// `captures` accumulates `(binder name, is_single_char)` in
+/// declaration order; `capture_count` tracks how many slots have
+/// been allocated.
+fn emit_regex_pattern(
+  pat : @syntax.RegexPattern,
+  instrs : Array[Int32],
+  captures : Array[(String, Bool)],
+  capture_count : Array[Int32],
+  ctx : ExtractCtx,
+) -> Unit raise FrontendError {
+  match pat {
+    @syntax.Literal(lit~, recovered_~, loc~) => {
+      let _ = recovered_
+      emit_regex_literal(lit, loc, instrs, captures, capture_count, ctx)
+    }
+    @syntax.BytesLiteral(..) =>
+      raise error_at(
+        pat_loc(pat),
+        "bytes regexes (re.b\"...\") are not supported in the subset",
+      )
+    @syntax.Reference(lid~, loc~) => {
+      let _ = lid
+      raise error_at(
+        loc, "regex references (named patterns) are not supported in the subset",
+      )
+    }
+    @syntax.Sequence(pat1~, pat2~, ..) => {
+      emit_regex_pattern(pat1, instrs, captures, capture_count, ctx)
+      emit_regex_pattern(pat2, instrs, captures, capture_count, ctx)
+    }
+    @syntax.Alternation(pat1~, pat2~, ..) => {
+      // split L1, pat1, jmp end, L1: pat2, end:
+      let split_pos = instrs.length()
+      instrs.push(lex_op_code(LexOp::LEX_SPLIT))
+      instrs.push(-1)
+      instrs.push(-1)
+      let first_pos = instrs.length()
+      emit_regex_pattern(pat1, instrs, captures, capture_count, ctx)
+      let jmp_pos = instrs.length()
+      instrs.push(lex_op_code(LexOp::LEX_JMP))
+      instrs.push(-1)
+      let second_pos = instrs.length()
+      instrs[split_pos + 1] = first_pos
+      instrs[split_pos + 2] = second_pos
+      emit_regex_pattern(pat2, instrs, captures, capture_count, ctx)
+      instrs[jmp_pos + 1] = instrs.length()
+    }
+    @syntax.Alias(pat~, binder~, ..) => {
+      let slot = capture_count[0]
+      capture_count[0] = capture_count[0] + 1
+      let single = regex_is_single_char(pat)
+      captures.push((binder.name, single))
+      instrs.push(lex_op_code(LexOp::LEX_CAPTURE))
+      instrs.push(slot)
+      emit_regex_pattern(pat, instrs, captures, capture_count, ctx)
+      instrs.push(lex_op_code(LexOp::LEX_CAPTURE))
+      instrs.push(slot)
+    }
+  }
+}
+
+///|
+/// Whether `pat` matches exactly one UTF-16 code unit (a single
+/// literal code unit, a character class, `.`, or a single-char
+/// alternation / sequence of assertions). Used to type `as`
+/// captures: single-char captures bind `Char`, the rest
+/// `StringView`.
+fn regex_is_single_char(pat : @syntax.RegexPattern) -> Bool {
+  match pat {
+    @syntax.Literal(lit~, ..) => regex_literal_is_single(lit)
+    @syntax.Sequence(pat1~, pat2~, ..) =>
+      (regex_is_single_char(pat1) && regex_is_assertion(pat2)) ||
+      (regex_is_assertion(pat1) && regex_is_single_char(pat2))
+    @syntax.Alternation(pat1~, pat2~, ..) =>
+      regex_is_single_char(pat1) && regex_is_single_char(pat2)
+    @syntax.Alias(pat~, ..) => regex_is_single_char(pat)
+    _ => false
+  }
+}
+
+///|
+/// Whether a literal compiles to nothing but zero-width assertions
+/// (`^`, `$`, `\b`, `\B`).
+fn regex_is_assertion(pat : @syntax.RegexPattern) -> Bool {
+  match pat {
+    @syntax.Literal(lit~, ..) => {
+      let units = regex_literal_units(lit)
+      units.length() > 0 && units.every(fn(u) { u == 94 || u == 36 })
+    }
+    _ => false
+  }
+}
+
+///|
+/// Whether a regex literal is exactly one character atom (a single
+/// plain code unit, a character class, or `.`) optionally wrapped
+/// in `^` / `$` anchors.
+fn regex_literal_is_single(lit : String) -> Bool {
+  let units = regex_literal_units(lit)
+  if units.length() == 0 {
+    return false
+  }
+  // Strip leading `^` and trailing `$`.
+  let mut start = 0
+  let mut end = units.length()
+  if units[0] == 94 {
+    start = 1
+  }
+  if units[end - 1] == 36 {
+    end = end - 1
+  }
+  if end - start == 1 {
+    return true
+  }
+  // A single character class `[ ... ]` (leading `[^` included).
+  if end - start >= 3 && units[start] == 91 && units[end - 1] == 93 {
+    return true
+  }
+  // A single escape that denotes exactly one code unit:
+  // `\n` `\t` `\r` `\f` `\v` `\0` `\xNN` `\uNNNN` / `\u{...}`,
+  // or an escaped punctuation character.
+  if end - start >= 2 && units[start] == 92 {
+    match units[start + 1] {
+      110 | 116 | 114 | 102 | 118 | 48 => end - start == 2
+      120 => end - start == 4
+      117 =>
+        if start + 2 < end && units[start + 2] == 123 {
+          // `\u{...}`: the closing `}` must be the last unit.
+          end - start >= 5 && units[end - 1] == 125
+        } else {
+          end - start == 6
+        }
+      _ => end - start == 2
+    }
+  } else {
+    false
+  }
+}
+
+///|
+/// Decode a regex literal's raw source text into UTF-16 code units
+/// (the parser leaves escapes encoded). This is the unit view the
+/// single-char helpers inspect; `emit_regex_literal` does the full
+/// escape-aware compile.
+fn regex_literal_units(lit : String) -> Array[Int32] {
+  let units : Array[Int32] = []
+  let mut i = 0
+  while i < lit.length() {
+    match lit.get(i) {
+      None => break
+      Some(c) =>
+        if c == 92 && i + 1 < lit.length() {
+          match lit.get(i + 1) {
+            Some(101) => units.push(101)
+            Some(110) => units.push(10)
+            Some(114) => units.push(13)
+            Some(116) => units.push(9)
+            Some(102) => units.push(12)
+            Some(118) => units.push(11)
+            Some(117) => units.push(117)
+            Some(120) => units.push(120)
+            Some(98) => units.push(98)
+            Some(66) => units.push(66)
+            Some(other) => units.push(other.to_int())
+            None => units.push(92)
+          }
+          i = i + 2
+        } else {
+          units.push(c.to_int())
+          i = i + 1
+        }
+    }
+  }
+  units
+}
+
+///|
+/// Character-class flags for `LEX_CLASS`: bit 0 negates the set,
+/// bits 1..4 mark the predefined classes (`\d`, `\s`, `\w` and
+/// their complements, represented as membership in the set with
+/// the complement flag). The C helper expands the flags into the
+/// range test itself.
+fn lex_class_flags(negate : Bool) -> Int32 {
+  if negate {
+    1
+  } else {
+    0
+  }
+}
+
+///|
+/// Compile one `re"..."` literal (raw, escape-encoded source text)
+/// into bytecode. Supports literals, `.`, character classes with
+/// ranges and POSIX sub-classes, `^`/`$` anchors, `\b`/`\B`,
+/// `\d`/`\D`/`\s`/`\S`/`\w`/`\W`, `\n`/`\t`/`\r`/`\f`/`\v`,
+/// `\xNN`, `\uNNNN` / `\u{...}`, `(?i:...)` case-insensitive
+/// groups, and the quantifiers `*` `+` `?` `{n}` `{n,}` `{n,m}`.
+fn emit_regex_literal(
+  lit : String,
+  loc : @basic.Location,
+  instrs : Array[Int32],
+  captures : Array[(String, Bool)],
+  capture_count : Array[Int32],
+  ctx : ExtractCtx,
+) -> Unit raise FrontendError {
+  let i = [0]
+  emit_regex_sequence(lit, i, instrs, captures, capture_count, ctx, loc, false)
+  if i[0] < lit.length() {
+    raise error_at(
+      loc,
+      "unexpected '\{char_of(lit, i[0])}' in regex literal (unbalanced group)",
+    )
+  }
+}
+
+///|
+/// Emit a sequence of atoms until the end of `lit` or a `)` (left
+/// for the caller to consume).
+fn emit_regex_sequence(
+  lit : String,
+  i : Array[Int32],
+  instrs : Array[Int32],
+  captures : Array[(String, Bool)],
+  capture_count : Array[Int32],
+  ctx : ExtractCtx,
+  loc : @basic.Location,
+  ci : Bool,
+) -> Unit raise FrontendError {
+  while i[0] < lit.length() {
+    match char_of(lit, i[0]) {
+      41 => return // `)`
+      42 | 43 | 63 | 123 =>
+        raise error_at(
+          loc, "quantifier without a preceding atom in regex literal",
+        )
+      124 =>
+        // alternation handled by emit_regex_alternation
+        raise error_at(loc, "unexpected '|' in regex literal")
+      _ =>
+        emit_regex_atom(lit, i, instrs, captures, capture_count, ctx, loc, ci)
+    }
+  }
+}
+
+///|
+/// Emit one atom (literal code unit, `.`, class, group, escape,
+/// anchor) together with any following quantifier.
+fn emit_regex_atom(
+  lit : String,
+  i : Array[Int32],
+  instrs : Array[Int32],
+  captures : Array[(String, Bool)],
+  capture_count : Array[Int32],
+  ctx : ExtractCtx,
+  loc : @basic.Location,
+  ci : Bool,
+) -> Unit raise FrontendError {
+  let start = i[0]
+  match char_of(lit, i[0]) {
+    40 => {
+      // group: `(...)`, `(?:...)`, `(?i:...)`, `(?i...)`
+      i[0] = i[0] + 1
+      let mut case_insensitive = false
+      if i[0] < lit.length() && char_of(lit, i[0]) == 63 {
+        // `(?` prefix
+        i[0] = i[0] + 1
+        let mut closed = false
+        while i[0] < lit.length() && !closed {
+          match char_of(lit, i[0]) {
+            58 => {
+              i[0] = i[0] + 1
+              closed = true
+            }
+            105 => {
+              case_insensitive = true
+              i[0] = i[0] + 1
+            }
+            41 => {
+              // `(?i)` style: bare flag group, no body
+              i[0] = i[0] + 1
+              closed = true
+            }
+            _ => i[0] = i[0] + 1
+          }
+        }
+        if !closed {
+          raise error_at(loc, "unterminated '(?' group in regex literal")
+        }
+        if char_of(lit, start + 1) == 63 && char_of(lit, i[0] - 1) == 58 {
+          // `(?:...)` or `(?i:...)`: emit body directly with the
+          // accumulated case-insensitive flag (an outer `(?i:...)`
+          // stays in force inside nested groups).
+          let body_start = instrs.length()
+          emit_regex_alternation(
+            lit,
+            i,
+            instrs,
+            captures,
+            capture_count,
+            ctx,
+            loc,
+            ci || case_insensitive,
+          )
+          expect_regex_close(lit, i, loc)
+          emit_regex_quantifier(lit, i, instrs, loc, body_start)
+          return
+        }
+        if case_insensitive && i[0] > start + 2 && char_of(lit, start + 2) == 41 {
+          // Bare `(?i)`: flag group with no body; the rest of the
+          // enclosing sequence keeps the flag via the caller's `ci`.
+          return
+        }
+        raise error_at(
+          loc, "unsupported '(?' group flags in regex literal in the subset",
+        )
+      }
+      let body_start = instrs.length()
+      emit_regex_alternation(
+        lit, i, instrs, captures, capture_count, ctx, loc, ci,
+      )
+      expect_regex_close(lit, i, loc)
+      emit_regex_quantifier(lit, i, instrs, loc, body_start)
+    }
+    46 => {
+      // `.`: any single code unit
+      i[0] = i[0] + 1
+      let body_start = instrs.length()
+      instrs.push(lex_op_code(LexOp::LEX_ANY))
+      emit_regex_quantifier(lit, i, instrs, loc, body_start)
+    }
+    91 => {
+      let (flags, ranges) = emit_regex_class(lit, i, loc)
+      let body_start = instrs.length()
+      if ci {
+        // `(?i:...)`: expand ASCII letter ranges with their
+        // case counterparts before emitting the class.
+        let expanded : Array[(Int32, Int32)] = []
+        for (lo, hi) in ranges {
+          expanded.push((lo, hi))
+          if hi >= 65 && lo <= 90 {
+            let a_lo = if lo < 65 { 65 } else { lo }
+            let a_hi = if hi > 90 { 90 } else { hi }
+            expanded.push((a_lo + 32, a_hi + 32))
+          }
+          if hi >= 97 && lo <= 122 {
+            let a_lo = if lo < 97 { 97 } else { lo }
+            let a_hi = if hi > 122 { 122 } else { hi }
+            expanded.push((a_lo - 32, a_hi - 32))
+          }
+        }
+        instrs.push(lex_op_code(LexOp::LEX_CLASS))
+        instrs.push(flags)
+        instrs.push(expanded.length())
+        for (lo, hi) in expanded {
+          instrs.push(lo)
+          instrs.push(hi)
+        }
+        instrs.push(-1)
+        instrs.push(-1)
+      } else {
+        instrs.push(lex_op_code(LexOp::LEX_CLASS))
+        instrs.push(flags)
+        instrs.push(ranges.length())
+        for (lo, hi) in ranges {
+          instrs.push(lo)
+          instrs.push(hi)
+        }
+        instrs.push(-1)
+        instrs.push(-1)
+      }
+      emit_regex_quantifier(lit, i, instrs, loc, body_start)
+    }
+    92 => {
+      let before = instrs.length()
+      emit_regex_escape(lit, i, instrs, loc, ci)
+      // Escapes that match a single code unit take a quantifier;
+      // anchors do not.
+      if i[0] < lit.length() && instrs.length() > before {
+        match char_of(lit, i[0]) {
+          42 | 43 | 63 | 123 =>
+            emit_regex_quantifier(lit, i, instrs, loc, before)
+          _ => ()
+        }
+      }
+    }
+    94 => {
+      i[0] = i[0] + 1
+      instrs.push(lex_op_code(LexOp::LEX_BOL))
+    }
+    36 => {
+      i[0] = i[0] + 1
+      instrs.push(lex_op_code(LexOp::LEX_EOL))
+    }
+    _ => {
+      let code = char_of(lit, i[0])
+      i[0] = i[0] + 1
+      let body_start = instrs.length()
+      if ci && is_ascii_letter(code) {
+        // `(?i:...)`: a letter matches both cases; emit a
+        // two-range class instead of a plain char test.
+        instrs.push(lex_op_code(LexOp::LEX_CLASS))
+        instrs.push(0)
+        instrs.push(2)
+        instrs.push(code)
+        instrs.push(code)
+        instrs.push(fold_ascii_letter(code))
+        instrs.push(fold_ascii_letter(code))
+        instrs.push(-1)
+        instrs.push(-1)
+      } else {
+        instrs.push(lex_op_code(LexOp::LEX_CHAR))
+        instrs.push(code)
+      }
+      emit_regex_quantifier(lit, i, instrs, loc, body_start)
+    }
+  }
+}
+
+///|
+/// Emit a `|`-separated alternation of sequences.
+fn emit_regex_alternation(
+  lit : String,
+  i : Array[Int32],
+  instrs : Array[Int32],
+  captures : Array[(String, Bool)],
+  capture_count : Array[Int32],
+  ctx : ExtractCtx,
+  loc : @basic.Location,
+  ci : Bool,
+) -> Unit raise FrontendError {
+  emit_regex_sequence(lit, i, instrs, captures, capture_count, ctx, loc, ci)
+  while i[0] < lit.length() && char_of(lit, i[0]) == 124 {
+    i[0] = i[0] + 1
+    emit_regex_sequence(lit, i, instrs, captures, capture_count, ctx, loc, ci)
+  }
+}
+
+///|
+/// Expect and consume the closing `)` of a group.
+fn expect_regex_close(
+  lit : String,
+  i : Array[Int32],
+  loc : @basic.Location,
+) -> Unit raise FrontendError {
+  if i[0] >= lit.length() || char_of(lit, i[0]) != 41 {
+    raise error_at(loc, "unterminated group in regex literal")
+  }
+  i[0] = i[0] + 1
+}
+
+///|
+/// Whether `code` is an ASCII letter.
+fn is_ascii_letter(code : Int32) -> Bool {
+  (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+}
+
+///|
+/// The other ASCII case of a letter (`'a' <-> 'A'`).
+fn fold_ascii_letter(code : Int32) -> Int32 {
+  if code >= 65 && code <= 90 {
+    code + 32
+  } else {
+    code - 32
+  }
+}
+
+///|
+/// Apply a following quantifier (`*`, `+`, `?`, `{n}`, `{n,}`,
+/// `{n,m}`) to the atom emitted at `body_start`. The atom's
+/// instructions are currently the tail of `instrs`; for `*` and
+/// `?` the atom is moved behind a split so it can be skipped or
+/// repeated. `*` becomes `split L_body, L_end; L_body: <atom>;
+/// jmp L_body; L_end:`; `+` keeps the atom and appends
+/// `split L_body, L_end; L_end:`; `?` becomes
+/// `split L_body, L_end; L_body: <atom>; L_end:`.
+fn emit_regex_quantifier(
+  lit : String,
+  i : Array[Int32],
+  instrs : Array[Int32],
+  loc : @basic.Location,
+  body_start : Int32,
+) -> Unit raise FrontendError {
+  if i[0] >= lit.length() {
+    return
+  }
+  match char_of(lit, i[0]) {
+    42 => {
+      i[0] = i[0] + 1
+      let atom = instrs_slice(instrs, body_start)
+      instrs_set_length(instrs, body_start)
+      let split_pos = instrs.length()
+      instrs.push(lex_op_code(LexOp::LEX_SPLIT))
+      instrs.push(-1)
+      instrs.push(-1)
+      let body_pos = instrs.length()
+      let _ = relocate_instrs(atom, body_pos - body_start, instrs)
+      let jmp_pos = instrs.length()
+      instrs.push(lex_op_code(LexOp::LEX_JMP))
+      instrs.push(-1)
+      instrs[split_pos + 1] = body_pos
+      instrs[split_pos + 2] = instrs.length()
+      instrs[jmp_pos + 1] = body_pos
+    }
+    43 => {
+      i[0] = i[0] + 1
+      let split_pos = instrs.length()
+      instrs.push(lex_op_code(LexOp::LEX_SPLIT))
+      instrs.push(body_start)
+      instrs.push(-1)
+      instrs[split_pos + 2] = instrs.length()
+    }
+    63 => {
+      i[0] = i[0] + 1
+      let atom = instrs_slice(instrs, body_start)
+      instrs_set_length(instrs, body_start)
+      let split_pos = instrs.length()
+      instrs.push(lex_op_code(LexOp::LEX_SPLIT))
+      instrs.push(-1)
+      instrs.push(-1)
+      let body_pos = instrs.length()
+      let _ = relocate_instrs(atom, body_pos - body_start, instrs)
+      instrs[split_pos + 1] = body_pos
+      instrs[split_pos + 2] = instrs.length()
+    }
+    123 => {
+      let (min, max) = parse_regex_braces(lit, i, loc)
+      emit_regex_counted(lit, i, instrs, loc, body_start, min, max)
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Copy the tail of `instrs` starting at `from` into a fresh array.
+fn instrs_slice(instrs : Array[Int32], from : Int32) -> Array[Int32] {
+  let out : Array[Int32] = []
+  let mut k = from
+  while k < instrs.length() {
+    out.push(instrs[k])
+    k = k + 1
+  }
+  out
+}
+
+///|
+/// Truncate `instrs` to `length` entries.
+fn instrs_set_length(instrs : Array[Int32], length : Int32) -> Unit {
+  let mut k = instrs.length() - 1
+  while k >= length {
+    let _ = instrs.pop()
+    k = k - 1
+  }
+}
+
+///|
+/// Push `atom` onto `instrs`, shifting every internal jump target
+/// (`LEX_SPLIT` operands and `LEX_JMP` targets) by `delta`: the
+/// atom was emitted at `body_start` and is now being re-emitted at
+/// `body_start + delta`, so absolute targets recorded during the
+/// original emission move with it. Targets outside the atom (an
+/// inner alternation's skip target always lies within the atom)
+/// would be left unchanged; the emitters only produce internal
+/// targets, so the `k < atom.length()` guard is defensive.
+fn relocate_instrs(
+  atom : Array[Int32],
+  delta : Int32,
+  instrs : Array[Int32],
+) -> Unit {
+  if delta == 0 {
+    for v in atom {
+      instrs.push(v)
+    }
+    return
+  }
+  let base = instrs.length()
+  let mut k = 0
+  while k < atom.length() {
+    match atom[k] {
+      3 => {
+        instrs.push(3)
+        instrs.push(atom[k + 1] + delta)
+        instrs.push(atom[k + 2] + delta)
+        k = k + 3
+      }
+      4 => {
+        instrs.push(4)
+        instrs.push(atom[k + 1] + delta)
+        k = k + 2
+      }
+      _ => {
+        instrs.push(atom[k])
+        k = k + 1
+      }
+    }
+  }
+  let _ = base
+}
+
+///|
+/// Expand `{min,max}` by duplicating the atom: `min` copies, then
+/// `max - min` optional copies (each guarded by a split that may
+/// skip it), or a star loop for unbounded. Atom copies are plain
+/// instruction runs (a single atom has no jump targets inside it
+/// except when it is itself a group — groups already contain only
+/// relative-to-`instrs` absolute targets, so re-emitting a group
+/// atom would duplicate stale targets; groups therefore reject
+/// counted quantifiers).
+fn emit_regex_counted(
+  lit : String,
+  i : Array[Int32],
+  instrs : Array[Int32],
+  loc : @basic.Location,
+  body_start : Int32,
+  min : Int32,
+  max : Int32?,
+) -> Unit raise FrontendError {
+  if instrs_contains_jump(instrs, body_start) {
+    raise error_at(
+      loc, "counted quantifier on a group is not supported in the subset",
+    )
+  }
+  let atom = instrs_slice(instrs, body_start)
+  instrs_set_length(instrs, body_start)
+  let mut k = 0
+  while k < min {
+    let _ = relocate_instrs(atom, instrs.length() - body_start, instrs)
+    k = k + 1
+  }
+  match max {
+    Some(m) => {
+      // Optional copies: each is guarded by a split that may skip
+      // it; the skip target is the end of the last optional copy,
+      // patched once all copies are emitted.
+      let fixups : Array[Int32] = []
+      let mut opt = 0
+      while opt < m - min {
+        let split_pos = instrs.length()
+        instrs.push(lex_op_code(LexOp::LEX_SPLIT))
+        instrs.push(-1)
+        instrs.push(-1)
+        let copy_start = instrs.length()
+        let _ = relocate_instrs(atom, copy_start - body_start, instrs)
+        instrs[split_pos + 1] = copy_start
+        fixups.push(split_pos)
+        opt = opt + 1
+      }
+      for split_pos in fixups {
+        instrs[split_pos + 2] = instrs.length()
+      }
+    }
+    None => {
+      let split_pos = instrs.length()
+      instrs.push(lex_op_code(LexOp::LEX_SPLIT))
+      instrs.push(-1)
+      instrs.push(-1)
+      let copy_start = instrs.length()
+      let _ = relocate_instrs(atom, copy_start - body_start, instrs)
+      instrs[split_pos + 1] = copy_start
+      instrs[split_pos + 2] = instrs.length()
+    }
+  }
+}
+
+///|
+/// Whether the tail of `instrs` from `from` contains a jump/split
+/// instruction (so it cannot be safely duplicated by copying).
+fn instrs_contains_jump(instrs : Array[Int32], from : Int32) -> Bool {
+  let mut k = from
+  while k < instrs.length() {
+    match instrs[k] {
+      3 | 4 => return true
+      _ => ()
+    }
+    k = k + 1
+  }
+  false
+}
+
+///|
+/// Parse a `{n}`, `{n,}`, or `{n,m}` quantifier at `i[0]` (which
+/// points at `{`), advancing past `}`.
+fn parse_regex_braces(
+  lit : String,
+  i : Array[Int32],
+  loc : @basic.Location,
+) -> (Int32, Int32?) raise FrontendError {
+  i[0] = i[0] + 1
+  let mut min = 0
+  let mut digits = 0
+  while i[0] < lit.length() &&
+        char_of(lit, i[0]) >= 48 &&
+        char_of(lit, i[0]) <= 57 {
+    min = min * 10 + (char_of(lit, i[0]) - 48)
+    i[0] = i[0] + 1
+    digits = digits + 1
+  }
+  if digits == 0 {
+    raise error_at(loc, "malformed '{' quantifier in regex literal")
+  }
+  if i[0] < lit.length() && char_of(lit, i[0]) == 125 {
+    i[0] = i[0] + 1
+    return (min, Some(min))
+  }
+  if i[0] >= lit.length() || char_of(lit, i[0]) != 44 {
+    raise error_at(loc, "malformed '{' quantifier in regex literal")
+  }
+  i[0] = i[0] + 1
+  if i[0] < lit.length() && char_of(lit, i[0]) == 125 {
+    i[0] = i[0] + 1
+    return (min, None)
+  }
+  let mut max = 0
+  digits = 0
+  while i[0] < lit.length() &&
+        char_of(lit, i[0]) >= 48 &&
+        char_of(lit, i[0]) <= 57 {
+    max = max * 10 + (char_of(lit, i[0]) - 48)
+    i[0] = i[0] + 1
+    digits = digits + 1
+  }
+  if digits == 0 || i[0] >= lit.length() || char_of(lit, i[0]) != 125 {
+    raise error_at(loc, "malformed '{' quantifier in regex literal")
+  }
+  i[0] = i[0] + 1
+  if max < min {
+    raise error_at(loc, "quantifier bounds out of order in regex literal")
+  }
+  (min, Some(max))
+}
+
+///|
+/// Emit a backslash escape at `i[0]` (which points at `\`). Single
+/// code-unit escapes become `LEX_CHAR`; classes become `LEX_CLASS`;
+/// `\b`/`\B` become zero-width assertions.
+fn emit_regex_escape(
+  lit : String,
+  i : Array[Int32],
+  instrs : Array[Int32],
+  loc : @basic.Location,
+  ci : Bool,
+) -> Unit raise FrontendError {
+  i[0] = i[0] + 1
+  if i[0] >= lit.length() {
+    raise error_at(loc, "trailing backslash in regex literal")
+  }
+  match char_of(lit, i[0]) {
+    110 => {
+      i[0] = i[0] + 1
+      instrs.push(lex_op_code(LexOp::LEX_CHAR))
+      instrs.push(10)
+    }
+    116 => {
+      i[0] = i[0] + 1
+      instrs.push(lex_op_code(LexOp::LEX_CHAR))
+      instrs.push(9)
+    }
+    114 => {
+      i[0] = i[0] + 1
+      instrs.push(lex_op_code(LexOp::LEX_CHAR))
+      instrs.push(13)
+    }
+    102 => {
+      i[0] = i[0] + 1
+      instrs.push(lex_op_code(LexOp::LEX_CHAR))
+      instrs.push(12)
+    }
+    118 => {
+      i[0] = i[0] + 1
+      instrs.push(lex_op_code(LexOp::LEX_CHAR))
+      instrs.push(11)
+    }
+    48 => {
+      i[0] = i[0] + 1
+      instrs.push(lex_op_code(LexOp::LEX_CHAR))
+      instrs.push(0)
+    }
+    120 => {
+      // \xNN
+      i[0] = i[0] + 1
+      let (value, consumed) = parse_regex_hex(lit, i, 2, loc)
+      let _ = consumed
+      instrs.push(lex_op_code(LexOp::LEX_CHAR))
+      instrs.push(value)
+    }
+    117 => {
+      // \uNNNN or \u{...}
+      i[0] = i[0] + 1
+      if i[0] < lit.length() && char_of(lit, i[0]) == 123 {
+        i[0] = i[0] + 1
+        let (value, _) = parse_regex_hex(lit, i, 6, loc)
+        if i[0] >= lit.length() || char_of(lit, i[0]) != 125 {
+          raise error_at(loc, "unterminated '\\u{...}' escape in regex literal")
+        }
+        i[0] = i[0] + 1
+        instrs.push(lex_op_code(LexOp::LEX_CHAR))
+        instrs.push(value)
+      } else {
+        let (value, _) = parse_regex_hex(lit, i, 4, loc)
+        instrs.push(lex_op_code(LexOp::LEX_CHAR))
+        instrs.push(value)
+      }
+    }
+    98 => {
+      // \b word boundary
+      i[0] = i[0] + 1
+      instrs.push(lex_op_code(LexOp::LEX_WORD_B))
+    }
+    66 => {
+      // \B non-word boundary
+      i[0] = i[0] + 1
+      instrs.push(lex_op_code(LexOp::LEX_NOT_WORD_B))
+    }
+    100 | 68 | 115 | 83 | 119 | 87 =>
+      raise error_at(
+        loc,
+        "escape '\\" +
+        Char::from_int(char_of(lit, i[0])).to_string() +
+        "' is not supported in regex literals; use a POSIX character class instead",
+      )
+    other => {
+      // Escaped punctuation / literal character.
+      i[0] = i[0] + 1
+      if ci && is_ascii_letter(other) {
+        instrs.push(lex_op_code(LexOp::LEX_CLASS))
+        instrs.push(0)
+        instrs.push(2)
+        instrs.push(other)
+        instrs.push(other)
+        instrs.push(fold_ascii_letter(other))
+        instrs.push(fold_ascii_letter(other))
+        instrs.push(-1)
+        instrs.push(-1)
+      } else {
+        instrs.push(lex_op_code(LexOp::LEX_CHAR))
+        instrs.push(other)
+      }
+    }
+  }
+}
+
+///|
+/// Parse up to `max_digits` hex digits at `i[0]`, advancing past
+/// them. Returns the value and the number consumed.
+fn parse_regex_hex(
+  lit : String,
+  i : Array[Int32],
+  max_digits : Int32,
+  loc : @basic.Location,
+) -> (Int32, Int32) raise FrontendError {
+  let mut value = 0
+  let mut count = 0
+  while count < max_digits && i[0] < lit.length() {
+    let d = hex_value(char_of(lit, i[0]))
+    match d {
+      Some(v) => {
+        value = value * 16 + v
+        i[0] = i[0] + 1
+        count = count + 1
+      }
+      None => break
+    }
+  }
+  if count == 0 {
+    raise error_at(loc, "hex escape without digits in regex literal")
+  }
+  (value, count)
+}
+
+///|
+fn hex_value(c : Int32) -> Int32? {
+  if c >= 48 && c <= 57 {
+    Some(c - 48)
+  } else if c >= 97 && c <= 102 {
+    Some(c - 87)
+  } else if c >= 65 && c <= 70 {
+    Some(c - 55)
+  } else {
+    None
+  }
+}
+
+///|
+/// Parse a `[...]` character class at `i[0]` (pointing at `[`),
+/// advancing past `]`. Returns `(flags, ranges)`; ranges are
+/// sorted by lower bound and merged by the caller (the C helper
+/// just scans them).
+fn emit_regex_class(
+  lit : String,
+  i : Array[Int32],
+  loc : @basic.Location,
+) -> (Int32, Array[(Int32, Int32)]) raise FrontendError {
+  i[0] = i[0] + 1
+  let mut negate = false
+  if i[0] < lit.length() && char_of(lit, i[0]) == 94 {
+    negate = true
+    i[0] = i[0] + 1
+  }
+  let ranges : Array[(Int32, Int32)] = []
+  let mut first = true
+  while i[0] < lit.length() && (char_of(lit, i[0]) != 93 || first) {
+    if char_of(lit, i[0]) == 91 &&
+      i[0] + 1 < lit.length() &&
+      char_of(lit, i[0] + 1) == 58 {
+      // POSIX class `[:name:]`
+      let close = find_posix_class_close(lit, i[0] + 2, loc)
+      let name = lit_slice(lit, i[0] + 2, close)
+      for range in posix_class_ranges(name, loc) {
+        ranges.push(range)
+      }
+      i[0] = close + 2
+      first = false
+      continue
+    }
+    let lo = parse_class_atom(lit, i, loc)
+    // Range `a-z`?
+    if i[0] + 1 < lit.length() &&
+      char_of(lit, i[0]) == 45 &&
+      char_of(lit, i[0] + 1) != 93 {
+      i[0] = i[0] + 1
+      let hi = parse_class_atom(lit, i, loc)
+      if hi < lo {
+        raise error_at(
+          loc, "character class range out of order in regex literal",
+        )
+      }
+      ranges.push((lo, hi))
+    } else {
+      ranges.push((lo, lo))
+    }
+    first = false
+  }
+  if i[0] >= lit.length() || char_of(lit, i[0]) != 93 {
+    raise error_at(loc, "unterminated character class in regex literal")
+  }
+  i[0] = i[0] + 1
+  (lex_class_flags(negate), ranges)
+}
+
+///|
+/// Find the closing `:]` of a POSIX class starting at `start`
+/// (just after `[:`).
+fn find_posix_class_close(
+  lit : String,
+  start : Int32,
+  loc : @basic.Location,
+) -> Int32 raise FrontendError {
+  let mut j = start
+  while j + 1 < lit.length() {
+    if char_of(lit, j) == 58 && char_of(lit, j + 1) == 93 {
+      return j
+    }
+    j = j + 1
+  }
+  raise error_at(loc, "unterminated POSIX character class in regex literal")
+}
+
+///|
+/// Ranges for a POSIX class name (the `name` between `[:` and `:]`).
+fn posix_class_ranges(
+  name : String,
+  loc : @basic.Location,
+) -> Array[(Int32, Int32)] raise FrontendError {
+  match name {
+    "digit" => [(48, 57)]
+    "alpha" => [(65, 90), (97, 122)]
+    "alnum" => [(48, 57), (65, 90), (97, 122)]
+    "upper" => [(65, 90)]
+    "lower" => [(97, 122)]
+    "xdigit" => [(48, 57), (65, 70), (97, 102)]
+    "space" => [(9, 13), (32, 32)]
+    "blank" => [(9, 9), (32, 32)]
+    "ascii" => [(0, 127)]
+    "word" => [(48, 57), (65, 90), (95, 95), (97, 122)]
+    "cntrl" => [(0, 31), (127, 127)]
+    "graph" => [(33, 126)]
+    "print" => [(32, 126)]
+    "punct" => [(33, 47), (58, 64), (91, 96), (123, 126)]
+    _ =>
+      raise error_at(
+        loc,
+        "unknown POSIX character class '\{name}' in regex literal",
+      )
+  }
+}
+
+///|
+/// Parse one class atom (a code unit or escape) at `i[0]`.
+fn parse_class_atom(
+  lit : String,
+  i : Array[Int32],
+  loc : @basic.Location,
+) -> Int32 raise FrontendError {
+  if char_of(lit, i[0]) == 92 {
+    i[0] = i[0] + 1
+    if i[0] >= lit.length() {
+      raise error_at(loc, "trailing backslash in character class")
+    }
+    match char_of(lit, i[0]) {
+      110 => {
+        i[0] = i[0] + 1
+        10
+      }
+      116 => {
+        i[0] = i[0] + 1
+        9
+      }
+      114 => {
+        i[0] = i[0] + 1
+        13
+      }
+      102 => {
+        i[0] = i[0] + 1
+        12
+      }
+      118 => {
+        i[0] = i[0] + 1
+        11
+      }
+      120 => {
+        i[0] = i[0] + 1
+        let (value, _) = parse_regex_hex(lit, i, 2, loc)
+        value
+      }
+      117 => {
+        i[0] = i[0] + 1
+        if i[0] < lit.length() && char_of(lit, i[0]) == 123 {
+          i[0] = i[0] + 1
+          let (value, _) = parse_regex_hex(lit, i, 6, loc)
+          if i[0] >= lit.length() || char_of(lit, i[0]) != 125 {
+            raise error_at(
+              loc, "unterminated '\\u{...}' escape in character class",
+            )
+          }
+          i[0] = i[0] + 1
+          value
+        } else {
+          let (value, _) = parse_regex_hex(lit, i, 4, loc)
+          value
+        }
+      }
+      other => {
+        i[0] = i[0] + 1
+        other
+      }
+    }
+  } else {
+    let c = char_of(lit, i[0])
+    i[0] = i[0] + 1
+    c
+  }
+}
+
+///|
+/// The UTF-16 code unit at index `i` of `lit` (0 when out of range).
+fn char_of(lit : String, i : Int32) -> Int32 {
+  match lit.get(i) {
+    Some(c) => c.to_int()
+    None => 0
+  }
+}
+
+///|
+/// The substring of `lit` from `start` to `end` (exclusive).
+fn lit_slice(lit : String, start : Int32, end : Int32) -> String {
+  let mut out = ""
+  let mut j = start
+  while j < end {
+    match lit.get(j) {
+      Some(c) => out = out + Char::from_int(c.to_int()).to_string()
+      None => break
+    }
+    j = j + 1
+  }
+  out
+}
+
+///|
+/// Location of a `RegexPattern` node, for error reporting.
+fn pat_loc(pat : @syntax.RegexPattern) -> @basic.Location {
+  match pat {
+    @syntax.Literal(lit~, recovered_~, loc~) => loc
+    @syntax.BytesLiteral(lit~, loc~) => loc
+    @syntax.Reference(lid~, loc~) => loc
+    @syntax.Sequence(pat1~, pat2~, loc~) => loc
+    @syntax.Alternation(pat1~, pat2~, loc~) => loc
+    @syntax.Alias(pat~, binder~, loc~) => loc
+  }
+}
+
+///|
+/// Extract a `lexmatch`/`lexscan` expression (parser
+/// `Expr::LexScan`). The scrutinee is extracted as an ordinary
+/// expression; each case compiles its regex pattern into a
+/// `LexProgram` and extracts its body with the case's capture /
+/// `before=` / `after=` binder names pushed onto `ctx.bound_names`
+/// (so the usual scoping rules apply). `with longest` sets the
+/// `longest` flag; other strategies are rejected.
+fn extract_lex_scan(
+  streaming : Bool,
+  strategy : @syntax.Label?,
+  expr : @syntax.Expr,
+  cases : Array[@syntax.LexScanCase],
+  match_loc : @basic.Location,
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubExpr raise FrontendError {
+  let _ = match_loc
+  let longest = match strategy {
+    None => false
+    Some(label) =>
+      if label.name == "longest" {
+        true
+      } else {
+        raise error_at(
+          loc,
+          "lexmatch/lexscan strategy '\{label.name}' is not supported in the subset",
+        )
+      }
+  }
+  if cases.length() == 0 {
+    raise error_at(loc, "lexmatch/lexscan requires at least one case")
+  }
+  let scrutinee = extract_expr(expr, ctx)
+  let extracted : Array[SubLexCase] = []
+  for case_ in cases {
+    let bindings : Array[(String, String?)] = []
+    for (label, binder) in case_.bindings.to_array() {
+      bindings.push(
+        (
+          label.name,
+          match binder {
+            Some(b) => Some(b.name)
+            None => None
+          },
+        ),
+      )
+    }
+    let (program, captures, catch_all_binder) = match case_.pat {
+      @syntax.Pattern(pat) => {
+        let (program, captures) = extract_regex_pattern(pat, ctx)
+        (Some(program), captures, None)
+      }
+      @syntax.Binder(binder) => (None, [], Some(binder.name))
+      @syntax.Wildcard(loc~) => {
+        let _ = loc
+        (None, [], None)
+      }
+    }
+    let bound : Array[String] = []
+    for (name, _) in captures {
+      bound.push(name)
+    }
+    for (_, binder) in bindings {
+      match binder {
+        Some(name) => bound.push(name)
+        None => ()
+      }
+    }
+    match catch_all_binder {
+      Some(name) => bound.push(name)
+      None => ()
+    }
+    for name in bound {
+      ctx.bound_names.push(name)
+    }
+    let body = extract_expr(case_.body, ctx)
+    let mut i = 0
+    while i < bound.length() {
+      let _ = ctx.bound_names.pop()
+      i = i + 1
+    }
+    extracted.push({ program, captures, catch_all_binder, bindings, body, })
+  }
+  SLexScan(streaming, longest, scrutinee, extracted)
+}
+
+///|
 fn extract_expr(
   expr : @syntax.Expr,
   ctx : ExtractCtx,
@@ -6507,6 +7818,16 @@ fn extract_expr(
       }
       SMatch(extract_expr(expr, ctx), extracted)
     }
+    LexScan(streaming~, strategy~, expr~, match_loc~, cases~, loc~) =>
+      extract_lex_scan(
+        streaming,
+        strategy,
+        expr,
+        cases.to_array(),
+        match_loc,
+        loc,
+        ctx,
+      )
     Is(expr~, pat~, loc~) => {
       // `expr is pat` is a single-pattern match yielding Bool:
       // desugar to `match expr { pat => true, _ => false }`. The
@@ -9783,7 +11104,11 @@ fn extract_expr(
       let _ = ctx.bound_names.pop()
       SLet(name.name, None, closure, body_expr)
     }
-    _ => raise error_at(const_init_loc(expr), "unsupported expression construct in the subset")
+    _ =>
+      raise error_at(
+        const_init_loc(expr),
+        "unsupported expression construct in the subset",
+      )
   }
 }
 

@@ -1,0 +1,247 @@
+///|
+/// `lexmatch` / `lexscan` (parser `Expr::LexScan`) in the subset:
+/// the regex literal compiles to flat `Int32` bytecode executed
+/// by the `mb_lexmatch` backtracking VM in `runtime/mb_helpers.c`,
+/// and case bodies run with `break` / `continue` wired to the
+/// enclosing loops.
+test "lexmatch: anchored literal with longest strategy lowers" {
+  let source =
+    #|fn classify(text : String) -> Int {
+    #|  lexmatch text with longest {
+    #|    re"^[0-9]+" => 1
+    #|    re"^a" => 2
+    #|    _ => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @classify")
+  assert_has(ir, "call i32 @mb_lexmatch(")
+  assert_has(ir, "__mb_lex_prog_")
+}
+
+///|
+test "lexmatch: first-match strategy and captures lower" {
+  let source =
+    #|fn split_at_plus(text : String) -> String {
+    #|  lexmatch text {
+    #|    (re"^[0-9]+" as left) + re"\+" + (re"[0-9]+" as right) => {
+    #|      left.to_owned() + ":" + right.to_owned()
+    #|    }
+    #|    _ => ""
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @split_at_plus")
+  assert_has(ir, "call i32 @mb_lexmatch(")
+}
+
+///|
+test "lexmatch: single-char capture binds Char, multi-char binds StringView" {
+  let source =
+    #|fn first_digit(text : String) -> Int {
+    #|  lexmatch text {
+    #|    (re"^." as c) => c.to_int()
+    #|    _ => -1
+    #|  }
+    #|}
+  let _ = ir_of(source)
+  // A multi-char capture used as a StringView must typecheck too.
+  let view_source =
+    #|fn whole_digits(text : String) -> Int {
+    #|  lexmatch text {
+    #|    (re"^[0-9]+" as digits) => digits.length()
+    #|    _ => -1
+    #|  }
+    #|}
+  let _ = ir_of(view_source)
+}
+
+///|
+test "lexmatch: before and after bindings lower" {
+  let source =
+    #|fn around(text : String) -> String {
+    #|  lexmatch text {
+    #|    (re"ab", before=pre, after=suf) => pre.to_owned() + "|" + suf.to_owned()
+    #|    _ => ""
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @around")
+  assert_has(ir, "call i32 @mb_lexmatch(")
+}
+
+///|
+test "lexmatch: case-insensitive group lowers" {
+  let source =
+    #|fn is_nan(text : String) -> Bool {
+    #|  lexmatch text {
+    #|    re"^(?i:nan)$" => true
+    #|    _ => false
+    #|  }
+    #|}
+  let _ = ir_of(source)
+}
+
+///|
+test "lexmatch: POSIX classes lower" {
+  let source =
+    #|fn is_word(text : String) -> Bool {
+    #|  lexmatch text {
+    #|    re"^[[:word:]]+$" => true
+    #|    _ => false
+    #|  }
+    #|}
+  let _ = ir_of(source)
+}
+
+///|
+test "lexmatch: quantified group and counted quantifier lower" {
+  let source =
+    #|fn match_repeated(text : String) -> Bool {
+    #|  lexmatch text {
+    #|    re"^(ab)+$" => true
+    #|    re"^[0-9]{2,4}$" => true
+    #|    _ => false
+    #|  }
+    #|}
+  let _ = ir_of(source)
+}
+
+///|
+test "lexmatch: missing catch-all is rejected" {
+  let src =
+    #|fn f(text : String) -> Int {
+    #|  lexmatch text {
+    #|    re"^a" => 1
+    #|  }
+    #|}
+  expect_failure(src, "requires a catch-all case")
+}
+
+///|
+test "lexmatch: catch-all must be last" {
+  let src =
+    #|fn f(text : String) -> Int {
+    #|  lexmatch text {
+    #|    _ => 0
+    #|    re"^a" => 1
+    #|  }
+    #|}
+  expect_failure(src, "must be the last case")
+}
+
+///|
+test "lexmatch: \\d escape is rejected with POSIX guidance" {
+  // The MoonBit source needs a single backslash before `d` in the
+  // regex literal, so the `#|` string carries `\\d`.
+  let src =
+    #|fn f(text : String) -> Int {
+    #|  lexmatch text {
+    #|    re"^\d+$" => 1
+    #|    _ => 0
+    #|  }
+    #|}
+  expect_failure(
+    src, "is not supported in regex literals; use a POSIX character class",
+  )
+}
+
+///|
+test "lexmatch: non-string scrutinee is rejected" {
+  let src =
+    #|fn f(n : Int) -> Int {
+    #|  lexmatch n {
+    #|    re"^a" => 1
+    #|    _ => 0
+    #|  }
+    #|}
+  expect_failure(src, "lexmatch scrutinee must be a String or StringView")
+}
+
+///|
+test "lexscan: Scannable receiver lowers with cursor calls" {
+  let source =
+    #|trait Scannable {
+    #|  fn scan_input(Self) -> StringView
+    #|  fn scan_cursor(Self) -> Int32
+    #|  fn set_scan_cursor(Self, Int32) -> Unit
+    #|}
+    #|priv struct Cursor {
+    #|  mut offset : Int32
+    #|  input : StringView
+    #|}
+    #|impl Scannable for Cursor with fn scan_input(self : Cursor) {
+    #|  self.input
+    #|}
+    #|impl Scannable for Cursor with fn scan_cursor(self : Cursor) {
+    #|  self.offset
+    #|}
+    #|impl Scannable for Cursor with fn set_scan_cursor(self : Cursor, cursor : Int32) {
+    #|  self.offset = cursor
+    #|}
+    #|fn next_word(ctx : Cursor) -> Int {
+    #|  lexscan ctx with longest {
+    #|    re"^[ \t\r\n]*" + re"[{\[]" => 1
+    #|    re"^." => 2
+    #|    _ => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @next_word")
+  assert_has(ir, "call i32 @mb_lexmatch(")
+  assert_has(ir, "call i32 @impl_Scannable_Cursor_scan_cursor(")
+  assert_has(ir, "call void @impl_Scannable_Cursor_set_scan_cursor(")
+}
+
+///|
+test "lexscan: non-Scannable receiver is rejected" {
+  let src =
+    #|priv struct Plain {
+    #|  input : StringView
+    #|}
+    #|fn f(ctx : Plain) -> Int {
+    #|  lexscan ctx {
+    #|    re"^a" => 1
+    #|    _ => 0
+    #|  }
+    #|}
+  expect_failure(src, "does not implement 'Scannable'")
+}
+
+///|
+test "lexscan: break and continue in case bodies reach enclosing loops" {
+  let source =
+    #|trait Scannable {
+    #|  fn scan_input(Self) -> StringView
+    #|  fn scan_cursor(Self) -> Int32
+    #|  fn set_scan_cursor(Self, Int32) -> Unit
+    #|}
+    #|priv struct Cursor {
+    #|  mut offset : Int32
+    #|  input : StringView
+    #|}
+    #|impl Scannable for Cursor with fn scan_input(self : Cursor) {
+    #|  self.input
+    #|}
+    #|impl Scannable for Cursor with fn scan_cursor(self : Cursor) {
+    #|  self.offset
+    #|}
+    #|impl Scannable for Cursor with fn set_scan_cursor(self : Cursor, cursor : Int32) {
+    #|  self.offset = cursor
+    #|}
+    #|fn scan_all(ctx : Cursor) -> Int {
+    #|  let mut count = 0
+    #|  while true {
+    #|    lexscan ctx {
+    #|      re"^[0-9]+" => {
+    #|        count = count + 1
+    #|        continue
+    #|      }
+    #|      _ => break count
+    #|    }
+    #|  } nobreak {
+    #|    count
+    #|  }
+    #|}
+  let _ = ir_of(source)
+}

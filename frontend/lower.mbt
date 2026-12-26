@@ -4850,6 +4850,28 @@ fn Lowerer::lower_expr(
         }
       }
     }
+    TELexScan(
+      streaming,
+      longest,
+      scrutinee,
+      cases,
+      input_call,
+      cursor_call,
+      set_cursor_call,
+    ) =>
+      self.lower_lex_scan(
+        streaming,
+        longest,
+        scrutinee,
+        cases,
+        input_call,
+        cursor_call,
+        set_cursor_call,
+        env,
+        mut_env,
+        loops,
+        expr.ty,
+      )
     TEMatch(scrutinee, cases) => {
       // A `Unit` scrutinee produces no value; the single
       // unguarded catch-all case (the only shape `check_pattern`
@@ -9650,6 +9672,16 @@ fn lower_program(
       [ptr_as_type, ptr_as_type],
     ),
     ("mb_async_raise_cancellation_signal", (void_ty : &@IR.Type), []),
+    // Backtracking regex VM for lexmatch / lexscan
+    // (runtime/mb_helpers.c).
+    (
+      "mb_lexmatch",
+      i32_as_type,
+      [
+        ptr_as_type, i32_as_type, i32_as_type, ptr_as_type, i32_as_type, ptr_as_type,
+        i32_as_type, ptr_as_type, ptr_as_type, i32_as_type,
+      ],
+    ),
   ]
   for (name, return_type, param_types) in runtime_decls {
     let function_type = ctx.getFunctionType(return_type, param_types)
@@ -15414,6 +15446,545 @@ fn Lowerer::lane_mask_or(
     (self.ctx.getConstInt32(shift) : &@IR.Value),
   )
   self.builder.createMul(shifted, cond_bit)
+}
+
+///|
+/// Lower a `TELexScan`. The scrutinee is evaluated once; for
+/// `lexscan` the `Scannable` protocol calls fetch the input view
+/// and cursor, for `lexmatch` the scrutinee itself is the input
+/// (a `String` is used directly, a `StringView` contributes its
+/// underlying string and `[start, end)` window). Every non-
+/// catch-all case is tried through `mb_lexmatch`; the first
+/// match wins unless `longest` selects the longest match (ties
+/// keep the earlier case). For `lexscan`, `set_scan_cursor` is
+/// called with the match end (or the start cursor for a
+/// catch-all) before the body runs. Captures, `before=`/`after=`
+/// and catch-all binders are materialized as `StringView`
+/// slices of the input (single-char captures as `Char` code
+/// points), then the body runs with the caller's `loops` stack
+/// intact so `break`/`continue` reach enclosing loops.
+fn Lowerer::lower_lex_scan(
+  self : Lowerer,
+  streaming : Bool,
+  longest : Bool,
+  scrutinee : TypedExpr,
+  cases : Array[TypedLexCase],
+  input_call : TypedExpr?,
+  cursor_call : TypedExpr?,
+  set_cursor_call : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+  result_ty : ResTy,
+) -> &@IR.Value? raise {
+  let scrutinee_value = self.lower_as_value(
+    scrutinee, env, mut_env, loops, "lexmatch/lexscan scrutinee",
+  )
+  // Resolve the input string pointer, window [start, end), and
+  // the start cursor (0 for lexmatch).
+  let (input_ptr, window_start, window_end, start_cursor) = if streaming {
+    let input_typed = match input_call {
+      Some(call) => call
+      None =>
+        raise FrontendError(
+          "internal lowering error: lexscan without scan_input call",
+        )
+    }
+    let cursor_typed = match cursor_call {
+      Some(call) => call
+      None =>
+        raise FrontendError(
+          "internal lowering error: lexscan without scan_cursor call",
+        )
+    }
+    let input_view = self.lower_as_value(
+      input_typed, env, mut_env, loops, "lexscan scan_input",
+    )
+    let cursor = self.lower_as_value(
+      cursor_typed, env, mut_env, loops, "lexscan scan_cursor",
+    )
+    let str_ptr = self.builder.createLoad(
+      self.ptr_ty,
+      self.view_field_ptr(input_view, 0, self.ptr_ty),
+    )
+    let start = self.builder.createLoad(
+      self.i32_ty,
+      self.view_field_ptr(input_view, 1, self.i32_ty),
+    )
+    let end = self.builder.createLoad(
+      self.i32_ty,
+      self.view_field_ptr(input_view, 2, self.i32_ty),
+    )
+    self.drop_value(input_typed.ty, input_view)
+    (str_ptr, start, end, cursor)
+  } else {
+    match scrutinee.ty {
+      ResString => {
+        let len = self.builder.createLoad(
+          self.i32_ty,
+          self.header_meta_ptr(scrutinee_value),
+        )
+        (
+          scrutinee_value,
+          self.ctx.getConstInt32(0),
+          len,
+          self.ctx.getConstInt32(0),
+        )
+      }
+      ResStringView => {
+        let str_ptr = self.builder.createLoad(
+          self.ptr_ty,
+          self.view_field_ptr(scrutinee_value, 0, self.ptr_ty),
+        )
+        let start = self.builder.createLoad(
+          self.i32_ty,
+          self.view_field_ptr(scrutinee_value, 1, self.i32_ty),
+        )
+        let end = self.builder.createLoad(
+          self.i32_ty,
+          self.view_field_ptr(scrutinee_value, 2, self.i32_ty),
+        )
+        (str_ptr, start, end, self.ctx.getConstInt32(0))
+      }
+      _ =>
+        raise FrontendError(
+          "internal lowering error: lexmatch scrutinee of unexpected type \{res_name(scrutinee.ty)}",
+        )
+    }
+  }
+  let func = self.builder.getInsertFunction()
+  let merge_bb = self.add_block(func, "lex_merge")
+  let ends : Array[@IR.BasicBlock] = []
+  let vals : Array[&@IR.Value?] = []
+  let reaches : Array[Bool] = []
+  // Anchor for `^` (the window start for lexmatch, the cursor
+  // for lexscan) and whether the engine may search forward from
+  // it (plain lexmatch only; `with longest` is anchored).
+  let anchor = if streaming { start_cursor } else { window_start }
+  let forward_flag = if !streaming && !longest { 1 } else { 0 }
+  // Per-case match results, allocated once and reused: each
+  // case gets a `matched` flag, match-start and match-end slots,
+  // and a capture array (2 slots per capture).
+  let case_flags : Array[&@IR.Value] = []
+  let case_starts : Array[&@IR.Value] = []
+  let case_ends : Array[&@IR.Value] = []
+  let case_caps : Array[&@IR.Value] = []
+  for case_ in cases {
+    let flag_ptr = self.builder.createAlloca(
+      self.i1_ty,
+      name=self.fresh_name("lex_flag"),
+    )
+    let _ = self.builder.createStore(self.ctx.getConstBool(false), flag_ptr)
+    let end_ptr = self.builder.createAlloca(
+      self.i32_ty,
+      name=self.fresh_name("lex_end"),
+    )
+    let _ = self.builder.createStore(start_cursor, end_ptr)
+    case_flags.push(flag_ptr)
+    let start_ptr = self.builder.createAlloca(
+      self.i32_ty,
+      name=self.fresh_name("lex_start"),
+    )
+    let _ = self.builder.createStore(start_cursor, start_ptr)
+    case_starts.push(start_ptr)
+    case_ends.push(end_ptr)
+    match case_.program {
+      Some(program) => {
+        let caps_ptr = self.builder.createAlloca(
+          self.ctx.getArrayType(self.i32_ty, program.capture_count * 2),
+          name=self.fresh_name("lex_caps"),
+        )
+        let mut cap_slot = 0
+        while cap_slot < program.capture_count * 2 {
+          let _ = self.builder.createStore(
+            (self.ctx.getConstInt32(0) : &@IR.Value),
+            self.element_ptr(
+              caps_ptr,
+              self.i32_ty,
+              (self.ctx.getConstInt32(cap_slot) : &@IR.Value),
+            ),
+          )
+          cap_slot = cap_slot + 1
+        }
+        case_caps.push(caps_ptr)
+      }
+      None => case_caps.push(start_cursor)
+    }
+  }
+  // Try each case in declaration order.
+  let mut case_index = 0
+  for case_ in cases {
+    match case_.program {
+      Some(program) => {
+        let prog_global = self.lex_program_global(program)
+        let prog_ptr = (
+          self.builder.getInsertFunction().getModule().globals
+          .get(prog_global)
+          .unwrap() : &@IR.Value)
+        let match_end_ptr = self.builder.createAlloca(
+          self.i32_ty,
+          name=self.fresh_name("lex_match_end"),
+        )
+        let _ = self.builder.createStore(start_cursor, match_end_ptr)
+        let match_start_ptr = self.builder.createAlloca(
+          self.i32_ty,
+          name=self.fresh_name("lex_match_start"),
+        )
+        let _ = self.builder.createStore(start_cursor, match_start_ptr)
+        // Captures land in a fresh alloca for this attempt (the
+        // per-case slot is reused only after the call, so a
+        // failed case never leaves stale capture values behind).
+        let attempt_caps = self.builder.createAlloca(
+          self.ctx.getArrayType(self.i32_ty, program.capture_count * 2),
+          name=self.fresh_name("lex_attempt_caps"),
+        )
+        let mut cap_slot = 0
+        while cap_slot < program.capture_count * 2 {
+          let _ = self.builder.createStore(
+            (self.ctx.getConstInt32(0) : &@IR.Value),
+            self.element_ptr(
+              attempt_caps,
+              self.i32_ty,
+              (self.ctx.getConstInt32(cap_slot) : &@IR.Value),
+            ),
+          )
+          cap_slot = cap_slot + 1
+        }
+        let result = self.call_runtime("mb_lexmatch", [
+          input_ptr,
+          anchor,
+          window_end,
+          prog_ptr,
+          (self.ctx.getConstInt32(program.instrs.length()) : &@IR.Value),
+          attempt_caps,
+          (self.ctx.getConstInt32(program.capture_count) : &@IR.Value),
+          match_start_ptr,
+          match_end_ptr,
+          (self.ctx.getConstInt32(forward_flag) : &@IR.Value),
+        ])
+        let _ = self.builder.createStore(
+          self.builder.createICmpNE(
+            result,
+            (self.ctx.getConstInt32(0) : &@IR.Value),
+          ),
+          case_flags[case_index],
+        )
+        let _ = self.builder.createStore(
+          self.builder.createLoad(self.i32_ty, match_end_ptr),
+          case_ends[case_index],
+        )
+        let _ = self.builder.createStore(
+          self.builder.createLoad(self.i32_ty, match_start_ptr),
+          case_starts[case_index],
+        )
+        // Copy the attempt's capture array into the per-case
+        // slot (only meaningful when the case matched).
+        let mut copy_slot = 0
+        while copy_slot < program.capture_count * 2 {
+          let _ = self.builder.createStore(
+            self.builder.createLoad(
+              self.i32_ty,
+              self.element_ptr(
+                attempt_caps,
+                self.i32_ty,
+                (self.ctx.getConstInt32(copy_slot) : &@IR.Value),
+              ),
+            ),
+            self.element_ptr(
+              case_caps[case_index],
+              self.i32_ty,
+              (self.ctx.getConstInt32(copy_slot) : &@IR.Value),
+            ),
+          )
+          copy_slot = copy_slot + 1
+        }
+      }
+      None => ()
+    }
+    case_index = case_index + 1
+  }
+  // Select the winning case: first match, or longest (ties keep
+  // the earlier case). The selection is computed with a small
+  // chain of conditional branches into the case bodies.
+  let body_blocks : Array[@IR.BasicBlock] = []
+  for _ in 0..<cases.length() {
+    body_blocks.push(self.add_block(func, "lex_case"))
+  }
+  // Selection state: `best` index (-1 = none) and `best_end`.
+  let best_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("lex_best"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(-1) : &@IR.Value),
+    best_ptr,
+  )
+  let best_end_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("lex_best_end"),
+  )
+  let _ = self.builder.createStore(start_cursor, best_end_ptr)
+  let mut select_index = 0
+  for case_ in cases {
+    match case_.program {
+      Some(_) => {
+        let flag = self.builder.createLoad(self.i1_ty, case_flags[select_index])
+        let check_bb = self.add_block(func, "lex_check")
+        let skip_bb = self.add_block(func, "lex_skip")
+        let _ = self.builder.createCondBr(flag, check_bb, skip_bb)
+        self.builder.setInsertPoint(check_bb)
+        if longest {
+          let best = self.builder.createLoad(self.i32_ty, best_ptr)
+          let no_best = self.builder.createICmpEQ(
+            best,
+            (self.ctx.getConstInt32(-1) : &@IR.Value),
+          )
+          let end_value = self.builder.createLoad(
+            self.i32_ty,
+            case_ends[select_index],
+          )
+          let best_end = self.builder.createLoad(self.i32_ty, best_end_ptr)
+          let longer = self.builder.createICmpSGT(end_value, best_end)
+          let take = self.builder.createOr(no_best, longer)
+          let take_bb = self.add_block(func, "lex_take")
+          let _ = self.builder.createCondBr(take, take_bb, skip_bb)
+          self.builder.setInsertPoint(take_bb)
+          let _ = self.builder.createStore(
+            (self.ctx.getConstInt32(select_index) : &@IR.Value),
+            best_ptr,
+          )
+          let _ = self.builder.createStore(end_value, best_end_ptr)
+          let _ = self.builder.createBr(skip_bb)
+          self.builder.setInsertPoint(skip_bb)
+        } else {
+          let best = self.builder.createLoad(self.i32_ty, best_ptr)
+          let no_best = self.builder.createICmpEQ(
+            best,
+            (self.ctx.getConstInt32(-1) : &@IR.Value),
+          )
+          let take_bb = self.add_block(func, "lex_take")
+          let _ = self.builder.createCondBr(no_best, take_bb, skip_bb)
+          self.builder.setInsertPoint(take_bb)
+          let _ = self.builder.createStore(
+            (self.ctx.getConstInt32(select_index) : &@IR.Value),
+            best_ptr,
+          )
+          let _ = self.builder.createStore(
+            self.builder.createLoad(self.i32_ty, case_ends[select_index]),
+            best_end_ptr,
+          )
+          let _ = self.builder.createBr(skip_bb)
+          self.builder.setInsertPoint(skip_bb)
+        }
+      }
+      None => ()
+    }
+    select_index = select_index + 1
+  }
+  // Dispatch on the selected index into the case bodies.
+  let dispatch_bb = self.add_block(func, "lex_dispatch")
+  let _ = self.builder.createBr(dispatch_bb)
+  self.builder.setInsertPoint(dispatch_bb)
+  let best = self.builder.createLoad(self.i32_ty, best_ptr)
+  // Chain of `best == i` tests through fresh continuation
+  // blocks: the next test lives in its own block, never in the
+  // following case's body block (that block is filled by the
+  // body loop below and must stay un-terminated until then).
+  let mut dispatch_index = 0
+  while dispatch_index < cases.length() - 1 {
+    let next_bb = self.add_block(func, "lex_next")
+    let is_this = self.builder.createICmpEQ(
+      best,
+      (self.ctx.getConstInt32(dispatch_index) : &@IR.Value),
+    )
+    let _ = self.builder.createCondBr(
+      is_this,
+      body_blocks[dispatch_index],
+      next_bb,
+    )
+    self.builder.setInsertPoint(next_bb)
+    dispatch_index = dispatch_index + 1
+  }
+  // Last case (catch-all by typecheck): fall through.
+  let _ = self.builder.createBr(body_blocks[cases.length() - 1])
+  let mut body_index = 0
+  for case_ in cases {
+    self.builder.setInsertPoint(body_blocks[body_index])
+    let body_env = env.copy()
+    let body_mut = mut_env.copy()
+    let scope : Array[OwnedBinding] = []
+    let depth_before = self.drop_scopes.length()
+    self.drop_scopes.push(scope)
+    // Materialize bindings from the selected case's match span.
+    let match_start = if case_.program is Some(_) {
+      self.builder.createLoad(self.i32_ty, case_starts[body_index])
+    } else {
+      start_cursor
+    }
+    let match_end = if case_.program is Some(_) {
+      self.builder.createLoad(self.i32_ty, case_ends[body_index])
+    } else {
+      start_cursor
+    }
+    if streaming {
+      match set_cursor_call {
+        None => ()
+        Some(call) =>
+          match call.kind {
+            TEImplCall(func_name, receiver, _) => {
+              // The receiver is the scrutinee's own value (the
+              // `scan_input`/`scan_cursor` calls above already
+              // consumed a fresh read of it); reusing
+              // `scrutinee_value` avoids a second incref of a
+              // cell-allocated parameter, whose `TEVar` read
+              // would hit the terminated-block guard anyway.
+              let receiver_value = scrutinee_value
+              // `set_scan_cursor` takes a cursor in the coordinates
+              // of `scan_input`'s view: the absolute match end minus
+              // the view's start (identical when the view starts at 0).
+              let relative_end = self.builder.createSub(match_end, window_start)
+              let _ = self.builder.createCall(
+                match self.funcs.get(func_name) {
+                  Some(f) => f
+                  None =>
+                    raise FrontendError(
+                      "internal lowering error: unknown set_scan_cursor impl '\{func_name}'",
+                    )
+                },
+                [receiver_value, relative_end],
+              )
+              // `receiver_value` is `scrutinee_value`, whose
+              // ownership stays with the enclosing binding; do
+              // not drop it here.
+            }
+            _ =>
+              raise FrontendError(
+                "internal lowering error: lexscan set_scan_cursor is not an impl call",
+              )
+          }
+      }
+    }
+    let mut capture_index = 0
+    for (name, is_single) in case_.captures {
+      let cap_start = self.builder.createLoad(
+        self.i32_ty,
+        self.element_ptr(
+          case_caps[body_index],
+          self.i32_ty,
+          (self.ctx.getConstInt32(capture_index * 2) : &@IR.Value),
+        ),
+      )
+      let cap_end = self.builder.createLoad(
+        self.i32_ty,
+        self.element_ptr(
+          case_caps[body_index],
+          self.i32_ty,
+          (self.ctx.getConstInt32(capture_index * 2 + 1) : &@IR.Value),
+        ),
+      )
+      if is_single {
+        let code_point = self.builder.createLoad(
+          self.i16_ty,
+          self.element_ptr(input_ptr, self.i16_ty, cap_start),
+        )
+        body_env.set(name, self.zero_extend_i16(code_point))
+      } else {
+        // The view borrows `input_ptr` (the scrutinee's own
+        // reference, released once by the enclosing scope); give
+        // the view its own reference so dropping the view (which
+        // decrefs field 0 through the layout) never double-frees
+        // the scrutinee. Mirrors `lower_string_view_exact_view`.
+        let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [
+          input_ptr,
+        ])
+        body_env.set(
+          name,
+          self.construct_string_view(input_ptr, cap_start, cap_end),
+        )
+      }
+      capture_index = capture_index + 1
+    }
+    for (kind, binder) in case_.bindings {
+      match binder {
+        Some(name) => {
+          let (b_start, b_end) = match kind {
+            "before" => (window_start, match_start)
+            _ => (match_end, window_end)
+          }
+          // Own reference for the view (see the capture binding
+          // above): the scrutinee's reference is released once by
+          // the enclosing scope.
+          let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [
+            input_ptr,
+          ])
+          body_env.set(
+            name,
+            self.construct_string_view(input_ptr, b_start, b_end),
+          )
+        }
+        None => ()
+      }
+    }
+    match case_.catch_all_binder {
+      Some(name) => {
+        // Own reference for the view (see the capture binding
+        // above).
+        let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [
+          input_ptr,
+        ])
+        body_env.set(
+          name,
+          self.construct_string_view(input_ptr, window_start, window_end),
+        )
+      }
+      None => ()
+    }
+    let body_value = self.lower_expr(case_.body, body_env, body_mut, loops)
+    if !self.block_terminated() {
+      if self.drop_scopes.length() > depth_before {
+        let _ = self.pop_scope()
+      }
+      self.drop_scope(scope)
+      let end_block = self.builder.getInsertBlock()
+      let branch_reaches = end_block.getTerminator() is None
+      if branch_reaches {
+        let _ = self.builder.createBr(merge_bb)
+      }
+      ends.push(end_block)
+      vals.push(body_value)
+      reaches.push(branch_reaches)
+    } else {
+      ends.push(self.builder.getInsertBlock())
+      vals.push(None)
+      reaches.push(false)
+    }
+    body_index = body_index + 1
+  }
+  self.join_branches(merge_bb, result_ty, ends, vals, reaches)
+}
+
+///|
+/// The global constant name for a `LexProgram`'s instruction
+/// array, emitted on first use.
+fn Lowerer::lex_program_global(
+  self : Lowerer,
+  program : LexProgram,
+) -> String raise {
+  let name = "__mb_lex_prog_" + self.fresh_name("lex")
+  let array_ty = self.ctx.getArrayType(
+    (self.i32_ty : &@IR.Type),
+    program.instrs.length(),
+  )
+  let _ = self.builder
+    .getInsertFunction()
+    .getModule()
+    .addGlobalVariable(
+      (array_ty : &@IR.Type),
+      name,
+      initializer=(self.ctx.getConstInt32Array(program.instrs) : &@IR.Constant),
+      linkage=Internal,
+    )
+  name
 }
 
 ///|

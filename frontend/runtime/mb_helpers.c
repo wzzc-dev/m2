@@ -1992,6 +1992,227 @@ void mb_eprintln_string(const uint16_t *s) {
   moonbit_decref((void *)s);
 }
 
+static int is_word_unit(uint16_t c) {
+  return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+         (c >= 'a' && c <= 'z') || c == '_';
+}
+
+/* `int32_t mb_lexmatch(const uint16_t *s, int32_t start, int32_t end,
+ *                       const int32_t *prog, int32_t prog_len,
+ *                       int32_t *captures, int32_t capture_count,
+ *                       int32_t *match_start, int32_t *match_end,
+ *                       int32_t forward)`
+ *
+ * Backtracking regex VM for `lexmatch` / `lexscan`. The program
+ * is the flat `Int32` bytecode the frontend emits for a
+ * `re"..."` literal (see `lex_op_code` in frontend/ast.mbt):
+ *   0 LEX_CHAR code        1 LEX_ANY
+ *   2 LEX_CLASS flags n lo hi ... -1 -1
+ *   3 LEX_SPLIT t1 t2      4 LEX_JMP t
+ *   5 LEX_BOL 6 LEX_EOL    7 LEX_WORD_B 8 LEX_NOT_WORD_B
+ *   9 LEX_CAPTURE slot     10 LEX_MATCH
+ * The input is the UTF-16 code units of the string at `s[start..end)`;
+ * `start` is the anchor: `^` tests `pos == start` (the view start
+ * for lexmatch, the cursor for lexscan) and `$` tests `pos == end`.
+ * Word boundaries use the ASCII word set `[0-9A-Za-z_]`. On a match,
+ * returns 1, writes the absolute match span to `*match_start` /
+ * `*match_end`, and fills `captures[2*slot]` / `captures[2*slot+1]`
+ * with the start/end of each capture (a capture that never matched
+ * gets start == end == start). On no match returns 0. With
+ * `forward != 0` (plain lexmatch) the matcher tries every starting
+ * position from `start` to `end`; otherwise it tries only `start`.
+ * Splits try their first target first, so `*` / `+` / `?` are
+ * greedy. */
+/* One anchored attempt of the VM: starts consuming at
+ * `try_start` while `start` remains the absolute anchor for `^`.
+ * On success returns 1, fills `captures` and `*match_end`. */
+static int32_t lexmatch_attempt(const uint16_t *s, int32_t start,
+                                int32_t try_start, int32_t end,
+                                const int32_t *prog, int32_t prog_len,
+                                int32_t *captures, int32_t capture_count,
+                                int32_t *match_end) {
+  /* Backtrack stack: (pc, pos, capture_state) frames. The
+   * capture state is saved as a snapshot of the capture array
+   * so a failed branch can restore it. */
+  typedef struct {
+    int32_t pc;
+    int32_t pos;
+    int32_t caps[64];
+  } Frame;
+  Frame stack[1024];
+  int32_t sp = 0;
+  for (int32_t i = 0; i < capture_count * 2; i++) {
+    captures[i] = -1;
+  }
+  int32_t pc = 0;
+  int32_t pos = try_start;
+  for (;;) {
+    if (pc >= prog_len) {
+      if (sp == 0) return 0;
+      Frame f = stack[--sp];
+      pc = f.pc;
+      pos = f.pos;
+      for (int32_t i = 0; i < capture_count * 2; i++) captures[i] = f.caps[i];
+      continue;
+    }
+    int32_t op = prog[pc];
+    switch (op) {
+      case 0: { /* LEX_CHAR */
+        if (pos < end && (int32_t)s[pos] == prog[pc + 1]) {
+          pos++;
+          pc += 2;
+        } else {
+          goto backtrack;
+        }
+        break;
+      }
+      case 1: { /* LEX_ANY */
+        if (pos < end) {
+          pos++;
+          pc += 1;
+        } else {
+          goto backtrack;
+        }
+        break;
+      }
+      case 2: { /* LEX_CLASS */
+        int32_t flags = prog[pc + 1];
+        int32_t n = prog[pc + 2];
+        if (pos < end) {
+          uint16_t c = s[pos];
+          int32_t hit = 0;
+          for (int32_t k = 0; k < n; k++) {
+            if ((int32_t)c >= prog[pc + 3 + 2 * k] &&
+                (int32_t)c <= prog[pc + 4 + 2 * k]) {
+              hit = 1;
+              break;
+            }
+          }
+          if ((flags & 1) ? !hit : hit) {
+            pos++;
+            pc += 3 + 2 * n + 2;
+            break;
+          }
+        }
+        goto backtrack;
+      }
+      case 3: { /* LEX_SPLIT */
+        if (sp >= 1024) return 0;
+        Frame f;
+        f.pc = prog[pc + 2];
+        f.pos = pos;
+        for (int32_t i = 0; i < capture_count * 2; i++) f.caps[i] = captures[i];
+        stack[sp++] = f;
+        pc = prog[pc + 1];
+        break;
+      }
+      case 4: { /* LEX_JMP */
+        pc = prog[pc + 1];
+        break;
+      }
+      case 5: { /* LEX_BOL */
+        if (pos == start) {
+          pc += 1;
+        } else {
+          goto backtrack;
+        }
+        break;
+      }
+      case 6: { /* LEX_EOL */
+        if (pos == end) {
+          pc += 1;
+        } else {
+          goto backtrack;
+        }
+        break;
+      }
+      case 7: { /* LEX_WORD_B */
+        {
+          int32_t before = pos > 0 && is_word_unit(s[pos - 1]);
+          int32_t after = pos < end && is_word_unit(s[pos]);
+          if (before != after) {
+            pc += 1;
+          } else {
+            goto backtrack;
+          }
+        }
+        break;
+      }
+      case 8: { /* LEX_NOT_WORD_B */
+        {
+          int32_t before = pos > 0 && is_word_unit(s[pos - 1]);
+          int32_t after = pos < end && is_word_unit(s[pos]);
+          if (before == after) {
+            pc += 1;
+          } else {
+            goto backtrack;
+          }
+        }
+        break;
+      }
+      case 9: { /* LEX_CAPTURE */
+        {
+          int32_t slot = prog[pc + 1];
+          if (slot >= 0 && slot < capture_count) {
+            if (captures[2 * slot] == -1) {
+              /* entering: record start */
+              captures[2 * slot] = pos;
+              captures[2 * slot + 1] = pos;
+            } else {
+              captures[2 * slot + 1] = pos;
+            }
+          }
+          pc += 2;
+        }
+        break;
+      }
+      case 10: { /* LEX_MATCH */
+        for (int32_t i = 0; i < capture_count * 2; i += 2) {
+          if (captures[i] < 0) {
+            captures[i] = start;
+            captures[i + 1] = start;
+          }
+        }
+        *match_end = pos;
+        return 1;
+      }
+      default:
+        return 0;
+    }
+    continue;
+  backtrack:
+    if (sp == 0) return 0;
+    {
+      Frame f = stack[--sp];
+      pc = f.pc;
+      pos = f.pos;
+      for (int32_t i = 0; i < capture_count * 2; i++) captures[i] = f.caps[i];
+    }
+  }
+}
+
+int32_t mb_lexmatch(const uint16_t *s, int32_t start, int32_t end,
+                    const int32_t *prog, int32_t prog_len,
+                    int32_t *captures, int32_t capture_count,
+                    int32_t *match_start, int32_t *match_end,
+                    int32_t forward) {
+  /* Frame.caps holds 64 slots: at most 32 captures. The frontend
+   * rejects patterns with more captures at extraction time. */
+  if (capture_count < 0 || capture_count > 32) return 0;
+  /* Anchored (`with longest`, and every lexscan): only try `start`.
+   * Plain lexmatch searches forward from `start` to `end`
+   * (inclusive, so an empty match at `end` is reachable). */
+  int32_t last = forward ? end : start;
+  for (int32_t try_start = start; try_start <= last; try_start++) {
+    if (lexmatch_attempt(s, start, try_start, end, prog, prog_len,
+                         captures, capture_count, match_end)) {
+      *match_start = try_start;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 #if defined(__aarch64__)
 /* MoonMIR prefixes every AArch64 symbol with a leading underscore,
  * so the generated assembly calls `_mb_*` / `_moonbit_*` names
@@ -1999,6 +2220,8 @@ void mb_eprintln_string(const uint16_t *s) {
  * runtime_core.c / env.c) use the plain names. Each wrapper below
  * defines the `_`-prefixed symbol the generated code calls and
  * forwards to the plain-named implementation. */
+int32_t mb_lexmatch_a64(const uint16_t *a, int32_t b, int32_t c, const int32_t *d, int32_t e, int32_t *f, int32_t g, int32_t *h, int32_t i, int32_t j) __asm__("_" "mb_lexmatch");
+int32_t mb_lexmatch_a64(const uint16_t *a, int32_t b, int32_t c, const int32_t *d, int32_t e, int32_t *f, int32_t g, int32_t *h, int32_t i, int32_t j) { return mb_lexmatch(a, b, c, d, e, f, g, h, i, j); }
 void * mb_regular_make_raw_a64(int32_t a, int32_t b) __asm__("_" "mb_regular_make_raw");
 void * mb_regular_make_raw_a64(int32_t a, int32_t b) { return mb_regular_make_raw(a, b); }
 void * mb_regular_make_raw_tagged_a64(int32_t a, int32_t b, int32_t c) __asm__("_" "mb_regular_make_raw_tagged");

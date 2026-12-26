@@ -128,6 +128,19 @@ priv struct TypedMatchCase {
 }
 
 ///|
+/// One checked `lexmatch`/`lexscan` case: the compiled program
+/// (`None` for a catch-all), the capture slots, the `before=` /
+/// `after=` bindings, and the checked body. Binding values are
+/// materialized at lowering from the match span.
+priv struct TypedLexCase {
+  program : LexProgram?
+  captures : Array[(String, Bool)]
+  catch_all_binder : String?
+  bindings : Array[(String, String?)]
+  body : TypedExpr
+}
+
+///|
 priv enum TeKind {
   TEIntLit(Int32)
   /// `Int64` literal (`42L`).
@@ -150,6 +163,20 @@ priv enum TeKind {
   TELetDiscard(TypedExpr, TypedExpr)
   TEIf(TypedExpr, TypedExpr, TypedExpr?)
   TEMatch(TypedExpr, Array[TypedMatchCase])
+  /// `lexmatch`/`lexscan` (see `check_lex_scan`). For `lexscan`
+  /// the three protocol calls are typed `TEImplCall`s; lowering
+  /// calls `input_call`/`cursor_call` once at entry and
+  /// `set_cursor_call` with the match end (or the start cursor
+  /// for a catch-all) before the selected body.
+  TELexScan(
+    Bool,
+    Bool,
+    TypedExpr,
+    Array[TypedLexCase],
+    TypedExpr?,
+    TypedExpr?,
+    TypedExpr?,
+  )
   TEReturn(TypedExpr?)
   TESeq(Array[TypedExpr], TypedExpr)
   TEWhile(TypedExpr, TypedExpr, TypedExpr?, String?)
@@ -5078,6 +5105,15 @@ fn collect_break_types(
         sub(case_.body)
       }
     }
+    TELexScan(_, _, scrutinee, cases, input_call, cursor_call, set_cursor_call) => {
+      sub(scrutinee)
+      opt(input_call)
+      opt(cursor_call)
+      opt(set_cursor_call)
+      for case_ in cases {
+        sub(case_.body)
+      }
+    }
     TEReturn(value_opt) => opt(value_opt)
     TESeq(exprs, last_expr) => {
       subs(exprs)
@@ -5962,6 +5998,17 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
             }
           None => ()
         }
+        if expr_contains_break_to(case_.body, target) {
+          return true
+        }
+      }
+      false
+    }
+    SLexScan(_, _, scrutinee, cases) => {
+      if expr_contains_break_to(scrutinee, target) {
+        return true
+      }
+      for case_ in cases {
         if expr_contains_break_to(case_.body, target) {
           return true
         }
@@ -11402,6 +11449,234 @@ fn check_enum_constr(
       mk(TEEnumConstr(enum_name, variant, typed_args), ResEnum(enum_name))
     }
   }
+}
+
+///|
+/// Check a `lexmatch`/`lexscan` expression. The scrutinee is
+/// checked once; for `lexmatch` it must be a `String` or
+/// `StringView`, for `lexscan` it must implement
+/// `@lexbuf.Scannable` (resolved through `find_impl`, exactly
+/// like a dot call). Each case body is checked as an ordinary
+/// expression with the case's captures bound (`Char` for
+/// single-char captures, `StringView` otherwise), `before=` /
+/// `after=` bound to `StringView`, and a catch-all binder bound
+/// to the whole input (`StringView` for `lexmatch`, the input
+/// view for `lexscan`). All bodies must share one result type.
+/// The result is a `TELexScan` carrying the typed scrutinee,
+/// the typed `scan_input`/`scan_cursor`/`set_scan_cursor`
+/// impl calls for `lexscan`, and the typed cases.
+fn check_lex_scan(
+  streaming : Bool,
+  longest : Bool,
+  scrutinee : SubExpr,
+  cases : Array[SubLexCase],
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  in_try : Bool,
+) -> TypedExpr raise FrontendError {
+  if cases.length() == 0 {
+    raise FrontendError("lexmatch/lexscan requires at least one case")
+  }
+  let scrutinee_typed = check_expr_mut_try(
+    scrutinee,
+    env,
+    mut_env,
+    loops,
+    sigs,
+    ret_ty,
+    generic,
+    records,
+    seen,
+    effects,
+    resume_ty,
+    ctx,
+    None,
+    in_try,
+  )
+  if scrutinee_typed.ty is ResNever {
+    raise FrontendError("lexmatch/lexscan scrutinee never returns")
+  }
+  let mut input_call : TypedExpr? = None
+  let mut cursor_call : TypedExpr? = None
+  let mut set_cursor_call : TypedExpr? = None
+  if streaming {
+    // Resolve the three `Scannable` protocol methods as impl
+    // calls on the scrutinee value. The trait name is the
+    // mangled import key when the scrutinee package imported
+    // `lexbuf`; fall back to the bare name for local impls.
+    let self_base = match impl_base_name(res_to_ty(scrutinee_typed.ty)) {
+      Some(base) => base
+      None =>
+        raise FrontendError(
+          "lexscan scrutinee type \{res_name(scrutinee_typed.ty)} is not supported in the subset",
+        )
+    }
+    let trait_name = scannable_trait_name(ctx, self_base)
+    let resolve_method = fn(method : String) -> TypedExpr raise FrontendError {
+      let impl_decl = match find_impl(ctx, self_base, method) {
+        Some(d) if d.trait_name == trait_name => d
+        Some(d) =>
+          raise FrontendError(
+            "impl of '\{method}' for '\{self_base}' is for trait '\{d.trait_name}', not '\{trait_name}'",
+          )
+        None =>
+          raise FrontendError(
+            "lexscan scrutinee '\{self_base}' does not implement '\{trait_name}' (no impl of '\{method}')",
+          )
+      }
+      if impl_decl.type_params.length() != 0 ||
+        impl_decl.impl_type_params.length() != 0 {
+        raise FrontendError(
+          "lexscan on a generic Scannable impl for '\{self_base}' is not supported in the subset",
+        )
+      }
+      record_impl_effect(impl_decl, ctx, in_try)
+      // An impl header that omits `-> T` stores `TyUnit` as a
+      // placeholder; inherit the trait method's return type (a
+      // `Self` return becomes the concrete self type), exactly
+      // as `check_impl_with_name` does for the synthesized body.
+      let ret = match impl_decl.ret {
+        TyUnit =>
+          match ctx.traits.get(impl_decl.trait_name) {
+            Some(trait_decl) =>
+              match find_trait_method(trait_decl, impl_decl.method) {
+                Some(trait_method) =>
+                  match trait_method.ret {
+                    TyNamed(name) if name == "Self" => TyNamed(self_base)
+                    _ => trait_method.ret
+                  }
+                None => impl_decl.ret
+              }
+            None => impl_decl.ret
+          }
+        other => other
+      }
+      mk(
+        TEImplCall(impl_func_name(impl_decl), scrutinee_typed, []),
+        ty_to_res(resolve_decl_ty(ret, ctx)),
+      )
+    }
+    input_call = Some(resolve_method("scan_input"))
+    cursor_call = Some(resolve_method("scan_cursor"))
+    set_cursor_call = Some(resolve_method("set_scan_cursor"))
+    // `set_scan_cursor` takes the new cursor as its only
+    // argument; lowering supplies it.
+  } else {
+    match scrutinee_typed.ty {
+      ResString | ResStringView => ()
+      _ =>
+        raise FrontendError(
+          "lexmatch scrutinee must be a String or StringView, found \{res_name(scrutinee_typed.ty)}",
+        )
+    }
+  }
+  let typed_cases : Array[TypedLexCase] = []
+  let mut result_ty : ResTy? = None
+  let mut saw_catch_all = false
+  let last_index = cases.length() - 1
+  for i, case_ in cases {
+    if saw_catch_all {
+      raise FrontendError(
+        "a catch-all lexmatch/lexscan case must be the last case",
+      )
+    }
+    if case_.program is None {
+      saw_catch_all = true
+    }
+    if i == last_index && !saw_catch_all {
+      raise FrontendError(
+        "lexmatch/lexscan requires a catch-all case ('_') in the subset",
+      )
+    }
+    let body_env = env.copy()
+    let body_mut = mut_env.copy()
+    for (name, is_single) in case_.captures {
+      body_env.set(name, if is_single { TyChar } else { TyStringView })
+    }
+    for (kind, binder) in case_.bindings {
+      match kind {
+        "before" | "after" => ()
+        _ => raise FrontendError("unknown lexmatch binding '\{kind}'")
+      }
+      match binder {
+        Some(name) => body_env.set(name, TyStringView)
+        None => ()
+      }
+    }
+    match case_.catch_all_binder {
+      Some(name) => body_env.set(name, TyStringView)
+      None => ()
+    }
+    let body_typed = check_expr_mut_try(
+      case_.body,
+      body_env,
+      body_mut,
+      loops,
+      sigs,
+      ret_ty,
+      generic,
+      records,
+      seen,
+      effects,
+      resume_ty,
+      ctx,
+      result_ty,
+      in_try,
+    )
+    match result_ty {
+      None => result_ty = Some(body_typed.ty)
+      Some(expected_ty) =>
+        if !res_eq(expected_ty, body_typed.ty) {
+          raise FrontendError(
+            "lexmatch/lexscan case \{i + 1} has type \{res_name(body_typed.ty)}, expected \{res_name(expected_ty)}",
+          )
+        }
+    }
+    typed_cases.push({
+      program: case_.program,
+      captures: case_.captures,
+      catch_all_binder: case_.catch_all_binder,
+      bindings: case_.bindings,
+      body: body_typed,
+    })
+  }
+  let result = match result_ty {
+    Some(ty) => ty
+    None => ResUnit
+  }
+  mk(
+    TELexScan(
+      streaming, longest, scrutinee_typed, typed_cases, input_call, cursor_call,
+      set_cursor_call,
+    ),
+    result,
+  )
+}
+
+///|
+/// The mangled trait name for `@lexbuf.Scannable` as registered
+/// in `ctx.traits` for the given receiver base: prefer any trait
+/// whose name ends with `Scannable` and that has a `scan_input`
+/// method, falling back to the bare name.
+fn scannable_trait_name(ctx : CheckCtx, self_base : String) -> String {
+  for (name, trait_decl) in ctx.traits {
+    if find_trait_method(trait_decl, "scan_input") is Some(_) &&
+      find_trait_method(trait_decl, "scan_cursor") is Some(_) {
+      let _ = self_base
+      return name
+    }
+  }
+  "Scannable"
 }
 
 ///|
@@ -21860,6 +22135,11 @@ fn check_expr_mut_try(
         variant, positional, labelled, env, mut_env, loops, sigs, ret_ty, generic,
         records, seen, effects, resume_ty, ctx, expected, in_try,
       )
+    SLexScan(streaming, longest, scrutinee, cases) =>
+      check_lex_scan(
+        streaming, longest, scrutinee, cases, env, mut_env, loops, sigs, ret_ty,
+        generic, records, seen, effects, resume_ty, ctx, expected, in_try,
+      )
     STraitStaticCall(trait_name, method, arguments) => {
       // Trait associated function in qualified form (`Hash::hash(v)`,
       // `Compare::compare(x, y)`, `FromJson::from_json(json, ctx)`):
@@ -23007,6 +23287,26 @@ fn collect_free_vars(
         collect_pattern_bindings(case_.pattern, extended)
         match case_.guard_ {
           Some(guard_expr) => collect_free_vars(guard_expr, extended, out)
+          None => ()
+        }
+        collect_free_vars(case_.body, extended, out)
+      }
+    }
+    SLexScan(_, _, scrutinee, cases) => {
+      collect_free_vars(scrutinee, bound, out)
+      for case_ in cases {
+        let extended = bound.copy()
+        for (name, _) in case_.captures {
+          extended.push(name)
+        }
+        for (_, binder) in case_.bindings {
+          match binder {
+            Some(name) => extended.push(name)
+            None => ()
+          }
+        }
+        match case_.catch_all_binder {
+          Some(name) => extended.push(name)
           None => ()
         }
         collect_free_vars(case_.body, extended, out)
@@ -32035,6 +32335,32 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
           walk(case_.body)
         }
       }
+      TELexScan(
+        _,
+        _,
+        scrutinee,
+        cases,
+        input_call,
+        cursor_call,
+        set_cursor_call,
+      ) => {
+        walk(scrutinee)
+        match input_call {
+          Some(call) => walk(call)
+          None => ()
+        }
+        match cursor_call {
+          Some(call) => walk(call)
+          None => ()
+        }
+        match set_cursor_call {
+          Some(call) => walk(call)
+          None => ()
+        }
+        for case_ in cases {
+          walk(case_.body)
+        }
+      }
       TEReturn(value_opt) =>
         match value_opt {
           Some(value) => walk(value)
@@ -34238,6 +34564,32 @@ fn collect_container_types(
             walk(case_.body)
           }
         }
+        TELexScan(
+          _,
+          _,
+          scrutinee,
+          cases,
+          input_call,
+          cursor_call,
+          set_cursor_call,
+        ) => {
+          walk(scrutinee)
+          match input_call {
+            Some(call) => walk(call)
+            None => ()
+          }
+          match cursor_call {
+            Some(call) => walk(call)
+            None => ()
+          }
+          match set_cursor_call {
+            Some(call) => walk(call)
+            None => ()
+          }
+          for case_ in cases {
+            walk(case_.body)
+          }
+        }
         TEReturn(value_opt) =>
           match value_opt {
             Some(value) => walk(value)
@@ -35256,6 +35608,32 @@ fn collect_tuple_types(
               Some(guard_expr) => walk(guard_expr)
               None => ()
             }
+            walk(case_.body)
+          }
+        }
+        TELexScan(
+          _,
+          _,
+          scrutinee,
+          cases,
+          input_call,
+          cursor_call,
+          set_cursor_call,
+        ) => {
+          walk(scrutinee)
+          match input_call {
+            Some(call) => walk(call)
+            None => ()
+          }
+          match cursor_call {
+            Some(call) => walk(call)
+            None => ()
+          }
+          match set_cursor_call {
+            Some(call) => walk(call)
+            None => ()
+          }
+          for case_ in cases {
             walk(case_.body)
           }
         }
