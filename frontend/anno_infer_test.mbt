@@ -263,7 +263,9 @@ test "anno: impl method parameter that the trait does not declare is rejected" {
     #|  self.text
     #|}
   let message = failure_of(source)
-  assert_has(message, "has 2 parameter(s), but the trait declares 1")
+  // `impl_decl.params` keeps every declared parameter, receiver
+  // included; the trait's `params` excludes the receiver.
+  assert_has(message, "has 3 parameter(s), but the trait declares 1")
 }
 
 ///|

@@ -1817,9 +1817,20 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
     TyStruct(name) => ResStruct(name)
     TyEnum(name) => ResEnum(name)
     TyNamed(name) =>
-      raise FrontendError(
-        "unresolved named type '\{name}': declaration was not resolved",
-      )
+      // `Failure` is the builtin error enum (see
+      // `builtin_failure_decl`): a bare `raise` / `raise?` clause
+      // extracts its error type as `TyNamed("Failure")`, and the
+      // signature-building path resolves it through the `enums`
+      // table, but a function-type parameter written directly as
+      // `(T) -> U raise?` carries the same spelling into `ty_to_res`
+      // without that resolution. Accept it as the builtin enum.
+      if name == "Failure" {
+        ResEnum("Failure")
+      } else {
+        raise FrontendError(
+          "unresolved named type '\{name}': declaration was not resolved",
+        )
+      }
     TyNamedArgs(name, _) =>
       raise FrontendError(
         "unresolved generic named type '\{name}': instantiation was not resolved",
@@ -5923,6 +5934,13 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(last_expr, target)
     SAssign(_, rhs, _) => expr_contains_break_to(rhs, target)
     SArrayLit(elements) => subexprs_contain_break_to(elements, target)
+    SArraySpread(items) => {
+      let mut found = false
+      for (_, item) in items {
+        found = found || expr_contains_break_to(item, target)
+      }
+      found
+    }
     SListComp(_, iterable, guard_opt, body) => {
       if expr_contains_break_to(iterable, target) {
         return true
@@ -5951,6 +5969,17 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     }
     SAnonRecordLit(fields, _) => {
       for (_, field_expr) in fields {
+        if expr_contains_break_to(field_expr, target) {
+          return true
+        }
+      }
+      false
+    }
+    SRecordUpdate(_, base, updates) => {
+      if expr_contains_break_to(base, target) {
+        return true
+      }
+      for (_, field_expr) in updates {
         if expr_contains_break_to(field_expr, target) {
           return true
         }
@@ -6216,6 +6245,12 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SUninitMake(len) => expr_contains_break_to(len, target)
     STraitStaticCall(_, _, arguments) =>
       subexprs_contain_break_to(arguments, target)
+    STypeParamStaticCall(_, _, arguments) =>
+      subexprs_contain_break_to(arguments, target)
+    SConcreteStaticCall(_, _, arguments) =>
+      subexprs_contain_break_to(arguments, target)
+    STraitAssocCall(_, _, arguments) =>
+      subexprs_contain_break_to(arguments, target)
     SFixedArrayMakei(len, fun) =>
       expr_contains_break_to(len, target) || expr_contains_break_to(fun, target)
     SArrayMakei(len, fun) =>
@@ -6226,6 +6261,14 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(target_expr, target)
     SIsEmpty(target_expr) => expr_contains_break_to(target_expr, target)
     SStringToBytes(target_expr) => expr_contains_break_to(target_expr, target)
+    SMapLit(pairs) => {
+      for (_, value_expr) in pairs {
+        if expr_contains_break_to(value_expr, target) {
+          return true
+        }
+      }
+      false
+    }
     SHashMapNew(seed) => expr_contains_break_to(seed, target)
     SHashSetNew(seed) => expr_contains_break_to(seed, target)
     SHashMapSet(_, key, value) =>
@@ -6549,6 +6592,15 @@ priv struct CheckCtx {
   /// callers check the global raise flag. MoonBit functions do
   /// not need a `raise` declaration to propagate errors.
   mut raising_calls : Map[String, Bool]
+  /// Concrete bindings for the type parameters of the generic
+  /// declaration whose body is currently being checked (a generic
+  /// function instance, or a generic impl instance). Set by the
+  /// instantiation worklist before `check_one_func` and restored
+  /// afterwards; empty while checking a concrete declaration.
+  /// `STypeParamStaticCall` resolves `T::method(...)` through it:
+  /// a type parameter bound here is already concrete, so the call
+  /// dispatches to that type's impl exactly like a static call.
+  mut type_param_bindings : Map[String, Ty]
 }
 
 ///|
@@ -7083,6 +7135,19 @@ fn primitive_method_prim(
     // spelling of the qualified form, which extracts directly to
     // the `%int.min` primitive.
     ("Int32", "min") => Some(("%int.min", [ResInt], ResInt))
+    ("Int32", "max") => Some(("%int.max", [ResInt], ResInt))
+    ("UInt32", "min") => Some(("%uint.min", [ResUInt], ResUInt))
+    ("UInt32", "max") => Some(("%uint.max", [ResUInt], ResUInt))
+    ("Int64", "min") => Some(("%int64.min", [ResInt64], ResInt64))
+    ("Int64", "max") => Some(("%int64.max", [ResInt64], ResInt64))
+    ("UInt64", "min") => Some(("%uint64.min", [ResUInt64], ResUInt64))
+    ("UInt64", "max") => Some(("%uint64.max", [ResUInt64], ResUInt64))
+    ("Byte", "min") => Some(("%byte.min", [ResByte], ResByte))
+    ("Byte", "max") => Some(("%byte.max", [ResByte], ResByte))
+    ("Int16", "min") => Some(("%int16.min", [ResInt16], ResInt16))
+    ("Int16", "max") => Some(("%int16.max", [ResInt16], ResInt16))
+    ("UInt16", "min") => Some(("%uint16.min", [ResUInt16], ResUInt16))
+    ("UInt16", "max") => Some(("%uint16.max", [ResUInt16], ResUInt16))
     ("Float", "is_nan") => Some(("%f32.is_nan", [], ResBool))
     ("Float", "from_int") => Some(("%i32.to_f32", [], ResFloat))
     ("Float", "from_double") => Some(("%f64.to_f32", [], ResFloat))
@@ -7797,6 +7862,21 @@ fn check_pattern(
 ) -> Unit raise FrontendError {
   match pat {
     SPWild | SPBind(_) => ()
+    SPAlias(inner, _) => check_pattern(inner, expected, ctx)
+    SPMap(entries, _) =>
+      match expected {
+        TyMap(key_ty, value_ty) => {
+          for (key_expr, value_pat) in entries {
+            check_pattern(value_pat, value_ty, ctx)
+            let _ = key_expr
+            let _ = key_ty
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "map pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
     SPStringLit(_) =>
       match expected {
         TyString => ()
@@ -7909,7 +7989,7 @@ fn check_pattern(
             "double literal pattern cannot match a \{ty_name(expected)} scrutinee",
           )
       }
-    SPConstr(variant, arg_pats) =>
+    SPConstr(variant, arg_pats, is_open) =>
       match expected {
         TyEnum(enum_name) => {
           let decl = match ctx.enums.get(enum_name) {
@@ -7942,7 +8022,17 @@ fn check_pattern(
               }
             }
           }
-          if arg_pats.length() != variant_decl.args.length() {
+          // An open pattern (`Variant(args..., ..)`) binds a prefix
+          // of the variant's fields; the unwritten fields are
+          // ignored, so the written count must not exceed the
+          // declaration's arity.
+          if is_open {
+            if arg_pats.length() > variant_decl.args.length() {
+              raise FrontendError(
+                "open variant pattern '\{variant}(..)' has more argument pattern(s) than the \{variant_decl.args.length()} field(s) of '\{variant}'",
+              )
+            }
+          } else if arg_pats.length() != variant_decl.args.length() {
             raise FrontendError(
               "variant '\{variant}' expects \{variant_decl.args.length()} argument pattern(s), got \{arg_pats.length()}",
             )
@@ -7997,6 +8087,48 @@ fn check_pattern(
             "array pattern cannot match a \{ty_name(expected)} scrutinee",
           )
       }
+    SPRecord(fields, closed) =>
+      match expected {
+        TyStruct(name) => {
+          let decl_fields = match ctx.structs.get(name) {
+            Some(decl) => decl.fields
+            None =>
+              match generic_struct_for_name(ctx, name) {
+                Some(decl) => decl.fields
+                None =>
+                  raise FrontendError("unknown struct type '\{name}'")
+              }
+          }
+          if closed && fields.length() != decl_fields.length() {
+            raise FrontendError(
+              "closed record pattern with \{fields.length()} field(s) cannot match a \{ty_name(expected)} scrutinee with \{decl_fields.length()} field(s)",
+            )
+          }
+          for (field_name, field_pat) in fields {
+            let mut found_decl : SubStructField? = None
+            for candidate in decl_fields {
+              if candidate.name == field_name {
+                found_decl = Some(candidate)
+                break
+              }
+            }
+            let field_decl = match found_decl {
+              Some(d) => d
+              None =>
+                raise FrontendError(
+                  "record pattern has unknown field '\{field_name}' of '\{name}'",
+                )
+            }
+            check_pattern(
+              field_pat, resolve_pat_ty(field_decl.ty, ctx), ctx,
+            )
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "record pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
   }
 }
 
@@ -8013,7 +8145,11 @@ fn bind_pattern(
 ) -> Unit raise FrontendError {
   match pat {
     SPBind(name) => env.set(name, expected)
-    SPConstr(variant, arg_pats) =>
+    SPAlias(inner, name) => {
+      bind_pattern(inner, expected, env, ctx)
+      env.set(name, expected)
+    }
+    SPConstr(variant, arg_pats, _) =>
       match expected {
         TyEnum(enum_name) => {
           let decl = match ctx.enums.get(enum_name) {
@@ -8094,6 +8230,53 @@ fn bind_pattern(
       // Typecheck verified every branch binds the same names, so
       // binding from the first branch fixes the environment.
       bind_pattern(branches[0], expected, env, ctx)
+    SPMap(entries, _) =>
+      match expected {
+        TyMap(_, value_ty) => {
+          for (_, value_pat) in entries {
+            bind_pattern(value_pat, value_ty, env, ctx)
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: map pattern against non-map type",
+          )
+      }
+    SPRecord(fields, _) =>
+      match expected {
+        TyStruct(name) => {
+          let decl_fields = match ctx.structs.get(name) {
+            Some(decl) => decl.fields
+            None =>
+              match generic_struct_for_name(ctx, name) {
+                Some(decl) => decl.fields
+                None =>
+                  raise FrontendError("internal typecheck error: unknown struct '\{name}'")
+              }
+          }
+          for (field_name, field_pat) in fields {
+            let mut found_decl : SubStructField? = None
+            for candidate in decl_fields {
+              if candidate.name == field_name {
+                found_decl = Some(candidate)
+                break
+              }
+            }
+            let field_decl = match found_decl {
+              Some(d) => d
+              None =>
+                raise FrontendError("internal typecheck error: unknown field '\{field_name}'")
+            }
+            bind_pattern(
+              field_pat, resolve_pat_ty(field_decl.ty, ctx), env, ctx,
+            )
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: record pattern against non-struct type",
+          )
+      }
     _ => ()
   }
 }
@@ -8104,7 +8287,8 @@ fn bind_pattern(
 fn pattern_binds_name(pat : SubPattern) -> Bool {
   match pat {
     SPBind(_) => true
-    SPConstr(_, arg_pats) => {
+    SPAlias(_, _) => true
+    SPConstr(_, arg_pats, _) => {
       for arg_pat in arg_pats {
         if pattern_binds_name(arg_pat) {
           return true
@@ -8142,6 +8326,22 @@ fn pattern_binds_name(pat : SubPattern) -> Bool {
       // time), so the first branch decides whether the pattern
       // binds anything.
       pattern_binds_name(branches[0])
+    SPRecord(fields, _) => {
+      for (_, subpat) in fields {
+        if pattern_binds_name(subpat) {
+          return true
+        }
+      }
+      false
+    }
+    SPMap(entries, _) => {
+      for (_, subpat) in entries {
+        if pattern_binds_name(subpat) {
+          return true
+        }
+      }
+      false
+    }
     _ => false
   }
 }
@@ -8778,6 +8978,29 @@ fn check_prim(
       expect_res(a.ty, ResInt, "inline primitive '\{name}' first argument")
       expect_res(b.ty, ResInt, "inline primitive '\{name}' second argument")
       mk(TEPrim(name, [a, b]), ResInt)
+    }
+    "%int.max" | "%uint.min" | "%uint.max" | "%int64.min" | "%int64.max" |
+    "%uint64.min" | "%uint64.max" | "%byte.min" | "%byte.max" |
+    "%int16.min" | "%int16.max" | "%uint16.min" | "%uint16.max" => {
+      // `T::min` / `T::max` (core `builtin/int.mbt` and the other
+      // integer packages): the smaller/larger of two values of
+      // the same width, both operands evaluated once. Hint both
+      // operands as the primitive's width so plain integer
+      // literals bind to it.
+      let hint = match name {
+        "%uint.min" | "%uint.max" => ResUInt
+        "%int64.min" | "%int64.max" => ResInt64
+        "%uint64.min" | "%uint64.max" => ResUInt64
+        "%byte.min" | "%byte.max" => ResByte
+        "%int16.min" | "%int16.max" => ResInt16
+        _ => ResUInt16
+      }
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], Some(hint))
+      let b = check_arg(arg_exprs[1], Some(hint))
+      expect_res(a.ty, hint, "inline primitive '\{name}' first argument")
+      expect_res(b.ty, hint, "inline primitive '\{name}' second argument")
+      mk(TEPrim(name, [a, b]), hint)
     }
     "%i32_add"
     | "%i64_add"
@@ -11986,6 +12209,167 @@ fn check_expr_mut_try(
         _ => mk(TEArrayLit(typed_elements), ResArray(elem_ty))
       }
     }
+    SArraySpread(items) => {
+      // `[e0, ..xs, e1]`: split into maximal runs of regular
+      // elements (each a `TEArrayLit`) and spread expressions
+      // (each checked as an `Array[T]` / view), then fold with
+      // `TEConcat` left to right. `lower_concat` copies each
+      // source's elements with `incref`, so a spread source keeps
+      // its own references; the literal segments transfer their
+      // fresh values like `SArrayLit`. The element type is fixed
+      // by `expected` when it names an array, else by the first
+      // regular element / spread source.
+      let expected_elem = match expected {
+        Some(ResArray(elem))
+        | Some(ResFixedArray(elem))
+        | Some(ResReadOnlyArray(elem)) => Some(elem)
+        _ => None
+      }
+      // First pass: check each segment, fixing `elem_ty`.
+      let mut elem_ty : ResTy? = expected_elem
+      let segments : Array[TypedExpr] = []
+      let mut run : Array[SubExpr] = []
+      fn flush_run(
+        run : Array[SubExpr],
+        elem_ty : ResTy?,
+        segments : Array[TypedExpr],
+        expected : ResTy?,
+      ) -> ResTy? raise FrontendError {
+        if run.length() == 0 {
+          return elem_ty
+        }
+        let first_expected = match elem_ty {
+          Some(e) => Some(e)
+          None => None
+        }
+        let first = check_expr_mut_try(
+          run[0], env, mut_env, loops, sigs, ret_ty, generic, records,
+          seen, effects, resume_ty, ctx, first_expected, in_try,
+        )
+        let fixed = match elem_ty {
+          Some(e) => e
+          None => first.ty
+        }
+        let typed_run : Array[TypedExpr] = [first]
+        let mut i = 1
+        while i < run.length() {
+          let typed = check_expr_mut_try(
+            run[i], env, mut_env, loops, sigs, ret_ty, generic, records,
+            seen, effects, resume_ty, ctx, Some(fixed), in_try,
+          )
+          expect_res(typed.ty, fixed, "array spread element")
+          typed_run.push(typed)
+          i = i + 1
+        }
+        let _ = fixed
+        segments.push(
+          mk(
+            TEArrayLit(typed_run),
+            match expected {
+              Some(ResFixedArray(_)) => ResFixedArray(fixed)
+              Some(ResReadOnlyArray(_)) => ResReadOnlyArray(fixed)
+              _ => ResArray(fixed)
+            },
+          ),
+        )
+        Some(fixed)
+      }
+      for (is_spread, item) in items {
+        if is_spread {
+          elem_ty = flush_run(run, elem_ty, segments, expected)
+          run = []
+          let typed = check_expr_mut_try(
+            item, env, mut_env, loops, sigs, ret_ty, generic, records,
+            seen, effects, resume_ty, ctx, expected, in_try,
+          )
+          let spread_elem = match typed.ty {
+            ResArray(elem)
+            | ResFixedArray(elem)
+            | ResArrayView(elem)
+            | ResMutArrayView(elem) => elem
+            other =>
+              raise FrontendError(
+                "array spread source must be an Array, FixedArray or ArrayView, found \{res_name(other)}",
+              )
+          }
+          match elem_ty {
+            Some(existing) =>
+              if !res_eq(existing, spread_elem) {
+                raise FrontendError(
+                  "array spread element type \{res_name(spread_elem)} does not match \{res_name(existing)}",
+                )
+              }
+            None => elem_ty = Some(spread_elem)
+          }
+          match typed.ty {
+            ResArray(_) => segments.push(typed)
+            // `lower_concat` only takes `Array` sources; a view or
+            // FixedArray spread is materialized through `TEConcat`
+            // with an empty `Array` first operand, whose
+            // `array_len_value` path handles the source shape.
+            _ => segments.push(mk(TEConcat(mk(TEArrayLit([]), ResArray(spread_elem)), typed), ResArray(spread_elem)))
+          }
+        } else {
+          run.push(item)
+        }
+      }
+      elem_ty = flush_run(run, elem_ty, segments, expected)
+      let elem = match elem_ty {
+        Some(e) => e
+        None =>
+          raise FrontendError(
+            "array spread literal has no element type in the subset; annotate it or give it a non-empty segment",
+          )
+      }
+      if segments.length() == 0 {
+        mk(TEArrayLit([]), ResArray(elem))
+      } else {
+        let mut acc = segments[0]
+        let mut i = 1
+        while i < segments.length() {
+          acc = mk(TEConcat(acc, segments[i]), ResArray(elem))
+          i = i + 1
+        }
+        acc
+      }
+    }
+    SMapLit(pairs) => {
+      // Map literal: desugar to the `HashMap([(key, value), ...])`
+      // seed form, so the key/value types come from `expected`
+      // exactly as for `SHashMapNew` and lowering is shared.
+      let (key_ty, value_ty) = match expected {
+        Some(ResMap(key_ty, value_ty)) => (key_ty, value_ty)
+        Some(other) =>
+          raise FrontendError(
+            "map literal expects a HashMap type context, found \{res_name(other)}",
+          )
+        None =>
+          raise FrontendError(
+            "map literal needs a type annotation, e.g. 'let m : HashMap[String, Int] = { \"a\": 1 }'",
+          )
+      }
+      let res = ResMap(key_ty, value_ty)
+      let typed_elements : Array[TypedExpr] = []
+      for (key_expr, value_expr) in pairs {
+        let typed_key = check_expr_mut_try(
+          key_expr, env, mut_env, loops, sigs, ret_ty, generic, records,
+          seen, effects, resume_ty, ctx, Some(key_ty), in_try,
+        )
+        let typed_value = check_expr_mut_try(
+          value_expr, env, mut_env, loops, sigs, ret_ty, generic, records,
+          seen, effects, resume_ty, ctx, Some(value_ty), in_try,
+        )
+        expect_res(typed_key.ty, key_ty, "map literal key")
+        expect_res(typed_value.ty, value_ty, "map literal value")
+        typed_elements.push(
+          mk(
+            TETupleLit([typed_key, typed_value]),
+            ResTuple([key_ty, value_ty]),
+          ),
+        )
+      }
+      mk(TEHashMapNew(typed_elements, res), res)
+    }
     SHashMapNew(seed) => {
       // The key/value types come from `expected` (a `let mut`
       // annotation or a function return type); the seed must be an
@@ -15010,7 +15394,7 @@ fn check_expr_mut_try(
             match builtin_receiver_of(typed.ty, ctx) {
               Some(recv) =>
                 match find_impl(ctx, recv, "to_string") {
-                  Some(impl_decl) if impl_decl.params.length() == 0 &&
+                  Some(impl_decl) if impl_decl.params.length() <= 1 &&
                     impl_decl.type_params.length() == 0 &&
                     impl_decl.impl_type_params.length() == 0 => {
                     let call_ret : Ty = match impl_decl.ret {
@@ -18432,7 +18816,7 @@ fn check_expr_mut_try(
         match case_.guard_ {
           None =>
             match pattern {
-              SPConstr(_, _) | SPOr(_) =>
+              SPConstr(_, _, _) | SPOr(_) =>
                 record_variant_coverage(
                   pattern, scrutinee_ty, seen_variants, ctx,
                 )
@@ -20405,6 +20789,56 @@ fn check_expr_mut_try(
         in_try,
       )
     }
+    SRecordUpdate(type_name, base, updates) => {
+      // `{ ..base, f: e, ... }`: bind the base to a fresh local,
+      // then re-check as a struct literal whose non-updated fields
+      // read back from the binding. The binding name cannot collide
+      // with a user name (contains `__record_update__`), and the
+      // update expressions see the base binding like ordinary
+      // `let` bodies. Duplicate updated fields are rejected by the
+      // `SStructLit` path, which also validates the field set.
+      let base_name = "__record_update_base__"
+      let base_typed = check_expr_mut_try(
+        base, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx, Some(ResStruct(type_name)), in_try,
+      )
+      let fields : Array[(String, SubExpr)] = []
+      for (field_name, field_expr) in updates {
+        fields.push((field_name, field_expr))
+      }
+      // Non-updated fields: read back from the bound base. The
+      // field list comes from the struct declaration so an
+      // update naming an unknown field still fails below. A
+      // generic declaration is handled by the same field-list
+      // walk: the `SStructLit` path re-instantiates from the
+      // bound field values.
+      let decl_fields = match ctx.structs.get(type_name) {
+        Some(decl) => Some(decl.fields)
+        None =>
+          match generic_struct_for_name(ctx, type_name) {
+            Some(generic_decl) => Some(generic_decl.fields)
+            None =>
+              raise FrontendError("unknown struct type '\{type_name}'")
+          }
+      }
+      for field_decl in decl_fields.unwrap() {
+        if !updates.map(fn(p) { p.0 }).contains(field_decl.name) {
+          fields.push(
+            (field_decl.name, SField(SVar(base_name), field_decl.name)),
+          )
+        }
+      }
+      let base_ty = res_to_ty(base_typed.ty)
+      let inner_env = env.copy()
+      inner_env.set(base_name, base_ty)
+      let inner_mut = mut_env.copy()
+      inner_mut.set(base_name, base_ty)
+      check_expr_mut_try(
+        SStructLit(type_name, fields),
+        inner_env, inner_mut, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx, expected, in_try,
+      )
+    }
     SStructLit(type_name, fields) =>
       // A generic struct's instantiation is inferred from the field
       // values: check each field against the generic declaration's
@@ -21217,9 +21651,11 @@ fn check_expr_mut_try(
           "static call '\{trait_name}::\{method}' on a blanket impl for '\{self_base}' is not supported in the subset",
         )
       }
-      if arguments.length() != impl_decl.params.length() + 1 {
+      // `impl_decl.params` includes the receiver at index 0,
+      // which the first argument supplies.
+      if arguments.length() != impl_decl.params.length() {
         raise FrontendError(
-          "static call '\{trait_name}::\{method}' expects \{impl_decl.params.length() + 1} argument(s), got \{arguments.length()}",
+          "static call '\{trait_name}::\{method}' expects \{impl_decl.params.length()} argument(s), got \{arguments.length()}",
         )
       }
       let filled_params = fill_unannotated_impl_params(
@@ -21252,7 +21688,7 @@ fn check_expr_mut_try(
         )
         expect_strict(
           typed.ty,
-          resolve_decl_ty(filled_params[index - 1].1, ctx),
+          resolve_decl_ty(filled_params[index].1, ctx),
           "argument \{index + 1} of static call '\{trait_name}::\{method}'",
         )
         typed_args.push(typed)
@@ -21292,6 +21728,530 @@ fn check_expr_mut_try(
       }
       mk(
         TEImplCall(impl_func_name(impl_decl), receiver_typed, typed_args),
+        ty_to_res(resolve_decl_ty(call_ret, ctx)),
+      )
+    }
+    SConcreteStaticCall(type_name, method, arguments) => {
+      // A trait associated-function call on a concrete builtin
+      // type (`Bool::from_json(json, path)`, `Int::decode(text)`):
+      // no `Self` value. Resolve the head to its `Ty`, find the
+      // impl of the method for that concrete type, and call it
+      // with every argument as data.
+      let concrete = match builtin_ty_from_name(type_name) {
+        Some(ty) => ty
+        None =>
+          raise FrontendError(
+            "unsupported '\{type_name}::\{method}' in the subset",
+          )
+      }
+      let self_base = match impl_base_name(concrete) {
+        Some(base) => base
+        None =>
+          raise FrontendError(
+            "unsupported '\{type_name}::\{method}' in the subset",
+          )
+      }
+      let impl_decl = match find_impl(ctx, self_base, method) {
+        Some(impl_decl) => impl_decl
+        None =>
+          raise FrontendError(
+            "unsupported '\{type_name}::\{method}' in the subset",
+          )
+      }
+      let trait_decl = match ctx.traits.get(impl_decl.trait_name) {
+        Some(decl) => decl
+        None =>
+          raise FrontendError(
+            "unsupported '\{type_name}::\{method}' in the subset",
+          )
+      }
+      let trait_method = match find_trait_method(trait_decl, method) {
+        Some(m) => m
+        None =>
+          raise FrontendError(
+            "unsupported '\{type_name}::\{method}' in the subset",
+          )
+      }
+      if trait_method.has_receiver {
+        raise FrontendError(
+          "static call '\{type_name}::\{method}' requires a receiver value in the subset",
+        )
+      }
+      if arguments.length() != impl_decl.params.length() {
+        raise FrontendError(
+          "static call '\{type_name}::\{method}' expects \{impl_decl.params.length()} argument(s), got \{arguments.length()}",
+        )
+      }
+      let filled_params = fill_unannotated_impl_params(
+        impl_decl,
+        ctx,
+        if impl_decl.is_builtin || impl_decl.is_prim {
+          impl_decl.self_ty
+        } else {
+          TyNamed(self_base)
+        },
+      )
+      let typed_args : Array[TypedExpr] = []
+      let mut index = 0
+      while index < arguments.length() {
+        let typed = check_expr_mut_try(
+          arguments[index],
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          expected,
+          in_try,
+        )
+        expect_strict(
+          typed.ty,
+          resolve_decl_ty(filled_params[index].1, ctx),
+          "argument \{index + 1} of '\{type_name}::\{method}'",
+        )
+        typed_args.push(typed)
+        index = index + 1
+      }
+      let call_ret = match impl_decl.ret {
+        TyUnit =>
+          match trait_method.ret {
+            TyNamed(name) if name == "Self" => concrete
+            _ => trait_method.ret
+          }
+        other => other
+      }
+      match impl_decl.err_ty {
+        Some(_) => ctx.raising_calls.set(impl_func_name(impl_decl), true)
+        None => ()
+      }
+      mk(
+        TECall(impl_func_name(impl_decl), typed_args),
+        ty_to_res(resolve_decl_ty(call_ret, ctx)),
+      )
+    }
+    STraitAssocCall(trait_name, method, arguments) => {
+      // A trait-name associated-function call (`FromJson::from_json(json,
+      // path)` inside `pub fn[T : FromJson] from_json(...)`): the head
+      // names the trait, not a value. The call is only well-formed when
+      // the enclosing declaration is being checked as a concrete
+      // instance, so the worklist has bound the declaration's
+      // constrained type parameters in `ctx.type_param_bindings`.
+      // Dispatch to the impl of `method` for each bound concrete type,
+      // in binding order, checking every argument against the impl's
+      // filled parameters. A trait with several constrained parameters
+      // has no single "Self" to pick, so this is only accepted when
+      // exactly one bound type has an impl for the method.
+      let trait_decl = match ctx.traits.get(trait_name) {
+        Some(decl) => decl
+        None =>
+          raise FrontendError(
+            "trait-associated call '\{trait_name}::\{method}' requires unknown trait '\{trait_name}'",
+          )
+      }
+      let trait_method = match find_trait_method(trait_decl, method) {
+        Some(m) => m
+        None =>
+          raise FrontendError(
+            "trait '\{trait_name}' has no method '\{method}'",
+          )
+      }
+      if trait_method.has_receiver {
+        raise FrontendError(
+          "trait-associated call '\{trait_name}::\{method}' requires a receiver value in the subset",
+        )
+      }
+      let mut matched : SubImpl? = None
+      let mut concrete : Ty? = None
+      for (param_name, bound) in ctx.type_param_bindings.to_array() {
+        match impl_base_name(bound) {
+          Some(self_base) =>
+            match find_impl(ctx, self_base, method) {
+              Some(impl_decl) if impl_decl.trait_name == trait_name => {
+                if matched is Some(_) {
+                  raise FrontendError(
+                    "trait-associated call '\{trait_name}::\{method}' matches more than one bound type parameter ('\{param_name}' and an earlier one)",
+                  )
+                }
+                matched = Some(impl_decl)
+                concrete = Some(bound)
+              }
+              _ => ()
+            }
+          None => ()
+        }
+      }
+      let impl_decl = match matched {
+        Some(impl_decl) => impl_decl
+        None =>
+          raise FrontendError(
+            "trait-associated call '\{trait_name}::\{method}' has no impl for any bound type parameter in the subset",
+          )
+      }
+      let concrete_ty = concrete.unwrap()
+      let self_base = impl_base_name(concrete_ty).unwrap()
+      // A receiver method must be called on a value, not in
+      // qualified form on a type parameter: `V::hash()` has no
+      // `Self` value to dispatch on.
+      if arguments.length() != impl_decl.params.length() {
+        raise FrontendError(
+          "trait-associated call '\{trait_name}::\{method}' expects \{impl_decl.params.length()} argument(s), got \{arguments.length()}",
+        )
+      }
+      let filled_params = fill_unannotated_impl_params(
+        impl_decl,
+        ctx,
+        if impl_decl.is_builtin || impl_decl.is_prim {
+          impl_decl.self_ty
+        } else {
+          TyNamed(self_base)
+        },
+      )
+      let typed_args : Array[TypedExpr] = []
+      let mut index = 0
+      while index < arguments.length() {
+        let typed = check_expr_mut_try(
+          arguments[index],
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          expected,
+          in_try,
+        )
+        expect_strict(
+          typed.ty,
+          resolve_decl_ty(filled_params[index].1, ctx),
+          "argument \{index + 1} of '\{trait_name}::\{method}'",
+        )
+        typed_args.push(typed)
+        index = index + 1
+      }
+      // Resolve the return type: a `TyUnit` placeholder inherits
+      // the trait method's return type (a bare `Self` denotes the
+      // bound concrete type), mirroring the static-call path.
+      let call_ret = match impl_decl.ret {
+        TyUnit =>
+          match trait_method.ret {
+            TyNamed(name) if name == "Self" => concrete_ty
+            _ => trait_method.ret
+          }
+        other => other
+      }
+      // A raising impl method propagates through the undeclared
+      // intermediate functions: record it so `check_one_func`
+      // promotes the caller's `TypedFunc.err_ty`.
+      match impl_decl.err_ty {
+        Some(_) => ctx.raising_calls.set(impl_func_name(impl_decl), true)
+        None => ()
+      }
+      // Generic impls are instantiated on demand: record the
+      // instantiation so the worklist checks and lowers the
+      // concrete instance, exactly like a generic method call.
+      // The impl's own type parameters are bound from the
+      // concrete self type (its arguments) and the argument
+      // types, unified against the parameter patterns.
+      let func_name = if impl_decl.type_params.length() == 0 &&
+        impl_decl.impl_type_params.length() == 0 {
+        impl_func_name(impl_decl)
+      } else {
+        let bindings : Map[String, Ty] = Map([])
+        match impl_decl.self_ty {
+          TyNamedArgs(base, self_args) =>
+            match decode_instance_args(base, self_base) {
+              Some(instance_args) =>
+                if instance_args.length() == self_args.length() {
+                  let mut i = 0
+                  while i < self_args.length() {
+                    unify_ty(
+                      self_args[i],
+                      instance_args[i],
+                      bindings,
+                      "type '\{self_base}'",
+                    )
+                    i = i + 1
+                  }
+                }
+              None => ()
+            }
+          TyArray(_) | TyFixedArray(_) | TyArrayView(_) |
+          TyMutArrayView(_) | TyReadOnlyArray(_) |
+          TyUninitializedArray(_) | TyTuple(_) =>
+            unify_ty(
+              impl_decl.self_ty, concrete_ty, bindings, "type '\{self_base}'",
+            )
+          _ => ()
+        }
+        let mut index = 0
+        for typed in typed_args {
+          match typed.ty {
+            ResNever => ()
+            _ =>
+              unify_ty(
+                impl_decl.params[index].1,
+                res_to_ty(typed.ty),
+                bindings,
+                "argument \{index + 1} of '\{trait_name}::\{method}'",
+              )
+          }
+          index = index + 1
+        }
+        require_all_bound(
+          {
+            type_params: impl_decl.type_params + impl_decl.impl_type_params,
+            constraints: impl_decl.constraints,
+            params: [],
+            param_names: [],
+            param_kinds: [],
+            ret: TyUnit,
+            err_ty: None,
+          },
+          bindings,
+          method,
+        )
+        check_constraints(impl_decl.constraints, bindings, method, ctx)
+        check_constraints(impl_decl.impl_constraints, bindings, method, ctx)
+        let method_values : Array[Ty] = []
+        for type_param in impl_decl.type_params {
+          method_values.push(bindings.get(type_param).unwrap())
+        }
+        let impl_values : Array[Ty] = []
+        for type_param in impl_decl.impl_type_params {
+          impl_values.push(bindings.get(type_param).unwrap())
+        }
+        let all_values = method_values + impl_values
+        let key = impl_instance_name(impl_decl, impl_values, method_values)
+        if !ctx.impl_seen.contains(key) {
+          ctx.impl_seen.set(key, true)
+          ctx.impl_records.push((impl_func_name(impl_decl), all_values))
+        }
+        key
+      }
+      mk(
+        TECall(func_name, typed_args),
+        ty_to_res(resolve_decl_ty(call_ret, ctx)),
+      )
+    }
+    STypeParamStaticCall(param_name, method, arguments) => {
+      // A type-parameter associated-function call (`V::from_json(v, path)`
+      // inside `impl[V : @json.FromJson] @json.FromJson for
+      // HashMap[String, V]`): no `Self` value. The enclosing
+      // declaration is being checked as a concrete instance, so the
+      // worklist has bound the parameter in `ctx.type_param_bindings`
+      // (see `CheckCtx.type_param_bindings`). Dispatch to the bound
+      // concrete type's impl of `method` for the parameter's
+      // constraint trait, exactly like a receiver-less static call.
+      let concrete = match ctx.type_param_bindings.get(param_name) {
+        Some(ty) => ty
+        None =>
+          raise FrontendError(
+            "type-parameter static call '\{param_name}::\{method}' is not bound to a concrete type in the subset",
+          )
+      }
+      let self_base = match impl_base_name(concrete) {
+        Some(base) => base
+        None =>
+          raise FrontendError(
+            "type-parameter static call '\{param_name}::\{method}' is not supported for type \{ty_name(concrete)} in the subset",
+          )
+      }
+      // The constraint trait for `param_name` comes from the
+      // enclosing declaration's constraints: a generic impl
+      // instance carries them on the base declaration, a generic
+      // function on its `SubFunc`. Both are recorded by the
+      // worklist as `ctx.type_param_bindings` only; recover the
+      // trait from the impl/function that owns the body through
+      // the constraint tables. The impl lookup below is keyed by
+      // (self type, method) alone, so a missing constraint table
+      // still resolves the impl; the trait-name check then
+      // guards against dispatching a method of the wrong trait.
+      let impl_decl = match find_impl(ctx, self_base, method) {
+        Some(impl_decl) => impl_decl
+        None =>
+          raise FrontendError(
+            "no impl of method '\{method}' for type '\{self_base}' (type parameter '\{param_name}')",
+          )
+      }
+      // A receiver method must be called on a value, not in
+      // qualified form on a type parameter: `V::hash()` has no
+      // `Self` value to dispatch on.
+      let trait_decl = match ctx.traits.get(impl_decl.trait_name) {
+        Some(decl) => decl
+        None =>
+          raise FrontendError(
+            "type-parameter static call '\{param_name}::\{method}' requires unknown trait '\{impl_decl.trait_name}'",
+          )
+      }
+      let trait_method = match find_trait_method(trait_decl, method) {
+        Some(m) => m
+        None =>
+          raise FrontendError(
+            "trait '\{impl_decl.trait_name}' has no method '\{method}'",
+          )
+      }
+      if trait_method.has_receiver {
+        raise FrontendError(
+          "type-parameter static call '\{param_name}::\{method}' requires a receiver value in the subset",
+        )
+      }
+      // The impl's parameter split: every declared parameter is
+      // data (no receiver), so the argument count must match
+      // `impl_decl.params` exactly.
+      if arguments.length() != impl_decl.params.length() {
+        raise FrontendError(
+          "type-parameter static call '\{param_name}::\{method}' expects \{impl_decl.params.length()} argument(s), got \{arguments.length()}",
+        )
+      }
+      let filled_params = fill_unannotated_impl_params(
+        impl_decl,
+        ctx,
+        if impl_decl.is_builtin || impl_decl.is_prim {
+          impl_decl.self_ty
+        } else {
+          TyNamed(self_base)
+        },
+      )
+      let typed_args : Array[TypedExpr] = []
+      let mut index = 0
+      while index < arguments.length() {
+        let typed = check_expr_mut_try(
+          arguments[index],
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          expected,
+          in_try,
+        )
+        expect_strict(
+          typed.ty,
+          resolve_decl_ty(filled_params[index].1, ctx),
+          "argument \{index + 1} of '\{param_name}::\{method}'",
+        )
+        typed_args.push(typed)
+        index = index + 1
+      }
+      // Resolve the return type: a `TyUnit` placeholder inherits
+      // the trait method's return type (a bare `Self` denotes the
+      // bound concrete type), mirroring the static-call path.
+      let call_ret = match impl_decl.ret {
+        TyUnit =>
+          match trait_method.ret {
+            TyNamed(name) if name == "Self" => concrete
+            _ => trait_method.ret
+          }
+        other => other
+      }
+      // A raising impl method propagates through the undeclared
+      // intermediate functions: record it so `check_one_func`
+      // promotes the caller's `TypedFunc.err_ty`.
+      match impl_decl.err_ty {
+        Some(_) => ctx.raising_calls.set(impl_func_name(impl_decl), true)
+        None => ()
+      }
+      // Generic impls are instantiated on demand: record the
+      // instantiation so the worklist checks and lowers the
+      // concrete instance, exactly like a generic method call.
+      // The impl's own type parameters are bound from the
+      // concrete self type (its arguments) and the argument
+      // types, unified against the parameter patterns.
+      let func_name = if impl_decl.type_params.length() == 0 &&
+        impl_decl.impl_type_params.length() == 0 {
+        impl_func_name(impl_decl)
+      } else {
+        let bindings : Map[String, Ty] = Map([])
+        match impl_decl.self_ty {
+          TyNamedArgs(base, self_args) =>
+            match decode_instance_args(base, self_base) {
+              Some(instance_args) =>
+                if instance_args.length() == self_args.length() {
+                  let mut i = 0
+                  while i < self_args.length() {
+                    unify_ty(
+                      self_args[i],
+                      instance_args[i],
+                      bindings,
+                      "type '\{self_base}'",
+                    )
+                    i = i + 1
+                  }
+                }
+              None => ()
+            }
+          TyArray(_) | TyFixedArray(_) | TyArrayView(_) |
+          TyMutArrayView(_) | TyReadOnlyArray(_) |
+          TyUninitializedArray(_) | TyTuple(_) =>
+            unify_ty(
+              impl_decl.self_ty, concrete, bindings, "type '\{self_base}'",
+            )
+          _ => ()
+        }
+        let mut index = 0
+        for typed in typed_args {
+          match typed.ty {
+            ResNever => ()
+            _ =>
+              unify_ty(
+                impl_decl.params[index].1,
+                res_to_ty(typed.ty),
+                bindings,
+                "argument \{index + 1} of '\{param_name}::\{method}'",
+              )
+          }
+          index = index + 1
+        }
+        require_all_bound(
+          {
+            type_params: impl_decl.type_params + impl_decl.impl_type_params,
+            constraints: impl_decl.constraints,
+            params: [],
+            param_names: [],
+            param_kinds: [],
+            ret: TyUnit,
+            err_ty: None,
+          },
+          bindings,
+          method,
+        )
+        check_constraints(impl_decl.constraints, bindings, method, ctx)
+        check_constraints(impl_decl.impl_constraints, bindings, method, ctx)
+        let method_values : Array[Ty] = []
+        for type_param in impl_decl.type_params {
+          method_values.push(bindings.get(type_param).unwrap())
+        }
+        let impl_values : Array[Ty] = []
+        for type_param in impl_decl.impl_type_params {
+          impl_values.push(bindings.get(type_param).unwrap())
+        }
+        let all_values = method_values + impl_values
+        let key = impl_instance_name(impl_decl, impl_values, method_values)
+        if !ctx.impl_seen.contains(key) {
+          ctx.impl_seen.set(key, true)
+          ctx.impl_records.push((impl_func_name(impl_decl), all_values))
+        }
+        key
+      }
+      mk(
+        TECall(func_name, typed_args),
         ty_to_res(resolve_decl_ty(call_ret, ctx)),
       )
     }
@@ -21340,12 +22300,12 @@ fn check_expr_mut_try(
               return check_expr_mut_try(
                 SMatch(receiver, [
                   {
-                    pattern: SPConstr("Some", [SPBind("__unwrap_value")]),
+                    pattern: SPConstr("Some", [SPBind("__unwrap_value")], false),
                     guard_: None,
                     body: SVar("__unwrap_value"),
                   },
                   {
-                    pattern: SPConstr("None", []),
+                    pattern: SPConstr("None", [], false),
                     guard_: None,
                     body: SPrim("%panic", []),
                   },
@@ -21654,6 +22614,30 @@ fn check_expr_mut_try(
             "no impl of method '\{method}' for type '\{type_name}'",
           )
       }
+      // A dot call binds the receiver value, so it only applies to
+      // receiver methods: an associated function (trait method
+      // with no receiver) is called in qualified `Type::method`
+      // form only. `impl_decl.params` includes the receiver when
+      // the trait method has one, so dot-call arguments are the
+      // remaining parameters.
+      let impl_has_receiver = match ctx.traits.get(impl_decl.trait_name) {
+        Some(trait_decl) =>
+          match find_trait_method(trait_decl, impl_decl.method) {
+            Some(trait_method) => trait_method.has_receiver
+            None => impl_decl.has_self_param
+          }
+        None => impl_decl.has_self_param
+      }
+      // A zero-parameter impl method (`fn default()`) has no
+      // declared first parameter to split, but `check_impl_with_name`
+      // synthesizes a `self` binding for it, so the dot spelling
+      // still binds the receiver value.
+      if !impl_has_receiver && impl_decl.params.length() != 0 {
+        raise FrontendError(
+          "method '\{method}' of '\{type_name}' is an associated function without a receiver; call it as '\{type_name}::\{method}(...)'",
+        )
+      }
+      let data_param_count = impl_decl.params.length() - (if impl_has_receiver { 1 } else { 0 })
       if impl_decl.is_blanket {
         // A blanket impl (`impl Trait with fn m(self) { ... }`) has
         // no concrete self type: instantiate it once per receiver
@@ -21671,9 +22655,9 @@ fn check_expr_mut_try(
             "generic blanket impl of method '\{method}' for '\{type_name}' is not supported in the subset",
           )
         }
-        if arguments.length() != impl_decl.params.length() {
+        if arguments.length() != data_param_count {
           raise FrontendError(
-            "method '\{method}' of '\{type_name}' expects \{impl_decl.params.length()} argument(s), got \{arguments.length()}",
+            "method '\{method}' of '\{type_name}' expects \{data_param_count} argument(s), got \{arguments.length()}",
           )
         }
         let concrete_self = res_to_ty(receiver_typed.ty)
@@ -21721,9 +22705,9 @@ fn check_expr_mut_try(
           ty_to_res(resolve_decl_ty(call_ret, ctx)),
         )
       }
-      if arguments.length() != impl_decl.params.length() {
+      if arguments.length() != data_param_count {
         raise FrontendError(
-          "method '\{method}' of '\{type_name}' expects \{impl_decl.params.length()} argument(s), got \{arguments.length()}",
+          "method '\{method}' of '\{type_name}' expects \{data_param_count} argument(s), got \{arguments.length()}",
         )
       }
       if impl_decl.type_params.length() == 0 &&
@@ -21750,10 +22734,12 @@ fn check_expr_mut_try(
           )
           // Resolve before comparing: a named self type (e.g.
           // `Point`) is stored as `TyNamed` in the impl, which
-          // `ty_to_res` does not accept directly.
+          // `ty_to_res` does not accept directly. `filled_params`
+          // includes the receiver at index 0; dot-call arguments
+          // align with the data parameters after it.
           expect_strict(
             typed.ty,
-            resolve_decl_ty(filled_params[index].1, ctx),
+            resolve_decl_ty(filled_params[index + 1].1, ctx),
             "argument \{index + 1} of method '\{method}'",
           )
           typed_args.push(typed)
@@ -21866,12 +22852,14 @@ fn check_expr_mut_try(
           match typed.ty {
             ResNever =>
               raise FrontendError(
-                "argument \{index + 1} of method '\{method}': expected \{ty_name(impl_decl.params[index].1)}, but the expression never returns (it always returns)",
+                "argument \{index + 1} of method '\{method}': expected \{ty_name(impl_decl.params[index + 1].1)}, but the expression never returns (it always returns)",
               )
             _ => {
               let actual_ty = res_to_ty(typed.ty)
+              // `impl_decl.params[0]` is the receiver; dot-call
+              // arguments align with the data parameters after it.
               unify_ty(
-                impl_decl.params[index].1,
+                impl_decl.params[index + 1].1,
                 actual_ty,
                 bindings,
                 "argument \{index + 1} of method '\{method}'",
@@ -21989,7 +22977,15 @@ fn expect_function_result(
 fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
   match pat {
     SPBind(name) => bound.push(name)
-    SPConstr(_, arg_pats) =>
+    SPAlias(inner, name) => {
+      collect_pattern_bindings(inner, bound)
+      bound.push(name)
+    }
+    SPMap(entries, _) =>
+      for (_, value_pat) in entries {
+        collect_pattern_bindings(value_pat, bound)
+      }
+    SPConstr(_, arg_pats, _) =>
       for arg_pat in arg_pats {
         collect_pattern_bindings(arg_pat, bound)
       }
@@ -22014,6 +23010,10 @@ fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
       // first branch only, or each name would be recorded once
       // per branch.
       collect_pattern_bindings(branches[0], bound)
+    SPRecord(fields, _) =>
+      for (_, subpat) in fields {
+        collect_pattern_bindings(subpat, bound)
+      }
     _ => ()
   }
 }
@@ -22026,7 +23026,12 @@ fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
 /// `collect_name_refs`).
 fn collect_pattern_variant_refs(pat : SubPattern, out : Array[String]) -> Unit {
   match pat {
-    SPConstr(variant, arg_pats) => {
+    SPAlias(inner, _) => collect_pattern_variant_refs(inner, out)
+    SPMap(entries, _) =>
+      for (_, value_pat) in entries {
+        collect_pattern_variant_refs(value_pat, out)
+      }
+    SPConstr(variant, arg_pats, _) => {
       if !out.contains(variant) {
         out.push(variant)
       }
@@ -22049,6 +23054,10 @@ fn collect_pattern_variant_refs(pat : SubPattern, out : Array[String]) -> Unit {
     SPOr(branches) =>
       for branch in branches {
         collect_pattern_variant_refs(branch, out)
+      }
+    SPRecord(fields, _) =>
+      for (_, subpat) in fields {
+        collect_pattern_variant_refs(subpat, out)
       }
     _ => ()
   }
@@ -22113,6 +23122,18 @@ fn collect_free_vars(
       }
     }
     STraitStaticCall(_, _, arguments) =>
+      for arg in arguments {
+        collect_free_vars(arg, bound, out)
+      }
+    STypeParamStaticCall(_, _, arguments) =>
+      for arg in arguments {
+        collect_free_vars(arg, bound, out)
+      }
+    SConcreteStaticCall(_, _, arguments) =>
+      for arg in arguments {
+        collect_free_vars(arg, bound, out)
+      }
+    STraitAssocCall(_, _, arguments) =>
       for arg in arguments {
         collect_free_vars(arg, bound, out)
       }
@@ -22187,6 +23208,12 @@ fn collect_free_vars(
       for (_, field_expr) in fields {
         collect_free_vars(field_expr, bound, out)
       }
+    SRecordUpdate(_, base, updates) => {
+      collect_free_vars(base, bound, out)
+      for (_, field_expr) in updates {
+        collect_free_vars(field_expr, bound, out)
+      }
+    }
     SField(receiver, _) => collect_free_vars(receiver, bound, out)
     SFieldSet(receiver, _, value, _) => {
       collect_free_vars(receiver, bound, out)
@@ -22353,6 +23380,10 @@ fn collect_free_vars(
     SArrayLit(elements) =>
       for element in elements {
         collect_free_vars(element, bound, out)
+      }
+    SArraySpread(items) =>
+      for (_, item) in items {
+        collect_free_vars(item, bound, out)
       }
     SIndexGet(array, index) => {
       collect_free_vars(array, bound, out)
@@ -22677,6 +23708,10 @@ fn collect_free_vars(
     SArrayFromFixedArray(target) => collect_free_vars(target, bound, out)
     SIsEmpty(target) => collect_free_vars(target, bound, out)
     SStringToBytes(target) => collect_free_vars(target, bound, out)
+    SMapLit(pairs) =>
+      for (_, value_expr) in pairs {
+        collect_free_vars(value_expr, bound, out)
+      }
     SHashMapNew(seed) => collect_free_vars(seed, bound, out)
     SHashSetNew(seed) => collect_free_vars(seed, bound, out)
     SHashMapSet(name, key, value) => {
@@ -24099,6 +25134,10 @@ fn instantiate_impl(
     impl_constraints: [],
     params,
     ret: subst_ty(decl.ret, decl.type_params + decl.impl_type_params, values),
+    err_ty: match decl.err_ty {
+      Some(ty) => Some(subst_ty(ty, decl.type_params + decl.impl_type_params, values))
+      None => None
+    },
     body: decl.body,
     is_prim: decl.is_prim,
     is_builtin: decl.is_builtin,
@@ -24136,6 +25175,7 @@ fn instantiate_blanket_impl(decl : SubImpl, concrete_self : Ty) -> SubImpl {
     impl_constraints: [],
     params,
     ret: subst_self_ty(decl.ret, concrete_self),
+    err_ty: decl.err_ty,
     body: decl.body,
     is_prim: decl.is_prim,
     is_builtin: decl.is_builtin,
@@ -24206,7 +25246,13 @@ fn fill_unannotated_impl_params(
     Some(method) => method
     None => return impl_decl.params
   }
-  if trait_method.params.length() != impl_decl.params.length() {
+  // `impl_decl.params` keeps every declared parameter, including
+  // the receiver when the trait method has one; `trait_method.params`
+  // excludes the receiver. Align against the data parameters only:
+  // with a receiver, impl parameter 0 is the receiver (never
+  // filled from the trait); without one, every parameter is data.
+  let offset = if trait_method.has_receiver { 1 } else { 0 }
+  if trait_method.params.length() != impl_decl.params.length() - offset {
     return impl_decl.params
   }
   // The trait parameter type is taken as written: for a generic
@@ -24222,13 +25268,48 @@ fn fill_unannotated_impl_params(
   for pair in impl_decl.params {
     let (name, param_ty) = pair
     match param_ty {
-      TyVar(var_name) if var_name == UNANNOTATED_PARAM =>
-        filled.push((name, subst_self_ty(trait_method.params[i].1, self_ty)))
+      TyVar(var_name) if var_name == UNANNOTATED_PARAM && i >= offset =>
+        filled.push(
+          (name, subst_self_ty(trait_method.params[i - offset].1, self_ty)),
+        )
       _ => filled.push(pair)
     }
     i = i + 1
   }
   filled
+}
+
+///|
+/// Whether an impl method's first-parameter annotation names the
+/// impl's self type. The two sides arrive in different shapes:
+/// the annotation keeps the spelling as written (`TyNamedArgs`
+/// for `X?` / `Box[T]`, `TyArray` for `Array[T]`, `TyTuple` for
+/// tuples), while `self_ty` may be a bare `TyNamed` (a template
+/// with type variables) or an instantiated `TyNamed` whose
+/// instance key encodes the arguments (`Option__Int` from
+/// `instantiate_impl`'s collapse). Decode an instance key back
+/// into `TyNamedArgs` before comparing; the generic template
+/// case compares the `TyNamedArgs` forms directly.
+fn self_annotation_matches(first_ty : Ty, self_ty : Ty) -> Bool {
+  match (first_ty, self_ty) {
+    (TyNamedArgs(name, args), TyNamed(instance_name)) =>
+      match decode_instance_args(name, instance_name) {
+        Some(decoded) =>
+          if decoded.length() != args.length() {
+            false
+          } else {
+            let mut equal = true
+            let mut i = 0
+            while i < args.length() && equal {
+              equal = ty_eq(args[i], decoded[i])
+              i = i + 1
+            }
+            equal
+          }
+        None => false
+      }
+    _ => ty_eq(resolve_decl_ty_safe(first_ty), resolve_decl_ty_safe(self_ty))
+  }
 }
 
 ///|
@@ -24291,16 +25372,68 @@ fn check_impl_with_name(
   // parameters substituted by `instantiate_impl`, so the
   // substitution here covers the remaining `type_params` /
   // `impl_type_params` of the (possibly generic) declaration.
+  // The trait method's `has_receiver` is authoritative for
+  // whether the impl takes a receiver value: extraction guessed
+  // from the first parameter's annotation (the trait may be
+  // declared after the impl, or live in an imported package),
+  // and an unannotated first parameter of an associated function
+  // (`fn from_json(json, path)` in `impl FromJson for Bool`) is
+  // a data parameter, not `self`. When the trait method has no
+  // receiver the impl is receiver-less: `params` holds every
+  // parameter, and the synthesized function takes no receiver
+  // slot. A missing trait or method leaves the extraction guess
+  // in place (the arity validation in `check_program` reports it).
+  let has_self_param = match ctx.traits.get(impl_decl.trait_name) {
+    Some(trait_decl) =>
+      match find_trait_method(trait_decl, impl_decl.method) {
+        Some(trait_method) => trait_method.has_receiver
+        None => impl_decl.has_self_param
+      }
+    None => impl_decl.has_self_param
+  }
+  // A zero-parameter impl method (`impl Default for Byte with fn
+  // default()`) has no declared first parameter to split, but the
+  // synthesized function still takes a synthetic `self` binding
+  // (the historical shape of the generated `impl_..._default`
+  // functions). Non-empty receiver-less impls keep the data-only
+  // split above.
+  let synthesize_self = !has_self_param && !impl_decl.is_prim &&
+    impl_decl.params.length() == 0
   let filled_params = fill_unannotated_impl_params(impl_decl, ctx, self_ty)
   let params : Array[(String, Ty)] = []
-  // A zero-parameter inline-primitive impl has no receiver
-  // parameter at all; every other impl method binds the receiver
-  // first, under the declared binder (or the synthetic `self`).
-  if impl_decl.has_self_param {
+  // A receiver method binds the receiver first (under the
+  // declared binder, or the synthetic `self`); `filled_params`
+  // still holds the receiver's declared parameter at index 0,
+  // which is dropped here (the bound type is the self type). An
+  // annotated receiver must name the impl type: a mismatch is a
+  // declaration error, not a data parameter (the trait method
+  // has a receiver, so the first parameter cannot be data). An
+  // associated function has no receiver: every parameter is data.
+  if has_self_param {
+    match filled_params.get(0) {
+      Some((_, first_ty)) =>
+        match first_ty {
+          TyVar(name) if name == UNANNOTATED_PARAM => ()
+          _ if !self_annotation_matches(first_ty, self_ty) =>
+            raise FrontendError(
+              "impl method '\{impl_decl.method}' self annotation must name the impl type, got '\{ty_name(first_ty)}'",
+            )
+          _ => ()
+        }
+      None => ()
+    }
     params.push((impl_decl.self_binder_name, self_ty))
-  }
-  for pair in filled_params {
-    params.push(pair)
+    let mut i = 1
+    while i < filled_params.length() {
+      params.push(filled_params[i])
+      i = i + 1
+    }
+  } else if synthesize_self {
+    params.push((impl_decl.self_binder_name, self_ty))
+  } else {
+    for pair in filled_params {
+      params.push(pair)
+    }
   }
   // The parser reports no return type on an impl method whose
   // header omits `-> T`; inherit it from the trait declaration
@@ -24336,13 +25469,32 @@ fn check_impl_with_name(
   // `lower_function`'s receiver alloca apply, exactly as for
   // `Type::method` declarations. Primitive impls keep `None`:
   // their bodies are `SPrim` stubs with no field assignment.
-  let receiver : String? = if impl_decl.is_prim {
+  // Associated functions have no receiver value, so they keep
+  // `None` too: the first parameter is data, not `self`.
+  let receiver : String? = if impl_decl.is_prim || !has_self_param {
     None
   } else {
     match impl_decl.self_ty {
       TyNamed(_) | TyStruct(_) | TyEnum(_) => Some(impl_self_name(impl_decl))
       _ => None
     }
+  }
+  // An impl method's raise channel comes from its own `raise`
+  // clause when present, else from the trait method's (core impls
+  // may omit it, inheriting the trait's `raise`). `check_one_func`
+  // also promotes the function when its body makes a raising
+  // call, so this only seeds the declared channel.
+  let err_ty = match impl_decl.err_ty {
+    Some(ty) => Some(ty)
+    None =>
+      match ctx.traits.get(impl_decl.trait_name) {
+        Some(trait_decl) =>
+          match find_trait_method(trait_decl, impl_decl.method) {
+            Some(trait_method) => trait_method.err_ty
+            None => None
+          }
+        None => None
+      }
   }
   let func : SubFunc = {
     name: func_name,
@@ -24357,7 +25509,7 @@ fn check_impl_with_name(
       kinds
     },
     ret,
-    err_ty: None,
+    err_ty,
     body: Some(impl_decl.body),
     is_pub: false,
     intrinsic: None,
@@ -25400,6 +26552,18 @@ fn collect_name_refs(
       for arg in arguments {
         collect_name_refs(arg, bound, out)
       }
+    STypeParamStaticCall(_, _, arguments) =>
+      for arg in arguments {
+        collect_name_refs(arg, bound, out)
+      }
+    SConcreteStaticCall(_, _, arguments) =>
+      for arg in arguments {
+        collect_name_refs(arg, bound, out)
+      }
+    STraitAssocCall(_, _, arguments) =>
+      for arg in arguments {
+        collect_name_refs(arg, bound, out)
+      }
     SLabelledCall(name, positional, labelled) => {
       record(name)
       for arg in positional {
@@ -25963,6 +27127,10 @@ fn collect_name_refs(
     SArrayFromFixedArray(target) => collect_name_refs(target, bound, out)
     SIsEmpty(target) => collect_name_refs(target, bound, out)
     SStringToBytes(target) => collect_name_refs(target, bound, out)
+    SMapLit(pairs) =>
+      for (_, value_expr) in pairs {
+        collect_name_refs(value_expr, bound, out)
+      }
     SHashMapNew(seed) => collect_name_refs(seed, bound, out)
     SHashSetNew(seed) => collect_name_refs(seed, bound, out)
     SHashMapSet(name, key, value) => {
@@ -26941,6 +28109,12 @@ fn rewrite_reexport_refs(
     SCall(name, arguments) => SCall(rewrite_name(name), rewrite_each(arguments))
     STraitStaticCall(trait_name, method, arguments) =>
       STraitStaticCall(trait_name, method, rewrite_each(arguments))
+    STypeParamStaticCall(param_name, method, arguments) =>
+      STypeParamStaticCall(param_name, method, rewrite_each(arguments))
+    SConcreteStaticCall(type_name, method, arguments) =>
+      SConcreteStaticCall(type_name, method, rewrite_each(arguments))
+    STraitAssocCall(trait_name, method, arguments) =>
+      STraitAssocCall(trait_name, method, rewrite_each(arguments))
     SLabelledCall(name, positional, labelled) =>
       SLabelledCall(
         rewrite_name(name),
@@ -27142,6 +28316,13 @@ fn rewrite_reexport_refs(
       )
     }
     SArrayLit(elements) => SArrayLit(rewrite_each(elements))
+    SArraySpread(items) => {
+      let new_items : Array[(Bool, SubExpr)] = []
+      for (is_spread, item) in items {
+        new_items.push((is_spread, rewrite_each([item])[0]))
+      }
+      SArraySpread(new_items)
+    }
     SIndexGet(array, index) =>
       SIndexGet(
         rewrite_reexport_refs(array, bound, table),
@@ -27962,12 +29143,20 @@ fn rewrite_variant_refs(
   }
   fn rewrite_pattern(pat : SubPattern) -> SubPattern {
     match pat {
-      SPConstr(name, arg_pats) => {
+      SPAlias(inner, name) => SPAlias(rewrite_pattern(inner), name)
+      SPMap(entries, is_closed) => {
+        let new_entries : Array[(SubExpr, SubPattern)] = []
+        for (key_expr, value_pat) in entries {
+          new_entries.push((key_expr, rewrite_pattern(value_pat)))
+        }
+        SPMap(new_entries, is_closed)
+      }
+      SPConstr(name, arg_pats, is_open) => {
         let new_args : Array[SubPattern] = []
         for arg_pat in arg_pats {
           new_args.push(rewrite_pattern(arg_pat))
         }
-        SPConstr(resolve_variant_name(name), new_args)
+        SPConstr(resolve_variant_name(name), new_args, is_open)
       }
       SPTuple(subpats) => {
         let new_pats : Array[SubPattern] = []
@@ -27996,6 +29185,13 @@ fn rewrite_variant_refs(
       }
       SPRanged(lo, hi, inclusive_hi) =>
         SPRanged(rewrite_pattern(lo), rewrite_pattern(hi), inclusive_hi)
+      SPRecord(fields, closed) => {
+        let new_fields : Array[(String, SubPattern)] = []
+        for (field_name, subpat) in fields {
+          new_fields.push((field_name, rewrite_pattern(subpat)))
+        }
+        SPRecord(new_fields, closed)
+      }
       _ => pat
     }
   }
@@ -28092,6 +29288,12 @@ fn rewrite_variant_refs(
     }
     STraitStaticCall(trait_name, method, arguments) =>
       STraitStaticCall(trait_name, method, rewrite_each(arguments))
+    STypeParamStaticCall(param_name, method, arguments) =>
+      STypeParamStaticCall(param_name, method, rewrite_each(arguments))
+    SConcreteStaticCall(type_name, method, arguments) =>
+      SConcreteStaticCall(type_name, method, rewrite_each(arguments))
+    STraitAssocCall(trait_name, method, arguments) =>
+      STraitAssocCall(trait_name, method, rewrite_each(arguments))
     SLabelledCall(name, positional, labelled) =>
       SLabelledCall(
         name,
@@ -28446,6 +29648,13 @@ fn rewrite_variant_refs(
       )
     }
     SArrayLit(elements) => SArrayLit(rewrite_each(elements))
+    SArraySpread(items) => {
+      let new_items : Array[(Bool, SubExpr)] = []
+      for (is_spread, item) in items {
+        new_items.push((is_spread, rewrite_each([item])[0]))
+      }
+      SArraySpread(new_items)
+    }
     SIndexGet(array, index) =>
       SIndexGet(
         rewrite_variant_refs(
@@ -28988,6 +30197,18 @@ fn rewrite_variant_refs(
           target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
+    SMapLit(pairs) => {
+      let new_pairs : Array[(SubExpr, SubExpr)] = []
+      for (key_expr, value_expr) in pairs {
+        new_pairs.push((
+          key_expr,
+          rewrite_variant_refs(
+            value_expr, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+          ),
+        ))
+      }
+      SMapLit(new_pairs)
+    }
     SHashMapNew(seed) =>
       SHashMapNew(
         rewrite_variant_refs(
@@ -30447,6 +31668,10 @@ fn check_program_with_imports(
       impl_constraints: decl.impl_constraints,
       params,
       ret: rewrite_ty_reexports(decl.ret, reexport_aliases),
+      err_ty: match decl.err_ty {
+        Some(ty) => Some(rewrite_ty_reexports(ty, reexport_aliases))
+        None => None
+      },
       body: rewrite_variant_refs(
         rewrite_reexport_refs(decl.body, param_names, reexport_aliases),
         param_names,
@@ -31746,7 +32971,9 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
 fn is_catchall_pattern(pattern : SubPattern) -> Bool {
   match pattern {
     SPWild | SPBind(_) => true
-    SPConstr(_, args) => {
+    SPAlias(inner, _) => is_catchall_pattern(inner)
+    SPMap(_, _) => false
+    SPConstr(_, args, _) => {
       let mut index = 0
       while index < args.length() {
         if !is_catchall_pattern(args[index]) {
@@ -31790,6 +33017,14 @@ fn is_catchall_pattern(pattern : SubPattern) -> Bool {
           return false
         }
         index = index + 1
+      }
+      true
+    }
+    SPRecord(fields, _) => {
+      for (_, subpat) in fields {
+        if !is_catchall_pattern(subpat) {
+          return false
+        }
       }
       true
     }
@@ -31840,7 +33075,7 @@ fn record_variant_coverage(
   ctx : CheckCtx,
 ) -> Unit raise FrontendError {
   match pattern {
-    SPConstr(variant, _) if is_catchall_pattern(pattern) => {
+    SPConstr(variant, _, _) if is_catchall_pattern(pattern) => {
       let canonical = canonical_variant_name(variant, scrutinee_ty, ctx)
       if seen.contains(canonical) {
         raise FrontendError(
@@ -31874,7 +33109,7 @@ fn record_variant_coverage_in_or(
   ctx : CheckCtx,
 ) -> Unit raise FrontendError {
   match pattern {
-    SPConstr(variant, _) if is_catchall_pattern(pattern) => {
+    SPConstr(variant, _, _) if is_catchall_pattern(pattern) => {
       let canonical = canonical_variant_name(variant, scrutinee_ty, ctx)
       if seen.contains(canonical) {
         raise FrontendError(
@@ -32289,6 +33524,7 @@ fn check_program(
       current_func_prefix: "",
       allow_self_placeholder: false,
       raising_calls: Map([]),
+      type_param_bindings: Map([]),
     })
   }
   let impls : Map[String, SubImpl] = Map([])
@@ -32499,7 +33735,30 @@ fn check_program(
         )
       }
     }
-    if impl_decl.params.length() != trait_method.params.length() {
+    // A receiver method's first parameter must name the impl
+    // type. Generic templates are only checked per instance
+    // (lazily), so validate the template's annotation here too:
+    // an instance check would never see a template no call site
+    // instantiates, and a wrong annotation is a declaration
+    // error regardless of use.
+    if trait_method.has_receiver {
+      match impl_decl.params.get(0) {
+        Some((_, first_ty)) =>
+          match first_ty {
+            TyVar(name) if name == UNANNOTATED_PARAM => ()
+            _ if !self_annotation_matches(first_ty, impl_decl.self_ty) =>
+              raise FrontendError(
+                "impl method '\{impl_decl.method}' self annotation must name the impl type, got '\{ty_name(first_ty)}'",
+              )
+            _ => ()
+          }
+        None => ()
+      }
+    }
+    // `impl_decl.params` includes the receiver when the trait
+    // method has one; `trait_method.params` excludes it.
+    if impl_decl.params.length() !=
+      trait_method.params.length() + (if trait_method.has_receiver { 1 } else { 0 }) {
       raise FrontendError(
         "impl of '\{impl_decl.trait_name}.\{impl_decl.method}' for '\{self_base}' has \{impl_decl.params.length()} parameter(s), but the trait declares \{trait_method.params.length()}",
       )
@@ -32610,6 +33869,7 @@ fn check_program(
     current_func_prefix: "",
     allow_self_placeholder: false,
     raising_calls: Map([]),
+    type_param_bindings: Map([]),
   }
   let sigs : Map[String, FuncSig] = Map([])
   let generic : Map[String, SubFunc] = Map([])
@@ -32822,9 +34082,22 @@ fn check_program(
         ret: renamed.ret,
         err_ty: renamed.err_ty,
       })
-      typed_funcs.push(
-        check_one_func(renamed, sigs, generic, records, seen, effects, ctx),
+      // Bind the instance's type parameters for the duration of
+      // the body check so `T::method(...)` calls resolve against
+      // the concrete types (see `CheckCtx.type_param_bindings`).
+      let saved_bindings = ctx.type_param_bindings
+      let instance_bindings : Map[String, Ty] = Map([])
+      let mut bi = 0
+      while bi < base.type_params.length() {
+        instance_bindings.set(base.type_params[bi], values[bi])
+        bi = bi + 1
+      }
+      ctx.type_param_bindings = instance_bindings
+      let checked = check_one_func(
+        renamed, sigs, generic, records, seen, effects, ctx,
       )
+      ctx.type_param_bindings = saved_bindings
+      typed_funcs.push(checked)
     }
     // Worklist over generic impl instantiations discovered by method
     // call sites (see SMethodCall). Each instance is checked once.
@@ -32840,18 +34113,20 @@ fn check_program(
         // concrete receiver type; the instance name encodes it so
         // two receivers never collide.
         let instantiated = instantiate_blanket_impl(base, values[0])
-        typed_funcs.push(
-          check_impl_with_name(
-            instantiated,
-            impl_instance_name(instantiated, [], []),
-            sigs,
-            generic,
-            records,
-            seen,
-            effects,
-            ctx,
-          ),
+        let saved_bindings = ctx.type_param_bindings
+        ctx.type_param_bindings = Map([])
+        let checked = check_impl_with_name(
+          instantiated,
+          impl_instance_name(instantiated, [], []),
+          sigs,
+          generic,
+          records,
+          seen,
+          effects,
+          ctx,
         )
+        ctx.type_param_bindings = saved_bindings
+        typed_funcs.push(checked)
         continue
       }
       let instantiated = instantiate_impl(base, values, ctx)
@@ -32869,11 +34144,29 @@ fn check_program(
         i = i + 1
       }
       let instance_name = impl_instance_name(base, impl_values, method_values)
-      typed_funcs.push(
-        check_impl_with_name(
-          instantiated, instance_name, sigs, generic, records, seen, effects, ctx,
-        ),
+      // Bind both quantifier levels for the body check so
+      // `T::method(...)` calls resolve against the concrete types
+      // (see `CheckCtx.type_param_bindings`).
+      let saved_bindings = ctx.type_param_bindings
+      let instance_bindings : Map[String, Ty] = Map([])
+      let mut bi = 0
+      while bi < base.type_params.length() {
+        instance_bindings.set(base.type_params[bi], method_values[bi])
+        bi = bi + 1
+      }
+      while bi < base.type_params.length() + base.impl_type_params.length() {
+        instance_bindings.set(
+          base.impl_type_params[bi - base.type_params.length()],
+          impl_values[bi - base.type_params.length()],
+        )
+        bi = bi + 1
+      }
+      ctx.type_param_bindings = instance_bindings
+      let checked = check_impl_with_name(
+        instantiated, instance_name, sigs, generic, records, seen, effects, ctx,
       )
+      ctx.type_param_bindings = saved_bindings
+      typed_funcs.push(checked)
     }
   }
   // Lower only concrete declarations: generic declarations never

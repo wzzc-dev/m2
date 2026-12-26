@@ -2445,7 +2445,7 @@ fn bind_constr_pattern(
         self.incref(field_res, value)
         env.set(name, (value : &@IR.Value))
       }
-      SPConstr(variant, nested_pats) =>
+      SPConstr(variant, nested_pats, is_open) =>
         match arg_tys[i] {
           TyEnum(enum_name) => {
             let variants = self.enum_variant_decls(enum_name)
@@ -2455,6 +2455,17 @@ fn bind_constr_pattern(
                 nested_args = decl.args
                 break
               }
+            }
+            if is_open {
+              if nested_pats.length() > nested_args.length() {
+                raise FrontendError(
+                  "internal lowering error: open variant '\{variant}' argument pattern count exceeds payload",
+                )
+              }
+            } else if nested_pats.length() != nested_args.length() {
+              raise FrontendError(
+                "internal lowering error: variant '\{variant}' argument pattern count mismatch",
+              )
             }
             let nested_ty = self.variant_payload_type(nested_args)
             bind_constr_pattern(
@@ -2548,6 +2559,60 @@ fn Lowerer::range_bound_value(
 /// sub-patterns always pass. The caller must `setInsertPoint` to
 /// the case's body block after this returns (success falls through;
 /// failure has terminated the block).
+/// Lower a literal key expression of a map pattern (`{ "Ok": ok,
+/// .. }`) to a fresh counted value of type `key_ty`, mirroring
+/// the `TE*Lit` arms of `lower_expr` for the scalar literal
+/// forms `extract_constant_key` can produce. The caller drops
+/// the returned value after the lookup.
+fn Lowerer::lower_pattern_key(
+  self : Lowerer,
+  key_expr : SubExpr,
+  key_ty : ResTy,
+) -> &@IR.Value raise {
+  let _ = key_ty
+  match key_expr {
+    SIntLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
+    SInt64Lit(value) => (self.ctx.getConstInt64(value) : &@IR.Value)
+    SUIntLit(value) => (self.ctx.getConstInt32(value.to_int()) : &@IR.Value)
+    SUInt64Lit(value) => (self.ctx.getConstInt64(value.to_int64()) : &@IR.Value)
+    SByteLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
+    SBoolLit(value) => (self.ctx.getConstBool(value) : &@IR.Value)
+    SCharLit(code) => (self.ctx.getConstInt32(code) : &@IR.Value)
+    SStringLit(units) => {
+      let len_value = (self.ctx.getConstInt32(units.length()) : &@IR.Value)
+      let ptr = self.call_runtime_ptr("moonbit_make_string_raw", [len_value])
+      let i16_as_type = (self.i16_ty : &@IR.Type)
+      for i, unit in units {
+        let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
+        let elem_ptr = self.element_ptr(ptr, i16_as_type, index_value)
+        let _ = self.builder.createStore(
+          (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+          elem_ptr,
+        )
+      }
+      ptr
+    }
+    SBytesLit(bytes) => {
+      let len_value = (self.ctx.getConstInt32(bytes.length()) : &@IR.Value)
+      let ptr = self.call_runtime_ptr("moonbit_make_bytes_raw", [len_value])
+      let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
+      for i, byte in bytes {
+        let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
+        let elem_ptr = self.element_ptr(ptr, i8_as_type, index_value)
+        let _ = self.builder.createStore(
+          (self.ctx.getConstInt8(byte) : &@IR.Value),
+          elem_ptr,
+        )
+      }
+      ptr
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: map pattern key is not a literal",
+      )
+  }
+}
+
 fn Lowerer::test_pattern(
   self : Lowerer,
   pattern : SubPattern,
@@ -2557,6 +2622,76 @@ fn Lowerer::test_pattern(
 ) -> Unit raise {
   match pattern {
     SPWild | SPBind(_) => ()
+    SPAlias(inner, _) => self.test_pattern(inner, ty, value, fail_bb)
+    SPMap(entries, is_closed) => {
+      match ty {
+        ResMap(key_ty, value_ty) => {
+          // Each entry: the key must be present, and the stored
+          // value must match the entry pattern. A closed pattern
+          // additionally requires the map's length to equal the
+          // number of written entries. Key expressions are
+          // literal patterns extracted as `SubExpr`s; they are
+          // lowered through `lower_pattern_key` as constants
+          // (never `lower_expr`, which takes a `TypedExpr`).
+          let map_ptr = value
+          let keys = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(map_ptr, 0),
+          )
+          for (key_expr, value_pat) in entries {
+            let key_value = self.lower_pattern_key(key_expr, key_ty)
+            let hit = self.container_find(keys, key_ty, key_value)
+            let func = self.builder.getInsertFunction()
+            let hit_bb = self.add_block(func, "map_pat_hit")
+            let miss_bb = self.add_block(func, "map_pat_miss")
+            if !self.block_terminated() {
+              let _ = self.builder.createCondBr(
+                self.container_index_is_found(hit),
+                hit_bb,
+                miss_bb,
+              )
+            }
+            self.builder.setInsertPoint(miss_bb)
+            if !self.block_terminated() {
+              let _ = self.builder.createBr(fail_bb)
+            }
+            self.builder.setInsertPoint(hit_bb)
+            self.drop_value(key_ty, key_value)
+            let values = self.builder.createLoad(
+              self.ptr_ty,
+              self.map_field_ptr(map_ptr, 1),
+            )
+            let stored = self.builder.createLoad(
+              self.elem_type(value_ty),
+              self.element_ptr(values, self.elem_type(value_ty), hit),
+            )
+            self.test_pattern(value_pat, value_ty, stored, fail_bb)
+          }
+          if is_closed {
+            // The map's entry count is the key array's header
+            // length (the two parallel arrays have equal length).
+            let length_value = self.builder.createLoad(
+              self.i32_ty,
+              self.header_meta_ptr(keys),
+            )
+            let func = self.builder.getInsertFunction()
+            let ok_bb = self.add_block(func, "map_pat_closed_ok")
+            let comparison = self.builder.createICmpEQ(
+              length_value,
+              (self.ctx.getConstInt32(entries.length()) : &@IR.Value),
+            )
+            if !self.block_terminated() {
+              let _ = self.builder.createCondBr(comparison, ok_bb, fail_bb)
+            }
+            self.builder.setInsertPoint(ok_bb)
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: map pattern against non-HashMap value",
+          )
+      }
+    }
     SPStringLit(units) =>
       match ty {
         ResString => {
@@ -2770,7 +2905,7 @@ fn Lowerer::test_pattern(
             "internal lowering error: bytes pattern against non-Bytes value",
           )
       }
-    SPConstr(variant, arg_pats) =>
+    SPConstr(variant, arg_pats, is_open) =>
       match ty {
         ResEnum(enum_name) => {
           let variants = self.enum_variant_decls(enum_name)
@@ -2807,7 +2942,15 @@ fn Lowerer::test_pattern(
             let _ = self.builder.createCondBr(comparison, ok_bb, fail_bb)
           }
           self.builder.setInsertPoint(ok_bb)
-          if arg_pats.length() != variant_args.length() {
+          // An open pattern tests only the written prefix of the
+          // payload fields; the unwritten fields are ignored.
+          if is_open {
+            if arg_pats.length() > variant_args.length() {
+              raise FrontendError(
+                "internal lowering error: open variant '\{variant}' argument pattern count exceeds payload",
+              )
+            }
+          } else if arg_pats.length() != variant_args.length() {
             raise FrontendError(
               "internal lowering error: variant '\{variant}' argument pattern count mismatch",
             )
@@ -2904,6 +3047,34 @@ fn Lowerer::test_pattern(
             "internal lowering error: array pattern against non-array value",
           )
       }
+    SPRecord(fields, _) =>
+      match ty {
+        ResStruct(name) => {
+          let payload_ty = self.struct_payload_type(name)
+          let fields_meta = match self.struct_fields.get(name) {
+            Some(fields_) => fields_
+            None =>
+              raise FrontendError(
+                "internal lowering error: unknown struct '\{name}'",
+              )
+          }
+          for (field_name, subpat) in fields {
+            let index = self.struct_field_index(name, field_name)
+            let field_decl = fields_meta[index]
+            let field_value = self.builder.createLoad(
+              self.field_type_for_ty(field_decl.ty),
+              self.struct_field_ptr(value, payload_ty, index),
+            )
+            self.test_pattern(
+              subpat, self.res_of_decl_ty(field_decl.ty), field_value, fail_bb,
+            )
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: record pattern against non-struct value",
+          )
+      }
   }
 }
 
@@ -2977,6 +3148,14 @@ fn Lowerer::bind_pattern(
 ) -> Unit raise {
   let _ = loops
   match pattern {
+    SPAlias(inner, name) => {
+      self.bind_pattern(inner, ty, value, env, scope, loops)
+      if is_counted_ty(ty) {
+        scope.push({ ty, value: Some(value), slot: None, cursor: None, })
+      }
+      self.incref(ty, value)
+      env.set(name, value)
+    }
     SPBind(name) => {
       if is_counted_ty(ty) {
         scope.push({ ty, value: Some(value), slot: None, cursor: None, })
@@ -2986,6 +3165,37 @@ fn Lowerer::bind_pattern(
     }
     SPWild => ()
     SPStringLit(_) | SPBytesLit(_) | SPRanged(_, _, _) => ()
+    SPMap(entries, _) =>
+      match ty {
+        ResMap(key_ty, value_ty) => {
+          // `test_pattern` has already confirmed every key is
+          // present; re-locate each stored value and bind its
+          // pattern against a fresh reference (the stored payload
+          // load, not the array slot).
+          let keys = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(value, 0),
+          )
+          let values = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(value, 1),
+          )
+          for (key_expr, value_pat) in entries {
+            let key_value = self.lower_pattern_key(key_expr, key_ty)
+            let hit = self.container_find(keys, key_ty, key_value)
+            self.drop_value(key_ty, key_value)
+            let stored = self.builder.createLoad(
+              self.elem_type(value_ty),
+              self.element_ptr(values, self.elem_type(value_ty), hit),
+            )
+            self.bind_pattern(value_pat, value_ty, stored, env, scope, loops)
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: map pattern against non-HashMap value",
+          )
+      }
     SPOr(branches) =>
       // The successful branch binds exactly the names of the
       // first branch (verified at typecheck), so binding from the
@@ -3000,7 +3210,7 @@ fn Lowerer::bind_pattern(
     | SPBoolLit(_)
     | SPFloatLit(_)
     | SPDoubleLit(_) => ()
-    SPConstr(variant, arg_pats) =>
+    SPConstr(variant, arg_pats, is_open) =>
       match ty {
         ResEnum(enum_name) => {
           let variants = self.enum_variant_decls(enum_name)
@@ -3011,7 +3221,15 @@ fn Lowerer::bind_pattern(
               break
             }
           }
-          if arg_pats.length() != variant_args.length() {
+          // An open pattern binds only the written prefix of the
+          // payload fields; the unwritten fields are ignored.
+          if is_open {
+            if arg_pats.length() > variant_args.length() {
+              raise FrontendError(
+                "internal lowering error: open variant '\{variant}' argument pattern count exceeds payload",
+              )
+            }
+          } else if arg_pats.length() != variant_args.length() {
             raise FrontendError(
               "internal lowering error: variant '\{variant}' argument pattern count mismatch",
             )
@@ -3122,6 +3340,34 @@ fn Lowerer::bind_pattern(
         _ =>
           raise FrontendError(
             "internal lowering error: array pattern against non-array value",
+          )
+      }
+    SPRecord(fields, _) =>
+      match ty {
+        ResStruct(name) => {
+          let payload_ty = self.struct_payload_type(name)
+          let fields_meta = match self.struct_fields.get(name) {
+            Some(fields_) => fields_
+            None =>
+              raise FrontendError(
+                "internal lowering error: unknown struct '\{name}'",
+              )
+          }
+          for (field_name, subpat) in fields {
+            let index = self.struct_field_index(name, field_name)
+            let field_decl = fields_meta[index]
+            let field_value = self.builder.createLoad(
+              self.field_type_for_ty(field_decl.ty),
+              self.struct_field_ptr(value, payload_ty, index),
+            )
+            self.bind_pattern(
+              subpat, self.res_of_decl_ty(field_decl.ty), field_value, env, scope, loops,
+            )
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: record pattern against non-struct value",
           )
       }
   }
@@ -15183,29 +15429,63 @@ fn Lowerer::lower_prim(
       }
       None
     }
-    "%int.min" => {
-      // `Int32::min(a, b)`: `a` when `a < b`, else `b` — a branch
-      // on the already-lowered operands so each is evaluated once.
+    "%int.min" | "%int.max" | "%uint.min" | "%uint.max" |
+    "%int64.min" | "%int64.max" | "%uint64.min" | "%uint64.max" |
+    "%byte.min" | "%byte.max" | "%int16.min" | "%int16.max" |
+    "%uint16.min" | "%uint16.max" => {
+      // `T::min(a, b)` / `T::max(a, b)`: `a` when `a < b` (min) or
+      // `a > b` (max), else `b` — a branch on the already-lowered
+      // operands so each is evaluated once. Signedness follows
+      // the operand width (unsigned for UInt/UInt64/UInt16/Byte),
+      // and the 16-bit/Byte containers are renormalised like
+      // every other integer operation.
       let a = lower_arg(args[0], "first argument")
       let b = lower_arg(args[1], "second argument")
-      let less = self.builder.createICmpSLT(a, b)
+      let is_max = name.has_suffix(".max")
+      let unsigned = match args[0].ty {
+        ResUInt | ResUInt64 | ResUInt16 | ResByte => true
+        _ => false
+      }
+      let take_a = if unsigned {
+        if is_max {
+          self.builder.createICmpUGT(a, b)
+        } else {
+          self.builder.createICmpULT(a, b)
+        }
+      } else if is_max {
+        self.builder.createICmpSGT(a, b)
+      } else {
+        self.builder.createICmpSLT(a, b)
+      }
       let func = self.builder.getInsertFunction()
-      let a_bb = self.add_block(func, "int_min_a")
-      let b_bb = self.add_block(func, "int_min_b")
-      let merge_bb = self.add_block(func, "int_min_merge")
-      let _ = self.builder.createCondBr(less, a_bb, b_bb)
+      let a_bb = self.add_block(func, "int_cmp_a")
+      let b_bb = self.add_block(func, "int_cmp_b")
+      let merge_bb = self.add_block(func, "int_cmp_merge")
+      let _ = self.builder.createCondBr(take_a, a_bb, b_bb)
       self.builder.setInsertPoint(a_bb)
       let _ = self.builder.createBr(merge_bb)
       self.builder.setInsertPoint(b_bb)
       let _ = self.builder.createBr(merge_bb)
       self.builder.setInsertPoint(merge_bb)
-      let phi = self.builder.createPHI(
-        (self.i32_ty : &@IR.IntegerType),
-        name=self.fresh_name("int_min_result"),
-      )
+      let phi = match args[0].ty {
+        ResInt64 | ResUInt64 =>
+          self.builder.createPHI(
+            (self.i64_ty : &@IR.IntegerType),
+            name=self.fresh_name("int_cmp_result"),
+          )
+        _ =>
+          self.builder.createPHI(
+            (self.i32_ty : &@IR.IntegerType),
+            name=self.fresh_name("int_cmp_result"),
+          )
+      }
       let _ = phi.addIncoming(a, a_bb)
       let _ = phi.addIncoming(b, b_bb)
-      Some((phi : &@IR.Value))
+      Some(
+        self.normalize_int16((phi : &@IR.Value), args[0].ty) catch {
+          _ => (phi : &@IR.Value)
+        },
+      )
     }
     "%bool_not" => {
       let value = lower_arg(args[0], "argument")
@@ -25666,6 +25946,7 @@ fn Lowerer::lower_copy(
 /// Reference elements are incref'd.
 fn Lowerer::concat_copy_pass(
   self : Lowerer,
+  src_ty : ResTy,
   src_ptr : &@IR.Value,
   src_count : &@IR.Value,
   dst_ptr : &@IR.Value,
@@ -25691,7 +25972,7 @@ fn Lowerer::concat_copy_pass(
   let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
   let element = self.builder.createLoad(
     self.elem_type(elem_ty),
-    self.array_element_ptr(src_ptr, self.elem_type(elem_ty), index_value),
+    self.array_like_element_ptr(src_ty, src_ptr, self.elem_type(elem_ty), index_value),
   )
   self.incref(elem_ty, element)
   let offset = self.builder.createLoad(self.i32_ty, offset_ptr)
@@ -25726,6 +26007,47 @@ fn Lowerer::concat_copy_pass(
 /// (incref'ing reference elements; both sources keep their own
 /// references). Both sources' fresh owned references are dropped at
 /// the end. Either side may be empty.
+/// Length of an array-shaped value (Array shell, FixedArray /
+/// ReadOnlyArray raw payload, or a view window) as an i32.
+fn Lowerer::array_like_len_value(
+  self : Lowerer,
+  ty : ResTy,
+  value : &@IR.Value,
+) -> &@IR.Value raise {
+  match ty {
+    ResArray(_) => self.array_len_value(value)
+    ResArrayView(_) | ResMutArrayView(_) =>
+      self.builder.createLoad(self.i32_ty, self.view_field_ptr(value, 2, self.i32_ty))
+    ResFixedArray(_) | ResReadOnlyArray(_) =>
+      self.builder.createLoad(self.i32_ty, self.header_meta_ptr(value))
+    _ =>
+      raise FrontendError(
+        "internal lowering error: array-like length of non-array type",
+      )
+  }
+}
+
+/// Address of element `index` of an array-shaped value.
+fn Lowerer::array_like_element_ptr(
+  self : Lowerer,
+  ty : ResTy,
+  value : &@IR.Value,
+  elem_ty : &@IR.Type,
+  index : &@IR.Value,
+) -> &@IR.Value raise {
+  match ty {
+    ResArray(_) => self.array_element_ptr(value, elem_ty, index)
+    ResArrayView(_) | ResMutArrayView(_) =>
+      self.view_element_ptr(value, elem_ty, index)
+    ResFixedArray(_) | ResReadOnlyArray(_) =>
+      self.element_ptr(value, elem_ty, index)
+    _ =>
+      raise FrontendError(
+        "internal lowering error: array-like element of non-array type",
+      )
+  }
+}
+
 fn Lowerer::lower_concat(
   self : Lowerer,
   target : TypedExpr,
@@ -25747,8 +26069,8 @@ fn Lowerer::lower_concat(
   let second_ptr = self.lower_as_value(
     other, env, mut_env, loops, "'.concat()' argument",
   )
-  let first_len = self.array_len_value(first_ptr)
-  let second_len = self.array_len_value(second_ptr)
+  let first_len = self.array_like_len_value(target.ty, first_ptr)
+  let second_len = self.array_like_len_value(other.ty, second_ptr)
   let total = self.builder.createAdd(first_len, second_len)
   let result_ptr = self.alloc_array_payload(elem_ty, total)
   let index_ptr = self.builder.createAlloca(
@@ -25768,14 +26090,14 @@ fn Lowerer::lower_concat(
     offset_ptr,
   )
   self.concat_copy_pass(
-    first_ptr, first_len, result_ptr, elem_ty, index_ptr, offset_ptr, "concat_first",
+    target.ty, first_ptr, first_len, result_ptr, elem_ty, index_ptr, offset_ptr, "concat_first",
   )
   let _ = self.builder.createStore(
     (self.ctx.getConstInt32(0) : &@IR.Value),
     index_ptr,
   )
   self.concat_copy_pass(
-    second_ptr, second_len, result_ptr, elem_ty, index_ptr, offset_ptr, "concat_second",
+    other.ty, second_ptr, second_len, result_ptr, elem_ty, index_ptr, offset_ptr, "concat_second",
   )
   self.drop_value(target.ty, first_ptr)
   self.drop_value(other.ty, second_ptr)
@@ -28709,7 +29031,7 @@ fn Lowerer::cell_back_pattern_bindings(
           }
         _ => ()
       }
-    SPConstr(_, arg_pats) =>
+    SPConstr(_, arg_pats, _) =>
       match ty {
         ResEnum(enum_name) => {
           let variants = self.enum_variant_decls(enum_name)
@@ -28771,6 +29093,67 @@ fn Lowerer::cell_back_pattern_bindings(
       if branches.length() > 0 {
         self.cell_back_pattern_bindings(branches[0], ty, env, mut_env, scope)
       }
+    SPMap(entries, _) =>
+      match ty {
+        ResMap(_, value_ty) =>
+          for (_, value_pat) in entries {
+            self.cell_back_pattern_bindings(
+              value_pat, value_ty, env, mut_env, scope,
+            )
+          }
+        _ => ()
+      }
+    SPAlias(inner, name) => {
+      self.cell_back_pattern_bindings(inner, ty, env, mut_env, scope)
+      // The alias binds the whole matched value, same as a
+      // `SPBind` of the scrutinee: back it with a cell when its
+      // type is a struct with `mut` fields.
+      match ty {
+        ResStruct(struct_name) if self.struct_has_mut_field(struct_name) =>
+          match env.get(name) {
+            Some(value) => {
+              mut_env.remove(name)
+              self.incref(ty, value)
+              let cell_ptr = self.make_mut_cell(ty, value)
+              mut_env.set(name, cell_ptr)
+              scope.push({
+                ty: ResFn([], ResUnit, None),
+                value: Some(cell_ptr),
+                slot: None,
+                cursor: None,
+              })
+            }
+            None => ()
+          }
+        _ => ()
+      }
+    }
+    SPRecord(fields, _) =>
+      match ty {
+        ResStruct(name) => {
+          let fields_meta = match self.struct_fields.get(name) {
+            Some(fields_) => fields_
+            None => []
+          }
+          for (field_name, subpat) in fields {
+            let mut found_decl : SubStructField? = None
+            for candidate in fields_meta {
+              if candidate.name == field_name {
+                found_decl = Some(candidate)
+                break
+              }
+            }
+            match found_decl {
+              Some(field_decl) =>
+                self.cell_back_pattern_bindings(
+                  subpat, self.res_of_decl_ty(field_decl.ty), env, mut_env, scope,
+                )
+              None => ()
+            }
+          }
+        }
+        _ => ()
+      }
     _ => ()
   }
 }
@@ -28778,7 +29161,7 @@ fn Lowerer::cell_back_pattern_bindings(
 ///|
 fn pattern_variant_name(pattern : SubPattern) -> String {
   match pattern {
-    SPConstr(variant, _) => variant
+    SPConstr(variant, _, _) => variant
     _ => ""
   }
 }

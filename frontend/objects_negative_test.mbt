@@ -82,9 +82,10 @@ test "errors: array iteration and string literal escapes" {
 
 ///|
 test "errors: unsupported array and string constructs" {
-  expect_failure(
-    "fn f() -> Array[Int] { [..[1, 2]] }", "array spread literals are not supported in the subset",
-  )
+  // Array spread literals are supported now (desugared to a
+  // concatenation, see `SArraySpread`); only the unsupported
+  // constructs below stay rejected.
+  let _ = ir_of("fn f() -> Array[Int] { [..[1, 2]] }")
   expect_failure(
     "fn f() -> Int { [for i, j in 0..<3 => i].length() }", "list comprehension over an Iter supports only a single loop variable",
   )
