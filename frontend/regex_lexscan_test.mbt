@@ -133,6 +133,20 @@ test "lexmatch hex prefix with after binding compiles" {
 }
 
 ///|
+test "Array of Bytes field and literal compiles" {
+  let ir = ir_of(
+    #|struct Holder { mut chunks : Array[Bytes] }
+    #|fn fill() -> Int {
+    #|  let mut chunks : Array[Bytes] = []
+    #|  chunks.push(b"ab")
+    #|  chunks.length()
+    #|}
+    ,
+  )
+  assert_has(ir, "define")
+}
+
+///|
 test "record patterns with pun, explicit and rest compile" {
   let ir = ir_of(
     #|struct NumResult { value : Double; repr : String? }

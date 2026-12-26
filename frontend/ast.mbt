@@ -178,6 +178,13 @@ pub enum Ty {
   /// through signatures); `%loc_to_string` returns a fixed
   /// placeholder string, not a real file/line/column rendering.
   TySourceLoc
+  /// A `#external` abstract type (core `c_buffer.Buffer`): an
+  /// opaque foreign handle threaded as a heap-object `ptr` with
+  /// no payload layout, like `TyError`/`TySourceLoc`. Only the
+  /// effective internal name is recorded; values are only
+  /// threaded through signatures and `extern "C"` boundaries,
+  /// never constructed or inspected.
+  TyExternal(String)
   /// The wildcard type (parser `Type::Any`, spelled `_` in type
   /// position). Only ever appears nested inside a generic container
   /// spelling (`FixedArray[_]`, `Array[_]`, ...); typecheck's
@@ -468,6 +475,9 @@ priv enum SubExpr {
   SIndexGet(SubExpr, SubExpr)
   /// `a[i] = v` or `a[i] op= v` (index write; aug op name or None)
   SIndexSet(SubExpr, SubExpr, SubExpr, String?)
+  /// `x.clear()` on a `let mut` array field: `x.field` as a
+  /// `SField` receiver, clearing the `{ buf, len }` shell.
+  SClearField(SubExpr, String)
   /// `xs.length()` / `s.length()` (zero-arg length method)
   SLength(SubExpr)
   /// `xs.push(v)` (core `Array::push`; receiver must be `let mut`)
@@ -1309,10 +1319,14 @@ priv struct SubStruct {
 }
 
 ///|
-/// One variant of an `enum` declaration.
+/// One variant of an `enum` declaration. `tag` is the value
+/// stamped into the object header `meta` field: the declaration
+/// index for untagged enums, the explicit `= N` value when every
+/// variant of the enum carries one (validated at extraction).
 priv struct SubVariant {
   name : String
   args : Array[Ty]
+  tag : Int32
 }
 
 ///|
@@ -1670,6 +1684,25 @@ priv struct ExtractCtx {
   /// `extract_program_with_prefix` in a first pass, like
   /// `valtype_tuples`.
   tuple_structs : Map[String, Int32]
+  /// `#external` abstract types, keyed by effective internal name
+  /// (`<alias>__Name` when extracted under a prefix, else the bare
+  /// name). `extract_type` degrades a use to `TyExternal` of the
+  /// keyed name; the declaration itself produces no layout.
+  external_types : Map[String, Unit]
+  /// `#external` abstract types declared by direct imports, keyed
+  /// by the mangled name (`<alias>__Name`) they resolve to at
+  /// use sites. Seeded by `extract_program_with_prefix` from the
+  /// imports' own first passes, so a use of an imported foreign
+  /// handle degrades to `TyExternal` before its package is merged.
+  imported_external_types : Map[String, Unit]
+  /// Enum declarations of direct imports by mangled name, for
+  /// `check_extern_c_shape`'s fully-tagged-enum test on a
+  /// re-exported type (`pub using @types { type Platform }`).
+  imported_enum_decls : Map[String, @syntax.TypeDecl]
+  /// Enum declarations of this package by effective internal name,
+  /// for `check_extern_c_shape`'s fully-tagged-enum test. Filled by
+  /// `extract_program_with_prefix` before any function is extracted.
+  enum_decls : Map[String, @syntax.TypeDecl]
   /// MoonBit compile target the source is being extracted for
   /// (`"native"`, `"wasm"`, `"js"` or `"wasm-gc"`). Used to
   /// evaluate `#cfg` predicates: a declaration guarded by a
@@ -3079,6 +3112,39 @@ fn is_builtin_variant(name : String) -> Bool {
 }
 
 ///|
+/// The builtin primitive `Ty` for a mangled type name whose last
+/// `__`-separated segment is a bare builtin scalar spelling
+/// (`float__Float`, `int16__Int16`, `double__Double`). A qualified
+/// spelling such as `@float.Float` resolves to `float__Float`
+/// before `extract_type`'s builtin arms run, so the arm only sees
+/// the bare name; this restores the same degradation for the
+/// mangled form. `None` for any other head.
+fn builtin_head_type(name : String) -> Ty? {
+  let mut rest = name
+  while true {
+    match find_substring(rest, "__") {
+      Some(pos) => rest = rest.substring(start=pos + 2, end=rest.length())
+      None => break
+    }
+  }
+  match rest {
+    "Int" | "Int32" => Some(TyInt)
+    "Int64" => Some(TyInt64)
+    "UInt" | "UInt32" => Some(TyUInt)
+    "UInt64" => Some(TyUInt64)
+    "Int16" => Some(TyInt16)
+    "UInt16" => Some(TyUInt16)
+    "Byte" => Some(TyByte)
+    "Char" => Some(TyChar)
+    "Float" => Some(TyFloat)
+    "Double" => Some(TyDouble)
+    "Bool" => Some(TyBool)
+    "Unit" => Some(TyUnit)
+    _ => None
+  }
+}
+
+///|
 /// Prefix a variant name when extracting an imported package: the
 /// variant becomes `<alias>__<Variant>` so imported variants
 /// coexist with same-spelled local variants (variant names are no
@@ -3270,6 +3336,8 @@ fn extract_type(
             | TyBool
             | TyString
             | TyStringView
+            | TyBytes
+            | TyBytesView
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -3313,6 +3381,8 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyBytes
+            | TyBytesView
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -3402,6 +3472,8 @@ fn extract_type(
             | TyBool
             | TyString
             | TyStringView
+            | TyBytes
+            | TyBytesView
             | TyV128
             | TyArray(_)
             | TyFixedArray(_)
@@ -3422,9 +3494,12 @@ fn extract_type(
               )
           }
         }
-        "HashMap" => {
+        "HashMap" | "Map" => {
           // Core `hashmap.HashMap[K, V]`; keys are restricted to
-          // Int/String and values to Int/String at typecheck.
+          // Int/String and values to Int/String at typecheck. The
+          // bare `Map[K, V]` spelling is the builtin prelude alias
+          // for the same linked hash map, so it degrades to the
+          // same `TyMap` (cf. the `Map::from_iter` desugar).
           let elems = tys.to_array()
           if elems.length() != 2 {
             raise error_at(
@@ -3593,6 +3668,8 @@ fn extract_type(
             | TyBool
             | TyString
             | TyStringView
+            | TyBytes
+            | TyBytesView
             | TyV128
             | TyArray(_)
             | TyFixedArray(_)
@@ -3637,6 +3714,8 @@ fn extract_type(
             | TyBool
             | TyString
             | TyStringView
+            | TyBytes
+            | TyBytesView
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -3658,7 +3737,28 @@ fn extract_type(
           }
         }
         _ =>
-          // A `#valtype` by-value tuple struct (`Umul128(UInt64,
+          // A qualified builtin scalar spelling (`@float.Float`,
+          // `@int16.Int16`) resolves through `resolve_type_name`
+          // to the mangled `alias__Float` before this match, so the
+          // bare builtin arms above never see it. The head segment
+          // is still a builtin primitive; degrade to the same `Ty`
+          // as the bare spelling (no type arguments allowed).
+          if tys.length() == 0 && builtin_head_type(name) is Some(_) {
+            match builtin_head_type(name) {
+              Some(ty_) => ty_
+              None => TyNamed(prefix_named_type(name, ctx))
+            }
+          } else if ctx.external_types.contains(prefix_named_type(name, ctx)) ||
+            ctx.imported_external_types.contains(name) {
+            if tys.length() != 0 {
+              raise error_at(
+                loc,
+                "'\{name}' does not take type arguments in the subset",
+              )
+            }
+            TyExternal(prefix_named_type(name, ctx))
+          } else {
+            // A `#valtype` by-value tuple struct (`Umul128(UInt64,
           // UInt64)`) degrades to the plain `TyTuple` of its scalar
           // fields, registered in the first pass (`ctx.valtype_tuples`).
           // It takes no type arguments; construction and destructuring
@@ -3675,7 +3775,8 @@ fn extract_type(
             }
             TyNamedArgs(prefix_named_type(name, ctx), args)
           }
-      }
+          }
+        }
     }
     Any(..) => TyAny
     Arrow(args~, res~, err~, is_async~, nocancel_~, loc~) => {
@@ -4367,14 +4468,17 @@ fn extract_pattern(
         SPConstr(name, arg_pats)
       }
     }
-    ConstrAny(loc~, ..) =>
-      raise error_at(
-        loc, "constructor patterns are not supported in the subset",
-      )
-    ConstrUnknown(loc~, ..) =>
-      raise error_at(
-        loc, "constructor patterns are not supported in the subset",
-      )
+    ConstrAny(type_name~, loc~) => {
+      // `T::_`: any variant of `T`. A wildcard satisfies
+      // exhaustiveness downstream, exactly like an open pattern.
+      let _ = resolve_type_name(type_name.name, ctx, type_name.loc)
+      SPWild
+    }
+    ConstrUnknown(type_name~, loc~) => {
+      // `T::..`: any (current or future) variant of `T`.
+      let _ = resolve_type_name(type_name.name, ctx, type_name.loc)
+      SPWild
+    }
     Or(pat1~, pat2~, loc~) => {
       let _ = loc
       let branches = [extract_pattern(pat1, ctx)]
@@ -5500,29 +5604,51 @@ fn re_parse_scan_literal(
   loc : @basic.Location,
 ) -> (ReNode, Bool, Bool) raise FrontendError {
   let chars = lit.code_units().map(fn(u) { u.to_int() })
+  // Scan for `^`/`$` anchors, ignoring escaped characters and
+  // anything inside a `[...]` class (there `^` negates and `$`
+  // is a literal). Only a `^` at position 0 and a `$` at the
+  // last position count as anchors; any other unescaped one
+  // outside a class is rejected.
   let mut start = 0
-  let mut anchored_start = false
-  if chars.length() != 0 && chars[0] == 94 { // ^
-    start = 1
-    anchored_start = true
-  }
   let mut end = chars.length()
+  let mut anchored_start = false
   let mut anchored_end = false
-  if end > start && chars[end - 1] == 36 { // $
-    end = end - 1
-    anchored_end = true
+  let mut in_class = false
+  let mut i = 0
+  while i < chars.length() {
+    let c = chars[i]
+    if c == 92 { // backslash: skip the escaped character
+      i = i + 2
+      continue
+    }
+    if in_class {
+      if c == 93 { // ]
+        in_class = false
+      }
+    } else if c == 91 { // [
+      in_class = true
+    } else if c == 94 { // ^
+      if i == 0 {
+        anchored_start = true
+        start = 1
+      } else {
+        raise re_err(loc, "'^' anchor is only allowed at the start of a pattern")
+      }
+    } else if c == 36 { // $
+      if i == chars.length() - 1 {
+        anchored_end = true
+        end = i
+      } else {
+        raise re_err(loc, "'$' anchor is only allowed at the end of a pattern")
+      }
+    }
+    i = i + 1
   }
   let inner : Array[Int32] = []
-  let mut i = start
-  while i < end {
-    if chars[i] == 36 { // $
-      raise re_err(loc, "'$' anchor is only allowed at the end of a pattern")
-    }
-    if chars[i] == 94 { // ^
-      raise re_err(loc, "'^' anchor is only allowed at the start of a pattern")
-    }
-    inner.push(chars[i])
-    i = i + 1
+  let mut j = start
+  while j < end {
+    inner.push(chars[j])
+    j = j + 1
   }
   let p : ReParser = { chars: inner, pos: Ref(0) }
   let node = re_parse_alt(p, loc)
@@ -7181,6 +7307,26 @@ fn extract_expr(
                   arguments,
                 )
               }
+              // A `@pkg.Variant(args...)` construction (`@ref.Ref(0)`)
+              // parses as `Package(pkg)`; a `Type::Type` constructor
+              // declaration of that package owns the spelling when
+              // the variant name equals the type name. The import
+              // pre-scan seeds the mangled `alias__Type::Type` key.
+              match constr.extra_info {
+                @syntax.Package(pkg) =>
+                  if pkg != "builtin" {
+                    let ctor_key =
+                      pkg + "__" + constr.name.name + "::" + constr.name.name
+                    if ctx.builtin_methods.contains(ctor_key) {
+                      let internal = ctx.builtin_methods.get(ctor_key).unwrap()
+                      if labelled.length() != 0 {
+                        return SLabelledCall(internal, arguments, labelled)
+                      }
+                      return SCall(internal, arguments)
+                    }
+                  }
+                _ => ()
+              }
               // `TypeName::Variant(args)` / `@alias.Enum::Variant(args)`
               // carry the enum type in `extra_info`: the variant
               // resolves in the namespace of the resolved type name
@@ -7228,6 +7374,18 @@ fn extract_expr(
                     Some(internal) => return SCall(internal, arguments)
                     None => ()
                   }
+                  // A qualified `@alias.Type::Type(args...)`
+                  // constructor (`@ref.Ref(42)`) parses as `TypeName`
+                  // with the package dropped from the key above; the
+                  // import pre-scan seeded the mangled
+                  // `alias__Type::Type` key, which owns the spelling.
+                  match
+                    ctx.builtin_methods.get(
+                      type_name_str + "::" + constr.name.name,
+                    ) {
+                    Some(internal) => return SCall(internal, arguments)
+                    None => ()
+                  }
                 }
                 // A bare capitalized call (`Adler32()`, `StringBuilder()`)
                 // parses as `Constr` with `NoExtraInfo`, not as a
@@ -7242,9 +7400,30 @@ fn extract_expr(
                     ctx.builtin_methods.get(
                       constr.name.name + "::" + constr.name.name,
                     ) {
-                    Some(internal) if arguments.length() == 0 =>
-                      return SCall(internal, arguments)
-                    _ => ()
+                    // A `Type::Type(args...)` constructor declaration
+                    // (a bare capitalized call, e.g. `Ref(42)` /
+                    // `Hasher(seed=...)`) is a function call, not an
+                    // enum variant, whatever its arity: the qualified
+                    // `Type::Type` declaration is the only owner of
+                    // that spelling.
+                    Some(internal) => return SCall(internal, arguments)
+                    None => ()
+                  }
+                // A `@pkg.Variant(args...)` construction (`@ref.Ref(x)`)
+                // parses as `Package(pkg)`; a `Type::Type` constructor
+                // declaration of that package owns the spelling when
+                // the variant name equals the type name, seeded under
+                // the mangled key by the import pre-scan.
+                Package(pkg) =>
+                  if constr.name.name == variant_name {
+                    match
+                      ctx.builtin_methods.get(
+                        pkg + "__" + constr.name.name + "::" +
+                        constr.name.name,
+                      ) {
+                      Some(internal) => return SCall(internal, arguments)
+                      None => ()
+                    }
                   }
                 _ => ()
               }
@@ -8025,6 +8204,44 @@ fn extract_expr(
                       },
                       arguments,
                     )
+                  }
+                  // `Int32::to_uint16` / `to_int16` / `to_byte` /
+                  // `to_int64` (core `builtin/intrinsics.mbt`,
+                  // `builtin/int64.mbt`): inline-primitive stubs
+                  // declared in the prelude-injected `builtin`
+                  // package, so the qualified spelling desugars
+                  // to the primitive directly.
+                  "to_uint16" => {
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'Int32::to_uint16' takes exactly one argument in the subset",
+                      )
+                    }
+                    SPrim("%i32_to_u16", arguments)
+                  }
+                  "to_int16" => {
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'Int32::to_int16' takes exactly one argument in the subset",
+                      )
+                    }
+                    SPrim("%i32_to_i16", arguments)
+                  }
+                  "to_byte" => {
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'Int32::to_byte' takes exactly one argument in the subset",
+                      )
+                    }
+                    SPrim("%i32_to_byte", arguments)
+                  }
+                  "to_int64" => {
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'Int32::to_int64' takes exactly one argument in the subset",
+                      )
+                    }
+                    SPrim("%i32_to_i64", arguments)
                   }
                   _ =>
                     raise error_at(
@@ -10203,9 +10420,10 @@ fn extract_expr(
             }
             match extract_expr(self, ctx) {
               SVar(name) => SClear(name)
+              SField(recv, field) => SClearField(recv, field)
               _ =>
                 raise error_at(
-                  loc, "'.clear()' receiver must be a 'let mut' variable in the subset",
+                  loc, "'.clear()' receiver must be a 'let mut' variable or field in the subset",
                 )
             }
           } else if method_name.name == "keys" || method_name.name == "values" {
@@ -12053,7 +12271,7 @@ fn extract_fun(
           // Only scalar shapes cross the boundary (see
           // `check_extern_c_shape`); anything else is an explicit
           // error here, never a silently wrong signature.
-          check_extern_c_shape(fun_decl.name.name, params, ret, loc)
+          check_extern_c_shape(fun_decl.name.name, params, ret, loc, ctx)
           extern_symbol = Some(symbol)
           None
         }
@@ -12491,6 +12709,7 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
         TyStruct(name) if receiver_matches_instance(name, receiver) => true
         TyNamedArgs(name, _) if receiver_matches_instance(name, receiver) =>
           true
+        TyExternal(name) if receiver_matches_instance(name, receiver) => true
         _ => false
       }
   }
@@ -12672,6 +12891,30 @@ fn extract_struct_decl(
 /// parser's `TypeDecl.params` are name-only binders); variant
 /// argument types may mention the declared type parameters as
 /// `TyVar`s and are monomorphized at typecheck time.
+///|
+/// Parse an explicit variant tag spelling (`"0"`, `"42"`): a
+/// decimal integer in `0..255` (the header `meta` low byte).
+fn parse_variant_tag(text : String, loc : @basic.Location) -> Int32 raise FrontendError {
+  if text.length() == 0 {
+    raise error_at(loc, "explicit variant tag must be a decimal integer in the subset")
+  }
+  let mut value = 0
+  for c in text.code_units() {
+    let d = c.to_int()
+    if d < 48 || d > 57 {
+      raise error_at(
+        loc,
+        "explicit variant tag '\{text}' is not a decimal integer in the subset",
+      )
+    }
+    value = value * 10 + (d - 48)
+  }
+  if value > 255 {
+    raise error_at(loc, "explicit variant tag \{value} exceeds 255 in the subset")
+  }
+  value
+}
+
 fn extract_enum_decl(
   decl : @syntax.TypeDecl,
   ctx : ExtractCtx,
@@ -12720,15 +12963,44 @@ fn extract_enum_decl(
         "only 'enum T { ... }' variant declarations are supported in the subset, got '\{decl.tycon}'",
       )
   }
-  let variants : Array[SubVariant] = []
+  // Explicit variant tags (`Linux = 0`) are supported only when
+  // every variant carries one: the tag then replaces the
+  // declaration index in the header `meta` field, so a partial
+  // tagging would leave the untagged variants ambiguous. Tags
+  // must be unique integers in `0..255` (the `meta` low byte).
+  let mut variant_index = 0
+  let mut any_tagged = false
+  let mut all_tagged = true
+  let tag_of : Array[Int32] = []
   for constr in constrs.to_array() {
     match constr.tag {
-      Some((_, tag_loc)) =>
-        raise error_at(
-          tag_loc, "explicit variant tags are not supported in the subset",
-        )
-      None => ()
+      Some((text, tag_loc)) => {
+        any_tagged = true
+        let value = parse_variant_tag(text, tag_loc)
+        if tag_of.contains(value) {
+          raise error_at(
+            tag_loc,
+            "duplicate variant tag \{value} in enum '\{decl.tycon}'",
+          )
+        }
+        tag_of.push(value)
+      }
+      None => {
+        all_tagged = false
+        tag_of.push(variant_index)
+      }
     }
+    variant_index = variant_index + 1
+  }
+  if any_tagged && !all_tagged {
+    raise error_at(
+      decl.loc,
+      "enum '\{decl.tycon}' mixes explicit and implicit variant tags in the subset",
+    )
+  }
+  let variants : Array[SubVariant] = []
+  let mut variant_index = 0
+  for constr in constrs.to_array() {
     // Labelled variant parameters (`Number(Double, repr~ :
     // String?)`) are accepted: the label is surface-only, the
     // parameter is stored positionally (call/pattern sites with
@@ -12747,7 +13019,16 @@ fn extract_enum_decl(
     // imported `Circle` coexist. Built-in variants keep their
     // bare name. References inside the package are prefixed
     // the same way (`prefix_variant_name`).
-    variants.push({ name: prefix_variant_name(constr.name.name, ctx), args, })
+    let tag = match tag_of.get(variant_index) {
+      Some(value) => value
+      None => variant_index
+    }
+    variants.push({
+      name: prefix_variant_name(constr.name.name, ctx),
+      args,
+      tag,
+    })
+    variant_index = variant_index + 1
   }
   {
     name: decl_type_prefix(ctx) + decl.tycon,
@@ -13897,7 +14178,7 @@ fn accepted_attr_names() -> Array[String] {
     // visibility policy. `#derive` is recorded on the declaration
     // (see `deriving_traits`) and synthesized where the subset
     // supports it.
-    "non_exhaustive", "visibility", "derive",
+    "non_exhaustive", "visibility", "derive", "external",
   ]
 }
 
@@ -14166,6 +14447,25 @@ fn is_builtin_abstract_type(name : String) -> Bool {
     | "Error"
     | "SourceLoc"
     | "FuncRef" => true
+    _ => false
+  }
+}
+
+///|
+/// Whether `decl` is a `#external` abstract type (core
+/// `c_buffer.Buffer`): a bare `type Name` spelling carrying the
+/// `#external` attribute, with no type parameters. Such types
+/// are opaque foreign handles; the declaration is accepted and
+/// ignored and uses degrade to `TyExternal`.
+fn is_external_decl(decl : @syntax.TypeDecl) -> Bool {
+  if decl.is_declare || decl.params.length() != 0 {
+    return false
+  }
+  if !has_attr_named(decl.attrs, "external") {
+    return false
+  }
+  match decl.components {
+    @syntax.Abstract => true
     _ => false
   }
 }
@@ -14851,6 +15151,22 @@ fn extract_program_with_prefix(
                             },
                           )
                         }
+                        // A `Type::Type(args...)` constructor of an
+                        // imported package (`@ref.Ref(x)`) is spelled
+                        // `Package(alias)` at the call site, not
+                        // through the bare key; seed the mangled
+                        // `alias__Type::Type` key too so the
+                        // constructor arm routes to the extracted
+                        // declaration instead of an enum variant.
+                        if fun_decl.name.name == recv {
+                          let qual_key = imp.alias_ + "__" + key
+                          if !builtin_methods.contains(qual_key) {
+                            builtin_methods.set(
+                              qual_key,
+                              imported_name(imp.alias_, key),
+                            )
+                          }
+                        }
                       }
                       None => ()
                     }
@@ -14881,6 +15197,10 @@ fn extract_program_with_prefix(
     type_aliases: Map([]),
     valtype_tuples: Map([]),
     tuple_structs: Map([]),
+    external_types: Map([]),
+    imported_external_types: Map([]),
+    imported_enum_decls: Map([]),
+    enum_decls: Map([]),
     target,
   }
   // `#valtype` tuple structs are collected in a first pass (like
@@ -14896,6 +15216,68 @@ fn extract_program_with_prefix(
           register_valtype_tuple_struct(decl, ctx)
         }
       _ => ()
+    }
+  }
+  // Enum declarations are registered in a first pass so an
+  // `extern "C"` signature can ask whether a `TyEnum` is a
+  // fully-tagged, payload-free enum (crossing as an `i32`).
+  for impl_ in impls {
+    match impl_ {
+      TopTypeDef(decl) =>
+        if cfg_accepted(decl.attrs, target) {
+          match decl.components {
+            Variant(_) | Error(EnumPayload(_)) =>
+              ctx.enum_decls.set(decl_type_prefix(ctx) + decl.tycon, decl)
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  // `#external` abstract types are registered in a first pass so a
+  // function may use one declared after it. The declaration itself
+  // produces no layout; uses degrade to `TyExternal`.
+  for impl_ in impls {
+    match impl_ {
+      TopTypeDef(decl) =>
+        if cfg_accepted(decl.attrs, target) && is_external_decl(decl) {
+          ctx.external_types.set(decl_type_prefix(ctx) + decl.tycon, ())
+        }
+      _ => ()
+    }
+  }
+  // Imported `#external` types are seeded the same way (the
+  // import's own declaration is merged later by typecheck; here
+  // only the name table is needed so `extract_type` degrades a
+  // use to `TyExternal` and `check_extern_c_shape` accepts it).
+  for imp in collected.imports {
+    match import_sources.get(imp.path) {
+      Some(imp_src) => {
+        let (_, imp_rewritten) = parse_effect_declarations(imp_src)
+        for impl_ in parse_impls(imp_rewritten) {
+          match impl_ {
+            TopTypeDef(decl) =>
+              if cfg_accepted(decl.attrs, target) {
+                match decl.components {
+                  Variant(_) | Error(EnumPayload(_)) =>
+                    ctx.imported_enum_decls.set(
+                      imported_name(imp.alias_, decl.tycon),
+                      decl,
+                    )
+                  _ => ()
+                }
+                if is_external_decl(decl) {
+                  ctx.imported_external_types.set(
+                    imported_name(imp.alias_, decl.tycon),
+                    (),
+                  )
+                }
+              }
+            _ => ()
+          }
+        }
+      }
+      None => ()
     }
   }
   // Positional (tuple) struct declarations are collected in a
@@ -15071,7 +15453,9 @@ fn extract_program_with_prefix(
           // extracted. Unknown and C-class names raise here, naming
           // the intrinsic.
           Some(intrinsic) =>
-            funcs.push(extract_intrinsic_fun(fun_decl, intrinsic, loc, ctx))
+            funcs.push(
+              extract_intrinsic_fun(fun_decl, decl_body, intrinsic, loc, ctx),
+            )
           None => funcs.push(extract_fun(fun_decl, decl_body, loc, ctx))
         }
       }
@@ -15164,6 +15548,15 @@ fn extract_program_with_prefix(
             // Other `priv type` / generic abstract spellings keep
             // the rejection.
             @syntax.Abstract if is_builtin_unsafe_maybe_uninit_decl(decl) => {
+              if decl.is_declare {
+                raise error_at(
+                  decl.loc,
+                  "declared type '\{decl.tycon}' has no body in the subset",
+                )
+              }
+              check_attrs_accepted(decl.attrs, "type '\{decl.tycon}'", decl.loc)
+            }
+            @syntax.Abstract if is_external_decl(decl) => {
               if decl.is_declare {
                 raise error_at(
                   decl.loc,
@@ -16391,6 +16784,10 @@ fn collect_import_ctx(
     type_aliases: Map([]),
     valtype_tuples: Map([]),
     tuple_structs: Map([]),
+    external_types: Map([]),
+    imported_external_types: Map([]),
+    imported_enum_decls: Map([]),
+    enum_decls: Map([]),
     target: "native",
   }
 }
@@ -17286,8 +17683,27 @@ fn bytes_int_kind(intrinsic : String) -> String {
 /// extracted (it references fields like `self.len` the subset
 /// cannot represent). Unknown and C-class names are rejected with
 /// the literal intrinsic name.
+fn extract_intrinsic_fallback_body(
+  expr : @syntax.Expr,
+  params : Array[(String, Ty)],
+  ctx : ExtractCtx,
+) -> SubExpr raise FrontendError {
+  for (param_name, _) in params {
+    ctx.bound_names.push(param_name)
+  }
+  let body_expr = extract_expr(expr, ctx)
+  let mut i = 0
+  while i < params.length() {
+    let _ = ctx.bound_names.pop()
+    i = i + 1
+  }
+  body_expr
+}
+
+///|
 fn extract_intrinsic_fun(
   fun_decl : @syntax.FunDecl,
+  decl_body : @syntax.DeclBody,
   intrinsic : String,
   loc : @basic.Location,
   ctx : ExtractCtx,
@@ -17308,16 +17724,18 @@ fn extract_intrinsic_fun(
       extract_intrinsic_params(parameter_list, type_params, ctx)
     None => ([], [])
   }
-  // Body mapping first: it validates the intrinsic name and the
-  // receiver strictly (unknown/C-class names fail here), so the
-  // return-type computation only ever runs on a validated mapping.
-  let body = intrinsic_body(
-    intrinsic,
-    receiver,
-    params,
-    param_kinds,
-    fun_decl.loc,
-  )
+  // Fallback-body intrinsics: a declaration carrying a real
+  // `DeclBody` is a portable reference implementation of the
+  // intrinsic (core's `encoding/utf8` decoders and encoders —
+  // `%utf16.len_from_utf8`, `%utf8.decode_into_utf16`,
+  // `%utf8.decode_lossy_into_utf16`, `%utf8.len_from_utf16`,
+  // `%utf8.encode_from_utf16`). The subset has no compiled
+  // backend for those names, so the declared body is extracted
+  // as an ordinary function and the `intrinsic` marker is kept
+  // only for the dispatch checks below. Declarations without a
+  // body (the `builtin` A/B/C families) keep the synthesized
+  // mapping, and an unknown name with a body is still rejected
+  // by `intrinsic_body`'s validation.
   let ret = intrinsic_return_type(
     intrinsic,
     receiver,
@@ -17326,6 +17744,12 @@ fn extract_intrinsic_fun(
     fun_decl,
     ctx,
   )
+  let body = match decl_body {
+    DeclBody(expr~) =>
+      extract_intrinsic_fallback_body(expr, params, ctx)
+    _ =>
+      intrinsic_body(intrinsic, receiver, params, param_kinds, fun_decl.loc)
+  }
   // Only chain-root (Iter-returning) intrinsics dispatch through
   // `builtin_methods`; see the `receiver` field below.
   let intrinsic_receiver : String? = match ret {
@@ -17432,15 +17856,48 @@ fn extern_c_symbol(stubs : @syntax.FuncStubs) -> String? {
 }
 
 ///|
+/// Whether `decl` is a payload-free enum whose variants all carry
+/// explicit tags (`Platform { Linux = 0, ... }`): such an enum
+/// crosses the C boundary as an `i32` of the tag, like the
+/// scalar widths.
+fn is_tagged_c_enum(decl : @syntax.TypeDecl?) -> Bool {
+  match decl {
+    Some(decl) =>
+      match decl.components {
+        Variant(constrs) | Error(EnumPayload(constrs)) => {
+          let mut count = 0
+          for constr in constrs.to_array() {
+            match constr.tag {
+              Some(_) if constr.args is None => ()
+              _ => return false
+            }
+            count = count + 1
+          }
+          count != 0
+        }
+        _ => false
+      }
+    None => false
+  }
+}
+
+///|
 /// Whether an `extern "C"` parameter/return type crosses the C
 /// boundary in this subset: the scalar widths (`Int`/`UInt`/
 /// `Int16`/`UInt16`/`Byte`/`Char` -> `i32`, `Int64`/`UInt64` ->
 /// `i64`, `Float` -> `f32`, `Double` -> `f64`, `Bool` -> `i1`,
-/// `Unit` -> `void` on the return side). Heap objects (String,
-/// containers, structs, enums, functions) and generic/type
-/// parameters have no agreed C representation here, so they are
-/// rejected explicitly instead of silently miscompiling.
-fn is_extern_c_scalar(ty : Ty) -> Bool {
+/// `Unit` -> `void` on the return side), plus `#external`
+/// abstract types (`TyExternal`, an opaque foreign handle
+/// threaded as a raw `ptr` whose C representation is the
+/// declaring package's business), plus the payload-buffer heap
+/// types `Bytes`, `FixedArray[Byte]` and `String`, whose C
+/// representation is the bare payload pointer (the call site
+/// extracts it; see `extern_arg_value` in lower.mbt). Other
+/// heap objects (containers, structs, enums, functions) and
+/// generic/type parameters have no agreed C representation here,
+/// so they are rejected explicitly instead of silently
+/// miscompiling.
+fn is_extern_c_scalar(ty : Ty, ctx : ExtractCtx) -> Bool {
   match ty {
     TyInt
     | TyUInt
@@ -17454,6 +17911,42 @@ fn is_extern_c_scalar(ty : Ty) -> Bool {
     | TyDouble
     | TyBool
     | TyUnit => true
+    TyExternal(name) =>
+      ctx.external_types.contains(name) || ctx.imported_external_types.contains(name)
+    TyBytes | TyString =>
+      // Heap spellings whose payload is a plain C byte/word
+      // buffer: `moonbit_bytes_t` / `moonbit_string_t` are raw
+      // payload pointers in the runtime ABI, and the frontend's
+      // heap objects already pass the payload pointer as their
+      // value, so no call-site adaptation is needed.
+      true
+    TyFixedArray(elem) =>
+      // Only `FixedArray[Byte]` (a byte buffer, same payload as
+      // `Bytes`); other element types have no agreed C spelling.
+      match elem {
+        TyByte => true
+        _ => false
+      }
+    TyStruct(name) if name.ends_with("__Ref") =>
+      // A `Ref[T]` crosses as a pointer to its single `val`
+      // field; the call site passes the field address (see
+      // `extern_arg_value` in lower.mbt). The `__Ref` tail test
+      // matches the monomorphized `ref__Ref__T` spelling.
+      true
+    TyNamed(name) if name.ends_with("__Ref") => true
+    TyNamedArgs(name, _) if name.ends_with("__Ref") => true
+    TyNamed(name) if name == "Ref" => true
+    TyNamedArgs(name, _) if name == "Ref" => true
+    TyEnum(name) =>
+      is_tagged_c_enum(ctx.enum_decls.get(name)) ||
+      is_tagged_c_enum(ctx.imported_enum_decls.get(name))
+    // Extraction leaves named types as `TyNamed` (resolution to
+    // `TyEnum` happens at typecheck); an imported enum is not in
+    // this package's `enum_decls`, so the test only fires for
+    // local declarations.
+    TyNamed(name) =>
+      is_tagged_c_enum(ctx.enum_decls.get(name)) ||
+      is_tagged_c_enum(ctx.imported_enum_decls.get(name))
     _ => false
   }
 }
@@ -17469,19 +17962,20 @@ fn check_extern_c_shape(
   params : Array[(String, Ty)],
   ret : Ty,
   loc : @basic.Location,
+  ctx : ExtractCtx,
 ) -> Unit raise FrontendError {
   for (param_name, param_ty) in params {
-    if !is_extern_c_scalar(param_ty) {
+    if !is_extern_c_scalar(param_ty, ctx) {
       raise error_at(
         loc,
-        "unsupported extern \"C\" shape for '\{name}': parameter '\{param_name}' has type \{ty_name(param_ty)} (only scalar types cross the C boundary in the subset)",
+        "unsupported extern \"C\" shape for '\{name}': parameter '\{param_name}' has type \{ty_name(param_ty)} (only scalar, #external, Bytes, FixedArray[Byte] and String types cross the C boundary in the subset)",
       )
     }
   }
-  if !is_extern_c_scalar(ret) {
+  if !is_extern_c_scalar(ret, ctx) {
     raise error_at(
       loc,
-      "unsupported extern \"C\" shape for '\{name}': return type \{ty_name(ret)} (only scalar types cross the C boundary in the subset)",
+      "unsupported extern \"C\" shape for '\{name}': return type \{ty_name(ret)} (only scalar, #external, Bytes, FixedArray[Byte] and String types cross the C boundary in the subset)",
     )
   }
 }
@@ -18382,6 +18876,24 @@ fn intrinsic_return_type(
   // only dispatches.
   if intrinsic == "%char.to_string" {
     return TyString
+  }
+  // Fallback-body intrinsics (`encoding/utf8`'s `%utf16.*` /
+  // `%utf8.*` family) declare their return type explicitly; the
+  // body is extracted as an ordinary function, so the declared
+  // type is the return type.
+  if intrinsic == "%utf16.len_from_utf8" ||
+    intrinsic == "%utf8.len_from_utf16" ||
+    intrinsic == "%utf8.encode_from_utf16" ||
+    intrinsic == "%utf8.decode_into_utf16" ||
+    intrinsic == "%utf8.decode_lossy_into_utf16" {
+    return match fun_decl.return_type {
+      Some(ty) => extract_type(ty, [], ctx)
+      None =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' needs an explicit return type in the subset",
+        )
+    }
   }
   // `%u64.mul_wide` is a plain function; its return type is the
   // declared two-field `{ lo, hi }` struct, extracted from the
