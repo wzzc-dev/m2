@@ -210,15 +210,17 @@ test "anno: impl method parameter filled even when trait is declared later" {
 
 ///|
 test "anno: unannotated impl parameter against an unknown trait is rejected" {
+  // `Eq` is a synthesized prelude trait now, so use a genuinely
+  // undeclared trait name here.
   let source =
     #|struct Word { value : String }
-    #|pub impl Eq for Word with fn equal(self, other) -> Bool {
+    #|pub impl UndeclaredTrait for Word with fn equal(self, other) -> Bool {
     #|  self.value == other.value
     #|}
   let message = failure_of(source)
   // The registration pass rejects the unknown trait before any
   // parameter filling is attempted.
-  assert_has(message, "impl for unknown trait 'Eq'")
+  assert_has(message, "impl for unknown trait 'UndeclaredTrait'")
 }
 
 ///|

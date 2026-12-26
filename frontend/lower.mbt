@@ -1681,6 +1681,26 @@ fn Lowerer::show_value(
       self.call_runtime_ptr("mb_bool_to_string", [int_value])
     }
     ResString => show_string_value(value)
+    // A `StringView` formats as its window's substring: build a
+    // fresh owned `String` from the backing string's range and
+    // return it (the view itself is released by the caller).
+    ResStringView => {
+      let str_ptr = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(value, 0, self.ptr_ty),
+      )
+      let start = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(value, 1, self.i32_ty),
+      )
+      let end = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(value, 2, self.i32_ty),
+      )
+      let count = self.builder.createSub(end, start)
+      let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [str_ptr])
+      self.call_runtime_ptr("mb_string_substring", [str_ptr, start, count])
+    }
     ResBytes => self.show_bytes_value(value)
     ResArray(_) | ResFixedArray(_) | ResUninitializedArray(_) =>
       self.show_array_value(ty, value)
@@ -1933,6 +1953,20 @@ fn Lowerer::normalize_int16(
   value : &@IR.Value,
   ty : ResTy,
 ) -> &@IR.Value raise {
+  // Narrow results live in the i32 container. A 64-bit source
+  // (e.g. `UInt64::to_byte()` via `TEByteConv`) arrives as i64;
+  // truncate to i32 first so the i32 masks below see matching
+  // widths. Other callers already pass i32, so this is a no-op
+  // for them.
+  let value = match ty {
+    ResInt16 | ResUInt16 | ResByte =>
+      match value.getType().asTypeEnum() {
+        Int64Type(_) =>
+          self.builder.createTrunc(value, (self.i32_ty : &@IR.IntegerType))
+        _ => value
+      }
+    _ => value
+  }
   match ty {
     ResInt16 => {
       // Mask to 16 bits, then sign-extend with the branch-free
@@ -3216,6 +3250,42 @@ fn Lowerer::lower_integer_binop(
   rhs : &@IR.Value,
   ty : ResTy,
 ) -> &@IR.Value raise {
+  // Narrow integer operands (Byte/Int16/UInt16) live in the i32
+  // container, and a `UL` literal typed down to one of them still
+  // lowers as i64 (TEUInt64Lit), so the operands of a 64-bit op
+  // must be brought to a common width before the IR op. The
+  // 16-bit/8-bit normalizations keep narrow operands in range;
+  // widening is zero-extension (narrow types are unsigned
+  // containers except Int16, whose sign-extension the mask
+  // idiom in `normalize_int16` already restores after the op).
+  let widen64 = fn(value : &@IR.Value) -> &@IR.Value raise {
+    match value.getType().asTypeEnum() {
+      Int64Type(_) => value
+      Int32Type(_) =>
+        self.builder.createZExt(value, (self.i64_ty : &@IR.IntegerType))
+      _ => value
+    }
+  }
+  // A `UL` literal in a 16/8-bit context still lowers as i64
+  // (TEUInt64Lit); narrow it back to the i32 container so the
+  // IR op and `normalize_int16` see matching widths.
+  let narrow64 = fn(value : &@IR.Value) -> &@IR.Value raise {
+    match value.getType().asTypeEnum() {
+      Int64Type(_) =>
+        self.builder.createTrunc(value, (self.i32_ty : &@IR.IntegerType))
+      _ => value
+    }
+  }
+  let lhs = match ty {
+    ResInt64 | ResUInt64 => widen64(lhs)
+    ResInt16 | ResUInt16 | ResByte => narrow64(lhs)
+    _ => lhs
+  }
+  let rhs = match ty {
+    ResInt64 | ResUInt64 => widen64(rhs)
+    ResInt16 | ResUInt16 | ResByte => narrow64(rhs)
+    _ => rhs
+  }
   let raw = match (op, ty) {
     ("+", _) => self.builder.createAdd(lhs, rhs)
     ("-", _) => self.builder.createSub(lhs, rhs)
@@ -3231,11 +3301,16 @@ fn Lowerer::lower_integer_binop(
     ("^", _) => self.builder.createXor(lhs, rhs)
     ("<<", _) => {
       let (mask, amount) = if int_width(ty) == 64 {
-        // The shift amount arrives as `i32` (Int); widen it to i64.
+        // The shift amount arrives as `i32` (Int), already widened
+        // by the operand normalization above when it was a `UL`
+        // literal; only widen a still-`i32` amount here.
         let i64_as_integer = (self.i64_ty : &@IR.IntegerType)
         (
           (self.ctx.getConstInt64(63) : &@IR.Value),
-          self.builder.createZExt(rhs, i64_as_integer),
+          match rhs.getType().asTypeEnum() {
+            Int64Type(_) => rhs
+            _ => self.builder.createZExt(rhs, i64_as_integer)
+          },
         )
       } else {
         ((self.ctx.getConstInt32(31) : &@IR.Value), rhs)
@@ -3248,7 +3323,10 @@ fn Lowerer::lower_integer_binop(
         let i64_as_integer = (self.i64_ty : &@IR.IntegerType)
         (
           (self.ctx.getConstInt64(63) : &@IR.Value),
-          self.builder.createZExt(rhs, i64_as_integer),
+          match rhs.getType().asTypeEnum() {
+            Int64Type(_) => rhs
+            _ => self.builder.createZExt(rhs, i64_as_integer)
+          },
         )
       } else {
         ((self.ctx.getConstInt32(31) : &@IR.Value), rhs)
@@ -5088,9 +5166,13 @@ fn Lowerer::lower_expr(
         continue_bb: plain_bb,
         scope_depth: self.drop_scopes.length(),
         handle_depth: self.handle_frames.length(),
-        break_vals: match else_opt {
-          Some(_) => Some(break_vals)
-          None => None
+        // Break values are collected whenever the loop can be
+        // valued: with a `nobreak` block, or with no normal exit
+        // (iterator form, or C-style with no condition), where
+        // every exit is a `break`.
+        break_vals: match (else_opt, is_iterator, cond_opt) {
+          (Some(_), _, _) | (_, true, _) | (_, _, None) => Some(break_vals)
+          _ => None
         },
         binder_slots,
         valued_continue_bb: valued_bb,
@@ -5195,6 +5277,19 @@ fn Lowerer::lower_expr(
         }
       }
       match (else_opt, nobreak_bb) {
+        (None, None) if is_iterator || cond_opt is None => {
+          // No normal exit: the loop value joins only the break
+          // values (like an iterator-form `nobreak` block, whose
+          // fall-through is unreachable).
+          self.join_break_merge(
+            merge_bb,
+            expr.ty,
+            break_vals,
+            self.builder.getInsertBlock(),
+            None,
+            false,
+          )
+        }
         (None, None) => {
           self.builder.setInsertPoint(merge_bb)
           None
@@ -6545,6 +6640,7 @@ fn Lowerer::lower_expr(
       self.lower_hashset_retain(name, elem_ty, fun, env, mut_env, loops)
     TEContainerClear(name, res) =>
       self.lower_container_clear(name, res, env, mut_env, loops)
+    TEArrayClear(target) => self.lower_array_clear(target, env, mut_env, loops)
     TEContainerIsEmpty(target) =>
       self.lower_container_is_empty(target, env, mut_env, loops)
     TEHashMapGetOrDefault(target, key, default) =>
@@ -7103,6 +7199,8 @@ fn Lowerer::lower_expr(
       self.lower_string_view_get_view(
         target, start_opt, end_opt, env, mut_env, loops,
       )
+    TEStringSlice(target, start_opt, end_opt) =>
+      self.lower_string_slice(target, start_opt, end_opt, env, mut_env, loops)
     TEStringCodeUnits(target) =>
       self.lower_string_code_units(target, env, mut_env, loops)
     TEStringFind(target, sub) =>
@@ -13838,6 +13936,104 @@ fn Lowerer::construct_string_view(
 }
 
 ///|
+/// Lower `s[start:end]` / `v[start:end]` (core `String` /
+/// `StringView` slice syntax): a clamped `StringView` window over
+/// UTF-16 code units. `start`/`end` are relative to the receiver's
+/// window (`0`..`len` for a `String`); both are clamped into the
+/// window and inverted ranges collapse to an empty view at the
+/// clamped start, mirroring `lower_array_view`. The result takes
+/// a fresh reference to the backing string and the receiver's
+/// owned reference is released.
+fn Lowerer::lower_string_slice(
+  self : Lowerer,
+  target : TypedExpr,
+  start_opt : TypedExpr?,
+  end_opt : TypedExpr?,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let target_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "string slice target",
+  )
+  let (str_ptr, base_start, window_end) = match target.ty {
+    ResString => {
+      let len = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(target_ptr),
+      )
+      (
+        target_ptr,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        len,
+      )
+    }
+    ResStringView => {
+      let str_ptr = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(target_ptr, 0, self.ptr_ty),
+      )
+      let start = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target_ptr, 1, self.i32_ty),
+      )
+      let end = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target_ptr, 2, self.i32_ty),
+      )
+      (str_ptr, start, end)
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: string slice target is not a String or StringView",
+      )
+  }
+  let window_len = self.builder.createSub(window_end, base_start)
+  let start_value = match start_opt {
+    Some(start_expr) =>
+      self.lower_as_value(start_expr, env, mut_env, loops, "string slice start")
+    None => (self.ctx.getConstInt32(0) : &@IR.Value)
+  }
+  let end_value = match end_opt {
+    Some(end_expr) =>
+      self.lower_as_value(end_expr, env, mut_env, loops, "string slice end")
+    None => window_len
+  }
+  let lo = self.clamp_to_range(start_value, window_len, "string_slice_lo")
+  let hi_raw = self.clamp_to_range(end_value, window_len, "string_slice_hi")
+  let func = self.builder.getInsertFunction()
+  let hi_bb = self.add_block(func, "string_slice_hi_ok")
+  let lo_bb = self.add_block(func, "string_slice_hi_empty")
+  let merge_bb = self.add_block(func, "string_slice_hi_merge")
+  let hi_ok = self.builder.createICmpSGT(hi_raw, lo)
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(hi_ok, hi_bb, lo_bb)
+  }
+  self.builder.setInsertPoint(hi_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(lo_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let hi = self.builder.createPHI(
+    self.i32_ty,
+    name=self.fresh_name("string_slice_hi"),
+  )
+  let _ = hi.addIncoming(hi_raw, hi_bb)
+  let _ = hi.addIncoming(lo, lo_bb)
+  let abs_start = self.builder.createAdd(base_start, lo)
+  let abs_end = self.builder.createAdd(base_start, hi)
+  let view_ptr = self.construct_string_view(str_ptr, abs_start, abs_end)
+  let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [str_ptr])
+  self.drop_value(target.ty, target_ptr)
+  Some(view_ptr)
+}
+
+///|
 /// Load the `i16` code unit at absolute index `index` of string
 /// `str_ptr`, zero-extended to `i32`. Shared by the `get_view`
 /// surrogate guards.
@@ -15183,17 +15379,21 @@ fn Lowerer::lower_prim(
       }
       None
     }
-    "%int.min" => {
-      // `Int32::min(a, b)`: `a` when `a < b`, else `b` — a branch
-      // on the already-lowered operands so each is evaluated once.
+    "%int.min" | "%int.max" => {
+      // `Int32::min(a, b)` / `Int32::max(a, b)`: `a` when the
+      // comparison holds, else `b` — a branch on the already
+      // lowered operands so each is evaluated once.
       let a = lower_arg(args[0], "first argument")
       let b = lower_arg(args[1], "second argument")
       let less = self.builder.createICmpSLT(a, b)
+      let take_a = if name == "%int.min" { less } else {
+        self.builder.createNot(less)
+      }
       let func = self.builder.getInsertFunction()
-      let a_bb = self.add_block(func, "int_min_a")
-      let b_bb = self.add_block(func, "int_min_b")
-      let merge_bb = self.add_block(func, "int_min_merge")
-      let _ = self.builder.createCondBr(less, a_bb, b_bb)
+      let a_bb = self.add_block(func, "int_cmp_a")
+      let b_bb = self.add_block(func, "int_cmp_b")
+      let merge_bb = self.add_block(func, "int_cmp_merge")
+      let _ = self.builder.createCondBr(take_a, a_bb, b_bb)
       self.builder.setInsertPoint(a_bb)
       let _ = self.builder.createBr(merge_bb)
       self.builder.setInsertPoint(b_bb)
@@ -15201,7 +15401,7 @@ fn Lowerer::lower_prim(
       self.builder.setInsertPoint(merge_bb)
       let phi = self.builder.createPHI(
         (self.i32_ty : &@IR.IntegerType),
-        name=self.fresh_name("int_min_result"),
+        name=self.fresh_name("int_cmp_result"),
       )
       let _ = phi.addIncoming(a, a_bb)
       let _ = phi.addIncoming(b, b_bb)
@@ -17029,7 +17229,7 @@ fn Lowerer::lower_prim(
       let vec = lower_arg(args[0], "argument")
       let words = self.load_v128_words(vec)
       let result = if name == "%v128.lo" {
-        let hi32 = self.builder.createSExt(
+        let hi32 = self.builder.createZExt(
           words[1],
           (self.i64_ty : &@IR.IntegerType),
         )
@@ -17045,7 +17245,7 @@ fn Lowerer::lower_prim(
           lo32,
         )
       } else {
-        let hi32 = self.builder.createSExt(
+        let hi32 = self.builder.createZExt(
           words[3],
           (self.i64_ty : &@IR.IntegerType),
         )
@@ -29017,6 +29217,26 @@ fn Lowerer::lower_iter_constr_value(
           )
       }
     TESeq(_, last) => self.lower_iter_constr_value(last, env, mut_env, loops)
+    TEIterEmpty(elem_ty) => {
+      // `[||]`: synthesize the always-exhausted next closure
+      // directly (as the `TEIterEmpty` cursor arm does), so an
+      // `if`/`return` spine may mix empty iterators with
+      // `Iter < | next` constructions.
+      let instance = instance_key("Option", [res_to_ty(elem_ty)])
+      let parent = self.builder.getInsertFunction()
+      let closure = self.lower_closure(
+        [],
+        TyEnum(instance),
+        false,
+        mk(TEEnumConstr(instance, "None", []), ResEnum(instance)),
+        [],
+        env,
+        mut_env,
+        loops,
+        parent.getName().unwrap(),
+      )
+      Some(closure)
+    }
     TEReturn(Some(value)) =>
       self.lower_iter_constr_value(value, env, mut_env, loops)
     TELet(name, rhs, body) => {
@@ -31562,11 +31782,45 @@ fn Lowerer::lower_container_clear(
       self.drop_value(ResArray(elem_ty), old_elems)
       None
     }
+    ResArray(_) => {
+      // `Array::clear`: truncate the `{ buf, len }` shell's `len`
+      // to 0 in place; `buf` (and its capacity) is untouched.
+      let shell = self.container_slot_value(name, mut_env, "'.clear()'")
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        self.array_shell_field_ptr(shell, 1),
+      )
+      None
+    }
     _ =>
       raise FrontendError(
-        "internal lowering error: '.clear()' target is not a HashMap or HashSet",
+        "internal lowering error: '.clear()' target is not a HashMap, HashSet or Array",
       )
   }
+}
+
+///|
+/// Lower `xs.clear()` on an arbitrary Array receiver expression
+/// (core `Array::clear`): truncate the `{ buf, len }` shell's `len`
+/// to 0 in place; `buf` (and its capacity) is untouched. The field
+/// read yields a fresh owned reference to the shell, released
+/// after the store.
+fn Lowerer::lower_array_clear(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let shell = self.lower_as_value(
+    target, env, mut_env, loops, "'.clear()' target",
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    self.array_shell_field_ptr(shell, 1),
+  )
+  self.drop_value(target.ty, shell)
+  None
 }
 
 ///|
