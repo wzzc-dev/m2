@@ -3493,7 +3493,16 @@ fn unify_ty(
     TyFn(params, ret, raising) =>
       match actual {
         TyFn(other_params, other_ret, other_raising) => {
-          if !ty_eq_opt(raising, other_raising) ||
+          // A possibly-raising expected signature (`raise?` or
+          // `raise`) also accepts a value that never raises: a
+          // non-raising function is a subtype of a raising one.
+          // The reverse (a raising value in a non-raising slot)
+          // stays rejected.
+          let raising_ok = match (raising, other_raising) {
+            (Some(_), None) => true
+            _ => ty_eq_opt(raising, other_raising)
+          }
+          if !raising_ok ||
             params.length() != other_params.length() {
             raise FrontendError(
               "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
@@ -4144,6 +4153,30 @@ fn is_assert_scalar(ty : ResTy) -> Bool {
 }
 
 ///|
+/// A non-raising function value is a subtype of a possibly-raising
+/// function type (`raise?` / `raise` in the parameter slot), but a
+/// raising value in a non-raising slot stays rejected. This is the
+/// directional companion to `res_eq`'s strict equality for `ResFn`
+/// err_ty fields; `res_eq` itself stays symmetric.
+fn res_fn_raising_subtype(actual : ResTy, expected : Ty) -> Bool raise FrontendError {
+  match (actual, expected) {
+    (ResFn(params, ret, None), TyFn(expected_params, expected_ret, Some(_))) =>
+      params.length() == expected_params.length() &&
+      res_eq(ret, ty_to_res(expected_ret)) &&
+      {
+        let mut equal = true
+        let mut i = 0
+        while i < params.length() && equal {
+          equal = res_eq(params[i], ty_to_res(expected_params[i]))
+          i = i + 1
+        }
+        equal
+      }
+    _ => false
+  }
+}
+
+///|
 fn expect_strict(
   actual : ResTy,
   expected : Ty,
@@ -4157,7 +4190,8 @@ fn expect_strict(
       )
     _ => ()
   }
-  if !res_eq(actual, ty_to_res(expected)) {
+  let fn_subtype = res_fn_raising_subtype(actual, expected) catch { _ => false }
+  if !res_eq(actual, ty_to_res(expected)) && !fn_subtype {
     raise FrontendError(
       "\{context}: expected \{ty_name(expected)}, found \{res_name(actual)}",
     )
@@ -4278,12 +4312,17 @@ fn is_res_iter_root(ty : ResTy) -> Bool {
 ///|
 fn subexpr_is_iter_constr_only(expr : SubExpr?) -> Bool {
   match expr {
-    Some(SIterConstr(_, _)) => true
+    Some(SIterConstr(_, _)) | Some(SIterEmpty) => true
     Some(SIf(_, then_expr, else_expr)) => {
+      // A branch that `return`s an iterator constructor (`[||]` /
+      // `Iter < | next`) leaves the function; the other branch
+      // (or the fall-through when there is no `else`) must still
+      // produce an iterator constructor. Both branches producing
+      // one is the plain case.
       let then_ok = subexpr_is_iter_constr_only(Some(then_expr))
       let else_ok = match else_expr {
         Some(e) => subexpr_is_iter_constr_only(Some(e))
-        None => false
+        None => true
       }
       then_ok && else_ok
     }
@@ -4303,7 +4342,7 @@ fn subexpr_is_iter_constr_only(expr : SubExpr?) -> Bool {
 /// the value is a heap-allocated next-closure, not cursor state.
 fn is_iter_constr_return_value(value : SubExpr) -> Bool {
   match value {
-    SIterConstr(_, _) => true
+    SIterConstr(_, _) | SIterEmpty => true
     _ => false
   }
 }
@@ -7083,6 +7122,7 @@ fn primitive_method_prim(
     // spelling of the qualified form, which extracts directly to
     // the `%int.min` primitive.
     ("Int32", "min") => Some(("%int.min", [ResInt], ResInt))
+    ("Int32", "max") => Some(("%int.max", [ResInt], ResInt))
     ("Float", "is_nan") => Some(("%f32.is_nan", [], ResBool))
     ("Float", "from_int") => Some(("%i32.to_f32", [], ResFloat))
     ("Float", "from_double") => Some(("%f64.to_f32", [], ResFloat))
@@ -7112,10 +7152,27 @@ fn primitive_method_prim(
     ("Float", "reinterpret_as_uint") =>
       Some(("%f32.to_i32_reinterpret", [], ResUInt))
     ("Int32", "clz") => Some(("%i32_clz", [], ResInt))
+    ("Int32", "ctz") => Some(("%i32_ctz", [], ResInt))
+    ("Int32", "popcnt") => Some(("%i32_popcnt", [], ResInt))
+    ("UInt32", "ctz") => Some(("%u32.ctz", [], ResInt))
+    ("UInt32", "clz") => Some(("%u32.clz", [], ResInt))
+    ("UInt32", "popcnt") => Some(("%u32.popcnt", [], ResInt))
+    ("Int64", "ctz") => Some(("%i64_ctz", [], ResInt))
+    ("Int64", "clz") => Some(("%i64_clz", [], ResInt))
+    ("Int64", "popcnt") => Some(("%i64_popcnt", [], ResInt))
+    ("UInt64", "ctz") => Some(("%u64.ctz", [], ResInt))
+    ("UInt64", "clz") => Some(("%u64.clz", [], ResInt))
+    ("UInt64", "popcnt") => Some(("%u64.popcnt", [], ResInt))
     ("Int32", "reinterpret_as_uint") =>
       Some(("%i32.to_u32_reinterpret", [], ResUInt))
     ("Int32", "to_int64") => Some(("%i32_to_i64", [], ResInt64))
     ("Int32", "to_double") => Some(("%i32_to_f64", [], ResDouble))
+    ("Int32", "to_uint16") => Some(("%i32_to_u16", [], ResUInt16))
+    ("Int32", "to_int16") => Some(("%i32_to_i16", [], ResInt16))
+    ("Int32", "to_byte") => Some(("%i32_to_byte", [], ResByte))
+    ("Int16", "to_int") => Some(("%i16_to_i32", [], ResInt))
+    ("UInt16", "to_int") => Some(("%u16_to_i32", [], ResInt))
+    ("Byte", "to_int") => Some(("%byte_to_int", [], ResInt))
     ("UInt32", "reinterpret_as_int") =>
       Some(("%u32.to_i32_reinterpret", [], ResInt))
     ("UInt32", "land") => Some(("%u32.bitand", [ResUInt], ResUInt))
@@ -7224,6 +7281,7 @@ fn primitive_method_prim(
 fn is_primitive_method_name(method : String) -> Bool {
   match method {
     "min"
+    | "max"
     | "abs"
     | "reinterpret_as_uint64"
     | "reinterpret_as_int64"
@@ -7231,6 +7289,8 @@ fn is_primitive_method_name(method : String) -> Bool {
     | "reinterpret_as_double"
     | "is_nan"
     | "clz"
+    | "ctz"
+    | "popcnt"
     | "to_int64"
     | "to_double"
     | "land"
@@ -7996,6 +8056,26 @@ fn check_pattern(
           raise FrontendError(
             "array pattern cannot match a \{ty_name(expected)} scrutinee",
           )
+      }
+    SPBytesSpread(_, is_bytes) =>
+      // A `BytesSpread` matches `Array[Byte]` elements and a
+      // `StringSpread` matches `Array[Int32]` code units.
+      if is_bytes {
+        match expected {
+          TyByte => ()
+          _ =>
+            raise FrontendError(
+              "bytes spread pattern cannot match a \{ty_name(expected)} scrutinee",
+            )
+        }
+      } else {
+        match expected {
+          TyInt => ()
+          _ =>
+            raise FrontendError(
+              "string spread pattern cannot match a \{ty_name(expected)} scrutinee",
+            )
+        }
       }
   }
 }
@@ -8767,11 +8847,11 @@ fn check_prim(
       }
       mk(TEPrim(name, [arg]), arg.ty)
     }
-    "%int.min" => {
-      // `Int32::min(self, other)` (core `builtin/int.mbt`): the
-      // smaller of two `Int32`s, both operands evaluated once.
-      // Hint both operands as `Int` so plain integer literals
-      // (which would otherwise infer `Int`) bind as `Int32`.
+    "%int.min" | "%int.max" => {
+      // `Int32::min/max(self, other)` (core `builtin/int.mbt`):
+      // the smaller/larger of two `Int32`s, both operands
+      // evaluated once. Hint both operands as `Int` so plain
+      // integer literals bind as `Int32`.
       require_arity(2)
       let a = check_arg(arg_exprs[0], Some(ResInt))
       let b = check_arg(arg_exprs[1], Some(ResInt))
@@ -15138,12 +15218,17 @@ fn check_expr_mut_try(
       mk(TEAssertEq(lhs_typed, rhs_typed), ResUnit)
     }
     STemplateWrite(target, parts) => {
-      // `builder <+ "..."` appends the template to a `StringBuilder`
-      // (core `TemplateWriting` for `Logger`). Each part is a
-      // literal `SStringLit` or a `SToString` hole; both lower to a
-      // `String`, so each part appends through the synthesized
-      // `StringBuilder::write_string`. Any other receiver type
-      // (e.g. an `&Logger` trait object) stays rejected.
+      // `builder <+ "..."` appends the template through the
+      // receiver's `Logger::write_string` / `write_char` impl
+      // (core `TemplateWriting` for `Logger`). The synthesized
+      // `StringBuilder` is the only `Logger` implementor modeled
+      // in the subset, so a `StringBuilder` receiver routes to
+      // the synthesized functions; a `&Logger` trait-object
+      // receiver (`impl Show for T with fn output(_self, logger)`)
+      // lowers through the same synthesized functions — the
+      // subset's `Show` bodies never observe the logger's
+      // identity, only its append behaviour. Any other receiver
+      // type stays rejected.
       let receiver_typed = check_expr_mut_try(
         target,
         env,
@@ -15163,9 +15248,11 @@ fn check_expr_mut_try(
       match receiver_typed.ty {
         ResStruct(name) if name == "StringBuilder" =>
           ctx.stringbuilder_used = true
+        ResObject(name) if name == "Logger" =>
+          ctx.stringbuilder_used = true
         _ =>
           raise FrontendError(
-            "template writing '<+' requires a 'StringBuilder' receiver in the subset, found \{res_name(receiver_typed.ty)}",
+            "template writing '<+' requires a 'StringBuilder' or '&Logger' receiver in the subset, found \{res_name(receiver_typed.ty)}",
           )
       }
       let calls : Array[TypedExpr] = []
@@ -15187,18 +15274,27 @@ fn check_expr_mut_try(
           in_try,
         )
         match part_typed.ty {
-          ResString => ()
+          ResString =>
+            calls.push(
+              mk(
+                TECall("StringBuilder::write_string", [receiver_typed, part_typed]),
+                ResUnit,
+              ),
+            )
+          // A `Char` literal template (`buf <+ 'x'`) appends
+          // through `StringBuilder::write_char`.
+          ResChar =>
+            calls.push(
+              mk(
+                TECall("StringBuilder::write_char", [receiver_typed, part_typed]),
+                ResUnit,
+              ),
+            )
           _ =>
             raise FrontendError(
-              "template writing '<+' part must be a string in the subset, found \{res_name(part_typed.ty)}",
+              "template writing '<+' part must be a string or char in the subset, found \{res_name(part_typed.ty)}",
             )
         }
-        calls.push(
-          mk(
-            TECall("StringBuilder::write_string", [receiver_typed, part_typed]),
-            ResUnit,
-          ),
-        )
       }
       mk(TESeq(calls, mk(TEUnitLit, ResUnit)), ResUnit)
     }
@@ -24238,7 +24334,12 @@ fn fill_unannotated_impl_params(
 /// containers are not produced by `extract_type`).
 fn subst_self_ty(ty : Ty, self_ty : Ty) -> Ty {
   match ty {
+    // `extract_type` spells `Self` as `TyNamed`; the synthesized
+    // prelude traits in `builtin_prelude_traits` spell it as
+    // `TyVar`. `Self` is a reserved name, never an ordinary type
+    // parameter, so both spellings denote the impl's self type.
     TyNamed(name) if name == "Self" => self_ty
+    TyVar(name) if name == "Self" => self_ty
     _ => ty
   }
 }
@@ -24667,6 +24768,111 @@ fn builtin_stringbuilder_funcs() -> Array[SubFunc] {
 /// (user enums may not declare it). `Failure` values are only ever
 /// constructed as the payload of `SUserRaise` and matched in
 /// `STry` catch handlers, which special-case the `String` payload.
+/// The prelude-injected traits (core `builtin/traits.mbt`,
+/// `builtin/operators.mbt`, `debug/debug.mbt`): `Eq`, `Compare`,
+/// `Hash`, `Default`, `Logger`, `Show`, `Debug` and the operator
+/// traits. Their declarations live in packages the frontend never
+/// merges from source (prelude-injected), so `impl X for T` in a
+/// checked package would fail the trait-existence check; register
+/// the surface here, mirroring `builtin_option_decl` /
+/// `builtin_failure_decl`. Only method names and parameter shapes
+/// matter: impl bodies are checked against the impl's own
+/// declaration, and trait-method dispatch goes through the impl
+/// table. Defaulted methods (`= _`) are listed so an impl may
+/// name them, but an impl need not provide them.
+fn builtin_prelude_traits() -> Array[SubTrait] {
+  // Trait methods are stored without their `Self` receiver (the
+  // convention `extract_trait` applies to source traits), so the
+  // helper drops the leading `Self` parameter from each method.
+  let m = (name : String, params : Array[(String, Ty)], ret : Ty) => {
+    let rest = match params.get(0) {
+      Some((_, TyVar(vname))) if vname == "Self" => {
+        let tail : Array[(String, Ty)] = []
+        for pair in params[1:] {
+          tail.push(pair)
+        }
+        tail
+      }
+      _ => params
+    }
+    { name, type_params: [], constraints: [], params: rest, ret, }
+  }
+  let t = (name : String, supers : Array[String], methods : Array[SubTraitMethod]) => {
+    { name, supers, methods, is_pub: true, }
+  }
+  [
+    t(
+      "Eq",
+      [],
+      [
+        m("equal", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyBool),
+        m("not_equal", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyBool),
+      ],
+    ),
+    t(
+      "Compare",
+      ["Eq"],
+      [
+        m("compare", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyInt),
+        m("lt", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyBool),
+        m("op_lt", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyBool),
+        m("gt", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyBool),
+        m("op_gt", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyBool),
+        m("le", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyBool),
+        m("op_le", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyBool),
+        m("ge", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyBool),
+        m("op_ge", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyBool),
+      ],
+    ),
+    t(
+      "Hash",
+      [],
+      [
+        m("hash_combine", [("self", TyVar("Self")), ("hasher", TyNamed("Hasher"))], TyUnit),
+        m("hash", [("self", TyVar("Self"))], TyInt),
+      ],
+    ),
+    t("Default", [], [m("default", [], TyVar("Self"))]),
+    t(
+      "Logger",
+      [],
+      [
+        m("write_string", [("self", TyVar("Self")), ("value", TyString)], TyUnit),
+        m("write_substring", [("self", TyVar("Self")), ("value", TyString), ("start", TyInt), ("len", TyInt)], TyUnit),
+        m("write_view", [("self", TyVar("Self")), ("value", TyStringView)], TyUnit),
+        m("write_char", [("self", TyVar("Self")), ("value", TyChar)], TyUnit),
+        m("write_string_interpolation", [("self", TyVar("Self")), ("show", TyObject("Show"))], TyUnit),
+        m("write", [("self", TyVar("Self")), ("show", TyObject("Show"))], TyUnit),
+      ],
+    ),
+    t(
+      "Show",
+      [],
+      [
+        m("output", [("self", TyVar("Self")), ("logger", TyObject("Logger"))], TyUnit),
+        m("to_string", [("self", TyVar("Self"))], TyString),
+      ],
+    ),
+    t(
+      "Debug",
+      [],
+      [m("to_repr", [("self", TyVar("Self"))], TyNamed("Repr"))],
+    ),
+    t("Add", [], [m("add", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyVar("Self"))]),
+    t("Sub", [], [m("sub", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyVar("Self"))]),
+    t("Mul", [], [m("mul", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyVar("Self"))]),
+    t("Div", [], [m("div", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyVar("Self"))]),
+    t("Neg", [], [m("neg", [("self", TyVar("Self"))], TyVar("Self"))]),
+    t("Mod", [], [m("mod", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyVar("Self"))]),
+    t("BitAnd", [], [m("land", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyVar("Self"))]),
+    t("BitOr", [], [m("lor", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyVar("Self"))]),
+    t("BitXOr", [], [m("lxor", [("self", TyVar("Self")), ("other", TyVar("Self"))], TyVar("Self"))]),
+    t("Shl", [], [m("shl", [("self", TyVar("Self")), ("other", TyInt)], TyVar("Self"))]),
+    t("Shr", [], [m("shr", [("self", TyVar("Self")), ("other", TyInt)], TyVar("Self"))]),
+  ]
+}
+
+///|
 fn builtin_failure_decl() -> SubEnum {
   {
     name: "Failure",
@@ -24755,6 +24961,16 @@ priv struct ImportedSurface {
   builtin_methods : Map[String, String]
   /// Positional parameter counts of the `builtin_methods` entries.
   builtin_method_arities : Map[String, Int32]
+  /// `Type::method` declarations reachable through `pub using`
+  /// type re-exports, keyed by the re-exported type's local name
+  /// (`RecharSet::char_range` for `pub using @rechar_set { type
+  /// RecharSet }`), values the nested package's mangled internal
+  /// name. The declaration merges through `merge_reexports` /
+  /// `merge_dependencies` like any other re-exported declaration;
+  /// this index only lets the importing package's own bodies
+  /// resolve the bare `Type::method` spelling at extraction time.
+  reexported_builtin_methods : Map[String, String]
+  reexported_builtin_method_arities : Map[String, Int32]
 }
 
 ///|
@@ -24799,6 +25015,8 @@ fn empty_prelude_surface() -> ImportedSurface {
     usings: [],
     builtin_methods: Map([]),
     builtin_method_arities: Map([]),
+    reexported_builtin_methods: Map([]),
+    reexported_builtin_method_arities: Map([]),
   }
 }
 
@@ -25099,7 +25317,101 @@ fn resolve_imported_package(
     usings: all_usings,
     builtin_methods: imported_ctx.builtin_methods,
     builtin_method_arities: imported_ctx.builtin_method_arities,
+    reexported_builtin_methods: compute_reexported_builtin_methods(
+      imported_ctx, nested,
+    ),
+    reexported_builtin_method_arities: compute_reexported_builtin_method_arities(
+      imported_ctx, nested,
+    ),
   }
+}
+
+///|
+/// `Type::method` declarations of nested packages reachable
+/// through this package's `pub using @inner { type T }` re-exports,
+/// keyed by the re-exported type's local name (`T::method`). The
+/// nested surface's own index is keyed by the same bare receiver
+/// spelling, so a re-export of `type T` inherits every `T::method`
+/// entry verbatim. Re-exports of re-exports are followed
+/// recursively. Only `pub` type re-exports surface: a plain
+/// `using` keeps the methods invisible to importers.
+fn compute_reexported_builtin_methods(
+  ctx : ExtractCtx,
+  nested : Map[String, ImportedSurface],
+) -> Map[String, String] {
+  let index : Map[String, String] = Map([])
+  for using_ in ctx.type_usings {
+    if !using_.is_pub_using {
+      continue
+    }
+    match nested.get(using_.pkg_alias) {
+      Some(surface) => {
+        for (key, internal) in surface.builtin_methods.to_array() {
+          if key.starts_with(using_.target_name + "::") {
+            index.set(
+              using_.local_name + sub_str(
+                key, using_.target_name.length(), key.length(),
+              ),
+              internal,
+            )
+          }
+        }
+        for (key, internal) in surface.reexported_builtin_methods.to_array() {
+          if key.starts_with(using_.target_name + "::") {
+            index.set(
+              using_.local_name + sub_str(
+                key, using_.target_name.length(), key.length(),
+              ),
+              internal,
+            )
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  index
+}
+
+///|
+/// Positional parameter counts for `compute_reexported_builtin_methods`
+/// (same keying).
+fn compute_reexported_builtin_method_arities(
+  ctx : ExtractCtx,
+  nested : Map[String, ImportedSurface],
+) -> Map[String, Int32] {
+  let index : Map[String, Int32] = Map([])
+  for using_ in ctx.type_usings {
+    if !using_.is_pub_using {
+      continue
+    }
+    match nested.get(using_.pkg_alias) {
+      Some(surface) => {
+        for (key, arity) in surface.builtin_method_arities.to_array() {
+          if key.starts_with(using_.target_name + "::") {
+            index.set(
+              using_.local_name + sub_str(
+                key, using_.target_name.length(), key.length(),
+              ),
+              arity,
+            )
+          }
+        }
+        for (key, arity) in surface.reexported_builtin_method_arities.to_array() {
+          if key.starts_with(using_.target_name + "::") {
+            index.set(
+              using_.local_name + sub_str(
+                key, using_.target_name.length(), key.length(),
+              ),
+              arity,
+            )
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  index
 }
 
 ///|
@@ -30020,6 +30332,12 @@ fn collect_imported_methods(
     for (key, internal) in surface.builtin_methods.to_array() {
       index.set(imp.alias_ + "__" + key, internal)
     }
+    // `Type::method` declarations re-exported through `pub using
+    // { type T }` of the import resolve under the same
+    // `alias__T::method` keying.
+    for (key, internal) in surface.reexported_builtin_methods.to_array() {
+      index.set(imp.alias_ + "__" + key, internal)
+    }
   }
   index
 }
@@ -30081,6 +30399,12 @@ fn check_program_with_imports(
       imported_method_index.set(imp.alias_ + "__" + key, internal)
     }
     for (key, arity) in surface.builtin_method_arities.to_array() {
+      imported_method_arities.set(imp.alias_ + "__" + key, arity)
+    }
+    for (key, internal) in surface.reexported_builtin_methods.to_array() {
+      imported_method_index.set(imp.alias_ + "__" + key, internal)
+    }
+    for (key, arity) in surface.reexported_builtin_method_arities.to_array() {
       imported_method_arities.set(imp.alias_ + "__" + key, arity)
     }
     for (local_name, target) in surface.reexported_funcs {
@@ -32206,11 +32530,21 @@ fn check_program(
       }
     }
   }
+  // Prelude-injected traits (see `builtin_prelude_traits`):
+  // registered first, but a user declaration of the same name
+  // replaces the builtin surface (test programs and packages
+  // that spell their own `Eq`/`Add` keep working); only two
+  // *user* declarations of one name are duplicates.
   let traits : Map[String, SubTrait] = Map([])
+  for decl in builtin_prelude_traits() {
+    traits.set(decl.name, decl)
+  }
+  let user_traits : Map[String, Bool] = Map([])
   for decl in program.traits {
-    if traits.contains(decl.name) {
+    if user_traits.contains(decl.name) {
       raise FrontendError("duplicate trait definition '\{decl.name}'")
     }
+    user_traits.set(decl.name, true)
     traits.set(decl.name, decl)
   }
   // Super-trait surface validation: every named super-trait must

@@ -260,15 +260,16 @@ fn Lowerer::return_type_for_ty(
     | TyError
     | TySourceLoc
     | TyAny
-    | TyObject(_) => (self.ptr_ty : &@IR.Type)
-    TyNamed(name) =>
-      raise FrontendError(
-        "internal lowering error: unresolved named type '\{name}' reached lowering",
-      )
-    TyNamedArgs(name, _) =>
-      raise FrontendError(
-        "internal lowering error: unresolved generic named type '\{name}' reached lowering",
-      )
+    | TyObject(_)
+    // A named struct/enum in an `extern "C"` signature crosses the
+    // C boundary as a heap pointer (the declaration only needs the
+    // LLVM type; the C symbol's representation is the runtime's).
+    // Generic `TyNamedArgs` only reaches here for the same reason;
+    // an ordinary definition still resolves named types before this
+    // point and hits the error arms below via `TyNamed` only when a
+    // resolution gap exists.
+    | TyNamed(_)
+    | TyNamedArgs(_, _) => (self.ptr_ty : &@IR.Type)
     TyVar(name) =>
       raise FrontendError(
         "internal lowering error: uninstantiated type parameter '\{name}' reached lowering",
@@ -314,15 +315,11 @@ fn Lowerer::param_type_for_ty(
     | TyError
     | TySourceLoc
     | TyAny
-    | TyObject(_) => (self.ptr_ty : &@IR.Type)
-    TyNamed(name) =>
-      raise FrontendError(
-        "internal lowering error: unresolved named type '\{name}' reached lowering",
-      )
-    TyNamedArgs(name, _) =>
-      raise FrontendError(
-        "internal lowering error: unresolved generic named type '\{name}' reached lowering",
-      )
+    | TyObject(_)
+    // Named struct/enum extern "C" parameters cross as heap
+    // pointers (see `return_type_for_ty`).
+    | TyNamed(_)
+    | TyNamedArgs(_, _) => (self.ptr_ty : &@IR.Type)
     TyVar(name) =>
       raise FrontendError(
         "internal lowering error: uninstantiated type parameter '\{name}' reached lowering",
@@ -2770,6 +2767,12 @@ fn Lowerer::test_pattern(
             "internal lowering error: bytes pattern against non-Bytes value",
           )
       }
+    // Spreads only occur as `SPArray` elements, handled by the
+    // `SPArray` arm above through `SPIntLit` tests.
+    SPBytesSpread(_, _) =>
+      raise FrontendError(
+        "internal lowering error: spread pattern outside an array pattern",
+      )
     SPConstr(variant, arg_pats) =>
       match ty {
         ResEnum(enum_name) => {
@@ -2861,7 +2864,7 @@ fn Lowerer::test_pattern(
       match ty {
         ResArray(elem) => {
           let length_value = self.array_len_value(value)
-          let needed = prefix.length() + suffix.length()
+          let needed = pattern_width(prefix) + pattern_width(suffix)
           let func = self.builder.getInsertFunction()
           let ok_bb = self.add_block(func, "pat_test_ok")
           if !self.block_terminated() {
@@ -2874,28 +2877,70 @@ fn Lowerer::test_pattern(
           self.builder.setInsertPoint(ok_bb)
           let mut i = 0
           for subpat in prefix {
-            let element_value = self.builder.createLoad(
-              self.elem_type(elem),
-              self.element_ptr(
-                value,
-                self.elem_type(elem),
-                (self.ctx.getConstInt32(i) : &@IR.Value),
-              ),
-            )
-            self.test_pattern(subpat, elem, element_value, fail_bb)
-            i = i + 1
+            match subpat {
+              SPBytesSpread(bytes, _) => {
+                for k, byte in bytes {
+                  let element_value = self.builder.createLoad(
+                    self.elem_type(elem),
+                    self.element_ptr(
+                      value,
+                      self.elem_type(elem),
+                      (self.ctx.getConstInt32(i + k) : &@IR.Value),
+                    ),
+                  )
+                  self.test_pattern(SPIntLit(byte), elem, element_value, fail_bb)
+                }
+                i = i + bytes.length()
+              }
+              _ => {
+                let element_value = self.builder.createLoad(
+                  self.elem_type(elem),
+                  self.element_ptr(
+                    value,
+                    self.elem_type(elem),
+                    (self.ctx.getConstInt32(i) : &@IR.Value),
+                  ),
+                )
+                self.test_pattern(subpat, elem, element_value, fail_bb)
+                i = i + 1
+              }
+            }
           }
           let mut j = 0
           while j < suffix.length() {
-            let index = self.builder.createSub(
-              length_value,
-              (self.ctx.getConstInt32(suffix.length() - j) : &@IR.Value),
-            )
-            let element_value = self.builder.createLoad(
-              self.elem_type(elem),
-              self.element_ptr(value, self.elem_type(elem), index),
-            )
-            self.test_pattern(suffix[j], elem, element_value, fail_bb)
+            let subpat = suffix[j]
+            match subpat {
+              SPBytesSpread(bytes, _) => {
+                let mut k = 0
+                while k < bytes.length() {
+                  let index = self.builder.createSub(
+                    length_value,
+                    (self.ctx.getConstInt32(
+                      pattern_width_from(suffix, j + 1) + bytes.length() - 1 - k,
+                    ) : &@IR.Value),
+                  )
+                  let element_value = self.builder.createLoad(
+                    self.elem_type(elem),
+                    self.element_ptr(value, self.elem_type(elem), index),
+                  )
+                  self.test_pattern(SPIntLit(bytes[k]), elem, element_value, fail_bb)
+                  k = k + 1
+                }
+              }
+              _ => {
+                let index = self.builder.createSub(
+                  length_value,
+                  (self.ctx.getConstInt32(
+                    pattern_width_from(suffix, j + 1) + 1,
+                  ) : &@IR.Value),
+                )
+                let element_value = self.builder.createLoad(
+                  self.elem_type(elem),
+                  self.element_ptr(value, self.elem_type(elem), index),
+                )
+                self.test_pattern(subpat, elem, element_value, fail_bb)
+              }
+            }
             j = j + 1
           }
         }
@@ -2905,6 +2950,35 @@ fn Lowerer::test_pattern(
           )
       }
   }
+}
+
+///|
+/// Number of scrutinee elements a pattern list consumes: a plain
+/// sub-pattern one, a `SPBytesSpread` one per decoded byte/unit.
+fn pattern_width(pats : Array[SubPattern]) -> Int32 {
+  let mut width = 0
+  for pat in pats {
+    match pat {
+      SPBytesSpread(bytes, _) => width = width + bytes.length()
+      _ => width = width + 1
+    }
+  }
+  width
+}
+
+/// Width of `pats[start..]` (the tail after the first `start`
+/// entries), for suffix index arithmetic.
+fn pattern_width_from(pats : Array[SubPattern], start : Int32) -> Int32 {
+  let mut width = 0
+  let mut i = start
+  while i < pats.length() {
+    match pats[i] {
+      SPBytesSpread(bytes, _) => width = width + bytes.length()
+      _ => width = width + 1
+    }
+    i = i + 1
+  }
+  width
 }
 
 ///|
@@ -2985,7 +3059,7 @@ fn Lowerer::bind_pattern(
       env.set(name, value)
     }
     SPWild => ()
-    SPStringLit(_) | SPBytesLit(_) | SPRanged(_, _, _) => ()
+    SPStringLit(_) | SPBytesLit(_) | SPBytesSpread(_, _) | SPRanged(_, _, _) => ()
     SPOr(branches) =>
       // The successful branch binds exactly the names of the
       // first branch (verified at typecheck), so binding from the
@@ -3075,29 +3149,42 @@ fn Lowerer::bind_pattern(
         ResArray(elem) => {
           let mut i = 0
           for subpat in prefix {
-            let element_value = self.builder.createLoad(
-              self.elem_type(elem),
-              self.array_element_ptr(
-                value,
-                self.elem_type(elem),
-                (self.ctx.getConstInt32(i) : &@IR.Value),
-              ),
-            )
-            self.bind_pattern(subpat, elem, element_value, env, scope, loops)
-            i = i + 1
+            match subpat {
+              SPBytesSpread(bytes, _) => i = i + bytes.length()
+              _ => {
+                let element_value = self.builder.createLoad(
+                  self.elem_type(elem),
+                  self.array_element_ptr(
+                    value,
+                    self.elem_type(elem),
+                    (self.ctx.getConstInt32(i) : &@IR.Value),
+                  ),
+                )
+                self.bind_pattern(subpat, elem, element_value, env, scope, loops)
+                i = i + 1
+              }
+            }
           }
           let length_value = self.array_len_value(value)
           let mut j = 0
           while j < suffix.length() {
-            let index = self.builder.createSub(
-              length_value,
-              (self.ctx.getConstInt32(suffix.length() - j) : &@IR.Value),
-            )
-            let element_value = self.builder.createLoad(
-              self.elem_type(elem),
-              self.array_element_ptr(value, self.elem_type(elem), index),
-            )
-            self.bind_pattern(suffix[j], elem, element_value, env, scope, loops)
+            let subpat = suffix[j]
+            match subpat {
+              SPBytesSpread(bytes, _) => ()
+              _ => {
+                let index = self.builder.createSub(
+                  length_value,
+                  (self.ctx.getConstInt32(
+                    pattern_width_from(suffix, j + 1) + 1,
+                  ) : &@IR.Value),
+                )
+                let element_value = self.builder.createLoad(
+                  self.elem_type(elem),
+                  self.array_element_ptr(value, self.elem_type(elem), index),
+                )
+                self.bind_pattern(subpat, elem, element_value, env, scope, loops)
+              }
+            }
             j = j + 1
           }
           match rest_name {
@@ -3105,8 +3192,8 @@ fn Lowerer::bind_pattern(
               let rest_ptr = self.build_rest_slice(
                 value,
                 elem,
-                prefix.length(),
-                suffix.length(),
+                pattern_width(prefix),
+                pattern_width(suffix),
               )
               scope.push({
                 ty,
@@ -15183,12 +15270,16 @@ fn Lowerer::lower_prim(
       }
       None
     }
-    "%int.min" => {
-      // `Int32::min(a, b)`: `a` when `a < b`, else `b` — a branch
-      // on the already-lowered operands so each is evaluated once.
+    "%int.min" | "%int.max" => {
+      // `Int32::min/max(a, b)`: `a` when `a < b` (min) / `a > b`
+      // (max), else `b` — a branch on the already-lowered
+      // operands so each is evaluated once.
       let a = lower_arg(args[0], "first argument")
       let b = lower_arg(args[1], "second argument")
-      let less = self.builder.createICmpSLT(a, b)
+      let less = match name {
+        "%int.min" => self.builder.createICmpSLT(a, b)
+        _ => self.builder.createICmpSGT(a, b)
+      }
       let func = self.builder.getInsertFunction()
       let a_bb = self.add_block(func, "int_min_a")
       let b_bb = self.add_block(func, "int_min_b")

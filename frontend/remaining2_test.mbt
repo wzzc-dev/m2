@@ -255,12 +255,13 @@ test "Default::default stays rejected (no Self to fill)" {
 }
 
 ///|
-test "<+ stays rejected (no &Logger dispatch)" {
-  let bad =
-    #|fn write_demo(logger : &Logger, msg : String) -> Unit {
-    #|  logger <+ "value: \{msg}"
-    #|}
-  expect_failure(
-    bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
+test "<+ on &Logger routes through StringBuilder writes" {
+  let ir = ir_of(
+    (
+      #|fn write_demo(logger : &Logger, msg : String) -> Unit {
+      #|  logger <+ "value: \{msg}"
+      #|}
+    ),
   )
+  assert_has(ir, "@StringBuilder__write_string")
 }

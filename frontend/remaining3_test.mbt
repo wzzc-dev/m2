@@ -286,15 +286,13 @@ test "Show::output stays rejected (logger trait-object dispatch)" {
 }
 
 ///|
-test "TemplateWriting <+ stays rejected (char.mbt / v128.mbt trigger)" {
-  let bad_plain =
+test "TemplateWriting <+ on &Logger routes through StringBuilder writes" {
+  // `&Logger` trait-object receivers lower through the synthesized
+  // `StringBuilder::write_string` / `write_char` (subset `Show`
+  // bodies never observe logger identity).
+  let src =
     #|fn f(logger : &Logger) -> Unit { logger <+ "hi" }
-  expect_failure(
-    bad_plain, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
-  let bad_interp =
-    #|fn f(logger : &Logger, x : Int) -> Unit { logger <+ "v=\{x}" }
-  expect_failure(
-    bad_interp, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
+  let ir = ir_of(src)
+  assert_has(ir, "@StringBuilder__write_string")
+  let _ = riscv_of(src)
 }

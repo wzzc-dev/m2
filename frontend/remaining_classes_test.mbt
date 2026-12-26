@@ -208,36 +208,44 @@ test "impl-no-for: blanket impl with no for type is accepted" {
 }
 
 ///|
-test "error-type: raise? function type in a signature stays rejected" {
-  expect_failure(
-    (
-      #|pub fn[T, E, U] Result::map(
-      #|  self : Result[T, E],
-      #|  f : (T) -> U raise?,
-      #|) -> Result[U, E] raise? {
-      #|  match self {
-      #|    Ok(value) => Ok(f(value))
-      #|    Err(err) => Err(err)
-      #|  }
-      #|}
-    ),
-    "only a named error type is supported in the subset (no '?' error suffix)",
-  )
+test "error-type: raise? function type in a signature is accepted" {
+  // `raise?` (MaybeError) names the same error type as `raise`
+  // but marks the function as only possibly raising; the subset
+  // tracks the error type only.
+  let source =
+    #|pub fn[T, E, U] Result::map(
+    #|  self : Result[T, E],
+    #|  f : (T) -> U raise?,
+    #|) -> Result[U, E] raise? {
+    #|  match self {
+    #|    Ok(value) => Ok(f(value))
+    #|    Err(err) => Err(err)
+    #|  }
+    #|}
+    #|fn use_map() -> Result[Bool, String] {
+    #|  Result::map(Ok(1), fn(x) { x == 1 })
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @use_map()")
+  assert_has(ir, "define ptr @Result__map__Int_String_Bool")
+  let _ = riscv_of(source)
 }
 
 ///|
-test "error-type: raise? parameter callback stays rejected" {
-  expect_failure(
-    (
-      #|pub fn StringView::trim_start_by(
-      #|  self : StringView,
-      #|  pred : (Char) -> Bool raise?,
-      #|) -> StringView raise? {
-      #|  self
-      #|}
-    ),
-    "only a named error type is supported in the subset (no '?' error suffix)",
-  )
+test "error-type: raise? parameter callback is accepted" {
+  let source =
+    #|pub fn StringView::trim_start_by(
+    #|  self : StringView,
+    #|  pred : (Char) -> Bool raise?,
+    #|) -> StringView raise? {
+    #|  self
+    #|}
+    #|fn use_trim(v : StringView) -> StringView raise? {
+    #|  v.trim_start_by(fn(_) { true })
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @use_trim(ptr %v)")
+  let _ = riscv_of(source)
 }
 
 ///|

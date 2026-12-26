@@ -284,12 +284,14 @@ test "template writing appends to a StringBuilder" {
 
 ///|
 test "template writing on a non-StringBuilder receiver is rejected" {
+  // `Int` is still rejected; `&Logger` is accepted (see the
+  // `&Logger` `<+` routing tests).
   let bad =
-    #|fn write_demo(logger : &Logger, msg : String) -> Unit {
-    #|  logger <+ "value: \{msg}"
+    #|fn write_demo(x : Int) -> Unit {
+    #|  x <+ "value"
     #|}
   expect_failure(
-    bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
+    bad, "template writing '<+' requires a 'StringBuilder' or '&Logger' receiver in the subset, found Int",
   )
 }
 
