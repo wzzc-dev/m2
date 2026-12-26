@@ -39,8 +39,16 @@ test "errors: unsupported top-level declarations" {
   )
   expect_failure("enum E { A; A }", "duplicate variant name 'A'")
   expect_failure("enum E { A; A }", "duplicate variant name 'A'")
+  // A trait with a non-Self first parameter is a legal no-self
+  // associated function; the impl must then supply every parameter,
+  // so dropping the first one is an arity mismatch (see
+  // traits_test.mbt).
   expect_failure(
-    "trait T { m(self : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
+    #|struct P { x : Int }
+    #|trait T { m(self : Int) -> Int }
+    #|impl T for P with fn m(self) -> Int { 0 }
+    ,
+    "impl of 'T.m' for 'P' has 0 parameter(s), but the trait declares 1",
   )
   expect_failure("impl T with f(self) { self }", "impl for unknown trait 'T'")
   // `import` / `using` are now supported (see import_test.mbt);
@@ -332,6 +340,8 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
+  // Record patterns on a non-struct scrutinee are still rejected
+  // (the pattern is extracted, then typecheck reports the shape).
   expect_failure(
     record_pattern, "record patterns are not supported in the subset",
   )
@@ -342,7 +352,7 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(map_pattern, "map patterns are not supported in the subset")
+  expect_failure(map_pattern, "map pattern cannot match a Int scrutinee")
   // Range and or-patterns are supported now (see
   // match_patterns_test.mbt); only non-literal bounds and
   // inconsistently-binding or-branches are rejected.
@@ -374,9 +384,11 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(
-    alias_pattern, "aliased patterns are not supported in the subset",
-  )
+  // Aliased patterns (`pat as name`) are supported now (see
+  // match_patterns_test.mbt): the inner pattern matches and the
+  // alias binds the whole scrutinee.
+  let alias_ir = ir_of(alias_pattern)
+  assert_has(alias_ir, "define i32 @f(i32 %x)")
   let typed_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {

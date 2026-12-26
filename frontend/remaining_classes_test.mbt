@@ -208,8 +208,10 @@ test "impl-no-for: blanket impl with no for type is accepted" {
 }
 
 ///|
-test "error-type: raise? function type in a signature stays rejected" {
-  expect_failure(
+test "error-type: raise? function type in a signature maps to the Failure channel" {
+  // A `raise?` error type (callback or own) is accepted as the
+  // `Failure` channel, like a bare `raise`.
+  let ir = ir_of(
     (
       #|pub fn[T, E, U] Result::map(
       #|  self : Result[T, E],
@@ -221,13 +223,13 @@ test "error-type: raise? function type in a signature stays rejected" {
       #|  }
       #|}
     ),
-    "only a named error type is supported in the subset (no '?' error suffix)",
   )
+  assert_has(ir, "define")
 }
 
 ///|
-test "error-type: raise? parameter callback stays rejected" {
-  expect_failure(
+test "error-type: raise? parameter callback maps to the Failure channel" {
+  let ir = ir_of(
     (
       #|pub fn StringView::trim_start_by(
       #|  self : StringView,
@@ -236,8 +238,8 @@ test "error-type: raise? parameter callback stays rejected" {
       #|  self
       #|}
     ),
-    "only a named error type is supported in the subset (no '?' error suffix)",
   )
+  assert_has(ir, "define")
 }
 
 ///|
