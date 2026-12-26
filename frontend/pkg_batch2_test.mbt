@@ -335,3 +335,194 @@ test "empty array literal takes a FixedArray field type" {
   let ir = ir_of(source)
   assert_has(ir, "define void @Buffer__clear(ptr %buf)")
 }
+
+///|
+test "Option unwrap_or and unwrap_or_else synthesize a match" {
+  // Core `builtin/option.mbt` methods are not merged; the subset
+  // desugars them on `Option[T]` receivers.
+  let source =
+    #|fn pick(x : Int?, fallback : Int) -> Int { x.unwrap_or(fallback) }
+    #|fn pick_lazy(x : Int?, make : () -> Int) -> Int { x.unwrap_or_else(make) }
+    #|fn pick_default(x : Int?) -> Int { x.unwrap_or_default() }
+    #|fn some() -> Int { Some(3).unwrap_or(0) }
+    #|fn none() -> Int { None.unwrap_or_else(() => 7) }
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @pick(ptr %x, i32 %fallback)")
+  assert_has(ir, "define i32 @some()")
+  assert_has(ir, "define i32 @none()")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "Option map, bind, filter and map_or desugar" {
+  let source =
+    #|fn doubled(x : Int?) -> Int? { x.map(v => v * 2) }
+    #|fn chained(x : Int?) -> Int? { x.bind(v => Some(v + 1)) }
+    #|fn kept(x : Int?) -> Int? { x.filter(v => v > 0) }
+    #|fn or_default(x : Int?) -> Int { x.map_or(0, v => v * 10) }
+    #|fn or_lazy(x : Int?) -> Int { x.map_or_else(() => 5, v => v) }
+    #|fn flat(x : Int??) -> Int? { x.flatten() }
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @doubled(ptr %x)")
+  assert_has(ir, "define ptr @chained(ptr %x)")
+  assert_has(ir, "define i32 @or_default(ptr %x)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "Option compare dispatches through scalar Compare prims" {
+  let source =
+    #|fn cmp(x : Int?, y : Int?) -> Int { x.compare(y) }
+    #|fn lt(x : Int, y : Int) -> Bool { x < y }
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @cmp(ptr %x, ptr %y)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "Option iter pulls once through a consumed flag" {
+  let source =
+    #|fn total(x : Int?) -> Int {
+    #|  let mut acc = 0
+    #|  x.iter().each(v => { acc = acc + v })
+    #|  acc
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "iter_each_cond")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "Option equality compares tags and payloads" {
+  let source =
+    #|fn same(x : Int?, y : Int?) -> Bool { x == y }
+    #|fn diff(x : Int?, y : Int?) -> Bool { x != y }
+  let ir = ir_of(source)
+  assert_has(ir, "define i1 @same(ptr %x, ptr %y)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "bare None in a let infers its element type from a method use" {
+  let source =
+    #|fn flag() -> Int {
+    #|  let none = Option::None
+    #|  let some = Option::Some(42)
+    #|  none.compare(some)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @flag()")
+}
+
+///|
+test "inspect with a multi-line content folds string literals" {
+  let source =
+    #|test "multiline inspect" {
+    #|  inspect(42, content=(
+    #|    #|42
+    #|    #|
+    #|  ))
+    #|}
+  let module = @frontend.compile_test_main(source) catch {
+    FrontendError(message) => fail("unexpected FrontendError: " + message)
+  }
+  let text = module.to_string()
+  assert_has(text, "define void @mbtest_0()")
+}
+
+///|
+test "StringBuilder used only in a test block is emitted" {
+  let source =
+    #|test "builder in test" {
+    #|  let exb = StringBuilder(capacity=0)
+    #|  exb.reset()
+    #|  inspect(exb, content="")
+    #|}
+  let module = @frontend.compile_test_main(source) catch {
+    FrontendError(message) => fail("unexpected FrontendError: " + message)
+  }
+  let text = module.to_string()
+  assert_has(text, "define void @mbtest_0()")
+  assert_has(text, "StringBuilder__StringBuilder")
+}
+
+///|
+test "unwrap_or_error catch binds the Failure message" {
+  let source =
+    #|test "or error" {
+    #|  assert_eq(
+    #|    (None : String?).unwrap_or_error(Failure::Failure("boom")) catch {
+    #|      Failure(err) => err
+    #|    },
+    #|    "boom",
+    #|  )
+    #|  assert_eq(
+    #|    Some("ok").unwrap_or_error(Failure::Failure("boom")) catch {
+    #|      Failure(err) => err
+    #|    },
+    #|    "ok",
+    #|  )
+    #|}
+  let module = @frontend.compile_test_main(source) catch {
+    FrontendError(message) => fail("unexpected FrontendError: " + message)
+  }
+  let text = module.to_string()
+  assert_has(text, "define void @mbtest_0()")
+}
+
+///|
+test "ignore discards a value" {
+  let source =
+    #|fn use_ignore(x : Int?) -> Unit {
+    #|  x.unwrap() |> ignore
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @use_ignore(ptr %x)")
+}
+
+///|
+test "multi-line string keeps the trailing newline of each line" {
+  // The lexer emits one element per `#|` line (the closing `#|`
+  // yields an empty final element); every line except the last
+  // contributes a trailing `'\n'`, so `#|42` + closing `#|` is
+  // the three-code-unit string `"42\n"`, not `"42"`.
+  let source =
+    #|fn length_of_ml() -> Int32 {
+    #|  let s = #|42
+    #|  #|
+    #|  s.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @length_of_ml()")
+  // The literal is built with length 3 ("42\n") via the string
+  // runtime helper, not the two-code-unit "42" of the old bug.
+  assert_has(ir, "call ptr @moonbit_make_string_raw(i32 3")
+}
+
+///|
+test "json_inspect spreads a Some payload only, None pushes nothing" {
+  // `Some` is variant 0 and `None` variant 1 (declaration
+  // order); the spread must push the payload only when the tag
+  // is 0.
+  let source =
+    #|import { "moonbitlang/core/json" } for "test"
+    #|
+    #|test "spread" {
+    #|  let some_value : Int32? = Some(10)
+    #|  let none_value : Int32? = None
+    #|  @json.json_inspect([1, 2, 3, ..some_value, ..none_value, 4, 5], content=[
+    #|    1, 2, 3, 10, 4, 5,
+    #|  ])
+    #|}
+  let module = @frontend.compile_test_main(source) catch {
+    FrontendError(message) => fail("unexpected FrontendError: " + message)
+  }
+  let text = module.to_string()
+  assert_has(text, "define void @mbtest_0()")
+  assert_has(text, "json_inspect_some")
+}

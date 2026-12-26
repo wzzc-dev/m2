@@ -51,6 +51,12 @@ priv struct Lowerer {
   struct_fields : Map[String, Array[SubStructField]]
   /// Enum layouts: name -> variants in declaration order.
   enum_variants : Map[String, Array[SubVariant]]
+  /// Names of error variants with exactly one `String` argument:
+  /// a `try`/`catch` handler matches such a constructor pattern
+  /// against the raised error's `String` message, so the payload
+  /// value is the argument itself (see `bind_pattern` /
+  /// `test_pattern`).
+  error_variants : Map[String, Bool]
   /// Layout table word offsets: struct/enum name -> word offset of
   /// the first variant's entry in the flattened static
   /// `moonbit_layout_table_data` (see `lower_layout_table`). A
@@ -1651,6 +1657,62 @@ fn Lowerer::show_array_value(
 }
 
 ///|
+/// Format an `Option[T]` the core `Show` way: `None`, or
+/// `Some(<payload shown>)`. `Some` is tag 0, `None` tag 1
+/// (declaration order). The payload is a borrowed field load, so
+/// heap payloads are `incref`ed before recursing, mirroring the
+/// array element convention; the `Option` itself is dropped here.
+fn Lowerer::show_option_value(
+  self : Lowerer,
+  name : String,
+  value : &@IR.Value,
+) -> &@IR.Value raise {
+  let variants = self.enum_variant_decls(name)
+  if variants.length() < 2 || variants[0].args.length() != 1 {
+    raise FrontendError(
+      "internal lowering error: Option enum '\{name}' has no Some variant",
+    )
+  }
+  let payload_ty = ty_to_res(variants[0].args[0])
+  let func = self.builder.getInsertFunction()
+  let is_some = self.option_is_some(value)
+  let some_bb = self.add_block(func, "show_option_some")
+  let none_bb = self.add_block(func, "show_option_none")
+  let merge_bb = self.add_block(func, "show_option_merge")
+  let _ = self.builder.createCondBr(is_some, some_bb, none_bb)
+  self.builder.setInsertPoint(some_bb)
+  let payload = self.option_some_value(value, payload_ty)
+  self.incref(payload_ty, payload)
+  let shown = self.show_value(payload_ty, payload)
+  let with_open = self.append_ascii(
+    self.ascii_string_literal(83), // 'S'
+    [111, 109, 101, 40], // "ome("
+  )
+  let joined = self.call_runtime_ptr("moonbit_add_string", [with_open, shown])
+  self.drop_value(ResString, with_open)
+  self.drop_value(ResString, shown)
+  let closed = self.append_ascii(joined, [41]) // ')'
+  let some_end = self.builder.getInsertBlock()
+  let _ = self.builder.createBr(merge_bb)
+  self.builder.setInsertPoint(none_bb)
+  let none_str = self.append_ascii(
+    self.ascii_string_literal(78), // 'N'
+    [111, 110, 101], // "one"
+  )
+  let none_end = self.builder.getInsertBlock()
+  let _ = self.builder.createBr(merge_bb)
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createPHI(
+    self.ptr_ty,
+    name=self.fresh_name("show_option_result"),
+  )
+  let _ = result.addIncoming(closed, some_end)
+  let _ = result.addIncoming(none_str, none_end)
+  self.drop_value(ResEnum(name), value)
+  (result : &@IR.Value)
+}
+
+///|
 /// Format any `Show`-capable value the static way: dispatch on the
 /// concrete `ResTy` to the same `mb_*_to_string` helpers the
 /// scalar `to_string` path uses, recursing into `Array` /
@@ -1684,6 +1746,8 @@ fn Lowerer::show_value(
     ResBytes => self.show_bytes_value(value)
     ResArray(_) | ResFixedArray(_) | ResUninitializedArray(_) =>
       self.show_array_value(ty, value)
+    ResEnum(name) if name == "Option" || name.starts_with("Option__") =>
+      self.show_option_value(name, value)
     _ =>
       raise FrontendError(
         "internal lowering error: Show formatting on unsupported type \{res_name(ty)}",
@@ -1708,6 +1772,22 @@ fn is_catch_all(pattern : SubPattern) -> Bool {
   match pattern {
     SPWild => true
     SPBind(_) => true
+    _ => false
+  }
+}
+
+/// Whether `pattern` always matches a `try`/`catch` payload (a
+/// raised error's `String` message): a wildcard/binding, or a
+/// single-`String`-argument error-constructor pattern
+/// (`Failure(err) => ...`). Such a case needs no pattern test.
+fn is_catch_payload_all(
+  pattern : SubPattern,
+  error_variants : Map[String, Bool],
+) -> Bool {
+  match pattern {
+    SPWild | SPBind(_) => true
+    SPConstr(variant, arg_pats) =>
+      arg_pats.length() == 1 && error_variants.contains(variant)
     _ => false
   }
 }
@@ -2772,6 +2852,11 @@ fn Lowerer::test_pattern(
       }
     SPConstr(variant, arg_pats) =>
       match ty {
+        ResString if arg_pats.length() == 1 && self.error_variants.contains(variant) =>
+          // Error-constructor handler pattern against the raised
+          // error's `String` message: always matches, with the
+          // payload value itself as the single argument.
+          self.test_pattern(arg_pats[0], ResString, value, fail_bb)
         ResEnum(enum_name) => {
           let variants = self.enum_variant_decls(enum_name)
           let mut tag = 0
@@ -3002,6 +3087,11 @@ fn Lowerer::bind_pattern(
     | SPDoubleLit(_) => ()
     SPConstr(variant, arg_pats) =>
       match ty {
+        ResString if arg_pats.length() == 1 && self.error_variants.contains(variant) =>
+          // Error-constructor handler pattern against the raised
+          // error's `String` message: the payload value itself is
+          // the single argument.
+          self.bind_pattern(arg_pats[0], ResString, value, env, scope, loops)
         ResEnum(enum_name) => {
           let variants = self.enum_variant_decls(enum_name)
           let mut variant_args : Array[Ty] = []
@@ -6790,6 +6880,110 @@ fn Lowerer::lower_expr(
       }
       None
     }
+    TEJsonInspect(elements, content) => {
+      // Build the expanded `Array[Int32]` with `mb_array_push_int`
+      // (an `Option` spread pushes its payload only when `Some`),
+      // then compare length and elements against `content`; any
+      // mismatch traps like `assert_eq`.
+      let result_ptr = self.call_runtime_ptr(
+        "moonbit_make_int32_array_raw",
+        [(self.ctx.getConstInt32(0) : &@IR.Value)],
+      )
+      let current_slot = self.builder.createAlloca(
+        self.ptr_ty,
+        name=self.fresh_name("json_inspect_result"),
+      )
+      let _ = self.builder.createStore(result_ptr, current_slot)
+      for element in elements {
+        match element {
+          JsonInspectPlain(typed) => {
+            let value = self.lower_as_value(
+              typed, env, mut_env, loops, "'@json.json_inspect' element",
+            )
+            let current = self.builder.createLoad(self.ptr_ty, current_slot)
+            let _ = self.builder.createStore(
+              self.call_runtime_ptr("mb_array_push_int", [current, value]),
+              current_slot,
+            )
+          }
+          JsonInspectSpread(typed) => {
+            // `Option[Int32]`: `Some` is variant 0, `None` is
+            // variant 1 (declaration order in `builtin_option_decl`,
+            // matching `option_is_some`'s tag-0 check).
+            let option_ptr = self.lower_as_value(
+              typed, env, mut_env, loops, "'@json.json_inspect' spread",
+            )
+            let func = self.builder.getInsertFunction()
+            let tag = self.meta_tag_value(option_ptr)
+            let some_bb = self.add_block(func, "json_inspect_some")
+            let merge_bb = self.add_block(func, "json_inspect_merge")
+            let _ = self.builder.createCondBr(
+              self.builder.createICmpEQ(
+                tag,
+                (self.ctx.getConstInt32(0) : &@IR.Value),
+              ),
+              some_bb,
+              merge_bb,
+            )
+            self.builder.setInsertPoint(some_bb)
+            let enum_name = match typed.ty {
+              ResEnum(name) => name
+              _ =>
+                raise FrontendError(
+                  "internal lowering error: '@json.json_inspect' spread is not an Option",
+                )
+            }
+            let mut some_args : Array[Ty] = []
+            for decl in self.enum_variant_decls(enum_name) {
+              if decl.name == "Some" {
+                some_args = decl.args
+                break
+              }
+            }
+            let payload_ty = self.variant_payload_type(some_args)
+            let payload = self.builder.createLoad(
+              self.i32_ty,
+              self.struct_field_ptr(option_ptr, payload_ty, 0),
+            )
+            let current = self.builder.createLoad(self.ptr_ty, current_slot)
+            let _ = self.builder.createStore(
+              self.call_runtime_ptr("mb_array_push_int", [current, payload]),
+              current_slot,
+            )
+            if !self.block_terminated() {
+              let _ = self.builder.createBr(merge_bb)
+            }
+            self.builder.setInsertPoint(merge_bb)
+          }
+        }
+      }
+      let expanded = self.builder.createLoad(self.ptr_ty, current_slot)
+      // The raw payload's length lives in the header `meta` field
+      // (the same word `mb_length` reads), updated by each push.
+      let expanded_len = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(expanded),
+      )
+      let expanded_shell = self.make_array_shell(expanded, expanded_len)
+      let content_value = self.lower_as_value(
+        content, env, mut_env, loops, "'@json.json_inspect' content",
+      )
+      let equal = self.json_inspect_equal(expanded_shell, content_value)
+      let func = self.builder.getInsertFunction()
+      let pass_bb = self.add_block(func, "json_inspect_pass")
+      let trap_bb = self.add_block(func, "json_inspect_trap")
+      let _ = self.builder.createCondBr(equal, pass_bb, trap_bb)
+      self.builder.setInsertPoint(trap_bb)
+      self.trap_ret()
+      self.builder.setInsertPoint(pass_bb)
+      if !self.block_terminated() {
+        self.drop_value(ResArray(ResInt), expanded_shell)
+      }
+      if !self.block_terminated() {
+        self.drop_value(content.ty, content_value)
+      }
+      None
+    }
     TEAssertTrue(target) => {
       let value = self.lower_as_value(
         target, env, mut_env, loops, "'assert_true' operand",
@@ -7065,6 +7259,8 @@ fn Lowerer::lower_expr(
       self.lower_bytes_view_eq(lhs, rhs, env, mut_env, loops)
     TEContainerEq(lhs, rhs) =>
       self.lower_container_eq(lhs, rhs, env, mut_env, loops)
+    TEEnumEq(lhs, rhs) =>
+      self.lower_enum_eq(lhs, rhs, env, mut_env, loops)
     TEBytesReadInt(target, index, kind) =>
       self.lower_bytes_read_int(target, index, kind, env, mut_env, loops)
     TEV128(intrinsic, args) =>
@@ -8732,6 +8928,190 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
 /// runtime code-unit comparison; floats use `FCmpOEQ`; everything
 /// else compares on the widened integer container, mirroring the
 /// `==` lowering in `TEBin`.
+///|
+/// Whether two `Array[Int32]` shells hold the same elements in
+/// the same order: lengths equal and every element equal. Used by
+/// the synthesized `@json.json_inspect`.
+fn Lowerer::json_inspect_equal(
+  self : Lowerer,
+  lhs : &@IR.Value,
+  rhs : &@IR.Value,
+) -> &@IR.Value raise {
+  let func = self.builder.getInsertFunction()
+  let lhs_len = self.array_len_value(lhs)
+  let rhs_len = self.array_len_value(rhs)
+  let lengths_equal = self.builder.createICmpEQ(lhs_len, rhs_len)
+  let equal_bb = self.add_block(func, "json_inspect_equal")
+  let loop_bb = self.add_block(func, "json_inspect_loop")
+  let mismatch_bb = self.add_block(func, "json_inspect_mismatch")
+  let done_bb = self.add_block(func, "json_inspect_done")
+  let _ = self.builder.createCondBr(lengths_equal, loop_bb, mismatch_bb)
+  self.builder.setInsertPoint(loop_bb)
+  let idx_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("json_inspect_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    idx_ptr,
+  )
+  let cond_bb = self.add_block(func, "json_inspect_cond")
+  let body_bb = self.add_block(func, "json_inspect_body")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let idx = self.builder.createLoad(self.i32_ty, idx_ptr)
+  let in_range = self.builder.createICmpSLT(idx, lhs_len)
+  let _ = self.builder.createCondBr(in_range, body_bb, equal_bb)
+  self.builder.setInsertPoint(body_bb)
+  let lhs_elem = self.builder.createLoad(
+    self.i32_ty,
+    self.array_element_ptr(lhs, self.i32_ty, idx),
+  )
+  let rhs_elem = self.builder.createLoad(
+    self.i32_ty,
+    self.array_element_ptr(rhs, self.i32_ty, idx),
+  )
+  let elements_equal = self.builder.createICmpEQ(lhs_elem, rhs_elem)
+  let next_bb = self.add_block(func, "json_inspect_next")
+  let _ = self.builder.createCondBr(elements_equal, next_bb, mismatch_bb)
+  self.builder.setInsertPoint(next_bb)
+  let next_idx = self.builder.createAdd(idx, (self.ctx.getConstInt32(1) : &@IR.Value))
+  let _ = self.builder.createStore(next_idx, idx_ptr)
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(equal_bb)
+  let _ = self.builder.createBr(done_bb)
+  self.builder.setInsertPoint(mismatch_bb)
+  let _ = self.builder.createBr(done_bb)
+  self.builder.setInsertPoint(done_bb)
+  // The result is decided by the two `done_bb` predecessors: the
+  // loop exhausting all elements (equal) or any mismatch edge.
+  let result = self.builder.createPHI(
+    (self.i1_ty : &@IR.Type),
+    name=self.fresh_name("json_inspect_result"),
+  )
+  let _ = result.addIncoming((self.ctx.getConstBool(true) : &@IR.Value), equal_bb)
+  let _ = result.addIncoming((self.ctx.getConstBool(false) : &@IR.Value), mismatch_bb)
+  result
+}
+
+/// `a == b` between two values of the same enum instance: the
+/// variant tags must match, and each payload field is compared
+/// (scalar by value, `String` by content). The operands are fresh
+/// owned references, released before the result is produced. A
+/// nested enum payload is not compared in the subset.
+fn Lowerer::lower_enum_eq(
+  self : Lowerer,
+  lhs : TypedExpr,
+  rhs : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let enum_name = match lhs.ty {
+    ResEnum(name) => name
+    _ =>
+      raise FrontendError(
+        "internal lowering error: enum equality target is not an enum",
+      )
+  }
+  let variants = self.enum_variant_decls(enum_name)
+  let lhs_value = self.lower_as_value(
+    lhs, env, mut_env, loops, "enum '==' target",
+  )
+  let rhs_value = self.lower_as_value(
+    rhs, env, mut_env, loops, "enum '==' argument",
+  )
+  let lhs_tag = self.meta_tag_value(lhs_value)
+  let rhs_tag = self.meta_tag_value(rhs_value)
+  let func = self.builder.getInsertFunction()
+  let tag_eq = self.builder.createICmpEQ(lhs_tag, rhs_tag)
+  let payload_bb = self.add_block(func, "enum_eq_payload")
+  let done_bb = self.add_block(func, "enum_eq_done")
+  let _ = self.builder.createCondBr(tag_eq, payload_bb, done_bb)
+  self.builder.setInsertPoint(payload_bb)
+  // `payload_bb` starts with `true`; each variant dispatch is a
+  // separate block that branches to `done_bb` with its own result,
+  // so `done_bb`'s PHI joins one incoming per dispatch block plus
+  // the tag-mismatch edge.
+  let incoming : Array[(&@IR.Value, @IR.BasicBlock)] = []
+  incoming.push(((self.ctx.getConstBool(false) : &@IR.Value), self.builder.getInsertBlock()))
+  // Each variant gets a dispatch block (tests the tag, branches
+  // to its body or the next dispatch) and a body block (compares
+  // payloads, branches to `done_bb`). Sharing one block for both
+  // made the second variant's dispatch branch to itself.
+  let dispatch_bbs : Array[@IR.BasicBlock] = []
+  let variant_bbs : Array[@IR.BasicBlock] = []
+  for _ in variants.iter() {
+    dispatch_bbs.push(self.add_block(func, "enum_eq_dispatch"))
+    variant_bbs.push(self.add_block(func, "enum_eq_variant"))
+  }
+  let _ = self.builder.createBr(dispatch_bbs[0])
+  self.builder.setInsertPoint(dispatch_bbs[0])
+  let mut variant_index = 0
+  for variant in variants.iter() {
+    let is_this = self.builder.createICmpEQ(
+      lhs_tag,
+      (self.ctx.getConstInt32(variant_index) : &@IR.Value),
+    )
+    let next_bb = match dispatch_bbs.get(variant_index + 1) {
+      Some(_) => dispatch_bbs[variant_index + 1]
+      None => done_bb
+    }
+    let _ = self.builder.createCondBr(is_this, variant_bbs[variant_index], next_bb)
+    self.builder.setInsertPoint(variant_bbs[variant_index])
+    let payload_ty = self.variant_payload_type(variant.args)
+    let mut result : &@IR.Value = (self.ctx.getConstBool(true) : &@IR.Value)
+    let mut field_index = 0
+    for arg_ty in variant.args.iter() {
+      let lhs_field = self.builder.createLoad(
+        self.field_type_for_ty(arg_ty),
+        self.struct_field_ptr(lhs_value, payload_ty, field_index),
+      )
+      let rhs_field = self.builder.createLoad(
+        self.field_type_for_ty(arg_ty),
+        self.struct_field_ptr(rhs_value, payload_ty, field_index),
+      )
+      let cmp = match ty_to_res(arg_ty) {
+        ResString => {
+          let cmp = self.call_runtime("mb_string_compare", [lhs_field, rhs_field])
+          self.builder.createICmpEQ(
+            self.builder.createSExt(cmp, (self.i64_ty : &@IR.IntegerType)),
+            (self.ctx.getConstInt64(0) : &@IR.Value),
+          )
+        }
+        ResFloat | ResDouble =>
+          self.builder.createFCmpOEQ(lhs_field, rhs_field)
+        ResEnum(_) =>
+          raise FrontendError(
+            "enum equality with nested enum payload is not supported in the subset",
+          )
+        _ => self.builder.createICmpEQ(lhs_field, rhs_field)
+      }
+      result = self.builder.createAnd(result, cmp)
+      field_index = field_index + 1
+    }
+    incoming.push((result, variant_bbs[variant_index]))
+    let _ = self.builder.createBr(done_bb)
+    if variant_index + 1 < variants.length() {
+      self.builder.setInsertPoint(next_bb)
+    }
+    variant_index = variant_index + 1
+  }
+  self.builder.setInsertPoint(done_bb)
+  let result = self.builder.createPHI(
+    (self.i1_ty : &@IR.Type),
+    name=self.fresh_name("enum_eq_result"),
+  )
+  for (value, bb) in incoming {
+    let _ = result.addIncoming(value, bb)
+  }
+  if !self.block_terminated() {
+    self.drop_value(lhs.ty, lhs_value)
+    self.drop_value(rhs.ty, rhs_value)
+  }
+  Some(result)
+}
+
 fn Lowerer::lower_assert_equal(
   self : Lowerer,
   ty : ResTy,
@@ -8950,6 +9330,7 @@ fn lower_program(
     func_bodies: Map([]),
     struct_fields: Map([]),
     enum_variants: Map([]),
+    error_variants: Map([]),
     layout_ids: Map([]),
     layout_variant_offsets: Map([]),
     closure_layouts: Map([]),
@@ -9219,6 +9600,11 @@ fn lower_program(
   }
   for decl in program.enums {
     lowerer.enum_variants.set(decl.name, decl.variants)
+    for variant in decl.variants {
+      if variant.args.length() == 1 && variant.args[0] is TyString {
+        lowerer.error_variants.set(variant.name, true)
+      }
+    }
   }
   // Raw C symbols taken by `extern "C"` declarations, so a user
   // function with the same name can be mangled away from them.
@@ -12191,11 +12577,14 @@ fn Lowerer::lower_try(
   // Catch block: match the payload (a String) against the cases.
   self.builder.setInsertPoint(catch_bb)
   let payload_value = self.builder.createLoad(self.ptr_ty, payload_slot)
+  if cases.length() == 0 {
+    raise FrontendError("internal lowering error: try/catch without cases")
+  }
   // A single unguarded catch-all (`_ => ...` / `msg => ...`) binds
   // directly; no test chain is needed.
   let last_case = cases[cases.length() - 1]
   if cases.length() == 1 &&
-    is_catch_all(last_case.pattern) &&
+    is_catch_payload_all(last_case.pattern, self.error_variants) &&
     last_case.guard_ is None {
     let body_env = env.copy()
     let scope : Array[OwnedBinding] = []
@@ -12269,7 +12658,7 @@ fn Lowerer::lower_try(
       trap_bb
     }
     self.builder.setInsertPoint(test_blocks[i])
-    if !is_catch_all(case_.pattern) {
+    if !is_catch_payload_all(case_.pattern, self.error_variants) {
       self.test_pattern(case_.pattern, ResString, payload_value, next_test)
     }
     if self.builder.getInsertBlock() != body_blocks[i] {
@@ -28421,6 +28810,13 @@ priv enum IterCursor {
   /// (`None` exhausts). The closure's `ResTy` rides along for
   /// cleanup; the element type is the `Option` payload type.
   IterConstrCursor(&@IR.Value, ResTy, ResTy)
+  /// A `let mut` binding wrapping an iterator chain (the
+  /// synthesized `Option::iter` builds its next-closure around a
+  /// `let mut consumed` flag). The cell pointer owns the bound
+  /// value; cleanup releases the cell and then the inner cursor.
+  /// Pulls delegate to `inner` directly, so the next-closure can
+  /// keep reading and flipping the shared cell.
+  IterLetMutCursor(&@IR.Value, IterCursor)
 }
 
 ///|
@@ -29215,6 +29611,31 @@ fn Lowerer::build_iter_cursor(
   loops : Array[LoopTarget],
 ) -> IterCursor raise {
   match chain.kind {
+    TELetMut(name, rhs, body) if !(rhs.ty is ResIter(_)) => {
+      // A `let mut` around a value that the chain body closes
+      // over (the synthesized `Option::iter`'s `consumed` flag):
+      // bind the cell, build the body cursor in the extended
+      // environment, and release the cell when the drain ends.
+      match self.bind_let_mut_value(name, rhs, env, mut_env) {
+        Some((body_env, body_mut)) => {
+          let cell = match body_mut.get(name) {
+            Some(cell) => cell
+            None =>
+              raise FrontendError(
+                "internal lowering error: 'let mut' in iterator chain has no cell",
+              )
+          }
+          IterLetMutCursor(
+            cell,
+            self.build_iter_cursor(body, body_env, body_mut, loops),
+          )
+        }
+        None =>
+          raise FrontendError(
+            "internal lowering error: 'let mut' in iterator chain is not a value",
+          )
+      }
+    }
     TEVar(name) =>
       // A bound Iter variable: borrow the persistent cursor its
       // binding owns. The borrower must never clean the cursor up
@@ -29732,6 +30153,13 @@ fn Lowerer::iter_cursor_cleanup(
     }
     IterConstrCursor(closure, _, closure_ty) =>
       self.drop_value(closure_ty, closure)
+    IterLetMutCursor(cell, inner) => {
+      // The closure's own reference to the cell is released with
+      // the inner cursor (via `IterConstrCursor`); the binding's
+      // reference is released here.
+      self.iter_cursor_cleanup(inner)
+      self.drop_value(ResFn([], ResUnit, None), cell)
+    }
   }
 }
 
@@ -29800,6 +30228,8 @@ fn Lowerer::iter_pull_cursor(
       Some(payload)
     }
     BorrowedCursor(inner) =>
+      self.iter_pull_cursor(inner, elem_bb, merge_bb, env, mut_env, loops)
+    IterLetMutCursor(_, inner) =>
       self.iter_pull_cursor(inner, elem_bb, merge_bb, env, mut_env, loops)
     IterTakeCursor(slot, inner) => {
       let func = self.builder.getInsertFunction()
@@ -30762,14 +31192,15 @@ fn Lowerer::lower_iter_each(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
-  let (first_ty, second_ty) = match target.ty {
-    ResIter(ResTuple([first, second])) => (first, second)
+  let (elem_ty, param_tys) = match target.ty {
+    ResIter(ResTuple([first, second])) =>
+      (ResTuple([first, second]), [first, second])
+    ResIter(elem) => (elem, [elem])
     _ =>
       raise FrontendError(
-        "internal lowering error: '.each()' target is not an Iter of pairs",
+        "internal lowering error: '.each()' target is not an Iter",
       )
   }
-  let elem_ty = ResTuple([first_ty, second_ty])
   let cursor = self.build_iter_cursor(target, env, mut_env, loops)
   let closure = self.lower_as_value(
     fun, env, mut_env, loops, "'.each()' function",
@@ -30784,25 +31215,31 @@ fn Lowerer::lower_iter_each(
     cursor, body_bb, merge_bb, env, mut_env, loops,
   )
   match pulled {
-    Some(pair) => {
+    Some(value) => {
       self.builder.setInsertPoint(body_bb)
-      let payload_ty = self.tuple_payload_type([first_ty, second_ty])
-      let first_value = self.builder.createLoad(
-        self.value_type(first_ty),
-        self.struct_field_ptr(pair, payload_ty, 0),
-      )
-      let second_value = self.builder.createLoad(
-        self.value_type(second_ty),
-        self.struct_field_ptr(pair, payload_ty, 1),
-      )
-      self.incref(second_ty, second_value)
+      let call_args = match elem_ty {
+        ResTuple([first, second]) => {
+          let payload_ty = self.tuple_payload_type([first, second])
+          let first_value = self.builder.createLoad(
+            self.value_type(first),
+            self.struct_field_ptr(value, payload_ty, 0),
+          )
+          let second_value = self.builder.createLoad(
+            self.value_type(second),
+            self.struct_field_ptr(value, payload_ty, 1),
+          )
+          self.incref(second, second_value)
+          [first_value, second_value]
+        }
+        _ => [value]
+      }
       let _ = self.call_closure_value_with(
         closure,
-        [first_value, second_value],
-        [first_ty, second_ty],
+        call_args,
+        param_tys,
         ResUnit,
       )
-      self.drop_value(elem_ty, pair)
+      self.drop_value(elem_ty, value)
       let _ = self.builder.createBr(cond_bb)
     }
     None => ()

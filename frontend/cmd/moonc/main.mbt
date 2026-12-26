@@ -432,6 +432,51 @@ fn scan_tests(file : String, source : String) -> Array[TestEntry] {
 }
 
 ///|
+/// Extract ` ```mbt check ` doctest blocks from a `README.mbt.md`
+/// source: returns `(line_number, body)` for every fenced block,
+/// where `line_number` is the 1-based line of the block's first
+/// `test` token in the original file and `body` is the fence
+/// contents (the `///|` doc comment and `test` block) as source
+/// text. Only the `check` fence kind is a test; other `mbt`
+/// fences (plain examples) are not compiled.
+fn extract_doctests(source : String) -> Array[(Int32, String)] {
+  let found : Array[(Int32, String)] = []
+  let lines = source.split("\n").to_array()
+  let mut in_fence = false
+  let mut block : Array[String] = []
+  let mut block_start = 0
+  for li in 0..<lines.length() {
+    let trimmed = lines[li].trim().to_owned()
+    if !in_fence {
+      if trimmed.starts_with("```mbt check") {
+        in_fence = true
+        block = []
+        block_start = li
+      }
+    } else if trimmed.starts_with("```") {
+      // Fence closed: record the block when it carries a `test`.
+      let mut test_line = -1
+      for bi in 0..<block.length() {
+        let btrim = block[bi].trim().to_owned()
+        if btrim.starts_with("test") &&
+          (btrim[4:].to_owned().trim().starts_with("{") ||
+          btrim[4:].to_owned().trim().starts_with("\"")) {
+          test_line = block_start + 1 + bi + 1
+          break
+        }
+      }
+      if test_line >= 0 {
+        found.push((test_line, block.join("\n")))
+      }
+      in_fence = false
+    } else {
+      block.push(lines[li].to_owned())
+    }
+  }
+  found
+}
+
+///|
 /// MoonBit compile target for `#cfg` evaluation from the `-target`
 /// flag: `native` (the default when the flag is absent), `wasm`,
 /// `js` and `wasm-gc` map to themselves. Any other value is passed
@@ -542,23 +587,71 @@ fn compile_assembly(
 /// return the quoted module paths in order. Only the declaration
 /// header is scanned (lines up to the closing `}`); the subset
 /// uses one `import` block per file in practice, and any quoted
-/// string inside it is a module path.
+/// string inside it is a module path. A trailing `for "test"`
+/// clause makes the block test-only: its paths are returned only
+/// in test mode (`test_mode` true), mirroring the frontend's
+/// `for "test"` handling; other `for "kind"` clauses are left to
+/// the frontend to reject.
 fn scan_import_paths(source : String) -> Array[String] {
+  scan_import_paths_test_mode(source, false)
+}
+
+///|
+/// Like `scan_import_paths`, but with test mode enabled.
+fn scan_import_paths_test_mode(source : String, test_mode : Bool) -> Array[String] {
   let paths : Array[String] = []
   let lines = source.split("\n").to_array()
   let mut in_import = false
+  let mut block_paths : Array[String] = []
+  let mut block_is_test_only = false
+  let mut pending_block = false
+  let flush_block = fn() -> Unit {
+    if !block_is_test_only || test_mode {
+      for path in block_paths {
+        paths.push(path)
+      }
+    }
+    block_paths = []
+    block_is_test_only = false
+  }
   for line_v in lines {
     let line = line_v.to_owned().trim()
+    if pending_block {
+      // The `}` line is already seen; a trailing `for "kind"` on
+      // the same or the following line decides test-only status.
+      // Flush on the next line that does not carry a `for` clause.
+      if line.contains("for") {
+        block_is_test_only = true
+        if line.contains("}") || line.ends_with("\"") {
+          flush_block()
+          pending_block = false
+        }
+        continue
+      } else {
+        flush_block()
+        pending_block = false
+        // Fall through: this line may start a new import.
+      }
+    }
     if !in_import {
       if line.starts_with("import") {
         in_import = true
+        block_paths = []
+        block_is_test_only = false
         // Fall through: the opening line may also carry a path.
       } else {
         continue
       }
     }
+    if line.contains("for") {
+      // The `for "kind"` clause (same line as `}` or the next)
+      // is not a package path: its quoted kind must not be
+      // collected as one.
+      block_is_test_only = true
+    }
     let mut j = 0
-    while j < line.length() {
+    while j < line.length() &&
+      !(j + 3 <= line.length() && line[j:j + 3].to_owned() == "for") {
       let c = Char::from_int(line[j].to_int())
       if c == '"' {
         let mut k = j + 1
@@ -567,7 +660,7 @@ fn scan_import_paths(source : String) -> Array[String] {
           path += Char::from_int(line[k].to_int()).to_string()
           k = k + 1
         }
-        paths.push(path)
+        block_paths.push(path)
         j = k + 1
       } else {
         j = j + 1
@@ -575,7 +668,14 @@ fn scan_import_paths(source : String) -> Array[String] {
     }
     if line.contains("}") {
       in_import = false
+      // A `for "kind"` clause may follow on the same line
+      // (`} for "test"`) or the next one; defer the flush so a
+      // following `for` line is not missed.
+      pending_block = true
     }
+  }
+  if pending_block {
+    flush_block()
   }
   paths
 }
@@ -607,6 +707,19 @@ fn is_prelude_injected_core_package(path : String) -> Bool {
 }
 
 ///|
+/// Whether `path` names a core package whose surface the
+/// frontend synthesizes instead of merging from source.
+/// `moonbitlang/core/test` is the test harness package: its
+/// assertion entry points (`@test.assert_eq` etc.) desugar to
+/// the frontend's own `SAssert*` forms, and merging its sources
+/// would pull in the whole core dependency closure.
+fn is_synthesized_core_package(path : String) -> Bool {
+  path == "moonbitlang/core/test" ||
+    path == "moonbitlang/core/json" ||
+    path == "moonbitlang/core/async/internal/test_util"
+}
+
+///|
 /// Map a package's module path (e.g. `"wzzc-dev/moonc_demo3/lib"`)
 /// to its source directory using the `-all-pkgs` JSON file moon
 /// writes before invoking `build-package`: entries carry
@@ -635,7 +748,14 @@ fn dep_dir_from_all_pkgs(
     None => derive_project_root(text)
   }
   for idx in 0..<roots.length() {
-    if idx < rels.length() && roots[idx] + "/" + rels[idx] == path {
+    // A workspace-root package has an empty `rel`, so its full
+    // path is the bare `root` (no trailing `/`).
+    let full_path = if rels[idx] == "" {
+      roots[idx]
+    } else {
+      roots[idx] + "/" + rels[idx]
+    }
+    if idx < rels.length() && full_path == path {
       // Core packages live under the toolchain's core tree
       // (the prebuilt bundle, or the `MOON_CORE_OVERRIDE`
       // checkout), NOT under the importing project's
@@ -737,10 +857,14 @@ extern "C" fn mbmoonc_list_dir(dir : String, dir_len : Int32) -> String = "mbmoo
 
 ///|
 /// Read every `.mbt` source file directly inside `dir`
-/// (excluding generated test drivers and markdown files) and
-/// concatenate them in sorted order. Returns `None` when the
-/// directory cannot be listed or has no usable sources.
-fn read_package_sources(dir : String) -> String? raise {
+/// (excluding generated test drivers, markdown, and `*_test.mbt`
+/// files) and concatenate them in sorted order, prepending the
+/// package's `moon.pkg` import blocks (unconditional, plus
+/// `for "test"` ones in test mode) when the sources carry no
+/// import block of their own — core packages declare their
+/// imports only in `moon.pkg`. Returns `None` when the directory
+/// cannot be listed or has no usable sources.
+fn read_package_sources(dir : String, test_mode : Bool) -> String? raise {
   let listing = mbmoonc_list_dir(dir, dir.length())
   if listing == "" {
     return None
@@ -763,10 +887,88 @@ fn read_package_sources(dir : String) -> String? raise {
     }
   }
   if combined == "" {
-    None
-  } else {
-    Some(combined)
+    return None
   }
+  if scan_import_paths_test_mode(combined, test_mode).length() == 0 {
+    let pkg_file = dir + "/moon.pkg"
+    if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 1 {
+      let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
+      let blocks = moon_pkg_import_blocks(pkg_text, test_mode, None)
+      if blocks != "" {
+        combined = blocks + "\n" + combined
+      }
+    }
+  }
+  Some(combined)
+}
+
+///|
+/// Extract the `import { ... }` blocks from a `moon.pkg` text,
+/// keeping unconditional blocks and (in test mode) `for "test"`
+/// ones. A trailing `} for "test"` clause may sit on the same
+/// line as `}` or the next one.
+fn moon_pkg_import_blocks(
+  pkg_text : String,
+  test_mode : Bool,
+  self_path : String?,
+) -> String {
+  let mut blocks = ""
+  let mut in_block = false
+  let mut block = ""
+  let mut block_is_test_only = false
+  let mut block_imports_self = false
+  let mut pending_block = false
+  let flush_block = fn() -> Unit {
+    // A blackbox build already synthesizes the package's own
+    // self-import (the library is passed as `-i <lib>.mi:<alias>`);
+    // dropping the `moon.pkg` copy avoids collecting the same
+    // package twice under two aliases.
+    if (!block_is_test_only || test_mode) && !block_imports_self {
+      blocks += block
+    }
+    block = ""
+    block_is_test_only = false
+    block_imports_self = false
+  }
+  for line_v in pkg_text.split("\n") {
+    let line = line_v.to_owned()
+    if pending_block {
+      if line.contains("for") {
+        block_is_test_only = true
+        if line.contains("}") || line.ends_with("\"") {
+          flush_block()
+          pending_block = false
+        }
+        continue
+      } else {
+        flush_block()
+        pending_block = false
+        // Fall through.
+      }
+    }
+    if line.trim().starts_with("import") {
+      in_block = true
+    }
+    if in_block {
+      block += line + "\n"
+      match self_path {
+        Some(self_pkg) if line.contains("\"" + self_pkg + "\"") =>
+          block_imports_self = true
+        _ => ()
+      }
+      if line.contains("for") {
+        block_is_test_only = true
+      }
+      if line.contains("}") {
+        in_block = false
+        pending_block = true
+      }
+    }
+  }
+  if pending_block {
+    flush_block()
+  }
+  blocks
 }
 
 ///|
@@ -795,22 +997,19 @@ fn resolve_dep_dir(
   }
   match mi_path {
     Some(mi) => {
-      // `<root>/_build/<target>/<mode>/build/<rel>/<basename>.mi`
-      // -> `<root>/<rel>`.
+      // `<root>/_build/<target>/<mode>/test/<rel>/<basename>.mi`
+      // (test builds) or `<root>/_build/<target>/<mode>/build/
+      // <rel>/<basename>.mi` -> `<root>/<rel>`: skip the
+      // target/mode/(test|build) prefix after `_build`.
       let parts = mi.split("/").to_array()
-      let rel_parts : Array[String] = []
-      let mut seen_build = false
-      for part in parts {
-        if part == "_build" {
-          seen_build = true
-          continue
-        }
-        if seen_build {
-          rel_parts.push(part.to_owned())
+      let mut build_idx = -1
+      for idx in 0..<parts.length() {
+        if parts[idx] == "_build" {
+          build_idx = idx
         }
       }
-      if rel_parts.length() > 1 {
-        let source_rel = rel_parts[0:rel_parts.length() - 1].join("/")
+      if build_idx >= 0 && parts.length() - build_idx > 4 {
+        let source_rel = parts[build_idx + 4:parts.length() - 1].map(p => p.to_owned()).join("/")
         match p.workspace_path {
           Some(root) => return Some(root + "/" + source_rel)
           None => return Some(source_rel)
@@ -840,7 +1039,7 @@ fn collect_import_sources(
   out : Map[String, String],
   collected : Array[String],
 ) -> Unit raise {
-  for path in scan_import_paths(source) {
+  for path in scan_import_paths_test_mode(source, p.test_mode) {
     // Prelude-injected core packages are supplied by the
     // frontend's built-in prelude, not merged from source.
     // Every other core package is resolved and merged from
@@ -848,7 +1047,9 @@ fn collect_import_sources(
     // can be located the error below names the package so the
     // harness can attribute the failure per package instead
     // of silently falling back to a prebuilt `.core`.
-    if is_prelude_injected_core_package(path) || seen.get(path) is Some(true) {
+    if is_prelude_injected_core_package(path) ||
+      is_synthesized_core_package(path) ||
+      seen.get(path) is Some(true) {
       continue
     }
     if stack.contains(path) {
@@ -860,7 +1061,18 @@ fn collect_import_sources(
         ")",
       )
     }
-    let dir = match resolve_dep_dir(p, path, mi_for.get(path)) {
+    // `mi_for` is keyed by import alias; the alias defaults to
+    // the path's last segment, and an explicit `@alias` import
+    // may differ, so fall back to the last segment when the
+    // full path is not a key.
+    let mi_path = match mi_for.get(path) {
+      Some(mi) => Some(mi)
+      None => {
+        let segments = path.split("/").to_array()
+        mi_for.get(segments[segments.length() - 1].to_owned())
+      }
+    }
+    let dir = match resolve_dep_dir(p, path, mi_path) {
       Some(d) => d
       None =>
         raise ShimError(
@@ -869,7 +1081,10 @@ fn collect_import_sources(
           "' (no -pkg-sources / -all-pkgs entry)",
         )
     }
-    let dep_source = match read_package_sources(dir) {
+    // Imported packages are extracted in library mode by the
+    // frontend, so only their unconditional import blocks are
+    // prepended; `for "test"` blocks belong to their own tests.
+    let dep_source = match read_package_sources(dir, false) {
       Some(s) => s
       None =>
         raise ShimError(
@@ -900,11 +1115,30 @@ fn do_gen_test_info(p : Parsed) -> Unit raise {
     // `-doctest-only` excludes a file's ordinary `test` blocks
     // from the blackbox info (measured: `math.mbt` reports `[]`
     // while `math_test.mbt` still reports its tests), so the
-    // filter applies only to non-`*_test.mbt` files.
+    // filter applies only to non-`*_test.mbt` files. Markdown
+    // files report their ` ```mbt check ` doctest blocks (name
+    // `null`, line = the `test` line in the original file).
     let entries = if is_generated_driver(path) ||
-      is_markdown(path) ||
       (p.doctest_only.contains(path) && !key.ends_with("_test.mbt")) {
       []
+    } else if is_markdown(path) {
+      let mut local = 0
+      let found : Array[TestEntry] = []
+      for (line_no, body) in extract_doctests(read_file(path)) {
+        let mut name : String? = None
+        for scan_entry in scan_tests(key, body) {
+          name = scan_entry.name
+        }
+        found.push({
+          file: key,
+          local_index: local,
+          global_index: local,
+          name,
+          line: line_no,
+        })
+        local = local + 1
+      }
+      found
     } else {
       scan_tests(key, read_file(path))
     }
@@ -942,13 +1176,15 @@ fn do_build_package(p : Parsed) -> Unit raise {
     Some(k) => k
     None => raise ShimError("build-package: missing -pkg")
   }
-  // Filter out generated drivers, markdown, and doctest-only
-  // files; the remaining sources are compiled as one package.
+  // Filter out generated drivers and doctest-only files; the
+  // remaining sources are compiled as one package. Markdown
+  // doctests (`README.mbt.md` ` ```mbt check ` fences) are not
+  // source files: in blackbox builds their `test` blocks join
+  // the compiled program under their own file name (see below),
+  // while library/internal builds drop them.
   let sources : Array[String] = []
   for path in p.positionals {
-    if is_generated_driver(path) ||
-      is_markdown(path) ||
-      p.doctest_only.contains(path) {
+    if is_generated_driver(path) || p.doctest_only.contains(path) {
       continue
     }
     sources.push(path)
@@ -965,6 +1201,35 @@ fn do_build_package(p : Parsed) -> Unit raise {
   // source file. The sources are still compiled either way (the
   // generated driver calls into them).
   for path in sources {
+    if is_markdown(path) {
+      if p.blackbox_test {
+        let text = read_file(path)
+        let mut local = 0
+        for (line_no, body) in extract_doctests(text) {
+          if combined != "" {
+            combined += "\n\n"
+          }
+          combined += body
+          // The block body may carry a named `test`; recover the
+          // name from the body itself so the .core header lists
+          // it, matching `scan_tests` for .mbt files.
+          let mut name : String? = None
+          for scan_entry in scan_tests(basename(path), body) {
+            name = scan_entry.name
+          }
+          tests.push({
+            file: basename(path),
+            local_index: local,
+            global_index: global,
+            name,
+            line: line_no,
+          })
+          local = local + 1
+          global = global + 1
+        }
+      }
+      continue
+    }
     let text = read_file(path)
     if combined != "" {
       combined += "\n\n"
@@ -994,40 +1259,94 @@ fn do_build_package(p : Parsed) -> Unit raise {
   }
   let import_sources : Map[String, String] = Map([])
   let import_source_paths : Array[String] = []
+  // Blackbox test builds compile the package's own library as a
+  // dependency: moon passes `-i <lib>.mi:<alias>` for it and only
+  // the `*_test.mbt` files as positionals. The library sources
+  // must be merged as an import (mangled under the alias) rather
+  // than concatenated into the same program, or a `@alias.name`
+  // reference in a test file would look like an unimported
+  // package. Synthesize the import declaration for the alias
+  // here so `collect_import_sources` resolves it from the `.mi`
+  // path, exactly like any other dependency.
+  let mut compile_source = combined
+  let mut self_import_pkg : String? = None
+  if p.blackbox_test {
+    for (mi, alias_) in p.imports {
+      // Only the self-import names the package under test: its
+      // `.mi` lives under the workspace's own `_build` tree,
+      // while other imports (builtin, prelude, test) live under
+      // the toolchain's core tree, also a `_build` path. The
+      // library package name is the blackbox package name with
+      // the `_blackbox_test` suffix stripped from its last
+      // segment.
+      let mi_base = basename(mi)
+      let under_workspace = match p.workspace_path {
+        Some(root) => mi.starts_with(root + "/_build/")
+        None => mi.contains("_build")
+      }
+      let is_self_import = mi_base == alias_ + ".mi" && under_workspace
+      if is_self_import {
+        let pkg_parts = pkg.split("/").to_array()
+        let last = pkg_parts[pkg_parts.length() - 1].to_owned()
+        if last.ends_with("_blackbox_test") {
+          let lib_last = last[0:last.length() - "_blackbox_test".length()].to_owned()
+          let lib_parts = pkg_parts[0:pkg_parts.length() - 1].map(p => p.to_owned())
+          lib_parts.push(lib_last)
+          let source_pkg = lib_parts.join("/")
+          if source_pkg != pkg {
+            self_import_pkg = Some(source_pkg)
+            compile_source =
+              "import { \"\{source_pkg}\" @\{alias_} }\n" + compile_source
+          }
+        }
+      }
+    }
+  } else if p.test_mode {
+    // An internal test build compiles the package's own library
+    // sources plus the generated driver: a `for "test"`
+    // self-import in `moon.pkg` would merge the package's own
+    // declarations a second time (duplicate builtin methods).
+    // Record the self path so the `moon.pkg` block extraction
+    // below drops it, while the other `for "test"` imports
+    // (`test`, `json`, ...) are still prepended.
+    self_import_pkg = Some(pkg)
+  }
   // Imports may live in the package's `moon.pkg` instead of a
   // `.mbt` file (official moon requires that form; demo3's
   // packages use the `.mbt` form). When the sources carry no
-  // import block, prepend the `moon.pkg` import block to the
-  // source handed to the frontend as well, so both the
-  // dependency collection and the frontend's own import
-  // context see the same imports.
-  let mut compile_source = combined
-  if scan_import_paths(combined).length() == 0 {
+  // import block other than the synthesized blackbox self-import,
+  // prepend the `moon.pkg` import blocks to the source handed to
+  // the frontend as well, so both the dependency collection and
+  // the frontend's own import context see the same imports.
+  let mut pkg_imports_pending = scan_import_paths(combined).length() == 0
+  if !pkg_imports_pending && p.blackbox_test {
+    // The only import in `compile_source` may be the synthesized
+    // self-import; the test-only imports still live in moon.pkg.
+    pkg_imports_pending = true
+  }
+  if pkg_imports_pending {
     match p.pkg_sources.get(pkg) {
       Some(dir) => {
         let pkg_file = dir + "/moon.pkg"
         if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 1 {
-          // Only the `import { ... }` block is valid `.mbt`
-          // syntax; `pkgtype(...)` and `options(...)` are
-          // `moon.pkg`-only statements the frontend parser
-          // rejects.
           let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
-          let mut block = ""
-          let mut in_block = false
-          for line_v in pkg_text.split("\n") {
-            let line = line_v.to_owned()
-            if line.trim().starts_with("import") {
-              in_block = true
-            }
-            if in_block {
-              block += line + "\n"
-              if line.contains("}") {
-                break
-              }
-            }
-          }
-          if block != "" {
-            compile_source = block + "\n" + combined
+          // A `for "test"` block applies in any `-test-mode`
+          // build: an internal test build compiles the library
+          // sources plus the generated driver, and its test
+          // files use `for "test"` imports (`test`, `json`,
+          // ...) without re-declaring them. A `for "test"`
+          // self-import would merge the package's own
+          // declarations a second time, so the self path is
+          // always excluded (blackbox builds synthesize the
+          // self-import separately; internal builds need it
+          // not at all). Library builds pass `test_mode=false`
+          // here.
+          let pkg_test_mode = p.test_mode
+          let blocks = moon_pkg_import_blocks(
+            pkg_text, pkg_test_mode, self_import_pkg,
+          )
+          if blocks != "" {
+            compile_source = blocks + "\n" + compile_source
           }
         }
       }

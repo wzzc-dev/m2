@@ -441,6 +441,18 @@ priv enum SubExpr {
   /// Array literal `[e0, e1, ...]` (elements must all share one type:
   /// `Int`, `Bool`, `String`, or a nested `Array[...]`; no spread)
   SArrayLit(Array[SubExpr])
+  /// `..expr` inside an array literal: spreads an `Array[T]` or an
+  /// `Option[T]` (`Some(x)` contributes one element, `None` none).
+  /// Only consumed by the synthesized `@json.json_inspect` check;
+  /// a general `SArrayLit` containing one is rejected at typecheck.
+  SArraySpread(SubExpr)
+  /// Synthesized `@json.json_inspect(value, content=[...])`: the
+  /// value is an array literal whose `..Option` spreads are
+  /// expanded at runtime and the resulting `Array[Int32]` compared
+  /// element-wise against the `content` literal. The `json`
+  /// package's own `ToJson` dispatch is not merged; this covers
+  /// the `Array[Int32?]` shape core's `option` test uses.
+  SJsonInspect(SubExpr, SubExpr)
   /// Empty array iterator `[||]` (core `Iter::Iter` with an always-
   /// exhausted next closure): a lazy single-pass `Iter[T]` that
   /// immediately yields `None`. Its element type is fixed only by
@@ -2132,6 +2144,28 @@ fn builtin_receiver_key(type_name : String) -> String {
   match sep {
     Some(index) => type_name.substring(start=index + 2)
     None => type_name
+  }
+}
+
+///|
+/// Fold a compile-time string literal expression to its UTF-16
+/// code units: a plain `SStringLit`, or a `+` concatenation of
+/// such literals (how a `#|...| ` multiline string with several
+/// text segments extracts). Anything else (an interpolation, a
+/// variable, a call) is not a literal and yields `None`.
+fn fold_string_literal(expr : SubExpr) -> Array[Int32]? {
+  match expr {
+    SStringLit(units) => Some(units)
+    SBin("+", lhs, rhs) =>
+      match fold_string_literal(lhs) {
+        Some(left) =>
+          match fold_string_literal(rhs) {
+            Some(right) => Some(left + right)
+            None => None
+          }
+        None => None
+      }
+    _ => None
   }
 }
 
@@ -5017,6 +5051,122 @@ fn extract_expr(
               }
             _ => ()
           }
+          // `@test.assert_eq` / `@test.assert_true` /
+          // `@test.assert_false` are the test package's assertion
+          // entry points (core's `test` re-exports `debug`'s
+          // `assert_eq`); they desugar to the same `SAssert*`
+          // forms as the bare spellings, without merging the
+          // `test` package (whose dependency closure is the whole
+          // core). The import itself must still be present.
+          match id.name {
+            Dot(pkg~, id~) =>
+              if pkg == "test" &&
+                (id == "assert_eq" || id == "assert_true" || id == "assert_false") {
+                if !ctx.imports.any(imp => imp.alias_ == "test") {
+                  raise error_at(
+                    loc,
+                    "qualified call 'test::\{id}' uses unimported package 'test' in the subset",
+                  )
+                }
+                match id {
+                  "assert_eq" =>
+                    if arguments.length() != 2 {
+                      raise error_at(
+                        loc, "'@test.assert_eq' takes exactly two arguments in the subset",
+                      )
+                    } else {
+                      return SAssertEq(arguments[0], arguments[1])
+                    }
+                  "assert_true" =>
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'@test.assert_true' takes exactly one argument in the subset",
+                      )
+                    } else {
+                      return SAssertTrue(arguments[0])
+                    }
+                  _ =>
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'@test.assert_false' takes exactly one argument in the subset",
+                      )
+                    } else {
+                      return SAssertFalse(arguments[0])
+                    }
+                }
+              }
+            _ => ()
+          }
+          // `@test_util.increase_current_thread_priority` only
+          // raises the current thread's scheduler priority for
+          // timing-sensitive tests (extern "C" on native, a no-op
+          // elsewhere); the subset accepts it as a no-op. The
+          // import itself must still be present.
+          match id.name {
+            Dot(pkg~, id~) =>
+              if pkg == "test_util" && id == "increase_current_thread_priority" {
+                if !ctx.imports.any(imp => imp.alias_ == "test_util") {
+                  raise error_at(
+                    loc,
+                    "qualified call 'test_util::increase_current_thread_priority' uses unimported package 'test_util' in the subset",
+                  )
+                }
+                if arguments.length() != 0 {
+                  raise error_at(
+                    loc, "'@test_util.increase_current_thread_priority' takes no arguments in the subset",
+                  )
+                }
+                return SUnitLit
+              }
+            _ => ()
+          }
+          // `@json.json_inspect` is the `json` package's snapshot
+          // assertion; merging `json` (a 58-package closure with
+          // generic `ToJson` trait dispatch) is out of scope, so
+          // the `Array[Int32?]` shape core's `option` test uses
+          // desugars to `SJsonInspect`, which typecheck expands
+          // and compares element-wise. The import itself must
+          // still be present.
+          match id.name {
+            Dot(pkg~, id~) =>
+              if pkg == "json" && id == "json_inspect" {
+                if !ctx.imports.any(imp => imp.alias_ == "json") {
+                  raise error_at(
+                    loc,
+                    "qualified call 'json::json_inspect' uses unimported package 'json' in the subset",
+                  )
+                }
+                if arguments.length() != 1 {
+                  raise error_at(
+                    loc, "'@json.json_inspect' takes exactly one positional argument in the subset",
+                  )
+                }
+                let mut content : SubExpr? = None
+                for (label, value, _) in labelled {
+                  if label != "content" {
+                    raise error_at(
+                      loc,
+                      "'@json.json_inspect' argument must be labelled 'content~' in the subset",
+                    )
+                  }
+                  match content {
+                    Some(_) =>
+                      raise error_at(
+                        loc, "'@json.json_inspect' takes at most one 'content~' argument in the subset",
+                      )
+                    None => content = Some(value)
+                  }
+                }
+                match content {
+                  Some(content_value) => return SJsonInspect(arguments[0], content_value)
+                  None =>
+                    raise error_at(
+                      loc, "'@json.json_inspect' requires a 'content~' argument in the subset",
+                    )
+                }
+              }
+            _ => ()
+          }
           let name = match id.name {
             Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, loc)
             Ident(name~) => resolve_using_name(ctx, name)
@@ -5025,12 +5175,13 @@ fn extract_expr(
                 loc, "qualified identifiers are not supported in the subset",
               )
           }
-          if name == "inspect" {
-            // `inspect(value)` prints the value; `inspect(value,
-            // content="expected")` asserts the Show formatting.
-            // Checked before the labelled-call early return below:
-            // `content~` is an `SInspect` argument, not a
-            // `SLabelledCall` parameter.
+          if name == "inspect" || name == "debug_inspect" {
+            // `inspect(value)` / `debug_inspect(value)` (prelude
+            // re-export of `@debug.debug_inspect`) print the value;
+            // with `content="expected"` they assert the Show
+            // formatting. Checked before the labelled-call early
+            // return below: `content~` is an `SInspect` argument,
+            // not a `SLabelledCall` parameter.
             if arguments.length() != 1 {
               raise error_at(
                 loc, "'inspect' takes exactly one positional argument in the subset",
@@ -5050,9 +5201,9 @@ fn extract_expr(
                   )
                 None => ()
               }
-              match label_value {
-                SStringLit(units) => content = Some(units)
-                _ =>
+              match fold_string_literal(label_value) {
+                Some(units) => content = Some(units)
+                None =>
                   raise error_at(
                     loc, "'inspect' 'content~' must be a string literal in the subset",
                   )
@@ -5087,6 +5238,17 @@ fn extract_expr(
               )
             }
             SPrint(arguments[0], name == "println")
+          } else if name == "ignore" {
+            // Builtin `ignore[T](T) -> Unit`: evaluate the value
+            // and discard it (used to silence `unused value`
+            // warnings on panicking calls, e.g. `x.unwrap() |>
+            // ignore`).
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'ignore' takes exactly one argument in the subset",
+              )
+            }
+            SSeq([arguments[0]], SUnitLit)
           } else if name == "assert_eq" {
             if arguments.length() != 2 {
               raise error_at(
@@ -5287,6 +5449,46 @@ fn extract_expr(
               match constr.extra_info {
                 TypeName(type_name) => {
                   let type_name_str = extract_long_ident(type_name.name) catch {
+                    FrontendError(_) => ""
+                  }
+                  match
+                    ctx.builtin_methods.get(
+                      builtin_receiver_key(type_name_str) +
+                      "::" +
+                      constr.name.name,
+                    ) {
+                    Some(internal) => return SCall(internal, arguments)
+                    None => ()
+                  }
+                }
+                // `@alias.Type()` (a capitalized qualified call
+                // whose name is the type itself, e.g.
+                // `@fnv.Fnv32a()`) parses as `Constr` with
+                // `Package(alias)`: the receiver is the constructor
+                // name itself. A declared `Type::Type()` in the
+                // imported package is a function call, not an enum
+                // variant.
+                Package(pkg) => {
+                  let _ = pkg
+                  match
+                    ctx.builtin_methods.get(
+                      constr.name.name + "::" + constr.name.name,
+                    ) {
+                    Some(internal) if arguments.length() == 0 =>
+                      return SCall(internal, arguments)
+                    _ => ()
+                  }
+                }
+                // `@alias.Type::method(args)` parses as `Constr` with
+                // `TypeNameWithConstrPackage`: the receiver is the
+                // qualified type name. A declared `Type::method`
+                // (e.g. `Fnv32a::Fnv32a()` in an imported package)
+                // is a function call, not an enum variant.
+                TypeNameWithConstrPackage(type_name~, pkg~) => {
+                  let _ = pkg
+                  let type_name_str = extract_long_ident(
+                    type_name.name,
+                  ) catch {
                     FrontendError(_) => ""
                   }
                   match
@@ -6584,10 +6786,24 @@ fn extract_expr(
       }
       STupleLit(elements)
     }
-    ArraySpread(loc~, ..) =>
-      raise error_at(
-        loc, "array spread literals are not supported in the subset",
-      )
+    ArraySpread(elems~, is_iter~, loc~) =>
+      if is_iter {
+        raise error_at(
+          loc, "iterator spread literals are not supported in the subset",
+        )
+      } else {
+        let elements : Array[SubExpr] = []
+        for elem in elems.to_array() {
+          match elem {
+            Regular(expr) => elements.push(extract_expr(expr, ctx))
+            Spread(expr~, loc~) => {
+              let _ = loc
+              elements.push(SArraySpread(extract_expr(expr, ctx)))
+            }
+          }
+        }
+        SArrayLit(elements)
+      }
     ListComprehension(kind~, guard_~, body~, is_iter~, loc~) => {
       if is_iter {
         raise error_at(
@@ -6772,6 +6988,21 @@ fn extract_expr(
               )
             }
             _ => ()
+          }
+          // A bare built-in zero-argument variant as the receiver
+          // (`None.unwrap_or_else(...)`, `Ok.unwrap_or(...)`): the
+          // parser reports it as a `Constr` with `NoExtraInfo`,
+          // which would otherwise fall through to the effect
+          // operation spelling below.
+          if is_builtin_variant(constr.name.name) {
+            let (positional, labelled) = extract_call_args(args, loc, ctx)
+            reject_labelled(labelled, loc)
+            return SMethodCall(
+              SEnumConstr(constr.name.name, []),
+              method_name.name,
+              positional,
+              [],
+            )
           }
           // `Bytes::make` / `Bytes::from_array` -- core constructors
           // on the `Bytes` type (not effect operations).
@@ -8905,23 +9136,45 @@ fn extract_expr(
       }
     }
     MultilineString(elems~, loc~) => {
-      // `#|...|`: the lexer delivers each text segment already
-      // dedented and newline-joined, with `\{...}` holes as
-      // `Interp` elements. Decode segments as plain text (no
-      // escape processing — a backslash is literal) and rebuild
-      // interpolations through the ordinary `extract_interp`
-      // path, so a plain multiline string is a `SStringLit` and
-      // one with holes concatenates like a normal `Interp`.
+      // `#|...|`: the lexer emits one token per source line
+      // (a bare `#|` closing line yields an empty `String`
+      // element), with the text after `#|` as-is and `\{...}`
+      // holes as `Interp` elements. Every line except the last
+      // contributes a trailing newline, so append `'\n'` after
+      // each non-final element; the final (closing) element
+      // contributes its text only. Decode text as plain text
+      // (no escape processing — a backslash is literal) and
+      // rebuild interpolations through the ordinary
+      // `extract_interp` path, so a plain multiline string is a
+      // `SStringLit` and one with holes concatenates like a
+      // normal `Interp`.
+      let parts = elems.to_array()
       let mut result : SubExpr? = None
-      for elem in elems.to_array() {
-        let part = match elem {
+      let mut i = 0
+      while i < parts.length() {
+        let part = match parts[i] {
           String(text) => SStringLit(string_units(text))
-          Interp(sub_elems) => extract_interp(sub_elems, loc, ctx)
+          Interp(sub_elems) =>
+            if sub_elems.length() == 0 {
+              SStringLit([])
+            } else {
+              extract_interp(sub_elems, loc, ctx)
+            }
+        }
+        let part = if i + 1 < parts.length() {
+          if part is SStringLit(units) {
+            SStringLit(units + [10])
+          } else {
+            SBin("+", part, SStringLit([10]))
+          }
+        } else {
+          part
         }
         result = match result {
           Some(acc) => Some(SBin("+", acc, part))
           None => Some(part)
         }
+        i += 1
       }
       match result {
         Some(expr) => expr
@@ -12307,7 +12560,7 @@ fn is_builtin_enum_decl(decl : @syntax.TypeDecl) -> Bool {
 fn extract_program(
   source : String,
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
-  extract_program_with_prefix(source, None, "native", Map([]), Map([]))
+  extract_program_with_prefix_test_mode(source, None, "native", Map([]), Map([]), false)
 }
 
 ///|
@@ -12439,10 +12692,22 @@ fn import_decls_of(
   file_targets : Map[String, Array[String]],
   target : String,
 ) -> Array[SubImport] raise FrontendError {
+  import_decls_of_test_mode(source, file_targets, target, false)
+}
+
+///|
+/// Like `import_decls_of`, but in test mode `for "test"` imports
+/// are collected too (they are only visible to test files).
+fn import_decls_of_test_mode(
+  source : String,
+  file_targets : Map[String, Array[String]],
+  target : String,
+  test_mode : Bool,
+) -> Array[SubImport] raise FrontendError {
   let (_, rewritten) = parse_effect_declarations(
     filter_source_by_file_targets(source, file_targets, target),
   )
-  collect_import_ctx(parse_impls(rewritten)).imports
+  collect_import_ctx_test_mode(parse_impls(rewritten), test_mode).imports
 }
 
 ///|
@@ -12453,12 +12718,13 @@ fn extract_program_with_file_targets(
   import_sources : Map[String, String],
   imported_methods : Map[String, String],
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
-  extract_program_with_prefix(
+  extract_program_with_prefix_test_mode(
     filter_source_by_file_targets(source, file_targets, target),
     None,
     target,
     import_sources,
     imported_methods,
+    false,
   )
 }
 
@@ -12485,9 +12751,28 @@ fn extract_program_with_prefix(
   import_sources : Map[String, String],
   imported_methods : Map[String, String],
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
+  extract_program_with_prefix_test_mode(
+    source, prefix, target, import_sources, imported_methods, false,
+  )
+}
+
+///|
+/// Like `extract_program_with_prefix`, but in test mode
+/// `for "test"` imports are collected (they are only visible to
+/// test files). Imported packages themselves are always
+/// extracted with `test_mode=false`: their `for "test"` imports
+/// belong to their own test files, not to this compilation.
+fn extract_program_with_prefix_test_mode(
+  source : String,
+  prefix : String?,
+  target : String,
+  import_sources : Map[String, String],
+  imported_methods : Map[String, String],
+  test_mode : Bool,
+) -> (SubProgram, ExtractCtx) raise FrontendError {
   let (effects, rewritten) = parse_effect_declarations(source)
   let impls = parse_impls(rewritten)
-  let collected = collect_import_ctx(impls)
+  let collected = collect_import_ctx_test_mode(impls, test_mode)
   let local_funcs : Array[String] = []
   for impl_ in impls {
     match impl_ {
@@ -13924,14 +14209,26 @@ fn first_unresolved_const_ref(
 /// declaration is extracted by `extract_program` afterwards.
 /// `import { "path" @alias }` binds `alias` (default: last path
 /// segment) to `path`; `import { "path" @alias* }` and `for "kind"`
-/// imports are rejected. `using @alias { name }` / `{ name as
-/// local }` binds a `Value` function name or a `Const` top-level
-/// constant; `type`/`trait` usings are recorded separately. `pub
-/// using` re-exports the named symbols through this package (see
-/// `check_program_with_imports`); usings of unimported packages are
-/// rejected. Duplicate aliases or local names are rejected.
+/// imports are rejected except `for "test"` in test mode, which is
+/// collected like an ordinary import (test-only dependencies).
+/// `using @alias { name }` / `{ name as local }` binds a `Value`
+/// function name or a `Const` top-level constant; `type`/`trait`
+/// usings are recorded separately. `pub using` re-exports the named
+/// symbols through this package (see `check_program_with_imports`);
+/// usings of unimported packages are rejected. Duplicate aliases or
+/// local names are rejected.
 fn collect_import_ctx(
   impls : Array[@syntax.Impl],
+) -> ExtractCtx raise FrontendError {
+  collect_import_ctx_test_mode(impls, false)
+}
+
+///|
+/// Like `collect_import_ctx`, but in test mode `for "test"` imports
+/// are collected as ordinary imports.
+fn collect_import_ctx_test_mode(
+  impls : Array[@syntax.Impl],
+  test_mode : Bool,
 ) -> ExtractCtx raise FrontendError {
   let imports : Array[SubImport] = []
   let usings : Array[SubUsing] = []
@@ -13939,7 +14236,16 @@ fn collect_import_ctx(
   for impl_ in impls {
     match impl_ {
       TopImport(kind~, packages~, loc~) => {
+        // A `for "<kind>"` block is visible only in the matching
+        // build: `test` and `wbtest` imports belong to test files
+        // (internal/blackbox and whitebox builds both run with
+        // `-test-mode`), so in a library build every `for` block is
+        // skipped outright; in test mode `test`/`wbtest` blocks are
+        // collected like ordinary imports and any other kind is
+        // rejected.
         match kind {
+          Some(k) if test_mode && (k == "test" || k == "wbtest") => ()
+          Some(_) if !test_mode => continue
           Some(k) =>
             raise error_at(
               loc,
