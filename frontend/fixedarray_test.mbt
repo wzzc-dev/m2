@@ -357,3 +357,17 @@ test "FixedArray unsafe_view lowers as an owned-reference transfer" {
     "fn f(xs : FixedArray[Int]) -> Int { xs.unsafe_view(start=0).length() }", "'.unsafe_view()' requires both 'start~' and 'end~' in the subset",
   )
 }
+
+///|
+/// An unannotated `makei` index parameter is filled with `Int`
+/// when the element type is still unknown (the `edit_distance`
+/// rolling-row shape: `FixedArray::makei(n + 1, j => j)`); the
+/// return type comes from the body, so `j` denotes the index.
+test "FixedArray::makei fills an unannotated index parameter with Int" {
+  let source =
+    #|fn row(n : Int) -> FixedArray[Int] {
+    #|  FixedArray::makei(n + 1, j => j)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call ptr @moonbit_make_int32_array_raw(i32 ")
+}

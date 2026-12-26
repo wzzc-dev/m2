@@ -9753,6 +9753,10 @@ fn check_prim(
       let b = check_arg(arg_exprs[1], None)
       if name == "%f64_ne" || name == "%f32.ne" {
         same_float(a, b, "operands")
+      } else if res_eq(a.ty, ResChar) {
+        // Core's `Eq for Char` `not_equal` is `%i32_ne` over the
+        // code points; the receiver pair is Char-typed.
+        expect_res(b.ty, ResChar, "inline primitive '\{name}' second argument")
       } else {
         same_int(a, b, "operands")
       }
@@ -16664,11 +16668,15 @@ fn check_expr_mut_try(
         in_try,
       )
       require_int(len_typed.ty, "'FixedArray::makei' length")
-      // When the element type is known from the context, the
-      // closure's signature is fixed too: pass it as the expected
-      // function type so an unannotated index parameter is filled
-      // from it. Without a context the return type is inferred
-      // from the body, so the check stays unhinted.
+      // The closure's index parameter is always `Int`, even when
+      // the element type is not known from the context: pass an
+      // expected function type with the index fixed so an
+      // unannotated index parameter is filled from it. The
+      // return type is the element type when the context knows
+      // it; otherwise it is inferred from the body, so the
+      // expected return is left as the body's own (the `SClosure`
+      // arm only projects `expected`'s return for `None`/`Some`
+      // inference and never constrains it against the body).
       let fun_typed = check_expr_mut_try(
         fun,
         env,
@@ -16684,7 +16692,7 @@ fn check_expr_mut_try(
         ctx,
         match elem_ty {
           Some(elem) => Some(ResFn([ResInt], elem, None))
-          None => None
+          None => Some(ResFn([ResInt], ResInt, None))
         },
         in_try,
       )
@@ -16758,11 +16766,13 @@ fn check_expr_mut_try(
         in_try,
       )
       require_int(len_typed.ty, "'Array::makei' length")
-      // When the element type is known from the context, the
-      // closure's signature is fixed too: pass it as the expected
-      // function type so an unannotated index parameter is filled
-      // from it. Without a context the return type is inferred
-      // from the body, so the check stays unhinted.
+      // The closure's index parameter is always `Int`, even when
+      // the element type is not known from the context: pass an
+      // expected function type with the index fixed so an
+      // unannotated index parameter is filled from it. The
+      // return type is the element type when the context knows
+      // it; otherwise it is inferred from the body, so the
+      // expected return is left as the body's own.
       let fun_typed = check_expr_mut_try(
         fun,
         env,
@@ -16778,7 +16788,7 @@ fn check_expr_mut_try(
         ctx,
         match elem_ty {
           Some(elem) => Some(ResFn([ResInt], elem, None))
-          None => None
+          None => Some(ResFn([ResInt], ResInt, None))
         },
         in_try,
       )
@@ -28101,6 +28111,777 @@ fn builtin_show_default_impls() -> Array[SubImpl] {
 }
 
 ///|
+/// Seeded `Eq` / `Compare` inline-primitive impls for the scalar
+/// builtin types, mirroring exactly the prim impls core declares
+/// in `builtin/intrinsics.mbt`, `builtin/int64.mbt` and
+/// `builtin/uint16_char.mbt` (the body impls for `Byte`,
+/// `StringView`, `BytesView`, `Unit`, `String` and `Bytes` are
+/// excluded: they are ordinary bodies, not prim stubs, and the
+/// subset does not seed them). Without these, a generic impl
+/// constrained on `Eq` / `Compare` (`impl[T : Eq] Trait for
+/// Pair[T]`) fails the constraint check for every primitive
+/// element type, because the prim impls only exist when the
+/// `builtin` package is compiled from source. Each entry is an
+/// `is_prim` stub whose body is `SPrim` over `self` and the one
+/// rest parameter, so `check_impl` / lowering handle it exactly
+/// like an extracted `= "%name"` impl; the param types come
+/// from `prim_impl_sig`'s table (rest type = the self type,
+/// `TyInt` for the `Int` return of `compare`, `TyBool` for
+/// `lt`/`le`/`gt`/`ge`, `TyBool` for `equal`/`not_equal`).
+/// Registered only when the program does not declare its own
+/// `Eq` / `Compare` trait (a user trait keeps its own
+/// semantics), and only when the corresponding trait is
+/// present in the traits table, mirroring the `Show` seeding
+/// guard. A user-supplied prim impl for the same (type, method)
+/// is not de-duplicated here: it would surface as a duplicate
+/// `impl_key` registration in the seeding loop, same as the
+/// `Show` defaults.
+///|
+/// Whether a checked body tree contains a `TEImplCall` to
+/// `impl_name`. Used to materialize seeded Eq / Compare prim impls
+/// only when a call actually dispatched to them (see the
+/// `seeded_impls` pass in `check_program`); without the walk, a
+/// dispatch nested in a closure / match case would be missed and
+/// the definition would never be emitted for lowering.
+fn typed_expr_uses_impl(expr : TypedExpr, impl_name : String) -> Bool {
+  match expr.kind {
+    TEImplCall(name, receiver, args) =>
+      name == impl_name ||
+        typed_expr_uses_impl(receiver, impl_name) ||
+        expr_list_uses_impl(args, impl_name)
+    TECall(_, args) => expr_list_uses_impl(args, impl_name)
+    TECallExpr(callee, args) =>
+      typed_expr_uses_impl(callee, impl_name) ||
+        expr_list_uses_impl(args, impl_name)
+    TEPrim(_, args) => expr_list_uses_impl(args, impl_name)
+    TESeq(exprs, last) =>
+      expr_list_uses_impl(exprs, impl_name) ||
+        typed_expr_uses_impl(last, impl_name)
+    TELet(_, rhs, body) =>
+      typed_expr_uses_impl(rhs, impl_name) ||
+        typed_expr_uses_impl(body, impl_name)
+    TELetMut(_, rhs, body) =>
+      typed_expr_uses_impl(rhs, impl_name) ||
+        typed_expr_uses_impl(body, impl_name)
+    TELetDiscard(rhs, body) =>
+      typed_expr_uses_impl(rhs, impl_name) ||
+        typed_expr_uses_impl(body, impl_name)
+    TELetPattern(_, rhs, body) =>
+      typed_expr_uses_impl(rhs, impl_name) ||
+        typed_expr_uses_impl(body, impl_name)
+    TEIf(cond, then_expr, else_opt) =>
+      typed_expr_uses_impl(cond, impl_name) ||
+        typed_expr_uses_impl(then_expr, impl_name) ||
+        (match else_opt {
+          Some(e) => typed_expr_uses_impl(e, impl_name)
+          None => false
+        })
+    TEMatch(scrutinee, cases) => {
+      if typed_expr_uses_impl(scrutinee, impl_name) {
+        return true
+      }
+      for case_ in cases {
+        match case_.guard_ {
+          Some(g) if typed_expr_uses_impl(g, impl_name) => return true
+          _ => ()
+        }
+        if typed_expr_uses_impl(case_.body, impl_name) {
+          return true
+        }
+      }
+      false
+    }
+    TEBin(_, lhs, rhs) =>
+      typed_expr_uses_impl(lhs, impl_name) ||
+        typed_expr_uses_impl(rhs, impl_name)
+    TEUn(_, operand) => typed_expr_uses_impl(operand, impl_name)
+    TEWhile(cond, body, else_opt, _) =>
+      typed_expr_uses_impl(cond, impl_name) ||
+        typed_expr_uses_impl(body, impl_name) ||
+        (match else_opt {
+          Some(e) => typed_expr_uses_impl(e, impl_name)
+          None => false
+        })
+    TEWhileIs(scrutinee, _, _, body, else_opt, _) =>
+      typed_expr_uses_impl(scrutinee, impl_name) ||
+        typed_expr_uses_impl(body, impl_name) ||
+        (match else_opt {
+          Some(e) => typed_expr_uses_impl(e, impl_name)
+          None => false
+        })
+    TEFor(binders, cond_opt, steps, body, else_opt, _, _) => {
+      for (_, init) in binders {
+        if typed_expr_uses_impl(init, impl_name) {
+          return true
+        }
+      }
+      match cond_opt {
+        Some(c) if typed_expr_uses_impl(c, impl_name) => return true
+        _ => ()
+      }
+      for (_, step) in steps {
+        if typed_expr_uses_impl(step, impl_name) {
+          return true
+        }
+      }
+      typed_expr_uses_impl(body, impl_name) ||
+        (match else_opt {
+          Some(e) => typed_expr_uses_impl(e, impl_name)
+          None => false
+        })
+    }
+    TEForEach(_, lo, hi, body, else_opt, _, _, _) =>
+      typed_expr_uses_impl(lo, impl_name) ||
+        typed_expr_uses_impl(hi, impl_name) ||
+        typed_expr_uses_impl(body, impl_name) ||
+        (match else_opt {
+          Some(e) => typed_expr_uses_impl(e, impl_name)
+          None => false
+        })
+    TEForEachArray(_, iterable, init_pairs, continue_pairs, body, else_opt, _) => {
+      if typed_expr_uses_impl(iterable, impl_name) {
+        return true
+      }
+      for (_, init) in init_pairs {
+        if typed_expr_uses_impl(init, impl_name) {
+          return true
+        }
+      }
+      for (_, cont) in continue_pairs {
+        if typed_expr_uses_impl(cont, impl_name) {
+          return true
+        }
+      }
+      typed_expr_uses_impl(body, impl_name) ||
+        (match else_opt {
+          Some(e) => typed_expr_uses_impl(e, impl_name)
+          None => false
+        })
+    }
+    TEClosure(_, _, _, body, _) => typed_expr_uses_impl(body, impl_name)
+    TEHandle(body, _, clauses) => {
+      if typed_expr_uses_impl(body, impl_name) {
+        return true
+      }
+      for clause in clauses {
+        if typed_expr_uses_impl(clause, impl_name) {
+          return true
+        }
+      }
+      false
+    }
+    TETry(body, cases, noraise_cases) => {
+      if typed_expr_uses_impl(body, impl_name) {
+        return true
+      }
+      for case_ in cases {
+        match case_.guard_ {
+          Some(g) if typed_expr_uses_impl(g, impl_name) => return true
+          _ => ()
+        }
+        if typed_expr_uses_impl(case_.body, impl_name) {
+          return true
+        }
+      }
+      match noraise_cases {
+        Some(else_cases) => {
+          for case_ in else_cases {
+            match case_.guard_ {
+              Some(g) if typed_expr_uses_impl(g, impl_name) => return true
+              _ => ()
+            }
+            if typed_expr_uses_impl(case_.body, impl_name) {
+              return true
+            }
+          }
+          false
+        }
+        None => false
+      }
+    }
+    TEDefer(deferred, body) =>
+      typed_expr_uses_impl(deferred, impl_name) ||
+        typed_expr_uses_impl(body, impl_name)
+    TEAssign(_, rhs, _) => typed_expr_uses_impl(rhs, impl_name)
+    TEFieldSet(receiver, _, value, _) =>
+      typed_expr_uses_impl(receiver, impl_name) ||
+        typed_expr_uses_impl(value, impl_name)
+    TEField(receiver, _, _) => typed_expr_uses_impl(receiver, impl_name)
+    TEIndexGet(array, index) =>
+      typed_expr_uses_impl(array, impl_name) ||
+        typed_expr_uses_impl(index, impl_name)
+    TEIndexSet(array, index, value, _) =>
+      typed_expr_uses_impl(array, impl_name) ||
+        typed_expr_uses_impl(index, impl_name) ||
+        typed_expr_uses_impl(value, impl_name)
+    TEArrayLit(elements) => expr_list_uses_impl(elements, impl_name)
+    TEArraySpread(parts) => {
+      for (part, _) in parts {
+        if typed_expr_uses_impl(part, impl_name) {
+          return true
+        }
+      }
+      false
+    }
+    TEJsonInspect(elements, content) => {
+      for element in elements {
+        match element {
+          JsonInspectPlain(typed) if typed_expr_uses_impl(typed, impl_name) =>
+            return true
+          JsonInspectSpread(typed) if typed_expr_uses_impl(typed, impl_name) =>
+            return true
+          _ => ()
+        }
+      }
+      typed_expr_uses_impl(content, impl_name)
+    }
+    TEStructLit(_, fields) => {
+      for (_, field_expr) in fields {
+        if typed_expr_uses_impl(field_expr, impl_name) {
+          return true
+        }
+      }
+      false
+    }
+    TEEnumConstr(_, _, args) => expr_list_uses_impl(args, impl_name)
+    TETupleLit(elements) => expr_list_uses_impl(elements, impl_name)
+    TETupleField(receiver, _) => typed_expr_uses_impl(receiver, impl_name)
+    TEBytesMake(len, init) =>
+      typed_expr_uses_impl(len, impl_name) ||
+        typed_expr_uses_impl(init, impl_name)
+    TEBytesMakei(len, fun) =>
+      typed_expr_uses_impl(len, impl_name) ||
+        typed_expr_uses_impl(fun, impl_name)
+    TEBytesFromArray(target) => typed_expr_uses_impl(target, impl_name)
+    TEBytesReinterpret(target) => typed_expr_uses_impl(target, impl_name)
+    TEFixedArrayMake(len, init, _) =>
+      typed_expr_uses_impl(len, impl_name) ||
+        typed_expr_uses_impl(init, impl_name)
+    TEFixedArrayMakei(len, fun, _) =>
+      typed_expr_uses_impl(len, impl_name) ||
+        typed_expr_uses_impl(fun, impl_name)
+    TEArrayMakei(len, fun, _) =>
+      typed_expr_uses_impl(len, impl_name) ||
+        typed_expr_uses_impl(fun, impl_name)
+    TEFixedArrayFromArray(target, _) => typed_expr_uses_impl(target, impl_name)
+    TEArrayFromFixedArray(target, _) => typed_expr_uses_impl(target, impl_name)
+    TEUninitMake(len, _) => typed_expr_uses_impl(len, impl_name)
+    TEArrayUninitMake(len, _) => typed_expr_uses_impl(len, impl_name)
+    TEBytesGetView(target, start_opt, end_opt) =>
+      opt_list_uses_impl([start_opt, end_opt], impl_name) ||
+        typed_expr_uses_impl(target, impl_name)
+    TEArrayViewGetView(target, start_opt, end_opt) =>
+      opt_list_uses_impl([start_opt, end_opt], impl_name) ||
+        typed_expr_uses_impl(target, impl_name)
+    TEArrayGetView(target, start_opt, end_opt) =>
+      opt_list_uses_impl([start_opt, end_opt], impl_name) ||
+        typed_expr_uses_impl(target, impl_name)
+    TEBytesToArray(target) => typed_expr_uses_impl(target, impl_name)
+    TEBytesToString(target, offset, len) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        opt_list_uses_impl([offset, len], impl_name)
+    TEBytesAdd(lhs, rhs) =>
+      typed_expr_uses_impl(lhs, impl_name) ||
+        typed_expr_uses_impl(rhs, impl_name)
+    TEArrayView(target, start_opt, end_opt) =>
+      opt_list_uses_impl([start_opt, end_opt], impl_name) ||
+        typed_expr_uses_impl(target, impl_name)
+    TEMutArrayView(target, start_opt, end_opt) =>
+      opt_list_uses_impl([start_opt, end_opt], impl_name) ||
+        typed_expr_uses_impl(target, impl_name)
+    TEExactView(target, start_opt, end_opt) =>
+      opt_list_uses_impl([start_opt, end_opt], impl_name) ||
+        typed_expr_uses_impl(target, impl_name)
+    TEClampedView(target, start_opt, end_opt) =>
+      opt_list_uses_impl([start_opt, end_opt], impl_name) ||
+        typed_expr_uses_impl(target, impl_name)
+    TEArrayClampedView(target, start_opt, end_opt) =>
+      opt_list_uses_impl([start_opt, end_opt], impl_name) ||
+        typed_expr_uses_impl(target, impl_name)
+    TEMutClampedView(target, start_opt, end_opt) =>
+      opt_list_uses_impl([start_opt, end_opt], impl_name) ||
+        typed_expr_uses_impl(target, impl_name)
+    TEStartOffset(target) => typed_expr_uses_impl(target, impl_name)
+    TEUnsafeGet(target, index) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(index, impl_name)
+    TEUnsafeSet(target, index, value) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(index, impl_name) ||
+        typed_expr_uses_impl(value, impl_name)
+    TEUnsafeView(target, start, end) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(start, impl_name) ||
+        typed_expr_uses_impl(end, impl_name)
+    TEBytesUnsafeView(target, start, end) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(start, impl_name) ||
+        typed_expr_uses_impl(end, impl_name)
+    TEBytesReadInt(target, index, _) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(index, impl_name)
+    TEBytesWriteInt(target, index, value, _) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(index, impl_name) ||
+        typed_expr_uses_impl(value, impl_name)
+    TEBytesClampedView(target, start_opt, end_opt) =>
+      opt_list_uses_impl([start_opt, end_opt], impl_name) ||
+        typed_expr_uses_impl(target, impl_name)
+    TEBlitFromArray(target, source, dst_offset_opt) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(source, impl_name) ||
+        (match dst_offset_opt {
+          Some(d) => typed_expr_uses_impl(d, impl_name)
+          None => false
+        })
+    TEFixedArrayFill(target, start, value, len) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(start, impl_name) ||
+        typed_expr_uses_impl(value, impl_name) ||
+        typed_expr_uses_impl(len, impl_name)
+    TEFixedArrayFillChecked(target, start, value, end_opt) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(start, impl_name) ||
+        typed_expr_uses_impl(value, impl_name) ||
+        (match end_opt {
+          Some(e) => typed_expr_uses_impl(e, impl_name)
+          None => false
+        })
+    TEIsSorted(target_expr, _) => typed_expr_uses_impl(target_expr, impl_name)
+    TEFixedArrayCopy(dst, dst_offset, src, src_offset, len) =>
+      typed_expr_uses_impl(dst, impl_name) ||
+        typed_expr_uses_impl(dst_offset, impl_name) ||
+        typed_expr_uses_impl(src, impl_name) ||
+        typed_expr_uses_impl(src_offset, impl_name) ||
+        typed_expr_uses_impl(len, impl_name)
+    TEFixedArrayBlitTo(src, dst, len, src_offset, dst_offset) =>
+      typed_expr_uses_impl(src, impl_name) ||
+        typed_expr_uses_impl(dst, impl_name) ||
+        typed_expr_uses_impl(len, impl_name) ||
+        typed_expr_uses_impl(src_offset, impl_name) ||
+        typed_expr_uses_impl(dst_offset, impl_name)
+    TEFixedArrayBlitFromBytes(target, bytes_offset, src, src_offset, length) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(bytes_offset, impl_name) ||
+        typed_expr_uses_impl(src, impl_name) ||
+        typed_expr_uses_impl(src_offset, impl_name) ||
+        typed_expr_uses_impl(length, impl_name)
+    TEFixedArrayCopySelf(target) => typed_expr_uses_impl(target, impl_name)
+    TEUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) =>
+      typed_expr_uses_impl(src, impl_name) ||
+        typed_expr_uses_impl(allocate_len, impl_name) ||
+        typed_expr_uses_impl(src_offset, impl_name) ||
+        typed_expr_uses_impl(dst_offset, impl_name) ||
+        typed_expr_uses_impl(blit_len, impl_name)
+    TEUninitMakeAndBlit(src, allocate_len, len, src_offset, dst_offset) =>
+      typed_expr_uses_impl(src, impl_name) ||
+        typed_expr_uses_impl(allocate_len, impl_name) ||
+        typed_expr_uses_impl(len, impl_name) ||
+        typed_expr_uses_impl(src_offset, impl_name) ||
+        typed_expr_uses_impl(dst_offset, impl_name)
+    TEUninitMakeWithInitBlit(
+      src,
+      allocate_len,
+      init,
+      src_offset,
+      dst_offset,
+      blit_len,
+    ) =>
+      typed_expr_uses_impl(src, impl_name) ||
+        typed_expr_uses_impl(allocate_len, impl_name) ||
+        typed_expr_uses_impl(init, impl_name) ||
+        typed_expr_uses_impl(src_offset, impl_name) ||
+        typed_expr_uses_impl(dst_offset, impl_name) ||
+        typed_expr_uses_impl(blit_len, impl_name)
+    TEFixedArrayMakeAndBlit(
+      src,
+      allocate_len,
+      init,
+      len,
+      src_offset,
+      dst_offset,
+    ) =>
+      typed_expr_uses_impl(src, impl_name) ||
+        typed_expr_uses_impl(allocate_len, impl_name) ||
+        typed_expr_uses_impl(init, impl_name) ||
+        typed_expr_uses_impl(len, impl_name) ||
+        typed_expr_uses_impl(src_offset, impl_name) ||
+        typed_expr_uses_impl(dst_offset, impl_name)
+    TEStringToBytes(target) => typed_expr_uses_impl(target, impl_name)
+    TEStringGetView(target, start_opt, end_opt) =>
+      opt_list_uses_impl([start_opt, end_opt], impl_name) ||
+        typed_expr_uses_impl(target, impl_name)
+    TEStringViewGetView(target, start_opt, end_opt) =>
+      opt_list_uses_impl([start_opt, end_opt], impl_name) ||
+        typed_expr_uses_impl(target, impl_name)
+    TEStringCodeUnits(target) => typed_expr_uses_impl(target, impl_name)
+    TEStringViewIter(target) => typed_expr_uses_impl(target, impl_name)
+    TEStringFind(target, sub) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(sub, impl_name)
+    TEStringSplit(target, sep) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(sep, impl_name)
+    TEStringTrim(target, chars_opt) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        (match chars_opt {
+          Some(c) => typed_expr_uses_impl(c, impl_name)
+          None => false
+        })
+    TEStringCase(target, _) => typed_expr_uses_impl(target, impl_name)
+    TEUnsafeMutView(target, start, end) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(start, impl_name) ||
+        typed_expr_uses_impl(end, impl_name)
+    TEV128(_, args) => expr_list_uses_impl(args, impl_name)
+    TEGet(target, index) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(index, impl_name)
+    TESet(_, _, target, value) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(value, impl_name)
+    TEContains(target, value) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(value, impl_name)
+    TEMap(target, fun) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(fun, impl_name)
+    TEFilter(target, fun) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(fun, impl_name)
+    TETostring(target) => typed_expr_uses_impl(target, impl_name)
+    TETostringRadix(target, radix) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(radix, impl_name)
+    TEPrint(target, _) => typed_expr_uses_impl(target, impl_name)
+    TEInspect(target, _) => typed_expr_uses_impl(target, impl_name)
+    TEAssertEq(lhs, rhs) =>
+      typed_expr_uses_impl(lhs, impl_name) ||
+        typed_expr_uses_impl(rhs, impl_name)
+    TEAssertTrue(target) => typed_expr_uses_impl(target, impl_name)
+    TEAssertFalse(target) => typed_expr_uses_impl(target, impl_name)
+    TEParseInt(target) => typed_expr_uses_impl(target, impl_name)
+    TEParseInt64(target) => typed_expr_uses_impl(target, impl_name)
+    TEParseUInt(target) => typed_expr_uses_impl(target, impl_name)
+    TEParseUInt64(target) => typed_expr_uses_impl(target, impl_name)
+    TEParseDouble(target) => typed_expr_uses_impl(target, impl_name)
+    TEGetenv(target) => typed_expr_uses_impl(target, impl_name)
+    TESetenv(key, value) =>
+      typed_expr_uses_impl(key, impl_name) ||
+        typed_expr_uses_impl(value, impl_name)
+    TEUnsetenv(target) => typed_expr_uses_impl(target, impl_name)
+    TEFileRead(target) => typed_expr_uses_impl(target, impl_name)
+    TEFileWrite(path, data) =>
+      typed_expr_uses_impl(path, impl_name) ||
+        typed_expr_uses_impl(data, impl_name)
+    TEFileExists(target) => typed_expr_uses_impl(target, impl_name)
+    TESlice(target, start, end_opt) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(start, impl_name) ||
+        (match end_opt {
+          Some(e) => typed_expr_uses_impl(e, impl_name)
+          None => false
+        })
+    TERev(target) => typed_expr_uses_impl(target, impl_name)
+    TECopy(target) => typed_expr_uses_impl(target, impl_name)
+    TEContainsAll(target, other) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(other, impl_name)
+    TEConcat(target, other) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(other, impl_name)
+    TEByteConv(argument) => typed_expr_uses_impl(argument, impl_name)
+    TELNot(argument) => typed_expr_uses_impl(argument, impl_name)
+    TECharFromInt(argument) => typed_expr_uses_impl(argument, impl_name)
+    TECharToInt(argument) => typed_expr_uses_impl(argument, impl_name)
+    TEBoolToInt(argument) => typed_expr_uses_impl(argument, impl_name)
+    TECharToUInt(argument) => typed_expr_uses_impl(argument, impl_name)
+    TEReturn(value_opt) =>
+      match value_opt {
+        Some(v) => typed_expr_uses_impl(v, impl_name)
+        None => false
+      }
+    TERaise(value) => typed_expr_uses_impl(value, impl_name)
+    TEResume(value_opt) =>
+      match value_opt {
+        Some(v) => typed_expr_uses_impl(v, impl_name)
+        None => false
+      }
+    TEContinue(values, _) => expr_list_uses_impl(values, impl_name)
+    TELexScan(target_expr, _, _, _, cases) => {
+      if typed_expr_uses_impl(target_expr, impl_name) {
+        return true
+      }
+      for (_, _, body) in cases {
+        if typed_expr_uses_impl(body, impl_name) {
+          return true
+        }
+      }
+      false
+    }
+    TERegexMatch(target_expr, _) => typed_expr_uses_impl(target_expr, impl_name)
+    TEHashMapNew(elements, _) => expr_list_uses_impl(elements, impl_name)
+    TEMapLit(entries, _) => {
+      for (_, value) in entries {
+        if typed_expr_uses_impl(value, impl_name) {
+          return true
+        }
+      }
+      false
+    }
+    TEHashSetNew(elements, _) => expr_list_uses_impl(elements, impl_name)
+    TEArrayBuf(receiver) => typed_expr_uses_impl(receiver, impl_name)
+    TEArrayLen(receiver) => typed_expr_uses_impl(receiver, impl_name)
+    TEIsEmpty(target) => typed_expr_uses_impl(target, impl_name)
+    TELength(target) => typed_expr_uses_impl(target, impl_name)
+    TEPush(_, value) => typed_expr_uses_impl(value, impl_name)
+    TEAppend(_, other) => typed_expr_uses_impl(other, impl_name)
+    TEEffectCall(_, _, args, _) => expr_list_uses_impl(args, impl_name)
+    TEVar(_) => false
+    TEBoolLit(_) => false
+    TEIntLit(_) => false
+    TEUIntLit(_) => false
+    TEFloatLit(_) => false
+    TEDoubleLit(_) => false
+    TECharLit(_) => false
+    TEStringLit(_) => false
+    TEUnitLit => false
+    TELabelledBlock(_, body) => typed_expr_uses_impl(body, impl_name)
+    TEByteLit(_) => false
+    TEBytesLit(_) => false
+    TEInt64Lit(_) => false
+    TEUInt64Lit(_) => false
+    TEBreak(value_opt, _) =>
+      match value_opt {
+        Some(v) => typed_expr_uses_impl(v, impl_name)
+        None => false
+      }
+    TEBytesExprLit(elements) => expr_list_uses_impl(elements, impl_name)
+    TEBytesSubbytes(target, start, end_opt) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(start, impl_name) ||
+        (match end_opt {
+          Some(e) => typed_expr_uses_impl(e, impl_name)
+          None => false
+        })
+    TEStringContains(target, sub) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(sub, impl_name)
+    TESubstring(target, start, end_opt) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(start, impl_name) ||
+        (match end_opt {
+          Some(e) => typed_expr_uses_impl(e, impl_name)
+          None => false
+        })
+    TEStringRangeEqual(a, b, start, len, _) =>
+      typed_expr_uses_impl(a, impl_name) ||
+        typed_expr_uses_impl(b, impl_name) ||
+        typed_expr_uses_impl(start, impl_name) ||
+        typed_expr_uses_impl(len, impl_name)
+    TEBytesRangeEqual(a, b, start, len, _) =>
+      typed_expr_uses_impl(a, impl_name) ||
+        typed_expr_uses_impl(b, impl_name) ||
+        typed_expr_uses_impl(start, impl_name) ||
+        typed_expr_uses_impl(len, impl_name)
+    TEBytesExactView(target, start_opt, end_opt) =>
+      opt_list_uses_impl([start_opt, end_opt], impl_name) ||
+        typed_expr_uses_impl(target, impl_name)
+    TEBytesArrayClampedView(target, start_opt, end_opt) =>
+      opt_list_uses_impl([start_opt, end_opt], impl_name) ||
+        typed_expr_uses_impl(target, impl_name)
+    TEBytesViewEq(lhs, rhs) =>
+      typed_expr_uses_impl(lhs, impl_name) ||
+        typed_expr_uses_impl(rhs, impl_name)
+    TEContainerEq(lhs, rhs) =>
+      typed_expr_uses_impl(lhs, impl_name) ||
+        typed_expr_uses_impl(rhs, impl_name)
+    TEEnumEq(lhs, rhs) =>
+      typed_expr_uses_impl(lhs, impl_name) ||
+        typed_expr_uses_impl(rhs, impl_name)
+    TEStringToView(target) => typed_expr_uses_impl(target, impl_name)
+    TEBytesToView(target) => typed_expr_uses_impl(target, impl_name)
+    TEToOwned(target) => typed_expr_uses_impl(target, impl_name)
+    TERevInPlace(_, _) => false
+    TERevInPlaceView(target, _) => typed_expr_uses_impl(target, impl_name)
+    TESort(_, _, _) => false
+    TESortView(target, _) => typed_expr_uses_impl(target, impl_name)
+    TESortBy(_, _, _, fun) => typed_expr_uses_impl(fun, impl_name)
+    TESortByView(target, _, fun) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(fun, impl_name)
+    TESortByKey(_, _, _, _, fun) => typed_expr_uses_impl(fun, impl_name)
+    TESortByKeyView(target, _, _, fun) =>
+      typed_expr_uses_impl(target, impl_name) ||
+        typed_expr_uses_impl(fun, impl_name)
+    _ => false
+  }
+}
+
+fn expr_list_uses_impl(exprs : Array[TypedExpr], impl_name : String) -> Bool {
+  for expr in exprs {
+    if typed_expr_uses_impl(expr, impl_name) {
+      return true
+    }
+  }
+  false
+}
+
+fn opt_list_uses_impl(
+  opts : Array[TypedExpr?],
+  impl_name : String,
+) -> Bool {
+  for opt in opts {
+    match opt {
+      Some(expr) if typed_expr_uses_impl(expr, impl_name) => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn builtin_eq_compare_prim_impls() -> Array[SubImpl] {
+  fn make(
+    trait_name : String,
+    self_ty : Ty,
+    method : String,
+    prim : String,
+    ret : Ty,
+  ) -> SubImpl {
+    {
+      trait_name,
+      self_ty,
+      method,
+      type_params: [],
+      constraints: [],
+      impl_type_params: [],
+      impl_constraints: [],
+      params: [("other", self_ty)],
+      param_kinds: [Positional],
+      ret,
+      err_ty: None,
+      body: SPrim(prim, [SVar("self"), SVar("other")]),
+      is_prim: true,
+      is_builtin: false,
+      self_binder_name: "self",
+      has_self_param: true,
+      self_mutable: false,
+      is_blanket: false,
+    }
+  }
+  let scalar_types : Array[(Ty, String)] = [
+    (TyBool, "Bool"),
+    (TyInt, "Int32"),
+    (TyUInt, "UInt32"),
+    (TyInt64, "Int64"),
+    (TyUInt64, "UInt64"),
+    (TyChar, "Char"),
+    (TyFloat, "Float"),
+    (TyDouble, "Double"),
+  ]
+  let result : Array[SubImpl] = []
+  for (self_ty, _base) in scalar_types {
+    result.push(make("Eq", self_ty, "equal", eq_prim(self_ty, true), TyBool))
+    result.push(
+      make("Eq", self_ty, "not_equal", eq_prim(self_ty, false), TyBool),
+    )
+  }
+  for (self_ty, _base) in scalar_types {
+    result.push(
+      make("Compare", self_ty, "compare", compare_prim(self_ty), TyInt),
+    )
+    // Core declares only `compare` for `Bool` (the ordering
+    // methods are defaulted on the trait, not prim impls), so
+    // Bool gets no lt/le/gt/ge prim stubs.
+    match self_ty {
+      TyBool => ()
+      _ => {
+        result.push(make("Compare", self_ty, "lt", lt_prim(self_ty), TyBool))
+        result.push(make("Compare", self_ty, "le", le_prim(self_ty), TyBool))
+        result.push(make("Compare", self_ty, "gt", gt_prim(self_ty), TyBool))
+        result.push(make("Compare", self_ty, "ge", ge_prim(self_ty), TyBool))
+      }
+    }
+  }
+  // `Float` uses the `%f32.*` family; `Char`'s ordering prims
+  // reuse the i32 signed family over code points, exactly as
+  // core spells them.
+  result
+}
+
+fn eq_prim(self_ty : Ty, is_equal : Bool) -> String {
+  match self_ty {
+    TyBool => "%bool_eq"
+    TyInt => if is_equal { "%i32_eq" } else { "%i32_ne" }
+    TyUInt => if is_equal { "%u32.eq" } else { "%u32.ne" }
+    TyInt64 => if is_equal { "%i64_eq" } else { "%i64_ne" }
+    TyUInt64 => if is_equal { "%u64.eq" } else { "%u64.ne" }
+    TyChar => if is_equal { "%char_eq" } else { "%i32_ne" }
+    TyFloat => if is_equal { "%f32.eq" } else { "%f32.ne" }
+    TyDouble => if is_equal { "%f64_eq" } else { "%f64_ne" }
+    _ => "%i32_eq"
+  }
+}
+
+fn compare_prim(self_ty : Ty) -> String {
+  match self_ty {
+    TyBool => "%bool_compare"
+    TyInt => "%i32_compare"
+    TyUInt => "%u32.compare"
+    TyInt64 => "%i64_compare"
+    TyUInt64 => "%u64.compare"
+    TyChar => "%char_compare"
+    TyFloat => "%f32.compare"
+    TyDouble => "%f64_compare"
+    _ => "%i32_compare"
+  }
+}
+
+fn lt_prim(self_ty : Ty) -> String {
+  match self_ty {
+    TyUInt => "%u32.lt"
+    TyInt64 => "%i64.lt"
+    TyUInt64 => "%u64.lt"
+    TyFloat => "%f32.lt"
+    TyDouble => "%f64.lt"
+    _ => "%i32.lt"
+  }
+}
+
+fn le_prim(self_ty : Ty) -> String {
+  match self_ty {
+    TyUInt => "%u32.le"
+    TyInt64 => "%i64.le"
+    TyUInt64 => "%u64.le"
+    TyFloat => "%f32.le"
+    TyDouble => "%f64.le"
+    _ => "%i32.le"
+  }
+}
+
+fn gt_prim(self_ty : Ty) -> String {
+  match self_ty {
+    TyUInt => "%u32.gt"
+    TyInt64 => "%i64.gt"
+    TyUInt64 => "%u64.gt"
+    TyFloat => "%f32.gt"
+    TyDouble => "%f64.gt"
+    _ => "%i32.gt"
+  }
+}
+
+fn ge_prim(self_ty : Ty) -> String {
+  match self_ty {
+    TyUInt => "%u32.ge"
+    TyInt64 => "%i64.ge"
+    TyUInt64 => "%u64.ge"
+    TyFloat => "%f32.ge"
+    TyDouble => "%f64.ge"
+    _ => "%i32.ge"
+  }
+}
+
+///|
 /// The synthesized `StringBuilder` functions (see
 /// `builtin_stringbuilder_decl`): the zero-parameter / `capacity~`
 /// constructor, `write_string`, `write_char` and `to_string`, as
@@ -36712,6 +37493,11 @@ fn check_program(
   // Impls after the constructor-style restore below; the template
   // and body-check loops iterate this, not `program.impls`.
   let restored_impls : Array[SubImpl] = []
+  // Seeded Eq / Compare prim impls (see the seeding block below):
+  // registered into `impls` for constraint resolution, but only
+  // materialized into `typed_funcs` once a call actually dispatched
+  // to them (the lazy pass after the eager concrete-impl loop).
+  let seeded_impls : Array[SubImpl] = []
   for impl_decl in program.impls {
     // Primitive impls (`impl Trait for Primitive with fn m(...) =
     // "%name"`) skip the trait/declared-type validation: their
@@ -37061,6 +37847,44 @@ fn check_program(
       }
       impls.set(impl_key("Self", impl_decl.method), impl_decl)
       restored_impls.push(impl_decl)
+    }
+  }
+  // Seeded `Eq` / `Compare` prim impls for the scalar builtin
+  // types (see `builtin_eq_compare_prim_impls`): without them a
+  // generic impl constrained on `Eq` / `Compare` cannot be
+  // satisfied for a primitive element type, because the prim
+  // impls only exist when `builtin` is compiled from source.
+  // Skip when the program declares its own `Eq` / `Compare`
+  // trait or the trait is absent from the table, mirroring the
+  // `Show` seeding guard; a duplicate (type, method) key would
+  // mean a user prim impl already registered, which is an error
+  // like any other duplicate impl.
+  let mut has_user_eq_compare_trait = false
+  for decl in program.traits {
+    if decl.name == "Eq" || decl.name == "Compare" {
+      has_user_eq_compare_trait = true
+    }
+  }
+  if !has_user_eq_compare_trait &&
+    traits.contains("Eq") &&
+    traits.contains("Compare") {
+    for impl_decl in builtin_eq_compare_prim_impls() {
+      let key = impl_key(impl_self_base(impl_decl), impl_decl.method)
+      // A user prim impl for the same (type, method) already
+      // registered above wins: the seed is only a fallback for
+      // constraint resolution and call dispatch. (Previously this
+      // raised a duplicate, breaking a program that spells its own
+      // `impl Eq for Int` prim stub.)
+      if !impls.contains(key) {
+        impls.set(key, impl_decl)
+        // Do NOT push into `restored_impls`: seeds are materialized
+        // lazily below (the `seeded_impls` pass after the eager
+        // concrete-impl loop) so programs that never use an Eq /
+        // Compare method on a primitive emit no prim impl
+        // definitions at all, keeping `assert_not_has` IR-shape
+        // tests and layout offsets stable.
+        seeded_impls.push(impl_decl)
+      }
     }
   }
   let generic_impls : Map[String, SubImpl] = Map([])
@@ -37433,6 +38257,31 @@ fn check_program(
         check_impl_with_name(
           instantiated, instance_name, sigs, generic, records, seen, effects, ctx,
         ),
+      )
+    }
+  }
+  // Seeded Eq / Compare prim impls are checked only after the
+  // worklists drain, once every plain function and generic impl
+  // instance body is in `typed_funcs`: a seed is materialized when
+  // any checked body tree contains a `TEImplCall` to it, whether
+  // the dispatch came from a direct call or from a generic impl
+  // instance body (`impl[T : Eq] Pair[T]` dispatching `T.equal`).
+  // A seed that no call resolved to emits no definition, so
+  // programs that never use an Eq / Compare method on a primitive
+  // keep byte-identical IR. The seed body is a pure `SPrim`, so
+  // checking it here records no new instantiations.
+  for seed in seeded_impls {
+    let seed_name = impl_func_name(seed)
+    let mut used = false
+    for typed in typed_funcs {
+      match typed.body {
+        Some(root) if !used => used = typed_expr_uses_impl(root, seed_name)
+        _ => ()
+      }
+    }
+    if used {
+      typed_funcs.push(
+        check_impl(seed, sigs, generic, records, seen, effects, ctx),
       )
     }
   }
