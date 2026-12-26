@@ -311,6 +311,13 @@ priv enum SubPattern {
   /// names (checked by typecheck); lowering tries the branches in
   /// order and binds from the first branch on success.
   SPOr(Array[SubPattern])
+  /// Record pattern `{ field: pat, ... }` (parser
+  /// `Pattern::Record`) against a struct scrutinee. Field order
+  /// follows the declaration; a closed pattern must name every
+  /// field, an open pattern (`..`) may omit trailing fields.
+  /// Typecheck resolves each label against the struct's declared
+  /// fields; lowering loads each field and tests/binds recursively.
+  SPRecord(Array[(String, SubPattern)], Bool)
 }
 
 ///|
@@ -4473,8 +4480,17 @@ fn extract_pattern(
       }
       SPTuple(extracted)
     }
-    Record(loc~, ..) =>
-      raise error_at(loc, "record patterns are not supported in the subset")
+    Record(fields~, is_closed~, loc~) => {
+      let _ = loc
+      let extracted : Array[(String, SubPattern)] = []
+      for field in fields.to_array() {
+        // A pun field (`{ x }`) carries the label as its own
+        // pattern (a `Var` of the label), extracted through the
+        // ordinary path.
+        extracted.push((field.label.name, extract_pattern(field.pattern, ctx)))
+      }
+      SPRecord(extracted, is_closed)
+    }
     Map(elems~, is_closed~, loc~) => {
       // `{ "key": pat, .. }`: every key must be a string literal
       // (the subset's maps are `Map[String, V]`), and each entry

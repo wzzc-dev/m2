@@ -3106,6 +3106,36 @@ fn Lowerer::test_pattern(
             "internal lowering error: array pattern against non-array value",
           )
       }
+    SPRecord(fields, _) =>
+      match ty {
+        ResStruct(struct_name) => {
+          let payload_ty = self.struct_payload_type(struct_name)
+          let struct_fields = match self.struct_fields.get(struct_name) {
+            Some(fields) => fields
+            None =>
+              raise FrontendError(
+                "internal lowering error: unknown struct '\{struct_name}'",
+              )
+          }
+          for (label, subpat) in fields {
+            let field_index = self.struct_field_index(struct_name, label)
+            let field_value = self.builder.createLoad(
+              self.field_type_for_ty(struct_fields[field_index].ty),
+              self.struct_field_ptr(value, payload_ty, field_index),
+            )
+            self.test_pattern(
+              subpat,
+              self.res_of_decl_ty(struct_fields[field_index].ty),
+              field_value,
+              fail_bb,
+            )
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: record pattern against non-struct value",
+          )
+      }
   }
 }
 
@@ -3412,6 +3442,38 @@ fn Lowerer::bind_pattern(
         _ =>
           raise FrontendError(
             "internal lowering error: array pattern against non-array value",
+          )
+      }
+    SPRecord(fields, _) =>
+      match ty {
+        ResStruct(struct_name) => {
+          let payload_ty = self.struct_payload_type(struct_name)
+          let struct_fields = match self.struct_fields.get(struct_name) {
+            Some(fields) => fields
+            None =>
+              raise FrontendError(
+                "internal lowering error: unknown struct '\{struct_name}'",
+              )
+          }
+          for (label, subpat) in fields {
+            let field_index = self.struct_field_index(struct_name, label)
+            let field_value = self.builder.createLoad(
+              self.field_type_for_ty(struct_fields[field_index].ty),
+              self.struct_field_ptr(value, payload_ty, field_index),
+            )
+            self.bind_pattern(
+              subpat,
+              self.res_of_decl_ty(struct_fields[field_index].ty),
+              field_value,
+              env,
+              scope,
+              loops,
+            )
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: record pattern against non-struct value",
           )
       }
   }
@@ -29849,6 +29911,36 @@ fn Lowerer::cell_back_pattern_bindings(
           }
           for subpat in suffix {
             self.cell_back_pattern_bindings(subpat, elem, env, mut_env, scope)
+          }
+        }
+        _ => ()
+      }
+    SPRecord(fields, _) =>
+      match ty {
+        ResStruct(struct_name) => {
+          let struct_fields = match self.struct_fields.get(struct_name) {
+            Some(fields) => fields
+            None => []
+          }
+          for (label, subpat) in fields {
+            let mut found : SubStructField? = None
+            for field in struct_fields {
+              if field.name == label {
+                found = Some(field)
+                break
+              }
+            }
+            match found {
+              Some(field) =>
+                self.cell_back_pattern_bindings(
+                  subpat,
+                  self.res_of_decl_ty(field.ty),
+                  env,
+                  mut_env,
+                  scope,
+                )
+              None => ()
+            }
           }
         }
         _ => ()

@@ -217,3 +217,55 @@ test "struct field of function type lowers to kind-3 closure field" {
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }
+
+///|
+test "record patterns destructure structs in match" {
+  let source =
+    #|struct Point {
+    #|  x : Int
+    #|  y : Int
+    #|}
+    #|fn sum_x(p : Point) -> Int {
+    #|  match p {
+    #|    { x, y: _ } => x
+    #|  }
+    #|}
+    #|fn both(p : Point) -> Int {
+    #|  match p {
+    #|    { x: a, y: b } => a * 10 + b
+    #|  }
+    #|}
+    #|fn open(p : Point) -> Int {
+    #|  match p {
+    #|    { x, .. } => x + 1
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @sum_x(ptr %p)")
+  assert_has(ir, "define i32 @both(ptr %p)")
+  assert_has(ir, "define i32 @open(ptr %p)")
+  let _ = riscv_of(source)
+}
+
+///|
+test "record patterns reject unknown fields and non-struct scrutinees" {
+  let decl =
+    #|struct Point {
+    #|  x : Int
+    #|  y : Int
+    #|}
+  expect_failure(
+    decl + "\nfn f(p : Point) -> Int { match p { { x, z: _ } => x } }",
+    "record pattern field 'z' is not a field of struct 'Point'",
+  )
+  expect_failure(
+    decl +
+    "\nfn f(p : Int) -> Int {\n  match p {\n    { x: _ } => 1\n    _ => 2\n  }\n}",
+    "record pattern cannot match a Int scrutinee",
+  )
+  expect_failure(
+    decl +
+    "\nfn f(p : Point) -> Int {\n  match p {\n    { x: true, y: _ } => 1\n    _ => 2\n  }\n}",
+    "boolean literal pattern cannot match a Int scrutinee",
+  )
+}

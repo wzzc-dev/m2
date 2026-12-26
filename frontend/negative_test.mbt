@@ -327,6 +327,8 @@ test "errors: unsupported patterns and match guards" {
     #|  }
     #|}
   expect_failure(array_pattern, "array pattern cannot match a Int scrutinee")
+  // Record patterns extract now (see structs_test.mbt); only a
+  // non-struct scrutinee is rejected.
   let record_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -334,9 +336,7 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(
-    record_pattern, "record patterns are not supported in the subset",
-  )
+  expect_failure(record_pattern, "record pattern cannot match a Int scrutinee")
   let map_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {

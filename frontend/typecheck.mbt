@@ -8344,6 +8344,45 @@ fn check_pattern(
             "map pattern cannot match a \{ty_name(expected)} scrutinee",
           )
       }
+    SPRecord(fields, is_closed) =>
+      match expected {
+        TyStruct(struct_name) => {
+          let decl = match ctx.structs.get(struct_name) {
+            Some(decl) => decl
+            None =>
+              raise FrontendError(
+                "internal typecheck error: unknown struct '\{struct_name}'",
+              )
+          }
+          let seen : Array[String] = []
+          for (label, subpat) in fields {
+            match find_struct_field(decl, label) {
+              Some(field) => {
+                if seen.contains(label) {
+                  raise FrontendError(
+                    "duplicate field '\{label}' in record pattern",
+                  )
+                }
+                seen.push(label)
+                check_pattern(subpat, resolve_pat_ty(field.ty, ctx), ctx)
+              }
+              None =>
+                raise FrontendError(
+                  "record pattern field '\{label}' is not a field of struct '\{struct_name}'",
+                )
+            }
+          }
+          if is_closed && seen.length() != decl.fields.length() {
+            raise FrontendError(
+              "closed record pattern for struct '\{struct_name}' must name every field",
+            )
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "record pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
   }
 }
 
@@ -8506,6 +8545,32 @@ fn bind_pattern(
             "internal typecheck error: map pattern against non-map type",
           )
       }
+    SPRecord(fields, _) =>
+      match expected {
+        TyStruct(struct_name) => {
+          let decl = match ctx.structs.get(struct_name) {
+            Some(decl) => decl
+            None =>
+              raise FrontendError(
+                "internal typecheck error: unknown struct '\{struct_name}'",
+              )
+          }
+          for (label, subpat) in fields {
+            match find_struct_field(decl, label) {
+              Some(field) =>
+                bind_pattern(subpat, resolve_pat_ty(field.ty, ctx), env, ctx)
+              None =>
+                raise FrontendError(
+                  "internal typecheck error: unknown record pattern field '\{label}'",
+                )
+            }
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: record pattern against non-struct type",
+          )
+      }
     _ => ()
   }
 }
@@ -8519,6 +8584,14 @@ fn pattern_binds_name(pat : SubPattern) -> Bool {
     SPAlias(_, _) => true
     SPMap(entries, _) => {
       for (_, subpat, _) in entries {
+        if pattern_binds_name(subpat) {
+          return true
+        }
+      }
+      false
+    }
+    SPRecord(fields, _) => {
+      for (_, subpat) in fields {
         if pattern_binds_name(subpat) {
           return true
         }
@@ -23119,6 +23192,10 @@ fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
       for (_, subpat, _) in entries {
         collect_pattern_bindings(subpat, bound)
       }
+    SPRecord(fields, _) =>
+      for (_, subpat) in fields {
+        collect_pattern_bindings(subpat, bound)
+      }
     _ => ()
   }
 }
@@ -29416,6 +29493,13 @@ fn rewrite_variant_refs(
         }
         SPMap(new_entries, is_open)
       }
+      SPRecord(fields, is_closed) => {
+        let new_fields : Array[(String, SubPattern)] = []
+        for (label, subpat) in fields {
+          new_fields.push((label, rewrite_pattern(subpat)))
+        }
+        SPRecord(new_fields, is_closed)
+      }
       SPAlias(inner, name) => SPAlias(rewrite_pattern(inner), name)
       _ => pat
     }
@@ -33262,6 +33346,16 @@ fn is_catchall_pattern(pattern : SubPattern) -> Bool {
       let mut index = 0
       while index < entries.length() {
         if !is_catchall_pattern(entries[index].1) {
+          return false
+        }
+        index = index + 1
+      }
+      true
+    }
+    SPRecord(fields, _) => {
+      let mut index = 0
+      while index < fields.length() {
+        if !is_catchall_pattern(fields[index].1) {
           return false
         }
         index = index + 1
