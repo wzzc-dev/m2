@@ -10057,6 +10057,21 @@ fn check_prim(
       }
       mk(TEPrim(name, [target, start, end]), result)
     }
+    "%lexmatch_input" => {
+      // `lexmatch` target: a `String` or a `StringView` over its
+      // backing `String`. Normalized to `ResString` so the
+      // generated matchers (and `%stringview.make` bindings) see a
+      // single input shape.
+      require_arity(1)
+      let target = check_arg(arg_exprs[0], None)
+      match target.ty {
+        ResString | ResStringView => mk(TEPrim(name, [target]), ResString)
+        other =>
+          raise FrontendError(
+            "inline primitive '\{name}' target: expected String or StringView, found \{res_name(other)}",
+          )
+      }
+    }
     "%stringview.str" => {
       require_arity(1)
       let target = check_arg(arg_exprs[0], None)

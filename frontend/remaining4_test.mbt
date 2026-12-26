@@ -184,7 +184,7 @@ test "Show::output stays rejected" {
     #|fn bad() -> Unit {
     #|  Show::output(1, 2)
     #|}
-  expect_failure(bad, "unsupported 'Show::output' in the subset")
+  expect_failure(bad, "static call 'Show::output' requires unknown trait 'Show'")
 }
 
 ///|

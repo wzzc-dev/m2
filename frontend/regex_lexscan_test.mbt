@@ -90,6 +90,49 @@ test "lexscan with concatenated patterns compiles" {
 }
 
 ///|
+test "lexmatch searches and binds before and after compiles" {
+  let ir = ir_of(
+    #|fn split_at(s : StringView) -> (StringView, StringView) {
+    #|  lexmatch s {
+    #|    (re"@", before=ui, after=hp) => (ui, hp)
+    #|    _ => (s, s)
+    #|  }
+    #|}
+    ,
+  )
+  assert_has(ir, "define")
+}
+
+///|
+test "lexmatch anchored case-insensitive end-anchored compiles" {
+  let ir = ir_of(
+    #|fn parse_bool(s : StringView) -> Bool {
+    #|  lexmatch s with longest {
+    #|    re"^(true|TRUE|True|t|T|1)$" => true
+    #|    re"^(?i:nan)$" => false
+    #|    _ => false
+    #|  }
+    #|}
+    ,
+  )
+  assert_has(ir, "define")
+}
+
+///|
+test "lexmatch hex prefix with after binding compiles" {
+  let ir = ir_of(
+    #|fn hex_prefix(s : StringView) -> StringView {
+    #|  lexmatch s with longest {
+    #|    (re"^0[xX]", after=rest) => rest
+    #|    _ => s
+    #|  }
+    #|}
+    ,
+  )
+  assert_has(ir, "define")
+}
+
+///|
 test "record patterns with pun, explicit and rest compile" {
   let ir = ir_of(
     #|struct NumResult { value : Double; repr : String? }

@@ -279,7 +279,9 @@ test "unsupported-intrinsic: rev_iter on a wrong receiver is rejected" {
 test "Show::output stays rejected (logger trait-object dispatch)" {
   let bad =
     #|fn f(logger : &Logger) -> Unit { Show::output(1, logger) }
-  expect_failure(bad, "unsupported 'Show::output' in the subset")
+  expect_failure(
+    bad, "static call 'Show::output' requires unknown trait 'Show'",
+  )
   let bad_zero =
     #|fn f() -> Unit { Show::output() }
   expect_failure(bad_zero, "unsupported 'Show::output' in the subset")

@@ -5244,16 +5244,92 @@ fn re_peek_at(p : ReParser, idx : Int32) -> Int32? {
   }
 }
 
+/// Case-fold a `ReNode` for `(?i:...)`: ASCII letters become
+/// two-way classes (and vice versa), so the folded node matches
+/// both cases of every letter; non-letters pass through.
+fn re_fold_ci(node : ReNode) -> ReNode {
+  match node {
+    RChar(c) if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) =>
+      if c >= 97 {
+        RClass([(c, c), (c - 32, c - 32)], false)
+      } else {
+        RClass([(c, c), (c + 32, c + 32)], false)
+      }
+    RClass(ranges, negated) =>
+      RClass(re_fold_ci_ranges(ranges), negated)
+    RConcat(parts) => {
+      let out : Array[ReNode] = []
+      for part in parts {
+        out.push(re_fold_ci(part))
+      }
+      RConcat(out)
+    }
+    RAlt(branches) => {
+      let out : Array[ReNode] = []
+      for branch in branches {
+        out.push(re_fold_ci(branch))
+      }
+      RAlt(out)
+    }
+    RStar(inner) => RStar(re_fold_ci(inner))
+    RPlus(inner) => RPlus(re_fold_ci(inner))
+    RQuest(inner) => RQuest(re_fold_ci(inner))
+    RRepeat(inner, min, max) => RRepeat(re_fold_ci(inner), min, max)
+    _ => node
+  }
+}
+
+fn re_fold_ci_ranges(ranges : Array[(Int32, Int32)]) -> Array[(Int32, Int32)] {
+  let out : Array[(Int32, Int32)] = []
+  for (lo, hi) in ranges {
+    let mut c = lo
+    while c <= hi {
+      if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+        out.push((c, c))
+        if c >= 97 {
+          out.push((c - 32, c - 32))
+        } else {
+          out.push((c + 32, c + 32))
+        }
+      } else {
+        out.push((c, c))
+      }
+      c = c + 1
+    }
+  }
+  out
+}
+
 fn re_parse_atom(p : ReParser, loc : @basic.Location) -> ReNode raise FrontendError {
   match re_bump(p) {
     None => raise re_err(loc, "unexpected end of pattern")
     Some(c) =>
       match c {
         40 => { // (
-          let inner = re_parse_alt(p, loc)
-          match re_bump(p) {
-            Some(41) => inner
-            _ => raise re_err(loc, "unterminated group")
+          if re_peek(p) is Some(63) { // ?
+            // Only the case-insensitive group form is supported:
+            // `(?i:pattern)` folds letters case-insensitively.
+            // Bare `(?i)` (global flag) and other flags (`m`,
+            // `s`, `u`, ...) are rejected by name.
+            if re_peek_at(p, p.pos.val + 1) is Some(105) &&
+              re_peek_at(p, p.pos.val + 2) is Some(58) {
+              let _ = re_bump(p) // ?
+              let _ = re_bump(p) // i
+              let _ = re_bump(p) // :
+              let inner = re_parse_alt(p, loc)
+              match re_bump(p) {
+                Some(41) => re_fold_ci(inner)
+                _ => raise re_err(loc, "unterminated group")
+              }
+            } else {
+              raise re_err(loc, "unsupported '(?...' group flag in pattern")
+            }
+          } else {
+            let inner = re_parse_alt(p, loc)
+            match re_bump(p) {
+              Some(41) => inner
+              _ => raise re_err(loc, "unterminated group")
+            }
           }
         }
         91 => re_parse_class(p, loc) // [
@@ -5412,23 +5488,38 @@ fn re_parse_alt(p : ReParser, loc : @basic.Location) -> ReNode raise FrontendErr
 }
 
 ///|
-/// Parse a `lexscan` case literal: a leading `^` is stripped (the
-/// scan starts at the cursor by definition); any `$` anchor is
-/// rejected (end-of-input anchoring is not in the subset yet).
+/// Parse a `lexscan`/`lexmatch` case literal, reporting the
+/// `^`/`$` anchors as flags instead of stripping them silently.
+/// A leading `^` is reported via `anchored_start` (a `lexmatch`
+/// case with it only tries the input start; a `lexscan` case is
+/// always anchored by the cursor). A trailing `$` is reported
+/// via `anchored_end` (the match must end at the input end).
+/// Any other `^`/`$` in the body is rejected.
 fn re_parse_scan_literal(
   lit : String,
   loc : @basic.Location,
-) -> ReNode raise FrontendError {
+) -> (ReNode, Bool, Bool) raise FrontendError {
   let chars = lit.code_units().map(fn(u) { u.to_int() })
   let mut start = 0
+  let mut anchored_start = false
   if chars.length() != 0 && chars[0] == 94 { // ^
     start = 1
+    anchored_start = true
+  }
+  let mut end = chars.length()
+  let mut anchored_end = false
+  if end > start && chars[end - 1] == 36 { // $
+    end = end - 1
+    anchored_end = true
   }
   let inner : Array[Int32] = []
   let mut i = start
-  while i < chars.length() {
+  while i < end {
     if chars[i] == 36 { // $
-      raise re_err(loc, "'$' anchor is not supported in lexscan patterns")
+      raise re_err(loc, "'$' anchor is only allowed at the end of a pattern")
+    }
+    if chars[i] == 94 { // ^
+      raise re_err(loc, "'^' anchor is only allowed at the start of a pattern")
     }
     inner.push(chars[i])
     i = i + 1
@@ -5438,7 +5529,7 @@ fn re_parse_scan_literal(
   if p.pos.val != p.chars.length() {
     raise re_err(loc, "trailing characters after pattern")
   }
-  node
+  (node, anchored_start, anchored_end)
 }
 
 ///|
@@ -6068,10 +6159,16 @@ fn repeat_bool_lit(value : Bool, count : Int32) -> Array[SubExpr] {
 /// input, select a case (`first` matching, or `longest`), advance
 /// the target's cursor to the end of the match, bind any whole-
 /// pattern aliases, and run the selected case body.
+/// `lexmatch target { ... }` (`streaming=false`) shares the same
+/// selection machinery but targets a bare `String`/`StringView`
+/// and searches for the leftmost match instead of matching at a
+/// cursor; `before=`/`after=` bindings and per-case match starts
+/// are only meaningful there.
 fn lexscan_gen(
   target : SubExpr,
   cases : Array[@syntax.LexScanCase],
   strategy : String,
+  streaming : Bool,
   loc : @basic.Location,
   counter : Int32,
   ctx : ExtractCtx,
@@ -6080,60 +6177,81 @@ fn lexscan_gen(
   let input_var = pfx + "input"
   let start_var = pfx + "start"
   let len_var = pfx + "len"
-  let scan_input_call = SPrim(
-    "%stringview.str",
-    [SMethodCall(target, "scan_input", [], [])],
-  )
-  let start_call = SMethodCall(target, "scan_cursor", [], [])
+  let input_call = if streaming {
+    SPrim("%stringview.str", [SMethodCall(target, "scan_input", [], [])])
+  } else {
+    SPrim("%lexmatch_input", [target])
+  }
+  let start_call = if streaming {
+    SMethodCall(target, "scan_cursor", [], [])
+  } else {
+    SIntLit(0)
+  }
   // One matcher per case (wildcards match length 0 without
   // scanning). Each case body is extracted lazily below so its
   // alias binder is in scope only while extracting it.
   let best_vars : Array[String] = []
+  // For `lexmatch`, the absolute start of each case's match
+  // (only used when `best >= 0`); `lexscan` always matches at
+  // `start_var`, so these stay unbound there.
+  let start_vars : Array[String] = []
   // Each non-wildcard case is a list of match phases
-  // `(node, alias?, start_offset_var)`; the offset variable is
-  // bound (before the case body) to the phase's start relative
-  // to `start_var`, and the phase's matched length is kept in
-  // `phase_vars`.
-  let case_phases : Array[Array[(ReNode, String?, String, String)]?] = []
+  // `(node, alias?, anchored_start, anchored_end, off_var,
+  // phase_var)`; the offset variable is bound (before the case
+  // body) to the phase's start relative to the case match start,
+  // and the phase's matched length is kept in `phase_vars`.
+  let case_phases : Array[Array[(ReNode, String?, Bool, Bool, String, String)]?] = []
   let case_spans : Array[Array[(String, Int32, Int32)]] = []
   let mut ci = 0
   while ci < cases.length() {
     let case = cases[ci]
-    if case.bindings.length() != 0 {
-      raise error_at(
-        loc, "lexscan case bindings (after=/before=) are not supported in the subset",
-      )
+    if !streaming {
+      // Validate `before=`/`after=` bindings now (the body is
+      // extracted lazily below): only these two labels, each
+      // with a binder.
+      for (label, binder) in case.bindings {
+        if label.name != "before" && label.name != "after" {
+          raise error_at(
+            loc, "lexmatch binding '\{label.name}=' is not supported in the subset",
+          )
+        }
+        match binder {
+          None => raise error_at(loc, "lexmatch binding '\{label.name}=' needs a binder")
+          _ => ()
+        }
+      }
     }
     match case.pat {
       @syntax.Wildcard(..) => {
         best_vars.push(pfx + "best" + ci.to_string())
+        start_vars.push(pfx + "mstart" + ci.to_string())
         case_phases.push(None)
         case_spans.push([])
       }
       @syntax.Binder(binder) => {
         raise error_at(
-          loc, "lexscan binder case '\{binder.name}' is not supported in the subset",
+          loc, "lexmatch/lexscan binder case '\{binder.name}' is not supported in the subset",
         )
       }
       @syntax.Pattern(pat) => {
         let (phases, spans) = lexscan_collect_pattern(pat, loc)
         best_vars.push(pfx + "best" + ci.to_string())
-        let built : Array[(ReNode, String?, String, String)] = []
+        start_vars.push(pfx + "mstart" + ci.to_string())
+        let built : Array[(ReNode, String?, Bool, Bool, String, String)] = []
         let mut pi = 0
         while pi < phases.length() {
-          let (node, alias) = phases[pi]
+          let (node, alias, anchored_start, anchored_end) = phases[pi]
           built.push((
             node,
             alias,
+            anchored_start,
+            anchored_end,
             pfx + "off" + ci.to_string() + "_" + pi.to_string(),
             pfx + "phase" + ci.to_string() + "_" + pi.to_string(),
           ))
           pi = pi + 1
         }
         case_phases.push(Some(built))
-        // The whole-pattern alias binds the entire matched span:
-        // record it as a pseudo phase with no `ReNode` marker by
-        // storing it separately.
         case_spans.push(spans)
       }
     }
@@ -6157,29 +6275,67 @@ fn lexscan_gen(
       SBin(">=", best_expr, SIntLit(0))
     }
     // The case body, with its alias (if any) bound to the matched
-    // substring. `set_scan_cursor` runs first, like the real
-    // `lexscan` desugar.
-    let advance = SMethodCall(
-      target,
-      "set_scan_cursor",
-      [SBin("+", SVar(start_var), best_expr)],
-      [],
-    )
+    // substring. `lexscan` advances the target's cursor first,
+    // like the real desugar; `lexmatch` has no cursor.
+    let advance = if streaming {
+      SMethodCall(
+        target,
+        "set_scan_cursor",
+        [SBin("+", SVar(start_var), best_expr)],
+        [],
+      )
+    } else {
+      SUnitLit
+    }
     // Bind each alias span to its matched substring (all
     // aliases in scope together while the body is extracted).
+    // `lexmatch` match starts are per-case; `lexscan` matches at
+    // `start_var`.
+    let base_var = if streaming { start_var } else { start_vars[k] }
     let alias_spans : Array[(String, String, String, String)] = []
     match case_phases[k] {
       Some(phases) => {
         for (name, a, b) in case_spans[k] {
-          let (_, _, first_off, _) = phases[a]
-          let (_, _, last_off, last_phase) = phases[b]
+          let (_, _, _, _, first_off, _) = phases[a]
+          let (_, _, _, _, last_off, last_phase) = phases[b]
           alias_spans.push((name, first_off, last_off, last_phase))
         }
       }
       None => ()
     }
+    // `before=` binds the text before the match, `after=` the
+    // text after it (`lexmatch` only).
+    let binding_spans : Array[(String, SubExpr)] = []
+    if !streaming {
+      for (label, binder) in case.bindings {
+        match binder {
+          Some(binder_) =>
+            binding_spans.push((
+              binder_.name,
+              SPrim(
+                "%stringview.make",
+                [
+                  SVar(input_var),
+                  match label.name {
+                    "before" => SIntLit(0)
+                    _ => SBin("+", SVar(start_vars[k]), best_expr)
+                  },
+                  match label.name {
+                    "before" => SVar(start_vars[k])
+                    _ => SBin("+", SVar(len_var), SVar(start_var))
+                  },
+                ],
+              ),
+            ))
+          None => ()
+        }
+      }
+    }
     let bound_before = ctx.bound_names.length()
     for (name, _, _, _) in alias_spans {
+      ctx.bound_names.push(name)
+    }
+    for (name, _) in binding_spans {
       ctx.bound_names.push(name)
     }
     let inner = extract_expr(case.body, ctx)
@@ -6197,10 +6353,10 @@ fn lexscan_gen(
           "%stringview.make",
           [
             SVar(input_var),
-            SBin("+", SVar(start_var), SVar(first_off)),
+            SBin("+", SVar(base_var), SVar(first_off)),
             SBin(
               "+",
-              SBin("+", SVar(start_var), SVar(last_off)),
+              SBin("+", SVar(base_var), SVar(last_off)),
               SVar(last_phase),
             ),
           ],
@@ -6209,7 +6365,17 @@ fn lexscan_gen(
       )
       ai = ai - 1
     }
-    let case_expr = SSeq([advance], body_expr)
+    let mut bi = binding_spans.length() - 1
+    while bi >= 0 {
+      let (name, view_expr) = binding_spans[bi]
+      body_expr = SLet(name, None, view_expr, body_expr)
+      bi = bi - 1
+    }
+    let case_expr = if streaming {
+      SSeq([advance], body_expr)
+    } else {
+      body_expr
+    }
     // Every branch carries an `else` so the chain's type is the
     // case-body type; the innermost tail is `%panic` (never
     // reached: `first` always finds the wildcard/last case, and
@@ -6253,63 +6419,60 @@ fn lexscan_gen(
   while w >= 0 {
     match case_phases[w] {
       Some(phases) => {
-        // Total: `-1` if any phase fails, else the sum of the
-        // phase lengths. Built right-to-left as nested ifs.
-        let mut total_expr : SubExpr = SIntLit(0)
-        let mut ti = phases.length() - 1
-        while ti >= 0 {
-          let (_, _, _, phase_var) = phases[ti]
-          total_expr = SIf(
-            SBin("<", SVar(phase_var), SIntLit(0)),
-            SIntLit(-1),
-            Some(SBin("+", SVar(phase_var), total_expr)),
-          )
-          ti = ti - 1
+        let first_anchored_start = match phases[0] {
+          (_, _, anchored_start, _, _, _) => anchored_start
         }
-        wrapped = SLet(best_vars[w], None, total_expr, wrapped)
-        // Phase bindings, innermost first: each phase matches at
-        // `start + consumed` over the remaining `len - consumed`,
-        // and records its offset in `off_var`.
-        let mut pi = phases.length() - 1
-        while pi >= 0 {
-          let (node, _, off_var, phase_var) = phases[pi]
-          let consumed : SubExpr = match pi {
-            0 => SIntLit(0)
-            _ => {
-              let mut sum : SubExpr = SIntLit(0)
-              let mut j = 0
-              while j < pi {
-                let (_, _, _, pv) = phases[j]
-                sum = SBin("+", sum, SVar(pv))
-                j = j + 1
-              }
-              sum
-            }
-          }
-          wrapped = SLet(
-            phase_var,
-            None,
-            lexscan_gen_case(
-              node,
-              SVar(input_var),
-              SBin("+", SVar(start_var), consumed),
-              SBin("-", SVar(len_var), consumed),
-              pfx + "case" + w.to_string() + "_" + pi.to_string() + "_",
-              loc,
-            ),
-            SLet(off_var, None, consumed, wrapped),
+        let last_anchored_end = match phases[phases.length() - 1] {
+          (_, _, _, anchored_end, _, _) => anchored_end
+        }
+        if streaming || first_anchored_start {
+          // Anchored (or `lexscan`): the phase chain runs once,
+          // from `start_var`. A `$`-anchored last phase must end
+          // exactly at the input end (`len_var`).
+          wrapped = lex_phase_chain(
+            w,
+            phases,
+            last_anchored_end,
+            input_var,
+            SVar(start_var),
+            len_var,
+            start_vars[w],
+            best_vars[w],
+            pfx,
+            loc,
+            wrapped,
           )
-          pi = pi - 1
+        } else {
+          // `lexmatch` search: try every start until the whole
+          // phase chain matches.
+          wrapped = lexmatch_search(
+            w,
+            phases,
+            last_anchored_end,
+            input_var,
+            len_var,
+            start_vars[w],
+            best_vars[w],
+            pfx,
+            loc,
+            wrapped,
+          )
         }
       }
-      None => wrapped = SLet(best_vars[w], None, SIntLit(0), wrapped)
+      None =>
+        wrapped = SLet(
+          start_vars[w],
+          None,
+          SIntLit(0),
+          SLet(best_vars[w], None, SIntLit(0), wrapped),
+        )
     }
     w = w - 1
   }
   SLet(
     input_var,
     None,
-    scan_input_call,
+    input_call,
     SLet(
       start_var,
       None,
@@ -6325,17 +6488,188 @@ fn lexscan_gen(
 }
 
 ///|
+/// The phase chain for one anchored case (or a `lexscan` case):
+/// bind each phase's longest-prefix match from `case_base` +
+/// `consumed` over the remaining input, then bind `best_var` to
+/// the total (or `-1` on failure / end-anchor miss) and
+/// `start_var` to `case_base` (the match start, absolute).
+fn lex_phase_chain(
+  case_index : Int32,
+  phases : Array[(ReNode, String?, Bool, Bool, String, String)],
+  last_anchored_end : Bool,
+  input_var : String,
+  case_base : SubExpr,
+  len_var : String,
+  start_var : String,
+  best_var : String,
+  pfx : String,
+  loc : @basic.Location,
+  wrapped : SubExpr,
+) -> SubExpr raise FrontendError {
+  let mut total_expr : SubExpr = SIntLit(0)
+  let mut ti = phases.length() - 1
+  while ti >= 0 {
+    let (_, _, _, _, _, phase_var) = phases[ti]
+    total_expr = SIf(
+      SBin("<", SVar(phase_var), SIntLit(0)),
+      SIntLit(-1),
+      Some(SBin("+", SVar(phase_var), total_expr)),
+    )
+    ti = ti - 1
+  }
+  if last_anchored_end {
+    // The last phase's end must be exactly the input end
+    // (`len_var` counts from `start_var`; `case_base` is the
+    // absolute match start).
+    total_expr = SIf(
+      SBin(
+        "==",
+        SBin("+", case_base, total_expr),
+        SPrim("%string_length", [SVar(input_var)]),
+      ),
+      total_expr,
+      Some(SIntLit(-1)),
+    )
+  }
+  let mut body = SLet(best_var, None, total_expr, wrapped)
+  let mut pi = phases.length() - 1
+  while pi >= 0 {
+    let (node, _, _, _, off_var, phase_var) = phases[pi]
+    let consumed : SubExpr = match pi {
+      0 => SIntLit(0)
+      _ => {
+        let mut sum : SubExpr = SIntLit(0)
+        let mut j = 0
+        while j < pi {
+          let (_, _, _, _, _, pv) = phases[j]
+          sum = SBin("+", sum, SVar(pv))
+          j = j + 1
+        }
+        sum
+      }
+    }
+    body = SLet(
+      phase_var,
+      None,
+      lexscan_gen_case(
+        node,
+        SVar(input_var),
+        SBin("+", case_base, consumed),
+        SBin(
+          "-",
+          SBin("-", SPrim("%string_length", [SVar(input_var)]), case_base),
+          consumed,
+        ),
+        pfx + "case" + case_index.to_string() + "_" + pi.to_string() + "_",
+        loc,
+      ),
+      SLet(off_var, None, consumed, body),
+    )
+    pi = pi - 1
+  }
+  SLet(start_var, None, case_base, body)
+}
+
+///|
+/// The `lexmatch` search driver for one unanchored case: try
+/// every start from `0` to `len` (the input length) until the
+/// whole phase chain matches, then bind `start_var`/`best_var`
+/// and run `wrapped`. The phase chain is rebuilt per candidate
+/// start via `lex_phase_chain` with a fresh `SLet` scope, so the
+/// search is a plain `while` over a mutable candidate.
+fn lexmatch_search(
+  case_index : Int32,
+  phases : Array[(ReNode, String?, Bool, Bool, String, String)],
+  last_anchored_end : Bool,
+  input_var : String,
+  len_var : String,
+  start_var : String,
+  best_var : String,
+  pfx : String,
+  loc : @basic.Location,
+  wrapped : SubExpr,
+) -> SubExpr raise FrontendError {
+  let cand = pfx + "cand" + case_index.to_string()
+  let found = pfx + "found" + case_index.to_string()
+  let try_start = pfx + "try" + case_index.to_string()
+  let try_best = pfx + "trybest" + case_index.to_string()
+  // One candidate attempt: the phase chain binds `try_best`
+  // (and throws away its `try_start`/`off`/`phase` bindings in
+  // the scope), then records a hit.
+  let attempt = lex_phase_chain(
+    case_index,
+    phases,
+    last_anchored_end,
+    input_var,
+    SVar(cand),
+    len_var,
+    try_start,
+    try_best,
+    pfx,
+    loc,
+    SSeq(
+      [
+        SIf(
+          SBin(">=", SVar(try_best), SIntLit(0)),
+          SSeq(
+            [
+              SAssign(found, SBoolLit(true), None),
+              SAssign(start_var, SVar(cand), None),
+              SAssign(best_var, SVar(try_best), None),
+            ],
+            SUnitLit,
+          ),
+          None,
+        ),
+        SAssign(cand, SBin("+", SVar(cand), SIntLit(1)), None),
+      ],
+      SUnitLit,
+    ),
+  )
+  let search_loop = SWhile(
+    SBin(
+      "&&",
+      SUn("!", SVar(found)),
+      SBin("<=", SVar(cand), SVar(len_var)),
+    ),
+    attempt,
+    None,
+    None,
+  )
+  // A miss leaves `start_var`/`best_var` at their sentinel
+  // values (0 / -1); bind them as `let mut` so the loop body can
+  // assign the hit.
+  SLetMut(
+    start_var,
+    None,
+    SIntLit(0),
+    SLetMut(
+      best_var,
+      None,
+      SIntLit(-1),
+      SLetMut(
+        cand,
+        None,
+        SIntLit(0),
+        SLetMut(found, None, SBoolLit(false), SSeq([search_loop], wrapped)),
+      ),
+    ),
+  )
+}
+
+///|
 /// Collect a case pattern into match phases plus alias spans.
 /// A `Sequence` concatenates the phases of its parts; each
 /// `Alias` records a span `(name, first_phase, last_phase)` over
 /// the phases of the pattern it directly wraps (a single phase,
-/// or a whole sub-sequence). Each phase is a single `ReNode`;
+/// or a whole sub-sequence). Each phase is a single `ReNode`
+/// with its `^`/`$` anchor flags `(anchored_start, anchored_end)`;
 /// phases run left to right, each continuing at the end of the
 /// previous phase's match.
 fn lexscan_collect_pattern(
   pat : @syntax.RegexPattern,
   loc : @basic.Location,
-) -> (Array[(ReNode, String?)], Array[(String, Int32, Int32)]) raise FrontendError {
+) -> (Array[(ReNode, String?, Bool, Bool)], Array[(String, Int32, Int32)]) raise FrontendError {
   match pat {
     @syntax.Alias(pat~, binder~, ..) => {
       let (phases, spans) = lexscan_collect_pattern(pat, loc)
@@ -6352,7 +6686,7 @@ fn lexscan_collect_pattern(
     @syntax.Sequence(pat1~, pat2~, ..) => {
       let (left, left_spans) = lexscan_collect_pattern(pat1, loc)
       let (right, right_spans) = lexscan_collect_pattern(pat2, loc)
-      let out : Array[(ReNode, String?)] = []
+      let out : Array[(ReNode, String?, Bool, Bool)] = []
       for phase in left {
         out.push(phase)
       }
@@ -6368,8 +6702,10 @@ fn lexscan_collect_pattern(
       }
       (out, out_spans)
     }
-    @syntax.Literal(lit~, ..) =>
-      ([(re_parse_scan_literal(lit, loc), None)], [])
+    @syntax.Literal(lit~, ..) => {
+      let (node, anchored_start, anchored_end) = re_parse_scan_literal(lit, loc)
+      ([(node, None, anchored_start, anchored_end)], [])
+    }
     @syntax.BytesLiteral(..) =>
       raise error_at(loc, "byte regex patterns are not supported in the subset")
     @syntax.Reference(..) =>
@@ -11306,11 +11642,9 @@ fn extract_expr(
       // case pattern is compiled to an NFA longest-prefix matcher
       // (see `lexscan_gen_case`); the default strategy takes the
       // first matching case, `with longest` takes the longest
-      // match. `lexmatch` (non-streaming) targets a bare input
-      // value and is not in the subset yet.
-      if !streaming {
-        raise error_at(loc, "'lexmatch' is not supported in the subset")
-      }
+      // match. `lexmatch` (non-streaming) targets a bare
+      // `String`/`StringView` and searches for the leftmost
+      // match; `before=`/`after=` bind the text around it.
       let strategy = match strategy {
         Some(label) =>
           if label.name == "longest" {
@@ -11329,7 +11663,7 @@ fn extract_expr(
       }
       ctx.regex_counter.val = ctx.regex_counter.val + 1
       lexscan_gen(
-        target, case_list, strategy, loc, ctx.regex_counter.val, ctx,
+        target, case_list, strategy, streaming, loc, ctx.regex_counter.val, ctx,
       )
     }
     RegexMatch(expr~, pat~, bindings~, loc~) => {
@@ -17702,6 +18036,7 @@ fn inline_prim_known(name : String) -> Bool {
     | "%stringview.start"
     | "%stringview.end"
     | "%stringview.make"
+    | "%lexmatch_input"
     | "%v128.make"
     | "%v128.lo"
     | "%v128.hi"

@@ -17240,6 +17240,22 @@ fn Lowerer::lower_prim(
         ),
       )
     }
+    "%lexmatch_input" => {
+      // `String` passes through; a `StringView` transfers its
+      // backing `String` (field 0) into the result, like
+      // `%stringview.str`.
+      let target = lower_arg(args[0], "target")
+      match args[0].ty {
+        ResString => Some(target)
+        _ =>
+          Some(
+            self.builder.createLoad(
+              self.ptr_ty,
+              self.view_field_ptr(target, 0, self.ptr_ty),
+            ),
+          )
+      }
+    }
     "%stringview.str" => {
       // Fresh owned reference transfers into the result.
       let target = lower_arg(args[0], "target")
