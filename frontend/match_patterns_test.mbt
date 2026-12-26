@@ -347,3 +347,107 @@ test "bytes literal patterns: exact byte-wise match, binding catch-all" {
     wrong_source, "bytes literal pattern cannot match a Int scrutinee",
   )
 }
+
+///|
+test "open constructor patterns: Variant(..) as name binds the scrutinee" {
+  let source =
+    #|enum Tree {
+    #|  Leaf(Int)
+    #|  Node(Tree, Tree)
+    #|}
+    #|fn weight(t : Tree) -> Int {
+    #|  match t {
+    #|    Node(..) as n => 1
+    #|    Leaf(v) => v
+    #|  }
+    #|}
+    #|fn check(t : Tree) -> Int {
+    #|  if t is (Node(..) as r) { 7 } else { 0 }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @weight")
+  assert_has(ir, "define i32 @check")
+  // Nested open patterns inside a tuple pattern bind each whole
+  // scrutinee element.
+  let nested =
+    #|enum Tree {
+    #|  Leaf(Int)
+    #|  Node(Tree, Tree)
+    #|}
+    #|fn pair(t : (Tree, Tree)) -> Int {
+    #|  match t {
+    #|    (Node(..) as l, Node(..) as r) => 2
+    #|    _ => 0
+    #|  }
+    #|}
+  let _ = ir_of(nested)
+  // riscv64 lowering also accepts the open pattern form.
+  let _ = riscv_of(source)
+}
+
+///|
+test "open constructor patterns: alias only on open constructor, variant checked" {
+  let bad_alias =
+    #|enum E {
+    #|  A(Int)
+    #|}
+    #|fn f(e : E) -> Int {
+    #|  match e {
+    #|    A(x) as y => x
+    #|    _ => 0
+    #|  }
+    #|}
+  expect_failure(
+    bad_alias, "aliased patterns are only supported on open constructor patterns",
+  )
+  let bad_variant =
+    #|enum E {
+    #|  A(Int)
+    #|}
+    #|fn f(e : E) -> Int {
+    #|  match e {
+    #|    B(..) => 1
+    #|    _ => 0
+    #|  }
+    #|}
+  expect_failure(bad_variant, "unknown variant 'B' of enum 'E'")
+  let wrong_scrutinee =
+    #|fn f(x : Int) -> Int {
+    #|  match x {
+    #|    A(..) => 1
+    #|    _ => 0
+    #|  }
+    #|}
+  expect_failure(
+    wrong_scrutinee, "constructor pattern 'A(..)' cannot match a Int scrutinee",
+  )
+}
+
+///|
+test "open constructor patterns: leading argument patterns are checked and bound" {
+  // `Number(value, ..)` keeps the leading argument pattern; only
+  // the trailing payload is ignored. The prefix pattern binds and
+  // literal prefixes reject other payloads.
+  let source =
+    #|enum Json {
+    #|  Null
+    #|  Number(Int, String)
+    #|  Str(String)
+    #|}
+    #|fn first_number(j : Json) -> Int {
+    #|  match j {
+    #|    Number(value, ..) => value
+    #|    _ => -1
+    #|  }
+    #|}
+    #|fn is_int(j : Json) -> Bool {
+    #|  match j {
+    #|    Number(_, "int") => true
+    #|    _ => false
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @first_number")
+  assert_has(ir, "define i1 @is_int")
+  let _ = riscv_of(source)
+}

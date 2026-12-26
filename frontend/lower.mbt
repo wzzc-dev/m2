@@ -2470,7 +2470,100 @@ fn bind_constr_pattern(
               "internal lowering error: constructor pattern inside non-enum payload",
             )
         }
+      SPConstrOpen(variant, prefix, alias_name) => {
+        // The leading patterns bind against the parent payload's
+        // fields; the alias (if any) binds the whole nested
+        // payload value. The prefix patterns are tested by the
+        // enclosing `test_pattern` descent, so binding here
+        // mirrors `bind_constr_pattern`'s per-field handling.
+        match arg_tys[i] {
+          TyEnum(enum_name) => {
+            let variants = self.enum_variant_decls(enum_name)
+            let mut nested_args : Array[Ty] = []
+            for decl in variants {
+              if decl.name == variant || last_segment(decl.name) == variant {
+                nested_args = decl.args
+                break
+              }
+            }
+            let nested_ty = self.variant_payload_type(nested_args)
+            bind_constr_pattern(
+              prefix,
+              nested_args,
+              self.struct_field_ptr(payload_ptr, payload_ty, base_index + i),
+              nested_ty,
+              0,
+              env,
+              scope,
+              self,
+            )
+          }
+          _ =>
+            raise FrontendError(
+              "internal lowering error: open constructor pattern inside non-enum payload",
+            )
+        }
+        match alias_name {
+          Some(name) => {
+            let field_ty = self.field_type_for_ty(arg_tys[i])
+            let value = self.builder.createLoad(
+              field_ty,
+              self.struct_field_ptr(payload_ptr, payload_ty, base_index + i),
+            )
+            let field_res = self.res_of_decl_ty(arg_tys[i])
+            if is_counted_ty(field_res) {
+              scope.push({
+                ty: field_res,
+                value: Some((value : &@IR.Value)),
+                slot: None,
+                cursor: None,
+              })
+            }
+            self.incref(field_res, value)
+            env.set(name, (value : &@IR.Value))
+          }
+          None => ()
+        }
+      }
       SPWild => ()
+      SPRecord(fields, _) =>
+        match arg_tys[i] {
+          TyStruct(struct_name) => {
+            let field_ty = self.field_type_for_ty(arg_tys[i])
+            let value = self.builder.createLoad(
+              field_ty,
+              self.struct_field_ptr(payload_ptr, payload_ty, base_index + i),
+            )
+            let decl_fields = match self.struct_fields.get(struct_name) {
+              Some(fields) => fields
+              None =>
+                raise FrontendError(
+                  "internal lowering error: unknown struct '\{struct_name}'",
+                )
+            }
+            let payload_ty = self.struct_payload_type(struct_name)
+            for (name, subpat) in fields {
+              let index = self.struct_field_index(struct_name, name)
+              let sub_ty = self.resolve_decl_ty_to_ty(decl_fields[index].ty)
+              let field_value = self.builder.createLoad(
+                self.field_type_for_ty(decl_fields[index].ty),
+                self.struct_field_ptr(value, payload_ty, index),
+              )
+              self.bind_pattern(
+                subpat,
+                self.res_of_decl_ty(sub_ty),
+                field_value,
+                env,
+                scope,
+                [],
+              )
+            }
+          }
+          _ =>
+            raise FrontendError(
+              "internal lowering error: record pattern inside non-struct payload",
+            )
+        }
       _ =>
         raise FrontendError(
           "internal lowering error: literal pattern inside constructor pattern",
@@ -2773,6 +2866,9 @@ fn Lowerer::test_pattern(
       raise FrontendError(
         "internal lowering error: spread pattern outside an array pattern",
       )
+    // Bitstring slices are checked by the enclosing `SPArray`
+    // length guard; the value itself always matches.
+    SPBitSlice(_, _) => ()
     SPConstr(variant, arg_pats) =>
       match ty {
         ResEnum(enum_name) => {
@@ -2836,6 +2932,63 @@ fn Lowerer::test_pattern(
             "internal lowering error: constructor pattern against non-enum value",
           )
       }
+    SPConstrOpen(variant, prefix, _) =>
+      match ty {
+        ResEnum(enum_name) => {
+          let variants = self.enum_variant_decls(enum_name)
+          let mut tag = 0
+          let mut found = false
+          let mut variant_args : Array[Ty] = []
+          for decl in variants {
+            if decl.name == variant || last_segment(decl.name) == variant {
+              found = true
+              variant_args = decl.args
+              break
+            }
+            tag = tag + 1
+          }
+          if !found {
+            raise FrontendError(
+              "internal lowering error: unknown variant '\{variant}' in pattern",
+            )
+          }
+          let tag_value = self.meta_tag_value(value)
+          let comparison = self.builder.createICmpEQ(
+            tag_value,
+            (self.ctx.getConstInt32(tag) : &@IR.Value),
+          )
+          let func = self.builder.getInsertFunction()
+          let ok_bb = self.add_block(func, "pat_test_ok")
+          if !self.block_terminated() {
+            let _ = self.builder.createCondBr(comparison, ok_bb, fail_bb)
+          }
+          self.builder.setInsertPoint(ok_bb)
+          if prefix.length() > variant_args.length() {
+            raise FrontendError(
+              "internal lowering error: open constructor pattern '\{variant}(..)' has more leading patterns than the variant takes",
+            )
+          }
+          let payload_ty = self.variant_payload_type(variant_args)
+          let mut i = 0
+          for arg_pat in prefix {
+            let field_value = self.builder.createLoad(
+              self.field_type_for_ty(variant_args[i]),
+              self.struct_field_ptr(value, payload_ty, i),
+            )
+            self.test_pattern(
+              arg_pat,
+              self.res_of_decl_ty(variant_args[i]),
+              field_value,
+              fail_bb,
+            )
+            i = i + 1
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: open constructor pattern against non-enum value",
+          )
+      }
     SPTuple(subpats) =>
       match ty {
         ResTuple(elems) => {
@@ -2858,6 +3011,37 @@ fn Lowerer::test_pattern(
         _ =>
           raise FrontendError(
             "internal lowering error: tuple pattern against non-tuple value",
+          )
+      }
+    SPRecord(fields, _) =>
+      match ty {
+        ResStruct(struct_name) => {
+          let decl_fields = match self.struct_fields.get(struct_name) {
+            Some(fields) => fields
+            None =>
+              raise FrontendError(
+                "internal lowering error: unknown struct '\{struct_name}'",
+              )
+          }
+          let payload_ty = self.struct_payload_type(struct_name)
+          for (name, subpat) in fields {
+            let index = self.struct_field_index(struct_name, name)
+            let field_ty = self.resolve_decl_ty_to_ty(decl_fields[index].ty)
+            let field_value = self.builder.createLoad(
+              self.field_type_for_ty(decl_fields[index].ty),
+              self.struct_field_ptr(value, payload_ty, index),
+            )
+            self.test_pattern(
+              subpat,
+              self.res_of_decl_ty(field_ty),
+              field_value,
+              fail_bb,
+            )
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: record pattern against non-struct value",
           )
       }
     SPArray(prefix, suffix, _) =>
@@ -2892,6 +3076,11 @@ fn Lowerer::test_pattern(
                 }
                 i = i + bytes.length()
               }
+              SPBitSlice(kind, _) =>
+                match bit_slice_width(kind) {
+                  Some(w) => i = i + w
+                  None => ()
+                }
               _ => {
                 let element_value = self.builder.createLoad(
                   self.elem_type(elem),
@@ -2960,6 +3149,11 @@ fn pattern_width(pats : Array[SubPattern]) -> Int32 {
   for pat in pats {
     match pat {
       SPBytesSpread(bytes, _) => width = width + bytes.length()
+      SPBitSlice(kind, _) =>
+        match bit_slice_width(kind) {
+          Some(w) => width = width + w
+          None => width = width + 1
+        }
       _ => width = width + 1
     }
   }
@@ -2974,6 +3168,11 @@ fn pattern_width_from(pats : Array[SubPattern], start : Int32) -> Int32 {
   while i < pats.length() {
     match pats[i] {
       SPBytesSpread(bytes, _) => width = width + bytes.length()
+      SPBitSlice(kind, _) =>
+        match bit_slice_width(kind) {
+          Some(w) => width = width + w
+          None => width = width + 1
+        }
       _ => width = width + 1
     }
     i = i + 1
@@ -3034,6 +3233,101 @@ fn Lowerer::test_bytes_pattern(
 }
 
 ///|
+/// Width in bytes of a bitstring integer pattern spelling.
+fn bit_slice_width(kind : String) -> Int32? {
+  match kind {
+    "u8" | "i8" => Some(1)
+    "u16be" | "u16le" | "i16be" | "i16le" => Some(2)
+    "u32be" | "u32le" | "i32be" | "i32le" => Some(4)
+    "u64be" | "u64le" | "i64be" | "i64le" => Some(8)
+    _ => None
+  }
+}
+
+///|
+/// Decode a `width`-byte big/little-endian integer from `base`
+/// (an `Array[Byte]` shell or a `Bytes` payload) starting at
+/// absolute element offset `start` (an i32 value). The result is
+/// an i32 for widths 1/2/4 and an i64 for width 8. `is_bytes`
+/// selects the Bytes layout (payload directly at the pointer,
+/// `header_meta_ptr` for the length) versus the `Array[Byte]`
+/// shell (element access through `array_element_ptr`).
+fn Lowerer::decode_bit_slice(
+  self : Lowerer,
+  base : &@IR.Value,
+  is_bytes : Bool,
+  start : &@IR.Value,
+  kind : String,
+) -> &@IR.Value raise {
+  let width = match bit_slice_width(kind) {
+    Some(w) => w
+    None => raise {
+      FrontendError(
+        "internal lowering error: unknown bitstring pattern '\{kind}'",
+      )
+    }
+  }
+  let is_le = kind.has_suffix("le")
+  let i8_ty = (self.ctx.getInt8Ty() : &@IR.Type)
+  let i32_ty = (self.i32_ty : &@IR.IntegerType)
+  let i64_ty = (self.i64_ty : &@IR.IntegerType)
+  let load_byte = (offset : Int32) => {
+    let index = self.builder.createAdd(start, (self.ctx.getConstInt32(offset) : &@IR.Value))
+    let byte = if is_bytes {
+      self.builder.createLoad(i8_ty, self.element_ptr(base, i8_ty, index))
+    } else {
+      self.builder.createLoad(i8_ty, self.array_element_ptr(base, i8_ty, index))
+    }
+    self.builder.createZExt(byte, i32_ty)
+  }
+  let acc32 = match width {
+    1 => load_byte(0)
+    2 =>
+      if is_le {
+        self.builder.createOr(load_byte(0), self.builder.createShl(load_byte(1), (self.ctx.getConstInt32(8) : &@IR.Value)))
+      } else {
+        self.builder.createOr(self.builder.createShl(load_byte(0), (self.ctx.getConstInt32(8) : &@IR.Value)), load_byte(1))
+      }
+    4 => {
+      let mut acc = load_byte(0)
+      if !is_le {
+        acc = self.builder.createOr(self.builder.createShl(acc, (self.ctx.getConstInt32(8) : &@IR.Value)), load_byte(1))
+        acc = self.builder.createOr(self.builder.createShl(acc, (self.ctx.getConstInt32(8) : &@IR.Value)), load_byte(2))
+        acc = self.builder.createOr(self.builder.createShl(acc, (self.ctx.getConstInt32(8) : &@IR.Value)), load_byte(3))
+      } else {
+        acc = self.builder.createOr(acc, self.builder.createShl(load_byte(1), (self.ctx.getConstInt32(8) : &@IR.Value)))
+        acc = self.builder.createOr(acc, self.builder.createShl(load_byte(2), (self.ctx.getConstInt32(16) : &@IR.Value)))
+        acc = self.builder.createOr(acc, self.builder.createShl(load_byte(3), (self.ctx.getConstInt32(24) : &@IR.Value)))
+      }
+      acc
+    }
+    _ => {
+      // Width 8: accumulate in i64.
+      let mut acc = self.builder.createZExt(load_byte(0), i64_ty)
+      let mut k = 1
+      while k < 8 {
+        let byte64 = self.builder.createZExt(load_byte(k), i64_ty)
+        if is_le {
+          acc = self.builder.createOr(
+            acc,
+            self.builder.createShl(byte64, (self.ctx.getConstInt64((8 * k).to_int64()) : &@IR.Value)),
+          )
+        } else {
+          acc = self.builder.createOr(
+            self.builder.createShl(acc, (self.ctx.getConstInt64(8) : &@IR.Value)),
+            byte64,
+          )
+        }
+        k = k + 1
+      }
+      return acc
+    }
+  }
+  acc32
+}
+
+///|
+///|
 /// Bind the names of `pattern` from an already-matched `value` of
 /// type `ty` into `env`, recording counted bindings in `scope`
 /// (dropped by the caller when the case body finishes). Mirrors
@@ -3060,6 +3354,8 @@ fn Lowerer::bind_pattern(
     }
     SPWild => ()
     SPStringLit(_) | SPBytesLit(_) | SPBytesSpread(_, _) | SPRanged(_, _, _) => ()
+    // Bitstring slices bind only through the enclosing SPArray arm.
+    SPBitSlice(_, _) => ()
     SPOr(branches) =>
       // The successful branch binds exactly the names of the
       // first branch (verified at typecheck), so binding from the
@@ -3113,6 +3409,55 @@ fn Lowerer::bind_pattern(
             "internal lowering error: constructor pattern against non-enum value",
           )
       }
+    SPConstrOpen(variant, prefix, alias_name) =>
+      match ty {
+        ResEnum(enum_name) => {
+          let variants = self.enum_variant_decls(enum_name)
+          let mut variant_args : Array[Ty] = []
+          for decl in variants {
+            if decl.name == variant {
+              variant_args = decl.args
+              break
+            }
+          }
+          if prefix.length() > variant_args.length() {
+            raise FrontendError(
+              "internal lowering error: open constructor pattern '\{variant}(..)' has more leading patterns than the variant takes",
+            )
+          }
+          let payload_ty = self.variant_payload_type(variant_args)
+          let mut i = 0
+          for arg_pat in prefix {
+            let field_value = self.builder.createLoad(
+              self.field_type_for_ty(variant_args[i]),
+              self.struct_field_ptr(value, payload_ty, i),
+            )
+            self.bind_pattern(
+              arg_pat,
+              self.res_of_decl_ty(variant_args[i]),
+              field_value,
+              env,
+              scope,
+              loops,
+            )
+            i = i + 1
+          }
+          match alias_name {
+            Some(name) => {
+              if is_counted_ty(ty) {
+                scope.push({ ty, value: Some(value), slot: None, cursor: None, })
+              }
+              self.incref(ty, value)
+              env.set(name, value)
+            }
+            None => ()
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: open constructor pattern against non-enum value",
+          )
+      }
     SPTuple(subpats) =>
       match ty {
         ResTuple(elems) => {
@@ -3144,13 +3489,140 @@ fn Lowerer::bind_pattern(
             "internal lowering error: tuple pattern against non-tuple value",
           )
       }
+    SPRecord(fields, _) =>
+      match ty {
+        ResStruct(struct_name) => {
+          let decl_fields = match self.struct_fields.get(struct_name) {
+            Some(fields) => fields
+            None =>
+              raise FrontendError(
+                "internal lowering error: unknown struct '\{struct_name}'",
+              )
+          }
+          let payload_ty = self.struct_payload_type(struct_name)
+          for (name, subpat) in fields {
+            let index = self.struct_field_index(struct_name, name)
+            let field_ty = self.resolve_decl_ty_to_ty(decl_fields[index].ty)
+            let field_value = self.builder.createLoad(
+              self.field_type_for_ty(decl_fields[index].ty),
+              self.struct_field_ptr(value, payload_ty, index),
+            )
+            self.bind_pattern(
+              subpat,
+              self.res_of_decl_ty(field_ty),
+              field_value,
+              env,
+              scope,
+              loops,
+            )
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: record pattern against non-struct value",
+          )
+      }
     SPArray(prefix, suffix, rest_name) =>
       match ty {
+        ResBytes => {
+          let i8_ty = (self.ctx.getInt8Ty() : &@IR.Type)
+          let length_value = self.builder.createLoad(
+            self.i32_ty,
+            self.header_meta_ptr(value),
+          )
+          let mut i = 0
+          for subpat in prefix {
+            match subpat {
+              SPBytesSpread(bytes, _) => i = i + bytes.length()
+              SPBitSlice(kind, name) => {
+                let decoded = self.decode_bit_slice(
+                  value, true, (self.ctx.getConstInt32(i) : &@IR.Value), kind,
+                )
+                env.set(name, decoded)
+                match bit_slice_width(kind) {
+                  Some(w) => i = i + w
+                  None => ()
+                }
+              }
+              _ => {
+                let element_value = self.builder.createZExt(
+                  self.builder.createLoad(
+                    i8_ty,
+                    self.element_ptr(value, i8_ty, (self.ctx.getConstInt32(i) : &@IR.Value)),
+                  ),
+                  (self.i32_ty : &@IR.IntegerType),
+                )
+                self.bind_pattern(subpat, ResByte, element_value, env, scope, loops)
+                i = i + 1
+              }
+            }
+          }
+          let mut j = 0
+          while j < suffix.length() {
+            let subpat = suffix[j]
+            match subpat {
+              SPBytesSpread(bytes, _) => ()
+              SPBitSlice(kind, name) => {
+                let start = self.builder.createSub(
+                  length_value,
+                  (self.ctx.getConstInt32(pattern_width_from(suffix, j + 1)) : &@IR.Value),
+                )
+                env.set(name, self.decode_bit_slice(value, true, start, kind))
+              }
+              _ => {
+                let index = self.builder.createSub(
+                  length_value,
+                  (self.ctx.getConstInt32(
+                    pattern_width_from(suffix, j + 1) + 1,
+                  ) : &@IR.Value),
+                )
+                let element_value = self.builder.createZExt(
+                  self.builder.createLoad(
+                    i8_ty,
+                    self.element_ptr(value, i8_ty, index),
+                  ),
+                  (self.i32_ty : &@IR.IntegerType),
+                )
+                self.bind_pattern(subpat, ResByte, element_value, env, scope, loops)
+              }
+            }
+            j = j + 1
+          }
+          match rest_name {
+            Some(name) => {
+              let rest_ptr = self.build_rest_slice(
+                value,
+                ResByte,
+                pattern_width(prefix),
+                pattern_width(suffix),
+              )
+              scope.push({
+                ty: ResArray(ResByte),
+                value: Some(rest_ptr),
+                slot: None,
+                cursor: None,
+              })
+              env.set(name, rest_ptr)
+            }
+            None => ()
+          }
+          return ()
+        }
         ResArray(elem) => {
           let mut i = 0
           for subpat in prefix {
             match subpat {
               SPBytesSpread(bytes, _) => i = i + bytes.length()
+              SPBitSlice(kind, name) => {
+                let decoded = self.decode_bit_slice(
+                  value, false, (self.ctx.getConstInt32(i) : &@IR.Value), kind,
+                )
+                env.set(name, decoded)
+                match bit_slice_width(kind) {
+                  Some(w) => i = i + w
+                  None => ()
+                }
+              }
               _ => {
                 let element_value = self.builder.createLoad(
                   self.elem_type(elem),
@@ -3171,6 +3643,13 @@ fn Lowerer::bind_pattern(
             let subpat = suffix[j]
             match subpat {
               SPBytesSpread(bytes, _) => ()
+              SPBitSlice(kind, name) => {
+                let start = self.builder.createSub(
+                  length_value,
+                  (self.ctx.getConstInt32(pattern_width_from(suffix, j + 1)) : &@IR.Value),
+                )
+                env.set(name, self.decode_bit_slice(value, false, start, kind))
+              }
               _ => {
                 let index = self.builder.createSub(
                   length_value,
@@ -15040,6 +15519,90 @@ fn Lowerer::lane_of(
 }
 
 ///|
+/// Unsigned integer (32- or 64-bit) to `Float`/`Double` without
+/// `UIToFP`: the MoonMIR RISC-V backend has no `UIToFP`
+/// translation. Splits the value into 16-bit halves (32-bit) or
+/// 32-bit halves (64-bit) and recombines with `SIToFP` on the
+/// masked, non-negative halves — both halves are exactly
+/// representable and the single addition rounds once, matching
+/// a correctly rounded unsigned conversion. Byte inputs (8-bit
+/// container, i32 value) take the 32-bit path.
+fn Lowerer::lower_uint_to_float(
+  self : Lowerer,
+  value : &@IR.Value,
+  is_64 : Bool,
+  is_f32 : Bool,
+) -> &@IR.Value raise {
+  fn half_f32(x : &@IR.Value) -> &@IR.Value raise {
+    self.builder.createSIToFP(x, self.f32_ty)
+  }
+  fn half_f64(x : &@IR.Value) -> &@IR.Value raise {
+    self.builder.createSIToFP(x, self.f64_ty)
+  }
+  fn half_f(x : &@IR.Value, is_f32 : Bool) -> &@IR.Value raise {
+    if is_f32 {
+      half_f32(x)
+    } else {
+      half_f64(x)
+    }
+  }
+  fn scale(is_f32 : Bool, is_64bit : Bool) -> &@IR.Value raise {
+    if is_f32 {
+      // f32 constants enter through an i32 bit pattern routed
+      // through an alloca, as in `lower_v128_cross`'s
+      // `f32_const_from_bits`: a `getConstFloat` constant is
+      // stored as a `Double` whose bit pattern MoonMIR
+      // reinterprets verbatim, which would load the f64 pattern
+      // instead of the f32 one.
+      let bits = if is_64bit { 0x4F800000 } else { 0x47800000 }
+      let slot = self.builder.createAlloca(self.i32_ty)
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(bits) : &@IR.Value),
+        (slot : &@IR.Value),
+      )
+      self.builder.createBitCast(
+        self.builder.createLoad(self.i32_ty, (slot : &@IR.Value)),
+        self.f32_ty,
+      )
+    } else if is_64bit {
+      (self.ctx.getConstDouble(4294967296.0) : &@IR.Value)
+    } else {
+      (self.ctx.getConstDouble(65536.0) : &@IR.Value)
+    }
+  }
+  if is_64 {
+    // 64-bit: high and low 32-bit halves, both already
+    // non-negative once masked to 32 bits.
+    let hi = self.builder.createLShr(
+      value,
+      (self.ctx.getConstInt64(32) : &@IR.Value),
+    )
+    let lo = self.builder.createAnd(
+      value,
+      (self.ctx.getConstInt64(0xFFFFFFFF) : &@IR.Value),
+    )
+    let hi_f = half_f(hi, is_f32)
+    let lo_f = half_f(lo, is_f32)
+    let scaled = self.builder.createFMul(
+      hi_f,
+      scale(is_f32, true),
+    )
+    self.builder.createFAdd(scaled, lo_f)
+  } else {
+    // 32-bit (or 8-bit byte): hi/lo-16 split. Mask the shifted
+    // high half back to 16 bits, as the backend's 64-bit `srli`
+    // would otherwise carry ones above bit 31.
+    let hi = self.mask(
+      self.builder.createLShr(value, (self.ctx.getConstInt32(16) : &@IR.Value)),
+      0xFFFF,
+    )
+    let lo = self.mask(value, 0xFFFF)
+    let scaled = self.builder.createFMul(half_f(hi, is_f32), scale(is_f32, false))
+    self.builder.createFAdd(scaled, half_f(lo, is_f32))
+  }
+}
+
+///|
 /// `(cond ? mask_value : 0) << shift` in i32, for lane masks
 /// (`0xFF` / `0xFFFF`). Computed as `mask_value << shift` scaled
 /// by the condition bit: `createICmp` yields an `i1`, and
@@ -16073,7 +16636,7 @@ fn Lowerer::lower_prim(
     "%u64.to_i64_reinterpret" => Some(lower_arg(args[0], "argument"))
     "%u64.to_f64" => {
       let value = lower_arg(args[0], "argument")
-      Some(self.builder.createUIToFP(value, self.f64_ty))
+      Some(self.lower_uint_to_float(value, true, false))
     }
     "%u64.to_i32" => {
       let value = lower_arg(args[0], "argument")
@@ -16102,7 +16665,7 @@ fn Lowerer::lower_prim(
     }
     "%u32.to_f64" => {
       let value = lower_arg(args[0], "argument")
-      Some(self.builder.createUIToFP(value, self.f64_ty))
+      Some(self.lower_uint_to_float(value, false, false))
     }
     "%u32.to_i32_reinterpret" => Some(lower_arg(args[0], "argument"))
     "%u16_to_i32" => Some(lower_arg(args[0], "argument"))
@@ -16376,7 +16939,7 @@ fn Lowerer::lower_prim(
     }
     "%byte.to_f32" => {
       let value = lower_arg(args[0], "argument")
-      Some(self.builder.createUIToFP(value, self.f32_ty))
+      Some(self.lower_uint_to_float(value, false, true))
     }
     "%i32.to_f32" => {
       let value = lower_arg(args[0], "argument")
@@ -16393,11 +16956,11 @@ fn Lowerer::lower_prim(
     }
     "%u32.to_f32" => {
       let value = lower_arg(args[0], "argument")
-      Some(self.builder.createUIToFP(value, self.f32_ty))
+      Some(self.lower_uint_to_float(value, false, true))
     }
     "%u64.to_f32" => {
       let value = lower_arg(args[0], "argument")
-      Some(self.builder.createUIToFP(value, self.f32_ty))
+      Some(self.lower_uint_to_float(value, true, true))
     }
     "%f32.to_i32_reinterpret" => {
       // BitCast between the Float container (f32) and the Int32
@@ -28827,6 +29390,43 @@ fn Lowerer::cell_back_pattern_bindings(
         }
         _ => ()
       }
+    SPConstrOpen(_, prefix, alias_name) => {
+      match ty {
+        ResEnum(enum_name) => {
+          let variants = self.enum_variant_decls(enum_name)
+          let mut variant_args : Array[Ty] = []
+          for decl in variants {
+            if decl.name == pattern_variant_name(pattern) {
+              variant_args = decl.args
+              break
+            }
+          }
+          let mut i = 0
+          for arg_pat in prefix {
+            if i < variant_args.length() {
+              self.cell_back_pattern_bindings(
+                arg_pat,
+                self.res_of_decl_ty(variant_args[i]),
+                env,
+                mut_env,
+                scope,
+              )
+            }
+            i = i + 1
+          }
+        }
+        _ => ()
+      }
+      // The alias binds the whole scrutinee; delegate to the
+      // `SPBind` arm so a `mut`-field scrutinee gets a cell.
+      match alias_name {
+        Some(name) =>
+          self.cell_back_pattern_bindings(
+            SPBind(name), ty, env, mut_env, scope,
+          )
+        None => ()
+      }
+    }
     SPTuple(subpats) =>
       match ty {
         ResTuple(elems) => {
@@ -28870,6 +29470,7 @@ fn Lowerer::cell_back_pattern_bindings(
 fn pattern_variant_name(pattern : SubPattern) -> String {
   match pattern {
     SPConstr(variant, _) => variant
+    SPConstrOpen(variant, _, _) => variant
     _ => ""
   }
 }

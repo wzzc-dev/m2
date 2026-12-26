@@ -276,10 +276,15 @@ test "unsupported-intrinsic: rev_iter on a wrong receiver is rejected" {
 }
 
 ///|
-test "Show::output stays rejected (logger trait-object dispatch)" {
+test "Show::output dispatches through trait impls (no impl for Int32)" {
+  // As in remaining4: `Show::output` reaches the trait-static-call
+  // path; `Int32` has no `Show` impl, so the missing-impl diagnostic
+  // fires. A zero-argument call is still an extraction rejection.
   let bad =
     #|fn f(logger : &Logger) -> Unit { Show::output(1, logger) }
-  expect_failure(bad, "unsupported 'Show::output' in the subset")
+  expect_failure(
+    bad, "no impl of method 'output' for type 'Int32' of trait 'Show'",
+  )
   let bad_zero =
     #|fn f() -> Unit { Show::output() }
   expect_failure(bad_zero, "unsupported 'Show::output' in the subset")

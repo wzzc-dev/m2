@@ -39,8 +39,10 @@ test "errors: unsupported top-level declarations" {
   )
   expect_failure("enum E { A; A }", "duplicate variant name 'A'")
   expect_failure("enum E { A; A }", "duplicate variant name 'A'")
+  // A first parameter that is not `Self` makes the method an
+  // associated function, which must return `Self`.
   expect_failure(
-    "trait T { m(self : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
+    "trait T { m(self : Int) -> Int }", "associated trait method 'm' must return 'Self' in the subset",
   )
   expect_failure("impl T with f(self) { self }", "impl for unknown trait 'T'")
   // `import` / `using` are now supported (see import_test.mbt);
@@ -335,8 +337,11 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
+  // Record patterns are supported on structs (see structs_test.mbt);
+  // a record pattern against a non-struct scrutinee is rejected by
+  // the pattern checker.
   expect_failure(
-    record_pattern, "record patterns are not supported in the subset",
+    record_pattern, "record pattern cannot match a Int scrutinee",
   )
   let map_pattern =
     #|fn f(x : Int) -> Int {
@@ -377,8 +382,11 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
+  // Aliased patterns are supported only on open constructor
+  // patterns (`Variant(..) as name`); `0 as y` is rejected.
   expect_failure(
-    alias_pattern, "aliased patterns are not supported in the subset",
+    alias_pattern,
+    "aliased patterns are only supported on open constructor patterns in the subset",
   )
   let typed_pattern =
     #|fn f(x : Int) -> Int {
