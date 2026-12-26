@@ -508,3 +508,64 @@ test "derive Eq on a struct rejects other traits" {
     ir, "define i1 @impl_Eq_Single_equal(ptr %self, ptr %__derived_other)",
   )
 }
+
+///|
+/// A `#derive(ToJson)` struct synthesizes a `to_json` impl
+/// producing `["field", field.to_json(), ...]`; the trait's
+/// `Json` return type is inherited.
+test "derive ToJson on a struct synthesizes a to_json impl" {
+  let source =
+    #|trait ToJson {
+    #|  fn to_json(Self) -> Json
+    #|}
+    #|enum Json {
+    #|  Null
+    #|  String(String)
+    #|  Array(Array[Json])
+    #|}
+    #|impl ToJson for Int with fn to_json(self : Int) -> Json {
+    #|  String(self.to_string())
+    #|}
+    #|#derive(ToJson)
+    #|struct Position {
+    #|  line : Int
+    #|  column : Int
+    #|}
+    #|fn encode(p : Position) -> Json {
+    #|  p.to_json()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @impl_ToJson_Position_to_json(ptr %self)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+/// A `#derive(ToJson)` enum matches on the variant, producing
+/// `["Variant", arg.to_json(), ...]` (just the name for a
+/// payload-free variant).
+test "derive ToJson on an enum synthesizes a to_json impl" {
+  let source =
+    #|trait ToJson {
+    #|  fn to_json(Self) -> Json
+    #|}
+    #|enum Json {
+    #|  Null
+    #|  String(String)
+    #|  Array(Array[Json])
+    #|}
+    #|impl ToJson for Int with fn to_json(self : Int) -> Json {
+    #|  String(self.to_string())
+    #|}
+    #|#derive(ToJson)
+    #|enum Shape {
+    #|  Point
+    #|  Circle(Int)
+    #|}
+    #|fn encode(s : Shape) -> Json {
+    #|  s.to_json()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @impl_ToJson_Shape_to_json(ptr %self)")
+  let _ = riscv_of(source)
+}

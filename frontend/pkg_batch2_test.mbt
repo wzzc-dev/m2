@@ -283,6 +283,23 @@ test "template writing appends to a StringBuilder" {
 }
 
 ///|
+test "template writing accepts a multiline template" {
+  // `builder <+ $|...` (core `Show` impls): dedented text
+  // segments plus interpolation holes, like the `Interp` form.
+  let source =
+    #|fn render(name : String) -> String {
+    #|  let builder = StringBuilder()
+    #|  builder <+
+    #|    $|hello \{name}
+    #|  builder.to_string()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @render(ptr %name)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
 test "template writing on a non-StringBuilder receiver is rejected" {
   let bad =
     #|fn write_demo(logger : &Logger, msg : String) -> Unit {

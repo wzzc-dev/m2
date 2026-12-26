@@ -25915,6 +25915,127 @@ fn builtin_eq_trait() -> SubTrait {
 }
 
 ///|
+
+///|
+/// Synthesize `ToJson` impls for structs and enums carrying a
+/// `#derive(ToJson)` / `#derive(@alias.ToJson)` attribute. The
+/// derived form mirrors core's generated shape: a struct becomes
+/// the array `[name, value.to_json(), ...]` (one pair per field,
+/// field names as string literals) and an enum matches on the
+/// variant, producing `["Variant", arg.to_json(), ...]` (just the
+/// name for a payload-free variant). The trait is resolved from
+/// `traits` by its trailing segment (`ToJson` bare or
+/// `alias__ToJson` imported); the synthesized impl's return type
+/// stays the `TyUnit` placeholder so `check_impl` inherits the
+/// trait's `Json` return type. Only concrete (non-generic) types
+/// are synthesized. The body calls `to_json` through dot dispatch,
+/// so each field/argument type needs its own `ToJson` impl —
+/// exactly the constraint the trait system enforces for hand-written
+/// impls.
+fn synthesize_tojson_derived_impls(
+  structs : Array[SubStruct],
+  enums : Array[SubEnum],
+  traits : Array[SubTrait],
+) -> Array[SubImpl] {
+  let mut trait_name : String? = None
+  for trait_decl in traits {
+    if trait_decl.name == "ToJson" || trait_decl.name.ends_with("__ToJson") {
+      trait_name = Some(trait_decl.name)
+      break
+    }
+  }
+  let trait_name = match trait_name {
+    Some(name) => name
+    None => return []
+  }
+  let impls : Array[SubImpl] = []
+  fn make_impl(self_ty : Ty, body : SubExpr) -> SubImpl {
+    {
+      trait_name,
+      self_ty,
+      method: "to_json",
+      type_params: [],
+      constraints: [],
+      impl_type_params: [],
+      impl_constraints: [],
+      params: [],
+      ret: TyUnit,
+      err_ty: None,
+      body,
+      is_prim: false,
+      is_builtin: false,
+      self_binder_name: "self",
+      has_self_param: true,
+      self_mutable: false,
+      is_blanket: false,
+    }
+  }
+  fn name_units(name : String) -> Array[Int32] {
+    let units : Array[Int32] = []
+    for i in 0..<name.length() {
+      match name.get(i) {
+        Some(code) => units.push(code.to_int())
+        None => ()
+      }
+    }
+    units
+  }
+  // Every array element is a `Json` value: names ride through
+  // the `Json` enum's `String(String)` variant, values through
+  // their own `to_json` dot call. The variant is located by
+  // name in the return-type enum at typecheck, exactly as a
+  // hand-written `String("...")` construction.
+  fn json_string(name : String) -> SubExpr {
+    SEnumConstr("String", [SStringLit(name_units(name))])
+  }
+  for decl in structs {
+    if !decl.derives.contains("ToJson") {
+      continue
+    }
+    if decl.type_params.length() != 0 {
+      continue
+    }
+    let elems : Array[SubExpr] = []
+    for field in decl.fields {
+      elems.push(json_string(field.name))
+      elems.push(
+        SMethodCall(SField(SVar("self"), field.name), "to_json", [], []),
+      )
+    }
+    impls.push(
+      make_impl(TyNamed(decl.name), SEnumConstr("Array", [SArrayLit(elems)])),
+    )
+  }
+  for decl in enums {
+    if !decl.derives.contains("ToJson") {
+      continue
+    }
+    if decl.type_params.length() != 0 {
+      continue
+    }
+    let cases : Array[SubMatchCase] = []
+    for variant in decl.variants {
+      let elems : Array[SubExpr] = [json_string(variant.name)]
+      let pats : Array[SubPattern] = []
+      let mut i = 0
+      while i < variant.args.length() {
+        let binder = "__derived_arg_" + i.to_string()
+        pats.push(SPBind(binder))
+        elems.push(SMethodCall(SVar(binder), "to_json", [], []))
+        i = i + 1
+      }
+      cases.push({
+        pattern: SPConstr(variant.name, pats, false),
+        guard_: None,
+        body: SEnumConstr("Array", [SArrayLit(elems)]),
+      })
+    }
+    impls.push(make_impl(TyNamed(decl.name), SMatch(SVar("self"), cases)))
+  }
+  impls
+}
+
+///|
 fn synthesize_struct_derived_impls(
   structs : Array[SubStruct],
   enums : Array[SubEnum],
@@ -33838,7 +33959,12 @@ fn check_program(
     },
     impls: program.impls +
     synthesize_derived_impls(program.enums) +
-    synthesize_struct_derived_impls(program.structs, program.enums),
+    synthesize_struct_derived_impls(program.structs, program.enums) +
+    synthesize_tojson_derived_impls(
+      program.structs,
+      program.enums,
+      program.traits,
+    ),
     consts: program.consts,
     tests: program.tests,
   }

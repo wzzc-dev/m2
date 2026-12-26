@@ -10677,6 +10677,27 @@ fn extract_expr(
                 loc, "template writing '<+' requires an interpolated string template in the subset",
               )
           }
+        // A multiline (`$|...`) template: text segments are
+        // already dedented and newline-joined (backslash is
+        // literal), holes are `Interp` elements — same shape as
+        // the `MultilineString` arm below.
+        MultilineString(elems~, ..) => {
+          let parts : Array[SubExpr] = []
+          for elem in elems.to_array() {
+            let part = match elem {
+              String(text) => SStringLit(string_units(text))
+              Interp(sub_elems) =>
+                // An interpolation hole writes its value's
+                // `to_string`, like the `Interp` arm above.
+                SToString(extract_interp(sub_elems, loc, ctx))
+            }
+            parts.push(part)
+          }
+          if parts.length() == 0 {
+            raise error_at(loc, "empty template in '<+' in the subset")
+          }
+          STemplateWrite(extract_expr(expr, ctx), parts)
+        }
         _ =>
           raise error_at(
             loc, "template writing '<+' requires an interpolated string template in the subset",
@@ -12418,11 +12439,14 @@ fn extract_enum_decl(
     }
   }
   // `derive` is accepted above for ordinary enums (Eq synthesis)
-  // and for suberrors (ignored); filter it out before the generic
-  // attribute check, which does not know the name.
+  // and for suberrors (ignored); `visibility` is accepted on
+  // suberrors only (an abstract error payload the subset does not
+  // distinguish). Filter both out before the generic attribute
+  // check, which does not know the names.
   let kept : Array[@attribute.Attribute] = []
   for attr in decl.attrs.to_array() {
-    if attr_full_name(attr) != Some("derive") {
+    if attr_full_name(attr) != Some("derive") &&
+      !(is_suberror && attr_full_name(attr) == Some("visibility")) {
       kept.push(attr)
     }
   }
@@ -13599,18 +13623,18 @@ fn derive_trait_names(
 
 ///|
 /// Whether a `#derive(...)` list requests a trait the subset can
-/// synthesize for enums (`Eq`): the derived impl is materialized
-/// at typecheck, so other traits keep the rejection.
+/// synthesize for enums (`Eq`, `ToJson`): the derived impl is
+/// materialized at typecheck, so other traits keep the rejection.
 fn is_supported_enum_derive(name : String) -> Bool {
-  name == "Eq"
+  name == "Eq" || name == "ToJson"
 }
 
 ///|
 /// Whether a `#derive(...)` list requests a trait the subset can
-/// synthesize for structs (`Eq`): the derived impl is materialized
-/// at typecheck, so other traits keep the rejection.
+/// synthesize for structs (`Eq`, `ToJson`): the derived impl is
+/// materialized at typecheck, so other traits keep the rejection.
 fn is_supported_struct_derive(name : String) -> Bool {
-  name == "Eq"
+  name == "Eq" || name == "ToJson"
 }
 
 ///|
