@@ -336,6 +336,674 @@ int32_t mb_string_char_length(const uint16_t *s) {
   return count;
 }
 
+/* --- `int32_t mb_regex_search(const uint16_t *s, int32_t start,
+ *     int32_t len, const uint16_t *pat)` for `value =~ re"..."`:
+ * a backtracking regex search over the `len` UTF-16 code units of
+ * `s` starting at `start` (the receiver's window; `s` is the
+ * underlying String payload). Returns 1 when the pattern matches
+ * anywhere in the window (search semantics, as core
+ * `Regex::execute`), 0 otherwise. Neither operand is decref'd.
+ *
+ * Supported syntax: literals, `.`, character classes
+ * (`[abc]`, `[^abc]`, ranges, `\d \w \s \D \W \S` and escaped
+ * members), groups `(...)` and `(?:...)`, alternation `|`,
+ * anchors `^` / `$` (window start / window end), escapes
+ * (`\n \r \t \f \v \0 \\ \. \* \+ \? \( \) \| \[ \] \{ \} \^ \$ \/
+ * \- and `\xHH` / `\uHHHH`), and greedy/lazy quantifiers
+ * `* + ? {n} {n,} {n,m}` with an optional `?` lazy marker.
+ * Unsupported constructs (lookahead, backreferences, `\b`,
+ * named groups, ...) abort, as does a malformed pattern. */
+
+typedef struct {
+  const uint16_t *s;      /* receiver payload */
+  int32_t start;          /* window start */
+  int32_t len;            /* window length in code units */
+  const uint16_t *pat;    /* pattern payload */
+  int32_t plen;           /* pattern length in code units */
+  int32_t pi;             /* pattern cursor */
+  int32_t last_end;       /* end position of the last matched branch */
+  int32_t *caps;          /* capture slots, two per group (start,end),
+                             absolute offsets into `s`; NULL when
+                             captures are not recorded */
+  int32_t cap_count;      /* number of capturing groups */
+  int32_t group_pos[32];  /* pattern index of each group's `(` */
+  int32_t group_count;    /* filled by re_scan_groups */
+  int case_insensitive;   /* inside a `(?i:...)` group */
+} ReMatch;
+
+/* Save/restore the whole capture array around a speculative
+ * attempt so a failed branch leaves no stale captures. */
+static void re_save_caps(const ReMatch *m, int32_t *dst) {
+  if (m->caps) {
+    for (int32_t i = 0; i < 2 * m->cap_count; i++) dst[i] = m->caps[i];
+  }
+}
+static void re_restore_caps(ReMatch *m, const int32_t *src) {
+  if (m->caps) {
+    for (int32_t i = 0; i < 2 * m->cap_count; i++) m->caps[i] = src[i];
+  }
+}
+static void re_init_caps(ReMatch *m) {
+  if (m->caps) {
+    for (int32_t i = 0; i < 2 * m->cap_count; i++) m->caps[i] = -1;
+  }
+}
+
+/* Pre-scan the pattern for capturing groups (skipping escapes
+ * and character classes) and record each group's `(` index in
+ * opening order. Non-capturing `(?:...)` groups are skipped. */
+static void re_scan_groups(ReMatch *m) {
+  m->group_count = 0;
+  int32_t i = 0;
+  while (i < m->plen) {
+    uint16_t ch = m->pat[i];
+    if (ch == '\\') { i += (i + 1 < m->plen) ? 2 : 1; continue; }
+    if (ch == '[') {
+      i++;
+      if (i < m->plen && m->pat[i] == '^') i++;
+      if (i < m->plen && m->pat[i] == ']') i++;
+      while (i < m->plen && m->pat[i] != ']') {
+        if (m->pat[i] == '\\' && i + 1 < m->plen) i++;
+        i++;
+      }
+      /* An unterminated class is malformed; the matcher itself
+       * aborts on it. Stop the scan here so the pre-scan never
+       * reads past the pattern. */
+      if (i < m->plen) i++; /* ']' */
+      else break;
+      continue;
+    }
+    if (ch == '(') {
+      int capturing = !(i + 2 < m->plen && m->pat[i + 1] == '?' &&
+                        m->pat[i + 2] == ':') &&
+                      !(i + 3 < m->plen && m->pat[i + 1] == '?' &&
+                        m->pat[i + 2] == 'i' && m->pat[i + 3] == ':');
+      if (capturing) {
+        if (m->group_count >= 32) abort();
+        m->group_pos[m->group_count++] = i;
+      }
+    }
+    i++;
+  }
+  m->cap_count = m->group_count;
+}
+
+static int32_t re_group_index(const ReMatch *m, int32_t open_pi) {
+  for (int32_t i = 0; i < m->group_count; i++) {
+    if (m->group_pos[i] == open_pi) return i;
+  }
+  return -1;
+}
+
+static int re_eof(ReMatch *m) { return m->pi >= m->plen; }
+static uint16_t re_peek(ReMatch *m) { return m->pi < m->plen ? m->pat[m->pi] : 0; }
+static uint16_t re_next(ReMatch *m) { return m->pi < m->plen ? m->pat[m->pi++] : 0; }
+
+/* Code unit at absolute window offset `i` (relative to start),
+ * or -1 when outside the window. */
+static int32_t re_unit(ReMatch *m, int32_t i) {
+  if (i < 0 || i >= m->len) return -1;
+  return (int32_t)m->s[m->start + i];
+}
+
+static int re_is_digit(uint16_t c) { return c >= '0' && c <= '9'; }
+static int re_is_word(uint16_t c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '_';
+}
+static int re_is_space(uint16_t c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+static int re_is_hex(uint16_t c, int32_t *v) {
+  if (c >= '0' && c <= '9') { if (v) *v = c - '0'; return 1; }
+  if (c >= 'a' && c <= 'f') { if (v) *v = c - 'a' + 10; return 1; }
+  if (c >= 'A' && c <= 'F') { if (v) *v = c - 'A' + 10; return 1; }
+  return 0;
+}
+static int re_is_print(uint16_t c) { return c >= 0x20 && c <= 0x7E; }
+static int re_is_alnum(uint16_t c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+         (c >= 'A' && c <= 'Z');
+}
+
+/* Parse one escape after a consumed `\`; returns the unit it
+ * denotes, or -1 when it denotes a character class (`\d` etc.). */
+static int re_parse_escape(ReMatch *m) {
+  uint16_t c = re_next(m);
+  switch (c) {
+    case 'n': return '\n';
+    case 'r': return '\r';
+    case 't': return '\t';
+    case 'f': return '\f';
+    case 'v': return '\v';
+    case '0': return 0;
+    case '\\': case '.': case '*': case '+': case '?':
+    case '(': case ')': case '|': case '[': case ']':
+    case '{': case '}': case '^': case '$': case '/':
+    case '-': case '"': case '\'': return (int32_t)c;
+    case 'x': {
+      int32_t v = 0, d;
+      if (!re_is_hex(re_next(m), &d)) abort();
+      v = d * 16;
+      if (!re_is_hex(re_next(m), &d)) abort();
+      return v + d;
+    }
+    case 'u': {
+      int32_t v = 0, d, i;
+      for (i = 0; i < 4; i++) {
+        if (!re_is_hex(re_next(m), &d)) abort();
+        v = v * 16 + d;
+      }
+      return v;
+    }
+    case 'd': case 'D': case 'w': case 'W': case 's': case 'S':
+      return -1;
+    default:
+      /* Unknown escape: treat as the literal character. */
+      return (int32_t)c;
+  }
+}
+
+typedef struct {
+  int32_t lo, hi;         /* inclusive range; lo < 0 marks a class */
+  int cls;                /* 'd','D','w','W','s','S' when lo < 0 */
+} ReRange;
+
+static int re_range_matches(const ReRange *r, uint16_t c) {
+  if (r->lo >= 0) return (int32_t)c >= r->lo && (int32_t)c <= r->hi;
+  int base;
+  switch (r->cls) {
+    case 'd': base = re_is_digit(c); break;
+    case 'w': base = re_is_word(c); break;
+    case 's': base = re_is_space(c); break;
+    case 'a': base = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); break;
+    case 'l': base = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); break;
+    case 'x': base = re_is_hex(c, NULL) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); break;
+    case 'u': base = c >= 0x21 && c <= 0x7E; break;
+    case 'p': base = re_is_print(c) && !re_is_alnum(c); break;
+    case 'b': base = c == ' ' || c == '\t'; break;
+    case 'c': base = c < 0x20 || (c >= 0x7F && c < 0xA0); break;
+    case 'g': base = re_is_print(c) && c != ' '; break;
+    case 'L': base = c >= 'a' && c <= 'z'; break;
+    case 'U': base = c >= 'A' && c <= 'Z'; break;
+    default: base = 0; break;
+  }
+  return r->cls >= 'A' && r->cls <= 'Z' ? !base : base;
+}
+
+/* POSIX character-class names (`[[:digit:]]` inside a class):
+ * returns 1 and fills `*r` with the class predicate, 0 when the
+ * next text is not a known POSIX name. */
+static int re_parse_posix_class(ReMatch *m, ReRange *r) {
+  static const struct { const char *name; int32_t lo; int32_t hi; int32_t cls; } tab[] = {
+    { "digit", 0, 0, 'd' }, { "alpha", 0, 0, 0 }, { "alnum", 0, 0, 0 },
+    { "space", 0, 0, 's' }, { "xdigit", 0, 0, 0 }, { "punct", 0, 0, 0 },
+    { "blank", 0, 0, 0 }, { "cntrl", 0, 0, 0 }, { "graph", 0, 0, 0 },
+    { "print", 0, 0, 0 }, { "lower", 0, 0, 0 }, { "upper", 0, 0, 0 },
+    { NULL, 0, 0, 0 },
+  };
+  int i;
+  for (i = 0; tab[i].name; i++) {
+    int32_t n = (int32_t)strlen(tab[i].name);
+    int32_t k;
+    if (m->pi + n + 2 > m->plen) continue;
+    for (k = 0; k < n; k++) {
+      if (m->pat[m->pi + k] != (uint16_t)tab[i].name[k]) break;
+    }
+    if (k == n &&
+        m->pat[m->pi + n] == ':' && m->pat[m->pi + n + 1] == ']') {
+      m->pi += n + 2;
+      r->lo = -1; r->hi = -1;
+      switch (tab[i].name[0]) {
+        case 'd': r->cls = 'd'; break;
+        case 's': r->cls = 's'; break;
+        case 'a': /* alpha (letters) | alnum (letters+digits) */
+          r->cls = tab[i].name[1] == 'l' && tab[i].name[2] == 'n' ? 'l' : 'a';
+          break;
+        case 'x': r->cls = 'x'; break;
+        case 'p': r->cls = tab[i].name[1] == 'u' ? 'u' : 'p'; break;
+        case 'b': r->cls = 'b'; break;
+        case 'c': r->cls = 'c'; break;
+        case 'g': r->cls = 'g'; break;
+        case 'l': r->cls = 'L'; break;
+        case 'u': r->cls = 'U'; break;
+        default: r->cls = 0; break;
+      }
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Parse one class member (literal, escape, or class escape);
+ * on return `*is_class` is 1 and `*out` is a class when the
+ * member was `\d` etc., otherwise `*out` is a plain range. */
+static ReRange re_parse_class_member(ReMatch *m, int *is_class) {
+  ReRange r;
+  *is_class = 0;
+  if (re_peek(m) == '\\') {
+    re_next(m);
+    int v = re_parse_escape(m);
+    if (v < 0) {
+      r.lo = -1; r.hi = -1; r.cls = (int)m->pat[m->pi - 1];
+      *is_class = 1;
+    } else {
+      r.lo = v; r.hi = v; r.cls = 0;
+    }
+  } else {
+    r.lo = (int32_t)re_next(m); r.hi = r.lo; r.cls = 0;
+  }
+  return r;
+}
+
+/* Parse a character class after `[`; `negated` when `^` followed. */
+static int re_parse_class(ReMatch *m, ReRange *ranges, int *n_out, int *neg_out) {
+  int neg = 0;
+  if (re_peek(m) == '^') { neg = 1; re_next(m); }
+  int n = 0;
+  if (re_peek(m) == ']') { /* literal ']' as first member */
+    ranges[n].lo = ']'; ranges[n].hi = ']'; ranges[n].cls = 0; n++;
+    re_next(m);
+  }
+  while (!re_eof(m) && re_peek(m) != ']') {
+    int is_class;
+    ReRange r;
+    if (re_peek(m) == '[' && m->pi + 1 < m->plen && m->pat[m->pi + 1] == ':') {
+      re_next(m); /* consume '[' */
+      re_next(m); /* consume ':' */
+      if (re_parse_posix_class(m, &r)) {
+        if (n < 64) ranges[n++] = r;
+        continue;
+      }
+      /* Not a POSIX name: fall through and treat `[` literally. */
+    }
+    r = re_parse_class_member(m, &is_class);
+    if (!is_class && re_peek(m) == '-' && m->pi + 1 < m->plen &&
+        m->pat[m->pi + 1] != ']') {
+      re_next(m); /* '-' */
+      int is_class2;
+      ReRange r2 = re_parse_class_member(m, &is_class2);
+      if (is_class2) abort();
+      r.hi = r2.lo;
+      if (m->case_insensitive && r.lo >= 0 && r.hi >= 0 &&
+          ((r.lo >= 'a' && r.lo <= 'z' && r.hi >= 'a' && r.hi <= 'z') ||
+           (r.lo >= 'A' && r.lo <= 'Z' && r.hi >= 'A' && r.hi <= 'Z'))) {
+        /* Expand an ASCII letter range into both cases. */
+        if (n < 63) {
+          ranges[n] = r;
+          n++;
+          ranges[n].lo = r.lo + (r.lo >= 'a' ? -32 : 32);
+          ranges[n].hi = r.hi + (r.lo >= 'a' ? -32 : 32);
+          ranges[n].cls = 0;
+          n++;
+          continue;
+        }
+      }
+    }
+    if (n < 64) ranges[n++] = r;
+  }
+  if (m->case_insensitive) {
+    /* Fold ASCII case in the class: expand each ASCII letter
+     * range into both cases, so matching needs no flag. Class
+     * members (cls < 0) are already case-agnostic. */
+    int i = 0;
+    while (i < n) {
+      int32_t lo = ranges[i].lo, hi = ranges[i].hi;
+      if (lo >= 0 && hi == lo &&
+          ((lo >= 'a' && lo <= 'z') || (lo >= 'A' && lo <= 'Z')) &&
+          n < 64) {
+        ranges[n].lo = lo + (lo >= 'a' ? -32 : 32);
+        ranges[n].hi = ranges[n].lo;
+        ranges[n].cls = 0;
+        n++;
+      }
+      i++;
+    }
+  }
+  if (re_eof(m) || re_next(m) != ']') abort();
+  *n_out = n;
+  *neg_out = neg;
+  return 1;
+}
+
+static int re_class_hit(const ReRange *ranges, int n, int neg, uint16_t c) {
+  int hit = 0;
+  for (int i = 0; i < n; i++) {
+    if (re_range_matches(&ranges[i], c)) { hit = 1; break; }
+  }
+  return neg ? !hit : hit;
+}
+
+static int re_match_alt(ReMatch *m, int32_t pos, int depth);
+
+/* ASCII case-insensitive unit comparison when inside a `(?i:...)`
+ * group; exact otherwise. */
+static int re_unit_eq(ReMatch *m, uint16_t got, int32_t want) {
+  if (!m->case_insensitive) return (int32_t)got == want;
+  if (got >= 'a' && got <= 'z') got = (uint16_t)(got - 32);
+  if (want >= 'a' && want <= 'z') want -= 32;
+  return (int32_t)got == want;
+}
+
+/* Match one atom at `pos`; on success set `*end` past the atom
+ * and return 1. Anchors consume nothing and never advance `pos`.
+ * Returns 0 when the atom does not match (or is an anchor that
+ * fails). */
+static int re_match_atom(ReMatch *m, int32_t pos, int32_t *end, int depth) {
+  uint16_t c = re_peek(m);
+  if (c == '(') {
+    int32_t open_pi = m->pi;
+    int32_t cap_idx = -1;
+    int32_t saved_caps[64];
+    re_next(m);
+    int saved_ci = m->case_insensitive;
+    if (re_peek(m) == '?' && m->pi + 1 < m->plen && m->pat[m->pi + 1] == ':') {
+      m->pi += 2; /* non-capturing group */
+    } else if (re_peek(m) == '?' && m->pi + 1 < m->plen &&
+               m->pat[m->pi + 1] == 'i' && m->pi + 2 < m->plen &&
+               m->pat[m->pi + 2] == ':') {
+      m->pi += 3; /* case-insensitive group */
+      m->case_insensitive = 1;
+    } else if (re_peek(m) == '?' && m->pi + 1 < m->plen &&
+               m->pat[m->pi + 1] == '<') {
+      /* Named capture `(?<name>...)`: consume the name; the group
+       * is still a capturing group in opening order. */
+      m->pi += 2;
+      while (m->pi < m->plen && m->pat[m->pi] != '>') m->pi++;
+      if (m->pi >= m->plen) abort();
+      m->pi++; /* '>' */
+    } else if (re_peek(m) == '?') {
+      abort(); /* lookahead / backreferences unsupported */
+    }
+    if (m->caps) {
+      cap_idx = re_group_index(m, open_pi);
+      re_save_caps(m, saved_caps);
+    }
+    if (re_match_alt(m, pos, depth + 1)) {
+      if (re_eof(m) || re_next(m) != ')') abort();
+      *end = m->last_end; /* the position the inner match ended at */
+      m->case_insensitive = saved_ci;
+      if (m->caps && cap_idx >= 0) {
+        m->caps[2 * cap_idx] = m->start + pos;
+        m->caps[2 * cap_idx + 1] = m->start + *end;
+      }
+      return 1;
+    }
+    m->case_insensitive = saved_ci;
+    if (m->caps) re_restore_caps(m, saved_caps);
+    return 0;
+  }
+  if (c == '^') {
+    re_next(m);
+    *end = pos;
+    m->last_end = pos;
+    return pos == 0 ? 1 : 0;
+  }
+  if (c == '$') {
+    re_next(m);
+    *end = pos;
+    m->last_end = pos;
+    return pos == m->len ? 1 : 0;
+  }
+  if (c == '.') {
+    re_next(m);
+    if (pos >= m->len) return 0;
+    *end = pos + 1;
+    return 1;
+  }
+  if (c == '[') {
+    re_next(m);
+    ReRange ranges[64];
+    int n = 0, neg = 0;
+    re_parse_class(m, ranges, &n, &neg);
+    if (pos >= m->len) return 0;
+    if (!re_class_hit(ranges, n, neg, m->s[m->start + pos])) return 0;
+    *end = pos + 1;
+    return 1;
+  }
+  if (c == '\\') {
+    re_next(m);
+    int v = re_parse_escape(m);
+    if (v < 0) {
+      if (pos >= m->len) return 0;
+      ReRange r;
+      r.lo = -1; r.hi = -1; r.cls = (int)m->pat[m->pi - 1];
+      if (!re_range_matches(&r, m->s[m->start + pos])) return 0;
+      *end = pos + 1;
+      return 1;
+    }
+    if (pos >= m->len || !re_unit_eq(m, m->s[m->start + pos], v)) return 0;
+    *end = pos + 1;
+    return 1;
+  }
+  if (c == '*' || c == '+' || c == '?' || c == '{' || c == '|' || c == ')') {
+    abort();
+  }
+  re_next(m);
+  if (pos >= m->len || !re_unit_eq(m, m->s[m->start + pos], (int32_t)c)) return 0;
+  *end = pos + 1;
+  return 1;
+}
+
+/* Match one alternation branch (a sequence of quantified atoms)
+ * against `pos`, recording the end position of the last consumed
+ * atom in `m->last_end` so group atoms can report it. Returns 1
+ * on success. `depth` is the group nesting: at depth 0 a `)`
+ * aborts (unbalanced), inside a group it ends the branch. */
+static int re_match_seq(ReMatch *m, int32_t pos, int depth) {
+  if (re_eof(m)) {
+    m->last_end = pos;
+    return 1;
+  }
+  uint16_t c = re_peek(m);
+  if (c == '|' || (c == ')' && depth > 0)) {
+    m->last_end = pos;
+    return 1;
+  }
+  if (c == ')') abort(); /* unbalanced */
+  /* Parse the atom once (cursor advances), then apply a
+   * quantifier if one follows. */
+  int32_t save_pi = m->pi;
+  int32_t first_end = 0;
+  int atom_rc = re_match_atom(m, pos, &first_end, depth);
+  if (atom_rc == 0) {
+    /* A failed atom may still carry a `?` (or `*`) quantifier:
+     * scan forward from the atom start to the end of its text
+     * (matching parens for groups, skipping escapes and classes)
+     * so the quantifier parse below sees it. */
+    int32_t scan = save_pi;
+    if (m->pat[scan] == '(') {
+      int d = 0;
+      while (scan < m->plen) {
+        uint16_t ch = m->pat[scan];
+        if (ch == '\\') { scan += 2; continue; }
+        if (ch == '(') d++;
+        else if (ch == ')') { d--; scan++; if (d == 0) break; continue; }
+        scan++;
+      }
+      m->pi = scan;
+    }
+  }
+  /* The atom consumed the pattern text; parse its quantifier. */
+  int min = 1, max = 1;
+  uint16_t q = re_peek(m);
+  if (q == '*') { re_next(m); min = 0; max = 1000000; }
+  else if (q == '+') { re_next(m); min = 1; max = 1000000; }
+  else if (q == '?') { re_next(m); min = 0; max = 1; }
+  else if (q == '{') {
+    re_next(m);
+    int32_t lo = 0, hi = 1000000;
+    if (!re_is_digit(re_peek(m))) abort();
+    while (re_is_digit(re_peek(m))) lo = lo * 10 + (re_next(m) - '0');
+    if (re_peek(m) == ',') {
+      re_next(m);
+      if (re_is_digit(re_peek(m))) {
+        hi = 0;
+        while (re_is_digit(re_peek(m))) hi = hi * 10 + (re_next(m) - '0');
+      }
+    } else {
+      hi = lo;
+    }
+    if (re_eof(m) || re_next(m) != '}') abort();
+    min = (int)lo; max = (int)hi;
+  }
+  int lazy = 0;
+  if (re_peek(m) == '?') { lazy = 1; re_next(m); }
+  /* The pattern cursor now sits just past the atom+quantifier
+   * text; record it so each continuation attempt starts there. */
+  int32_t after_atom_pi = m->pi;
+  /* Backtrack over repetitions: collect the end positions of
+   * consecutive atom matches (re-matching the atom from
+   * `save_pi` each time), then try repetition counts from `max`
+   * down to `min` (greedy) or up (lazy), continuing the pattern
+   * after the atom+quantifier text at each end position. */
+  int32_t ends[1024];
+  int32_t ends_caps[1024][64];
+  int32_t zero_caps[64];
+  if (m->caps) re_save_caps(m, zero_caps);
+  int n_ends = 0;
+  int32_t cur = pos;
+  int rc = atom_rc;
+  while (n_ends < 1024 && rc == 1 && n_ends < max) {
+    ends[n_ends] = first_end;
+    if (m->caps) re_save_caps(m, ends_caps[n_ends]);
+    n_ends++;
+    if (first_end == cur) break; /* empty match: stop looping */
+    cur = first_end;
+    m->pi = save_pi;
+    first_end = 0;
+    rc = re_match_atom(m, cur, &first_end, depth);
+  }
+  /* When the first atom attempt itself failed (atom_rc == 0),
+   * n_ends stays 0 and only the k == 0 continuation is tried. */
+  /* A repetition count k leaves the captures of the k-th
+   * repetition in place; restore the snapshot taken after that
+   * repetition before continuing, so a failed continuation does
+   * not leak captures from a longer repetition. */
+  for (int k = lazy ? min : n_ends; k >= min && k <= n_ends;
+       k += lazy ? 1 : -1) {
+    int32_t after = (k == 0) ? pos : ends[k - 1];
+    if (m->caps && k > 0) re_restore_caps(m, ends_caps[k - 1]);
+    else if (m->caps && k == 0) re_restore_caps(m, zero_caps);
+    m->pi = after_atom_pi;
+    if (re_match_seq(m, after, depth)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Scan from `from` for the next `|` or `)` at nesting depth 0
+ * (relative to `from`), skipping escapes. Returns the index of
+ * that delimiter, or `m->plen` when none remains. */
+static int32_t re_next_delim(ReMatch *m, int32_t from) {
+  int d = 0;
+  int32_t p = from;
+  while (p < m->plen) {
+    uint16_t ch = m->pat[p];
+    if (ch == '\\') { p += 2; continue; }
+    if (ch == '(') d++;
+    else if (ch == ')') {
+      if (d == 0) return p;
+      d--;
+    } else if (ch == '|' && d == 0) {
+      return p;
+    }
+    p++;
+  }
+  return m->plen;
+}
+
+/* Match an alternation: try each `|`-separated branch in order
+ * from `pos`. The first branch that matches wins (no
+ * cross-branch backtracking: the remaining alternatives are
+ * skipped so a group atom can consume its closing `)`); a
+ * failed branch advances to the next `|`. */
+static int re_match_alt(ReMatch *m, int32_t pos, int depth) {
+  for (;;) {
+    int32_t save_pi = m->pi;
+    int32_t saved_caps[64];
+    if (m->caps) re_save_caps(m, saved_caps);
+    if (re_match_seq(m, pos, depth)) {
+      /* Skip the remaining alternatives of this alternation: the
+       * cursor stops at the closing `)` (or end of pattern) so a
+       * group atom can consume it. */
+      if (depth > 0) {
+        int d = 0;
+        while (m->pi < m->plen) {
+          uint16_t ch = m->pat[m->pi];
+          if (ch == '\\') { m->pi += 2; continue; }
+          if (ch == '(') d++;
+          else if (ch == ')') {
+            if (d == 0) break;
+            d--;
+          }
+          m->pi++;
+        }
+      }
+      return 1;
+    }
+    if (m->caps) re_restore_caps(m, saved_caps);
+    int32_t d = re_next_delim(m, save_pi);
+    if (d >= m->plen || m->pat[d] != '|') return 0;
+    m->pi = d + 1;
+  }
+}
+
+int32_t mb_regex_search(const uint16_t *s, int32_t start, int32_t len,
+                        const uint16_t *pat) {
+  ReMatch m;
+  m.s = s; m.start = start; m.len = len;
+  m.pat = pat; m.plen = mb_length(pat);
+  m.pi = 0; m.last_end = 0; m.caps = NULL; m.cap_count = 0;
+  m.group_count = 0; m.case_insensitive = 0;
+  for (int32_t anchor = 0; anchor <= len; anchor++) {
+    m.pi = 0;
+    m.last_end = anchor;
+    /* Only try an unanchored start when the pattern does not
+     * begin with `^`; a leading `^` is enforced by the atom. */
+    if (re_match_alt(&m, anchor, 0)) return 1;
+    if (m.pi == 0 && re_peek(&m) == '^') break;
+  }
+  return 0;
+}
+
+/* `int32_t mb_regex_match_at(const uint16_t *s, int32_t cursor,
+ *     int32_t end, const uint16_t *pat, int32_t *caps,
+ *     int32_t cap_count)` for `lexscan`: an anchored match of `pat`
+ * against `s[cursor..end)` (all offsets absolute into `s`). `^`
+ * anchors at `cursor`, not at the window start, by matching at
+ * relative position 0 of the `cursor..end` window. On success
+ * returns the match end (absolute) and fills `caps` (two slots per
+ * capturing group, in opening order; -1 for groups that did not
+ * participate); on failure returns -1. `caps` may be NULL when
+ * `cap_count` is 0. */
+int32_t mb_regex_match_at(const uint16_t *s, int32_t cursor, int32_t end,
+                          const uint16_t *pat, int32_t *caps,
+                          int32_t cap_count) {
+  ReMatch m;
+  m.s = s; m.start = cursor; m.len = end - cursor;
+  m.pat = pat; m.plen = mb_length(pat);
+  m.pi = 0; m.last_end = 0;
+  m.group_count = 0; m.case_insensitive = 0;
+  re_scan_groups(&m);
+  /* Always track captures internally in a scratch buffer sized for
+   * every group in the pattern: backtracking snapshots depend on
+   * them, and the caller may only ask for the first `cap_count`
+   * groups (a `lexscan` case without `as` bindings asks for 0). */
+  static int32_t scratch[64];
+  m.caps = scratch; m.cap_count = m.group_count;
+  re_init_caps(&m);
+  if (re_match_alt(&m, 0, 0)) {
+    if (caps) {
+      int32_t n = cap_count < m.group_count ? cap_count : m.group_count;
+      for (int32_t i = 0; i < 2 * n; i++) caps[i] = scratch[i];
+    }
+    return m.start + m.last_end;
+  }
+  return -1;
+}
+
 /* `double mb_floor64(double)` for the inline `"%f64_floor"`
  * primitive (MoonMIR has no floor IR builder). */
 double mb_floor64(double a) { return floor(a); }

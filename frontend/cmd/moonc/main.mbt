@@ -607,6 +607,23 @@ fn is_prelude_injected_core_package(path : String) -> Bool {
 }
 
 ///|
+/// Whether `dir` is a readable directory containing at least one
+/// `.mbt` file (the shape of a package source directory). Used to
+/// disambiguate candidate source roots from `-all-pkgs` entries.
+fn dir_has_mbt(dir : String) -> Bool {
+  let listing = mbmoonc_list_dir(dir, dir.length())
+  if listing == "" {
+    return false
+  }
+  for name_v in listing.split("\n") {
+    if name_v.to_owned().ends_with(".mbt") {
+      return true
+    }
+  }
+  false
+}
+
+///|
 /// Map a package's module path (e.g. `"wzzc-dev/moonc_demo3/lib"`)
 /// to its source directory using the `-all-pkgs` JSON file moon
 /// writes before invoking `build-package`: entries carry
@@ -618,6 +635,17 @@ fn is_prelude_injected_core_package(path : String) -> Bool {
 /// `_build` segment (the `.mi` lives under
 /// `<root>/_build/<target>/<mode>/build/<rel>/<basename>.mi`).
 /// Returns `None` when the package is not listed.
+///
+/// Core (`moonbitlang/core/*`) packages need care: moon points
+/// `-workspace-path` at the *core checkout* when
+/// `MOON_CORE_OVERRIDE` is set (cold-cache mode), but at the
+/// importing *project* root in a warm build, while the entry's
+/// `artifact` lives under the project's `_build/.mooncakes/...`
+/// in both cases. Neither join is universally right, so core
+/// candidates are probed in order — `-workspace-path`/`rel`
+/// first, then the artifact's pre-`_build` prefix plus `rel`
+/// (the prebuilt-bundle layout) — and the first directory that
+/// actually contains `.mbt` sources wins.
 fn dep_dir_from_all_pkgs(
   path : String,
   all_pkgs_path : String,
@@ -636,27 +664,45 @@ fn dep_dir_from_all_pkgs(
   }
   for idx in 0..<roots.length() {
     if idx < rels.length() && roots[idx] + "/" + rels[idx] == path {
-      // Core packages live under the toolchain's core tree
-      // (the prebuilt bundle, or the `MOON_CORE_OVERRIDE`
-      // checkout), NOT under the importing project's
-      // workspace root: recover the source root by truncating
-      // the entry's `artifact` path at its `_build` segment
-      // and appending `rel`. Local packages keep the
-      // workspace-root join.
-      if roots[idx] == "moonbitlang/core" && idx < artifacts.length() {
-        let base_parts : Array[String] = []
-        for part in artifacts[idx].split("/").to_array() {
-          if part == "_build" {
-            break
+      if roots[idx] == "moonbitlang/core" {
+        let join = fn(base : String) -> String {
+          if rels[idx] == "" {
+            base
+          } else {
+            base + "/" + rels[idx]
           }
-          base_parts.push(part.to_owned())
         }
-        let base = base_parts.join("/")
-        if rels[idx] == "" {
-          return Some(base)
-        } else {
-          return Some(base + "/" + rels[idx])
+        let workspace_candidate = join(root_dir)
+        if dir_has_mbt(workspace_candidate) {
+          return Some(workspace_candidate)
         }
+        if idx < artifacts.length() {
+          let base_parts : Array[String] = []
+          for part in artifacts[idx].split("/").to_array() {
+            if part == "_build" {
+              break
+            }
+            base_parts.push(part.to_owned())
+          }
+          let artifact_candidate = join(base_parts.join("/"))
+          if dir_has_mbt(artifact_candidate) {
+            return Some(artifact_candidate)
+          }
+        }
+        // No candidate held sources: keep the historical
+        // artifact-prefix answer so the downstream error names
+        // the package and the (wrong) directory it probed.
+        if idx < artifacts.length() {
+          let base_parts : Array[String] = []
+          for part in artifacts[idx].split("/").to_array() {
+            if part == "_build" {
+              break
+            }
+            base_parts.push(part.to_owned())
+          }
+          return Some(join(base_parts.join("/")))
+        }
+        return Some(workspace_candidate)
       }
       if rels[idx] == "" {
         return Some(root_dir)
@@ -740,7 +786,168 @@ extern "C" fn mbmoonc_list_dir(dir : String, dir_len : Int32) -> String = "mbmoo
 /// (excluding generated test drivers and markdown files) and
 /// concatenate them in sorted order. Returns `None` when the
 /// directory cannot be listed or has no usable sources.
-fn read_package_sources(dir : String) -> String? raise {
+///|
+/// Whether a `#cfg(...)` predicate on an `import` block holds for
+/// `target`. Handles the forms core packages use: `target="x"`,
+/// `any(...)`, `not(...)`, `all(...)`. Unknown predicates are
+/// treated as false (the block is skipped) rather than merged.
+fn cfg_predicate_holds(expr : String, target : String) -> Bool {
+  let trimmed = expr.trim()
+  if trimmed.starts_with("any(") && trimmed.ends_with(")") {
+    let inner = trimmed[4:trimmed.length() - 1]
+    for part in inner.split(",") {
+      if cfg_predicate_holds(part.to_owned(), target) {
+        return true
+      }
+    }
+    return false
+  }
+  if trimmed.starts_with("not(") && trimmed.ends_with(")") {
+    return !cfg_predicate_holds(trimmed[4:trimmed.length() - 1].to_owned(), target)
+  }
+  if trimmed.starts_with("all(") && trimmed.ends_with(")") {
+    let inner = trimmed[4:trimmed.length() - 1]
+    for part in inner.split(",") {
+      if !cfg_predicate_holds(part.to_owned(), target) {
+        return false
+      }
+    }
+    return true
+  }
+  if trimmed.starts_with("target=") {
+    let value = trimmed[7:].trim()
+    let value = if value.starts_with("\"") && value.ends_with("\"") {
+      value[1:value.length() - 1]
+    } else {
+      value
+    }
+    return value == target
+  }
+  false
+}
+
+/// The `import { ... }` blocks of a package's `moon.pkg` whose
+/// `#cfg` guard (if any) holds for `target`, joined with blank
+/// lines; `for "test"` / `for "wbtest"` blocks are skipped in
+/// library merges (they only apply to test builds). `""` when the
+/// package has no `moon.pkg` / no matching block. Core packages
+/// declare their imports only here, never in `.mbt` sources, so a
+/// merged dependency source without the block hides every nested
+/// import from `collect_import_sources` and from the frontend's
+/// import context.
+fn moon_pkg_import_blocks(dir : String, target : String) -> String {
+  let pkg_file = dir + "/moon.pkg"
+  if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 0 {
+    return ""
+  }
+  let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
+  let blocks : Array[String] = []
+  let mut current : String? = None
+  let mut cfg_ok = true
+  for line_v in pkg_text.split("\n") {
+    let line = line_v.to_owned()
+    let trimmed = line.trim()
+    if trimmed.starts_with("#cfg(") {
+      // `#cfg(...)` always ends the line; the predicate is the
+      // text between the first `(` and the last `)`.
+      let mut open = -1
+      let mut i = 0
+      while i < line.length() {
+        if line.get(i).unwrap().to_int() == 40 && open < 0 {
+          open = i
+        }
+        i = i + 1
+      }
+      let close = line.length() - 1
+      if open >= 0 && close > open {
+        cfg_ok = cfg_predicate_holds(line[open + 1:close].to_owned(), target)
+      } else {
+        cfg_ok = false
+      }
+      continue
+    }
+    if current is Some(_) {
+      match current {
+        Some(c) => current = Some(c + line + "\n")
+        None => ()
+      }
+      if trimmed.contains("}") {
+        match current {
+          Some(c) => blocks.push(c)
+          None => ()
+        }
+        current = None
+      }
+      continue
+    }
+    if trimmed.starts_with("import") && cfg_ok {
+      current = Some(line + "\n")
+    }
+  }
+  let mut result = ""
+  for block in blocks {
+    // `import { ... } for "test"` / `for "wbtest"` blocks are
+    // test-only: they must not leak into a library merge (their
+    // `for` clause is rejected by `collect_import_ctx` anyway).
+    if block.contains("for \"test\"") || block.contains("for \"wbtest\"") {
+      continue
+    }
+    if result != "" {
+      result += "\n"
+    }
+    result += block
+  }
+  result
+}
+
+
+///|
+/// Whether a file's `options(targets)` list from `moon.pkg`
+/// includes `target`. Only the `targets: { "file": [ ... ] }`
+/// table is consulted; entries use plain target names plus
+/// `"not"` negations, e.g. `["native", "llvm"]` or
+/// `["not", "js"]`. Files absent from the table are included.
+fn file_target_included(
+  dir : String,
+  file : String,
+  target : String,
+) -> Bool {
+  let pkg_file = dir + "/moon.pkg"
+  if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 0 {
+    return true
+  }
+  let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
+  let mut in_targets = false
+  for line_v in pkg_text.split("\n") {
+    let line = line_v.to_owned()
+    if line.trim().starts_with("targets:") {
+      in_targets = true
+      continue
+    }
+    if in_targets {
+      if line.trim().starts_with(")") {
+        break
+      }
+      if line.trim().starts_with("\"" + file + "\":") {
+        // Collect the bracketed target list on this line.
+        let mut include = false
+        let mut negate = false
+        for tok in line.split("\"").to_array() {
+          let t = tok.to_owned().trim()
+          if t == "not" {
+            negate = true
+          } else if t == target {
+            include = !negate
+          }
+        }
+        return include
+      }
+    }
+  }
+  true
+}
+
+fn read_package_sources(dir : String, target : String) -> String? raise {
   let listing = mbmoonc_list_dir(dir, dir.length())
   if listing == "" {
     return None
@@ -748,19 +955,27 @@ fn read_package_sources(dir : String) -> String? raise {
   let mut combined = ""
   for name_v in listing.split("\n") {
     let name = name_v.to_owned()
-    // `*_test.mbt` files are test-only: they are not part of the
-    // library surface, and a blackbox `*_test.mbt` may import
-    // the package it tests, which would look like a self-cycle
-    // when the dependency is merged.
+    // `*_test.mbt` / `*_wbtest.mbt` files are test-only: they
+    // are not part of the library surface, and a blackbox
+    // `*_test.mbt` may import the package it tests, which would
+    // look like a self-cycle when the dependency is merged.
     if name.ends_with(".mbt") &&
       !name.starts_with("__generated_driver") &&
-      !name.ends_with("_test.mbt") {
+      !name.ends_with("_test.mbt") &&
+      !name.ends_with("_wbtest.mbt") &&
+      file_target_included(dir, name, target) {
       let text = read_file(dir + "/" + name)
       if combined != "" {
         combined += "\n\n"
       }
       combined += text
     }
+  }
+  // Prepend the package's `moon.pkg` import blocks so nested
+  // dependencies are discoverable (see `moon_pkg_import_blocks`).
+  let block = moon_pkg_import_blocks(dir, target)
+  if block != "" {
+    combined = block + "\n" + combined
   }
   if combined == "" {
     None
@@ -869,7 +1084,13 @@ fn collect_import_sources(
           "' (no -pkg-sources / -all-pkgs entry)",
         )
     }
-    let dep_source = match read_package_sources(dir) {
+    let dep_source = match read_package_sources(
+      dir,
+      match p.target {
+        Some(t) if t != "" => t
+        _ => "native"
+      },
+    ) {
       Some(s) => s
       None =>
         raise ShimError(
@@ -1005,30 +1226,15 @@ fn do_build_package(p : Parsed) -> Unit raise {
   if scan_import_paths(combined).length() == 0 {
     match p.pkg_sources.get(pkg) {
       Some(dir) => {
-        let pkg_file = dir + "/moon.pkg"
-        if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 1 {
-          // Only the `import { ... }` block is valid `.mbt`
-          // syntax; `pkgtype(...)` and `options(...)` are
-          // `moon.pkg`-only statements the frontend parser
-          // rejects.
-          let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
-          let mut block = ""
-          let mut in_block = false
-          for line_v in pkg_text.split("\n") {
-            let line = line_v.to_owned()
-            if line.trim().starts_with("import") {
-              in_block = true
-            }
-            if in_block {
-              block += line + "\n"
-              if line.contains("}") {
-                break
-              }
-            }
-          }
-          if block != "" {
-            compile_source = block + "\n" + combined
-          }
+        let block = moon_pkg_import_blocks(
+          dir,
+          match p.target {
+            Some(t) if t != "" => t
+            _ => "native"
+          },
+        )
+        if block != "" {
+          compile_source = block + "\n" + combined
         }
       }
       None => ()
