@@ -1110,10 +1110,10 @@ fn read_package_sources(
   let mut combined = ""
   for name_v in listing.split("\n") {
     let name = name_v.to_owned()
-    // `*_test.mbt` files are test-only: they are not part of the
-    // library surface, and a blackbox `*_test.mbt` may import
-    // the package it tests, which would look like a self-cycle
-    // when the dependency is merged.
+    // Test files are not part of the library surface, and a
+    // blackbox `*_test.mbt` may import the package it tests,
+    // which would look like a self-cycle when the dependency is
+    // merged.
     if name.ends_with(".mbt") &&
       !name.starts_with("__generated_driver") &&
       !name.ends_with("_test.mbt") &&
@@ -1451,10 +1451,26 @@ fn do_build_package(p : Parsed) -> Unit raise {
   // source files: in blackbox builds their `test` blocks join
   // the compiled program under their own file name (see below),
   // while library/internal builds drop them.
+  let target = cfg_target(p.target)
+  let main_file_targets = match p.pkg_sources.get(pkg) {
+    Some(dir) => {
+      let pkg_file = dir + "/moon.pkg"
+      if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 1 {
+        moon_pkg_target_files(mbmoonc_read_file(pkg_file, pkg_file.length()))
+      } else {
+        Map([])
+      }
+    }
+    None => Map([])
+  }
   let sources : Array[String] = []
   for path in p.positionals {
     if is_generated_driver(path) || p.doctest_only.contains(path) {
       continue
+    }
+    match main_file_targets.get(basename(path)) {
+      Some(targets) if !targets.contains(target) => continue
+      _ => ()
     }
     sources.push(path)
   }

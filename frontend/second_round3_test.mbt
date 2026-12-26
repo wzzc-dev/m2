@@ -54,13 +54,16 @@ test "bool to_int: Bool::to_int widens to Int 0/1" {
 }
 
 ///|
-test "bool to_int: to_int on a Double is rejected" {
-  expect_failure(
+test "bool to_int: to_int on a Double saturates" {
+  // `Double::to_int` is the saturating conversion (NaN -> 0,
+  // out-of-range clamps), lowered via `%f64_to_i32_saturate`.
+  let ir = ir_of(
     (
-      #|fn bad(x : Double) -> Int { x.to_int() }
+      #|fn conv(x : Double) -> Int { x.to_int() }
     ),
-    "only supported on Char and Bool",
   )
+  assert_has(ir, "prim_sat_i32_merge")
+  assert_has(ir, "define i32 @conv")
 }
 
 ///|

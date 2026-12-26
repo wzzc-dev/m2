@@ -83,7 +83,7 @@ test "errors: unsupported function declarations and modifiers" {
   // rejected. Multiple `+`-separated constraints are accepted and
   // checked independently (see small_classes_test.mbt).
   expect_failure(
-    "fn [T : Show] show(x : T) -> T { x }\nfn f() -> Int { show(1) }", "has a constraint on type parameter 'T' requiring unknown trait 'Show'",
+    "fn [T : Undeclared] show(x : T) -> T { x }\nfn f() -> Int { show(1) }", "has a constraint on type parameter 'T' requiring unknown trait 'Undeclared'",
   )
   // Attributes are accepted and ignored (see attributes_test.mbt);
   // only unknown attribute names are rejected.
@@ -342,7 +342,10 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(map_pattern, "map patterns are not supported in the subset")
+  // Map patterns are supported on `HashMap[String, V]` scrutinees
+  // (see `spmap_test.mbt`); on a non-map scrutinee the
+  // scrutinee-type check rejects them.
+  expect_failure(map_pattern, "map pattern cannot match a Int scrutinee")
   // Range and or-patterns are supported now (see
   // match_patterns_test.mbt); only non-literal bounds and
   // inconsistently-binding or-branches are rejected.
@@ -367,16 +370,17 @@ test "errors: unsupported patterns and match guards" {
   expect_failure(
     or_bind_mismatch, "or-pattern branches must bind the same names in match",
   )
+  // Aliased patterns bind the whole scrutinee and are supported
+  // now (see `spalias_test.mbt`); a bare `0 as y` on an `Int`
+  // scrutinee compiles.
   let alias_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
-    #|    0 as y => 1
+    #|    0 as y => y
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(
-    alias_pattern, "aliased patterns are not supported in the subset",
-  )
+  assert_has(ir_of(alias_pattern), "define i32 @f")
   let typed_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {

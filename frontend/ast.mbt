@@ -234,7 +234,11 @@ priv enum SubPattern {
   SPWild
   SPBind(String)
   /// `Variant(args...)` constructor pattern for an `enum` scrutinee.
-  /// Argument patterns are arbitrary nested patterns.
+  /// Argument patterns are arbitrary nested patterns. An open
+  /// constructor pattern (`Variant(..)`, core's `guard json is
+  /// Array(a)`) binds the first `arg_pats.length()` payload
+  /// fields and ignores the rest; the checker validates the
+  /// count against the variant's arity.
   SPConstr(String, Array[SubPattern])
   /// `(p0, p1, ...)` tuple pattern (arity >= 2; the parser gives a
   /// single-element `(p,)` as a plain `Var`/`Constant` pattern).
@@ -267,6 +271,28 @@ priv enum SubPattern {
   /// names (checked by typecheck); lowering tries the branches in
   /// order and binds from the first branch on success.
   SPOr(Array[SubPattern])
+  /// Aliased pattern `pat as binder` (parser `Pattern::Alias`):
+  /// the inner pattern is tested as usual, and on success the
+  /// whole scrutinee value is bound under `binder`. Inside an
+  /// or-pattern branch (`'0'..='9' | 'a'..='f' as x`) the alias
+  /// binds the scrutinee in every branch, so the branch
+  /// binding-set check passes.
+  SPAlias(SubPattern, String)
+  /// Map pattern `{ "k": p, ... }` (parser `Pattern::Map`) on a
+  /// `HashMap[String, V]` scrutinee: each entry tests that the
+  /// key is present and recurses into the value pattern. A
+  /// closed pattern (`{ "k": p }`, no `..`) also requires the
+  /// map to hold exactly the written keys; an open pattern
+  /// (`{ "k": p, .. }`) ignores any other entries.
+  SPMap(Array[(Array[Int32], SubPattern)], Bool)
+  /// Spread element in an array pattern (`.. "literal"`,
+  /// `.. b"bytes"`, `.. const_name`): matches the prefix/suffix
+  /// run of literal elements. Only the string spread is
+  /// produced by extraction (the byte/const spreads keep the
+  /// rejection); a string spread matches code units against a
+  /// `String` scrutinee or against the first code units of a
+  /// `StringView`/`String` array element run.
+  SPStringSpread(Array[Int32])
 }
 
 ///|
@@ -1291,6 +1317,13 @@ priv struct SubStruct {
   /// names; typecheck monomorphizes generic structs per
   /// instantiation (`Box[T]` -> `Box__Int`).
   type_params : Array[String]
+  /// `Eq` is requested by a `#derive(Eq)` / `deriving Eq` on the
+  /// declaration. Typecheck registers the structural `Eq` impl
+  /// from this flag; other derived traits (`Show`, `ToJson`, ...)
+  /// are accepted but not synthesized (the subset has no
+  /// `ToJson` trait, and `Show` dispatch stays with hand-written
+  /// impls).
+  derive_eq : Bool
   fields : Array[SubStructField]
   /// Declared `pub` (cross-package visibility). Local declarations
   /// ignore it; imported declarations must be `pub` to be merged
@@ -1314,6 +1347,13 @@ priv struct SubEnum {
   /// for these names; typecheck monomorphizes generic enums per
   /// instantiation (`Wrapper[T]` -> `Wrapper__Int`).
   type_params : Array[String]
+  /// `Eq` is requested by a `#derive(Eq)` / `deriving Eq` on the
+  /// declaration. Typecheck registers the structural `Eq` impl
+  /// from this flag; other derived traits (`Show`, `ToJson`, ...)
+  /// are accepted but not synthesized (the subset has no
+  /// `ToJson` trait, and `Show` dispatch stays with hand-written
+  /// impls).
+  derive_eq : Bool
   variants : Array[SubVariant]
   /// Declared `pub` (cross-package visibility). Local declarations
   /// ignore it; imported declarations must be `pub` to be merged
@@ -1630,6 +1670,13 @@ priv struct ExtractCtx {
   /// `extract_program_with_prefix` before any function is
   /// extracted.
   local_funcs : Array[String]
+  /// Bare source names of every trait declared by this package.
+  /// The qualified `Trait::method` spelling routes to
+  /// `STraitStaticCall` only for a declared trait head (a user
+  /// type's `Type::method` keeps the `unsupported` rejection).
+  /// Filled by `extract_program_with_prefix` before any function
+  /// is extracted.
+  local_traits : Array[String]
   /// Type aliases (`type Alias[T, ...] = Target`) of this package,
   /// keyed by alias name. `extract_type` expands a reference to an
   /// alias by substituting its type arguments into the stored target
@@ -3472,6 +3519,7 @@ fn extract_type(
             | TyString
             | TyBytes
             | TyBytesView
+            | TyStringView
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -4336,8 +4384,7 @@ fn extract_pattern(
       SPWild
     }
     Var(binder) => SPBind(binder.name)
-    Alias(loc~, ..) =>
-      raise error_at(loc, "aliased patterns are not supported in the subset")
+    Alias(pat~, alias_~, ..) => SPAlias(extract_pattern(pat, ctx), alias_.name)
     Array(pats~, loc~) =>
       match pats {
         Closed(items) => {
@@ -4345,9 +4392,15 @@ fn extract_pattern(
           for item in items.to_array() {
             match item {
               Pattern(pat) => extracted.push(extract_pattern(pat, ctx))
-              StringSpread(..) | BytesSpread(..) | ConstSpread(..) =>
+              StringSpread(str~, ..) => {
+                let units = decode_string_literal(str, loc) catch {
+                  FrontendError(message) => raise error_at(loc, message)
+                }
+                extracted.push(SPStringSpread(units))
+              }
+              BytesSpread(..) | ConstSpread(..) =>
                 raise error_at(
-                  loc, "spread elements in array patterns are not supported in the subset",
+                  loc, "byte/const spread elements in array patterns are not supported in the subset",
                 )
             }
           }
@@ -4358,9 +4411,15 @@ fn extract_pattern(
           for item in prefix.to_array() {
             match item {
               Pattern(pat) => head.push(extract_pattern(pat, ctx))
-              StringSpread(..) | BytesSpread(..) | ConstSpread(..) =>
+              StringSpread(str~, ..) => {
+                let units = decode_string_literal(str, loc) catch {
+                  FrontendError(message) => raise error_at(loc, message)
+                }
+                head.push(SPStringSpread(units))
+              }
+              BytesSpread(..) | ConstSpread(..) =>
                 raise error_at(
-                  loc, "spread elements in array patterns are not supported in the subset",
+                  loc, "byte/const spread elements in array patterns are not supported in the subset",
                 )
             }
           }
@@ -4368,9 +4427,15 @@ fn extract_pattern(
           for item in suffix.to_array() {
             match item {
               Pattern(pat) => tail.push(extract_pattern(pat, ctx))
-              StringSpread(..) | BytesSpread(..) | ConstSpread(..) =>
+              StringSpread(str~, ..) => {
+                let units = decode_string_literal(str, loc) catch {
+                  FrontendError(message) => raise error_at(loc, message)
+                }
+                tail.push(SPStringSpread(units))
+              }
+              BytesSpread(..) | ConstSpread(..) =>
                 raise error_at(
-                  loc, "spread elements in array patterns are not supported in the subset",
+                  loc, "byte/const spread elements in array patterns are not supported in the subset",
                 )
             }
           }
@@ -4385,11 +4450,12 @@ fn extract_pattern(
     Constraint(loc~, ..) =>
       raise error_at(loc, "typed patterns are not supported in the subset")
     Constr(constr~, args~, is_open~, loc~) => {
-      if is_open {
-        raise error_at(
-          loc, "open constructor patterns (Variant(..)) are not supported in the subset",
-        )
-      }
+      // An open constructor pattern (`Variant(..)`, core's
+      // `guard json is Array(a) else ...`) binds a prefix of the
+      // variant's payload and ignores the rest: extracted as a
+      // plain `SPConstr` with only the written argument patterns,
+      // which the checker validates against the variant's arity.
+      let _ = is_open
       // A qualified constructor pattern names its enum through
       // `extra_info`: `TypeName(@alias.Enum)` (local variant
       // spelling) or `TypeNameWithConstrPackage(type_name, pkg)`
@@ -4474,8 +4540,23 @@ fn extract_pattern(
     }
     Record(loc~, ..) =>
       raise error_at(loc, "record patterns are not supported in the subset")
-    Map(loc~, ..) =>
-      raise error_at(loc, "map patterns are not supported in the subset")
+    Map(elems~, is_closed~, loc~) => {
+      let entries : Array[(Array[Int32], SubPattern)] = []
+      for elem in elems.to_array() {
+        match elem.key {
+          String(text) =>
+            entries.push((
+              decode_string_literal(text, elem.key_loc),
+              extract_pattern(elem.pat, ctx),
+            ))
+          _ =>
+            raise error_at(
+              loc, "map pattern keys must be string literals in the subset",
+            )
+        }
+      }
+      SPMap(entries, is_closed)
+    }
     Range(lhs~, rhs~, kind~, loc~) => {
       // Normalise to (lower, upper, inclusive_hi). The parser gives
       // `a..=b` / `a..<b` as (a, b) with Inclusive / Exclusive, and
@@ -4553,6 +4634,8 @@ fn push_all_names(names : Array[String], more : Array[String]) -> Unit {
 ///|
 fn pattern_bound_names(pattern : @syntax.Pattern) -> Array[String] {
   match pattern {
+    Alias(pat~, alias_~, ..) =>
+      [alias_.name] + pattern_bound_names(pat)
     Var(binder) => [binder.name]
     Array(pats~, ..) =>
       match pats {
@@ -5768,6 +5851,37 @@ fn extract_expr(
                   index = index + 1
                 }
                 SStructLit(variant_name, fields)
+              } else if constr.name.name == "Iter" {
+                // `Iter(next)` / `Iter(next, size_hint=...)`: the
+                // direct spelling of core `Iter::Iter` (the
+                // `Iter < | next` reverse-pipe form desugars to the
+                // same `SIterConstr`). The next closure is the
+                // first positional argument; only a labelled
+                // `size_hint~` may follow.
+                if labelled.length() != 0 {
+                  for (label_name, _, _) in labelled {
+                    if label_name != "size_hint" {
+                      raise error_at(
+                        loc,
+                        "'Iter' accepts only a 'size_hint~' argument in the subset, found '\{label_name}~'",
+                      )
+                    }
+                  }
+                }
+                if arguments.length() != 1 {
+                  raise error_at(
+                    loc, "'Iter' takes exactly one next-closure argument in the subset",
+                  )
+                }
+                let hint = match labelled {
+                  [(name, value, _)] if name == "size_hint" => Some(value)
+                  [] => None
+                  _ =>
+                    raise error_at(
+                      loc, "'Iter' accepts at most one 'size_hint~' argument in the subset",
+                    )
+                }
+                SIterConstr(hint, arguments[0])
               } else if constr.name.name == "Byte" {
                 // The parser treats capitalized calls as constructors
                 // (see above); `Byte(x)` is the `Int32::to_byte`
@@ -5914,12 +6028,16 @@ fn extract_expr(
                       "unsupported 'Bytes::\{method_name.name}' in the subset",
                     )
                 }
-              } else if bare_receiver == "HashMap" {
+              } else if bare_receiver == "HashMap" || bare_receiver == "Map" {
+                // Core's `Map` (builtin/linked_hash_map.mbt) is the
+                // same ordered `{ keys, values }` payload as the
+                // `hashmap.HashMap` type; `Map::from_iter` drains an
+                // `Iter[(K, V)]` the same way.
                 match method_name.name {
                   "from_iter" => {
                     if arguments.length() != 1 {
                       raise error_at(
-                        loc, "'HashMap::from_iter' takes exactly one argument in the subset",
+                        loc, "'\{bare_receiver}::from_iter' takes exactly one argument in the subset",
                       )
                     }
                     SHashMapFromIter(arguments[0])
@@ -5927,7 +6045,7 @@ fn extract_expr(
                   _ =>
                     raise error_at(
                       loc,
-                      "unsupported 'HashMap::\{method_name.name}' in the subset",
+                      "unsupported '\{bare_receiver}::\{method_name.name}' in the subset",
                     )
                 }
               } else if bare_receiver == "FixedArray" {
@@ -6557,6 +6675,21 @@ fn extract_expr(
                     "unsupported '\{type_name}::\{method_name.name}' in the subset",
                   )
                 }
+                STraitStaticCall(type_name, method_name.name, arguments)
+              } else if ctx.local_traits.contains(bare_receiver) {
+                // A trait associated function on any other head
+                // (`FromJson::from_json(json, path)`,
+                // `ToJson::to_json(self)`): dispatch through the
+                // program's impls at typecheck. `Self` may be the
+                // first argument (receiver-style, as for `Hash`) or
+                // absent entirely (constructor-style, as for
+                // `FromJson`): the typecheck path resolves the impl
+                // from the trait method's shape, not from a receiver
+                // position. A non-trait head (a `Type::method`
+                // declaration on a user-defined type, or a builtin
+                // container) keeps the rejection below, since those
+                // spellings resolve through `builtin_methods` /
+                // dedicated desugars above.
                 STraitStaticCall(type_name, method_name.name, arguments)
               } else {
                 raise error_at(
@@ -10587,8 +10720,10 @@ fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
 ///|
 /// The `Ty` of a scalar builtin receiver (`Bool` -> `TyBool`,
 /// `Int`/`Int32` -> `TyInt`, ...). Parameterized receivers are
-/// handled by `receiver_ty_args`; the fallback is `TyUnit` and is
-/// unreachable for the scalar arms used by `extract_fun`.
+/// handled by `receiver_ty_args`; the fallback is the receiver's
+/// own named spelling (`TyNamed(receiver)`) for user-defined
+/// struct/enum receivers (`Buffer::write_string_utf16le(buf : Self)`,
+/// where the declaration-level name is still unresolved).
 fn receiver_ty(receiver : String) -> Ty {
   match receiver {
     "Error" => TyError
@@ -10614,7 +10749,10 @@ fn receiver_ty(receiver : String) -> Ty {
     "StringView" => TyStringView
     "Bytes" => TyBytes
     "BytesView" => TyBytesView
-    _ => TyUnit
+    // A user-defined struct/enum receiver (`Buffer`, `Coroutine`):
+    // keep the unresolved named spelling; typecheck resolves it to
+    // `TyStruct` / `TyNamedArgs` like any other type reference.
+    _ => TyNamed(receiver)
   }
 }
 
@@ -10637,6 +10775,9 @@ fn receiver_ty_args(receiver : String, args : Array[Ty]) -> Ty {
     // `Self[T, E]` on a `Result::method` declaration: keep both
     // type arguments in order.
     "Result" => TyNamedArgs("Result", args)
+    // A generic user-defined receiver (`Set[T]::method`): keep
+    // the declared name and its type arguments.
+    _ if args.length() != 0 => TyNamedArgs(receiver, args)
     _ => receiver_ty(receiver)
   }
 }
@@ -10980,13 +11121,13 @@ fn extract_struct_decl(
       "declared struct '\{decl.tycon}' has no body in the subset",
     )
   }
-  if decl.deriving.length() != 0 || has_attr_named(decl.attrs, "derive") {
-    raise error_at(
-      decl.loc,
-      "deriving on struct '\{decl.tycon}' is not supported in the subset",
-    )
-  }
-  check_attrs_accepted(decl.attrs, "struct '\{decl.tycon}'", decl.loc)
+  // `#derive(...)` / `deriving ...` is accepted: only `Eq` is
+  // synthesized (typecheck registers the structural impl from
+  // `derive_eq`); other derived traits are dropped.
+  let derive_eq = derive_requests_eq(decl)
+  check_attrs_accepted_extra(
+    decl.attrs, "struct '\{decl.tycon}'", decl.loc, ["derive"],
+  )
   match decl.components {
     Record(fields~, constr_decl~) => {
       match constr_decl {
@@ -11019,6 +11160,7 @@ fn extract_struct_decl(
       {
         name: decl_type_prefix(ctx) + decl.tycon,
         type_params,
+        derive_eq,
         fields: extracted,
         is_pub: match decl.type_vis {
           Pub(..) => true
@@ -11063,6 +11205,7 @@ fn extract_struct_decl(
       {
         name: decl_type_prefix(ctx) + decl.tycon,
         type_params,
+        derive_eq,
         fields: extracted,
         is_pub: match decl.type_vis {
           Pub(..) => true
@@ -11113,22 +11256,24 @@ fn extract_enum_decl(
       "declared enum '\{decl.tycon}' has no body in the subset",
     )
   }
-  // A user `suberror` may carry `#derive(...)` / `#visibility(...)`
-  // (core's `encoding/hex` `Malformed` does): the payload channel
-  // carries no trait obligations in the subset, so those attributes
-  // are accepted there. Ordinary enums keep the rejection.
+  // `#derive(...)` / `deriving ...` is accepted on every enum:
+  // only `Eq` is synthesized (typecheck registers the structural
+  // impl from `derive_eq`); other derived traits are dropped. A
+  // user `suberror` additionally carries `#visibility(...)` (core's
+  // `encoding/hex` `Malformed` does): the payload channel carries
+  // no trait obligations in the subset.
   let is_suberror = match decl.components {
     Error(_) => true
     _ => false
   }
-  if !is_suberror &&
-    (decl.deriving.length() != 0 || has_attr_named(decl.attrs, "derive")) {
-    raise error_at(
-      decl.loc,
-      "deriving on enum '\{decl.tycon}' is not supported in the subset",
+  let derive_eq = derive_requests_eq(decl)
+  if is_suberror {
+    check_attrs_accepted_suberror(decl.attrs, "enum '\{decl.tycon}'", decl.loc)
+  } else {
+    check_attrs_accepted_extra(
+      decl.attrs, "enum '\{decl.tycon}'", decl.loc, ["derive"],
     )
   }
-  check_attrs_accepted(decl.attrs, "enum '\{decl.tycon}'", decl.loc)
   // A `suberror` declaration (`Error(EnumPayload)`) extracts as
   // an ordinary enum: its variants are the error constructors,
   // and `raise`/`catch` handle the single-`String`-payload
@@ -11157,15 +11302,13 @@ fn extract_enum_decl(
     match constr.args {
       None => ()
       Some(arg_list) =>
+        // Labelled variant parameters (`Number(Double, repr~ : String?)`)
+        // are accepted and kept as ordinary positional payload
+        // fields: the label is a call-site convenience only, and the
+        // payload layout is unchanged. Calls through the label still
+        // go through the labelled-call paths.
         for arg in arg_list.to_array() {
-          match arg.label {
-            Some(label) =>
-              raise error_at(
-                label.loc,
-                "labelled enum variant parameter '\{label.name}' is not supported in the subset",
-              )
-            None => ()
-          }
+          let _ = arg.label
           args.push(extract_type(arg.ty, type_params, ctx))
         }
     }
@@ -11180,12 +11323,43 @@ fn extract_enum_decl(
   {
     name: decl_type_prefix(ctx) + decl.tycon,
     type_params,
+    derive_eq,
     variants,
     is_pub: match decl.type_vis {
       Pub(..) => true
       _ => false
     },
   }
+}
+
+///|
+/// Whether a type declaration's derive list requests `Eq`, from
+/// either spelling: the parser's `deriving` directives
+/// (`deriving Eq` / `deriving Eq + Show`) or a `#derive(Eq, ...)`
+/// attribute. Only the bare `Eq` name (no package qualifier) counts.
+fn derive_requests_eq(decl : @syntax.TypeDecl) -> Bool {
+  for directive in decl.deriving.to_array() {
+    match directive.type_name.name {
+      Ident(name~) if name == "Eq" => return true
+      _ => ()
+    }
+  }
+  for attr in decl.attrs.to_array() {
+    match attr.parsed {
+      Some(@attribute.Apply(id, props)) if id.qual is None && id.name == "derive" =>
+        for prop in props.to_array() {
+          match prop {
+            @attribute.Prop::Expr(@attribute.Expr::Ident(arg_id)) =>
+              if arg_id.qual is None && arg_id.name == "Eq" {
+                return true
+              }
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  false
 }
 
 ///|
@@ -11382,15 +11556,38 @@ fn extract_trait_decl(
       match first_ty {
         TyNamed(name) if name == "Self" => ()
         _ =>
-          raise error_at(
-            method.loc,
-            "first parameter of trait method '\{method.name.name}' must be 'self : Self', got '\{first_name}'",
-          )
+          // A constructor-style trait method (core `FromJson::from_json`,
+          // `ToJson::to_json`) takes no receiver: every parameter is
+          // a data parameter, and `Self` appears only in the return
+          // type. Such methods are stored with all parameters (no
+          // `self` to drop), and impls are called without a receiver
+          // through the trait-dispatch paths. A first parameter
+          // that is neither `Self` nor a named data type stays
+          // rejected below.
+          match first_ty {
+            TyNamed(_) | TyNamedArgs(_, _) => ()
+            _ =>
+              raise error_at(
+                method.loc,
+                "first parameter of trait method '\{method.name.name}' must be 'self : Self', got '\{first_name}'",
+              )
+          }
       }
+    }
+    // A `Self` first parameter is the receiver and is dropped;
+    // a constructor-style method (first parameter a data type)
+    // keeps every parameter.
+    let has_self = match params.get(0) {
+      Some((_, first_ty)) =>
+        match first_ty {
+          TyNamed(name) => name == "Self"
+          _ => false
+        }
+      None => false
     }
     let rest : Array[(String, Ty)] = []
     let rest_kinds : Array[SubParamKind] = []
-    let mut i = if params.length() == 0 { 0 } else { 1 }
+    let mut i = if params.length() == 0 || !has_self { 0 } else { 1 }
     while i < params.length() {
       rest.push(params[i])
       rest_kinds.push(param_kinds[i])
@@ -11646,7 +11843,76 @@ fn extract_impl(
   // `self`. The remaining parameters go through the usual
   // annotated extraction.
   let param_list = params.to_array()
-  let self_binder_name : String = if param_list.length() == 0 {
+  // A constructor-style impl method (core `FromJson::from_json(json,
+  // path)`) takes no receiver: the first parameter is a data
+  // parameter annotated with a named type other than the impl type
+  // (`Json`, `DecodeContext`), and `Self` appears only in the
+  // return type. Every parameter then goes through the usual
+  // annotated extraction and the lowered function takes no self.
+  // The trait declaration decides this at typecheck (`has_self`
+  // from the trait method's first parameter); extraction only
+  // needs to detect the shape: an annotated first parameter whose
+  // head is a named type different from the impl type. An
+  // unannotated first parameter stays a receiver, as before.
+  let constructor_style = match param_list.get(0) {
+    Some(@syntax.Positional(binder~, ty~)) =>
+      match ty {
+        Some(@syntax.Name(constr_id~, tys~, ..)) =>
+          match constr_id.id {
+            Ident(name~) =>
+              name != "Self" &&
+              (match self_ty {
+                // Compare through the same mangling `self_ty`
+                // received: an imported package's `Counter` impl
+                // has `self_ty = TyNamed("eqpkg__Counter")` while
+                // the parameter spells the bare `Counter`. A
+                // concrete instance (`impl Combine for Hasher[Int]`)
+                // collapses to `TyNamed("Hasher__Int")`; a bare
+                // `Hasher[Int]` parameter still names the head.
+                TyNamed(self_name) =>
+                  (if is_builtin_self_head(name) {
+                    name
+                  } else {
+                    decl_type_prefix(ctx) + name
+                  }) != self_name &&
+                  (if tys.length() == 0 {
+                    true
+                  } else {
+                    let param_args : Array[Ty] = []
+                    for arg in tys.to_array() {
+                      param_args.push(extract_type(arg, impl_type_params, ctx))
+                    }
+                    let param_key = instance_key(
+                      if is_builtin_self_head(name) {
+                        name
+                      } else {
+                        decl_type_prefix(ctx) + name
+                      },
+                      param_args,
+                    )
+                    param_key != self_name
+                  })
+                TyNamedArgs(self_name, _) =>
+                  (if is_builtin_self_head(name) {
+                    name
+                  } else {
+                    decl_type_prefix(ctx) + name
+                  }) != self_name
+                // Builtin self types (`Byte`, `String`, ...) and
+                // tuple self types: a first parameter spelling the
+                // same builtin head is the receiver, not a data
+                // parameter, so it is never constructor-style.
+                _ => !is_builtin_self_head(name) &&
+                  ty_name(self_ty) != name
+              })
+            Dot(..) => true
+            _ => false
+          }
+        _ => false
+      }
+    _ => false
+  }
+  let self_binder_name : String = if param_list.length() == 0 || constructor_style {
     "self"
   } else {
     match param_list[0] {
@@ -11764,7 +12030,7 @@ fn extract_impl(
     }
   }
   let rest_list : Array[@syntax.Parameter] = []
-  let mut i = if param_list.length() == 0 { 0 } else { 1 }
+  let mut i = if param_list.length() == 0 || constructor_style { 0 } else { 1 }
   while i < param_list.length() {
     rest_list.push(param_list[i])
     i = i + 1
@@ -11795,13 +12061,15 @@ fn extract_impl(
   }
   let body_expr = match body {
     DeclBody(expr~) => {
-      ctx.bound_names.push(self_binder_name)
+      if !constructor_style {
+        ctx.bound_names.push(self_binder_name)
+      }
       for (param_name, _) in rest {
         ctx.bound_names.push(param_name)
       }
       let body_expr = extract_expr(expr, ctx)
       let mut i = 0
-      while i < 1 + rest.length() {
+      while i < rest.length() + (if constructor_style { 0 } else { 1 }) {
         let _ = ctx.bound_names.pop()
         i = i + 1
       }
@@ -11841,9 +12109,10 @@ fn extract_impl(
     self_binder_name,
     // A body impl always binds the receiver: a zero-parameter
     // `Default` body impl binds the synthetic `self` the body
-    // may refer to. Only the inline-primitive path marks a
+    // may refer to. Only the inline-primitive path and
+    // constructor-style impls (no receiver parameter) mark a
     // zero-parameter impl as receiver-less.
-    has_self_param: true,
+    has_self_param: !constructor_style,
     self_mutable,
     is_blanket,
   }
@@ -12180,12 +12449,24 @@ fn check_attrs_accepted(
   what : String,
   loc : @basic.Location,
 ) -> Unit raise FrontendError {
+  check_attrs_accepted_extra(attrs, what, loc, [])
+}
+
+/// As `check_attrs_accepted`, but `extra` names are also accepted
+/// (e.g. `derive` / `visibility` on a user `suberror`, whose
+/// payload channel carries no trait obligations).
+fn check_attrs_accepted_extra(
+  attrs : @list.List[@attribute.Attribute],
+  what : String,
+  loc : @basic.Location,
+  extra : Array[String],
+) -> Unit raise FrontendError {
   let _ = loc
   for attr in attrs.to_array() {
     match attr_full_name(attr) {
       Some(name) if name == "cfg" || name == "intrinsic" => ()
       Some(name) =>
-        if !accepted_attr_names().contains(name) {
+        if !accepted_attr_names().contains(name) && !extra.contains(name) {
           raise error_at(
             attr.loc,
             "unsupported attribute '\{name}' on \{what} in the subset",
@@ -12198,6 +12479,17 @@ fn check_attrs_accepted(
         )
     }
   }
+}
+
+///|
+/// Suberror declarations accept the derive/visibility attrs the
+/// general check rejects (see `extract_enum_decl`).
+fn check_attrs_accepted_suberror(
+  attrs : @list.List[@attribute.Attribute],
+  what : String,
+  loc : @basic.Location,
+) -> Unit raise FrontendError {
+  check_attrs_accepted_extra(attrs, what, loc, ["derive", "visibility"])
 }
 
 ///|
@@ -13151,6 +13443,7 @@ fn extract_program_with_prefix_test_mode(
   let impls = parse_impls(rewritten)
   let collected = collect_import_ctx_test_mode(impls, test_mode)
   let local_funcs : Array[String] = []
+  let local_traits : Array[String] = []
   for impl_ in impls {
     match impl_ {
       TopFuncDef(fun_decl~, ..) =>
@@ -13158,6 +13451,10 @@ fn extract_program_with_prefix_test_mode(
         // its name never enters the index either.
         if cfg_accepted(fun_decl.attrs, target) {
           local_funcs.push(fun_decl.name.name)
+        }
+      TopTrait(decl) =>
+        if cfg_accepted(decl.attrs, target) {
+          local_traits.push(decl.name.name)
         }
       _ => ()
     }
@@ -13303,6 +13600,7 @@ fn extract_program_with_prefix_test_mode(
     continue_init_names: Ref(None),
     const_table: Map([]),
     local_funcs,
+    local_traits,
     intrinsic_methods,
     builtin_methods,
     builtin_method_arities,
@@ -13581,6 +13879,7 @@ fn extract_program_with_prefix_test_mode(
               structs.push({
                 name: decl_type_prefix(ctx) + decl.tycon,
                 type_params: [],
+                derive_eq: false,
                 fields: [],
                 is_pub: match decl.type_vis {
                   Pub(..) => true
@@ -14804,6 +15103,7 @@ fn collect_import_ctx_test_mode(
     continue_init_names: Ref(None),
     const_table: Map([]),
     local_funcs: [],
+    local_traits: [],
     intrinsic_methods: Map([]),
     builtin_methods: Map([]),
     builtin_method_arities: Map([]),
@@ -17272,6 +17572,43 @@ fn resolve_qualified_name(
   // bare `fail` spelling even when the import block is skipped.
   if alias_ == "builtin" {
     return name
+  }
+  // Scalar builtin types (`Int16`, `UInt16`, `Float`, ...) are
+  // language-level types in the subset, not declarations of the
+  // imported package: core's own packages qualify them through
+  // their defining package (`@int16.Int16`, `@float.Float`,
+  // `@builtin.Int32`), and mangling them to `<alias>__<Name>`
+  // would leave an unknown type downstream. The same set as the
+  // bare-name builtin match in `extract_type`.
+  match name {
+    "Int"
+    | "Int32"
+    | "Bool"
+    | "Unit"
+    | "Int64"
+    | "UInt"
+    | "UInt32"
+    | "UInt64"
+    | "Int16"
+    | "UInt16"
+    | "Byte"
+    | "Char"
+    | "Float"
+    | "Double"
+    | "String"
+    | "StringView"
+    | "Bytes"
+    | "BytesView"
+    | "Array"
+    | "FixedArray"
+    | "ArrayView"
+    | "MutArrayView"
+    | "ReadOnlyArray"
+    | "UninitializedArray"
+    | "V128"
+    | "Error"
+    | "SourceLoc" => return name
+    _ => ()
   }
   let mut found = false
   for imp in ctx.imports {
