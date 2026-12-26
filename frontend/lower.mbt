@@ -258,6 +258,7 @@ fn Lowerer::return_type_for_ty(
     | TyEnum(_)
     | TyTuple(_)
     | TyError
+    | TyMaybeError
     | TySourceLoc
     | TyAny
     | TyObject(_) => (self.ptr_ty : &@IR.Type)
@@ -312,6 +313,7 @@ fn Lowerer::param_type_for_ty(
     | TyEnum(_)
     | TyTuple(_)
     | TyError
+    | TyMaybeError
     | TySourceLoc
     | TyAny
     | TyObject(_) => (self.ptr_ty : &@IR.Type)
@@ -364,6 +366,7 @@ fn Lowerer::phi_type(
     | ResEnum(_)
     | ResTuple(_)
     | ResError
+    | ResMaybeError
     | ResSourceLoc
     | ResAny
     | ResObject(_) => (self.ptr_ty : &@IR.Type)
@@ -405,6 +408,7 @@ fn Lowerer::value_type(
     | ResEnum(_)
     | ResTuple(_)
     | ResError
+    | ResMaybeError
     | ResSourceLoc
     | ResAny
     | ResObject(_) => (self.ptr_ty : &@IR.Type)
@@ -442,6 +446,7 @@ fn Lowerer::elem_type(
     | ResEnum(_)
     | ResTuple(_)
     | ResError
+    | ResMaybeError
     | ResSourceLoc
     | ResAny
     | ResObject(_)
@@ -1708,6 +1713,7 @@ fn is_catch_all(pattern : SubPattern) -> Bool {
   match pattern {
     SPWild => true
     SPBind(_) => true
+    SPAlias(inner, _) => is_catch_all(inner)
     _ => false
   }
 }
@@ -1902,6 +1908,7 @@ fn Lowerer::alloca_type(
     | ResEnum(_)
     | ResTuple(_)
     | ResError
+    | ResMaybeError
     | ResSourceLoc
     | ResAny
     | ResObject(_) => (self.ptr_ty : &@IR.Type)
@@ -2045,6 +2052,7 @@ fn Lowerer::join_branches(
     | ResEnum(_)
     | ResTuple(_)
     | ResError
+    | ResMaybeError
     | ResSourceLoc
     | ResAny
     | ResObject(_) => {
@@ -2445,7 +2453,7 @@ fn bind_constr_pattern(
         self.incref(field_res, value)
         env.set(name, (value : &@IR.Value))
       }
-      SPConstr(variant, nested_pats) =>
+      SPConstr(variant, nested_pats, _) =>
         match arg_tys[i] {
           TyEnum(enum_name) => {
             let variants = self.enum_variant_decls(enum_name)
@@ -2474,6 +2482,36 @@ fn bind_constr_pattern(
             )
         }
       SPWild => ()
+      SPAlias(inner, name) => {
+        // Bind the field value under the alias name, then bind the
+        // inner pattern against the same field.
+        let field_ty = self.field_type_for_ty(arg_tys[i])
+        let value = self.builder.createLoad(
+          field_ty,
+          self.struct_field_ptr(payload_ptr, payload_ty, base_index + i),
+        )
+        let field_res = self.res_of_decl_ty(arg_tys[i])
+        if is_counted_ty(field_res) {
+          scope.push({
+            ty: field_res,
+            value: Some((value : &@IR.Value)),
+            slot: None,
+            cursor: None,
+          })
+        }
+        self.incref(field_res, value)
+        env.set(name, (value : &@IR.Value))
+        bind_constr_pattern(
+          [inner],
+          [arg_tys[i]],
+          payload_ptr,
+          payload_ty,
+          base_index + i,
+          env,
+          scope,
+          self,
+        )
+      }
       _ =>
         raise FrontendError(
           "internal lowering error: literal pattern inside constructor pattern",
@@ -2557,6 +2595,75 @@ fn Lowerer::test_pattern(
 ) -> Unit raise {
   match pattern {
     SPWild | SPBind(_) => ()
+    SPAlias(inner, _) => self.test_pattern(inner, ty, value, fail_bb)
+    SPMap(entries, is_open) =>
+      match ty {
+        ResMap(ResString, value_ty) => {
+          // Each entry: build the key string, find it in the map's
+          // key array (parallel values array), fail when absent,
+          // otherwise test the value pattern against the loaded
+          // value. A closed pattern additionally requires the map
+          // length to equal the entry count.
+          let func = self.builder.getInsertFunction()
+          let keys = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(value, 0),
+          )
+          let values = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(value, 1),
+          )
+          let length_value = self.builder.createLoad(
+            self.i32_ty,
+            self.header_meta_ptr(keys),
+          )
+          if !is_open {
+            let ok_bb = self.add_block(func, "pat_test_ok")
+            if !self.block_terminated() {
+              let length_eq = self.builder.createICmpEQ(
+                length_value,
+                (self.ctx.getConstInt32(entries.length()) : &@IR.Value),
+              )
+              let _ = self.builder.createCondBr(length_eq, ok_bb, fail_bb)
+            }
+            self.builder.setInsertPoint(ok_bb)
+          }
+          for (key_units, subpat, _) in entries {
+            let key_ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
+              (self.ctx.getConstInt32(key_units.length()) : &@IR.Value),
+            ])
+            let i16_as_type = (self.i16_ty : &@IR.Type)
+            for i, unit in key_units {
+              let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
+              let elem_ptr = self.element_ptr(key_ptr, i16_as_type, index_value)
+              let _ = self.builder.createStore(
+                (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+                elem_ptr,
+              )
+            }
+            let hit = self.container_find(keys, ResString, key_ptr)
+            let ok_bb = self.add_block(func, "pat_test_ok")
+            if !self.block_terminated() {
+              let _ = self.builder.createCondBr(
+                self.container_index_is_found(hit),
+                ok_bb,
+                fail_bb,
+              )
+            }
+            self.builder.setInsertPoint(ok_bb)
+            self.drop_value(ResString, key_ptr)
+            let elem_value = self.builder.createLoad(
+              self.elem_type(value_ty),
+              self.element_ptr(values, self.elem_type(value_ty), hit),
+            )
+            self.test_pattern(subpat, value_ty, elem_value, fail_bb)
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: map pattern against non-Map[String, _] value",
+          )
+      }
     SPStringLit(units) =>
       match ty {
         ResString => {
@@ -2770,7 +2877,7 @@ fn Lowerer::test_pattern(
             "internal lowering error: bytes pattern against non-Bytes value",
           )
       }
-    SPConstr(variant, arg_pats) =>
+    SPConstr(variant, arg_pats, _) =>
       match ty {
         ResEnum(enum_name) => {
           let variants = self.enum_variant_decls(enum_name)
@@ -2807,9 +2914,9 @@ fn Lowerer::test_pattern(
             let _ = self.builder.createCondBr(comparison, ok_bb, fail_bb)
           }
           self.builder.setInsertPoint(ok_bb)
-          if arg_pats.length() != variant_args.length() {
+          if arg_pats.length() > variant_args.length() {
             raise FrontendError(
-              "internal lowering error: variant '\{variant}' argument pattern count mismatch",
+              "internal lowering error: variant '\{variant}' argument pattern count exceeds payload arity",
             )
           }
           let payload_ty = self.variant_payload_type(variant_args)
@@ -2985,7 +3092,56 @@ fn Lowerer::bind_pattern(
       env.set(name, value)
     }
     SPWild => ()
+    SPAlias(inner, name) => {
+      self.bind_pattern(inner, ty, value, env, scope, loops)
+      if is_counted_ty(ty) {
+        scope.push({ ty, value: Some(value), slot: None, cursor: None, })
+      }
+      self.incref(ty, value)
+      env.set(name, value)
+    }
     SPStringLit(_) | SPBytesLit(_) | SPRanged(_, _, _) => ()
+    SPMap(entries, _) =>
+      match ty {
+        ResMap(ResString, value_ty) => {
+          // `test_pattern` already verified presence; re-find each
+          // key and bind the loaded value. The key string is a
+          // fresh reference, dropped after the lookup.
+          let keys = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(value, 0),
+          )
+          let values = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(value, 1),
+          )
+          for (key_units, subpat, _) in entries {
+            let key_ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
+              (self.ctx.getConstInt32(key_units.length()) : &@IR.Value),
+            ])
+            let i16_as_type = (self.i16_ty : &@IR.Type)
+            for i, unit in key_units {
+              let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
+              let elem_ptr = self.element_ptr(key_ptr, i16_as_type, index_value)
+              let _ = self.builder.createStore(
+                (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+                elem_ptr,
+              )
+            }
+            let hit = self.container_find(keys, ResString, key_ptr)
+            self.drop_value(ResString, key_ptr)
+            let elem_value = self.builder.createLoad(
+              self.elem_type(value_ty),
+              self.element_ptr(values, self.elem_type(value_ty), hit),
+            )
+            self.bind_pattern(subpat, value_ty, elem_value, env, scope, loops)
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: map pattern against non-Map[String, _] value",
+          )
+      }
     SPOr(branches) =>
       // The successful branch binds exactly the names of the
       // first branch (verified at typecheck), so binding from the
@@ -3000,7 +3156,7 @@ fn Lowerer::bind_pattern(
     | SPBoolLit(_)
     | SPFloatLit(_)
     | SPDoubleLit(_) => ()
-    SPConstr(variant, arg_pats) =>
+    SPConstr(variant, arg_pats, _) =>
       match ty {
         ResEnum(enum_name) => {
           let variants = self.enum_variant_decls(enum_name)
@@ -3011,9 +3167,9 @@ fn Lowerer::bind_pattern(
               break
             }
           }
-          if arg_pats.length() != variant_args.length() {
+          if arg_pats.length() > variant_args.length() {
             raise FrontendError(
-              "internal lowering error: variant '\{variant}' argument pattern count mismatch",
+              "internal lowering error: variant '\{variant}' argument pattern count exceeds payload arity",
             )
           }
           let payload_ty = self.variant_payload_type(variant_args)
@@ -3918,6 +4074,11 @@ fn Lowerer::lower_expr(
             | ResEnum(_)
             | ResTuple(_)
             | ResError
+            | ResMaybeError
+            | ResMaybeError
+            | ResMaybeError
+            | ResMaybeError
+            | ResMaybeError
             | ResSourceLoc
             | ResAny
             | ResObject(_) => {
@@ -3989,6 +4150,13 @@ fn Lowerer::lower_expr(
                 | ResEnum(_)
                 | ResTuple(_)
                 | ResError
+                | ResMaybeError
+                | ResMaybeError
+                | ResMaybeError
+                | ResMaybeError
+                | ResMaybeError
+                | ResMaybeError
+                | ResMaybeError
                 | ResSourceLoc
                 | ResAny
                 | ResObject(_) =>
@@ -4060,6 +4228,10 @@ fn Lowerer::lower_expr(
           | ResEnum(_)
           | ResTuple(_)
           | ResError
+          | ResMaybeError
+          | ResMaybeError
+          | ResMaybeError
+          | ResMaybeError
           | ResSourceLoc
           | ResAny
           | ResObject(_) =>
@@ -4147,6 +4319,9 @@ fn Lowerer::lower_expr(
         | ResEnum(_)
         | ResTuple(_)
         | ResError
+        | ResMaybeError
+        | ResMaybeError
+        | ResMaybeError
         | ResSourceLoc
         | ResAny
         | ResObject(_) => Some((call : &@IR.Value))
@@ -4823,6 +4998,12 @@ fn Lowerer::lower_expr(
               | ResEnum(_)
               | ResTuple(_)
               | ResError
+              | ResMaybeError
+              | ResMaybeError
+              | ResMaybeError
+              | ResMaybeError
+              | ResMaybeError
+              | ResMaybeError
               | ResSourceLoc
               | ResAny
               | ResObject(_) => {
@@ -6102,6 +6283,9 @@ fn Lowerer::lower_expr(
         | ResEnum(_)
         | ResTuple(_)
         | ResError
+        | ResMaybeError
+        | ResMaybeError
+        | ResMaybeError
         | ResSourceLoc
         | ResAny
         | ResObject(_) => Some((call : &@IR.Value))
@@ -7664,6 +7848,7 @@ fn Lowerer::closure_struct_type(
         | TyEnum(_)
         | TyTuple(_)
         | TyError
+        | TyMaybeError
         | TySourceLoc
         | TyAny
         | TyObject(_)
@@ -7982,6 +8167,7 @@ fn Lowerer::lower_closure(
       | TyEnum(_)
       | TyTuple(_)
       | TyError
+      | TyMaybeError
       | TySourceLoc
       | TyAny
       | TyObject(_) => body_env.set(param_name, (arg : &@IR.Value))
@@ -8080,6 +8266,7 @@ fn Lowerer::lower_closure(
         | TyEnum(_)
         | TyTuple(_)
         | TyError
+        | TyMaybeError
         | TySourceLoc
         | TyAny
         | TyObject(_)
@@ -8180,6 +8367,7 @@ fn Lowerer::lower_closure(
       | TyEnum(_)
       | TyTuple(_)
       | TyError
+      | TyMaybeError
       | TySourceLoc
       | TyAny
       | TyObject(_) => {
@@ -8279,6 +8467,8 @@ fn Lowerer::call_closure_value(
       | ResEnum(_)
       | ResTuple(_)
       | ResError
+      | ResMaybeError
+      | ResMaybeError
       | ResSourceLoc
       | ResAny
       | ResObject(_) =>
@@ -8455,6 +8645,7 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyEnum(_)
       | TyTuple(_)
       | TyError
+      | TyMaybeError
       | TySourceLoc
       | TyAny
       | TyObject(_) => env.set(param_name, (arg : &@IR.Value))
@@ -8670,6 +8861,7 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyEnum(_)
       | TyTuple(_)
       | TyError
+      | TyMaybeError
       | TySourceLoc
       | TyAny
       | TyObject(_) =>
@@ -28608,6 +28800,7 @@ fn Lowerer::bind_let_value(
     | ResEnum(_)
     | ResTuple(_)
     | ResError
+    | ResMaybeError
     | ResSourceLoc
     | ResAny
     | ResObject(_) =>
@@ -28709,7 +28902,7 @@ fn Lowerer::cell_back_pattern_bindings(
           }
         _ => ()
       }
-    SPConstr(_, arg_pats) =>
+    SPConstr(_, arg_pats, _) =>
       match ty {
         ResEnum(enum_name) => {
           let variants = self.enum_variant_decls(enum_name)
@@ -28771,6 +28964,8 @@ fn Lowerer::cell_back_pattern_bindings(
       if branches.length() > 0 {
         self.cell_back_pattern_bindings(branches[0], ty, env, mut_env, scope)
       }
+    SPAlias(inner, _) =>
+      self.cell_back_pattern_bindings(inner, ty, env, mut_env, scope)
     _ => ()
   }
 }
@@ -28778,7 +28973,7 @@ fn Lowerer::cell_back_pattern_bindings(
 ///|
 fn pattern_variant_name(pattern : SubPattern) -> String {
   match pattern {
-    SPConstr(variant, _) => variant
+    SPConstr(variant, _, _) => variant
     _ => ""
   }
 }
@@ -28830,6 +29025,7 @@ fn Lowerer::bind_let_mut_value(
     | ResEnum(_)
     | ResTuple(_)
     | ResError
+    | ResMaybeError
     | ResSourceLoc
     | ResAny
     | ResObject(_) =>
@@ -31270,6 +31466,8 @@ fn Lowerer::lower_effect_call(
       | ResEnum(_)
       | ResTuple(_)
       | ResError
+      | ResMaybeError
+      | ResMaybeError
       | ResSourceLoc
       | ResAny
       | ResObject(_) =>
@@ -31362,6 +31560,7 @@ fn Lowerer::lower_effect_call(
     | ResEnum(_)
     | ResTuple(_)
     | ResError
+    | ResMaybeError
     | ResSourceLoc
     | ResAny
     | ResObject(_) => (self.ptr_ty : &@IR.Type)
@@ -31402,6 +31601,8 @@ fn Lowerer::lower_effect_call(
       | ResEnum(_)
       | ResTuple(_)
       | ResError
+      | ResMaybeError
+      | ResMaybeError
       | ResSourceLoc
       | ResAny
       | ResObject(_) => ir_param_types.push((self.ptr_ty : &@IR.Type))
@@ -31486,6 +31687,10 @@ fn Lowerer::lower_resume(
           | ResEnum(_)
           | ResTuple(_)
           | ResError
+          | ResMaybeError
+          | ResMaybeError
+          | ResMaybeError
+          | ResMaybeError
           | ResSourceLoc
           | ResAny
           | ResObject(_) => {

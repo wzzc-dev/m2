@@ -124,6 +124,68 @@ test "top_const: const referencing a let is rejected (let is not a constant)" {
 }
 
 ///|
+test "top_const: const shift by a sibling const folds with width masking" {
+  // Core semantics (measured against official `moon run`): the
+  // shift count is masked to the operand's width (`1 << 32` is `1`
+  // for `Int`/`UInt`, `1UL << 64` is `1`), signed right shift is
+  // arithmetic, and the count's type does not affect the result.
+  // `bigint.mbt`'s `const RADIX : UInt64 = 1 << RADIX_BIT_LEN` and
+  // `immut/internal/path`'s `1 << SEGMENT_LENGTH` / `0xffffffffU
+  // << (SEGMENT_LENGTH * SEGMENT_NUM)` are the motivating shapes.
+  let source =
+    #|const RADIX_BIT_LEN = 32
+    #|const RADIX : UInt64 = 1 << RADIX_BIT_LEN
+    #|const MASK : Int = (1 << 31) - 1
+    #|const FULL : UInt = 0xffffffffU >> 155
+    #|const NEG : Int64 = -8L >> 63
+    #|fn use_radix() -> UInt64 { RADIX }
+    #|fn use_mask() -> Int { MASK }
+    #|fn use_full() -> UInt { FULL }
+    #|fn use_neg() -> Int64 { NEG }
+  let ir = ir_of(source)
+  assert_has(ir, "4294967296")
+  assert_has(ir, "2147483647")
+  assert_has(ir, "31")
+  assert_has(ir, "-1")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "top_const: const division and remainder fold with truncation semantics" {
+  // Core semantics (measured against official `moon run`):
+  // division truncates toward zero and the remainder takes the
+  // dividend's sign (`32 / 5` is `6`, `-7 / 2` is `-3`, `-7 % 2`
+  // is `-1`). `immut/internal/path`'s `const SEGMENT_NUM : Int32 =
+  // 32 / SEGMENT_LENGTH` is the motivating shape. Division by
+  // zero is an arithmetic error in official `const` evaluation, so
+  // it stays rejected rather than folding.
+  let source =
+    #|const SEGMENT_LENGTH : Int32 = 5
+    #|const SEGMENT_NUM : Int32 = 32 / SEGMENT_LENGTH
+    #|const Q : Int = -7 / 2
+    #|const R : Int = -7 % 2
+    #|const UQ : UInt = 0xffffffffU / 3U
+    #|const U64Q : UInt64 = 1UL << 32
+    #|fn use_seg() -> Int32 { SEGMENT_NUM }
+    #|fn use_q() -> Int { Q }
+    #|fn use_r() -> Int { R }
+    #|fn use_uq() -> UInt { UQ }
+    #|fn use_u64() -> UInt64 { U64Q }
+  let ir = ir_of(source)
+  assert_has(ir, "6")
+  assert_has(ir, "-3")
+  assert_has(ir, "-1")
+  assert_has(ir, "1431655765")
+  assert_has(ir, "4294967296")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+  expect_failure(
+    "const Z : Int = 1 / 0\nfn use_z() -> Int { Z }", "constant initializer supports only",
+  )
+}
+
+///|
 test "top_const: float arithmetic initializer is still rejected" {
   expect_failure(
     "const F : Float = 1.5F + 2.5F\nfn use_f() -> Float { F }", "constant initializer supports only",
@@ -344,12 +406,14 @@ test "top_let: foldable let still folds (no global emitted)" {
 
 ///|
 test "top_let: imported pub let with a non-foldable initializer degrades under the alias" {
-  // Division is not constant-foldable, so `derived` degrades to a
-  // global initialized by `mb_init_top_lets()`; the importer reads
-  // it through the qualified `@pkg.derived` reference, which
-  // resolves to the mangled `pkg__derived` constant entry.
+  // A call initializer is not constant-foldable, so `derived`
+  // degrades to a global initialized by `mb_init_top_lets()`; the
+  // importer reads it through the qualified `@pkg.derived`
+  // reference, which resolves to the mangled `pkg__derived`
+  // constant entry.
   let imported =
-    #|pub let derived : Int = 5 / 2 + 2
+    #|pub fn base() -> Int { 5 }
+    #|pub let derived : Int = base() / 2 + 2
   let ir = @frontend.compile_ir_with_imports(
     (
       #|import { "pkg" @pkg }

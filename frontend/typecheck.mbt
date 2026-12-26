@@ -74,6 +74,10 @@ priv enum ResTy {
   /// intrinsics and `unsafe_set` write them.
   ResUninitializedArray(ResTy)
   ResFn(Array[ResTy], ResTy, ResTy?)
+  /// The `raise?` (MaybeError) effect marker, carried as the error
+  /// type of a `ResFn` for a function declared `-> T raise?`
+  /// (see `TyMaybeError`).
+  ResMaybeError
   /// A `struct` heap object (named type, see `object-model-design.md`).
   ResStruct(String)
   /// An `enum` heap object (named type, see `object-model-design.md`).
@@ -1847,6 +1851,7 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
     }
     TyIter(elem) => ResIter(ty_to_res(elem))
     TyError => ResError
+    TyMaybeError => ResMaybeError
     TySourceLoc => ResSourceLoc
     TyAny => ResAny
     TyObject(name) => ResObject(name)
@@ -1902,6 +1907,7 @@ fn res_to_ty(ty : ResTy) -> Ty raise FrontendError {
     }
     ResIter(elem) => TyIter(res_to_ty(elem))
     ResError => TyError
+    ResMaybeError => TyMaybeError
     ResSourceLoc => TySourceLoc
     ResAny => TyAny
     ResObject(name) => TyObject(name)
@@ -2114,6 +2120,11 @@ fn res_eq(a : ResTy, b : ResTy) -> Bool {
         ResError => true
         _ => false
       }
+    ResMaybeError =>
+      match b {
+        ResMaybeError => true
+        _ => false
+      }
     ResSourceLoc =>
       match b {
         ResSourceLoc => true
@@ -2272,6 +2283,11 @@ fn ty_eq(a : Ty, b : Ty) -> Bool {
     TyError =>
       match b {
         TyError => true
+        _ => false
+      }
+    TyMaybeError =>
+      match b {
+        TyMaybeError => true
         _ => false
       }
     TySourceLoc =>
@@ -3236,6 +3252,7 @@ fn ty_contains_var(ty : Ty) -> Bool {
     TyReadOnlyArray(elem) => ty_contains_var(elem)
     TyUninitializedArray(elem) => ty_contains_var(elem)
     TyError => false
+    TyMaybeError => false
     TySourceLoc => false
     TyMap(key, value) => ty_contains_var(key) || ty_contains_var(value)
     TySet(elem) => ty_contains_var(elem)
@@ -3493,8 +3510,18 @@ fn unify_ty(
     TyFn(params, ret, raising) =>
       match actual {
         TyFn(other_params, other_ret, other_raising) => {
-          if !ty_eq_opt(raising, other_raising) ||
-            params.length() != other_params.length() {
+          // A `raise?` parameter accepts a `noraise` (or `raise?`)
+          // callback, mirroring official moonc's `?Error` subsumption
+          // for non-error-polymorphic callbacks: a callback that
+          // never raises is a valid `raise?` callback. The reverse
+          // (a `raise?` callback against a `noraise` parameter) is
+          // rejected, as is a bare-`raise` callback against either.
+          let effect_ok = match (raising, other_raising) {
+            (Some(TyMaybeError), Some(TyMaybeError)) => true
+            (Some(TyMaybeError), None) => true
+            _ => ty_eq_opt(raising, other_raising)
+          }
+          if !effect_ok || params.length() != other_params.length() {
             raise FrontendError(
               "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
             )
@@ -3506,6 +3533,7 @@ fn unify_ty(
           }
           unify_ty(ret, other_ret, bindings, context)
           match (raising, other_raising) {
+            (Some(TyMaybeError), _) => ()
             (Some(e), Some(o)) => unify_ty(e, o, bindings, context)
             (None, None) => ()
             _ => ()
@@ -4158,6 +4186,25 @@ fn expect_strict(
     _ => ()
   }
   if !res_eq(actual, ty_to_res(expected)) {
+    // A `raise?` parameter accepts a `noraise` function value
+    // (official moonc's `?Error` subsumption): the callback's
+    // params and return must still match exactly.
+    match (actual, expected) {
+      (ResFn(params, ret, None), TyFn(exp_params, exp_ret, Some(TyMaybeError))) =>
+        if params.length() == exp_params.length() &&
+          res_eq(ret, ty_to_res(exp_ret)) {
+          let mut i = 0
+          let mut ok = true
+          while i < params.length() && ok {
+            ok = res_eq(params[i], ty_to_res(exp_params[i]))
+            i = i + 1
+          }
+          if ok {
+            return
+          }
+        }
+      _ => ()
+    }
     raise FrontendError(
       "\{context}: expected \{ty_name(expected)}, found \{res_name(actual)}",
     )
@@ -4517,6 +4564,13 @@ fn narrow_wide_literal(
       }
       mk(TEUInt64Lit(value.to_uint64()), ResUInt64)
     }
+    // A wide magnitude that fits `Int32` (e.g. `(1 << 31) - 1`
+    // folded to `SIntWideLit(2147483647)`) is an `Int` literal:
+    // plain `SIntLit` never arises from a shift fold, but the
+    // narrowed value is in range, so accept it like any other
+    // literal in an `Int` context.
+    (SIntWideLit(value), Some(ResInt)) if value >= -2147483648L &&
+      value <= 2147483647L => mk(TEIntLit(value.to_int()), ResInt)
     (SIntWideLit(value), Some(ResUInt)) =>
       mk(TEUIntLit(value.to_uint()), ResUInt)
     (SIntWideLit(value), Some(ResByte)) =>
@@ -6549,6 +6603,20 @@ priv struct CheckCtx {
   /// callers check the global raise flag. MoonBit functions do
   /// not need a `raise` declaration to propagate errors.
   mut raising_calls : Map[String, Bool]
+  /// Names of `raise?`-declared callees called from the function
+  /// body currently being checked. A `raise?` body may only call
+  /// `raise?` (or `noraise`) callees, so an undeclared intermediate
+  /// that calls one is promoted to `TyMaybeError` (not `TyError`)
+  /// by `check_one_func`, keeping the effect distinct from bare
+  /// `raise` at its callers. Calls inside a `try` body do not
+  /// propagate: the `try` catches the error locally.
+  mut maybe_calls : Map[String, Bool]
+  /// The declared error type of the function body currently being
+  /// checked (`None` for top-level / test bodies). `SUserRaise`
+  /// consults it to reject a direct `raise` inside a `raise?`
+  /// body, which `in_try` alone cannot distinguish from an
+  /// ordinary body (both are checked with `in_try = false`).
+  mut current_func_err_ty : Ty?
 }
 
 ///|
@@ -6682,6 +6750,7 @@ fn ty_name(ty : Ty) -> String {
     }
     TyIter(elem) => "Iter[\{ty_name(elem)}]"
     TyError => "Error"
+    TyMaybeError => "?Error"
     TySourceLoc => "SourceLoc"
     TyAny => "_"
     TyObject(name) => "&\{name}"
@@ -6735,6 +6804,7 @@ fn res_name(ty : ResTy) -> String {
     }
     ResIter(elem) => "Iter[\{res_name(elem)}]"
     ResError => "Error"
+    ResMaybeError => "?Error"
     ResSourceLoc => "SourceLoc"
     ResAny => "_"
     ResObject(name) => "&\{name}"
@@ -6806,11 +6876,25 @@ fn check_builtin_method_call(
     )
   }
   match raw_sig.err_ty {
+    Some(TyMaybeError) =>
+      // `raise?` calls propagate only outside a `try` (a `try`
+      // catches the error locally): `check_one_func` promotes the
+      // caller's `TypedFunc.err_ty` to `TyMaybeError` when any
+      // `raise?` call was made.
+      if !in_try {
+        ctx.maybe_calls.set(func.name, true)
+      }
     Some(_) =>
-      // Raising calls propagate through undeclared intermediate
-      // functions: `check_one_func` promotes the caller's
-      // `TypedFunc.err_ty` when any raising call was made.
-      ctx.raising_calls.set(func.name, true)
+      if is_maybe_error_ty(ctx.current_func_err_ty) {
+        raise FrontendError(
+          "call to a 'raise' method from a function declared with 'raise?' is not allowed in the subset (wanted ?Error, has Error)",
+        )
+      } else {
+        // Raising calls propagate through undeclared intermediate
+        // functions: `check_one_func` promotes the caller's
+        // `TypedFunc.err_ty` when any raising call was made.
+        ctx.raising_calls.set(func.name, true)
+      }
     None => ()
   }
   // With labelled arguments the receiver is parameter 0 and the
@@ -7797,6 +7881,7 @@ fn check_pattern(
 ) -> Unit raise FrontendError {
   match pat {
     SPWild | SPBind(_) => ()
+    SPAlias(inner, _) => check_pattern(inner, expected, ctx)
     SPStringLit(_) =>
       match expected {
         TyString => ()
@@ -7909,7 +7994,7 @@ fn check_pattern(
             "double literal pattern cannot match a \{ty_name(expected)} scrutinee",
           )
       }
-    SPConstr(variant, arg_pats) =>
+    SPConstr(variant, arg_pats, is_open) =>
       match expected {
         TyEnum(enum_name) => {
           let decl = match ctx.enums.get(enum_name) {
@@ -7942,7 +8027,16 @@ fn check_pattern(
               }
             }
           }
-          if arg_pats.length() != variant_decl.args.length() {
+          // An open pattern (`Variant(first, ..)`) matches a
+          // prefix of the payload; a closed pattern must bind
+          // every payload.
+          if is_open {
+            if arg_pats.length() > variant_decl.args.length() {
+              raise FrontendError(
+                "open variant pattern '\{variant}' binds \{arg_pats.length()} argument pattern(s), more than the variant's \{variant_decl.args.length()} payload(s)",
+              )
+            }
+          } else if arg_pats.length() != variant_decl.args.length() {
             raise FrontendError(
               "variant '\{variant}' expects \{variant_decl.args.length()} argument pattern(s), got \{arg_pats.length()}",
             )
@@ -7997,6 +8091,25 @@ fn check_pattern(
             "array pattern cannot match a \{ty_name(expected)} scrutinee",
           )
       }
+    SPMap(entries, _) =>
+      match expected {
+        TyMap(key_ty, value_ty) => {
+          match key_ty {
+            TyString => ()
+            _ =>
+              raise FrontendError(
+                "map patterns require a Map[String, _] scrutinee in the subset",
+              )
+          }
+          for (_, subpat, _) in entries {
+            check_pattern(subpat, value_ty, ctx)
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "map pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
   }
 }
 
@@ -8013,7 +8126,7 @@ fn bind_pattern(
 ) -> Unit raise FrontendError {
   match pat {
     SPBind(name) => env.set(name, expected)
-    SPConstr(variant, arg_pats) =>
+    SPConstr(variant, arg_pats, is_open) =>
       match expected {
         TyEnum(enum_name) => {
           let decl = match ctx.enums.get(enum_name) {
@@ -8094,6 +8207,21 @@ fn bind_pattern(
       // Typecheck verified every branch binds the same names, so
       // binding from the first branch fixes the environment.
       bind_pattern(branches[0], expected, env, ctx)
+    SPAlias(inner, name) => {
+      bind_pattern(inner, expected, env, ctx)
+      env.set(name, expected)
+    }
+    SPMap(entries, _) =>
+      match expected {
+        TyMap(_, value_ty) =>
+          for (_, subpat, _) in entries {
+            bind_pattern(subpat, value_ty, env, ctx)
+          }
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: map pattern against non-map type",
+          )
+      }
     _ => ()
   }
 }
@@ -8104,7 +8232,16 @@ fn bind_pattern(
 fn pattern_binds_name(pat : SubPattern) -> Bool {
   match pat {
     SPBind(_) => true
-    SPConstr(_, arg_pats) => {
+    SPAlias(_, _) => true
+    SPMap(entries, _) => {
+      for (_, subpat, _) in entries {
+        if pattern_binds_name(subpat) {
+          return true
+        }
+      }
+      false
+    }
+    SPConstr(_, arg_pats, _) => {
       for arg_pat in arg_pats {
         if pattern_binds_name(arg_pat) {
           return true
@@ -8521,6 +8658,25 @@ fn check_iter_predicate(
       raise FrontendError(
         "\{context} must be a function value, found \{res_name(other)}",
       )
+  }
+}
+
+///|
+/// Whether an error type is the `raise?` (`TyMaybeError`) effect.
+fn is_maybe_error_ty(ty : Ty?) -> Bool {
+  match ty {
+    Some(TyMaybeError) => true
+    _ => false
+  }
+}
+
+///|
+/// Whether an error type is a raising effect other than `raise?`
+/// (bare `raise` or a named error type).
+fn is_raising_ty(ty : Ty?) -> Bool {
+  match ty {
+    Some(TyMaybeError) | None => false
+    Some(_) => true
   }
 }
 
@@ -10892,14 +11048,29 @@ fn check_expr_mut_try(
       // the failure. (The subset has no cross-function error
       // propagation: a raising callee must be called under a `try`.)
       match raw_sig.err_ty {
+        Some(TyMaybeError) =>
+          // `raise?` calls are legal from any context; they
+          // propagate only outside a `try` (a `try` catches the
+          // error locally).
+          if !in_try {
+            ctx.maybe_calls.set(name, true)
+          }
         Some(_) =>
           // Record the raising callee: `check_one_func` promotes
           // the caller's `TypedFunc.err_ty` when any raising call
           // was made, so the caller's own callers check the raise
           // flag even when the caller did not declare `raise`
           // (MoonBit functions propagate errors without a `raise`
-          // declaration).
-          ctx.raising_calls.set(name, true)
+          // declaration). A bare-`raise` callee inside a `raise?`
+          // body is rejected outright: `raise?` may only call
+          // `raise?` (or `noraise`) functions.
+          if is_maybe_error_ty(ctx.current_func_err_ty) {
+            raise FrontendError(
+              "call to a 'raise' function from a function declared with 'raise?' is not allowed in the subset (wanted ?Error, has Error)",
+            )
+          } else {
+            ctx.raising_calls.set(name, true)
+          }
         None => ()
       }
       // A callee with `Optional` / `QuestionOptional` parameters
@@ -11123,14 +11294,21 @@ fn check_expr_mut_try(
         None => raise FrontendError("unknown function '\{name}' in call")
       }
       match raw_sig.err_ty {
+        Some(TyMaybeError) => if !in_try { ctx.maybe_calls.set(name, true) }
         Some(_) =>
-          // Record the raising callee: `check_one_func` promotes
-          // the caller's `TypedFunc.err_ty` when any raising call
-          // was made, so the caller's own callers check the raise
-          // flag even when the caller did not declare `raise`
-          // (MoonBit functions propagate errors without a `raise`
-          // declaration).
-          ctx.raising_calls.set(name, true)
+          if is_maybe_error_ty(ctx.current_func_err_ty) {
+            raise FrontendError(
+              "call to a 'raise' function from a function declared with 'raise?' is not allowed in the subset (wanted ?Error, has Error)",
+            )
+          } else {
+            // Record the raising callee: `check_one_func` promotes
+            // the caller's `TypedFunc.err_ty` when any raising call
+            // was made, so the caller's own callers check the raise
+            // flag even when the caller did not declare `raise`
+            // (MoonBit functions propagate errors without a `raise`
+            // declaration).
+            ctx.raising_calls.set(name, true)
+          }
         None => ()
       }
       // Resolve the labelled call to one argument per parameter,
@@ -11167,8 +11345,8 @@ fn check_expr_mut_try(
         callee, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
-      let (param_tys, ret_res, callee_raising) = match callee_typed.ty {
-        ResFn(params, ret, err_ty) => (params, ret, err_ty is Some(_))
+      let (param_tys, ret_res, callee_effect) = match callee_typed.ty {
+        ResFn(params, ret, err_ty) => (params, ret, err_ty)
         ResNever =>
           raise FrontendError(
             "cannot call a value that never returns (it always returns)",
@@ -11185,11 +11363,25 @@ fn check_expr_mut_try(
       }
       // A raising function value may raise; its calls are only
       // allowed inside a `try` body (or a `raise`-declared
-      // function), mirroring the named-function rule above.
-      if callee_raising && !in_try {
-        raise FrontendError(
-          "call to a function value can raise; call it inside a 'try' block or a function declared with 'raise' in the subset",
-        )
+      // function), mirroring the named-function rule above. A
+      // `raise?` function value is callable from any context, but
+      // propagates through an undeclared caller (outside a `try`).
+      match callee_effect {
+        Some(ResMaybeError) =>
+          if !in_try {
+            ctx.maybe_calls.set("<fn-value>", true)
+          }
+        Some(_) =>
+          if is_maybe_error_ty(ctx.current_func_err_ty) {
+            raise FrontendError(
+              "call to a 'raise' function value from a function declared with 'raise?' is not allowed in the subset (wanted ?Error, has Error)",
+            )
+          } else if !in_try {
+            raise FrontendError(
+              "call to a function value can raise; call it inside a 'try' block or a function declared with 'raise' in the subset",
+            )
+          }
+        None => ()
       }
       let typed_args : Array[TypedExpr] = []
       let mut index = 0
@@ -11220,7 +11412,7 @@ fn check_expr_mut_try(
       }
       mk(TECallExpr(callee_typed, typed_args), ret_res)
     }
-    SClosure(params, ret_opt, raising, body) => {
+    SClosure(params, ret_opt, effect, body) => {
       // The closure body is checked in the current environment extended
       // with its own parameters; `ret_ty` of the *enclosing* function is
       // not used: `return` inside a closure exits the closure itself.
@@ -11340,8 +11532,14 @@ fn check_expr_mut_try(
         // not catch raises inside it (it may be called later, outside
         // the `try`), so the body is checked with `in_try = false` —
         // unless the closure itself declares `raise`, in which case
-        // its body is checked like a raising top-level function.
-        raising,
+        // its body is checked like a raising top-level function. A
+        // `raise?` closure is checked with `in_try = false` like an
+        // ordinary one: the call gates reject bare `raise` callees
+        // and `SUserRaise` rejects a direct `raise`.
+        match effect {
+          RaiseEffect => true
+          _ => false
+        },
       )
       let ret_ty_ = match annotated_ret {
         Some(ty) => {
@@ -11383,14 +11581,23 @@ fn check_expr_mut_try(
         param_res.push(ty_to_res(param_ty))
       }
       mk(
-        TEClosure(resolved_params, ret_ty_, raising, body_typed, captures),
+        TEClosure(
+          resolved_params,
+          ret_ty_,
+          match effect {
+            RaiseEffect => true
+            _ => false
+          },
+          body_typed,
+          captures,
+        ),
         ResFn(
           param_res,
           ty_to_res(ret_ty_),
-          if raising {
-            Some(ResEnum("Failure"))
-          } else {
-            None
+          match effect {
+            RaiseEffect => Some(ResEnum("Failure"))
+            MaybeErrorEffect => Some(ResMaybeError)
+            NoEffect => None
           },
         ),
       )
@@ -18432,7 +18639,7 @@ fn check_expr_mut_try(
         match case_.guard_ {
           None =>
             match pattern {
-              SPConstr(_, _) | SPOr(_) =>
+              SPConstr(_, _, _) | SPOr(_) | SPAlias(_, _) =>
                 record_variant_coverage(
                   pattern, scrutinee_ty, seen_variants, ctx,
                 )
@@ -18543,6 +18750,15 @@ fn check_expr_mut_try(
                 }
                 catch_all = true
               }
+              SPAlias(inner, _) =>
+                if is_catchall_pattern(inner) {
+                  if i != last_index {
+                    raise FrontendError(
+                      "unguarded wildcard/binding catch-all pattern must be the last case in match",
+                    )
+                  }
+                  catch_all = true
+                }
               _ => ()
             }
           Some(_) => ()
@@ -18736,12 +18952,57 @@ fn check_expr_mut_try(
       // constructors keep the rejection. A fresh payload requires
       // an enclosing `try` (the subset has no cross-function
       // error propagation); re-raising a caught `Error` payload
-      // (`Fail(err) => raise err`) is exempt, handled below.
-      match value {
-        SEnumConstr(variant, args) =>
-          if args.length() == 1 {
+      // (`Fail(err) => raise err`) is exempt, handled below. A
+      // direct `raise` inside a `raise?` body is rejected even
+      // under a `try`: `raise?` may only raise through `raise?`
+      // callees (official moonc semantics).
+      if is_maybe_error_ty(ctx.current_func_err_ty) {
+        raise FrontendError(
+          "'raise' is not allowed in a function declared with 'raise?' in the subset; call a 'raise?' function instead",
+        )
+      } else {
+        match value {
+          SEnumConstr(variant, args) =>
+            if args.length() == 1 {
+              let typed = check_expr_mut_try(
+                args[0],
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                None,
+                in_try,
+              )
+              match typed.ty {
+                ResString => {
+                  if !in_try {
+                    raise FrontendError(
+                      "'raise' requires an enclosing 'try' block or a function declared with 'raise' in the subset",
+                    )
+                  }
+                  ctx.raising_calls.set("<raise>", true)
+                  mk(TERaise(typed), ResNever)
+                }
+                _ =>
+                  raise FrontendError(
+                    "'raise \{variant}(...)' expects a String message in the subset, found \{res_name(typed.ty)}",
+                  )
+              }
+            } else {
+              raise FrontendError(
+                "'raise \{variant}(...)' takes exactly one String message in the subset",
+              )
+            }
+          _ => {
             let typed = check_expr_mut_try(
-              args[0],
+              value,
               env,
               mut_env,
               loops,
@@ -18757,6 +19018,15 @@ fn check_expr_mut_try(
               in_try,
             )
             match typed.ty {
+              // `ResError` is the opaque payload a `try` catch binds
+              // (core's `Fail(err) => raise err`): re-raising it
+              // needs no enclosing `try`; the raise channel carries
+              // it as an opaque `ptr`. A fresh `String` payload
+              // (`raise "x"`) requires `in_try`, as before.
+              ResError => {
+                ctx.raising_calls.set("<raise>", true)
+                mk(TERaise(typed), ResNever)
+              }
               ResString => {
                 if !in_try {
                   raise FrontendError(
@@ -18768,54 +19038,9 @@ fn check_expr_mut_try(
               }
               _ =>
                 raise FrontendError(
-                  "'raise \{variant}(...)' expects a String message in the subset, found \{res_name(typed.ty)}",
+                  "'raise' expects a String-payload error value in the subset, found \{res_name(typed.ty)}",
                 )
             }
-          } else {
-            raise FrontendError(
-              "'raise \{variant}(...)' takes exactly one String message in the subset",
-            )
-          }
-        _ => {
-          let typed = check_expr_mut_try(
-            value,
-            env,
-            mut_env,
-            loops,
-            sigs,
-            ret_ty,
-            generic,
-            records,
-            seen,
-            effects,
-            resume_ty,
-            ctx,
-            None,
-            in_try,
-          )
-          match typed.ty {
-            // `ResError` is the opaque payload a `try` catch binds
-            // (core's `Fail(err) => raise err`): re-raising it
-            // needs no enclosing `try`; the raise channel carries
-            // it as an opaque `ptr`. A fresh `String` payload
-            // (`raise "x"`) requires `in_try`, as before.
-            ResError => {
-              ctx.raising_calls.set("<raise>", true)
-              mk(TERaise(typed), ResNever)
-            }
-            ResString => {
-              if !in_try {
-                raise FrontendError(
-                  "'raise' requires an enclosing 'try' block or a function declared with 'raise' in the subset",
-                )
-              }
-              ctx.raising_calls.set("<raise>", true)
-              mk(TERaise(typed), ResNever)
-            }
-            _ =>
-              raise FrontendError(
-                "'raise' expects a String-payload error value in the subset, found \{res_name(typed.ty)}",
-              )
           }
         }
       }
@@ -19278,7 +19503,7 @@ fn check_expr_mut_try(
       // exactly as a function literal would capture them); lowering
       // registers it and runs it when the enclosing function exits.
       let deferred_typed = check_expr_mut_try(
-        SClosure([], None, false, deferred),
+        SClosure([], None, NoEffect, deferred),
         env,
         mut_env,
         loops,
@@ -21145,17 +21370,105 @@ fn check_expr_mut_try(
     }
     STraitStaticCall(trait_name, method, arguments) => {
       // Trait associated function in qualified form (`Hash::hash(v)`,
-      // `Compare::compare(x, y)`): the first argument is the `Self`
-      // value. Resolve it to the program's impl of `method` for the
-      // first argument's type, exactly like a dot call on that value,
-      // and lower through the same `TEImplCall`. Generic impls and
-      // unannotated-parameter impls use the same filling as the dot
-      // path; a generic impl template is rejected here (its type
-      // arguments cannot be bound from a single argument position
-      // without a receiver instantiation record).
+      // `Compare::compare(x, y)`, `FromJson::from_json(json, ctx)`):
+      // for a receiver trait method the first argument is the `Self`
+      // value; for a non-receiver trait method (first parameter not
+      // `Self`, `-> Self` return) the receiver is the impl's `Self`
+      // type, which the call site does not supply — dispatch then
+      // resolves the unique impl of `method` for `trait_name` and
+      // checks every argument against its parameter list. Receiver
+      // calls resolve the first argument's type exactly like a dot
+      // call on that value, and lower through the same
+      // `TEImplCall`. Generic impls and unannotated-parameter impls
+      // use the same filling as the dot path; a generic impl
+      // template is rejected here (its type arguments cannot be
+      // bound from a single argument position without a receiver
+      // instantiation record).
       if !ctx.traits.contains(trait_name) {
         raise FrontendError(
           "static call '\{trait_name}::\{method}' requires unknown trait '\{trait_name}'",
+        )
+      }
+      let trait_decl = ctx.traits.get(trait_name).unwrap()
+      let trait_method = match find_trait_method(trait_decl, method) {
+        Some(m) => m
+        None =>
+          raise FrontendError(
+            "static call '\{trait_name}::\{method}' has no such trait method",
+          )
+      }
+      if trait_method.non_receiver {
+        // Non-receiver static call: no argument is the receiver.
+        // Resolve the unique impl of this trait method and check
+        // all arguments against its parameter list.
+        let mut found : SubImpl? = None
+        for impl_decl in ctx.impls.values() {
+          if impl_decl.trait_name == trait_name && impl_decl.method == method {
+            if found is Some(_) {
+              raise FrontendError(
+                "static call '\{trait_name}::\{method}' is ambiguous in the subset: multiple impls",
+              )
+            }
+            found = Some(impl_decl)
+          }
+        }
+        let impl_decl = match found {
+          Some(d) => d
+          None =>
+            raise FrontendError(
+              "no impl of method '\{method}' for trait '\{trait_name}'",
+            )
+        }
+        if arguments.length() != impl_decl.params.length() {
+          raise FrontendError(
+            "static call '\{trait_name}::\{method}' expects \{impl_decl.params.length()} argument(s), got \{arguments.length()}",
+          )
+        }
+        record_impl_effect(impl_decl, ctx, in_try)
+        let filled_params = fill_unannotated_impl_params(
+          impl_decl,
+          ctx,
+          impl_decl.self_ty,
+        )
+        let typed_args : Array[TypedExpr] = []
+        let mut index = 0
+        for arg in arguments {
+          let typed = check_expr_mut_try(
+            arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          expect_strict(
+            typed.ty,
+            resolve_decl_ty(filled_params[index].1, ctx),
+            "argument \{index + 1} of static call '\{trait_name}::\{method}'",
+          )
+          typed_args.push(typed)
+          index = index + 1
+        }
+        // Inherit the return type from the trait method when the
+        // impl header omits `-> T` (extraction stores `TyUnit` as
+        // the placeholder), exactly as `check_impl_with_name`
+        // does; a `Self` return substitutes the impl type.
+        let declared_ret = match impl_decl.ret {
+          TyUnit => trait_method.ret
+          other => other
+        }
+        let call_ret = match declared_ret {
+          TyNamed(name) if name == "Self" => impl_decl.self_ty
+          other => other
+        }
+        // `TEImplCall`'s receiver slot is the first argument value:
+        // for a non-receiver impl the synthesized function takes
+        // exactly the declared parameters (no receiver slot), so
+        // the receiver slot carries the first typed argument and
+        // the args list carries the remaining ones.
+        let (receiver, rest_args) = match typed_args {
+          [first, .. rest] => (first, rest.to_array())
+          [] => return mk(TEUnitLit, ty_to_res(resolve_decl_ty(call_ret, ctx)))
+        }
+        return mk(
+          TEImplCall(impl_func_name(impl_decl), receiver, rest_args),
+          ty_to_res(resolve_decl_ty(call_ret, ctx)),
         )
       }
       if arguments.length() == 0 {
@@ -21222,6 +21535,7 @@ fn check_expr_mut_try(
           "static call '\{trait_name}::\{method}' expects \{impl_decl.params.length() + 1} argument(s), got \{arguments.length()}",
         )
       }
+      record_impl_effect(impl_decl, ctx, in_try)
       let filled_params = fill_unannotated_impl_params(
         impl_decl,
         ctx,
@@ -21340,12 +21654,12 @@ fn check_expr_mut_try(
               return check_expr_mut_try(
                 SMatch(receiver, [
                   {
-                    pattern: SPConstr("Some", [SPBind("__unwrap_value")]),
+                    pattern: SPConstr("Some", [SPBind("__unwrap_value")], false),
                     guard_: None,
                     body: SVar("__unwrap_value"),
                   },
                   {
-                    pattern: SPConstr("None", []),
+                    pattern: SPConstr("None", [], false),
                     guard_: None,
                     body: SPrim("%panic", []),
                   },
@@ -21679,6 +21993,7 @@ fn check_expr_mut_try(
         let concrete_self = res_to_ty(receiver_typed.ty)
         let instantiated = instantiate_blanket_impl(impl_decl, concrete_self)
         let key = impl_instance_name(instantiated, [], [])
+        record_impl_effect(instantiated, ctx, in_try)
         let typed_args : Array[TypedExpr] = []
         for arg in arguments {
           typed_args.push(
@@ -21726,6 +22041,7 @@ fn check_expr_mut_try(
           "method '\{method}' of '\{type_name}' expects \{impl_decl.params.length()} argument(s), got \{arguments.length()}",
         )
       }
+      record_impl_effect(impl_decl, ctx, in_try)
       if impl_decl.type_params.length() == 0 &&
         impl_decl.impl_type_params.length() == 0 {
         // Unannotated parameters take their type from the trait
@@ -21906,6 +22222,7 @@ fn check_expr_mut_try(
         }
         let all_values = method_values + impl_values
         let instantiated = instantiate_impl(impl_decl, all_values, ctx)
+        record_impl_effect(instantiated, ctx, in_try)
         let base_name = impl_func_name(impl_decl)
         let key = impl_instance_name(impl_decl, impl_values, method_values)
         if !ctx.impl_seen.contains(key) {
@@ -21989,7 +22306,7 @@ fn expect_function_result(
 fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
   match pat {
     SPBind(name) => bound.push(name)
-    SPConstr(_, arg_pats) =>
+    SPConstr(_, arg_pats, _) =>
       for arg_pat in arg_pats {
         collect_pattern_bindings(arg_pat, bound)
       }
@@ -22014,6 +22331,14 @@ fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
       // first branch only, or each name would be recorded once
       // per branch.
       collect_pattern_bindings(branches[0], bound)
+    SPAlias(inner, name) => {
+      collect_pattern_bindings(inner, bound)
+      bound.push(name)
+    }
+    SPMap(entries, _) =>
+      for (_, subpat, _) in entries {
+        collect_pattern_bindings(subpat, bound)
+      }
     _ => ()
   }
 }
@@ -22026,7 +22351,7 @@ fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
 /// `collect_name_refs`).
 fn collect_pattern_variant_refs(pat : SubPattern, out : Array[String]) -> Unit {
   match pat {
-    SPConstr(variant, arg_pats) => {
+    SPConstr(variant, arg_pats, _) => {
       if !out.contains(variant) {
         out.push(variant)
       }
@@ -23063,6 +23388,7 @@ fn encode_ty_key(ty : Ty) -> String {
     TyStringView => "StringView"
     TyV128 => "V128"
     TyError => "Error"
+    TyMaybeError => "MaybeError"
     TySourceLoc => "SourceLoc"
     TyAny => "Any"
     TyObject(name) => "Object__" + name
@@ -23638,6 +23964,9 @@ fn check_one_func(
   // function is promoted below so lowering installs a `raise_exit`
   // frame and callers check the raise flag.
   ctx.raising_calls = Map([])
+  ctx.maybe_calls = Map([])
+  let saved_err_ty = ctx.current_func_err_ty
+  ctx.current_func_err_ty = func.err_ty
   let env : Map[String, Ty] = Map([])
   let mut param_index = 0
   for pair in func.params {
@@ -23758,11 +24087,15 @@ fn check_one_func(
   // The return type is threaded as `expected` so a bare plain
   // integer literal in an `Int16`/`UInt16` return position truncates
   // (mirroring `Int16::from_int`); other expression forms ignore it.
-  // A function declared with an error type (`-> T raise`) may `raise`
-  // or call fallible functions anywhere in its own body: those
-  // propagate through the global raise channel to the nearest
-  // enclosing `try` at a call site (see lower.mbt), so the body is
-  // checked with `in_try = true`.
+  // A `raise`-declared function may `raise` or call fallible
+  // functions anywhere in its own body: those propagate through
+  // the global raise channel to the nearest enclosing `try` at a
+  // call site (see lower.mbt), so the body is checked with
+  // `in_try = true`. A `raise?`-declared function may only call
+  // `raise?` (or `noraise`) functions — a bare `raise` call is
+  // rejected by the call gates, and a direct `raise` is rejected
+  // by the `SUserRaise` arm — so its body is checked with
+  // `in_try = false` like an ordinary function.
   // A `declare fn` stub has no body to check: the signature has
   // already been registered (and the return type validated above),
   // and the body comes from a cfg-gated implementation elsewhere
@@ -23784,7 +24117,7 @@ fn check_one_func(
         None,
         ctx,
         Some(ty_to_res(ret)),
-        func.err_ty is Some(_),
+        is_raising_ty(func.err_ty),
       )
       if func.intrinsic is Some(_) && is_res_iter_root(body_typed.ty) {
         // A synthesized `#intrinsic` body may produce a chain-root
@@ -23829,9 +24162,22 @@ fn check_one_func(
     rp_index = rp_index + 1
   }
   ctx.current_func_prefix = saved_prefix
+  ctx.current_func_err_ty = saved_err_ty
+  // Promotion: an undeclared function that called a raising
+  // callee propagates `TyError` (bare `raise`); one that called
+  // only `raise?` callees propagates `TyMaybeError`, keeping the
+  // effect distinct. A body that made both kinds of call
+  // propagates the stronger bare `raise`.
   let err_ty = match func.err_ty {
     Some(_) => func.err_ty
-    None => if ctx.raising_calls.length() != 0 { Some(TyError) } else { None }
+    None =>
+      if ctx.raising_calls.length() != 0 {
+        Some(TyError)
+      } else if ctx.maybe_calls.length() != 0 {
+        Some(TyMaybeError)
+      } else {
+        None
+      }
   }
   {
     name: func.name,
@@ -24099,6 +24445,7 @@ fn instantiate_impl(
     impl_constraints: [],
     params,
     ret: subst_ty(decl.ret, decl.type_params + decl.impl_type_params, values),
+    err_ty: decl.err_ty,
     body: decl.body,
     is_prim: decl.is_prim,
     is_builtin: decl.is_builtin,
@@ -24136,6 +24483,7 @@ fn instantiate_blanket_impl(decl : SubImpl, concrete_self : Ty) -> SubImpl {
     impl_constraints: [],
     params,
     ret: subst_self_ty(decl.ret, concrete_self),
+    err_ty: decl.err_ty,
     body: decl.body,
     is_prim: decl.is_prim,
     is_builtin: decl.is_builtin,
@@ -24182,6 +24530,57 @@ fn check_impl(
 /// unannotated (unknown trait, missing method, arity mismatch, or
 /// a trait parameter that is itself the placeholder) are left
 /// unchanged and rejected downstream.
+/// Effective error-type clause of an impl method: its own header
+/// clause when declared, else the trait method's clause (the
+/// inheritance `check_impl_with_name` applies to the impl body).
+/// Used at trait dispatch call sites so an impl that omits the
+/// clause still gates its callers on the trait's effect, exactly
+/// as a declared clause would.
+fn impl_effective_err_ty(impl_decl : SubImpl, ctx : CheckCtx) -> Ty? {
+  match impl_decl.err_ty {
+    Some(_) => impl_decl.err_ty
+    None =>
+      match ctx.traits.get(impl_decl.trait_name) {
+        Some(trait_decl) =>
+          match find_trait_method(trait_decl, impl_decl.method) {
+            Some(trait_method) => trait_method.err_ty
+            None => None
+          }
+        None => None
+      }
+  }
+}
+
+///|
+/// Record a trait-method call's effect on the enclosing function:
+/// a `raise?` call propagates only outside a `try`, a bare-`raise`
+/// call is rejected inside a `raise?` body (the effect-mismatch
+/// diagnostic the named-call gates use), and any other effect
+/// propagates through undeclared intermediates via
+/// `raising_calls`.
+fn record_impl_effect(
+  impl_decl : SubImpl,
+  ctx : CheckCtx,
+  in_try : Bool,
+) -> Unit raise FrontendError {
+  match impl_effective_err_ty(impl_decl, ctx) {
+    Some(TyMaybeError) =>
+      if !in_try {
+        ctx.maybe_calls.set(impl_func_name(impl_decl), true)
+      }
+    Some(_) =>
+      if is_maybe_error_ty(ctx.current_func_err_ty) {
+        raise FrontendError(
+          "call to a 'raise' trait method from a function declared with 'raise?' is not allowed in the subset (wanted ?Error, has Error)",
+        )
+      } else {
+        ctx.raising_calls.set(impl_func_name(impl_decl), true)
+      }
+    None => ()
+  }
+}
+
+///|
 fn fill_unannotated_impl_params(
   impl_decl : SubImpl,
   ctx : CheckCtx,
@@ -24296,10 +24695,50 @@ fn check_impl_with_name(
   // A zero-parameter inline-primitive impl has no receiver
   // parameter at all; every other impl method binds the receiver
   // first, under the declared binder (or the synthetic `self`).
-  if impl_decl.has_self_param {
+  // A non-receiver trait method (`FromJson::from_json(Json,
+  // DecodeContext)`) stores its whole parameter list as rest
+  // parameters and its first parameter is not `Self`; the stored
+  // `rest` then already holds every parameter, so the impl binds
+  // no receiver. Receiver methods store the parameter list minus
+  // `self`, so their first stored parameter may be anything —
+  // the distinguishing test is the count: a non-receiver trait
+  // method declares as many parameters as the impl's rest list
+  // AND its first parameter is not `Self`, while a receiver
+  // method declares one more (the `Self` parameter).
+  let is_non_receiver_impl = match ctx.traits.get(impl_decl.trait_name) {
+    Some(trait_decl) =>
+      match find_trait_method(trait_decl, impl_decl.method) {
+        Some(trait_method) => trait_method.non_receiver
+        None => false
+      }
+    None => false
+  }
+  if impl_decl.has_self_param && !is_non_receiver_impl {
     params.push((impl_decl.self_binder_name, self_ty))
   }
-  for pair in filled_params {
+  // A non-receiver impl header may still declare a leading
+  // receiver binder (`impl Decode for Ctx with decode(self,
+  // json, ctx)`); extraction stored it as the first rest
+  // parameter. Drop it: the trait method has no `Self` parameter
+  // to bind it against, and the body addresses the receiver
+  // through the supplied first argument instead.
+  let rest_params = if is_non_receiver_impl && impl_decl.params.length() != 0 {
+    let (first_name, _) = impl_decl.params[0]
+    if first_name == impl_decl.self_binder_name {
+      let dropped : Array[(String, Ty)] = []
+      let mut i = 1
+      while i < impl_decl.params.length() {
+        dropped.push(impl_decl.params[i])
+        i = i + 1
+      }
+      dropped
+    } else {
+      filled_params
+    }
+  } else {
+    filled_params
+  }
+  for pair in rest_params {
     params.push(pair)
   }
   // The parser reports no return type on an impl method whose
@@ -24330,6 +24769,26 @@ fn check_impl_with_name(
     }
     other => other
   }
+  // The error-type clause follows the same inheritance: an impl
+  // method whose header omits the clause (stored `None`) takes the
+  // trait method's clause. Extraction maps an explicit `noraise`
+  // to `None` as well, so a declared `noraise` on the impl cannot
+  // be distinguished from an omitted clause here; core's impls
+  // omit the clause instead, and the trait clause is the only one
+  // the subset can observe. The impl's own clause wins when it
+  // declares one.
+  let err_ty = match impl_decl.err_ty {
+    Some(_) => impl_decl.err_ty
+    None =>
+      match ctx.traits.get(impl_decl.trait_name) {
+        Some(trait_decl) =>
+          match find_trait_method(trait_decl, impl_decl.method) {
+            Some(trait_method) => trait_method.err_ty
+            None => None
+          }
+        None => None
+      }
+  }
   // Impl methods mutate the receiver's own fields in place
   // (`self.index = value`): spell the receiver on the synthetic
   // function so `check_one_func`'s receiver `mut_env` seeding and
@@ -24357,7 +24816,7 @@ fn check_impl_with_name(
       kinds
     },
     ret,
-    err_ty: None,
+    err_ty,
     body: Some(impl_decl.body),
     is_pub: false,
     intrinsic: None,
@@ -27962,12 +28421,12 @@ fn rewrite_variant_refs(
   }
   fn rewrite_pattern(pat : SubPattern) -> SubPattern {
     match pat {
-      SPConstr(name, arg_pats) => {
+      SPConstr(name, arg_pats, is_open) => {
         let new_args : Array[SubPattern] = []
         for arg_pat in arg_pats {
           new_args.push(rewrite_pattern(arg_pat))
         }
-        SPConstr(resolve_variant_name(name), new_args)
+        SPConstr(resolve_variant_name(name), new_args, is_open)
       }
       SPTuple(subpats) => {
         let new_pats : Array[SubPattern] = []
@@ -27996,6 +28455,14 @@ fn rewrite_variant_refs(
       }
       SPRanged(lo, hi, inclusive_hi) =>
         SPRanged(rewrite_pattern(lo), rewrite_pattern(hi), inclusive_hi)
+      SPMap(entries, is_open) => {
+        let new_entries : Array[(Array[Int32], SubPattern, Bool)] = []
+        for (key, subpat, present) in entries {
+          new_entries.push((key, rewrite_pattern(subpat), present))
+        }
+        SPMap(new_entries, is_open)
+      }
+      SPAlias(inner, name) => SPAlias(rewrite_pattern(inner), name)
       _ => pat
     }
   }
@@ -30447,6 +30914,7 @@ fn check_program_with_imports(
       impl_constraints: decl.impl_constraints,
       params,
       ret: rewrite_ty_reexports(decl.ret, reexport_aliases),
+      err_ty: decl.err_ty,
       body: rewrite_variant_refs(
         rewrite_reexport_refs(decl.body, param_names, reexport_aliases),
         param_names,
@@ -31746,7 +32214,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
 fn is_catchall_pattern(pattern : SubPattern) -> Bool {
   match pattern {
     SPWild | SPBind(_) => true
-    SPConstr(_, args) => {
+    SPConstr(_, args, _) => {
       let mut index = 0
       while index < args.length() {
         if !is_catchall_pattern(args[index]) {
@@ -31793,6 +32261,17 @@ fn is_catchall_pattern(pattern : SubPattern) -> Bool {
       }
       true
     }
+    SPMap(entries, _) => {
+      let mut index = 0
+      while index < entries.length() {
+        if !is_catchall_pattern(entries[index].1) {
+          return false
+        }
+        index = index + 1
+      }
+      true
+    }
+    SPAlias(inner, _) => is_catchall_pattern(inner)
     _ => false
   }
 }
@@ -31840,7 +32319,7 @@ fn record_variant_coverage(
   ctx : CheckCtx,
 ) -> Unit raise FrontendError {
   match pattern {
-    SPConstr(variant, _) if is_catchall_pattern(pattern) => {
+    SPConstr(variant, _, _) if is_catchall_pattern(pattern) => {
       let canonical = canonical_variant_name(variant, scrutinee_ty, ctx)
       if seen.contains(canonical) {
         raise FrontendError(
@@ -31861,6 +32340,7 @@ fn record_variant_coverage(
         seen.push(name)
       }
     }
+    SPAlias(inner, _) => record_variant_coverage(inner, scrutinee_ty, seen, ctx)
     _ => ()
   }
 }
@@ -31874,7 +32354,7 @@ fn record_variant_coverage_in_or(
   ctx : CheckCtx,
 ) -> Unit raise FrontendError {
   match pattern {
-    SPConstr(variant, _) if is_catchall_pattern(pattern) => {
+    SPConstr(variant, _, _) if is_catchall_pattern(pattern) => {
       let canonical = canonical_variant_name(variant, scrutinee_ty, ctx)
       if seen.contains(canonical) {
         raise FrontendError(
@@ -31889,6 +32369,8 @@ fn record_variant_coverage_in_or(
       for branch in branches {
         record_variant_coverage_in_or(branch, scrutinee_ty, seen, local, ctx)
       }
+    SPAlias(inner, _) =>
+      record_variant_coverage_in_or(inner, scrutinee_ty, seen, local, ctx)
     _ => ()
   }
 }
@@ -32289,6 +32771,8 @@ fn check_program(
       current_func_prefix: "",
       allow_self_placeholder: false,
       raising_calls: Map([]),
+      maybe_calls: Map([]),
+      current_func_err_ty: None,
     })
   }
   let impls : Map[String, SubImpl] = Map([])
@@ -32610,6 +33094,8 @@ fn check_program(
     current_func_prefix: "",
     allow_self_placeholder: false,
     raising_calls: Map([]),
+    maybe_calls: Map([]),
+    current_func_err_ty: None,
   }
   let sigs : Map[String, FuncSig] = Map([])
   let generic : Map[String, SubFunc] = Map([])

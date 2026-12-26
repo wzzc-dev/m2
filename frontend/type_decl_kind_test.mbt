@@ -80,6 +80,49 @@ test "alias use before its declaration is accepted" {
 }
 
 ///|
+test "alias over a package-local enum is accepted" {
+  // The alias target names a type declared in the same package
+  // (core `quickcheck/observation.mbt`: `type Observations =
+  // Array[Observation]`); the named type is not a type parameter,
+  // but it is a real declaration, not an undeclared name.
+  let source =
+    #|enum Observation {
+    #|  Label(String)
+    #|  Class(String, Bool)
+    #|}
+    #|type Observations = Array[Observation]
+    #|fn count_obs(obs : Observations) -> Int { obs.length() }
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @count_obs(ptr %obs)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+  // The same alias with the declaration after it.
+  let forward =
+    #|type Observations = Array[Observation]
+    #|fn count_obs(obs : Observations) -> Int { obs.length() }
+    #|enum Observation {
+    #|  Label(String)
+    #|  Class(String, Bool)
+    #|}
+  let ir2 = ir_of(forward)
+  assert_has(ir2, "define i32 @count_obs(ptr %obs)")
+  let _ = riscv_of(forward)
+  let _ = aarch64_of(forward)
+}
+
+///|
+test "alias over a package-local struct is accepted" {
+  let source =
+    #|struct Point { x : Int; y : Int }
+    #|type Points = Array[Point]
+    #|fn count_points(pts : Points) -> Int { pts.length() }
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @count_points(ptr %pts)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
 test "alias with wrong arity is rejected" {
   expect_failure(
     "type Tuple2[A, B] = (A, B)\nfn f(p : Tuple2[Int]) -> Int { 1 }", "type alias 'Tuple2' requires 2 type argument(s) in the subset, got 1",

@@ -145,3 +145,104 @@ test "trait methods must take self : Self first and impls must match arity" {
     "has 0 parameter(s), but the trait declares 1",
   )
 }
+
+///|
+test "trait method error types are inherited by impls that omit the clause" {
+  // A named `raise <Name>` on the trait method: the impl header
+  // omits the clause (the parser reports `NoErrorType`), so the
+  // impl body may call fallible helpers and raise through the
+  // inherited effect, and a non-try caller is rejected.
+  let source =
+    #|struct Point {
+    #|  x : Int
+    #|}
+    #|trait Lookup {
+    #|  lookup(self : Self, key : Int) -> Int raise Failure
+    #|}
+    #|impl Lookup for Point with lookup(self, key : Int) {
+    #|  if key < 0 {
+    #|    raise Failure("negative key")
+    #|  } else {
+    #|    self.x + key
+    #|  }
+    #|}
+    #|fn lookup_or_zero(p : Point, key : Int) -> Int {
+    #|  try p.lookup(key) catch {
+    #|    _ => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @impl_Lookup_Point_lookup(ptr %self, i32 %key)")
+  assert_has(ir, "define i32 @lookup_or_zero(ptr %p, i32 %key)")
+  // An impl that omits the clause inherits `raise Failure`, so a
+  // raise? caller calling it is rejected with the effect-mismatch
+  // diagnostic (the subset's plain-caller check is promotion-based,
+  // so the effect mismatch is the observable rejection).
+  expect_failure(
+    source + "\nfn bad(p : Point, key : Int) -> Int raise? { p.lookup(key) }",
+    "wanted ?Error, has Error",
+  )
+}
+
+///|
+test "trait method bare raise and raise? clauses extract and check" {
+  // Bare `raise` on the trait method maps to the default Failure
+  // effect; `raise?` keeps the distinct MaybeError effect. Impls
+  // omit the clause and inherit either form.
+  let source =
+    #|struct Point {
+    #|  x : Int
+    #|}
+    #|trait Parse {
+    #|  parse(self : Self, text : String) -> Int raise
+    #|}
+    #|impl Parse for Point with parse(self, text : String) {
+    #|  let _ = self
+    #|  parse_int(text)
+    #|}
+    #|trait Maybe {
+    #|  maybe(self : Self, text : String) -> Int raise?
+    #|}
+    #|impl Maybe for Point with maybe(self, text : String) {
+    #|  let _ = self
+    #|  42
+    #|}
+    #|fn use_parse(p : Point, text : String) -> Int {
+    #|  try p.parse(text) catch {
+    #|    _ => 0
+    #|  }
+    #|}
+    #|fn use_maybe(p : Point, text : String) -> Int {
+    #|  p.maybe(text)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @impl_Parse_Point_parse(ptr %self, ptr %text)")
+  assert_has(ir, "define i32 @impl_Maybe_Point_maybe(ptr %self, ptr %text)")
+  assert_has(ir, "define i32 @use_parse(ptr %p, ptr %text)")
+  assert_has(ir, "define i32 @use_maybe(ptr %p, ptr %text)")
+}
+
+///|
+test "non-receiver trait method with Self return extracts and checks" {
+  // `FromJson::from_json(Json, DecodeContext) -> Self`: the first
+  // parameter is data, not `Self`; the static `Trait::method`
+  // form supplies the receiver separately.
+  let source =
+    #|struct Ctx {
+    #|  depth : Int
+    #|}
+    #|trait Decode {
+    #|  decode(json : Int, ctx : Ctx) -> Self raise
+    #|}
+    #|impl Decode for Ctx with decode(self, json, ctx : Ctx) {
+    #|  { depth: json + ctx.depth }
+    #|}
+    #|fn decode_ctx(json : Int, ctx : Ctx) -> Ctx {
+    #|  try Decode::decode(json, ctx) catch {
+    #|    _ => ctx
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @impl_Decode_Ctx_decode(i32 %json, ptr %ctx)")
+  assert_has(ir, "define ptr @decode_ctx(i32 %json, ptr %ctx)")
+}

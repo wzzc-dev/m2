@@ -208,35 +208,65 @@ test "impl-no-for: blanket impl with no for type is accepted" {
 }
 
 ///|
-test "error-type: raise? function type in a signature stays rejected" {
-  expect_failure(
-    (
-      #|pub fn[T, E, U] Result::map(
-      #|  self : Result[T, E],
-      #|  f : (T) -> U raise?,
-      #|) -> Result[U, E] raise? {
-      #|  match self {
-      #|    Ok(value) => Ok(f(value))
-      #|    Err(err) => Err(err)
-      #|  }
-      #|}
-    ),
-    "only a named error type is supported in the subset (no '?' error suffix)",
-  )
+test "error-type: raise? function type in a signature extracts and checks" {
+  // `raise?` is a distinct MaybeError effect: a `raise?` function
+  // may call a `raise?` callback, and the signature carries the
+  // effect through `TyFn` / `SubFunc.err_ty` as `TyMaybeError`.
+  // Generic declarations lower only once instantiated, so the
+  // caller is the acceptance target.
+  let source =
+    #|pub fn[T, E, U] Result::map(
+    #|  self : Result[T, E],
+    #|  f : (T) -> U raise?,
+    #|) -> Result[U, E] raise? {
+    #|  match self {
+    #|    Ok(value) => Ok(f(value))
+    #|    Err(err) => Err(err)
+    #|  }
+    #|}
+    #|fn doubled(x : Result[Int, String]) -> Result[Int, String] raise? {
+    #|  Result::map(x, (v : Int) => v * 2)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @doubled")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
 }
 
 ///|
-test "error-type: raise? parameter callback stays rejected" {
+test "error-type: raise? parameter callback extracts and checks" {
+  let source =
+    #|pub fn StringView::trim_start_by(
+    #|  self : StringView,
+    #|  pred : (Char) -> Bool raise?,
+    #|) -> StringView raise? {
+    #|  self
+    #|}
+    #|fn trimmed(v : StringView) -> StringView raise? {
+    #|  StringView::trim_start_by(v, (c : Char) => c == ' ')
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @trimmed")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "error-type: raise? body calling a bare raise function is rejected" {
+  // Official moonc rejects a `raise?` body calling a bare-`raise`
+  // function ("wanted: ?Error, has: Error"). A `raise?` body is
+  // checked with `in_try = false`, so the named-call gate rejects
+  // the bare-`raise` callee outright.
   expect_failure(
     (
-      #|pub fn StringView::trim_start_by(
-      #|  self : StringView,
-      #|  pred : (Char) -> Bool raise?,
-      #|) -> StringView raise? {
-      #|  self
+      #|fn bare() -> Int raise {
+      #|  42
+      #|}
+      #|fn maybe_calls_bare() -> Int raise? {
+      #|  bare()
       #|}
     ),
-    "only a named error type is supported in the subset (no '?' error suffix)",
+    "wanted ?Error, has Error",
   )
 }
 

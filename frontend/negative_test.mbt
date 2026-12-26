@@ -25,7 +25,9 @@ test "errors: unsupported top-level declarations" {
   expect_failure(
     "const X : Int = f(1)", "constant initializer must be a literal",
   )
-  expect_failure("const X : Int = 1 / 2", "constant initializer supports only")
+  // Integer division / remainder on literals now fold (see
+  // top_const_test.mbt); a zero divisor stays rejected.
+  expect_failure("const X : Int = 1 / 0", "constant initializer supports only")
   expect_failure(
     "declare let x : Int", "'declare' top-level bindings are not supported",
   )
@@ -342,7 +344,9 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(map_pattern, "map patterns are not supported in the subset")
+  // Map patterns extract now (see match_patterns_test.mbt); only a
+  // non-map scrutinee is rejected.
+  expect_failure(map_pattern, "map pattern cannot match a Int scrutinee")
   // Range and or-patterns are supported now (see
   // match_patterns_test.mbt); only non-literal bounds and
   // inconsistently-binding or-branches are rejected.
@@ -374,9 +378,9 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(
-    alias_pattern, "aliased patterns are not supported in the subset",
-  )
+  // Alias patterns (`0 as y`) extract and bind; a literal arm
+  // never binds `y`, so the body must not reference it.
+  let _ = ir_of(alias_pattern)
   let typed_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {

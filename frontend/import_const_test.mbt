@@ -246,8 +246,8 @@ test "const: non-literal initializer is rejected" {
 }
 
 ///|
-test "const: division initializer is rejected" {
-  expect_failure("const X : Int = 1 / 2", "constant initializer supports only")
+test "const: division by zero initializer is rejected" {
+  expect_failure("const X : Int = 1 / 0", "constant initializer supports only")
 }
 
 ///|

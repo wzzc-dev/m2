@@ -347,3 +347,92 @@ test "bytes literal patterns: exact byte-wise match, binding catch-all" {
     wrong_source, "bytes literal pattern cannot match a Int scrutinee",
   )
 }
+
+///|
+test "open constructor patterns bind only the leading payload" {
+  let source =
+    #|pub enum Json {
+    #|  Null
+    #|  Number(Int, String?)
+    #|  String(String)
+    #|}
+    #|fn first_number(json : Json) -> Int {
+    #|  match json {
+    #|    Number(n, ..) => n
+    #|    _ => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @first_number")
+}
+
+///|
+test "open constructor pattern with too many bound payloads is rejected" {
+  let source =
+    #|pub enum E {
+    #|  A(Int)
+    #|}
+    #|fn f(e : E) -> Int {
+    #|  match e {
+    #|    A(x, y, ..) => x + y
+    #|    _ => 0
+    #|  }
+    #|}
+  expect_failure(source, "more than the variant's")
+}
+
+///|
+test "alias patterns bind the whole scrutinee under the alias name" {
+  let source =
+    #|pub enum E {
+    #|  A(Int)
+    #|  B
+    #|}
+    #|fn describe(e : E) -> Int {
+    #|  match e {
+    #|    A(_) as whole => 1
+    #|    B as whole => 2
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @describe")
+}
+
+///|
+test "open map patterns bind listed keys and ignore extra keys" {
+  let source =
+    #|fn lookup(m : HashMap[String, Int]) -> Int {
+    #|  match m {
+    #|    { "Ok": ok, .. } => ok
+    #|    { "Err": err, .. } => -err
+    #|    _ => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @lookup")
+}
+
+///|
+test "map patterns against a non-string key map are rejected" {
+  let source =
+    #|fn f(m : HashMap[Int, Int]) -> Int {
+    #|  match m {
+    #|    { 1: v } => v
+    #|    _ => 0
+    #|  }
+    #|}
+  expect_failure(source, "map pattern keys must be string literals")
+}
+
+///|
+test "string spread in array patterns expands to per-code-unit char patterns" {
+  let source =
+    #|fn is_hex_escape(chars : Array[Char]) -> Bool {
+    #|  match chars {
+    #|    [.. "\\x", _, _, ..rest] => true
+    #|    _ => false
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i1 @is_hex_escape")
+}
