@@ -47,10 +47,14 @@ test "String::split lowers through mb_string_split" {
     #|  let parts = "a,b,c".split(",")
     #|  parts.length()
     #|}
-    #|fn split_first() -> Int {
+  let split_iter =
+    #|fn split_iter() -> Int {
     #|  let parts = "a,b,c".split(",")
     #|  parts[0].length()
     #|}
+  expect_failure(
+    split_iter, "indexing target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes, BytesView or StringView type, found Iter[StringView]",
+  )
   let ir = ir_of(source)
   assert_has(ir, "call ptr @mb_string_split(ptr")
   let _ = riscv_of(source)

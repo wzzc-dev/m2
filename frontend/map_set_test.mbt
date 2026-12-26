@@ -222,8 +222,25 @@ test "HashMap: unsupported key and value types are rejected" {
       #|  m.length()
       #|}
     ),
-    "'HashMap' values must be Int or String in the subset",
+    "'HashMap' values have an unsupported element shape in the subset",
   )
+}
+
+///|
+test "HashMap: enum values are stored in the value array" {
+  let ir = ir_of(
+    (
+      #|fn main() -> Int {
+      #|  let mut m : HashMap[String, Option[Int]] = HashMap([("a", Some(1))])
+      #|  match m.get("a") {
+      #|    Some(Some(x)) => x
+      #|    _ => 0
+      #|  }
+      #|}
+    ),
+  )
+  assert_has(ir, "mb_array_push_ref")
+  assert_has(ir, "moonbit_make_ref_array_raw")
 }
 
 ///|

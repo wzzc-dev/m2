@@ -25,7 +25,8 @@ test "errors: unsupported top-level declarations" {
   expect_failure(
     "const X : Int = f(1)", "constant initializer must be a literal",
   )
-  expect_failure("const X : Int = 1 / 2", "constant initializer supports only")
+  // Integer division by a non-zero literal now folds.
+  expect_failure("const X : Int = 1 / 0", "constant initializer supports only")
   expect_failure(
     "declare let x : Int", "'declare' top-level bindings are not supported",
   )

@@ -36,9 +36,10 @@ test "errors: break/continue with value arguments" {
     #|  }
     #|  0
     #|}
-  expect_failure(
-    break_arg, "valued 'break' in a 'while' loop without a 'nobreak' block is not supported in the subset; add a 'nobreak' block or remove the break value",
-  )
+  // A valued `break` without a `nobreak` block is accepted (the
+  // fall-through is synthesized as `%abort`); see
+  // valued_break_test.mbt.
+  let _ = ir_of(break_arg)
   let continue_args =
     #|fn f() -> Int {
     #|  while true {
@@ -66,9 +67,8 @@ test "errors: for x in ... shape restrictions" {
     #|  for (i, j) in 0..<n { i }
     #|  0
     #|}
-  expect_failure(
-    tuple_pattern, "for x in ... only supports variable patterns in the subset",
-  )
+  // A single tuple pattern destructures in the subset.
+  let _ = ir_of(tuple_pattern)
   // A range `for` with an init block is now supported (desugared
   // to `SFor`); a non-init `continue` block is still rejected.
   let with_continue_block =

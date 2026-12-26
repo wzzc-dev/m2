@@ -251,8 +251,12 @@ test "Unit nobreak accepts valued break ()" {
 }
 
 ///|
-test "errors: valued break in loops without nobreak is rejected" {
-  expect_failure(
+test "valued break in loops without nobreak falls through via %abort" {
+  // A valued `break` without a `nobreak` block is accepted: the
+  // unreachable fall-through is synthesized as `%abort`, so the
+  // loop result comes from the break value (and the fall-through
+  // path never runs).
+  let ir = ir_of(
     (
       #|fn f() -> Int {
       #|  for i in 0..<10 {
@@ -261,9 +265,9 @@ test "errors: valued break in loops without nobreak is rejected" {
       #|  0
       #|}
     ),
-    "valued 'break' in a 'for x in ...' loop without a 'nobreak' block is not supported in the subset; add a 'nobreak' block or remove the break value",
   )
-  expect_failure(
+  assert_has(ir, "call void @mb_abort")
+  let ir2 = ir_of(
     (
       #|fn f(xs : Array[Int]) -> Int {
       #|  for x in xs {
@@ -272,9 +276,9 @@ test "errors: valued break in loops without nobreak is rejected" {
       #|  0
       #|}
     ),
-    "valued 'break' in a 'for x in ...' loop without a 'nobreak' block is not supported in the subset; add a 'nobreak' block or remove the break value",
   )
-  expect_failure(
+  assert_has(ir2, "call void @mb_abort")
+  let ir3 = ir_of(
     (
       #|fn f(n : Int) -> Int {
       #|  for i = 0; i < n; i = i + 1 {
@@ -283,10 +287,20 @@ test "errors: valued break in loops without nobreak is rejected" {
       #|  0
       #|}
     ),
-    "valued 'break' in a 'for' loop without a 'nobreak' block is not supported in the subset; add a 'nobreak' block or remove the break value",
   )
+  assert_has(ir3, "call void @mb_abort")
+  let ir4 = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  while true {
+      #|    break 42
+      #|  }
+      #|  0
+      #|}
+    ),
+  )
+  assert_has(ir4, "call void @mb_abort")
 }
-
 ///|
 test "errors: break values of incompatible types are rejected" {
   expect_failure(

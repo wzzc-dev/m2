@@ -557,13 +557,25 @@ fn scan_import_paths(source : String) -> Array[String] {
         continue
       }
     }
+    // The closing line (`} for "test"`) carries the mode
+    // clause in quotes; that `"test"` / `"wbtest"` is not a
+    // package path, so stop harvesting at the `}` on the line.
+    let mut harvest_limit = line.length()
+    let mut brace_scan = 0
+    while brace_scan < line.length() {
+      if line[brace_scan].to_int() == '}'.to_int() {
+        harvest_limit = brace_scan
+        break
+      }
+      brace_scan += 1
+    }
     let mut j = 0
-    while j < line.length() {
+    while j < harvest_limit {
       let c = Char::from_int(line[j].to_int())
       if c == '"' {
         let mut k = j + 1
         let mut path = ""
-        while k < line.length() && line[k].to_int() != '"'.to_int() {
+        while k < harvest_limit && line[k].to_int() != '"'.to_int() {
           path += Char::from_int(line[k].to_int()).to_string()
           k = k + 1
         }
@@ -744,7 +756,7 @@ extern "C" fn mbmoonc_list_dir(dir : String, dir_len : Int32) -> String = "mbmoo
 /// its test-only imports (they would look like unresolvable
 /// library dependencies and, for `*_wbtest`-style self-imports,
 /// a self-cycle).
-fn moon_pkg_import_blocks(dir : String) -> String {
+fn moon_pkg_import_blocks_for_mode(dir : String, test_mode : Bool) -> String {
   let pkg_file = dir + "/moon.pkg"
   if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 0 {
     return ""
@@ -764,9 +776,15 @@ fn moon_pkg_import_blocks(dir : String) -> String {
     if in_block && line.contains("}") {
       // The `for "test"` / `for "wbtest"` clause sits on the
       // CLOSING line (`} for "test"`), not the opening one, so
-      // the whole buffered block is judged only once it ends:
-      // a scoped block is dropped, a plain block is emitted.
-      if !pending.contains(" for ") {
+      // the whole buffered block is judged only once it ends.
+      // In test mode the `for "test"` block IS part of the
+      // compiled package (its `*_test.mbt` files use the
+      // imports), so emit it; the `for "wbtest"` block stays
+      // dropped (its files are never merged). Library mode
+      // drops both scoped blocks.
+      let is_test_block = pending.contains(" for \"test\"")
+      let is_wbtest_block = pending.contains(" for \"wbtest\"")
+      if !is_wbtest_block && (!is_test_block || test_mode) {
         blocks += pending
       }
       pending = ""
@@ -774,6 +792,14 @@ fn moon_pkg_import_blocks(dir : String) -> String {
     }
   }
   blocks
+}
+
+///|
+/// The plain (unscoped) `import` blocks of a package's
+/// `moon.pkg`, for library-mode prepends (see
+/// `moon_pkg_import_blocks_for_mode`).
+fn moon_pkg_import_blocks(dir : String) -> String {
+  moon_pkg_import_blocks_for_mode(dir, false)
 }
 
 ///|
@@ -788,7 +814,7 @@ fn moon_pkg_import_blocks(dir : String) -> String {
 /// @buffer.Buffer`), and without the import context those
 /// qualified names fail with "unimported package" even though
 /// the dependency graph itself was resolved correctly.
-fn read_package_sources(dir : String) -> String? raise {
+fn read_package_sources(dir : String, test_mode : Bool) -> String? raise {
   let listing = mbmoonc_list_dir(dir, dir.length())
   if listing == "" {
     return None
@@ -814,7 +840,7 @@ fn read_package_sources(dir : String) -> String? raise {
   if combined == "" {
     None
   } else {
-    let blocks = moon_pkg_import_blocks(dir)
+    let blocks = moon_pkg_import_blocks_for_mode(dir, test_mode)
     if blocks != "" {
       Some(blocks + "\n" + combined)
     } else {
@@ -923,7 +949,7 @@ fn collect_import_sources(
           "' (no -pkg-sources / -all-pkgs entry)",
         )
     }
-    let dep_source = match read_package_sources(dir) {
+    let dep_source = match read_package_sources(dir, false) {
       Some(s) => s
       None =>
         raise ShimError(
@@ -1054,18 +1080,22 @@ fn do_build_package(p : Parsed) -> Unit raise {
   // import block, prepend the `moon.pkg` import blocks to the
   // source handed to the frontend as well, so both the
   // dependency collection and the frontend's own import
-  // context see the same imports. (In test mode the `for
-  // "test"` / `for "wbtest"` blocks are library-invisible in
-  // the current subset — see `moon_pkg_import_blocks` — so
-  // test-only imports still surface as "unimported package"
-  // until the frontend grows per-mode import contexts.)
-  let mut compile_source = combined
+  // context see the same imports. In test mode the `for
+  // "test"` block is included (the `*_test.mbt` sources are
+  // part of `combined`); the `for "wbtest"` block is always
+  // dropped since its files are never merged.
+  // Mark the package's own alias so the frontend recognizes
+  // self-qualified spellings in the package's own test files
+  // (`@hashmap.HashMap([...])` inside `hashmap`). The alias is
+  // the last path segment of `-pkg` (`moonbitlang/core/hashmap`
+  // -> `hashmap`).
+  let mut compile_source = "// __OWN_ALIAS__ " + pkg.split("/").to_array().last().unwrap().to_owned() + "\n" + combined
   if scan_import_paths(combined).length() == 0 {
     match p.pkg_sources.get(pkg) {
       Some(dir) => {
-        let blocks = moon_pkg_import_blocks(dir)
+        let blocks = moon_pkg_import_blocks_for_mode(dir, p.test_mode)
         if blocks != "" {
-          compile_source = blocks + "\n" + combined
+          compile_source = "// __OWN_ALIAS__ " + pkg.split("/").to_array().last().unwrap().to_owned() + "\n" + blocks + "\n" + combined
         }
       }
       None => ()

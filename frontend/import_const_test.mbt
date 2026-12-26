@@ -246,8 +246,17 @@ test "const: non-literal initializer is rejected" {
 }
 
 ///|
-test "const: division initializer is rejected" {
-  expect_failure("const X : Int = 1 / 2", "constant initializer supports only")
+test "const: integer division initializer folds" {
+  let ir = ir_of(
+    #|const X : Int = 7 / 2
+    #|fn use_x() -> Int { X }
+  )
+  assert_has(ir, "define i32 @use_x()")
+}
+
+///|
+test "const: division by zero is rejected" {
+  expect_failure("const X : Int = 1 / 0", "constant initializer supports only")
 }
 
 ///|

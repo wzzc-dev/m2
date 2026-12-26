@@ -192,7 +192,7 @@ test "Hash::hash dispatches through the Hash impl of the argument type" {
   assert_has(ir, "call i32 @impl_Hash_Byte_hash(")
   expect_failure(
     source + "\nfn bad() -> Int32 { Hash::hash() }",
-    "unsupported 'Hash::hash' in the subset",
+    "static call 'Hash::hash' requires a Self argument in the subset",
   )
   expect_failure(
     source + "\nfn bad2(b : Byte) -> Int32 { Hash::hash(b, b) }",
@@ -250,6 +250,6 @@ test "trait static calls reject unknown traits, unknown impls and zero-argument 
   )
   expect_failure(
     source + "\nfn bad3() -> Int32 { Default::default() }",
-    "unsupported 'Default::default' in the subset",
+    "trait-associated call 'Default::default' needs an expected type",
   )
 }

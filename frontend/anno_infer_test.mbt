@@ -169,8 +169,10 @@ test "anno: function literal parameter filled from the expected type, rejected w
     #|  let g = fn(x) { x }
     #|  g(1)
     #|}
+  // Unannotated parameters seed to `Unit`, so the call reports a
+  // plain type mismatch instead of an unresolved placeholder.
   expect_failure(
-    source, "unresolved type parameter '$unannotated_param': generic function was not instantiated",
+    source, "argument 1 of call to a function value: expected Unit, found Int",
   )
 }
 
@@ -216,9 +218,10 @@ test "anno: unannotated impl parameter against an unknown trait is rejected" {
     #|  self.value == other.value
     #|}
   let message = failure_of(source)
-  // The registration pass rejects the unknown trait before any
-  // parameter filling is attempted.
-  assert_has(message, "impl for unknown trait 'Eq'")
+  // `Eq` is a synthesized prelude trait; the impl registers, but
+  // the unannotated `other` parameter fills from the trait's
+  // `Self` parameter, which no instantiation binds here.
+  assert_has(message, "unresolved type parameter 'Self'")
 }
 
 ///|

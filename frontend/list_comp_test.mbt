@@ -106,12 +106,13 @@ test "list comprehension with is-pattern guard binds nested patterns" {
 }
 
 ///|
-test "C-style list comprehension is rejected" {
+test "C-style list comprehension lowers" {
   let source =
     #|fn f() -> Array[Int] {
     #|  [ for i = 0; i < 3; i = i + 1 => i ]
     #|}
-  expect_failure(source, "C-style 'for' list comprehensions")
+  let ir = ir_of(source)
+  assert_has(ir, "mb_array_push_int")
 }
 
 ///|

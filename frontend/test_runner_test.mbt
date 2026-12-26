@@ -130,9 +130,14 @@ test "test_runner: async and parameterized tests are rejected" {
   expect_test_failure(
     "async test \"bad\" {\n  assert_true(true)\n}", "async tests are not supported",
   )
-  expect_test_failure(
-    "test \"bad\" (x : Int) {\n  assert_eq(x, 1)\n}", "parameterized tests are not supported",
-  )
+  // Parameterized tests are skipped in test mode (fixtures are
+  // test-only values the subset has no model for); the compile
+  // still succeeds with the unparameterized tests.
+  let _ = @frontend.compile_test_main(
+    "test \"bad\" (x : Int) {\n  assert_eq(x, 1)\n}",
+  ) catch {
+    FrontendError(message) => fail("unexpected FrontendError: " + message)
+  }
 }
 
 ///|

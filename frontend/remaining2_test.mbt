@@ -227,7 +227,7 @@ test "recursive nested fn is rejected" {
     #|  }
     #|  recurse(n)
     #|}
-  expect_failure(bad, "unknown function 'recurse' in call")
+  expect_failure(bad, "captured variable 'recurse' is unbound")
 }
 
 ///|
@@ -246,12 +246,18 @@ test "Default::default stays rejected (no Self to fill)" {
     #|  let zero = Default::default()
     #|  zero
     #|}
-  expect_failure(bad, "unsupported 'Default::default' in the subset")
+  expect_failure(
+    bad, "trait-associated call 'Default::default' needs an expected type",
+  )
+  // A type ascription fills the expected type; with no `Default`
+  // impl for `Int` the call is still rejected.
   let bad2 =
     #|fn zero2() -> Int {
     #|  (Default::default() : Int)
     #|}
-  expect_failure(bad2, "unsupported 'Default::default' in the subset")
+  expect_failure(
+    bad2, "trait-associated call 'Default::default' has no impl for expected type 'Int'",
+  )
 }
 
 ///|

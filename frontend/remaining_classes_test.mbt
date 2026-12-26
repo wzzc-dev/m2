@@ -123,7 +123,7 @@ test "bare-method-ref: bare reference to a non-declared method stays rejected" {
       #|  make(0, 0)
       #|}
     ),
-    "bare 'TypeName::method' reference is not supported in the subset",
+    "unsupported 'Bytes::make' in the subset",
   )
 }
 
@@ -294,6 +294,6 @@ test "anno: unannotated closure parameter with no expected type stays rejected" 
       #|  g(1)
       #|}
     ),
-    "unresolved type parameter '$unannotated_param'",
+    "argument 1 of call to a function value: expected Unit, found Int",
   )
 }

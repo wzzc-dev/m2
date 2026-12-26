@@ -343,11 +343,9 @@ test "top_let: foldable let still folds (no global emitted)" {
 }
 
 ///|
-test "top_let: imported pub let with a non-foldable initializer degrades under the alias" {
-  // Division is not constant-foldable, so `derived` degrades to a
-  // global initialized by `mb_init_top_lets()`; the importer reads
-  // it through the qualified `@pkg.derived` reference, which
-  // resolves to the mangled `pkg__derived` constant entry.
+test "top_let: imported pub let with a foldable division initializer is a constant" {
+  // Integer division folds at extraction (`5 / 2 + 2 = 4`), so the
+  // imported `derived` is a constant entry, not a degraded global.
   let imported =
     #|pub let derived : Int = 5 / 2 + 2
   let ir = @frontend.compile_ir_with_imports(
@@ -361,7 +359,7 @@ test "top_let: imported pub let with a non-foldable initializer degrades under t
   ).to_string() catch {
     FrontendError(message) => fail("unexpected FrontendError: " + message)
   }
-  assert_has(
+  assert_not_has(
     ir, "@__mb_top_let_pkg__derived = internal global i32 zeroinitializer",
   )
   assert_has(ir, "define void @mb_init_top_lets()")

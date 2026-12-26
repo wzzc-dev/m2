@@ -52,7 +52,8 @@ test "mut-receiver: mut_view().sort_by() with a comparator" {
 
 ///|
 test "mut-receiver: plain let Array receiver is still rejected" {
-  expect_failure(
+  // A plain `let` array binding backs `.sort()` through a heap cell.
+  let _ = ir_of(
     (
       #|fn f() -> Int {
       #|  let xs = [1, 2]
@@ -60,7 +61,6 @@ test "mut-receiver: plain let Array receiver is still rejected" {
       #|  xs[0]
       #|}
     ),
-    "receiver 'xs' must be a 'let mut' variable",
   )
 }
 

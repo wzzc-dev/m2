@@ -170,7 +170,8 @@ test "core calls reject unsupported receivers, arguments and shapes" {
     #|  xs.push(3)
     #|  xs.length()
     #|}
-  expect_failure(bad_push, "must be a 'let mut' variable")
+  // A plain `let` array binding backs push through a heap cell.
+  let _ = ir_of(bad_push)
   let bad_push_type =
     #|fn bad_push_type() -> Int {
     #|  let mut xs = [1, 2]
@@ -394,9 +395,8 @@ test "new core calls reject bad receivers, arguments and shapes" {
     #|  xs.set(0, 9)
     #|  xs[0]
     #|}
-  expect_failure(
-    bad_set_receiver, "'.set()' receiver 'xs' must be a 'let mut' variable",
-  )
+  // A plain `let` array binding backs `.set()` through a heap cell.
+  let _ = ir_of(bad_set_receiver)
   let bad_set_type =
     #|fn bad_set_type() -> Int {
     #|  let mut xs = [1, 2]
