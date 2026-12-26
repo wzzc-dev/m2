@@ -215,15 +215,18 @@ test "HashMap: unsupported key and value types are rejected" {
     ),
     "'HashMap' keys must be Int or String in the subset",
   )
-  expect_failure(
+  // Bool (and every other non-Unit scalar / heap type) is a
+  // storeable HashMap value; only Unit / Iter / Never values are
+  // rejected (see `is_map_value_ty`).
+  let ok = ir_of(
     (
       #|fn main() -> Int {
       #|  let mut m : HashMap[Int, Bool] = HashMap([])
       #|  m.length()
       #|}
     ),
-    "'HashMap' values must be Int or String in the subset",
   )
+  assert_has(ok, "define i32 @main()")
 }
 
 ///|

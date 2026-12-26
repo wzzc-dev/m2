@@ -219,15 +219,22 @@ test "nested fn without a return type annotation infers from the call" {
 }
 
 ///|
-test "recursive nested fn is rejected" {
-  let bad =
-    #|fn f(n : Int) -> Int {
-    #|  fn recurse(v : Int) -> Int {
-    #|    recurse(v - 1)
-    #|  }
-    #|  recurse(n)
-    #|}
-  expect_failure(bad, "unknown function 'recurse' in call")
+test "recursive nested fn with annotations compiles" {
+  // A fully annotated inner function is seeded with its function
+  // type before its body is checked (see `recursive_closure_fn_ty`),
+  // so the self-call resolves; lowering captures the closure
+  // environment itself.
+  let ir = ir_of(
+    (
+      #|fn f(n : Int) -> Int {
+      #|  fn recurse(v : Int) -> Int {
+      #|    if v <= 0 { 0 } else { recurse(v - 1) }
+      #|  }
+      #|  recurse(n)
+      #|}
+    ),
+  )
+  assert_has(ir, "define i32 @f")
 }
 
 ///|

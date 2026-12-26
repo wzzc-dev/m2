@@ -2543,7 +2543,8 @@ fn Lowerer::variant_tag_and_index(
   let variants = self.enum_variant_decls(enum_name)
   let mut index = 0
   for decl in variants {
-    if decl.name == variant {
+    if decl.name == variant ||
+      last_segment(decl.name) == last_segment(variant) {
       return (decl.tag, index)
     }
     index = index + 1
@@ -2602,7 +2603,8 @@ fn bind_constr_pattern(
             let variants = self.enum_variant_decls(enum_name)
             let mut nested_args : Array[Ty] = []
             for decl in variants {
-              if decl.name == variant {
+              if decl.name == variant ||
+                last_segment(decl.name) == last_segment(variant) {
                 nested_args = decl.args
                 break
               }
@@ -3095,7 +3097,8 @@ fn Lowerer::test_pattern(
             // package prefix their variants (`coroutine__Continue`),
             // so look the variant up by bare name too (mirroring
             // `check_pattern`).
-            if decl.name == variant || last_segment(decl.name) == variant {
+            if decl.name == variant ||
+              last_segment(decl.name) == last_segment(variant) {
               found = true
               variant_args = decl.args
               break
@@ -3325,7 +3328,8 @@ fn Lowerer::bind_pattern(
           let variants = self.enum_variant_decls(enum_name)
           let mut variant_args : Array[Ty] = []
           for decl in variants {
-            if decl.name == variant {
+            if decl.name == variant ||
+              last_segment(decl.name) == last_segment(variant) {
               variant_args = decl.args
               break
             }
@@ -6413,7 +6417,8 @@ fn Lowerer::lower_expr(
       let variants = self.enum_variant_decls(enum_name)
       let mut variant_args : Array[Ty] = []
       for decl in variants {
-        if decl.name == variant {
+        if decl.name == variant ||
+          last_segment(decl.name) == last_segment(variant) {
           variant_args = decl.args
           break
         }
@@ -7061,6 +7066,8 @@ fn Lowerer::lower_expr(
         "internal lowering error: container iterator expression reached lowering without a consumer",
       )
     TEAppend(name, other) => self.lower_append(name, other, env, mut_env, loops)
+    TEAppendField(receiver, field, other) =>
+      self.lower_append_field(receiver, field, other, env, mut_env, loops)
     TEMap(target, fun) => self.lower_map(target, fun, env, mut_env, loops)
     TEFilter(target, fun) => self.lower_filter(target, fun, env, mut_env, loops)
     TEIter(_)
@@ -7428,6 +7435,10 @@ fn Lowerer::lower_expr(
     TEFixedArrayBlitFromBytes(target, bytes_offset, src, src_offset, length) =>
       self.lower_fixed_array_blit_from_bytes(
         target, bytes_offset, src, src_offset, length, env, mut_env, loops,
+      )
+    TEFixedArrayBlitFromBytesView(target, bytes_offset, src) =>
+      self.lower_fixed_array_blit_from_bytes_view(
+        target, bytes_offset, src, env, mut_env, loops,
       )
     TEFixedArrayBlitTo(src, dst, len, src_offset, dst_offset) =>
       self.lower_fixed_array_blit_to(
@@ -8373,10 +8384,25 @@ fn Lowerer::lower_closure(
     } else {
       let value = match env.get(capture_name) {
         Some(v) => v
-        None =>
-          raise FrontendError(
-            "internal lowering error: captured variable '\{capture_name}' is unbound",
-          )
+        None => {
+          // A recursive inner function (`let` + `SClosure` with a
+          // self-capture, seeded at typecheck by
+          // `recursive_closure_fn_ty`): the binding being built
+          // is exactly this environment, so the capture is the
+          // environment pointer itself — recursive calls from the
+          // body re-enter through the same closure object.
+          let is_self_capture = match capture.1 {
+            TyFn(_, _, _) => true
+            _ => false
+          }
+          if is_self_capture {
+            (env_ptr : &@IR.Value)
+          } else {
+            raise FrontendError(
+              "internal lowering error: captured variable '\{capture_name}' is unbound",
+            )
+          }
+        }
       }
       // The environment object takes its own counted reference; the
       // captured binding keeps its own.
@@ -10166,10 +10192,52 @@ fn Lowerer::container_push(
     ResInt | ResUInt =>
       self.call_runtime_ptr("mb_array_push_int", [array, value])
     ResString => self.call_runtime_ptr("mb_array_push_ref", [array, value])
-    _ =>
-      raise FrontendError(
-        "internal lowering error: container element type \{res_name(elem_ty)}",
-      )
+    _ => {
+      // Any other storeable element shape (enums, structs, tuples,
+      // functions, other scalars) goes through the generic
+      // `mb_array_push_inplace` path, mirroring `push_array`.
+      let (elem_kind, elem_size, stored) = match elem_ty {
+        ResInt16 | ResUInt16 | ResByte | ResChar =>
+          (1, 4, self.normalize_int16(value, elem_ty))
+        ResInt64 | ResUInt64 => (1, 8, value)
+        ResFloat => (1, 4, value)
+        ResDouble => (1, 8, value)
+        ResBool => (1, 1, self.builder.createZExt(value, self.i32_ty))
+        ResBytes
+        | ResArray(_)
+        | ResFixedArray(_)
+        | ResUninitializedArray(_)
+        | ResArrayView(_)
+        | ResMutArrayView(_)
+        | ResBytesView
+        | ResStringView
+        | ResV128
+        | ResReadOnlyArray(_)
+        | ResStruct(_)
+        | ResEnum(_)
+        | ResTuple(_)
+        | ResFn(_, _, _)
+        | ResError
+        | ResSourceLoc
+        | ResExternal(_)
+        | ResAny
+        | ResObject(_)
+        | ResMap(_, _)
+        | ResSet(_) => (2, 8, value)
+        _ =>
+          raise FrontendError(
+            "internal lowering error: container element type \{res_name(elem_ty)}",
+          )
+      }
+      let value_slot = self.builder.createAlloca(self.value_type(elem_ty))
+      let _ = self.builder.createStore(stored, value_slot)
+      self.call_runtime_ptr("mb_array_push_inplace", [
+        array,
+        (value_slot : &@IR.Value),
+        (self.ctx.getConstInt32(elem_kind) : &@IR.Value),
+        (self.ctx.getConstInt32(elem_size) : &@IR.Value),
+      ])
+    }
   }
 }
 
@@ -10181,11 +10249,48 @@ fn Lowerer::empty_container_array(
   elem_ty : ResTy,
 ) -> &@IR.Value raise {
   match elem_ty {
-    ResString =>
+    ResString
+    | ResBytes
+    | ResArray(_)
+    | ResFixedArray(_)
+    | ResUninitializedArray(_)
+    | ResArrayView(_)
+    | ResMutArrayView(_)
+    | ResBytesView
+    | ResStringView
+    | ResV128
+    | ResReadOnlyArray(_)
+    | ResStruct(_)
+    | ResEnum(_)
+    | ResTuple(_)
+    | ResFn(_, _, _)
+    | ResError
+    | ResSourceLoc
+    | ResExternal(_)
+    | ResAny
+    | ResObject(_)
+    | ResMap(_, _)
+    | ResSet(_) =>
       self.call_runtime_ptr("moonbit_make_ref_array_raw", [
         (self.ctx.getConstInt32(0) : &@IR.Value),
       ])
-    ResInt | ResUInt =>
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
+      self.call_runtime_ptr("moonbit_make_int32_array_raw", [
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ])
+    ResInt64 | ResUInt64 =>
+      self.call_runtime_ptr("moonbit_make_int64_array_raw", [
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ])
+    ResFloat =>
+      self.call_runtime_ptr("moonbit_make_float_array_raw", [
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ])
+    ResDouble =>
+      self.call_runtime_ptr("moonbit_make_double_array_raw", [
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ])
+    ResBool =>
       self.call_runtime_ptr("moonbit_make_int32_array_raw", [
         (self.ctx.getConstInt32(0) : &@IR.Value),
       ])
@@ -15070,10 +15175,10 @@ fn Lowerer::lower_bytes_unsafe_view(
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
   match target.ty {
-    ResBytesView => ()
+    ResBytesView | ResBytes => ()
     _ =>
       raise FrontendError(
-        "internal lowering error: '.unsafe_view()' target is not a BytesView",
+        "internal lowering error: '.unsafe_view()' target is not a Bytes or BytesView",
       )
   }
   let target_ptr = self.lower_as_value(
@@ -15086,25 +15191,42 @@ fn Lowerer::lower_bytes_unsafe_view(
     end, env, mut_env, loops, "'.unsafe_view()' end",
   )
   let view_length = self.builder.createSub(end_value, start_value)
-  let buf = self.builder.createLoad(
-    self.ptr_ty,
-    self.view_field_ptr(target_ptr, 0, self.ptr_ty),
-  )
-  let base_start = self.builder.createLoad(
-    self.i32_ty,
-    self.view_field_ptr(target_ptr, 1, self.i32_ty),
-  )
-  let view_ptr = self.construct_view(
-    "BytesView",
-    buf,
-    self.builder.createAdd(base_start, start_value),
-    view_length,
-  )
-  let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
-  if !self.block_terminated() {
-    self.drop_value(target.ty, target_ptr)
+  // A `Bytes` receiver's bounds are absolute (relative to the
+  // Bytes start), so the fresh owned reference transfers into
+  // field 0 directly; a `BytesView` receiver rebases onto the
+  // backing Bytes and increfs it.
+  match target.ty {
+    ResBytes =>
+      Some(
+        self.construct_view(
+          "BytesView",
+          target_ptr,
+          start_value,
+          view_length,
+        ),
+      )
+    _ => {
+      let buf = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(target_ptr, 0, self.ptr_ty),
+      )
+      let base_start = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target_ptr, 1, self.i32_ty),
+      )
+      let view_ptr = self.construct_view(
+        "BytesView",
+        buf,
+        self.builder.createAdd(base_start, start_value),
+        view_length,
+      )
+      let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
+      if !self.block_terminated() {
+        self.drop_value(target.ty, target_ptr)
+      }
+      Some(view_ptr)
+    }
   }
-  Some(view_ptr)
 }
 
 ///|
@@ -24562,6 +24684,27 @@ fn Lowerer::lower_fixed_array_blit_from_bytes(
   let length_value = self.lower_as_value(
     length, env, mut_env, loops, "'FixedArray::blit_from_bytes' length",
   )
+  self.blit_from_bytes_values(
+    target, src, dst_ptr, bytes_offset_value, src_ptr, src_offset_value, length_value,
+  )
+}
+
+///|
+/// The guarded bulk byte copy shared by `blit_from_bytes` and
+/// `blit_from_bytesview`: range-check `length` bytes from `src_ptr`
+/// at `src_offset_value` into `dst_ptr` at `bytes_offset_value`,
+/// trapping on any out-of-range range. `dst_ptr` / `src_ptr` are
+/// fresh owned references dropped on the passing path.
+fn Lowerer::blit_from_bytes_values(
+  self : Lowerer,
+  target : TypedExpr,
+  src : TypedExpr,
+  dst_ptr : &@IR.Value,
+  bytes_offset_value : &@IR.Value,
+  src_ptr : &@IR.Value,
+  src_offset_value : &@IR.Value,
+  length_value : &@IR.Value,
+) -> &@IR.Value? raise {
   let zero = (self.ctx.getConstInt32(0) : &@IR.Value)
   let dst_length = self.builder.createLoad(
     self.i32_ty,
@@ -24660,6 +24803,55 @@ fn Lowerer::lower_fixed_array_blit_from_bytes(
   self.drop_value(target.ty, dst_ptr)
   self.drop_value(src.ty, src_ptr)
   None
+}
+
+///|
+/// Lower `FixedArray::blit_from_bytesview(self, bytes_offset, src)`:
+/// decode the view's backing `Bytes` pointer, absolute start and
+/// length, incref the backing for the copy, and reuse the guarded
+/// `blit_from_bytes` value path. The view's own reference is
+/// released first; the backing is dropped by the shared tail.
+fn Lowerer::lower_fixed_array_blit_from_bytes_view(
+  self : Lowerer,
+  target : TypedExpr,
+  bytes_offset : TypedExpr,
+  src : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let dst_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'FixedArray::blit_from_bytesview' target",
+  )
+  let bytes_offset_value = self.lower_as_value(
+    bytes_offset, env, mut_env, loops, "'FixedArray::blit_from_bytesview' bytes_offset",
+  )
+  let view_ptr = self.lower_as_value(
+    src, env, mut_env, loops, "'FixedArray::blit_from_bytesview' source",
+  )
+  let backing = self.builder.createLoad(
+    self.ptr_ty,
+    self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+  )
+  let start_value = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view_ptr, 1, self.ptr_ty),
+  )
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(view_ptr, 2, self.ptr_ty),
+  )
+  let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [backing])
+  self.drop_value(src.ty, view_ptr)
+  self.blit_from_bytes_values(
+    target,
+    { kind: TEVar("__blit_backing"), ty: ResBytes, },
+    dst_ptr,
+    bytes_offset_value,
+    backing,
+    start_value,
+    length_value,
+  )
 }
 
 ///|
@@ -25938,11 +26130,16 @@ fn Lowerer::lower_is_empty(
         self.view_field_ptr(ptr, 2, self.i32_ty),
       )
     ResArray(_) => self.array_len_value(ptr)
-    ResFixedArray(_) | ResUninitializedArray(_) | ResBytes =>
+    ResFixedArray(_) | ResUninitializedArray(_) | ResBytes | ResString =>
       self.builder.createLoad(self.i32_ty, self.header_meta_ptr(ptr))
+    ResStringView =>
+      self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(ptr, 2, self.i32_ty),
+      )
     _ =>
       raise FrontendError(
-        "internal lowering error: '.is_empty()' target is not an Array, FixedArray, ArrayView, MutArrayView, Bytes or BytesView",
+        "internal lowering error: '.is_empty()' target is not an Array, FixedArray, ArrayView, MutArrayView, Bytes, BytesView, String or StringView",
       )
   }
   let cmp_lhs = length_value
@@ -27687,6 +27884,55 @@ fn Lowerer::lower_append(
         "internal lowering error: '.append()' on unbound mutable '\{name}'",
       )
   }
+  let current = self.builder.createLoad(self.ptr_ty, slot)
+  self.append_to_shell(current, other, env, mut_env, loops)
+}
+
+///|
+/// Lower `self.field.append(other)`: resolve the field's `{ buf, len }`
+/// shell pointer through the receiver struct and append into it in
+/// place, mirroring `lower_push_field`.
+fn Lowerer::lower_append_field(
+  self : Lowerer,
+  receiver : TypedExpr,
+  field : String,
+  other : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let receiver_ptr = self.field_receiver_ptr(
+    receiver, env, mut_env, "'.append()' field receiver",
+  )
+  let type_name = match receiver.ty {
+    ResStruct(name) => name
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.append()' field receiver is not a struct",
+      )
+  }
+  let payload_ty = self.struct_payload_type(type_name)
+  let index = self.struct_field_index(type_name, field)
+  let shell = self.builder.createLoad(
+    self.ptr_ty,
+    self.struct_field_ptr(receiver_ptr, payload_ty, index),
+  )
+  self.append_to_shell(shell, other, env, mut_env, loops)
+}
+
+///|
+/// Append `other`'s elements into the `{ buf, len }` shell `current`
+/// via `mb_array_append_inplace`, which copies the argument's
+/// elements into the receiver's backing payload and updates the
+/// shell in place, so aliases observe the append.
+fn Lowerer::append_to_shell(
+  self : Lowerer,
+  current : &@IR.Value,
+  other : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
   let elem_ty = match other.ty {
     ResArray(elem) => elem
     _ =>
@@ -27694,14 +27940,9 @@ fn Lowerer::lower_append(
         "internal lowering error: '.append()' argument is not an Array",
       )
   }
-  let current = self.builder.createLoad(self.ptr_ty, slot)
   let other_value = self.lower_as_value(
     other, env, mut_env, loops, "'.append()' argument",
   )
-  // The receiver is a `{ buf, len }` shell: `mb_array_append_inplace`
-  // copies the argument's elements into the receiver's backing
-  // payload and updates the shell in place, so aliases observe the
-  // append and the slot itself never changes.
   let (elem_kind, elem_size) = match elem_ty {
     ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar => (1, 4)
     ResInt64 | ResUInt64 => (1, 8)

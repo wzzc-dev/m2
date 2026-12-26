@@ -280,7 +280,7 @@ test "Show::output stays rejected (logger trait-object dispatch)" {
   let bad =
     #|fn f(logger : &Logger) -> Unit { Show::output(1, logger) }
   expect_failure(
-    bad, "static call 'Show::output' requires unknown trait 'Show'",
+    bad, "no impl of method 'output' for type 'Int32' of trait 'Show'",
   )
   let bad_zero =
     #|fn f() -> Unit { Show::output() }

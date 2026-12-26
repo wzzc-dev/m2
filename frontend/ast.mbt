@@ -675,6 +675,11 @@ priv enum SubExpr {
   /// `FixedArray[Byte]` receiver; out-of-range ranges trap.
   /// Result `Unit`.
   SFixedArrayBlitFromBytes(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
+  /// `FixedArray::blit_from_bytesview(self, bytes_offset, src)`
+  /// (core `builtin/bytes.mbt`): guarded bulk copy of the whole
+  /// `BytesView` `src` into a `FixedArray[Byte]` receiver;
+  /// out-of-range ranges trap. Result `Unit`.
+  SFixedArrayBlitFromBytesView(SubExpr, SubExpr, SubExpr)
   /// `FixedArray::copy(self)` (core `builtin/fixedarray.mbt`):
   /// a fresh `FixedArray` holding a copy of every element.
   /// Result `FixedArray[T]`.
@@ -1346,6 +1351,13 @@ priv struct SubEnum {
   /// Trait names named by `#derive(...)`, resolved to internal
   /// spellings (see `SubStruct.deriving`).
   deriving : Array[String]
+  /// Declared with `suberror` (a single-variant error enum whose
+  /// sole constructor shares the type's name). A suberror value is
+  /// a first-class spelling of the opaque `Error` channel, so
+  /// generic-enum inference binds a `TyVar` slot to `TyError` (or
+  /// to the suberror type) when the other side is the raw channel
+  /// or a suberror value.
+  is_suberror : Bool
 }
 
 ///|
@@ -1657,6 +1669,13 @@ priv struct ExtractCtx {
   /// `extract_program_with_prefix` before any function is
   /// extracted.
   local_funcs : Array[String]
+  /// Bare names of traits declared by this package, filled in a
+  /// first pass before any declaration is extracted. A bare trait
+  /// name at an extraction site refers to the package's own trait
+  /// when this set contains it, even when it shares a spelling
+  /// with a prelude trait (`Eq`); otherwise prelude spellings stay
+  /// bare. See `prefix_trait_name`.
+  local_traits : Array[String]
   /// Type aliases (`type Alias[T, ...] = Target`) of this package,
   /// keyed by alias name. `extract_type` expands a reference to an
   /// alias by substituting its type arguments into the stored target
@@ -1750,6 +1769,21 @@ fn fresh_range_hi_name(ctx : ExtractCtx, loop_var : String) -> String {
 /// the body must not see a usable `_` (a body reference to `_`
 /// stays a free name, as in core). Derived and bumped until it is
 /// not already in scope.
+///|
+/// A hidden binder for the hoisted scrutinee of a desugared
+/// `expr is pat && rhs` / `|| rhs` condition: bumped until it is
+/// not already in scope, so it can never shadow (or be shadowed
+/// by) a user name.
+fn fresh_is_hidden_name(ctx : ExtractCtx) -> String {
+  let mut candidate = "__is_hidden"
+  let mut suffix = 1
+  while ctx.bound_names.contains(candidate) {
+    suffix = suffix + 1
+    candidate = "__is_hidden_\{suffix}"
+  }
+  candidate
+}
+
 fn fresh_for_discard_name(ctx : ExtractCtx) -> String {
   let mut candidate = "__for_discard"
   let mut suffix = 1
@@ -3070,6 +3104,51 @@ fn decl_type_prefix(ctx : ExtractCtx) -> String {
   match ctx.name_prefix {
     Some(alias_) => imported_name(alias_, "")
     None => ""
+  }
+}
+
+///|
+/// Whether `name` is one of the prelude traits declared in the
+/// `builtin` package (`traits.mbt` / `operators.mbt`), which is
+/// never merged into importing packages. Such trait names stay
+/// bare at every extraction site (impl declarations, constraints,
+/// super-traits) so `check_program`'s synthesized builtin trait
+/// declarations match them; a user trait of the same spelling in
+/// an imported package would be shadowed by the prelude one,
+/// exactly as in core.
+fn is_builtin_trait_name(name : String) -> Bool {
+  match name {
+    "Eq"
+    | "Compare"
+    | "Hash"
+    | "Default"
+    | "Logger"
+    | "Show"
+    | "Add"
+    | "Sub"
+    | "Mul"
+    | "Div"
+    | "Neg"
+    | "Mod"
+    | "BitAnd"
+    | "BitOr"
+    | "BitXOr"
+    | "Shl"
+    | "Shr" => true
+    _ => false
+  }
+}
+
+///|
+/// Prefix a bare trait name at an extraction site: the extracting
+/// package's own trait takes the package prefix under an import
+/// alias, but a prelude trait stays bare (see
+/// `is_builtin_trait_name`).
+fn prefix_trait_name(ctx : ExtractCtx, name : String) -> String {
+  if is_builtin_trait_name(name) && !ctx.local_traits.contains(name) {
+    name
+  } else {
+    decl_type_prefix(ctx) + name
   }
 }
 
@@ -7136,6 +7215,18 @@ fn extract_expr(
             extract_handle_call(arguments, loc)
           } else if name == "__mb_clause" {
             extract_mb_clause(arguments, loc)
+          } else if name == "debug_assert" {
+            // Core `debug_assert(thunk)` (builtin, never merged):
+            // debug builds trap when the thunk returns false,
+            // release builds drop it. The subset has no build-mode
+            // distinction, so keep the debug behaviour: assert the
+            // thunk's Bool result through the `SAssertTrue` path.
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'debug_assert' takes exactly one argument in the subset",
+              )
+            }
+            SAssertTrue(SCallExpr(arguments[0], []))
           } else if name == "println" || name == "print" {
             if arguments.length() != 1 {
               raise error_at(
@@ -7248,12 +7339,13 @@ fn extract_expr(
               )
             }
             SByteConv(arguments[0])
-          } else if name == "HashMap" {
+          } else if name == "HashMap" || name == "Map" {
             // Core `hashmap.HashMap::HashMap` / `from_array`: one
-            // array literal argument of `(key, value)` tuples.
+            // array literal argument of `(key, value)` tuples. `Map`
+            // is core's builtin alias for the same map.
             if arguments.length() != 1 {
               raise error_at(
-                loc, "'HashMap' takes exactly one argument in the subset",
+                loc, "'\{name}' takes exactly one argument in the subset",
               )
             }
             SHashMapNew(arguments[0])
@@ -7480,21 +7572,24 @@ fn extract_expr(
                 }
                 SByteConv(arguments[0])
               } else if constr.name.name == "HashMap" ||
-                constr.name.name == "HashSet" {
-                // `HashMap([...])` / `HashSet([...])` constructors
-                // (the parser treats capitalized calls as
-                // constructors; the `Ident` arm above is never
-                // reached for them).
+                constr.name.name == "HashSet" ||
+                constr.name.name == "Map" {
+                // `HashMap([...])` / `HashSet([...])` / `Map([...])`
+                // constructors (the parser treats capitalized calls
+                // as constructors; the `Ident` arm above is never
+                // reached for them). `Map` is core's builtin alias
+                // for the same parallel-arrays map, so it lowers to
+                // the identical `SHashMapNew`.
                 if arguments.length() != 1 {
                   raise error_at(
                     loc,
                     "'\{constr.name.name}' takes exactly one argument in the subset",
                   )
                 }
-                if constr.name.name == "HashMap" {
-                  SHashMapNew(arguments[0])
-                } else {
+                if constr.name.name == "HashSet" {
                   SHashSetNew(arguments[0])
+                } else {
+                  SHashMapNew(arguments[0])
                 }
               } else if constr.name.name == "StringBuilder" {
                 // The builtin `StringBuilder` constructor is spelled
@@ -8413,6 +8508,58 @@ fn extract_expr(
             reverse,
           )
         }
+        "&&" | "||" =>
+          // `expr is pat && rhs` (resp. `||`): the pattern's
+          // bindings are in scope for `rhs` only when the test
+          // succeeds, so hoist the scrutinee into a hidden binding
+          // and route through a two-case match, mirroring the `If`
+          // arm. A bare `_` / binding pattern matches everything,
+          // so the right operand is unconditional.
+          match lhs {
+            Is(expr~, pat~, ..) =>
+              match pat {
+                Any(..) | Var(_) => SBin(
+                  op_name, extract_expr(lhs, ctx), extract_expr(rhs, ctx),
+                )
+                _ => {
+                  let scrutinee = extract_expr(expr, ctx)
+                  let pattern = extract_pattern(pat, ctx)
+                  let bound = pattern_bound_names(pat)
+                  let hidden = fresh_is_hidden_name(ctx)
+                  ctx.bound_names.push(hidden)
+                  // `&&`: rhs runs only when the pattern matched, so
+                  // the bindings are in scope there. `||`: rhs runs
+                  // only when the pattern failed, so bindings are not
+                  // in scope and the match succeeds outright.
+                  let (matched_body, unmatched_body) = match op_name {
+                    "&&" => {
+                      for name in bound {
+                        ctx.bound_names.push(name)
+                      }
+                      let rhs_extracted = extract_expr(rhs, ctx)
+                      let mut i = 0
+                      while i < bound.length() {
+                        let _ = ctx.bound_names.pop()
+                        i = i + 1
+                      }
+                      (rhs_extracted, SBoolLit(false))
+                    }
+                    _ => (SBoolLit(true), extract_expr(rhs, ctx))
+                  }
+                  let _ = ctx.bound_names.pop()
+                  SLet(
+                    hidden,
+                    None,
+                    scrutinee,
+                    SMatch(SVar(hidden), [
+                      { pattern, guard_: None, body: matched_body, },
+                      { pattern: SPWild, guard_: None, body: unmatched_body, },
+                    ]),
+                  )
+                }
+              }
+            _ => SBin(op_name, extract_expr(lhs, ctx), extract_expr(rhs, ctx))
+          }
         _ => SBin(op_name, extract_expr(lhs, ctx), extract_expr(rhs, ctx))
       }
     }
@@ -8472,6 +8619,82 @@ fn extract_expr(
               ])
             }
           }
+        // `expr is pat && rest`: the pattern bindings are in scope
+        // for the then branch (when the whole condition holds) and
+        // for `rest`, but not the else branch. Route through the
+        // same two-case match the bare `Is` arm uses, with the
+        // condition's `rest` as the matched case's guard and the
+        // then branch as its body; the else branch is extracted
+        // without the bindings. `||` keeps the plain `SIf` path:
+        // the then branch may be entered via the right operand, so
+        // the bindings are not uniformly in scope there.
+        Infix(op~, lhs~, rhs~, ..) => {
+          let is_op_name = extract_long_ident(op.name) catch {
+            FrontendError(message) => raise error_at(op.loc, message)
+          }
+          match is_op_name {
+            "&&" =>
+              match lhs {
+                Is(expr~, pat~, ..) =>
+                  match pat {
+                    Any(..) | Var(_) => SIf(
+                      extract_expr(cond, ctx),
+                      extract_expr(ifso, ctx),
+                      match ifnot {
+                        Some(e) => Some(extract_expr(e, ctx))
+                        None => None
+                      },
+                    )
+                    _ => {
+                      let scrutinee = extract_expr(expr, ctx)
+                      let pattern = extract_pattern(pat, ctx)
+                      let bound = pattern_bound_names(pat)
+                      for name in bound {
+                        ctx.bound_names.push(name)
+                      }
+                      let guard_ = Some(extract_expr(rhs, ctx))
+                      let then_expr = extract_expr(ifso, ctx)
+                      let mut i = 0
+                      while i < bound.length() {
+                        let _ = ctx.bound_names.pop()
+                        i = i + 1
+                      }
+                      let else_expr = match ifnot {
+                        Some(e) => Some(extract_expr(e, ctx))
+                        None => None
+                      }
+                      SMatch(scrutinee, [
+                        { pattern, guard_, body: then_expr, },
+                        {
+                          pattern: SPWild,
+                          guard_: None,
+                          body: match else_expr {
+                            Some(e) => e
+                            None => SUnitLit
+                          },
+                        },
+                      ])
+                    }
+                  }
+                _ => SIf(
+                  extract_expr(cond, ctx),
+                  extract_expr(ifso, ctx),
+                  match ifnot {
+                    Some(e) => Some(extract_expr(e, ctx))
+                    None => None
+                  },
+                )
+              }
+            _ => SIf(
+              extract_expr(cond, ctx),
+              extract_expr(ifso, ctx),
+              match ifnot {
+                Some(e) => Some(extract_expr(e, ctx))
+                None => None
+              },
+            )
+          }
+        }
         _ =>
           SIf(
             extract_expr(cond, ctx),
@@ -10002,6 +10225,29 @@ fn extract_expr(
               positional[1],
               positional[2],
               positional[3],
+            )
+          } else if method_name.name == "blit_from_bytesview" {
+            // `FixedArray::blit_from_bytesview(self, bytes_offset,
+            // src)`: exactly two positional arguments.
+            if args.length() != 2 {
+              raise error_at(
+                loc, "'.blit_from_bytesview()' takes exactly two arguments in the subset",
+              )
+            }
+            let positional : Array[SubExpr] = []
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => positional.push(extract_expr(arg.value, ctx))
+                _ =>
+                  raise error_at(
+                    loc, "'.blit_from_bytesview()' takes only positional arguments in the subset",
+                  )
+              }
+            }
+            SFixedArrayBlitFromBytesView(
+              extract_expr(self, ctx),
+              positional[0],
+              positional[1],
             )
           } else if method_name.name == "slice" {
             if args.length() != 1 && args.length() != 2 {
@@ -11863,7 +12109,7 @@ fn extract_expr(
       // match. `lexmatch` (non-streaming) targets a bare
       // `String`/`StringView` and searches for the leftmost
       // match; `before=`/`after=` bind the text around it.
-      let strategy = match strategy {
+      let strategy_name = match strategy {
         Some(label) =>
           if label.name == "longest" {
             "longest"
@@ -11881,7 +12127,7 @@ fn extract_expr(
       }
       ctx.regex_counter.val = ctx.regex_counter.val + 1
       lexscan_gen(
-        target, case_list, strategy, streaming, loc, ctx.regex_counter.val, ctx,
+        target, case_list, strategy_name, streaming, loc, ctx.regex_counter.val, ctx,
       )
     }
     RegexMatch(expr~, pat~, bindings~, loc~) => {
@@ -12102,7 +12348,7 @@ fn extract_fun(
     if trait_name.contains("__") {
       constraints.push((param, trait_name))
     } else {
-      constraints.push((param, decl_type_prefix(ctx) + trait_name))
+      constraints.push((param, prefix_trait_name(ctx, trait_name)))
     }
   }
   // `#cfg` was already evaluated by the dispatch loop; other
@@ -12707,6 +12953,7 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
       match self_ty {
         TyNamed(name) if receiver_matches_instance(name, receiver) => true
         TyStruct(name) if receiver_matches_instance(name, receiver) => true
+        TyEnum(name) if receiver_matches_instance(name, receiver) => true
         TyNamedArgs(name, _) if receiver_matches_instance(name, receiver) =>
           true
         TyExternal(name) if receiver_matches_instance(name, receiver) => true
@@ -12954,6 +13201,10 @@ fn extract_enum_decl(
   // shape through the `Failure` channel (see `SUserRaise`).
   // `NoPayload` suberrors carry no constructor and keep the
   // rejection below.
+  let is_suberror = match decl.components {
+    Error(EnumPayload(_)) => true
+    _ => false
+  }
   let constrs : @list.List[@syntax.ConstrDecl] = match decl.components {
     Variant(constrs) => constrs
     Error(EnumPayload(constrs)) => constrs
@@ -13039,6 +13290,7 @@ fn extract_enum_decl(
       _ => false
     },
     deriving,
+    is_suberror,
   }
 }
 
@@ -13067,7 +13319,7 @@ fn extract_trait_decl(
   let supers : Array[String] = []
   for super in decl.supers.to_array() {
     let resolved = match super.trait_ {
-      Ident(name~) => decl_type_prefix(ctx) + name
+      Ident(name~) => prefix_trait_name(ctx, name)
       Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, super.loc)
       _ =>
         raise error_at(
@@ -13253,7 +13505,7 @@ fn extract_impl(
     if trait_name.contains("__") {
       impl_constraints.push((param, trait_name))
     } else {
-      impl_constraints.push((param, decl_type_prefix(ctx) + trait_name))
+      impl_constraints.push((param, prefix_trait_name(ctx, trait_name)))
     }
   }
   let (method_type_params, method_constraints) = extract_quantifiers(
@@ -13264,7 +13516,7 @@ fn extract_impl(
   // package prefix like type declarations do. A qualified trait
   // names an imported trait through the import context.
   let trait_name = match trait_.name {
-    Ident(name~) => decl_type_prefix(ctx) + name
+    Ident(name~) => prefix_trait_name(ctx, name)
     Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, trait_.loc)
     _ =>
       raise error_at(
@@ -15190,6 +15442,7 @@ fn extract_program_with_prefix(
     regex_counter: Ref(0),
     const_table: Map([]),
     local_funcs,
+    local_traits: [],
     intrinsic_methods,
     builtin_methods,
     builtin_method_arities,
@@ -15202,6 +15455,19 @@ fn extract_program_with_prefix(
     imported_enum_decls: Map([]),
     enum_decls: Map([]),
     target,
+  }
+  // Trait declarations are collected in a first pass so a bare
+  // trait name at any extraction site can tell a package-local
+  // trait (prefixed like type declarations) from a prelude trait
+  // of the same spelling (kept bare, see `prefix_trait_name`).
+  for impl_ in impls {
+    match impl_ {
+      TopTrait(decl) =>
+        if cfg_accepted(decl.attrs, target) {
+          ctx.local_traits.push(decl.name.name)
+        }
+      _ => ()
+    }
   }
   // `#valtype` tuple structs are collected in a first pass (like
   // type aliases) so a function may use one declared after it.
@@ -16777,6 +17043,7 @@ fn collect_import_ctx(
     regex_counter: Ref(0),
     const_table: Map([]),
     local_funcs: [],
+    local_traits: [],
     intrinsic_methods: Map([]),
     builtin_methods: Map([]),
     builtin_method_arities: Map([]),
@@ -18191,7 +18458,7 @@ fn extract_inline_prim_impl(
       )
   }
   let trait_name = match trait_.name {
-    Ident(name~) => decl_type_prefix(ctx) + name
+    Ident(name~) => prefix_trait_name(ctx, name)
     Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, trait_.loc)
     _ =>
       raise error_at(
