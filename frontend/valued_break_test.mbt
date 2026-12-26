@@ -251,40 +251,50 @@ test "Unit nobreak accepts valued break ()" {
 }
 
 ///|
-test "errors: valued break in loops without nobreak is rejected" {
-  expect_failure(
-    (
-      #|fn f() -> Int {
-      #|  for i in 0..<10 {
-      #|    break 1
-      #|  }
-      #|  0
-      #|}
-    ),
-    "valued 'break' in a 'for x in ...' loop without a 'nobreak' block is not supported in the subset; add a 'nobreak' block or remove the break value",
-  )
-  expect_failure(
-    (
-      #|fn f(xs : Array[Int]) -> Int {
-      #|  for x in xs {
-      #|    break 1
-      #|  }
-      #|  0
-      #|}
-    ),
-    "valued 'break' in a 'for x in ...' loop without a 'nobreak' block is not supported in the subset; add a 'nobreak' block or remove the break value",
-  )
-  expect_failure(
-    (
-      #|fn f(n : Int) -> Int {
-      #|  for i = 0; i < n; i = i + 1 {
-      #|    break 1
-      #|  }
-      #|  0
-      #|}
-    ),
-    "valued 'break' in a 'for' loop without a 'nobreak' block is not supported in the subset; add a 'nobreak' block or remove the break value",
-  )
+test "valued break in loops without nobreak is evaluated and discarded" {
+  // Core allows `break <value>` in a Unit-valued loop: the value
+  // is evaluated for its effects and discarded (e.g. buffer's
+  // growth loop `for space = current.max(8) { ... break space }`).
+  let range_src =
+    #|fn f(n : Int) -> Int {
+    #|  let mut total = 0
+    #|  for i in 0..<10 {
+    #|    total = total + 1
+    #|    if i >= n {
+    #|      break i * 10
+    #|    }
+    #|  }
+    #|  total
+    #|}
+  let range_ir = ir_of(range_src)
+  assert_has(range_ir, "define i32 @f(i32 %n)")
+  assert_not_has(range_ir, "for_each_nobreak_")
+  let array_src =
+    #|fn f(xs : Array[Int]) -> Int {
+    #|  let mut total = 0
+    #|  for x in xs {
+    #|    total = total + x
+    #|    break x
+    #|  }
+    #|  total
+    #|}
+  let array_ir = ir_of(array_src)
+  assert_has(array_ir, "define i32 @f(ptr %xs)")
+  assert_not_has(array_ir, "for_each_array_nobreak_")
+  let cstyle_src =
+    #|fn f(n : Int) -> Int {
+    #|  let mut total = 0
+    #|  for i = 0; i < n; i = i + 1 {
+    #|    total = total + 1
+    #|    if i == 2 {
+    #|      break i
+    #|    }
+    #|  }
+    #|  total
+    #|}
+  let cstyle_ir = ir_of(cstyle_src)
+  assert_has(cstyle_ir, "define i32 @f(i32 %n)")
+  assert_not_has(cstyle_ir, "for_nobreak_")
 }
 
 ///|
@@ -331,4 +341,29 @@ test "errors: break values of incompatible types are rejected" {
     ),
     "labelled block 'blk~': break values have incompatible types Int and String",
   )
+}
+
+///|
+test "iterator for loop yields the break value without nobreak" {
+  // Core iterator form (buffer's `buffer_growth_capacity`): every
+  // exit is a valued `break`, so the loop itself is the function's
+  // value; with no breaks it would be `Never`.
+  let source =
+    #|fn growth_capacity(current : Int, required : Int) -> Int {
+    #|  for space = current {
+    #|    if space >= required {
+    #|      break space
+    #|    }
+    #|    let next = space * 2
+    #|    if next <= space {
+    #|      break required
+    #|    }
+    #|    continue next
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @growth_capacity(i32 %current, i32 %required)")
+  assert_has(ir, "for_merge_")
+  assert_not_has(ir, "for_nobreak_")
+  assert_has(ir, "%phi_")
 }

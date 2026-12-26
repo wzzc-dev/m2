@@ -408,10 +408,10 @@ test "iterator form evaluates a side-effecting init once on first entry" {
 }
 
 ///|
-test "an Iter parameter is rejected: Iter values are local cursors" {
-  // `Iter[T]` annotations are accepted for `let` bindings, but an
-  // Iter cannot cross a function boundary: it is a persistent
-  // cursor over its source, not a heap value that can be passed.
+test "a top-level Iter parameter drains through a cursor" {
+  // A top-level `Iter[T]` parameter crosses the boundary as its
+  // closure-ified next function (the declared `ptr` signature);
+  // the callee binds it as a cursor and drains it with `for`.
   let source =
     #|fn f(it : Iter[Int]) -> Int {
     #|  let mut total = 0
@@ -420,7 +420,19 @@ test "an Iter parameter is rejected: Iter values are local cursors" {
     #|  }
     #|  total
     #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @f(ptr %it)")
+  assert_has(ir, "for_each_array_cond_")
+}
+
+test "a nested Iter parameter is rejected" {
+  // Only a top-level `Iter[T]` has a closure representation;
+  // `Iter` nested inside another type cannot cross the boundary.
+  let source =
+    #|fn f(xs : Array[Iter[Int]]) -> Int {
+    #|  xs.length()
+    #|}
   expect_failure(
-    source, "has an Iter parameter 'it'; Iter values are local cursors",
+    source, "unsupported array element type in the subset, got Array[Iter[Int]]",
   )
 }
