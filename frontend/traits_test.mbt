@@ -125,13 +125,22 @@ test "method calls require an impl for the receiver type" {
 }
 
 ///|
-test "trait methods must take self : Self first and impls must match arity" {
-  expect_failure(
-    "trait T { m(self : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
-  )
-  expect_failure(
-    "trait T { m(x : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
-  )
+test "trait methods may take a fixed-type first parameter and impls must match arity" {
+  // A fixed first-parameter type (core `FromJson::from_json(Json,
+  // ...)` whose receiver is the JSON value) is the return-keyed
+  // dispatch shape: the first parameter is the receiver and is
+  // dropped from the rest list, like `self : Self`.
+  let _fixed_first = "trait T { m(self : Int) -> Int }"
+  let _ = ir_of(_fixed_first)
+  let _fixed_first_named = "trait T { m(x : Int) -> Int }"
+  let _ = ir_of(_fixed_first_named)
+  // An unannotated first parameter still needs a type: a bare
+  // `_` receiver reaches extraction unannotated.
+  // A trait method whose first parameter is a bare type without
+  // a binder (the discard form) is accepted only when it carries
+  // a type; `m(Self)` is the `Self`-keyed shape and extracts.
+  let _bare_self = "trait T { m(Self) -> Int }"
+  let _ = ir_of(_bare_self)
   let decl =
     #|struct Point {
     #|  x : Int

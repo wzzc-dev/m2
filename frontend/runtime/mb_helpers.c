@@ -336,6 +336,584 @@ int32_t mb_string_char_length(const uint16_t *s) {
   return count;
 }
 
+/* `int32_t mb_regex_match(const uint16_t *target, int32_t start,
+ * int32_t length, const uint16_t *pattern, int32_t pattern_length)`
+ * for the inline `"%regex.match"` primitive (`target =~ re"..."`):
+ * anchored full-string match of the target's UTF-16 code units
+ * against the pattern. The pattern is validated against the
+ * supported subset by the frontend's `regex_supported` (see
+ * `frontend/typecheck.mbt`); this matcher accepts the same
+ * language and returns 0/1. Matching is over Unicode scalar
+ * values: a leading+trailing surrogate pair in the target decodes
+ * to one scalar; a lone surrogate decodes to its raw unit value
+ * (patterns never match a lone surrogate, since ranges are
+ * scalar-bounded by the validator).
+ *
+ * Supported syntax: `^` / `$` anchors (tolerated, redundant with
+ * the anchored match), literals, `\.` / `\n` / `\t` / `\r` /
+ * `\/` escapes, `\xHH`, `\uXXXX`, `\u{...}` escapes, `.` (any
+ * scalar except `\n`), character classes `[...]` with ranges,
+ * negation and the same escapes, non-capturing groups `(?:...)`,
+ * alternation `|`, and quantifiers `*` `+` `?` (greedy, with
+ * backtracking). `()` capturing groups, lookaround, backreferences
+ * and counted repetitions `{m,n}` are rejected by the validator. */
+
+typedef struct {
+  const uint16_t *units;
+  int32_t len;
+} RegexInput;
+
+static int32_t regex_decode_scalar(RegexInput *in, int32_t *pos) {
+  uint16_t c1 = in->units[*pos];
+  if (c1 >= 0xD800 && c1 <= 0xDBFF && *pos + 1 < in->len) {
+    uint16_t c2 = in->units[*pos + 1];
+    if (c2 >= 0xDC00 && c2 <= 0xDFFF) {
+      *pos += 2;
+      return (int32_t)((c1 - 0xD800) * 0x400 + (c2 - 0xDC00) + 0x10000);
+    }
+  }
+  (*pos)++;
+  return (int32_t)c1;
+}
+
+typedef struct {
+  const uint16_t *pat;
+  int32_t len;
+  int32_t pos;
+} RegexParser;
+
+static int32_t regex_peek(RegexParser *p) {
+  return p->pos < p->len ? (int32_t)p->pat[p->pos] : -1;
+}
+
+static int32_t regex_next(RegexParser *p) {
+  return p->pos < p->len ? (int32_t)p->pat[p->pos++] : -1;
+}
+
+static int32_t regex_hex_value(int32_t c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+/* Decode one escape (the backslash was consumed). Returns the
+ * scalar, or -1 when the escape is outside the supported subset
+ * (the validator rejects those before the matcher runs). */
+static int32_t regex_decode_escape(RegexParser *p) {
+  int32_t c = regex_next(p);
+  switch (c) {
+    case '.': case '+': case '*': case '?': case '(': case ')':
+    case '[': case ']': case '|': case '^': case '$': case '{':
+    case '}': case '\\': case '/': return c;
+    case 'n': return '\n';
+    case 't': return '\t';
+    case 'r': return '\r';
+    case 'x': {
+      int32_t value = 0;
+      for (int i = 0; i < 2; i++) {
+        int32_t d = regex_hex_value(regex_next(p));
+        if (d < 0) return -1;
+        value = value * 16 + d;
+      }
+      return value;
+    }
+    case 'u': {
+      int32_t value = 0;
+      if (regex_peek(p) == '{') {
+        regex_next(p);
+        int32_t digits = 0;
+        while (regex_peek(p) >= 0 && regex_peek(p) != '}') {
+          int32_t d = regex_hex_value(regex_next(p));
+          if (d < 0) return -1;
+          value = value * 16 + d;
+          digits++;
+          if (digits > 6) return -1;
+        }
+        if (regex_peek(p) != '}' || digits == 0) return -1;
+        regex_next(p);
+      } else {
+        for (int i = 0; i < 4; i++) {
+          int32_t d = regex_hex_value(regex_next(p));
+          if (d < 0) return -1;
+          value = value * 16 + d;
+        }
+      }
+      return value;
+    }
+    default: return -1;
+  }
+}
+
+typedef struct RegexNode RegexNode;
+typedef struct {
+  int32_t lo;
+  int32_t hi;
+} RegexRange;
+
+struct RegexNode {
+  int kind; /* 0 empty, 1 scalar, 2 any, 3 class, 4 group, 5 alt */
+  int32_t scalar; /* kind 1 */
+  int negated; /* kind 3, or quantifier code for kind 4 */
+  RegexRange *ranges;
+  int32_t range_count;
+  RegexNode *child; /* kind 4 */
+  RegexNode *left, *right; /* kind 5 */
+};
+
+static RegexNode *regex_new_node(int kind) {
+  RegexNode *node = (RegexNode *)calloc(1, sizeof(RegexNode));
+  node->kind = kind;
+  return node;
+}
+
+static void regex_free_node(RegexNode *node) {
+  if (!node) return;
+  if (node->kind == 3) free(node->ranges);
+  regex_free_node(node->child);
+  regex_free_node(node->left);
+  regex_free_node(node->right);
+  free(node);
+}
+
+static RegexNode *regex_parse_alt(RegexParser *p);
+
+typedef struct RegexFrame RegexFrame;
+static int regex_scan_mode;
+static int regex_match_node(RegexNode *node, RegexInput *in, int32_t pos, RegexFrame *rest);
+
+/* Parse one atom (literal, escape, `.`, class, or group). The
+ * quantifier is applied by the caller. Returns NULL on an
+ * unsupported construct. */
+static RegexNode *regex_parse_atom(RegexParser *p) {
+  int32_t c = regex_peek(p);
+  if (c == '(') {
+    regex_next(p);
+    if (regex_peek(p) == '?' && p->pos + 1 < p->len && p->pat[p->pos + 1] == ':') {
+      p->pos += 2;
+    } else if (regex_peek(p) == '?') {
+      return NULL; /* capturing groups / lookaround */
+    }
+    RegexNode *inner = regex_parse_alt(p);
+    if (!inner || regex_next(p) != ')') {
+      regex_free_node(inner);
+      return NULL;
+    }
+    RegexNode *group = regex_new_node(4);
+    group->child = inner;
+    return group;
+  }
+  if (c == '[') {
+    regex_next(p);
+    RegexNode *node = regex_new_node(3);
+    if (regex_peek(p) == '^') {
+      node->negated = 1;
+      regex_next(p);
+    }
+    int32_t capacity = 4;
+    node->ranges = (RegexRange *)malloc(sizeof(RegexRange) * capacity);
+    node->range_count = 0;
+    int first = 1;
+    while (regex_peek(p) >= 0 && (regex_peek(p) != ']' || first)) {
+      first = 0;
+      int32_t lo;
+      if (regex_peek(p) == '\\') {
+        regex_next(p);
+        lo = regex_decode_escape(p);
+      } else {
+        lo = regex_next(p);
+      }
+      if (lo < 0) {
+        regex_free_node(node);
+        return NULL;
+      }
+      int32_t hi = lo;
+      if (regex_peek(p) == '-' && p->pos + 1 < p->len && p->pat[p->pos + 1] != ']') {
+        regex_next(p);
+        if (regex_peek(p) == '\\') {
+          regex_next(p);
+          hi = regex_decode_escape(p);
+        } else {
+          hi = regex_next(p);
+        }
+        if (hi < 0 || hi < lo) {
+          regex_free_node(node);
+          return NULL;
+        }
+      }
+      if (node->range_count == capacity) {
+        capacity *= 2;
+        node->ranges = (RegexRange *)realloc(node->ranges, sizeof(RegexRange) * capacity);
+      }
+      node->ranges[node->range_count].lo = lo;
+      node->ranges[node->range_count].hi = hi;
+      node->range_count++;
+    }
+    if (regex_next(p) != ']') {
+      regex_free_node(node);
+      return NULL;
+    }
+    return node;
+  }
+  if (c == '.') {
+    regex_next(p);
+    return regex_new_node(2);
+  }
+  if (c == '\\') {
+    regex_next(p);
+    int32_t scalar = regex_decode_escape(p);
+    if (scalar < 0) return NULL;
+    RegexNode *node = regex_new_node(1);
+    node->scalar = scalar;
+    return node;
+  }
+  if (c < 0 || c == '*' || c == '+' || c == '?' || c == '|' || c == ')') {
+    return NULL;
+  }
+  regex_next(p);
+  RegexNode *node = regex_new_node(1);
+  node->scalar = c;
+  return node;
+}
+
+typedef struct {
+  RegexNode *node;
+  int quantifier; /* 0 none, 1 *, 2 +, 3 ? */
+} RegexTerm;
+
+static RegexTerm *regex_parse_term(RegexParser *p) {
+  RegexNode *node = regex_parse_atom(p);
+  if (!node) return NULL;
+  RegexTerm *term = (RegexTerm *)calloc(1, sizeof(RegexTerm));
+  term->node = node;
+  int32_t q = regex_peek(p);
+  if (q == '*' || q == '+' || q == '?') {
+    regex_next(p);
+    term->quantifier = q == '*' ? 1 : q == '+' ? 2 : 3;
+    if (regex_peek(p) == '?' || regex_peek(p) == '+') {
+      regex_next(p); /* lazy/greedy marker: same match language */
+    }
+  }
+  return term;
+}
+
+static RegexNode *regex_parse_alt(RegexParser *p);
+
+static RegexNode *regex_parse_concat(RegexParser *p) {
+  RegexNode *head = NULL;
+  RegexNode *tail = NULL;
+  while (regex_peek(p) >= 0 && regex_peek(p) != '|' && regex_peek(p) != ')') {
+    int32_t c = regex_peek(p);
+    if (c == '^') {
+      regex_next(p); /* start anchor: redundant in an anchored/scan match */
+      continue;
+    }
+    if (c == '$') {
+      /* End-of-input assertion (kind 6): only matches at the end
+       * of the input. Required for prefix scans, where a skipped
+       * `$` would let the pattern match a non-final prefix. */
+      regex_next(p);
+      RegexNode *anchor = regex_new_node(6);
+      if (!head) {
+        head = tail = anchor;
+      } else {
+        RegexNode *seq = regex_new_node(5);
+        seq->left = head;
+        seq->right = anchor;
+        seq->negated = 2;
+        head = tail = seq;
+      }
+      continue;
+    }
+    if (c == '{') {
+      return NULL; /* counted repetitions are not supported */
+    }
+    RegexTerm *term = regex_parse_term(p);
+    if (!term) {
+      regex_free_node(head);
+      return NULL;
+    }
+    if (term->quantifier == 0) {
+      if (!head) {
+        head = tail = term->node;
+      } else {
+        /* Concatenation is encoded as a chain of groups: store
+         * the next node in `child` of a synthetic group node.
+         * Simpler: build a sequence via nested `left` chains. */
+        RegexNode *seq = regex_new_node(5);
+        seq->left = head;
+        seq->right = term->node;
+        /* Mark as sequence by using kind 5 with leftmost flag
+         * encoded in `negated` (unused for alternation). */
+        seq->negated = 2;
+        head = tail = seq;
+      }
+    } else {
+      /* Quantified atom: encode as a group with quantifier
+       * stored in `negated` (1 = *, 2 = +, 3 = ?). */
+      RegexNode *qnode = regex_new_node(4);
+      qnode->child = term->node;
+      qnode->negated = term->quantifier;
+      if (!head) {
+        head = tail = qnode;
+      } else {
+        RegexNode *seq = regex_new_node(5);
+        seq->left = head;
+        seq->right = qnode;
+        seq->negated = 2;
+        head = tail = seq;
+      }
+    }
+    free(term);
+  }
+  return head ? head : regex_new_node(0);
+}
+
+static RegexNode *regex_parse_alt(RegexParser *p) {
+  RegexNode *first = regex_parse_concat(p);
+  if (!first) return NULL;
+  while (regex_peek(p) == '|') {
+    regex_next(p);
+    RegexNode *rest = regex_parse_concat(p);
+    if (!rest) {
+      regex_free_node(first);
+      return NULL;
+    }
+    RegexNode *alt = regex_new_node(5);
+    alt->left = first;
+    alt->right = rest;
+    alt->negated = 0;
+    first = alt;
+  }
+  return first;
+}
+
+static int regex_class_matches(RegexNode *node, int32_t scalar) {
+  int found = 0;
+  for (int32_t i = 0; i < node->range_count; i++) {
+    if (scalar >= node->ranges[i].lo && scalar <= node->ranges[i].hi) {
+      found = 1;
+      break;
+    }
+  }
+  return node->negated ? !found : found;
+}
+
+/* Backtracking matcher in continuation-passing style over an
+ * explicit frame chain. A frame is either a pattern node to
+ * match next, or a repetition frame for a quantified child:
+ *
+ *   typedef struct RegexFrame {
+ *     RegexNode *node;      // pattern node (node frame)
+ *     RegexNode *child;     // quantified child (rep frame)
+ *     int quantifier;       // 1 '*', 2 '+', 3 '?' (rep frame)
+ *     int32_t count;        // repetitions so far (rep frame)
+ *     int32_t last_pos;     // input position before the last
+ *                           // repetition (-1 at loop entry)
+ *     struct RegexFrame *next;
+ *   } RegexFrame;
+ *
+ * `regex_match_node` matches `node` at `pos`, then runs the
+ * continuation chain `rest`. A quantified group pushes a rep
+ * frame; the rep frame greedily tries one more repetition by
+ * matching the child followed by a fresh rep frame (count+1),
+ * and falls back to the continuation when the minimum count is
+ * satisfied. A repetition that does not advance the input stops
+ * the loop, avoiding infinite recursion on empty-matching
+ * children. All frames are heap-allocated and freed on return. */
+
+typedef struct RegexFrame {
+  RegexNode *node;
+  RegexNode *child;
+  int quantifier;
+  int32_t count;
+  int32_t last_pos;
+  struct RegexFrame *next;
+} RegexFrame;
+
+static RegexFrame *regex_frame_node(RegexNode *node, RegexFrame *next) {
+  RegexFrame *f = (RegexFrame *)calloc(1, sizeof(RegexFrame));
+  f->node = node;
+  f->next = next;
+  return f;
+}
+
+static RegexFrame *regex_frame_rep(RegexNode *child, int quantifier,
+                                   int32_t count, int32_t last_pos,
+                                   RegexFrame *next) {
+  RegexFrame *f = (RegexFrame *)calloc(1, sizeof(RegexFrame));
+  f->child = child;
+  f->quantifier = quantifier;
+  f->count = count;
+  f->last_pos = last_pos;
+  f->next = next;
+  return f;
+}
+
+static int regex_match_frames(RegexFrame *frames, RegexInput *in, int32_t pos);
+
+static int regex_match_node(RegexNode *node, RegexInput *in, int32_t pos,
+                            RegexFrame *rest) {
+  switch (node->kind) {
+    case 0: /* empty */
+      return regex_match_frames(rest, in, pos);
+    case 1: /* scalar */
+      if (pos < in->len && regex_decode_scalar(in, &pos) == node->scalar) {
+        return regex_match_frames(rest, in, pos);
+      }
+      return 0;
+    case 2: /* any except newline */
+      if (pos < in->len) {
+        int32_t scalar = regex_decode_scalar(in, &pos);
+        if (scalar != '\n') return regex_match_frames(rest, in, pos);
+      }
+      return 0;
+    case 3: /* class */
+      if (pos < in->len) {
+        int32_t scalar = regex_decode_scalar(in, &pos);
+        if (regex_class_matches(node, scalar)) {
+          return regex_match_frames(rest, in, pos);
+        }
+      }
+      return 0;
+    case 6: /* end-of-input assertion */
+      if (pos == in->len) {
+        return regex_match_frames(rest, in, pos);
+      }
+      return 0;
+    case 4: /* group, optionally quantified */
+      if (node->negated == 0) {
+        return regex_match_node(node->child, in, pos, rest);
+      }
+      {
+        RegexFrame *rep = regex_frame_rep(node->child, node->negated, 0, -1, rest);
+        int ok = regex_match_frames(rep, in, pos);
+        free(rep);
+        return ok;
+      }
+    case 5: /* alternation (negated == 0) or sequence (negated == 2) */
+      if (node->negated == 2) {
+        RegexFrame *cont = regex_frame_node(node->right, rest);
+        int ok = regex_match_node(node->left, in, pos, cont);
+        free(cont);
+        return ok;
+      }
+      if (regex_scan_mode) {
+        /* A scan must explore every alternative: the first one
+         * that succeeds may end earlier than another. */
+        (void)regex_match_node(node->left, in, pos, rest);
+        return regex_match_node(node->right, in, pos, rest);
+      }
+      return regex_match_node(node->left, in, pos, rest) ||
+             regex_match_node(node->right, in, pos, rest);
+  }
+  return 0;
+}
+
+static int32_t regex_scan_best;
+
+static int regex_match_frames(RegexFrame *frames, RegexInput *in, int32_t pos) {
+  if (!frames) return pos == in->len;
+  if (frames->count == -1) {
+    /* Scan hook (see `mb_regex_scan`): record the longest
+     * position reached and accept. */
+    if (pos > regex_scan_best) regex_scan_best = pos;
+    return 1;
+  }
+  if (frames->child) {
+    /* Repetition frame. */
+    int32_t min = frames->quantifier == 2 ? 1 : 0;
+    int32_t max = frames->quantifier == 3 ? 1 : 1000000;
+    /* Greedy: try one more repetition (when allowed and the
+     * previous repetition advanced), then fall back. */
+    if (frames->count < max && frames->last_pos != pos) {
+      RegexFrame *rep = regex_frame_rep(frames->child, frames->quantifier,
+                                        frames->count + 1, pos, frames->next);
+      int ok = regex_match_node(frames->child, in, pos, rep);
+      free(rep);
+      if (!regex_scan_mode && ok) {
+        return 1;
+      }
+      /* A scan explores the fallback too: stopping at the first
+       * success may miss a longer match through a shorter child. */
+    }
+    if (frames->count >= min) {
+      return regex_match_frames(frames->next, in, pos);
+    }
+    return 0;
+  }
+  return regex_match_node(frames->node, in, pos, frames->next);
+}
+
+int32_t mb_regex_match(const uint16_t *target, int32_t start, int32_t length,
+                       const uint16_t *pattern, int32_t pattern_length) {
+  RegexParser parser;
+  parser.pat = pattern;
+  parser.len = pattern_length;
+  parser.pos = 0;
+  RegexNode *root = regex_parse_alt(&parser);
+  if (!root || parser.pos != pattern_length) {
+    regex_free_node(root);
+    return 0;
+  }
+  RegexInput in;
+  in.units = target + start;
+  in.len = length;
+  regex_scan_mode = 0;
+  int ok = regex_match_node(root, &in, 0, NULL);
+  regex_free_node(root);
+  return ok;
+}
+
+/* Scan matcher used by `lexscan` / `lexmatch`: like
+ * `mb_regex_match` but a prefix match — the pattern need only
+ * match a prefix of the input, and the result is the length in
+ * UTF-16 code units of the longest prefix it matches (the
+ * `with longest` rule), or -1 when it matches no prefix.
+ * `^` anchors are honoured as start-of-input (the scan always
+ * starts at `start`), and `$` matches only at the end of the
+ * input. `mb_regex_match` is the anchored special case of this
+ * with `end_of_input` required; here the continuation at the
+ * root accepts any position and records the best one. */
+
+int32_t mb_regex_scan(const uint16_t *target, int32_t start, int32_t length,
+                      const uint16_t *pattern, int32_t pattern_length) {
+  RegexParser parser;
+  parser.pat = pattern;
+  parser.len = pattern_length;
+  parser.pos = 0;
+  RegexNode *root = regex_parse_alt(&parser);
+  if (!root || parser.pos != pattern_length) {
+    regex_free_node(root);
+    return -1;
+  }
+  RegexInput in;
+  in.units = target + start;
+  in.len = length;
+  regex_scan_best = -1;
+  regex_scan_mode = 1;
+  /* The root call runs the pattern with a recording continuation
+   * instead of the end-of-input test: `regex_match_node` with a
+   * NULL `rest` would require `pos == in->len`, so the scan
+   * instead walks the node with a frame whose continuation is
+   * the recording hook. The hook is detected by `count == -1`
+   * in `regex_match_frames` (parsed patterns never create such
+   * a frame: repetition frames start at `count == 0`). */
+  RegexFrame hook;
+  hook.node = NULL;
+  hook.child = NULL;
+  hook.quantifier = 0;
+  hook.count = -1;
+  hook.last_pos = -1;
+  hook.next = NULL;
+  int ok = regex_match_node(root, &in, 0, &hook);
+  (void)ok;
+  regex_scan_mode = 0;
+  int32_t best = regex_scan_best;
+  regex_free_node(root);
+  return best;
+}
+
 /* `double mb_floor64(double)` for the inline `"%f64_floor"`
  * primitive (MoonMIR has no floor IR builder). */
 double mb_floor64(double a) { return floor(a); }
@@ -2069,6 +2647,10 @@ double mb_nearest64_a64(double a) __asm__("_" "mb_nearest64");
 double mb_nearest64_a64(double a) { return mb_nearest64(a); }
 int32_t mb_string_char_length_a64(const uint16_t *a) __asm__("_" "mb_string_char_length");
 int32_t mb_string_char_length_a64(const uint16_t *a) { return mb_string_char_length(a); }
+int32_t mb_regex_match_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e) __asm__("_" "mb_regex_match");
+int32_t mb_regex_match_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e) { return mb_regex_match(a, b, c, d, e); }
+int32_t mb_regex_scan_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e) __asm__("_" "mb_regex_scan");
+int32_t mb_regex_scan_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e) { return mb_regex_scan(a, b, c, d, e); }
 int32_t mb_string_unsafe_char_at_a64(const uint16_t *a, int32_t b) __asm__("_" "mb_string_unsafe_char_at");
 int32_t mb_string_unsafe_char_at_a64(const uint16_t *a, int32_t b) { return mb_string_unsafe_char_at(a, b); }
 int mb_bytes_equal_a64(const uint8_t *a, const uint8_t *b) __asm__("_" "mb_bytes_equal");

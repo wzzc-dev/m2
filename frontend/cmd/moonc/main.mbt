@@ -736,15 +736,234 @@ fn derive_project_root(text : String) -> String {
 extern "C" fn mbmoonc_list_dir(dir : String, dir_len : Int32) -> String = "mbmoonc_list_dir"
 
 ///|
+/// Extract the `import { ... }` blocks from a package's
+/// `moon.pkg`, rendered as plain `.mbt` import statements:
+/// `#cfg` lines and `pkgtype`/`options` statements are
+/// `moon.pkg`-only and dropped, and a trailing `for "..."`
+/// clause on the closing line is stripped. `for`-clause blocks
+/// are dropped when `test_mode` is false (their packages are
+/// test-only dependencies, not production ones) and kept in
+/// test mode. Returns `""` when there is no `moon.pkg` or no
+/// import block.
+fn moon_pkg_import_blocks(dir : String, test_mode : Bool) -> String raise {
+  let pkg_file = dir + "/moon.pkg"
+  if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 0 {
+    return ""
+  }
+  let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
+  let blocks : Array[String] = []
+  let mut current : Array[String] = []
+  let mut in_block = false
+  for line_v in pkg_text.split("\n") {
+    let line = line_v.to_owned()
+    let trimmed = line.trim()
+    if !in_block {
+      if trimmed.starts_with("import") {
+        in_block = true
+        current = [line]
+      }
+    } else {
+      current.push(line)
+      // A block ends on a line whose last `}` is the closing
+      // brace of the block. Import lines use the `path` alias
+      // spelling, so a `}` appearing only inside a quoted path
+      // (or a trailing `for "test"` clause) must not end the
+      // block early: only a line whose trimmed form *ends* with
+      // `}` closes it. The `for "..."` clause sits on the closing
+      // line, so it is tested on the block text below.
+      if trimmed.ends_with("}") || trimmed.ends_with("} for \"test\"") ||
+        trimmed.ends_with("} for \"wbtest\"") {
+        in_block = false
+        blocks.push(current.join("\n"))
+        current = []
+      }
+    }
+  }
+  let mut rendered_all = ""
+  for block_text in blocks {
+    let is_test_only = block_text.contains("for \"test\"") ||
+      block_text.contains("for \"wbtest\"")
+    if is_test_only && !test_mode {
+      continue
+    }
+    let mut rendered = ""
+    for line_v in block_text.split("\n") {
+      let line = line_v.to_owned()
+      let for_pos = line.find(" for ")
+      match for_pos {
+        Some(pos) => rendered += line.substring(start=0, end=pos) + "\n"
+        None => rendered += line + "\n"
+      }
+    }
+    rendered_all += rendered
+  }
+  rendered_all
+}
+
+///|
+/// Parse the `options(targets: { "file.mbt": [ ... ], ... })`
+/// table of a package's `moon.pkg` into `(file, predicates)`
+/// pairs. Unlisted files apply to every target. A predicate list
+/// containing `"not"` excludes the remaining names; otherwise the
+/// remaining names are the included targets.
+fn moon_pkg_file_targets(dir : String) -> Array[(String, Array[String])] raise {
+  let pkg_file = dir + "/moon.pkg"
+  if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 0 {
+    return []
+  }
+  let text = mbmoonc_read_file(pkg_file, pkg_file.length())
+  let pairs : Array[(String, Array[String])] = []
+  let mut in_targets = false
+  let mut pending : String? = None
+  let mut buffer = ""
+  for line_v in text.split("\n") {
+    let line = line_v.to_owned()
+    if !in_targets {
+      if line.contains("targets:") {
+        in_targets = true
+      }
+      continue
+    }
+    if pending is None {
+      // Look for a `"name.mbt": [` entry on this line.
+      let mut search_from = 0
+      while search_from < line.length() {
+        let tail = line.substring(start=search_from, end=line.length())
+        let quote = tail.find("\"")
+        match quote {
+          None => break
+          Some(rel) => {
+            let abs = search_from + rel
+            let tail2 = line.substring(start=abs + 1, end=line.length())
+            let close_quote = tail2.find("\"")
+            match close_quote {
+              None => search_from = line.length()
+              Some(rel_close) => {
+                let name_end = abs + 1 + rel_close
+                let name = line.substring(start=abs + 1, end=name_end)
+                if name.ends_with(".mbt") {
+                  let rest = line.substring(start=name_end + 1, end=line.length())
+                  if rest.trim().starts_with(":") {
+                    let bracket = rest.find("[")
+                    match bracket {
+                      Some(bpos) => {
+                        let after = rest.substring(start=bpos + 1, end=rest.length())
+                        let end_bracket = after.find("]")
+                        match end_bracket {
+                          Some(epos) => {
+                            pairs.push((
+                              name,
+                              parse_target_predicates(after.substring(start=0, end=epos)),
+                            ))
+                          }
+                          None => {
+                            pending = Some(name)
+                            buffer = after
+                          }
+                        }
+                      }
+                      None => ()
+                    }
+                    search_from = line.length()
+                  } else {
+                    search_from = name_end + 1
+                  }
+                } else {
+                  search_from = name_end + 1
+                }
+              }
+            }
+          }
+        }
+      }
+    } else {
+      // Continuation of a predicate list started on an earlier line.
+      buffer += " " + line.trim().to_owned()
+      let end_bracket = buffer.find("]")
+      match end_bracket {
+        Some(epos) => {
+          pairs.push((pending.unwrap(), parse_target_predicates(buffer.substring(start=0, end=epos))))
+          pending = None
+          buffer = ""
+        }
+        None => ()
+      }
+    }
+    if line.contains("}") && pending is None && in_targets && line.contains("}") {
+      // The targets table closes with a `}` line; stop scanning
+      // once a closing brace appears after at least one entry.
+      if pairs.length() != 0 {
+        in_targets = false
+      }
+    }
+  }
+  pairs
+}
+
+fn parse_target_predicates(inner : String) -> Array[String] {
+  let preds : Array[String] = []
+  for part in inner.split(",") {
+    let mut pred = part.trim().to_owned()
+    if pred.starts_with("\"") && pred.ends_with("\"") && pred.length() >= 2 {
+      pred = pred.substring(start=1, end=pred.length() - 1)
+    }
+    if pred != "" {
+      preds.push(pred)
+    }
+  }
+  preds
+}
+
+///|
+/// Whether `name` should be compiled for `target` under the
+/// `options(targets)` table. `native` builds also satisfy
+/// `llvm` predicates (core spells native variants as
+/// `[ "native", "llvm" ]`).
+fn file_allowed_for_target(
+  name : String,
+  table : Array[(String, Array[String])],
+  target : String?,
+) -> Bool {
+  for (file, preds) in table {
+    if file == name {
+      let negated = preds.contains("not")
+      let mut hit = false
+      for pred in preds {
+        if pred == "not" {
+          continue
+        }
+        match target {
+          Some(t) if pred == t || pred == "llvm" && t == "native" ||
+            pred == "debug" && t == "native" => hit = true
+          _ => ()
+        }
+      }
+      return if negated { !hit } else { hit }
+    }
+  }
+  true
+}
+
+///|
 /// Read every `.mbt` source file directly inside `dir`
 /// (excluding generated test drivers and markdown files) and
-/// concatenate them in sorted order. Returns `None` when the
-/// directory cannot be listed or has no usable sources.
-fn read_package_sources(dir : String) -> String? raise {
+/// concatenate them in sorted order. The package's `moon.pkg`
+/// import blocks are prepended when the sources carry no
+/// import of their own: core packages declare imports only in
+/// `moon.pkg`, and a dependency extracted without its import
+/// context would reject its own `@alias` references. Returns
+/// `None` when the directory cannot be listed or has no usable
+/// sources.
+fn read_package_sources(
+  dir : String,
+  test_mode : Bool,
+  target : String?,
+) -> String? raise {
   let listing = mbmoonc_list_dir(dir, dir.length())
   if listing == "" {
     return None
   }
+  let file_targets = moon_pkg_file_targets(dir)
   let mut combined = ""
   for name_v in listing.split("\n") {
     let name = name_v.to_owned()
@@ -754,7 +973,8 @@ fn read_package_sources(dir : String) -> String? raise {
     // when the dependency is merged.
     if name.ends_with(".mbt") &&
       !name.starts_with("__generated_driver") &&
-      !name.ends_with("_test.mbt") {
+      !name.ends_with("_test.mbt") &&
+      file_allowed_for_target(name, file_targets, target) {
       let text = read_file(dir + "/" + name)
       if combined != "" {
         combined += "\n\n"
@@ -764,6 +984,13 @@ fn read_package_sources(dir : String) -> String? raise {
   }
   if combined == "" {
     None
+  } else if scan_import_paths(combined).length() == 0 {
+    let imports = moon_pkg_import_blocks(dir, test_mode)
+    if imports != "" {
+      Some(imports + "\n" + combined)
+    } else {
+      Some(combined)
+    }
   } else {
     Some(combined)
   }
@@ -869,7 +1096,7 @@ fn collect_import_sources(
           "' (no -pkg-sources / -all-pkgs entry)",
         )
     }
-    let dep_source = match read_package_sources(dir) {
+    let dep_source = match read_package_sources(dir, p.test_mode, p.target) {
       Some(s) => s
       None =>
         raise ShimError(
@@ -1005,30 +1232,9 @@ fn do_build_package(p : Parsed) -> Unit raise {
   if scan_import_paths(combined).length() == 0 {
     match p.pkg_sources.get(pkg) {
       Some(dir) => {
-        let pkg_file = dir + "/moon.pkg"
-        if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 1 {
-          // Only the `import { ... }` block is valid `.mbt`
-          // syntax; `pkgtype(...)` and `options(...)` are
-          // `moon.pkg`-only statements the frontend parser
-          // rejects.
-          let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
-          let mut block = ""
-          let mut in_block = false
-          for line_v in pkg_text.split("\n") {
-            let line = line_v.to_owned()
-            if line.trim().starts_with("import") {
-              in_block = true
-            }
-            if in_block {
-              block += line + "\n"
-              if line.contains("}") {
-                break
-              }
-            }
-          }
-          if block != "" {
-            compile_source = block + "\n" + combined
-          }
+        let imports = moon_pkg_import_blocks(dir, p.test_mode)
+        if imports != "" {
+          compile_source = imports + "\n" + combined
         }
       }
       None => ()

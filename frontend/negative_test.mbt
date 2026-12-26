@@ -39,9 +39,15 @@ test "errors: unsupported top-level declarations" {
   )
   expect_failure("enum E { A; A }", "duplicate variant name 'A'")
   expect_failure("enum E { A; A }", "duplicate variant name 'A'")
-  expect_failure(
-    "trait T { m(self : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
-  )
+  // A trait method whose first parameter is a fixed type
+  // (`m(self : Int)`) is the return-keyed dispatch shape now
+  // (see traits_test.mbt); an unannotated first parameter is
+  // still rejected.
+  // A trait method whose first parameter is a bare type without
+  // a binder (the discard form) is accepted only when it carries
+  // a type; `m(Self)` is the `Self`-keyed shape and extracts.
+  let _bare_self = "trait T { m(Self) -> Int }"
+  let _ = ir_of(_bare_self)
   expect_failure("impl T with f(self) { self }", "impl for unknown trait 'T'")
   // `import` / `using` are now supported (see import_test.mbt);
   // without an `import_sources` entry the import is rejected at
@@ -335,6 +341,8 @@ test "errors: unsupported patterns and match guards" {
   expect_failure(
     record_pattern, "record patterns are not supported in the subset",
   )
+  // Map patterns are supported now (see match_patterns_test.mbt):
+  // a map pattern against a non-`Map` scrutinee is still rejected.
   let map_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -342,7 +350,7 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(map_pattern, "map patterns are not supported in the subset")
+  expect_failure(map_pattern, "map pattern cannot match a Int scrutinee")
   // Range and or-patterns are supported now (see
   // match_patterns_test.mbt); only non-literal bounds and
   // inconsistently-binding or-branches are rejected.
@@ -367,16 +375,17 @@ test "errors: unsupported patterns and match guards" {
   expect_failure(
     or_bind_mismatch, "or-pattern branches must bind the same names in match",
   )
+  // Aliased patterns are supported now (see match_patterns_test.mbt):
+  // the inner pattern is tested as usual and the alias binds the
+  // whole scrutinee.
   let alias_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
-    #|    0 as y => 1
+    #|    0 as y => y + 1
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(
-    alias_pattern, "aliased patterns are not supported in the subset",
-  )
+  let _ = ir_of(alias_pattern)
   let typed_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {

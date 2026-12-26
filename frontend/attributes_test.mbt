@@ -329,16 +329,62 @@ test "#valtype on a struct is accepted and ignored" {
 }
 
 ///|
-test "deriving on a struct is still rejected by name" {
+test "#derive of accepted traits is accepted and ignored on struct and enum" {
+  let source =
+    #|#derive(Eq, @debug.Debug)
+    #|struct Pair {
+    #|  a : Int32
+    #|  b : Int32
+    #|}
+    #|#derive(@debug.Debug, Hash, Show, @json.ToJson)
+    #|enum Color {
+    #|  Red
+    #|  Green
+    #|}
+    #|fn main() -> Int { 1 }
+  assert_has(ir_of(source), "define i32 @main()")
+}
+
+///|
+test "#derive of an unsupported trait is rejected by name" {
   expect_failure(
     (
-      #|#derive(Eq)
+      #|#derive(Ord)
       #|struct S {
       #|  x : Int32
       #|}
       #|fn main() -> Int { 1 }
     ),
-    "deriving on struct 'S' is not supported",
+    "deriving 'Ord' on struct 'S' is not supported",
+  )
+  expect_failure(
+    (
+      #|#derive(@debug.Debug, @unknown.Custom)
+      #|enum E {
+      #|  A
+      #|}
+      #|fn main() -> Int { 1 }
+    ),
+    "deriving 'unknown.Custom' on enum 'E' is not supported",
+  )
+}
+
+///|
+test "derive(...) clause of an accepted trait is accepted, others rejected" {
+  let source =
+    #|struct S {
+    #|  x : Int32
+    #|} derive(Eq)
+    #|fn main() -> Int { 1 }
+  assert_has(ir_of(source), "define i32 @main()")
+  expect_failure(
+    (
+      #|enum E {
+      #|  A
+      #|} derive(Ord)
+      #|fn main() -> Int { 1 }
+    ),
+    "deriving 'Ord' on enum 'E' is not supported",
   )
 }
 

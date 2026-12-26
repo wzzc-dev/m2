@@ -146,3 +146,30 @@ test "enum variant with a function argument matches and calls the bound value" {
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }
+
+///|
+test "labelled enum variant parameters reorder at construction and in patterns" {
+  let decl =
+    #|enum Pair {
+    #|  Both(Int, first~ : Int, second~ : Int)
+    #|  Only(Int, first~ : Int)
+    #|  Plain(Int)
+    #|}
+  // Labelled arguments may appear in any order after the
+  // positionals, and omitted labelled pattern arguments are
+  // wildcards.
+  let _ = ir_of(
+    decl +
+    "\nfn make() -> Pair { Both(1, second=3, first=2) }\nfn get(p : Pair) -> Int {\n  match p {\n    Both(n, first~) => n + first\n    Only(n, first~) => n + first\n    Plain(n) => n\n  }\n}",
+  )
+  // A labelled parameter must be supplied at construction.
+  expect_failure(
+    decl + "\nfn make() -> Pair { Both(1, first=2) }",
+    "missing an argument for parameter 3",
+  )
+  // A pattern may omit a labelled parameter.
+  let _ = ir_of(
+    decl +
+    "\nfn get(p : Pair) -> Int {\n  match p {\n    Both(n) => n\n    Only(n) => n\n    Plain(n) => n\n  }\n}",
+  )
+}

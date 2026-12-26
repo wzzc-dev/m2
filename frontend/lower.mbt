@@ -1708,6 +1708,7 @@ fn is_catch_all(pattern : SubPattern) -> Bool {
   match pattern {
     SPWild => true
     SPBind(_) => true
+    SPAlias(inner, _) => is_catch_all(inner)
     _ => false
   }
 }
@@ -2410,6 +2411,176 @@ fn Lowerer::enum_variant_decls(
 /// payload field. Counted payloads (String, Array, struct/enum)
 /// take a fresh owned reference and are recorded in `scope`, which
 /// the match case drops when the body finishes.
+///|
+/// Resolve a `SPConstr` pattern's labelled argument patterns
+/// against the variant's declared labels, returning the patterns
+/// in declaration order (mirroring typecheck's expansion, which
+/// typechecks against the same reordered shape). Positionals
+/// fill the positional parameters in order; labelled patterns
+/// match by name and may be omitted (an omitted labelled
+/// parameter becomes `SPWild`). Nested constructor patterns are
+/// expanded recursively against their own parameter types.
+/// Patterns without labels pass through unchanged, with nested
+/// constructor patterns still expanded.
+fn Lowerer::expand_labelled_pattern(
+  self : Lowerer,
+  pat : SubPattern,
+  ty : ResTy,
+) -> SubPattern raise FrontendError {
+  match pat {
+    SPConstr(variant, arg_pats, labelled, is_open) => {
+      if is_open {
+        return pat
+      }
+      match ty {
+        ResEnum(enum_name) => {
+          let variants = self.enum_variant_decls(enum_name) catch {
+            FrontendError(_) => return pat
+          }
+          let mut variant_decl : SubVariant? = None
+          for decl in variants {
+            if decl.name == variant || last_segment(decl.name) == variant {
+              variant_decl = Some(decl)
+              break
+            }
+          }
+          let variant_decl = match variant_decl {
+            Some(decl) => decl
+            None => return pat
+          }
+          let has_labelled = labelled.any(fn(label) { label is Some(_) })
+          if !has_labelled {
+            if arg_pats.length() > variant_decl.args.length() {
+              return pat
+            }
+            let mut omit_ok = true
+            let mut k = arg_pats.length()
+            while k < variant_decl.labels.length() {
+              if variant_decl.labels[k] is None {
+                omit_ok = false
+              }
+              k = k + 1
+            }
+            if !omit_ok {
+              return pat
+            }
+            let ordered : Array[SubPattern] = []
+            let mut i = 0
+            for arg_pat in arg_pats {
+              ordered.push(
+                self.expand_labelled_pattern(
+                  arg_pat,
+                  self.res_of_decl_ty(variant_decl.args[i]),
+                ),
+              )
+              i = i + 1
+            }
+            while ordered.length() < variant_decl.args.length() {
+              ordered.push(SPWild)
+            }
+            return SPConstr(
+              variant,
+              ordered,
+              ordered.map(fn(_) { None }),
+              is_open,
+            )
+          }
+          let expanded : Array[SubPattern?] = []
+          for _ in variant_decl.args {
+            expanded.push(None)
+          }
+          let mut pos_index = 0
+          let mut i = 0
+          while i < arg_pats.length() {
+            if labelled[i] is None {
+              while pos_index < variant_decl.labels.length() &&
+                variant_decl.labels[pos_index] is Some(_) {
+                pos_index = pos_index + 1
+              }
+              if pos_index >= variant_decl.labels.length() {
+                raise FrontendError(
+                  "internal lowering error: variant '\{variant}' has too many positional pattern arguments",
+                )
+              }
+              if expanded[pos_index] is Some(_) {
+                raise FrontendError(
+                  "internal lowering error: variant '\{variant}' supplies positional pattern \{pos_index + 1} more than once",
+                )
+              }
+              expanded[pos_index] = Some(arg_pats[i])
+              pos_index = pos_index + 1
+            }
+            i = i + 1
+          }
+          let mut j = 0
+          while j < arg_pats.length() {
+            match labelled[j] {
+              Some(label) => {
+                let mut found : Int32? = None
+                let mut k = 0
+                while k < variant_decl.labels.length() {
+                  match variant_decl.labels[k] {
+                    Some(name) if name == label => found = Some(k)
+                    _ => ()
+                  }
+                  k = k + 1
+                }
+                match found {
+                  None =>
+                    raise FrontendError(
+                      "internal lowering error: variant '\{variant}' has no labelled parameter '\{label}~'",
+                    )
+                  Some(idx) => {
+                    if expanded[idx] is Some(_) {
+                      raise FrontendError(
+                        "internal lowering error: variant '\{variant}' supplies parameter '\{label}~' more than once",
+                      )
+                    }
+                    expanded[idx] = Some(arg_pats[j])
+                  }
+                }
+              }
+              None => ()
+            }
+            j = j + 1
+          }
+          let ordered : Array[SubPattern] = []
+          let mut slot_index = 0
+          for slot in expanded {
+            match slot {
+              Some(arg_pat) =>
+                ordered.push(
+                  self.expand_labelled_pattern(
+                    arg_pat,
+                    self.res_of_decl_ty(variant_decl.args[slot_index]),
+                  ),
+                )
+              None => ordered.push(SPWild)
+            }
+            slot_index = slot_index + 1
+          }
+          SPConstr(
+            variant,
+            ordered,
+            ordered.map(fn(_) { None }),
+            false,
+          )
+        }
+        _ => pat
+      }
+    }
+    _ => pat
+  }
+}
+
+///|
+/// Bind the payload fields of a constructor pattern into `env`.
+/// `payload_ty` describes the variant payload at GEP offset
+/// `base_index` (0 for a top-level pattern, the parent field index
+/// for nested patterns); each `SPBind` loads the corresponding
+/// payload field. Counted payloads (String, Array, struct/enum)
+/// take a fresh owned reference and are recorded in `scope`, which
+/// the match case drops when the body finishes.
 fn bind_constr_pattern(
   arg_pats : Array[SubPattern],
   arg_tys : Array[Ty],
@@ -2445,34 +2616,84 @@ fn bind_constr_pattern(
         self.incref(field_res, value)
         env.set(name, (value : &@IR.Value))
       }
-      SPConstr(variant, nested_pats) =>
-        match arg_tys[i] {
-          TyEnum(enum_name) => {
-            let variants = self.enum_variant_decls(enum_name)
-            let mut nested_args : Array[Ty] = []
-            for decl in variants {
-              if decl.name == variant {
-                nested_args = decl.args
-                break
+      SPConstr(variant, nested_pats, labelled, is_open) => {
+        // An open pattern (`Variant(..)`) binds no nested
+        // arguments; the tag test already happened upstream.
+        if !is_open {
+          match arg_tys[i] {
+            TyEnum(enum_name) => {
+              let variants = self.enum_variant_decls(enum_name)
+              let mut nested_decl : SubVariant? = None
+              for decl in variants {
+                if decl.name == variant {
+                  nested_decl = Some(decl)
+                  break
+                }
               }
+              let nested_decl = match nested_decl {
+                Some(decl) => decl
+                None =>
+                  raise FrontendError(
+                    "internal lowering error: unknown nested variant '\{variant}'",
+                  )
+              }
+              let nested_args = nested_decl.args
+              let nested_pats = match self.expand_labelled_pattern(
+                SPConstr(variant, nested_pats, labelled, is_open),
+                self.res_of_decl_ty(arg_tys[i]),
+              ) {
+                SPConstr(_, expanded, _, _) => expanded
+                _ => nested_pats
+              }
+              let nested_ty = self.variant_payload_type(nested_args)
+              bind_constr_pattern(
+                nested_pats,
+                nested_args,
+                self.struct_field_ptr(payload_ptr, payload_ty, base_index + i),
+                nested_ty,
+                0,
+                env,
+                scope,
+                self,
+              )
             }
-            let nested_ty = self.variant_payload_type(nested_args)
-            bind_constr_pattern(
-              nested_pats,
-              nested_args,
-              self.struct_field_ptr(payload_ptr, payload_ty, base_index + i),
-              nested_ty,
-              0,
-              env,
-              scope,
-              self,
-            )
+            _ =>
+              raise FrontendError(
+                "internal lowering error: constructor pattern inside non-enum payload",
+              )
           }
-          _ =>
-            raise FrontendError(
-              "internal lowering error: constructor pattern inside non-enum payload",
-            )
         }
+      }
+      SPAlias(inner, name) => {
+        // Load the payload field once and bind the alias to the
+        // whole field value (counted types take a fresh owned
+        // reference, as `SPBind`); the inner pattern is then bound
+        // against the same value.
+        let field_ty = self.field_type_for_ty(arg_tys[i])
+        let value = self.builder.createLoad(
+          field_ty,
+          self.struct_field_ptr(payload_ptr, payload_ty, base_index + i),
+        )
+        let field_res = self.res_of_decl_ty(arg_tys[i])
+        if is_counted_ty(field_res) {
+          scope.push({
+            ty: field_res,
+            value: Some((value : &@IR.Value)),
+            slot: None,
+            cursor: None,
+          })
+        }
+        self.incref(field_res, value)
+        env.set(name, (value : &@IR.Value))
+        self.bind_pattern(
+          inner,
+          field_res,
+          value,
+          env,
+          scope,
+          [],
+        )
+      }
       SPWild => ()
       _ =>
         raise FrontendError(
@@ -2555,8 +2776,18 @@ fn Lowerer::test_pattern(
   value : &@IR.Value,
   fail_bb : @IR.BasicBlock,
 ) -> Unit raise {
-  match pattern {
+  match self.expand_labelled_pattern(pattern, ty) {
     SPWild | SPBind(_) => ()
+    SPAlias(inner, _) => self.test_pattern(inner, ty, value, fail_bb)
+    SPMapPat(entries, is_closed) =>
+      match ty {
+        ResMap(key_ty, value_ty) =>
+          self.test_map_pattern(value, key_ty, value_ty, entries, is_closed, fail_bb)
+        _ =>
+          raise FrontendError(
+            "internal lowering error: map pattern against non-map value",
+          )
+      }
     SPStringLit(units) =>
       match ty {
         ResString => {
@@ -2770,7 +3001,7 @@ fn Lowerer::test_pattern(
             "internal lowering error: bytes pattern against non-Bytes value",
           )
       }
-    SPConstr(variant, arg_pats) =>
+    SPConstr(variant, arg_pats, _, is_open) =>
       match ty {
         ResEnum(enum_name) => {
           let variants = self.enum_variant_decls(enum_name)
@@ -2787,9 +3018,9 @@ fn Lowerer::test_pattern(
             if decl.name == variant || last_segment(decl.name) == variant {
               found = true
               variant_args = decl.args
+              tag = decl.tag
               break
             }
-            tag = tag + 1
           }
           if !found {
             raise FrontendError(
@@ -2807,7 +3038,9 @@ fn Lowerer::test_pattern(
             let _ = self.builder.createCondBr(comparison, ok_bb, fail_bb)
           }
           self.builder.setInsertPoint(ok_bb)
-          if arg_pats.length() != variant_args.length() {
+          // An open pattern (`Variant(..)`) tests the tag only and
+          // binds nothing, so the argument count is not checked.
+          if !is_open && arg_pats.length() != variant_args.length() {
             raise FrontendError(
               "internal lowering error: variant '\{variant}' argument pattern count mismatch",
             )
@@ -2908,6 +3141,168 @@ fn Lowerer::test_pattern(
 }
 
 ///|
+/// Test a `Map` scrutinee against a map pattern. Each entry looks
+/// up its literal key in the keys array: a miss fails into
+/// `fail_bb` unless the entry is `match_absent`, in which case the
+/// value pattern is skipped; a hit loads the value and tests it
+/// against the entry's value pattern. A closed pattern additionally
+/// requires the scrutinee's length to equal the number of listed
+/// entries (duplicate keys collapse by last occurrence, so the
+/// length check uses the number of entries spelled).
+fn Lowerer::test_map_pattern(
+  self : Lowerer,
+  value : &@IR.Value,
+  key_ty : ResTy,
+  value_ty : ResTy,
+  entries : Array[(SubPattern, SubPattern, Bool)],
+  is_closed : Bool,
+  fail_bb : @IR.BasicBlock,
+) -> Unit raise {
+  let keys = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(value, 0),
+  )
+  let values = self.builder.createLoad(
+    self.ptr_ty,
+    self.map_field_ptr(value, 1),
+  )
+  for (key_pat, value_pat, match_absent) in entries {
+    let hit = self.container_find(
+      keys,
+      key_ty,
+      self.map_pattern_key_value(key_pat, key_ty),
+    )
+    let func = self.builder.getInsertFunction()
+    let found_bb = self.add_block(func, "map_pat_found")
+    let absent_bb = self.add_block(func, "map_pat_absent")
+    let _ = self.builder.createCondBr(
+      self.container_index_is_found(hit),
+      found_bb,
+      absent_bb,
+    )
+    self.builder.setInsertPoint(found_bb)
+    let element_value = self.builder.createLoad(
+      self.elem_type(value_ty),
+      self.element_ptr(values, self.elem_type(value_ty), hit),
+    )
+    self.test_pattern(value_pat, value_ty, element_value, fail_bb)
+    let found_end = self.builder.getInsertBlock()
+    let after_bb = self.add_block(func, "map_pat_after")
+    if found_end.getTerminator() is None {
+      let _ = self.builder.createBr(after_bb)
+    }
+    self.builder.setInsertPoint(absent_bb)
+    if match_absent {
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createBr(after_bb)
+      }
+    } else if self.builder.getInsertBlock().getTerminator() is None {
+      let _ = self.builder.createBr(fail_bb)
+    }
+    self.builder.setInsertPoint(after_bb)
+  }
+  if is_closed && entries.length() != 0 {
+    // Closed patterns require the map to hold exactly the listed
+    // keys. Duplicate keys collapse by last occurrence in a
+    // `Map`, so the length check uses the distinct key count.
+    let length_value = self.builder.createLoad(
+      self.i32_ty,
+      self.header_meta_ptr(keys),
+    )
+    let func = self.builder.getInsertFunction()
+    let ok_bb = self.add_block(func, "map_pat_closed_ok")
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpEQ(
+        length_value,
+        (self.ctx.getConstInt32(entries.length()) : &@IR.Value),
+      ),
+      ok_bb,
+      fail_bb,
+    )
+    self.builder.setInsertPoint(ok_bb)
+  }
+}
+
+///|
+/// Materialize a literal-constant map-pattern key as an `&@IR.Value`
+/// of type `key_ty` for `container_find` comparison.
+fn Lowerer::map_pattern_key_value(
+  self : Lowerer,
+  key_pat : SubPattern,
+  key_ty : ResTy,
+) -> &@IR.Value raise {
+  match key_pat {
+    SPIntLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
+    SPInt64Lit(value) => (self.ctx.getConstInt64(value) : &@IR.Value)
+    SPUIntLit(value) => (self.ctx.getConstInt32(value.to_int()) : &@IR.Value)
+    SPUInt64Lit(value) =>
+      (self.ctx.getConstInt64(value.to_int64()) : &@IR.Value)
+    SPByteLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
+    SPCharLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
+    SPBoolLit(value) => (self.ctx.getConstBool(value) : &@IR.Value)
+    SPFloatLit(value) =>
+      self.materialize_float_const((self.ctx.getConstFloat(value) : &@IR.Value))
+    SPDoubleLit(value) => (self.ctx.getConstDouble(value) : &@IR.Value)
+    SPStringLit(units) =>
+      match key_ty {
+        ResString => {
+          // Build a fresh literal string of the key's code units,
+          // as `test_pattern` does for `SPStringLit` scrutinees.
+          let len_value = (self.ctx.getConstInt32(units.length()) : &@IR.Value)
+          let literal_ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
+            len_value,
+          ])
+          let i16_as_type = (self.i16_ty : &@IR.Type)
+          for i, unit in units {
+            let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
+            let elem_ptr = self.element_ptr(
+              literal_ptr, i16_as_type, index_value,
+            )
+            let _ = self.builder.createStore(
+              (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+              elem_ptr,
+            )
+          }
+          literal_ptr
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: string map-pattern key against non-String key type",
+          )
+      }
+    SPBytesLit(bytes) =>
+      match key_ty {
+        ResBytes => {
+          let len_value = (self.ctx.getConstInt32(bytes.length()) : &@IR.Value)
+          let literal_ptr = self.call_runtime_ptr("moonbit_make_bytes_raw", [
+            len_value,
+          ])
+          let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
+          for i, byte in bytes {
+            let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
+            let elem_ptr = self.element_ptr(
+              literal_ptr, i8_as_type, index_value,
+            )
+            let _ = self.builder.createStore(
+              (self.ctx.getConstInt8(byte) : &@IR.Value),
+              elem_ptr,
+            )
+          }
+          literal_ptr
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: bytes map-pattern key against non-Bytes key type",
+          )
+      }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: non-literal map-pattern key",
+      )
+  }
+}
+
+///|
 /// Test a `Bytes` scrutinee against a `b"..."` literal pattern:
 /// exact byte-wise equality (the core semantics, verified by
 /// probe: a literal matches only a scrutinee of the same length
@@ -2963,7 +3358,10 @@ fn Lowerer::test_bytes_pattern(
 /// Bind the names of `pattern` from an already-matched `value` of
 /// type `ty` into `env`, recording counted bindings in `scope`
 /// (dropped by the caller when the case body finishes). Mirrors
-/// `bind_constr_pattern` but recursive over every pattern form.
+/// `bind_constr_pattern` but recursive over every pattern form;
+/// nested constructor payloads bind through this function
+/// directly (loading each payload field), so it is the entry used
+/// for aliases wrapping nested constructor patterns as well.
 /// Must be called after `test_pattern` succeeded, so every nested
 /// value is known to have the shape the pattern expects.
 fn Lowerer::bind_pattern(
@@ -2976,8 +3374,18 @@ fn Lowerer::bind_pattern(
   loops : Array[LoopTarget],
 ) -> Unit raise {
   let _ = loops
-  match pattern {
+  match self.expand_labelled_pattern(pattern, ty) {
     SPBind(name) => {
+      if is_counted_ty(ty) {
+        scope.push({ ty, value: Some(value), slot: None, cursor: None, })
+      }
+      self.incref(ty, value)
+      env.set(name, value)
+    }
+    SPAlias(inner, name) => {
+      // The alias binds the whole scrutinee, mirroring `SPBind`,
+      // in addition to the inner pattern's bindings.
+      self.bind_pattern(inner, ty, value, env, scope, loops)
       if is_counted_ty(ty) {
         scope.push({ ty, value: Some(value), slot: None, cursor: None, })
       }
@@ -3000,7 +3408,7 @@ fn Lowerer::bind_pattern(
     | SPBoolLit(_)
     | SPFloatLit(_)
     | SPDoubleLit(_) => ()
-    SPConstr(variant, arg_pats) =>
+    SPConstr(variant, arg_pats, _, is_open) =>
       match ty {
         ResEnum(enum_name) => {
           let variants = self.enum_variant_decls(enum_name)
@@ -3011,7 +3419,8 @@ fn Lowerer::bind_pattern(
               break
             }
           }
-          if arg_pats.length() != variant_args.length() {
+          // An open pattern (`Variant(..)`) binds nothing.
+          if !is_open && arg_pats.length() != variant_args.length() {
             raise FrontendError(
               "internal lowering error: variant '\{variant}' argument pattern count mismatch",
             )
@@ -3122,6 +3531,67 @@ fn Lowerer::bind_pattern(
         _ =>
           raise FrontendError(
             "internal lowering error: array pattern against non-array value",
+          )
+      }
+    SPMapPat(entries, _) =>
+      match ty {
+        ResMap(key_ty, value_ty) => {
+          let keys = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(value, 0),
+          )
+          let values = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(value, 1),
+          )
+          for (key_pat, value_pat, match_absent) in entries {
+            let _ = match_absent
+            // `test_pattern` already verified the key is present
+            // (or `match_absent` for an absent key); here we
+            // re-find the key to load its value. A `match_absent`
+            // entry whose key is absent binds nothing — handled by
+            // checking the hit flag and skipping the bind.
+            let hit = self.container_find(
+              keys,
+              key_ty,
+              self.map_pattern_key_value(key_pat, key_ty),
+            )
+            let func = self.builder.getInsertFunction()
+            let bind_bb = self.add_block(func, "map_pat_bind")
+            let skip_bb = self.add_block(func, "map_pat_skip")
+            let _ = self.builder.createCondBr(
+              self.container_index_is_found(hit),
+              bind_bb,
+              skip_bb,
+            )
+            self.builder.setInsertPoint(bind_bb)
+            let element_value = self.builder.createLoad(
+              self.elem_type(value_ty),
+              self.element_ptr(values, self.elem_type(value_ty), hit),
+            )
+            self.bind_pattern(
+              value_pat,
+              value_ty,
+              element_value,
+              env,
+              scope,
+              loops,
+            )
+            let bind_end = self.builder.getInsertBlock()
+            let after_bb = self.add_block(func, "map_pat_after")
+            if bind_end.getTerminator() is None {
+              let _ = self.builder.createBr(after_bb)
+            }
+            self.builder.setInsertPoint(skip_bb)
+            if self.builder.getInsertBlock().getTerminator() is None {
+              let _ = self.builder.createBr(after_bb)
+            }
+            self.builder.setInsertPoint(after_bb)
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: map pattern against non-map value",
           )
       }
   }
@@ -3370,6 +3840,282 @@ fn Lowerer::lower_expr(
     return None
   }
   match expr.kind {
+    TELexScan(name, type_name, input_field, cursor_field, _, longest, cases) => {
+      // `lexscan name { ... }`: read the receiver struct pointer
+      // from its `let mut` slot, load the `StringView` input and
+      // the `Int32` cursor, then try each case in order with
+      // `mb_regex_scan` (prefix match, longest). The first case
+      // whose scan succeeds (or a wildcard, which always matches
+      // the empty prefix) stores `cursor + matched` back into
+      // the struct, binds an `as` alias as a fresh `StringView`
+      // over `[cursor, cursor + matched)`, and evaluates its
+      // body. No match at all traps (typecheck requires a
+      // wildcard case only implicitly — core code always ends
+      // with `_` or a raising case, so an unmatched scan is a
+      // programming error).
+      let slot = match mut_env.get(name) {
+        Some(slot) => slot
+        None =>
+          raise FrontendError(
+            "internal lowering error: lexscan receiver '\{name}' is not a mutable binding",
+          )
+      }
+      let receiver_ptr = self.builder.createLoad(self.ptr_ty, slot)
+      let payload_ty = self.struct_payload_type(type_name)
+      let input_index = self.struct_field_index(type_name, input_field)
+      let cursor_index = self.struct_field_index(type_name, cursor_field)
+      let input_ptr = self.struct_field_ptr(receiver_ptr, payload_ty, input_index)
+      let cursor_ptr = self.struct_field_ptr(receiver_ptr, payload_ty, cursor_index)
+      let input_value = self.builder.createLoad(self.ptr_ty, input_ptr)
+      let cursor_value = self.builder.createLoad(self.i32_ty, cursor_ptr)
+      // The input view's backing buffer and bounds. The cursor
+      // is absolute (relative to the backing string), so the
+      // scan window is `[cursor, view_end)`.
+      let buf = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(input_value, 0, self.ptr_ty),
+      )
+      let view_end = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(input_value, 2, self.i32_ty),
+      )
+      let remaining = self.builder.createSub(view_end, cursor_value)
+      // Clamp a negative remaining length to 0 (cursor past the
+      // end): every pattern then fails except a wildcard.
+      let remaining_clamped = self.builder.createSelect(
+        self.builder.createICmpSGE(remaining, self.ctx.getConstInt32(0)),
+        remaining,
+        self.ctx.getConstInt32(0),
+      )
+      // Scan every case up front, recording each result in
+      // three allocas: total matched length (-1 for no match,
+      // 0 for a wildcard) and the alias span (start/end
+      // offsets relative to the cursor; -1 when the case has
+      // no alias). `longest` then picks the first case
+      // attaining the maximum, plain strategy the first
+      // non-negative result.
+      let match_slots : Array[&@IR.Value] = []
+      let alias_start_slots : Array[&@IR.Value] = []
+      let alias_end_slots : Array[&@IR.Value] = []
+      for _ in 0..<cases.length() {
+        match_slots.push(
+          self.builder.createAlloca(self.i32_ty, name="lexscan_match"),
+        )
+        alias_start_slots.push(
+          self.builder.createAlloca(self.i32_ty, name="lexscan_alias_start"),
+        )
+        alias_end_slots.push(
+          self.builder.createAlloca(self.i32_ty, name="lexscan_alias_end"),
+        )
+      }
+      for case_i, case_ in cases {
+        match case_.components {
+          None => {
+            let _ = self.builder.createStore(
+              (self.ctx.getConstInt32(0) : &@IR.Value),
+              match_slots[case_i],
+            )
+            let _ = self.builder.createStore(
+              (self.ctx.getConstInt32(-1) : &@IR.Value),
+              alias_start_slots[case_i],
+            )
+            let _ = self.builder.createStore(
+              (self.ctx.getConstInt32(-1) : &@IR.Value),
+              alias_end_slots[case_i],
+            )
+          }
+          Some(comps) => {
+            // Scan components in order from the running offset;
+            // the first failure fails the whole case.
+            let mut total : &@IR.Value = (self.ctx.getConstInt32(0) : &@IR.Value)
+            let mut alias_start : &@IR.Value = (self.ctx.getConstInt32(-1) : &@IR.Value)
+            let mut alias_end : &@IR.Value = (self.ctx.getConstInt32(-1) : &@IR.Value)
+            for (text, alias) in comps {
+              // Once `total` is -1 (a component failed), keep
+              // the scan offset at the cursor so later
+              // components cannot resurrect the case.
+              let offset = self.builder.createSelect(
+                self.builder.createICmpSGE(total, self.ctx.getConstInt32(0)),
+                self.builder.createAdd(cursor_value, total),
+                cursor_value,
+              )
+              let remain = self.builder.createSub(view_end, offset)
+              let remain_clamped = self.builder.createSelect(
+                self.builder.createICmpSGE(remain, self.ctx.getConstInt32(0)),
+                remain,
+                self.ctx.getConstInt32(0),
+              )
+              // Embed the pattern as a fresh `String` literal
+              // (mirroring `TEStringLit` lowering).
+              let pattern_units : Array[Int32] = []
+              for code in text {
+                pattern_units.push(code.to_int())
+              }
+              let pattern_value = self.call_runtime_ptr(
+                "moonbit_make_string_raw",
+                [(self.ctx.getConstInt32(pattern_units.length()) : &@IR.Value)],
+              )
+              let i16_as_type = (self.i16_ty : &@IR.Type)
+              for j, unit in pattern_units {
+                let _ = self.builder.createStore(
+                  (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+                  self.element_ptr(
+                    pattern_value, i16_as_type,
+                    (self.ctx.getConstInt32(j) : &@IR.Value),
+                  ),
+                )
+              }
+              let pattern_len = self.builder.createLoad(
+                self.i32_ty,
+                self.header_meta_ptr(pattern_value),
+              )
+              let scan_result = self.call_runtime("mb_regex_scan", [
+                buf, offset, remain_clamped, pattern_value, pattern_len,
+              ])
+              if !self.block_terminated() {
+                self.drop_value(ResString, pattern_value)
+              }
+              // A failing scan (-1) stops the component chain
+              // and fails the whole case: freeze `total` at -1
+              // so later components are skipped and the alias
+              // span stays unset.
+              let ok = self.builder.createICmpSGE(
+                scan_result, self.ctx.getConstInt32(0),
+              )
+              match alias {
+                Some(_) => {
+                  alias_start = self.builder.createSelect(
+                    ok, total, alias_start,
+                  )
+                  alias_end = self.builder.createSelect(
+                    ok,
+                    self.builder.createAdd(total, scan_result),
+                    alias_end,
+                  )
+                }
+                None => ()
+              }
+              total = self.builder.createSelect(
+                ok,
+                self.builder.createAdd(total, scan_result),
+                (self.ctx.getConstInt32(-1) : &@IR.Value),
+              )
+            }
+            let _ = self.builder.createStore(total, match_slots[case_i])
+            let _ = self.builder.createStore(alias_start, alias_start_slots[case_i])
+            let _ = self.builder.createStore(alias_end, alias_end_slots[case_i])
+          }
+        }
+      }
+      let func = self.builder.getInsertFunction()
+      let merge_bb = self.add_block(func, "lexscan_merge")
+      let trap_bb = self.add_block(func, "lexscan_trap")
+      let test_blocks : Array[@IR.BasicBlock] = []
+      let body_blocks : Array[@IR.BasicBlock] = []
+      for _ in 0..<cases.length() {
+        test_blocks.push(self.add_block(func, "lexscan_test"))
+        body_blocks.push(self.add_block(func, "lexscan_case"))
+      }
+      let _ = self.builder.createBr(test_blocks[0])
+      let ends : Array[@IR.BasicBlock] = []
+      let vals : Array[&@IR.Value] = []
+      for i, case_ in cases {
+        let next_test = if i + 1 < cases.length() {
+          test_blocks[i + 1]
+        } else {
+          trap_bb
+        }
+        self.builder.setInsertPoint(test_blocks[i])
+        // The winner test: `longest` requires this case's match
+        // to be >= 0 and >= every earlier case's match; plain
+        // strategy requires >= 0 and every earlier case to be
+        // < 0.
+        let matched = self.builder.createLoad(self.i32_ty, match_slots[i])
+        let mut cond = self.builder.createICmpSGE(
+          matched, self.ctx.getConstInt32(0),
+        )
+        for j in 0..<i {
+          let earlier = self.builder.createLoad(self.i32_ty, match_slots[j])
+          let cmp = if longest {
+            self.builder.createICmpSGE(matched, earlier)
+          } else {
+            self.builder.createICmpSLT(earlier, self.ctx.getConstInt32(0))
+          }
+          cond = self.builder.createAnd(cond, cmp)
+        }
+        let _ = self.builder.createCondBr(cond, body_blocks[i], next_test)
+        self.builder.setInsertPoint(body_blocks[i])
+        let new_cursor = self.builder.createAdd(cursor_value, matched)
+        let _ = self.builder.createStore(new_cursor, cursor_ptr)
+        // Bind the `as` alias, if any, as a fresh `StringView`
+        // over the component's own match span of the input
+        // buffer (absolute offsets: cursor + relative span).
+        let body_env = env.copy()
+        let mut alias_name : String? = None
+        match case_.components {
+          Some(comps) =>
+            for (_, alias) in comps {
+              match alias {
+                Some(name) => alias_name = Some(name)
+                None => ()
+              }
+            }
+          None => ()
+        }
+        match alias_name {
+          Some(alias) => {
+            // The alias view owns one reference to the backing
+            // buffer; the input view's own reference is dropped
+            // after the body (below), so incref here.
+            self.incref(ResString, buf)
+            let rel_start = self.builder.createLoad(
+              self.i32_ty, alias_start_slots[i],
+            )
+            let rel_end = self.builder.createLoad(
+              self.i32_ty, alias_end_slots[i],
+            )
+            let alias_view = self.construct_string_view(
+              buf,
+              self.builder.createAdd(cursor_value, rel_start),
+              self.builder.createAdd(cursor_value, rel_end),
+            )
+            body_env.set(alias, alias_view)
+          }
+          None => ()
+        }
+        let result = self.lower_expr(case_.body, body_env, mut_env, loops)
+        if !self.block_terminated() {
+          match result {
+            Some(value) => {
+              ends.push(self.builder.getInsertBlock())
+              vals.push(value)
+            }
+            None => ()
+          }
+          let _ = self.builder.createBr(merge_bb)
+        }
+      }
+      self.builder.setInsertPoint(trap_bb)
+      self.trap_ret()
+      self.builder.setInsertPoint(merge_bb)
+      // The input view shell is released here (its buffer
+      // reference is owned by the receiver struct).
+      self.drop_value(ResStringView, input_value)
+      match vals.length() {
+        0 => None
+        1 => Some(vals[0])
+        _ => {
+          let phi = self.builder.createPHI(
+            self.value_type(expr.ty),
+            name=self.fresh_name("lexscan_result"),
+          )
+          for j in 0..<vals.length() {
+            let _ = phi.addIncoming(vals[j], ends[j])
+          }
+          Some((phi : &@IR.Value))
+        }
+      }
+    }
     TEAscribe(inner) => self.lower_expr(inner, env, mut_env, loops)
     TEIntLit(value) => Some((self.ctx.getConstInt32(value) : &@IR.Value))
     TEInt64Lit(value) => Some((self.ctx.getConstInt64(value) : &@IR.Value))
@@ -5658,6 +6404,113 @@ fn Lowerer::lower_expr(
         }
       }
     }
+    TEArraySpreadLit(segments, spread_flags) => {
+      // Build a fresh `Array[T]` shell and append each segment in
+      // source order: regular elements go through
+      // `mb_array_push_inplace`, spread segments (arrays) through
+      // `mb_array_append_inplace`. Typecheck fixes the result type
+      // to `ResArray` only.
+      let elem_ty = match expr.ty {
+        ResArray(elem) => elem
+        _ =>
+          raise FrontendError(
+            "internal lowering error: array spread literal has non-array type",
+          )
+      }
+      let (elem_kind, elem_size) = match elem_ty {
+        ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar => (1, 4)
+        ResInt64 | ResUInt64 => (1, 8)
+        ResFloat => (1, 4)
+        ResDouble => (1, 8)
+        ResBool => (1, 1)
+        ResStruct(name) =>
+          (
+            3,
+            self.builder
+            .getInsertFunction()
+            .getModule()
+            .getDataLayout()
+            .getTypeAllocSize((self.struct_payload_type(name) : &@IR.Type)),
+          )
+        ResString
+        | ResStringView
+        | ResArray(_)
+        | ResFixedArray(_)
+        | ResUninitializedArray(_)
+        | ResArrayView(_)
+        | ResMutArrayView(_)
+        | ResBytesView
+        | ResEnum(_)
+        | ResTuple(_)
+        | ResFn(_, _, _) => (2, 8)
+        _ =>
+          raise FrontendError(
+            "internal lowering error: array spread element type \{res_name(elem_ty)}",
+          )
+      }
+      let empty = self.call_runtime_ptr("moonbit_make_int32_array_raw", [
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ])
+      let shell = self.make_array_shell(empty, self.ctx.getConstInt32(0))
+      let mut seg_index = 0
+      while seg_index < segments.length() {
+        let segment = segments[seg_index]
+        if spread_flags[seg_index] {
+          // Spread source: `Array` / `FixedArray` / `ReadOnlyArray`
+          // / `UninitializedArray`. Convert non-`Array` sources to
+          // an owned `Array` shell first (the append helper only
+          // reads `{ buf, len }` shells).
+          let source_value = self.lower_as_value(
+            segment, env, mut_env, loops, "array spread entry",
+          )
+          let owned = match segment.ty {
+            ResArray(_) => source_value
+            ResFixedArray(elem) | ResReadOnlyArray(elem)
+            | ResUninitializedArray(elem) => {
+              let len_value = (self.builder.createLoad(
+                self.i32_ty, self.header_meta_ptr(source_value),
+              ) : &@IR.Value)
+              self.make_array_shell(source_value, len_value)
+            }
+            _ =>
+              raise FrontendError(
+                "internal lowering error: array spread entry is not an array",
+              )
+          }
+          let _ = self.call_runtime("mb_array_append_inplace", [
+            shell,
+            owned,
+            (self.ctx.getConstInt32(elem_kind) : &@IR.Value),
+            (self.ctx.getConstInt32(elem_size) : &@IR.Value),
+          ])
+        } else {
+          let value = self.lower_as_value(
+            segment, env, mut_env, loops, "array spread element",
+          )
+          let stored = match elem_ty {
+            ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
+              self.normalize_int16(value, elem_ty)
+            ResBool => self.builder.createZExt(value, self.i32_ty)
+            _ => value
+          }
+          let value_slot = self.builder.createAlloca(self.value_type(elem_ty))
+          let _ = self.builder.createStore(stored, value_slot)
+          let _ = self.call_runtime("mb_array_push_inplace", [
+            shell,
+            (value_slot : &@IR.Value),
+            (self.ctx.getConstInt32(elem_kind) : &@IR.Value),
+            (self.ctx.getConstInt32(elem_size) : &@IR.Value),
+          ])
+          if elem_ty is ResStruct(_) {
+            // Inline struct elements: the slot copy owns the
+            // counted fields; drop the source struct shell.
+            self.drop_value(elem_ty, value)
+          }
+        }
+        seg_index += 1
+      }
+      Some(shell)
+    }
     TEStructLit(type_name, fields) => {
       let payload_ty = self.struct_payload_type(type_name)
       let size = self.ctx.getConstInt32(
@@ -6016,9 +6869,9 @@ fn Lowerer::lower_expr(
       for decl in variants {
         if decl.name == variant {
           variant_args = decl.args
+          tag = decl.tag
           break
         }
-        tag = tag + 1
       }
       if variant_args.length() != args.length() {
         raise FrontendError(
@@ -6626,6 +7479,10 @@ fn Lowerer::lower_expr(
       self.lower_iter_any(target, fun, env, mut_env, loops)
     TEIterAll(target, fun) =>
       self.lower_iter_all(target, fun, env, mut_env, loops)
+    TEArrayAny(target, fun) =>
+      self.lower_array_any_all(target, fun, true, env, mut_env, loops)
+    TEArrayAll(target, fun) =>
+      self.lower_array_any_all(target, fun, false, env, mut_env, loops)
     TEIterFold(target, init, fun) =>
       self.lower_iter_fold(target, init, fun, env, mut_env, loops)
     TETostring(target) => {
@@ -9515,6 +10372,9 @@ fn Lowerer::lower_layout_table(
     )
   }
   for decl in enums {
+    // `layout_variant_offset` indexes by declaration position,
+    // not by tag: the flattened layout table is emitted in
+    // declaration order regardless of explicit `= N` tags.
     let mut tag = 0
     for variant in decl.variants {
       let child_idx : Array[Int32] = []
@@ -15162,8 +16022,20 @@ fn Lowerer::lower_prim(
     "%identity" =>
       // Fresh owned reference transfers into the result unchanged
       // (scalar identities keep the value, container reinterprets
-      // keep the pointer under the declared return type).
-      Some(lower_arg(args[0], "argument"))
+      // keep the pointer under the declared return type). The one
+      // exception is an enum reinterpreted as an integer: the
+      // result is the variant's runtime tag read from the header
+      // meta (core `Signal::index`, `= "%identity"`), and the
+      // argument reference is dropped after the read.
+      match (args[0].ty, result_ty) {
+        (ResEnum(_), ResInt) => {
+          let value = lower_arg(args[0], "argument")
+          let tag = self.meta_tag_value(value)
+          self.drop_value(args[0].ty, value)
+          Some(tag)
+        }
+        _ => Some(lower_arg(args[0], "argument"))
+      }
     "%ignore" => {
       drop_arg(args[0], lower_arg(args[0], "argument"))
       None
@@ -15183,17 +16055,34 @@ fn Lowerer::lower_prim(
       }
       None
     }
-    "%int.min" => {
-      // `Int32::min(a, b)`: `a` when `a < b`, else `b` — a branch
-      // on the already-lowered operands so each is evaluated once.
+    "%int.min" | "%int.max" | "%u32.min" | "%u32.max" => {
+      // `Int32::min/max(a, b)` / `UInt32::min/max(a, b)`: `a` when
+      // `a < b` (min) or `a > b` (max), else `b` — a branch on the
+      // already-lowered operands so each is evaluated once. The
+      // `u32` spellings use unsigned comparisons on the same i32
+      // container.
       let a = lower_arg(args[0], "first argument")
       let b = lower_arg(args[1], "second argument")
-      let less = self.builder.createICmpSLT(a, b)
+      let unsigned = name.has_prefix("%u32.")
+      let a_wins = if unsigned {
+        if name.has_suffix(".min") {
+          self.builder.createICmpULT(a, b)
+        } else {
+          self.builder.createICmpUGT(a, b)
+        }
+      } else if name.has_suffix(".min") {
+        self.builder.createICmpSLT(a, b)
+      } else {
+        self.builder.createICmpSGT(a, b)
+      }
       let func = self.builder.getInsertFunction()
-      let a_bb = self.add_block(func, "int_min_a")
-      let b_bb = self.add_block(func, "int_min_b")
-      let merge_bb = self.add_block(func, "int_min_merge")
-      let _ = self.builder.createCondBr(less, a_bb, b_bb)
+      // Block/PHI names allow only alphanumerics and underscores;
+      // the primitive spelling carries a dot (`%int.min`).
+      let tag = name.substring(start=1).replace(old=".", new="_")
+      let a_bb = self.add_block(func, tag + "_a")
+      let b_bb = self.add_block(func, tag + "_b")
+      let merge_bb = self.add_block(func, tag + "_merge")
+      let _ = self.builder.createCondBr(a_wins, a_bb, b_bb)
       self.builder.setInsertPoint(a_bb)
       let _ = self.builder.createBr(merge_bb)
       self.builder.setInsertPoint(b_bb)
@@ -15201,7 +16090,7 @@ fn Lowerer::lower_prim(
       self.builder.setInsertPoint(merge_bb)
       let phi = self.builder.createPHI(
         (self.i32_ty : &@IR.IntegerType),
-        name=self.fresh_name("int_min_result"),
+        name=self.fresh_name(tag + "_result"),
       )
       let _ = phi.addIncoming(a, a_bb)
       let _ = phi.addIncoming(b, b_bb)
@@ -15422,6 +16311,60 @@ fn Lowerer::lower_prim(
         self.drop_value(args[0].ty, value)
       }
       Some(count)
+    }
+    "%regex.match" => {
+      // `target =~ re"pattern"` (core `RegexMatch`): the runtime
+      // matcher `mb_regex_match` reads UTF-16 payloads. A
+      // `StringView` target is dereferenced to its backing
+      // `{buf, start, end}` view (the view's own reference is
+      // dropped; the backing string is incref'd by the caller of
+      // the view construction). Both operands are consumed by
+      // the call and dropped afterwards.
+      let value = lower_arg(args[0], "target")
+      let pattern = lower_arg(args[1], "pattern")
+      let (target_ptr, target_start, target_len) = match args[0].ty {
+        ResStringView => {
+          let buf = self.builder.createLoad(
+            self.ptr_ty,
+            self.view_field_ptr(value, 0, self.ptr_ty),
+          )
+          let start = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(value, 1, self.i32_ty),
+          )
+          let end = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(value, 2, self.i32_ty),
+          )
+          (
+            buf,
+            start,
+            (self.builder.createSub(end, start) : &@IR.Value),
+          )
+        }
+        _ =>
+          (
+            value,
+            (self.ctx.getConstInt32(0) : &@IR.Value),
+            (self.builder.createLoad(
+              self.i32_ty,
+              self.header_meta_ptr(value),
+            ) : &@IR.Value),
+          )
+      }
+      let pattern_len = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(pattern),
+      )
+      let result = self.call_runtime("mb_regex_match", [
+        target_ptr, target_start, target_len,
+        pattern, pattern_len,
+      ])
+      if !self.block_terminated() {
+        self.drop_value(args[0].ty, value)
+        self.drop_value(args[1].ty, pattern)
+      }
+      Some(result)
     }
     "%string.unsafe_char_at" => {
       let value = lower_arg(args[0], "argument")
@@ -17300,9 +18243,9 @@ fn Lowerer::lower_prim(
           for decl in variants {
             if decl.name == "Literal" {
               variant_args = decl.args
+              tag = decl.tag
               break
             }
-            tag = tag + 1
           }
           if variant_args.length() != 1 {
             raise FrontendError(
@@ -28688,7 +29631,7 @@ fn Lowerer::cell_back_pattern_bindings(
   mut_env : Map[String, &@IR.Value],
   scope : Array[OwnedBinding],
 ) -> Unit raise {
-  match pattern {
+  match self.expand_labelled_pattern(pattern, ty) {
     SPBind(name) =>
       match ty {
         ResStruct(struct_name) if self.struct_has_mut_field(struct_name) =>
@@ -28709,7 +29652,7 @@ fn Lowerer::cell_back_pattern_bindings(
           }
         _ => ()
       }
-    SPConstr(_, arg_pats) =>
+    SPConstr(_, arg_pats, _, _) =>
       match ty {
         ResEnum(enum_name) => {
           let variants = self.enum_variant_decls(enum_name)
@@ -28771,6 +29714,38 @@ fn Lowerer::cell_back_pattern_bindings(
       if branches.length() > 0 {
         self.cell_back_pattern_bindings(branches[0], ty, env, mut_env, scope)
       }
+    SPMapPat(entries, _) =>
+      match ty {
+        ResMap(_, value_ty) =>
+          for (_, value_pat, _) in entries {
+            self.cell_back_pattern_bindings(value_pat, value_ty, env, mut_env, scope)
+          }
+        _ => ()
+      }
+    SPAlias(inner, name) => {
+      // The alias is a plain name binding of the scrutinee, so it
+      // gets the same `mut` struct cell treatment as `SPBind`.
+      match ty {
+        ResStruct(struct_name) if self.struct_has_mut_field(struct_name) =>
+          match env.get(name) {
+            Some(value) => {
+              mut_env.remove(name)
+              self.incref(ty, value)
+              let cell_ptr = self.make_mut_cell(ty, value)
+              mut_env.set(name, cell_ptr)
+              scope.push({
+                ty: ResFn([], ResUnit, None),
+                value: Some(cell_ptr),
+                slot: None,
+                cursor: None,
+              })
+            }
+            None => ()
+          }
+        _ => ()
+      }
+      self.cell_back_pattern_bindings(inner, ty, env, mut_env, scope)
+    }
     _ => ()
   }
 }
@@ -28778,7 +29753,8 @@ fn Lowerer::cell_back_pattern_bindings(
 ///|
 fn pattern_variant_name(pattern : SubPattern) -> String {
   match pattern {
-    SPConstr(variant, _) => variant
+    SPConstr(variant, _, _, _) => variant
+    SPAlias(inner, _) => pattern_variant_name(inner)
     _ => ""
   }
 }
@@ -30917,6 +31893,113 @@ fn Lowerer::lower_iter_all(
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
   self.lower_iter_any_all(target, fun, false, env, mut_env, loops)
+}
+
+///|
+/// Lower `xs.any(f)` / `xs.all(f)` on an `Array[T]`: an index loop
+/// over the shell's elements, invoking the predicate closure once
+/// per element and short-circuiting at the first deciding value
+/// (`any`: first `true`; `all`: first `false`). Exhaustion yields
+/// `false` for `any`, `true` for `all`.
+fn Lowerer::lower_array_any_all(
+  self : Lowerer,
+  target : TypedExpr,
+  fun : TypedExpr,
+  any_mode : Bool,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResArray(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.any()'/'.all()' target is not an Array",
+      )
+  }
+  let array_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.any()'/'.all()' target",
+  )
+  let length_value = self.array_len_value(array_ptr)
+  let closure_ptr = self.lower_as_value(
+    fun, env, mut_env, loops, "'.any()'/'.all()' predicate",
+  )
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("array_any_all_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "array_any_all_cond")
+  let body_bb = self.add_block(func, "array_any_all_body")
+  let next_bb = self.add_block(func, "array_any_all_next")
+  let decided_bb = self.add_block(func, "array_any_all_decided")
+  let exhausted_bb = self.add_block(func, "array_any_all_exhausted")
+  let merge_bb = self.add_block(func, "array_any_all_merge")
+  let result_slot = self.builder.createAlloca(
+    self.i1_ty,
+    name=self.fresh_name("array_any_all_result"),
+  )
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let in_range = self.builder.createICmpSLT(current, length_value)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, exhausted_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let elem_ptr = self.array_element_ptr(
+    array_ptr,
+    self.elem_type(elem_ty),
+    index_value,
+  )
+  let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
+  self.incref(elem_ty, element)
+  let keep = match
+    self.call_closure_value_with(closure_ptr, [element], [elem_ty], ResBool) {
+    Some(v) => v
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.any()'/'.all()' predicate produced no value",
+      )
+  }
+  self.drop_value(elem_ty, element)
+  if any_mode {
+    let _ = self.builder.createCondBr(keep, decided_bb, next_bb)
+  } else {
+    let _ = self.builder.createCondBr(keep, next_bb, decided_bb)
+  }
+  self.builder.setInsertPoint(next_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let incremented = self.builder.createAdd(
+    next_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(incremented, index_ptr)
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(decided_bb)
+  let _ = self.builder.createStore(
+    (self.ctx.getConstBool(any_mode) : &@IR.Value),
+    result_slot,
+  )
+  let _ = self.builder.createBr(merge_bb)
+  self.builder.setInsertPoint(exhausted_bb)
+  let _ = self.builder.createStore(
+    (self.ctx.getConstBool(!any_mode) : &@IR.Value),
+    result_slot,
+  )
+  let _ = self.builder.createBr(merge_bb)
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(fun.ty, closure_ptr)
+  self.drop_value(target.ty, array_ptr)
+  Some(self.builder.createLoad(self.i1_ty, result_slot))
 }
 
 ///|
