@@ -504,37 +504,111 @@ fn compile_assembly(
   import_sources : Map[String, String],
   target : String,
 ) -> String raise {
+  compile_assembly_with_files(source, arch, test_mode, import_sources, target, Map([]))
+}
+
+///|
+/// `compile_assembly` plus `options(targets)` file gating: the
+/// main package's `// __FILE__`-delimited sources are blanked
+/// per `file_targets` before extraction (see
+/// `compile_ir_with_imports_for_target_with_files`).
+fn compile_assembly_with_files(
+  source : String,
+  arch : String,
+  test_mode : Bool,
+  import_sources : Map[String, String],
+  target : String,
+  file_targets : Map[String, Array[String]],
+) -> String raise {
   try {
     match (arch, test_mode) {
       ("aarch64", true) =>
-        @frontend.test_aarch64_assembly_with_imports_for_target(
-          source, import_sources, target,
+        @frontend.test_aarch64_assembly_with_imports_for_target_with_files(
+          source, import_sources, target, file_targets,
         )
       ("aarch64", false) =>
-        @frontend.aarch64_assembly_with_imports_for_target(
-          source, import_sources, target,
+        @frontend.aarch64_assembly_with_imports_for_target_with_files(
+          source, import_sources, target, file_targets,
         )
       ("x86_64", true) =>
-        @frontend.test_x86_64_assembly_with_imports_for_target(
-          source, import_sources, target,
+        @frontend.test_x86_64_assembly_with_imports_for_target_with_files(
+          source, import_sources, target, file_targets,
         )
       ("x86_64", false) =>
-        @frontend.x86_64_assembly_with_imports_for_target(
-          source, import_sources, target,
+        @frontend.x86_64_assembly_with_imports_for_target_with_files(
+          source, import_sources, target, file_targets,
         )
       (_, true) =>
-        @frontend.test_riscv64_assembly_with_imports_for_target(
-          source, import_sources, target,
+        @frontend.test_riscv64_assembly_with_imports_for_target_with_files(
+          source, import_sources, target, file_targets,
         )
       (_, false) =>
-        @frontend.riscv64_assembly_with_imports_for_target(
-          source, import_sources, target,
+        @frontend.riscv64_assembly_with_imports_for_target_with_files(
+          source, import_sources, target, file_targets,
         )
     }
   } catch {
     @frontend.FrontendError(message) =>
       raise ShimError("frontend error: " + message)
   }
+}
+
+///|
+/// Parse `options(targets: { "file.mbt": [ "native", ... ], ... })`
+/// from a package's `moon.pkg` text into a basename -> target-atoms
+/// map for `file_targets`. A missing `options(targets)` block
+/// yields an empty map (no gating). Only the first `targets:`
+/// table is read; atom spellings are kept verbatim (`not` is
+/// handled by the frontend's `file_targets_include`).
+fn parse_file_targets(pkg_text : String) -> Map[String, Array[String]] {
+  let result : Map[String, Array[String]] = Map([])
+  let lines = pkg_text.split("\n").to_array()
+  let mut in_targets = false
+  let mut brace_depth = 0
+  for line_v in lines {
+    let line = line_v.to_owned()
+    if !in_targets {
+      if line.contains("targets") && line.contains("{") {
+        in_targets = true
+        brace_depth = 1
+      }
+      continue
+    }
+    // Inside the targets table: track nesting so the closing
+    // brace of the table (not of an inner entry) ends the scan.
+    let mut opens = 0
+    let mut closes = 0
+    for ch in line {
+      if ch == '{' {
+        opens = opens + 1
+      } else if ch == '}' {
+        closes = closes + 1
+      }
+    }
+    brace_depth = brace_depth + opens - closes
+    let trimmed = line.trim()
+    if trimmed.starts_with("\"") {
+      let parts = trimmed.split(":").to_array()
+      if parts.length() >= 2 {
+        let name = parts[0].trim().trim(chars="\"").to_owned()
+        let value = parts[1:].join(":").trim()
+        if value.starts_with("[") && value.ends_with("]") {
+          let atoms : Array[String] = []
+          for atom_v in value[1:value.length() - 1].split(",") {
+            let atom = atom_v.trim().trim(chars="\"").to_owned()
+            if atom != "" {
+              atoms.push(atom)
+            }
+          }
+          result.set(name, atoms)
+        }
+      }
+    }
+    if brace_depth <= 0 {
+      in_targets = false
+    }
+  }
+  result
 }
 
 ///|
@@ -745,6 +819,13 @@ fn read_package_sources(dir : String) -> String? raise {
   if listing == "" {
     return None
   }
+  // `options(targets)` gating: a file whose target list excludes
+  // the current target is blanked out (same line count) so the
+  // merged dependency never sees e.g. `bigint_js.mbt`'s abstract
+  // `type BigInt` on native. `cfg_target` maps a missing `-target`
+  // to `"native"`.
+  let file_targets = read_file_targets(dir)
+  let target = cfg_target(None)
   let mut combined = ""
   for name_v in listing.split("\n") {
     let name = name_v.to_owned()
@@ -756,16 +837,71 @@ fn read_package_sources(dir : String) -> String? raise {
       !name.starts_with("__generated_driver") &&
       !name.ends_with("_test.mbt") {
       let text = read_file(dir + "/" + name)
-      if combined != "" {
-        combined += "\n\n"
+      combined += "// __FILE__ " + name + "\n"
+      if file_targets.length() > 0 {
+        match file_targets.get(name) {
+          Some(atoms) if !file_targets_include(atoms, target) =>
+            // Blank the file body but keep its line count.
+            for line_v in text.split("\n") {
+              let _ = line_v
+              combined += "\n"
+            }
+          _ => combined += text
+        }
+      } else {
+        combined += text
       }
-      combined += text
+      combined += "\n"
     }
   }
   if combined == "" {
     None
   } else {
     Some(combined)
+  }
+}
+
+///|
+/// Read a package directory's `moon.pkg` `options(targets)`
+/// table; an empty map when the file is absent or declares no
+/// gating.
+fn read_file_targets(dir : String) -> Map[String, Array[String]] raise {
+  let pkg_file = dir + "/moon.pkg"
+  if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 0 {
+    return Map([])
+  }
+  parse_file_targets(mbmoonc_read_file(pkg_file, pkg_file.length()))
+}
+
+///|
+/// Whether a `file_targets` atom list admits `target` (mirrors
+/// the frontend's `file_targets_include`: a leading `not` negates
+/// the rest, otherwise any matching atom admits).
+fn file_targets_include(atoms : Array[String], target : String) -> Bool {
+  fn atom_holds(atom : String) -> Bool {
+    match atom {
+      "debug" => target == "native"
+      "release" => target != "native"
+      _ => atom == target
+    }
+  }
+  match atoms.get(0) {
+    Some("not") => {
+      for atom in atoms[1:] {
+        if atom_holds(atom) {
+          return false
+        }
+      }
+      true
+    }
+    _ => {
+      for atom in atoms {
+        if atom_holds(atom) {
+          return true
+        }
+      }
+      false
+    }
   }
 }
 
@@ -964,12 +1100,30 @@ fn do_build_package(p : Parsed) -> Unit raise {
   // only the former). Non-blackbox builds record tests from every
   // source file. The sources are still compiled either way (the
   // generated driver calls into them).
+  // `options(targets)` gating for the main package: read the
+  // package's `moon.pkg` once; files whose list excludes the
+  // current target are still compiled (so test-info stays
+  // accurate) but are blanked in the frontend source, with a
+  // `// __FILE__` marker per file so the frontend's
+  // `file_targets` pass can find them.
+  let main_file_targets = match p.pkg_sources.get(pkg) {
+    Some(dir) => read_file_targets(dir)
+    None => Map([])
+  }
   for path in sources {
     let text = read_file(path)
     if combined != "" {
-      combined += "\n\n"
+      combined += "\n"
     }
-    combined += text
+    combined += "// __FILE__ " + basename(path) + "\n"
+    match main_file_targets.get(basename(path)) {
+      Some(atoms) if !file_targets_include(atoms, cfg_target(p.target)) =>
+        for line_v in text.split("\n") {
+          let _ = line_v
+          combined += "\n"
+        }
+      _ => combined += text
+    }
     if !p.blackbox_test || basename(path).ends_with("_test.mbt") {
       for entry in scan_tests(basename(path), text) {
         tests.push({
@@ -1043,12 +1197,13 @@ fn do_build_package(p : Parsed) -> Unit raise {
     import_sources,
     import_source_paths,
   )
-  let assembly = compile_assembly(
+  let assembly = compile_assembly_with_files(
     compile_source,
     arch,
     p.test_mode,
     import_sources,
     cfg_target(p.target),
+    main_file_targets,
   )
   let mut core = "MBMOONC-CORE1\n"
   core += "pkg " + pkg + "\n"

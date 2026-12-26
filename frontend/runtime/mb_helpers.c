@@ -1992,6 +1992,785 @@ void mb_eprintln_string(const uint16_t *s) {
   moonbit_decref((void *)s);
 }
 
+/* ------------------------------------------------------------------ */
+/* Regex prefix matcher for `=~`, `lexmatch` and `lexscan` (frontend
+ * subset). `mb_regex_match_prefix` tries to match `pattern` (a UTF-8
+ * regex literal, as written in `re"..."`) against the start of `text`
+ * (UTF-16 code units, `text_len` of them) and returns 1 when a match
+ * starts at position 0, storing the longest matching length in code
+ * units in `*out_len` (0 on no match). `^` anchors at position 0
+ * (always true here), `$` at the end of `text`. Supported: literals,
+ * `.` (any code unit except `\n`), `[...]`, `[^...]` with ranges and
+ * escapes, `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`, groups `(...)`,
+ * alternation `|`, `(?i:...)` case-insensitive groups, `(?i)` flag
+ * toggles, and escapes `\n \t \r \\ \/ \. \- \[ \] \^ \$ \* \+ \? \{ \}
+ * \( \) \| \d \D \w \W \s \S` plus `\xHH` / `\u{XXXX}`. Anything
+ * else returns no match (the frontend rejects unsupported patterns
+ * at compile time, so this is only a safety net).
+ *
+ * Backtracking matcher over a parsed AST; the inputs in the subset
+ * are short (JSON/strconv lexing), so no memoization is needed.
+ * ------------------------------------------------------------------ */
+
+typedef enum {
+  RQ_EPS, RQ_CHAR, RQ_CLASS, RQ_DOT, RQ_SEQ, RQ_ALT, RQ_REP, RQ_BOL,
+  RQ_EOL
+} RqKind;
+
+typedef struct RqNode RqNode;
+
+typedef struct {
+  uint16_t lo;
+  uint16_t hi;
+} RqRange;
+
+typedef struct {
+  int negated;
+  RqRange *ranges;
+  int nranges;
+  int cap;
+} RqClass;
+
+struct RqNode {
+  RqKind kind;
+  uint16_t ch;         /* RQ_CHAR */
+  RqClass cls;         /* RQ_CLASS */
+  RqNode *a, *b;       /* SEQ/ALT children, REP child in `a` */
+  int min, max;        /* REP bounds; max < 0 means unbounded */
+  int ignore_case;     /* RQ_CHAR / RQ_CLASS */
+};
+
+typedef struct {
+  const uint8_t *s;
+  int len;
+  int pos;
+  int error;
+} RqParser;
+
+static RqNode *rq_new(RqKind kind) {
+  RqNode *n = (RqNode *)calloc(1, sizeof(RqNode));
+  if (n == NULL) abort();
+  n->kind = kind;
+  n->max = -1;
+  return n;
+}
+
+static void rq_free(RqNode *n) {
+  if (n == NULL) return;
+  rq_free(n->a);
+  rq_free(n->b);
+  free(n->cls.ranges);
+  free(n);
+}
+
+static int rq_peek(RqParser *p) {
+  return p->pos < p->len ? p->s[p->pos] : -1;
+}
+
+static int rq_peek_at(RqParser *p, int off) {
+  return p->pos + off < p->len ? p->s[p->pos + off] : -1;
+}
+
+/* Read one pattern character (UTF-8 decode, BMP only is enough for
+ * the subset's literals; bytes above 0x7F pass through as their
+ * code-unit value). */
+static int rq_read_char(RqParser *p) {
+  int c = rq_peek(p);
+  if (c < 0) return -1;
+  p->pos++;
+  if (c < 0x80) return c;
+  if ((c & 0xE0) == 0xC0 && rq_peek(p) >= 0 && (rq_peek(p) & 0xC0) == 0x80) {
+    int v = ((c & 0x1F) << 6) | (rq_peek(p) & 0x3F);
+    p->pos++;
+    return v;
+  }
+  if ((c & 0xF0) == 0xE0) {
+    int v = (c & 0x0F) << 12;
+    int i;
+    for (i = 0; i < 2; i++) {
+      if (rq_peek(p) < 0 || (rq_peek(p) & 0xC0) != 0x80) return c;
+      v = (v << 6) | (rq_peek(p) & 0x3F);
+      p->pos++;
+    }
+    return v;
+  }
+  return c;
+}
+
+static void rq_class_add(RqClass *cls, uint16_t lo, uint16_t hi) {
+  if (cls->nranges == cls->cap) {
+    cls->cap = cls->cap ? cls->cap * 2 : 8;
+    cls->ranges = (RqRange *)realloc(cls->ranges, (size_t)cls->cap * sizeof(RqRange));
+    if (cls->ranges == NULL) abort();
+  }
+  cls->ranges[cls->nranges].lo = lo;
+  cls->ranges[cls->nranges].hi = hi;
+  cls->nranges++;
+}
+
+static int rq_hex_val(int c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+/* Read a `\d \w \s`-style class escape into `cls` (negated when the
+ * escape is uppercase). Returns 1 when consumed. */
+static int rq_class_escape(RqParser *p, int esc, RqClass *cls) {
+  switch (esc) {
+    case 'd': case 'D':
+      rq_class_add(cls, '0', '9');
+      cls->negated = cls->negated || (esc == 'D');
+      return 1;
+    case 'w': case 'W':
+      rq_class_add(cls, '0', '9');
+      rq_class_add(cls, 'A', 'Z');
+      rq_class_add(cls, '_', '_');
+      rq_class_add(cls, 'a', 'z');
+      cls->negated = cls->negated || (esc == 'W');
+      return 1;
+    case 's': case 'S':
+      rq_class_add(cls, '\t', '\t');
+      rq_class_add(cls, '\n', '\n');
+      rq_class_add(cls, '\v', '\v');
+      rq_class_add(cls, '\f', '\f');
+      rq_class_add(cls, '\r', '\r');
+      rq_class_add(cls, ' ', ' ');
+      cls->negated = cls->negated || (esc == 'S');
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+/* Read the character after a backslash inside or outside a class;
+ * stores the decoded code unit in `*out`. Returns 1 when the escape
+ * is a plain character escape (not a class escape). */
+static int rq_read_escape(RqParser *p, uint16_t *out, int *is_class,
+                          RqClass *cls) {
+  *is_class = 0;
+  int c = rq_peek(p);
+  if (c < 0) {
+    p->error = 1;
+    return 0;
+  }
+  p->pos++;
+  switch (c) {
+    case 'n': *out = '\n'; return 1;
+    case 't': *out = '\t'; return 1;
+    case 'r': *out = '\r'; return 1;
+    case 'f': *out = '\f'; return 1;
+    case 'v': *out = '\v'; return 1;
+    case '0': *out = 0; return 1;
+    case 'x': {
+      int v = 0, i;
+      for (i = 0; i < 2; i++) {
+        int h = rq_hex_val(rq_peek(p));
+        if (h < 0) { p->error = 1; return 0; }
+        p->pos++;
+        v = v * 16 + h;
+      }
+      *out = (uint16_t)v;
+      return 1;
+    }
+    case 'u':
+      if (rq_peek(p) == '{') {
+        p->pos++;
+        int v = 0, digits = 0;
+        while (rq_peek(p) >= 0 && rq_peek(p) != '}') {
+          int h = rq_hex_val(rq_peek(p));
+          if (h < 0) { p->error = 1; return 0; }
+          p->pos++;
+          v = v * 16 + h;
+          digits++;
+        }
+        if (rq_peek(p) != '}' || digits == 0 || v > 0xFFFF) {
+          p->error = 1;
+          return 0;
+        }
+        p->pos++;
+        *out = (uint16_t)v;
+        return 1;
+      }
+      p->error = 1;
+      return 0;
+    case 'd': case 'D': case 'w': case 'W': case 's': case 'S':
+      if (cls != NULL) {
+        *is_class = 1;
+        rq_class_escape(p, c, cls);
+        return 1;
+      }
+      p->error = 1;
+      return 0;
+    default:
+      /* Escaped metacharacter (or any other punctuation): literal. */
+      *out = (uint16_t)c;
+      return 1;
+  }
+}
+
+static RqNode *rq_parse_alt(RqParser *p, int ignore_case);
+
+static RqNode *rq_parse_group(RqParser *p, int ignore_case) {
+  /* '(' already consumed. */
+  if (rq_peek(p) == '?') {
+    p->pos++;
+    if (rq_peek(p) == ':') {
+      p->pos++;
+      RqNode *inner = rq_parse_alt(p, ignore_case);
+      if (rq_peek(p) != ')') p->error = 1;
+      else p->pos++;
+      return inner;
+    }
+    /* (?i) / (?i:...) flags. */
+    int ic = ignore_case;
+    int flags_done = 0;
+    while (rq_peek(p) >= 0 && rq_peek(p) != ')' && rq_peek(p) != ':') {
+      if (rq_peek(p) == 'i') ic = 1;
+      else if (rq_peek(p) == '-') {
+        /* `-i` clears the flag; subset uses only `(?i:...)`. */
+        ic = 0;
+      }
+      p->pos++;
+      flags_done = 1;
+    }
+    if (rq_peek(p) == ':') {
+      p->pos++;
+      RqNode *inner = rq_parse_alt(p, ic);
+      if (rq_peek(p) != ')') p->error = 1;
+      else p->pos++;
+      return inner;
+    }
+    if (rq_peek(p) == ')') {
+      p->pos++;
+      (void)flags_done;
+      /* Bare flag group: no-op node. */
+      return rq_new(RQ_EPS);
+    }
+    p->error = 1;
+    return rq_new(RQ_EPS);
+  }
+  RqNode *inner = rq_parse_alt(p, ignore_case);
+  if (rq_peek(p) != ')') p->error = 1;
+  else p->pos++;
+  return inner;
+}
+
+static RqNode *rq_parse_class(RqParser *p, int ignore_case) {
+  /* '[' already consumed. */
+  RqNode *n = rq_new(RQ_CLASS);
+  n->ignore_case = ignore_case;
+  if (rq_peek(p) == '^') {
+    n->cls.negated = 1;
+    p->pos++;
+  }
+  if (rq_peek(p) == ']') {
+    /* Leading ']' is a literal. */
+    rq_class_add(&n->cls, ']', ']');
+    p->pos++;
+  }
+  while (rq_peek(p) >= 0 && rq_peek(p) != ']') {
+    uint16_t lo, hi;
+    if (rq_peek(p) == '\\') {
+      p->pos++;
+      int is_class = 0;
+      if (!rq_read_escape(p, &lo, &is_class, &n->cls) || is_class) {
+        if (p->error) return n;
+        continue;
+      }
+    } else {
+      lo = (uint16_t)rq_read_char(p);
+    }
+    if (rq_peek(p) == '-' && rq_peek_at(p, 1) >= 0 && rq_peek_at(p, 1) != ']') {
+      p->pos++;
+      if (rq_peek(p) == '\\') {
+        p->pos++;
+        int is_class = 0;
+        if (!rq_read_escape(p, &hi, &is_class, &n->cls) || is_class) {
+          if (p->error) return n;
+          rq_class_add(&n->cls, lo, lo);
+          continue;
+        }
+      } else {
+        hi = (uint16_t)rq_read_char(p);
+      }
+      if (hi < lo) {
+        int tmp = lo; lo = hi; hi = (uint16_t)tmp;
+      }
+      rq_class_add(&n->cls, lo, hi);
+    } else {
+      rq_class_add(&n->cls, lo, lo);
+    }
+  }
+  if (rq_peek(p) != ']') p->error = 1;
+  else p->pos++;
+  return n;
+}
+
+static RqNode *rq_parse_atom(RqParser *p, int ignore_case) {
+  int c = rq_peek(p);
+  if (c < 0) {
+    p->error = 1;
+    return rq_new(RQ_EPS);
+  }
+  if (c == '(') {
+    p->pos++;
+    return rq_parse_group(p, ignore_case);
+  }
+  if (c == '[') {
+    p->pos++;
+    return rq_parse_class(p, ignore_case);
+  }
+  if (c == '.') {
+    p->pos++;
+    return rq_new(RQ_DOT);
+  }
+  if (c == '^') {
+    p->pos++;
+    return rq_new(RQ_BOL);
+  }
+  if (c == '$') {
+    p->pos++;
+    return rq_new(RQ_EOL);
+  }
+  if (c == '\\') {
+    p->pos++;
+    RqNode *n = rq_new(RQ_CHAR);
+    n->ignore_case = ignore_case;
+    int is_class = 0;
+    uint16_t out = 0;
+    if (!rq_read_escape(p, &out, &is_class, NULL)) return n;
+    n->ch = out;
+    return n;
+  }
+  RqNode *n = rq_new(RQ_CHAR);
+  n->ignore_case = ignore_case;
+  n->ch = (uint16_t)rq_read_char(p);
+  return n;
+}
+
+static int rq_parse_count(RqParser *p, int *out) {
+  if (rq_peek(p) < '0' || rq_peek(p) > '9') return 0;
+  int v = 0;
+  while (rq_peek(p) >= '0' && rq_peek(p) <= '9') {
+    v = v * 10 + (rq_peek(p) - '0');
+    p->pos++;
+  }
+  *out = v;
+  return 1;
+}
+
+static RqNode *rq_parse_rep(RqParser *p, int ignore_case) {
+  RqNode *atom = rq_parse_atom(p, ignore_case);
+  int c = rq_peek(p);
+  if (c == '*' || c == '+' || c == '?') {
+    p->pos++;
+    RqNode *rep = rq_new(RQ_REP);
+    rep->a = atom;
+    if (c == '*') { rep->min = 0; rep->max = -1; }
+    else if (c == '+') { rep->min = 1; rep->max = -1; }
+    else { rep->min = 0; rep->max = 1; }
+    if (rq_peek(p) == '?') p->pos++; /* lazy marker: same match set */
+    return rep;
+  }
+  if (c == '{') {
+    int save = p->pos;
+    p->pos++;
+    int lo = 0;
+    if (!rq_parse_count(p, &lo)) {
+      p->pos = save;
+      return atom;
+    }
+    int hi = lo;
+    if (rq_peek(p) == ',') {
+      p->pos++;
+      if (rq_peek(p) == '}') {
+        hi = -1;
+      } else if (!rq_parse_count(p, &hi)) {
+        p->pos = save;
+        return atom;
+      }
+    }
+    if (rq_peek(p) != '}') {
+      p->pos = save;
+      return atom;
+    }
+    p->pos++;
+    RqNode *rep = rq_new(RQ_REP);
+    rep->a = atom;
+    rep->min = lo;
+    rep->max = hi;
+    if (rq_peek(p) == '?') p->pos++;
+    return rep;
+  }
+  return atom;
+}
+
+static RqNode *rq_parse_seq(RqParser *p, int ignore_case) {
+  RqNode *head = NULL;
+  while (rq_peek(p) >= 0 && rq_peek(p) != '|' && rq_peek(p) != ')') {
+    RqNode *next = rq_parse_rep(p, ignore_case);
+    if (head == NULL) {
+      head = next;
+    } else {
+      RqNode *seq = rq_new(RQ_SEQ);
+      seq->a = head;
+      seq->b = next;
+      head = seq;
+    }
+  }
+  return head ? head : rq_new(RQ_EPS);
+}
+
+static RqNode *rq_parse_alt(RqParser *p, int ignore_case) {
+  RqNode *head = rq_parse_seq(p, ignore_case);
+  while (rq_peek(p) == '|') {
+    p->pos++;
+    RqNode *next = rq_parse_seq(p, ignore_case);
+    RqNode *alt = rq_new(RQ_ALT);
+    alt->a = head;
+    alt->b = next;
+    head = alt;
+  }
+  return head;
+}
+
+
+/* Thompson NFA compilation and simulation. The parse tree is
+ * compiled to a fragment NFA; simulation tracks the epsilon-closed
+ * set of live states and records the longest position at which the
+ * accept state is reachable, which is exactly the `with longest`
+ * semantics (and the greedy `=~` behaviour for anchored patterns).
+ * BOL/EOL are zero-width states gated on the current position. */
+
+typedef enum { NF_CHAR, NF_DOT, NF_CLASS, NF_SPLIT, NF_JMP, NF_MATCH,
+               NF_BOL, NF_EOL } NfKind;
+
+typedef struct NfState {
+  NfKind kind;
+  uint16_t ch;
+  int ignore_case;
+  RqClass cls;
+  struct NfState *out1, *out2;
+} NfState;
+
+typedef struct {
+  NfState *start;
+  NfState **outs;
+  int nouts, capouts;
+} NfFrag;
+
+static NfState *nf_new(NfKind kind) {
+  NfState *s = (NfState *)calloc(1, sizeof(NfState));
+  if (s == NULL) abort();
+  s->kind = kind;
+  return s;
+}
+
+static void nf_frag_add_out(NfFrag *f, NfState *s) {
+  if (f->nouts == f->capouts) {
+    f->capouts = f->capouts ? f->capouts * 2 : 4;
+    f->outs = (NfState **)realloc(f->outs, (size_t)f->capouts * sizeof(NfState *));
+    if (f->outs == NULL) abort();
+  }
+  f->outs[f->nouts++] = s;
+}
+
+static NfFrag nf_atom(NfState *s) {
+  NfFrag f;
+  f.start = s;
+  f.outs = NULL;
+  f.nouts = 0;
+  f.capouts = 0;
+  nf_frag_add_out(&f, s);
+  return f;
+}
+
+static void nf_patch(NfFrag *f, NfState *target) {
+  int i;
+  for (i = 0; i < f->nouts; i++) {
+    if (f->outs[i]->out1 == NULL) f->outs[i]->out1 = target;
+    else f->outs[i]->out2 = target;
+  }
+  free(f->outs);
+  f->outs = NULL;
+  f->nouts = 0;
+  f->capouts = 0;
+}
+
+static NfFrag nf_compile(RqNode *n) {
+  NfFrag f;
+  int i;
+  switch (n->kind) {
+    case RQ_EPS: {
+      NfState *j = nf_new(NF_JMP);
+      return nf_atom(j);
+    }
+    case RQ_BOL: {
+      NfState *b = nf_new(NF_BOL);
+      return nf_atom(b);
+    }
+    case RQ_EOL: {
+      NfState *e = nf_new(NF_EOL);
+      return nf_atom(e);
+    }
+    case RQ_CHAR: {
+      NfState *s = nf_new(NF_CHAR);
+      s->ch = n->ch;
+      s->ignore_case = n->ignore_case;
+      return nf_atom(s);
+    }
+    case RQ_DOT:
+      return nf_atom(nf_new(NF_DOT));
+    case RQ_CLASS: {
+      NfState *s = nf_new(NF_CLASS);
+      s->cls = n->cls;
+      return nf_atom(s);
+    }
+    case RQ_SEQ: {
+      NfFrag left = nf_compile(n->a);
+      NfFrag right = nf_compile(n->b);
+      nf_patch(&left, right.start);
+      f = right;
+      return f;
+    }
+    case RQ_ALT: {
+      NfFrag left = nf_compile(n->a);
+      NfFrag right = nf_compile(n->b);
+      NfState *sp = nf_new(NF_SPLIT);
+      sp->out1 = left.start;
+      sp->out2 = right.start;
+      f.start = sp;
+      f.outs = NULL;
+      f.nouts = 0;
+      f.capouts = 0;
+      for (i = 0; i < left.nouts; i++) nf_frag_add_out(&f, left.outs[i]);
+      for (i = 0; i < right.nouts; i++) nf_frag_add_out(&f, right.outs[i]);
+      free(left.outs);
+      free(right.outs);
+      return f;
+    }
+    case RQ_REP: {
+      /* Expand bounded repetitions by cloning the child fragment
+       * `min` times, then handle the tail: unbounded -> star loop,
+       * bounded -> (max - min) optional copies. */
+      NfFrag result;
+      result.start = NULL;
+      result.outs = NULL;
+      result.nouts = 0;
+      result.capouts = 0;
+      int count;
+      for (count = 0; count < n->min; count++) {
+        NfFrag part = nf_compile(n->a);
+        if (result.start == NULL) result = part;
+        else {
+          nf_patch(&result, part.start);
+          result = part;
+        }
+      }
+      if (n->max < 0) {
+        /* Star of the child. */
+        NfFrag star_child = nf_compile(n->a);
+        NfState *sp = nf_new(NF_SPLIT);
+        sp->out1 = star_child.start;
+        sp->out2 = NULL; /* patched below */
+        /* Loop back: child's outs go to the split. */
+        int j;
+        for (j = 0; j < star_child.nouts; j++) star_child.outs[j]->out1 = sp;
+        free(star_child.outs);
+        if (result.start == NULL) {
+          result.start = sp;
+          result.outs = NULL;
+          result.nouts = 0;
+          result.capouts = 0;
+          nf_frag_add_out(&result, sp);
+        } else {
+          nf_patch(&result, sp);
+          result.outs = NULL;
+          result.nouts = 0;
+          result.capouts = 0;
+          nf_frag_add_out(&result, sp);
+        }
+      } else {
+        for (count = n->min; count < n->max; count++) {
+          NfFrag part = nf_compile(n->a);
+          NfState *sp = nf_new(NF_SPLIT);
+          sp->out1 = part.start;
+          sp->out2 = NULL; /* exit */
+          if (result.start == NULL) {
+            result.start = sp;
+            result.outs = NULL;
+            result.nouts = 0;
+            result.capouts = 0;
+          } else {
+            nf_patch(&result, sp);
+            result.outs = NULL;
+            result.nouts = 0;
+            result.capouts = 0;
+          }
+          /* result outs: part's outs (loop to next) plus split exit. */
+          int j;
+          for (j = 0; j < part.nouts; j++) nf_frag_add_out(&result, part.outs[j]);
+          nf_frag_add_out(&result, sp);
+          free(part.outs);
+        }
+      }
+      if (result.start == NULL) {
+        /* min == 0 and max == 0 (or `*` with min 0 handled above):
+         * empty fragment. */
+        NfState *j = nf_new(NF_JMP);
+        result.start = j;
+        result.outs = NULL;
+        result.nouts = 0;
+        result.capouts = 0;
+        nf_frag_add_out(&result, j);
+      }
+      return result;
+    }
+    default:
+      return nf_atom(nf_new(NF_JMP));
+  }
+}
+
+static void nf_free_all(NfState *s) {
+  /* States form a DAG through back-edges in loops; free via the
+   * pattern's compile arena instead: leak-free is not required for
+   * the short-lived match, but avoid double-free by tracking. */
+  (void)s;
+}
+
+/* Epsilon closure: add `s` and everything reachable without
+ * consuming input (SPLIT/JMP/BOL/EOL gates) to `list` (capacity
+ * `cap`, count in `*n`). `seen` marks visited states by address
+ * identity via a simple linear scan (state counts are tiny). */
+static void nf_closure(NfState *s, int pos, int len, NfState **list,
+                       int *n, int cap) {
+  if (s == NULL) return;
+  int i;
+  for (i = 0; i < *n; i++) {
+    if (list[i] == s) return;
+  }
+  if (*n >= cap) return;
+  list[(*n)++] = s;
+  switch (s->kind) {
+    case NF_SPLIT:
+      nf_closure(s->out1, pos, len, list, n, cap);
+      nf_closure(s->out2, pos, len, list, n, cap);
+      break;
+    case NF_JMP:
+      nf_closure(s->out1, pos, len, list, n, cap);
+      break;
+    case NF_BOL:
+      if (pos == 0) nf_closure(s->out1, pos, len, list, n, cap);
+      break;
+    case NF_EOL:
+      if (pos == len) nf_closure(s->out1, pos, len, list, n, cap);
+      break;
+    default:
+      break;
+  }
+}
+
+static int rq_fold(uint16_t c, int ignore_case) {
+  if (ignore_case && c >= 'A' && c <= 'Z') return c + 32;
+  return c;
+}
+
+static int nf_class_match(NfState *s, uint16_t c) {
+  int found = 0;
+  int i;
+  for (i = 0; i < s->cls.nranges; i++) {
+    if (c >= s->cls.ranges[i].lo && c <= s->cls.ranges[i].hi) {
+      found = 1;
+      break;
+    }
+    if (s->ignore_case) {
+      int f = rq_fold(c, 1);
+      if (f >= s->cls.ranges[i].lo && f <= s->cls.ranges[i].hi) {
+        found = 1;
+        break;
+      }
+      uint16_t lo = s->cls.ranges[i].lo;
+      uint16_t hi = s->cls.ranges[i].hi;
+      if (lo >= 'A' && lo <= 'Z' && hi >= 'A' && hi <= 'Z') {
+        if (c >= lo + 32 && c <= hi + 32) {
+          found = 1;
+          break;
+        }
+      }
+    }
+  }
+  return s->cls.negated ? !found : found;
+}
+
+static int nf_char_match(NfState *s, uint16_t c) {
+  if (s->kind == NF_CHAR) {
+    if (s->ignore_case) {
+      return rq_fold(c, 1) == rq_fold(s->ch, 1);
+    }
+    return c == s->ch;
+  }
+  if (s->kind == NF_DOT) return c != '\n';
+  if (s->kind == NF_CLASS) return nf_class_match(s, c);
+  return 0;
+}
+
+int32_t mb_regex_match_prefix(const uint16_t *text, int32_t text_len,
+                              const char *pattern, int32_t *out_len) {
+  RqParser p;
+  p.s = (const uint8_t *)pattern;
+  p.len = (int)strlen(pattern);
+  p.pos = 0;
+  p.error = 0;
+  RqNode *root = rq_parse_alt(&p, 0);
+  if (p.error || p.pos != p.len) {
+    rq_free(root);
+    *out_len = 0;
+    return 0;
+  }
+  NfFrag frag = nf_compile(root);
+  rq_free(root);
+  NfState *accept = nf_new(NF_MATCH);
+  nf_patch(&frag, accept);
+  /* Simulate. */
+  int cap = 256;
+  NfState **cur = (NfState **)malloc((size_t)cap * sizeof(NfState *));
+  NfState **next = (NfState **)malloc((size_t)cap * sizeof(NfState *));
+  if (cur == NULL || next == NULL) abort();
+  int ncur = 0, nnext = 0;
+  int pos;
+  int best = -1;
+  nf_closure(frag.start, 0, text_len, cur, &ncur, cap);
+  int i;
+  for (i = 0; i < ncur; i++) {
+    if (cur[i]->kind == NF_MATCH) best = 0;
+  }
+  for (pos = 0; pos < text_len && ncur > 0; pos++) {
+    nnext = 0;
+    for (i = 0; i < ncur; i++) {
+      if (nf_char_match(cur[i], text[pos])) {
+        nf_closure(cur[i]->out1, pos + 1, text_len, next, &nnext, cap);
+      }
+    }
+    NfState **tmp = cur;
+    cur = next;
+    next = tmp;
+    ncur = nnext;
+    for (i = 0; i < ncur; i++) {
+      if (cur[i]->kind == NF_MATCH) best = pos + 1;
+    }
+  }
+  free(cur);
+  free(next);
+  if (best < 0) {
+    *out_len = 0;
+    return 0;
+  }
+  *out_len = best;
+  return 1;
+}
+
 #if defined(__aarch64__)
 /* MoonMIR prefixes every AArch64 symbol with a leading underscore,
  * so the generated assembly calls `_mb_*` / `_moonbit_*` names
@@ -1999,6 +2778,8 @@ void mb_eprintln_string(const uint16_t *s) {
  * runtime_core.c / env.c) use the plain names. Each wrapper below
  * defines the `_`-prefixed symbol the generated code calls and
  * forwards to the plain-named implementation. */
+int32_t mb_regex_match_prefix_a64(const uint16_t *a, int32_t b, const char *c, int32_t *d) __asm__("_" "mb_regex_match_prefix");
+int32_t mb_regex_match_prefix_a64(const uint16_t *a, int32_t b, const char *c, int32_t *d) { return mb_regex_match_prefix(a, b, c, d); }
 void * mb_regular_make_raw_a64(int32_t a, int32_t b) __asm__("_" "mb_regular_make_raw");
 void * mb_regular_make_raw_a64(int32_t a, int32_t b) { return mb_regular_make_raw(a, b); }
 void * mb_regular_make_raw_tagged_a64(int32_t a, int32_t b, int32_t c) __asm__("_" "mb_regular_make_raw_tagged");
