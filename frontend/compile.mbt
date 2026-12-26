@@ -87,11 +87,14 @@ pub fn compile_ir_with_imports_for_target_with_files(
       import_sources,
       target,
       [],
+      file_targets,
     )
     let (program, ctx) = extract_program_with_file_targets(
       source, file_targets, target, import_sources, imported_methods,
     )
-    let typed = check_program_with_imports(program, import_sources, ctx, false)
+    let typed = check_program_with_imports(
+      program, import_sources, ctx, false, file_targets,
+    )
     lower_program(typed, false)
   } catch {
     FrontendError(message) => raise FrontendError(message)
@@ -138,24 +141,52 @@ pub fn compile_test_main_with_imports_for_target(
   import_sources : Map[String, String],
   target : String,
 ) -> @IR.Module raise FrontendError {
+  compile_test_main_with_imports_for_target_with_files(
+    source,
+    import_sources,
+    target,
+    Map([]),
+  )
+}
+
+///|
+/// Like `compile_test_main_with_imports_for_target`, additionally
+/// applying file-level target gating to the main package and to
+/// every imported package (see
+/// `compile_ir_with_imports_for_target_with_files`): `file_targets`
+/// is the importing package's own `options(targets)` map, and
+/// imported packages are gated by their own `// __FILE__` markers
+/// under the same map keyed by basename — the census harness keys
+/// every package's `moon.pkg` targets into one shared map, so a
+/// gated file (e.g. `float`'s `round_js.mbt`) is blanked out in
+/// whichever package carries it. An empty map disables gating.
+pub fn compile_test_main_with_imports_for_target_with_files(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+  file_targets : Map[String, Array[String]],
+) -> @IR.Module raise FrontendError {
   try {
     // Two-phase extraction, as in
     // `compile_ir_with_imports_for_target_with_files`: seed the
     // imports' `Type::method` index before extracting the tests.
     let imported_methods = collect_imported_methods(
-      import_decls_of(source, Map([]), target),
+      import_decls_of(source, file_targets, target),
       import_sources,
       target,
       [],
+      file_targets,
     )
-    let (program, ctx) = extract_program_with_prefix(
+    let (program, ctx) = extract_program_with_file_targets(
       source,
-      None,
+      file_targets,
       target,
       import_sources,
       imported_methods,
     )
-    let typed = check_program_with_imports(program, import_sources, ctx, true)
+    let typed = check_program_with_imports(
+      program, import_sources, ctx, true, file_targets,
+    )
     lower_program(typed, true)
   } catch {
     FrontendError(message) => raise FrontendError(message)

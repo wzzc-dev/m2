@@ -974,6 +974,12 @@ priv enum SubExpr {
   /// `HashSet::clear`; receiver must be `let mut`; typecheck
   /// dispatches on the binding type).
   SClear(String)
+  /// `xs.clear()` on an arbitrary Array receiver expression
+  /// (core `Array::clear`: truncate the `{ buf, len }` shell's
+  /// `len` to 0 in place). A `let mut` variable receiver routes
+  /// through `SClear` instead; the general form covers field
+  /// receivers such as `self.chunks.clear()`.
+  SArrayClear(SubExpr)
   /// `m.get_or_default(k, default)` (core `HashMap::get_or_default`:
   /// the default is an eager value, not a closure).
   SHashMapGetOrDefault(SubExpr, SubExpr, SubExpr)
@@ -2967,11 +2973,67 @@ fn resolve_type_name(
         None => name
       }
     }
-    Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, loc)
+    Dot(pkg~, id~) => {
+      // A qualified spelling of a builtin scalar type
+      // (`@int16.Int16`, `@float.Float`) names the same builtin
+      // type as the bare spelling: builtin types are not package
+      // declarations, so mangling them to `int16__Int16` would
+      // leave an undeclared name downstream. Return the bare
+      // name; `extract_type`'s builtin match resolves it.
+      // `builtin` is already un-mangled by `resolve_qualified_name`.
+      if is_builtin_type_head(id) {
+        id
+      } else {
+        resolve_qualified_name(ctx, pkg, id, loc)
+      }
+    }
     _ =>
       raise error_at(
         loc, "qualified type names are not supported in the subset",
       )
+  }
+}
+
+///|
+/// Whether `name` is one of the builtin type heads that are not
+/// package declarations and so are never mangled under an import
+/// alias: the scalar primitives and the prelude container/opaque
+/// types (`String`, `Bytes`, `Array`, `V128`, `Error`, ...). A
+/// qualified spelling (`@int16.Int16`, `@float.Float`) resolves to
+/// the bare name, exactly like the bare spelling, in both type
+/// annotations (`resolve_type_name`) and impl self types (the
+/// nested `is_builtin_self_head` in `extract_impl` lists the same
+/// heads).
+fn is_builtin_type_head(name : String) -> Bool {
+  match name {
+    "Bool"
+    | "Byte"
+    | "Char"
+    | "Unit"
+    | "Int"
+    | "Int32"
+    | "Int64"
+    | "UInt"
+    | "UInt32"
+    | "UInt64"
+    | "Int16"
+    | "UInt16"
+    | "Float"
+    | "Double"
+    | "String"
+    | "StringView"
+    | "Bytes"
+    | "BytesView"
+    | "Array"
+    | "FixedArray"
+    | "ArrayView"
+    | "MutArrayView"
+    | "ReadOnlyArray"
+    | "UninitializedArray"
+    | "Error"
+    | "SourceLoc"
+    | "V128" => true
+    _ => false
   }
 }
 
@@ -3219,6 +3281,10 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyBytes
+            | TyBytesView
+            | TyStringView
+            | TyV128
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -3262,6 +3328,10 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyBytes
+            | TyBytesView
+            | TyStringView
+            | TyV128
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -3307,6 +3377,8 @@ fn extract_type(
             | TyString
             | TyBytes
             | TyBytesView
+            | TyStringView
+            | TyV128
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -3349,6 +3421,9 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyBytes
+            | TyBytesView
+            | TyStringView
             | TyV128
             | TyArray(_)
             | TyFixedArray(_)
@@ -3539,6 +3614,9 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyBytes
+            | TyBytesView
+            | TyStringView
             | TyV128
             | TyArray(_)
             | TyFixedArray(_)
@@ -3582,6 +3660,10 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyBytes
+            | TyBytesView
+            | TyStringView
+            | TyV128
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -5231,6 +5313,33 @@ fn extract_expr(
                 @syntax.NoExtraInfo => true
                 _ => false
               }
+              // `Iter(f)` / `Iter(f, size_hint=...)` (core
+              // `builtin/iterator.mbt` `Iter::Iter`): the direct-call
+              // spelling of the `Iter(...) < | next` reverse pipe,
+              // desugared to `SIterConstr` the same way. The
+              // next-closure is the first positional argument; a
+              // `size_hint~` labelled argument rides along.
+              if is_bare_ctor && constr.name.name == "Iter" {
+                let mut hint : SubExpr? = None
+                let mut next : SubExpr? = None
+                for (label, value, _) in labelled {
+                  if label == "size_hint" {
+                    hint = Some(value)
+                  } else {
+                    raise error_at(
+                      loc,
+                      "'Iter' accepts only a 'size_hint~' argument in the subset, found '\{label}~'",
+                    )
+                  }
+                }
+                if arguments.length() != 1 {
+                  raise error_at(
+                    loc, "'Iter' takes exactly one next-closure argument in the subset",
+                  )
+                }
+                next = Some(arguments[0])
+                return SIterConstr(hint, next.unwrap())
+              }
               if is_bare_ctor &&
                 ctx.builtin_methods.contains(
                   constr.name.name + "::" + constr.name.name,
@@ -5360,6 +5469,18 @@ fn extract_expr(
                   index = index + 1
                 }
                 SStructLit(variant_name, fields)
+              } else if constr.name.name == "Int64" || constr.name.name == "UInt64" {
+                // The identity constructors `Int64(x)` / `UInt64(x)`
+                // (core `builtin/int64.mbt` / `uint64.mbt`, `%identity`):
+                // the argument passes through unchanged. Arity and
+                // the target type are enforced by the `%identity`
+                // prim check, like the dot spelling.
+                if arguments.length() != 1 {
+                  raise error_at(
+                    loc, "'\{constr.name.name}' takes exactly one argument in the subset",
+                  )
+                }
+                SPrim("%identity", arguments)
               } else if constr.name.name == "Byte" {
                 // The parser treats capitalized calls as constructors
                 // (see above); `Byte(x)` is the `Int32::to_byte`
@@ -6114,6 +6235,30 @@ fn extract_expr(
                       )
                     }
                     SPrim("%f32.to_i32_reinterpret", arguments)
+                  }
+                  // `Float::from_*` conversions (core
+                  // `builtin/intrinsics.mbt` / `float/methods.mbt`):
+                  // the qualified spelling desugars to the same
+                  // prim as the dot spelling in
+                  // `primitive_method_prim`.
+                  "from_int" | "from_double" | "from_uint" | "from_uint64" |
+                  "from_int64" => {
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc,
+                        "'Float::\{method_name.name}' takes exactly one argument in the subset",
+                      )
+                    }
+                    SPrim(
+                      match method_name.name {
+                        "from_int" => "%i32.to_f32"
+                        "from_double" => "%f64.to_f32"
+                        "from_uint" => "%u32.to_f32"
+                        "from_uint64" => "%u64.to_f32"
+                        _ => "%i64.to_f32"
+                      },
+                      arguments,
+                    )
                   }
                   _ =>
                     raise error_at(
@@ -8159,10 +8304,12 @@ fn extract_expr(
             }
             match extract_expr(self, ctx) {
               SVar(name) => SClear(name)
-              _ =>
-                raise error_at(
-                  loc, "'.clear()' receiver must be a 'let mut' variable in the subset",
-                )
+              // A non-variable receiver (a field access such as
+              // `self.chunks.clear()`) is an `Array::clear` on the
+              // receiver expression itself: typecheck checks the
+              // receiver type and lowers the `len` truncation
+              // through the field read.
+              other => SArrayClear(other)
             }
           } else if method_name.name == "keys" || method_name.name == "values" {
             if args.length() != 0 {
@@ -9551,7 +9698,10 @@ fn extract_expr(
       let _ = ctx.bound_names.pop()
       SLet(name.name, None, closure, body_expr)
     }
-    _ => raise FrontendError("unsupported expression construct in the subset")
+    _ =>
+      raise FrontendError(
+        "unsupported expression construct in the subset",
+      )
   }
 }
 
@@ -10864,6 +11014,10 @@ fn extract_impl(
   // names an imported trait through the import context.
   let trait_name = match trait_.name {
     Ident(name~) => decl_type_prefix(ctx) + name
+    // A qualified spelling of a prelude trait (`@builtin.Show`):
+    // prelude traits are synthesized bare by typecheck, never
+    // mangled under the import alias.
+    Dot(pkg~, id~) if pkg == "builtin" => id
     Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, trait_.loc)
     _ =>
       raise error_at(
@@ -10932,7 +11086,17 @@ fn extract_impl(
         } else {
           decl_type_prefix(ctx) + name
         }
-      Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+      Dot(pkg~, id~) =>
+        // A qualified spelling of a builtin scalar (`@int16.Int16`
+        // in a package that re-imports the scalar's package, or
+        // `@float.Float`): the builtin head is never mangled, so
+        // the impl keeps its `receiver_ty` self type. Any other
+        // qualified head is an imported struct/enum name.
+        if is_builtin_self_head(id) {
+          id
+        } else {
+          resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+        }
       _ =>
         raise error_at(
           loc, "impl type must be a named struct/enum type in the subset",
@@ -12456,6 +12620,31 @@ fn extract_program_with_file_targets(
   extract_program_with_prefix(
     filter_source_by_file_targets(source, file_targets, target),
     None,
+    target,
+    import_sources,
+    imported_methods,
+  )
+}
+
+///|
+/// `extract_program_with_file_targets` for an imported package's
+/// own source: the `prefix` (import alias) and `file_targets`
+/// (the imported package's `options(targets)` gating) are applied
+/// together, so a `// __FILE__`-delimited imported concatenation
+/// keeps exactly the files the current target compiles. An empty
+/// `file_targets` map disables gating, matching
+/// `extract_program_with_prefix`.
+fn extract_program_with_file_targets_imported(
+  source : String,
+  file_targets : Map[String, Array[String]],
+  prefix : String,
+  target : String,
+  import_sources : Map[String, String],
+  imported_methods : Map[String, String],
+) -> (SubProgram, ExtractCtx) raise FrontendError {
+  extract_program_with_prefix(
+    filter_source_by_file_targets(source, file_targets, target),
+    Some(prefix),
     target,
     import_sources,
     imported_methods,
