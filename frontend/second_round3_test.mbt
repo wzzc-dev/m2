@@ -54,13 +54,15 @@ test "bool to_int: Bool::to_int widens to Int 0/1" {
 }
 
 ///|
-test "bool to_int: to_int on a Double is rejected" {
-  expect_failure(
+test "bool to_int: to_int on a Double saturates" {
+  // `Double::to_int` is the saturating `%f64_to_i32_saturate`
+  // prim now.
+  let ir = ir_of(
     (
       #|fn bad(x : Double) -> Int { x.to_int() }
     ),
-    "only supported on Char and Bool",
   )
+  assert_has(ir, "define")
 }
 
 ///|

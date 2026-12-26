@@ -1708,6 +1708,26 @@ int mb_string_range_equal(const uint16_t *a, int32_t a_start,
   return equal;
 }
 
+/* `int mb_string_view_range_equal(...)` — 1 when the `len` code
+ * units of `a` starting at `a_start` equal those of `b` starting
+ * at `b_start`. Borrows both strings: no reference is taken or
+ * released, and out-of-range inputs simply report 0 (callers
+ * guard the bounds first). */
+int mb_string_view_range_equal(const uint16_t *a, int32_t a_start,
+                               const uint16_t *b, int32_t b_start,
+                               int32_t len) {
+  if (len < 0 || a_start < 0 || b_start < 0 ||
+      a_start + len > mb_length(a) || b_start + len > mb_length(b)) {
+    return 0;
+  }
+  for (int32_t i = 0; i < len; i++) {
+    if (a[a_start + i] != b[b_start + i]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 /* `uint16_t *mb_string_substring(const uint16_t *s, int32_t start,
  *     int32_t len)` — fresh owned String holding the `len` code
  * units of `s` starting at `start`. Takes ownership of `s`. */
@@ -1747,6 +1767,118 @@ int32_t mb_string_index_of(const uint16_t *haystack,
   moonbit_decref((void *)haystack);
   moonbit_decref((void *)needle);
   return found;
+}
+
+/* `int32_t mb_string_view_index_of(const uint16_t *str,
+ *     int32_t haystack_start, int32_t haystack_end,
+ *     const uint16_t *sep, int32_t sep_start, int32_t sep_end)` —
+ * UTF-16 code-unit offset (absolute, into `str`) of the first
+ * occurrence of the separator window `sep[sep_start:sep_end]`
+ * within the haystack window `str[haystack_start:haystack_end]`,
+ * or -1 when absent. Borrows both strings: no reference is
+ * taken or released. Used by the lazy `StringView::split`
+ * iterator cursor. */
+int32_t mb_string_view_index_of(const uint16_t *str,
+                                int32_t haystack_start,
+                                int32_t haystack_end,
+                                const uint16_t *sep,
+                                int32_t sep_start,
+                                int32_t sep_end) {
+  int32_t sep_len = sep_end - sep_start;
+  if (sep_len <= 0) {
+    return -1;
+  }
+  if (sep_len > haystack_end - haystack_start) {
+    return -1;
+  }
+  for (int32_t i = haystack_start; i + sep_len <= haystack_end; i++) {
+    int32_t j = 0;
+    while (j < sep_len && str[i + j] == sep[sep_start + j]) {
+      j++;
+    }
+    if (j == sep_len) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/* `int32_t mb_string_view_rev_index_of(const uint16_t *str,
+ *     int32_t haystack_start, int32_t haystack_end,
+ *     const uint16_t *sep, int32_t sep_start, int32_t sep_end)` —
+ * UTF-16 code-unit offset (absolute, into `str`) of the LAST
+ * occurrence of the separator window `sep[sep_start:sep_end]`
+ * within the haystack window `str[haystack_start:haystack_end]`,
+ * or -1 when absent. An empty separator matches at
+ * `haystack_end` (core `StringView::rev_find` semantics).
+ * Borrows both strings: no reference is taken or released. */
+int32_t mb_string_view_rev_index_of(const uint16_t *str,
+                                    int32_t haystack_start,
+                                    int32_t haystack_end,
+                                    const uint16_t *sep,
+                                    int32_t sep_start,
+                                    int32_t sep_end) {
+  int32_t sep_len = sep_end - sep_start;
+  if (sep_len <= 0) {
+    return haystack_end;
+  }
+  if (sep_len > haystack_end - haystack_start) {
+    return -1;
+  }
+  for (int32_t i = haystack_end - sep_len; i >= haystack_start; i--) {
+    int32_t j = 0;
+    while (j < sep_len && str[i + j] == sep[sep_start + j]) {
+      j++;
+    }
+    if (j == sep_len) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/* `int32_t mb_string_view_trim(const uint16_t *str,
+ *     int32_t start, int32_t end,
+ *     const uint16_t *chars, int32_t chars_start, int32_t chars_end,
+ *     int32_t trim_end)` — the bound after trimming the view
+ * `str[start:end]` against the char set `chars[chars_start:chars_end]`.
+ * With `trim_end == 1` the result is the first index in `[start, end]`
+ * whose code unit is not in the set, scanning from `end` down (the
+ * new end bound); with `trim_end == 0` it is the first index from
+ * `start` up whose code unit is not in the set (the new start
+ * bound). Borrows both strings: no reference is taken or released. */
+int32_t mb_string_view_trim(const uint16_t *str,
+                            int32_t start, int32_t end,
+                            const uint16_t *chars,
+                            int32_t chars_start, int32_t chars_end,
+                            int32_t trim_end) {
+  int32_t i;
+  if (trim_end) {
+    i = end;
+    while (i > start) {
+      int32_t j = chars_start;
+      while (j < chars_end && chars[j] != str[i - 1]) {
+        j++;
+      }
+      if (j == chars_end) {
+        break;
+      }
+      i--;
+    }
+    return i;
+  }
+  i = start;
+  while (i < end) {
+    int32_t j = chars_start;
+    while (j < chars_end && chars[j] != str[i]) {
+      j++;
+    }
+    if (j == chars_end) {
+      break;
+    }
+    i++;
+  }
+  return i;
 }
 
 /* `void **mb_string_split(const uint16_t *s, const uint16_t *sep,
@@ -2660,6 +2792,264 @@ void mb_eprintln_string(const uint16_t *s) {
   moonbit_decref((void *)s);
 }
 
+/* `int mb_char_is_printable(int32_t code)` — core `Char::is_printable`
+ * (builtin/char.mbt): control characters (Cc), private use (Co),
+ * format characters (Cf), surrogates (Cs), line/paragraph
+ * separators (Zl, Zp) and noncharacters are not printable. The
+ * range table mirrors the core definition exactly. */
+static int mb_in_range(int32_t code, int32_t lo, int32_t hi) {
+  return code >= lo && code <= hi;
+}
+
+int mb_char_is_printable(int32_t code) {
+  if (code <= 0x1F || mb_in_range(code, 0x7F, 0x9F)) {
+    return 0;
+  }
+  if (mb_in_range(code, 0xE000, 0xF8FF) ||
+      mb_in_range(code, 0xF0000, 0xFFFFD) ||
+      mb_in_range(code, 0x100000, 0x10FFFD)) {
+    return 0;
+  }
+  if (code == 0x00AD || mb_in_range(code, 0x0600, 0x0605) ||
+      code == 0x061C || code == 0x06DD || code == 0x070F ||
+      mb_in_range(code, 0x0890, 0x0891) || code == 0x08E2 ||
+      code == 0x180E || mb_in_range(code, 0x200B, 0x200F) ||
+      mb_in_range(code, 0x202A, 0x202E) ||
+      mb_in_range(code, 0x2060, 0x2064) ||
+      mb_in_range(code, 0x2066, 0x206F) || code == 0xFEFF ||
+      mb_in_range(code, 0xFFF9, 0xFFFB) || code == 0x110BD ||
+      code == 0x110CD || mb_in_range(code, 0x13430, 0x1343F) ||
+      mb_in_range(code, 0x1BCA0, 0x1BCA3) ||
+      mb_in_range(code, 0x1D173, 0x1D17A) || code == 0xE0001 ||
+      mb_in_range(code, 0xE0020, 0xE007F)) {
+    return 0;
+  }
+  if (mb_in_range(code, 0xD800, 0xDFFF)) {
+    return 0;
+  }
+  if (code == 0x2028 || code == 0x2029) {
+    return 0;
+  }
+  if (mb_in_range(code, 0xFDD0, 0xFDEF) || mb_in_range(code, 0xFFFE, 0xFFFF) ||
+      mb_in_range(code, 0x1FFFE, 0x1FFFF) ||
+      mb_in_range(code, 0x2FFFE, 0x2FFFF) ||
+      mb_in_range(code, 0x3FFFE, 0x3FFFF) ||
+      mb_in_range(code, 0x4FFFE, 0x4FFFF) ||
+      mb_in_range(code, 0x5FFFE, 0x5FFFF) ||
+      mb_in_range(code, 0x6FFFE, 0x6FFFF) ||
+      mb_in_range(code, 0x7FFFE, 0x7FFFF) ||
+      mb_in_range(code, 0x8FFFE, 0x8FFFF) ||
+      mb_in_range(code, 0x9FFFE, 0x9FFFF) ||
+      mb_in_range(code, 0xAFFFE, 0xAFFFF) ||
+      mb_in_range(code, 0xBFFFE, 0xBFFFF) ||
+      mb_in_range(code, 0xCFFFE, 0xCFFFF) ||
+      mb_in_range(code, 0xDFFFE, 0xDFFFF) ||
+      mb_in_range(code, 0xEFFFE, 0xEFFFF) ||
+      mb_in_range(code, 0xFFFFE, 0xFFFFF) ||
+      mb_in_range(code, 0x10FFFE, 0x10FFFF)) {
+    return 0;
+  }
+  return 1;
+}
+
+static void mb_put_hex2(uint16_t *dst, int32_t pos, uint8_t byte) {
+  static const char digits[] = "0123456789abcdef";
+  dst[pos] = (uint16_t)digits[byte >> 4];
+  dst[pos + 1] = (uint16_t)digits[byte & 0xF];
+}
+
+static int32_t mb_char_escape_len(int32_t code, int32_t quote) {
+  int32_t len = 0;
+  if (quote) {
+    len += 1;
+  }
+  switch (code) {
+    case '\'':
+    case '\\':
+      len += 2;
+      break;
+    case '\n':
+    case '\r':
+    case '\b':
+    case '\t':
+      len += 2;
+      break;
+    default:
+      if (code >= 0x20 && code <= 0x7E) {
+        len += 1;
+      } else if (mb_char_is_printable(code)) {
+        len += 1;
+      } else if (code <= 0xFF) {
+        len += 6;
+      } else if (code <= 0xFFFF) {
+        len += 8;
+      } else {
+        len += 10;
+      }
+      break;
+  }
+  if (quote) {
+    len += 1;
+  }
+  return len;
+}
+
+static int32_t mb_write_char_escape(uint16_t *dst, int32_t pos,
+                                    int32_t code, int32_t quote) {
+  if (quote) {
+    dst[pos++] = '\'';
+  }
+  switch (code) {
+    case '\'':
+    case '\\':
+      dst[pos++] = '\\';
+      dst[pos++] = (uint16_t)code;
+      break;
+    case '\n':
+      dst[pos++] = '\\';
+      dst[pos++] = 'n';
+      break;
+    case '\r':
+      dst[pos++] = '\\';
+      dst[pos++] = 'r';
+      break;
+    case '\b':
+      dst[pos++] = '\\';
+      dst[pos++] = 'b';
+      break;
+    case '\t':
+      dst[pos++] = '\\';
+      dst[pos++] = 't';
+      break;
+    default:
+      if (code >= 0x20 && code <= 0x7E) {
+        dst[pos++] = (uint16_t)code;
+      } else if (mb_char_is_printable(code)) {
+        dst[pos++] = (uint16_t)code;
+      } else if (code <= 0xFF) {
+        dst[pos++] = '\\';
+        dst[pos++] = 'u';
+        dst[pos++] = '{';
+        mb_put_hex2(dst, pos, (uint8_t)code);
+        pos += 2;
+        dst[pos++] = '}';
+      } else if (code <= 0xFFFF) {
+        dst[pos++] = '\\';
+        dst[pos++] = 'u';
+        dst[pos++] = '{';
+        mb_put_hex2(dst, pos, (uint8_t)(code >> 8));
+        pos += 2;
+        mb_put_hex2(dst, pos, (uint8_t)code);
+        pos += 2;
+        dst[pos++] = '}';
+      } else {
+        dst[pos++] = '\\';
+        dst[pos++] = 'u';
+        dst[pos++] = '{';
+        mb_put_hex2(dst, pos, (uint8_t)(code >> 16));
+        pos += 2;
+        mb_put_hex2(dst, pos, (uint8_t)(code >> 8));
+        pos += 2;
+        mb_put_hex2(dst, pos, (uint8_t)code);
+        pos += 2;
+        dst[pos++] = '}';
+      }
+      break;
+  }
+  if (quote) {
+    dst[pos++] = '\'';
+  }
+  return pos;
+}
+
+/* `uint16_t *mb_char_escape(int32_t code, int32_t quote)` — core
+ * `Char::escape` (builtin/char.mbt): the quoted/escaped
+ * representation of one code point. Fresh owned String. */
+uint16_t *mb_char_escape(int32_t code, int32_t quote) {
+  uint16_t *payload = moonbit_make_string_raw(mb_char_escape_len(code, quote));
+  mb_write_char_escape(payload, 0, code, quote);
+  return payload;
+}
+
+static int32_t mb_string_escape_unit_len(uint16_t unit) {
+  switch (unit) {
+    case '"':
+    case '\\':
+    case '\n':
+    case '\r':
+    case '\b':
+    case '\t':
+      return 2;
+    default:
+      return unit < 0x20 ? 6 : 1;
+  }
+}
+
+/* `uint16_t *mb_string_escape(const uint16_t *s, int32_t quote)` —
+ * core `String::escape` (builtin/show.mbt): the quoted/escaped
+ * representation of the whole string. Takes ownership of `s`. */
+uint16_t *mb_string_escape(const uint16_t *s, int32_t quote) {
+  int32_t len = mb_length(s);
+  int32_t total = 0;
+  if (quote) {
+    total += 1;
+  }
+  for (int32_t i = 0; i < len; i++) {
+    total += mb_string_escape_unit_len(s[i]);
+  }
+  if (quote) {
+    total += 1;
+  }
+  uint16_t *payload = moonbit_make_string_raw(total);
+  int32_t pos = 0;
+  if (quote) {
+    payload[pos++] = '"';
+  }
+  for (int32_t i = 0; i < len; i++) {
+    uint16_t unit = s[i];
+    switch (unit) {
+      case '"':
+      case '\\':
+        payload[pos++] = '\\';
+        payload[pos++] = unit;
+        break;
+      case '\n':
+        payload[pos++] = '\\';
+        payload[pos++] = 'n';
+        break;
+      case '\r':
+        payload[pos++] = '\\';
+        payload[pos++] = 'r';
+        break;
+      case '\b':
+        payload[pos++] = '\\';
+        payload[pos++] = 'b';
+        break;
+      case '\t':
+        payload[pos++] = '\\';
+        payload[pos++] = 't';
+        break;
+      default:
+        if (unit < 0x20) {
+          payload[pos++] = '\\';
+          payload[pos++] = 'u';
+          payload[pos++] = '{';
+          mb_put_hex2(payload, pos, (uint8_t)unit);
+          pos += 2;
+          payload[pos++] = '}';
+        } else {
+          payload[pos++] = unit;
+        }
+        break;
+    }
+  }
+  if (quote) {
+    payload[pos++] = '"';
+  }
+  moonbit_decref((void *)s);
+  return payload;
+}
+
 #if defined(__aarch64__)
 /* MoonMIR prefixes every AArch64 symbol with a leading underscore,
  * so the generated assembly calls `_mb_*` / `_moonbit_*` names
@@ -2782,6 +3172,8 @@ void * mb_array_append_bool_a64(uint8_t *a, uint8_t *b) __asm__("_" "mb_array_ap
 void * mb_array_append_bool_a64(uint8_t *a, uint8_t *b) { return mb_array_append_bool(a, b); }
 void * mb_array_append_ref_a64(void **a, void **b) __asm__("_" "mb_array_append_ref");
 void * mb_array_append_ref_a64(void **a, void **b) { return mb_array_append_ref(a, b); }
+int mb_string_view_range_equal_a64(const uint16_t *a, int32_t b, const uint16_t *c, int32_t d, int32_t e) __asm__("_" "mb_string_view_range_equal");
+int mb_string_view_range_equal_a64(const uint16_t *a, int32_t b, const uint16_t *c, int32_t d, int32_t e) { return mb_string_view_range_equal(a, b, c, d, e); }
 int mb_string_range_equal_a64(const uint16_t *a, int32_t b, const uint16_t *c, int32_t d, int32_t e) __asm__("_" "mb_string_range_equal");
 int mb_string_range_equal_a64(const uint16_t *a, int32_t b, const uint16_t *c, int32_t d, int32_t e) { return mb_string_range_equal(a, b, c, d, e); }
 int mb_bytes_range_equal_a64(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d, int32_t e) __asm__("_" "mb_bytes_range_equal");
@@ -2838,6 +3230,12 @@ uint16_t * mb_string_substring_a64(const uint16_t *a, int32_t b, int32_t c) __as
 uint16_t * mb_string_substring_a64(const uint16_t *a, int32_t b, int32_t c) { return mb_string_substring(a, b, c); }
 int32_t mb_string_index_of_a64(const uint16_t *a, const uint16_t *b) __asm__("_" "mb_string_index_of");
 int32_t mb_string_index_of_a64(const uint16_t *a, const uint16_t *b) { return mb_string_index_of(a, b); }
+int32_t mb_string_view_rev_index_of_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e, int32_t f) __asm__("_" "mb_string_view_rev_index_of");
+int32_t mb_string_view_rev_index_of_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e, int32_t f) { return mb_string_view_rev_index_of(a, b, c, d, e, f); }
+int32_t mb_string_view_index_of_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e, int32_t f) __asm__("_" "mb_string_view_index_of");
+int32_t mb_string_view_index_of_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e, int32_t f) { return mb_string_view_index_of(a, b, c, d, e, f); }
+int32_t mb_string_view_trim_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e, int32_t f, int32_t g) __asm__("_" "mb_string_view_trim");
+int32_t mb_string_view_trim_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e, int32_t f, int32_t g) { return mb_string_view_trim(a, b, c, d, e, f, g); }
 void ** mb_string_split_a64(const uint16_t *a, const uint16_t *b, int32_t *c) __asm__("_" "mb_string_split");
 void ** mb_string_split_a64(const uint16_t *a, const uint16_t *b, int32_t *c) { return mb_string_split(a, b, c); }
 uint16_t * mb_string_trim_a64(const uint16_t *a, const uint16_t *b, int32_t c) __asm__("_" "mb_string_trim");
@@ -2926,4 +3324,8 @@ void moonbit_rt_set_env_var_a64(uint8_t *a, uint8_t *b) __asm__("_" "moonbit_rt_
 void  moonbit_rt_set_env_var_a64(uint8_t *a, uint8_t *b) { moonbit_rt_set_env_var(a, b); }
 void moonbit_rt_unset_env_var_a64(uint8_t *a) __asm__("_" "moonbit_rt_unset_env_var");
 void  moonbit_rt_unset_env_var_a64(uint8_t *a) { moonbit_rt_unset_env_var(a); }
+uint16_t * mb_char_escape_a64(int32_t a, int32_t b) __asm__("_" "mb_char_escape");
+uint16_t * mb_char_escape_a64(int32_t a, int32_t b) { return mb_char_escape(a, b); }
+uint16_t * mb_string_escape_a64(const uint16_t *a, int32_t b) __asm__("_" "mb_string_escape");
+uint16_t * mb_string_escape_a64(const uint16_t *a, int32_t b) { return mb_string_escape(a, b); }
 #endif

@@ -125,7 +125,10 @@ test "match single catch-all takes fast path without blocks" {
   assert_has(ir, "ret i32 %")
   assert_has(ir, "define i32 @fixed(i32 %x)")
   assert_has(ir, "ret i32 5")
-  assert_not_has(ir, "match_")
+  // Match-case blocks are named `match_case_`; a bare `match_`
+  // substring also appears in the `mb_regex_match_at` runtime
+  // declaration, so assert on the block prefix instead.
+  assert_not_has(ir, "match_case_")
   assert_not_has(ir, "phi")
 }
 

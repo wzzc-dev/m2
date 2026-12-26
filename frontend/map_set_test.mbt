@@ -494,7 +494,9 @@ test "HashMap: keys collect assembles on both architectures" {
 
 ///|
 test "HashMap and HashSet: clear/is_empty on a non-container is rejected" {
-  expect_failure(
+  // `Array::clear` is supported now (core `Array::clear` ≡
+  // `unsafe_truncate_to_length(0)`).
+  let _ = ir_of(
     (
       #|fn main() -> Int {
       #|  let mut xs = [1, 2]
@@ -502,7 +504,6 @@ test "HashMap and HashSet: clear/is_empty on a non-container is rejected" {
       #|  xs.length()
       #|}
     ),
-    "'.clear()' receiver 'xs' must be a HashMap or HashSet in the subset",
   )
   expect_failure(
     (

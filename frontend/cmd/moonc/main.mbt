@@ -1166,10 +1166,36 @@ fn do_build_package(p : Parsed) -> Unit raise {
   // Filter out generated drivers, markdown, and doctest-only
   // files; the remaining sources are compiled as one package.
   let sources : Array[String] = []
+  let build_target = match p.target {
+    Some(t) if t != "" => t
+    _ => "native"
+  }
   for path in p.positionals {
     if is_generated_driver(path) ||
       is_markdown(path) ||
       p.doctest_only.contains(path) {
+      continue
+    }
+    // `options(targets)` in the package's `moon.pkg` gates
+    // individual files (e.g. `field_native.mbt` vs
+    // `field_portable.mbt`); moon passes both, but only the
+    // target-matching one belongs in the build. The directory
+    // is derived from the first positional's path, which is
+    // enough: all sources of a package live in one directory.
+    let parts = path.split("/").to_array()
+    let dir = if parts.length() > 1 {
+      let mut prefix = ""
+      for i in 0..<(parts.length() - 1) {
+        if i > 0 {
+          prefix += "/"
+        }
+        prefix += parts[i].to_owned()
+      }
+      prefix
+    } else {
+      ""
+    }
+    if dir != "" && !file_target_included(dir, basename(path), build_target) {
       continue
     }
     sources.push(path)

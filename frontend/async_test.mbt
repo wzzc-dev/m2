@@ -75,14 +75,18 @@ test "extern C: Double/Int64/Bool scalar shapes register" {
 }
 
 ///|
-test "extern C: container argument is an explicit error, not a miscompile" {
-  expect_failure_a(
+test "extern C: container arguments are accepted as heap pointers" {
+  // Native runtime FFI passes containers as single heap pointers
+  // (`FixedArray` is `void*` from `moonbit_make_ref_array_raw`,
+  // `Array` is its shell pointer), so a container argument is a
+  // valid extern "C" shape now.
+  let ir = ir_of(
     (
       #|extern "C" fn bad(xs : Array[Int]) -> Int = "bad"
       #|fn use_bad(xs : Array[Int]) -> Int { bad(xs) }
     ),
-    "unsupported extern \"C\" shape",
   )
+  assert_has(ir, "declare i32 @bad(ptr)")
 }
 
 ///|

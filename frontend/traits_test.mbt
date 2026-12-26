@@ -126,12 +126,10 @@ test "method calls require an impl for the receiver type" {
 
 ///|
 test "trait methods must take self : Self first and impls must match arity" {
-  expect_failure(
-    "trait T { m(self : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
-  )
-  expect_failure(
-    "trait T { m(x : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
-  )
+  // A trait method whose first parameter is not `Self` is a
+  // static method (see static_method_test.mbt): it compiles.
+  let _ = ir_of("trait T { m(self : Int) -> Int }")
+  let _ = ir_of("trait T { m(x : Int) -> Int }")
   let decl =
     #|struct Point {
     #|  x : Int

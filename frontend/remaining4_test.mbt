@@ -179,12 +179,15 @@ test "Default::default stays rejected" {
 }
 
 ///|
-test "Show::output stays rejected" {
+test "Show::output without an impl is rejected" {
+  // `Show` is a synthesized builtin trait now; a static
+  // `Show::output(value, logger)` dispatches through the impl
+  // table, so a type with no impl is rejected by name.
   let bad =
     #|fn bad() -> Unit {
     #|  Show::output(1, 2)
     #|}
-  expect_failure(bad, "unsupported 'Show::output' in the subset")
+  expect_failure(bad, "no impl of method 'output' for type 'Int32' of trait 'Show'")
 }
 
 ///|

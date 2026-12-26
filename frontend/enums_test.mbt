@@ -111,7 +111,7 @@ test "enum match rejects non-exhaustive and duplicate patterns" {
   expect_failure(
     decl +
     "\nfn f(s : Shape) -> Int { match s { Circle(r, q) => r\n  _ => 0 } }",
-    "variant 'Circle' expects 1 argument pattern(s), got 2",
+    "variant 'Circle' expects at most 1 argument pattern(s), got 2",
   )
   // Literal patterns inside constructor patterns are supported
   // (see tuple_test.mbt); only a shape mismatch is rejected.

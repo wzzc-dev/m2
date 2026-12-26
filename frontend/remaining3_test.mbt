@@ -276,13 +276,16 @@ test "unsupported-intrinsic: rev_iter on a wrong receiver is rejected" {
 }
 
 ///|
-test "Show::output stays rejected (logger trait-object dispatch)" {
+test "Show::output without an impl is rejected" {
+  // `Show` is a synthesized builtin trait now; a static
+  // `Show::output(value, logger)` dispatches through the impl
+  // table, so a type with no impl is rejected by name.
   let bad =
     #|fn f(logger : &Logger) -> Unit { Show::output(1, logger) }
-  expect_failure(bad, "unsupported 'Show::output' in the subset")
+  expect_failure(bad, "no impl of method 'output' for type 'Int32' of trait 'Show'")
   let bad_zero =
     #|fn f() -> Unit { Show::output() }
-  expect_failure(bad_zero, "unsupported 'Show::output' in the subset")
+  expect_failure(bad_zero, "static call 'Show::output' requires a Self argument in the subset")
 }
 
 ///|

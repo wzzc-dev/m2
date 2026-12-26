@@ -242,14 +242,16 @@ test "trait static calls reject unknown traits, unknown impls and zero-argument 
     #|}
   expect_failure(
     source + "\nfn bad() -> Int32 { Nope::hash(1) }",
-    "unsupported 'Nope::hash' in the subset",
+    "static call 'Nope::hash' requires unknown trait 'Nope'",
   )
   expect_failure(
     source + "\nfn bad2() -> Int32 { Hash::hash(1) }",
     "no impl of method 'hash' for type 'Int32'",
   )
+  // `Default` is a synthesized builtin trait now; `Int32` has
+  // no `Default` impl, so the static call is rejected by name.
   expect_failure(
     source + "\nfn bad3() -> Int32 { Default::default() }",
-    "unsupported 'Default::default' in the subset",
+    "no impl of method 'default' for type 'Int32' of trait 'Default'",
   )
 }

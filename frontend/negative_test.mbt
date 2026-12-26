@@ -39,9 +39,9 @@ test "errors: unsupported top-level declarations" {
   )
   expect_failure("enum E { A; A }", "duplicate variant name 'A'")
   expect_failure("enum E { A; A }", "duplicate variant name 'A'")
-  expect_failure(
-    "trait T { m(self : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
-  )
+  // A trait method whose first parameter is not `Self` is a
+  // static method (see static_method_test.mbt): it compiles.
+  let _ = ir_of("trait T { m(self : Int) -> Int }")
   expect_failure("impl T with f(self) { self }", "impl for unknown trait 'T'")
   // `import` / `using` are now supported (see import_test.mbt);
   // without an `import_sources` entry the import is rejected at
@@ -82,8 +82,10 @@ test "errors: unsupported function declarations and modifiers" {
   // traits_test.mbt); a constraint naming an undeclared trait is
   // rejected. Multiple `+`-separated constraints are accepted and
   // checked independently (see small_classes_test.mbt).
+  // `Show` is a synthesized builtin trait now; `Int` has no
+  // `Show` impl, so the constraint check rejects the call.
   expect_failure(
-    "fn [T : Show] show(x : T) -> T { x }\nfn f() -> Int { show(1) }", "has a constraint on type parameter 'T' requiring unknown trait 'Show'",
+    "fn [T : Show] show(x : T) -> T { x }\nfn f() -> Int { show(1) }", "type 'Int' does not implement trait 'Show' required by type parameter 'T' of function 'show'",
   )
   // Attributes are accepted and ignored (see attributes_test.mbt);
   // only unknown attribute names are rejected.
@@ -332,8 +334,11 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
+  // Record patterns are supported on structs (see
+  // structs_test.mbt); on an `Int` scrutinee they are rejected
+  // as a type mismatch.
   expect_failure(
-    record_pattern, "record patterns are not supported in the subset",
+    record_pattern, "record pattern cannot match a Int scrutinee",
   )
   let map_pattern =
     #|fn f(x : Int) -> Int {
@@ -342,7 +347,10 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(map_pattern, "map patterns are not supported in the subset")
+  // Map patterns are supported on HashMaps (see
+  // map_set_test.mbt); on an `Int` scrutinee they are rejected
+  // as a type mismatch.
+  expect_failure(map_pattern, "map pattern cannot match a Int scrutinee")
   // Range and or-patterns are supported now (see
   // match_patterns_test.mbt); only non-literal bounds and
   // inconsistently-binding or-branches are rejected.
@@ -374,9 +382,8 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(
-    alias_pattern, "aliased patterns are not supported in the subset",
-  )
+  // Aliased patterns (`0 as y`) are supported now.
+  let _ = ir_of(alias_pattern)
   let typed_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {

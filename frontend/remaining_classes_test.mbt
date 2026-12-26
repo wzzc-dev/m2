@@ -208,36 +208,32 @@ test "impl-no-for: blanket impl with no for type is accepted" {
 }
 
 ///|
-test "error-type: raise? function type in a signature stays rejected" {
-  expect_failure(
-    (
-      #|pub fn[T, E, U] Result::map(
-      #|  self : Result[T, E],
-      #|  f : (T) -> U raise?,
-      #|) -> Result[U, E] raise? {
-      #|  match self {
-      #|    Ok(value) => Ok(f(value))
-      #|    Err(err) => Err(err)
-      #|  }
-      #|}
-    ),
-    "only a named error type is supported in the subset (no '?' error suffix)",
-  )
+test "error-type: raise? function type in a signature is accepted as Failure" {
+  let source =
+    #|pub fn[T, E, U] Result::map(
+    #|  self : Result[T, E],
+    #|  f : (T) -> U raise?,
+    #|) -> Result[U, E] raise? {
+    #|  match self {
+    #|    Ok(value) => Ok(f(value))
+    #|    Err(err) => Err(err)
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define")
 }
 
 ///|
-test "error-type: raise? parameter callback stays rejected" {
-  expect_failure(
-    (
-      #|pub fn StringView::trim_start_by(
-      #|  self : StringView,
-      #|  pred : (Char) -> Bool raise?,
-      #|) -> StringView raise? {
-      #|  self
-      #|}
-    ),
-    "only a named error type is supported in the subset (no '?' error suffix)",
-  )
+test "error-type: raise? parameter callback is accepted as Failure" {
+  let source =
+    #|pub fn StringView::trim_start_by(
+    #|  self : StringView,
+    #|  pred : (Char) -> Bool raise?,
+    #|) -> StringView raise? {
+    #|  self
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define")
 }
 
 ///|

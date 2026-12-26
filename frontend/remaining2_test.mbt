@@ -240,18 +240,22 @@ test "Array::blit_to stays rejected (capacity model)" {
 }
 
 ///|
-test "Default::default stays rejected (no Self to fill)" {
+test "Default::default without an impl is rejected" {
+  // `Default` is a synthesized builtin trait now; a static
+  // `Default::default()` with an expected result type dispatches
+  // through the impl table, so a type with no impl is rejected
+  // by name. Without an expected type it cannot pick a `Self`.
   let bad =
     #|fn zero() -> Int {
     #|  let zero = Default::default()
     #|  zero
     #|}
-  expect_failure(bad, "unsupported 'Default::default' in the subset")
+  expect_failure(bad, "static call 'Default::default' needs an expected result type in the subset")
   let bad2 =
     #|fn zero2() -> Int {
     #|  (Default::default() : Int)
     #|}
-  expect_failure(bad2, "unsupported 'Default::default' in the subset")
+  expect_failure(bad2, "no impl of method 'default' for type 'Int32' of trait 'Default'")
 }
 
 ///|
