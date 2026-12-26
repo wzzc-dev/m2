@@ -329,16 +329,33 @@ test "#valtype on a struct is accepted and ignored" {
 }
 
 ///|
-test "deriving on a struct is still rejected by name" {
+test "deriving Eq/Hash/@debug.Debug on a struct is accepted and ignored" {
+  // Core derives only these three (net/url, encoding/csv,
+  // crypto/aes, encoding/base32, encoding/base64); the subset
+  // drops the derivation because equality, hashing and Debug
+  // rendering all go through hand-written impls next to the
+  // declaration. An unaccepted trait still rejects by name.
+  let source =
+    #|#derive(Eq, Hash)
+    #|struct S {
+    #|  x : Int32
+    #|}
+    #|#derive(@debug.Debug)
+    #|enum E {
+    #|  A
+    #|  B(Int32)
+    #|}
+    #|fn main() -> Int { 1 }
+  assert_has(ir_of(source), "define i32 @main()")
   expect_failure(
     (
-      #|#derive(Eq)
-      #|struct S {
+      #|#derive(Show)
+      #|struct T {
       #|  x : Int32
       #|}
       #|fn main() -> Int { 1 }
     ),
-    "deriving on struct 'S' is not supported",
+    "deriving 'Show' on struct 'T' is not supported",
   )
 }
 
