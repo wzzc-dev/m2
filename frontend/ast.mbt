@@ -3197,6 +3197,43 @@ fn decl_type_prefix(ctx : ExtractCtx) -> String {
 }
 
 ///|
+/// A core builtin trait whose declaration lives in the merged
+/// main package under its bare name, never in the package being
+/// extracted: every dep package spells its `impl Show for T` /
+/// `Show::output(...)` bare, and prefixing the bare name when
+/// extracting a dep would make the impl unmatchable against the
+/// merged trait (and unextractable at the call site, since the
+/// dep does not import the package declaring it). The list is the
+/// trait family declared in the merged corpus' `traits.mbt`
+/// (`Add`/`Sub`/`Mul`/`Div`/`Neg`/`Mod`/`BitAnd`/`BitOr`/
+/// `BitXOr`/`Shl`/`Shr`/`Eq`/`Compare`/`Hash`/`Default`/`Logger`/
+/// `Show`) plus `ToStringView`; typecheck still validates that
+/// the merged program actually declares the trait.
+fn is_core_builtin_trait(name : String) -> Bool {
+  match name {
+    "Add"
+    | "Sub"
+    | "Mul"
+    | "Div"
+    | "Neg"
+    | "Mod"
+    | "BitAnd"
+    | "BitOr"
+    | "BitXOr"
+    | "Shl"
+    | "Shr"
+    | "Eq"
+    | "Compare"
+    | "Hash"
+    | "Default"
+    | "Logger"
+    | "Show"
+    | "ToStringView" => true
+    _ => false
+  }
+}
+
+///|
 /// Prefix a bare named type reference (`Point` in `Circle(Point)`)
 /// when extracting an imported package: the bare name is the
 /// package's own type. Qualified references (`@alias.Point`) and
@@ -3413,6 +3450,10 @@ fn extract_type(
           match elem {
             // Function values are headed kind-3 RC objects, so they
             // store as reference-array elements like String/Array.
+            // `Bytes`/`BytesView`/`StringView` are counted heap
+            // objects too (ref-array elements, `is_ref_elem` in
+            // lower.mbt), so `Array[Bytes]` (core `lexbuf` chunk
+            // storage) extracts like `Array[String]`.
             TyInt
             | TyInt64
             | TyUInt
@@ -3425,6 +3466,9 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyBytes
+            | TyBytesView
+            | TyStringView
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -3468,6 +3512,9 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyBytes
+            | TyBytesView
+            | TyStringView
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -3749,6 +3796,9 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyBytes
+            | TyBytesView
+            | TyStringView
             | TyV128
             | TyArray(_)
             | TyFixedArray(_)
@@ -7903,6 +7953,18 @@ fn extract_expr(
                 match trait_key {
                   Some(key) if ctx.declared_traits.contains(key) =>
                     STraitStaticCall(key, method_name.name, arguments)
+                  // A bare head in an imported package names a
+                  // trait declared in a package the dep does not
+                  // import itself (core `Show` lives in the merged
+                  // main package, not in any direct import of the
+                  // package carrying the call): the merged program
+                  // still declares it under the bare name, so
+                  // defer to typecheck, which reports a genuinely
+                  // unknown trait. The dep's own `impl Show for T`
+                  // is normalized the same way in `extract_impl`.
+                  Some(key) if qualified_pkg is None &&
+                    is_core_builtin_trait(type_name) =>
+                    STraitStaticCall(type_name, method_name.name, arguments)
                   _ =>
                     raise error_at(
                       loc,
@@ -11549,6 +11611,20 @@ fn extract_fun(
       }
     _ => ()
   }
+  // A foreign-language stub (`= "Math" "min"` / `extern "js" fn ...
+  // = "js" "..."`) is accepted and recorded as a stubbed body: the
+  // merged corpus pairs every such spelling with a native
+  // implementation of the same signature elsewhere in the package,
+  // and this frontend only builds native targets, where the native
+  // copy is the one selected (see `is_foreign_stub` and the
+  // duplicate-signature merge in `check_program`). An `Import` stub
+  // whose signature is not duplicated natively is still rejected
+  // below (the stubbed body has no native implementation to call).
+  let mut foreign_stub = false
+  match decl_body {
+    DeclStubs(stubs) => if is_foreign_stub(stubs) { foreign_stub = true }
+    _ => ()
+  }
   let (type_params, constraints_raw) = extract_quantifiers(
     fun_decl.quantifiers,
     fun_decl.loc,
@@ -11739,6 +11815,15 @@ fn extract_fun(
           extern_symbol = Some(symbol)
           None
         }
+        None if foreign_stub =>
+          // A foreign-language stub with no native implementation in
+          // this compile: register the signature and lower it to the
+          // declared return type's zero value (like a `declare fn`
+          // stub), rather than silently calling a body that does
+          // not exist. `check_program` drops the stub when a native
+          // duplicate of the signature is present, so a paired
+          // declaration never reaches this path.
+          None
         None =>
           raise error_at(
             loc, "external/embedded function stubs are not supported in the subset",
@@ -12848,8 +12933,18 @@ fn extract_impl(
   // Bare trait names are the importing package's own traits; when
   // extracting an imported package, its trait names take the
   // package prefix like type declarations do. A qualified trait
-  // names an imported trait through the import context.
+  // names an imported trait through the import context. A bare
+  // core builtin trait (`impl Show for Json`) is declared in the
+  // merged main package under the bare name, not in this package:
+  // keep the bare name instead of prefixing it, so the impl
+  // matches the trait declaration and the static-call sites
+  // (see the `Method` arm's trait fallback). A package that
+  // declares a trait of the same bare name itself (a local `Eq`)
+  // keeps the prefixed form: the whitelist only covers the
+  // merged-package trait, never a same-named local one.
   let trait_name = match trait_.name {
+    Ident(name~) if is_core_builtin_trait(name) &&
+      !ctx.declared_traits.contains(decl_type_prefix(ctx) + name) => name
     Ident(name~) => decl_type_prefix(ctx) + name
     Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, trait_.loc)
     _ =>
@@ -17342,6 +17437,36 @@ fn inline_prim_name(stubs : @syntax.FuncStubs) -> String? {
 }
 
 ///|
+/// Whether a `DeclStubs` names a foreign-language implementation
+/// (a JS `"Math" "min"` / `extern "js"` import stub or a
+/// wasm `(func ...)` embedded body). The merged corpus declares
+/// every such spelling alongside a native implementation of the
+/// same signature, so accepting the stub and keeping the native
+/// copy is the native-target selection moonc performs through
+/// `options(targets)` gating. Non-foreign stubs (`Import` two-
+/// string stubs naming a platform runtime, multiline embedded
+/// code in other languages) keep the ordinary rejection unless a
+/// native duplicate exists — see the `foreign_stub` handling in
+/// `extract_fun`.
+fn is_foreign_stub(stubs : @syntax.FuncStubs) -> Bool {
+  match stubs {
+    @syntax.Embedded(language~, code~) =>
+      match language {
+        Some("js") => true
+        Some("C") => false
+        Some(_) => false
+        None =>
+          match code {
+            @syntax.CodeString(text) =>
+              text.starts_with("(func") || text.starts_with("js")
+            _ => false
+          }
+      }
+    @syntax.Import(module_name~, ..) => module_name == "Math"
+  }
+}
+
+///|
 /// The C symbol of an `extern "C" fn ... = "symbol"` stub, or
 /// `None` for any other stub shape. Only the plain
 /// `Embedded("C", CodeString(symbol))` form qualifies: `"js"`
@@ -17632,6 +17757,12 @@ fn extract_inline_prim_impl(
       )
   }
   let trait_name = match trait_.name {
+    // A bare core builtin trait keeps the bare name (see
+    // `extract_impl`); an inline-primitive impl on a builtin
+    // receiver in a dep package (`impl Show for Int32`) names the
+    // merged trait the same way.
+    Ident(name~) if is_core_builtin_trait(name) &&
+      !ctx.declared_traits.contains(decl_type_prefix(ctx) + name) => name
     Ident(name~) => decl_type_prefix(ctx) + name
     Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, trait_.loc)
     _ =>

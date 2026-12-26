@@ -206,14 +206,19 @@ test "fma: other extern C stubs are accepted as declares" {
 }
 
 ///|
-test "fma: extern js stubs stay rejected" {
-  expect_failure(
-    (
-      #|extern "js" fn js_index_of(s : String, sub : String) -> Int = "indexOf"
-      #|fn use_js(s : String) -> Int { js_index_of(s, "x") }
-    ),
-    "external/embedded function stubs are not supported in the subset",
-  )
+test "fma: extern js stubs lower as declare stubs" {
+  // Foreign-language stubs are accepted as `declare fn` stubs
+  // (see `foreign_stub_test.mbt`): a native duplicate wins when
+  // present, otherwise the stub lowers to the declared return
+  // type's zero value. The `extern "js"` spelling with a string
+  // body is the `Embedded(Some("js"), ...)` form.
+  let source =
+    #|extern "js" fn js_index_of(s : String, sub : String) -> Int = "indexOf"
+    #|fn use_js(s : String) -> Int { js_index_of(s, "x") }
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @js_index_of")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
 }
 
 ///|

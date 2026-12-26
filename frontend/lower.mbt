@@ -7025,6 +7025,10 @@ fn Lowerer::lower_expr(
       Some(length_value)
     }
     TEPush(name, value) => self.lower_push(name, value, env, mut_env, loops)
+    TEPushField(receiver, field_name, type_name, value) =>
+      self.lower_push_field(
+        receiver, field_name, type_name, value, env, mut_env, loops,
+      )
     TEHashMapNew(elements, res) =>
       self.lower_hashmap_new(elements, res, env, mut_env, loops)
     TEHashSetNew(elements, res) =>
@@ -27957,28 +27961,20 @@ fn Lowerer::lower_string_case(
 }
 
 ///|
-fn Lowerer::lower_push(
+/// Push `value` into the `Array[T]` shell at `current`. Typecheck
+/// guaranteed `value.ty` is the shell's element type; the shell's
+/// `buf`/`len` are updated in place (copy-on-write when the backing
+/// payload is shared), so aliases of the shell observe the push.
+/// Shared by the `let mut` binding form and the struct-field form.
+fn Lowerer::push_into_array(
   self : Lowerer,
-  name : String,
+  current : &@IR.Value,
   value : TypedExpr,
   env : Map[String, &@IR.Value],
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
-) -> &@IR.Value? raise {
-  let slot = match mut_env.get(name) {
-    Some(slot) => slot
-    None =>
-      raise FrontendError(
-        "internal lowering error: '.push()' on unbound mutable '\{name}'",
-      )
-  }
-  // Typecheck guaranteed `value.ty` is the binding's element type.
-  // The `Array[T]` binding is a `{ buf, len }` shell: push updates
-  // the shell's `buf`/`len` in place (copy-on-write when the
-  // backing payload is shared), so aliases of the binding observe
-  // the push and the binding slot itself never changes.
+) -> Unit raise {
   let elem_ty = value.ty
-  let current = self.builder.createLoad(self.ptr_ty, slot)
   let value_value = self.lower_as_value(
     value, env, mut_env, loops, "'.push()' value",
   )
@@ -28023,7 +28019,6 @@ fn Lowerer::lower_push(
           ) : &@IR.Value),
       ])
       self.drop_value(ResStruct(name), value_value)
-      None
     }
     _ => {
       let (elem_kind, elem_size, stored) = match elem_ty {
@@ -28039,6 +28034,8 @@ fn Lowerer::lower_push(
         | ResUninitializedArray(_)
         | ResArrayView(_)
         | ResMutArrayView(_)
+        | ResBytes
+        | ResStringView
         | ResBytesView
         | ResEnum(_)
         | ResTuple(_)
@@ -28056,9 +28053,65 @@ fn Lowerer::lower_push(
         (self.ctx.getConstInt32(elem_kind) : &@IR.Value),
         (self.ctx.getConstInt32(elem_size) : &@IR.Value),
       ])
-      None
     }
   }
+}
+
+///|
+/// Lower `xs.push(v)` for a `let mut` array binding `xs`: the
+/// binding slot holds the shell pointer, which `push_into_array`
+/// updates in place.
+fn Lowerer::lower_push(
+  self : Lowerer,
+  name : String,
+  value : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let slot = match mut_env.get(name) {
+    Some(slot) => slot
+    None =>
+      raise FrontendError(
+        "internal lowering error: '.push()' on unbound mutable '\{name}'",
+      )
+  }
+  let current = self.builder.createLoad(self.ptr_ty, slot)
+  self.push_into_array(current, value, env, mut_env, loops)
+  None
+}
+
+///|
+/// Lower `receiver.field.push(v)` for a struct field that is an
+/// `Array[T]`. The receiver is lowered to its struct pointer (the
+/// same ownership discipline as `TEField`: the fresh owned
+/// reference is released after the load), the field's shell
+/// pointer is loaded, and the push mutates the shell in place, so
+/// no store-back into the struct is needed.
+fn Lowerer::lower_push_field(
+  self : Lowerer,
+  receiver : TypedExpr,
+  field_name : String,
+  type_name : String,
+  value : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let receiver_ptr = self.lower_as_value(
+    receiver, env, mut_env, loops, "'.push()' field receiver",
+  )
+  let payload_ty = self.struct_payload_type(type_name)
+  let index = self.struct_field_index(type_name, field_name)
+  let current = self.builder.createLoad(
+    self.ptr_ty,
+    self.struct_field_ptr(receiver_ptr, payload_ty, index),
+  )
+  self.push_into_array(current, value, env, mut_env, loops)
+  if !self.block_terminated() {
+    self.drop_value(receiver.ty, receiver_ptr)
+  }
+  None
 }
 
 ///|
@@ -28111,6 +28164,8 @@ fn Lowerer::lower_append(
         .getTypeAllocSize((self.struct_payload_type(name) : &@IR.Type)),
       )
     ResString
+    | ResBytes
+    | ResStringView
     | ResArray(_)
     | ResFixedArray(_)
     | ResUninitializedArray(_)

@@ -4,10 +4,10 @@
 /// （`UninitializedArray::unsafe_make_and_blit_from_fixed`、
 /// `FixedArray::is_sorted`、`Int32::min`）、`type-decl-kind` 的
 /// `priv type UnsafeMaybeUninit[_]`、intrinsic
-/// `%bytesview.rev_iter`。保留拒绝：`Show::output`（需要
-/// `&Logger` trait object 动态分发与 `Show` 的 impl 解析，
-/// `logger.write_string` / `logger.write_char` 本身尚无分发）
-/// 与 `char.mbt` / `v128.mbt` / `bytesview.mbt` 的兜底
+/// `%bytesview.rev_iter`。`Show::output` 现已放行（静态 trait
+/// 调用 + blanket impl 按 receiver 类型实例化，见
+/// `static_method_test.mbt`）；保留拒绝：`char.mbt` /
+/// `v128.mbt` / `bytesview.mbt` 的兜底
 /// `expr-construct`——探针定位确认触发构造均为 `logger <+ ...`
 /// （`TemplateWriting`），属边界明确保留拒绝。每个放行类至少
 /// 2 个正例 + 1 个负例，保留类各加拒绝负例。
@@ -276,13 +276,20 @@ test "unsupported-intrinsic: rev_iter on a wrong receiver is rejected" {
 }
 
 ///|
-test "Show::output stays rejected (logger trait-object dispatch)" {
+test "Show::output without a declared Show trait reports the unknown trait" {
+  // `Show::output` now extracts as a static trait call (see
+  // `static_method_test.mbt` for the positive dispatch); with no
+  // `Show` declaration in scope the failure moves to typecheck.
   let bad =
     #|fn f(logger : &Logger) -> Unit { Show::output(1, logger) }
-  expect_failure(bad, "unsupported 'Show::output' in the subset")
+  expect_failure(
+    bad, "static call 'Show::output' requires unknown trait 'Show'",
+  )
   let bad_zero =
     #|fn f() -> Unit { Show::output() }
-  expect_failure(bad_zero, "unsupported 'Show::output' in the subset")
+  expect_failure(
+    bad_zero, "static call 'Show::output' requires unknown trait 'Show'",
+  )
 }
 
 ///|

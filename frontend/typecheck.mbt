@@ -220,6 +220,11 @@ priv enum TeKind {
   /// `xs.push(v)` — requires `xs` to be a `let mut` binding of the
   /// same element type as `v`; result is Unit.
   TEPush(String, TypedExpr)
+  /// `receiver.field.push(v)` — pushes into an `Array[T]` field of
+  /// a struct (the receiver is lowered to its struct pointer and
+  /// the field is loaded directly, so the shell is mutated in
+  /// place and no store-back is needed); result is Unit.
+  TEPushField(TypedExpr, String, String, TypedExpr)
   /// `xs.append(other)` — requires `xs` to be a `let mut` binding
   /// whose element type matches `other`; result is Unit.
   TEAppend(String, TypedExpr)
@@ -3132,6 +3137,15 @@ fn resolve_decl_ty(ty : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
       TyTuple(resolved)
     }
     TyIter(elem) => TyIter(resolve_decl_ty(elem, ctx))
+    TyObject(name) =>
+      // A trait-object type `&Logger` names a trait, not a
+      // struct/enum, and carries no concrete payload in the
+      // subset (an opaque heap-object `ptr`). It resolves as
+      // written: whether the trait is declared is enforced where
+      // the object is dispatched on (dot calls find the blanket
+      // impl, static calls look the trait up), not at every
+      // signature occurrence.
+      TyObject(name)
     _ =>
       resolve_named_ty(
         ty,
@@ -4842,24 +4856,39 @@ fn mut_set_ty(
 }
 
 ///|
+/// Non-raising form: the element type when `name` is a `let mut`
+/// `Array` binding, `None` otherwise. Used to route a `SVar`
+/// `.push()` receiver that is actually a struct variable
+/// (`c.push(v)` where `c : Chunks`) to the impl-dispatch fallback.
+fn mut_array_elem_ty_opt(
+  name : String,
+  mut_env : Map[String, Ty],
+) -> ResTy? raise FrontendError {
+  match mut_env.get(name) {
+    Some(TyArray(elem)) => Some(ty_to_res(elem))
+    _ => None
+  }
+}
+
+///|
 fn mut_array_elem_ty(
   name : String,
   mut_env : Map[String, Ty],
   verb : String,
 ) -> ResTy raise FrontendError {
-  match mut_env.get(name) {
-    Some(ty) =>
-      match ty {
-        TyArray(elem) => ty_to_res(elem)
-        _ =>
+  match mut_array_elem_ty_opt(name, mut_env) {
+    Some(elem_ty) => elem_ty
+    None =>
+      match mut_env.get(name) {
+        Some(ty) =>
           raise FrontendError(
             "'.\{verb}()' receiver '\{name}' must be an Array in the subset, found \{ty_name(ty)}",
           )
+        None =>
+          raise FrontendError(
+            "'.\{verb}()' receiver '\{name}' must be a 'let mut' variable in the subset",
+          )
       }
-    None =>
-      raise FrontendError(
-        "'.\{verb}()' receiver '\{name}' must be a 'let mut' variable in the subset",
-      )
   }
 }
 
@@ -5154,6 +5183,10 @@ fn collect_break_types(
     TETupleField(receiver, _) => sub(receiver)
     TELength(target_expr) => sub(target_expr)
     TEPush(_, value) => sub(value)
+    TEPushField(receiver, _, _, value) => {
+      sub(receiver)
+      sub(value)
+    }
     TEAppend(_, other) => sub(other)
     TEMap(target_expr, fun) => {
       sub(target_expr)
@@ -11787,6 +11820,60 @@ fn scannable_trait_name(ctx : CheckCtx, self_base : String) -> String {
 }
 
 ///|
+/// Dispatch a `Type::method` `push` (core `Queue::push` etc.) for
+/// a receiver whose type has a declared `push` in
+/// `ctx.builtin_methods`; `None` when the receiver has none, so
+/// the caller can fall back to its own error.
+fn try_builtin_push(
+  receiver : SubExpr,
+  value : SubExpr,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  in_try : Bool,
+) -> TypedExpr? raise FrontendError {
+  let receiver_typed = check_expr_mut_try(
+    receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+    resume_ty, ctx, expected, in_try,
+  )
+  match builtin_receiver_of(receiver_typed.ty, ctx) {
+    Some(recv) if ctx.builtin_methods.contains(builtin_method_key(recv, "push")) =>
+      Some(
+        check_builtin_method_call(
+          recv,
+          "push",
+          receiver_typed,
+          [value],
+          [],
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          expected,
+          in_try,
+        ),
+      )
+    _ => None
+  }
+}
+
+///|
 fn check_expr_mut_try(
   expr : SubExpr,
   env : Map[String, Ty],
@@ -13132,6 +13219,9 @@ fn check_expr_mut_try(
         | ResDouble
         | ResBool
         | ResString
+        | ResBytes
+        | ResBytesView
+        | ResStringView
         | ResArray(_)
         | ResFixedArray(_)
         | ResStruct(_)
@@ -13142,7 +13232,7 @@ fn check_expr_mut_try(
           raise FrontendError("array literal element: expression never returns")
         other =>
           raise FrontendError(
-            "array literal elements must be an integer, Float, Double, Bool, String, an Array, a FixedArray, a struct/enum value, a tuple or a function value in the subset, found \{res_name(other)}",
+            "array literal elements must be an integer, Float, Double, Bool, String, Bytes, a view, an Array, a FixedArray, a struct/enum value, a tuple or a function value in the subset, found \{res_name(other)}",
           )
       }
       let typed_elements : Array[TypedExpr] = [first]
@@ -14291,8 +14381,10 @@ fn check_expr_mut_try(
     }
     SPush(target, value) =>
       match target {
-        SVar(name) => {
-          let elem_ty = mut_array_elem_ty(name, mut_env, "push")
+        SVar(name) if (try (mut_array_elem_ty_opt(name, mut_env) is Some(_)) catch {
+            FrontendError(_) => false
+          }) => {
+          let elem_ty = mut_array_elem_ty_opt(name, mut_env).unwrap()
           let value_typed = check_expr_mut_try(
             value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected, in_try,
@@ -14300,16 +14392,18 @@ fn check_expr_mut_try(
           expect_res(value_typed.ty, elem_ty, "argument of '.push'")
           mk(TEPush(name, value_typed), ResUnit)
         }
-        _ => {
-          // A `Type::method` `push` (core `Queue::push` on a
-          // field receiver such as `cond.waiters.push(waiter)`)
-          // dispatches like any other declared builtin method;
-          // only the Array `push` needs a `let mut` binding.
+        SVar(name) if mut_env.contains(name) => {
+          // A `let mut` binding of a non-Array type (e.g. a
+          // `FixedArray`): report the binding's type, as
+          // `mut_array_elem_ty` did before the field-receiver
+          // arm required the guard. A `Type::method` `push` on
+          // the binding's type (core `Queue::push`) still
+          // dispatches through the builtin-method path below.
           let receiver_typed = check_expr_mut_try(
             target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected, in_try,
           )
-          match builtin_receiver_of(receiver_typed.ty, ctx) {
+          return match builtin_receiver_of(receiver_typed.ty, ctx) {
             Some(recv) if ctx.builtin_methods.contains(
                 builtin_method_key(recv, "push"),
               ) =>
@@ -14333,12 +14427,141 @@ fn check_expr_mut_try(
                 expected,
                 in_try,
               )
+            _ => {
+              // `mut_array_elem_ty` raises with the binding's
+              // type for any non-Array `let mut` binding.
+              let _ = mut_array_elem_ty(name, mut_env, "push")
+              raise FrontendError(
+                "'.push()' receiver '\{name}' must be a 'let mut' variable in the subset",
+              )
+            }
+          }
+        }
+        SField(receiver, field_name) if (match receiver {
+            SVar(_) => true
+            _ => false
+          }) => {
+          // `self.field.push(v)`: the field is an `Array[T]` of a
+          // struct (owned by the receiver's struct object, hence
+          // mutable through the receiver even when the receiver is
+          // a plain parameter). The push mutates the shell in
+          // place, so no store-back is needed; the field must be
+          // declared `mut`.
+          let receiver_typed = check_expr_mut_try(
+            receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected, in_try,
+          )
+          let (type_name, field_decl, field_ty) = match receiver_typed.ty {
+            ResStruct(name) => {
+              let decl = match ctx.structs.get(name) {
+                Some(decl) => decl
+                None =>
+                  raise FrontendError(
+                    "internal typecheck error: unknown struct '\{name}'",
+                  )
+              }
+              let field_decl = match find_struct_field(decl, field_name) {
+                Some(field_decl) => field_decl
+                None =>
+                  raise FrontendError(
+                    "struct '\{name}' has no field '\{field_name}'",
+                  )
+              }
+              if is_priv_field_access(field_decl, name, ctx) {
+                raise FrontendError(
+                  "field '\{field_name}' of struct '\{name}' is private",
+                )
+              }
+              (name, field_decl, resolve_decl_ty(field_decl.ty, ctx))
+            }
             _ =>
+              raise FrontendError(
+                "'.push()' on a field of a non-struct receiver of type \{res_name(receiver_typed.ty)}",
+              )
+          }
+          let elem_ty = match field_ty {
+            TyArray(elem) => ty_to_res(elem)
+            _ =>
+              // A non-Array field (`cond.waiters : Queue[Waiter]`)
+              // is a `Type::method` receiver: the field is a
+              // heap object, so `push` mutates it through the
+              // field read without a `mut` declaration or
+              // store-back.
+              match
+                try_builtin_push(
+                  SField(receiver, field_name),
+                  value,
+                  env,
+                  mut_env,
+                  loops,
+                  sigs,
+                  ret_ty,
+                  generic,
+                  records,
+                  seen,
+                  effects,
+                  resume_ty,
+                  ctx,
+                  expected,
+                  in_try,
+                ) {
+                Some(typed) => return typed
+                None =>
+                  raise FrontendError(
+                    "'.push()' field '\{field_name}' of struct '\{type_name}' must be an Array in the subset, found \{ty_name(field_ty)}",
+                  )
+              }
+          }
+          if !field_decl.mut_ {
+            raise FrontendError(
+              "field '\{field_name}' of struct '\{type_name}' is not mutable",
+            )
+          }
+          let value_typed = check_expr_mut_try(
+            value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          expect_res(value_typed.ty, elem_ty, "argument of '.push'")
+          mk(
+            TEPushField(receiver_typed, field_name, type_name, value_typed),
+            ResUnit,
+          )
+        }
+        SVar(name) =>
+          // A plain (immutable) `SVar` receiver: a `let mut`
+          // Array binding was handled above, and a `let mut`
+          // non-Array binding raised with its type. What remains
+          // is an immutable binding (parameter or `let`) of any
+          // type: a declared `Type::method` `push` on its type
+          // (core `Queue::push`) still dispatches, otherwise the
+          // receiver is not a `let mut` Array variable.
+          match
+            try_builtin_push(
+              target, value, env, mut_env, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx, expected, in_try,
+            ) {
+            Some(typed) => typed
+            None =>
+              raise FrontendError(
+                "'.push()' receiver '\{name}' must be a 'let mut' variable in the subset",
+              )
+          }
+        _ =>
+          // A `Type::method` `push` (core `Queue::push` on a
+          // field receiver such as `cond.waiters.push(waiter)`)
+          // dispatches like any other declared builtin method;
+          // only the Array `push` needs a `let mut` binding.
+          match
+            try_builtin_push(
+              target, value, env, mut_env, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx, expected, in_try,
+            ) {
+            Some(typed) => typed
+            None =>
               raise FrontendError(
                 "'.push()' receiver must be a 'let mut' variable in the subset",
               )
           }
-        }
       }
     SAppend(target, other) =>
       match target {
@@ -22487,11 +22710,88 @@ fn check_expr_mut_try(
         )
       }
       if impl_decl.is_blanket {
-        // A blanket impl is instantiated per receiver type through
-        // the dot-call worklist; a static call has no receiver
-        // instantiation record to bind `Self` against yet.
-        raise FrontendError(
-          "static call '\{trait_name}::\{method}' on a blanket impl for '\{self_base}' is not supported in the subset",
+        // A blanket impl (`impl Show with fn output(self, logger)`)
+        // has no concrete self type: instantiate it once per
+        // receiver type through the `impl_records` worklist,
+        // exactly as the dot-call path does, binding `Self` from
+        // the first (receiver) argument. The instance is checked
+        // (and lowered) with a concrete self parameter.
+        if impl_decl.type_params.length() != 0 ||
+          impl_decl.impl_type_params.length() != 0 {
+          raise FrontendError(
+            "generic blanket impl of method '\{method}' for '\{self_base}' is not supported in the subset",
+          )
+        }
+        if arguments.length() != impl_decl.params.length() + 1 {
+          raise FrontendError(
+            "static call '\{trait_name}::\{method}' expects \{impl_decl.params.length() + 1} argument(s), got \{arguments.length()}",
+          )
+        }
+        let concrete_self = res_to_ty(receiver_typed.ty)
+        let instantiated = instantiate_blanket_impl(impl_decl, concrete_self)
+        let key = impl_instance_name(instantiated, [], [])
+        record_impl_effect(instantiated, ctx, in_try)
+        let filled_params = fill_unannotated_impl_params(
+          instantiated, ctx, concrete_self,
+        )
+        let typed_args : Array[TypedExpr] = []
+        let mut index = 1
+        while index < arguments.length() {
+          let typed = check_expr_mut_try(
+            arguments[index],
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
+            in_try,
+          )
+          expect_strict(
+            typed.ty,
+            resolve_decl_ty(filled_params[index - 1].1, ctx),
+            "argument \{index + 1} of static call '\{trait_name}::\{method}'",
+          )
+          typed_args.push(typed)
+          index = index + 1
+        }
+        if !ctx.impl_seen.contains(key) {
+          ctx.impl_seen.set(key, true)
+          ctx.impl_records.push((impl_func_name(impl_decl), [concrete_self]))
+        }
+        let call_ret = match instantiated.ret {
+          TyUnit => {
+            let trait_decl = match ctx.traits.get(impl_decl.trait_name) {
+              Some(decl) => decl
+              None =>
+                raise FrontendError(
+                  "internal typecheck error: unknown trait '\{impl_decl.trait_name}'",
+                )
+            }
+            let trait_method = match
+              find_trait_method(trait_decl, impl_decl.method) {
+              Some(method_) => method_
+              None =>
+                raise FrontendError(
+                  "internal typecheck error: trait '\{impl_decl.trait_name}' has no method '\{impl_decl.method}'",
+                )
+            }
+            match trait_method.ret {
+              TyNamed(name) if name == "Self" => concrete_self
+              _ => trait_method.ret
+            }
+          }
+          other => other
+        }
+        return mk(
+          TEImplCall(key, receiver_typed, typed_args),
+          ty_to_res(resolve_decl_ty(call_ret, ctx)),
         )
       }
       if arguments.length() != impl_decl.params.length() + 1 {
@@ -22875,6 +23175,16 @@ fn check_expr_mut_try(
           // A tuple receiver dispatches through tuple impls keyed
           // by the encoded receiver type (`Tuple2_Int_String`).
           encode_ty_key(res_to_ty(receiver_typed.ty))
+        ResObject(name) =>
+          // A trait-object receiver (`logger.write_string(...)` on
+          // a `&Logger`) dispatches through the blanket impl of
+          // the trait named by the object type: `find_impl`'s
+          // `Self` fallback finds the template and the blanket
+          // branch below instantiates it with `TyObject(name)`.
+          // A concrete impl keyed by the trait name itself
+          // (`impl Logger for StringBuilder`) is not selected
+          // here: the object type carries no concrete type.
+          name
         _ =>
           match builtin_receiver_of(receiver_typed.ty, ctx) {
             // A builtin receiver with no declared `Type::method`
@@ -25267,6 +25577,38 @@ fn check_test_body(
 }
 
 ///|
+/// Whether `ty` is a builtin (non-named) self type spelling
+/// (`TyInt`, `TyString`, ...), as opposed to a named struct/enum
+/// or container spelling. Blanket impl instances for builtin
+/// receivers carry one of these without the template's
+/// `is_builtin` flag.
+fn is_builtin_self_ty(ty : Ty) -> Bool {
+  match ty {
+    TyInt
+    | TyInt64
+    | TyUInt
+    | TyUInt64
+    | TyInt16
+    | TyUInt16
+    | TyBool
+    | TyByte
+    | TyChar
+    | TyFloat
+    | TyDouble
+    | TyString
+    | TyStringView
+    | TyBytes
+    | TyBytesView
+    | TyError
+    | TySourceLoc
+    | TyV128
+    | TyUnit
+    | TyObject(_) => true
+    _ => false
+  }
+}
+
+///|
 /// Check one `impl` declaration: synthesize a `SubFunc` named
 /// `impl_<Trait>_<Type>_<method>` whose first parameter is
 /// `self : <self type>` and typecheck it like an ordinary function.
@@ -25295,12 +25637,18 @@ fn impl_self_base(impl_decl : SubImpl) -> String raise FrontendError {
       // `Tuple2_Int_String` once instantiated), which is
       // injective and round-trips through `parse_ty_key`.
       encode_ty_key(impl_decl.self_ty)
+    TyObject(name) =>
+      // A blanket instance for a trait-object receiver
+      // (`logger.write_string(...)` on a `&Logger`) carries the
+      // object type as its `self_ty`: key it by the trait name.
+      name
     other =>
-      if impl_decl.is_prim || impl_decl.is_builtin {
-        // Primitive / builtin self types key by their bare name
-        // (`Int32`, `UInt16`, `Byte`, `String`, ...), matching
-        // how trait method calls on builtins resolve
-        // (`find_impl` / `builtin_methods`).
+      // A blanket instance for a builtin receiver (`impl Show` at
+      // `Int32`) carries a builtin `Ty` as its `self_ty` but is not
+      // itself marked `is_builtin` (the template is generic over
+      // `Self`): key it by the builtin bare name exactly like a
+      // builtin impl's, so the instance name matches the dispatch.
+      if impl_decl.is_prim || impl_decl.is_builtin || is_builtin_self_ty(other) {
         prim_ty_name(other)
       } else {
         raise FrontendError(
@@ -25392,6 +25740,11 @@ fn impl_self_name(impl_decl : SubImpl) -> String raise FrontendError {
       // A concrete tuple self type has no instance name; its
       // dispatch key is the encoded self type.
       encode_ty_key(impl_decl.self_ty)
+    TyObject(name) =>
+      // A blanket instance for a trait-object receiver
+      // (`logger.write_string(...)` on a `&Logger`): the trait
+      // name is the instance's self name.
+      name
     other =>
       raise FrontendError(
         "internal typecheck error: impl self type is not concrete: \{ty_name(other)}",
@@ -25677,7 +26030,14 @@ fn check_impl_with_name(
   // impls on builtin types keep the real builtin `Ty` as the
   // `self` parameter type; named impls use the concrete
   // `TyNamed` spelling of the self type.
-  let self_ty = if impl_decl.is_prim || impl_decl.is_builtin {
+  // A blanket instance for a builtin receiver (`Show::output(1, …)`
+  // on the blanket `impl Show`) carries a builtin `Ty` as its
+  // `self_ty` but is not itself marked `is_builtin` (the template
+  // is generic over `Self`): its self parameter must still take
+  // the builtin spelling, not the `TyNamed` route below.
+  let self_ty = if impl_decl.is_prim ||
+    impl_decl.is_builtin ||
+    is_builtin_self_ty(impl_decl.self_ty) {
     impl_decl.self_ty
   } else if impl_decl.is_blanket {
     // A blanket impl's receiver is the trait's `Self` placeholder.
@@ -32948,6 +33308,10 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       }
       TELength(target) => walk(target)
       TEPush(_, value) => walk(value)
+      TEPushField(receiver, _, _, value) => {
+        walk(receiver)
+        walk(value)
+      }
       TEAppend(_, other) => walk(other)
       TEMap(target, fun) => {
         walk(target)
@@ -34620,9 +34984,23 @@ fn check_program(
         let method_name = parts[parts.length() - 1].to_owned()
         let key = builtin_method_key(recv, method_name)
         if builtin_methods.contains(key) {
-          raise FrontendError("duplicate builtin method '\{key}'")
+          // A foreign-language stub paired with a native
+          // implementation of the same signature: the stub only
+          // registered the signature (first occurrence wins) and
+          // the implementation dispatches. The reverse order (stub
+          // after the implementation) keeps the implementation too:
+          // either way the bodiless declaration never dispatches.
+          let existing = builtin_methods.get(key).unwrap()
+          if existing.body is None && func.body is Some(_) {
+            builtin_methods.set(key, func)
+          }
+          // Two declarations with bodies are still a duplicate.
+          if existing.body is Some(_) && func.body is Some(_) {
+            raise FrontendError("duplicate builtin method '\{key}'")
+          }
+        } else {
+          builtin_methods.set(key, func)
         }
-        builtin_methods.set(key, func)
       }
       None => ()
     }
@@ -34668,6 +35046,10 @@ fn check_program(
   // (core `bytes_find.mbt`): the stub only registers the signature
   // (first occurrence wins) and the implementation is checked and
   // lowered instead. A stub alone lowers to a default return.
+  // Foreign-language stubs (`= "Math" "min"`, `extern "js"`,
+  // `(func ...)` wasm bodies) extract the same way: the native
+  // copy of the signature is the one selected for native targets,
+  // and an unpaired foreign stub falls back to the default return.
   let stub_names : Map[String, Bool] = Map([])
   let stubs : Array[SubFunc] = []
   let implemented_names : Map[String, Bool] = Map([])
@@ -35231,6 +35613,10 @@ fn collect_container_types(
         }
         TELength(target) => walk(target)
         TEPush(_, value) => walk(value)
+        TEPushField(receiver, _, _, value) => {
+          walk(receiver)
+          walk(value)
+        }
         TEAppend(_, other) => walk(other)
         TEMap(target, fun) => {
           walk(target)
@@ -36279,6 +36665,10 @@ fn collect_tuple_types(
         }
         TELength(target) => walk(target)
         TEPush(_, value) => walk(value)
+        TEPushField(receiver, _, _, value) => {
+          walk(receiver)
+          walk(value)
+        }
         TEAppend(_, other) => walk(other)
         TEMap(target, fun) => {
           walk(target)

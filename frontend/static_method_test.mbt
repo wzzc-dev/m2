@@ -250,6 +250,86 @@ test "trait static calls reject unknown traits, unknown impls and zero-argument 
   )
   expect_failure(
     source + "\nfn bad3() -> Int32 { Default::default() }",
-    "unsupported 'Default::default' in the subset",
+    "static call 'Default::default' requires unknown trait 'Default'",
   )
+}
+
+///|
+test "Show::output dispatches a blanket impl once per receiver type" {
+  let source =
+    #|trait Show {
+    #|  fn output(Self, &Logger) -> Unit
+    #|}
+    #|trait Logger {
+    #|  fn write_string(Self, String) -> Unit
+    #|}
+    #|impl Logger with fn write_string(self, str) {
+    #|  let _ = str.length()
+    #|}
+    #|impl Show with fn output(self, logger) {
+    #|  logger.write_string("shown")
+    #|}
+    #|fn show_int(v : Int32, logger : &Logger) -> Unit {
+    #|  Show::output(v, logger)
+    #|}
+    #|fn show_string(v : String, logger : &Logger) -> Unit {
+    #|  Show::output(v, logger)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @impl_Show_Int32_output(i32 %self, ptr %logger)")
+  assert_has(ir, "define void @impl_Show_String_output(ptr %self, ptr %logger)")
+  assert_has(ir, "call void @impl_Show_Int32_output(")
+  assert_has(ir, "call void @impl_Show_String_output(")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+  expect_failure(
+    source + "\nfn bad(logger : &Logger) -> Unit { Show::output() }",
+    "static call 'Show::output' requires a Self argument in the subset",
+  )
+  expect_failure(
+    source + "\nfn bad2(logger : &Logger) -> Unit { Show::output(1) }",
+    "static call 'Show::output' expects 2 argument(s), got 1",
+  )
+}
+
+///|
+test "Show::output dispatches a concrete impl for the receiver type" {
+  let source =
+    #|trait Show {
+    #|  fn output(Self, &Logger) -> Unit
+    #|}
+    #|impl Show with fn output(self, logger) {
+    #|  logger.write_string("blanket")
+    #|}
+    #|trait Logger {
+    #|  fn write_string(Self, String) -> Unit
+    #|}
+    #|impl Logger with fn write_string(self, str) {
+    #|  let _ = str.length()
+    #|}
+    #|impl Show for String with fn output(self, logger) {
+    #|  logger.write_string(self)
+    #|}
+    #|fn show_string(v : String, logger : &Logger) -> Unit {
+    #|  Show::output(v, logger)
+    #|}
+  let ir = ir_of(source)
+  // The concrete impl wins over the blanket one: exactly one
+  // `impl_Show_String_output` definition is emitted (a blanket
+  // instance for String would collide with it).
+  assert_has(ir, "call void @impl_Show_String_output(")
+  let mut definitions = 0
+  for line in ir.split("\n") {
+    if line.starts_with("define void @impl_Show_String_output") {
+      definitions = definitions + 1
+    }
+  }
+  if definitions != 1 {
+    fail(
+      "expected exactly one impl_Show_String_output definition, found " +
+      definitions.to_string(),
+    )
+  }
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
 }
