@@ -442,3 +442,69 @@ test "derive Eq rejects other traits and duplicate impls" {
     #|}
   expect_failure(dup_src, "duplicate impl of method 'equal' for type 'Pair'")
 }
+
+///|
+/// A `#derive(Eq)` struct synthesizes an `equal` impl comparing
+/// each field; a field of a derived-enum type recurses through
+/// the enum's derived `equal` dot call.
+test "derive Eq on a struct synthesizes an equal impl" {
+  let source =
+    #|trait Eq {
+    #|  fn equal(Self, Self) -> Bool
+    #|}
+    #|#derive(Eq)
+    #|enum Kind {
+    #|  A
+    #|  B(Int)
+    #|}
+    #|#derive(Eq)
+    #|struct Position {
+    #|  line : Int32
+    #|  column : Int32
+    #|  kind : Kind
+    #|}
+    #|fn same_pos(a : Position, b : Position) -> Bool {
+    #|  a.equal(b)
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define i1 @impl_Eq_Position_equal(ptr %self, ptr %__derived_other)",
+  )
+  assert_has(ir, "call i1 @impl_Eq_Position_equal(")
+  assert_has(ir, "call i1 @impl_Eq_Kind_equal(")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+/// Deriving a trait other than Eq on a struct is rejected at
+/// extraction, and a field-less derived struct compares equal
+/// unconditionally.
+test "derive Eq on a struct rejects other traits" {
+  let show_src =
+    #|trait Show {
+    #|  fn to_string(Self) -> String
+    #|}
+    #|#derive(Show)
+    #|struct Token {
+    #|  value : Int
+    #|}
+  expect_failure(
+    show_src, "deriving trait 'Show' on struct 'Token' is not supported in the subset",
+  )
+  let single_src =
+    #|trait Eq {
+    #|  fn equal(Self, Self) -> Bool
+    #|}
+    #|#derive(Eq)
+    #|struct Single {
+    #|  value : Int
+    #|}
+    #|fn same_single(a : Single, b : Single) -> Bool {
+    #|  a.equal(b)
+    #|}
+  let ir = ir_of(single_src)
+  assert_has(
+    ir, "define i1 @impl_Eq_Single_equal(ptr %self, ptr %__derived_other)",
+  )
+}

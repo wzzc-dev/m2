@@ -972,6 +972,12 @@ priv enum SubExpr {
   /// non-empty array literal of `(key, value)` tuples is seeded
   /// through the same path.
   SHashMapNew(SubExpr)
+  /// Map literal `{ "key": value, ... }` (parser `Expr::Map`): the
+  /// keys are UTF-16 code-unit arrays, decoded at extraction like
+  /// the `Map` pattern arm; the value type comes from the
+  /// `expected` `Map[String, V]` context. Lowered through the
+  /// `HashMap(...)` seed path.
+  SMapLit(Array[(Array[Int32], SubExpr)])
   /// `HashSet([])` constructor (core `hashset.HashSet::HashSet` /
   /// `from_array`): the element type comes from `expected`; a
   /// non-empty array literal is seeded through the same path.
@@ -987,6 +993,12 @@ priv enum SubExpr {
   /// from `expected` (annotation or call context) only — there is
   /// no initializer to infer from.
   SUninitMake(SubExpr)
+  /// `Array::unsafe_make_uninit(len)` (core): an `Array[T]` of
+  /// `len` uninitialized slots, i.e. `{ buf: UninitializedArray::make(len), len }`;
+  /// `len <= 0` yields the empty array. The element type comes
+  /// from `expected` (annotation or call context) only — there is
+  /// no initializer to infer from.
+  SArrayUnsafeMakeUninit(SubExpr)
   /// `FixedArray::makei(len, f)` (core): element `i` is `f(i)` for
   /// `i` in `0..<len`; `len <= 0` yields the empty array. The
   /// function type comes from `expected` or from `f`'s own
@@ -1415,6 +1427,12 @@ priv struct SubStruct {
   /// into the importing package's type table (see
   /// `check_program_with_imports`).
   is_pub : Bool
+  /// Trait names requested by `#derive(...)` attributes (the
+  /// parser keeps them in `attrs`, not in the `deriving` field).
+  /// Typecheck synthesizes the supported impls (`Eq`) in
+  /// `check_program`'s derive pass; other names are rejected at
+  /// extraction.
+  derives : Array[String]
 }
 
 ///|
@@ -3560,9 +3578,10 @@ fn extract_type(
               )
           }
         }
-        "HashMap" => {
-          // Core `hashmap.HashMap[K, V]`; keys are restricted to
-          // Int/String and values to Int/String at typecheck.
+        "HashMap" | "Map" => {
+          // Core `hashmap.HashMap[K, V]` (spelled `Map[K, V]` in
+          // the `json`/`hashmap` surface too); keys are restricted
+          // to Int/String and values to Int/String at typecheck.
           let elems = tys.to_array()
           if elems.length() != 2 {
             raise error_at(
@@ -7481,6 +7500,17 @@ fn extract_expr(
                     }
                     SArrayFromFixedArray(arguments[0])
                   }
+                  "unsafe_make_uninit" => {
+                    // Core `Array::unsafe_make_uninit(len : Int32) ->
+                    // Array[T]`: `{ buf: UninitializedArray::make(len),
+                    // len }`. The element type rides on `expected`.
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'Array::unsafe_make_uninit' takes exactly one argument in the subset",
+                      )
+                    }
+                    SArrayUnsafeMakeUninit(arguments[0])
+                  }
                   "unsafe_blit" => {
                     // Core `Array::unsafe_blit` (`builtin/array_block.mbt`):
                     // reads `dst.buffer().0` / `src.buffer().0` and
@@ -10799,6 +10829,27 @@ fn extract_expr(
           )
       }
     }
+    Map(elems~, loc~) => {
+      // `{ "key": value, ... }`: a `Map[String, V]` literal (the
+      // parser's `Expr::Map`, distinct from the struct `Record`
+      // literal below). Keys must be string literals; the value
+      // type comes from `expected` at typecheck. The `loc` is
+      // unused beyond extraction diagnostics.
+      let _ = loc
+      let entries : Array[(Array[Int32], SubExpr)] = []
+      for elem in elems.to_array() {
+        let key_units = match elem.key {
+          @syntax.String(text) => decode_string_literal(text, elem.key_loc)
+          _ =>
+            raise error_at(
+              elem.key_loc,
+              "map literal keys must be string literals in the subset",
+            )
+        }
+        entries.push((key_units, extract_expr(elem.expr, ctx)))
+      }
+      SMapLit(entries)
+    }
     Record(type_name~, fields~, loc~, ..) => {
       let extracted : Array[(String, SubExpr)] = []
       for field in fields.to_array() {
@@ -12180,13 +12231,37 @@ fn extract_struct_decl(
       "declared struct '\{decl.tycon}' has no body in the subset",
     )
   }
-  if decl.deriving.length() != 0 || has_attr_named(decl.attrs, "derive") {
+  // `#derive(Eq)` is synthesized as an `Eq` impl at typecheck
+  // (see `check_program`'s derive pass); other derived traits stay
+  // rejected until their synthesis lands.
+  for name in derive_trait_names(decl.attrs) {
+    if !is_supported_struct_derive(name) {
+      raise error_at(
+        decl.loc,
+        "deriving trait '\{name}' on struct '\{decl.tycon}' is not supported in the subset",
+      )
+    }
+  }
+  if decl.deriving.length() != 0 {
     raise error_at(
       decl.loc,
       "deriving on struct '\{decl.tycon}' is not supported in the subset",
     )
   }
-  check_attrs_accepted(decl.attrs, "struct '\{decl.tycon}'", decl.loc)
+  // `derive` is accepted above (Eq synthesis); filter it out
+  // before the generic attribute check, which does not know the
+  // name.
+  let kept : Array[@attribute.Attribute] = []
+  for attr in decl.attrs.to_array() {
+    if attr_full_name(attr) != Some("derive") {
+      kept.push(attr)
+    }
+  }
+  check_attrs_accepted(
+    @list.from_array(kept),
+    "struct '\{decl.tycon}'",
+    decl.loc,
+  )
   match decl.components {
     Record(fields~, constr_decl~) => {
       match constr_decl {
@@ -12224,6 +12299,7 @@ fn extract_struct_decl(
           Pub(..) => true
           _ => false
         },
+        derives: derive_trait_names(decl.attrs),
       }
     }
     TupleStruct(field_tys) => {
@@ -12268,6 +12344,7 @@ fn extract_struct_decl(
           Pub(..) => true
           _ => false
         },
+        derives: derive_trait_names(decl.attrs),
       }
     }
     _ =>
@@ -13525,6 +13602,14 @@ fn derive_trait_names(
 /// synthesize for enums (`Eq`): the derived impl is materialized
 /// at typecheck, so other traits keep the rejection.
 fn is_supported_enum_derive(name : String) -> Bool {
+  name == "Eq"
+}
+
+///|
+/// Whether a `#derive(...)` list requests a trait the subset can
+/// synthesize for structs (`Eq`): the derived impl is materialized
+/// at typecheck, so other traits keep the rejection.
+fn is_supported_struct_derive(name : String) -> Bool {
   name == "Eq"
 }
 
@@ -17333,6 +17418,10 @@ fn prim_self_ty(name : String) -> Ty? {
     // `%string_eq`) handled by `check_prim` / lowering, so it is
     // accepted as an inline-primitive impl target.
     "String" => Some(TyString)
+    // `Error` is an opaque placeholder with no readable payload,
+    // but its `ToJson` impl is an inline primitive
+    // (`%error.to_json`) handled by `check_prim` / lowering.
+    "Error" => Some(TyError)
     _ => None
   }
 }
@@ -17867,6 +17956,7 @@ fn inline_prim_known(name : String) -> Bool {
     | "%unsafe_is_unique_ref"
     | "%error.to_string"
     | "%error.to_repr"
+    | "%error.to_json"
     | "%loc_to_string"
     | "%async.suspend"
     | "%async.run"
@@ -18022,6 +18112,10 @@ fn prim_impl_sig(
     ("add", TyString) if is_trait("Add") => [TyString]
     ("equal", TyString) if is_trait("Eq") => [TyString]
     ("not_equal", TyString) if is_trait("Eq") => [TyString]
+    // `impl ToJson for Error with fn to_json(self) = "%error.to_json"`
+    // (core `json`): no rest parameters; the return type is the
+    // trait's `Json` enum, inherited via the `TyUnit` placeholder.
+    ("to_json", TyError) if is_trait("ToJson") => []
     _ =>
       raise error_at(
         loc,
@@ -18168,6 +18262,10 @@ fn prim_impl_ret(
     | ("default", TyDouble)
     | ("default", TyBool)
     | ("default", TyChar) if is_trait("Default") => self_ty
+    // `impl ToJson for Error`: the return type comes from the
+    // trait declaration (`Json`); `TyUnit` is the placeholder so
+    // `check_impl` inherits it (see `prim_impl_sig`).
+    ("to_json", TyError) if is_trait("ToJson") => TyUnit
     _ =>
       raise error_at(
         loc,

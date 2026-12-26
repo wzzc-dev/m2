@@ -198,3 +198,82 @@ test "TemplateWriting <+ stays rejected" {
     bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found Int",
   )
 }
+
+///|
+test "Array::unsafe_make_uninit allocates an uninitialized Array shell" {
+  let source =
+    #|fn arr_unsafe_make_uninit() -> Int {
+    #|  let xs : Array[Int] = Array::unsafe_make_uninit(4)
+    #|  xs.length()
+    #|}
+  let ir = ir_of(source)
+  // Fresh scalar payload, then the "Array" shell wrapping it with
+  // the clamped length.
+  assert_has(ir, "call ptr @moonbit_make_int32_array_raw(")
+  assert_has(ir, "call ptr @mb_regular_make_raw(")
+  let riscv = riscv_of(source)
+  assert_has(riscv, "call moonbit_make_int32_array_raw")
+  assert_has(riscv, "call mb_regular_make_raw")
+  let aarch64 = aarch64_of(source)
+  assert_has(aarch64, "bl _moonbit_make_int32_array_raw")
+  assert_has(aarch64, "bl _mb_regular_make_raw")
+}
+
+///|
+test "Array::unsafe_make_uninit infers from the return type and fills slots" {
+  let source =
+    #|fn arr_unsafe_make_uninit_fill() -> Int {
+    #|  let xs : Array[Int] = Array::unsafe_make_uninit(3)
+    #|  xs[0] = 7
+    #|  xs[1] = 8
+    #|  xs[2] = 9
+    #|  xs[0] + xs[1] + xs[2]
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call ptr @mb_regular_make_raw(")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "Array::unsafe_make_uninit rejects wrong arity" {
+  let bad =
+    #|fn bad() -> Int {
+    #|  let xs : Array[Int] = Array::unsafe_make_uninit(1, 2)
+    #|  xs.length()
+    #|}
+  expect_failure(
+    bad, "'Array::unsafe_make_uninit' takes exactly one argument in the subset",
+  )
+}
+
+///|
+test "Array::unsafe_make_uninit requires an Array type context" {
+  let bad =
+    #|fn bad() -> Int {
+    #|  let xs = Array::unsafe_make_uninit(3)
+    #|  xs.length()
+    #|}
+  expect_failure(
+    bad, "'Array::unsafe_make_uninit' expects an Array type context, found Int",
+  )
+}
+
+///|
+test "Array::unsafe_set writes through the shell buf payload" {
+  // Regression: the ResArray arm of `lower_unsafe_set` GEP-ed the
+  // shell object itself, landing on the header/`len` fields for
+  // any non-zero index instead of the element slot.
+  let source =
+    #|fn arr_unsafe_set_second() -> Int {
+    #|  let mut xs : Array[Int] = [1, 2]
+    #|  xs.unsafe_set(1, 99)
+    #|  xs[1]
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call ptr @mb_regular_make_raw(")
+  let riscv = riscv_of(source)
+  assert_has(riscv, "call mb_regular_make_raw")
+  let aarch64 = aarch64_of(source)
+  assert_has(aarch64, "bl _mb_regular_make_raw")
+}

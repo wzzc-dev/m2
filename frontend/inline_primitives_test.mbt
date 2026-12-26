@@ -457,3 +457,27 @@ test "inline primitive %loc_to_string rejects a non-SourceLoc argument" {
     "argument 1 of call to 'SourceLoc::repr': expected SourceLoc, found String",
   )
 }
+
+///|
+test "inline primitive %error.to_json lowers to the String variant" {
+  // Core `impl ToJson for Error with fn to_json(self) =
+  // "%error.to_json"` (json dep): `Error` is an opaque placeholder
+  // with no readable payload, so the primitive constructs the
+  // declared enum's `String("Error")` variant. The return type is
+  // inherited from the trait declaration.
+  let source =
+    #|pub(open) trait ToJson {
+    #|  fn to_json(Self) -> Json
+    #|}
+    #|pub enum Json {
+    #|  Null
+    #|  String(String)
+    #|}
+    #|pub impl ToJson for Error with fn to_json(self) = "%error.to_json"
+    #|fn via_impl(e : Error) -> Json { ToJson::to_json(e) }
+  let ir = ir_of(source)
+  assert_has(ir, "mb_regular_make_raw_tagged")
+  assert_has(ir, "call ptr @moonbit_make_string_raw(i32 5)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}

@@ -332,6 +332,10 @@ priv enum TeKind {
   /// `len <= 0` yields the empty array. The element type rides
   /// along (the lowering needs it to pick the payload kind).
   TEUninitMake(TypedExpr, ResTy)
+  /// `Array::unsafe_make_uninit(len)` — an `Array[T]` shell over a
+  /// fresh uninitialized payload of `len` slots; `len <= 0` yields
+  /// the empty array. The element type rides along.
+  TEArrayUnsafeMakeUninit(TypedExpr, ResTy)
   /// `FixedArray::makei(len, f)` — element `i` is `f(i)` for
   /// `i` in `0..<len`; `len <= 0` yields the empty array. The
   /// element type rides along.
@@ -2772,6 +2776,7 @@ fn instantiate_struct_decl(decl : SubStruct, values : Array[Ty]) -> SubStruct {
     type_params: [],
     fields,
     is_pub: decl.is_pub,
+    derives: decl.derives,
   }
 }
 
@@ -5230,6 +5235,7 @@ fn collect_break_types(
       sub(init)
     }
     TEUninitMake(len, _) => sub(len)
+    TEArrayUnsafeMakeUninit(len, _) => sub(len)
     TEFixedArrayMakei(len, fun, _) => {
       sub(len)
       sub(fun)
@@ -6324,6 +6330,7 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(len, target) ||
       expr_contains_break_to(init, target)
     SUninitMake(len) => expr_contains_break_to(len, target)
+    SArrayUnsafeMakeUninit(len) => expr_contains_break_to(len, target)
     STraitStaticCall(_, _, arguments) =>
       subexprs_contain_break_to(arguments, target)
     SFixedArrayMakei(len, fun) =>
@@ -6337,6 +6344,14 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SIsEmpty(target_expr) => expr_contains_break_to(target_expr, target)
     SStringToBytes(target_expr) => expr_contains_break_to(target_expr, target)
     SHashMapNew(seed) => expr_contains_break_to(seed, target)
+    SMapLit(entries) => {
+      for (_, value_expr) in entries {
+        if expr_contains_break_to(value_expr, target) {
+          return true
+        }
+      }
+      false
+    }
     SHashSetNew(seed) => expr_contains_break_to(seed, target)
     SHashMapSet(_, key, value) =>
       expr_contains_break_to(key, target) ||
@@ -10535,6 +10550,25 @@ fn check_prim(
           )
       }
     }
+    "%error.to_json" => {
+      // `Error` is an opaque placeholder (`TyError`): the runtime
+      // value carries no readable payload, so lowering returns the
+      // declared enum's `String("Error")` variant. The declared
+      // return type names that enum (core `json`:
+      // `impl ToJson for Error with fn to_json(self) =
+      // "%error.to_json"`, trait return `Json`).
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResError, "inline primitive '\{name}' argument")
+      let resolved = resolve_decl_ty(ret_ty, ctx)
+      match resolved {
+        TyEnum(_) => mk(TEPrim(name, [arg]), ty_to_res(resolved))
+        _ =>
+          raise FrontendError(
+            "inline primitive '\{name}' requires an enum return type, found \{ty_name(resolved)}",
+          )
+      }
+    }
     "%loc_to_string" => {
       // `SourceLoc` is an opaque placeholder (`TySourceLoc`): the
       // frontend has no compiler-injected location values, so
@@ -13204,6 +13238,54 @@ fn check_expr_mut_try(
           )
       }
       mk(TEHashMapNew(typed_seed, res), res)
+    }
+    SMapLit(entries) => {
+      // `{ "key": value, ... }`: a `Map[String, V]` literal. The
+      // key type is fixed to `String` (the parser's map literal
+      // only takes string-literal keys); the value type comes
+      // from the `expected` `Map[String, V]` context. Each entry
+      // becomes a `(key, value)` tuple seed, reusing the
+      // `HashMap(...)` lowering path (duplicate keys keep the
+      // last value, as in the seed loop).
+      let value_ty = match expected {
+        Some(ResMap(ResString, value_ty)) => value_ty
+        Some(other) =>
+          raise FrontendError(
+            "map literal expects a Map[String, V] type context, found \{res_name(other)}",
+          )
+        None =>
+          raise FrontendError(
+            "map literal needs a type annotation, e.g. 'let m : Map[String, Int] = { \"k\": 1 }'",
+          )
+      }
+      let res = ResMap(ResString, value_ty)
+      let typed_elements : Array[TypedExpr] = []
+      for (key_units, value_expr) in entries {
+        let value_typed = check_expr_mut_try(
+          value_expr,
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          Some(value_ty),
+          in_try,
+        )
+        expect_res(value_typed.ty, value_ty, "map literal value")
+        typed_elements.push(
+          mk(
+            TETupleLit([mk(TEStringLit(key_units), ResString), value_typed]),
+            ResTuple([ResString, value_ty]),
+          ),
+        )
+      }
+      mk(TEHashMapNew(typed_elements, res), res)
     }
     SHashSetNew(seed) => {
       // The element type comes from `expected`; the seed must be an
@@ -15917,6 +15999,42 @@ fn check_expr_mut_try(
       )
       require_int(len_typed.ty, "'UninitializedArray::make' length")
       mk(TEUninitMake(len_typed, elem_ty), ResUninitializedArray(elem_ty))
+    }
+    SArrayUnsafeMakeUninit(len) => {
+      // `Array::unsafe_make_uninit(len)`: an `Array[T]` shell over
+      // a fresh uninitialized payload. The element type comes from
+      // the `expected` `Array[T]` context (annotation / return
+      // type); without one there is nothing to infer from, so it
+      // is rejected rather than guessed.
+      let elem_ty = match expected {
+        Some(ResArray(elem)) => elem
+        Some(other) =>
+          raise FrontendError(
+            "'Array::unsafe_make_uninit' expects an Array type context, found \{res_name(other)}",
+          )
+        None =>
+          raise FrontendError(
+            "'Array::unsafe_make_uninit' requires an Array type context to determine the element type",
+          )
+      }
+      let len_typed = check_expr_mut_try(
+        len,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      require_int(len_typed.ty, "'Array::unsafe_make_uninit' length")
+      mk(TEArrayUnsafeMakeUninit(len_typed, elem_ty), ResArray(elem_ty))
     }
     SFixedArrayMakei(len, fun) => {
       // `FixedArray::makei(len, f)`: element `i` is `f(i)`. The
@@ -19190,6 +19308,7 @@ fn check_expr_mut_try(
           match rhs {
             SArrayLit(elements) if elements.length() == 0 => expected
             SUninitMake(_) => expected
+            SArrayUnsafeMakeUninit(_) => expected
             SIntLit(_)
             | SIntWideLit(_)
             | SIntOverflowLit
@@ -23886,6 +24005,7 @@ fn collect_free_vars(
       collect_free_vars(init, bound, out)
     }
     SUninitMake(len) => collect_free_vars(len, bound, out)
+    SArrayUnsafeMakeUninit(len) => collect_free_vars(len, bound, out)
     SFixedArrayMakei(len, fun) => {
       collect_free_vars(len, bound, out)
       collect_free_vars(fun, bound, out)
@@ -23899,6 +24019,10 @@ fn collect_free_vars(
     SIsEmpty(target) => collect_free_vars(target, bound, out)
     SStringToBytes(target) => collect_free_vars(target, bound, out)
     SHashMapNew(seed) => collect_free_vars(seed, bound, out)
+    SMapLit(entries) =>
+      for (_, value_expr) in entries {
+        collect_free_vars(value_expr, bound, out)
+      }
     SHashSetNew(seed) => collect_free_vars(seed, bound, out)
     SHashMapSet(name, key, value) => {
       record(name)
@@ -25748,6 +25872,139 @@ fn check_impl_with_name(
 /// appended to `program.impls` before the registration pass, so a
 /// user-written `impl Eq for T` for the same enum collides as a
 /// duplicate.
+
+///|
+/// Synthesize `Eq` impls for structs carrying a `#derive(Eq)`
+/// attribute: one `equal` impl per struct, comparing each field
+/// of `self` and the other value. A field whose type is itself a
+/// derived enum compares by a recursive `equal` dot call; every
+/// other field compares with `==` (containers already have `Eq`
+/// impls in the subset's `==` lowering). Only concrete
+/// (non-generic) structs are synthesized: a generic struct's
+/// field types may be `TyVar`s, so no `equal` body could be
+/// checked without instantiation. Struct-typed fields (including
+/// self-referential ones) compare with `==` too — a struct whose
+/// type only derives `Eq` through this pass has its impl
+/// registered in the same batch, and `==` on struct values
+/// dispatches through it.
+
+///|
+/// The builtin `Eq` trait declaration (`fn equal(Self, Self) -> Bool`),
+/// injected when a program derives `Eq` without declaring the trait
+/// itself: core's `Eq` lives in the prelude, which the subset does
+/// not merge, so `#derive(Eq)` on a struct/enum needs the trait
+/// declaration for the synthesized impl to register against. A
+/// program that declares its own `Eq` keeps its own declaration.
+fn builtin_eq_trait() -> SubTrait {
+  {
+    name: "Eq",
+    supers: [],
+    methods: [
+      {
+        name: "equal",
+        type_params: [],
+        constraints: [],
+        params: [("Self", TyNamed("Self"))],
+        ret: TyBool,
+        err_ty: None,
+        non_receiver: false,
+      },
+    ],
+    is_pub: false,
+  }
+}
+
+///|
+fn synthesize_struct_derived_impls(
+  structs : Array[SubStruct],
+  enums : Array[SubEnum],
+) -> Array[SubImpl] {
+  let impls : Array[SubImpl] = []
+  for decl in structs {
+    if !decl.derives.contains("Eq") || decl.type_params.length() != 0 {
+      continue
+    }
+    if decl.fields.length() == 0 {
+      impls.push({
+        trait_name: "Eq",
+        self_ty: TyNamed(decl.name),
+        method: "equal",
+        type_params: [],
+        constraints: [],
+        impl_type_params: [],
+        impl_constraints: [],
+        params: [("__derived_other", TyNamed(decl.name))],
+        ret: TyBool,
+        err_ty: None,
+        body: SBoolLit(true),
+        is_prim: false,
+        is_builtin: false,
+        self_binder_name: "self",
+        has_self_param: true,
+        self_mutable: false,
+        is_blanket: false,
+      })
+      continue
+    }
+    let mut body : SubExpr = match decl.fields[0].ty {
+      TyNamed(name) | TyEnum(name) if enum_declares_derive_eq(enums, name) =>
+        SMethodCall(
+          SField(SVar("self"), decl.fields[0].name),
+          "equal",
+          [SField(SVar("__derived_other"), decl.fields[0].name)],
+          [],
+        )
+      _ =>
+        SBin(
+          "==",
+          SField(SVar("self"), decl.fields[0].name),
+          SField(SVar("__derived_other"), decl.fields[0].name),
+        )
+    }
+    let mut i = 1
+    while i < decl.fields.length() {
+      let check = match decl.fields[i].ty {
+        TyNamed(name) | TyEnum(name) if enum_declares_derive_eq(enums, name) =>
+          SMethodCall(
+            SField(SVar("self"), decl.fields[i].name),
+            "equal",
+            [SField(SVar("__derived_other"), decl.fields[i].name)],
+            [],
+          )
+        _ =>
+          SBin(
+            "==",
+            SField(SVar("self"), decl.fields[i].name),
+            SField(SVar("__derived_other"), decl.fields[i].name),
+          )
+      }
+      body = SBin("&&", body, check)
+      i = i + 1
+    }
+    impls.push({
+      trait_name: "Eq",
+      self_ty: TyNamed(decl.name),
+      method: "equal",
+      type_params: [],
+      constraints: [],
+      impl_type_params: [],
+      impl_constraints: [],
+      params: [("__derived_other", TyNamed(decl.name))],
+      ret: TyBool,
+      err_ty: None,
+      body,
+      is_prim: false,
+      is_builtin: false,
+      self_binder_name: "self",
+      has_self_param: true,
+      self_mutable: false,
+      is_blanket: false,
+    })
+  }
+  impls
+}
+
+///|
 fn synthesize_derived_impls(enums : Array[SubEnum]) -> Array[SubImpl] {
   let impls : Array[SubImpl] = []
   for decl in enums {
@@ -26024,6 +26281,7 @@ fn builtin_stringbuilder_decl() -> SubStruct {
     type_params: [],
     fields: [{ name: "val", ty: TyString, mut_: true, is_priv: false, }],
     is_pub: false,
+    derives: [],
   }
 }
 
@@ -27425,6 +27683,7 @@ fn collect_name_refs(
       collect_name_refs(init, bound, out)
     }
     SUninitMake(len) => collect_name_refs(len, bound, out)
+    SArrayUnsafeMakeUninit(len) => collect_name_refs(len, bound, out)
     SFixedArrayMakei(len, fun) => {
       collect_name_refs(len, bound, out)
       collect_name_refs(fun, bound, out)
@@ -27438,6 +27697,10 @@ fn collect_name_refs(
     SIsEmpty(target) => collect_name_refs(target, bound, out)
     SStringToBytes(target) => collect_name_refs(target, bound, out)
     SHashMapNew(seed) => collect_name_refs(seed, bound, out)
+    SMapLit(entries) =>
+      for (_, value_expr) in entries {
+        collect_name_refs(value_expr, bound, out)
+      }
     SHashSetNew(seed) => collect_name_refs(seed, bound, out)
     SHashMapSet(name, key, value) => {
       record(name)
@@ -28854,6 +29117,8 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(init, bound, table),
       )
     SUninitMake(len) => SUninitMake(rewrite_reexport_refs(len, bound, table))
+    SArrayUnsafeMakeUninit(len) =>
+      SArrayUnsafeMakeUninit(rewrite_reexport_refs(len, bound, table))
     SFixedArrayMakei(len, fun) =>
       SFixedArrayMakei(
         rewrite_reexport_refs(len, bound, table),
@@ -28872,6 +29137,15 @@ fn rewrite_reexport_refs(
     SStringToBytes(target) =>
       SStringToBytes(rewrite_reexport_refs(target, bound, table))
     SHashMapNew(seed) => SHashMapNew(rewrite_reexport_refs(seed, bound, table))
+    SMapLit(entries) => {
+      let new_entries : Array[(Array[Int32], SubExpr)] = []
+      for (key_units, value_expr) in entries {
+        new_entries.push(
+          (key_units, rewrite_reexport_refs(value_expr, bound, table)),
+        )
+      }
+      SMapLit(new_entries)
+    }
     SHashSetNew(seed) => SHashSetNew(rewrite_reexport_refs(seed, bound, table))
     SHashMapSet(name, key, value) =>
       SHashMapSet(
@@ -30451,6 +30725,12 @@ fn rewrite_variant_refs(
           len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
+    SArrayUnsafeMakeUninit(len) =>
+      SArrayUnsafeMakeUninit(
+        rewrite_variant_refs(
+          len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
     SFixedArrayMakei(len, fun) =>
       SFixedArrayMakei(
         rewrite_variant_refs(
@@ -30499,6 +30779,20 @@ fn rewrite_variant_refs(
           seed, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
+    SMapLit(entries) => {
+      let new_entries : Array[(Array[Int32], SubExpr)] = []
+      for (key_units, value_expr) in entries {
+        new_entries.push(
+          (
+            key_units,
+            rewrite_variant_refs(
+              value_expr, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+            ),
+          ),
+        )
+      }
+      SMapLit(new_entries)
+    }
     SHashSetNew(seed) =>
       SHashSetNew(
         rewrite_variant_refs(
@@ -32651,6 +32945,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(init)
       }
       TEUninitMake(len, _) => walk(len)
+      TEArrayUnsafeMakeUninit(len, _) => walk(len)
       TEFixedArrayMakei(len, fun, _) => {
         walk(len)
         walk(fun)
@@ -33507,6 +33802,26 @@ fn check_program(
       has_user_stringbuilder = true
     }
   }
+  // `#derive(Eq)` without a local `Eq` declaration (core's `Eq`
+  // lives in the unmerged prelude) still needs the trait to
+  // register the synthesized impl against.
+  let mut derives_eq = false
+  for decl in program.structs {
+    if decl.derives.contains("Eq") {
+      derives_eq = true
+    }
+  }
+  for decl in program.enums {
+    if decl.derives.contains("Eq") {
+      derives_eq = true
+    }
+  }
+  let mut has_eq_trait = false
+  for decl in program.traits {
+    if decl.name == "Eq" {
+      has_eq_trait = true
+    }
+  }
   let program = {
     funcs: if has_user_stringbuilder {
       program.funcs
@@ -33516,8 +33831,14 @@ fn check_program(
     effects: program.effects,
     structs: program.structs,
     enums: program.enums,
-    traits: program.traits,
-    impls: program.impls + synthesize_derived_impls(program.enums),
+    traits: if derives_eq && !has_eq_trait {
+      program.traits + [builtin_eq_trait()]
+    } else {
+      program.traits
+    },
+    impls: program.impls +
+    synthesize_derived_impls(program.enums) +
+    synthesize_struct_derived_impls(program.structs, program.enums),
     consts: program.consts,
     tests: program.tests,
   }
@@ -34902,6 +35223,7 @@ fn collect_container_types(
           walk(init)
         }
         TEUninitMake(len, _) => walk(len)
+        TEArrayUnsafeMakeUninit(len, _) => walk(len)
         TEFixedArrayMakei(len, fun, _) => {
           walk(len)
           walk(fun)
@@ -35949,6 +36271,7 @@ fn collect_tuple_types(
           walk(init)
         }
         TEUninitMake(len, _) => walk(len)
+        TEArrayUnsafeMakeUninit(len, _) => walk(len)
         TEFixedArrayMakei(len, fun, _) => {
           walk(len)
           walk(fun)

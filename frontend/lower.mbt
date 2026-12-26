@@ -7401,6 +7401,8 @@ fn Lowerer::lower_expr(
       self.lower_fixed_array_make(len, init, elem_ty, env, mut_env, loops)
     TEUninitMake(len, elem_ty) =>
       self.lower_uninit_make(len, elem_ty, env, mut_env, loops)
+    TEArrayUnsafeMakeUninit(len, elem_ty) =>
+      self.lower_array_unsafe_make_uninit(len, elem_ty, env, mut_env, loops)
     TEFixedArrayMakei(len, fun, elem_ty) =>
       self.lower_fixed_array_makei(len, fun, elem_ty, env, mut_env, loops)
     TEArrayMakei(len, fun, elem_ty) =>
@@ -14861,16 +14863,22 @@ fn Lowerer::lower_unsafe_set(
   match target.ty {
     ResArray(elem) => {
       // `Array::unsafe_set`: direct `buf[index]` store — no
-      // bounds check, no view rebase. The overwritten reference
-      // element is released after the store, mirroring the
-      // MutArrayView arm.
+      // bounds check, no view rebase. Like the
+      // `%fixedarray.unsafe_set` arm, the slot is uninitialized
+      // until written (`Array::unsafe_make_uninit` fills this
+      // way), so the previous slot contents are never a valid
+      // reference to release; the value's fresh owned reference
+      // transfers into the slot.
       let array_ptr = self.lower_as_value(
         target, env, mut_env, loops, "'.unsafe_set()' target",
       )
       let index_value = self.lower_as_value(
         index, env, mut_env, loops, "'.unsafe_set()' index",
       )
-      let elem_ptr = self.element_ptr(
+      // Through the shell's `buf` payload (like `lower_get` /
+      // `lower_set`): GEP-ing the shell object itself would land
+      // on the header/`len` fields, not the elements.
+      let elem_ptr = self.array_element_ptr(
         array_ptr,
         self.elem_type(elem),
         index_value,
@@ -14878,16 +14886,7 @@ fn Lowerer::lower_unsafe_set(
       let value_value = self.lower_as_value(
         value, env, mut_env, loops, "'.unsafe_set()' value",
       )
-      let old_value : &@IR.Value? = if is_ref_elem(elem) {
-        Some(self.builder.createLoad(self.elem_type(elem), elem_ptr))
-      } else {
-        None
-      }
       let _ = self.builder.createStore(value_value, elem_ptr)
-      match old_value {
-        Some(old) => self.drop_value(elem, old)
-        None => ()
-      }
       if !self.block_terminated() {
         self.drop_value(target.ty, array_ptr)
       }
@@ -18428,6 +18427,78 @@ fn Lowerer::lower_prim(
         _ =>
           raise FrontendError(
             "internal lowering error: '%error.to_repr' result is not an enum, found \{res_name(result_ty)}",
+          )
+      }
+    }
+    "%error.to_json" => {
+      // `Error` is an opaque placeholder with no readable payload:
+      // construct the declared enum's `String("Error")` variant,
+      // mirroring `TEEnumConstr`. `ResError` is not counted, so the
+      // argument's drop is a no-op. The enum variant carrying the
+      // payload is located by name; a single `String` argument is
+      // required, matching core `json`'s `Json::String`.
+      drop_arg(args[0], lower_arg(args[0], "argument"))
+      match result_ty {
+        ResEnum(enum_name) => {
+          let variants = self.enum_variant_decls(enum_name)
+          let mut tag = 0
+          let mut variant_args : Array[Ty] = []
+          for decl in variants {
+            if decl.name == "String" {
+              variant_args = decl.args
+              break
+            }
+            tag = tag + 1
+          }
+          if variant_args.length() != 1 {
+            raise FrontendError(
+              "internal lowering error: enum '\{enum_name}' has no 'String(String)' variant",
+            )
+          }
+          match variant_args[0] {
+            TyString => ()
+            _ =>
+              raise FrontendError(
+                "internal lowering error: enum '\{enum_name}' has no 'String(String)' variant",
+              )
+          }
+          let payload_ty = self.variant_payload_type(variant_args)
+          let size = self.ctx.getConstInt32(
+            self.builder
+            .getInsertFunction()
+            .getModule()
+            .getDataLayout()
+            .getTypeAllocSize((payload_ty : &@IR.Type)),
+          )
+          let ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
+            (
+              self.ctx.getConstInt32(self.layout_variant_offset(enum_name, tag)) :
+              &@IR.Value),
+            (self.ctx.getConstInt32(tag) : &@IR.Value),
+            size,
+          ])
+          let msg = self.call_runtime_ptr("moonbit_make_string_raw", [
+            (self.ctx.getConstInt32(5) : &@IR.Value),
+          ])
+          for i, unit in [69, 114, 114, 111, 114] {
+            let _ = self.builder.createStore(
+              (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+              self.element_ptr(
+                msg,
+                (self.i16_ty : &@IR.Type),
+                (self.ctx.getConstInt32(i) : &@IR.Value),
+              ),
+            )
+          }
+          let _ = self.builder.createStore(
+            msg,
+            self.struct_field_ptr(ptr, payload_ty, 0),
+          )
+          Some(ptr)
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '%error.to_json' result is not an enum, found \{res_name(result_ty)}",
           )
       }
     }
@@ -24399,6 +24470,28 @@ fn Lowerer::lower_uninit_make(
   )
   let count = self.clamp_fixed_array_length(len_value)
   Some(self.alloc_array_payload(elem_ty, count))
+}
+
+///|
+/// Lower `Array::unsafe_make_uninit(len)`: a fresh uninitialized
+/// payload of the clamped count, wrapped in an `Array[T]` shell
+/// whose `len` field holds the same clamped count (core's
+/// `{ buf: UninitializedArray::make(len), len }`). The payload's
+/// reference is transferred into the shell by `make_array_shell`.
+fn Lowerer::lower_array_unsafe_make_uninit(
+  self : Lowerer,
+  len : TypedExpr,
+  elem_ty : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let len_value = self.lower_as_value(
+    len, env, mut_env, loops, "'Array::unsafe_make_uninit' length",
+  )
+  let count = self.clamp_fixed_array_length(len_value)
+  let payload = self.alloc_array_payload(elem_ty, count)
+  Some(self.make_array_shell(payload, count))
 }
 
 ///|

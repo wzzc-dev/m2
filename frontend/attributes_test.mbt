@@ -329,16 +329,19 @@ test "#valtype on a struct is accepted and ignored" {
 }
 
 ///|
-test "deriving on a struct is still rejected by name" {
+test "deriving a non-Eq trait on a struct is rejected by name" {
+  // `#derive(Eq)` on a struct is synthesized (see
+  // builtin_impl_test.mbt); other derived traits still reject by
+  // name.
   expect_failure(
     (
-      #|#derive(Eq)
+      #|#derive(Hash)
       #|struct S {
       #|  x : Int32
       #|}
       #|fn main() -> Int { 1 }
     ),
-    "deriving on struct 'S' is not supported",
+    "deriving trait 'Hash' on struct 'S' is not supported in the subset",
   )
 }
 
