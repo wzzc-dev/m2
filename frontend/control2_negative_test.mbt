@@ -28,17 +28,29 @@ test "errors: break/continue outside loops and with unknown labels" {
 }
 
 ///|
-test "errors: break/continue with value arguments" {
-  let break_arg =
-    #|fn f() -> Int {
-    #|  while true {
-    #|    break 42
+test "valued break without nobreak is evaluated and discarded" {
+  // Core allows `break <value>` in a Unit-valued loop (e.g.
+  // buffer's growth loop): the value is evaluated for its
+  // effects and discarded. The loop still types as Unit.
+  let source =
+    #|fn f(n : Int) -> Int {
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    i = i + 1
+    #|    if i == 2 {
+    #|      break i * 10
+    #|    }
     #|  }
-    #|  0
+    #|  i
     #|}
-  expect_failure(
-    break_arg, "valued 'break' in a 'while' loop without a 'nobreak' block is not supported in the subset; add a 'nobreak' block or remove the break value",
-  )
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @f(i32 %n)")
+  assert_has(ir, "while_cond_")
+  assert_not_has(ir, "while_nobreak_")
+}
+
+///|
+test "errors: continue with value arguments" {
   let continue_args =
     #|fn f() -> Int {
     #|  while true {

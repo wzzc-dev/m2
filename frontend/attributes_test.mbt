@@ -329,17 +329,31 @@ test "#valtype on a struct is accepted and ignored" {
 }
 
 ///|
-test "deriving on a struct is still rejected by name" {
-  expect_failure(
-    (
-      #|#derive(Eq)
-      #|struct S {
-      #|  x : Int32
-      #|}
-      #|fn main() -> Int { 1 }
-    ),
-    "deriving on struct 'S' is not supported",
-  )
+test "#derive on a struct is accepted and ignored" {
+  let source =
+    #|#derive(Eq, Hash, @debug.Debug)
+    #|struct S {
+    #|  x : Int32
+    #|}
+    #|fn main() -> Int { 1 }
+  assert_has(ir_of(source), "define i32 @main()")
+}
+
+///|
+test "#derive on an enum, #visibility and #non_exhaustive are accepted" {
+  let source =
+    #|#derive(Eq, @builtin.Hash, @debug.Debug)
+    #|#non_exhaustive
+    #|pub(all) enum Hash {
+    #|  Sha1
+    #|  Sha256
+    #|}
+    #|#visibility(change_to="abstract")
+    #|suberror Malformed {
+    #|  Malformed(Int32)
+    #|}
+    #|fn main() -> Int { 1 }
+  assert_has(ir_of(source), "define i32 @main()")
 }
 
 ///|

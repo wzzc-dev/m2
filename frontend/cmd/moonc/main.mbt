@@ -735,16 +735,178 @@ fn derive_project_root(text : String) -> String {
 #borrow(dir)
 extern "C" fn mbmoonc_list_dir(dir : String, dir_len : Int32) -> String = "mbmoonc_list_dir"
 
+/// Extract the `import { ... }` blocks of a `moon.pkg` file as
+/// valid `.mbt` syntax. The production (unqualified) block is
+/// always included; when `include_test` is true, blocks marked
+/// `for "test"` are included too (a test-mode build compiles the
+/// package's own `*_test.mbt` files, whose imports live in those
+/// blocks), while `for "wbtest"` blocks are never included.
+/// The `for ...` suffix is stripped from the closing line: the
+/// frontend rejects kind-qualified imports. Returns "" when
+/// there is no `moon.pkg` or it declares no import blocks.
+fn moon_pkg_import_blocks(pkg_file : String, include_test : Bool) -> String {
+  if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 0 {
+    return ""
+  }
+  let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
+  let mut out = ""
+  let mut in_block = false
+  let mut block = ""
+  let mut is_test = false
+  let mut is_wbtest = false
+  for line_v in pkg_text.split("\n") {
+    let line = line_v.to_owned()
+    let trimmed = line.trim()
+    if !in_block && trimmed.starts_with("import") {
+      in_block = true
+      block = line + "\n"
+      is_test = false
+      is_wbtest = false
+    } else if in_block {
+      if trimmed.contains("}") {
+        if trimmed.contains("for \"test\"") {
+          is_test = true
+        }
+        if trimmed.contains("for \"wbtest\"") {
+          is_wbtest = true
+        }
+        // Reduce the closing line to just the brace: the `for ...`
+        // suffix is moon.pkg-only syntax.
+        block += "}\n"
+        in_block = false
+        if !is_wbtest && (include_test || !is_test) {
+          out += block + "\n"
+        }
+      } else {
+        block += line + "\n"
+      }
+    }
+  }
+  out
+}
+
 ///|
 /// Read every `.mbt` source file directly inside `dir`
-/// (excluding generated test drivers and markdown files) and
-/// concatenate them in sorted order. Returns `None` when the
-/// directory cannot be listed or has no usable sources.
-fn read_package_sources(dir : String) -> String? raise {
+/// (excluding generated test drivers, markdown files and
+/// `*_test.mbt` files) and concatenate them in sorted order.
+/// When the sources carry no `import` block of their own, the
+/// `moon.pkg` production import block is prepended so the
+/// frontend's import context (and the transitive dependency
+/// scan) sees the package's imports — core packages declare
+/// them only in `moon.pkg`. Returns `None` when the directory
+/// cannot be listed or has no usable sources.
+/// File-level `options(targets)` gating of a `moon.pkg`, as a
+/// map from basename to its target list. Files with no entry are
+/// kept unconditionally. Only the `targets: { ... }` table of the
+/// first `options(...)` block is scanned; other options are
+/// ignored. Entries look like `"name.mbt": [ "not", "js" ]`.
+fn moon_pkg_file_targets(pkg_file : String) -> Map[String, Array[String]] {
+  let targets : Map[String, Array[String]] = Map([])
+  if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 0 {
+    return targets
+  }
+  let text = mbmoonc_read_file(pkg_file, pkg_file.length())
+  let mut in_targets = false
+  for line_v in text.split("\n") {
+    let line = line_v.to_owned().trim()
+    if !in_targets {
+      if line.starts_with("targets:") || line.starts_with("targets :") {
+        in_targets = true
+      }
+      continue
+    }
+    if line.starts_with("}") {
+      break
+    }
+    // `"basename": [ "a", "not", "b" ]`
+    fn find_char(s : String, needle : String, from : Int32) -> Int32 {
+      let mut i = from
+      while i < s.length() {
+        if s[i:i + 1].to_owned() == needle {
+          return i
+        }
+        i = i + 1
+      }
+      -1
+    }
+    let line = line.to_owned()
+    let name_start = find_char(line, "\"", 0)
+    let name_end = find_char(line, "\"", name_start + 1)
+    if name_start < 0 || name_end < 0 {
+      continue
+    }
+    let name = line[name_start + 1:name_end].to_owned()
+    let bracket = find_char(line, "[", name_end)
+    let close = find_char(line, "]", bracket)
+    if bracket < 0 || close < 0 {
+      continue
+    }
+    let atoms : Array[String] = []
+    for token in line[bracket + 1:close].split(",") {
+      let atom = token.trim().to_owned()
+      if atom.length() >= 2 && atom.starts_with("\"") {
+        atoms.push(atom[1:atom.length() - 1].to_owned())
+      }
+    }
+    targets.set(name, atoms)
+  }
+  targets
+}
+
+/// Whether a `options(targets)` list includes `target`: a leading
+/// `"not"` negates the rest (`["not", "js"]` holds for every target
+/// except `js`); otherwise the list is a positive disjunction.
+/// `"debug"` holds only for `native` and `"release"` for every
+/// non-`native` target (mirroring `#cfg` predicate semantics);
+/// other atoms compare against `target` as a string.
+fn file_targets_include(targets : Array[String], target : String) -> Bool {
+  fn atom_holds(atom : String) -> Bool {
+    match atom {
+      "debug" => target == "native"
+      "release" => target != "native"
+      _ => atom == target
+    }
+  }
+  match targets.get(0) {
+    Some("not") => {
+      for atom in targets[1:] {
+        if atom_holds(atom) {
+          return false
+        }
+      }
+      true
+    }
+    _ => {
+      for atom in targets {
+        if atom_holds(atom) {
+          return true
+        }
+      }
+      false
+    }
+  }
+}
+
+///|
+/// Read every `.mbt` source file directly inside `dir`
+/// (excluding generated test drivers, markdown files and
+/// `*_test.mbt` files) and concatenate them in sorted order.
+/// Files gated out by the package's `moon.pkg`
+/// `options(targets)` for `target` (e.g. `decode_js.mbt` for
+/// `native`) are skipped, so exactly the one declaration the
+/// current target compiles survives. When the sources carry no
+/// `import` block of their own, the `moon.pkg` production
+/// import block is prepended so the frontend's import context
+/// (and the transitive dependency scan) sees the package's
+/// imports — core packages declare them only in `moon.pkg`.
+/// Returns `None` when the directory cannot be listed or has
+/// no usable sources.
+fn read_package_sources(dir : String, target : String) -> String? raise {
   let listing = mbmoonc_list_dir(dir, dir.length())
   if listing == "" {
     return None
   }
+  let file_targets = moon_pkg_file_targets(dir + "/moon.pkg")
   let mut combined = ""
   for name_v in listing.split("\n") {
     let name = name_v.to_owned()
@@ -755,15 +917,30 @@ fn read_package_sources(dir : String) -> String? raise {
     if name.ends_with(".mbt") &&
       !name.starts_with("__generated_driver") &&
       !name.ends_with("_test.mbt") {
-      let text = read_file(dir + "/" + name)
-      if combined != "" {
-        combined += "\n\n"
+      match file_targets.get(name) {
+        Some(gate) if !file_targets_include(gate, target) => ()
+        _ => {
+          let text = read_file(dir + "/" + name)
+          if combined != "" {
+            combined += "\n\n"
+          }
+          combined += text
+        }
       }
-      combined += text
     }
   }
   if combined == "" {
     None
+  } else if scan_import_paths(combined).length() == 0 {
+    let blocks = moon_pkg_import_blocks(dir + "/moon.pkg", false)
+    // `import` must be the first declaration of the unit: prepend
+    // the block ahead of the license header / doc comments, which
+    // must stay attached to the declarations that follow them.
+    if blocks != "" {
+      Some(blocks + combined)
+    } else {
+      Some(combined)
+    }
   } else {
     Some(combined)
   }
@@ -869,7 +1046,7 @@ fn collect_import_sources(
           "' (no -pkg-sources / -all-pkgs entry)",
         )
     }
-    let dep_source = match read_package_sources(dir) {
+    let dep_source = match read_package_sources(dir, cfg_target(p.target)) {
       Some(s) => s
       None =>
         raise ShimError(
@@ -997,38 +1174,40 @@ fn do_build_package(p : Parsed) -> Unit raise {
   // Imports may live in the package's `moon.pkg` instead of a
   // `.mbt` file (official moon requires that form; demo3's
   // packages use the `.mbt` form). When the sources carry no
-  // import block, prepend the `moon.pkg` import block to the
+  // import block, prepend the `moon.pkg` import blocks to the
   // source handed to the frontend as well, so both the
   // dependency collection and the frontend's own import
-  // context see the same imports.
+  // context see the same imports. In test mode the `for
+  // "test"` blocks are included too (the `*_test.mbt` files
+  // compile as part of this package); `for "wbtest"` blocks
+  // never are. Only the `import { ... }` blocks are valid
+  // `.mbt` syntax: `pkgtype(...)` and `options(...)` are
+  // `moon.pkg`-only statements the frontend parser rejects.
   let mut compile_source = combined
   if scan_import_paths(combined).length() == 0 {
-    match p.pkg_sources.get(pkg) {
-      Some(dir) => {
-        let pkg_file = dir + "/moon.pkg"
-        if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 1 {
-          // Only the `import { ... }` block is valid `.mbt`
-          // syntax; `pkgtype(...)` and `options(...)` are
-          // `moon.pkg`-only statements the frontend parser
-          // rejects.
-          let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
-          let mut block = ""
-          let mut in_block = false
-          for line_v in pkg_text.split("\n") {
-            let line = line_v.to_owned()
-            if line.trim().starts_with("import") {
-              in_block = true
-            }
-            if in_block {
-              block += line + "\n"
-              if line.contains("}") {
-                break
-              }
-            }
+    let dir = match p.pkg_sources.get(pkg) {
+      Some(d) => Some(d)
+      None => match sources.get(0) {
+        Some(first) => {
+          let parts = first.split("/").to_array()
+          if parts.length() > 1 {
+            Some(parts[0:parts.length() - 1].join("/"))
+          } else {
+            None
           }
-          if block != "" {
-            compile_source = block + "\n" + combined
-          }
+        }
+        None => None
+      }
+    }
+    match dir {
+      Some(d) => {
+        let blocks = moon_pkg_import_blocks(d + "/moon.pkg", p.test_mode)
+        // `import` must be the first declaration of the unit:
+        // prepend the block ahead of the license header / doc
+        // comments, which must stay attached to the declarations
+        // that follow them.
+        if blocks != "" {
+          compile_source = blocks + combined
         }
       }
       None => ()

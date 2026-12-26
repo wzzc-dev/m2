@@ -81,9 +81,11 @@ test "errors: unsupported function declarations and modifiers" {
   // Generic functions and trait constraints are supported (see
   // traits_test.mbt); a constraint naming an undeclared trait is
   // rejected. Multiple `+`-separated constraints are accepted and
-  // checked independently (see small_classes_test.mbt).
+  // checked independently (see small_classes_test.mbt). `Show`
+  // is a seeded builtin trait now, so the unknown-trait case
+  // uses a name no seed declares.
   expect_failure(
-    "fn [T : Show] show(x : T) -> T { x }\nfn f() -> Int { show(1) }", "has a constraint on type parameter 'T' requiring unknown trait 'Show'",
+    "fn [T : Nope] show(x : T) -> T { x }\nfn f() -> Int { show(1) }", "has a constraint on type parameter 'T' requiring unknown trait 'Nope'",
   )
   // Attributes are accepted and ignored (see attributes_test.mbt);
   // only unknown attribute names are rejected.
