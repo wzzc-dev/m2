@@ -393,7 +393,9 @@ test "seeded Eq prim impl satisfies a generic impl constraint for Int" {
   let ir = ir_of(source)
   assert_has(ir, "define i1 @impl_Eq_Int32_equal(i32 %self, i32 %other)")
   assert_has(ir, "call i1 @impl_Eq_Int32_equal(")
-  assert_has(ir, "define i1 @impl_LevInput_ViewPair__Int_eq(ptr %self, i32 %i, i32 %j)")
+  assert_has(
+    ir, "define i1 @impl_LevInput_ViewPair__Int_eq(ptr %self, i32 %i, i32 %j)",
+  )
 }
 
 ///|
@@ -430,7 +432,9 @@ test "seeded Compare prim impl satisfies a generic impl constraint for UInt" {
   // straight to the `%u32.compare` prim instead of an impl
   // definition, so no `impl_Compare_UInt32_compare` definition is
   // expected here.
-  assert_has(ir, "define i32 @impl_Ord_Pair__UInt_compare(ptr %self, ptr %other)")
+  assert_has(
+    ir, "define i32 @impl_Ord_Pair__UInt_compare(ptr %self, ptr %other)",
+  )
   assert_has(ir, "call i32 @impl_Ord_Pair__UInt_compare(")
   assert_not_has(ir, "impl_Compare_UInt32_compare")
 }

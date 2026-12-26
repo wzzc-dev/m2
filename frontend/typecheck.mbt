@@ -28136,6 +28136,7 @@ fn builtin_show_default_impls() -> Array[SubImpl] {
 /// is not de-duplicated here: it would surface as a duplicate
 /// `impl_key` registration in the seeding loop, same as the
 /// `Show` defaults.
+
 ///|
 /// Whether a checked body tree contains a `TEImplCall` to
 /// `impl_name`. Used to materialize seeded Eq / Compare prim impls
@@ -28147,35 +28148,35 @@ fn typed_expr_uses_impl(expr : TypedExpr, impl_name : String) -> Bool {
   match expr.kind {
     TEImplCall(name, receiver, args) =>
       name == impl_name ||
-        typed_expr_uses_impl(receiver, impl_name) ||
-        expr_list_uses_impl(args, impl_name)
+      typed_expr_uses_impl(receiver, impl_name) ||
+      expr_list_uses_impl(args, impl_name)
     TECall(_, args) => expr_list_uses_impl(args, impl_name)
     TECallExpr(callee, args) =>
       typed_expr_uses_impl(callee, impl_name) ||
-        expr_list_uses_impl(args, impl_name)
+      expr_list_uses_impl(args, impl_name)
     TEPrim(_, args) => expr_list_uses_impl(args, impl_name)
     TESeq(exprs, last) =>
       expr_list_uses_impl(exprs, impl_name) ||
-        typed_expr_uses_impl(last, impl_name)
+      typed_expr_uses_impl(last, impl_name)
     TELet(_, rhs, body) =>
       typed_expr_uses_impl(rhs, impl_name) ||
-        typed_expr_uses_impl(body, impl_name)
+      typed_expr_uses_impl(body, impl_name)
     TELetMut(_, rhs, body) =>
       typed_expr_uses_impl(rhs, impl_name) ||
-        typed_expr_uses_impl(body, impl_name)
+      typed_expr_uses_impl(body, impl_name)
     TELetDiscard(rhs, body) =>
       typed_expr_uses_impl(rhs, impl_name) ||
-        typed_expr_uses_impl(body, impl_name)
+      typed_expr_uses_impl(body, impl_name)
     TELetPattern(_, rhs, body) =>
       typed_expr_uses_impl(rhs, impl_name) ||
-        typed_expr_uses_impl(body, impl_name)
+      typed_expr_uses_impl(body, impl_name)
     TEIf(cond, then_expr, else_opt) =>
       typed_expr_uses_impl(cond, impl_name) ||
-        typed_expr_uses_impl(then_expr, impl_name) ||
-        (match else_opt {
-          Some(e) => typed_expr_uses_impl(e, impl_name)
-          None => false
-        })
+      typed_expr_uses_impl(then_expr, impl_name) ||
+      (match else_opt {
+        Some(e) => typed_expr_uses_impl(e, impl_name)
+        None => false
+      })
     TEMatch(scrutinee, cases) => {
       if typed_expr_uses_impl(scrutinee, impl_name) {
         return true
@@ -28193,22 +28194,22 @@ fn typed_expr_uses_impl(expr : TypedExpr, impl_name : String) -> Bool {
     }
     TEBin(_, lhs, rhs) =>
       typed_expr_uses_impl(lhs, impl_name) ||
-        typed_expr_uses_impl(rhs, impl_name)
+      typed_expr_uses_impl(rhs, impl_name)
     TEUn(_, operand) => typed_expr_uses_impl(operand, impl_name)
     TEWhile(cond, body, else_opt, _) =>
       typed_expr_uses_impl(cond, impl_name) ||
-        typed_expr_uses_impl(body, impl_name) ||
-        (match else_opt {
-          Some(e) => typed_expr_uses_impl(e, impl_name)
-          None => false
-        })
+      typed_expr_uses_impl(body, impl_name) ||
+      (match else_opt {
+        Some(e) => typed_expr_uses_impl(e, impl_name)
+        None => false
+      })
     TEWhileIs(scrutinee, _, _, body, else_opt, _) =>
       typed_expr_uses_impl(scrutinee, impl_name) ||
-        typed_expr_uses_impl(body, impl_name) ||
-        (match else_opt {
-          Some(e) => typed_expr_uses_impl(e, impl_name)
-          None => false
-        })
+      typed_expr_uses_impl(body, impl_name) ||
+      (match else_opt {
+        Some(e) => typed_expr_uses_impl(e, impl_name)
+        None => false
+      })
     TEFor(binders, cond_opt, steps, body, else_opt, _, _) => {
       for (_, init) in binders {
         if typed_expr_uses_impl(init, impl_name) {
@@ -28225,19 +28226,19 @@ fn typed_expr_uses_impl(expr : TypedExpr, impl_name : String) -> Bool {
         }
       }
       typed_expr_uses_impl(body, impl_name) ||
-        (match else_opt {
-          Some(e) => typed_expr_uses_impl(e, impl_name)
-          None => false
-        })
+      (match else_opt {
+        Some(e) => typed_expr_uses_impl(e, impl_name)
+        None => false
+      })
     }
     TEForEach(_, lo, hi, body, else_opt, _, _, _) =>
       typed_expr_uses_impl(lo, impl_name) ||
-        typed_expr_uses_impl(hi, impl_name) ||
-        typed_expr_uses_impl(body, impl_name) ||
-        (match else_opt {
-          Some(e) => typed_expr_uses_impl(e, impl_name)
-          None => false
-        })
+      typed_expr_uses_impl(hi, impl_name) ||
+      typed_expr_uses_impl(body, impl_name) ||
+      (match else_opt {
+        Some(e) => typed_expr_uses_impl(e, impl_name)
+        None => false
+      })
     TEForEachArray(_, iterable, init_pairs, continue_pairs, body, else_opt, _) => {
       if typed_expr_uses_impl(iterable, impl_name) {
         return true
@@ -28253,10 +28254,10 @@ fn typed_expr_uses_impl(expr : TypedExpr, impl_name : String) -> Bool {
         }
       }
       typed_expr_uses_impl(body, impl_name) ||
-        (match else_opt {
-          Some(e) => typed_expr_uses_impl(e, impl_name)
-          None => false
-        })
+      (match else_opt {
+        Some(e) => typed_expr_uses_impl(e, impl_name)
+        None => false
+      })
     }
     TEClosure(_, _, _, body, _) => typed_expr_uses_impl(body, impl_name)
     TEHandle(body, _, clauses) => {
@@ -28301,19 +28302,19 @@ fn typed_expr_uses_impl(expr : TypedExpr, impl_name : String) -> Bool {
     }
     TEDefer(deferred, body) =>
       typed_expr_uses_impl(deferred, impl_name) ||
-        typed_expr_uses_impl(body, impl_name)
+      typed_expr_uses_impl(body, impl_name)
     TEAssign(_, rhs, _) => typed_expr_uses_impl(rhs, impl_name)
     TEFieldSet(receiver, _, value, _) =>
       typed_expr_uses_impl(receiver, impl_name) ||
-        typed_expr_uses_impl(value, impl_name)
+      typed_expr_uses_impl(value, impl_name)
     TEField(receiver, _, _) => typed_expr_uses_impl(receiver, impl_name)
     TEIndexGet(array, index) =>
       typed_expr_uses_impl(array, impl_name) ||
-        typed_expr_uses_impl(index, impl_name)
+      typed_expr_uses_impl(index, impl_name)
     TEIndexSet(array, index, value, _) =>
       typed_expr_uses_impl(array, impl_name) ||
-        typed_expr_uses_impl(index, impl_name) ||
-        typed_expr_uses_impl(value, impl_name)
+      typed_expr_uses_impl(index, impl_name) ||
+      typed_expr_uses_impl(value, impl_name)
     TEArrayLit(elements) => expr_list_uses_impl(elements, impl_name)
     TEArraySpread(parts) => {
       for (part, _) in parts {
@@ -28348,137 +28349,137 @@ fn typed_expr_uses_impl(expr : TypedExpr, impl_name : String) -> Bool {
     TETupleField(receiver, _) => typed_expr_uses_impl(receiver, impl_name)
     TEBytesMake(len, init) =>
       typed_expr_uses_impl(len, impl_name) ||
-        typed_expr_uses_impl(init, impl_name)
+      typed_expr_uses_impl(init, impl_name)
     TEBytesMakei(len, fun) =>
       typed_expr_uses_impl(len, impl_name) ||
-        typed_expr_uses_impl(fun, impl_name)
+      typed_expr_uses_impl(fun, impl_name)
     TEBytesFromArray(target) => typed_expr_uses_impl(target, impl_name)
     TEBytesReinterpret(target) => typed_expr_uses_impl(target, impl_name)
     TEFixedArrayMake(len, init, _) =>
       typed_expr_uses_impl(len, impl_name) ||
-        typed_expr_uses_impl(init, impl_name)
+      typed_expr_uses_impl(init, impl_name)
     TEFixedArrayMakei(len, fun, _) =>
       typed_expr_uses_impl(len, impl_name) ||
-        typed_expr_uses_impl(fun, impl_name)
+      typed_expr_uses_impl(fun, impl_name)
     TEArrayMakei(len, fun, _) =>
       typed_expr_uses_impl(len, impl_name) ||
-        typed_expr_uses_impl(fun, impl_name)
+      typed_expr_uses_impl(fun, impl_name)
     TEFixedArrayFromArray(target, _) => typed_expr_uses_impl(target, impl_name)
     TEArrayFromFixedArray(target, _) => typed_expr_uses_impl(target, impl_name)
     TEUninitMake(len, _) => typed_expr_uses_impl(len, impl_name)
     TEArrayUninitMake(len, _) => typed_expr_uses_impl(len, impl_name)
     TEBytesGetView(target, start_opt, end_opt) =>
       opt_list_uses_impl([start_opt, end_opt], impl_name) ||
-        typed_expr_uses_impl(target, impl_name)
+      typed_expr_uses_impl(target, impl_name)
     TEArrayViewGetView(target, start_opt, end_opt) =>
       opt_list_uses_impl([start_opt, end_opt], impl_name) ||
-        typed_expr_uses_impl(target, impl_name)
+      typed_expr_uses_impl(target, impl_name)
     TEArrayGetView(target, start_opt, end_opt) =>
       opt_list_uses_impl([start_opt, end_opt], impl_name) ||
-        typed_expr_uses_impl(target, impl_name)
+      typed_expr_uses_impl(target, impl_name)
     TEBytesToArray(target) => typed_expr_uses_impl(target, impl_name)
     TEBytesToString(target, offset, len) =>
       typed_expr_uses_impl(target, impl_name) ||
-        opt_list_uses_impl([offset, len], impl_name)
+      opt_list_uses_impl([offset, len], impl_name)
     TEBytesAdd(lhs, rhs) =>
       typed_expr_uses_impl(lhs, impl_name) ||
-        typed_expr_uses_impl(rhs, impl_name)
+      typed_expr_uses_impl(rhs, impl_name)
     TEArrayView(target, start_opt, end_opt) =>
       opt_list_uses_impl([start_opt, end_opt], impl_name) ||
-        typed_expr_uses_impl(target, impl_name)
+      typed_expr_uses_impl(target, impl_name)
     TEMutArrayView(target, start_opt, end_opt) =>
       opt_list_uses_impl([start_opt, end_opt], impl_name) ||
-        typed_expr_uses_impl(target, impl_name)
+      typed_expr_uses_impl(target, impl_name)
     TEExactView(target, start_opt, end_opt) =>
       opt_list_uses_impl([start_opt, end_opt], impl_name) ||
-        typed_expr_uses_impl(target, impl_name)
+      typed_expr_uses_impl(target, impl_name)
     TEClampedView(target, start_opt, end_opt) =>
       opt_list_uses_impl([start_opt, end_opt], impl_name) ||
-        typed_expr_uses_impl(target, impl_name)
+      typed_expr_uses_impl(target, impl_name)
     TEArrayClampedView(target, start_opt, end_opt) =>
       opt_list_uses_impl([start_opt, end_opt], impl_name) ||
-        typed_expr_uses_impl(target, impl_name)
+      typed_expr_uses_impl(target, impl_name)
     TEMutClampedView(target, start_opt, end_opt) =>
       opt_list_uses_impl([start_opt, end_opt], impl_name) ||
-        typed_expr_uses_impl(target, impl_name)
+      typed_expr_uses_impl(target, impl_name)
     TEStartOffset(target) => typed_expr_uses_impl(target, impl_name)
     TEUnsafeGet(target, index) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(index, impl_name)
+      typed_expr_uses_impl(index, impl_name)
     TEUnsafeSet(target, index, value) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(index, impl_name) ||
-        typed_expr_uses_impl(value, impl_name)
+      typed_expr_uses_impl(index, impl_name) ||
+      typed_expr_uses_impl(value, impl_name)
     TEUnsafeView(target, start, end) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(start, impl_name) ||
-        typed_expr_uses_impl(end, impl_name)
+      typed_expr_uses_impl(start, impl_name) ||
+      typed_expr_uses_impl(end, impl_name)
     TEBytesUnsafeView(target, start, end) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(start, impl_name) ||
-        typed_expr_uses_impl(end, impl_name)
+      typed_expr_uses_impl(start, impl_name) ||
+      typed_expr_uses_impl(end, impl_name)
     TEBytesReadInt(target, index, _) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(index, impl_name)
+      typed_expr_uses_impl(index, impl_name)
     TEBytesWriteInt(target, index, value, _) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(index, impl_name) ||
-        typed_expr_uses_impl(value, impl_name)
+      typed_expr_uses_impl(index, impl_name) ||
+      typed_expr_uses_impl(value, impl_name)
     TEBytesClampedView(target, start_opt, end_opt) =>
       opt_list_uses_impl([start_opt, end_opt], impl_name) ||
-        typed_expr_uses_impl(target, impl_name)
+      typed_expr_uses_impl(target, impl_name)
     TEBlitFromArray(target, source, dst_offset_opt) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(source, impl_name) ||
-        (match dst_offset_opt {
-          Some(d) => typed_expr_uses_impl(d, impl_name)
-          None => false
-        })
+      typed_expr_uses_impl(source, impl_name) ||
+      (match dst_offset_opt {
+        Some(d) => typed_expr_uses_impl(d, impl_name)
+        None => false
+      })
     TEFixedArrayFill(target, start, value, len) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(start, impl_name) ||
-        typed_expr_uses_impl(value, impl_name) ||
-        typed_expr_uses_impl(len, impl_name)
+      typed_expr_uses_impl(start, impl_name) ||
+      typed_expr_uses_impl(value, impl_name) ||
+      typed_expr_uses_impl(len, impl_name)
     TEFixedArrayFillChecked(target, start, value, end_opt) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(start, impl_name) ||
-        typed_expr_uses_impl(value, impl_name) ||
-        (match end_opt {
-          Some(e) => typed_expr_uses_impl(e, impl_name)
-          None => false
-        })
+      typed_expr_uses_impl(start, impl_name) ||
+      typed_expr_uses_impl(value, impl_name) ||
+      (match end_opt {
+        Some(e) => typed_expr_uses_impl(e, impl_name)
+        None => false
+      })
     TEIsSorted(target_expr, _) => typed_expr_uses_impl(target_expr, impl_name)
     TEFixedArrayCopy(dst, dst_offset, src, src_offset, len) =>
       typed_expr_uses_impl(dst, impl_name) ||
-        typed_expr_uses_impl(dst_offset, impl_name) ||
-        typed_expr_uses_impl(src, impl_name) ||
-        typed_expr_uses_impl(src_offset, impl_name) ||
-        typed_expr_uses_impl(len, impl_name)
+      typed_expr_uses_impl(dst_offset, impl_name) ||
+      typed_expr_uses_impl(src, impl_name) ||
+      typed_expr_uses_impl(src_offset, impl_name) ||
+      typed_expr_uses_impl(len, impl_name)
     TEFixedArrayBlitTo(src, dst, len, src_offset, dst_offset) =>
       typed_expr_uses_impl(src, impl_name) ||
-        typed_expr_uses_impl(dst, impl_name) ||
-        typed_expr_uses_impl(len, impl_name) ||
-        typed_expr_uses_impl(src_offset, impl_name) ||
-        typed_expr_uses_impl(dst_offset, impl_name)
+      typed_expr_uses_impl(dst, impl_name) ||
+      typed_expr_uses_impl(len, impl_name) ||
+      typed_expr_uses_impl(src_offset, impl_name) ||
+      typed_expr_uses_impl(dst_offset, impl_name)
     TEFixedArrayBlitFromBytes(target, bytes_offset, src, src_offset, length) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(bytes_offset, impl_name) ||
-        typed_expr_uses_impl(src, impl_name) ||
-        typed_expr_uses_impl(src_offset, impl_name) ||
-        typed_expr_uses_impl(length, impl_name)
+      typed_expr_uses_impl(bytes_offset, impl_name) ||
+      typed_expr_uses_impl(src, impl_name) ||
+      typed_expr_uses_impl(src_offset, impl_name) ||
+      typed_expr_uses_impl(length, impl_name)
     TEFixedArrayCopySelf(target) => typed_expr_uses_impl(target, impl_name)
     TEUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) =>
       typed_expr_uses_impl(src, impl_name) ||
-        typed_expr_uses_impl(allocate_len, impl_name) ||
-        typed_expr_uses_impl(src_offset, impl_name) ||
-        typed_expr_uses_impl(dst_offset, impl_name) ||
-        typed_expr_uses_impl(blit_len, impl_name)
+      typed_expr_uses_impl(allocate_len, impl_name) ||
+      typed_expr_uses_impl(src_offset, impl_name) ||
+      typed_expr_uses_impl(dst_offset, impl_name) ||
+      typed_expr_uses_impl(blit_len, impl_name)
     TEUninitMakeAndBlit(src, allocate_len, len, src_offset, dst_offset) =>
       typed_expr_uses_impl(src, impl_name) ||
-        typed_expr_uses_impl(allocate_len, impl_name) ||
-        typed_expr_uses_impl(len, impl_name) ||
-        typed_expr_uses_impl(src_offset, impl_name) ||
-        typed_expr_uses_impl(dst_offset, impl_name)
+      typed_expr_uses_impl(allocate_len, impl_name) ||
+      typed_expr_uses_impl(len, impl_name) ||
+      typed_expr_uses_impl(src_offset, impl_name) ||
+      typed_expr_uses_impl(dst_offset, impl_name)
     TEUninitMakeWithInitBlit(
       src,
       allocate_len,
@@ -28488,11 +28489,11 @@ fn typed_expr_uses_impl(expr : TypedExpr, impl_name : String) -> Bool {
       blit_len,
     ) =>
       typed_expr_uses_impl(src, impl_name) ||
-        typed_expr_uses_impl(allocate_len, impl_name) ||
-        typed_expr_uses_impl(init, impl_name) ||
-        typed_expr_uses_impl(src_offset, impl_name) ||
-        typed_expr_uses_impl(dst_offset, impl_name) ||
-        typed_expr_uses_impl(blit_len, impl_name)
+      typed_expr_uses_impl(allocate_len, impl_name) ||
+      typed_expr_uses_impl(init, impl_name) ||
+      typed_expr_uses_impl(src_offset, impl_name) ||
+      typed_expr_uses_impl(dst_offset, impl_name) ||
+      typed_expr_uses_impl(blit_len, impl_name)
     TEFixedArrayMakeAndBlit(
       src,
       allocate_len,
@@ -28502,62 +28503,62 @@ fn typed_expr_uses_impl(expr : TypedExpr, impl_name : String) -> Bool {
       dst_offset,
     ) =>
       typed_expr_uses_impl(src, impl_name) ||
-        typed_expr_uses_impl(allocate_len, impl_name) ||
-        typed_expr_uses_impl(init, impl_name) ||
-        typed_expr_uses_impl(len, impl_name) ||
-        typed_expr_uses_impl(src_offset, impl_name) ||
-        typed_expr_uses_impl(dst_offset, impl_name)
+      typed_expr_uses_impl(allocate_len, impl_name) ||
+      typed_expr_uses_impl(init, impl_name) ||
+      typed_expr_uses_impl(len, impl_name) ||
+      typed_expr_uses_impl(src_offset, impl_name) ||
+      typed_expr_uses_impl(dst_offset, impl_name)
     TEStringToBytes(target) => typed_expr_uses_impl(target, impl_name)
     TEStringGetView(target, start_opt, end_opt) =>
       opt_list_uses_impl([start_opt, end_opt], impl_name) ||
-        typed_expr_uses_impl(target, impl_name)
+      typed_expr_uses_impl(target, impl_name)
     TEStringViewGetView(target, start_opt, end_opt) =>
       opt_list_uses_impl([start_opt, end_opt], impl_name) ||
-        typed_expr_uses_impl(target, impl_name)
+      typed_expr_uses_impl(target, impl_name)
     TEStringCodeUnits(target) => typed_expr_uses_impl(target, impl_name)
     TEStringViewIter(target) => typed_expr_uses_impl(target, impl_name)
     TEStringFind(target, sub) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(sub, impl_name)
+      typed_expr_uses_impl(sub, impl_name)
     TEStringSplit(target, sep) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(sep, impl_name)
+      typed_expr_uses_impl(sep, impl_name)
     TEStringTrim(target, chars_opt) =>
       typed_expr_uses_impl(target, impl_name) ||
-        (match chars_opt {
-          Some(c) => typed_expr_uses_impl(c, impl_name)
-          None => false
-        })
+      (match chars_opt {
+        Some(c) => typed_expr_uses_impl(c, impl_name)
+        None => false
+      })
     TEStringCase(target, _) => typed_expr_uses_impl(target, impl_name)
     TEUnsafeMutView(target, start, end) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(start, impl_name) ||
-        typed_expr_uses_impl(end, impl_name)
+      typed_expr_uses_impl(start, impl_name) ||
+      typed_expr_uses_impl(end, impl_name)
     TEV128(_, args) => expr_list_uses_impl(args, impl_name)
     TEGet(target, index) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(index, impl_name)
+      typed_expr_uses_impl(index, impl_name)
     TESet(_, _, target, value) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(value, impl_name)
+      typed_expr_uses_impl(value, impl_name)
     TEContains(target, value) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(value, impl_name)
+      typed_expr_uses_impl(value, impl_name)
     TEMap(target, fun) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(fun, impl_name)
+      typed_expr_uses_impl(fun, impl_name)
     TEFilter(target, fun) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(fun, impl_name)
+      typed_expr_uses_impl(fun, impl_name)
     TETostring(target) => typed_expr_uses_impl(target, impl_name)
     TETostringRadix(target, radix) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(radix, impl_name)
+      typed_expr_uses_impl(radix, impl_name)
     TEPrint(target, _) => typed_expr_uses_impl(target, impl_name)
     TEInspect(target, _) => typed_expr_uses_impl(target, impl_name)
     TEAssertEq(lhs, rhs) =>
       typed_expr_uses_impl(lhs, impl_name) ||
-        typed_expr_uses_impl(rhs, impl_name)
+      typed_expr_uses_impl(rhs, impl_name)
     TEAssertTrue(target) => typed_expr_uses_impl(target, impl_name)
     TEAssertFalse(target) => typed_expr_uses_impl(target, impl_name)
     TEParseInt(target) => typed_expr_uses_impl(target, impl_name)
@@ -28568,28 +28569,28 @@ fn typed_expr_uses_impl(expr : TypedExpr, impl_name : String) -> Bool {
     TEGetenv(target) => typed_expr_uses_impl(target, impl_name)
     TESetenv(key, value) =>
       typed_expr_uses_impl(key, impl_name) ||
-        typed_expr_uses_impl(value, impl_name)
+      typed_expr_uses_impl(value, impl_name)
     TEUnsetenv(target) => typed_expr_uses_impl(target, impl_name)
     TEFileRead(target) => typed_expr_uses_impl(target, impl_name)
     TEFileWrite(path, data) =>
       typed_expr_uses_impl(path, impl_name) ||
-        typed_expr_uses_impl(data, impl_name)
+      typed_expr_uses_impl(data, impl_name)
     TEFileExists(target) => typed_expr_uses_impl(target, impl_name)
     TESlice(target, start, end_opt) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(start, impl_name) ||
-        (match end_opt {
-          Some(e) => typed_expr_uses_impl(e, impl_name)
-          None => false
-        })
+      typed_expr_uses_impl(start, impl_name) ||
+      (match end_opt {
+        Some(e) => typed_expr_uses_impl(e, impl_name)
+        None => false
+      })
     TERev(target) => typed_expr_uses_impl(target, impl_name)
     TECopy(target) => typed_expr_uses_impl(target, impl_name)
     TEContainsAll(target, other) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(other, impl_name)
+      typed_expr_uses_impl(other, impl_name)
     TEConcat(target, other) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(other, impl_name)
+      typed_expr_uses_impl(other, impl_name)
     TEByteConv(argument) => typed_expr_uses_impl(argument, impl_name)
     TELNot(argument) => typed_expr_uses_impl(argument, impl_name)
     TECharFromInt(argument) => typed_expr_uses_impl(argument, impl_name)
@@ -28659,46 +28660,46 @@ fn typed_expr_uses_impl(expr : TypedExpr, impl_name : String) -> Bool {
     TEBytesExprLit(elements) => expr_list_uses_impl(elements, impl_name)
     TEBytesSubbytes(target, start, end_opt) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(start, impl_name) ||
-        (match end_opt {
-          Some(e) => typed_expr_uses_impl(e, impl_name)
-          None => false
-        })
+      typed_expr_uses_impl(start, impl_name) ||
+      (match end_opt {
+        Some(e) => typed_expr_uses_impl(e, impl_name)
+        None => false
+      })
     TEStringContains(target, sub) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(sub, impl_name)
+      typed_expr_uses_impl(sub, impl_name)
     TESubstring(target, start, end_opt) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(start, impl_name) ||
-        (match end_opt {
-          Some(e) => typed_expr_uses_impl(e, impl_name)
-          None => false
-        })
+      typed_expr_uses_impl(start, impl_name) ||
+      (match end_opt {
+        Some(e) => typed_expr_uses_impl(e, impl_name)
+        None => false
+      })
     TEStringRangeEqual(a, b, start, len, _) =>
       typed_expr_uses_impl(a, impl_name) ||
-        typed_expr_uses_impl(b, impl_name) ||
-        typed_expr_uses_impl(start, impl_name) ||
-        typed_expr_uses_impl(len, impl_name)
+      typed_expr_uses_impl(b, impl_name) ||
+      typed_expr_uses_impl(start, impl_name) ||
+      typed_expr_uses_impl(len, impl_name)
     TEBytesRangeEqual(a, b, start, len, _) =>
       typed_expr_uses_impl(a, impl_name) ||
-        typed_expr_uses_impl(b, impl_name) ||
-        typed_expr_uses_impl(start, impl_name) ||
-        typed_expr_uses_impl(len, impl_name)
+      typed_expr_uses_impl(b, impl_name) ||
+      typed_expr_uses_impl(start, impl_name) ||
+      typed_expr_uses_impl(len, impl_name)
     TEBytesExactView(target, start_opt, end_opt) =>
       opt_list_uses_impl([start_opt, end_opt], impl_name) ||
-        typed_expr_uses_impl(target, impl_name)
+      typed_expr_uses_impl(target, impl_name)
     TEBytesArrayClampedView(target, start_opt, end_opt) =>
       opt_list_uses_impl([start_opt, end_opt], impl_name) ||
-        typed_expr_uses_impl(target, impl_name)
+      typed_expr_uses_impl(target, impl_name)
     TEBytesViewEq(lhs, rhs) =>
       typed_expr_uses_impl(lhs, impl_name) ||
-        typed_expr_uses_impl(rhs, impl_name)
+      typed_expr_uses_impl(rhs, impl_name)
     TEContainerEq(lhs, rhs) =>
       typed_expr_uses_impl(lhs, impl_name) ||
-        typed_expr_uses_impl(rhs, impl_name)
+      typed_expr_uses_impl(rhs, impl_name)
     TEEnumEq(lhs, rhs) =>
       typed_expr_uses_impl(lhs, impl_name) ||
-        typed_expr_uses_impl(rhs, impl_name)
+      typed_expr_uses_impl(rhs, impl_name)
     TEStringToView(target) => typed_expr_uses_impl(target, impl_name)
     TEBytesToView(target) => typed_expr_uses_impl(target, impl_name)
     TEToOwned(target) => typed_expr_uses_impl(target, impl_name)
@@ -28709,15 +28710,16 @@ fn typed_expr_uses_impl(expr : TypedExpr, impl_name : String) -> Bool {
     TESortBy(_, _, _, fun) => typed_expr_uses_impl(fun, impl_name)
     TESortByView(target, _, fun) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(fun, impl_name)
+      typed_expr_uses_impl(fun, impl_name)
     TESortByKey(_, _, _, _, fun) => typed_expr_uses_impl(fun, impl_name)
     TESortByKeyView(target, _, _, fun) =>
       typed_expr_uses_impl(target, impl_name) ||
-        typed_expr_uses_impl(fun, impl_name)
+      typed_expr_uses_impl(fun, impl_name)
     _ => false
   }
 }
 
+///|
 fn expr_list_uses_impl(exprs : Array[TypedExpr], impl_name : String) -> Bool {
   for expr in exprs {
     if typed_expr_uses_impl(expr, impl_name) {
@@ -28727,10 +28729,8 @@ fn expr_list_uses_impl(exprs : Array[TypedExpr], impl_name : String) -> Bool {
   false
 }
 
-fn opt_list_uses_impl(
-  opts : Array[TypedExpr?],
-  impl_name : String,
-) -> Bool {
+///|
+fn opt_list_uses_impl(opts : Array[TypedExpr?], impl_name : String) -> Bool {
   for opt in opts {
     match opt {
       Some(expr) if typed_expr_uses_impl(expr, impl_name) => return true
@@ -28740,6 +28740,7 @@ fn opt_list_uses_impl(
   false
 }
 
+///|
 fn builtin_eq_compare_prim_impls() -> Array[SubImpl] {
   fn make(
     trait_name : String,
@@ -28809,6 +28810,7 @@ fn builtin_eq_compare_prim_impls() -> Array[SubImpl] {
   result
 }
 
+///|
 fn eq_prim(self_ty : Ty, is_equal : Bool) -> String {
   match self_ty {
     TyBool => "%bool_eq"
@@ -28823,6 +28825,7 @@ fn eq_prim(self_ty : Ty, is_equal : Bool) -> String {
   }
 }
 
+///|
 fn compare_prim(self_ty : Ty) -> String {
   match self_ty {
     TyBool => "%bool_compare"
@@ -28837,6 +28840,7 @@ fn compare_prim(self_ty : Ty) -> String {
   }
 }
 
+///|
 fn lt_prim(self_ty : Ty) -> String {
   match self_ty {
     TyUInt => "%u32.lt"
@@ -28848,6 +28852,7 @@ fn lt_prim(self_ty : Ty) -> String {
   }
 }
 
+///|
 fn le_prim(self_ty : Ty) -> String {
   match self_ty {
     TyUInt => "%u32.le"
@@ -28859,6 +28864,7 @@ fn le_prim(self_ty : Ty) -> String {
   }
 }
 
+///|
 fn gt_prim(self_ty : Ty) -> String {
   match self_ty {
     TyUInt => "%u32.gt"
@@ -28870,6 +28876,7 @@ fn gt_prim(self_ty : Ty) -> String {
   }
 }
 
+///|
 fn ge_prim(self_ty : Ty) -> String {
   match self_ty {
     TyUInt => "%u32.ge"
