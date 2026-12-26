@@ -38,13 +38,14 @@ test "if without else has Unit result and no PHI" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define void @maybe_inc(i32 %x)")
+  let body = fn_body(ir, "maybe_inc")
   assert_has(ir, "icmp sgt i32 %x, 0")
   assert_has(ir, "br i1")
   assert_has(ir, "then_")
   assert_has(ir, "merge_")
   assert_has(ir, "add i32 %x, 1")
   assert_has(ir, "ret void")
-  assert_not_has(ir, "phi")
+  assert_not_has(body, "phi")
 }
 
 ///|
@@ -59,13 +60,14 @@ test "if with both branches returning removes unreachable merge" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define i32 @abs_early(i32 %x)")
+  let body = fn_body(ir, "abs_early")
   assert_has(ir, "icmp sge i32 %x, 0")
   assert_has(ir, "br i1")
   assert_has(ir, "ret i32 %x")
   assert_has(ir, "sub i32 0, %x")
   assert_has(ir, "ret i32 %")
-  assert_not_has(ir, "merge_")
-  assert_not_has(ir, "phi")
+  assert_not_has(body, "merge_")
+  assert_not_has(body, "phi")
 }
 
 ///|
@@ -80,6 +82,7 @@ test "if with one returning branch passes the other value through" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define i32 @choose_early(i32 %x)")
+  let body = fn_body(ir, "choose_early")
   assert_has(ir, "icmp sgt i32 %x, 0")
   assert_has(ir, "br i1")
   assert_has(ir, "then_")
@@ -87,7 +90,7 @@ test "if with one returning branch passes the other value through" {
   assert_has(ir, "merge_")
   assert_has(ir, "ret i32 1")
   assert_has(ir, "ret i32 2")
-  assert_not_has(ir, "phi")
+  assert_not_has(body, "phi")
 }
 
 ///|
@@ -101,13 +104,14 @@ test "conditional return inside a sequence continues in merge block" {
     #|}
   let ir = ir_of(source)
   assert_has(ir, "define i32 @positive_or_zero(i32 %x)")
+  let body = fn_body(ir, "positive_or_zero")
   assert_has(ir, "icmp slt i32 %x, 0")
   assert_has(ir, "br i1")
   assert_has(ir, "then_")
   assert_has(ir, "merge_")
   assert_has(ir, "ret i32 0")
   assert_has(ir, "ret i32 %x")
-  assert_not_has(ir, "phi")
+  assert_not_has(body, "phi")
 }
 
 ///|
@@ -124,9 +128,10 @@ test "match single catch-all takes fast path without blocks" {
   assert_has(ir, "add i32 %x, 1")
   assert_has(ir, "ret i32 %")
   assert_has(ir, "define i32 @fixed(i32 %x)")
+  let body = fn_body(ir, "fixed")
   assert_has(ir, "ret i32 5")
   assert_not_has(ir, "match_")
-  assert_not_has(ir, "phi")
+  assert_not_has(body, "phi")
 }
 
 ///|
@@ -243,11 +248,12 @@ test "match cases that all return remove merge and PHI" {
     #|}
   let ret_ir = ir_of(ret_source)
   assert_has(ret_ir, "define i32 @ret_match(i32 %x)")
+  let body = fn_body(ret_ir, "ret_match")
   assert_has(ret_ir, "icmp eq i32 %x, 0")
   assert_has(ret_ir, "ret i32 1")
   assert_has(ret_ir, "ret i32 2")
   assert_not_has(ret_ir, "match_merge_")
-  assert_not_has(ret_ir, "phi")
+  assert_not_has(body, "phi")
   let mixed_source =
     #|fn mixed_match(x : Int) -> Int {
     #|  match x {
@@ -262,5 +268,8 @@ test "match cases that all return remove merge and PHI" {
   assert_has(mixed_ir, "add i32 %x, 1")
   assert_has(mixed_ir, "ret i32 10")
   assert_has(mixed_ir, "ret i32 %")
-  assert_not_has(mixed_ir, "phi")
+  // The `return` case exits directly, so the merge carries only
+  // the catch-all value (no PHI in this function; generated
+  // helpers in the module legitimately use PHI).
+  assert_not_has(fn_body(mixed_ir, "mixed_match"), "phi")
 }

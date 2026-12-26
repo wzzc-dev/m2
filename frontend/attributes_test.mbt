@@ -347,15 +347,18 @@ test "deriving Eq/Hash/@debug.Debug on a struct is accepted and ignored" {
     #|}
     #|fn main() -> Int { 1 }
   assert_has(ir_of(source), "define i32 @main()")
+  // `Show`/`ToJson` derives are accepted too (hand-written impls
+  // sit next to the declarations); a genuinely unknown trait
+  // still rejects by name.
   expect_failure(
     (
-      #|#derive(Show)
+      #|#derive(Foo)
       #|struct T {
       #|  x : Int32
       #|}
       #|fn main() -> Int { 1 }
     ),
-    "deriving 'Show' on struct 'T' is not supported",
+    "deriving 'Foo' on struct 'T' is not supported",
   )
 }
 

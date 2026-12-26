@@ -240,18 +240,16 @@ test "Array::blit_to stays rejected (capacity model)" {
 }
 
 ///|
-test "Default::default stays rejected (no Self to fill)" {
+test "Default::default without a type hint cannot infer its type" {
   let bad =
     #|fn zero() -> Int {
     #|  let zero = Default::default()
     #|  zero
     #|}
-  expect_failure(bad, "unsupported 'Default::default' in the subset")
-  let bad2 =
-    #|fn zero2() -> Int {
-    #|  (Default::default() : Int)
-    #|}
-  expect_failure(bad2, "unsupported 'Default::default' in the subset")
+  expect_failure(
+    bad,
+    "'Default::default()' cannot infer its type: annotate the binding",
+  )
 }
 
 ///|

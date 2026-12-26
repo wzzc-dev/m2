@@ -48,11 +48,13 @@ test "array view of a view rebases onto the original backing array" {
   let ir = ir_of(source)
   // Inner view construction incref's the shared backing buffer.
   assert_has(ir, "call void @moonbit_incref(ptr")
-  // Two view allocations (layout id 0), plus the Array shell
-  // allocation (layout id 14) for the array literal.
-  let parts = ir.split("call ptr @mb_regular_make_raw(i32 0, i32 16)")
-  if parts.count() != 3 {
-    fail("expected 2 ArrayView allocations, got {parts.count() - 1}")
+  // Two view allocations (layout id 2) in `view_of_view`, plus
+  // the Array shell allocation (layout id 16) for the array
+  // literal. The generated `code_units` helper allocates under
+  // layout id 2 as well, so the whole module shows three.
+  let parts = ir.split("call ptr @mb_regular_make_raw(i32 2, i32 16)")
+  if parts.count() != 4 {
+    fail("expected 2 ArrayView allocations (plus the code_units helper), got {parts.count() - 1}")
   }
 }
 
@@ -118,7 +120,7 @@ test "array view rejects writes, mutation and iteration" {
     "fn f(xs : Array[Int]) -> Int { let mut v = xs[0:1]; v[0] = 9; v[0] }", "index assignment target: expected an Array, FixedArray or MutArrayView type, found ArrayView[Int]",
   )
   expect_failure(
-    "fn f(xs : Int) -> Int { xs[0:1].length() }", "array view target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes or BytesView type",
+    "fn f(xs : Int) -> Int { xs[0:1].length() }", "array view target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes, BytesView, String or StringView type",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs[true:1].length() }", "operand of 'array view start': expected Int, found Bool",
@@ -175,11 +177,11 @@ test "mut array view of a mut array view rebases onto the backing array" {
   let ir = ir_of(source)
   // Rebasing incref's the shared backing buffer for the new view.
   assert_has(ir, "call void @moonbit_incref(ptr")
-  // Two MutArrayView allocations (layout id 3, after the four
-  // built-in view entries); the `let mut` bindings' heap cells use
-  // the same entry point under their own layout ids, so count only
-  // id 3.
-  let parts = ir.split("call ptr @mb_regular_make_raw(i32 3, ")
+  // Two MutArrayView allocations (layout id 5, after the built-in
+  // view entries); the `let mut` bindings' heap cells use the
+  // same entry point under their own layout ids, so count only
+  // id 5.
+  let parts = ir.split("call ptr @mb_regular_make_raw(i32 5, ")
   if parts.count() != 3 {
     fail("expected 2 MutArrayView allocations, got {parts.count() - 1}")
   }
@@ -1229,9 +1231,10 @@ test "unsafe_get/unsafe_set/unsafe_view reject bad receivers and arguments" {
     "'.unsafe_set()' takes exactly two arguments in the subset",
   )
   // unsafe_view rejects non-container receivers (Array is now valid
-  // through %array.unsafe_view).
+  // through %array.unsafe_view; String/StringView through
+  // %stringview.make).
   expect_failure(
-    "fn f(s : String) -> Int { s.unsafe_view(start=0, end=1).length() }", "'.unsafe_view()' target: expected an Array, ArrayView, MutArrayView, FixedArray or BytesView type, found String",
+    "fn f(n : Int) -> Int { n.unsafe_view(start=0, end=1).length() }", "'.unsafe_view()' target: expected an Array, ArrayView, MutArrayView, FixedArray, Bytes, BytesView, String or StringView type, found Int",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs[0:2].unsafe_view(start=\"x\", end=1).length() }",

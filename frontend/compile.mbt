@@ -81,16 +81,21 @@ pub fn compile_ir_with_imports_for_target_with_files(
   try {
     // Two-phase extraction: resolve the direct imports'
     // `Type::method` declarations first so `@alias.Type::method(...)`
-    // calls in the main package resolve at extraction time.
+    // calls in the main package resolve at extraction time. The
+    // surface cache is shared with the main extraction's ctx so
+    // `check_program_with_imports` reuses these resolutions.
+    let surface_cache : Map[String, ImportedSurface] = Map([])
     let imported_methods = collect_imported_methods(
       import_decls_of(source, file_targets, target),
       import_sources,
       target,
       [],
+      surface_cache,
     )
     let (program, ctx) = extract_program_with_file_targets(
       source, file_targets, target, import_sources, imported_methods,
     )
+    ctx.surface_cache = surface_cache
     let typed = check_program_with_imports(program, import_sources, ctx, false)
     lower_program(typed, false)
   } catch {
@@ -142,11 +147,13 @@ pub fn compile_test_main_with_imports_for_target(
     // Two-phase extraction, as in
     // `compile_ir_with_imports_for_target_with_files`: seed the
     // imports' `Type::method` index before extracting the tests.
+    let surface_cache : Map[String, ImportedSurface] = Map([])
     let imported_methods = collect_imported_methods(
       import_decls_of(source, Map([]), target),
       import_sources,
       target,
       [],
+      surface_cache,
     )
     let (program, ctx) = extract_program_with_prefix(
       source,
@@ -154,7 +161,9 @@ pub fn compile_test_main_with_imports_for_target(
       target,
       import_sources,
       imported_methods,
+      include_tests=true,
     )
+    ctx.surface_cache = surface_cache
     let typed = check_program_with_imports(program, import_sources, ctx, true)
     lower_program(typed, true)
   } catch {

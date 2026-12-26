@@ -16,12 +16,12 @@ test "cycle-capable struct/enum stamps layout ids and registers offsets" {
     #|}
   let ir = ir_of(source)
   // Layout indices are word offsets into the flattened table:
-  // CycleNode = 0 (3 words: 1 counted field), Link::Ref = 3,
-  // Link::Nil = 6. `meta = (INDEXED << 30) | (offset << 8) | tag`.
+  // CycleNode = 0 (3 words: 1 counted field), Link::Ref = 5,
+  // Link::Nil = 8. `meta = (INDEXED << 30) | (offset << 8) | tag`.
   assert_has(ir, "define void @mb_init_layouts_entry()")
   assert_has(ir, "call ptr @mb_regular_make_raw(i32 0,")
-  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 3, i32 0,")
-  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 6, i32 1,")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 5, i32 0,")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 8, i32 1,")
   assert_has(ir, "call void @mb_init_layouts(ptr @moonbit_layout_table_data)")
   // Enum variants sit at successive word offsets, not base + tag.
   assert_has(ir, "@moonbit_layout_table_data")

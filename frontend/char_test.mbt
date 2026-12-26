@@ -121,8 +121,8 @@ test "int to_char materializes Option[Char]" {
   )
   // Option__Char::Some = word offset 0 (2 words: Char is a scalar,
   // no counted arg); Option__Char::None follows at offset 2.
-  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 0, i32 0, i32 4)")
-  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 2, i32 1, i32 1)")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 2, i32 0, i32 4)")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 4, i32 1, i32 1)")
 }
 
 ///|

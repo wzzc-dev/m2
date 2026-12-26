@@ -90,7 +90,7 @@ test "Array::unsafe_blit rejects a FixedArray source" {
     #|  Array::unsafe_blit(dst, 0, src, 0, 2)
     #|  dst[0]
     #|}
-  expect_failure(bad, "'%fixedarray.copy' source: expected an Array type")
+  expect_failure(bad, "'Array::unsafe_blit' source: expected an Array type, found FixedArray[Int]")
 }
 
 ///|
@@ -102,7 +102,7 @@ test "Array::unsafe_blit rejects mismatched element types" {
     #|  Array::unsafe_blit(dst, 0, src, 0, 2)
     #|  dst[0]
     #|}
-  expect_failure(bad, "'%fixedarray.copy' source: expected element type Int")
+  expect_failure(bad, "'Array::unsafe_blit' source: expected element type Int, found String")
 }
 
 ///|
@@ -115,6 +115,6 @@ test "Array::unsafe_blit rejects a non-Array destination" {
     #|  dst[0]
     #|}
   expect_failure(
-    bad, "'%fixedarray.copy' source: expected a FixedArray or UninitializedArray type, found Array",
+    bad, "'Array::unsafe_blit' destination: expected an Array type, found FixedArray[Int]",
   )
 }

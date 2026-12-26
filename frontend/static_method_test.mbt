@@ -250,6 +250,6 @@ test "trait static calls reject unknown traits, unknown impls and zero-argument 
   )
   expect_failure(
     source + "\nfn bad3() -> Int32 { Default::default() }",
-    "unsupported 'Default::default' in the subset",
+    "'Default::default()' cannot infer its type: annotate the binding",
   )
 }

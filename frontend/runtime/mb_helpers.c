@@ -527,6 +527,692 @@ static void *mb_grow_ref_valtype_array(void *buf, int32_t new_len,
   return new_buf;
 }
 
+/* ---------------- lexmatch / lexscan regex engine ----------------
+ *
+ * UTF-16 code-unit regex matcher for `lexmatch`/`lexscan`/`=~`.
+ * The pattern is supplied as UTF-16 code units (the raw `re"..."` text
+ * already decoded by the frontend, escapes retained). The matcher is a
+ * backtracking engine over a compiled node list; it supports literals,
+ * `.`, `^`/`$` (whole-input anchors), character classes (ranges,
+ * negation, POSIX `[:...:]`, escapes), groups, `(?i:...)`,
+ * alternation, and greedy/lazy quantifiers `*` `+` `?` `{n}` `{n,}`
+ * `{n,m}` applied to atoms or to whole groups.
+ *
+ * Capture groups (parenthesized, including `(?i:...)` and aliases)
+ * are numbered in opening-parenthesis order starting at 1. Group 0
+ * is the whole match. `mb_regex_find` tries start positions from
+ * `start` upward and returns the first (leftmost) match, preferring
+ * the longest end for that start (leftmost-longest). It returns 1
+ * on a match and 0 otherwise. When `captures` is non-NULL it must
+ * hold `2 * (num_groups + 1)` int32 slots; unmatched groups get -1.
+ *
+ * `mb_regex_compile` returns an opaque handle (NULL on a malformed
+ * pattern); the frontend compiles on every call. The pattern strings
+ * are built by the frontend with escapes preserved; this engine
+ * decodes `\uXXXX`, `\u{...}`, `\xHH`, and the simple one-letter
+ * escapes itself.
+ *
+ * Unsupported constructs (lookaround, backreferences, named groups,
+ * `\d`/`\w`/`\s` shorthand) make the compile fail, and the frontend
+ * reports them as subset errors before lowering, so callers of the
+ * runtime should treat NULL as "no match" defensively.
+ */
+struct mb_regex {
+  int *kind;    /* node kind */
+  int *arg;     /* node argument (literal unit, class index, jump target) */
+  int *arg2;    /* second argument (hi bound, range end, ...) */
+  int *aux;     /* aux (capture slot, repeat count, ...) */
+  int n_nodes;
+  int cap_count; /* number of capture groups */
+  uint32_t *classes;
+  int n_classes;
+};
+
+enum {
+  MB_R_CHAR = 0, MB_R_ANY = 1, MB_R_CLASS = 2, MB_R_BOL = 3, MB_R_EOL = 4,
+  MB_R_SPLIT = 5, MB_R_JMP = 6, MB_R_SAVE = 7, MB_R_MATCH = 8
+};
+
+static uint16_t mb_re_decode_unit(const uint16_t *p, int32_t *advance) {
+  /* Decode one pattern element starting at `p` (which must not be a
+   * backslash); returns the code unit and sets *advance. Handles
+   * \uXXXX, \u{...}, \xHH, and single-letter escapes. A lone
+   * backslash before a non-escape character is the character itself.
+   * Returns 0xFFFF on a malformed escape. */
+  if (p[0] != '\\') {
+    *advance = 1;
+    return p[0];
+  }
+  uint16_t c = p[1];
+  switch (c) {
+    case 'u': {
+      if (p[2] == '{') {
+        int32_t val = 0;
+        int32_t i = 3;
+        while (p[i] != '}' && p[i] != 0) {
+          int32_t d;
+          if (p[i] >= '0' && p[i] <= '9') d = p[i] - '0';
+          else if (p[i] >= 'a' && p[i] <= 'f') d = p[i] - 'a' + 10;
+          else if (p[i] >= 'A' && p[i] <= 'F') d = p[i] - 'A' + 10;
+          else return 0xFFFF;
+          val = val * 16 + d;
+          if (val > 0x10FFFF) return 0xFFFF;
+          i++;
+        }
+        if (p[i] != '}' || i == 3) return 0xFFFF;
+        *advance = i + 1;
+        return (uint16_t)val;
+      }
+      int32_t val = 0;
+      for (int32_t k = 0; k < 4; k++) {
+        uint16_t h = p[2 + k];
+        int32_t d;
+        if (h >= '0' && h <= '9') d = h - '0';
+        else if (h >= 'a' && h <= 'f') d = h - 'a' + 10;
+        else if (h >= 'A' && h <= 'F') d = h - 'A' + 10;
+        else return 0xFFFF;
+        val = val * 16 + d;
+      }
+      *advance = 6;
+      return (uint16_t)val;
+    }
+    case 'x': {
+      int32_t val = 0;
+      for (int32_t k = 0; k < 2; k++) {
+        uint16_t h = p[2 + k];
+        int32_t d;
+        if (h >= '0' && h <= '9') d = h - '0';
+        else if (h >= 'a' && h <= 'f') d = h - 'a' + 10;
+        else if (h >= 'A' && h <= 'F') d = h - 'A' + 10;
+        else return 0xFFFF;
+        val = val * 16 + d;
+      }
+      *advance = 4;
+      return (uint16_t)val;
+    }
+    case 'n': *advance = 2; return '\n';
+    case 't': *advance = 2; return '\t';
+    case 'r': *advance = 2; return '\r';
+    case 'f': *advance = 2; return '\f';
+    case 'v': *advance = 2; return '\v';
+    case '0': *advance = 2; return 0;
+    case '\\': case '"': case '\'': case '.': case '*': case '+':
+    case '?': case '(': case ')': case '|': case '[': case ']':
+    case '^': case '$': case '{': case '}': case '-':
+      *advance = 2; return c;
+    default:
+      /* Unrecognized escape: the character itself (lenient). */
+      *advance = 2; return c;
+  }
+}
+
+static void mb_re_class_set(uint32_t *cls, uint16_t lo, uint16_t hi) {
+  for (uint32_t u = lo; u <= hi; u++) {
+    cls[u >> 5] |= (1u << (u & 31));
+  }
+}
+
+static int mb_re_posix_add(uint32_t *cls, const uint16_t *name, int32_t len) {
+  /* Compare code units (not bytes) against the ASCII names. */
+  static const char *const names[] = {
+    "digit", "alpha", "alnum", "space", "punct", "xdigit",
+    "upper", "lower", "cntrl"
+  };
+  for (int k = 0; k < 9; k++) {
+    const char *n = names[k];
+    if ((int32_t)strlen(n) != len) continue;
+    int eq = 1;
+    for (int32_t j = 0; j < len; j++) {
+      if (name[j] != (uint16_t)(unsigned char)n[j]) { eq = 0; break; }
+    }
+    if (!eq) continue;
+    if (k == 0) mb_re_class_set(cls, '0', '9');
+    else if (k == 1) {
+      mb_re_class_set(cls, 'a', 'z'); mb_re_class_set(cls, 'A', 'Z');
+    }
+    else if (k == 2) {
+      mb_re_class_set(cls, 'a', 'z'); mb_re_class_set(cls, 'A', 'Z');
+      mb_re_class_set(cls, '0', '9');
+    }
+    else if (k == 3) {
+      mb_re_class_set(cls, ' ', ' '); mb_re_class_set(cls, '\t', '\t');
+      mb_re_class_set(cls, '\n', '\n'); mb_re_class_set(cls, '\v', '\v');
+      mb_re_class_set(cls, '\f', '\f'); mb_re_class_set(cls, '\r', '\r');
+    }
+    else if (k == 4) {
+      for (uint32_t u = 33; u <= 126; u++) {
+        if (!((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
+              (u >= '0' && u <= '9') || u == ' ')) {
+          cls[u >> 5] |= (1u << (u & 31));
+        }
+      }
+    }
+    else if (k == 5) {
+      mb_re_class_set(cls, '0', '9'); mb_re_class_set(cls, 'a', 'f');
+      mb_re_class_set(cls, 'A', 'F');
+    }
+    else if (k == 6) mb_re_class_set(cls, 'A', 'Z');
+    else if (k == 7) mb_re_class_set(cls, 'a', 'z');
+    else if (k == 8) mb_re_class_set(cls, 0x00, 0x1F);
+    return 1;
+  }
+  return 0;
+}
+
+static int mb_re_classes_append(struct mb_regex *re, uint32_t *cls) {
+  int idx = re->n_classes;
+  size_t bytes = (size_t)(idx + 1) * (65536u / 32u) * sizeof(uint32_t);
+  re->classes = (uint32_t *)realloc(re->classes, bytes);
+  if (!re->classes) { free(cls); return -1; }
+  memcpy(re->classes + (size_t)idx * (65536u / 32u), cls,
+         (size_t)(65536u / 32u) * sizeof(uint32_t));
+  free(cls);
+  re->n_classes = idx + 1;
+  return idx;
+}
+
+static int mb_re_parse_class(struct mb_regex *re, const uint16_t *p,
+                             int32_t plen, int32_t *pos_io, int case_ins) {
+  /* Parse `[...]` starting at *pos_io (at '['). Appends a class table
+   * and returns its index, or -1 on error. */
+  int32_t i = *pos_io + 1;
+  int negated = 0;
+  if (i < plen && p[i] == '^') { negated = 1; i++; }
+  uint32_t *cls = (uint32_t *)calloc(65536u / 32u, sizeof(uint32_t));
+  if (!cls) return -1;
+  int first = 1;
+  while (i < plen && (p[i] != ']' || first)) {
+    first = 0;
+    if (p[i] == '[' && i + 1 < plen && p[i + 1] == ':') {
+      int32_t close = i + 2;
+      while (close + 1 < plen && !(p[close] == ':' && p[close + 1] == ']')) close++;
+      if (close + 1 < plen) {
+        if (!mb_re_posix_add(cls, p + i + 2, close - (i + 2))) {
+          free(cls); return -1;
+        }
+        i = close + 2;
+        continue;
+      }
+    }
+    if (p[i] == '[') {
+      /* A lone `[` inside a class is a literal, except when it
+       * starts a `[:...:]` POSIX class (handled above). */
+      mb_re_class_set(cls, '[', '[');
+      i++;
+      continue;
+    }
+    int32_t adv;
+    uint16_t lo = mb_re_decode_unit(p + i, &adv);
+    if (lo == 0xFFFF) { free(cls); return -1; }
+    i += adv;
+    if (i + 1 < plen && p[i] == '-' && p[i + 1] != ']') {
+      i++;
+      uint16_t hi = mb_re_decode_unit(p + i, &adv);
+      if (hi == 0xFFFF || hi < lo) { free(cls); return -1; }
+      i += adv;
+      mb_re_class_set(cls, lo, hi);
+      if (case_ins) {
+        if (lo >= 'a' && lo <= 'z' && hi >= 'a' && hi <= 'z')
+          mb_re_class_set(cls, lo - 32, hi - 32);
+        if (lo >= 'A' && lo <= 'Z' && hi >= 'A' && hi <= 'Z')
+          mb_re_class_set(cls, lo + 32, hi + 32);
+      }
+    } else {
+      mb_re_class_set(cls, lo, lo);
+      if (case_ins) {
+        if (lo >= 'a' && lo <= 'z') mb_re_class_set(cls, lo - 32, lo - 32);
+        if (lo >= 'A' && lo <= 'Z') mb_re_class_set(cls, lo + 32, lo + 32);
+      }
+    }
+  }
+  if (i >= plen || p[i] != ']') { free(cls); return -1; }
+  i++;
+  if (negated) {
+    for (int32_t w = 0; w < (int32_t)(65536u / 32u); w++) cls[w] = ~cls[w];
+  }
+  int idx = mb_re_classes_append(re, cls);
+  if (idx < 0) return -1;
+  *pos_io = i;
+  return idx;
+}
+
+struct mb_re_parser {
+  struct mb_regex *re;
+  const uint16_t *p;
+  int32_t plen;
+  int32_t pos;
+  int32_t *cap; /* node capacity pointer into re */
+  int case_ins;
+  int err;
+};
+
+static int mb_re_emit(struct mb_re_parser *ps, int kind, int arg, int arg2, int aux) {
+  int idx = ps->re->n_nodes;
+  ps->re->n_nodes++;
+  if (idx >= ps->cap[0]) {
+    int newcap = ps->cap[0] * 2 + 16;
+    ps->re->kind = (int *)realloc(ps->re->kind, newcap * sizeof(int));
+    ps->re->arg = (int *)realloc(ps->re->arg, newcap * sizeof(int));
+    ps->re->arg2 = (int *)realloc(ps->re->arg2, newcap * sizeof(int));
+    ps->re->aux = (int *)realloc(ps->re->aux, newcap * sizeof(int));
+    if (!ps->re->kind || !ps->re->arg || !ps->re->arg2 || !ps->re->aux) {
+      ps->err = 1; return -1;
+    }
+    ps->cap[0] = newcap;
+  }
+  ps->re->kind[idx] = kind;
+  ps->re->arg[idx] = arg;
+  ps->re->arg2[idx] = arg2;
+  ps->re->aux[idx] = aux;
+  return idx;
+}
+
+static void mb_re_parse_alt(struct mb_re_parser *ps);
+static void mb_re_parse_seq(struct mb_re_parser *ps);
+static void mb_re_parse_atom(struct mb_re_parser *ps);
+static void mb_re_apply_quantifier(struct mb_re_parser *ps, int start);
+
+static void mb_re_parse_alt(struct mb_re_parser *ps) {
+  /* Thompson alternation: `a|b|c` becomes
+   *   SPLIT(a, b) a: ... JMP(end) b: ... SPLIT(c, end) c: ... end:
+   * A SPLIT is emitted before each branch; its `arg` is patched to
+   * the branch start, its `arg2` to the next branch start (or `end`
+   * for the last SPLIT). Each non-final branch is followed by a
+   * placeholder JMP patched to `end`. */
+  int *pending = NULL;
+  int npending = 0, cappending = 0;
+  int split = mb_re_emit(ps, MB_R_SPLIT, 0, 0, 0);
+  int prev_split = -1;
+  int branch_index = 0;
+  while (1) {
+    int first = ps->re->n_nodes;
+    if (prev_split >= 0) ps->re->arg2[prev_split] = first;
+    ps->re->arg[split] = first;
+    mb_re_parse_seq(ps);
+    if (ps->err) break;
+    if (ps->pos < ps->plen && ps->p[ps->pos] == '|') {
+      ps->pos++;
+      int jmp = mb_re_emit(ps, MB_R_JMP, 0, 0, 0);
+      if (npending == cappending) {
+        cappending = cappending * 2 + 4;
+        pending = (int *)realloc(pending, (size_t)cappending * sizeof(int));
+        if (!pending) { ps->err = 1; break; }
+      }
+      pending[npending++] = jmp;
+      prev_split = split;
+      split = mb_re_emit(ps, MB_R_SPLIT, 0, 0, 0);
+      branch_index++;
+      continue;
+    }
+    break;
+  }
+  int end = ps->re->n_nodes;
+  for (int i = 0; i < npending; i++) ps->re->arg[pending[i]] = end;
+  if (branch_index == 0) {
+    /* Single branch: the placeholder SPLIT is redundant. Jump to
+     * the branch start (recorded in arg, patched above). */
+    ps->re->kind[split] = MB_R_JMP;
+  } else {
+    /* The last SPLIT's arg2 falls through to `end`. */
+    ps->re->arg2[split] = end;
+  }
+  free(pending);
+}
+
+static void mb_re_parse_seq(struct mb_re_parser *ps) {
+  while (!ps->err && ps->pos < ps->plen && ps->p[ps->pos] != '|' &&
+         ps->p[ps->pos] != ')') {
+    int start = ps->re->n_nodes;
+    mb_re_parse_atom(ps);
+    if (ps->err) return;
+    if (ps->pos < ps->plen) {
+      uint16_t q = ps->p[ps->pos];
+      if (q == '*' || q == '+' || q == '?' || q == '{') {
+        mb_re_apply_quantifier(ps, start);
+      }
+    }
+  }
+}
+
+static void mb_re_parse_atom(struct mb_re_parser *ps) {
+  if (ps->err || ps->pos >= ps->plen) return;
+  uint16_t c = ps->p[ps->pos];
+  if (c == '(') {
+    ps->pos++;
+    int case_ins_save = ps->case_ins;
+    int capture = 1;
+    if (ps->pos + 1 < ps->plen && ps->p[ps->pos] == '?') {
+      if (ps->p[ps->pos + 1] == ':') {
+        ps->pos += 2; capture = 0;
+      } else if (ps->p[ps->pos + 1] == 'i' && ps->pos + 2 < ps->plen &&
+                 ps->p[ps->pos + 2] == ':') {
+        ps->pos += 3; capture = 0; ps->case_ins = 1;
+      } else {
+        /* (?<name>...) / lookaround / flags: unsupported. */
+        ps->err = 1; return;
+      }
+    }
+    int cap_id = -1;
+    if (capture) {
+      cap_id = ++ps->re->cap_count;
+      mb_re_emit(ps, MB_R_SAVE, cap_id * 2, 0, 0);
+    }
+    mb_re_parse_alt(ps);
+    if (ps->err) return;
+    if (ps->pos >= ps->plen || ps->p[ps->pos] != ')') { ps->err = 1; return; }
+    ps->pos++;
+    if (capture) {
+      mb_re_emit(ps, MB_R_SAVE, cap_id * 2 + 1, 0, 0);
+    }
+    ps->case_ins = case_ins_save;
+  } else if (c == '[') {
+    int cls = mb_re_parse_class(ps->re, ps->p, ps->plen, &ps->pos, ps->case_ins);
+    if (cls < 0) { ps->err = 1; return; }
+    mb_re_emit(ps, MB_R_CLASS, cls, 0, 0);
+  } else if (c == '.') {
+    ps->pos++;
+    mb_re_emit(ps, MB_R_ANY, 0, 0, 0);
+  } else if (c == '^') {
+    ps->pos++;
+    mb_re_emit(ps, MB_R_BOL, 0, 0, 0);
+  } else if (c == '$') {
+    ps->pos++;
+    mb_re_emit(ps, MB_R_EOL, 0, 0, 0);
+  } else {
+    int32_t adv;
+    uint16_t unit = mb_re_decode_unit(ps->p + ps->pos, &adv);
+    if (unit == 0xFFFF) { ps->err = 1; return; }
+    ps->pos += adv;
+    if (ps->case_ins && ((unit >= 'a' && unit <= 'z') ||
+                         (unit >= 'A' && unit <= 'Z'))) {
+      uint32_t *cls = (uint32_t *)calloc(65536u / 32u, sizeof(uint32_t));
+      if (!cls) { ps->err = 1; return; }
+      mb_re_class_set(cls, unit, unit);
+      mb_re_class_set(cls, unit >= 'a' ? unit - 32 : unit + 32,
+                      unit >= 'a' ? unit - 32 : unit + 32);
+      int idx = mb_re_classes_append(ps->re, cls);
+      if (idx < 0) { ps->err = 1; return; }
+      mb_re_emit(ps, MB_R_CLASS, idx, 0, 0);
+      return;
+    }
+    mb_re_emit(ps, MB_R_CHAR, unit, 0, 0);
+  }
+}
+
+static void mb_re_copy_span(struct mb_re_parser *ps, int start, int end) {
+  /* Copy nodes [start, end) to the end of the program, adjusting
+   * internal jump targets by the copy offset. */
+  int offset = ps->re->n_nodes - start;
+  for (int i = start; i < end; i++) {
+    int k = ps->re->kind[i];
+    int a = ps->re->arg[i], a2 = ps->re->arg2[i], aux = ps->re->aux[i];
+    if ((k == MB_R_JMP || k == MB_R_SPLIT) && a >= start && a < end) a += offset;
+    if (k == MB_R_SPLIT && a2 >= start && a2 < end) a2 += offset;
+    int idx = mb_re_emit(ps, k, a, a2, aux);
+    if (idx < 0) { ps->err = 1; return; }
+  }
+}
+
+static void mb_re_apply_quantifier(struct mb_re_parser *ps, int start) {
+  int32_t min = -1, max = -1;
+  uint16_t q = ps->p[ps->pos];
+  if (q == '*') { ps->pos++; min = 0; max = -1; }
+  else if (q == '+') { ps->pos++; min = 1; max = -1; }
+  else if (q == '?') { ps->pos++; min = 0; max = 1; }
+  else if (q == '{') {
+    int32_t i = ps->pos + 1, n = 0, m = -1, have_n = 0;
+    while (i < ps->plen && ps->p[i] >= '0' && ps->p[i] <= '9') {
+      n = n * 10 + (ps->p[i] - '0'); have_n = 1; i++;
+    }
+    if (!have_n || i >= ps->plen) { ps->err = 1; return; }
+    if (ps->p[i] == ',') {
+      i++;
+      if (i < ps->plen && ps->p[i] >= '0' && ps->p[i] <= '9') {
+        m = 0;
+        while (i < ps->plen && ps->p[i] >= '0' && ps->p[i] <= '9') {
+          m = m * 10 + (ps->p[i] - '0'); i++;
+        }
+      } else m = -1;
+    } else m = n;
+    if (i >= ps->plen || ps->p[i] != '}') { ps->err = 1; return; }
+    ps->pos = i + 1;
+    min = n; max = m;
+  } else return;
+  int lazy = 0;
+  if (ps->pos < ps->plen && ps->p[ps->pos] == '?') { lazy = 1; ps->pos++; }
+  int end = ps->re->n_nodes;
+  if (end == start) { ps->err = 1; return; }
+  /* The body span [start, end) is already the first mandatory copy.
+   * `min - 1` further copies follow, then either a `*` loop or
+   * `max - min` optional copies chained as SPLITs. A copy of a
+   * group body keeps its SAVE nodes, so capture slots are
+   * re-written per iteration (last iteration wins, matching
+   * backtracking semantics). */
+  for (int32_t k = 1; k < min; k++) {
+    mb_re_copy_span(ps, start, end);
+    if (ps->err) return;
+  }
+  int guard_split = -1;
+  if (min == 0) {
+    /* The original copy must not run unconditionally: insert a
+     * guard SPLIT at `start`, shifting the body span (and all
+     * nodes after it) right by one and patching internal jump
+     * targets. The exit target is patched once the remaining
+     * copies are emitted. */
+    int n = ps->re->n_nodes;
+    for (int i = n - 1; i >= start; i--) {
+      ps->re->kind[i + 1] = ps->re->kind[i];
+      ps->re->arg[i + 1] = ps->re->arg[i];
+      ps->re->arg2[i + 1] = ps->re->arg2[i];
+      ps->re->aux[i + 1] = ps->re->aux[i];
+    }
+    ps->re->kind[start] = MB_R_SPLIT;
+    ps->re->arg[start] = start + 1;
+    ps->re->arg2[start] = 0; /* patched below */
+    ps->re->aux[start] = 0;
+    ps->re->n_nodes = n + 1;
+    for (int i = start + 1; i < ps->re->n_nodes; i++) {
+      if (ps->re->kind[i] == MB_R_JMP && ps->re->arg[i] >= start)
+        ps->re->arg[i]++;
+      if (ps->re->kind[i] == MB_R_SPLIT) {
+        if (ps->re->arg[i] >= start) ps->re->arg[i]++;
+        if (ps->re->arg2[i] >= start) ps->re->arg2[i]++;
+      }
+    }
+    guard_split = start;
+    end = end + 1;
+  }
+  int copy_from = (guard_split >= 0 ? start + 1 : start);
+  if (max < 0) {
+    /* body{min,}: SPLIT loop_start -> body, exit; body -> JMP back
+     * to SPLIT. The SPLIT is emitted first so the JMP can target it. */
+    int split = mb_re_emit(ps, MB_R_SPLIT, 0, 0, 0);
+    if (split < 0) { ps->err = 1; return; }
+    int body_start = ps->re->n_nodes;
+    mb_re_copy_span(ps, copy_from, end);
+    if (ps->err) return;
+    int jmp = mb_re_emit(ps, MB_R_JMP, split, 0, 0);
+    if (jmp < 0) { ps->err = 1; return; }
+    int after = ps->re->n_nodes;
+    if (lazy) {
+      ps->re->arg[split] = after;
+      ps->re->arg2[split] = body_start;
+    } else {
+      ps->re->arg[split] = body_start;
+      ps->re->arg2[split] = after;
+    }
+    if (guard_split >= 0) {
+      ps->re->arg2[guard_split] = after;
+      if (lazy) {
+        ps->re->arg[guard_split] = after;
+        ps->re->arg2[guard_split] = start + 1;
+      }
+    }
+  } else {
+    int32_t optional = max - min;
+    int32_t *splits = NULL;
+    int32_t *bodies = NULL;
+    for (int32_t k = 0; k < optional; k++) {
+      int split = mb_re_emit(ps, MB_R_SPLIT, 0, 0, 0);
+      if (split < 0) { ps->err = 1; return; }
+      splits = (int32_t *)realloc(splits, (size_t)(k + 1) * sizeof(int32_t));
+      bodies = (int32_t *)realloc(bodies, (size_t)(k + 1) * sizeof(int32_t));
+      splits[k] = split;
+      bodies[k] = ps->re->n_nodes;
+      mb_re_copy_span(ps, copy_from, end);
+      if (ps->err) { free(splits); free(bodies); return; }
+    }
+    int after = ps->re->n_nodes;
+    for (int32_t k = 0; k < optional; k++) {
+      if (lazy) {
+        ps->re->arg[splits[k]] = after;
+        ps->re->arg2[splits[k]] = bodies[k];
+      } else {
+        ps->re->arg[splits[k]] = bodies[k];
+        ps->re->arg2[splits[k]] = after;
+      }
+    }
+    if (guard_split >= 0) {
+      ps->re->arg2[guard_split] = after;
+      if (lazy) {
+        ps->re->arg[guard_split] = after;
+        ps->re->arg2[guard_split] = start + 1;
+      }
+    }
+    free(splits); free(bodies);
+  }
+}
+
+void *mb_regex_compile(const uint16_t *pat, int32_t pat_len) {
+  struct mb_regex *re = (struct mb_regex *)calloc(1, sizeof(struct mb_regex));
+  if (!re) return NULL;
+  int cap = 32;
+  re->kind = (int *)malloc((size_t)cap * sizeof(int));
+  re->arg = (int *)malloc((size_t)cap * sizeof(int));
+  re->arg2 = (int *)malloc((size_t)cap * sizeof(int));
+  re->aux = (int *)malloc((size_t)cap * sizeof(int));
+  if (!re->kind || !re->arg || !re->arg2 || !re->aux) return NULL;
+  struct mb_re_parser ps;
+  ps.re = re; ps.p = pat; ps.plen = pat_len; ps.pos = 0;
+  ps.case_ins = 0; ps.err = 0;
+  ps.cap = &cap;
+  mb_re_emit(&ps, MB_R_SAVE, 0, 0, 0);
+  mb_re_parse_alt(&ps);
+  if (ps.err) return NULL;
+  if (ps.pos != ps.plen) return NULL;
+  mb_re_emit(&ps, MB_R_SAVE, 1, 0, 0);
+  mb_re_emit(&ps, MB_R_MATCH, 0, 0, 0);
+  return re;
+}
+
+void mb_regex_free(void *handle) {
+  struct mb_regex *re = (struct mb_regex *)handle;
+  if (!re) return;
+  free(re->kind); free(re->arg); free(re->arg2); free(re->aux);
+  free(re->classes); free(re);
+}
+
+/* Backtracking matcher over the compiled node list. `saves` has
+ * 2*(cap_count+1) slots. `best` is the best (longest) end found for
+ * the current start; when set, `-1` is returned by the search to
+ * unwind early. */
+static int mb_re_match(struct mb_regex *re, const uint16_t *subj,
+                       int32_t subj_len, int32_t pc, int32_t pos,
+                       int32_t *saves, int32_t *best, int32_t *best_saves,
+                       int32_t depth) {
+  if (depth > 100000) return 0;
+  switch (re->kind[pc]) {
+    case MB_R_CHAR: {
+      if (pos < subj_len && subj[pos] == (uint16_t)re->arg[pc]) {
+        return mb_re_match(re, subj, subj_len, pc + 1, pos + 1, saves,
+                           best, best_saves, depth + 1);
+      }
+      return 0;
+    }
+    case MB_R_ANY: {
+      if (pos < subj_len) {
+        return mb_re_match(re, subj, subj_len, pc + 1, pos + 1, saves,
+                           best, best_saves, depth + 1);
+      }
+      return 0;
+    }
+    case MB_R_CLASS: {
+      if (pos < subj_len) {
+        uint32_t *cls = re->classes + (size_t)re->arg[pc] * (65536u / 32u);
+        uint16_t u = subj[pos];
+        if ((cls[u >> 5] >> (u & 31)) & 1u) {
+          return mb_re_match(re, subj, subj_len, pc + 1, pos + 1, saves,
+                             best, best_saves, depth + 1);
+        }
+      }
+      return 0;
+    }
+    case MB_R_BOL:
+      if (pos == 0) {
+        return mb_re_match(re, subj, subj_len, pc + 1, pos, saves,
+                           best, best_saves, depth + 1);
+      }
+      return 0;
+    case MB_R_EOL:
+      if (pos == subj_len) {
+        return mb_re_match(re, subj, subj_len, pc + 1, pos, saves,
+                           best, best_saves, depth + 1);
+      }
+      return 0;
+    case MB_R_JMP:
+      return mb_re_match(re, subj, subj_len, re->arg[pc], pos, saves,
+                         best, best_saves, depth + 1);
+    case MB_R_SPLIT: {
+      /* Try the preferred branch first, then the alternative. */
+      if (mb_re_match(re, subj, subj_len, re->arg[pc], pos, saves,
+                      best, best_saves, depth + 1)) return 1;
+      return mb_re_match(re, subj, subj_len, re->arg2[pc], pos, saves,
+                         best, best_saves, depth + 1);
+    }
+    case MB_R_SAVE: {
+      int32_t slot = re->arg[pc];
+      int32_t old = saves[slot];
+      saves[slot] = pos;
+      if (mb_re_match(re, subj, subj_len, pc + 1, pos, saves,
+                      best, best_saves, depth + 1)) return 1;
+      saves[slot] = old;
+      return 0;
+    }
+    case MB_R_MATCH: {
+      if (*best < 0 || pos > *best) {
+        *best = pos;
+        memcpy(best_saves, saves,
+               (size_t)(re->cap_count + 1) * 2u * sizeof(int32_t));
+      }
+      return 0;
+    }
+    default:
+      return 0;
+  }
+}
+
+int32_t mb_regex_find(void *handle, const uint16_t *subj, int32_t subj_len,
+                      int32_t start, int32_t *captures) {
+  struct mb_regex *re = (struct mb_regex *)handle;
+  if (!re || start < 0 || start > subj_len) return 0;
+  int32_t nslots = (re->cap_count + 1) * 2;
+  int32_t *saves = (int32_t *)malloc((size_t)nslots * sizeof(int32_t));
+  int32_t *best_saves = (int32_t *)malloc((size_t)nslots * sizeof(int32_t));
+  if (!saves || !best_saves) { free(saves); free(best_saves); return 0; }
+  for (int32_t s = start; s <= subj_len; s++) {
+    int32_t best = -1;
+    for (int32_t i = 0; i < nslots; i++) saves[i] = -1;
+    mb_re_match(re, subj, subj_len, 0, s, saves, &best, best_saves, 0);
+    if (best >= 0) {
+      if (captures) memcpy(captures, best_saves, (size_t)nslots * sizeof(int32_t));
+      free(saves); free(best_saves);
+      return 1;
+    }
+  }
+  free(saves); free(best_saves);
+  return 0;
+}
+
 /* In-place `Array::blit_to` / `ArrayView::blit_to` for the
  * `Array[T]` `{ buf, len }` shell: copies `len` elements from
  * `src_buf + src_start` into `dst` at `dst_offset`, growing the
@@ -1280,6 +1966,41 @@ void **mb_string_split(const uint16_t *s, const uint16_t *sep,
   return result;
 }
 
+/* `int64_t mb_string_trim_view(const uint16_t *str, int32_t start,
+ *     int32_t end, const uint16_t *chars, int32_t chars_start,
+ *     int32_t chars_end)` — the `[new_start, new_end)` window of
+ * `str[start..end]` without the leading/trailing code units that
+ * occur in `chars[chars_start..chars_end]`, packed as
+ * `((int64_t)new_start << 32) | (uint32_t)new_end`. Borrows both
+ * strings: nothing is allocated or freed, so the caller can build
+ * a view over the trimmed window and keep the backing reference
+ * alive through it (core `StringView::trim`). */
+int64_t mb_string_trim_view(const uint16_t *str, int32_t start,
+                            int32_t end, const uint16_t *chars,
+                            int32_t chars_start, int32_t chars_end) {
+  while (start < end) {
+    int32_t j = chars_start;
+    while (j < chars_end && chars[j] != str[start]) {
+      j++;
+    }
+    if (j == chars_end) {
+      break;
+    }
+    start++;
+  }
+  while (end > start) {
+    int32_t j = chars_start;
+    while (j < chars_end && chars[j] != str[end - 1]) {
+      j++;
+    }
+    if (j == chars_end) {
+      break;
+    }
+    end--;
+  }
+  return ((int64_t)start << 32) | (uint32_t)end;
+}
+
 /* `uint16_t *mb_string_trim(const uint16_t *s, const uint16_t *chars,
  *     int32_t chars_len)` — fresh owned String holding `s` without
  * the leading/trailing code units that occur in `chars`. Takes
@@ -1812,6 +2533,28 @@ static char *mb_utf16_to_utf8(const uint16_t *s, int32_t len) {
   return buf;
 }
 
+/* `uint16_t *mb_bytes_sub_string_to_string(const uint8_t *data,
+ * int32_t offset, int32_t len)` — decode the `len` bytes at
+ * `offset` of a borrowed `Bytes` as a fresh `String` without
+ * validating the encoding (core `unsafe_sub_string`); the caller
+ * guards the bounds. Returns a fresh empty `String` when `offset`
+ * or `len` is negative or the range overflows the payload. */
+uint16_t *mb_bytes_sub_string_to_string(const uint8_t *data, int32_t offset,
+                                        int32_t len) {
+  if (data == NULL || offset < 0 || len < 0) {
+    return moonbit_make_string_raw(0);
+  }
+  size_t total = (size_t)mb_length(data);
+  if ((size_t)offset > total || (size_t)len > total - (size_t)offset) {
+    return moonbit_make_string_raw(0);
+  }
+  uint16_t *result = mb_utf8_to_string(data + offset, (size_t)len);
+  if (result == NULL) {
+    result = moonbit_make_string_raw(0);
+  }
+  return result;
+}
+
 static uint16_t *mb_utf8_to_string(const uint8_t *data, size_t len);
 
 /* `uint16_t *mb_string_from_bytes(const uint8_t *data)` — decode a
@@ -2212,6 +2955,18 @@ void mb_array_append_inplace_a64(void *a, void *b, int32_t c, int32_t d) __asm__
 void mb_array_append_inplace_a64(void *a, void *b, int32_t c, int32_t d) { mb_array_append_inplace(a, b, c, d); }
 void mb_array_blit_to_a64(void *a, void *b, int32_t c, int32_t d, int32_t e, int32_t f, int32_t g) __asm__("_" "mb_array_blit_to");
 void mb_array_blit_to_a64(void *a, void *b, int32_t c, int32_t d, int32_t e, int32_t f, int32_t g) { mb_array_blit_to(a, b, c, d, e, f, g); }
+
+/* Regex engine entry points (defined below). */
+void *mb_regex_compile(const uint16_t *pat, int32_t pat_len);
+void mb_regex_free(void *handle);
+int32_t mb_regex_find(void *handle, const uint16_t *subj, int32_t subj_len,
+                      int32_t start, int32_t *captures);
+void * mb_regex_compile_a64(const uint16_t *a, int32_t b) __asm__("_" "mb_regex_compile");
+void * mb_regex_compile_a64(const uint16_t *a, int32_t b) { return mb_regex_compile(a, b); }
+void mb_regex_free_a64(void *a) __asm__("_" "mb_regex_free");
+void mb_regex_free_a64(void *a) { mb_regex_free(a); }
+int32_t mb_regex_find_a64(void *a, const uint16_t *b, int32_t c, int32_t d, int32_t *e) __asm__("_" "mb_regex_find");
+int32_t mb_regex_find_a64(void *a, const uint16_t *b, int32_t c, int32_t d, int32_t *e) { return mb_regex_find(a, b, c, d, e); }
 /* `mb_array_layout_offset` is generated by the frontend (a
  * zero-arg getter returning the "Array" layout-table offset), not
  * defined here. On AArch64 MoonMIR emits it only under the
@@ -2303,6 +3058,8 @@ void ** mb_string_split_a64(const uint16_t *a, const uint16_t *b, int32_t *c) __
 void ** mb_string_split_a64(const uint16_t *a, const uint16_t *b, int32_t *c) { return mb_string_split(a, b, c); }
 uint16_t * mb_string_trim_a64(const uint16_t *a, const uint16_t *b, int32_t c) __asm__("_" "mb_string_trim");
 uint16_t * mb_string_trim_a64(const uint16_t *a, const uint16_t *b, int32_t c) { return mb_string_trim(a, b, c); }
+int64_t mb_string_trim_view_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e, int32_t f) __asm__("_" "mb_string_trim_view");
+int64_t mb_string_trim_view_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e, int32_t f) { return mb_string_trim_view(a, b, c, d, e, f); }
 uint16_t * mb_string_case_fold_a64(const uint16_t *a, int32_t b) __asm__("_" "mb_string_case_fold");
 uint16_t * mb_string_case_fold_a64(const uint16_t *a, int32_t b) { return mb_string_case_fold(a, b); }
 uint16_t * mb_int_to_string_a64(int32_t a) __asm__("_" "mb_int_to_string");
@@ -2343,6 +3100,8 @@ uint16_t * mb_parse_error_a64() __asm__("_" "mb_parse_error");
 uint16_t * mb_parse_error_a64() { return mb_parse_error(); }
 uint16_t * mb_string_from_bytes_a64(const uint8_t *a) __asm__("_" "mb_string_from_bytes");
 uint16_t * mb_string_from_bytes_a64(const uint8_t *a) { return mb_string_from_bytes(a); }
+uint16_t * mb_bytes_sub_string_to_string_a64(const uint8_t *a, int32_t b, int32_t c) __asm__("_" "mb_bytes_sub_string_to_string");
+uint16_t * mb_bytes_sub_string_to_string_a64(const uint8_t *a, int32_t b, int32_t c) { return mb_bytes_sub_string_to_string(a, b, c); }
 uint8_t * mb_bytes_from_string_a64(const uint16_t *a) __asm__("_" "mb_bytes_from_string");
 uint8_t * mb_bytes_from_string_a64(const uint16_t *a) { return mb_bytes_from_string(a); }
 int32_t mb_fs_read_file_a64(const uint16_t *a, uint16_t **b) __asm__("_" "mb_fs_read_file");

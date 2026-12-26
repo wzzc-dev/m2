@@ -11,13 +11,28 @@ fn assert_has(text : String, needle : String) -> Unit raise Failure {
 }
 
 ///|
-fn assert_not_has(text : String, needle : String) -> Unit raise Failure {
+///|
+/// The IR body of one function (`define ... @name(...)` up to its
+/// closing brace), so `assert_not_has` can scope checks to the
+/// function under test instead of the whole module — generated
+/// helpers (`Hasher__combine_*`, `code_units`, ...) legitimately
+/// contain constructs like `phi` that the test function must not.
+fn fn_body(ir : String, name : String) -> StringView raise Failure {
+  let parts = ir.split("@\{name}(").to_array()
+  if parts.length() < 2 {
+    fail("function '" + name + "' not found in IR")
+  }
+  parts[1].split("\n}").to_array()[0]
+}
+
+///|
+fn assert_not_has(text : StringView, needle : String) -> Unit raise Failure {
   if text.contains(needle.to_string_view()) {
     fail(
       "expected text NOT to contain substring:\n  " +
       needle +
       "\nactual text:\n" +
-      text,
+      text.to_string(),
     )
   }
 }

@@ -166,9 +166,8 @@ test "map and filter lower to index loops calling the closure" {
 test "core calls reject unsupported receivers, arguments and shapes" {
   let bad_push =
     #|fn bad_push() -> Int {
-    #|  let xs = [1, 2]
-    #|  xs.push(3)
-    #|  xs.length()
+    #|  ([1, 2]).push(3)
+    #|  0
     #|}
   expect_failure(bad_push, "must be a 'let mut' variable")
   let bad_push_type =
@@ -261,11 +260,11 @@ test "Array::get lowers to a bounds check producing Option[T]" {
     #|fn get_oob() -> Int { get_first([1]) }
   let ir = ir_of(source)
   assert_has(ir, "define i32 @get_first(ptr %xs)")
-  // Option__Int::Some = word offset 0 (2 words: Int is a scalar,
-  // no counted arg), Option__Int::None = 2. Option__String::Some
-  // follows at offset 4 (3 words: 1 counted arg).
-  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 0, i32 0, i32 4)")
-  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 2, i32 1, i32 1)")
+  // Option__Int::Some = word offset 2 (2 words: Int is a scalar,
+  // no counted arg), Option__Int::None = 4. Option__String::Some
+  // follows at offset 6 (3 words: 1 counted arg).
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 2, i32 0, i32 4)")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 4, i32 1, i32 1)")
   assert_has(ir, "icmp slt")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)

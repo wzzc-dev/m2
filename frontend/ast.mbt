@@ -178,6 +178,13 @@ pub enum Ty {
   /// through signatures); `%loc_to_string` returns a fixed
   /// placeholder string, not a real file/line/column rendering.
   TySourceLoc
+  /// The opaque argument-locations type (core `ArgsLoc`,
+  /// `autoloc.mbt`): a tuple struct `ArgsLoc(Array[SourceLoc?])`
+  /// whose values are compiler-injected like `SourceLoc`s and are
+  /// never constructed in the subset. Placeholder representation:
+  /// a heap-object `ptr` with no payload layout, like `TyError` /
+  /// `TySourceLoc`.
+  TyArgsLoc
   /// The wildcard type (parser `Type::Any`, spelled `_` in type
   /// position). Only ever appears nested inside a generic container
   /// spelling (`FixedArray[_]`, `Array[_]`, ...); typecheck's
@@ -233,9 +240,36 @@ priv enum SubPattern {
   SPBytesLit(Array[Int32])
   SPWild
   SPBind(String)
+  /// `pat as name`: the inner pattern, plus the whole matched value
+  /// bound under `name` (the alias binds after the inner pattern,
+  /// so a same-named inner binder is shadowed).
+  SPBindAlias(SubPattern, String)
+  /// `{ "k": pat, ... }` map pattern against a `Map[K, V]`
+  /// scrutinee. Each entry is a decoded string key (subset maps
+  /// with map patterns are `Map[String, V]`) with its value
+  /// pattern; `match_absent` marks an entry whose key must be
+  /// absent to match (the parser's `?`-style entry, unused by
+  /// core today). `is_closed` requires the map to hold exactly
+  /// these keys; open patterns (`{ ..., .. }`) accept extras.
+  SPMap(Array[(Array[Int32], SubPattern, Bool)], Bool)
+  /// `{ field: pat, ... }` record pattern against a `struct`
+  /// scrutinee. Each entry is a field name with its value pattern;
+  /// `is_closed` requires the struct to have exactly these fields
+  /// (open patterns accept extra fields).
+  SPRecord(Array[(String, SubPattern)], Bool)
   /// `Variant(args...)` constructor pattern for an `enum` scrutinee.
   /// Argument patterns are arbitrary nested patterns.
   SPConstr(String, Array[SubPattern])
+  /// `Variant(pos..., label=pat, label2~)` constructor pattern with
+  /// labelled arguments: positional patterns fill the unlabelled
+  /// slots in order, labelled patterns their named slots; reordered
+  /// by the variant's declared `arg_labels` at typecheck, mirroring
+  /// `SEnumConstrLabelled`.
+  SPConstrLabelled(
+    String,
+    Array[SubPattern],
+    Array[(String, SubPattern)],
+  )
   /// `(p0, p1, ...)` tuple pattern (arity >= 2; the parser gives a
   /// single-element `(p,)` as a plain `Var`/`Constant` pattern).
   SPTuple(Array[SubPattern])
@@ -243,6 +277,14 @@ priv enum SubPattern {
   /// `[p0, ..rest, pn]` / `[p0, .., pn]` when `rest` is `Some` /
   /// `None` (see `SPArray` below).
   SPArray(Array[SubPattern], Array[SubPattern], String?)
+  /// `u32le(x)` / `u16le(x)` / `u8le(x)` / `u32be(x)` / `u16be(x)` /
+  /// `u64le(x)` / `u64be(x)` byte-pattern against a `BytesView`
+  /// (or `Bytes`) scrutinee: binds the next `width` bytes read
+  /// little-/big-endian as an unsigned integer. The pattern is a
+  /// prefix element of an `SPArray` (core's `Hasher::combine_bytes`
+  /// spells `[u32le(x), .. rest]`); it matches only when at least
+  /// `width` bytes remain at its position.
+  SPBytesLE(String, String)
   /// String literal pattern (`"..."`); matches a `String` scrutinee
   /// by exact code-unit equality. Value is the decoded UTF-16 code
   /// units, mirroring `SStringLit`.
@@ -270,6 +312,14 @@ priv enum SubPattern {
 }
 
 ///|
+///|
+/// One element of an `SArraySpreadLit`: a single value or a
+/// spliced array.
+priv enum SpreadElemSub {
+  SpreadRegular(SubExpr)
+  SpreadSpread(SubExpr)
+}
+
 priv struct SubMatchCase {
   pattern : SubPattern
   /// `if <expr>` guard, evaluated (with the pattern's bindings in
@@ -348,6 +398,12 @@ priv enum SubExpr {
   /// argument are routed here; zero-argument associated functions
   /// (`Default::default`) keep the `unsupported` rejection.
   STraitStaticCall(String, String, Array[SubExpr])
+  /// `Default::default()` — the zero-argument trait associated
+  /// function, which has no `Self` value to dispatch on. Typecheck
+  /// resolves the `Default` impl from the `expected` type hint
+  /// (an ascription, an annotation, or a tuple element's hint) and
+  /// lowers through the impl function with no arguments.
+  SDefault
   /// A call with labelled/optional arguments (`f(x, name=v, name~,
   /// name?=v)`): the positional arguments in order, then the
   /// labelled ones as `(label, value, is_question_form)` triples.
@@ -441,6 +497,10 @@ priv enum SubExpr {
   /// Array literal `[e0, e1, ...]` (elements must all share one type:
   /// `Int`, `Bool`, `String`, or a nested `Array[...]`; no spread)
   SArrayLit(Array[SubExpr])
+  /// Array spread literal `[a, ..xs, b]`: `Regular` elements are
+  /// single values, `Spread` elements splice an `Array[T]` /
+  /// `FixedArray[T]` in place (duplicates preserved).
+  SArraySpreadLit(Array[SpreadElemSub])
   /// Empty array iterator `[||]` (core `Iter::Iter` with an always-
   /// exhausted next closure): a lazy single-pass `Iter[T]` that
   /// immediately yields `None`. Its element type is fixed only by
@@ -482,6 +542,8 @@ priv enum SubExpr {
   /// `c.to_uint()` (core `Char::to_uint`): code point -> `UInt`;
   /// identity on the `i32` container.
   SCharToUInt(SubExpr)
+  /// `String::make(length, value)` (core `String::make`).
+  SStringMake(SubExpr, SubExpr)
   /// `Bytes::make(len, init)` (core `Bytes::make`).
   SBytesMake(SubExpr, SubExpr)
   /// `Bytes::from_array(xs)` (core `Bytes::from_array` on
@@ -505,11 +567,24 @@ priv enum SubExpr {
   /// `subbytes`): a fresh owned `Bytes` copy of `bs[start..end]`
   /// (defaults: start 0, end the length; out-of-bounds traps).
   SBytesSubbytes(SubExpr, SubExpr, SubExpr?)
+  /// `unsafe_sub_string(bytes, offset, len)` — the
+  /// `$moonbit.unsafe_bytes_sub_string` runtime primitive (core
+  /// `builtin/bytes.mbt` `unsafe_sub_string`): decode the `len`
+  /// bytes at `offset` of a `Bytes` as a fresh `String`, without
+  /// validating the encoding. Synthesized only for that one
+  /// `$moonbit.*` stub.
+  SBytesToString(SubExpr, SubExpr, SubExpr)
   /// `v.code_unit_iter()` (core `StringView::code_unit_iter`, an
   /// `#intrinsic("%stringview.code_unit_iter")` declaration) — lazy
   /// `Iter[UInt16]` over the view's UTF-16 code units. Synthesized
   /// only for that one `#intrinsic` declaration.
   SStringViewIter(SubExpr)
+  /// `s.code_unit_iter()` (core `String::code_unit_iter`, an
+  /// `#intrinsic("%string.code_unit_iter")` declaration) — lazy
+  /// `Iter[UInt16]` over the string's UTF-16 code units, from
+  /// index 0. Synthesized only for that one `#intrinsic`
+  /// declaration.
+  SStringCodeUnitIter(SubExpr)
   /// `s.to_bytes()` (core `String::to_bytes`: UTF-16LE bytes).
   SStringToBytes(SubExpr)
   /// `xs.set(i, v)` (core `Array::set`; receiver must be `let mut`,
@@ -643,12 +718,24 @@ priv enum SubExpr {
   /// `dst.buffer().0` / `src.buffer().0`). Memmove order when
   /// `dst` and `src` alias; no bounds check. Result `Unit`.
   SFixedArrayCopy(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
+  /// Core `Array::unsafe_blit(dst, dst_offset, src, src_offset,
+  /// len)`: the unchecked `SFixedArrayCopy` shape, but distinct
+  /// because an `Array` destination with an `Array` source must
+  /// NOT take the checked, growing `Array::blit_to` fast path
+  /// that `SFixedArrayCopy` uses for `blit_to(len~)` spellings.
+  /// Both operands must be `Array` (checked at typecheck).
+  SArrayUnsafeBlit(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
   /// `FixedArray::blit_from_bytes(self, bytes_offset, src,
   /// src_offset, length)` (core `builtin/bytes.mbt`): guarded bulk
   /// copy of `length` bytes from `src` (`Bytes`) into a
   /// `FixedArray[Byte]` receiver; out-of-range ranges trap.
   /// Result `Unit`.
   SFixedArrayBlitFromBytes(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
+  /// `FixedArray::blit_from_bytesview(self, bytes_offset, src)`
+  /// (core `builtin/bytes.mbt`): guarded bulk copy of the whole
+  /// `BytesView` window into a `FixedArray[Byte]` receiver;
+  /// out-of-range ranges trap. Result `Unit`.
+  SFixedArrayBlitFromBytesView(SubExpr, SubExpr, SubExpr)
   /// `FixedArray::copy(self)` (core `builtin/fixedarray.mbt`):
   /// a fresh `FixedArray` holding a copy of every element.
   /// Result `FixedArray[T]`.
@@ -735,6 +822,12 @@ priv enum SubExpr {
   /// for the `#intrinsic("%bytes.unsafe_range_equal")` declaration;
   /// lowers to `mb_bytes_range_equal` (out-of-bounds aborts).
   SBytesRangeEqual(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
+  /// Receiver-agnostic `.unsafe_range_equal(start~, other,
+  /// other_start~, len~)` dot call: `Bytes` and `String` share the
+  /// spelling but compare different payloads, and the receiver's
+  /// type is unknown at extraction. Typecheck dispatches to
+  /// `SBytesRangeEqual` / `SStringRangeEqual` by receiver type.
+  SRangeEqual(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
   /// `bs.unsafe_read_uint{16,32,64}_{be,le}(index)` (core
   /// `Bytes::unsafe_read_uint*` / private `FixedArray[Byte]`
   /// `fixedarray_read_*`, same `#intrinsic` names): unchecked
@@ -885,6 +978,18 @@ priv enum SubExpr {
   /// `Variant(args...)` / `Variant` enum construction. The enum type
   /// name is recovered at typecheck from the variant table.
   SEnumConstr(String, Array[SubExpr])
+  /// `Variant(...)` construction with at least one labelled
+  /// argument (`InsideObject(map, last_key=name, next=stack)`):
+  /// the first array holds positional arguments in source order,
+  /// the second the labelled ones as `(label, value)`; typecheck
+  /// reorders them by the variant's declared `arg_labels` into a
+  /// plain `SEnumConstr`. A `?`-form optional label
+  /// (`name?`) is rejected at extraction.
+  SEnumConstrLabelled(
+    String,
+    Array[SubExpr],
+    Array[(String, SubExpr)],
+  )
   /// `(e0, e1, ...)` tuple literal with two or more elements. The
   /// parser represents a single-element `(e,)` as a plain `Group`,
   /// so only arity >= 2 reaches here (see `extract_expr`).
@@ -901,6 +1006,11 @@ priv enum SubExpr {
   /// non-empty array literal of `(key, value)` tuples is seeded
   /// through the same path.
   SHashMapNew(SubExpr)
+  /// Map literal `{ "k": v, ... }` (core's string-keyed map
+  /// sugar): entries are `(key_units, value_expr)` in source
+  /// order; duplicates keep the last value. The value type comes
+  /// from `expected` (annotation / return type).
+  SMapLit(Array[(Array[Int32], SubExpr)])
   /// `HashSet([])` constructor (core `hashset.HashSet::HashSet` /
   /// `from_array`): the element type comes from `expected`; a
   /// non-empty array literal is seeded through the same path.
@@ -916,6 +1026,11 @@ priv enum SubExpr {
   /// from `expected` (annotation or call context) only — there is
   /// no initializer to infer from.
   SUninitMake(SubExpr)
+  /// `Array::unsafe_make_uninit(len)` (core): an `Array[T]` of
+  /// `len` uninitialized slots, shell-wrapped over an uninitialized
+  /// payload. The element type comes from `expected` only — there
+  /// is no initializer to infer from.
+  SArrayUnsafeMakeUninit(SubExpr)
   /// `FixedArray::makei(len, f)` (core): element `i` is `f(i)` for
   /// `i` in `0..<len`; `len <= 0` yields the empty array. The
   /// function type comes from `expected` or from `f`'s own
@@ -932,6 +1047,11 @@ priv enum SubExpr {
   /// `FixedArray[T]` copy of an `Array[T]` (or `ArrayView` /
   /// `MutArrayView` / `FixedArray` source).
   SFixedArrayFromArray(SubExpr)
+  /// `xs.unsafe_reinterpret_as_bytes()` / the qualified spelling
+  /// (core `FixedArray::unsafe_reinterpret_as_bytes`,
+  /// `%identity`): a `FixedArray[Byte]` payload reinterpreted as
+  /// `Bytes` (the reference transfers, no copy).
+  SFixedArrayReinterpretAsBytes(SubExpr)
   /// `Array::from_fixed_array(xs)` (core): an independent
   /// `Array[T]` copy of a `FixedArray[T]`.
   SArrayFromFixedArray(SubExpr)
@@ -974,6 +1094,13 @@ priv enum SubExpr {
   /// `HashSet::clear`; receiver must be `let mut`; typecheck
   /// dispatches on the binding type).
   SClear(String)
+  /// `self.field.clear()` (core `Array::clear` on a struct
+  /// field): set the field's `Array[T]` shell length to 0 in
+  /// place. The receiver is the struct value expression; the
+  /// field must be an `Array[T]` (checked at typecheck).
+  SFieldClear(SubExpr, String)
+  SFieldAppend(SubExpr, String, SubExpr)
+  SFieldPush(SubExpr, String, SubExpr)
   /// `m.get_or_default(k, default)` (core `HashMap::get_or_default`:
   /// the default is an eager value, not a closure).
   SHashMapGetOrDefault(SubExpr, SubExpr, SubExpr)
@@ -1141,6 +1268,32 @@ priv enum SubExpr {
   /// declaration. Unknown names never reach here: extraction raises
   /// `unsupported inline primitive '%name'`.
   SPrim(String, Array[SubExpr])
+  /// `lexmatch` / `lexscan` over a `StringView`/`String` target (or a
+  /// `Scannable`/`Lexbuf` target when `streaming`). Each case is
+  /// `(pattern_units, captures, body)` where `captures` lists the
+  /// alias bindings as `(name, group_index)` (group indices are
+  /// 1-based, in opening-parenthesis order) plus the optional
+  /// `before=`/`after=` binder names. `longest` selects the
+  /// leftmost-longest match per case; the default strategy takes
+  /// the first case (in source order) that matches at the target
+  /// start.
+  SLexScan(Bool, Bool, SubExpr, Array[LexScanCaseSub])
+  /// `expr =~ re"..."` (pure `Bool` test): the pattern units and the
+  /// optional named bindings (ignored: only the boolean matters).
+  SRegexMatch(SubExpr, Array[Int32], Array[(String, Int32)])
+}
+
+///|
+/// One case of a `lexmatch`/`lexscan`: the compiled pattern as UTF-16
+/// code units (escapes preserved, for the C regex engine), the
+/// capture bindings `(name, group_index)`, the `before=`/`after=`
+/// binder names, and the body expression.
+priv struct LexScanCaseSub {
+  pattern : Array[Int32]
+  captures : Array[(String, Int32)]
+  before : String?
+  after : String?
+  body : SubExpr
 }
 
 ///|
@@ -1291,6 +1444,16 @@ priv struct SubStruct {
 priv struct SubVariant {
   name : String
   args : Array[Ty]
+  /// Label names of the declared parameters, parallel to `args`
+  /// (`None` for positional ones). Variant constructions may pass
+  /// a labelled parameter by name (`Number(n, repr=...)`); the
+  /// names only order the arguments, so patterns and positional
+  /// constructions keep the plain positional view.
+  arg_labels : Array[String?]
+  /// Whether each declared parameter is `mut` (parallel to `args`):
+  /// a bound variant value may assign through its `mut` labelled
+  /// parameters (`frame.i = i + 1` in core `json`'s `WriteFrame`).
+  arg_mut : Array[Bool]
 }
 
 ///|
@@ -1319,6 +1482,10 @@ priv struct SubTraitMethod {
   constraints : Array[(String, String)]
   params : Array[(String, Ty)]
   ret : Ty
+  /// Declared error type (`raise JsonDecodeError`), or `None`
+  /// for `noraise`/no error type. `raise?` spells as the
+  /// `Failure` channel, like function error types.
+  err_ty : Ty?
 }
 
 ///|
@@ -1397,6 +1564,10 @@ priv struct SubImpl {
   /// typecheck instantiates the impl per concrete receiver at each
   /// call site.
   is_blanket : Bool
+  /// Declared error type on the impl method (`raise JsonDecodeError`),
+  /// or `None`. When `None`, `check_impl_with_name` inherits the
+  /// trait method's error type, mirroring the return-type inheritance.
+  err_ty : Ty?
 }
 
 ///|
@@ -1634,6 +1805,13 @@ priv struct ExtractCtx {
   /// `compile_ir*`/`*_assembly*` entry points default to
   /// `"native"`.
   target : String
+  /// Memoized `resolve_imported_package` results for the current
+  /// compilation, keyed by `path + "|" + alias + "|" + target`.
+  /// Shared between the extraction-time `collect_imported_methods`
+  /// pass and `check_program_with_imports` so each import is
+  /// parsed and surface-resolved once per compilation instead of
+  /// once per import site. Empty for stand-alone extractions.
+  mut surface_cache : Map[String, ImportedSurface]
 }
 
 ///|
@@ -1649,6 +1827,15 @@ fn location_text(loc : @basic.Location) -> String {
 ///|
 fn error_at(loc : @basic.Location, message : String) -> FrontendError {
   FrontendError("\{location_text(loc)}: \{message}")
+}
+
+///|
+/// Report an expression construct the subset does not support,
+/// naming the construct's *kind* (e.g. `lexmatch`, `array
+/// literal`) so a first error points at the feature to add
+/// instead of a bare "unsupported expression construct".
+fn error_unsupported_expr(loc : @basic.Location, what : String) -> FrontendError {
+  error_at(loc, "unsupported expression construct in the subset: \{what}")
 }
 
 ///|
@@ -2287,9 +2474,9 @@ fn decode_string_literal(
                         }
                         value = value * 16 + digit
                         digits = digits + 1
-                        if digits > 4 {
+                        if digits > 6 {
                           raise error_at(
-                            loc, "'\\u{...}' escape must have at most 4 hex digits",
+                            loc, "'\\u{...}' escape must have at most 6 hex digits",
                           )
                         }
                         j = j + 1
@@ -2306,7 +2493,21 @@ fn decode_string_literal(
                       loc, "'\\u{...}' escape must have at least one hex digit",
                     )
                   }
-                  units.push(value)
+                  if value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF) {
+                    raise error_at(
+                      loc, "'\\u{...}' escape must be a valid Unicode scalar value",
+                    )
+                  }
+                  if value >= 0x10000 {
+                    // Non-BMP scalar: emit the UTF-16 surrogate pair,
+                    // matching the runtime's code-unit string layout
+                    // (e.g. `"\\u{1F600}"`).
+                    let v = value - 0x10000
+                    units.push(0xD800 + (v >> 10))
+                    units.push(0xDC00 + (v & 0x3FF))
+                  } else {
+                    units.push(value)
+                  }
                   i = j
                 }
                 _ =>
@@ -2974,6 +3175,38 @@ fn push_utf8(bytes : Array[Int32], value : Int32) -> Unit {
 /// imported name `alias__Name`; a qualified `@alias.Name` resolves
 /// through the import context the same way. Unimported aliases are
 /// rejected.
+///| Whether `name` is a built-in scalar type with a dedicated
+/// `Ty` variant and no type arguments (`Int16`, `UInt16`, ...).
+/// Qualified spellings of these (`@int16.Int16`) resolve to the
+/// bare name in `resolve_type_name`.
+fn is_builtin_scalar_type_name(name : String) -> Bool {
+  match name {
+    "Int"
+    | "Int32"
+    | "Bool"
+    | "Unit"
+    | "Int64"
+    | "UInt"
+    | "UInt32"
+    | "UInt64"
+    | "Int16"
+    | "UInt16"
+    | "Byte"
+    | "Char"
+    | "Float"
+    | "Double"
+    | "String"
+    | "Error"
+    | "SourceLoc"
+    | "ArgsLoc"
+    | "Bytes"
+    | "BytesView"
+    | "StringView"
+    | "V128" => true
+    _ => false
+  }
+}
+
 fn resolve_type_name(
   id : @syntax.LongIdent,
   ctx : ExtractCtx,
@@ -2992,7 +3225,21 @@ fn resolve_type_name(
         None => name
       }
     }
-    Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, loc)
+    Dot(pkg~, id~) => {
+      // Built-in scalar types are declared in individual core
+      // packages (`@int16.Int16`, `@builtin.Int64`) but live in
+      // the subset as dedicated `Ty` variants; a qualified
+      // spelling of one resolves to the bare name, exactly like
+      // the `builtin` alias arm above, so the `extract_type`
+      // builtin match sees it. Container spellings (`@builtin.Array`)
+      // take type arguments and keep the mangled name, which the
+      // builtin match cannot see — they stay rejected.
+      if is_builtin_scalar_type_name(id) {
+        id
+      } else {
+        resolve_qualified_name(ctx, pkg, id, loc)
+      }
+    }
     _ =>
       raise error_at(
         loc, "qualified type names are not supported in the subset",
@@ -3013,6 +3260,17 @@ fn decl_type_prefix(ctx : ExtractCtx) -> String {
     Some(alias_) => imported_name(alias_, "")
     None => ""
   }
+}
+
+/// Whether `name` is a builtin suberror type (`Failure`,
+/// `InspectError`, `SnapshotError`, `BenchError`) that typecheck
+/// registers under its bare name, regardless of the package that
+/// mentions it.
+fn is_builtin_suberror_name(name : String) -> Bool {
+  name == "Failure" ||
+  name == "InspectError" ||
+  name == "SnapshotError" ||
+  name == "BenchError"
 }
 
 ///|
@@ -3244,6 +3502,8 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyStringView
+            | TyBytesView
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -3257,6 +3517,7 @@ fn extract_type(
             | TyEnum(_)
             | TyTuple(_)
             | TyFn(_, _, _)
+            | TyBytes
             | TyAny => TyArray(elem)
             other =>
               raise error_at(
@@ -3287,6 +3548,8 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyStringView
+            | TyBytesView
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -3300,6 +3563,7 @@ fn extract_type(
             | TyEnum(_)
             | TyTuple(_)
             | TyFn(_, _, _)
+            | TyBytes
             | TyAny => TyFixedArray(elem)
             other =>
               raise error_at(
@@ -3330,6 +3594,8 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyStringView
+            | TyBytesView
             | TyBytes
             | TyBytesView
             | TyArray(_)
@@ -3344,7 +3610,8 @@ fn extract_type(
             | TyStruct(_)
             | TyEnum(_)
             | TyTuple(_)
-            | TyFn(_, _, _) => TyArrayView(elem)
+            | TyFn(_, _, _)
+            | TyBytes => TyArrayView(elem)
             other =>
               raise error_at(
                 loc,
@@ -3374,6 +3641,8 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyStringView
+            | TyBytesView
             | TyV128
             | TyArray(_)
             | TyFixedArray(_)
@@ -3386,7 +3655,9 @@ fn extract_type(
             | TyNamedArgs(_, _)
             | TyStruct(_)
             | TyEnum(_)
-            | TyFn(_, _, _) => TyMutArrayView(elem)
+            | TyFn(_, _, _)
+            | TyBytesView
+            | TyBytes => TyMutArrayView(elem)
             other =>
               raise error_at(
                 loc,
@@ -3394,14 +3665,19 @@ fn extract_type(
               )
           }
         }
-        "HashMap" => {
-          // Core `hashmap.HashMap[K, V]`; keys are restricted to
-          // Int/String and values to Int/String at typecheck.
+        "HashMap" | "Map" => {
+          // Core `hashmap.HashMap[K, V]` (re-exported by the
+          // prelude as `Map`); keys are restricted to
+          // Int/String and values to Int/String at typecheck. The
+          // bare spelling is used inside imported packages too:
+          // `Map` is a builtin container like `HashMap`, so it
+          // must match here before the named-type fallback
+          // prefixes it (`json__Map`).
           let elems = tys.to_array()
           if elems.length() != 2 {
             raise error_at(
               loc,
-              "HashMap requires exactly two type arguments in the subset, got \{elems.length()}",
+              "'\{name}' requires exactly two type arguments in the subset, got \{elems.length()}",
             )
           }
           TyMap(
@@ -3409,14 +3685,16 @@ fn extract_type(
             extract_type(elems[1], type_params, ctx),
           )
         }
-        "HashSet" => {
+        "HashSet" | "Set" => {
+          // `Set` is the prelude re-export spelling of `HashSet`,
+          // matched here for the same reason as `Map` above.
           // Core `hashset.HashSet[T]`; elements are restricted to
           // Int/UInt/String at typecheck.
           let elems = tys.to_array()
           if elems.length() != 1 {
             raise error_at(
               loc,
-              "HashSet requires exactly one type argument in the subset, got \{elems.length()}",
+              "'\{name}' requires exactly one type argument in the subset, got \{elems.length()}",
             )
           }
           TySet(extract_type(elems[0], type_params, ctx))
@@ -3491,6 +3769,19 @@ fn extract_type(
             )
           }
           TySourceLoc
+        }
+        "ArgsLoc" => {
+          // Core `ArgsLoc` is a tuple struct wrapping compiler-
+          // injected `SourceLoc`s (`autoloc.mbt`); values are
+          // never constructed in the subset, so it is an opaque
+          // placeholder like `SourceLoc` (see `TyArgsLoc`), not a
+          // named-type fallback that would look for a declaration.
+          if tys.length() != 0 {
+            raise error_at(
+              loc, "ArgsLoc does not take type arguments in the subset",
+            )
+          }
+          TyArgsLoc
         }
         "Result" => {
           // Core `Result[T, E]` is a built-in generic enum, like
@@ -3633,6 +3924,18 @@ fn extract_type(
           // fields, registered in the first pass (`ctx.valtype_tuples`).
           // It takes no type arguments; construction and destructuring
           // desugar to the tuple forms at their own sites.
+          // Builtin suberrors (`Failure`, `InspectError`, ...) are
+          // registered by typecheck under their bare names, like
+          // `SourceLoc` above: a prefixed spelling (`debug__InspectError`)
+          // would miss the synthesized declaration.
+          if is_builtin_suberror_name(name) {
+            if tys.length() != 0 {
+              raise error_at(
+                loc, "suberror '\{name}' does not take type arguments in the subset",
+              )
+            }
+            return TyNamed(name)
+          }
           if tys.length() == 0 {
             match ctx.valtype_tuples.get(prefix_named_type(name, ctx)) {
               Some(fields) => TyTuple(fields)
@@ -4116,6 +4419,77 @@ fn extract_pattern_constant(
   }
 }
 
+/// Whether `name` is a byte-string pattern helper: a single
+/// binder pattern (`u32le(x)`, `i64be(x)`) over a byte view
+/// assembling a fixed-width integer. These parse as
+/// `@syntax.SpecialConstr` (a lowercase name followed by `(`),
+/// never as a `Constr`, so they are only recognised here.
+fn is_byte_pattern_helper(name : String) -> Bool {
+  match name {
+    "u8le" | "u8be"
+    | "u16le" | "u16be"
+    | "u32le" | "u32be"
+    | "u64le" | "u64be"
+    | "i32le" | "i32be"
+    | "i64le" | "i64be" => true
+    _ => false
+  }
+}
+
+///|
+/// Extract a single-argument bitstring helper (`u32le(x)`, …)
+/// into `SPBytesLE`. The argument must be a positional binder;
+/// anything else (a literal, a nested pattern, a non-helper name)
+/// falls back to the ordinary pattern path, which rejects
+/// non-helper `SpecialConstr` forms.
+fn extract_byte_helper_pattern(
+  name : String,
+  args : @list.List[@syntax.ConstrPatArg],
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubPattern raise FrontendError {
+  if args.length() == 1 {
+    let arg = args.to_array()[0]
+    if arg.kind is Positional {
+      match extract_pattern(arg.pat, ctx) {
+        SPBind(binder) => return SPBytesLE(name, binder)
+        _ =>
+          raise error_at(
+            loc,
+            "byte pattern '\{name}' needs a single binder in the subset",
+          )
+      }
+    }
+  }
+  extract_pattern(
+    @syntax.SpecialConstr(binder={ name, loc }, args~, loc~),
+    ctx,
+  )
+}
+
+///|
+/// Extract one item of an open array pattern (`[u32le(x), .. rest]`,
+/// `[.., u16be(y)]`): a bitstring helper is recognised here, since
+/// the ordinary `extract_pattern` path would reject the
+/// `SpecialConstr` form. Closed array patterns go through the same
+/// helper via `extract_array_item_pattern`.
+fn extract_array_item_pattern(
+  pattern : @syntax.Pattern,
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubPattern raise FrontendError {
+  match pattern {
+    @syntax.Var(binder) => SPBind(binder.name)
+    @syntax.SpecialConstr(binder~, args~, ..) =>
+      if is_byte_pattern_helper(binder.name) {
+        extract_byte_helper_pattern(binder.name, args, loc, ctx)
+      } else {
+        extract_pattern(pattern, ctx)
+      }
+    _ => extract_pattern(pattern, ctx)
+  }
+}
+
 ///|
 fn extract_pattern(
   pattern : @syntax.Pattern,
@@ -4128,18 +4502,34 @@ fn extract_pattern(
       SPWild
     }
     Var(binder) => SPBind(binder.name)
-    Alias(loc~, ..) =>
-      raise error_at(loc, "aliased patterns are not supported in the subset")
+    Alias(pat~, alias_~, loc~) => {
+      // `pat as name` binds the whole matched value under `name`
+      // in addition to the inner pattern's bindings (core's
+      // `Some(_) as elem`, `[.. rest, c] as v`, `pat as frame`).
+      let _ = loc
+      SPBindAlias(extract_pattern(pat, ctx), alias_.name)
+    }
     Array(pats~, loc~) =>
       match pats {
         Closed(items) => {
           let extracted : Array[SubPattern] = []
           for item in items.to_array() {
             match item {
-              Pattern(pat) => extracted.push(extract_pattern(pat, ctx))
-              StringSpread(..) | BytesSpread(..) | ConstSpread(..) =>
+              // Byte helpers (`u32le(x)`) also occur in closed
+              // array patterns (`[u32le(a), u16be(b)]`).
+              Pattern(pat) => extracted.push(extract_array_item_pattern(pat, loc, ctx))
+              StringSpread(str~, loc~) =>
+                for unit in decode_string_literal(str, loc) {
+                  extracted.push(SPCharLit(unit))
+                }
+              BytesSpread(bytes~, loc~) =>
+                for byte in decode_bytes_literal(bytes, loc) {
+                  extracted.push(SPByteLit(byte))
+                }
+              ConstSpread(..) =>
                 raise error_at(
-                  loc, "spread elements in array patterns are not supported in the subset",
+                  loc,
+                  "constant spread elements in array patterns are not supported in the subset",
                 )
             }
           }
@@ -4149,20 +4539,38 @@ fn extract_pattern(
           let head : Array[SubPattern] = []
           for item in prefix.to_array() {
             match item {
-              Pattern(pat) => head.push(extract_pattern(pat, ctx))
-              StringSpread(..) | BytesSpread(..) | ConstSpread(..) =>
+              Pattern(pat) => head.push(extract_array_item_pattern(pat, loc, ctx))
+              StringSpread(str~, loc~) =>
+                for unit in decode_string_literal(str, loc) {
+                  head.push(SPCharLit(unit))
+                }
+              BytesSpread(bytes~, loc~) =>
+                for byte in decode_bytes_literal(bytes, loc) {
+                  head.push(SPByteLit(byte))
+                }
+              ConstSpread(..) =>
                 raise error_at(
-                  loc, "spread elements in array patterns are not supported in the subset",
+                  loc,
+                  "constant spread elements in array patterns are not supported in the subset",
                 )
             }
           }
           let tail : Array[SubPattern] = []
           for item in suffix.to_array() {
             match item {
-              Pattern(pat) => tail.push(extract_pattern(pat, ctx))
-              StringSpread(..) | BytesSpread(..) | ConstSpread(..) =>
+              Pattern(pat) => tail.push(extract_array_item_pattern(pat, loc, ctx))
+              StringSpread(str~, loc~) =>
+                for unit in decode_string_literal(str, loc) {
+                  tail.push(SPCharLit(unit))
+                }
+              BytesSpread(bytes~, loc~) =>
+                for byte in decode_bytes_literal(bytes, loc) {
+                  tail.push(SPByteLit(byte))
+                }
+              ConstSpread(..) =>
                 raise error_at(
-                  loc, "spread elements in array patterns are not supported in the subset",
+                  loc,
+                  "constant spread elements in array patterns are not supported in the subset",
                 )
             }
           }
@@ -4177,11 +4585,14 @@ fn extract_pattern(
     Constraint(loc~, ..) =>
       raise error_at(loc, "typed patterns are not supported in the subset")
     Constr(constr~, args~, is_open~, loc~) => {
-      if is_open {
-        raise error_at(
-          loc, "open constructor patterns (Variant(..)) are not supported in the subset",
-        )
-      }
+      // An open constructor pattern (`Number(n, ..)`) binds a prefix
+      // of the variant's payload and ignores the rest; the parser
+      // drops the `..` marker, so the extracted prefix binds exactly
+      // like a closed pattern with the trailing arguments wildcarded.
+      // Arity validation is deferred to typecheck, which knows the
+      // variant's payload length: a prefix longer than the payload
+      // is rejected there.
+      let _ = is_open
       // A qualified constructor pattern names its enum through
       // `extra_info`: `TypeName(@alias.Enum)` (local variant
       // spelling) or `TypeNameWithConstrPackage(type_name, pkg)`
@@ -4213,11 +4624,27 @@ fn extract_pattern(
         // surface-aware `using` rewrite.
         _ => prefix_variant_name(constr.name.name, ctx)
       }
-      let arg_pats : Array[SubPattern] = []
+      // Labelled arguments (`Array(arr, i=0)` / `Object(iterator,
+      // first~)`) are reordered by the variant's declared labels at
+      // typecheck, exactly like labelled constructions: keep the
+      // positional and labelled pattern lists separate instead of
+      // assuming source order matches declaration order.
+      let positional_pats : Array[SubPattern] = []
+      let labelled_pats : Array[(String, SubPattern)] = []
       match args {
         Some(arg_list) =>
           for arg in arg_list.to_array() {
-            arg_pats.push(extract_pattern(arg.pat, ctx))
+            match arg.kind {
+              Positional =>
+                positional_pats.push(extract_pattern(arg.pat, ctx))
+              Labelled(label) | LabelledPun(label) =>
+                labelled_pats.push((label.name, extract_pattern(arg.pat, ctx)))
+              _ =>
+                raise error_at(
+                  loc,
+                  "only plain labelled arguments are supported in constructor patterns in the subset",
+                )
+            }
           }
         None => ()
       }
@@ -4225,16 +4652,24 @@ fn extract_pattern(
       // hi) = ...`) degrades to the plain tuple pattern of the same
       // arity; the declaration was registered in `ctx.valtype_tuples`.
       if ctx.valtype_tuples.contains(name) {
-        let arity = ctx.valtype_tuples.get(name).unwrap().length()
-        if arg_pats.length() != arity {
+        if labelled_pats.length() != 0 {
           raise error_at(
             loc,
-            "'\{constr.name.name}' pattern expects \{arity} field(s) in the subset, got \{arg_pats.length()}",
+            "labelled arguments are not supported in '#valtype' patterns in the subset",
           )
         }
-        SPTuple(arg_pats)
+        let arity = ctx.valtype_tuples.get(name).unwrap().length()
+        if positional_pats.length() != arity {
+          raise error_at(
+            loc,
+            "'\{constr.name.name}' pattern expects \{arity} field(s) in the subset, got \{positional_pats.length()}",
+          )
+        }
+        SPTuple(positional_pats)
+      } else if labelled_pats.length() != 0 {
+        SPConstrLabelled(name, positional_pats, labelled_pats)
       } else {
-        SPConstr(name, arg_pats)
+        SPConstr(name, positional_pats)
       }
     }
     ConstrAny(loc~, ..) =>
@@ -4264,10 +4699,29 @@ fn extract_pattern(
       }
       SPTuple(extracted)
     }
-    Record(loc~, ..) =>
-      raise error_at(loc, "record patterns are not supported in the subset")
-    Map(loc~, ..) =>
-      raise error_at(loc, "map patterns are not supported in the subset")
+    Record(fields~, is_closed~, loc~) => {
+      let entries : Array[(String, SubPattern)] = []
+      for field in fields.to_array() {
+        entries.push((field.label.name, extract_pattern(field.pattern, ctx)))
+      }
+      SPRecord(entries, is_closed)
+    }
+    Map(elems~, is_closed~, loc~) => {
+      let entries : Array[(Array[Int32], SubPattern, Bool)] = []
+      for elem in elems.to_array() {
+        let key_units = match elem.key {
+          String(text) => decode_string_literal(text, elem.loc)
+          _ =>
+            raise error_at(
+              elem.loc, "only string keys are supported in map patterns in the subset",
+            )
+        }
+        entries.push(
+          (key_units, extract_pattern(elem.pat, ctx), elem.match_absent),
+        )
+      }
+      SPMap(entries, is_closed)
+    }
     Range(lhs~, rhs~, kind~, loc~) => {
       // Normalise to (lower, upper, inclusive_hi). The parser gives
       // `a..=b` / `a..<b` as (a, b) with Inclusive / Exclusive, and
@@ -4301,10 +4755,18 @@ fn extract_pattern(
       raise error_at(
         loc, "pattern-with clauses are only supported as or-pattern branches in the subset",
       )
-    SpecialConstr(loc~, ..) =>
-      raise error_at(
-        loc, "constructor patterns are not supported in the subset",
-      )
+    SpecialConstr(binder~, args~, loc~) =>
+      // A bitstring helper (`u32le(x)`) may appear as a top-level
+      // pattern too; `extract_array_item_pattern` handles the
+      // array-item position, and a nested one (tuple / constructor
+      // argument) reaches here directly.
+      if is_byte_pattern_helper(binder.name) {
+        extract_byte_helper_pattern(binder.name, args, loc, ctx)
+      } else {
+        raise error_at(
+          loc, "bitstring constructor patterns are not supported in the subset",
+        )
+      }
   }
 }
 
@@ -4388,6 +4850,15 @@ fn pattern_bound_names(pattern : @syntax.Pattern) -> Array[String] {
             push_all_names(names, pattern_bound_names(arg.pat))
           }
         None => ()
+      }
+      names
+    }
+    SpecialConstr(args~, ..) => {
+      // The binder itself is the helper name (`u32le`), not a
+      // variable; the bound names come from the arguments.
+      let names : Array[String] = []
+      for arg in args.to_array() {
+        push_all_names(names, pattern_bound_names(arg.pat))
       }
       names
     }
@@ -4923,6 +5394,187 @@ fn guard_bang_message() -> Array[Int32] {
 }
 
 ///|
+/// Decode a raw `re"..."` fragment for the C regex engine: `\uXXXX`
+/// and `\u{...}` are materialized as code units, but every other
+/// backslash sequence (`\.`, `\\`, `\/`, `\d`, ...) is preserved
+/// verbatim as two code units, because the engine decodes regex
+/// escapes itself and a subset-level decode would reject `\.` etc.
+fn decode_regex_literal(text : String, loc : @basic.Location) -> Array[Int32] raise FrontendError {
+  let units : Array[Int32] = []
+  let mut i = 0
+  while i < text.length() {
+    match text.get(i) {
+      None => raise error_at(loc, "regex literal ended unexpectedly")
+      Some(code) => {
+        if code == 92 && i + 1 < text.length() {
+          match text.get(i + 1) {
+            Some(117) => {
+              // \uXXXX or \u{...}
+              let mut j = i + 2
+              match text.get(j) {
+                Some(123) => {
+                  j = j + 1
+                  let mut value : Int32 = 0
+                  let mut digits = 0
+                  let mut closed = false
+                  while j < text.length() {
+                    match text.get(j) {
+                      Some(125) => {
+                        closed = true
+                        break
+                      }
+                      Some(d) => {
+                        match hex_digit_value(d.to_int()) {
+                          Some(digit) => value = value * 16 + digit
+                          None =>
+                            raise error_at(
+                              loc, "invalid hex digit in regex '\\u{...}' escape",
+                            )
+                        }
+                        digits = digits + 1
+                        j = j + 1
+                      }
+                      None =>
+                        raise error_at(loc, "unterminated regex '\\u{...}' escape")
+                    }
+                  }
+                  if !closed || digits == 0 {
+                    raise error_at(loc, "malformed regex '\\u{...}' escape")
+                  }
+                  units.push(value)
+                  i = j
+                }
+                _ => {
+                  let mut value : Int32 = 0
+                  let mut digits = 0
+                  while digits < 4 {
+                    match text.get(j) {
+                      Some(d) => {
+                        match hex_digit_value(d.to_int()) {
+                          Some(digit) => value = value * 16 + digit
+                          None =>
+                            raise error_at(
+                              loc, "invalid hex digit in regex '\\u' escape",
+                            )
+                        }
+                      }
+                      None =>
+                        raise error_at(loc, "unterminated regex '\\u' escape")
+                    }
+                    j = j + 1
+                    digits = digits + 1
+                  }
+                  units.push(value)
+                  i = j
+                }
+              }
+            }
+            Some(esc) => {
+              units.push(92)
+              units.push(esc.to_int())
+              i = i + 1
+            }
+            None => units.push(92)
+          }
+        } else {
+          units.push(code.to_int())
+        }
+        i = i + 1
+      }
+    }
+  }
+  units
+}
+
+///|
+/// Flatten a parser `RegexPattern` into UTF-16 code units for the C
+/// regex engine, recording alias bindings as `(name, group_index)`
+/// (1-based, opening-parenthesis order). `Literal` text is the raw
+/// `re"..."` fragment with escapes preserved, so it is decoded with
+/// `decode_regex_literal` (which keeps `\uXXXX`, `\xHH`, and other
+/// escapes verbatim for the engine to interpret). `BytesLiteral` and
+/// `Reference` are not supported in the subset.
+fn flatten_regex_pattern(
+  pat : @syntax.RegexPattern,
+  captures : Array[(String, Int32)],
+  group_counter : Array[Int32],
+  loc : @basic.Location,
+) -> Array[Int32] raise FrontendError {
+  match pat {
+    Literal(lit~, ..) =>
+      decode_regex_literal(lit, loc)
+    BytesLiteral(..) =>
+      raise error_at(loc, "bytes regex literals are not supported in the subset")
+    Reference(..) =>
+      raise error_at(loc, "regex references are not supported in the subset")
+    Sequence(pat1~, pat2~, ..) =>
+      flatten_regex_pattern(pat1, captures, group_counter, loc) +
+        flatten_regex_pattern(pat2, captures, group_counter, loc)
+    Alternation(pat1~, pat2~, ..) =>
+      flatten_regex_pattern(pat1, captures, group_counter, loc) +
+        [124] +
+        flatten_regex_pattern(pat2, captures, group_counter, loc)
+    Alias(pat~, binder~, ..) => {
+      group_counter[0] = group_counter[0] + 1
+      let group_index = group_counter[0]
+      captures.push((binder.name, group_index))
+      [40] + flatten_regex_pattern(pat, captures, group_counter, loc) + [41]
+    }
+  }
+}
+
+///|
+/// Extract a `LexScan` expression into `SLexScan`. Each case's
+/// pattern is flattened; `Binder`/`Wildcard` cases use the empty
+/// pattern (matching at the current position). The case bindings
+/// list carries `before=`/`after=` entries alongside the alias
+/// captures collected during flattening.
+fn extract_lex_scan(
+  streaming : Bool,
+  strategy : @syntax.Label?,
+  target : @syntax.Expr,
+  cases : @list.List[@syntax.LexScanCase],
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubExpr raise FrontendError {
+  let longest = match strategy {
+    Some(label) => label.name == "longest"
+    None => false
+  }
+  let sub_cases : Array[LexScanCaseSub] = []
+  for case in cases.to_array() {
+    let captures : Array[(String, Int32)] = []
+    let group_counter : Array[Int32] = [0]
+    let pattern = match case.pat {
+      Pattern(pat) => flatten_regex_pattern(pat, captures, group_counter, loc)
+      Binder(_) | Wildcard(_) => []
+    }
+    let mut before : String? = None
+    let mut after : String? = None
+    for (label, binder) in case.bindings.to_array() {
+      match binder {
+        Some(b) =>
+          if label.name == "before" {
+            before = Some(b.name)
+          } else if label.name == "after" {
+            after = Some(b.name)
+          }
+        None => ()
+      }
+    }
+    let body = extract_expr(case.body, ctx)
+    sub_cases.push({
+      pattern: pattern,
+      captures: captures,
+      before: before,
+      after: after,
+      body: body,
+    })
+  }
+  SLexScan(streaming, longest, extract_expr(target, ctx), sub_cases)
+}
+
+///|
 fn extract_expr(
   expr : @syntax.Expr,
   ctx : ExtractCtx,
@@ -5218,12 +5870,12 @@ fn extract_expr(
               )
             }
             SByteConv(arguments[0])
-          } else if name == "HashMap" {
+          } else if name == "HashMap" || name == "Map" {
             // Core `hashmap.HashMap::HashMap` / `from_array`: one
             // array literal argument of `(key, value)` tuples.
             if arguments.length() != 1 {
               raise error_at(
-                loc, "'HashMap' takes exactly one argument in the subset",
+                loc, "'\{name}' takes exactly one argument in the subset",
               )
             }
             SHashMapNew(arguments[0])
@@ -5454,6 +6106,7 @@ fn extract_expr(
                 }
                 SByteConv(arguments[0])
               } else if constr.name.name == "HashMap" ||
+                constr.name.name == "Map" ||
                 constr.name.name == "HashSet" {
                 // `HashMap([...])` / `HashSet([...])` constructors
                 // (the parser treats capitalized calls as
@@ -5465,7 +6118,7 @@ fn extract_expr(
                     "'\{constr.name.name}' takes exactly one argument in the subset",
                   )
                 }
-                if constr.name.name == "HashMap" {
+                if constr.name.name == "HashMap" || constr.name.name == "Map" {
                   SHashMapNew(arguments[0])
                 } else {
                   SHashSetNew(arguments[0])
@@ -5483,10 +6136,26 @@ fn extract_expr(
                       "StringBuilder::StringBuilder", arguments, labelled,
                     )
                 }
-              } else {
+              } else if labelled.length() == 0 {
                 // `Variant(args...)` or `TypeName::Variant(args...)`
                 // enum construction.
                 SEnumConstr(variant_name, arguments)
+              } else {
+                // Labelled variant construction: keep the labelled
+                // arguments for typecheck, which reorders them by
+                // the variant's declared labels. A `?`-form
+                // optional label has no declared default here.
+                let labelled_args : Array[(String, SubExpr)] = []
+                for (label, value, is_question) in labelled {
+                  if is_question {
+                    raise error_at(
+                      loc,
+                      "optional labelled argument '\{label}?' in enum construction is not supported in the subset",
+                    )
+                  }
+                  labelled_args.push((label, value))
+                }
+                SEnumConstrLabelled(variant_name, arguments, labelled_args)
               }
             }
             Method(type_name~, method_name~, ..) => {
@@ -5550,7 +6219,23 @@ fn extract_expr(
               // `Bytes::make` / `Bytes::from_array` -- core
               // constructors on the `Bytes` type (not effect
               // operations).
-              if bare_receiver == "Bytes" {
+              if bare_receiver == "String" {
+                match method_name.name {
+                  "make" => {
+                    if arguments.length() != 2 {
+                      raise error_at(
+                        loc, "'String::make' takes exactly two arguments in the subset",
+                      )
+                    }
+                    SStringMake(arguments[0], arguments[1])
+                  }
+                  _ =>
+                    raise error_at(
+                      loc,
+                      "unsupported 'String::\{method_name.name}' in the subset",
+                    )
+                }
+              } else if bare_receiver == "Bytes" {
                 match method_name.name {
                   "make" => {
                     if arguments.length() != 2 {
@@ -5582,12 +6267,16 @@ fn extract_expr(
                       "unsupported 'Bytes::\{method_name.name}' in the subset",
                     )
                 }
-              } else if bare_receiver == "HashMap" {
+              } else if bare_receiver == "HashMap" || bare_receiver == "Map" {
+                // `Map` is the core name of the association container
+                // (core `builtin/linked_hash_map.mbt`); `HashMap` is
+                // the subset spelling. Both route to the same
+                // parallel-array lowering.
                 match method_name.name {
                   "from_iter" => {
                     if arguments.length() != 1 {
                       raise error_at(
-                        loc, "'HashMap::from_iter' takes exactly one argument in the subset",
+                        loc, "'\{bare_receiver}::from_iter' takes exactly one argument in the subset",
                       )
                     }
                     SHashMapFromIter(arguments[0])
@@ -5595,7 +6284,7 @@ fn extract_expr(
                   _ =>
                     raise error_at(
                       loc,
-                      "unsupported 'HashMap::\{method_name.name}' in the subset",
+                      "unsupported '\{bare_receiver}::\{method_name.name}' in the subset",
                     )
                 }
               } else if bare_receiver == "FixedArray" {
@@ -5623,6 +6312,14 @@ fn extract_expr(
                       )
                     }
                     SFixedArrayFromArray(arguments[0])
+                  }
+                  "unsafe_reinterpret_as_bytes" => {
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'FixedArray::unsafe_reinterpret_as_bytes' takes exactly one argument in the subset",
+                      )
+                    }
+                    SFixedArrayReinterpretAsBytes(arguments[0])
                   }
                   "from_iter" => {
                     // Core `FixedArray::from_iter(iter)` is
@@ -5862,6 +6559,14 @@ fn extract_expr(
                     }
                     SArrayFromFixedArray(arguments[0])
                   }
+                  "unsafe_make_uninit" => {
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'Array::unsafe_make_uninit' takes exactly one argument in the subset",
+                      )
+                    }
+                    SArrayUnsafeMakeUninit(arguments[0])
+                  }
                   "unsafe_blit" => {
                     // Core `Array::unsafe_blit` (`builtin/array_block.mbt`):
                     // reads `dst.buffer().0` / `src.buffer().0` and
@@ -5878,7 +6583,7 @@ fn extract_expr(
                         loc, "'Array::unsafe_blit' takes exactly five arguments in the subset",
                       )
                     }
-                    SFixedArrayCopy(
+                    SArrayUnsafeBlit(
                       arguments[0],
                       arguments[1],
                       arguments[2],
@@ -6125,25 +6830,47 @@ fn extract_expr(
                       "unsupported '\{type_name}::\{method_name.name}' in the subset",
                     )
                 }
-              } else if bare_receiver == "Int32" {
-                // Core `Int32::min(self, other)` (core
-                // `builtin/int.mbt`): the smaller of two `Int32`s.
-                // Desugared to the `%int.min` primitive so each
-                // operand is evaluated once (an `SIf` rewrite
-                // would re-evaluate the operands in the branches).
+              } else if bare_receiver == "Int32" ||
+                bare_receiver == "UInt32" ||
+                bare_receiver == "Int64" ||
+                bare_receiver == "UInt64" ||
+                bare_receiver == "Int16" ||
+                bare_receiver == "Float" {
+                // Core `T::min(self, other)` / `T::max(self, other)`
+                // for the integer/float families: desugared to the
+                // `%int.*` / `%uint.*` / `%int64.*` / `%uint64.*` /
+                // `%int16.*` / `%f32.*` primitives so each operand
+                // is evaluated once (an `SIf` rewrite would
+                // re-evaluate the operands in the branches).
                 match method_name.name {
-                  "min" => {
+                  "min" | "max" => {
                     if arguments.length() != 2 {
                       raise error_at(
-                        loc, "'Int32::min' takes exactly two arguments in the subset",
+                        loc, "'\{type_name}::\{method_name.name}' takes exactly two arguments in the subset",
                       )
                     }
-                    SPrim("%int.min", arguments)
+                    SPrim(
+                      match (type_name, method_name.name) {
+                        ("Int32", "min") => "%int.min"
+                        ("Int32", _) => "%int.max"
+                        ("UInt32", "min") => "%uint.min"
+                        ("UInt32", _) => "%uint.max"
+                        ("Int64", "min") => "%int64.min"
+                        ("Int64", _) => "%int64.max"
+                        ("UInt64", "min") => "%uint64.min"
+                        ("UInt64", _) => "%uint64.max"
+                        ("Int16", "min") => "%int16.min"
+                        ("Int16", _) => "%int16.max"
+                        ("Float", "min") => "%f32.min"
+                        _ => "%f32.max"
+                      },
+                      arguments,
+                    )
                   }
                   _ =>
                     raise error_at(
                       loc,
-                      "unsupported 'Int32::\{method_name.name}' in the subset",
+                      "unsupported '\{type_name}::\{method_name.name}' in the subset",
                     )
                 }
               } else if bare_receiver == "Double" {
@@ -6216,16 +6943,30 @@ fn extract_expr(
                 // declarations, see `prelude_trait_decls`); a
                 // single-uppercase generic type parameter is a
                 // trait-associated call in the generic body.
-                // Zero-argument associated functions
-                // (`Default::default`) have no `Self` value to
-                // dispatch on and stay unsupported.
-                if arguments.length() == 0 {
+                // A zero-argument associated function has no
+                // `Self` value to dispatch on. The one such call
+                // the subset supports is `Default::default()`,
+                // resolved from the expected type at typecheck;
+                // every other zero-argument associated function
+                // stays unsupported.
+                // `T::default()` (a generic type parameter as the
+                // receiver) is the same associated function, typed
+                // from the enclosing context at typecheck: the
+                // generic body is only checked per instantiation,
+                // so `T` is concrete there.
+                if arguments.length() == 0 &&
+                  method_name.name == "default" &&
+                  (bare_receiver == "Default" ||
+                    is_generic_param_receiver(bare_receiver)) {
+                  SDefault
+                } else if arguments.length() == 0 {
                   raise error_at(
                     loc,
                     "unsupported '\{type_name}::\{method_name.name}' in the subset",
                   )
+                } else {
+                  STraitStaticCall(bare_receiver, method_name.name, arguments)
                 }
-                STraitStaticCall(bare_receiver, method_name.name, arguments)
               } else {
                 raise error_at(
                   loc,
@@ -6345,6 +7086,88 @@ fn extract_expr(
               ])
             }
           }
+        // `A is pat && rest` (core `if self.chunks is [.., last] &&
+        // last.length() + ...`): the pattern's bindings are in
+        // scope for `rest` and the then branch only. Lower to a
+        // two-case match whose then branch is `if rest { then }
+        // else { else }` — `rest` is extracted with the bindings
+        // pushed, the then/else branches without them.
+        Infix(op~, lhs~, rhs~, ..) => {
+          let op_name = extract_long_ident(op.name) catch {
+            FrontendError(message) => raise error_at(op.loc, message)
+          }
+          match op_name {
+            "&&" =>
+              match lhs {
+                Is(expr~, pat~, ..) =>
+                  match pat {
+                    Any(..) | Var(_) =>
+                      SIf(
+                        extract_expr(cond, ctx),
+                        extract_expr(ifso, ctx),
+                        match ifnot {
+                          Some(e) => Some(extract_expr(e, ctx))
+                          None => None
+                        },
+                      )
+                    _ => {
+                      let scrutinee = extract_expr(expr, ctx)
+                      let pattern = extract_pattern(pat, ctx)
+                      let bound = pattern_bound_names(pat)
+                      for name_ in bound {
+                        ctx.bound_names.push(name_)
+                      }
+                      let rest = extract_expr(rhs, ctx)
+                      let mut i = 0
+                      while i < bound.length() {
+                        let _ = ctx.bound_names.pop()
+                        i = i + 1
+                      }
+                      SMatch(scrutinee, [
+                        {
+                          pattern,
+                          guard_: None,
+                          body: SIf(
+                            rest,
+                            extract_expr(ifso, ctx),
+                            match ifnot {
+                              Some(e) => Some(extract_expr(e, ctx))
+                              None => None
+                            },
+                          ),
+                        },
+                        {
+                          pattern: SPWild,
+                          guard_: None,
+                          body: match ifnot {
+                            Some(e) => extract_expr(e, ctx)
+                            None => SUnitLit
+                          },
+                        },
+                      ])
+                    }
+                  }
+                _ =>
+                  SIf(
+                    extract_expr(cond, ctx),
+                    extract_expr(ifso, ctx),
+                    match ifnot {
+                      Some(e) => Some(extract_expr(e, ctx))
+                      None => None
+                    },
+                  )
+              }
+            _ =>
+              SIf(
+                extract_expr(cond, ctx),
+                extract_expr(ifso, ctx),
+                match ifnot {
+                  Some(e) => Some(extract_expr(e, ctx))
+                  None => None
+                },
+              )
+          }
+        }
         _ =>
           SIf(
             extract_expr(cond, ctx),
@@ -6646,14 +7469,19 @@ fn extract_expr(
     Array(exprs~, is_iter~, loc~) =>
       if is_iter {
         // `[||]` (the empty iterator literal): desugar to the
-        // always-exhausted `Iter` constructor. A non-empty iterator
-        // literal (`[| e0, e1 |]`) still needs a staged pipeline.
+        // always-exhausted `Iter` constructor. A non-empty
+        // iterator literal (`[| e0, e1 |]`) iterates a fresh
+        // `Array` literal: `SIter`'s `ResArray` arm drives the
+        // same single-pass cursor as `.iter()`, and the literal
+        // fixes the element type from its first element.
         if exprs.length() == 0 {
           SIterEmpty
         } else {
-          raise error_at(
-            loc, "non-empty array iterator literals are not supported in the subset",
-          )
+          let elements : Array[SubExpr] = []
+          for e in exprs.to_array() {
+            elements.push(extract_expr(e, ctx))
+          }
+          SIter(SArrayLit(elements))
         }
       } else {
         let elements : Array[SubExpr] = []
@@ -6675,10 +7503,21 @@ fn extract_expr(
       }
       STupleLit(elements)
     }
-    ArraySpread(loc~, ..) =>
-      raise error_at(
-        loc, "array spread literals are not supported in the subset",
-      )
+    ArraySpread(elems~, is_iter~, loc~) => {
+      if is_iter {
+        raise error_at(
+          loc, "iterator spread literals are not supported in the subset",
+        )
+      }
+      let elements : Array[SpreadElemSub] = []
+      for elem in elems.to_array() {
+        match elem {
+          @syntax.Regular(expr) => elements.push(SpreadRegular(extract_expr(expr, ctx)))
+          @syntax.Spread(expr~, ..) => elements.push(SpreadSpread(extract_expr(expr, ctx)))
+        }
+      }
+      SArraySpreadLit(elements)
+    }
     ListComprehension(kind~, guard_~, body~, is_iter~, loc~) => {
       if is_iter {
         raise error_at(
@@ -7011,75 +7850,28 @@ fn extract_expr(
             if args.length() != 0 {
               raise error_at(loc, "'.next()' takes no arguments in the subset")
             }
-            let receiver = extract_expr(self, ctx)
-            // `Iter::next` / `Iter2::next`: chain receivers and
-            // bound Iter variables (`let it = ...; it.next()`) both
-            // route here; the receiver's type is checked at
-            // typecheck, where a non-Iter receiver is rejected.
-            match receiver {
-              SIter(_)
-              | SIterRev(_)
-              | SIter2(_)
-              | SRange(_, _, _, _)
-              | SIterMap(_, _)
-              | SIterFilter(_, _)
-              | SIterTake(_, _)
-              | SIterDrop(_, _)
-              | SIterZip(_, _)
-              | SIterConcat(_, _)
-              | SIterTakeWhile(_, _)
-              | SIterDropWhile(_, _)
-              | SIterFilterMap(_, _)
-              | SIterFlatMap(_, _)
-              | SIterMapWhile(_, _)
-              | SContainerIter(_)
-              | SHashMapKeys(_)
-              | SHashMapValues(_)
-              | SVar(_) => SIterNext(receiver)
-              _ =>
-                raise error_at(
-                  loc, "'.next()' on a non-iterator receiver is not supported in the subset",
-                )
-            }
+            // `Iter::next` / `Iter2::next`: any receiver shape
+            // routes here (chain receivers, bound Iter variables,
+            // and `for x = expr.next()` initializers alike); the
+            // receiver's type is checked at typecheck, where a
+            // non-Iter receiver is rejected.
+            SIterNext(extract_expr(self, ctx))
           } else if method_name.name == "take" || method_name.name == "drop" {
             if args.length() != 1 {
               raise error_at(
-                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+                loc, "'.\{method_name.name}' takes exactly one argument in the subset",
               )
             }
             let only = args.to_array()[0]
             match only.kind {
               Positional => {
+                // Any receiver shape routes here; the receiver's
+                // type is checked at typecheck (`check_iter_receiver`
+                // rejects a non-Iter receiver).
                 let receiver = extract_expr(self, ctx)
-                match receiver {
-                  SIter(_)
-                  | SIterRev(_)
-                  | SIter2(_)
-                  | SRange(_, _, _, _)
-                  | SIterMap(_, _)
-                  | SIterFilter(_, _)
-                  | SIterTake(_, _)
-                  | SIterDrop(_, _)
-                  | SIterZip(_, _)
-                  | SIterConcat(_, _)
-                  | SIterTakeWhile(_, _)
-                  | SIterDropWhile(_, _)
-                  | SIterFilterMap(_, _)
-                  | SIterFlatMap(_, _)
-                  | SIterMapWhile(_, _)
-                  | SContainerIter(_)
-                  | SHashMapKeys(_)
-                  | SHashMapValues(_)
-                  | SVar(_) =>
-                    match method_name.name {
-                      "take" =>
-                        SIterTake(receiver, extract_expr(only.value, ctx))
-                      _ => SIterDrop(receiver, extract_expr(only.value, ctx))
-                    }
-                  _ =>
-                    raise error_at(
-                      loc, "'.{method_name.name}' on a non-iterator receiver is not supported in the subset",
-                    )
+                match method_name.name {
+                  "take" => SIterTake(receiver, extract_expr(only.value, ctx))
+                  _ => SIterDrop(receiver, extract_expr(only.value, ctx))
                 }
               }
               _ =>
@@ -7096,32 +7888,12 @@ fn extract_expr(
             let only = args.to_array()[0]
             match only.kind {
               Positional => {
-                let receiver = extract_expr(self, ctx)
-                match receiver {
-                  SIter(_)
-                  | SIterRev(_)
-                  | SIter2(_)
-                  | SRange(_, _, _, _)
-                  | SIterMap(_, _)
-                  | SIterFilter(_, _)
-                  | SIterTake(_, _)
-                  | SIterDrop(_, _)
-                  | SIterZip(_, _)
-                  | SIterConcat(_, _)
-                  | SIterTakeWhile(_, _)
-                  | SIterDropWhile(_, _)
-                  | SIterFilterMap(_, _)
-                  | SIterFlatMap(_, _)
-                  | SIterMapWhile(_, _)
-                  | SContainerIter(_)
-                  | SHashMapKeys(_)
-                  | SHashMapValues(_)
-                  | SVar(_) => SIterZip(receiver, extract_expr(only.value, ctx))
-                  _ =>
-                    raise error_at(
-                      loc, "'.zip()' on a non-iterator receiver is not supported in the subset",
-                    )
-                }
+                // Any receiver shape routes here; the receiver's
+                // type is checked at typecheck.
+                SIterZip(
+                  extract_expr(self, ctx),
+                  extract_expr(only.value, ctx),
+                )
               }
               _ =>
                 raise error_at(
@@ -7183,33 +7955,12 @@ fn extract_expr(
             let only = args.to_array()[0]
             match only.kind {
               Positional => {
-                let receiver = extract_expr(self, ctx)
-                match receiver {
-                  SIter(_)
-                  | SIterRev(_)
-                  | SIter2(_)
-                  | SRange(_, _, _, _)
-                  | SIterMap(_, _)
-                  | SIterFilter(_, _)
-                  | SIterTake(_, _)
-                  | SIterDrop(_, _)
-                  | SIterZip(_, _)
-                  | SIterConcat(_, _)
-                  | SIterTakeWhile(_, _)
-                  | SIterDropWhile(_, _)
-                  | SIterFilterMap(_, _)
-                  | SIterFlatMap(_, _)
-                  | SIterMapWhile(_, _)
-                  | SContainerIter(_)
-                  | SHashMapKeys(_)
-                  | SHashMapValues(_)
-                  | SVar(_) =>
-                    SIterFindFirst(receiver, extract_expr(only.value, ctx))
-                  _ =>
-                    raise error_at(
-                      loc, "'.find_first()' on a non-iterator receiver is not supported in the subset",
-                    )
-                }
+                // Any receiver shape routes here; the receiver's
+                // type is checked at typecheck.
+                SIterFindFirst(
+                  extract_expr(self, ctx),
+                  extract_expr(only.value, ctx),
+                )
               }
               _ =>
                 raise error_at(
@@ -7219,41 +7970,25 @@ fn extract_expr(
           } else if method_name.name == "any" || method_name.name == "all" {
             if args.length() != 1 {
               raise error_at(
-                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+                loc, "'.\{method_name.name}' takes exactly one argument in the subset",
               )
             }
             let only = args.to_array()[0]
             match only.kind {
               Positional => {
                 let receiver = extract_expr(self, ctx)
-                match receiver {
-                  SIter(_)
-                  | SIterRev(_)
-                  | SIter2(_)
-                  | SRange(_, _, _, _)
-                  | SIterMap(_, _)
-                  | SIterFilter(_, _)
-                  | SIterTake(_, _)
-                  | SIterDrop(_, _)
-                  | SIterZip(_, _)
-                  | SIterConcat(_, _)
-                  | SIterTakeWhile(_, _)
-                  | SIterDropWhile(_, _)
-                  | SIterFilterMap(_, _)
-                  | SIterFlatMap(_, _)
-                  | SIterMapWhile(_, _)
-                  | SContainerIter(_)
-                  | SHashMapKeys(_)
-                  | SHashMapValues(_)
-                  | SVar(_) =>
-                    match method_name.name {
-                      "any" => SIterAny(receiver, extract_expr(only.value, ctx))
-                      _ => SIterAll(receiver, extract_expr(only.value, ctx))
-                    }
-                  _ =>
-                    raise error_at(
-                      loc, "'.{method_name.name}' on a non-iterator receiver is not supported in the subset",
-                    )
+                // A view receiver (`self[:].all(f)`, core
+                // `FixedArray::all`): iterate the view through
+                // `TEIter`, which accepts `ArrayView`/`MutArrayView`
+                // targets. Any other shape routes as an Iter
+                // receiver; its type is checked at typecheck.
+                let receiver = match receiver {
+                  SArrayView(_, _, _) => SIter(receiver)
+                  other => other
+                }
+                match method_name.name {
+                  "any" => SIterAny(receiver, extract_expr(only.value, ctx))
+                  _ => SIterAll(receiver, extract_expr(only.value, ctx))
                 }
               }
               _ =>
@@ -7265,12 +8000,17 @@ fn extract_expr(
             // core `Iter::fold(self, init~, f)`: the initial value
             // is a named `init~` argument and `f` the only
             // positional one. Accept `init=` spelling plus the
-            // positional `fold(init, f)` spelling.
+            // positional `fold(init, f)` spelling, and the
+            // `init~` pun (`fold(init~, f)`, parser
+            // `LabelledPun`; the value is the `Ident` of the
+            // label, as in `extract_call_args`).
             let mut init_arg : SubExpr? = None
             let mut fun_arg : SubExpr? = None
             for arg in args.to_array() {
               match arg.kind {
                 Labelled(label, ..) if label.name == "init" =>
+                  init_arg = Some(extract_expr(arg.value, ctx))
+                LabelledPun(label) if label.name == "init" =>
                   init_arg = Some(extract_expr(arg.value, ctx))
                 Positional =>
                   match fun_arg {
@@ -7289,31 +8029,19 @@ fn extract_expr(
             match (init_arg, fun_arg) {
               (Some(init_expr), Some(fun_expr)) => {
                 let receiver = extract_expr(self, ctx)
-                match receiver {
-                  SIter(_)
-                  | SIterRev(_)
-                  | SIter2(_)
-                  | SRange(_, _, _, _)
-                  | SIterMap(_, _)
-                  | SIterFilter(_, _)
-                  | SIterTake(_, _)
-                  | SIterDrop(_, _)
-                  | SIterZip(_, _)
-                  | SIterConcat(_, _)
-                  | SIterTakeWhile(_, _)
-                  | SIterDropWhile(_, _)
-                  | SIterFilterMap(_, _)
-                  | SIterFlatMap(_, _)
-                  | SIterMapWhile(_, _)
-                  | SContainerIter(_)
-                  | SHashMapKeys(_)
-                  | SHashMapValues(_)
-                  | SVar(_) => SIterFold(receiver, init_expr, fun_expr)
-                  _ =>
-                    raise error_at(
-                      loc, "'.fold()' on a non-iterator receiver is not supported in the subset",
-                    )
+                // `fold` on a container (`Array::fold`,
+                // `FixedArray::fold`, `ArrayView::fold`,
+                // `String::fold` via `self[:]`, `ReadOnlyArray::fold`
+                // via a reinterpret) is the same left fold over
+                // `receiver.iter()`; `Iter::fold` takes the
+                // receiver as-is. The receiver's type decides at
+                // typecheck (`SIter` accepts Array/String/view
+                // targets; `check_iter_receiver` accepts Iter).
+                let receiver = match receiver {
+                  SArrayView(_, _, _) => SIter(receiver)
+                  other => other
                 }
+                SIterFold(receiver, init_expr, fun_expr)
               }
               _ =>
                 raise error_at(
@@ -7327,48 +8055,25 @@ fn extract_expr(
             method_name.name == "map_while" {
             if args.length() != 1 {
               raise error_at(
-                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+                loc, "'.\{method_name.name}' takes exactly one argument in the subset",
               )
             }
             let only = args.to_array()[0]
             match only.kind {
               Positional => {
+                // Any receiver shape routes here; the receiver's
+                // type is checked at typecheck.
                 let receiver = extract_expr(self, ctx)
-                match receiver {
-                  SIter(_)
-                  | SIterRev(_)
-                  | SIter2(_)
-                  | SRange(_, _, _, _)
-                  | SIterMap(_, _)
-                  | SIterFilter(_, _)
-                  | SIterTake(_, _)
-                  | SIterDrop(_, _)
-                  | SIterZip(_, _)
-                  | SIterConcat(_, _)
-                  | SIterTakeWhile(_, _)
-                  | SIterDropWhile(_, _)
-                  | SIterFilterMap(_, _)
-                  | SIterFlatMap(_, _)
-                  | SIterMapWhile(_, _)
-                  | SContainerIter(_)
-                  | SHashMapKeys(_)
-                  | SHashMapValues(_)
-                  | SVar(_) =>
-                    match method_name.name {
-                      "take_while" =>
-                        SIterTakeWhile(receiver, extract_expr(only.value, ctx))
-                      "drop_while" =>
-                        SIterDropWhile(receiver, extract_expr(only.value, ctx))
-                      "filter_map" =>
-                        SIterFilterMap(receiver, extract_expr(only.value, ctx))
-                      "map_while" =>
-                        SIterMapWhile(receiver, extract_expr(only.value, ctx))
-                      _ => SIterFlatMap(receiver, extract_expr(only.value, ctx))
-                    }
-                  _ =>
-                    raise error_at(
-                      loc, "'.{method_name.name}' on a non-iterator receiver is not supported in the subset",
-                    )
+                match method_name.name {
+                  "take_while" =>
+                    SIterTakeWhile(receiver, extract_expr(only.value, ctx))
+                  "drop_while" =>
+                    SIterDropWhile(receiver, extract_expr(only.value, ctx))
+                  "filter_map" =>
+                    SIterFilterMap(receiver, extract_expr(only.value, ctx))
+                  "map_while" =>
+                    SIterMapWhile(receiver, extract_expr(only.value, ctx))
+                  _ => SIterFlatMap(receiver, extract_expr(only.value, ctx))
                 }
               }
               _ =>
@@ -7379,7 +8084,7 @@ fn extract_expr(
           } else if method_name.name == "push" || method_name.name == "append" {
             if args.length() != 1 {
               raise error_at(
-                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+                loc, "'.\{method_name.name}' takes exactly one argument in the subset",
               )
             }
             let only = args.to_array()[0]
@@ -7387,15 +8092,22 @@ fn extract_expr(
               Positional =>
                 match method_name.name {
                   "push" =>
-                    SPush(
-                      extract_expr(self, ctx),
-                      extract_expr(only.value, ctx),
-                    )
+                    match extract_expr(self, ctx) {
+                      SField(target, field_name) =>
+                        SFieldPush(
+                          target, field_name, extract_expr(only.value, ctx),
+                        )
+                      other => SPush(other, extract_expr(only.value, ctx))
+                    }
                   _ =>
-                    SAppend(
-                      extract_expr(self, ctx),
-                      extract_expr(only.value, ctx),
-                    )
+                    match extract_expr(self, ctx) {
+                      SField(target, field_name) =>
+                        SFieldAppend(
+                          target, field_name, extract_expr(only.value, ctx),
+                        )
+                      other =>
+                        SAppend(other, extract_expr(only.value, ctx))
+                    }
                 }
               _ =>
                 raise error_at(
@@ -7444,7 +8156,7 @@ fn extract_expr(
           } else if method_name.name == "map" || method_name.name == "filter" {
             if args.length() != 1 {
               raise error_at(
-                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+                loc, "'.\{method_name.name}' takes exactly one argument in the subset",
               )
             }
             let only = args.to_array()[0]
@@ -7713,7 +8425,7 @@ fn extract_expr(
                     _ =>
                       raise error_at(
                         loc,
-                        "'.{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}~'",
+                        "'.\{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}~'",
                       )
                   }
                 LabelledOption(label~, ..) =>
@@ -7723,7 +8435,7 @@ fn extract_expr(
                     _ =>
                       raise error_at(
                         loc,
-                        "'.{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}?'",
+                        "'.\{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}?'",
                       )
                   }
                 LabelledPun(label) =>
@@ -7737,7 +8449,7 @@ fn extract_expr(
                     _ =>
                       raise error_at(
                         loc,
-                        "'.{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}~'",
+                        "'.\{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}~'",
                       )
                   }
                 _ =>
@@ -7748,14 +8460,14 @@ fn extract_expr(
             }
             if positional.length() > 2 {
               raise error_at(
-                loc, "'.{method_name.name}' takes at most two arguments in the subset",
+                loc, "'.\{method_name.name}' takes at most two arguments in the subset",
               )
             }
             match positional.length() {
               1 =>
                 if start is Some(_) {
                   raise error_at(
-                    loc, "'.{method_name.name}' takes both labelled 'start~' and positional arguments in the subset",
+                    loc, "'.\{method_name.name}' takes both labelled 'start~' and positional arguments in the subset",
                   )
                 } else {
                   start = Some(positional[0])
@@ -7763,7 +8475,7 @@ fn extract_expr(
               2 =>
                 if start is Some(_) || end is Some(_) {
                   raise error_at(
-                    loc, "'.{method_name.name}' takes both labelled 'start~'/'end?' and positional arguments in the subset",
+                    loc, "'.\{method_name.name}' takes both labelled 'start~'/'end?' and positional arguments in the subset",
                   )
                 } else {
                   start = Some(positional[0])
@@ -7848,6 +8560,39 @@ fn extract_expr(
               positional[2],
               positional[3],
             )
+          } else if method_name.name == "blit_from_bytesview" {
+            // `FixedArray::blit_from_bytesview(self, bytes_offset,
+            // src)`: exactly two positional arguments; labelled
+            // arguments are rejected.
+            if args.length() != 2 {
+              raise error_at(
+                loc, "'.blit_from_bytesview()' takes exactly two arguments in the subset",
+              )
+            }
+            let positional : Array[SubExpr] = []
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => positional.push(extract_expr(arg.value, ctx))
+                _ =>
+                  raise error_at(
+                    loc, "'.blit_from_bytesview()' takes only positional arguments in the subset",
+                  )
+              }
+            }
+            SFixedArrayBlitFromBytesView(
+              extract_expr(self, ctx),
+              positional[0],
+              positional[1],
+            )
+          } else if method_name.name == "unsafe_reinterpret_as_bytes" {
+            // `FixedArray::unsafe_reinterpret_as_bytes(self)` (core
+            // `builtin/bytes.mbt`, `%identity`): no arguments.
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.unsafe_reinterpret_as_bytes()' takes no arguments in the subset",
+              )
+            }
+            SFixedArrayReinterpretAsBytes(extract_expr(self, ctx))
           } else if method_name.name == "slice" {
             if args.length() != 1 && args.length() != 2 {
               raise error_at(
@@ -8078,7 +8823,7 @@ fn extract_expr(
             // an alias spelling (see `SStringFind`).
             if args.length() != 1 {
               raise error_at(
-                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+                loc, "'.\{method_name.name}' takes exactly one argument in the subset",
               )
             }
             let only = args.to_array()[0]
@@ -8127,6 +8872,14 @@ fn extract_expr(
                     loc, "'.trim()' argument must be labelled 'chars~' in the subset",
                   )
                 Labelled(label) =>
+                  if label.name != "chars" {
+                    raise error_at(
+                      loc, "'.trim()' argument must be labelled 'chars~' in the subset",
+                    )
+                  } else {
+                    chars = Some(extract_expr(arg.value, ctx))
+                  }
+                LabelledPun(label) =>
                   if label.name != "chars" {
                     raise error_at(
                       loc, "'.trim()' argument must be labelled 'chars~' in the subset",
@@ -8273,9 +9026,17 @@ fn extract_expr(
             }
             match extract_expr(self, ctx) {
               SVar(name) => SClear(name)
+              // A field receiver (`self.chunks.clear()`): the field
+              // is a `let mut` Array inside a struct, so truncate
+              // the field in place (the array shell is heap-owned
+              // and `self` is already a counted object).
+              SField(target, field_name) => {
+                let _ = field_name
+                SFieldClear(target, field_name)
+              }
               _ =>
                 raise error_at(
-                  loc, "'.clear()' receiver must be a 'let mut' variable in the subset",
+                  loc, "'.clear()' receiver must be a 'let mut' variable or a struct field in the subset",
                 )
             }
           } else if method_name.name == "keys" || method_name.name == "values" {
@@ -8425,37 +9186,16 @@ fn extract_expr(
                 let receiver = extract_expr(self, ctx)
                 // `Iter2::each` (via the degraded `Iter[(Int, T)]`
                 // chain) vs `HashMap::each` (a `let mut` variable):
-                // chain receivers are Iter by shape, as for
-                // `map`/`filter`. An `SVar` receiver may be a bound
-                // Iter (`let it = ...` / `let mut it = ...`) or a
-                // `let mut` map; the receiver's type decides at
-                // typecheck (`SHashMapEach` dispatches on `TyIter`).
+                // an `SVar` receiver may be a bound Iter (`let it
+                // = ...` / `let mut it = ...`) or a `let mut`
+                // map; the receiver's type decides at typecheck
+                // (`SHashMapEach` dispatches on `TyIter`). Any
+                // other receiver shape is an iterator chain; a
+                // non-Iter receiver is rejected by typecheck.
                 match receiver {
-                  SIter(_)
-                  | SIterRev(_)
-                  | SIter2(_)
-                  | SRange(_, _, _, _)
-                  | SIterMap(_, _)
-                  | SIterFilter(_, _)
-                  | SIterTake(_, _)
-                  | SIterDrop(_, _)
-                  | SIterZip(_, _)
-                  | SIterConcat(_, _)
-                  | SIterTakeWhile(_, _)
-                  | SIterDropWhile(_, _)
-                  | SIterFilterMap(_, _)
-                  | SIterFlatMap(_, _)
-                  | SIterMapWhile(_, _)
-                  | SContainerIter(_)
-                  | SHashMapKeys(_)
-                  | SHashMapValues(_) =>
-                    SIterEach(receiver, extract_expr(only.value, ctx))
                   SVar(name) =>
                     SHashMapEach(name, extract_expr(only.value, ctx))
-                  _ =>
-                    raise error_at(
-                      loc, "'.each()' receiver must be an iterator chain or a 'let mut' variable in the subset",
-                    )
+                  _ => SIterEach(receiver, extract_expr(only.value, ctx))
                 }
               }
               _ =>
@@ -8595,56 +9335,73 @@ fn extract_expr(
             let mut other_start : SubExpr? = None
             let mut len : SubExpr? = None
             for arg in args.to_array() {
-              match arg.kind {
-                Labelled(label, ..) =>
-                  match label.name {
-                    "start" =>
-                      if start is Some(_) {
+              // `start~`/`other_start~`/`len~` pun forms parse as
+              // `LabelledPun` (the parser fills the value with an
+              // Ident of the label); `start=v` etc. parse as
+              // `Labelled`. Both bind by name with the same whitelist.
+              let label_name = match arg.kind {
+                Labelled(l, ..) => Some(l.name)
+                LabelledPun(l) => Some(l.name)
+                _ => None
+              }
+              match label_name {
+                Some("start") =>
+                  if start is Some(_) {
+                    raise error_at(
+                      loc, "duplicate 'start~' argument for '.unsafe_range_equal()' in the subset",
+                    )
+                  } else {
+                    start = Some(extract_expr(arg.value, ctx))
+                  }
+                Some("other_start") =>
+                  if other_start is Some(_) {
+                    raise error_at(
+                      loc, "duplicate 'other_start~' argument for '.unsafe_range_equal()' in the subset",
+                    )
+                  } else {
+                    other_start = Some(extract_expr(arg.value, ctx))
+                  }
+                Some("len") =>
+                  if len is Some(_) {
+                    raise error_at(
+                      loc, "duplicate 'len~' argument for '.unsafe_range_equal()' in the subset",
+                    )
+                  } else {
+                    len = Some(extract_expr(arg.value, ctx))
+                  }
+                Some(other) =>
+                  raise error_at(
+                    loc,
+                    "'.unsafe_range_equal()' only takes 'start~', 'other_start~' and 'len~' labelled arguments in the subset, got '\{other}~'",
+                  )
+                None =>
+                  match arg.kind {
+                    Positional =>
+                      if other is Some(_) {
                         raise error_at(
-                          loc, "duplicate 'start~' argument for '.unsafe_range_equal()' in the subset",
+                          loc, "'.unsafe_range_equal()' takes exactly one positional 'other' argument in the subset",
                         )
                       } else {
-                        start = Some(extract_expr(arg.value, ctx))
-                      }
-                    "other_start" =>
-                      if other_start is Some(_) {
-                        raise error_at(
-                          loc, "duplicate 'other_start~' argument for '.unsafe_range_equal()' in the subset",
-                        )
-                      } else {
-                        other_start = Some(extract_expr(arg.value, ctx))
-                      }
-                    "len" =>
-                      if len is Some(_) {
-                        raise error_at(
-                          loc, "duplicate 'len~' argument for '.unsafe_range_equal()' in the subset",
-                        )
-                      } else {
-                        len = Some(extract_expr(arg.value, ctx))
+                        other = Some(extract_expr(arg.value, ctx))
                       }
                     _ =>
                       raise error_at(
-                        loc,
-                        "'.unsafe_range_equal()' only takes 'start~', 'other_start~' and 'len~' labelled arguments in the subset, got '\{label.name}~'",
+                        loc, "labelled/optional arguments are not supported in the subset",
                       )
                   }
-                Positional =>
-                  if other is Some(_) {
-                    raise error_at(
-                      loc, "'.unsafe_range_equal()' takes exactly one positional 'other' argument in the subset",
-                    )
-                  } else {
-                    other = Some(extract_expr(arg.value, ctx))
-                  }
-                _ =>
-                  raise error_at(
-                    loc, "labelled/optional arguments are not supported in the subset",
-                  )
               }
             }
+            // The receiver's static type is not yet known at
+            // extraction (both `Bytes` and `String` spell this
+            // method, with identical argument shapes); emit a
+            // receiver-agnostic node and let typecheck pick
+            // `SBytesRangeEqual` / `SStringRangeEqual` by the
+            // receiver's type.
             match (start, other, other_start, len) {
               (Some(s), Some(o), Some(os), Some(l)) =>
-                SBytesRangeEqual(extract_expr(self, ctx), s, o, os, l)
+                SRangeEqual(
+                  extract_expr(self, ctx), s, o, os, l,
+                )
               _ =>
                 raise error_at(
                   loc, "'.unsafe_range_equal()' requires 'start~', a positional 'other', 'other_start~' and 'len~' in the subset",
@@ -8993,6 +9750,23 @@ fn extract_expr(
                 SToString(extract_interp_source(source, hole_loc, ctx))
             }
             parts.push(part)
+          }
+          if parts.length() == 0 {
+            raise error_at(loc, "empty template in '<+' in the subset")
+          }
+          STemplateWrite(extract_expr(expr, ctx), parts)
+        }
+        // A multiline template (`$|...|...`): its elements are
+        // `String` text segments and `Interp` holes, like the
+        // `MultilineString` expression; decode text as plain
+        // units and turn each hole into a `SToString` part.
+        MultilineString(elems~, ..) => {
+          let parts : Array[SubExpr] = []
+          for elem in elems.to_array() {
+            match elem {
+              String(text) => parts.push(SStringLit(string_units(text)))
+              Interp(sub_elems) => parts.push(extract_interp(sub_elems, loc, ctx))
+            }
           }
           if parts.length() == 0 {
             raise error_at(loc, "empty template in '<+' in the subset")
@@ -9665,11 +10439,31 @@ fn extract_expr(
       let _ = ctx.bound_names.pop()
       SLet(name.name, None, closure, body_expr)
     }
-    _ =>
-      raise error_at(
-        const_init_loc(expr),
-        "unsupported expression construct in the subset",
-      )
+    LexScan(streaming~, strategy~, expr~, match_loc~, cases~, loc~) =>
+      extract_lex_scan(streaming, strategy, expr, cases, loc, ctx)
+    RegexMatch(expr~, pat~, bindings~, loc~) => {
+      let captures : Array[(String, Int32)] = []
+      let group_counter : Array[Int32] = [0]
+      let pattern = flatten_regex_pattern(pat, captures, group_counter, loc)
+      let _ = bindings
+      SRegexMatch(extract_expr(expr, ctx), pattern, captures)
+    }
+    Map(elems~, loc~) => {
+      let entries : Array[(Array[Int32], SubExpr)] = []
+      for elem in elems.to_array() {
+        match elem.key {
+          @syntax.String(text) => {
+            entries.push((decode_string_literal(text, elem.loc), extract_expr(elem.expr, ctx)))
+          }
+          _ =>
+            raise error_at(
+              elem.loc, "map literal keys must be string constants in the subset",
+            )
+        }
+      }
+      SMapLit(entries)
+    }
+    _ => raise error_unsupported_expr(const_init_loc(expr), expr_kind_name(expr))
   }
 }
 
@@ -9787,6 +10581,11 @@ fn extract_error_type(
     ErrorType(ty~) =>
       match extract_type(ty, type_params, ctx) {
         TyNamed(name) => Some(TyNamed(name))
+        // A generic error type parameter (`-> T raise Err` with
+        // `Err : Error`): the raise channel carries the value
+        // opaquely, like `ResError`; the concrete binding is
+        // substituted per instantiation.
+        TyVar(name) if type_params.contains(name) => Some(TyVar(name))
         other =>
           raise error_at(
             loc,
@@ -9846,6 +10645,15 @@ fn extract_fun(
         None => ()
       }
     _ => ()
+  }
+  // A `$moonbit.*` runtime stub (core `builtin`'s
+  // `unsafe_make_string` / `unsafe_sub_string`): the two names the
+  // pinned core uses map onto existing subset nodes; any other
+  // `$moonbit.*` name keeps the ordinary `DeclStubs` rejection.
+  match moonbit_prim_name(decl_body) {
+    Some(name) =>
+      return extract_moonbit_prim_fun(fun_decl, name, loc, ctx)
+    None => ()
   }
   let (type_params, constraints_raw) = extract_quantifiers(
     fun_decl.quantifiers,
@@ -10178,6 +10986,7 @@ fn receiver_ty(receiver : String) -> Ty {
   match receiver {
     "Error" => TyError
     "SourceLoc" => TySourceLoc
+    "ArgsLoc" => TyArgsLoc
     "V128" => TyV128
     // A plain struct declared in the package: the receiver's own
     // `TyStruct` spelling (the struct declaration is ordinary).
@@ -10199,7 +11008,11 @@ fn receiver_ty(receiver : String) -> Ty {
     "StringView" => TyStringView
     "Bytes" => TyBytes
     "BytesView" => TyBytesView
-    _ => TyUnit
+    // Any other receiver names a struct or enum declared in a
+    // package (e.g. `Buffer`, `Coroutine`): spell it as its own
+    // `TyStruct`. Falling back to `TyUnit` here would break the
+    // `Self` materialization of methods on such types.
+    _ => TyStruct(receiver)
   }
 }
 
@@ -10413,6 +11226,23 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
         TyUninitializedArray(_) => true
         _ => false
       }
+    "Iter" =>
+      match self_ty {
+        TyIter(_) => true
+        _ => false
+      }
+    "Iter2" =>
+      match self_ty {
+        // `Iter2[X, Y]` degrades to `TyIter(TyTuple([X, Y]))` at
+        // extraction (see the `Iter2` arm of `extract_type`); the
+        // receiver check accepts any `TyIter` the same way `Iter`
+        // does, so the `Iter2::*` declarations extract instead of
+        // being rejected. Dot dispatch stays on the degraded
+        // `ResIter` receiver (`SIter2` chain root), never on a
+        // distinct `ResIter2`.
+        TyIter(_) => true
+        _ => false
+      }
     "Result" =>
       match self_ty {
         TyNamedArgs(name, args) if name == "Result" && args.length() == 2 =>
@@ -10427,6 +11257,11 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
     "SourceLoc" =>
       match self_ty {
         TySourceLoc => true
+        _ => false
+      }
+    "ArgsLoc" =>
+      match self_ty {
+        TyArgsLoc => true
         _ => false
       }
     "StringBuilder" =>
@@ -10711,18 +11546,21 @@ fn extract_enum_decl(
       None => ()
     }
     let args : Array[Ty] = []
+    let arg_labels : Array[String?] = []
+    let arg_mut : Array[Bool] = []
     match constr.args {
       None => ()
       Some(arg_list) =>
         for arg in arg_list.to_array() {
+          // A labelled variant parameter (`repr~ : String?`) is
+          // accepted: the label only names the position, and
+          // `mut` fields (`mut last_key~`) stay plain parameters
+          // here — mutation happens through the bound value.
           match arg.label {
-            Some(label) =>
-              raise error_at(
-                label.loc,
-                "labelled enum variant parameter '\{label.name}' is not supported in the subset",
-              )
-            None => ()
+            Some(label) => arg_labels.push(Some(label.name))
+            None => arg_labels.push(None)
           }
+          arg_mut.push(arg.mut_)
           args.push(extract_type(arg.ty, type_params, ctx))
         }
     }
@@ -10732,7 +11570,12 @@ fn extract_enum_decl(
     // imported `Circle` coexist. Built-in variants keep their
     // bare name. References inside the package are prefixed
     // the same way (`prefix_variant_name`).
-    variants.push({ name: prefix_variant_name(constr.name.name, ctx), args, })
+    variants.push({
+      name: prefix_variant_name(constr.name.name, ctx),
+      args,
+      arg_labels,
+      arg_mut,
+    })
   }
   {
     name: decl_type_prefix(ctx) + decl.tycon,
@@ -10816,14 +11659,12 @@ fn extract_trait_decl(
       method.loc,
       ctx,
     )
-    match method.error_type {
-      NoErrorType => ()
-      _ =>
-        raise error_at(
-          method.loc,
-          "error types on trait methods are not supported in the subset",
-        )
-    }
+    let err_ty = extract_error_type(
+      method.error_type,
+      method_type_params,
+      method.loc,
+      ctx,
+    )
     // Trait methods may be spelled with bare `Self` parameters
     // (`fn equal(Self, Self) -> Bool`, core's operator traits) or
     // with named `self : Self` parameters. A bare `Self` arrives
@@ -10883,22 +11724,30 @@ fn extract_trait_decl(
           )
       }
     }
-    if params.length() == 0 {
-      // Zero-parameter trait method (core `Default`): `self` is
-      // implicit; the method is stored with no parameters.
-    } else {
-      let (first_name, first_ty) = params[0]
-      match first_ty {
-        TyNamed(name) if name == "Self" => ()
+    // A trait method may spell its receiver explicitly (`self : Self`
+    // or a bare `Self` parameter) or leave it implicit, writing only
+    // the data parameters (core's `FromJson::from_json(Json,
+    // DecodeContext) -> Self`): in the latter case every parameter is
+    // a rest parameter and the receiver is synthesized at impl time.
+    let mut has_receiver = false
+    if params.length() != 0 {
+      match params[0].1 {
+        TyNamed(name) if name == "Self" => has_receiver = true
         _ =>
-          raise error_at(
-            method.loc,
-            "first parameter of trait method '\{method.name.name}' must be 'self : Self', got '\{first_name}'",
-          )
+          if params[0].0 != "_" {
+            // A bound first parameter must spell `Self`; only a
+            // bare-type first parameter (core's
+            // `FromJson::from_json(Json, DecodeContext)`) leaves
+            // the receiver implicit.
+            raise error_at(
+              method.loc,
+              "first parameter of trait method '\{method.name.name}' must be 'self : Self'",
+            )
+          }
       }
     }
     let rest : Array[(String, Ty)] = []
-    let mut i = if params.length() == 0 { 0 } else { 1 }
+    let mut i = if has_receiver { 1 } else { 0 }
     while i < params.length() {
       rest.push(params[i])
       i = i + 1
@@ -10913,6 +11762,7 @@ fn extract_trait_decl(
       constraints: method_constraints,
       params: rest,
       ret,
+      err_ty,
     })
   }
   {
@@ -10939,6 +11789,7 @@ fn extract_impl(
   method_quantifiers~ : @list.List[@syntax.TypeVarBinder],
   params~ : @list.List[@syntax.Parameter],
   ret_ty~ : @syntax.Type?,
+  err_ty~ : @syntax.ErrorType,
   body~ : @syntax.DeclBody,
   loc~ : @basic.Location,
   ctx : ExtractCtx,
@@ -11014,6 +11865,7 @@ fn extract_impl(
       // opaque: no layout or construction is synthesized.
       | "Error"
       | "SourceLoc"
+      | "ArgsLoc"
       // `V128` likewise has a dedicated `TyV128` and no layout
       // declaration; its `impl Eq`/`impl Show` self types resolve
       // through `receiver_ty` the same way.
@@ -11139,10 +11991,10 @@ fn extract_impl(
   // The first parameter is `self`; it may be unannotated (the parser
   // reports no type) or annotated with the impl type. A zero
   // parameter impl method (core's `Default::default()`) has no
-  // `self` parameter at all; the synthetic `self` binding the
-  // body sees is the receiver, bound below under the name
-  // `self`. The remaining parameters go through the usual
-  // annotated extraction.
+  // `self` parameter at all; the synthetic `self` binding below is
+  // only a scoping placeholder (no receiver parameter is checked).
+  // The remaining parameters go through the usual annotated
+  // extraction.
   let param_list = params.to_array()
   let self_binder_name : String = if param_list.length() == 0 {
     "self"
@@ -11290,6 +12142,14 @@ fn extract_impl(
     TyNamed(name) if name == "Self" => self_ty
     _ => ret
   }
+  // The error type may mention both the impl-level and method-level
+  // quantifiers; `None` defers to the trait declaration at check time.
+  let err_ty = extract_error_type(
+    err_ty,
+    impl_type_params + method_type_params,
+    loc,
+    ctx,
+  )
   let body_expr = match body {
     DeclBody(expr~) => {
       ctx.bound_names.push(self_binder_name)
@@ -11334,13 +12194,14 @@ fn extract_impl(
     is_prim: false,
     is_builtin,
     self_binder_name,
-    // A body impl always binds the receiver: a zero-parameter
-    // `Default` body impl binds the synthetic `self` the body
-    // may refer to. Only the inline-primitive path marks a
-    // zero-parameter impl as receiver-less.
-    has_self_param: true,
+    // A body impl with a declared `self` parameter binds the
+    // receiver; a zero-parameter impl (`Default::default()`) has
+    // no receiver at all and the synthetic `self` above is only a
+    // scoping placeholder, never a checked parameter.
+    has_self_param: param_list.length() != 0,
     self_mutable,
     is_blanket,
+    err_ty,
   }
 }
 
@@ -11748,7 +12609,15 @@ fn derive_trait_accepted(spelling : String) -> Bool {
   spelling == "Eq" ||
   spelling == "Hash" ||
   spelling == "debug.Debug" ||
-  spelling == "Debug"
+  spelling == "Debug" ||
+  // `ToJson` / `Show`: json's `Position`, `ParseError` and
+  // `JsonDecodeError` derive them, but each carries a hand-written
+  // impl (`pub extend Position with ToJson::{to_json}` in
+  // json/extends.mbt, `impl Show for ParseError` in json/types.mbt,
+  // ...), so the derivation itself is never dispatched through and
+  // can be dropped like the other three.
+  spelling == "ToJson" ||
+  spelling == "Show"
 }
 
 ///|
@@ -11873,6 +12742,10 @@ fn accepted_attr_names() -> Array[String] {
     "doc", "deprecated", "internal", "inline", "warnings", "coverage.skip", "label_migration",
     "locals", "borrow", "owned", "unsafe", "callsite", "alias", "builtin", "builtin.valtype",
     "valtype", "unsafe_cycle_free", "must_implement_one", "as_free_fn",
+    // `#visibility(change_to=...)` only changes the interface
+    // file's visibility marker for the declaration; no effect on
+    // emitted code.
+    "visibility",
     // `#derive(...)` itself: `check_derive_accepted` validates
     // the trait list trait-by-trait before this runs.
     "derive",
@@ -12097,6 +12970,7 @@ fn is_builtin_type_name(name : String) -> Bool {
     | "String"
     | "Error"
     | "SourceLoc"
+    | "ArgsLoc"
     | "Result"
     | "Bytes"
     | "BytesView"
@@ -12146,6 +13020,7 @@ fn is_builtin_abstract_type(name : String) -> Bool {
     | "MutArrayView"
     | "Error"
     | "SourceLoc"
+    | "ArgsLoc"
     | "FuncRef" => true
     _ => false
   }
@@ -12318,16 +13193,27 @@ fn is_builtin_unsafe_maybe_uninit_decl(decl : @syntax.TypeDecl) -> Bool {
 
 ///|
 /// Whether `decl` is exactly the core builtin spelling of the
-/// `Failure` suberror (`failure.mbt`):
-/// `pub(all) suberror Failure { Failure(String) }`. Typecheck
-/// registers that single-variant `String`-payload enum itself
-/// (`builtin_failure_decl`), so the declaration is accepted and
-/// ignored — extracting it would collide as a duplicate. Any
-/// other shape (different visibility, a different constructor
-/// name or payload, extra constructors) is not the builtin
-/// spelling and keeps the rejection.
+/// The builtin suberrors (`failure.mbt` and `builtin/console.mbt`):
+/// `pub(all) suberror Name { Name(String) }` for `Failure`,
+/// `InspectError`, `SnapshotError` and `BenchError`. Typecheck
+/// registers their single-variant `String`-payload enums itself
+/// (`builtin_failure_decl` / `builtin_suberror_decls`), so the
+/// declaration is accepted and ignored — extracting it would
+/// collide as a duplicate. Any other shape (different visibility,
+/// a different constructor name or payload, extra constructors)
+/// is not the builtin spelling and keeps the rejection.
 fn is_builtin_suberror_decl(decl : @syntax.TypeDecl) -> Bool {
-  if decl.tycon != "Failure" || decl.is_declare {
+  // The builtin suberrors (`Failure` in `failure.mbt`, and
+  // `InspectError` / `SnapshotError` / `BenchError` in
+  // `builtin/console.mbt`): each a single-variant `Name(String)`
+  // `pub(all)` suberror. Typecheck registers their shapes itself
+  // (`builtin_failure_decl` / `builtin_suberror_decls`), so the
+  // declaration is accepted and ignored — extracting it would
+  // collide as a duplicate. Any other shape (different visibility,
+  // a different constructor name or payload, extra constructors)
+  // is not the builtin spelling and keeps the rejection.
+  if !["Failure", "InspectError", "SnapshotError", "BenchError"].contains(decl.tycon) ||
+    decl.is_declare {
     return false
   }
   match decl.type_vis {
@@ -12338,7 +13224,7 @@ fn is_builtin_suberror_decl(decl : @syntax.TypeDecl) -> Bool {
     Error(EnumPayload(constrs)) => {
       let variants = constrs.to_array()
       if variants.length() != 1 ||
-        variants[0].name.name != "Failure" ||
+        variants[0].name.name != decl.tycon ||
         variants[0].tag is Some(_) {
         return false
       }
@@ -12697,6 +13583,7 @@ fn extract_program_with_prefix(
   target : String,
   import_sources : Map[String, String],
   imported_methods : Map[String, String],
+  include_tests~ : Bool = false,
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
   let (effects, rewritten) = parse_effect_declarations(source)
   let impls = parse_impls(rewritten)
@@ -12862,6 +13749,7 @@ fn extract_program_with_prefix(
     valtype_tuples: Map([]),
     tuple_structs: Map([]),
     target,
+    surface_cache: Map([]),
   }
   // `#valtype` tuple structs are collected in a first pass (like
   // type aliases) so a function may use one declared after it.
@@ -13090,7 +13978,13 @@ fn extract_program_with_prefix(
           None => ()
         }
         check_attrs_accepted(attrs, "test", loc)
-        if prefix is None {
+        // Library (non-test-mode) extraction drops test bodies
+        // wholesale: a `test` block's body is not part of the
+        // compiled program, and extracting it can fail on
+        // constructs that are only legal in tests (e.g. a
+        // non-literal `inspect` `content~`). Only test-mode
+        // callers ask for the bodies.
+        if prefix is None && include_tests {
           let test_name = match name {
             Some((raw_name, _)) => Some(decode_string_literal(raw_name, loc))
             None => None
@@ -13224,6 +14118,7 @@ fn extract_program_with_prefix(
         method_quantifiers~,
         params~,
         ret_ty~,
+        err_ty~,
         body~,
         loc~,
         attrs~,
@@ -13267,6 +14162,7 @@ fn extract_program_with_prefix(
                     method_quantifiers~,
                     params~,
                     ret_ty~,
+                    err_ty~,
                     body~,
                     loc~,
                     ctx,
@@ -13283,6 +14179,7 @@ fn extract_program_with_prefix(
                 method_quantifiers~,
                 params~,
                 ret_ty~,
+                err_ty~,
                 body~,
                 loc~,
                 ctx,
@@ -13646,6 +14543,78 @@ fn const_not_foldable_message(expr : @syntax.Expr) -> String {
 /// The source location of a top-level initializer expression, for
 /// the `const` non-foldable diagnostic. Every `@syntax.Expr`
 /// variant carries a `loc~` field.
+///|
+/// A short kind name for a parser `Expr` variant, used to name
+/// the unsupported construct in first errors. Covers the variants
+/// without a dedicated extraction arm; the exact set drifts with
+/// the parser, so anything unlisted falls back to "expression".
+fn expr_kind_name(expr : @syntax.Expr) -> String {
+  match expr {
+    @syntax.Infix(..) => "infix expression"
+    @syntax.Unary(..) => "unary expression"
+    @syntax.Group(..) => "grouped expression"
+    @syntax.Ident(..) => "identifier"
+    @syntax.Constr(..) => "constructor expression"
+    @syntax.Constant(..) => "constant expression"
+    @syntax.Apply(..) => "function application"
+    @syntax.DotApply(..) => "method call"
+    @syntax.Array(..) => "array literal"
+    @syntax.Tuple(..) => "tuple literal"
+    @syntax.If(..) => "if expression"
+    @syntax.While(..) => "while loop"
+    @syntax.For(..) => "for loop"
+    @syntax.ForEach(..) => "for-each loop"
+    @syntax.Function(..) => "function literal"
+    @syntax.Let(..) => "let binding"
+    @syntax.LetFn(..) => "let fn binding"
+    @syntax.LetAnd(..) => "let and binding"
+    @syntax.Sequence(..) => "sequence"
+    @syntax.Match(..) => "match expression"
+    @syntax.Try(..) => "try expression"
+    @syntax.TryOperator(..) => "try operator"
+    @syntax.Defer(..) => "defer expression"
+    @syntax.ErrDefer(..) => "err defer expression"
+    @syntax.Record(..) => "record literal"
+    @syntax.RecordUpdate(..) => "record update"
+    @syntax.Field(..) => "field access"
+    @syntax.Method(..) => "method reference"
+    @syntax.As(..) => "as expression"
+    @syntax.Mutate(..) => "mutation expression"
+    @syntax.Guard(..) => "guard expression"
+    @syntax.Is(..) => "is pattern test"
+    @syntax.Constraint(..) => "constraint expression"
+    @syntax.MultilineString(..) => "multiline string"
+    @syntax.Interp(..) => "interpolated string"
+    @syntax.BytesInterp(..) => "interpolated bytes"
+    @syntax.Map(..) => "map literal"
+    @syntax.ArraySpread(..) => "array spread"
+    @syntax.ListComprehension(..) => "list comprehension"
+    @syntax.ArrayGet(..) => "array indexing"
+    @syntax.ArrayGetSlice(..) => "array slice"
+    @syntax.ArraySet(..) => "array assignment"
+    @syntax.ArrayAugmentedSet(..) => "augmented array assignment"
+    @syntax.LabelledBlock(..) => "labelled block"
+    @syntax.Pipe(..) => "pipe expression"
+    @syntax.RevPipe(..) => "reverse pipe expression"
+    @syntax.Assign(..) => "assignment"
+    @syntax.Hole(..) => "hole"
+    @syntax.Return(..) => "return expression"
+    @syntax.Raise(..) => "raise expression"
+    @syntax.Quantifier(..) => "quantifier expression"
+    @syntax.Implies(..) => "implication expression"
+    @syntax.ProofAssert(..) => "proof assert"
+    @syntax.ProofLet(..) => "proof let"
+    @syntax.Unit(..) => "unit literal"
+    @syntax.Break(..) => "break expression"
+    @syntax.Continue(..) => "continue expression"
+    @syntax.TemplateWriting(..) => "template writing"
+    @syntax.StaticAssert(..) => "static assert"
+    @syntax.LetMut(..) => "let mut binding"
+    @syntax.LexScan(..) => "lexmatch/lexscan"
+    _ => "expression"
+  }
+}
+
 fn const_init_loc(expr : @syntax.Expr) -> @basic.Location {
   match expr {
     Infix(loc~, ..) => loc
@@ -14301,6 +15270,7 @@ fn collect_import_ctx(
     valtype_tuples: Map([]),
     tuple_structs: Map([]),
     target: "native",
+    surface_cache: Map([]),
   }
 }
 
@@ -14888,6 +15858,18 @@ fn intrinsic_body(
       }
       SStringViewIter(SVar(params[0].0))
     }
+    "%string.code_unit_iter" => {
+      // Core `String::code_unit_iter` (builtin/string.mbt): the
+      // String twin of the StringView intrinsic, over the string's
+      // UTF-16 code units from index 0.
+      if !is_receiver("String") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SStringCodeUnitIter(SVar(params[0].0))
+    }
     "%bytesview.rev_iter" => {
       // Core `BytesView::rev_iter` (core `builtin/bytesview.mbt`):
       // the chain-root intrinsic spelling of the ordinary
@@ -15335,6 +16317,141 @@ fn inline_prim_name(stubs : @syntax.FuncStubs) -> String? {
 }
 
 ///|
+/// The `$moonbit.*` runtime-stub name of a plain
+/// `fn ... = "$moonbit.<name>"` declaration (the parser keeps the
+/// raw literal text, like `%` stubs), or `None` for any other
+/// declaration body. Only the two names the pinned core uses are
+/// recognized here; other `$moonbit.*` names fall through to the
+/// ordinary `DeclStubs` rejection.
+fn moonbit_prim_name(decl_body : @syntax.DeclBody) -> String? {
+  match decl_body {
+    DeclStubs(stubs) =>
+      match stubs {
+        @syntax.Embedded(language~, code~) =>
+          match language {
+            None =>
+              match code {
+                @syntax.CodeString(name) =>
+                  if name.starts_with("$moonbit.") {
+                    Some(name)
+                  } else {
+                    None
+                  }
+                _ => None
+              }
+            Some(_) => None
+          }
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+/// Extract a `$moonbit.*` runtime-stub declaration as an ordinary
+/// function whose body is the subset node the stub models: the
+/// two names the pinned core uses are `$moonbit.unsafe_make_string`
+/// (`SStringMake`) and `$moonbit.unsafe_bytes_sub_string`
+/// (`SBytesToString`). Parameter and return types come from the
+/// declaration itself, so callers see the exact core signature.
+fn extract_moonbit_prim_fun(
+  fun_decl : @syntax.FunDecl,
+  name : String,
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubFunc raise FrontendError {
+  let (type_params, constraints) = extract_quantifiers(
+    fun_decl.quantifiers,
+    fun_decl.loc,
+    ctx,
+  )
+  let (params, param_kinds) = match fun_decl.decl_params {
+    Some(parameter_list) =>
+      extract_intrinsic_params(parameter_list, type_params, ctx)
+    None => ([], [])
+  }
+  // The synthesized body references the declared parameters by
+  // name, in declaration order; the two `$moonbit.*` shapes the
+  // pinned core uses take exactly two / three positional
+  // parameters.
+  let body = match name {
+    "$moonbit.unsafe_make_string" =>
+      match params {
+        [(first, _), (second, _)] => SStringMake(SVar(first), SVar(second))
+        _ =>
+          raise error_at(
+            loc,
+            "'$moonbit.unsafe_make_string' takes exactly two parameters in the subset",
+          )
+      }
+    "$moonbit.unsafe_bytes_sub_string" =>
+      match params {
+        [(first, _), (second, _), (third, _)] =>
+          SBytesToString(SVar(first), SVar(second), SVar(third))
+        _ =>
+          raise error_at(
+            loc,
+            "'$moonbit.unsafe_bytes_sub_string' takes exactly three parameters in the subset",
+          )
+      }
+    _ =>
+      raise error_at(
+        loc,
+        "unsupported '$moonbit.*' runtime stub '\{name}' in the subset",
+      )
+  }
+  let ret = match fun_decl.return_type {
+    Some(ty) => extract_type(ty, type_params, ctx)
+    None => TyUnit
+  }
+  let recv = match fun_decl.type_name {
+    Some(type_name) => builtin_receiver_name(type_name)
+    None => None
+  }
+  let params = match recv {
+    Some(recv_) => {
+      let rewritten : Array[(String, Ty)] = []
+      for (param_name, param_ty) in params {
+        rewritten.push((param_name, materialize_self_ty(param_ty, recv_)))
+      }
+      rewritten
+    }
+    None => params
+  }
+  let ret = match recv {
+    Some(recv_) => materialize_self_ty(ret, recv_)
+    None => ret
+  }
+  let bare_name = match recv {
+    Some(recv) => recv + "::" + fun_decl.name.name
+    None => fun_decl.name.name
+  }
+  {
+    name: match ctx.name_prefix {
+      Some(alias_) => imported_name(alias_, bare_name)
+      None => bare_name
+    },
+    type_params,
+    constraints,
+    params,
+    param_kinds,
+    ret,
+    err_ty: None,
+    body: Some(body),
+    is_pub: match fun_decl.vis {
+      Pub(..) => true
+      _ => false
+    },
+    intrinsic: None,
+    self_mutable: false,
+    receiver: recv,
+    extern_symbol: None,
+    is_async: fun_decl.is_async is Some(_),
+    nocancel_: fun_decl.nocancel_ is Some(_),
+  }
+}
+
+///|
 /// The C symbol of an `extern "C" fn ... = "symbol"` stub, or
 /// `None` for any other stub shape. Only the plain
 /// `Embedded("C", CodeString(symbol))` form qualifies: `"js"`
@@ -15346,8 +16463,10 @@ fn inline_prim_name(stubs : @syntax.FuncStubs) -> String? {
 fn extern_c_symbol(stubs : @syntax.FuncStubs) -> String? {
   match stubs {
     @syntax.Embedded(language~, code~) =>
+      // Core spells the C boundary both ways (`extern "C"` in
+      // `double_fma_native.mbt`, `extern "c"` in `hasher.mbt`).
       match language {
-        Some("C") =>
+        Some("C") | Some("c") =>
           match code {
             @syntax.CodeString(symbol) => Some(symbol)
             _ => None
@@ -15363,10 +16482,15 @@ fn extern_c_symbol(stubs : @syntax.FuncStubs) -> String? {
 /// boundary in this subset: the scalar widths (`Int`/`UInt`/
 /// `Int16`/`UInt16`/`Byte`/`Char` -> `i32`, `Int64`/`UInt64` ->
 /// `i64`, `Float` -> `f32`, `Double` -> `f64`, `Bool` -> `i1`,
-/// `Unit` -> `void` on the return side). Heap objects (String,
-/// containers, structs, enums, functions) and generic/type
-/// parameters have no agreed C representation here, so they are
-/// rejected explicitly instead of silently miscompiling.
+/// `Unit` -> `void` on the return side) and `FixedArray[Byte]`,
+/// which crosses as the payload pointer of a bytes-shaped
+/// allocation (`moonbit_rt_get_random` reads its length from the
+/// header `meta` and writes through the payload, exactly the
+/// layout `FixedArray[Byte]` lowers to). Other heap objects
+/// (String, containers, structs, enums, functions) and
+/// generic/type parameters have no agreed C representation here,
+/// so they are rejected explicitly instead of silently
+/// miscompiling.
 fn is_extern_c_scalar(ty : Ty) -> Bool {
   match ty {
     TyInt
@@ -15381,6 +16505,7 @@ fn is_extern_c_scalar(ty : Ty) -> Bool {
     | TyDouble
     | TyBool
     | TyUnit => true
+    TyFixedArray(elem) => elem is TyByte
     _ => false
   }
 }
@@ -15435,6 +16560,9 @@ fn prim_self_ty(name : String) -> Ty? {
     // `%string_eq`) handled by `check_prim` / lowering, so it is
     // accepted as an inline-primitive impl target.
     "String" => Some(TyString)
+    // `Bytes` likewise: its `Eq` impl is the `%bytes.equal`
+    // inline primitive, handled by `check_prim` / lowering.
+    "Bytes" => Some(TyBytes)
     "Error" => Some(TyError)
     _ => None
   }
@@ -15696,6 +16824,8 @@ fn extract_inline_prim_impl(
     has_self_param,
     self_mutable: false,
     is_blanket: false,
+    // Inline-primitive impls are total operations: no error type.
+    err_ty: None,
   }
 }
 
@@ -15973,7 +17103,21 @@ fn inline_prim_known(name : String) -> Bool {
     | "%async.suspend"
     | "%async.run"
     | "%async.raise_cancellation_signal"
-    | "%async.capture_cancellation" => true
+    | "%async.capture_cancellation"
+    | "%int.min"
+    | "%int.max"
+    | "%uint.min"
+    | "%uint.max"
+    | "%int64.min"
+    | "%int64.max"
+    | "%uint64.min"
+    | "%uint64.max"
+    | "%int16.min"
+    | "%int16.max"
+    | "%f32.min"
+    | "%f32.max"
+    | "%f64.min"
+    | "%f64.max" => true
     _ => false
   }
 }
@@ -16125,6 +17269,7 @@ fn prim_impl_sig(
     ("to_json", TyError) if is_trait("ToJson") => []
     ("equal", TyString) if is_trait("Eq") => [TyString]
     ("not_equal", TyString) if is_trait("Eq") => [TyString]
+    ("equal", TyBytes) if is_trait("Eq") => [TyBytes]
     _ =>
       raise error_at(
         loc,
@@ -16217,7 +17362,8 @@ fn prim_impl_ret(
     | ("equal", TyFloat)
     | ("equal", TyBool)
     | ("equal", TyChar)
-    | ("equal", TyString) if is_trait("Eq") => TyBool
+    | ("equal", TyString)
+    | ("equal", TyBytes) if is_trait("Eq") => TyBool
     ("not_equal", TyInt)
     | ("not_equal", TyInt64)
     | ("not_equal", TyUInt)
@@ -16527,6 +17673,15 @@ fn intrinsic_return_type(
         raise error_at(
           loc,
           "intrinsic '\{intrinsic}' is only defined on StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%string.code_unit_iter" =>
+      if receiver_name == "String" {
+        TyIter(TyUInt16)
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String in the subset, found receiver '\{receiver_name}'",
         )
       }
     "%bytesview.rev_iter" =>

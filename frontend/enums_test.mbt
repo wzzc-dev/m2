@@ -27,9 +27,9 @@ test "enum construction and constructor-pattern match lower to tag dispatch" {
   // Layout indices are word offsets into the flattened table:
   // Circle = 0, Square = 2, Dot = 4 (each entry is 2 words here,
   // no counted args).
-  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 0, i32 0, i32 4)")
-  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 2, i32 1, i32 8)")
-  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 4, i32 2, i32 1)")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 2, i32 0, i32 4)")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 4, i32 1, i32 8)")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 6, i32 2, i32 1)")
   // Tag is read from the header `meta` field (struct { i32, i32 }
   // field 1 after the -8 step back to the header).
   assert_has(ir, "getelementptr { i32, i32 }, ptr")

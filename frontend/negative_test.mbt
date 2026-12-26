@@ -81,9 +81,10 @@ test "errors: unsupported function declarations and modifiers" {
   // Generic functions and trait constraints are supported (see
   // traits_test.mbt); a constraint naming an undeclared trait is
   // rejected. Multiple `+`-separated constraints are accepted and
-  // checked independently (see small_classes_test.mbt).
+  // checked independently (see small_classes_test.mbt). `Show` is
+  // a prelude trait now, so use a genuinely undeclared name.
   expect_failure(
-    "fn [T : Show] show(x : T) -> T { x }\nfn f() -> Int { show(1) }", "has a constraint on type parameter 'T' requiring unknown trait 'Show'",
+    "fn [T : NoSuchTrait] show(x : T) -> T { x }\nfn f() -> Int { show(1) }", "has a constraint on type parameter 'T' requiring unknown trait 'NoSuchTrait'",
   )
   // Attributes are accepted and ignored (see attributes_test.mbt);
   // only unknown attribute names are rejected.
@@ -332,8 +333,10 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
+  // Record patterns are supported for struct scrutinees; on a
+  // non-struct scrutinee they are rejected by shape.
   expect_failure(
-    record_pattern, "record patterns are not supported in the subset",
+    record_pattern, "record pattern cannot match a non-struct scrutinee",
   )
   let map_pattern =
     #|fn f(x : Int) -> Int {
@@ -342,7 +345,11 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(map_pattern, "map patterns are not supported in the subset")
+  // Map patterns are supported for Map[String, V] scrutinees; on
+  // a non-map scrutinee they are rejected by shape.
+  expect_failure(
+    map_pattern, "map pattern cannot match a Int scrutinee (only Map[String, V] is supported)",
+  )
   // Range and or-patterns are supported now (see
   // match_patterns_test.mbt); only non-literal bounds and
   // inconsistently-binding or-branches are rejected.
@@ -367,16 +374,16 @@ test "errors: unsupported patterns and match guards" {
   expect_failure(
     or_bind_mismatch, "or-pattern branches must bind the same names in match",
   )
-  let alias_pattern =
+  // Aliased patterns (`pat as name`) are supported now (see
+  // match_patterns_test.mbt).
+  let _alias_source =
     #|fn f(x : Int) -> Int {
     #|  match x {
     #|    0 as y => 1
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(
-    alias_pattern, "aliased patterns are not supported in the subset",
-  )
+  let _ = ir_of(_alias_source)
   let typed_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {

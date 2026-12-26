@@ -266,7 +266,7 @@ test "bytes get produces an Option[Byte]" {
     ),
   )
   assert_has(ir, "load i8")
-  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 0, i32 0, i32 4)")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 2, i32 0, i32 4)")
 }
 
 ///|
@@ -352,7 +352,7 @@ test "bytes is_empty covers Bytes and BytesView" {
     ),
   )
   assert_has(
-    ir_view, "call ptr @mb_regular_make_raw_tagged(i32 0, i32 0, i32 8)",
+    ir_view, "call ptr @mb_regular_make_raw_tagged(i32 2, i32 0, i32 8)",
   )
   assert_has(ir_view, "moonbit_decref")
 }
@@ -385,7 +385,7 @@ test "bytes get_view produces an Option[BytesView] with range checks" {
       #|}
     ),
   )
-  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 0, i32 0, i32 8)")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 2, i32 0, i32 8)")
   assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
   // `get_view` borrows the backing Bytes without taking ownership.
   assert_has(ir, "moonbit_decref")

@@ -44,8 +44,10 @@ test "errors: length() and string typing rules" {
   expect_failure(
     "fn f(s : String) -> Int { s.length(1) }", "'.length()' takes no arguments in the subset",
   )
+  // A plain `let` Array binding is a valid push receiver (the
+  // shell mutates in place); a non-Array `let` binding is not.
   expect_failure(
-    "fn f(xs : Array[Int]) -> Int { xs.push(1) }", "'.push()' receiver 'xs' must be a 'let mut' variable",
+    "fn f() -> Int { let s = \"x\"; s.push(1) }", "'.push()' receiver 's' must be a 'let mut' variable",
   )
   expect_failure(
     "fn f() -> String { \"a\" + 1 }", "right operand of '+': expected String, found Int",
@@ -73,7 +75,13 @@ test "errors: array iteration and string literal escapes" {
     "fn f() -> String { \"bad \\u{12\" }", "unterminated '\\u{...}' escape",
   )
   expect_failure(
-    "fn f() -> String { \"bad \\u{12345}\" }", "'\\u{...}' escape must have at most 4 hex digits",
+    "fn f() -> String { \"bad \\u{1234567}\" }", "'\\u{...}' escape must have at most 6 hex digits",
+  )
+  expect_failure(
+    "fn f() -> String { \"bad \\u{110000}\" }", "'\\u{...}' escape must be a valid Unicode scalar value",
+  )
+  expect_failure(
+    "fn f() -> String { \"bad \\u{D800}\" }", "'\\u{...}' escape must be a valid Unicode scalar value",
   )
   expect_failure(
     "fn f() -> String { \"bad \\u{}\" }", "'\\u{...}' escape must have at least one hex digit",
@@ -82,8 +90,10 @@ test "errors: array iteration and string literal escapes" {
 
 ///|
 test "errors: unsupported array and string constructs" {
+  // Spread literals are supported for Array/Bytes sources; a
+  // non-array spread operand is rejected.
   expect_failure(
-    "fn f() -> Array[Int] { [..[1, 2]] }", "array spread literals are not supported in the subset",
+    "fn f() -> Array[Int] { [..1] }", "array spread literal source must be an Array, FixedArray or ArrayView, found Int",
   )
   expect_failure(
     "fn f() -> Int { [for i, j in 0..<3 => i].length() }", "list comprehension over an Iter supports only a single loop variable",

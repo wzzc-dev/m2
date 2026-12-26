@@ -274,11 +274,15 @@ test "errors: valued break in loops without nobreak is rejected" {
     ),
     "valued 'break' in a 'for x in ...' loop without a 'nobreak' block is not supported in the subset; add a 'nobreak' block or remove the break value",
   )
+  // A body that can fall through to the step keeps the loop
+  // Unit-valued, so a valued break is rejected; a body whose every
+  // path breaks/continues/returns is valued instead (see the
+  // `valued for` acceptance tests).
   expect_failure(
     (
-      #|fn f(n : Int) -> Int {
+      #|fn f(n : Int, c : Bool) -> Int {
       #|  for i = 0; i < n; i = i + 1 {
-      #|    break 1
+      #|    if c { break 1 }
       #|  }
       #|  0
       #|}

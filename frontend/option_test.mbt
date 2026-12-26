@@ -16,7 +16,7 @@ test "Option[Int] parameter and Some/None match" {
   let ir = ir_of(source)
   assert_has(ir, "define i32 @unwrap_or(ptr %x, i32 %fallback)")
   assert_has(ir, "call void @moonbit_decref(ptr")
-  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 0, i32 0, i32 4)")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged(i32 2, i32 0, i32 4)")
   let riscv = riscv_of(source)
   let aarch64 = aarch64_of(source)
 }
