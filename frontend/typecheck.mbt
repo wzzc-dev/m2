@@ -21396,17 +21396,24 @@ fn check_expr_mut_try(
         result_ty,
       )
     }
-    SListComp(names, iterable, guard_opt, body) => {
+    SListComp(loop_pats, iterable, guard_opt, body) => {
       // Desugared, exactly as core elaborates a comprehension:
       //   let mut __comp_acc : Array[Elem] = []
-      //   for names in iterable { if guard { __comp_acc.push(body) } }
+      //   for <element> in iterable {
+      //     match <element> { <loop_pats> => if guard { __comp_acc.push(body) } }
+      //   }
       //   __comp_acc
-      // The accumulator's element type is unknown until the body
-      // is checked, so the body is checked first (in the loop-binder
-      // environment, with the enclosing `expected` array element
-      // type as its expectation) and the accumulator is then built
-      // as a typed `TELetMut` wrapping a `TEForEachArray` loop
-      // whose body pushes the already-checked element.
+      // Each loop pattern is tested against the element (or the
+      // (index, element) pair for a dual binder); only on a match
+      // do the guard and body run. The accumulator's element type
+      // is unknown until the body is checked, so the body is
+      // checked first (in the loop-binder environment, with the
+      // enclosing `expected` array element type as its
+      // expectation) and the accumulator is then built as a typed
+      // `TELetMut` wrapping a `TEForEachArray` loop whose body
+      // pushes the already-checked element. The loop itself binds
+      // a hidden element variable; the pattern match re-binds the
+      // source-level names inside the loop body.
       let iterable_typed = check_expr_mut_try(
         iterable, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
@@ -21422,22 +21429,22 @@ fn check_expr_mut_try(
         | ResUninitializedArray(elem)
         | ResArrayView(elem)
         | ResMutArrayView(elem) =>
-          match names.length() {
+          match loop_pats.length() {
             1 => [elem]
             _ => [ResInt, elem]
           }
         ResBytes | ResBytesView =>
-          match names.length() {
+          match loop_pats.length() {
             1 => [ResByte]
             _ => [ResInt, ResByte]
           }
         ResString | ResStringView =>
-          match names.length() {
+          match loop_pats.length() {
             1 => [ResChar]
             _ => [ResInt, ResChar]
           }
         ResIter(elem) =>
-          match names.length() {
+          match loop_pats.length() {
             1 => [elem]
             _ =>
               raise FrontendError(
@@ -21449,9 +21456,18 @@ fn check_expr_mut_try(
             "list comprehension iterable must be an Array, FixedArray, ReadOnlyArray, UninitializedArray, ArrayView, MutArrayView, Bytes, BytesView, String, StringView or Iter type, found \{res_name(other)}",
           )
       }
+      // The loop binds one hidden variable per binder (the
+      // element for a single binder, `(index, element)` for a
+      // dual binder); the source patterns are checked against
+      // their binder's type and bound into `body_env` below.
+      let hidden_elem_name = "__comp_elem"
       let body_env = env.copy()
-      for (name, binder_ty) in names.zip(binder_tys) {
-        body_env.set(name, res_to_ty(binder_ty))
+      let mut pat_index = 0
+      for loop_pat in loop_pats {
+        let binder_decl = res_to_ty(binder_tys[pat_index])
+        check_pattern(loop_pat, binder_decl, ctx)
+        bind_pattern(loop_pat, binder_decl, body_env, ctx)
+        pat_index = pat_index + 1
       }
       let body_loops = loops.copy()
       body_loops.push({ label: None, is_loop: true, binders: [], })
@@ -21646,8 +21662,49 @@ fn check_expr_mut_try(
             "list comprehension element must be an integer, Float, Double, Bool, String, an Array, a FixedArray, a struct/enum value, a tuple or a function value in the subset, found \{res_name(elem_ty)}",
           )
       }
+      // Wrap the guard/body push in one match per loop binder,
+      // innermost on the element: a non-trivial loop pattern
+      // tests its binder (binding only on a match), while a bare
+      // `Var` pattern binds unconditionally. The guard/body was
+      // already checked in the fully-bound environment above, so
+      // each match only re-binds at lowering time.
+      let mut wrapped_body = push_body
+      let mut wrap_index = loop_pats.length()
+      while wrap_index > 0 {
+        wrap_index = wrap_index - 1
+        let binder_name = if loop_pats.length() == 1 || wrap_index == 1 {
+          hidden_elem_name
+        } else {
+          "__comp_idx"
+        }
+        wrapped_body = mk(
+          TEMatch(
+            mk(TEVar(binder_name), binder_tys[wrap_index]),
+            [
+              {
+                pattern: loop_pats[wrap_index],
+                guard_: None,
+                body: wrapped_body,
+              },
+              { pattern: SPWild, guard_: None, body: mk(TEUnitLit, ResUnit), },
+            ],
+          ),
+          ResUnit,
+        )
+      }
       let loop_typed = mk(
-        TEForEachArray(names, iterable_typed, [], [], push_body, None, None),
+        TEForEachArray(
+          match loop_pats.length() {
+            1 => [hidden_elem_name]
+            _ => ["__comp_idx", hidden_elem_name]
+          },
+          iterable_typed,
+          [],
+          [],
+          wrapped_body,
+          None,
+          None,
+        ),
         ResUnit,
       )
       let acc_typed = mk(TEArrayLit([]), ResArray(elem_ty))
@@ -24294,21 +24351,18 @@ fn collect_free_vars(
   }
   match expr {
     SVar(name) => record(name)
-    SListComp(names, iterable, guard_opt, body) => {
+    SListComp(loop_pats, iterable, guard_opt, body) => {
       collect_free_vars(iterable, bound, out)
       let extended = bound.copy()
-      for name in names {
-        extended.push(name)
+      for loop_pat in loop_pats {
+        collect_pattern_bindings(loop_pat, extended)
       }
       match guard_opt {
         None => ()
         Some(GBool(guard_expr)) => collect_free_vars(guard_expr, extended, out)
         Some(GIs(scrutinee, pattern)) => {
           collect_free_vars(scrutinee, extended, out)
-          let pat_bound = bound.copy()
-          for name in names {
-            pat_bound.push(name)
-          }
+          let pat_bound = extended.copy()
           collect_pattern_bindings(pattern, pat_bound)
           collect_free_vars(body, pat_bound, out)
           return ()
@@ -28360,11 +28414,11 @@ fn collect_name_refs(
   }
   match expr {
     SVar(name) => record(name)
-    SListComp(names, iterable, guard_opt, body) => {
+    SListComp(loop_pats, iterable, guard_opt, body) => {
       collect_name_refs(iterable, bound, out, type_refs)
       let extended = bound.copy()
-      for name in names {
-        extended.push(name)
+      for loop_pat in loop_pats {
+        collect_pattern_bindings(loop_pat, extended)
       }
       match guard_opt {
         None => ()
@@ -30015,10 +30069,10 @@ fn rewrite_reexport_refs(
   }
   match expr {
     SVar(name) => SVar(rewrite_name(name))
-    SListComp(names, iterable, guard_opt, body) => {
+    SListComp(loop_pats, iterable, guard_opt, body) => {
       let extended = bound.copy()
-      for name in names {
-        extended.push(name)
+      for loop_pat in loop_pats {
+        collect_pattern_bindings(loop_pat, extended)
       }
       let body_bound = match guard_opt {
         Some(GIs(_, pattern)) => {
@@ -30036,7 +30090,7 @@ fn rewrite_reexport_refs(
           Some(GIs(rewrite_reexport_refs(scrutinee, extended, table), pattern))
       }
       SListComp(
-        names,
+        loop_pats,
         rewrite_reexport_refs(iterable, bound, table),
         new_guard,
         rewrite_reexport_refs(body, body_bound, table),
@@ -31208,10 +31262,10 @@ fn rewrite_variant_refs(
       } else {
         SVar(name)
       }
-    SListComp(names, iterable, guard_opt, body) => {
+    SListComp(loop_pats, iterable, guard_opt, body) => {
       let extended = bound.copy()
-      for name in names {
-        extended.push(name)
+      for loop_pat in loop_pats {
+        collect_pattern_bindings(loop_pat, extended)
       }
       let body_bound = match guard_opt {
         Some(GIs(_, pattern)) => {
@@ -31242,7 +31296,7 @@ fn rewrite_variant_refs(
           )
       }
       SListComp(
-        names,
+        loop_pats.map(rewrite_pattern),
         rewrite_variant_refs(
           iterable, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),

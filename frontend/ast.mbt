@@ -901,10 +901,14 @@ priv enum SubExpr {
   /// extraction). `guard` is either a plain Bool expression
   /// (`Some(GBool(expr))`) or a pattern guard `scrutinee is pat`
   /// (`Some(GIs(scrutinee, pattern))`): the pattern's bindings are
-  /// in scope in `body` only when it matches. Typecheck desugars
-  /// this into a `let mut` accumulator + `SForEachArray` loop +
-  /// `if`/`match` push, so lowering needs no comprehension path.
-  SListComp(Array[String], SubExpr, ListCompGuard?, SubExpr)
+  /// in scope in `body` only when it matches. Each loop pattern is
+  /// a full `SubPattern` (a bare `Var` binds the element directly;
+  /// a constructor/record pattern tests each element and binds
+  /// only on match), in source order. Typecheck desugars this
+  /// into a `let mut` accumulator + `SForEachArray` loop + a
+  /// `match` that pushes only on pattern success, so lowering
+  /// needs no comprehension path.
+  SListComp(Array[SubPattern], SubExpr, ListCompGuard?, SubExpr)
   /// `raise Effect.op(args)` -- an effect operation call.
   SRaise(String, String, Array[SubExpr])
   /// `handle { body } with Effect { op(pats) => handler_body ... }`.
@@ -6964,7 +6968,7 @@ fn extract_expr(
           loc, "iterator list comprehensions (|for …|) are not supported in the subset",
         )
       }
-      let (names, iterable) = match kind {
+      let (loop_pats, names, iterable) = match kind {
         Foreach(patterns~, expr~, init~, continue_block~) => {
           if init.length() != 0 || continue_block.length() != 0 {
             raise error_at(
@@ -6978,23 +6982,23 @@ fn extract_expr(
               "list comprehensions support one or two loop variables in the subset, got \{patterns_list.length()}",
             )
           }
+          // Each loop position is a full pattern: a bare `Var`
+          // binds the element directly (the common case), a
+          // constructor/record pattern tests the element and
+          // binds only on a match (core `bigint_wide.mbt`'s
+          // `[ for _ in 0..<16 => … ]` discards via `Any`).
+          // Typecheck wraps the body in a match per non-trivial
+          // pattern, so extraction only needs the bound names.
+          let loop_pats : Array[SubPattern] = []
           let names : Array[String] = []
           for pattern in patterns_list {
-            let binder = match pattern {
-              Var(binder) => binder
-              _ =>
-                raise error_at(
-                  loc, "list comprehensions only support variable loop patterns in the subset",
-                )
+            let subpat = extract_pattern(pattern, ctx)
+            loop_pats.push(subpat)
+            for name in pattern_bound_names(pattern) {
+              names.push(name)
             }
-            if binder.name == "_" {
-              raise error_at(
-                loc, "discarded list-comprehension variable '_' is not supported in the subset",
-              )
-            }
-            names.push(binder.name)
           }
-          (names, extract_expr(expr, ctx))
+          (loop_pats, names, extract_expr(expr, ctx))
         }
         For(..) =>
           raise error_at(
@@ -7038,7 +7042,7 @@ fn extract_expr(
       for _ in names {
         let _ = ctx.bound_names.pop()
       }
-      SListComp(names, iterable, guard_opt, body_expr)
+      SListComp(loop_pats, iterable, guard_opt, body_expr)
     }
     ArrayGet(array~, index~, loc~) => {
       let _ = loc
@@ -15639,9 +15643,16 @@ fn intrinsic_body(
   let receiver_name = match receiver {
     Some(name) => name
     None =>
+      // A plain function with no mapping arm is unmapped; a
+      // *mapped* plain function (`%char.to_string`, `%v128.*`,
+      // `%u64.mul_wide`) never reaches here — the guards above
+      // return or raise first. The distinct `no receiver`
+      // wording keeps the two apart: `extract_intrinsic_fun`
+      // falls back to the declared body for this arm only when
+      // the declaration also carries `#borrow(...)`.
       raise error_at(
         loc,
-        "unsupported intrinsic '\{intrinsic}': only the 36 A-class, 2 B-class, 13 C-class, 8 FixedArray blit-class, 24 bytes/unsafe-class and supported v128-class intrinsics are supported in the subset",
+        "unsupported intrinsic '\{intrinsic}' with no receiver: only the 36 A-class, 2 B-class, 13 C-class, 8 FixedArray blit-class, 24 bytes/unsafe-class and supported v128-class intrinsics are supported in the subset",
       )
   }
   let is_receiver = (name : String) => receiver_name == name
@@ -16274,6 +16285,13 @@ fn extract_intrinsic_fun(
   // (core's `#intrinsic` declarations in `encoding/utf8`, whose
   // intrinsic only accelerates the non-js backends) is extracted as
   // an ordinary function from its `DeclBody` instead of raising.
+  // Core marks those declarations with a `#borrow(...)` attribute
+  // (the fallback operates on borrowed views); that attribute is
+  // what distinguishes a legitimate fallback declaration from an
+  // unmapped plain function with a body, which stays an error.
+  let has_borrow = fun_decl.attrs.to_array().any(fn(attr) {
+    attr.name() == Some("borrow")
+  })
   let mut fallback_body : SubExpr? = None
   let body = intrinsic_body(
     intrinsic,
@@ -16288,15 +16306,19 @@ fn extract_intrinsic_fun(
       // receiver/arity grounds (e.g. `%array.get` on `String`,
       // `%v128.i8x16_splat` with a receiver) must keep its
       // specific error, and a declaration with no body keeps the
-      // unsupported-intrinsic error. The unmapped-name rejection
-      // is the catch-all arm's message.
-      // The catch-all `_ =>` arm is the only rejection carrying
-      // `on receiver`; the no-receiver form of the same message is
-      // a *mapped* name spelled as a plain function and keeps its
-      // error. Only the `on receiver` form (unmapped name) may
-      // fall back to the declared body.
+      // unsupported-intrinsic error. The receiver-style
+      // unmapped-name rejection (the catch-all arm's `on receiver`
+      // message) always falls back. The plain-function form
+      // (`with no receiver:`) falls back only when the declaration
+      // also carries a `#borrow(...)` attribute: core's fallback
+      // declarations in `encoding/utf8` all do, while an
+      // unmapped plain function such as `%nope.foo` does not.
+      // A *mapped* name spelled as a plain function reaches the
+      // plain-function guards instead, which never carry the
+      // generic `unsupported intrinsic` prefix.
       if message.contains("unsupported intrinsic '\{intrinsic}'") &&
-        message.contains(" on receiver ") {
+        (message.contains(" on receiver ") ||
+        (message.contains(" with no receiver:") && has_borrow)) {
         // Catch-all (unmapped name): fall through to the declared
         // body when there is one; a `no fallback` declaration
         // keeps the unsupported-intrinsic error.
