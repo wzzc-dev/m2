@@ -329,17 +329,18 @@ test "#valtype on a struct is accepted and ignored" {
 }
 
 ///|
-test "deriving on a struct is still rejected by name" {
-  expect_failure(
-    (
-      #|#derive(Eq)
-      #|struct S {
-      #|  x : Int32
-      #|}
-      #|fn main() -> Int { 1 }
-    ),
-    "deriving on struct 'S' is not supported",
-  )
+test "#derive on a struct is accepted and ignored (no trait impl synthesized)" {
+  // The declaration extracts as an ordinary struct; derived
+  // trait impls (Eq/Hash/Debug) are never synthesized, matching
+  // the acceptance of `#derive` on structs in core's dependency
+  // closure (`hashmap`'s `Entry`, `immut/vector`'s `Empty`).
+  let source =
+    #|#derive(Eq, @debug.Debug)
+    #|struct S {
+    #|  x : Int32
+    #|}
+    #|fn main() -> Int { let s = S::{ x: 1 }; s.x }
+  assert_has(ir_of(source), "define i32 @main()")
 }
 
 ///|

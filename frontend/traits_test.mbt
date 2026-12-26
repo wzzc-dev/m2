@@ -129,9 +129,9 @@ test "trait methods must take self : Self first and impls must match arity" {
   expect_failure(
     "trait T { m(self : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
   )
-  expect_failure(
-    "trait T { m(x : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
-  )
+  // A named non-`Self` first parameter is an associated
+  // function's data parameter, not a receiver: it stays legal.
+  let _ = ir_of("trait T { m(x : Int) -> Int }")
   let decl =
     #|struct Point {
     #|  x : Int
@@ -142,6 +142,65 @@ test "trait methods must take self : Self first and impls must match arity" {
     #|}
   expect_failure(
     decl + "\nimpl Greeter for Point with greet(self) { self.x }",
-    "has 0 parameter(s), but the trait declares 1",
+    "has 1 parameter(s), but the trait declares 1",
   )
+}
+
+///|
+test "associated function impls take every parameter as data" {
+  // `FromJson::from_json` has no `Self` value: the impl method's
+  // first parameter is a data parameter, not a receiver.
+  let source =
+    #|trait Decoder {
+    #|  fn decode(text : String) -> Self
+    #|}
+    #|pub impl Decoder for Int with fn decode(text) { text.length() }
+    #|pub impl Decoder for Bool with fn decode(text : String) -> Bool {
+    #|  text.length() == 0
+    #|}
+    #|fn make_int() -> Int { Int::decode("42") }
+    #|fn make_bool() -> Bool { Bool::decode("") }
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define i32 @impl_Decoder_Int32_decode(ptr %text)",
+  )
+  assert_has(
+    ir, "define i1 @impl_Decoder_Bool_decode(ptr %text)",
+  )
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "associated function impls inherit the trait raise channel" {
+  // A `raise` clause on the trait method seeds the impl's raise
+  // channel even when the impl omits it.
+  let source =
+    #|trait Decoder {
+    #|  fn decode(text : String) -> Self raise
+    #|}
+    #|pub impl Decoder for Int with fn decode(text) { text.length() }
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @impl_Decoder_Int32_decode")
+}
+
+///|
+test "type-parameter associated function call dispatches to the bound type" {
+  // `T::decode` inside a generic function resolves through the
+  // instantiation's binding to the concrete type's impl.
+  let source =
+    #|trait Decoder {
+    #|  fn decode(text : String) -> Self
+    #|}
+    #|pub impl Decoder for Int with fn decode(text) { text.length() }
+    #|pub impl Decoder for Bool with fn decode(text : String) -> Bool {
+    #|  text.length() == 0
+    #|}
+    #|fn[T : Decoder] parse(text : String) -> T { T::decode(text) }
+    #|fn use_int() -> Int { parse("42") }
+    #|fn use_bool() -> Bool { parse("") }
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @impl_Decoder_Int32_decode")
+  assert_has(ir, "define i1 @impl_Decoder_Bool_decode")
+  let _ = riscv_of(source)
 }

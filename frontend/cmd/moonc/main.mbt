@@ -736,10 +736,58 @@ fn derive_project_root(text : String) -> String {
 extern "C" fn mbmoonc_list_dir(dir : String, dir_len : Int32) -> String = "mbmoonc_list_dir"
 
 ///|
+/// Extract the plain `import { ... }` blocks (no `for "..."`
+/// clause) from a package's `moon.pkg`, as `.mbt`-valid text.
+/// `pkgtype(...)` / `options(...)` statements are `moon.pkg`-
+/// only and are dropped; `for "test"` / `for "wbtest"` blocks
+/// are skipped — a dependency's library surface must not see
+/// its test-only imports (they would look like unresolvable
+/// library dependencies and, for `*_wbtest`-style self-imports,
+/// a self-cycle).
+fn moon_pkg_import_blocks(dir : String) -> String {
+  let pkg_file = dir + "/moon.pkg"
+  if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 0 {
+    return ""
+  }
+  let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
+  let mut blocks = ""
+  let mut in_block = false
+  let mut pending = ""
+  for line_v in pkg_text.split("\n") {
+    let line = line_v.to_owned()
+    if !in_block && line.trim().starts_with("import") {
+      in_block = true
+      pending = line + "\n"
+    } else if in_block {
+      pending += line + "\n"
+    }
+    if in_block && line.contains("}") {
+      // The `for "test"` / `for "wbtest"` clause sits on the
+      // CLOSING line (`} for "test"`), not the opening one, so
+      // the whole buffered block is judged only once it ends:
+      // a scoped block is dropped, a plain block is emitted.
+      if !pending.contains(" for ") {
+        blocks += pending
+      }
+      pending = ""
+      in_block = false
+    }
+  }
+  blocks
+}
+
+///|
 /// Read every `.mbt` source file directly inside `dir`
 /// (excluding generated test drivers and markdown files) and
 /// concatenate them in sorted order. Returns `None` when the
 /// directory cannot be listed or has no usable sources.
+/// Official moon requires imports in `moon.pkg`, not in `.mbt`
+/// files, so the package's plain `import` blocks are prepended
+/// unconditionally: dependency bodies use `@alias.Name` for
+/// their own imports (e.g. `debug`'s `pub impl Debug for
+/// @buffer.Buffer`), and without the import context those
+/// qualified names fail with "unimported package" even though
+/// the dependency graph itself was resolved correctly.
 fn read_package_sources(dir : String) -> String? raise {
   let listing = mbmoonc_list_dir(dir, dir.length())
   if listing == "" {
@@ -748,13 +796,14 @@ fn read_package_sources(dir : String) -> String? raise {
   let mut combined = ""
   for name_v in listing.split("\n") {
     let name = name_v.to_owned()
-    // `*_test.mbt` files are test-only: they are not part of the
-    // library surface, and a blackbox `*_test.mbt` may import
-    // the package it tests, which would look like a self-cycle
-    // when the dependency is merged.
+    // `*_test.mbt` and `*_wbtest.mbt` files are test-only: they
+    // are not part of the library surface, and a blackbox
+    // `*_test.mbt` may import the package it tests, which would
+    // look like a self-cycle when the dependency is merged.
     if name.ends_with(".mbt") &&
       !name.starts_with("__generated_driver") &&
-      !name.ends_with("_test.mbt") {
+      !name.ends_with("_test.mbt") &&
+      !name.ends_with("_wbtest.mbt") {
       let text = read_file(dir + "/" + name)
       if combined != "" {
         combined += "\n\n"
@@ -765,7 +814,12 @@ fn read_package_sources(dir : String) -> String? raise {
   if combined == "" {
     None
   } else {
-    Some(combined)
+    let blocks = moon_pkg_import_blocks(dir)
+    if blocks != "" {
+      Some(blocks + "\n" + combined)
+    } else {
+      Some(combined)
+    }
   }
 }
 
@@ -997,38 +1051,21 @@ fn do_build_package(p : Parsed) -> Unit raise {
   // Imports may live in the package's `moon.pkg` instead of a
   // `.mbt` file (official moon requires that form; demo3's
   // packages use the `.mbt` form). When the sources carry no
-  // import block, prepend the `moon.pkg` import block to the
+  // import block, prepend the `moon.pkg` import blocks to the
   // source handed to the frontend as well, so both the
   // dependency collection and the frontend's own import
-  // context see the same imports.
+  // context see the same imports. (In test mode the `for
+  // "test"` / `for "wbtest"` blocks are library-invisible in
+  // the current subset — see `moon_pkg_import_blocks` — so
+  // test-only imports still surface as "unimported package"
+  // until the frontend grows per-mode import contexts.)
   let mut compile_source = combined
   if scan_import_paths(combined).length() == 0 {
     match p.pkg_sources.get(pkg) {
       Some(dir) => {
-        let pkg_file = dir + "/moon.pkg"
-        if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 1 {
-          // Only the `import { ... }` block is valid `.mbt`
-          // syntax; `pkgtype(...)` and `options(...)` are
-          // `moon.pkg`-only statements the frontend parser
-          // rejects.
-          let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
-          let mut block = ""
-          let mut in_block = false
-          for line_v in pkg_text.split("\n") {
-            let line = line_v.to_owned()
-            if line.trim().starts_with("import") {
-              in_block = true
-            }
-            if in_block {
-              block += line + "\n"
-              if line.contains("}") {
-                break
-              }
-            }
-          }
-          if block != "" {
-            compile_source = block + "\n" + combined
-          }
+        let blocks = moon_pkg_import_blocks(dir)
+        if blocks != "" {
+          compile_source = blocks + "\n" + combined
         }
       }
       None => ()
