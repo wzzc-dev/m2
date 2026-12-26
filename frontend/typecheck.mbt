@@ -2759,13 +2759,19 @@ fn instantiate_enum_decl(decl : SubEnum, values : Array[Ty]) -> SubEnum {
     for arg_ty in variant.args {
       args.push(subst_ty(arg_ty, decl.type_params, values))
     }
-    variants.push({ name: variant.name, args, })
+    variants.push({
+      name: variant.name,
+      args,
+      arg_labels: variant.arg_labels,
+      arg_mut: variant.arg_mut,
+    })
   }
   {
     name: instance_key(decl.name, values),
     type_params: [],
     variants,
     is_pub: decl.is_pub,
+    derives: decl.derives,
   }
 }
 
@@ -6012,6 +6018,9 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       false
     }
     SEnumConstr(_, arguments) => subexprs_contain_break_to(arguments, target)
+    SLabelledEnumConstr(_, positional, labelled) =>
+      subexprs_contain_break_to(positional, target) ||
+      subexprs_contain_break_to(labelled.map(fn(triple) { triple.1 }), target)
     SMethodCall(receiver, _, arguments, labelled) =>
       expr_contains_break_to(receiver, target) ||
       subexprs_contain_break_to(arguments, target) ||
@@ -7642,6 +7651,124 @@ fn find_impl(
 }
 
 ///|
+/// Merge a labelled constructor pattern's positional and
+/// labelled argument patterns into declaration order using the
+/// variant's `arg_labels` table, mirroring
+/// `merge_enum_constr_args` for expressions. Missing slots are
+/// returned as `SPWild` placeholders; callers validate the total
+/// count against the variant arity before recursing.
+fn merge_pattern_args(
+  variant : String,
+  positional : Array[SubPattern],
+  labelled : Array[(String, SubPattern)],
+  arg_labels : Array[String?],
+) -> Array[SubPattern] raise FrontendError {
+  let filled : Array[SubPattern?] = []
+  for _ in arg_labels {
+    filled.push(None)
+  }
+  let mut unlabelled = 0
+  for slot in arg_labels {
+    if slot is None {
+      unlabelled = unlabelled + 1
+    }
+  }
+  if positional.length() > unlabelled {
+    raise FrontendError(
+      "variant '\{variant}' pattern has too many positional arguments: \{positional.length()} positional for \{unlabelled} unlabelled parameter(s)",
+    )
+  }
+  let mut slot_index = 0
+  for arg in positional {
+    while slot_index < filled.length() {
+      match filled[slot_index] {
+        Some(_) => slot_index = slot_index + 1
+        None => break
+      }
+    }
+    filled[slot_index] = Some(arg)
+    slot_index = slot_index + 1
+  }
+  for (label, pat) in labelled {
+    let mut target : Int32? = None
+    let mut k = 0
+    for slot_label in arg_labels {
+      match slot_label {
+        Some(name) if name == label => target = Some(k)
+        _ => ()
+      }
+      k = k + 1
+    }
+    match target {
+      None =>
+        raise FrontendError(
+          "variant '\{variant}' pattern has no parameter labelled '\{label}'",
+        )
+      Some(k) =>
+        match filled[k] {
+          Some(_) =>
+            raise FrontendError(
+              "variant '\{variant}' pattern parameter '\{label}' is given more than once",
+            )
+          None => filled[k] = Some(pat)
+        }
+    }
+  }
+  let merged : Array[SubPattern] = []
+  for slot in filled {
+    match slot {
+      Some(pat) => merged.push(pat)
+      None => merged.push(SPWild)
+    }
+  }
+  merged
+}
+
+///|
+/// Resolve a labelled payload field of enum `enum_name` by name
+/// (`frame.i`): exactly one variant must declare a parameter with
+/// this label. Returns the variant declaration and the payload
+/// slot index.
+fn find_enum_field(
+  ctx : CheckCtx,
+  enum_name : String,
+  field_name : String,
+) -> (SubVariant, Int32) raise FrontendError {
+  let decl = match ctx.enums.get(enum_name) {
+    Some(decl) => decl
+    None =>
+      raise FrontendError(
+        "internal typecheck error: unknown enum '\{enum_name}'",
+      )
+  }
+  let mut found : (SubVariant, Int32)? = None
+  for variant in decl.variants {
+    let mut slot = 0
+    for label in variant.arg_labels {
+      match label {
+        Some(name) if name == field_name =>
+          match found {
+            Some(_) =>
+              raise FrontendError(
+                "field access '.\{field_name}' on enum '\{enum_name}' is ambiguous: multiple variants declare a parameter with that label",
+              )
+            None => found = Some((variant, slot))
+          }
+        _ => ()
+      }
+      slot = slot + 1
+    }
+  }
+  match found {
+    Some(pair) => pair
+    None =>
+      raise FrontendError(
+        "enum '\{enum_name}' has no variant parameter labelled '\{field_name}'",
+      )
+  }
+}
+
+///|
 fn find_variant(enum_decl : SubEnum, name : String) -> SubVariant? {
   for variant in enum_decl.variants {
     if variant.name == name {
@@ -8056,6 +8183,66 @@ fn check_pattern(
             "constructor pattern '\{variant}(...)' cannot match a \{ty_name(expected)} scrutinee",
           )
       }
+    SPLabelledConstr(variant, pos_pats, labelled_pats, is_open) =>
+      match expected {
+        TyEnum(enum_name) => {
+          let decl = match ctx.enums.get(enum_name) {
+            Some(decl) => decl
+            None =>
+              raise FrontendError(
+                "internal typecheck error: unknown enum '\{enum_name}'",
+              )
+          }
+          let variant_decl = match find_variant(decl, variant) {
+            Some(decl) => decl
+            None => {
+              let mut bare : SubVariant? = None
+              for candidate in decl.variants {
+                if last_segment(candidate.name) == variant {
+                  bare = Some(candidate)
+                }
+              }
+              match bare {
+                Some(decl) => decl
+                None =>
+                  raise FrontendError(
+                    "unknown variant '\{variant}' of enum '\{enum_name}'",
+                  )
+              }
+            }
+          }
+          let merged = merge_pattern_args(
+            variant,
+            pos_pats,
+            labelled_pats,
+            variant_decl.arg_labels,
+          )
+          if is_open {
+            if merged.length() > variant_decl.args.length() {
+              raise FrontendError(
+                "open variant pattern '\{variant}' binds \{merged.length()} argument pattern(s), more than the variant's \{variant_decl.args.length()} payload(s)",
+              )
+            }
+          } else if merged.length() != variant_decl.args.length() {
+            raise FrontendError(
+              "variant '\{variant}' expects \{variant_decl.args.length()} argument pattern(s), got \{merged.length()}",
+            )
+          }
+          let mut j = 0
+          for arg_pat in merged {
+            check_pattern(
+              arg_pat,
+              resolve_pat_ty(variant_decl.args[j], ctx),
+              ctx,
+            )
+            j = j + 1
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "constructor pattern '\{variant}(...)' cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
     SPTuple(subpats) =>
       match expected {
         TyTuple(elems) => {
@@ -8170,6 +8357,56 @@ fn bind_pattern(
             "internal typecheck error: constructor pattern against non-enum type",
           )
       }
+    SPLabelledConstr(variant, pos_pats, labelled_pats, _) =>
+      match expected {
+        TyEnum(enum_name) => {
+          let decl = match ctx.enums.get(enum_name) {
+            Some(decl) => decl
+            None =>
+              raise FrontendError(
+                "internal typecheck error: unknown enum '\{enum_name}'",
+              )
+          }
+          let variant_decl = match find_variant(decl, variant) {
+            Some(decl) => decl
+            None => {
+              let mut bare : SubVariant? = None
+              for candidate in decl.variants {
+                if last_segment(candidate.name) == variant {
+                  bare = Some(candidate)
+                }
+              }
+              match bare {
+                Some(decl) => decl
+                None =>
+                  raise FrontendError(
+                    "internal typecheck error: unknown variant '\{variant}' of enum '\{enum_name}'",
+                  )
+              }
+            }
+          }
+          let merged = merge_pattern_args(
+            variant,
+            pos_pats,
+            labelled_pats,
+            variant_decl.arg_labels,
+          )
+          let mut j = 0
+          for arg_pat in merged {
+            bind_pattern(
+              arg_pat,
+              resolve_pat_ty(variant_decl.args[j], ctx),
+              env,
+              ctx,
+            )
+            j = j + 1
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: constructor pattern against non-enum type",
+          )
+      }
     SPTuple(subpats) =>
       match expected {
         TyTuple(elems) => {
@@ -8243,6 +8480,19 @@ fn pattern_binds_name(pat : SubPattern) -> Bool {
     }
     SPConstr(_, arg_pats, _) => {
       for arg_pat in arg_pats {
+        if pattern_binds_name(arg_pat) {
+          return true
+        }
+      }
+      false
+    }
+    SPLabelledConstr(_, arg_pats, labelled_pats, _) => {
+      for arg_pat in arg_pats {
+        if pattern_binds_name(arg_pat) {
+          return true
+        }
+      }
+      for (_, arg_pat) in labelled_pats {
         if pattern_binds_name(arg_pat) {
           return true
         }
@@ -10296,6 +10546,23 @@ fn seed_mut_field_bindings(
               }
               None => ()
             }
+          TyEnum(enum_name) =>
+            match ctx.enums.get(enum_name) {
+              Some(enum_decl) => {
+                let mut has_mut_field = false
+                for variant in enum_decl.variants {
+                  for mut_ in variant.arg_mut {
+                    if mut_ {
+                      has_mut_field = true
+                    }
+                  }
+                }
+                if has_mut_field {
+                  mut_env.set(name, ty)
+                }
+              }
+              None => ()
+            }
           _ => ()
         }
       None => ()
@@ -10797,6 +11064,347 @@ fn infer_field_expected_from_uses(
 /// entry points call `check_expr_mut` (top level: `in_try = false`);
 /// only the `STry` arm and the `SUserRaise` / `SCall` / `SParse*`
 /// arms consult it.
+/// Merge a variant construction's positional and labelled
+/// arguments into declaration order using the variant's
+/// `arg_labels` table. Positional arguments fill the unlabelled
+/// slots in order; labelled arguments fill the slot whose label
+/// matches. Unknown labels, duplicates, and missing slots are
+/// rejected.
+fn merge_enum_constr_args(
+  variant : String,
+  positional : Array[SubExpr],
+  labelled : Array[(String, SubExpr, Bool)],
+  arg_labels : Array[String?],
+) -> Array[SubExpr] raise FrontendError {
+  // Pure-positional construction keeps the caller's arity check
+  // (its error wording is pinned by existing tests); only mixed
+  // or labelled forms need slot resolution.
+  if labelled.length() == 0 {
+    return positional
+  }
+  let filled : Array[SubExpr?] = []
+  for _ in arg_labels {
+    filled.push(None)
+  }
+  let mut unlabelled = 0
+  for slot in arg_labels {
+    if slot is None {
+      unlabelled = unlabelled + 1
+    }
+  }
+  if labelled.length() != 0 && positional.length() > unlabelled {
+    raise FrontendError(
+      "variant '\{variant}' has too many positional arguments: \{positional.length()} positional for \{unlabelled} unlabelled parameter(s)",
+    )
+  }
+  let mut slot_index = 0
+  for arg in positional {
+    while slot_index < filled.length() {
+      match filled[slot_index] {
+        Some(_) => slot_index = slot_index + 1
+        None => break
+      }
+    }
+    filled[slot_index] = Some(arg)
+    slot_index = slot_index + 1
+  }
+  for (label, expr, _) in labelled {
+    let mut target : Int32? = None
+    let mut k = 0
+    for slot_label in arg_labels {
+      match slot_label {
+        Some(name) if name == label => target = Some(k)
+        _ => ()
+      }
+      k = k + 1
+    }
+    match target {
+      None =>
+        raise FrontendError(
+          "variant '\{variant}' has no parameter labelled '\{label}'",
+        )
+      Some(k) =>
+        match filled[k] {
+          Some(_) =>
+            raise FrontendError(
+              "variant '\{variant}' parameter '\{label}' is given more than once",
+            )
+          None => filled[k] = Some(expr)
+        }
+    }
+  }
+  let arguments : Array[SubExpr] = []
+  let mut k = 0
+  for slot in filled {
+    match slot {
+      Some(expr) => arguments.push(expr)
+      None =>
+        raise FrontendError(
+          "variant '\{variant}' is missing an argument for parameter \{k + 1}",
+        )
+    }
+    k = k + 1
+  }
+  arguments
+}
+
+///|
+fn check_enum_constr(
+  variant : String,
+  positional : Array[SubExpr],
+  labelled : Array[(String, SubExpr, Bool)],
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  in_try : Bool,
+) -> TypedExpr raise FrontendError {
+  // A generic enum's instantiation is inferred from the variant
+  // arguments, exactly like a generic struct literal: unify the
+  // argument types against the generic declaration's pattern
+  // types, materialize the instance, then re-check against it.
+  // A variant name in a generic declaration wins over a
+  // materialized instance; the prefixed name (`alias__Wrap`
+  // vs `Wrap`) keeps an imported generic enum distinct from a
+  // local one with the same variant spelling.
+  let mut generic_found : (String, SubVariant)? = None
+  for enum_decl in ctx.generic_enums.values() {
+    match find_variant(enum_decl, variant) {
+      Some(variant_decl) => generic_found = Some((enum_decl.name, variant_decl))
+      None => ()
+    }
+  }
+  match generic_found {
+    Some((generic_name, generic_variant)) => {
+      let arguments = merge_enum_constr_args(
+        variant,
+        positional,
+        labelled,
+        generic_variant.arg_labels,
+      )
+      if variant == "None" {
+
+      }
+      if arguments.length() != generic_variant.args.length() {
+        raise FrontendError(
+          "variant '\{variant}' expects \{generic_variant.args.length()} argument(s), got \{arguments.length()}",
+        )
+      }
+      let bindings : Map[String, Ty] = Map([])
+      let typed_args : Array[TypedExpr] = []
+      let mut index = 0
+      for arg in arguments {
+        // Guide a nested generic constructor (`Some(Some(12))`)
+        // by the corresponding type argument of the expected
+        // instance: the outer `Some` expects `Option__Option__Int`,
+        // so the inner `Some` expects `Option__Int`, not the
+        // whole outer instance.
+        let arg_expected = match (expected, generic_variant.args[index]) {
+          (Some(ResEnum(instance_name)), TyVar(param_name)) =>
+            match decode_instance_key(instance_name) {
+              Some((base, values)) if base == generic_name => {
+                let generic_decl = ctx.generic_enums.get(generic_name).unwrap()
+                let mut slot : Int32? = None
+                let mut k = 0
+                for candidate in generic_decl.type_params {
+                  if candidate == param_name {
+                    slot = Some(k)
+                  }
+                  k = k + 1
+                }
+                match slot {
+                  Some(s) if s < values.length() =>
+                    // `decode_instance_key` yields declaration-level
+                    // types (`TyNamedArgs` for nested generics);
+                    // resolve to a concrete `TyEnum`/`TyStruct`
+                    // before converting to `ResTy`.
+                    Some(
+                      ty_to_res(
+                        resolve_named_ty_with_generic(
+                          values[s],
+                          ctx.structs,
+                          ctx.enums,
+                          ctx.generic_structs,
+                          ctx.generic_enums,
+                        ),
+                      ),
+                    ) catch {
+                      FrontendError(_) => None
+                    }
+                  _ => None
+                }
+              }
+              _ => None
+            }
+          _ => None
+        }
+        let typed = check_expr_mut_try(
+          arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+          resume_ty, ctx, arg_expected, in_try,
+        )
+        match typed.ty {
+          ResNever =>
+            raise FrontendError(
+              "argument \{index + 1} of variant '\{variant}': expected \{ty_name(generic_variant.args[index])}, but the expression never returns (it always returns)",
+            )
+          _ =>
+            unify_ty(
+              generic_variant.args[index],
+              res_to_ty(typed.ty),
+              bindings,
+              "argument \{index + 1} of variant '\{variant}'",
+            )
+        }
+        typed_args.push(typed)
+        index = index + 1
+      }
+      let generic_decl = ctx.generic_enums.get(generic_name).unwrap()
+      // A parameterless variant (`None`) determines no type
+      // parameter from its arguments; when the enclosing context
+      // already expects a concrete instance of this enum (a call
+      // argument, a field value, an annotation, ...), decode the
+      // expected instance name and bind the remaining parameters
+      // from it. A `ResNever` argument already raised above, so
+      // bindings are otherwise complete.
+      match expected {
+        Some(ResEnum(instance_name)) =>
+          match decode_instance_key(instance_name) {
+            Some((base, values)) if base == generic_name &&
+              values.length() == generic_decl.type_params.length() => {
+              let mut param_index = 0
+              for type_param in generic_decl.type_params {
+                if !bindings.contains(type_param) {
+                  bindings.set(type_param, values[param_index])
+                }
+                param_index = param_index + 1
+              }
+            }
+            _ => ()
+          }
+        _ => ()
+      }
+      for type_param in generic_decl.type_params {
+        if !bindings.contains(type_param) {
+          let exp_desc = match expected {
+            Some(ResEnum(n)) => "ResEnum(" + n + ")"
+            Some(other) => "other:" + res_name(other)
+            None => "None"
+          }
+          raise FrontendError(
+            "cannot infer type parameter '\{type_param}' of enum '\{generic_name}': no variant argument determines it",
+          )
+        }
+      }
+      let values : Array[Ty] = []
+      for type_param in generic_decl.type_params {
+        values.push(bindings.get(type_param).unwrap())
+      }
+      let instance_name = instance_key(generic_name, values)
+      ensure_instance(generic_name, false, values, ctx)
+      let instance = match ctx.enums.get(instance_name) {
+        Some(decl) => decl
+        None =>
+          raise FrontendError(
+            "internal typecheck error: missing enum instance '\{instance_name}'",
+          )
+      }
+      let instance_variant = find_variant(instance, variant).unwrap()
+      let mut index2 = 0
+      for typed in typed_args {
+        expect_strict(
+          typed.ty,
+          resolve_decl_ty(instance_variant.args[index2], ctx),
+          "argument \{index2 + 1} of variant '\{variant}'",
+        )
+        index2 = index2 + 1
+      }
+      mk(
+        TEEnumConstr(instance_name, variant, typed_args),
+        ResEnum(instance_name),
+      )
+    }
+    None => {
+      // When the expected type names one of the enums, that
+      // enum owns the bare variant (`cont(Continue)` inside a
+      // `fn ... -> SuspendResult` must resolve to the imported
+      // `coroutine__SuspendResult`, not to some other enum
+      // that happens to declare a same-named variant).
+      let expected_enum = match expected {
+        Some(ResEnum(name)) => Some(name)
+        _ => None
+      }
+      let mut found : (String, SubVariant)? = None
+      for enum_decl in ctx.enum_decls {
+        if enum_decl.type_params.length() != 0 {
+          continue
+        }
+        match find_variant(enum_decl, variant) {
+          Some(variant_decl) =>
+            match expected_enum {
+              Some(name) if name != enum_decl.name =>
+                if found is None {
+                  found = Some((enum_decl.name, variant_decl))
+                }
+              _ => found = Some((enum_decl.name, variant_decl))
+            }
+          None => ()
+        }
+      }
+      let (enum_name, variant_decl) = match found {
+        Some(pair) => pair
+        None => raise FrontendError("unknown enum variant '\{variant}'")
+      }
+      let arguments = merge_enum_constr_args(
+        variant,
+        positional,
+        labelled,
+        variant_decl.arg_labels,
+      )
+      if enum_name == "Failure" {
+        ctx.failure_enum_used = true
+      }
+      if arguments.length() != variant_decl.args.length() {
+        raise FrontendError(
+          "variant '\{variant}' expects \{variant_decl.args.length()} argument(s), got \{arguments.length()}",
+        )
+      }
+      let typed_args : Array[TypedExpr] = []
+      let mut index = 0
+      for arg in arguments {
+        let typed = check_expr_mut_try(
+          arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+          resume_ty, ctx, expected, in_try,
+        )
+        // A caught payload (`ResError`) and a `String` message
+        // are the same opaque `ptr` on the raise channel: the
+        // variant's declared `Error` slot accepts either, and a
+        // `String` slot accepts the caught payload too.
+        match (typed.ty, resolve_decl_ty(variant_decl.args[index], ctx)) {
+          (ResError, TyString) | (ResString, TyError) => ()
+          _ =>
+            expect_strict(
+              typed.ty,
+              resolve_decl_ty(variant_decl.args[index], ctx),
+              "argument \{index + 1} of variant '\{variant}'",
+            )
+        }
+        typed_args.push(typed)
+        index = index + 1
+      }
+      mk(TEEnumConstr(enum_name, variant, typed_args), ResEnum(enum_name))
+    }
+  }
+}
+
+///|
 fn check_expr_mut_try(
   expr : SubExpr,
   env : Map[String, Ty],
@@ -18639,7 +19247,10 @@ fn check_expr_mut_try(
         match case_.guard_ {
           None =>
             match pattern {
-              SPConstr(_, _, _) | SPOr(_) | SPAlias(_, _) =>
+              SPConstr(_, _, _)
+              | SPLabelledConstr(_, _, _, _)
+              | SPOr(_)
+              | SPAlias(_, _) =>
                 record_variant_coverage(
                   pattern, scrutinee_ty, seen_variants, ctx,
                 )
@@ -20888,6 +21499,13 @@ fn check_expr_mut_try(
             ty_to_res(resolve_decl_ty(field_decl.ty, ctx)),
           )
         }
+        ResEnum(enum_name) => {
+          let (variant_decl, slot) = find_enum_field(ctx, enum_name, field_name)
+          mk(
+            TEField(receiver_typed, field_name, enum_name),
+            ty_to_res(resolve_decl_ty(variant_decl.args[slot], ctx)),
+          )
+        }
         _ =>
           raise FrontendError(
             "field access '.\{field_name}' on a non-struct value of type \{res_name(receiver_typed.ty)}",
@@ -20986,6 +21604,84 @@ fn check_expr_mut_try(
         }
         (TyArray(_), _) =>
           raise FrontendError("struct 'Array' has no field '\{field_name}'")
+        _ => ()
+      }
+      match target_ty {
+        TyEnum(enum_name) => {
+          let (variant_decl, slot) = find_enum_field(ctx, enum_name, field_name)
+          if !variant_decl.arg_mut[slot] {
+            raise FrontendError(
+              "field '\{field_name}' of variant '\{variant_decl.name}' of enum '\{enum_name}' is not mutable",
+            )
+          }
+          let resolved_field_ty = resolve_decl_ty(variant_decl.args[slot], ctx)
+          match aug_op {
+            None => {
+              let value_typed = check_expr_mut_try(
+                value,
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                Some(ty_to_res(resolved_field_ty)),
+                in_try,
+              )
+              expect_strict(
+                value_typed.ty,
+                resolved_field_ty,
+                "field '\{field_name}' of variant '\{variant_decl.name}'",
+              )
+              let receiver_typed = check_expr_mut_try(
+                receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected, in_try,
+              )
+              return mk(
+                TEFieldSet(receiver_typed, field_name, value_typed, None),
+                ResUnit,
+              )
+            }
+            Some(op) => {
+              let field_res = ty_to_res(resolved_field_ty)
+              if !is_integer_ty(field_res) {
+                raise FrontendError(
+                  "augmented field assignment '\{op}=' requires an integer field in the subset, got field '\{field_name}' of type \{ty_name(resolved_field_ty)}",
+                )
+              }
+              let value_typed = check_expr_mut_try(
+                value,
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                None,
+                in_try,
+              )
+              require_same_integer(field_res, value_typed.ty, op)
+              let receiver_typed = check_expr_mut_try(
+                receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected, in_try,
+              )
+              return mk(
+                TEFieldSet(receiver_typed, field_name, value_typed, Some(op)),
+                ResUnit,
+              )
+            }
+          }
+        }
         _ => ()
       }
       let type_name = match target_ty {
@@ -21140,234 +21836,30 @@ fn check_expr_mut_try(
           }
       }
     }
-    SEnumConstr(variant, arguments) => {
-      // A generic enum's instantiation is inferred from the variant
-      // arguments, exactly like a generic struct literal: unify the
-      // argument types against the generic declaration's pattern
-      // types, materialize the instance, then re-check against it.
-      // A variant name in a generic declaration wins over a
-      // materialized instance; the prefixed name (`alias__Wrap`
-      // vs `Wrap`) keeps an imported generic enum distinct from a
-      // local one with the same variant spelling.
-      let mut generic_found : (String, SubVariant)? = None
-      for enum_decl in ctx.generic_enums.values() {
-        match find_variant(enum_decl, variant) {
-          Some(variant_decl) =>
-            generic_found = Some((enum_decl.name, variant_decl))
-          None => ()
-        }
-      }
-      match generic_found {
-        Some((generic_name, generic_variant)) => {
-          if variant == "None" {
-
-          }
-          if arguments.length() != generic_variant.args.length() {
-            raise FrontendError(
-              "variant '\{variant}' expects \{generic_variant.args.length()} argument(s), got \{arguments.length()}",
-            )
-          }
-          let bindings : Map[String, Ty] = Map([])
-          let typed_args : Array[TypedExpr] = []
-          let mut index = 0
-          for arg in arguments {
-            // Guide a nested generic constructor (`Some(Some(12))`)
-            // by the corresponding type argument of the expected
-            // instance: the outer `Some` expects `Option__Option__Int`,
-            // so the inner `Some` expects `Option__Int`, not the
-            // whole outer instance.
-            let arg_expected = match (expected, generic_variant.args[index]) {
-              (Some(ResEnum(instance_name)), TyVar(param_name)) =>
-                match decode_instance_key(instance_name) {
-                  Some((base, values)) if base == generic_name => {
-                    let generic_decl = ctx.generic_enums
-                      .get(generic_name)
-                      .unwrap()
-                    let mut slot : Int32? = None
-                    let mut k = 0
-                    for candidate in generic_decl.type_params {
-                      if candidate == param_name {
-                        slot = Some(k)
-                      }
-                      k = k + 1
-                    }
-                    match slot {
-                      Some(s) if s < values.length() =>
-                        // `decode_instance_key` yields declaration-level
-                        // types (`TyNamedArgs` for nested generics);
-                        // resolve to a concrete `TyEnum`/`TyStruct`
-                        // before converting to `ResTy`.
-                        Some(
-                          ty_to_res(
-                            resolve_named_ty_with_generic(
-                              values[s],
-                              ctx.structs,
-                              ctx.enums,
-                              ctx.generic_structs,
-                              ctx.generic_enums,
-                            ),
-                          ),
-                        ) catch {
-                          FrontendError(_) => None
-                        }
-                      _ => None
-                    }
-                  }
-                  _ => None
-                }
-              _ => None
-            }
-            let typed = check_expr_mut_try(
-              arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-              resume_ty, ctx, arg_expected, in_try,
-            )
-            match typed.ty {
-              ResNever =>
-                raise FrontendError(
-                  "argument \{index + 1} of variant '\{variant}': expected \{ty_name(generic_variant.args[index])}, but the expression never returns (it always returns)",
-                )
-              _ =>
-                unify_ty(
-                  generic_variant.args[index],
-                  res_to_ty(typed.ty),
-                  bindings,
-                  "argument \{index + 1} of variant '\{variant}'",
-                )
-            }
-            typed_args.push(typed)
-            index = index + 1
-          }
-          let generic_decl = ctx.generic_enums.get(generic_name).unwrap()
-          // A parameterless variant (`None`) determines no type
-          // parameter from its arguments; when the enclosing context
-          // already expects a concrete instance of this enum (a call
-          // argument, a field value, an annotation, ...), decode the
-          // expected instance name and bind the remaining parameters
-          // from it. A `ResNever` argument already raised above, so
-          // bindings are otherwise complete.
-          match expected {
-            Some(ResEnum(instance_name)) =>
-              match decode_instance_key(instance_name) {
-                Some((base, values)) if base == generic_name &&
-                  values.length() == generic_decl.type_params.length() => {
-                  let mut param_index = 0
-                  for type_param in generic_decl.type_params {
-                    if !bindings.contains(type_param) {
-                      bindings.set(type_param, values[param_index])
-                    }
-                    param_index = param_index + 1
-                  }
-                }
-                _ => ()
-              }
-            _ => ()
-          }
-          for type_param in generic_decl.type_params {
-            if !bindings.contains(type_param) {
-              let exp_desc = match expected {
-                Some(ResEnum(n)) => "ResEnum(" + n + ")"
-                Some(other) => "other:" + res_name(other)
-                None => "None"
-              }
-              raise FrontendError(
-                "cannot infer type parameter '\{type_param}' of enum '\{generic_name}': no variant argument determines it",
-              )
-            }
-          }
-          let values : Array[Ty] = []
-          for type_param in generic_decl.type_params {
-            values.push(bindings.get(type_param).unwrap())
-          }
-          let instance_name = instance_key(generic_name, values)
-          ensure_instance(generic_name, false, values, ctx)
-          let instance = match ctx.enums.get(instance_name) {
-            Some(decl) => decl
-            None =>
-              raise FrontendError(
-                "internal typecheck error: missing enum instance '\{instance_name}'",
-              )
-          }
-          let instance_variant = find_variant(instance, variant).unwrap()
-          let mut index2 = 0
-          for typed in typed_args {
-            expect_strict(
-              typed.ty,
-              resolve_decl_ty(instance_variant.args[index2], ctx),
-              "argument \{index2 + 1} of variant '\{variant}'",
-            )
-            index2 = index2 + 1
-          }
-          mk(
-            TEEnumConstr(instance_name, variant, typed_args),
-            ResEnum(instance_name),
-          )
-        }
-        None => {
-          // When the expected type names one of the enums, that
-          // enum owns the bare variant (`cont(Continue)` inside a
-          // `fn ... -> SuspendResult` must resolve to the imported
-          // `coroutine__SuspendResult`, not to some other enum
-          // that happens to declare a same-named variant).
-          let expected_enum = match expected {
-            Some(ResEnum(name)) => Some(name)
-            _ => None
-          }
-          let mut found : (String, SubVariant)? = None
-          for enum_decl in ctx.enum_decls {
-            if enum_decl.type_params.length() != 0 {
-              continue
-            }
-            match find_variant(enum_decl, variant) {
-              Some(variant_decl) =>
-                match expected_enum {
-                  Some(name) if name != enum_decl.name =>
-                    if found is None {
-                      found = Some((enum_decl.name, variant_decl))
-                    }
-                  _ => found = Some((enum_decl.name, variant_decl))
-                }
-              None => ()
-            }
-          }
-          let (enum_name, variant_decl) = match found {
-            Some(pair) => pair
-            None => raise FrontendError("unknown enum variant '\{variant}'")
-          }
-          if enum_name == "Failure" {
-            ctx.failure_enum_used = true
-          }
-          if arguments.length() != variant_decl.args.length() {
-            raise FrontendError(
-              "variant '\{variant}' expects \{variant_decl.args.length()} argument(s), got \{arguments.length()}",
-            )
-          }
-          let typed_args : Array[TypedExpr] = []
-          let mut index = 0
-          for arg in arguments {
-            let typed = check_expr_mut_try(
-              arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-              resume_ty, ctx, expected, in_try,
-            )
-            // A caught payload (`ResError`) and a `String` message
-            // are the same opaque `ptr` on the raise channel: the
-            // variant's declared `Error` slot accepts either, and a
-            // `String` slot accepts the caught payload too.
-            match (typed.ty, resolve_decl_ty(variant_decl.args[index], ctx)) {
-              (ResError, TyString) | (ResString, TyError) => ()
-              _ =>
-                expect_strict(
-                  typed.ty,
-                  resolve_decl_ty(variant_decl.args[index], ctx),
-                  "argument \{index + 1} of variant '\{variant}'",
-                )
-            }
-            typed_args.push(typed)
-            index = index + 1
-          }
-          mk(TEEnumConstr(enum_name, variant, typed_args), ResEnum(enum_name))
-        }
-      }
-    }
+    SEnumConstr(variant, arguments) =>
+      check_enum_constr(
+        variant,
+        arguments,
+        [],
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        expected,
+        in_try,
+      )
+    SLabelledEnumConstr(variant, positional, labelled) =>
+      check_enum_constr(
+        variant, positional, labelled, env, mut_env, loops, sigs, ret_ty, generic,
+        records, seen, effects, resume_ty, ctx, expected, in_try,
+      )
     STraitStaticCall(trait_name, method, arguments) => {
       // Trait associated function in qualified form (`Hash::hash(v)`,
       // `Compare::compare(x, y)`, `FromJson::from_json(json, ctx)`):
@@ -22310,6 +22802,14 @@ fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
       for arg_pat in arg_pats {
         collect_pattern_bindings(arg_pat, bound)
       }
+    SPLabelledConstr(_, arg_pats, labelled_pats, _) => {
+      for arg_pat in arg_pats {
+        collect_pattern_bindings(arg_pat, bound)
+      }
+      for (_, arg_pat) in labelled_pats {
+        collect_pattern_bindings(arg_pat, bound)
+      }
+    }
     SPTuple(subpats) =>
       for subpat in subpats {
         collect_pattern_bindings(subpat, bound)
@@ -22356,6 +22856,17 @@ fn collect_pattern_variant_refs(pat : SubPattern, out : Array[String]) -> Unit {
         out.push(variant)
       }
       for arg_pat in arg_pats {
+        collect_pattern_variant_refs(arg_pat, out)
+      }
+    }
+    SPLabelledConstr(variant, arg_pats, labelled_pats, _) => {
+      if !out.contains(variant) {
+        out.push(variant)
+      }
+      for arg_pat in arg_pats {
+        collect_pattern_variant_refs(arg_pat, out)
+      }
+      for (_, arg_pat) in labelled_pats {
         collect_pattern_variant_refs(arg_pat, out)
       }
     }
@@ -22443,6 +22954,14 @@ fn collect_free_vars(
       }
     SLabelledCall(name, positional, labelled) => {
       record(name)
+      for arg in positional {
+        collect_free_vars(arg, bound, out)
+      }
+      for triple in labelled {
+        collect_free_vars(triple.1, bound, out)
+      }
+    }
+    SLabelledEnumConstr(_, positional, labelled) => {
       for arg in positional {
         collect_free_vars(arg, bound, out)
       }
@@ -24837,6 +25356,110 @@ fn check_impl_with_name(
 }
 
 ///|
+/// Synthesize `Eq` impls for enums carrying a `#derive(Eq)`
+/// attribute: one `equal` impl per enum, matching the receiver on
+/// its variant tag and comparing the payload fields of two values
+/// of the same variant field by field. A payload field whose type
+/// is itself a derived enum compares by a recursive `equal` call
+/// (the field is bound through a constructor pattern, and the
+/// comparison is built as a dot call, so dispatch reuses the
+/// ordinary `SMethodCall` path); scalar and container fields
+/// compare with `==`. Other derived traits are rejected at
+/// extraction. Only concrete (non-generic) enums are synthesized:
+/// a generic enum's payload types are `TyVar`s, so no `equal`
+/// body could be checked without instantiation. Derived impls are
+/// appended to `program.impls` before the registration pass, so a
+/// user-written `impl Eq for T` for the same enum collides as a
+/// duplicate.
+fn synthesize_derived_impls(enums : Array[SubEnum]) -> Array[SubImpl] {
+  let impls : Array[SubImpl] = []
+  for decl in enums {
+    if !decl.derives.contains("Eq") || decl.type_params.length() != 0 {
+      continue
+    }
+    // A variant with no payload compares equal on the tag alone;
+    // with payload, compare each field after binding both sides.
+    let cases : Array[SubMatchCase] = []
+    for variant in decl.variants {
+      if variant.args.length() == 0 {
+        cases.push({
+          pattern: SPConstr(variant.name, [], false),
+          guard_: None,
+          body: SBoolLit(true),
+        })
+        continue
+      }
+      let self_pats : Array[SubPattern] = []
+      let other_pats : Array[SubPattern] = []
+      let field_checks : Array[SubExpr] = []
+      let mut i = 0
+      while i < variant.args.length() {
+        let sb = "__derived_self_" + i.to_string()
+        let ob = "__derived_other_" + i.to_string()
+        self_pats.push(SPBind(sb))
+        other_pats.push(SPBind(ob))
+        let check = match variant.args[i] {
+          TyNamed(name) | TyEnum(name) if enum_declares_derive_eq(enums, name) =>
+            SMethodCall(SVar(sb), "equal", [SVar(ob)], [])
+          _ => SBin("==", SVar(sb), SVar(ob))
+        }
+        field_checks.push(check)
+        i = i + 1
+      }
+      let mut body = field_checks[0]
+      let mut j = 1
+      while j < field_checks.length() {
+        body = SBin("&&", body, field_checks[j])
+        j = j + 1
+      }
+      let inner : Array[SubMatchCase] = [
+        {
+          pattern: SPConstr(variant.name, other_pats, false),
+          guard_: None,
+          body,
+        },
+        { pattern: SPWild, guard_: None, body: SBoolLit(false), },
+      ]
+      cases.push({
+        pattern: SPConstr(variant.name, self_pats, false),
+        guard_: None,
+        body: SMatch(SVar("__derived_other"), inner),
+      })
+    }
+    impls.push({
+      trait_name: "Eq",
+      self_ty: TyNamed(decl.name),
+      method: "equal",
+      type_params: [],
+      constraints: [],
+      impl_type_params: [],
+      impl_constraints: [],
+      params: [("__derived_other", TyNamed(decl.name))],
+      ret: TyBool,
+      err_ty: None,
+      body: SMatch(SVar("self"), cases),
+      is_prim: false,
+      is_builtin: false,
+      self_binder_name: "self",
+      has_self_param: true,
+      self_mutable: false,
+      is_blanket: false,
+    })
+  }
+  impls
+}
+
+///|
+fn enum_declares_derive_eq(enums : Array[SubEnum], name : String) -> Bool {
+  for decl in enums {
+    if decl.name == name && decl.derives.contains("Eq") {
+      return true
+    }
+  }
+  false
+}
+
+///|
 /// Lowered name for an impl method function. A concrete impl uses
 /// `impl_<Trait>_<Type>_<method>`; a generic template uses the
 /// self type's base name (`impl_<Trait>_<Base>_<method>`), and the
@@ -24973,10 +25596,16 @@ fn builtin_option_decl() -> SubEnum {
     name: "Option",
     type_params: ["T"],
     variants: [
-      { name: "Some", args: [TyVar("T")], },
-      { name: "None", args: [], },
+      {
+        name: "Some",
+        args: [TyVar("T")],
+        arg_labels: [None],
+        arg_mut: [false],
+      },
+      { name: "None", args: [], arg_labels: [], arg_mut: [], },
     ],
     is_pub: false,
+    derives: [],
   }
 }
 
@@ -24995,10 +25624,11 @@ fn builtin_result_decl() -> SubEnum {
     name: "Result",
     type_params: ["T", "E"],
     variants: [
-      { name: "Err", args: [TyVar("E")], },
-      { name: "Ok", args: [TyVar("T")], },
+      { name: "Err", args: [TyVar("E")], arg_labels: [None], arg_mut: [false], },
+      { name: "Ok", args: [TyVar("T")], arg_labels: [None], arg_mut: [false], },
     ],
     is_pub: false,
+    derives: [],
   }
 }
 
@@ -25130,8 +25760,16 @@ fn builtin_failure_decl() -> SubEnum {
   {
     name: "Failure",
     type_params: [],
-    variants: [{ name: "Failure", args: [TyString], }],
+    variants: [
+      {
+        name: "Failure",
+        args: [TyString],
+        arg_labels: [None],
+        arg_mut: [false],
+      },
+    ],
     is_pub: false,
+    derives: [],
   }
 }
 
@@ -28427,6 +29065,22 @@ fn rewrite_variant_refs(
           new_args.push(rewrite_pattern(arg_pat))
         }
         SPConstr(resolve_variant_name(name), new_args, is_open)
+      }
+      SPLabelledConstr(name, arg_pats, labelled_pats, is_open) => {
+        let new_args : Array[SubPattern] = []
+        for arg_pat in arg_pats {
+          new_args.push(rewrite_pattern(arg_pat))
+        }
+        let new_labelled : Array[(String, SubPattern)] = []
+        for (label, arg_pat) in labelled_pats {
+          new_labelled.push((label, rewrite_pattern(arg_pat)))
+        }
+        SPLabelledConstr(
+          resolve_variant_name(name),
+          new_args,
+          new_labelled,
+          is_open,
+        )
       }
       SPTuple(subpats) => {
         let new_pats : Array[SubPattern] = []
@@ -32224,6 +32878,23 @@ fn is_catchall_pattern(pattern : SubPattern) -> Bool {
       }
       true
     }
+    SPLabelledConstr(_, args, labelled, _) => {
+      let mut index = 0
+      while index < args.length() {
+        if !is_catchall_pattern(args[index]) {
+          return false
+        }
+        index = index + 1
+      }
+      index = 0
+      while index < labelled.length() {
+        if !is_catchall_pattern(labelled[index].1) {
+          return false
+        }
+        index = index + 1
+      }
+      true
+    }
     SPTuple(elems) => {
       let mut index = 0
       while index < elems.length() {
@@ -32328,6 +32999,15 @@ fn record_variant_coverage(
       }
       seen.push(canonical)
     }
+    SPLabelledConstr(variant, _, _, _) if is_catchall_pattern(pattern) => {
+      let canonical = canonical_variant_name(variant, scrutinee_ty, ctx)
+      if seen.contains(canonical) {
+        raise FrontendError(
+          "duplicate pattern for variant '\{canonical}' in match",
+        )
+      }
+      seen.push(canonical)
+    }
     SPOr(branches) => {
       // Within one `or` case a constructor may repeat with
       // different payloads, but a branch repeating a variant an
@@ -32355,6 +33035,17 @@ fn record_variant_coverage_in_or(
 ) -> Unit raise FrontendError {
   match pattern {
     SPConstr(variant, _, _) if is_catchall_pattern(pattern) => {
+      let canonical = canonical_variant_name(variant, scrutinee_ty, ctx)
+      if seen.contains(canonical) {
+        raise FrontendError(
+          "duplicate pattern for variant '\{canonical}' in match",
+        )
+      }
+      if !local.contains(canonical) {
+        local.push(canonical)
+      }
+    }
+    SPLabelledConstr(variant, _, _, _) if is_catchall_pattern(pattern) => {
       let canonical = canonical_variant_name(variant, scrutinee_ty, ctx)
       if seen.contains(canonical) {
         raise FrontendError(
@@ -32406,7 +33097,7 @@ fn check_program(
     structs: program.structs,
     enums: program.enums,
     traits: program.traits,
-    impls: program.impls,
+    impls: program.impls + synthesize_derived_impls(program.enums),
     consts: program.consts,
     tests: program.tests,
   }

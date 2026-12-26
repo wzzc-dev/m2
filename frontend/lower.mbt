@@ -2399,6 +2399,42 @@ fn Lowerer::variant_payload_type(
 ///|
 /// Variants of enum `name`, in declaration order. The variant index
 /// is the tag stored in the object header `meta` field.
+/// Payload slot index of a labelled field of enum `name`, or an
+/// error when the label does not uniquely identify a variant slot.
+fn Lowerer::enum_field_slot(
+  self : Lowerer,
+  name : String,
+  field_name : String,
+) -> (Int32, Ty) raise FrontendError {
+  let variants = self.enum_variant_decls(name)
+  let mut found : (Int32, Ty)? = None
+  for variant in variants {
+    let mut slot = 0
+    for label in variant.arg_labels {
+      match label {
+        Some(label_name) if label_name == field_name =>
+          match found {
+            Some(_) =>
+              raise FrontendError(
+                "internal lowering error: ambiguous field '\\{field_name}' on enum '\\{name}'",
+              )
+            None => found = Some((slot, variant.args[slot]))
+          }
+        _ => ()
+      }
+      slot = slot + 1
+    }
+  }
+  match found {
+    Some(pair) => pair
+    None =>
+      raise FrontendError(
+        "internal lowering error: unknown field '\\{field_name}' on enum '\\{name}'",
+      )
+  }
+}
+
+///|
 fn Lowerer::enum_variant_decls(
   self : Lowerer,
   name : String,
@@ -2940,6 +2976,65 @@ fn Lowerer::test_pattern(
             "internal lowering error: constructor pattern against non-enum value",
           )
       }
+    SPLabelledConstr(variant, pos_pats, labelled_pats, _) =>
+      match ty {
+        ResEnum(enum_name) => {
+          let variants = self.enum_variant_decls(enum_name)
+          let mut tag = 0
+          let mut found = false
+          let mut variant_decl : SubVariant? = None
+          for decl in variants {
+            if decl.name == variant || last_segment(decl.name) == variant {
+              found = true
+              variant_decl = Some(decl)
+              break
+            }
+            tag = tag + 1
+          }
+          if !found {
+            raise FrontendError(
+              "internal lowering error: unknown variant '\{variant}' in pattern",
+            )
+          }
+          let decl = variant_decl.unwrap()
+          let merged = merge_pattern_args(
+            variant,
+            pos_pats,
+            labelled_pats,
+            decl.arg_labels,
+          )
+          let tag_value = self.meta_tag_value(value)
+          let comparison = self.builder.createICmpEQ(
+            tag_value,
+            (self.ctx.getConstInt32(tag) : &@IR.Value),
+          )
+          let func = self.builder.getInsertFunction()
+          let ok_bb = self.add_block(func, "pat_test_ok")
+          if !self.block_terminated() {
+            let _ = self.builder.createCondBr(comparison, ok_bb, fail_bb)
+          }
+          self.builder.setInsertPoint(ok_bb)
+          let payload_ty = self.variant_payload_type(decl.args)
+          let mut i = 0
+          for arg_pat in merged {
+            let field_value = self.builder.createLoad(
+              self.field_type_for_ty(decl.args[i]),
+              self.struct_field_ptr(value, payload_ty, i),
+            )
+            self.test_pattern(
+              arg_pat,
+              self.res_of_decl_ty(decl.args[i]),
+              field_value,
+              fail_bb,
+            )
+            i = i + 1
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: constructor pattern against non-enum value",
+          )
+      }
     SPTuple(subpats) =>
       match ty {
         ResTuple(elems) => {
@@ -3175,6 +3270,45 @@ fn Lowerer::bind_pattern(
           let payload_ty = self.variant_payload_type(variant_args)
           let mut i = 0
           for arg_pat in arg_pats {
+            let field_value = self.builder.createLoad(
+              self.field_type_for_ty(variant_args[i]),
+              self.struct_field_ptr(value, payload_ty, i),
+            )
+            self.bind_pattern(
+              arg_pat,
+              self.res_of_decl_ty(variant_args[i]),
+              field_value,
+              env,
+              scope,
+              loops,
+            )
+            i = i + 1
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: constructor pattern against non-enum value",
+          )
+      }
+    SPLabelledConstr(variant, pos_pats, labelled_pats, _) =>
+      match ty {
+        ResEnum(enum_name) => {
+          let variants = self.enum_variant_decls(enum_name)
+          let mut variant_args : Array[Ty] = []
+          let mut variant_labels : Array[String?] = []
+          for decl in variants {
+            if decl.name == variant {
+              variant_args = decl.args
+              variant_labels = decl.arg_labels
+              break
+            }
+          }
+          let merged = merge_pattern_args(
+            variant, pos_pats, labelled_pats, variant_labels,
+          )
+          let payload_ty = self.variant_payload_type(variant_args)
+          let mut i = 0
+          for arg_pat in merged {
             let field_value = self.builder.createLoad(
               self.field_type_for_ty(variant_args[i]),
               self.struct_field_ptr(value, payload_ty, i),
@@ -5932,6 +6066,48 @@ fn Lowerer::lower_expr(
       let receiver_ptr = self.lower_as_value(
         receiver, env, mut_env, loops, "field access target",
       )
+      match receiver.ty {
+        ResEnum(enum_name) => {
+          // A labelled payload field (`frame.i`): resolve the
+          // unique variant slot by label and read its payload
+          // field directly (the destructure that bound the value
+          // already established the variant, as in typecheck).
+          let (slot, arg_ty) = self.enum_field_slot(enum_name, field_name)
+          let mut variant_decl : SubVariant? = None
+          for variant in self.enum_variant_decls(enum_name) {
+            let mut k = 0
+            for label in variant.arg_labels {
+              if k == slot {
+                match label {
+                  Some(label_name) if label_name == field_name =>
+                    variant_decl = Some(variant)
+                  _ => ()
+                }
+              }
+              k = k + 1
+            }
+          }
+          let decl = match variant_decl {
+            Some(decl) => decl
+            None =>
+              raise FrontendError(
+                "internal lowering error: field '\{field_name}' of enum '\{enum_name}' has no variant",
+              )
+          }
+          let payload_ty = self.variant_payload_type(decl.args)
+          let field_res = self.res_of_decl_ty(arg_ty)
+          let loaded = self.builder.createLoad(
+            self.value_type(field_res),
+            self.struct_field_ptr(receiver_ptr, payload_ty, slot),
+          )
+          self.incref(field_res, loaded)
+          if !self.block_terminated() {
+            self.drop_value(receiver.ty, receiver_ptr)
+          }
+          return Some(loaded)
+        }
+        _ => ()
+      }
       let payload_ty = self.struct_payload_type(type_name)
       let index = self.struct_field_index(type_name, field_name)
       // The typed expression's own `ty` is ResUnit for a field read
@@ -6040,8 +6216,11 @@ fn Lowerer::lower_expr(
         Some(slot) =>
           match variable {
             _ if self.receiver_params.contains(slot) &&
-              (receiver.ty is ResStruct(_) || receiver.ty is ResArray(_)) =>
-              slot
+              (
+                receiver.ty is ResStruct(_) ||
+                receiver.ty is ResArray(_) ||
+                receiver.ty is ResEnum(_)
+              ) => slot
             _ => self.builder.createLoad(self.ptr_ty, slot)
           }
         None =>
@@ -6080,6 +6259,77 @@ fn Lowerer::lower_expr(
               value_value,
               self.array_shell_field_ptr(shell, 1),
             )
+          }
+          return None
+        }
+        _ => ()
+      }
+      match receiver.ty {
+        ResEnum(enum_name) => {
+          // A labelled `mut` payload field (`frame.i = v`): write
+          // the payload slot directly, releasing the old counted
+          // value after the store (typecheck admitted only `mut`
+          // slots; augmented ops reuse the struct path below by
+          // loading the current value first).
+          let (slot, arg_ty) = self.enum_field_slot(enum_name, field_name)
+          let mut variant_decl : SubVariant? = None
+          for variant in self.enum_variant_decls(enum_name) {
+            let mut k = 0
+            for label in variant.arg_labels {
+              if k == slot {
+                match label {
+                  Some(label_name) if label_name == field_name =>
+                    variant_decl = Some(variant)
+                  _ => ()
+                }
+              }
+              k = k + 1
+            }
+          }
+          let decl = match variant_decl {
+            Some(decl) => decl
+            None =>
+              raise FrontendError(
+                "internal lowering error: field '\{field_name}' of enum '\{enum_name}' has no variant",
+              )
+          }
+          let payload_ty = self.variant_payload_type(decl.args)
+          let field_ptr = self.struct_field_ptr(receiver_ptr, payload_ty, slot)
+          let field_res = self.res_of_decl_ty(arg_ty)
+          match aug_op {
+            None => {
+              let value_value = self.lower_as_value(
+                value, env, mut_env, loops, "assigned enum field value",
+              )
+              let old_value : &@IR.Value? = if is_counted_ty(field_res) {
+                Some(
+                  self.builder.createLoad(
+                    self.alloca_type(field_res),
+                    field_ptr,
+                  ),
+                )
+              } else {
+                None
+              }
+              let _ = self.builder.createStore(value_value, field_ptr)
+              match old_value {
+                Some(old) => self.drop_value(field_res, old)
+                None => ()
+              }
+            }
+            Some(op) => {
+              let current = self.builder.createLoad(
+                self.alloca_type(field_res),
+                field_ptr,
+              )
+              let rhs_value = self.lower_as_value(
+                value, env, mut_env, loops, "augmented enum field value",
+              )
+              let result = self.lower_integer_binop(
+                op, current, rhs_value, field_res,
+              )
+              let _ = self.builder.createStore(result, field_ptr)
+            }
           }
           return None
         }
@@ -28862,6 +29112,27 @@ fn Lowerer::struct_has_mut_field(self : Lowerer, struct_name : String) -> Bool {
 }
 
 ///|
+/// Whether enum `enum_name` declares a `mut` payload parameter,
+/// so a binding of the enum type is field-assignable (mirrors
+/// `seed_mut_field_bindings`).
+fn Lowerer::enum_has_mut_field(self : Lowerer, enum_name : String) -> Bool {
+  match self.enum_variants.get(enum_name) {
+    Some(variants) => {
+      let mut found = false
+      for variant in variants {
+        for mut_ in variant.arg_mut {
+          if mut_ {
+            found = true
+          }
+        }
+      }
+      found
+    }
+    None => false
+  }
+}
+
+///|
 /// Back the pattern bindings of one `bind_pattern` call (already
 /// recorded in `env`, in the order they were bound) with heap cells
 /// when their types are structs with `mut` fields, so field writes
@@ -28884,6 +29155,22 @@ fn Lowerer::cell_back_pattern_bindings(
   match pattern {
     SPBind(name) =>
       match ty {
+        ResEnum(enum_name) if self.enum_has_mut_field(enum_name) =>
+          match env.get(name) {
+            Some(value) => {
+              mut_env.remove(name)
+              self.incref(ty, value)
+              let cell_ptr = self.make_mut_cell(ty, value)
+              mut_env.set(name, cell_ptr)
+              scope.push({
+                ty: ResFn([], ResUnit, None),
+                value: Some(cell_ptr),
+                slot: None,
+                cursor: None,
+              })
+            }
+            None => ()
+          }
         ResStruct(struct_name) if self.struct_has_mut_field(struct_name) =>
           match env.get(name) {
             Some(value) => {
@@ -28915,6 +29202,41 @@ fn Lowerer::cell_back_pattern_bindings(
           }
           let mut i = 0
           for arg_pat in arg_pats {
+            if i < variant_args.length() {
+              self.cell_back_pattern_bindings(
+                arg_pat,
+                self.res_of_decl_ty(variant_args[i]),
+                env,
+                mut_env,
+                scope,
+              )
+            }
+            i = i + 1
+          }
+        }
+        _ => ()
+      }
+    SPLabelledConstr(_, arg_pats, labelled_pats, _) =>
+      match ty {
+        ResEnum(enum_name) => {
+          let variants = self.enum_variant_decls(enum_name)
+          let mut variant_args : Array[Ty] = []
+          let mut variant_labels : Array[String?] = []
+          for decl in variants {
+            if decl.name == pattern_variant_name(pattern) {
+              variant_args = decl.args
+              variant_labels = decl.arg_labels
+              break
+            }
+          }
+          let merged = merge_pattern_args(
+            pattern_variant_name(pattern),
+            arg_pats,
+            labelled_pats,
+            variant_labels,
+          )
+          let mut i = 0
+          for arg_pat in merged {
             if i < variant_args.length() {
               self.cell_back_pattern_bindings(
                 arg_pat,
@@ -28964,8 +29286,37 @@ fn Lowerer::cell_back_pattern_bindings(
       if branches.length() > 0 {
         self.cell_back_pattern_bindings(branches[0], ty, env, mut_env, scope)
       }
-    SPAlias(inner, _) =>
+    SPAlias(inner, name) => {
+      // The alias binds the whole scrutinee value under `name`;
+      // when the value is field-assignable (a struct/enum with a
+      // `mut` field), back `name` with a heap cell too, exactly
+      // like a plain binding, so `whole.i = ...` in the case body
+      // goes through the cell. The inner pattern's own bindings
+      // are cell-backed separately.
       self.cell_back_pattern_bindings(inner, ty, env, mut_env, scope)
+      let cellable = match ty {
+        ResStruct(struct_name) => self.struct_has_mut_field(struct_name)
+        ResEnum(enum_name) => self.enum_has_mut_field(enum_name)
+        _ => false
+      }
+      if cellable {
+        match env.get(name) {
+          Some(value) => {
+            mut_env.remove(name)
+            self.incref(ty, value)
+            let cell_ptr = self.make_mut_cell(ty, value)
+            mut_env.set(name, cell_ptr)
+            scope.push({
+              ty: ResFn([], ResUnit, None),
+              value: Some(cell_ptr),
+              slot: None,
+              cursor: None,
+            })
+          }
+          None => ()
+        }
+      }
+    }
     _ => ()
   }
 }
@@ -28974,6 +29325,7 @@ fn Lowerer::cell_back_pattern_bindings(
 fn pattern_variant_name(pattern : SubPattern) -> String {
   match pattern {
     SPConstr(variant, _, _) => variant
+    SPLabelledConstr(variant, _, _, _) => variant
     _ => ""
   }
 }

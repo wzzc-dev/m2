@@ -436,3 +436,68 @@ test "string spread in array patterns expands to per-code-unit char patterns" {
   let ir = ir_of(source)
   assert_has(ir, "define i1 @is_hex_escape")
 }
+
+///|
+test "labelled enum variant parameters construct, destructure and mutate" {
+  let source =
+    #|priv enum WriteFrame {
+    #|  Array(Array[Int], mut i~ : Int32)
+    #|  Object(Bool, mut first~ : Bool)
+    #|}
+    #|
+    #|fn first_index(frame : WriteFrame) -> Int32 {
+    #|  match frame {
+    #|    Array(_, i) => i
+    #|    Object(_, first) => if first { 1 } else { 0 }
+    #|  }
+    #|}
+    #|
+    #|fn bump(frame : WriteFrame) -> WriteFrame {
+    #|  match frame {
+    #|    Array(arr, i) as whole => {
+    #|      whole.i = whole.i + 1
+    #|      whole
+    #|    }
+    #|    Object(_, first) as whole => {
+    #|      whole.first = false
+    #|      whole
+    #|    }
+    #|  }
+    #|}
+    #|
+    #|fn make_arr() -> WriteFrame {
+    #|  Array([1], i=0)
+    #|}
+    #|fn make_obj() -> WriteFrame {
+    #|  Object(true, first=true)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @first_index")
+  assert_has(ir, "define ptr @bump")
+  assert_has(ir, "define ptr @make_arr")
+  assert_has(ir, "define ptr @make_obj")
+}
+
+///|
+test "labelled enum construction rejects unknown labels" {
+  let source =
+    #|priv enum Frame { Array(Array[Int], mut i~ : Int32) }
+    #|
+    #|fn make() -> Frame {
+    #|  Array([], wrong=0)
+    #|}
+  expect_failure(source, "has no parameter labelled")
+}
+
+///|
+test "immutable labelled enum payload field assignment is rejected" {
+  let source =
+    #|priv enum Frame { Array(Array[Int], i~ : Int32) }
+    #|
+    #|fn bump(frame : Frame) -> Frame {
+    #|  let mut f = frame
+    #|  f.i = 1
+    #|  f
+    #|}
+  expect_failure(source, "is not mutable")
+}

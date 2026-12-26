@@ -348,3 +348,97 @@ test "generic container impl rejects undetermined parameters and wrong self" {
     #|}
   expect_failure(wrong_self, "self annotation must name the impl type")
 }
+
+///|
+/// A `#derive(Eq)` enum synthesizes an `equal` impl: the
+/// registration pass sees the derived impl and dot calls dispatch
+/// through it, comparing the variant tag and the payload fields.
+test "derive Eq on an enum synthesizes an equal impl" {
+  let source =
+    #|trait Eq {
+    #|  fn equal(Self, Self) -> Bool
+    #|}
+    #|#derive(Eq)
+    #|enum Shape {
+    #|  Point
+    #|  Circle(Int32, String)
+    #|  Rect(Int32, Int32)
+    #|}
+    #|fn same_shape(a : Shape, b : Shape) -> Bool {
+    #|  a.equal(b)
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define i1 @impl_Eq_Shape_equal(ptr %self, ptr %__derived_other)",
+  )
+  assert_has(ir, "call i1 @impl_Eq_Shape_equal(")
+}
+
+///|
+/// A derived enum's payload field of another derived enum compares
+/// through the inner enum's derived `equal`, and labelled/mut
+/// payload fields compare like positional ones.
+test "derive Eq recurses into derived enum payload fields" {
+  let source =
+    #|trait Eq {
+    #|  fn equal(Self, Self) -> Bool
+    #|}
+    #|#derive(Eq)
+    #|enum Path {
+    #|  Root
+    #|  Key(Path, mut key~ : String)
+    #|  Index(Path, mut index~ : Int32)
+    #|}
+    #|fn same_path(a : Path, b : Path) -> Bool {
+    #|  a.equal(b)
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define i1 @impl_Eq_Path_equal(ptr %self, ptr %__derived_other)",
+  )
+  // The recursive field comparison lowers to a call from inside
+  // the synthesized body: one per variant whose first field is a
+  // `Path` (Key and Index), plus the caller's own call.
+  let mut calls = 0
+  for line in ir.split("\n").to_array() {
+    if line.contains("call i1 @impl_Eq_Path_equal(") {
+      calls = calls + 1
+    }
+  }
+  if calls != 3 {
+    fail(
+      "expected 3 call sites of @impl_Eq_Path_equal, found " + calls.to_string(),
+    )
+  }
+}
+
+///|
+/// Deriving a trait other than Eq is rejected at extraction, and a
+/// hand-written Eq impl for a derived enum collides with the
+/// synthesized one.
+test "derive Eq rejects other traits and duplicate impls" {
+  let show_src =
+    #|trait Show {
+    #|  fn to_string(Self) -> String
+    #|}
+    #|#derive(Show)
+    #|enum Token {
+    #|  A
+    #|  B(Int)
+    #|}
+  expect_failure(
+    show_src, "deriving trait 'Show' on enum 'Token' is not supported in the subset",
+  )
+  let dup_src =
+    #|trait Eq {
+    #|  fn equal(Self, Self) -> Bool
+    #|}
+    #|#derive(Eq)
+    #|enum Pair {
+    #|  Mk(Int, Int)
+    #|}
+    #|impl Eq for Pair with fn equal(self, other) -> Bool {
+    #|  true
+    #|}
+  expect_failure(dup_src, "duplicate impl of method 'equal' for type 'Pair'")
+}

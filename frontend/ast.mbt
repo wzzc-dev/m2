@@ -265,6 +265,13 @@ priv enum SubPattern {
   /// arguments; the trailing ones are wildcarded, and `is_open`
   /// records that the list is a prefix of the variant's payload.
   SPConstr(String, Array[SubPattern], Bool)
+  /// `Variant(pos, label=pat, ..)` constructor pattern with labelled
+  /// arguments. Positionals fill the unlabelled payload slots in
+  /// declaration order; labelled entries fill the slot whose
+  /// `arg_labels` entry matches. Typecheck merges both into
+  /// declaration order (see `merge_enum_constr_args`); lowering
+  /// binds each merged entry at its payload index.
+  SPLabelledConstr(String, Array[SubPattern], Array[(String, SubPattern)], Bool)
   /// Map pattern `{ "key": pat, .. }` against a `Map[String, V]`
   /// scrutinee: each entry requires the key to be present (when
   /// `present` is true) or absent, and binds the value through
@@ -922,6 +929,13 @@ priv enum SubExpr {
   /// `Variant(args...)` / `Variant` enum construction. The enum type
   /// name is recovered at typecheck from the variant table.
   SEnumConstr(String, Array[SubExpr])
+  /// `Variant(positionals..., label=value, ...)` enum construction
+  /// with at least one labelled argument. Positionals fill the
+  /// unlabelled payload fields in declaration order; labelled
+  /// arguments (name, value, is-question-form) fill the variant's
+  /// `arg_labels` fields by name. Typecheck merges both into the
+  /// declaration-order argument list.
+  SLabelledEnumConstr(String, Array[SubExpr], Array[(String, SubExpr, Bool)])
   /// `(e0, e1, ...)` tuple literal with two or more elements. The
   /// parser represents a single-element `(e,)` as a plain `Group`,
   /// so only arity >= 2 reaches here (see `extract_expr`).
@@ -1323,6 +1337,16 @@ priv struct SubStruct {
 priv struct SubVariant {
   name : String
   args : Array[Ty]
+  /// Per-argument declaration shape: `Some(label)` for a labelled
+  /// parameter (`i~ : Int32`), `None` for a positional one.
+  /// Construction by label and field access (`frame.i`) resolve
+  /// through this; the payload layout is unaffected (fields stay
+  /// in declaration order).
+  arg_labels : Array[String?]
+  /// Per-argument mutability: a `mut` payload field may be
+  /// assigned through a `let mut` binding of the enum value
+  /// (`frame.i = i + 1`), like a `mut` struct field.
+  arg_mut : Array[Bool]
 }
 
 ///|
@@ -1339,6 +1363,12 @@ priv struct SubEnum {
   /// into the importing package's type table (see
   /// `check_program_with_imports`).
   is_pub : Bool
+  /// Trait names requested by `#derive(...)` attributes (the
+  /// parser keeps them in `attrs`, not in the `deriving` field).
+  /// Typecheck synthesizes the supported impls (`Eq`) in
+  /// `check_program`'s derive pass; other names are rejected at
+  /// extraction.
+  derives : Array[String]
 }
 
 ///|
@@ -3380,6 +3410,7 @@ fn extract_type(
             | TyString
             | TyBytes
             | TyBytesView
+            | TyStringView
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -3422,6 +3453,8 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyBytesView
+            | TyStringView
             | TyV128
             | TyArray(_)
             | TyFixedArray(_)
@@ -4299,10 +4332,21 @@ fn extract_pattern(
         _ => prefix_variant_name(constr.name.name, ctx)
       }
       let arg_pats : Array[SubPattern] = []
+      let labelled_pats : Array[(String, SubPattern)] = []
       match args {
         Some(arg_list) =>
           for arg in arg_list.to_array() {
-            arg_pats.push(extract_pattern(arg.pat, ctx))
+            match arg.kind {
+              Positional => arg_pats.push(extract_pattern(arg.pat, ctx))
+              Labelled(label) =>
+                labelled_pats.push((label.name, extract_pattern(arg.pat, ctx)))
+              LabelledPun(label) =>
+                labelled_pats.push((label.name, extract_pattern(arg.pat, ctx)))
+              LabelledOption(label~) =>
+                labelled_pats.push((label.name, extract_pattern(arg.pat, ctx)))
+              LabelledOptionPun(label~) =>
+                labelled_pats.push((label.name, extract_pattern(arg.pat, ctx)))
+            }
           }
         None => ()
       }
@@ -4311,13 +4355,15 @@ fn extract_pattern(
       // arity; the declaration was registered in `ctx.valtype_tuples`.
       if ctx.valtype_tuples.contains(name) {
         let arity = ctx.valtype_tuples.get(name).unwrap().length()
-        if arg_pats.length() != arity {
+        if arg_pats.length() != arity || labelled_pats.length() != 0 {
           raise error_at(
             loc,
             "'\{constr.name.name}' pattern expects \{arity} field(s) in the subset, got \{arg_pats.length()}",
           )
         }
         SPTuple(arg_pats)
+      } else if labelled_pats.length() != 0 {
+        SPLabelledConstr(name, arg_pats, labelled_pats, is_open)
       } else {
         SPConstr(name, arg_pats, is_open)
       }
@@ -5412,6 +5458,13 @@ fn extract_expr(
                   resolve_qualified_variant(ctx, pkg, constr.name.name, loc)
                 _ => prefix_variant_name(constr.name.name, ctx)
               }
+              // Labelled arguments on a variant construction
+              // (`Array(arr, i=0)`) fill the variant's labelled
+              // payload fields by name; the positional arguments
+              // fill the unlabelled fields in declaration order.
+              // The merge happens at typecheck against the
+              // declaration's `arg_labels`, so the extraction keeps
+              // both lists.
               // A `Type::method` declaration whose method name is
               // capitalized (`StringBuilder::StringBuilder`) is
               // parsed as a constructor, not a `Method`; when the
@@ -5534,6 +5587,10 @@ fn extract_expr(
                       "StringBuilder::StringBuilder", arguments, labelled,
                     )
                 }
+              } else if labelled.length() != 0 {
+                // `Variant(positionals..., label=value, ...)` enum
+                // construction with labelled payload fields.
+                SLabelledEnumConstr(variant_name, arguments, labelled)
               } else {
                 // `Variant(args...)` or `TypeName::Variant(args...)`
                 // enum construction.
@@ -5633,7 +5690,11 @@ fn extract_expr(
                       "unsupported 'Bytes::\{method_name.name}' in the subset",
                     )
                 }
-              } else if bare_receiver == "HashMap" {
+              } else if bare_receiver == "HashMap" || bare_receiver == "Map" {
+                // `Map::from_iter` is the `HashMap::from_iter` free
+                // function under its short name (core's `Map` alias
+                // for `HashMap`): same `Iter[(K, V)]` shape, same
+                // later-pairs-win semantics.
                 match method_name.name {
                   "from_iter" => {
                     if arguments.length() != 1 {
@@ -5646,7 +5707,7 @@ fn extract_expr(
                   _ =>
                     raise error_at(
                       loc,
-                      "unsupported 'HashMap::\{method_name.name}' in the subset",
+                      "unsupported '\{bare_receiver}::\{method_name.name}' in the subset",
                     )
                 }
               } else if bare_receiver == "FixedArray" {
@@ -10739,32 +10800,35 @@ fn extract_enum_decl(
     Error(_) => true
     _ => false
   }
-  if !is_suberror &&
-    (decl.deriving.length() != 0 || has_attr_named(decl.attrs, "derive")) {
-    raise error_at(
-      decl.loc,
-      "deriving on enum '\{decl.tycon}' is not supported in the subset",
-    )
-  }
-  if is_suberror {
-    // `suberror` declarations carry the same accepted attributes
-    // as ordinary enums plus `derive` (accepted above); filter
-    // `derive` out before the generic check so the attribute's
-    // presence does not reject the declaration.
-    let kept : Array[@attribute.Attribute] = []
-    for attr in decl.attrs.to_array() {
-      if attr_full_name(attr) != Some("derive") {
-        kept.push(attr)
+  if !is_suberror {
+    // `#derive(Eq)` is synthesized as an `Eq` impl at typecheck
+    // (see `check_program`'s derive pass); other derived traits
+    // stay rejected until their synthesis lands.
+    for name in derive_trait_names(decl.attrs) {
+      if !is_supported_enum_derive(name) {
+        raise error_at(
+          decl.loc,
+          "deriving trait '\{name}' on enum '\{decl.tycon}' is not supported in the subset",
+        )
       }
     }
-    check_attrs_accepted(
-      @list.from_array(kept),
-      "enum '\{decl.tycon}'",
-      decl.loc,
-    )
-  } else {
-    check_attrs_accepted(decl.attrs, "enum '\{decl.tycon}'", decl.loc)
+    if decl.deriving.length() != 0 {
+      raise error_at(
+        decl.loc,
+        "deriving on enum '\{decl.tycon}' is not supported in the subset",
+      )
+    }
   }
+  // `derive` is accepted above for ordinary enums (Eq synthesis)
+  // and for suberrors (ignored); filter it out before the generic
+  // attribute check, which does not know the name.
+  let kept : Array[@attribute.Attribute] = []
+  for attr in decl.attrs.to_array() {
+    if attr_full_name(attr) != Some("derive") {
+      kept.push(attr)
+    }
+  }
+  check_attrs_accepted(@list.from_array(kept), "enum '\{decl.tycon}'", decl.loc)
   // A `suberror` declaration (`Error(EnumPayload)`) extracts as
   // an ordinary enum: its variants are the error constructors,
   // and `raise`/`catch` handle the single-`String`-payload
@@ -10790,18 +10854,24 @@ fn extract_enum_decl(
       None => ()
     }
     let args : Array[Ty] = []
+    let arg_labels : Array[String?] = []
+    let arg_mut : Array[Bool] = []
     match constr.args {
       None => ()
       Some(arg_list) =>
         for arg in arg_list.to_array() {
-          match arg.label {
-            Some(label) =>
-              raise error_at(
-                label.loc,
-                "labelled enum variant parameter '\{label.name}' is not supported in the subset",
-              )
-            None => ()
-          }
+          // Labelled (`i~ : Int32`) and `mut` payload fields are
+          // recorded, not rejected: construction by label and
+          // field access / assignment resolve through them (see
+          // `SubVariant.arg_labels` / `arg_mut`). The payload
+          // layout is unchanged.
+          arg_labels.push(
+            match arg.label {
+              Some(label) => Some(label.name)
+              None => None
+            },
+          )
+          arg_mut.push(arg.mut_)
           args.push(extract_type(arg.ty, type_params, ctx))
         }
     }
@@ -10811,7 +10881,12 @@ fn extract_enum_decl(
     // imported `Circle` coexist. Built-in variants keep their
     // bare name. References inside the package are prefixed
     // the same way (`prefix_variant_name`).
-    variants.push({ name: prefix_variant_name(constr.name.name, ctx), args, })
+    variants.push({
+      name: prefix_variant_name(constr.name.name, ctx),
+      args,
+      arg_labels,
+      arg_mut,
+    })
   }
   {
     name: decl_type_prefix(ctx) + decl.tycon,
@@ -10821,6 +10896,7 @@ fn extract_enum_decl(
       Pub(..) => true
       _ => false
     },
+    derives: derive_trait_names(decl.attrs),
   }
 }
 
@@ -11900,6 +11976,38 @@ fn check_attrs_accepted(
 /// `attr_full_name`). `#derive(...)` arrives in `attrs`, not in
 /// the parser's `deriving` field, so struct/enum extraction checks
 /// both.
+/// Trait names requested by `#derive(T1, T2, ...)` attributes on
+/// a type declaration (the parser keeps them in `attrs`, not in
+/// the `deriving` field). Empty when no `derive` attribute is
+/// present or its payload is not an argument list.
+fn derive_trait_names(
+  attrs : @list.List[@attribute.Attribute],
+) -> Array[String] {
+  let names : Array[String] = []
+  for attr in attrs.to_array() {
+    match attr.parsed {
+      Some(@attribute.Apply(id, props)) if id.name == "derive" =>
+        for prop in props {
+          match prop {
+            @attribute.Expr(@attribute.Ident(inner)) => names.push(inner.name)
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  names
+}
+
+///|
+/// Whether a `#derive(...)` list requests a trait the subset can
+/// synthesize for enums (`Eq`): the derived impl is materialized
+/// at typecheck, so other traits keep the rejection.
+fn is_supported_enum_derive(name : String) -> Bool {
+  name == "Eq"
+}
+
+///|
 fn has_attr_named(
   attrs : @list.List[@attribute.Attribute],
   name : String,
