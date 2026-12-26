@@ -143,17 +143,18 @@ pub fn compile_test_main_with_imports_for_target(
     // `compile_ir_with_imports_for_target_with_files`: seed the
     // imports' `Type::method` index before extracting the tests.
     let imported_methods = collect_imported_methods(
-      import_decls_of(source, Map([]), target),
+      import_decls_of_test_mode(source, Map([]), target, true),
       import_sources,
       target,
       [],
     )
-    let (program, ctx) = extract_program_with_prefix(
+    let (program, ctx) = extract_program_with_prefix_test_mode(
       source,
       None,
       target,
       import_sources,
       imported_methods,
+      true,
     )
     let typed = check_program_with_imports(program, import_sources, ctx, true)
     lower_program(typed, true)

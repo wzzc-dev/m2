@@ -148,6 +148,61 @@ the generated driver and is fully exercised.
 - `frontend/moonc_demo3/verify.sh`: OK after (8/8 tests,
   internal + blackbox, whitebox/blackbox protocol checks).
 
+## Batch 2 (item 509) — six-package acceptance
+
+Pinned core `c08494f31adb8cffed2eea1ce6842c4568e29552`,
+shim `build-package` against pinned core sources
+(`MOON_CORE_OVERRIDE`, `-pkg-sources` dependency walk).
+
+Library mode (library sources only):
+
+- `moonbitlang/core/hash/fnv` — rc 0
+- `moonbitlang/core/async/internal/io_buffer` — rc 0
+- `moonbitlang/core/path/internal/ffi` — rc 0
+- `moonbitlang/core/async/internal/bytes_util` — rc 0
+- `moonbitlang/core/byte` — rc 0
+- `moonbitlang/core/option` — rc 0
+
+Whole-package test mode (library + `*_test.mbt`, `for "test"`
+imports included):
+
+- `moonbitlang/core/option` — rc 0
+- `moonbitlang/core/byte` — rc 0
+- `moonbitlang/core/async/internal/bytes_util` — rc 0
+- `moonbitlang/core/async/internal/io_buffer` — rc 0
+- `moonbitlang/core/path/internal/ffi` — rc 0
+- `moonbitlang/core/hash/fnv` — rc 1 in the concatenated probe
+  only (`fnv::sum32a uses unimported package 'fnv'`: the probe
+  concatenates library and test files into one program with no
+  import). The real blackbox path synthesizes the self-import
+  from `-i <lib>.mi:fnv` and passes (see differential below).
+
+Official `moonc` differential (`moon test --target native`,
+riscv64, clean `_build`, official chain vs `MOONC_OVERRIDE`
+shim chain):
+
+- `hash/fnv` — official 5/5, shim 5/5
+- `byte` — official 12/12, shim 12/12
+- `option` — official 32/32, shim 32/32
+- `async/internal/io_buffer` — official 0/0, shim 0/0
+- `path/internal/ffi` — official 0/0, shim 0/0
+- `async/internal/bytes_util` — not fixture-testable as a
+  standalone module: official moon itself rejects importing
+  the internal package `async/internal/test_util` from a
+  non-core module ("internal visibility rules"). Verified by
+  the whole-package test-mode probe above (rc 0); the
+  `test_util` extern "C" call desugars to a no-op in the
+  subset.
+
+Regression baselines after this batch:
+
+- `moon test --target native` (frontend): **1666/1666**
+  (1654 baseline + 12 batch-2 pins).
+- `frontend/verify_cross.sh`: exit 0.
+- `frontend/cold_cache/verify.sh`: OK (isolation checks,
+  cold segment byte/char, builtin recorded BLOCKED, warm
+  differential identical).
+
 ## Remaining work
 
 1. Frontend `#intrinsic` support — the only blocker to a

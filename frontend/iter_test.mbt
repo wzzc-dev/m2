@@ -1010,16 +1010,21 @@ test "iter2 each with a raise in the callback is rejected" {
 }
 
 ///|
-test "iter2 each on a non-pair iterator is rejected" {
-  expect_failure(
+test "iter each on a single-element iterator lowers through the pull" {
+  // `Iter::each` takes a one-parameter callback (unlike
+  // `Iter2::each`, which splits each pair into two parameters).
+  let ir = ir_of(
     (
       #|fn f() -> Int {
-      #|  [10, 20, 30].iter().each((x : Int) => ())
-      #|  0
+      #|  let mut total = 0
+      #|  [10, 20, 30].iter().each((x : Int) => {
+      #|    total = total + x
+      #|  })
+      #|  total
       #|}
     ),
-    "'.each()' requires an iterator of pairs",
   )
+  assert_has(ir, "iter_each_cond")
 }
 
 ///|

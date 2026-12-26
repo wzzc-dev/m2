@@ -210,7 +210,7 @@ test "core calls reject unsupported receivers, arguments and shapes" {
     #|  println([(x : Int) => x])
     #|}
   expect_failure(
-    bad_print, "'println'/'print' only support integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found Array[([Int]) -> Int]",
+    bad_print, "'println'/'print' only support integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found Array[( Int ) -> Int]",
   )
   let bad_parse =
     #|fn bad_parse() -> Int raise {
