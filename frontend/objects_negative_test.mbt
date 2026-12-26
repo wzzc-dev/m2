@@ -82,9 +82,10 @@ test "errors: array iteration and string literal escapes" {
 
 ///|
 test "errors: unsupported array and string constructs" {
-  expect_failure(
-    "fn f() -> Array[Int] { [..[1, 2]] }", "array spread literals are not supported in the subset",
-  )
+  // Array spread literals lower to a concatenated `Array`
+  // (see `SArraySpread`); only the comprehension form below is
+  // still rejected.
+  let _ = ir_of("fn f() -> Array[Int] { [..[1, 2]] }")
   expect_failure(
     "fn f() -> Int { [for i, j in 0..<3 => i].length() }", "list comprehension over an Iter supports only a single loop variable",
   )
@@ -98,10 +99,11 @@ test "errors: unsupported array and string constructs" {
     #|}
   let _ = ir_of(_multiline_source)
   // Interpolated strings desugar to `SToString` + concatenation
-  // (see small_classes_test.mbt); a non-`Show` interpolation is
-  // still rejected by the `SToString` check.
+  // (see small_classes_test.mbt); a tuple fragment renders
+  // through the `Show` default impl, whose body writes through a
+  // `&Logger` receiver and is still outside the subset.
   expect_failure(
-    "fn f() -> String { \"a\\{(1, 2)}\" }", "'.to_string()' is only supported on integer, Float, Double, Bool, String, Bytes, Array and FixedArray",
+    "fn f() -> String { \"a\\{(1, 2)}\" }", "trait-object method dispatch on 'Logger' is not supported",
   )
   expect_failure(
     "fn f() -> Int { match [1] { [a, b] => 0 } }", "match on an Array must end with a wildcard '_' or binding catch-all pattern",

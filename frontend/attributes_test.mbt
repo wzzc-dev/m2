@@ -334,11 +334,13 @@ test "deriving Eq on a struct is accepted" {
   // the declaration itself compiles (the derived `Eq` impl is
   // wired through the trait machinery separately).
   let ir = ir_of(
-    #|#derive(Eq)
-    #|struct S {
-    #|  x : Int32
-    #|}
-    #|fn main() -> Int { 1 }
+    (
+      #|#derive(Eq)
+      #|struct S {
+      #|  x : Int32
+      #|}
+      #|fn main() -> Int { 1 }
+    ),
   )
   assert_has(ir, "define i32 @main()")
 }

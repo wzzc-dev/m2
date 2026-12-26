@@ -333,7 +333,7 @@ test "errors: unsupported patterns and match guards" {
     #|  }
     #|}
   expect_failure(
-    record_pattern, "record patterns are not supported in the subset",
+    record_pattern, "record pattern cannot match a Int scrutinee",
   )
   let map_pattern =
     #|fn f(x : Int) -> Int {

@@ -44,9 +44,13 @@ test "interp-string: expression fragment is a full expression" {
 }
 
 ///|
-test "interp-string: non-Show fragment is rejected" {
+test "interp-string: tuple fragment renders via the Show default impl" {
+  // A tuple has no concrete `Show` impl, so the synthesized
+  // blanket `to_string` calls `output`, whose body writes
+  // through a `&Logger` receiver; that trait-object write is
+  // still outside the subset.
   expect_failure(
-    "fn f() -> String { \"a\\{(1, 2)}\" }", "'.to_string()' is only supported on integer, Float, Double, Bool, String, Bytes, Array and FixedArray",
+    "fn f() -> String { \"a\\{(1, 2)}\" }", "trait-object method dispatch on 'Logger' is not supported",
   )
 }
 
