@@ -179,12 +179,20 @@ test "Default::default stays rejected" {
 }
 
 ///|
-test "Show::output stays rejected" {
-  let bad =
+test "Show::output dispatches through the impl set" {
+  // With the Show trait and an impl in scope, `Show::output`
+  // resolves to the receiver's impl (see traits_test.mbt); the
+  // zero-argument spelling is still rejected at extraction.
+  let bad_zero =
+    #|fn f() -> Unit { Show::output() }
+  expect_failure(bad_zero, "unsupported 'Show::output' in the subset")
+  // Without a trait declaration in scope, the static call is
+  // rejected by name at typecheck.
+  let no_trait =
     #|fn bad() -> Unit {
     #|  Show::output(1, 2)
     #|}
-  expect_failure(bad, "unsupported 'Show::output' in the subset")
+  expect_failure(no_trait, "requires unknown trait 'Show'")
 }
 
 ///|

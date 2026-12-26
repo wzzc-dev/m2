@@ -269,6 +269,11 @@ test "errors: unsupported expression constructs" {
   expect_failure(
     "fn f(x : Int) -> Int { x |> y => { y } }", "pipeline right-hand side must be a function, a call or '_.method(...)' in the subset",
   )
+  // A non-function right-hand side of `< |` now desugars as
+  // `expr |> f` (the right side is the value fed to the function
+  // on the left, e.g. `ignore < | perform_job_in_worker(...)` in
+  // core); with no such `g` declared, the call itself is the
+  // first error.
   expect_failure(
     (
       #|fn f(x : Int) -> Int {
@@ -276,7 +281,7 @@ test "errors: unsupported expression constructs" {
       #|  x
       #|}
     ),
-    "reverse pipe right-hand side must be a function literal in the subset",
+    "unknown function 'g' in call",
   )
   let labelled_call =
     #|fn g(x : Int) -> Int { x }
@@ -338,8 +343,10 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
+  // Record patterns are supported now (see match_patterns_test.mbt):
+  // a record pattern against a non-struct scrutinee is still rejected.
   expect_failure(
-    record_pattern, "record patterns are not supported in the subset",
+    record_pattern, "record pattern cannot match a Int scrutinee",
   )
   // Map patterns are supported now (see match_patterns_test.mbt):
   // a map pattern against a non-`Map` scrutinee is still rejected.

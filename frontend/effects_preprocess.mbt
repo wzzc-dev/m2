@@ -609,10 +609,18 @@ fn parse_effect_declarations(
           continue
         }
         if word == "handle" {
-          let (rewritten, next) = rewrite_handle(source, i)
-          out.push(rewritten)
-          i = next
-          continue
+          // `handle` is a reserved word in this prepass only when
+          // it opens a handler expression (`handle { ... } with E
+          // { ... }`). A plain identifier named `handle` (a
+          // parameter or local variable, e.g. `handle : IoHandle`
+          // or a bare `handle` value) is copied verbatim.
+          let after = skip_ws(source, j)
+          if source.get(after) is Some(123) {
+            let (rewritten, next) = rewrite_handle(source, i)
+            out.push(rewritten)
+            i = next
+            continue
+          }
         }
         if word == "raise" {
           // Statement-position `raise E.op(args)` -> `let _ = E.op(args)`.

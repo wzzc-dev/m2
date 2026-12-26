@@ -786,6 +786,9 @@ fn moon_pkg_import_blocks(dir : String, test_mode : Bool) -> String raise {
     if is_test_only && !test_mode {
       continue
     }
+    // A `for "wbtest"` block is a subset of the `for "test"` one
+    // (whitebox tests run under `moon test` as well), so both are
+    // included whenever test mode is on.
     let mut rendered = ""
     for line_v in block_text.split("\n") {
       let line = line_v.to_owned()
@@ -918,7 +921,13 @@ fn parse_target_predicates(inner : String) -> Array[String] {
 /// Whether `name` should be compiled for `target` under the
 /// `options(targets)` table. `native` builds also satisfy
 /// `llvm` predicates (core spells native variants as
-/// `[ "native", "llvm" ]`).
+/// `[ "native", "llvm" ]`). Files with no `options(targets)`
+/// entry follow the MoonBit filename suffix convention:
+/// `x.js.mbt` is js-only, `x.wasm.mbt` / `x.wasm-gc.mbt` are
+/// wasm-only, `x.native.mbt` is native-only, and a bare `x.mbt`
+/// is included for every target. Without this, a js-only stub
+/// (`timer.js.mbt` in `event_loop`) would leak into a native
+/// build and fail on its `extern "js"` declarations.
 fn file_allowed_for_target(
   name : String,
   table : Array[(String, Array[String])],
@@ -941,13 +950,33 @@ fn file_allowed_for_target(
       return if negated { !hit } else { hit }
     }
   }
+  if name.ends_with(".js.mbt") {
+    return match target {
+      Some("js") => true
+      _ => false
+    }
+  }
+  if name.ends_with(".wasm.mbt") || name.ends_with(".wasm-gc.mbt") {
+    return match target {
+      Some("wasm") | Some("wasm-gc") => true
+      _ => false
+    }
+  }
+  if name.ends_with(".native.mbt") {
+    return match target {
+      Some("native") | Some("llvm") => true
+      _ => false
+    }
+  }
   true
 }
 
 ///|
 /// Read every `.mbt` source file directly inside `dir`
-/// (excluding generated test drivers and markdown files) and
-/// concatenate them in sorted order. The package's `moon.pkg`
+/// (excluding generated test drivers and markdown files; in a
+/// library build `*_test.mbt` / `*_wbtest.mbt` files are excluded
+/// too, while a test build includes them) and concatenate them
+/// in sorted order. The package's `moon.pkg`
 /// import blocks are prepended when the sources carry no
 /// import of their own: core packages declare imports only in
 /// `moon.pkg`, and a dependency extracted without its import
@@ -973,7 +1002,11 @@ fn read_package_sources(
     // when the dependency is merged.
     if name.ends_with(".mbt") &&
       !name.starts_with("__generated_driver") &&
-      !name.ends_with("_test.mbt") &&
+      // `*_test.mbt` / `*_wbtest.mbt` files are test-only: in a
+      // library build they are excluded, while a test build
+      // includes them (their `debug::` / `test::` imports come
+      // from the `for "test"` / `for "wbtest"` moon.pkg blocks).
+      (test_mode || (!name.ends_with("_test.mbt") && !name.ends_with("_wbtest.mbt"))) &&
       file_allowed_for_target(name, file_targets, target) {
       let text = read_file(dir + "/" + name)
       if combined != "" {
@@ -1171,11 +1204,24 @@ fn do_build_package(p : Parsed) -> Unit raise {
   }
   // Filter out generated drivers, markdown, and doctest-only
   // files; the remaining sources are compiled as one package.
+  // Files the package's `options(targets)` table excludes for the
+  // requested target (`unimplemented.mbt` is wasm-gc-only) and
+  // files excluded by the filename-suffix convention
+  // (`timer.js.mbt`) are dropped the same way
+  // `read_package_sources` drops them for dependencies: official
+  // moon never passes them as positional arguments, so keeping
+  // them would compile e.g. the wasm-gc `type Timer` placeholder
+  // alongside the native `struct Timer`.
+  let file_targets = match p.pkg_sources.get(pkg) {
+    Some(dir) => moon_pkg_file_targets(dir)
+    None => []
+  }
   let sources : Array[String] = []
   for path in p.positionals {
     if is_generated_driver(path) ||
       is_markdown(path) ||
-      p.doctest_only.contains(path) {
+      p.doctest_only.contains(path) ||
+      !file_allowed_for_target(basename(path), file_targets, p.target) {
       continue
     }
     sources.push(path)

@@ -347,3 +347,92 @@ test "bytes literal patterns: exact byte-wise match, binding catch-all" {
     wrong_source, "bytes literal pattern cannot match a Int scrutinee",
   )
 }
+
+///|
+test "record patterns: field and pun bindings, open and closed" {
+  let source =
+    #|struct Point {
+    #|  x : Int
+    #|  y : Int
+    #|  label : String
+    #|}
+    #|fn sum(p : Point) -> Int {
+    #|  let { x: a, y, label: _, } = p
+    #|  a + y
+    #|}
+  let ir = ir_of(source)
+  // The field loads go through the struct payload GEP, and the
+  // pun binding is dropped with the case body.
+  assert_has(ir, "getelementptr")
+  // Reordered, open (`..`) field listing.
+  let open_source =
+    #|struct Point {
+    #|  x : Int
+    #|  y : Int
+    #|  label : String
+    #|}
+    #|fn first(p : Point) -> Int {
+    #|  let { y, x: a, .. } = p
+    #|  a + y
+    #|}
+  let _ = ir_of(open_source)
+}
+
+///|
+test "record patterns: nested field patterns and rejections" {
+  let source =
+    #|struct Inner {
+    #|  n : Int
+    #|}
+    #|struct Outer {
+    #|  inner : Inner
+    #|  flag : Bool
+    #|}
+    #|fn pick(o : Outer) -> Int {
+    #|  match o {
+    #|    { inner: { n, }, flag: true } => n
+    #|    { inner: _, flag: _ } => 0
+    #|  }
+    #|}
+  let _ = ir_of(source)
+  // Unknown field.
+  let unknown_source =
+    #|struct Point {
+    #|  x : Int
+    #|}
+    #|fn f(p : Point) -> Int {
+    #|  let { z: a, } = p
+    #|  a
+    #|}
+  expect_failure(unknown_source, "is not a field of struct")
+  // Closed pattern missing a field.
+  let missing_source =
+    #|struct Point {
+    #|  x : Int
+    #|  y : Int
+    #|}
+    #|fn f(p : Point) -> Int {
+    #|  let { x: a, } = p
+    #|  a
+    #|}
+  expect_failure(missing_source, "must list every field when no '..' is spelled")
+  // Duplicate field.
+  let dup_source =
+    #|struct Point {
+    #|  x : Int
+    #|}
+    #|fn f(p : Point) -> Int {
+    #|  let { x: a, x: b, .. } = p
+    #|  a + b
+    #|}
+  expect_failure(dup_source, "duplicate field 'x' in record pattern")
+  // Record pattern against a non-struct scrutinee.
+  let wrong_source =
+    #|fn f(x : Int) -> Int {
+    #|  match x {
+    #|    { field: _ } => 1
+    #|    _ => 2
+    #|  }
+    #|}
+  expect_failure(wrong_source, "record pattern cannot match a Int scrutinee")
+}

@@ -174,10 +174,11 @@ test "non-builtin suberror declarations extract as enums" {
 }
 
 ///|
-test "FuncRef declaration is accepted but uses are rejected" {
+test "FuncRef declaration is accepted and FuncRef uses extract as TyFn" {
   // `builtin_types.mbt:111`: the declaration is harmless to skip,
-  // but `FuncRef` has no `Ty` representation, so any use keeps a
-  // rejection.
+  // and `FuncRef[T]` is a raw C function pointer of signature `T`,
+  // so a use extracts as the same `TyFn` a plain arrow type would
+  // (crossing `extern "C"` boundaries as a bare `ptr`).
   let source =
     #|#builtin
     #|pub type FuncRef[T]
@@ -186,8 +187,19 @@ test "FuncRef declaration is accepted but uses are rejected" {
   assert_has(ir, "define i32 @f()")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
+  let cb_source =
+    #|#builtin
+    #|pub type FuncRef[T]
+    #|extern "C" fn use_cb(cb : FuncRef[() -> Unit]) -> Int = "use_cb"
+    #|fn g(cb : FuncRef[() -> Unit]) -> Int { use_cb(cb) }
+  let cb_ir = ir_of(cb_source)
+  assert_has(cb_ir, "declare i32 @use_cb(ptr)")
   expect_failure(
-    "#builtin\npub type FuncRef[T]\nfn g(cb : FuncRef[() -> Unit]) -> Int { 1 }",
-    "type 'FuncRef' has no representation in the subset",
+    "#builtin\npub type FuncRef[T]\nfn g(cb : FuncRef[Int]) -> Int { 1 }",
+    "'FuncRef' argument must be a function type",
+  )
+  expect_failure(
+    "#builtin\npub type FuncRef[T]\nfn g(cb : FuncRef) -> Int { 1 }",
+    "'FuncRef' requires exactly one type argument",
   )
 }

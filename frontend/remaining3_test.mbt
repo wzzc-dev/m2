@@ -276,10 +276,14 @@ test "unsupported-intrinsic: rev_iter on a wrong receiver is rejected" {
 }
 
 ///|
-test "Show::output stays rejected (logger trait-object dispatch)" {
+test "Show::output dispatches through the impl set (no trait-object dispatch)" {
+  // `Show::output(1, logger)` dispatches on the first argument's
+  // type; with no Show trait/impl in scope it is rejected by
+  // name at typecheck. The zero-argument spelling stays rejected
+  // at extraction.
   let bad =
     #|fn f(logger : &Logger) -> Unit { Show::output(1, logger) }
-  expect_failure(bad, "unsupported 'Show::output' in the subset")
+  expect_failure(bad, "requires unknown trait 'Show'")
   let bad_zero =
     #|fn f() -> Unit { Show::output() }
   expect_failure(bad_zero, "unsupported 'Show::output' in the subset")

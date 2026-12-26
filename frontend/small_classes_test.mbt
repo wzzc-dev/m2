@@ -249,7 +249,7 @@ test "pattern-with: Result unwrap_or with default" {
 }
 
 ///|
-test "pattern-with: bare with (no or) is rejected" {
+test "pattern-with: bare with (no or) binds the default" {
   let source =
     #|fn f(x : Int32?) -> Int32 {
     #|  match x {
@@ -257,20 +257,19 @@ test "pattern-with: bare with (no or) is rejected" {
     #|    Some(v) => v
     #|  }
     #|}
-  expect_failure(
-    source, "pattern-with clauses are only supported inside an or-pattern in the subset",
-  )
+  let ir = small_ir(source)
+  assert_has(ir, "define i32 @f(ptr %x)")
 }
 
 ///|
-test "pattern-with: with inside a tuple pattern is rejected" {
+test "pattern-with: with inside a tuple pattern expands per alternative" {
   let source =
     #|fn f(x : (Int32?, Int32)) -> Int32 {
     #|  match x {
     #|    (Some(v), _) | ((None with v = 42), _) => v
+    #|    _ => -1
     #|  }
     #|}
-  expect_failure(
-    source, "pattern-with clauses are only supported as or-pattern branches in the subset",
-  )
+  let ir = small_ir(source)
+  assert_has(ir, "define i32 @f(ptr %x)")
 }
