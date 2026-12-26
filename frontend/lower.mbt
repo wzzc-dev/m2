@@ -2334,6 +2334,14 @@ fn Lowerer::struct_payload_type(
   for field in fields {
     ir_fields.push(self.field_type_for_ty(field.ty))
   }
+  // A zero-field struct (the `#external` opaque handle synthesized
+  // by extraction) has no LLVM body: create it as a named opaque
+  // struct type so `getStructType([])` does not raise, and
+  // `setBody` is never called on it — values of the type only
+  // ever cross the C boundary as a bare `ptr`.
+  if ir_fields.length() == 0 {
+    return self.ctx.getStructType([], name~)
+  }
   self.ctx.getStructType(ir_fields)
 }
 
@@ -15592,17 +15600,22 @@ fn Lowerer::lower_prim(
       }
       None
     }
-    "%int.min" => {
-      // `Int32::min(a, b)`: `a` when `a < b`, else `b` — a branch
-      // on the already-lowered operands so each is evaluated once.
+    "%int.min" | "%int.max" => {
+      // `Int32::min(a, b)`: `a` when `a < b`, else `b`;
+      // `Int32::max(a, b)`: `a` when `a >= b`, else `b` — a
+      // branch on the already-lowered operands so each is
+      // evaluated once.
       let a = lower_arg(args[0], "first argument")
       let b = lower_arg(args[1], "second argument")
-      let less = self.builder.createICmpSLT(a, b)
+      let take_a = match name {
+        "%int.min" => self.builder.createICmpSLT(a, b)
+        _ => self.builder.createICmpSGE(a, b)
+      }
       let func = self.builder.getInsertFunction()
-      let a_bb = self.add_block(func, "int_min_a")
-      let b_bb = self.add_block(func, "int_min_b")
-      let merge_bb = self.add_block(func, "int_min_merge")
-      let _ = self.builder.createCondBr(less, a_bb, b_bb)
+      let a_bb = self.add_block(func, "int_minmax_a")
+      let b_bb = self.add_block(func, "int_minmax_b")
+      let merge_bb = self.add_block(func, "int_minmax_merge")
+      let _ = self.builder.createCondBr(take_a, a_bb, b_bb)
       self.builder.setInsertPoint(a_bb)
       let _ = self.builder.createBr(merge_bb)
       self.builder.setInsertPoint(b_bb)
@@ -15610,7 +15623,7 @@ fn Lowerer::lower_prim(
       self.builder.setInsertPoint(merge_bb)
       let phi = self.builder.createPHI(
         (self.i32_ty : &@IR.IntegerType),
-        name=self.fresh_name("int_min_result"),
+        name=self.fresh_name("int_minmax_result"),
       )
       let _ = phi.addIncoming(a, a_bb)
       let _ = phi.addIncoming(b, b_bb)

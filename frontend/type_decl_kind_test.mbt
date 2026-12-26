@@ -174,10 +174,11 @@ test "non-builtin suberror declarations extract as enums" {
 }
 
 ///|
-test "FuncRef declaration is accepted but uses are rejected" {
+test "FuncRef declaration is accepted and uses expand to the function type" {
   // `builtin_types.mbt:111`: the declaration is harmless to skip,
-  // but `FuncRef` has no `Ty` representation, so any use keeps a
-  // rejection.
+  // and a `FuncRef[T]` use expands to the function type `T`
+  // (a `FuncRef[() -> Unit]` parameter is a plain function
+  // value).
   let source =
     #|#builtin
     #|pub type FuncRef[T]
@@ -186,8 +187,11 @@ test "FuncRef declaration is accepted but uses are rejected" {
   assert_has(ir, "define i32 @f()")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
+  let expanded = ir_of(
+    "#builtin\npub type FuncRef[T]\nfn g(cb : FuncRef[() -> Int]) -> Int { cb() }",
+  )
+  assert_has(expanded, "define i32 @g(ptr") // function value parameter
   expect_failure(
-    "#builtin\npub type FuncRef[T]\nfn g(cb : FuncRef[() -> Unit]) -> Int { 1 }",
-    "type 'FuncRef' has no representation in the subset",
+    "#builtin\npub type FuncRef[T]\nfn h(cb : FuncRef[Int]) -> Int { 1 }", "FuncRef argument must be a function type in the subset",
   )
 }

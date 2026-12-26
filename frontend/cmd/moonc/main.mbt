@@ -861,18 +861,251 @@ fn derive_project_root(text : String) -> String {
 extern "C" fn mbmoonc_list_dir(dir : String, dir_len : Int32) -> String = "mbmoonc_list_dir"
 
 ///|
+/// Evaluate a `moon.pkg` `#cfg(...)` predicate for `target`,
+/// mirroring the frontend's `eval_cfg_*` semantics: `all` / `any`
+/// / `not` combinators, `target="..."` equality, `platform="..."`
+/// (native is the Linux host; `wasm`/`wasm-gc`/`js` name their
+/// own platform), and the bare `debug` atom (native only).
+/// Returns `false` for an unparseable predicate: an unknown
+/// spelling excludes the block rather than admitting sources
+/// the frontend would reject.
+fn cfg_predicate_holds(text : String, target : String) -> Bool {
+  let chars : Array[String] = []
+  for i in 0..<text.length() {
+    chars.push(Char::from_int(text[i].to_int()).to_string())
+  }
+  let (value, pos) = cfg_parse_expr(chars, 0, target)
+  pos == text.length() && value
+}
+
+///|
+fn cfg_skip_ws(chars : Array[String], pos_in : Int32) -> Int32 {
+  let mut pos = pos_in
+  while pos < chars.length() &&
+        (chars[pos] == " " || chars[pos] == "\t" || chars[pos] == "\n") {
+    pos = pos + 1
+  }
+  pos
+}
+
+///|
+fn cfg_parse_expr(
+  chars : Array[String],
+  pos_in : Int32,
+  target : String,
+) -> (Bool, Int32) {
+  let pos = cfg_skip_ws(chars, pos_in)
+  if pos >= chars.length() {
+    return (false, pos)
+  }
+  if chars[pos] == "(" {
+    let (value, next) = cfg_parse_expr(chars, pos + 1, target)
+    let next = cfg_skip_ws(chars, next)
+    if next < chars.length() && chars[next] == ")" {
+      return (value, next + 1)
+    }
+    return (false, next)
+  }
+  // Bare identifier or `name(...)` / `name="..."` atom.
+  let mut end = pos
+  while end < chars.length() &&
+        (
+          (chars[end] >= "a" && chars[end] <= "z") ||
+          (chars[end] >= "A" && chars[end] <= "Z") ||
+          chars[end] == "_"
+        ) {
+    end = end + 1
+  }
+  if end == pos {
+    return (false, pos)
+  }
+  let name = chars[pos:end].join("")
+  let pos = cfg_skip_ws(chars, end)
+  if pos < chars.length() && chars[pos] == "=" {
+    // `target="native"` / `platform="windows"` atom.
+    if pos + 1 >= chars.length() || chars[pos + 1] != "\"" {
+      return (false, pos)
+    }
+    let mut close = pos + 2
+    while close < chars.length() && chars[close] != "\"" {
+      close = close + 1
+    }
+    if close >= chars.length() {
+      return (false, pos)
+    }
+    let value = chars[pos + 2:close].join("")
+    return (
+      match name {
+        "target" => value == target
+        "platform" => cfg_platform_is(value, target)
+        _ => false
+      },
+      close + 1,
+    )
+  }
+  if pos < chars.length() && chars[pos] == "(" {
+    match name {
+      "all" | "any" | "not" =>
+        cfg_parse_combination(name, chars, pos + 1, target)
+      _ => (false, pos)
+    }
+  } else {
+    match name {
+      "debug" => (target == "native", pos)
+      _ => (false, pos)
+    }
+  }
+}
+
+///|
+fn cfg_parse_combination(
+  name : String,
+  chars : Array[String],
+  pos_in : Int32,
+  target : String,
+) -> (Bool, Int32) {
+  let mut pos = pos_in
+  let mut first = true
+  let mut result = name == "all"
+  let mut outcome : (Bool, Int32) = (false, pos)
+  while true {
+    pos = cfg_skip_ws(chars, pos)
+    if pos < chars.length() && chars[pos] == ")" {
+      outcome = (
+        if name == "not" && !first {
+          !result
+        } else {
+          result
+        },
+        pos + 1,
+      )
+      break
+    }
+    if pos >= chars.length() {
+      outcome = (false, pos)
+      break
+    }
+    let (value, next) = cfg_parse_expr(chars, pos, target)
+    first = false
+    pos = cfg_skip_ws(chars, next)
+    if name == "all" && !value {
+      result = false
+    }
+    if name == "any" && value {
+      result = true
+    }
+    if name == "not" {
+      result = value
+    }
+    if pos < chars.length() && chars[pos] == "," {
+      pos = pos + 1
+    } else if !(pos < chars.length() && chars[pos] == ")") {
+      outcome = (false, pos)
+      break
+    }
+  }
+  outcome
+}
+
+///|
+/// Whether the `platform="..."` atom holds for `target`
+/// (mirrors the frontend's `cfg_platform_is`).
+fn cfg_platform_is(value : String, target : String) -> Bool {
+  match target {
+    "native" => value == "linux"
+    "wasm" | "wasm-gc" => value == "wasm"
+    "js" => value == "js"
+    _ => false
+  }
+}
+
+///|
+/// Collect the `import { ... }` blocks of a `moon.pkg` whose
+/// `#cfg` predicate holds for `target` and which carry no
+/// `for "test"` / `for "wbtest"` suffix, rendered as plain
+/// `import { ... }` `.mbt` blocks (the `#cfg` prefix is dropped
+/// since the frontend parser rejects attributed imports). The
+/// first import block is unconditional; later blocks are gated
+/// by a preceding `#cfg` line.
+
+///|
+/// The `options(targets: { "file.mbt": [ "native", ... ], ... })`
+/// file -> target-list mapping of a `moon.pkg`, or an empty map
+/// when no `targets` table is present (every file then applies).
+/// A file absent from the table is selected for every target.
+fn moon_pkg_target_files(pkg_text : String) -> Map[String, Array[String]] {
+  let result : Map[String, Array[String]] = Map([])
+  let mut in_targets = false
+  for line_v in pkg_text.split("\n") {
+    let line = line_v.to_owned()
+    if !in_targets {
+      if line.contains("targets:") {
+        in_targets = true
+      }
+      continue
+    }
+    if line.contains("}") && !line.contains("\"") {
+      // The closing brace of the targets table (a file entry
+      // always carries a quoted name).
+      in_targets = false
+      continue
+    }
+    let parts = line.split("\"").to_array()
+    if parts.length() >= 4 {
+      let name = parts[1].to_owned()
+      let targets : Array[String] = []
+      let mut rest : String = line
+      while true {
+        let start = rest.find("\"")
+        match start {
+          Some(s) if s > 0 =>
+            match rest[s + 1:].find("\"") {
+              Some(e) => {
+                let token = rest[s + 1:s + 1 + e].to_owned()
+                if token != name {
+                  targets.push(token)
+                }
+                rest = rest[s + 1 + e + 1:].to_owned()
+              }
+              None => break
+            }
+          _ => break
+        }
+      }
+      if targets.length() != 0 {
+        result.set(name, targets)
+      }
+    }
+  }
+  result
+}
+
+///|
 /// Read every `.mbt` source file directly inside `dir`
-/// (excluding generated test drivers, markdown, and `*_test.mbt`
-/// files) and concatenate them in sorted order, prepending the
-/// package's `moon.pkg` import blocks (unconditional, plus
-/// `for "test"` ones in test mode) when the sources carry no
-/// import block of their own — core packages declare their
-/// imports only in `moon.pkg`. Returns `None` when the directory
-/// cannot be listed or has no usable sources.
-fn read_package_sources(dir : String, test_mode : Bool) -> String? raise {
+/// (excluding generated test drivers, markdown, `*_test.mbt`
+/// and `*_wbtest.mbt` files, and files whose `options(targets)`
+/// entry excludes `target`) and concatenate them in sorted
+/// order, prepending the package's `moon.pkg` import blocks
+/// (unconditional, plus `for "test"` ones in test mode and
+/// `#cfg`-gated blocks whose predicate holds for `target`) when
+/// the sources carry no import block of their own — core
+/// packages declare their imports only in `moon.pkg`. Returns
+/// `None` when the directory cannot be listed or has no usable
+/// sources.
+fn read_package_sources(
+  dir : String,
+  test_mode : Bool,
+  target : String,
+) -> String? raise {
   let listing = mbmoonc_list_dir(dir, dir.length())
   if listing == "" {
     return None
+  }
+  let pkg_file = dir + "/moon.pkg"
+  let target_files = if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 1 {
+    moon_pkg_target_files(mbmoonc_read_file(pkg_file, pkg_file.length()))
+  } else {
+    Map([])
   }
   let mut combined = ""
   for name_v in listing.split("\n") {
@@ -883,12 +1116,18 @@ fn read_package_sources(dir : String, test_mode : Bool) -> String? raise {
     // when the dependency is merged.
     if name.ends_with(".mbt") &&
       !name.starts_with("__generated_driver") &&
-      !name.ends_with("_test.mbt") {
-      let text = read_file(dir + "/" + name)
-      if combined != "" {
-        combined += "\n\n"
+      !name.ends_with("_test.mbt") &&
+      !name.ends_with("_wbtest.mbt") {
+      match target_files.get(name) {
+        Some(targets) if !targets.contains(target) => ()
+        _ => {
+          let text = read_file(dir + "/" + name)
+          if combined != "" {
+            combined += "\n\n"
+          }
+          combined += text
+        }
       }
-      combined += text
     }
   }
   if combined == "" {
@@ -898,7 +1137,7 @@ fn read_package_sources(dir : String, test_mode : Bool) -> String? raise {
     let pkg_file = dir + "/moon.pkg"
     if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 1 {
       let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
-      let blocks = moon_pkg_import_blocks(pkg_text, test_mode, None)
+      let blocks = moon_pkg_import_blocks(pkg_text, test_mode, None, target)
       if blocks != "" {
         combined = blocks + "\n" + combined
       }
@@ -911,29 +1150,37 @@ fn read_package_sources(dir : String, test_mode : Bool) -> String? raise {
 /// Extract the `import { ... }` blocks from a `moon.pkg` text,
 /// keeping unconditional blocks and (in test mode) `for "test"`
 /// ones. A trailing `} for "test"` clause may sit on the same
-/// line as `}` or the next one.
+/// line as `}` or the next one. A `#cfg(...)` line gates the
+/// following block: it is kept only when the predicate holds
+/// for `target`. The `#cfg` prefix itself is dropped from the
+/// output, since the frontend parser rejects attributed
+/// imports.
 fn moon_pkg_import_blocks(
   pkg_text : String,
   test_mode : Bool,
   self_path : String?,
+  target : String,
 ) -> String {
   let mut blocks = ""
   let mut in_block = false
   let mut block = ""
   let mut block_is_test_only = false
   let mut block_imports_self = false
+  let mut block_cfg_ok = true
+  let mut pending_cfg : String? = None
   let mut pending_block = false
   let flush_block = fn() -> Unit {
     // A blackbox build already synthesizes the package's own
     // self-import (the library is passed as `-i <lib>.mi:<alias>`);
     // dropping the `moon.pkg` copy avoids collecting the same
     // package twice under two aliases.
-    if (!block_is_test_only || test_mode) && !block_imports_self {
+    if (!block_is_test_only || test_mode) && !block_imports_self && block_cfg_ok {
       blocks += block
     }
     block = ""
     block_is_test_only = false
     block_imports_self = false
+    block_cfg_ok = true
   }
   for line_v in pkg_text.split("\n") {
     let line = line_v.to_owned()
@@ -951,8 +1198,22 @@ fn moon_pkg_import_blocks(
         // Fall through.
       }
     }
-    if line.trim().starts_with("import") {
+    let trimmed = line.trim()
+    if trimmed.starts_with("#cfg(") {
+      pending_cfg = Some(trimmed.to_owned())
+      continue
+    }
+    if trimmed.starts_with("import") {
       in_block = true
+      block_cfg_ok = match pending_cfg {
+        Some(cfg) =>
+          cfg_predicate_holds(
+            cfg[cfg.find("(").unwrap() + 1:cfg.length() - 1].to_owned(),
+            target,
+          )
+        None => true
+      }
+      pending_cfg = None
     }
     if in_block {
       block += line + "\n"
@@ -1091,7 +1352,8 @@ fn collect_import_sources(
     // Imported packages are extracted in library mode by the
     // frontend, so only their unconditional import blocks are
     // prepended; `for "test"` blocks belong to their own tests.
-    let dep_source = match read_package_sources(dir, false) {
+    let dep_source = match
+      read_package_sources(dir, false, cfg_target(p.target)) {
       Some(s) => s
       None =>
         raise ShimError(
@@ -1349,10 +1611,14 @@ fn do_build_package(p : Parsed) -> Unit raise {
           // always excluded (blackbox builds synthesize the
           // self-import separately; internal builds need it
           // not at all). Library builds pass `test_mode=false`
-          // here.
+          // here. `#cfg`-gated blocks are kept only when the
+          // predicate holds for the build target.
           let pkg_test_mode = p.test_mode
           let blocks = moon_pkg_import_blocks(
-            pkg_text, pkg_test_mode, self_import_pkg,
+            pkg_text,
+            pkg_test_mode,
+            self_import_pkg,
+            cfg_target(p.target),
           )
           if blocks != "" {
             compile_source = blocks + "\n" + compile_source

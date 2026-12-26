@@ -121,7 +121,7 @@ test "Int32::min picks the smaller operand" {
   let source =
     #|fn pick_min(a : Int32, b : Int32) -> Int32 { Int32::min(a, b) }
   let ir = ir_of(source)
-  assert_has(ir, "int_min_merge")
+  assert_has(ir, "int_minmax_merge")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }
@@ -131,7 +131,7 @@ test "Int32::min binds plain literals as Int32" {
   let source =
     #|fn pick_min_lit() -> Int32 { Int32::min(3, 7) }
   let ir = ir_of(source)
-  assert_has(ir, "int_min_merge")
+  assert_has(ir, "int_minmax_merge")
 }
 
 ///|
@@ -146,7 +146,7 @@ test "Int32::min dot form picks the smaller operand" {
   let source =
     #|fn pick_min_dot(a : Int32, b : Int32) -> Int32 { a.min(b) }
   let ir = ir_of(source)
-  assert_has(ir, "int_min_merge")
+  assert_has(ir, "int_minmax_merge")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }
@@ -156,7 +156,7 @@ test "Int32::min dot form binds plain literals as Int32" {
   let source =
     #|fn pick_min_dot_lit(x : Int32) -> Int32 { x.min(7) }
   let ir = ir_of(source)
-  assert_has(ir, "int_min_merge")
+  assert_has(ir, "int_minmax_merge")
 }
 
 ///|
