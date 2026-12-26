@@ -1776,6 +1776,7 @@ fn is_catch_all(pattern : SubPattern) -> Bool {
   }
 }
 
+///|
 /// Whether `pattern` always matches a `try`/`catch` payload (a
 /// raised error's `String` message): a wildcard/binding, or a
 /// single-`String`-argument error-constructor pattern
@@ -2852,7 +2853,8 @@ fn Lowerer::test_pattern(
       }
     SPConstr(variant, arg_pats) =>
       match ty {
-        ResString if arg_pats.length() == 1 && self.error_variants.contains(variant) =>
+        ResString if arg_pats.length() == 1 &&
+          self.error_variants.contains(variant) =>
           // Error-constructor handler pattern against the raised
           // error's `String` message: always matches, with the
           // payload value itself as the single argument.
@@ -3087,7 +3089,8 @@ fn Lowerer::bind_pattern(
     | SPDoubleLit(_) => ()
     SPConstr(variant, arg_pats) =>
       match ty {
-        ResString if arg_pats.length() == 1 && self.error_variants.contains(variant) =>
+        ResString if arg_pats.length() == 1 &&
+          self.error_variants.contains(variant) =>
           // Error-constructor handler pattern against the raised
           // error's `String` message: the payload value itself is
           // the single argument.
@@ -6885,10 +6888,9 @@ fn Lowerer::lower_expr(
       // (an `Option` spread pushes its payload only when `Some`),
       // then compare length and elements against `content`; any
       // mismatch traps like `assert_eq`.
-      let result_ptr = self.call_runtime_ptr(
-        "moonbit_make_int32_array_raw",
-        [(self.ctx.getConstInt32(0) : &@IR.Value)],
-      )
+      let result_ptr = self.call_runtime_ptr("moonbit_make_int32_array_raw", [
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ])
       let current_slot = self.builder.createAlloca(
         self.ptr_ty,
         name=self.fresh_name("json_inspect_result"),
@@ -7259,8 +7261,7 @@ fn Lowerer::lower_expr(
       self.lower_bytes_view_eq(lhs, rhs, env, mut_env, loops)
     TEContainerEq(lhs, rhs) =>
       self.lower_container_eq(lhs, rhs, env, mut_env, loops)
-    TEEnumEq(lhs, rhs) =>
-      self.lower_enum_eq(lhs, rhs, env, mut_env, loops)
+    TEEnumEq(lhs, rhs) => self.lower_enum_eq(lhs, rhs, env, mut_env, loops)
     TEBytesReadInt(target, index, kind) =>
       self.lower_bytes_read_int(target, index, kind, env, mut_env, loops)
     TEV128(intrinsic, args) =>
@@ -8928,6 +8929,7 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
 /// runtime code-unit comparison; floats use `FCmpOEQ`; everything
 /// else compares on the widened integer container, mirroring the
 /// `==` lowering in `TEBin`.
+
 ///|
 /// Whether two `Array[Int32]` shells hold the same elements in
 /// the same order: lengths equal and every element equal. Used by
@@ -8975,7 +8977,10 @@ fn Lowerer::json_inspect_equal(
   let next_bb = self.add_block(func, "json_inspect_next")
   let _ = self.builder.createCondBr(elements_equal, next_bb, mismatch_bb)
   self.builder.setInsertPoint(next_bb)
-  let next_idx = self.builder.createAdd(idx, (self.ctx.getConstInt32(1) : &@IR.Value))
+  let next_idx = self.builder.createAdd(
+    idx,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
   let _ = self.builder.createStore(next_idx, idx_ptr)
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(equal_bb)
@@ -8989,11 +8994,18 @@ fn Lowerer::json_inspect_equal(
     (self.i1_ty : &@IR.Type),
     name=self.fresh_name("json_inspect_result"),
   )
-  let _ = result.addIncoming((self.ctx.getConstBool(true) : &@IR.Value), equal_bb)
-  let _ = result.addIncoming((self.ctx.getConstBool(false) : &@IR.Value), mismatch_bb)
+  let _ = result.addIncoming(
+    (self.ctx.getConstBool(true) : &@IR.Value),
+    equal_bb,
+  )
+  let _ = result.addIncoming(
+    (self.ctx.getConstBool(false) : &@IR.Value),
+    mismatch_bb,
+  )
   result
 }
 
+///|
 /// `a == b` between two values of the same enum instance: the
 /// variant tags must match, and each payload field is compared
 /// (scalar by value, `String` by content). The operands are fresh
@@ -9034,7 +9046,9 @@ fn Lowerer::lower_enum_eq(
   // so `done_bb`'s PHI joins one incoming per dispatch block plus
   // the tag-mismatch edge.
   let incoming : Array[(&@IR.Value, @IR.BasicBlock)] = []
-  incoming.push(((self.ctx.getConstBool(false) : &@IR.Value), self.builder.getInsertBlock()))
+  incoming.push(
+    ((self.ctx.getConstBool(false) : &@IR.Value), self.builder.getInsertBlock()),
+  )
   // Each variant gets a dispatch block (tests the tag, branches
   // to its body or the next dispatch) and a body block (compares
   // payloads, branches to `done_bb`). Sharing one block for both
@@ -9057,7 +9071,11 @@ fn Lowerer::lower_enum_eq(
       Some(_) => dispatch_bbs[variant_index + 1]
       None => done_bb
     }
-    let _ = self.builder.createCondBr(is_this, variant_bbs[variant_index], next_bb)
+    let _ = self.builder.createCondBr(
+      is_this,
+      variant_bbs[variant_index],
+      next_bb,
+    )
     self.builder.setInsertPoint(variant_bbs[variant_index])
     let payload_ty = self.variant_payload_type(variant.args)
     let mut result : &@IR.Value = (self.ctx.getConstBool(true) : &@IR.Value)
@@ -9073,14 +9091,15 @@ fn Lowerer::lower_enum_eq(
       )
       let cmp = match ty_to_res(arg_ty) {
         ResString => {
-          let cmp = self.call_runtime("mb_string_compare", [lhs_field, rhs_field])
+          let cmp = self.call_runtime("mb_string_compare", [
+            lhs_field, rhs_field,
+          ])
           self.builder.createICmpEQ(
             self.builder.createSExt(cmp, (self.i64_ty : &@IR.IntegerType)),
             (self.ctx.getConstInt64(0) : &@IR.Value),
           )
         }
-        ResFloat | ResDouble =>
-          self.builder.createFCmpOEQ(lhs_field, rhs_field)
+        ResFloat | ResDouble => self.builder.createFCmpOEQ(lhs_field, rhs_field)
         ResEnum(_) =>
           raise FrontendError(
             "enum equality with nested enum payload is not supported in the subset",
@@ -9112,6 +9131,7 @@ fn Lowerer::lower_enum_eq(
   Some(result)
 }
 
+///|
 fn Lowerer::lower_assert_equal(
   self : Lowerer,
   ty : ResTy,
@@ -29611,7 +29631,7 @@ fn Lowerer::build_iter_cursor(
   loops : Array[LoopTarget],
 ) -> IterCursor raise {
   match chain.kind {
-    TELetMut(name, rhs, body) if !(rhs.ty is ResIter(_)) => {
+    TELetMut(name, rhs, body) if !(rhs.ty is ResIter(_)) =>
       // A `let mut` around a value that the chain body closes
       // over (the synthesized `Option::iter`'s `consumed` flag):
       // bind the cell, build the body cursor in the extended
@@ -29635,7 +29655,6 @@ fn Lowerer::build_iter_cursor(
             "internal lowering error: 'let mut' in iterator chain is not a value",
           )
       }
-    }
     TEVar(name) =>
       // A bound Iter variable: borrow the persistent cursor its
       // binding owns. The borrower must never clean the cursor up

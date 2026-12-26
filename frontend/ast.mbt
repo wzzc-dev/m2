@@ -5061,7 +5061,11 @@ fn extract_expr(
           match id.name {
             Dot(pkg~, id~) =>
               if pkg == "test" &&
-                (id == "assert_eq" || id == "assert_true" || id == "assert_false") {
+                (
+                  id == "assert_eq" ||
+                  id == "assert_true" ||
+                  id == "assert_false"
+                ) {
                 if !ctx.imports.any(imp => imp.alias_ == "test") {
                   raise error_at(
                     loc,
@@ -5107,8 +5111,7 @@ fn extract_expr(
               if pkg == "test_util" && id == "increase_current_thread_priority" {
                 if !ctx.imports.any(imp => imp.alias_ == "test_util") {
                   raise error_at(
-                    loc,
-                    "qualified call 'test_util::increase_current_thread_priority' uses unimported package 'test_util' in the subset",
+                    loc, "qualified call 'test_util::increase_current_thread_priority' uses unimported package 'test_util' in the subset",
                   )
                 }
                 if arguments.length() != 0 {
@@ -5132,8 +5135,7 @@ fn extract_expr(
               if pkg == "json" && id == "json_inspect" {
                 if !ctx.imports.any(imp => imp.alias_ == "json") {
                   raise error_at(
-                    loc,
-                    "qualified call 'json::json_inspect' uses unimported package 'json' in the subset",
+                    loc, "qualified call 'json::json_inspect' uses unimported package 'json' in the subset",
                   )
                 }
                 if arguments.length() != 1 {
@@ -5145,8 +5147,7 @@ fn extract_expr(
                 for (label, value, _) in labelled {
                   if label != "content" {
                     raise error_at(
-                      loc,
-                      "'@json.json_inspect' argument must be labelled 'content~' in the subset",
+                      loc, "'@json.json_inspect' argument must be labelled 'content~' in the subset",
                     )
                   }
                   match content {
@@ -5158,7 +5159,8 @@ fn extract_expr(
                   }
                 }
                 match content {
-                  Some(content_value) => return SJsonInspect(arguments[0], content_value)
+                  Some(content_value) =>
+                    return SJsonInspect(arguments[0], content_value)
                   None =>
                     raise error_at(
                       loc, "'@json.json_inspect' requires a 'content~' argument in the subset",
@@ -5486,9 +5488,7 @@ fn extract_expr(
                 // is a function call, not an enum variant.
                 TypeNameWithConstrPackage(type_name~, pkg~) => {
                   let _ = pkg
-                  let type_name_str = extract_long_ident(
-                    type_name.name,
-                  ) catch {
+                  let type_name_str = extract_long_ident(type_name.name) catch {
                     FrontendError(_) => ""
                   }
                   match
@@ -12560,7 +12560,14 @@ fn is_builtin_enum_decl(decl : @syntax.TypeDecl) -> Bool {
 fn extract_program(
   source : String,
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
-  extract_program_with_prefix_test_mode(source, None, "native", Map([]), Map([]), false)
+  extract_program_with_prefix_test_mode(
+    source,
+    None,
+    "native",
+    Map([]),
+    Map([]),
+    false,
+  )
 }
 
 ///|

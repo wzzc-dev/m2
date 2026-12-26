@@ -459,8 +459,10 @@ fn extract_doctests(source : String) -> Array[(Int32, String)] {
       for bi in 0..<block.length() {
         let btrim = block[bi].trim().to_owned()
         if btrim.starts_with("test") &&
-          (btrim[4:].to_owned().trim().starts_with("{") ||
-          btrim[4:].to_owned().trim().starts_with("\"")) {
+          (
+            btrim[4:].to_owned().trim().starts_with("{") ||
+            btrim[4:].to_owned().trim().starts_with("\"")
+          ) {
           test_line = block_start + 1 + bi + 1
           break
         }
@@ -598,7 +600,10 @@ fn scan_import_paths(source : String) -> Array[String] {
 
 ///|
 /// Like `scan_import_paths`, but with test mode enabled.
-fn scan_import_paths_test_mode(source : String, test_mode : Bool) -> Array[String] {
+fn scan_import_paths_test_mode(
+  source : String,
+  test_mode : Bool,
+) -> Array[String] {
   let paths : Array[String] = []
   let lines = source.split("\n").to_array()
   let mut in_import = false
@@ -651,7 +656,7 @@ fn scan_import_paths_test_mode(source : String, test_mode : Bool) -> Array[Strin
     }
     let mut j = 0
     while j < line.length() &&
-      !(j + 3 <= line.length() && line[j:j + 3].to_owned() == "for") {
+          !(j + 3 <= line.length() && line[j:j + 3].to_owned() == "for") {
       let c = Char::from_int(line[j].to_int())
       if c == '"' {
         let mut k = j + 1
@@ -715,8 +720,8 @@ fn is_prelude_injected_core_package(path : String) -> Bool {
 /// would pull in the whole core dependency closure.
 fn is_synthesized_core_package(path : String) -> Bool {
   path == "moonbitlang/core/test" ||
-    path == "moonbitlang/core/json" ||
-    path == "moonbitlang/core/async/internal/test_util"
+  path == "moonbitlang/core/json" ||
+  path == "moonbitlang/core/async/internal/test_util"
 }
 
 ///|
@@ -1009,7 +1014,9 @@ fn resolve_dep_dir(
         }
       }
       if build_idx >= 0 && parts.length() - build_idx > 4 {
-        let source_rel = parts[build_idx + 4:parts.length() - 1].map(p => p.to_owned()).join("/")
+        let source_rel = parts[build_idx + 4:parts.length() - 1]
+          .map(p => p.to_owned())
+          .join("/")
         match p.workspace_path {
           Some(root) => return Some(root + "/" + source_rel)
           None => return Some(source_rel)
@@ -1290,13 +1297,15 @@ fn do_build_package(p : Parsed) -> Unit raise {
         let last = pkg_parts[pkg_parts.length() - 1].to_owned()
         if last.ends_with("_blackbox_test") {
           let lib_last = last[0:last.length() - "_blackbox_test".length()].to_owned()
-          let lib_parts = pkg_parts[0:pkg_parts.length() - 1].map(p => p.to_owned())
+          let lib_parts = pkg_parts[0:pkg_parts.length() - 1].map(p => {
+            p.to_owned()
+          })
           lib_parts.push(lib_last)
           let source_pkg = lib_parts.join("/")
           if source_pkg != pkg {
             self_import_pkg = Some(source_pkg)
-            compile_source =
-              "import { \"\{source_pkg}\" @\{alias_} }\n" + compile_source
+            compile_source = "import { \"\{source_pkg}\" @\{alias_} }\n" +
+              compile_source
           }
         }
       }

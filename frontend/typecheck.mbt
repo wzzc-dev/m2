@@ -133,6 +133,7 @@ priv enum JsonInspectElem {
   JsonInspectSpread(TypedExpr)
 }
 
+///|
 priv enum TeKind {
   TEIntLit(Int32)
   /// `Int64` literal (`42L`).
@@ -4422,7 +4423,8 @@ fn is_container_ty(ty : ResTy) -> Bool {
   }
 }
 
-///| Whether `ty` is an enum instance (`ResEnum`).
+///|
+/// Whether `ty` is an enum instance (`ResEnum`).
 fn is_enum_ty(ty : ResTy) -> Bool {
   match ty {
     ResEnum(_) => true
@@ -8159,7 +8161,8 @@ fn bind_pattern(
     SPBind(name) => env.set(name, expected)
     SPConstr(variant, arg_pats) =>
       match expected {
-        TyString if arg_pats.length() == 1 && ctx.error_variants.contains(variant) =>
+        TyString if arg_pats.length() == 1 &&
+          ctx.error_variants.contains(variant) =>
           // Error-constructor handler pattern against the raised
           // error's `String` message (see `check_pattern`): the
           // single argument binds the message.
@@ -10806,13 +10809,23 @@ fn infer_none_expected_from_uses(
   ctx : CheckCtx,
   in_try : Bool,
 ) -> ResTy? {
-  fn counterpart_ty(
-    candidate : SubExpr,
-  ) -> ResTy? {
+  fn counterpart_ty(candidate : SubExpr) -> ResTy? {
     Some(
       check_expr_mut_try(
-        candidate, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-        effects, resume_ty, ctx, None, in_try,
+        candidate,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
       ).ty,
     ) catch {
       FrontendError(_) => None
@@ -10834,33 +10847,35 @@ fn infer_none_expected_from_uses(
           }
         _ =>
           infer_none_expected_from_uses(
-            receiver, bound_name, env, mut_env, loops, sigs, ret_ty, generic,
-            records, seen, effects, resume_ty, ctx, in_try,
+            receiver, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records,
+            seen, effects, resume_ty, ctx, in_try,
           )
       }
     SBin(op, lhs, rhs) if op == "==" || op == "!=" =>
       match (lhs, rhs) {
-        (SVar(name), other) if name == bound_name => enum_of(counterpart_ty(other))
-        (other, SVar(name)) if name == bound_name => enum_of(counterpart_ty(other))
+        (SVar(name), other) if name == bound_name =>
+          enum_of(counterpart_ty(other))
+        (other, SVar(name)) if name == bound_name =>
+          enum_of(counterpart_ty(other))
         _ =>
           match
             infer_none_expected_from_uses(
-              lhs, bound_name, env, mut_env, loops, sigs, ret_ty, generic,
-              records, seen, effects, resume_ty, ctx, in_try,
+              lhs, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx, in_try,
             ) {
             Some(ty) => Some(ty)
             None =>
               infer_none_expected_from_uses(
-                rhs, bound_name, env, mut_env, loops, sigs, ret_ty, generic,
-                records, seen, effects, resume_ty, ctx, in_try,
+                rhs, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records,
+                seen, effects, resume_ty, ctx, in_try,
               )
           }
       }
     SLet(name, _, init, body) | SLetMut(name, _, init, body) =>
       match
         infer_none_expected_from_uses(
-          init, bound_name, env, mut_env, loops, sigs, ret_ty, generic,
-          records, seen, effects, resume_ty, ctx, in_try,
+          init, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records,
+          seen, effects, resume_ty, ctx, in_try,
         ) {
         Some(ty) => Some(ty)
         None => {
@@ -10876,31 +10891,31 @@ fn infer_none_expected_from_uses(
             _ => env
           }
           infer_none_expected_from_uses(
-            body, bound_name, body_env, mut_env, loops, sigs, ret_ty, generic,
-            records, seen, effects, resume_ty, ctx, in_try,
+            body, bound_name, body_env, mut_env, loops, sigs, ret_ty, generic, records,
+            seen, effects, resume_ty, ctx, in_try,
           )
         }
       }
     SIf(cond, then_, else_) =>
       match
         infer_none_expected_from_uses(
-          cond, bound_name, env, mut_env, loops, sigs, ret_ty, generic,
-          records, seen, effects, resume_ty, ctx, in_try,
+          cond, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records,
+          seen, effects, resume_ty, ctx, in_try,
         ) {
         Some(ty) => Some(ty)
         None =>
           match
             infer_none_expected_from_uses(
-              then_, bound_name, env, mut_env, loops, sigs, ret_ty, generic,
-              records, seen, effects, resume_ty, ctx, in_try,
+              then_, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx, in_try,
             ) {
             Some(ty) => Some(ty)
             None =>
               match else_ {
                 Some(e) =>
                   infer_none_expected_from_uses(
-                    e, bound_name, env, mut_env, loops, sigs, ret_ty, generic,
-                    records, seen, effects, resume_ty, ctx, in_try,
+                    e, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records,
+                    seen, effects, resume_ty, ctx, in_try,
                   )
                 None => None
               }
@@ -10910,31 +10925,43 @@ fn infer_none_expected_from_uses(
       for e in exprs {
         match
           infer_none_expected_from_uses(
-            e, bound_name, env, mut_env, loops, sigs, ret_ty, generic,
-            records, seen, effects, resume_ty, ctx, in_try,
+            e, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, in_try,
           ) {
           Some(ty) => return Some(ty)
           None => ()
         }
       }
       infer_none_expected_from_uses(
-        last_expr, bound_name, env, mut_env, loops, sigs, ret_ty, generic,
-        records, seen, effects, resume_ty, ctx, in_try,
+        last_expr, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records,
+        seen, effects, resume_ty, ctx, in_try,
       )
     }
     SMatch(scrutinee, cases) =>
       match
         infer_none_expected_from_uses(
-          scrutinee, bound_name, env, mut_env, loops, sigs, ret_ty, generic,
-          records, seen, effects, resume_ty, ctx, in_try,
+          scrutinee, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records,
+          seen, effects, resume_ty, ctx, in_try,
         ) {
         Some(ty) => Some(ty)
         None => {
           for case in cases {
             match
               infer_none_expected_from_uses(
-                case.body, bound_name, env, mut_env, loops, sigs, ret_ty, generic,
-                records, seen, effects, resume_ty, ctx, in_try,
+                case.body,
+                bound_name,
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                in_try,
               ) {
               Some(ty) => return Some(ty)
               None => ()
@@ -10947,8 +10974,8 @@ fn infer_none_expected_from_uses(
       for arg in arguments {
         match
           infer_none_expected_from_uses(
-            arg, bound_name, env, mut_env, loops, sigs, ret_ty, generic,
-            records, seen, effects, resume_ty, ctx, in_try,
+            arg, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records,
+            seen, effects, resume_ty, ctx, in_try,
           ) {
           Some(ty) => return Some(ty)
           None => ()
@@ -10958,26 +10985,26 @@ fn infer_none_expected_from_uses(
     }
     SClosure(_, _, _, body) =>
       infer_none_expected_from_uses(
-        body, bound_name, env, mut_env, loops, sigs, ret_ty, generic,
-        records, seen, effects, resume_ty, ctx, in_try,
+        body, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx, in_try,
       )
     SAssertEq(lhs, rhs) =>
       match
         infer_none_expected_from_uses(
-          lhs, bound_name, env, mut_env, loops, sigs, ret_ty, generic,
-          records, seen, effects, resume_ty, ctx, in_try,
+          lhs, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+          effects, resume_ty, ctx, in_try,
         ) {
         Some(ty) => Some(ty)
         None =>
           infer_none_expected_from_uses(
-            rhs, bound_name, env, mut_env, loops, sigs, ret_ty, generic,
-            records, seen, effects, resume_ty, ctx, in_try,
+            rhs, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records,
+            seen, effects, resume_ty, ctx, in_try,
           )
       }
     SAssertTrue(inner) | SAssertFalse(inner) =>
       infer_none_expected_from_uses(
-        inner, bound_name, env, mut_env, loops, sigs, ret_ty, generic,
-        records, seen, effects, resume_ty, ctx, in_try,
+        inner, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx, in_try,
       )
     _ => None
   }
@@ -11544,14 +11571,38 @@ fn check_expr_mut_try(
               let arg_tys : Array[ResTy] = []
               for arg in arguments {
                 let typed = check_expr_mut_try(
-                  arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-                  resume_ty, ctx, None, in_try,
+                  arg,
+                  env,
+                  mut_env,
+                  loops,
+                  sigs,
+                  ret_ty,
+                  generic,
+                  records,
+                  seen,
+                  effects,
+                  resume_ty,
+                  ctx,
+                  None,
+                  in_try,
                 )
                 arg_tys.push(typed.ty)
               }
               check_expr_mut_try(
-                callee, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-                resume_ty, ctx, Some(ResFn(arg_tys, ResUnit, None)), in_try,
+                callee,
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                Some(ResFn(arg_tys, ResUnit, None)),
+                in_try,
               )
             }
             _ =>
@@ -11944,13 +11995,26 @@ fn check_expr_mut_try(
             FrontendError(_) => None
           }
           let (lhs_typed, rhs_typed) = match lhs_attempt {
-            Some(lt) => (
-              lt,
-              check_expr_mut_try(
-                rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-                resume_ty, ctx, Some(lt.ty), in_try,
-              ),
-            )
+            Some(lt) =>
+              (
+                lt,
+                check_expr_mut_try(
+                  rhs,
+                  env,
+                  mut_env,
+                  loops,
+                  sigs,
+                  ret_ty,
+                  generic,
+                  records,
+                  seen,
+                  effects,
+                  resume_ty,
+                  ctx,
+                  Some(lt.ty),
+                  in_try,
+                ),
+              )
             None => {
               let rt = check_expr_mut_try(
                 rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -11958,8 +12022,20 @@ fn check_expr_mut_try(
               )
               (
                 check_expr_mut_try(
-                  lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-                  resume_ty, ctx, Some(rt.ty), in_try,
+                  lhs,
+                  env,
+                  mut_env,
+                  loops,
+                  sigs,
+                  ret_ty,
+                  generic,
+                  records,
+                  seen,
+                  effects,
+                  resume_ty,
+                  ctx,
+                  Some(rt.ty),
+                  in_try,
                 ),
                 rt,
               )
@@ -12025,7 +12101,7 @@ fn check_expr_mut_try(
                 )
               }
             }
-            ResEnum(name) => {
+            ResEnum(name) =>
               // Enum equality (`x == None`, `Some(1) == Some(1)`):
               // both operands must be the same enum instance.
               match rhs_typed.ty {
@@ -12035,7 +12111,6 @@ fn check_expr_mut_try(
                     "operator '\{op}' requires both operands to have the same enum type, found \{res_name(lhs_typed.ty)} and \{res_name(rhs_typed.ty)}",
                   )
               }
-            }
             _ => {
               if !is_integer_ty(lhs_typed.ty) {
                 raise FrontendError(
@@ -12955,13 +13030,25 @@ fn check_expr_mut_try(
                 TEIter(mk(TEVar(name), ty_to_res(TyMutArrayView(elem)))),
                 ResIter(ty_to_res(elem)),
               )
-            Some(TyEnum(enum_name)) if enum_name == "Option" || enum_name.starts_with("Option__") =>
+            Some(TyEnum(enum_name)) if enum_name == "Option" ||
+              enum_name.starts_with("Option__") =>
               // `Option::iter` on a plain `let` binding: synthesize
               // through the `SMethodCall` arm.
               return check_expr_mut_try(
                 SMethodCall(SVar(name), "iter", [], []),
-                env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected, in_try,
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                expected,
+                in_try,
               )
             Some(ty) =>
               raise FrontendError(
@@ -13577,8 +13664,19 @@ fn check_expr_mut_try(
         ResEnum(name) if name == "Option" || name.starts_with("Option__") =>
           return check_expr_mut_try(
             SMethodCall(target, "map", [fun], []),
-            env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-            effects, resume_ty, ctx, expected, in_try,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
+            in_try,
           )
         ResIter(elem) => {
           let fun_typed = check_expr_mut_try(
@@ -13644,8 +13742,19 @@ fn check_expr_mut_try(
         ResEnum(name) if name == "Option" || name.starts_with("Option__") =>
           return check_expr_mut_try(
             SMethodCall(target, "filter", [fun], []),
-            env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-            effects, resume_ty, ctx, expected, in_try,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
+            in_try,
           )
         // `it.filter(f)` on a bound Iter variable: the extract
         // routes `SVar` receivers to `SHashMapFilter`, so dispatch
@@ -13889,8 +13998,19 @@ fn check_expr_mut_try(
         ResEnum(name) if name == "Option" || name.starts_with("Option__") =>
           return check_expr_mut_try(
             SMethodCall(target, "iter", [], []),
-            env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-            effects, resume_ty, ctx, expected, in_try,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
+            in_try,
           )
         ResArray(elem) => mk(TEIter(target_typed), ResIter(elem))
         // `String::iter` (core `builtin/string.mbt`): lazy
@@ -15699,8 +15819,20 @@ fn check_expr_mut_try(
         match element {
           SArraySpread(src) => {
             let typed = check_expr_mut_try(
-              src, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-              resume_ty, ctx, None, in_try,
+              src,
+              env,
+              mut_env,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              None,
+              in_try,
             )
             match typed.ty {
               ResEnum(name) if name == "Option" || name.starts_with("Option__") =>
@@ -15713,8 +15845,20 @@ fn check_expr_mut_try(
           }
           _ => {
             let typed = check_expr_mut_try(
-              element, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-              resume_ty, ctx, Some(ResInt), in_try,
+              element,
+              env,
+              mut_env,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              Some(ResInt),
+              in_try,
             )
             expect_res(typed.ty, ResInt, "'@json.json_inspect' array element")
             checked.push(JsonInspectPlain(typed))
@@ -15722,8 +15866,20 @@ fn check_expr_mut_try(
         }
       }
       let content_typed = check_expr_mut_try(
-        content, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, Some(ResArray(ResInt)), in_try,
+        content,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        Some(ResArray(ResInt)),
+        in_try,
       )
       match content_typed.ty {
         ResArray(ResInt) => ()
@@ -18652,8 +18808,8 @@ fn check_expr_mut_try(
             // hint the RHS with its type.
             SEnumConstr(variant, arguments) if arguments.length() == 0 =>
               infer_none_expected_from_uses(
-                body, name, env, mut_env, loops, sigs, ret_ty, generic,
-                records, seen, effects, resume_ty, ctx, in_try,
+                body, name, env, mut_env, loops, sigs, ret_ty, generic, records,
+                seen, effects, resume_ty, ctx, in_try,
               )
             _ => None
           }
@@ -19543,8 +19699,8 @@ fn check_expr_mut_try(
           // An unguarded single-`String`-argument error-constructor
           // pattern (`Failure(err) => ...`) matches every raised
           // message, so it is a catch-all too.
-          (SPConstr(variant, arg_pats), None) if arg_pats.length() == 1 && ctx.error_variants.contains(variant) =>
-            catch_all = true
+          (SPConstr(variant, arg_pats), None) if arg_pats.length() == 1 &&
+            ctx.error_variants.contains(variant) => catch_all = true
           _ => ()
         }
         typed_cases.push({
@@ -21958,7 +22114,9 @@ fn check_expr_mut_try(
       }
       let receiver_typed = match (receiver_typed, receiver) {
         (Some(typed), _) => typed
-        (None, SEnumConstr(variant, variant_args)) if variant_args.length() == 0 && (variant == "None" || variant == "Some") && (method == "unwrap_or" || method == "unwrap_or_else") =>
+        (None, SEnumConstr(variant, variant_args)) if variant_args.length() == 0 &&
+          (variant == "None" || variant == "Some") &&
+          (method == "unwrap_or" || method == "unwrap_or_else") =>
           match arguments {
             [first_arg, ..] => {
               let first_ty = Some(
@@ -22126,7 +22284,8 @@ fn check_expr_mut_try(
                 expected,
                 in_try,
               )
-            "unwrap_or_else" if arguments.length() == 1 && labelled.length() == 0 =>
+            "unwrap_or_else" if arguments.length() == 1 &&
+              labelled.length() == 0 =>
               return check_expr_mut_try(
                 SMatch(scrutinee, [
                   {
@@ -22154,11 +22313,14 @@ fn check_expr_mut_try(
                 expected,
                 in_try,
               )
-            "unwrap_or_error" if arguments.length() == 1 && labelled.length() == 0 =>
+            "unwrap_or_error" if arguments.length() == 1 &&
+              labelled.length() == 0 =>
               return check_expr_mut_try(
                 SMatch(scrutinee, [
                   {
-                    pattern: SPConstr("Some", [SPBind("__unwrap_or_error_value")]),
+                    pattern: SPConstr("Some", [
+                      SPBind("__unwrap_or_error_value"),
+                    ]),
                     guard_: None,
                     body: SVar("__unwrap_or_error_value"),
                   },
@@ -22182,9 +22344,11 @@ fn check_expr_mut_try(
                 expected,
                 in_try,
               )
-            "unwrap_or_default" if arguments.length() == 0 && labelled.length() == 0 =>
+            "unwrap_or_default" if arguments.length() == 0 &&
+              labelled.length() == 0 =>
               match receiver_typed.ty {
-                ResEnum(name) if name == "Option" || name.starts_with("Option__") =>
+                ResEnum(name) if name == "Option" ||
+                  name.starts_with("Option__") =>
                   match decode_instance_key(name) {
                     Some((_, args)) if args.length() == 1 => {
                       let default_expr = match args[0] {
@@ -22202,7 +22366,9 @@ fn check_expr_mut_try(
                       return check_expr_mut_try(
                         SMatch(scrutinee, [
                           {
-                            pattern: SPConstr("Some", [SPBind("__unwrap_or_default_value")]),
+                            pattern: SPConstr("Some", [
+                              SPBind("__unwrap_or_default_value"),
+                            ]),
                             guard_: None,
                             body: SVar("__unwrap_or_default_value"),
                           },
@@ -22237,7 +22403,9 @@ fn check_expr_mut_try(
                   {
                     pattern: SPConstr("Some", [SPBind("__map_value")]),
                     guard_: None,
-                    body: SEnumConstr("Some", [SCallExpr(arguments[0], [SVar("__map_value")])]),
+                    body: SEnumConstr("Some", [
+                      SCallExpr(arguments[0], [SVar("__map_value")]),
+                    ]),
                   },
                   {
                     pattern: SPConstr("None", []),
@@ -22404,7 +22572,9 @@ fn check_expr_mut_try(
                     guard_: None,
                     body: SMatch(arguments[0], [
                       {
-                        pattern: SPConstr("Some", [SPBind("__compare_other_unused")]),
+                        pattern: SPConstr("Some", [
+                          SPBind("__compare_other_unused"),
+                        ]),
                         guard_: None,
                         body: SIntLit(-1),
                       },
@@ -22434,11 +22604,14 @@ fn check_expr_mut_try(
               match decode_instance_key(name) {
                 Some((_, args)) if args.length() == 1 =>
                   match args[0] {
-                    TyNamedArgs(inner, inner_args) if inner == "Option" && inner_args.length() == 1 =>
+                    TyNamedArgs(inner, inner_args) if inner == "Option" &&
+                      inner_args.length() == 1 =>
                       return check_expr_mut_try(
                         SMatch(scrutinee, [
                           {
-                            pattern: SPConstr("Some", [SPBind("__flatten_value")]),
+                            pattern: SPConstr("Some", [
+                              SPBind("__flatten_value"),
+                            ]),
                             guard_: None,
                             body: SVar("__flatten_value"),
                           },
@@ -22494,9 +22667,13 @@ fn check_expr_mut_try(
                           ],
                           SMatch(scrutinee, [
                             {
-                              pattern: SPConstr("Some", [SPBind("__option_iter_value")]),
+                              pattern: SPConstr("Some", [
+                                SPBind("__option_iter_value"),
+                              ]),
                               guard_: None,
-                              body: SEnumConstr("Some", [SVar("__option_iter_value")]),
+                              body: SEnumConstr("Some", [
+                                SVar("__option_iter_value"),
+                              ]),
                             },
                             {
                               pattern: SPConstr("None", []),
@@ -22534,7 +22711,7 @@ fn check_expr_mut_try(
               }
             _ => ()
           }
-          }
+        }
         _ => ()
       }
       match builtin_receiver_of(receiver_typed.ty, ctx) {
@@ -25837,9 +26014,7 @@ fn builtin_stringbuilder_funcs() -> Array[SubFunc] {
     param_kinds: [Positional],
     ret: TyUnit,
     err_ty: None,
-    body: Some(
-      SFieldSet(SVar("self"), "val", SStringLit([]), None),
-    ),
+    body: Some(SFieldSet(SVar("self"), "val", SStringLit([]), None)),
     is_pub: false,
     intrinsic: None,
     extern_symbol: None,
@@ -25977,14 +26152,14 @@ fn is_prelude_injected_core_package(path : String) -> Bool {
 /// would pull in the whole core dependency closure.
 fn is_synthesized_core_package(path : String) -> Bool {
   path == "moonbitlang/core/test" ||
-    // `json_inspect` desugars to `SJsonInspect` at extraction; the
-    // `json` closure (generic `ToJson` trait dispatch, trait
-    // objects) is not merged from source.
-    path == "moonbitlang/core/json" ||
-    // `increase_current_thread_priority` desugars to a no-op at
-    // extraction; the `test_util` closure (`async fn` + the
-    // `async/process` effect handlers) is not merged from source.
-    path == "moonbitlang/core/async/internal/test_util"
+  // `json_inspect` desugars to `SJsonInspect` at extraction; the
+  // `json` closure (generic `ToJson` trait dispatch, trait
+  // objects) is not merged from source.
+  path == "moonbitlang/core/json" ||
+  // `increase_current_thread_priority` desugars to a no-op at
+  // extraction; the `test_util` closure (`async fn` + the
+  // `async/process` effect handlers) is not merged from source.
+  path == "moonbitlang/core/async/internal/test_util"
 }
 
 ///|
