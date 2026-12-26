@@ -13126,7 +13126,8 @@ fn check_expr_mut_try(
             // `String` ordering is core's shortlex order on UTF-16
             // code units (see `mb_string_compare`).
             expect_strict(rhs_typed.ty, TyString, "right operand of '\{op}'")
-          } else if res_eq(lhs_typed.ty, ResChar) || res_eq(rhs_typed.ty, ResChar) {
+          } else if res_eq(lhs_typed.ty, ResChar) ||
+            res_eq(rhs_typed.ty, ResChar) {
             // Ordered `Char` comparison by code point. A plain
             // integer literal coerces to `Char` (`c > 127` in
             // `encode`, core's `Char::from_int` conversion); both
@@ -13134,7 +13135,8 @@ fn check_expr_mut_try(
             match (lhs_typed.ty, rhs_typed.ty) {
               (ResChar, ResChar) => ()
               (ResChar, ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte)
-              | (ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte, ResChar) => ()
+              | (ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte, ResChar) =>
+                ()
               _ =>
                 raise FrontendError(
                   "operator '\{op}' requires Char operands, found \{res_name(lhs_typed.ty)} and \{res_name(rhs_typed.ty)}",
@@ -13201,10 +13203,6 @@ fn check_expr_mut_try(
           )
       }
     SStringLit(units) => mk(TEStringLit(units), ResString)
-    SArraySpread(_) =>
-      raise FrontendError(
-        "array spread literals are not supported in the subset outside '@json.json_inspect'",
-      )
     SArrayLit(elements) => {
       if elements.length() == 0 {
         // `[]` as a `Bytes` value (core `Bytes::make`'s
@@ -15208,8 +15206,7 @@ fn check_expr_mut_try(
       // reached through a non-chain expression.
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.map()' on an iterator",
-        false,
+        resume_ty, ctx, expected, "'.map()' on an iterator", false,
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
@@ -15241,8 +15238,7 @@ fn check_expr_mut_try(
       // `it.filter(f)` (core `Iter::filter`): lazy adapter.
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.filter()' on an iterator",
-        false,
+        resume_ty, ctx, expected, "'.filter()' on an iterator", false,
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
@@ -15276,8 +15272,7 @@ fn check_expr_mut_try(
       // `it.take(n)` (core `Iter::take`, lazy): first `n` elements.
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.take()' on an iterator",
-        false,
+        resume_ty, ctx, expected, "'.take()' on an iterator", false,
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
@@ -15297,8 +15292,7 @@ fn check_expr_mut_try(
       // `it.drop(n)` (core `Iter::drop`, lazy): skip first `n`.
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.drop()' on an iterator",
-        false,
+        resume_ty, ctx, expected, "'.drop()' on an iterator", false,
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
@@ -15319,8 +15313,7 @@ fn check_expr_mut_try(
       // until either side is exhausted.
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.zip()' on an iterator",
-        false,
+        resume_ty, ctx, expected, "'.zip()' on an iterator", false,
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
@@ -15331,8 +15324,7 @@ fn check_expr_mut_try(
       }
       let other_typed = check_iter_receiver(
         other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.zip()' argument",
-        false,
+        resume_ty, ctx, expected, "'.zip()' argument", false,
       )
       let other_elem_ty = match other_typed.ty {
         ResIter(elem) => elem
@@ -15351,8 +15343,7 @@ fn check_expr_mut_try(
       // `other`, both of the same element type.
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.concat()' on an iterator",
-        false,
+        resume_ty, ctx, expected, "'.concat()' on an iterator", false,
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
@@ -15363,8 +15354,7 @@ fn check_expr_mut_try(
       }
       let other_typed = check_iter_receiver(
         other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.concat()' argument",
-        false,
+        resume_ty, ctx, expected, "'.concat()' argument", false,
       )
       match other_typed.ty {
         ResIter(other_elem) =>
@@ -15386,8 +15376,7 @@ fn check_expr_mut_try(
       // satisfying `f`, or `None`. Stops pulling at the hit.
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.find_first()' on an iterator",
-        false,
+        resume_ty, ctx, expected, "'.find_first()' on an iterator", false,
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
@@ -15411,8 +15400,7 @@ fn check_expr_mut_try(
       // satisfying element.
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.any()' on an iterator",
-        true,
+        resume_ty, ctx, expected, "'.any()' on an iterator", true,
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
@@ -15432,8 +15420,7 @@ fn check_expr_mut_try(
       // failing element.
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.all()' on an iterator",
-        true,
+        resume_ty, ctx, expected, "'.all()' on an iterator", true,
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
@@ -15453,8 +15440,7 @@ fn check_expr_mut_try(
       // `f : (R, X) -> R`, starting from `init`; result type `R`.
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.fold()' on an iterator",
-        false,
+        resume_ty, ctx, expected, "'.fold()' on an iterator", false,
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
@@ -15495,8 +15481,7 @@ fn check_expr_mut_try(
       // `f : (X) -> Bool`, keeps elements while `f` holds.
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.take_while()' on an iterator",
-        false,
+        resume_ty, ctx, expected, "'.take_while()' on an iterator", false,
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
@@ -15531,8 +15516,7 @@ fn check_expr_mut_try(
       // `f : (X) -> Bool`, skips elements while `f` holds.
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.drop_while()' on an iterator",
-        false,
+        resume_ty, ctx, expected, "'.drop_while()' on an iterator", false,
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
@@ -15568,8 +15552,7 @@ fn check_expr_mut_try(
       // `Some` values are yielded and `None`s skipped.
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.filter_map()' on an iterator",
-        false,
+        resume_ty, ctx, expected, "'.filter_map()' on an iterator", false,
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
@@ -15635,8 +15618,7 @@ fn check_expr_mut_try(
       // closure's `ResFn` result must be `ResIter`).
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.flat_map()' on an iterator",
-        false,
+        resume_ty, ctx, expected, "'.flat_map()' on an iterator", false,
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
@@ -15683,8 +15665,7 @@ fn check_expr_mut_try(
       // helper for the `Option` instance.
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.map_while()' on an iterator",
-        false,
+        resume_ty, ctx, expected, "'.map_while()' on an iterator", false,
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
@@ -15782,8 +15763,7 @@ fn check_expr_mut_try(
       // state is retained, so the result is an `Option[elem]`.
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.next()' on an iterator",
-        false,
+        resume_ty, ctx, expected, "'.next()' on an iterator", false,
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
@@ -15809,8 +15789,7 @@ fn check_expr_mut_try(
       // (`in_try = false`).
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.each()' on an iterator",
-        false,
+        resume_ty, ctx, expected, "'.each()' on an iterator", false,
       )
       let param_tys = match target_typed.ty {
         ResIter(ResTuple([first, second])) => [first, second]
@@ -15977,8 +15956,20 @@ fn check_expr_mut_try(
       // integer-coercion arm would otherwise retype `'A'` as `Int`
       // when the surrounding context expects `Int`).
       let typed = check_expr_mut_try(
-        argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, None, in_try,
+        argument,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
       )
       match typed.ty {
         ResChar => mk(TECharToInt(typed), ResInt)
@@ -16040,8 +16031,20 @@ fn check_expr_mut_try(
       // Receiver checked without `expected` for the same reason
       // as `SCharToInt` above.
       let typed = check_expr_mut_try(
-        argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, None, in_try,
+        argument,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
       )
       match typed.ty {
         ResChar => mk(TECharToUInt(typed), ResUInt)
@@ -16174,8 +16177,20 @@ fn check_expr_mut_try(
       let offset_typed = match offset_opt {
         Some(o) => {
           let checked = check_expr_mut_try(
-            o, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, None, in_try,
+            o,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+            in_try,
           )
           require_int(checked.ty, "'.to_unchecked_string()' offset~")
           Some(checked)
@@ -16185,8 +16200,20 @@ fn check_expr_mut_try(
       let len_typed = match len_opt {
         Some(l) => {
           let checked = check_expr_mut_try(
-            l, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, None, in_try,
+            l,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+            in_try,
           )
           require_int(checked.ty, "'.to_unchecked_string()' len?")
           Some(checked)
@@ -16194,9 +16221,12 @@ fn check_expr_mut_try(
         None => None
       }
       match typed.ty {
-        ResBytes => mk(TEBytesToString(typed, offset_typed, len_typed), ResString)
+        ResBytes =>
+          mk(TEBytesToString(typed, offset_typed, len_typed), ResString)
         ResNever =>
-          raise FrontendError("'.to_unchecked_string()' target: expression never returns")
+          raise FrontendError(
+            "'.to_unchecked_string()' target: expression never returns",
+          )
         other =>
           raise FrontendError(
             "'.to_unchecked_string()' is only supported on Bytes in the subset, found \{res_name(other)}",
@@ -16465,8 +16495,8 @@ fn check_expr_mut_try(
           // receiver type decides, never the receiver's shape.
           match builtin_receiver_of(other, ctx) {
             Some(recv) if ctx.builtin_methods.contains(
-              builtin_method_key(recv, "to_bytes"),
-            ) =>
+                builtin_method_key(recv, "to_bytes"),
+              ) =>
               return check_builtin_method_call(
                 recv,
                 "to_bytes",
@@ -16863,8 +16893,20 @@ fn check_expr_mut_try(
       // when the surrounding context expects `Int`, and the
       // `Show` dispatch would then stringify the code point).
       let typed = check_expr_mut_try(
-        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, None, in_try,
+        target,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
       )
       match
         try_declared_builtin_method(
@@ -16909,16 +16951,14 @@ fn check_expr_mut_try(
                     if impl_decl.is_blanket {
                       let concrete_self = res_to_ty(typed.ty)
                       let instantiated = instantiate_blanket_impl(
-                        impl_decl,
-                        concrete_self,
+                        impl_decl, concrete_self,
                       )
                       let key = impl_instance_name(instantiated, [], [])
                       if !ctx.impl_seen.contains(key) {
                         ctx.impl_seen.set(key, true)
-                        ctx.impl_records.push((
-                          impl_func_name(impl_decl),
-                          [concrete_self],
-                        ))
+                        ctx.impl_records.push(
+                          (impl_func_name(impl_decl), [concrete_self]),
+                        )
                       }
                       return mk(TEImplCall(key, typed, []), ResString)
                     }
@@ -17084,85 +17124,64 @@ fn check_expr_mut_try(
       // source must be an `Option[Int32]`), and the runtime
       // expansion is done by the lowering, which builds the array
       // with `mb_array_push_int` and compares it against `content`.
-      let elements = match value {
-        SArrayLit(elements) => elements
+      // The value is either a plain array literal or a spread
+      // literal; both flatten to a single ordered part list.
+      let value_parts : Array[(SubExpr, Bool)] = match value {
+        SArrayLit(elements) => elements.map(fn(element) { (element, false) })
+        SArraySpread(parts) => parts
         _ =>
           raise FrontendError(
             "'@json.json_inspect' value must be an array literal in the subset",
           )
       }
       let checked : Array[JsonInspectElem] = []
-      for element in elements {
-        match element {
-          SArraySpread(parts) => {
-            for (part_expr, is_spread) in parts {
-              if is_spread {
-                let typed = check_expr_mut_try(
-                  part_expr,
-                  env,
-                  mut_env,
-                  loops,
-                  sigs,
-                  ret_ty,
-                  generic,
-                  records,
-                  seen,
-                  effects,
-                  resume_ty,
-                  ctx,
-                  None,
-                  in_try,
-                )
-                match typed.ty {
-                  ResEnum(name) if name == "Option" || name.starts_with("Option__") =>
-                    checked.push(JsonInspectSpread(typed))
-                  other =>
-                    raise FrontendError(
-                      "'@json.json_inspect' spread source must be an Option[Int32], found \{res_name(other)}",
-                    )
-                }
-              } else {
-                let typed = check_expr_mut_try(
-                  part_expr,
-                  env,
-                  mut_env,
-                  loops,
-                  sigs,
-                  ret_ty,
-                  generic,
-                  records,
-                  seen,
-                  effects,
-                  resume_ty,
-                  ctx,
-                  Some(ResInt),
-                  in_try,
-                )
-                expect_res(typed.ty, ResInt, "'@json.json_inspect' element")
-                checked.push(JsonInspectPlain(typed))
-              }
-            }
+      // A spread literal's parts are flattened in order: regular
+      // parts are plain elements, spread parts are `Option` spreads.
+      for (part_expr, is_spread) in value_parts {
+        if is_spread {
+          let typed = check_expr_mut_try(
+            part_expr,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+            in_try,
+          )
+          match typed.ty {
+            ResEnum(name) if name == "Option" || name.starts_with("Option__") =>
+              checked.push(JsonInspectSpread(typed))
+            other =>
+              raise FrontendError(
+                "'@json.json_inspect' spread source must be an Option[Int32], found \{res_name(other)}",
+              )
           }
-          _ => {
-            let typed = check_expr_mut_try(
-              element,
-              env,
-              mut_env,
-              loops,
-              sigs,
-              ret_ty,
-              generic,
-              records,
-              seen,
-              effects,
-              resume_ty,
-              ctx,
-              Some(ResInt),
-              in_try,
-            )
-            expect_res(typed.ty, ResInt, "'@json.json_inspect' array element")
-            checked.push(JsonInspectPlain(typed))
-          }
+        } else {
+          let typed = check_expr_mut_try(
+            part_expr,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            Some(ResInt),
+            in_try,
+          )
+          expect_res(typed.ty, ResInt, "'@json.json_inspect' element")
+          checked.push(JsonInspectPlain(typed))
         }
       }
       let content_typed = check_expr_mut_try(
@@ -18259,8 +18278,7 @@ fn check_expr_mut_try(
         ResIter(elem) => {
           let other_typed = check_iter_receiver(
             other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, "'.concat()' argument",
-            false,
+            resume_ty, ctx, expected, "'.concat()' argument", false,
           )
           match other_typed.ty {
             ResIter(other_elem) =>
@@ -28532,7 +28550,11 @@ fn builtin_bench_error_decl() -> SubEnum {
 /// when an impl supplies it.
 fn builtin_trait_decls() -> Array[SubTrait] {
   let self_ty = TyNamed("Self")
-  fn method(name : String, params : Array[(String, Ty)], ret : Ty) -> SubTraitMethod {
+  fn method(
+    name : String,
+    params : Array[(String, Ty)],
+    ret : Ty,
+  ) -> SubTraitMethod {
     // Seeded operator/trait methods all take a `self : Self`
     // receiver; constructor-style methods are declared in source
     // and carry `has_self: false` from `extract_trait_decl`.
@@ -36662,11 +36684,13 @@ fn check_program(
       // lookups (a bare `Failure("...")` construction outside a
       // `raise` resolves through this list).
       enum_decls: program.enums +
-      [
-        builtin_failure_decl(),
-      ] +
+      [builtin_failure_decl()] +
       (if has_user_inspect_error { [] } else { [builtin_inspect_error_decl()] }) +
-      (if has_user_snapshot_error { [] } else { [builtin_snapshot_error_decl()] }) +
+      (if has_user_snapshot_error {
+        []
+      } else {
+        [builtin_snapshot_error_decl()]
+      }) +
       (if has_user_bench_error { [] } else { [builtin_bench_error_decl()] }),
       materialized_structs: [],
       materialized_enums: [],
@@ -37108,9 +37132,7 @@ fn check_program(
     // lookups (a bare `Failure("...")` construction outside a
     // `raise` resolves through this list).
     enum_decls: program.enums +
-    [
-      builtin_failure_decl(),
-    ] +
+    [builtin_failure_decl()] +
     (if has_user_inspect_error { [] } else { [builtin_inspect_error_decl()] }) +
     (if has_user_snapshot_error { [] } else { [builtin_snapshot_error_decl()] }) +
     (if has_user_bench_error { [] } else { [builtin_bench_error_decl()] }),
@@ -37251,20 +37273,6 @@ fn check_program(
       check_one_func(func, sigs, generic, records, seen, effects, ctx),
     )
   }
-  // Synthesized `StringBuilder` functions are checked only when a
-  // body actually used them (the flag is set by the constructor
-  // redirection, dot dispatch and `<+`); unused programs emit no
-  // `StringBuilder` definitions, keeping layout offsets stable.
-  // This runs after the test bodies too: a `StringBuilder` used
-  // only inside a `test` block sets the flag there, and the
-  // definitions must still be emitted for lowering.
-  if ctx.stringbuilder_used {
-    for func in synthesized {
-      typed_funcs.push(
-        check_one_func(func, sigs, generic, records, seen, effects, ctx),
-      )
-    }
-  }
   // Synthesized `Hasher` functions are checked only when a body
   // actually used a `Hasher` (a constructor, a `combine_*` dot
   // call, or an `impl Hash` whose `hash_combine` body touches
@@ -37294,6 +37302,20 @@ fn check_program(
         ),
       )
       test_index = test_index + 1
+    }
+  }
+  // Synthesized `StringBuilder` functions are checked only when a
+  // body actually used them (the flag is set by the constructor
+  // redirection, dot dispatch and `<+`); unused programs emit no
+  // `StringBuilder` definitions, keeping layout offsets stable.
+  // This runs after the test bodies too: a `StringBuilder` used
+  // only inside a `test` block sets the flag there, and the
+  // definitions must still be emitted for lowering.
+  if ctx.stringbuilder_used {
+    for func in synthesized {
+      typed_funcs.push(
+        check_one_func(func, sigs, generic, records, seen, effects, ctx),
+      )
     }
   }
   for impl_decl in restored_impls {
