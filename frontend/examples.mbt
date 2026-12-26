@@ -3331,10 +3331,9 @@ pub fn acceptance_source() -> String {
     #|}
     #|
     #|fn byte_to_char() -> Int {
-    #|  match b'A'.to_char() {
-    #|    Some(c) => c.to_int()
-    #|    None => -1
-    #|  }
+    #|  // Core `Byte::to_char` returns a bare `Char`
+    #|  // (`self.to_int().unsafe_to_char()`), not `Char?`.
+    #|  b'A'.to_char().to_int()
     #|}
     #|
     #|fn char_array_sum() -> Int {

@@ -98,7 +98,7 @@ test "raise with a non-String payload is rejected" {
     "fn f() -> Int raise { try { raise 42 } catch { _ => 0 } }", "'raise' expects a String-payload error value in the subset, found Int",
   )
   expect_failure(
-    "fn f() -> Int raise { try { raise Failure(42) } catch { _ => 0 } }", "'raise Failure(...)' expects a String message in the subset, found Int",
+    "fn f() -> Int raise { try { raise Failure(42) } catch { _ => 0 } }", "'raise Failure(...)' expects a String payload in the subset, found Int",
   )
 }
 

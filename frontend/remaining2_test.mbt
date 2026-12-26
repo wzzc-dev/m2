@@ -240,27 +240,32 @@ test "Array::blit_to stays rejected (capacity model)" {
 }
 
 ///|
-test "Default::default stays rejected (no Self to fill)" {
+test "Default::default needs a scalar ascription" {
+  // Without an ascription there is no `Self` to fill; an
+  // ascribed scalar lowers through the `%*_default` prim.
   let bad =
     #|fn zero() -> Int {
     #|  let zero = Default::default()
     #|  zero
     #|}
-  expect_failure(bad, "unsupported 'Default::default' in the subset")
-  let bad2 =
+  expect_failure(
+    bad, "static call 'Default::default' requires a Self argument in the subset",
+  )
+  let ok =
     #|fn zero2() -> Int {
     #|  (Default::default() : Int)
     #|}
-  expect_failure(bad2, "unsupported 'Default::default' in the subset")
+  let ir = ir_of(ok)
+  assert_has(ir, "define i32 @zero2")
 }
 
 ///|
-test "<+ stays rejected (no &Logger dispatch)" {
-  let bad =
+test "template writing on a &Logger receiver appends via StringBuilder" {
+  let source =
     #|fn write_demo(logger : &Logger, msg : String) -> Unit {
     #|  logger <+ "value: \{msg}"
     #|}
-  expect_failure(
-    bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
+  let ir = ir_of(source)
+  assert_has(ir, "define void @write_demo")
+  assert_has(ir, "call void @StringBuilder__write_string")
 }

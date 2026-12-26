@@ -276,25 +276,29 @@ test "unsupported-intrinsic: rev_iter on a wrong receiver is rejected" {
 }
 
 ///|
-test "Show::output stays rejected (logger trait-object dispatch)" {
-  let bad =
+test "Show::output on a scalar writes through the logger" {
+  let ok =
     #|fn f(logger : &Logger) -> Unit { Show::output(1, logger) }
-  expect_failure(bad, "unsupported 'Show::output' in the subset")
+  let ir = ir_of(ok)
+  assert_has(ir, "define void @f")
+  assert_has(ir, "call void @StringBuilder__write_string")
   let bad_zero =
     #|fn f() -> Unit { Show::output() }
+  // Zero-argument `Show::output()` has no `Self` value to
+  // dispatch on and is rejected at extraction.
   expect_failure(bad_zero, "unsupported 'Show::output' in the subset")
 }
 
 ///|
-test "TemplateWriting <+ stays rejected (char.mbt / v128.mbt trigger)" {
-  let bad_plain =
+test "TemplateWriting <+ on &Logger is accepted (char.mbt / v128.mbt trigger)" {
+  let source_plain =
     #|fn f(logger : &Logger) -> Unit { logger <+ "hi" }
-  expect_failure(
-    bad_plain, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
-  let bad_interp =
+  let ir = ir_of(source_plain)
+  assert_has(ir, "define void @f")
+  assert_has(ir, "call void @StringBuilder__write_string")
+  let source_interp =
     #|fn f(logger : &Logger, x : Int) -> Unit { logger <+ "v=\{x}" }
-  expect_failure(
-    bad_interp, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
+  let ir2 = ir_of(source_interp)
+  assert_has(ir2, "define void @f")
+  assert_has(ir2, "call void @StringBuilder__write_string")
 }
