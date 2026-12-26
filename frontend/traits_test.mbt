@@ -126,11 +126,13 @@ test "method calls require an impl for the receiver type" {
 
 ///|
 test "trait methods must take self : Self first and impls must match arity" {
+  // A first parameter that is not `Self` makes the method an
+  // associated function, which must return `Self`.
   expect_failure(
-    "trait T { m(self : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
+    "trait T { m(self : Int) -> Int }", "associated trait method 'm' must return 'Self' in the subset",
   )
   expect_failure(
-    "trait T { m(x : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
+    "trait T { m(x : Int) -> Int }", "associated trait method 'm' must return 'Self' in the subset",
   )
   let decl =
     #|struct Point {

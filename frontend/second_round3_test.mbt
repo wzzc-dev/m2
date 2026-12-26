@@ -54,12 +54,23 @@ test "bool to_int: Bool::to_int widens to Int 0/1" {
 }
 
 ///|
-test "bool to_int: to_int on a Double is rejected" {
+test "bool to_int: to_int on a Double is accepted" {
+  // `Double::to_int` is a saturating builtin conversion
+  // (`%f64_to_i32_saturate`).
+  let ir = ir_of(
+    (
+      #|fn good(x : Double) -> Int { x.to_int() }
+    ),
+  )
+  assert_has(ir, "define i32 @good")
+}
+
+test "bool to_int: to_int16 on a Double is rejected" {
   expect_failure(
     (
-      #|fn bad(x : Double) -> Int { x.to_int() }
+      #|fn bad(x : Double) -> Int16 { x.to_int16() }
     ),
-    "only supported on Char and Bool",
+    "method call '.to_int16()' on a non-struct/non-enum value of type Double",
   )
 }
 

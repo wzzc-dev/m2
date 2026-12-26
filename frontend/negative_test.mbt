@@ -350,7 +350,10 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(map_pattern, "map patterns are not supported in the subset")
+  // Map patterns are supported on `Map` scrutinees (see
+  // match_patterns_test.mbt); a map pattern against a non-map
+  // scrutinee is rejected by the pattern checker.
+  expect_failure(map_pattern, "map pattern cannot match a Int scrutinee")
   // Range and or-patterns are supported now (see
   // match_patterns_test.mbt); only non-literal bounds and
   // inconsistently-binding or-branches are rejected.
@@ -375,19 +378,16 @@ test "errors: unsupported patterns and match guards" {
   expect_failure(
     or_bind_mismatch, "or-pattern branches must bind the same names in match",
   )
+  // `0 as y` binds the whole scrutinee (general `pattern as name`
+  // alias); only an unknown alias target would be rejected.
   let alias_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
-    #|    0 as y => 1
+    #|    0 as y => y
     #|    _ => 2
     #|  }
     #|}
-  // Aliased patterns are supported only on open constructor
-  // patterns (`Variant(..) as name`); `0 as y` is rejected.
-  expect_failure(
-    alias_pattern,
-    "aliased patterns are only supported on open constructor patterns in the subset",
-  )
+  assert_has(ir_of(alias_pattern), "define i32 @f")
   let typed_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {

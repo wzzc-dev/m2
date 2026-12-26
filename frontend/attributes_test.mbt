@@ -329,8 +329,12 @@ test "#valtype on a struct is accepted and ignored" {
 }
 
 ///|
-test "deriving on a struct is still rejected by name" {
-  expect_failure(
+test "deriving on a struct is accepted but not expanded" {
+  // `#derive(...)` / `deriving` are accepted on structs and enums
+  // (the derived impls are not generated; calls through a derived
+  // impl report the missing impl at typecheck). This keeps core
+  // declarations with derive annotations compiling.
+  let ir = ir_of(
     (
       #|#derive(Eq)
       #|struct S {
@@ -338,8 +342,8 @@ test "deriving on a struct is still rejected by name" {
       #|}
       #|fn main() -> Int { 1 }
     ),
-    "deriving on struct 'S' is not supported",
   )
+  assert_has(ir, "define i32 @main()")
 }
 
 ///|

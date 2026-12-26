@@ -494,15 +494,17 @@ test "HashMap: keys collect assembles on both architectures" {
 
 ///|
 test "HashMap and HashSet: clear/is_empty on a non-container is rejected" {
+  // `Array::clear` truncates `len` to 0 (see the Array clear test
+  // below); a non-container receiver is still rejected.
   expect_failure(
     (
       #|fn main() -> Int {
-      #|  let mut xs = [1, 2]
-      #|  xs.clear()
-      #|  xs.length()
+      #|  let mut n = 1
+      #|  n.clear()
+      #|  n
       #|}
     ),
-    "'.clear()' receiver 'xs' must be a HashMap or HashSet in the subset",
+    "'.clear()' receiver 'n' must be a HashMap, HashSet or Array in the subset, found Int",
   )
   expect_failure(
     (
@@ -1092,4 +1094,31 @@ test "HashMap: new methods reject wrong receivers and callback shapes" {
     ),
     "'.to_array()' is only supported on HashMap, HashSet and Bytes in the subset",
   )
+}
+
+///|
+test "Array clear: truncates the shell length to zero" {
+  let source =
+    #|fn clear_xs(xs : Array[Int]) -> Int {
+    #|  xs.clear()
+    #|  xs.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @clear_xs")
+  // `len` is stored through the shell field (index 1).
+  assert_has(ir, "store i32 0")
+  let _ = riscv_of(source)
+  // A mutable struct field clear (`self.chunks.clear()`) lowers
+  // through the same `len` write.
+  let field_source =
+    #|struct Storage {
+    #|  mut chunks : Array[Int]
+    #|}
+    #|fn drop_all(s : Storage) -> Int {
+    #|  s.chunks.clear()
+    #|  s.chunks.length()
+    #|}
+  let field_ir = ir_of(field_source)
+  assert_has(field_ir, "define i32 @drop_all")
+  let _ = riscv_of(field_source)
 }

@@ -115,6 +115,14 @@ priv struct Lowerer {
   /// its pointer is absent here. Saved and restored around
   /// `lower_closure`, like `drop_scopes`.
   mut receiver_params : Array[&@IR.Value]
+  /// Pre-allocated heap cells for recursive inner functions, by
+  /// binding name. `bind_let_value` allocates a cell holding a
+  /// null placeholder before lowering the closure, publishes
+  /// the name in `mut_env` so `lower_closure` captures the cell,
+  /// and the `TEClosure` arm stores the finished closure into
+  /// the cell. Saved and restored by `lower_function`, like
+  /// `iter_bindings`.
+  mut recursive_cells : Map[String, &@IR.Value]
 }
 
 ///|
@@ -2386,6 +2394,43 @@ fn Lowerer::variant_payload_type(
 }
 
 ///|
+/// Runtime tag of a variant: the explicit `Variant = N` tag when
+/// declared, else its declaration index. Stored in the object
+/// header `meta` field's low byte by constructors and compared by
+/// patterns. The tag text is already range-checked at extraction.
+fn variant_runtime_tag(variant : SubVariant, index : Int32) -> Int32 {
+  match variant.tag {
+    Some(t) => variant_tag_value(t, index)
+    None => index
+  }
+}
+
+///|
+/// Parse an explicit variant tag literal without raising: a
+/// decimal integer in 0..255, else the declaration index.
+/// Extraction validates the literal first, so the fallback is
+/// unreachable in practice.
+fn variant_tag_value(text : String, index : Int32) -> Int32 {
+  let mut value : Int32 = 0
+  let mut digits = 0
+  let mut pos = 0
+  while pos < text.length() {
+    let code = text.unsafe_char_at(pos).to_int()
+    if code < 48 || code > 57 {
+      return index
+    }
+    value = value * 10 + (code - 48)
+    digits = digits + 1
+    pos = pos + 1
+  }
+  if digits == 0 || value > 255 {
+    index
+  } else {
+    value
+  }
+}
+
+///|
 /// Variants of enum `name`, in declaration order. The variant index
 /// is the tag stored in the object header `meta` field.
 fn Lowerer::enum_variant_decls(
@@ -2525,6 +2570,34 @@ fn bind_constr_pattern(
           None => ()
         }
       }
+      SPAlias(inner, name) => {
+        bind_constr_pattern(
+          [inner],
+          [arg_tys[i]],
+          payload_ptr,
+          payload_ty,
+          base_index + i,
+          env,
+          scope,
+          self,
+        )
+        let field_ty = self.field_type_for_ty(arg_tys[i])
+        let value = self.builder.createLoad(
+          field_ty,
+          self.struct_field_ptr(payload_ptr, payload_ty, base_index + i),
+        )
+        let field_res = self.res_of_decl_ty(arg_tys[i])
+        if is_counted_ty(field_res) {
+          scope.push({
+            ty: field_res,
+            value: Some((value : &@IR.Value)),
+            slot: None,
+            cursor: None,
+          })
+        }
+        self.incref(field_res, value)
+        env.set(name, (value : &@IR.Value))
+      }
       SPWild => ()
       SPRecord(fields, _) =>
         match arg_tys[i] {
@@ -2564,6 +2637,28 @@ fn bind_constr_pattern(
               "internal lowering error: record pattern inside non-struct payload",
             )
         }
+      SPMap(entries, is_closed) => {
+        let field_ty = self.field_type_for_ty(arg_tys[i])
+        let value = self.builder.createLoad(
+          field_ty,
+          self.struct_field_ptr(payload_ptr, payload_ty, base_index + i),
+        )
+        match self.res_of_decl_ty(arg_tys[i]) {
+          ResMap(_, _) =>
+            self.bind_pattern(
+              SPMap(entries, is_closed),
+              self.res_of_decl_ty(arg_tys[i]),
+              value,
+              env,
+              scope,
+              [],
+            )
+          _ =>
+            raise FrontendError(
+              "internal lowering error: map pattern inside non-map payload",
+            )
+        }
+      }
       _ =>
         raise FrontendError(
           "internal lowering error: literal pattern inside constructor pattern",
@@ -2876,6 +2971,7 @@ fn Lowerer::test_pattern(
           let mut tag = 0
           let mut found = false
           let mut variant_args : Array[Ty] = []
+          let mut runtime_tag = 0
           for decl in variants {
             // A bare variant pattern (`Continue => ...`) extracted
             // without a package prefix resolves against the
@@ -2886,6 +2982,7 @@ fn Lowerer::test_pattern(
             if decl.name == variant || last_segment(decl.name) == variant {
               found = true
               variant_args = decl.args
+              runtime_tag = variant_runtime_tag(decl, tag)
               break
             }
             tag = tag + 1
@@ -2898,7 +2995,7 @@ fn Lowerer::test_pattern(
           let tag_value = self.meta_tag_value(value)
           let comparison = self.builder.createICmpEQ(
             tag_value,
-            (self.ctx.getConstInt32(tag) : &@IR.Value),
+            (self.ctx.getConstInt32(runtime_tag) : &@IR.Value),
           )
           let func = self.builder.getInsertFunction()
           let ok_bb = self.add_block(func, "pat_test_ok")
@@ -2939,10 +3036,12 @@ fn Lowerer::test_pattern(
           let mut tag = 0
           let mut found = false
           let mut variant_args : Array[Ty] = []
+          let mut runtime_tag = 0
           for decl in variants {
             if decl.name == variant || last_segment(decl.name) == variant {
               found = true
               variant_args = decl.args
+              runtime_tag = variant_runtime_tag(decl, tag)
               break
             }
             tag = tag + 1
@@ -2955,7 +3054,7 @@ fn Lowerer::test_pattern(
           let tag_value = self.meta_tag_value(value)
           let comparison = self.builder.createICmpEQ(
             tag_value,
-            (self.ctx.getConstInt32(tag) : &@IR.Value),
+            (self.ctx.getConstInt32(runtime_tag) : &@IR.Value),
           )
           let func = self.builder.getInsertFunction()
           let ok_bb = self.add_block(func, "pat_test_ok")
@@ -2989,6 +3088,7 @@ fn Lowerer::test_pattern(
             "internal lowering error: open constructor pattern against non-enum value",
           )
       }
+    SPAlias(inner, _) => self.test_pattern(inner, ty, value, fail_bb)
     SPTuple(subpats) =>
       match ty {
         ResTuple(elems) => {
@@ -3138,12 +3238,168 @@ fn Lowerer::test_pattern(
             "internal lowering error: array pattern against non-array value",
           )
       }
+    SPMap(entries, is_closed) =>
+      match ty {
+        ResMap(key_ty, value_ty) => {
+          let keys = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(value, 0),
+          )
+          let values = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(value, 1),
+          )
+          let func = self.builder.getInsertFunction()
+          // Closed patterns also require the scrutinee to hold
+          // exactly `entries.length()` keys.
+          if is_closed {
+            let length_value = self.builder.createLoad(
+              self.i32_ty,
+              self.header_meta_ptr(keys),
+            )
+            let ok_bb = self.add_block(func, "pat_map_ok")
+            if !self.block_terminated() {
+              let length_eq = self.builder.createICmpEQ(
+                length_value,
+                (self.ctx.getConstInt32(entries.length()) : &@IR.Value),
+              )
+              let _ = self.builder.createCondBr(length_eq, ok_bb, fail_bb)
+            }
+            self.builder.setInsertPoint(ok_bb)
+          }
+          for (key_pat, value_pat, match_absent) in entries {
+            let key_value = match key_pat {
+              SPStringLit(units) => {
+                // Fresh literal string (dropped after the lookup,
+                // mirroring the string-literal pattern arm).
+                let len_value = (self.ctx.getConstInt32(units.length()) : &@IR.Value)
+                let literal_ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
+                  len_value,
+                ])
+                let i16_as_type = (self.i16_ty : &@IR.Type)
+                for i, unit in units {
+                  let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
+                  let elem_ptr = self.element_ptr(
+                    literal_ptr, i16_as_type, index_value,
+                  )
+                  let _ = self.builder.createStore(
+                    (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+                    elem_ptr,
+                  )
+                }
+                literal_ptr
+              }
+              SPIntLit(v) => (self.ctx.getConstInt32(v) : &@IR.Value)
+              SPInt64Lit(v) => (self.ctx.getConstInt64(v) : &@IR.Value)
+              SPUIntLit(v) => (self.ctx.getConstInt32(v.to_int()) : &@IR.Value)
+              SPUInt64Lit(v) => (self.ctx.getConstInt64(v.to_int64()) : &@IR.Value)
+              SPByteLit(v) => (self.ctx.getConstInt32(v.to_int()) : &@IR.Value)
+              _ =>
+                raise FrontendError(
+                  "internal lowering error: non-literal map pattern key",
+                )
+            }
+            let hit = self.container_find(keys, key_ty, key_value)
+            let found = self.container_index_is_found(hit)
+            if !match_absent {
+              // A present-key entry fails the test on a miss; on a
+              // hit the value loads directly and the nested
+              // pattern tests against it.
+              let hit_bb = self.add_block(func, "pat_map_hit")
+              if !self.block_terminated() {
+                let _ = self.builder.createCondBr(found, hit_bb, fail_bb)
+              }
+              self.builder.setInsertPoint(hit_bb)
+              let value_value = self.builder.createLoad(
+                self.elem_type(value_ty),
+                self.element_ptr(values, self.elem_type(value_ty), hit),
+              )
+              self.drop_value(key_ty, key_value)
+              self.test_pattern(value_pat, value_ty, value_value, fail_bb)
+            } else {
+              // `"k"? : pat` binds `pat` against `Option[V]`:
+              // build `Some(value)` on a hit, `None` on a miss
+              // (mirroring `lower_hashmap_get`).
+              let hit_bb = self.add_block(func, "pat_map_some")
+              let miss_bb = self.add_block(func, "pat_map_none")
+              let merge_bb = self.add_block(func, "pat_map_opt_merge")
+              if !self.block_terminated() {
+                let _ = self.builder.createCondBr(found, hit_bb, miss_bb)
+              }
+              self.builder.setInsertPoint(hit_bb)
+              let value_value = self.builder.createLoad(
+                self.elem_type(value_ty),
+                self.element_ptr(values, self.elem_type(value_ty), hit),
+              )
+              self.incref(value_ty, value_value)
+              let some_payload = self.variant_payload_type([res_to_ty(value_ty)])
+              let some_ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
+                (
+                  self.ctx.getConstInt32(
+                    self.layout_variant_offset(expr_option_instance(value_ty), 0),
+                  ) : &@IR.Value),
+                (self.ctx.getConstInt32(0) : &@IR.Value),
+                self.ctx.getConstInt32(
+                  self.builder
+                  .getInsertFunction()
+                  .getModule()
+                  .getDataLayout()
+                  .getTypeAllocSize((some_payload : &@IR.Type)),
+                ),
+              ])
+              let _ = self.builder.createStore(
+                value_value,
+                self.struct_field_ptr(some_ptr, some_payload, 0),
+              )
+              self.drop_value(key_ty, key_value)
+              let some_end = self.builder.getInsertBlock()
+              if some_end.getTerminator() is None {
+                let _ = self.builder.createBr(merge_bb)
+              }
+              self.builder.setInsertPoint(miss_bb)
+              let none_payload = self.variant_payload_type([])
+              let none_ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
+                (
+                  self.ctx.getConstInt32(
+                    self.layout_variant_offset(expr_option_instance(value_ty), 1),
+                  ) : &@IR.Value),
+                (self.ctx.getConstInt32(1) : &@IR.Value),
+                self.ctx.getConstInt32(
+                  self.builder
+                  .getInsertFunction()
+                  .getModule()
+                  .getDataLayout()
+                  .getTypeAllocSize((none_payload : &@IR.Type)),
+                ),
+              ])
+              self.drop_value(key_ty, key_value)
+              let none_end = self.builder.getInsertBlock()
+              if none_end.getTerminator() is None {
+                let _ = self.builder.createBr(merge_bb)
+              }
+              self.builder.setInsertPoint(merge_bb)
+              let option_value = self.builder.createPHI(
+                self.ptr_ty,
+                name=self.fresh_name("pat_map_option"),
+              )
+              let _ = option_value.addIncoming(some_ptr, some_end)
+              let _ = option_value.addIncoming(none_ptr, none_end)
+              self.test_pattern(
+                value_pat,
+                ResEnum(expr_option_instance(value_ty)),
+                option_value,
+                fail_bb,
+              )
+            }
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: map pattern against non-map value",
+          )
+      }
   }
 }
-
-///|
-/// Number of scrutinee elements a pattern list consumes: a plain
-/// sub-pattern one, a `SPBytesSpread` one per decoded byte/unit.
 fn pattern_width(pats : Array[SubPattern]) -> Int32 {
   let mut width = 0
   for pat in pats {
@@ -3458,6 +3714,14 @@ fn Lowerer::bind_pattern(
             "internal lowering error: open constructor pattern against non-enum value",
           )
       }
+    SPAlias(inner, name) => {
+      self.bind_pattern(inner, ty, value, env, scope, loops)
+      if is_counted_ty(ty) {
+        scope.push({ ty, value: Some(value), slot: None, cursor: None, })
+      }
+      self.incref(ty, value)
+      env.set(name, value)
+    }
     SPTuple(subpats) =>
       match ty {
         ResTuple(elems) => {
@@ -3688,6 +3952,140 @@ fn Lowerer::bind_pattern(
         _ =>
           raise FrontendError(
             "internal lowering error: array pattern against non-array value",
+          )
+      }
+    SPMap(entries, _) =>
+      match ty {
+        ResMap(key_ty, value_ty) => {
+          let keys = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(value, 0),
+          )
+          let values = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(value, 1),
+          )
+          let func = self.builder.getInsertFunction()
+          for (key_pat, value_pat, match_absent) in entries {
+            let key_value = match key_pat {
+              SPStringLit(units) => {
+                let len_value = (self.ctx.getConstInt32(units.length()) : &@IR.Value)
+                let literal_ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
+                  len_value,
+                ])
+                let i16_as_type = (self.i16_ty : &@IR.Type)
+                for i, unit in units {
+                  let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
+                  let elem_ptr = self.element_ptr(
+                    literal_ptr, i16_as_type, index_value,
+                  )
+                  let _ = self.builder.createStore(
+                    (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+                    elem_ptr,
+                  )
+                }
+                literal_ptr
+              }
+              SPIntLit(v) => (self.ctx.getConstInt32(v) : &@IR.Value)
+              SPInt64Lit(v) => (self.ctx.getConstInt64(v) : &@IR.Value)
+              SPUIntLit(v) => (self.ctx.getConstInt32(v.to_int()) : &@IR.Value)
+              SPUInt64Lit(v) => (self.ctx.getConstInt64(v.to_int64()) : &@IR.Value)
+              SPByteLit(v) => (self.ctx.getConstInt32(v.to_int()) : &@IR.Value)
+              _ =>
+                raise FrontendError(
+                  "internal lowering error: non-literal map pattern key",
+                )
+            }
+            let hit = self.container_find(keys, key_ty, key_value)
+            if !match_absent {
+              // `test_pattern` already proved the key is present.
+              let value_value = self.builder.createLoad(
+                self.elem_type(value_ty),
+                self.element_ptr(values, self.elem_type(value_ty), hit),
+              )
+              self.drop_value(key_ty, key_value)
+              self.bind_pattern(value_pat, value_ty, value_value, env, scope, loops)
+            } else {
+              let hit_bb = self.add_block(func, "pat_map_bind_some")
+              let miss_bb = self.add_block(func, "pat_map_bind_none")
+              let merge_bb = self.add_block(func, "pat_map_bind_merge")
+              if !self.block_terminated() {
+                let _ = self.builder.createCondBr(
+                  self.container_index_is_found(hit), hit_bb, miss_bb,
+                )
+              }
+              self.builder.setInsertPoint(hit_bb)
+              let value_value = self.builder.createLoad(
+                self.elem_type(value_ty),
+                self.element_ptr(values, self.elem_type(value_ty), hit),
+              )
+              self.incref(value_ty, value_value)
+              let some_payload = self.variant_payload_type([res_to_ty(value_ty)])
+              let some_ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
+                (
+                  self.ctx.getConstInt32(
+                    self.layout_variant_offset(expr_option_instance(value_ty), 0),
+                  ) : &@IR.Value),
+                (self.ctx.getConstInt32(0) : &@IR.Value),
+                self.ctx.getConstInt32(
+                  self.builder
+                  .getInsertFunction()
+                  .getModule()
+                  .getDataLayout()
+                  .getTypeAllocSize((some_payload : &@IR.Type)),
+                ),
+              ])
+              let _ = self.builder.createStore(
+                value_value,
+                self.struct_field_ptr(some_ptr, some_payload, 0),
+              )
+              self.drop_value(key_ty, key_value)
+              let some_end = self.builder.getInsertBlock()
+              if some_end.getTerminator() is None {
+                let _ = self.builder.createBr(merge_bb)
+              }
+              self.builder.setInsertPoint(miss_bb)
+              let none_payload = self.variant_payload_type([])
+              let none_ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
+                (
+                  self.ctx.getConstInt32(
+                    self.layout_variant_offset(expr_option_instance(value_ty), 1),
+                  ) : &@IR.Value),
+                (self.ctx.getConstInt32(1) : &@IR.Value),
+                self.ctx.getConstInt32(
+                  self.builder
+                  .getInsertFunction()
+                  .getModule()
+                  .getDataLayout()
+                  .getTypeAllocSize((none_payload : &@IR.Type)),
+                ),
+              ])
+              self.drop_value(key_ty, key_value)
+              let none_end = self.builder.getInsertBlock()
+              if none_end.getTerminator() is None {
+                let _ = self.builder.createBr(merge_bb)
+              }
+              self.builder.setInsertPoint(merge_bb)
+              let option_value = self.builder.createPHI(
+                self.ptr_ty,
+                name=self.fresh_name("pat_map_bind_option"),
+              )
+              let _ = option_value.addIncoming(some_ptr, some_end)
+              let _ = option_value.addIncoming(none_ptr, none_end)
+              self.bind_pattern(
+                value_pat,
+                ResEnum(expr_option_instance(value_ty)),
+                option_value,
+                env,
+                scope,
+                loops,
+              )
+            }
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: map pattern against non-map value",
           )
       }
   }
@@ -5654,10 +6052,7 @@ fn Lowerer::lower_expr(
         continue_bb: plain_bb,
         scope_depth: self.drop_scopes.length(),
         handle_depth: self.handle_frames.length(),
-        break_vals: match else_opt {
-          Some(_) => Some(break_vals)
-          None => None
-        },
+        break_vals: Some(break_vals),
         binder_slots,
         valued_continue_bb: valued_bb,
       })
@@ -5762,8 +6157,19 @@ fn Lowerer::lower_expr(
       }
       match (else_opt, nobreak_bb) {
         (None, None) => {
-          self.builder.setInsertPoint(merge_bb)
-          None
+          // No `nobreak` block: the loop exits only through
+          // `break`s (the merge has no fall-through predecessor —
+          // the loop either breaks or diverges). Join the break
+          // values directly; a loop whose breaks are all valueless
+          // is Unit-valued.
+          self.join_break_merge(
+            merge_bb,
+            expr.ty,
+            break_vals,
+            self.builder.getInsertBlock(),
+            None,
+            false,
+          )
         }
         (Some(else_expr), Some(nobreak_block)) => {
           // The `nobreak` block is the normal-exit predecessor:
@@ -6094,6 +6500,8 @@ fn Lowerer::lower_expr(
       }
       Some(ptr)
     }
+    TEArraySpread(parts, result_ty) =>
+      self.lower_array_spread(parts, result_ty, env, mut_env, loops)
     TEArrayLit(elements) => {
       // Evaluate elements first (left to right), then allocate and
       // store. Reference elements are owned by the new array: their
@@ -6579,9 +6987,11 @@ fn Lowerer::lower_expr(
       let variants = self.enum_variant_decls(enum_name)
       let mut tag = 0
       let mut variant_args : Array[Ty] = []
+      let mut runtime_tag = 0
       for decl in variants {
         if decl.name == variant {
           variant_args = decl.args
+          runtime_tag = variant_runtime_tag(decl, tag)
           break
         }
         tag = tag + 1
@@ -6603,7 +7013,7 @@ fn Lowerer::lower_expr(
         (
           self.ctx.getConstInt32(self.layout_variant_offset(enum_name, tag)) :
           &@IR.Value),
-        (self.ctx.getConstInt32(tag) : &@IR.Value),
+        (self.ctx.getConstInt32(runtime_tag) : &@IR.Value),
         size,
       ])
       let mut index = 0
@@ -7072,7 +7482,7 @@ fn Lowerer::lower_expr(
       }
       Some(length_value)
     }
-    TEPush(name, value) => self.lower_push(name, value, env, mut_env, loops)
+    TEPush(target, value) => self.lower_push(target, value, env, mut_env, loops)
     TEHashMapNew(elements, res) =>
       self.lower_hashmap_new(elements, res, env, mut_env, loops)
     TEHashSetNew(elements, res) =>
@@ -7111,6 +7521,20 @@ fn Lowerer::lower_expr(
       self.lower_hashset_retain(name, elem_ty, fun, env, mut_env, loops)
     TEContainerClear(name, res) =>
       self.lower_container_clear(name, res, env, mut_env, loops)
+    TEArrayClear(target) => {
+      // `Array::clear` truncates the shell's `len` to 0. The
+      // receiver is lowered as a value (a fresh owned reference
+      // for a plain read, dropped after the store).
+      let shell = self.lower_as_value(
+        target, env, mut_env, loops, "'.clear()' target",
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        self.array_shell_field_ptr(shell, 1),
+      )
+      self.drop_value(target.ty, shell)
+      None
+    }
     TEContainerIsEmpty(target) =>
       self.lower_container_is_empty(target, env, mut_env, loops)
     TEHashMapGetOrDefault(target, key, default) =>
@@ -7125,9 +7549,9 @@ fn Lowerer::lower_expr(
       self.lower_hashmap_remove_and_get(
         name, key_ty, value_ty, key, env, mut_env, loops,
       )
-    TEHashMapGetOrInit(name, key_ty, value_ty, key, fun) =>
+    TEHashMapGetOrInit(name, key_ty, value_ty, receiver, key, fun) =>
       self.lower_hashmap_get_or_init(
-        name, key_ty, value_ty, key, fun, env, mut_env, loops,
+        name, key_ty, value_ty, receiver, key, fun, env, mut_env, loops,
       )
     TEHashMapUpdateOrDefault(name, key_ty, value_ty, key, default, fun) =>
       self.lower_hashmap_update_or_default(
@@ -7449,6 +7873,16 @@ fn Lowerer::lower_expr(
       self.lower_fixed_array_make(len, init, elem_ty, env, mut_env, loops)
     TEUninitMake(len, elem_ty) =>
       self.lower_uninit_make(len, elem_ty, env, mut_env, loops)
+    TEArrayUnsafeMakeUninit(len, elem_ty) => {
+      // `Array::unsafe_make_uninit`: an uninitialized payload
+      // wrapped in a fresh `{ buf, len }` shell. Negative
+      // lengths clamp to 0, matching `UninitializedArray::make`.
+      let len_value = self.lower_as_value(
+        len, env, mut_env, loops, "'Array::unsafe_make_uninit' length",
+      )
+      let count = self.clamp_fixed_array_length(len_value)
+      Some(self.make_array_shell(self.alloc_array_payload(elem_ty, count), count))
+    }
     TEFixedArrayMakei(len, fun, elem_ty) =>
       self.lower_fixed_array_makei(len, fun, elem_ty, env, mut_env, loops)
     TEArrayMakei(len, fun, elem_ty) =>
@@ -7480,6 +7914,11 @@ fn Lowerer::lower_expr(
       self.lower_array_get_view(target, start_opt, end_opt, env, mut_env, loops)
     TEClampedView(target, start_opt, end_opt) =>
       self.lower_clamped_view(target, start_opt, end_opt, env, mut_env, loops)
+    TELexScan(input, cases, longest, anchored, streaming, set_fn, start, scrutinee) =>
+      self.lower_lexscan(
+        input, cases, longest, anchored, streaming, set_fn, start, scrutinee,
+        expr.ty, env, mut_env, loops,
+      )
     TEArrayClampedView(target, start_opt, end_opt) =>
       self.lower_array_clamped_view(
         target, start_opt, end_opt, env, mut_env, loops,
@@ -7690,23 +8129,34 @@ fn Lowerer::lower_expr(
       // re-tests the bound. The iterable's fresh owned reference
       // is held for the whole loop and released at the end.
       let func = self.builder.getInsertFunction()
-      // Init binders first: their envs grow progressively.
+      // Init binders: their envs grow progressively. Index-walk
+      // paths evaluate them once before the first iteration. An
+      // `Iter`'s init expressions may read the loop variable, so
+      // they are evaluated per iteration after the pull instead
+      // (see the `ResIter` branch below); the shared `init_slots`
+      // array is filled there before the body runs.
       let loop_env = env.copy()
       let loop_mut = mut_env.copy()
       let init_slots : Array[&@IR.Value] = []
       let init_tys : Array[ResTy] = []
-      for (name, init_expr) in init {
-        let value = self.lower_as_value(
-          init_expr, loop_env, loop_mut, loops, "for x in ... init",
-        )
-        let ptr = self.builder.createAlloca(
-          self.alloca_type(init_expr.ty),
-          name=self.fresh_name("for_\{name}"),
-        )
-        let _ = self.builder.createStore(value, ptr)
-        loop_mut.set(name, ptr)
-        init_slots.push(ptr)
-        init_tys.push(init_expr.ty)
+      let is_iter_iterable = match iterable.ty {
+        ResIter(_) => true
+        _ => false
+      }
+      if !is_iter_iterable {
+        for (name, init_expr) in init {
+          let value = self.lower_as_value(
+            init_expr, loop_env, loop_mut, loops, "for x in ... init",
+          )
+          let ptr = self.builder.createAlloca(
+            self.alloca_type(init_expr.ty),
+            name=self.fresh_name("for_\{name}"),
+          )
+          let _ = self.builder.createStore(value, ptr)
+          loop_mut.set(name, ptr)
+          init_slots.push(ptr)
+          init_tys.push(init_expr.ty)
+        }
       }
       // Continue expressions are re-checked against the init types
       // by typecheck; here they are kept as name -> TypedExpr for
@@ -7761,6 +8211,25 @@ fn Lowerer::lower_expr(
             Some(element) => {
               self.builder.setInsertPoint(body_bb)
               body_env.set(names[0], (element : &@IR.Value))
+              // Iter init expressions are evaluated here, after
+              // the pull, so they can read the loop variable.
+              // Slots are allocated fresh each iteration: a
+              // `continue` store hits this iteration's slot, and
+              // the next pull re-creates them.
+              for (name, init_expr) in init {
+                let value = self.lower_as_value(
+                  init_expr, body_env, body_mut, loops, "for x in ... init",
+                )
+                let ptr = self.builder.createAlloca(
+                  self.alloca_type(init_expr.ty),
+                  name=self.fresh_name("for_\{name}"),
+                )
+                let _ = self.builder.createStore(value, ptr)
+                body_mut.set(name, ptr)
+                body_env.set(name, value)
+                init_slots.push(ptr)
+                init_tys.push(init_expr.ty)
+              }
               let _ = self.lower_expr(body, body_env, body_mut, body_loops)
               let body_end = self.builder.getInsertBlock()
               if body_end.getTerminator() is None {
@@ -7807,8 +8276,13 @@ fn Lowerer::lower_expr(
             }
             (Some(else_expr), Some(nobreak_block)) => {
               self.builder.setInsertPoint(nobreak_block)
+              // The nobreak block may read the init binders; on
+              // the Iter path they were allocated per iteration
+              // into `body_mut`, so the nobreak block lowers with
+              // `body_mut`/`body_env` (mirroring the index-walk
+              // path, whose `loop_mut` carries the same slots).
               let else_val = self.lower_expr(
-                else_expr, loop_env, loop_mut, loops,
+                else_expr, body_env, body_mut, loops,
               )
               let else_end = self.builder.getInsertBlock()
               let else_reaches = else_end.getTerminator() is None
@@ -8156,19 +8630,34 @@ fn Lowerer::lower_expr(
     }
     TEClosure(params, ret_ty, raising, body, captures) => {
       let parent = self.builder.getInsertFunction()
-      Some(
-        self.lower_closure(
-          params,
-          ret_ty,
-          raising,
-          body,
-          captures,
-          env,
-          mut_env,
-          loops,
-          parent.getName().unwrap(),
-        ),
+      let closure_value = self.lower_closure(
+        params,
+        ret_ty,
+        raising,
+        body,
+        captures,
+        env,
+        mut_env,
+        loops,
+        parent.getName().unwrap(),
       )
+      // A recursive inner function captures itself through a
+      // pre-allocated cell (see `bind_let_value`): publish the
+      // finished closure into the cell so a recursive call reads
+      // it. The cell takes its own counted reference.
+      for capture in captures {
+        let (capture_name, capture_ty, mutable) = capture
+        if mutable && self.recursive_cells.contains(capture_name) {
+          match self.recursive_cells.get(capture_name) {
+            Some(cell) => {
+              let _ = self.builder.createStore(closure_value, cell)
+              self.incref(ty_to_res(capture_ty), closure_value)
+            }
+            None => ()
+          }
+        }
+      }
+      Some(closure_value)
     }
     TECallExpr(callee, args) =>
       self.call_closure_value(callee, args, env, mut_env, loops)
@@ -8432,24 +8921,28 @@ fn Lowerer::lower_closure(
       let cell = match mut_env.get(capture_name) {
         Some(ptr) => ptr
         None =>
-          match env.get(capture_name) {
-            Some(value) => {
-              self.incref(ty_to_res(capture.1), value)
-              self.make_mut_cell(ty_to_res(capture.1), value)
-            }
+          match self.recursive_cells.get(capture_name) {
+            Some(cell_ptr) => cell_ptr
             None =>
-              match self.top_let_globals.get(capture_name) {
-                Some(global) =>
-                  // A top-level `let` of a struct type: the global
-                  // slot is the storage, so the capture is the
-                  // global itself; the body loads the struct
-                  // pointer from it (see `TEFieldSet`'s global
-                  // arm) and field writes go through it directly.
-                  (global : &@IR.Value)
+              match env.get(capture_name) {
+                Some(value) => {
+                  self.incref(ty_to_res(capture.1), value)
+                  self.make_mut_cell(ty_to_res(capture.1), value)
+                }
                 None =>
-                  raise FrontendError(
-                    "internal lowering error: mutable capture '\{capture_name}' has no cell (mut_env_has=\{mut_env.contains(capture_name)} env_has=\{env.contains(capture_name)} parent=\{parent_func_name})",
-                  )
+                  match self.top_let_globals.get(capture_name) {
+                    Some(global) =>
+                      // A top-level `let` of a struct type: the global
+                      // slot is the storage, so the capture is the
+                      // global itself; the body loads the struct
+                      // pointer from it (see `TEFieldSet`'s global
+                      // arm) and field writes go through it directly.
+                      (global : &@IR.Value)
+                    None =>
+                      raise FrontendError(
+                        "internal lowering error: mutable capture '\{capture_name}' has no cell (mut_env_has=\{mut_env.contains(capture_name)} env_has=\{env.contains(capture_name)} parent=\{parent_func_name})",
+                      )
+                  }
               }
           }
       }
@@ -8920,6 +9413,7 @@ fn Lowerer::drain_defers(self : Lowerer) -> Unit raise {
 ///|
 fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
   self.drop_scopes = []
+  self.recursive_cells = Map([])
   self.iter_bindings = []
   self.handle_frames = []
   self.try_handlers = []
@@ -9524,6 +10018,7 @@ fn lower_program(
     nocancel_current: false,
     defer_stack: [],
     receiver_params: [],
+    recursive_cells: Map([]),
   }
   // Runtime declarations (no basic blocks): MoonMIR treats them as
   // external symbols. Definitions live in the runtime submodule
@@ -15882,6 +16377,7 @@ fn Lowerer::lower_prim(
     }
     "%bool_default" => Some((self.ctx.getConstBool(false) : &@IR.Value))
     "%char_to_int" => Some(lower_arg(args[0], "argument"))
+    "%char_to_uint" => Some(lower_arg(args[0], "argument"))
     "%char_from_int" => Some(lower_arg(args[0], "argument"))
     "%char_eq" => {
       let a = lower_arg(args[0], "first argument")
@@ -16058,6 +16554,56 @@ fn Lowerer::lower_prim(
       }
       drop_arg(args[0], value)
       Some(result)
+    }
+    "%i32_next_power_of_two" => {
+      // Core `Int32::next_power_of_two`: trap on negative
+      // (guard!), 1 for `self <= 1`, 2^30 for `self > 2^30`,
+      // else `(2147483647 >> ((self - 1).clz() - 1)) + 1`.
+      let value = lower_arg(args[0], "argument")
+      let zero = (self.ctx.getConstInt32(0) : &@IR.Value)
+      let one = (self.ctx.getConstInt32(1) : &@IR.Value)
+      let max_pow = (self.ctx.getConstInt32(1073741824) : &@IR.Value)
+      let is_neg = self.builder.createICmpSLT(value, zero)
+      let func = self.builder.getInsertFunction()
+      let trap_bb = self.add_block(func, "npt_trap")
+      let cont_bb = self.add_block(func, "npt_cont")
+      if !self.block_terminated() {
+        let _ = self.builder.createCondBr(is_neg, trap_bb, cont_bb)
+      }
+      self.builder.setInsertPoint(trap_bb)
+      self.trap_ret()
+      self.builder.setInsertPoint(cont_bb)
+      let is_small = self.builder.createICmpSLE(value, one)
+      let is_big = self.builder.createICmpSGT(value, max_pow)
+      let result_slot = self.builder.createAlloca(self.i32_ty, name="npt_result")
+      let small_bb = self.add_block(func, "npt_small")
+      let big_bb = self.add_block(func, "npt_big")
+      let calc_bb = self.add_block(func, "npt_calc")
+      let done_bb = self.add_block(func, "npt_done")
+      if !self.block_terminated() {
+        let _ = self.builder.createCondBr(is_small, small_bb, big_bb)
+      }
+      self.builder.setInsertPoint(small_bb)
+      let _ = self.builder.createStore(one, result_slot)
+      let _ = self.builder.createBr(done_bb)
+      self.builder.setInsertPoint(big_bb)
+      let _ = self.builder.createCondBr(is_big, done_bb, calc_bb)
+      let _ = self.builder.createStore(max_pow, result_slot)
+      self.builder.setInsertPoint(calc_bb)
+      let minus_one = self.builder.createSub(value, one)
+      let clz = self.call_runtime("mb_clz32", [minus_one])
+      let shift = self.builder.createSub(clz, one)
+      let shifted = self.builder.createAShr(
+        (self.ctx.getConstInt32(2147483647) : &@IR.Value),
+        shift,
+      )
+      let result = self.builder.createAdd(shifted, one)
+      let _ = self.builder.createStore(result, result_slot)
+      let _ = self.builder.createBr(done_bb)
+      self.builder.setInsertPoint(done_bb)
+      let loaded = self.builder.createLoad(self.i32_ty, result_slot)
+      drop_arg(args[0], value)
+      Some(loaded)
     }
     "%i32_eq" | "%i64_eq" | "%u32.eq" | "%u64.eq" | "%f64_eq" | "%f32.eq" => {
       let a = lower_arg(args[0], "first argument")
@@ -17950,10 +18496,12 @@ fn Lowerer::lower_prim(
         ResEnum(enum_name) => {
           let variants = self.enum_variant_decls(enum_name)
           let mut tag = 0
+          let mut runtime_tag = 0
           let mut variant_args : Array[Ty] = []
           for decl in variants {
             if decl.name == "Literal" {
               variant_args = decl.args
+              runtime_tag = variant_runtime_tag(decl, tag)
               break
             }
             tag = tag + 1
@@ -17982,7 +18530,7 @@ fn Lowerer::lower_prim(
             (
               self.ctx.getConstInt32(self.layout_variant_offset(enum_name, tag)) :
               &@IR.Value),
-            (self.ctx.getConstInt32(tag) : &@IR.Value),
+            (self.ctx.getConstInt32(runtime_tag) : &@IR.Value),
             size,
           ])
           let msg = self.call_runtime_ptr("moonbit_make_string_raw", [
@@ -18007,6 +18555,147 @@ fn Lowerer::lower_prim(
         _ =>
           raise FrontendError(
             "internal lowering error: '%error.to_repr' result is not an enum, found \{res_name(result_ty)}",
+          )
+      }
+    }
+    "%debug.opaque" => {
+      // `&Debug` is a trait object over a compiler-injected
+      // value: construct the `Repr::Opaque("Debug", Omitted)`
+      // node, mirroring `TEEnumConstr`. The `Omitted` child is
+      // located by name like `Opaque` itself (its tag is the
+      // last variant of `Repr`, but a name lookup does not rely
+      // on that ordering). The object argument itself is not
+      // counted (it is a compiler-provided placeholder, like
+      // `ResError`).
+      drop_arg(args[0], lower_arg(args[0], "argument"))
+      match result_ty {
+        ResEnum(enum_name) => {
+          let variants = self.enum_variant_decls(enum_name)
+          let mut tag = 0
+          let mut runtime_tag = 0
+          let mut variant_args : Array[Ty] = []
+          for decl in variants {
+            if decl.name == "Opaque" {
+              variant_args = decl.args
+              runtime_tag = variant_runtime_tag(decl, tag)
+              break
+            }
+            tag = tag + 1
+          }
+          if variant_args.length() != 2 {
+            raise FrontendError(
+              "internal lowering error: enum '\{enum_name}' has no 'Opaque(String, Repr)' variant",
+            )
+          }
+          match (variant_args[0], variant_args[1]) {
+            (TyString, TyEnum(child)) if child == enum_name => ()
+            _ =>
+              raise FrontendError(
+                "internal lowering error: enum '\{enum_name}' has no 'Opaque(String, Repr)' variant",
+              )
+          }
+          let payload_ty = self.variant_payload_type(variant_args)
+          let size = self.ctx.getConstInt32(
+            self.builder
+            .getInsertFunction()
+            .getModule()
+            .getDataLayout()
+            .getTypeAllocSize((payload_ty : &@IR.Type)),
+          )
+          let ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
+            (
+              self.ctx.getConstInt32(self.layout_variant_offset(enum_name, tag)) :
+              &@IR.Value),
+            (self.ctx.getConstInt32(runtime_tag) : &@IR.Value),
+            size,
+          ])
+          let msg = self.call_runtime_ptr("moonbit_make_string_raw", [
+            (self.ctx.getConstInt32(5) : &@IR.Value),
+          ])
+          for i, unit in [68, 101, 98, 117, 103] {
+            let _ = self.builder.createStore(
+              (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+              self.element_ptr(
+                msg,
+                (self.i16_ty : &@IR.Type),
+                (self.ctx.getConstInt32(i) : &@IR.Value),
+              ),
+            )
+          }
+          let _ = self.builder.createStore(
+            msg,
+            self.struct_field_ptr(ptr, payload_ty, 0),
+          )
+          let mut omitted_tag = 0
+          for decl in variants {
+            if decl.name == "Omitted" && decl.args.length() == 0 {
+              break
+            }
+            omitted_tag = omitted_tag + 1
+          }
+          if omitted_tag >= variants.length() {
+            raise FrontendError(
+              "internal lowering error: enum '\{enum_name}' has no zero-argument 'Omitted' variant",
+            )
+          }
+          let omitted = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
+            (
+              self.ctx.getConstInt32(self.layout_variant_offset(enum_name, omitted_tag)) :
+              &@IR.Value),
+            (self.ctx.getConstInt32(omitted_tag) : &@IR.Value),
+            (self.ctx.getConstInt32(0) : &@IR.Value),
+          ])
+          let _ = self.builder.createStore(
+            omitted,
+            self.struct_field_ptr(ptr, payload_ty, 1),
+          )
+          Some(ptr)
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '%debug.opaque' result is not an enum, found \{res_name(result_ty)}",
+          )
+      }
+    }
+    "%error.to_json" => {
+      // `Error` is an opaque placeholder with no readable payload:
+      // construct the declared enum's zero-argument `Null` variant
+      // (core `json`'s `Json::Null`), mirroring `TEEnumConstr`.
+      // `ResError` is not counted, so the argument's drop is a
+      // no-op.
+      drop_arg(args[0], lower_arg(args[0], "argument"))
+      match result_ty {
+        ResEnum(enum_name) => {
+          let variants = self.enum_variant_decls(enum_name)
+          let mut tag = 0
+          for decl in variants {
+            if decl.name == "Null" && decl.args.length() == 0 {
+              let payload_ty = self.variant_payload_type([])
+              let size = self.ctx.getConstInt32(
+                self.builder
+                .getInsertFunction()
+                .getModule()
+                .getDataLayout()
+                .getTypeAllocSize((payload_ty : &@IR.Type)),
+              )
+              let ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
+                (
+                  self.ctx.getConstInt32(self.layout_variant_offset(enum_name, tag)) :
+                  &@IR.Value),
+                (self.ctx.getConstInt32(variant_runtime_tag(decl, tag)) : &@IR.Value),
+                size,
+              ])
+              return Some(ptr)
+            }
+            tag = tag + 1
+          }
+          raise FrontendError(
+            "internal lowering error: enum '\{enum_name}' has no zero-argument 'Null' variant",
+          )
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '%error.to_json' result is not an enum, found \{res_name(result_ty)}",
           )
       }
     }
@@ -23204,6 +23893,369 @@ fn Lowerer::lower_array_clamped_view(
 }
 
 ///|
+/// Lower a checked `lexmatch` (`TELexScan`): evaluate the input once,
+/// then try each case's bytecode with the synthesized
+/// `regex_match_case` engine. Without `longest`, the first matching
+/// case runs; with `longest`, the matching case with the greatest
+/// end position wins (ties keep the earlier case). Case bindings are
+/// built as `StringView`s over the input: `before=` is `[0, start)`,
+/// `after=` is `[end, length)`, and a capture alias is the captured
+/// group's `[start, end)` (an unmatched group yields an empty view at
+/// 0). A wildcard case always matches with `end = input.length()`.
+/// The whole-expression result type rides on `expr.ty` through the
+/// caller's join: every case block branches to the shared merge block
+/// with its value, and the no-match path traps.
+fn Lowerer::lower_lexscan(
+  self : Lowerer,
+  input : TypedExpr,
+  cases : Array[TypedLexCase],
+  longest : Bool,
+  anchored : Bool,
+  streaming : Bool,
+  set_fn : String?,
+  start : TypedExpr?,
+  scrutinee : TypedExpr?,
+  expr_ty : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  if cases.length() == 0 {
+    raise FrontendError("internal lowering error: lexmatch without cases")
+  }
+  let input_value = self.lower_as_value(
+    input, env, mut_env, loops, "lexmatch scrutinee",
+  )
+  // Streaming `lexscan` matches from the receiver's cursor: the
+  // engine's `regex_match_from` runs once at `start` per case
+  // (anchored, unlike `=~`'s search). `start` is `-1` when the
+  // cursor was not recorded (non-streaming path).
+  let start_value = match start {
+    Some(start_expr) => self.lower_as_value(
+      start_expr, env, mut_env, loops, "lexscan cursor",
+    )
+    None => (self.ctx.getConstInt32(0) : &@IR.Value)
+  }
+  let input_len = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(input_value),
+  )
+  let zero = (self.ctx.getConstInt32(0) : &@IR.Value)
+  // `slots` holds the winning case's engine capture slots (the
+  // `Array[Int32]` payload), kept across cases when `longest` is
+  // set so the body is built only once, after the scan.
+  let slots_slot = self.builder.createAlloca(
+    self.ptr_ty,
+    name=self.fresh_name("lexscan_slots"),
+  )
+  let _ = self.builder.createStore(zero, slots_slot)
+  let end_slot = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("lexscan_end"),
+  )
+  let _ = self.builder.createStore((self.ctx.getConstInt32(-1) : &@IR.Value), end_slot)
+  let index_slot = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("lexscan_index"),
+  )
+  let _ = self.builder.createStore((self.ctx.getConstInt32(-1) : &@IR.Value), index_slot)
+  let i32_ty = self.i32_ty
+  let match_fn = match self.funcs.get("regex_match_case") {
+    Some(fn_) => fn_
+    None =>
+      raise FrontendError(
+        "internal lowering error: synthesized 'regex_match_case' is missing",
+      )
+  }
+  let match_from_fn = match self.funcs.get("regex_match_from") {
+    Some(fn_) => fn_
+    None =>
+      raise FrontendError(
+        "internal lowering error: synthesized 'regex_match_from' is missing",
+      )
+  }
+  // Sequential scan: each case's engine call runs in place, and a
+  // match records its (end, slots) when it is the first hit or, for
+  // `longest`, when its end strictly beats the best so far.
+  for case_index in 0..<cases.length() {
+    let case_ = cases[case_index]
+    if case_.code.length() == 0 {
+      // Wildcard: matches with `end = input.length()`, no captures.
+      // Record it only when it beats the current best (a wildcard
+      // only wins for the first match, or for `longest` when its
+      // full-length end is strictly greater). A streaming
+      // `lexscan`'s wildcard consumes nothing: `end = start`.
+      let wild_end = if streaming { start_value } else { input_len }
+      let current_end = self.builder.createLoad(self.i32_ty, end_slot)
+      let better = if longest {
+        self.builder.createICmpSGT(wild_end, current_end)
+      } else {
+        self.builder.createICmpSLT(current_end, zero)
+      }
+      let yes_bb = self.add_block(self.builder.getInsertFunction(), "lexscan_wild_yes")
+      let no_bb = self.add_block(self.builder.getInsertFunction(), "lexscan_wild_no")
+      let _ = self.builder.createCondBr(better, yes_bb, no_bb)
+      self.builder.setInsertPoint(yes_bb)
+      let _ = self.builder.createStore(wild_end, end_slot)
+      let _ = self.builder.createStore((self.ctx.getConstInt32(case_index) : &@IR.Value), index_slot)
+      self.builder.setInsertPoint(no_bb)
+      continue
+    }
+    // Build the bytecode `Array[Int32]` for this case.
+    let code_len = (self.ctx.getConstInt32(case_.code.length()) : &@IR.Value)
+    let code_ptr = self.alloc_array_payload(ResInt, code_len)
+    for i, word in case_.code {
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(word) : &@IR.Value),
+        self.element_ptr(code_ptr, i32_ty, (self.ctx.getConstInt32(i) : &@IR.Value)),
+      )
+    }
+    let code_arr = self.make_array_shell(code_ptr, code_len)
+    if streaming {
+      // One anchored attempt at the cursor; `regex_match_from`
+      // mutates the fresh `slots` array in place.
+      let slots_ptr = self.alloc_array_payload(
+        ResInt,
+        (self.ctx.getConstInt32(case_.group_names.length() * 2) : &@IR.Value),
+      )
+      for i in 0..<(case_.group_names.length() * 2) {
+        let _ = self.builder.createStore(
+          (self.ctx.getConstInt32(-1) : &@IR.Value),
+          self.element_ptr(slots_ptr, i32_ty, (self.ctx.getConstInt32(i) : &@IR.Value)),
+        )
+      }
+      let slots_arr = self.make_array_shell(
+        slots_ptr,
+        (self.ctx.getConstInt32(case_.group_names.length() * 2) : &@IR.Value),
+      )
+      let end = self.builder.createCall(match_from_fn, [
+        input_value,
+        code_arr,
+        start_value,
+        slots_arr,
+        (self.ctx.getConstInt32(case_.group_names.length()) : &@IR.Value),
+      ])
+      let ok_bb = self.add_block(self.builder.getInsertFunction(), "lexscan_ok")
+      let next_bb = self.add_block(self.builder.getInsertFunction(), "lexscan_next")
+      let is_hit = self.builder.createICmpNE(
+        end, (self.ctx.getConstInt32(-1) : &@IR.Value),
+      )
+      let _ = self.builder.createCondBr(is_hit, ok_bb, next_bb)
+      self.builder.setInsertPoint(ok_bb)
+      // A miss leaves `next_bb` as the insertion point for the
+      // caller; the hit path records (end, slots) below.
+      let (stream_end, stream_slots) = (end, slots_arr)
+      let current_end = self.builder.createLoad(self.i32_ty, end_slot)
+      let better = if longest {
+        self.builder.createICmpSGT(stream_end, current_end)
+      } else {
+        self.builder.createICmpSLT(current_end, zero)
+      }
+      let record_bb = self.add_block(self.builder.getInsertFunction(), "lexscan_record")
+      let after_bb = self.add_block(self.builder.getInsertFunction(), "lexscan_after")
+      let _ = self.builder.createCondBr(better, record_bb, after_bb)
+      self.builder.setInsertPoint(record_bb)
+      let _ = self.builder.createStore(stream_end, end_slot)
+      let _ = self.builder.createStore(stream_slots, slots_slot)
+      let _ = self.builder.createStore((self.ctx.getConstInt32(case_index) : &@IR.Value), index_slot)
+      self.builder.setInsertPoint(after_bb)
+      self.builder.setInsertPoint(next_bb)
+      continue
+    }
+    let result = self.builder.createCall(match_fn, [
+      input_value,
+      code_arr,
+      (self.ctx.getConstBool(anchored) : &@IR.Value),
+      (self.ctx.getConstInt32(case_.group_names.length()) : &@IR.Value),
+    ])
+    let is_some = self.option_is_some(result)
+    let ok_bb = self.add_block(self.builder.getInsertFunction(), "lexscan_ok")
+    let next_bb = self.add_block(self.builder.getInsertFunction(), "lexscan_next")
+    let _ = self.builder.createCondBr(is_some, ok_bb, next_bb)
+    self.builder.setInsertPoint(ok_bb)
+    let payload = self.option_some_value(
+      result,
+      ResTuple([ResInt, ResArray(ResInt)]),
+    )
+    let payload_ty = self.tuple_payload_type([ResInt, ResArray(ResInt)])
+    let end = self.builder.createLoad(
+      self.i32_ty,
+      self.struct_field_ptr(payload, payload_ty, 0),
+    )
+    let slots = self.builder.createLoad(
+      self.ptr_ty,
+      self.struct_field_ptr(payload, payload_ty, 1),
+    )
+    let end_value = end
+    let slots_value = slots
+    let current_end = self.builder.createLoad(self.i32_ty, end_slot)
+    let better = if longest {
+      self.builder.createICmpSGT(end_value, current_end)
+    } else {
+      self.builder.createICmpSLT(current_end, zero)
+    }
+    let record_bb = self.add_block(self.builder.getInsertFunction(), "lexscan_record")
+    let after_bb = self.add_block(self.builder.getInsertFunction(), "lexscan_after")
+    let _ = self.builder.createCondBr(better, record_bb, after_bb)
+    self.builder.setInsertPoint(record_bb)
+    let _ = self.builder.createStore(end_value, end_slot)
+    let _ = self.builder.createStore(slots_value, slots_slot)
+    let _ = self.builder.createStore((self.ctx.getConstInt32(case_index) : &@IR.Value), index_slot)
+    self.builder.setInsertPoint(after_bb)
+    self.builder.setInsertPoint(next_bb)
+  }
+  let best_end = self.builder.createLoad(self.i32_ty, end_slot)
+  let best_index = self.builder.createLoad(self.i32_ty, index_slot)
+  let best_slots = self.builder.createLoad(self.ptr_ty, slots_slot)
+  // Dispatch on the winning case index. `index < 0` means no case
+  // matched (only possible without a wildcard): trap.
+  let func = self.builder.getInsertFunction()
+  let merge_bb = self.add_block(func, "lexscan_merge")
+  let ends : Array[@IR.BasicBlock] = []
+  let vals : Array[&@IR.Value?] = []
+  let reaches : Array[Bool] = []
+  for case_index in 0..<cases.length() {
+    let case_ = cases[case_index]
+    let dispatch_bb = self.add_block(func, "lexscan_dispatch")
+    let body_bb = self.add_block(func, "lexscan_body")
+    let is_this = self.builder.createICmpEQ(
+      best_index,
+      (self.ctx.getConstInt32(case_index) : &@IR.Value),
+    )
+    let _ = self.builder.createCondBr(is_this, body_bb, dispatch_bb)
+    self.builder.setInsertPoint(body_bb)
+    // Streaming `lexscan`: advance the receiver's cursor to the
+    // match end (or the start for a wildcard) before the winning
+    // body runs. The scrutinee rides along on `scrutinee`
+    // (checked once at typecheck, alongside `scan_cursor` and
+    // `scan_input`); re-evaluating it here would call those a
+    // second time, which the `Scannable` contract forbids.
+    if streaming {
+      match set_fn {
+        Some(fn_name) => {
+          let set_func = match self.funcs.get(fn_name) {
+            Some(fn_) => fn_
+            None =>
+              raise FrontendError(
+                "internal lowering error: synthesized 'set_scan_cursor' impl '\{fn_name}' is missing",
+              )
+          }
+          let receiver_value = match scrutinee {
+            Some(scrutinee_expr) =>
+              self.lower_as_value(
+                scrutinee_expr, env, mut_env, loops, "lexscan set_scan_cursor receiver",
+              )
+            None =>
+              raise FrontendError(
+                "internal lowering error: streaming lexscan without a recorded scrutinee",
+              )
+          }
+          let _ = self.builder.createCall(set_func, [receiver_value, best_end])
+        }
+        None =>
+          raise FrontendError(
+            "internal lowering error: streaming lexscan without a 'set_scan_cursor' impl",
+          )
+      }
+    }
+    let body_env = env.copy()
+    // `before=` is `[0, start)` where `start` is the winning match's
+    // start; the engine only records `end`, so `before=` is the
+    // empty view at 0 when the match is anchored, and in general
+    // the prefix up to the match start is not recoverable from the
+    // engine result alone. The closure's `before=` uses are
+    // anchored matches, so `start` is 0 there; use `0` and let
+    // `string_clamp_start` clamp defensively.
+    for (label, binder_opt) in case_.bindings {
+      match binder_opt {
+        Some(name) =>
+          match label {
+            "before" => {
+              let lo = self.string_clamp_start(
+                input_value, zero, zero, input_len, "lexscan_before",
+              )
+              let hi = self.string_clamp_end(
+                input_value, lo, lo, input_len, zero, "lexscan_before",
+              )
+              body_env.set(name, self.construct_string_view(input_value, lo, hi))
+            }
+            "after" => {
+              let lo = self.string_clamp_start(
+                input_value, best_end, zero, input_len, "lexscan_after",
+              )
+              let hi = self.string_clamp_end(
+                input_value, input_len, lo, input_len, zero, "lexscan_after",
+              )
+              body_env.set(name, self.construct_string_view(input_value, lo, hi))
+            }
+            _ =>
+              raise FrontendError(
+                "internal lowering error: lexmatch binding '\{label}='",
+              )
+          }
+        None => ()
+      }
+    }
+    for (alias, group_name) in case_.captures {
+      let mut group_index = 0
+      for idx, name in case_.group_names {
+        if name == group_name {
+          group_index = idx
+          break
+        }
+      }
+      // Slots are the winning case's `Array[Int32]` payload; an
+      // unmatched group holds `(-1, -1)` and clamps to an empty view.
+      let cap_start = if case_.code.length() == 0 {
+        (self.ctx.getConstInt32(-1) : &@IR.Value)
+      } else {
+        self.builder.createLoad(
+          self.i32_ty,
+          self.element_ptr(
+            best_slots,
+            self.i32_ty,
+            (self.ctx.getConstInt32(group_index * 2) : &@IR.Value),
+          ),
+        )
+      }
+      let cap_end = if case_.code.length() == 0 {
+        (self.ctx.getConstInt32(-1) : &@IR.Value)
+      } else {
+        self.builder.createLoad(
+          self.i32_ty,
+          self.element_ptr(
+            best_slots,
+            self.i32_ty,
+            (self.ctx.getConstInt32(group_index * 2 + 1) : &@IR.Value),
+          ),
+        )
+      }
+      let lo = self.string_clamp_start(
+        input_value, cap_start, zero, input_len, "lexscan_capture",
+      )
+      let hi = self.string_clamp_end(
+        input_value, cap_end, lo, input_len, zero, "lexscan_capture",
+      )
+      body_env.set(alias, self.construct_string_view(input_value, lo, hi))
+    }
+    let body_value = self.lower_expr(case_.body, body_env, mut_env, loops)
+    let body_end = self.builder.getInsertBlock()
+    let body_reaches = body_end.getTerminator() is None
+    if body_reaches {
+      let _ = self.builder.createBr(merge_bb)
+    }
+    ends.push(body_end)
+    vals.push(body_value)
+    reaches.push(body_reaches)
+    self.builder.setInsertPoint(dispatch_bb)
+  }
+  // No case matched: trap (the fall-through `ret` after the abort
+  // call keeps the block terminated for `join_branches`).
+  self.trap_ret()
+  self.join_branches(merge_bb, expr_ty, ends, vals, reaches)
+}
+
+///|
 /// Lower `v.clamped_view(start?, end?)` (core `ArrayView::clamped_view` /
 /// `MutArrayView::clamped_view`): `start` and `end` are each clamped
 /// into `[0, length]` (end defaults to the length), then
@@ -23957,6 +25009,165 @@ fn Lowerer::clamp_fixed_array_length(
   let _ = phi.addIncoming(pos_result, pos_bb)
   let _ = phi.addIncoming(nonpos_result, nonpos_bb)
   (phi : &@IR.Value)
+}
+
+///|
+/// Lower a spread array literal `[e0, ..arr, e1, ...]`: size the
+/// result from the spread sources' lengths plus the regular
+/// elements, then copy each source's elements (incref'ing
+/// reference elements, since the source keeps its own reference)
+/// and store each regular element as evaluated. A `String` /
+/// `StringView` source contributes its UTF-16 code units as
+/// `Char`s. `result_ty` is the declared container type; the
+/// layout is a plain array shell in every case.
+fn Lowerer::lower_array_spread(
+  self : Lowerer,
+  parts : Array[(Bool, TypedExpr)],
+  result_ty : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match result_ty {
+    ResArray(elem)
+    | ResFixedArray(elem)
+    | ResReadOnlyArray(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: spread literal has non-array result type",
+      )
+  }
+  let func = self.builder.getInsertFunction()
+  // Evaluate every part once (left to right); each spread source
+  // is kept in a slot so its elements can be read after the
+  // result allocation.
+  let values : Array[&@IR.Value] = []
+  for (_, part) in parts {
+    values.push(
+      self.lower_as_value(
+        part, env, mut_env, loops, "spread array literal part",
+      ),
+    )
+  }
+  let count_slot = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("spread_count"),
+  )
+  let _ = self.builder.createStore((self.ctx.getConstInt32(0) : &@IR.Value), count_slot)
+  let mut part_index = 0
+  while part_index < parts.length() {
+    let (is_spread, part) = parts[part_index]
+    let source = values[part_index]
+    let _ = if is_spread {
+      let len_value = match part.ty {
+        ResArray(_) | ResFixedArray(_) | ResReadOnlyArray(_) =>
+          self.array_len_value(source)
+        ResString | ResStringView => self.header_meta_ptr(source)
+        _ =>
+          raise FrontendError(
+            "internal lowering error: spread source is not array-like",
+          )
+      }
+      let current = self.builder.createLoad(self.i32_ty, count_slot)
+      let _ = self.builder.createStore(
+        self.builder.createAdd(current, len_value),
+        count_slot,
+      )
+      ()
+    } else {
+      let current = self.builder.createLoad(self.i32_ty, count_slot)
+      let _ = self.builder.createStore(
+        self.builder.createAdd(
+          current, (self.ctx.getConstInt32(1) : &@IR.Value),
+        ),
+        count_slot,
+      )
+      ()
+    }
+    part_index = part_index + 1
+  }
+  let total = self.builder.createLoad(self.i32_ty, count_slot)
+  let result_ptr = self.alloc_array_payload(elem_ty, total)
+  let index_slot = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("spread_index"),
+  )
+  let _ = self.builder.createStore((self.ctx.getConstInt32(0) : &@IR.Value), index_slot)
+  let mut cursor = 0
+  while cursor < parts.length() {
+    let (is_spread, part) = parts[cursor]
+    let source = values[cursor]
+    if is_spread {
+      let source_len = match part.ty {
+        ResArray(_) | ResFixedArray(_) | ResReadOnlyArray(_) =>
+          self.array_len_value(source)
+        ResString | ResStringView => self.header_meta_ptr(source)
+        _ =>
+          raise FrontendError(
+            "internal lowering error: spread source is not array-like",
+          )
+      }
+      let cond_bb = self.add_block(func, "spread_cond")
+      let body_bb = self.add_block(func, "spread_body")
+      let step_bb = self.add_block(func, "spread_step")
+      let merge_bb = self.add_block(func, "spread_merge")
+      self.builder.setInsertPoint(cond_bb)
+      let current = self.builder.createLoad(self.i32_ty, index_slot)
+      let in_range = self.builder.createICmpSLT(current, source_len)
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+      }
+      self.builder.setInsertPoint(body_bb)
+      let index_value = self.builder.createLoad(self.i32_ty, index_slot)
+      let element = match part.ty {
+        ResArray(_) | ResFixedArray(_) | ResReadOnlyArray(_) =>
+          self.builder.createLoad(
+            self.elem_type(elem_ty),
+            self.array_element_ptr(source, self.elem_type(elem_ty), index_value),
+          )
+        ResString | ResStringView =>
+          self.builder.createLoad(
+            self.i32_ty,
+            self.element_ptr(source, self.i16_ty, index_value),
+          )
+        _ =>
+          raise FrontendError(
+            "internal lowering error: spread source is not array-like",
+          )
+      }
+      // The source keeps its own reference to reference elements,
+      // so the copy needs an incref.
+      self.incref(elem_ty, element)
+      let _ = self.builder.createStore(
+        element,
+        self.element_ptr(result_ptr, self.elem_type(elem_ty), index_value),
+      )
+      self.builder.setInsertPoint(step_bb)
+      let _ = self.builder.createStore(
+        self.builder.createAdd(
+          self.builder.createLoad(self.i32_ty, index_slot),
+          (self.ctx.getConstInt32(1) : &@IR.Value),
+        ),
+        index_slot,
+      )
+      let _ = self.builder.createBr(cond_bb)
+      self.builder.setInsertPoint(merge_bb)
+    } else {
+      let index_value = self.builder.createLoad(self.i32_ty, index_slot)
+      let _ = self.builder.createStore(
+        source,
+        self.element_ptr(result_ptr, self.elem_type(elem_ty), index_value),
+      )
+      let _ = self.builder.createStore(
+        self.builder.createAdd(
+          index_value, (self.ctx.getConstInt32(1) : &@IR.Value),
+        ),
+        index_slot,
+      )
+    }
+    cursor = cursor + 1
+  }
+  Some(self.make_array_shell(result_ptr, total))
 }
 
 ///|
@@ -27445,26 +28656,22 @@ fn Lowerer::lower_string_case(
 ///|
 fn Lowerer::lower_push(
   self : Lowerer,
-  name : String,
+  target : TypedExpr,
   value : TypedExpr,
   env : Map[String, &@IR.Value],
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
-  let slot = match mut_env.get(name) {
-    Some(slot) => slot
-    None =>
-      raise FrontendError(
-        "internal lowering error: '.push()' on unbound mutable '\{name}'",
-      )
-  }
-  // Typecheck guaranteed `value.ty` is the binding's element type.
-  // The `Array[T]` binding is a `{ buf, len }` shell: push updates
-  // the shell's `buf`/`len` in place (copy-on-write when the
-  // backing payload is shared), so aliases of the binding observe
-  // the push and the binding slot itself never changes.
+  // Typecheck guaranteed `value.ty` is the receiver's element
+  // type. The `Array[T]` receiver is a `{ buf, len }` shell:
+  // push updates the shell's `buf`/`len` in place
+  // (copy-on-write when the backing payload is shared), so
+  // aliases of the receiver observe the push whether the
+  // receiver is a `let mut` binding, a parameter, or a field.
   let elem_ty = value.ty
-  let current = self.builder.createLoad(self.ptr_ty, slot)
+  let current = self.lower_as_value(
+    target, env, mut_env, loops, "'.push()' receiver",
+  )
   let value_value = self.lower_as_value(
     value, env, mut_env, loops, "'.push()' value",
   )
@@ -29228,6 +30435,35 @@ fn Lowerer::bind_let_value(
   env : Map[String, &@IR.Value],
   mut_env : Map[String, &@IR.Value],
 ) -> (Map[String, &@IR.Value], Map[String, &@IR.Value])? raise {
+  // A recursive inner function (`fn go(...) { ... go(...) }`)
+  // captures itself through a heap cell allocated before the
+  // closure is built: `lower_closure` sees the name in `mut_env`
+  // and captures the cell, and the `TEClosure` arm stores the
+  // finished closure into it. The binding then reads through the
+  // cell like any other `let mut`, so the cell is dropped with
+  // the binding's scope (handled below by the `ResFn` arm).
+  let recursive_cell = match rhs.kind {
+    TEClosure(_, _, _, _, captures) => {
+      let mut is_self = false
+      for capture in captures {
+        let (capture_name, _, mutable) = capture
+        if capture_name == name && mutable {
+          is_self = true
+        }
+      }
+      if is_self {
+        let cell = self.make_mut_cell(
+          rhs.ty,
+          (self.ctx.getConstZero(self.ptr_ty) : &@IR.Value),
+        )
+        self.recursive_cells.set(name, cell)
+        Some(cell)
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
   let stored : &@IR.Value = match rhs.ty {
     ResUnit => {
       let _ = self.lower_expr(rhs, env, mut_env, [])
@@ -29269,11 +30505,22 @@ fn Lowerer::bind_let_value(
     ResNever => return None
     ResIter(_) => return None
   }
+  // A recursive inner function's self-capture cell is the
+  // binding's storage: the body reads through the cell (like a
+  // `let mut`) and the scope drops the cell itself. The cell was
+  // pre-allocated above, before the closure was built, so
+  // `lower_closure` captured it; `env` keeps the plain value
+  // for non-cell reads.
   let body_env = env.copy()
   body_env.set(name, stored)
   // An immutable `let` shadows any outer `let mut` of the same name.
   let body_mut = mut_env.copy()
   body_mut.remove(name)
+  match recursive_cell {
+    Some(cell) =>
+      body_mut.set(name, cell)
+    None => ()
+  }
   // A struct binding with `mut` fields is seeded in `mut_env` by
   // typecheck (`seed_mut_field_bindings`); back it with a heap
   // cell like a `let mut` so field writes go through the cell
@@ -29427,6 +30674,10 @@ fn Lowerer::cell_back_pattern_bindings(
         None => ()
       }
     }
+    SPAlias(inner, name) => {
+      self.cell_back_pattern_bindings(inner, ty, env, mut_env, scope)
+      self.cell_back_pattern_bindings(SPBind(name), ty, env, mut_env, scope)
+    }
     SPTuple(subpats) =>
       match ty {
         ResTuple(elems) => {
@@ -29444,6 +30695,27 @@ fn Lowerer::cell_back_pattern_bindings(
             i = i + 1
           }
         }
+        _ => ()
+      }
+    SPMap(entries, _) =>
+      match ty {
+        ResMap(_, value_ty) =>
+          for (_, value_pat, match_absent) in entries {
+            // Map values are Int/String in the subset, so no
+            // binding needs a mut cell; recurse for uniformity
+            // (e.g. a nested `Option` binding).
+            self.cell_back_pattern_bindings(
+              value_pat,
+              if match_absent {
+                ResEnum(expr_option_instance(value_ty))
+              } else {
+                value_ty
+              },
+              env,
+              mut_env,
+              scope,
+            )
+          }
         _ => ()
       }
     SPArray(prefix, suffix, _) =>
@@ -29471,6 +30743,7 @@ fn pattern_variant_name(pattern : SubPattern) -> String {
   match pattern {
     SPConstr(variant, _) => variant
     SPConstrOpen(variant, _, _) => variant
+    SPAlias(inner, _) => pattern_variant_name(inner)
     _ => ""
   }
 }
@@ -29567,7 +30840,12 @@ fn Lowerer::lower_let_value(
       // cell and its contained reference, so the scope must not
       // also drop the `env` entry's `stored` value.
       match body_mut.get(name) {
-        Some(cell_ptr) if rhs.ty is ResStruct(_) =>
+        Some(cell_ptr) if rhs.ty is ResStruct(_) || self.recursive_cells.contains(name) =>
+          // The scope drops the cell, which releases the closure
+          // the `TEClosure` arm stored into it. The `env` entry's
+          // `stored` value is not dropped separately: the closure
+          // creation below made it for the cell store, and the
+          // binding itself reads through the cell.
           scope.push({
             ty: ResFn([], ResUnit, None),
             value: Some(cell_ptr),
@@ -32718,31 +33996,48 @@ fn Lowerer::lower_hashmap_update(
 }
 
 ///|
-/// Lower `m.get_or_init(k, init)` for a `let mut` map `m`: a hit
-/// returns an incref'd copy of the stored value without calling
-/// `init`; a miss calls the zero-arg initializer once, inserts its
-/// result (ownership transfers to the parallel arrays) and returns
-/// it. The key's fresh owned reference is released on a hit and
-/// transferred on a miss.
+/// Lower `m.get_or_init(k, init)`: a hit returns an incref'd copy
+/// of the stored value without calling `init`; a miss calls the
+/// zero-arg initializer once, inserts its result (ownership
+/// transfers to the parallel arrays) and returns it. The key's
+/// fresh owned reference is released on a hit and transferred on
+/// a miss. A `let mut` variable receiver is loaded through its
+/// slot; any other receiver (a field, `self`) is evaluated once
+/// and the parallel arrays are updated in place through the loaded
+/// heap pointer.
 fn Lowerer::lower_hashmap_get_or_init(
   self : Lowerer,
-  name : String,
+  name : String?,
   key_ty : ResTy,
   value_ty : ResTy,
+  receiver_expr : TypedExpr?,
   key_expr : TypedExpr,
   fun_expr : TypedExpr,
   env : Map[String, &@IR.Value],
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
-  let slot = match mut_env.get(name) {
-    Some(slot) => slot
+  let map_ptr = match name {
+    Some(name) =>
+      match mut_env.get(name) {
+        Some(slot) => self.builder.createLoad(self.ptr_ty, slot)
+        None =>
+          raise FrontendError(
+            "internal lowering error: '.get_or_init()' on unbound mutable '\{name}'",
+          )
+      }
     None =>
-      raise FrontendError(
-        "internal lowering error: '.get_or_init()' on unbound mutable '\{name}'",
-      )
+      match receiver_expr {
+        Some(receiver_expr) =>
+          self.lower_as_value(
+            receiver_expr, env, mut_env, loops, "'.get_or_init()' receiver",
+          )
+        None =>
+          raise FrontendError(
+            "internal lowering error: '.get_or_init()' without a receiver",
+          )
+      }
   }
-  let map_ptr = self.builder.createLoad(self.ptr_ty, slot)
   let keys = self.builder.createLoad(
     self.ptr_ty,
     self.map_field_ptr(map_ptr, 0),

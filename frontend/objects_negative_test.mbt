@@ -72,8 +72,11 @@ test "errors: array iteration and string literal escapes" {
   expect_failure(
     "fn f() -> String { \"bad \\u{12\" }", "unterminated '\\u{...}' escape",
   )
+  // Astral-plane escapes (5-6 hex digits) are accepted and
+  // encode as surrogate pairs; only out-of-range values reject.
+  let _ = ir_of("fn f() -> String { \"ok \\u{12345}\" }")
   expect_failure(
-    "fn f() -> String { \"bad \\u{12345}\" }", "'\\u{...}' escape must have at most 4 hex digits",
+    "fn f() -> String { \"bad \\u{110000}\" }", "'\\u{...}' escape value 1114112 is not a Unicode scalar",
   )
   expect_failure(
     "fn f() -> String { \"bad \\u{}\" }", "'\\u{...}' escape must have at least one hex digit",
@@ -82,11 +85,12 @@ test "errors: array iteration and string literal escapes" {
 
 ///|
 test "errors: unsupported array and string constructs" {
+  // Array spread literals are supported (see array_spread in
+  // map_set_test.mbt); a single spread of a literal array is a
+  // plain copy.
+  let _ = ir_of("fn f() -> Array[Int] { [..[1, 2]] }")
   expect_failure(
-    "fn f() -> Array[Int] { [..[1, 2]] }", "array spread literals are not supported in the subset",
-  )
-  expect_failure(
-    "fn f() -> Int { [for i, j in 0..<3 => i].length() }", "list comprehension over an Iter supports only a single loop variable",
+    "fn f() -> Int { [for i, j in 0..<3 => i].length() }", "list comprehension over an Iter supports only a single loop pattern in the subset",
   )
   // Multiline strings are supported (see small_classes_test.mbt):
   // a plain one lowers to a `SStringLit` and an interpolated one

@@ -386,8 +386,10 @@ test "open constructor patterns: Variant(..) as name binds the scrutinee" {
 }
 
 ///|
-test "open constructor patterns: alias only on open constructor, variant checked" {
-  let bad_alias =
+test "open constructor patterns: alias on any pattern binds the scrutinee" {
+  // `A(x) as y` binds both the payload `x` and the whole
+  // scrutinee `y`; `0 as y` binds the scrutinee for a literal.
+  let alias_ctor =
     #|enum E {
     #|  A(Int)
     #|}
@@ -397,9 +399,16 @@ test "open constructor patterns: alias only on open constructor, variant checked
     #|    _ => 0
     #|  }
     #|}
-  expect_failure(
-    bad_alias, "aliased patterns are only supported on open constructor patterns",
-  )
+  let ir = ir_of(alias_ctor)
+  assert_has(ir, "define i32 @f")
+  let alias_lit =
+    #|fn f(x : Int) -> Int {
+    #|  match x {
+    #|    0 as y => y
+    #|    _ => 2
+    #|  }
+    #|}
+  assert_has(ir_of(alias_lit), "define i32 @f")
   let bad_variant =
     #|enum E {
     #|  A(Int)
@@ -450,4 +459,62 @@ test "open constructor patterns: leading argument patterns are checked and bound
   assert_has(ir, "define i32 @first_number")
   assert_has(ir, "define i1 @is_int")
   let _ = riscv_of(source)
+}
+
+///|
+test "map patterns: present-key entries bind values and miss falls through" {
+  let source =
+    #|fn lookup(m : HashMap[String, Int]) -> Int {
+    #|  match m {
+    #|    { "a": value, .. } => value
+    #|    _ => -1
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @lookup")
+  // The lookup runs through the parallel-array key scan.
+  assert_has(ir, "call ptr @moonbit_make_string_raw")
+  let _ = riscv_of(source)
+}
+
+///|
+test "map patterns: match_absent entry binds an Option value" {
+  // `"id"? : id` binds `Option[Int]` whether or not the key is
+  // present; the nested `Some` pattern unwraps the hit.
+  let source =
+    #|fn read_id(m : HashMap[String, Int]) -> Int {
+    #|  match m {
+    #|    { "id"? : Some(id) } => id
+    #|    _ => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @read_id")
+  let _ = riscv_of(source)
+}
+
+///|
+test "map patterns: integer keys and closed patterns are checked" {
+  let source =
+    #|fn total(m : HashMap[Int, Int]) -> Int {
+    #|  match m {
+    #|    { 1: a, 2: b } => a + b
+    #|    _ => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @total")
+  let _ = riscv_of(source)
+  // A value pattern against the wrong scrutinee type is rejected.
+  let err = failure_of(
+    (
+      #|fn bad(m : HashMap[String, Int]) -> Int {
+      #|  match m {
+      #|    { "a": "nope", .. } => 1
+      #|    _ => 0
+      #|  }
+      #|}
+    ),
+  )
+  assert_true(err.contains("string literal pattern cannot match a Int scrutinee"))
 }
