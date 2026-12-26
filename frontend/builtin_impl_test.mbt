@@ -348,3 +348,105 @@ test "generic container impl rejects undetermined parameters and wrong self" {
     #|}
   expect_failure(wrong_self, "self annotation must name the impl type")
 }
+
+///|
+/// Seeded `Eq` / `Compare` prim impls for the scalar builtin types
+/// (core declares them only in the `builtin` package, which the
+/// subset does not merge): a generic impl constrained on `Eq`
+/// resolves for `Int` with no user impl spelled, and the seeded
+/// `equal` definition is materialized lazily from the generic
+/// instance body's dispatch. This is the `internal/edit_distance`
+/// shape (`impl[T : Eq] LevInput for ViewPair[T]`).
+test "seeded Eq prim impl satisfies a generic impl constraint for Int" {
+  let source =
+    #|trait LevInput {
+    #|  fn a_length(Self) -> Int
+    #|  fn b_length(Self) -> Int
+    #|  fn eq(Self, Int, Int) -> Bool
+    #|}
+    #|struct ViewPair[T] {
+    #|  a : ArrayView[T]
+    #|  b : ArrayView[T]
+    #|}
+    #|fn[T] mk_pair(a : ArrayView[T], b : ArrayView[T]) -> ViewPair[T] {
+    #|  ViewPair::{ a: a, b: b }
+    #|}
+    #|impl[T : Eq] LevInput for ViewPair[T] with fn a_length(self) {
+    #|  self.a.length()
+    #|}
+    #|impl[T : Eq] LevInput for ViewPair[T] with fn b_length(self) {
+    #|  self.b.length()
+    #|}
+    #|impl[T : Eq] LevInput for ViewPair[T] with fn eq(self, i, j) {
+    #|  self.a[i].equal(self.b[j])
+    #|}
+    #|fn[S : LevInput] lev_distance(s : S) -> Int {
+    #|  if s.eq(0, 0) {
+    #|    s.a_length() - s.b_length()
+    #|  } else {
+    #|    s.b_length() - s.a_length()
+    #|  }
+    #|}
+    #|fn dist(a : ArrayView[Int], b : ArrayView[Int]) -> Int {
+    #|  lev_distance(mk_pair(a, b))
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i1 @impl_Eq_Int32_equal(i32 %self, i32 %other)")
+  assert_has(ir, "call i1 @impl_Eq_Int32_equal(")
+  assert_has(ir, "define i1 @impl_LevInput_ViewPair__Int_eq(ptr %self, i32 %i, i32 %j)")
+}
+
+///|
+/// A seeded `Compare` prim impl likewise satisfies a `T : Compare`
+/// constraint, and a direct `compare` call on a `UInt` receiver
+/// dispatches to the seeded `%u32.compare` stub.
+test "seeded Compare prim impl satisfies a generic impl constraint for UInt" {
+  let source =
+    #|trait Ord {
+    #|  fn compare(Self, Self) -> Int
+    #|}
+    #|struct Pair[T] {
+    #|  a : T
+    #|  b : T
+    #|}
+    #|fn[T] mk_pair(a : T, b : T) -> Pair[T] {
+    #|  Pair::{ a: a, b: b }
+    #|}
+    #|impl[T : Compare] Ord for Pair[T] with fn compare(self, other : Pair[T]) -> Int {
+    #|  self.a.compare(other.a)
+    #|}
+    #|fn cmp_pair(a : UInt, b : UInt) -> Int {
+    #|  if a.compare(b) == 0 {
+    #|    mk_pair(a, b).compare(mk_pair(b, a))
+    #|  } else {
+    #|    a.compare(b)
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  // The constraint itself is the observable: instantiating
+  // `Ord for Pair[UInt]` requires `UInt : Compare`, which only the
+  // seed supplies (no user `impl Compare for UInt` is spelled).
+  // Direct `a.compare(b)` calls on a concrete `UInt` lower
+  // straight to the `%u32.compare` prim instead of an impl
+  // definition, so no `impl_Compare_UInt32_compare` definition is
+  // expected here.
+  assert_has(ir, "define i32 @impl_Ord_Pair__UInt_compare(ptr %self, ptr %other)")
+  assert_has(ir, "call i32 @impl_Ord_Pair__UInt_compare(")
+  assert_not_has(ir, "impl_Compare_UInt32_compare")
+}
+
+///|
+/// Seeding is lazy: a program that never dispatches an Eq / Compare
+/// method on a primitive emits no prim impl definitions at all, so
+/// IR-shape assertions on unrelated programs stay byte-identical.
+test "seeded Eq/Compare prim impls are not emitted when unused" {
+  let ir = ir_of(
+    (
+      #|fn f(a : Int, b : Int) -> Int {
+      #|  a + b
+      #|}
+    ),
+  )
+  assert_not_has(ir, "impl_Eq_")
+  assert_not_has(ir, "impl_Compare_")
+}
