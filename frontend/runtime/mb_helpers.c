@@ -292,6 +292,28 @@ int32_t mb_popcnt64(int64_t a) {
  * primitive (MoonLLVM has no `createSqrt`). */
 double mb_sqrt64(double a) { return sqrt(a); }
 
+/* `uint16_t *mb_string_repeat(const uint16_t *s, int32_t n)` for
+ * the inline `"%string.repeat"` primitive: core `String::repeat`
+ * (`builtin/string_methods.mbt`). The result is a fresh owned
+ * String holding `s` concatenated `n` times; `n < 0` and a
+ * product overflow abort like core. The input reference is
+ * consumed (decref'd) exactly once. */
+uint16_t *mb_string_repeat(const uint16_t *s, int32_t n) {
+  if (n < 0) {
+    abort();
+  }
+  int32_t len = mb_length(s);
+  if (len != 0 && n != 0 && len * n / n != len) {
+    abort();
+  }
+  uint16_t *payload = moonbit_make_string_raw(len * n);
+  for (int32_t i = 0; i < n; i++) {
+    memcpy(payload + (size_t)i * (size_t)len, s, (size_t)len * sizeof(uint16_t));
+  }
+  moonbit_decref((void *)s);
+  return payload;
+}
+
 /* `int32_t mb_string_unsafe_char_at(uint16_t *, int32_t)` for
  * the inline `"%string.unsafe_char_at"` primitive: the
  * unchecked code point at a UTF-16 index, joining a
@@ -2991,6 +3013,8 @@ int32_t mb_string_char_length_a64(const uint16_t *a) __asm__("_" "mb_string_char
 int32_t mb_string_char_length_a64(const uint16_t *a) { return mb_string_char_length(a); }
 int32_t mb_string_unsafe_char_at_a64(const uint16_t *a, int32_t b) __asm__("_" "mb_string_unsafe_char_at");
 int32_t mb_string_unsafe_char_at_a64(const uint16_t *a, int32_t b) { return mb_string_unsafe_char_at(a, b); }
+uint16_t * mb_string_repeat_a64(const uint16_t *a, int32_t b) __asm__("_" "mb_string_repeat");
+uint16_t * mb_string_repeat_a64(const uint16_t *a, int32_t b) { return mb_string_repeat(a, b); }
 int mb_bytes_equal_a64(const uint8_t *a, const uint8_t *b) __asm__("_" "mb_bytes_equal");
 int mb_bytes_equal_a64(const uint8_t *a, const uint8_t *b) { return mb_bytes_equal(a, b); }
 void mb_hasher_combine_bytes_a64(uint32_t *acc, const uint8_t *bytes) __asm__("_" "mb_hasher_combine_bytes");

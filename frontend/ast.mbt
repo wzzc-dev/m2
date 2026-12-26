@@ -3115,7 +3115,10 @@ fn decl_type_prefix(ctx : ExtractCtx) -> String {
 /// `Self` is left alone (it is substituted by the trait/impl
 /// machinery, which handles the prefixed self type).
 fn prefix_named_type(name : String, ctx : ExtractCtx) -> String {
-  if name == "Self" {
+  // The synthesized builtin enums (see `builtin_failure_decl` /
+  // `builtin_inspect_error_decl`) live under the bare name in
+  // every package position, like `Self`.
+  if name == "Self" || name == "Failure" || name == "InspectError" || name == "SnapshotError" || name == "BenchError" {
     return name
   }
   match ctx.name_prefix {
@@ -3140,7 +3143,8 @@ fn is_builtin_variant(name : String) -> Bool {
   name == "None" ||
   name == "Ok" ||
   name == "Err" ||
-  name == "Failure"
+  name == "Failure" ||
+  name == "InspectError" || name == "SnapshotError" || name == "BenchError"
 }
 
 ///|
@@ -3533,6 +3537,23 @@ fn extract_type(
             extract_type(elems[1], type_params, ctx),
           )
         }
+        "Map" => {
+          // Core `builtin` `Map[K, V]` (the prelude re-export of the
+          // linked hash map): the same parallel-array `TyMap` model
+          // as `HashMap`, with keys restricted to Int/String and
+          // values unrestricted heap/scalar types at typecheck.
+          let elems = tys.to_array()
+          if elems.length() != 2 {
+            raise error_at(
+              loc,
+              "Map requires exactly two type arguments in the subset, got \{elems.length()}",
+            )
+          }
+          TyMap(
+            extract_type(elems[0], type_params, ctx),
+            extract_type(elems[1], type_params, ctx),
+          )
+        }
         "HashSet" => {
           // Core `hashset.HashSet[T]`; elements are restricted to
           // Int/UInt/String at typecheck.
@@ -3615,6 +3636,20 @@ fn extract_type(
             )
           }
           TySourceLoc
+        }
+        "StringBuilder" | "Hasher" | "ArgsLoc" => {
+          // Prelude/builtin types whose declarations `check_program`
+          // synthesizes under the bare name (`builtin_stringbuilder_decl`
+          // etc.). The named-type fallback would prefix them in an
+          // imported package (`json__StringBuilder`), inventing a
+          // declaration that never exists; keep the bare spelling so
+          // the synthesized decl matches in every package position.
+          if tys.length() != 0 {
+            raise error_at(
+              loc, "\{bare_name} does not take type arguments in the subset",
+            )
+          }
+          TyNamed(bare_name)
         }
         "Result" => {
           // Core `Result[T, E]` is a built-in generic enum, like
@@ -5442,12 +5477,13 @@ fn extract_expr(
               )
             }
             SUInt64Conv(arguments[0])
-          } else if name == "HashMap" {
-            // Core `hashmap.HashMap::HashMap` / `from_array`: one
-            // array literal argument of `(key, value)` tuples.
+          } else if name == "HashMap" || name == "Map" {
+            // Core `hashmap.HashMap::HashMap` / `Map::Map` /
+            // `from_array`: one array literal argument of
+            // `(key, value)` tuples.
             if arguments.length() != 1 {
               raise error_at(
-                loc, "'HashMap' takes exactly one argument in the subset",
+                loc, "'\{name}' takes exactly one argument in the subset",
               )
             }
             SHashMapNew(arguments[0])
@@ -5653,21 +5689,34 @@ fn extract_expr(
                 }
                 SUInt64Conv(arguments[0])
               } else if constr.name.name == "HashMap" ||
+                constr.name.name == "Map" ||
                 constr.name.name == "HashSet" {
-                // `HashMap([...])` / `HashSet([...])` constructors
-                // (the parser treats capitalized calls as
-                // constructors; the `Ident` arm above is never
-                // reached for them).
+                // `HashMap([...])` / `Map([...])` / `HashSet([...])`
+                // constructors (the parser treats capitalized calls
+                // as constructors; the `Ident` arm above is never
+                // reached for them). `Map`/`HashMap` accept an
+                // optional `capacity~` hint (core's `capacity?`
+                // parameter); the parallel-array model has no
+                // capacity to pre-size, so it is accepted and
+                // ignored.
                 if arguments.length() != 1 {
                   raise error_at(
                     loc,
                     "'\{constr.name.name}' takes exactly one argument in the subset",
                   )
                 }
-                if constr.name.name == "HashMap" {
-                  SHashMapNew(arguments[0])
-                } else {
+                for (label, _, _) in labelled {
+                  if label != "capacity" {
+                    raise error_at(
+                      loc,
+                      "unsupported labelled argument '\{label}' for '\{constr.name.name}' in the subset",
+                    )
+                  }
+                }
+                if constr.name.name == "HashSet" {
                   SHashSetNew(arguments[0])
+                } else {
+                  SHashMapNew(arguments[0])
                 }
               } else if constr.name.name == "StringBuilder" {
                 // The builtin `StringBuilder` constructor is spelled
@@ -5818,12 +5867,12 @@ fn extract_expr(
                       "unsupported 'String::\{method_name.name}' in the subset",
                     )
                 }
-              } else if bare_receiver == "HashMap" {
+              } else if bare_receiver == "HashMap" || bare_receiver == "Map" {
                 match method_name.name {
                   "from_iter" => {
                     if arguments.length() != 1 {
                       raise error_at(
-                        loc, "'HashMap::from_iter' takes exactly one argument in the subset",
+                        loc, "'\{bare_receiver}::from_iter' takes exactly one argument in the subset",
                       )
                     }
                     SHashMapFromIter(arguments[0])
@@ -6560,6 +6609,73 @@ fn extract_expr(
       // pattern's bindings are in scope for the then branch only
       // (mirroring `extract_case`); the else branch is extracted
       // without them.
+      //
+      // An `is` nested inside `&&`/`||` (core: `if ignore_bom &&
+      // bytes is [.. bom, .. rest]`) binds the same way, but a
+      // plain `SIf` would check the condition independently of the
+      // branches and the bindings would not reach the then branch.
+      // Expand the condition recursively: each `Is` becomes a
+      // two-case match whose then branch continues with the rest
+      // of the condition, preserving short-circuit evaluation.
+      fn contains_is(expr : @syntax.Expr) -> Bool {
+        match expr {
+          Is(..) => true
+          Infix(lhs~, rhs~, ..) => contains_is(lhs) || contains_is(rhs)
+          Unary(expr~) => contains_is(expr)
+          _ => false
+        }
+      }
+      fn if_cond(
+        expr : @syntax.Expr,
+        then_expr : SubExpr,
+        else_expr : SubExpr,
+        ctx : ExtractCtx,
+      ) -> SubExpr raise FrontendError {
+        match expr {
+          Is(expr~, pat~, ..) =>
+            match pat {
+              Any(..) | Var(_) => then_expr
+              _ =>
+                SMatch(extract_expr(expr, ctx), [
+                  { pattern: extract_pattern(pat, ctx), guard_: None, body: then_expr, },
+                  { pattern: SPWild, guard_: None, body: else_expr, },
+                ])
+            }
+          Infix(op~, lhs~, rhs~, ..) => {
+            let op_name = extract_long_ident(op.name) catch {
+              FrontendError(message) => raise error_at(op.loc, message)
+            }
+            match op_name {
+              "&&" => if_cond(lhs, if_cond(rhs, then_expr, else_expr, ctx), else_expr, ctx)
+              "||" => if_cond(lhs, then_expr, if_cond(rhs, then_expr, else_expr, ctx), ctx)
+              _ => SIf(extract_expr(expr, ctx), then_expr, Some(else_expr))
+            }
+          }
+          Unary(op~, expr~, ..) => {
+            let op_name = extract_long_ident(op.name) catch {
+              FrontendError(message) => raise error_at(op.loc, message)
+            }
+            if op_name == "!" {
+              if_cond(expr, else_expr, then_expr, ctx)
+            } else {
+              SIf(extract_expr(expr, ctx), then_expr, Some(else_expr))
+            }
+          }
+          _ => SIf(extract_expr(expr, ctx), then_expr, Some(else_expr))
+        }
+      }
+      if contains_is(cond) {
+        match cond {
+          Is(..) => ()
+          _ => {
+            let else_expr = match ifnot {
+              Some(e) => extract_expr(e, ctx)
+              None => SUnitLit
+            }
+            return if_cond(cond, extract_expr(ifso, ctx), else_expr, ctx)
+          }
+        }
+      }
       match cond {
         Is(expr~, pat~, ..) =>
           match pat {
@@ -11181,9 +11297,12 @@ fn receiver_ty(receiver : String) -> Ty {
     "Bytes" => TyBytes
     "BytesView" => TyBytesView
     // A user-defined struct/enum receiver (core `Buffer::grow`,
-    // `Coroutine::wake`): the receiver's own `TyStruct` spelling
-    // (the declaration is ordinary). `Self` materialization and
-    // `is_receiver_type`'s fallback arm use the same spelling.
+    // `Coroutine::wake`, `Json::transform`): the receiver's own
+    // `TyStruct` spelling. Extraction cannot tell a struct
+    // receiver from an enum one; typecheck's `resolve_named_ty`
+    // re-resolves this spelling against the declaration tables
+    // (correcting an enum receiver to `TyEnum` and an imported
+    // declaration to its `<pkg>__` prefixed name).
     _ => TyStruct(receiver)
   }
 }
@@ -11204,6 +11323,32 @@ fn receiver_ty_args(receiver : String, args : Array[Ty]) -> Ty {
     "MutArrayView" => TyMutArrayView(elem)
     "ReadOnlyArray" => TyReadOnlyArray(elem)
     "UninitializedArray" => TyUninitializedArray(elem)
+    "HashMap" | "Map" =>
+      TyMap(
+        match args.get(0) {
+          Some(a) => a
+          None => TyInt
+        },
+        match args.get(1) {
+          Some(a) => a
+          None => TyInt
+        },
+      )
+    "HashSet" | "Set" => TySet(elem)
+    "Iter" => TyIter(elem)
+    "Iter2" =>
+      TyIter(
+        TyTuple([
+          match args.get(0) {
+            Some(a) => a
+            None => TyInt
+          },
+          match args.get(1) {
+            Some(a) => a
+            None => TyInt
+          },
+        ]),
+      )
     // `Self[T, E]` on a `Result::method` declaration: keep both
     // type arguments in order.
     "Result" => TyNamedArgs("Result", args)
@@ -11472,6 +11617,7 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
       match self_ty {
         TyNamed(name) if receiver_matches_instance(name, receiver) => true
         TyStruct(name) if receiver_matches_instance(name, receiver) => true
+        TyEnum(name) if receiver_matches_instance(name, receiver) => true
         TyNamedArgs(name, _) if receiver_matches_instance(name, receiver) =>
           true
         _ => false
@@ -11954,6 +12100,35 @@ fn extract_trait_decl(
 }
 
 ///|
+/// Whether `name` is a trait seeded globally by `builtin_traits()`
+/// in typecheck (core's `builtin` package declarations, never
+/// merged from source). Bare builtin trait names stay bare in
+/// `extract_impl`, mirroring the builtin self-head routing.
+fn is_builtin_trait_name(name : String) -> Bool {
+  match name {
+    "Add"
+    | "Sub"
+    | "Mul"
+    | "Div"
+    | "Neg"
+    | "Mod"
+    | "BitAnd"
+    | "BitOr"
+    | "BitXOr"
+    | "Shl"
+    | "Shr"
+    | "Eq"
+    | "Compare"
+    | "Hash"
+    | "Default"
+    | "Logger"
+    | "Show"
+    | "ToStringView" => true
+    _ => false
+  }
+}
+
+///|
 /// Extract `impl Trait for SelfType with method(self, ...) { body }`.
 /// The `self` parameter must be the first one; its annotation, if
 /// present, must name the impl's `SelfType`. The impl type must be a
@@ -11994,9 +12169,17 @@ fn extract_impl(
   // Bare trait names are the importing package's own traits; when
   // extracting an imported package, its trait names take the
   // package prefix like type declarations do. A qualified trait
-  // names an imported trait through the import context.
+  // names an imported trait through the import context. A builtin
+  // trait (`Show`, `Eq`, ...) is seeded globally by `builtin_traits()`
+  // in typecheck, so a bare builtin name stays bare: prefixing it
+  // would name a declaration that never exists.
   let trait_name = match trait_.name {
-    Ident(name~) => decl_type_prefix(ctx) + name
+    Ident(name~) =>
+      if is_builtin_trait_name(name) {
+        name
+      } else {
+        decl_type_prefix(ctx) + name
+      }
     Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, trait_.loc)
     _ =>
       raise error_at(
@@ -12051,7 +12234,20 @@ fn extract_impl(
       // `V128` likewise has a dedicated `TyV128` and no layout
       // declaration; its `impl Eq`/`impl Show` self types resolve
       // through `receiver_ty` the same way.
-      | "V128" => true
+      | "V128"
+      // `Iter[T]` / `Iter2[X, Y]` have dedicated `TyIter` forms
+      // (degraded like `extract_type`); their `impl Debug for
+      // Iter[A]` self types resolve through `receiver_ty_args`.
+      | "Iter"
+      | "Iter2"
+      // `Map[K, V]` / `HashMap[K, V]` / `HashSet[T]` / `Set[T]`
+      // have dedicated `TyMap` / `TySet` forms; their generic
+      // `impl Debug for Map[K, V]` self types resolve through
+      // `receiver_ty_args`.
+      | "Map"
+      | "HashMap"
+      | "HashSet"
+      | "Set" => true
       _ => false
     }
   }
@@ -12065,7 +12261,16 @@ fn extract_impl(
         } else {
           decl_type_prefix(ctx) + name
         }
-      Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+      // A qualified builtin spelling (`@int16.Int16`) names the
+      // same builtin type as the bare form: keep the bare name so
+      // `is_builtin_self_head` routing produces the dedicated `Ty`
+      // instead of a mangled declaration name.
+      Dot(pkg~, id~) =>
+        if is_builtin_self_head(id) {
+          id
+        } else {
+          resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+        }
       _ =>
         raise error_at(
           loc, "impl type must be a named struct/enum type in the subset",
@@ -12223,8 +12428,14 @@ fn extract_impl(
                     } else {
                       decl_type_prefix(ctx) + name
                     }
+                  // A qualified builtin spelling (`@int16.Int16`)
+                  // names the same builtin type as the bare form.
                   Dot(pkg~, id~) =>
-                    resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+                    if is_builtin_self_head(id) {
+                      id
+                    } else {
+                      resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+                    }
                   _ =>
                     raise error_at(
                       binder.loc,
