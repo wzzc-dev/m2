@@ -126,12 +126,18 @@ test "method calls require an impl for the receiver type" {
 
 ///|
 test "trait methods must take self : Self first and impls must match arity" {
+  // A trait method whose first parameter is not `Self` is a
+  // no-self associated function (legal: core `FromJson::from_json`);
+  // the impl must then supply every parameter, so an impl that
+  // drops the receiver is an arity mismatch against the trait.
   expect_failure(
-    "trait T { m(self : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
+    #|struct P { x : Int }
+    #|trait T { m(self : Int) -> Int }
+    #|impl T for P with fn m(self) -> Int { 0 }
+    ,
+    "impl of 'T.m' for 'P' has 0 parameter(s), but the trait declares 1",
   )
-  expect_failure(
-    "trait T { m(x : Int) -> Int }", "first parameter of trait method 'm' must be 'self : Self'",
-  )
+  let _ = ir_of("trait T { m(x : Int) -> Int }")
   let decl =
     #|struct Point {
     #|  x : Int

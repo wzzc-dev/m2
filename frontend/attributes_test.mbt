@@ -329,8 +329,11 @@ test "#valtype on a struct is accepted and ignored" {
 }
 
 ///|
-test "deriving on a struct is still rejected by name" {
-  expect_failure(
+test "deriving on a struct is accepted and recorded" {
+  // `#derive` is accepted and the requested traits are recorded
+  // on the declaration for later synthesis; the declaration
+  // itself compiles without an impl being required.
+  let ir = ir_of(
     (
       #|#derive(Eq)
       #|struct S {
@@ -338,8 +341,8 @@ test "deriving on a struct is still rejected by name" {
       #|}
       #|fn main() -> Int { 1 }
     ),
-    "deriving on struct 'S' is not supported",
   )
+  assert_has(ir, "define i32 @main()")
 }
 
 ///|

@@ -82,9 +82,9 @@ test "errors: array iteration and string literal escapes" {
 
 ///|
 test "errors: unsupported array and string constructs" {
-  expect_failure(
-    "fn f() -> Array[Int] { [..[1, 2]] }", "array spread literals are not supported in the subset",
-  )
+  // Array spreads are supported (see regex_lexscan_test.mbt's
+  // sibling coverage): `[..[1, 2]]` desugars to a concat chain.
+  assert_has(ir_of("fn f() -> Array[Int] { [..[1, 2]] }"), "define")
   expect_failure(
     "fn f() -> Int { [for i, j in 0..<3 => i].length() }", "list comprehension over an Iter supports only a single loop variable",
   )

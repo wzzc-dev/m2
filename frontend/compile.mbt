@@ -138,22 +138,42 @@ pub fn compile_test_main_with_imports_for_target(
   import_sources : Map[String, String],
   target : String,
 ) -> @IR.Module raise FrontendError {
+  compile_test_main_with_imports_for_target_with_files(
+    source, import_sources, target, Map([]),
+  )
+}
+
+///|
+/// Like `compile_test_main_with_imports_for_target`, additionally
+/// applying file-level target gating to the main package: when
+/// `source` is a `// __FILE__ <basename>`-delimited concatenation
+/// of package files, `file_targets` maps each basename to its
+/// `options(targets)` list from the package's `moon.pkg`, and
+/// files whose list excludes `target` are blanked out (same line
+/// count) before extraction — the test-mode counterpart of
+/// `compile_ir_with_imports_for_target_with_files`. The moonc
+/// shim uses it so a test-mode build of a package with
+/// target-specific files (e.g. `crypto_util.wasm.mbt` next to
+/// `crypto_util.mbt`) compiles exactly the files the target
+/// selects. An empty map disables gating entirely.
+pub fn compile_test_main_with_imports_for_target_with_files(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+  file_targets : Map[String, Array[String]],
+) -> @IR.Module raise FrontendError {
   try {
     // Two-phase extraction, as in
     // `compile_ir_with_imports_for_target_with_files`: seed the
     // imports' `Type::method` index before extracting the tests.
     let imported_methods = collect_imported_methods(
-      import_decls_of(source, Map([]), target),
+      import_decls_of(source, file_targets, target),
       import_sources,
       target,
       [],
     )
-    let (program, ctx) = extract_program_with_prefix(
-      source,
-      None,
-      target,
-      import_sources,
-      imported_methods,
+    let (program, ctx) = extract_program_with_file_targets(
+      source, file_targets, target, import_sources, imported_methods,
     )
     let typed = check_program_with_imports(program, import_sources, ctx, true)
     lower_program(typed, true)
@@ -192,9 +212,25 @@ pub fn test_riscv64_assembly_with_imports_for_target(
   import_sources : Map[String, String],
   target : String,
 ) -> String raise FrontendError {
+  test_riscv64_assembly_with_imports_for_target_with_files(
+    source, import_sources, target, Map([]),
+  )
+}
+
+///|
+/// Like `test_riscv64_assembly_with_imports_for_target`,
+/// additionally applying `options(targets)` file gating to the
+/// main package (see
+/// `compile_test_main_with_imports_for_target_with_files`).
+pub fn test_riscv64_assembly_with_imports_for_target_with_files(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+  file_targets : Map[String, Array[String]],
+) -> String raise FrontendError {
   try {
-    let module_ = compile_test_main_with_imports_for_target(
-      source, import_sources, target,
+    let module_ = compile_test_main_with_imports_for_target_with_files(
+      source, import_sources, target, file_targets,
     )
     @riscv64.compile(module_).to_string()
   } catch {
@@ -235,9 +271,25 @@ pub fn test_aarch64_assembly_with_imports_for_target(
   import_sources : Map[String, String],
   target : String,
 ) -> String raise FrontendError {
+  test_aarch64_assembly_with_imports_for_target_with_files(
+    source, import_sources, target, Map([]),
+  )
+}
+
+///|
+/// Like `test_aarch64_assembly_with_imports_for_target`,
+/// additionally applying `options(targets)` file gating to the
+/// main package (see
+/// `compile_test_main_with_imports_for_target_with_files`).
+pub fn test_aarch64_assembly_with_imports_for_target_with_files(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+  file_targets : Map[String, Array[String]],
+) -> String raise FrontendError {
   try {
-    let module_ = compile_test_main_with_imports_for_target(
-      source, import_sources, target,
+    let module_ = compile_test_main_with_imports_for_target_with_files(
+      source, import_sources, target, file_targets,
     )
     @aarch64.compile(module_).to_string()
   } catch {
@@ -276,9 +328,25 @@ pub fn test_x86_64_assembly_with_imports_for_target(
   import_sources : Map[String, String],
   target : String,
 ) -> String raise FrontendError {
+  test_x86_64_assembly_with_imports_for_target_with_files(
+    source, import_sources, target, Map([]),
+  )
+}
+
+///|
+/// Like `test_x86_64_assembly_with_imports_for_target`,
+/// additionally applying `options(targets)` file gating to the
+/// main package (see
+/// `compile_test_main_with_imports_for_target_with_files`).
+pub fn test_x86_64_assembly_with_imports_for_target_with_files(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+  file_targets : Map[String, Array[String]],
+) -> String raise FrontendError {
   try {
-    let module_ = compile_test_main_with_imports_for_target(
-      source, import_sources, target,
+    let module_ = compile_test_main_with_imports_for_target_with_files(
+      source, import_sources, target, file_targets,
     )
     @x86_64.compile(module_).to_string()
   } catch {
@@ -313,9 +381,24 @@ pub fn riscv64_assembly_with_imports_for_target(
   import_sources : Map[String, String],
   target : String,
 ) -> String raise FrontendError {
+  riscv64_assembly_with_imports_for_target_with_files(
+    source, import_sources, target, Map([]),
+  )
+}
+
+///|
+/// Like `riscv64_assembly_with_imports_for_target`, additionally
+/// applying `options(targets)` file gating to the main package
+/// (see `compile_ir_with_imports_for_target_with_files`).
+pub fn riscv64_assembly_with_imports_for_target_with_files(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+  file_targets : Map[String, Array[String]],
+) -> String raise FrontendError {
   try {
-    let module_ = compile_ir_with_imports_for_target(
-      source, import_sources, target,
+    let module_ = compile_ir_with_imports_for_target_with_files(
+      source, import_sources, target, file_targets,
     )
     @riscv64.compile(module_).to_string()
   } catch {
@@ -352,9 +435,24 @@ pub fn x86_64_assembly_with_imports_for_target(
   import_sources : Map[String, String],
   target : String,
 ) -> String raise FrontendError {
+  x86_64_assembly_with_imports_for_target_with_files(
+    source, import_sources, target, Map([]),
+  )
+}
+
+///|
+/// Like `x86_64_assembly_with_imports_for_target`, additionally
+/// applying `options(targets)` file gating to the main package
+/// (see `compile_ir_with_imports_for_target_with_files`).
+pub fn x86_64_assembly_with_imports_for_target_with_files(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+  file_targets : Map[String, Array[String]],
+) -> String raise FrontendError {
   try {
-    let module_ = compile_ir_with_imports_for_target(
-      source, import_sources, target,
+    let module_ = compile_ir_with_imports_for_target_with_files(
+      source, import_sources, target, file_targets,
     )
     @x86_64.compile(module_).to_string()
   } catch {
@@ -389,9 +487,24 @@ pub fn aarch64_assembly_with_imports_for_target(
   import_sources : Map[String, String],
   target : String,
 ) -> String raise FrontendError {
+  aarch64_assembly_with_imports_for_target_with_files(
+    source, import_sources, target, Map([]),
+  )
+}
+
+///|
+/// Like `aarch64_assembly_with_imports_for_target`, additionally
+/// applying `options(targets)` file gating to the main package
+/// (see `compile_ir_with_imports_for_target_with_files`).
+pub fn aarch64_assembly_with_imports_for_target_with_files(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+  file_targets : Map[String, Array[String]],
+) -> String raise FrontendError {
   try {
-    let module_ = compile_ir_with_imports_for_target(
-      source, import_sources, target,
+    let module_ = compile_ir_with_imports_for_target_with_files(
+      source, import_sources, target, file_targets,
     )
     @aarch64.compile(module_).to_string()
   } catch {

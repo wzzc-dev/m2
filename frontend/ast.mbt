@@ -233,6 +233,17 @@ priv enum SubPattern {
   SPBytesLit(Array[Int32])
   SPWild
   SPBind(String)
+  /// `pat @ name` aliased pattern: the inner pattern matches and
+  /// binds as usual, and `name` additionally binds the whole
+  /// scrutinee value. (Parser `Pattern::Alias(pat, alias_)`.)
+  SPAlias(SubPattern, String)
+  /// `{ "k1": p1, "k2": p2, .. }` map pattern over a `Map[K, V]`
+  /// scrutinee: each entry is `(key pattern, value pattern,
+  /// match_absent)` where the key pattern is a literal of the map's
+  /// key type, `match_absent` entries match when the key is absent
+  /// (their value pattern is ignored); `is_closed` requires the
+  /// map to hold exactly the listed keys.
+  SPMap(Array[(SubPattern, SubPattern, Bool)], Bool)
   /// `Variant(args...)` constructor pattern for an `enum` scrutinee.
   /// Argument patterns are arbitrary nested patterns.
   SPConstr(String, Array[SubPattern])
@@ -1279,6 +1290,12 @@ priv struct SubStruct {
   /// into the importing package's type table (see
   /// `check_program_with_imports`).
   is_pub : Bool
+  /// Trait names named by `#derive(...)`, resolved to internal
+  /// spellings (e.g. `Eq`, `debug__Debug`). Empty when the
+  /// declaration derives nothing. Typecheck synthesizes the
+  /// supported traits (`Eq` equality, `Hash` combining) and
+  /// rejects use of an unsupported derived trait explicitly.
+  deriving : Array[String]
 }
 
 ///|
@@ -1302,6 +1319,9 @@ priv struct SubEnum {
   /// into the importing package's type table (see
   /// `check_program_with_imports`).
   is_pub : Bool
+  /// Trait names named by `#derive(...)`, resolved to internal
+  /// spellings (see `SubStruct.deriving`).
+  deriving : Array[String]
 }
 
 ///|
@@ -1314,6 +1334,15 @@ priv struct SubTraitMethod {
   constraints : Array[(String, String)]
   params : Array[(String, Ty)]
   ret : Ty
+  /// Error channel of the method signature (`raise E` / `raise?`
+  /// / bare `raise`), recorded so impl signatures can be checked
+  /// against the trait's channel; `None` for `noraise` methods.
+  err_ty : Ty?
+  /// Whether the method takes a `Self` receiver as its first
+  /// parameter. Associated functions without a receiver (`FromJson
+  /// ::from_json(Json, DecodeContext) -> Self`) have
+  /// `has_self = false` and keep every parameter in `params`.
+  has_self : Bool
 }
 
 ///|
@@ -1380,6 +1409,13 @@ priv struct SubImpl {
   /// parameter for it; a zero-parameter body impl (`Default`)
   /// still binds the synthetic `self` the body may refer to.
   has_self_param : Bool
+  /// Whether the impl method declares a `Self` receiver parameter.
+  /// Associated functions without a receiver (`FromJson::from_json`
+  /// impls) have `has_self = false` and keep every parameter in
+  /// `params`; `extract_impl` decides from the first parameter's
+  /// binder/annotation and typecheck validates it against the trait
+  /// declaration's `has_self`. Prim stubs always have a receiver.
+  has_self : Bool
   /// Whether the impl method's body writes through its receiver
   /// (a `mut self` receiver in core: `StringBuilder`'s `Logger`
   /// impls, `Array`'s `Push` impl). Core infers the receiver's
@@ -1538,6 +1574,10 @@ priv struct ExtractCtx {
   /// `SFor` step). `None` outside such a body; saved/restored at
   /// nested loops and closures.
   continue_init_names : Ref[Array[String]?]
+  /// Counter for mangling the local variables of generated
+  /// `=~` DFA matchers (`__re<N>_*`), so nested matches do not
+  /// collide.
+  regex_counter : Ref[Int32]
   /// Top-level constants of this package, keyed by effective
   /// internal name (`<alias>__NAME` when extracted under a prefix,
   /// else the bare name). Consulted by `resolve_value_name` so a
@@ -3219,6 +3259,7 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyStringView
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -3307,6 +3348,7 @@ fn extract_type(
             | TyString
             | TyBytes
             | TyBytesView
+            | TyStringView
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -3349,6 +3391,7 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyStringView
             | TyV128
             | TyArray(_)
             | TyFixedArray(_)
@@ -3539,6 +3582,7 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyStringView
             | TyV128
             | TyArray(_)
             | TyFixedArray(_)
@@ -3582,6 +3626,7 @@ fn extract_type(
             | TyDouble
             | TyBool
             | TyString
+            | TyStringView
             | TyArray(_)
             | TyFixedArray(_)
             | TyArrayView(_)
@@ -3627,13 +3672,12 @@ fn extract_type(
       // A `raise` clause makes the function type a raising one
       // (carried by `TyFn`'s flag); the specific error type is not
       // distinguished downstream, only that a call may raise.
+      // `raise?` (MaybeError) is any-error propagation: the subset
+      // carries only a raising flag, so it maps to the same
+      // `Failure` channel as a bare `raise`.
       let raising = match err {
         NoErrorType | Noraise(..) => false
-        ErrorType(..) | DefaultErrorType(..) => true
-        MaybeError(..) =>
-          raise error_at(
-            loc, "only a named error type is supported in the subset (no '?' error suffix)",
-          )
+        ErrorType(..) | DefaultErrorType(..) | MaybeError(..) => true
       }
       // `async () -> X` / `+ nocancel` function types are accepted
       // (#490): the async marker has no distinct `Ty` shape in the
@@ -3655,10 +3699,9 @@ fn extract_type(
                 "only the 'Failure' error type or a user suberror type is supported in the subset, got \{ty_name(other)}",
               )
           }
-        MaybeError(..) =>
-          raise error_at(
-            loc, "only the 'Failure' error type or a user suberror type is supported in the subset (no '?' error suffix)",
-          )
+        // `raise?` propagates any error type; like a bare `raise`
+        // clause it rides the `Failure` channel.
+        MaybeError(..) => Some(TyNamed("Failure"))
       }
       let param_tys : Array[Ty] = []
       for arg in args.to_array() {
@@ -4015,6 +4058,73 @@ fn extract_params(
 pub const UNANNOTATED_PARAM : String = "$unannotated_param"
 
 ///|
+/// Extract a `Constant` as a `SubExpr` literal (the key of a
+/// `{ k: e }` map literal). Mirrors the `Constant` arm of
+/// `extract_expr`; regex / `BigInt` constants have no `SubExpr`
+/// form in the subset.
+fn extract_constant_expr(c : @syntax.Constant, loc : @basic.Location) -> SubExpr raise FrontendError {
+  match c {
+    Int(text) =>
+      parse_plain_int_literal(text) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+    Int64(text) => {
+      let value = parse_int64_literal(text) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      SInt64Lit(value)
+    }
+    UInt(text) => {
+      let value = parse_uint_literal(text) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      SUIntLit(value)
+    }
+    UInt64(text) => {
+      let value = parse_uint64_literal(text) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      SUInt64Lit(value)
+    }
+    Float(text) => {
+      let value = parse_float_literal(text) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      SFloatLit(value)
+    }
+    Double(text) => {
+      let value = parse_double_literal(text) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      SDoubleLit(value)
+    }
+    Bool(value) => SBoolLit(value)
+    String(text) => SStringLit(decode_string_literal(text, loc))
+    Byte(text) => {
+      let value = decode_byte_literal(text, loc) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      SByteLit(value)
+    }
+    Char(text) => {
+      let value = decode_char_literal(text, loc) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      SCharLit(value)
+    }
+    Bytes(text) => {
+      let bytes = decode_bytes_literal(text, loc) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      SBytesLit(bytes)
+    }
+    _ =>
+      raise error_at(
+        loc, "only integer, byte, bytes, char, boolean and string literal keys are supported in the subset",
+      )
+  }
+}
+
 fn extract_pattern_constant(
   c : @syntax.Constant,
   loc : @basic.Location,
@@ -4091,6 +4201,50 @@ fn extract_pattern_constant(
 }
 
 ///|
+/// Extract one array-pattern item. A literal spread (`"ab"..`,
+/// `b"ab"..`) expands to the string's code units / the bytes' byte
+/// values as consecutive literal patterns, exactly like the
+/// equivalent sequence of literal patterns; a constant spread
+/// (`C(..)`, a named constant's value) is not materializable and
+/// stays rejected. Returns the list of patterns the item expands
+/// to so multi-unit spreads append every unit in order.
+fn extract_array_pattern_items(
+  item : @syntax.ArrayPattern,
+  ctx : ExtractCtx,
+) -> Array[SubPattern] raise FrontendError {
+  match item {
+    Pattern(pat) => [extract_pattern(pat, ctx)]
+    StringSpread(str~, loc~) => {
+      let units = decode_string_literal(str, loc)
+      if units.length() == 0 {
+        raise error_at(loc, "empty string spread in array pattern")
+      }
+      let out : Array[SubPattern] = []
+      for unit in units {
+        out.push(SPCharLit(unit))
+      }
+      out
+    }
+    BytesSpread(bytes~, loc~) => {
+      let values = decode_bytes_literal(bytes, loc)
+      if values.length() == 0 {
+        raise error_at(loc, "empty bytes spread in array pattern")
+      }
+      let out : Array[SubPattern] = []
+      for value in values {
+        out.push(SPByteLit(value))
+      }
+      out
+    }
+    ConstSpread(binder~, ..) =>
+      raise error_at(
+        binder.loc,
+        "constant spread elements in array patterns are not supported in the subset",
+      )
+  }
+}
+
+///|
 fn extract_pattern(
   pattern : @syntax.Pattern,
   ctx : ExtractCtx,
@@ -4102,19 +4256,16 @@ fn extract_pattern(
       SPWild
     }
     Var(binder) => SPBind(binder.name)
-    Alias(loc~, ..) =>
-      raise error_at(loc, "aliased patterns are not supported in the subset")
+    // `pattern @ name` (`Pattern::Alias`): the inner pattern
+    // matches as usual and `name` binds the whole scrutinee.
+    Alias(pat~, alias_~, ..) => SPAlias(extract_pattern(pat, ctx), alias_.name)
     Array(pats~, loc~) =>
       match pats {
         Closed(items) => {
           let extracted : Array[SubPattern] = []
           for item in items.to_array() {
-            match item {
-              Pattern(pat) => extracted.push(extract_pattern(pat, ctx))
-              StringSpread(..) | BytesSpread(..) | ConstSpread(..) =>
-                raise error_at(
-                  loc, "spread elements in array patterns are not supported in the subset",
-                )
+            for pat in extract_array_pattern_items(item, ctx) {
+              extracted.push(pat)
             }
           }
           SPArray(extracted, [], None)
@@ -4122,22 +4273,14 @@ fn extract_pattern(
         Open(prefix, suffix, binder) => {
           let head : Array[SubPattern] = []
           for item in prefix.to_array() {
-            match item {
-              Pattern(pat) => head.push(extract_pattern(pat, ctx))
-              StringSpread(..) | BytesSpread(..) | ConstSpread(..) =>
-                raise error_at(
-                  loc, "spread elements in array patterns are not supported in the subset",
-                )
+            for pat in extract_array_pattern_items(item, ctx) {
+              head.push(pat)
             }
           }
           let tail : Array[SubPattern] = []
           for item in suffix.to_array() {
-            match item {
-              Pattern(pat) => tail.push(extract_pattern(pat, ctx))
-              StringSpread(..) | BytesSpread(..) | ConstSpread(..) =>
-                raise error_at(
-                  loc, "spread elements in array patterns are not supported in the subset",
-                )
+            for pat in extract_array_pattern_items(item, ctx) {
+              tail.push(pat)
             }
           }
           let rest_name = match binder {
@@ -4151,10 +4294,13 @@ fn extract_pattern(
     Constraint(loc~, ..) =>
       raise error_at(loc, "typed patterns are not supported in the subset")
     Constr(constr~, args~, is_open~, loc~) => {
+      // An open pattern (`Variant(..)`) is the catch-all spelling
+      // for a `#non_exhaustive` enum's future variants: it matches
+      // any variant with the given name (ignoring the payload) and
+      // satisfies exhaustiveness. It extracts to a wildcard, which
+      // downstream code already treats as a catch-all.
       if is_open {
-        raise error_at(
-          loc, "open constructor patterns (Variant(..)) are not supported in the subset",
-        )
+        return SPWild
       }
       // A qualified constructor pattern names its enum through
       // `extra_info`: `TypeName(@alias.Enum)` (local variant
@@ -4240,8 +4386,17 @@ fn extract_pattern(
     }
     Record(loc~, ..) =>
       raise error_at(loc, "record patterns are not supported in the subset")
-    Map(loc~, ..) =>
-      raise error_at(loc, "map patterns are not supported in the subset")
+    Map(elems~, is_closed~, loc~) => {
+      let entries : Array[(SubPattern, SubPattern, Bool)] = []
+      for elem in elems.to_array() {
+        entries.push((
+          extract_pattern_constant(elem.key, elem.key_loc),
+          extract_pattern(elem.pat, ctx),
+          elem.match_absent,
+        ))
+      }
+      SPMap(entries, is_closed)
+    }
     Range(lhs~, rhs~, kind~, loc~) => {
       // Normalise to (lower, upper, inclusive_hi). The parser gives
       // `a..=b` / `a..<b` as (a, b) with Inclusive / Exclusive, and
@@ -4897,6 +5052,1425 @@ fn guard_bang_message() -> Array[Int32] {
 }
 
 ///|
+/// Regex subset AST for `expr =~ re"..."` (`RegexMatch`): the
+/// parser keeps each `re"..."` literal as raw source text, so the
+/// subset parses it here. Only anchored full-string matches are
+/// supported (`^...$`); the constructs are literals, character
+/// classes, `.`, escapes (including `\d \s \w` and negations),
+/// groups, alternation and greedy quantifiers (`* + ? {n,m}`).
+/// Anything else (unanchored patterns, lookarounds, backreferences,
+/// named captures) is rejected by name at extraction.
+priv enum ReNode {
+  REEmpty
+  /// A single code unit.
+  RChar(Int32)
+  /// A character class: inclusive ranges, `negated` inverts.
+  RClass(Array[(Int32, Int32)], Bool)
+  /// `.` (any code unit except newline).
+  RAny
+  RConcat(Array[ReNode])
+  RAlt(Array[ReNode])
+  RStar(ReNode)
+  RPlus(ReNode)
+  RQuest(ReNode)
+  /// `{min, max}`; `max` is `None` for unbounded.
+  RRepeat(ReNode, Int32, Int32?)
+}
+
+priv struct ReParser {
+  chars : Array[Int32]
+  pos : Ref[Int32]
+}
+
+fn re_peek(p : ReParser) -> Int32? {
+  if p.pos.val < p.chars.length() {
+    Some(p.chars[p.pos.val])
+  } else {
+    None
+  }
+}
+
+fn re_bump(p : ReParser) -> Int32? {
+  let c = re_peek(p)
+  match c {
+    Some(_) => p.pos.val = p.pos.val + 1
+    None => ()
+  }
+  c
+}
+
+fn re_err(loc : @basic.Location, msg : String) -> FrontendError {
+  error_at(loc, "regex pattern is not supported in the subset: " + msg)
+}
+
+fn re_parse_escape(p : ReParser, loc : @basic.Location) -> Int32 raise FrontendError {
+  // The backslash has already been consumed.
+  match re_bump(p) {
+    None => raise re_err(loc, "dangling '\\' at end of pattern")
+    Some(c) =>
+      match c {
+        110 => 10 // n
+        114 => 13 // r
+        116 => 9 // t
+        _ => c // any other escaped character stands for itself
+      }
+  }
+}
+
+fn re_class_escape(
+  p : ReParser,
+  loc : @basic.Location,
+  ranges : Array[(Int32, Int32)],
+) -> Unit raise FrontendError {
+  // Backslash already consumed; appends class ranges for `\d \D
+  // \s \S \w \W` or a single escaped code unit.
+  match re_bump(p) {
+    None => raise re_err(loc, "dangling '\\' in character class")
+    Some(c) =>
+      match c {
+        100 => { // d
+          ranges.push((48, 57))
+        }
+        68 => { // D
+          ranges.push((0, 47))
+          ranges.push((58, 65535))
+        }
+        115 => { // s
+          ranges.push((9, 13))
+          ranges.push((32, 32))
+        }
+        83 => { // S
+          ranges.push((0, 8))
+          ranges.push((14, 31))
+          ranges.push((33, 65535))
+        }
+        119 => { // w
+          ranges.push((48, 57))
+          ranges.push((65, 90))
+          ranges.push((95, 95))
+          ranges.push((97, 122))
+        }
+        87 => { // W
+          ranges.push((0, 47))
+          ranges.push((58, 64))
+          ranges.push((91, 94))
+          ranges.push((96, 96))
+          ranges.push((123, 65535))
+        }
+        _ => ranges.push((c, c))
+      }
+  }
+}
+
+fn re_parse_class(p : ReParser, loc : @basic.Location) -> ReNode raise FrontendError {
+  // The opening `[` has already been consumed.
+  let mut negated = false
+  if re_peek(p) is Some(94) { // ^
+    negated = true
+    let _ = re_bump(p)
+  }
+  let ranges : Array[(Int32, Int32)] = []
+  let mut first = true
+  while true {
+    match re_peek(p) {
+      None => raise re_err(loc, "unterminated character class")
+      Some(93) => { // ]
+        if first {
+          // A `]` as the first class character is a literal.
+          ranges.push((93, 93))
+          first = false
+        } else {
+          let _ = re_bump(p)
+          break
+        }
+      }
+      Some(92) => { // backslash
+        let _ = re_bump(p)
+        re_class_escape(p, loc, ranges)
+        first = false
+      }
+      Some(c) => {
+        let _ = re_bump(p)
+        let next_is_bracket = match re_peek_at(p, p.pos.val + 1) {
+          Some(93) => true
+          _ => false
+        }
+        if re_peek(p) is Some(45) && !next_is_bracket { // -
+          let _ = re_bump(p) // consume '-'
+          let hi = match re_bump(p) {
+            None => raise re_err(loc, "unterminated character class")
+            Some(92) => re_parse_escape(p, loc)
+            Some(h) => h
+          }
+          if hi < c {
+            raise re_err(loc, "character class range is reversed")
+          }
+          ranges.push((c, hi))
+        } else {
+          ranges.push((c, c))
+        }
+        first = false
+      }
+    }
+  }
+  RClass(ranges, negated)
+}
+
+fn re_peek_at(p : ReParser, idx : Int32) -> Int32? {
+  if idx >= 0 && idx < p.chars.length() {
+    Some(p.chars[idx])
+  } else {
+    None
+  }
+}
+
+fn re_parse_atom(p : ReParser, loc : @basic.Location) -> ReNode raise FrontendError {
+  match re_bump(p) {
+    None => raise re_err(loc, "unexpected end of pattern")
+    Some(c) =>
+      match c {
+        40 => { // (
+          let inner = re_parse_alt(p, loc)
+          match re_bump(p) {
+            Some(41) => inner
+            _ => raise re_err(loc, "unterminated group")
+          }
+        }
+        91 => re_parse_class(p, loc) // [
+        46 => RAny // .
+        92 => { // backslash
+          match re_bump(p) {
+            None => raise re_err(loc, "dangling '\\' at end of pattern")
+            Some(e) =>
+              match e {
+                100 | 68 | 115 | 83 | 119 | 87 => {
+                  // \d \D \s \S \w \W outside a class: expand to
+                  // a class node with the same ranges.
+                  let ranges : Array[(Int32, Int32)] = []
+                  match e {
+                    100 => ranges.push((48, 57))
+                    68 => {
+                      ranges.push((0, 47))
+                      ranges.push((58, 65535))
+                    }
+                    115 => {
+                      ranges.push((9, 13))
+                      ranges.push((32, 32))
+                    }
+                    83 => {
+                      ranges.push((0, 8))
+                      ranges.push((14, 31))
+                      ranges.push((33, 65535))
+                    }
+                    119 => {
+                      ranges.push((48, 57))
+                      ranges.push((65, 90))
+                      ranges.push((95, 95))
+                      ranges.push((97, 122))
+                    }
+                    _ => {
+                      ranges.push((0, 47))
+                      ranges.push((58, 64))
+                      ranges.push((91, 94))
+                      ranges.push((96, 96))
+                      ranges.push((123, 65535))
+                    }
+                  }
+                  RClass(ranges, false)
+                }
+                _ => RChar(e)
+              }
+          }
+        }
+        42 | 43 | 63 | 123 => // quantifier with no atom
+          raise re_err(loc, "quantifier '\{c.to_string()}' has no preceding atom")
+        41 | 124 => raise re_err(loc, "unexpected '\{c.to_string()}'")
+        94 => raise re_err(loc, "'^' anchor is only allowed at the start of a pattern")
+        _ => RChar(c)
+      }
+  }
+}
+
+fn re_parse_quantified(p : ReParser, loc : @basic.Location) -> ReNode raise FrontendError {
+  let atom = re_parse_atom(p, loc)
+  match re_peek(p) {
+    Some(42) => { // *
+      let _ = re_bump(p)
+      RStar(atom)
+    }
+    Some(43) => { // +
+      let _ = re_bump(p)
+      RPlus(atom)
+    }
+    Some(63) => { // ?
+      let _ = re_bump(p)
+      RQuest(atom)
+    }
+    Some(123) => { // {
+      let _ = re_bump(p)
+      let mut min = 0
+      let mut min_digits = 0
+      while true {
+        match re_peek(p) {
+          Some(c) if c >= 48 && c <= 57 => {
+            min = min * 10 + (c - 48)
+            min_digits = min_digits + 1
+            let _ = re_bump(p)
+          }
+          _ => break
+        }
+      }
+      if min_digits == 0 {
+        raise re_err(loc, "malformed '{...}' quantifier")
+      }
+      match re_peek(p) {
+        Some(44) => { // ,
+          let _ = re_bump(p)
+          let mut max = 0
+          let mut max_digits = 0
+          while true {
+            match re_peek(p) {
+              Some(c) if c >= 48 && c <= 57 => {
+                max = max * 10 + (c - 48)
+                max_digits = max_digits + 1
+                let _ = re_bump(p)
+              }
+              _ => break
+            }
+          }
+          match re_bump(p) {
+            Some(125) => ()
+            _ => raise re_err(loc, "unterminated '{...}' quantifier")
+          }
+          if max_digits == 0 {
+            RRepeat(atom, min, None)
+          } else {
+            if max < min {
+              raise re_err(loc, "quantifier range is reversed")
+            }
+            RRepeat(atom, min, Some(max))
+          }
+        }
+        Some(125) => {
+          let _ = re_bump(p)
+          RRepeat(atom, min, Some(min))
+        }
+        _ => raise re_err(loc, "unterminated '{...}' quantifier")
+      }
+    }
+    _ => atom
+  }
+}
+
+fn re_parse_concat(p : ReParser, loc : @basic.Location) -> ReNode raise FrontendError {
+  let parts : Array[ReNode] = []
+  while true {
+    match re_peek(p) {
+      None | Some(41) | Some(124) => break
+      _ => parts.push(re_parse_quantified(p, loc))
+    }
+  }
+  match parts.length() {
+    0 => REEmpty
+    1 => parts[0]
+    _ => RConcat(parts)
+  }
+}
+
+fn re_parse_alt(p : ReParser, loc : @basic.Location) -> ReNode raise FrontendError {
+  let branches : Array[ReNode] = []
+  branches.push(re_parse_concat(p, loc))
+  while re_peek(p) is Some(124) {
+    let _ = re_bump(p)
+    branches.push(re_parse_concat(p, loc))
+  }
+  if branches.length() == 1 {
+    branches[0]
+  } else {
+    RAlt(branches)
+  }
+}
+
+///|
+/// Parse a `lexscan` case literal: a leading `^` is stripped (the
+/// scan starts at the cursor by definition); any `$` anchor is
+/// rejected (end-of-input anchoring is not in the subset yet).
+fn re_parse_scan_literal(
+  lit : String,
+  loc : @basic.Location,
+) -> ReNode raise FrontendError {
+  let chars = lit.code_units().map(fn(u) { u.to_int() })
+  let mut start = 0
+  if chars.length() != 0 && chars[0] == 94 { // ^
+    start = 1
+  }
+  let inner : Array[Int32] = []
+  let mut i = start
+  while i < chars.length() {
+    if chars[i] == 36 { // $
+      raise re_err(loc, "'$' anchor is not supported in lexscan patterns")
+    }
+    inner.push(chars[i])
+    i = i + 1
+  }
+  let p : ReParser = { chars: inner, pos: Ref(0) }
+  let node = re_parse_alt(p, loc)
+  if p.pos.val != p.chars.length() {
+    raise re_err(loc, "trailing characters after pattern")
+  }
+  node
+}
+
+///|
+/// Fold a `RegexPattern` tree of `Literal` leaves (joined by
+/// `Sequence`) into one literal text. `Alternation`, `Alias`,
+/// `Reference` and `BytesLiteral` are rejected: `=~` without
+/// captures has no use for them, and `|` inside a single `re"..."`
+/// literal covers alternation.
+fn re_collect_literal(
+  pat : @syntax.RegexPattern,
+  loc : @basic.Location,
+) -> String raise FrontendError {
+  match pat {
+    @syntax.Literal(lit~, ..) => lit
+    @syntax.Sequence(pat1~, pat2~, ..) =>
+      re_collect_literal(pat1, loc) + re_collect_literal(pat2, loc)
+    @syntax.BytesLiteral(..) =>
+      raise error_at(loc, "byte regex patterns are not supported in the subset")
+    @syntax.Reference(..) =>
+      raise error_at(loc, "regex pattern references are not supported in the subset")
+    @syntax.Alternation(..) =>
+      raise error_at(
+        loc, "regex alternation outside a literal is not supported in the subset",
+      )
+    @syntax.Alias(..) =>
+      raise error_at(loc, "aliased regex patterns are not supported in the subset")
+  }
+}
+
+///|
+/// Parse a `re"..."` literal into a subset regex AST. The pattern
+/// must be anchored at both ends (`^...$`); the anchors are
+/// stripped and the caller generates a full-string matcher.
+fn re_parse_anchored(
+  lit : String,
+  loc : @basic.Location,
+) -> ReNode raise FrontendError {
+  let chars = lit.code_units().map(fn(u) { u.to_int() })
+  if chars.length() < 2 || chars[0] != 94 || chars[chars.length() - 1] != 36 {
+    raise re_err(loc, "pattern must be anchored with '^' and '$'")
+  }
+  let inner_chars : Array[Int32] = []
+  let mut ci = 1
+  while ci < chars.length() - 1 {
+    inner_chars.push(chars[ci])
+    ci = ci + 1
+  }
+  let p : ReParser = { chars: inner_chars, pos: Ref(0) }
+  let node = re_parse_alt(p, loc)
+  if p.pos.val != p.chars.length() {
+    raise re_err(loc, "trailing characters after pattern")
+  }
+  node
+}
+
+priv enum ReNfaState {
+  /// Epsilon transitions to the listed states.
+  NEps(Array[Int32])
+  /// Consume one code unit in `ranges` (inverted by `negated`),
+  /// then go to `next`.
+  NChar(Array[(Int32, Int32)], Bool, Int32)
+  NAccept
+}
+
+priv struct ReFrag {
+  start : Int32
+  outs : Array[Int32]
+}
+
+fn re_new_state(states : Array[ReNfaState], s : ReNfaState) -> Int32 {
+  states.push(s)
+  states.length() - 1
+}
+
+fn re_patch(states : Array[ReNfaState], outs : Array[Int32], target : Int32) -> Unit {
+  for out in outs {
+    match states[out] {
+      NEps(targets) => {
+        let mut found = false
+        for t in targets {
+          if t == target {
+            found = true
+          }
+        }
+        if !found {
+          targets.push(target)
+        }
+        states[out] = NEps(targets)
+      }
+      _ => ()
+    }
+  }
+}
+
+fn re_build(
+  node : ReNode,
+  states : Array[ReNfaState],
+  loc : @basic.Location,
+) -> ReFrag raise FrontendError {
+  match node {
+    REEmpty => {
+      let s = re_new_state(states, NEps([]))
+      return { start: s, outs: [s] }
+    }
+    RChar(c) => {
+      let s = re_new_state(states, NEps([]))
+      let m = re_new_state(states, NChar([(c, c)], false, -1))
+      states[s] = NEps([m])
+      return { start: s, outs: [m] }
+    }
+    RClass(ranges, negated) => {
+      let s = re_new_state(states, NEps([]))
+      let m = re_new_state(states, NChar(ranges, negated, -1))
+      states[s] = NEps([m])
+      return { start: s, outs: [m] }
+    }
+    RAny => {
+      let s = re_new_state(states, NEps([]))
+      let m = re_new_state(states, NChar([(0, 9), (11, 65535)], false, -1))
+      states[s] = NEps([m])
+      return { start: s, outs: [m] }
+    }
+    RConcat(parts) => {
+      let mut frag : ReFrag? = None
+      for part in parts {
+        let f = re_build(part, states, loc)
+        match frag {
+          None => frag = Some(f)
+          Some(prev) => {
+            re_patch(states, prev.outs, f.start)
+            frag = Some(ReFrag::{ start: prev.start, outs: f.outs })
+          }
+        }
+      }
+      return match frag {
+        Some(f) => f
+        None => { start: re_new_state(states, NEps([])), outs: [] }
+      }
+    }
+    RAlt(branches) => {
+      let s = re_new_state(states, NEps([]))
+      let outs : Array[Int32] = []
+      for branch in branches {
+        let f = re_build(branch, states, loc)
+        states[s] = match states[s] {
+          NEps(targets) => {
+            targets.push(f.start)
+            NEps(targets)
+          }
+          _ => NEps([f.start])
+        }
+        for o in f.outs {
+          outs.push(o)
+        }
+      }
+      return { start: s, outs }
+    }
+    RStar(inner) => {
+      let s = re_new_state(states, NEps([]))
+      let f = re_build(inner, states, loc)
+      re_patch(states, f.outs, f.start)
+      states[s] = match states[s] {
+        NEps(targets) => {
+          targets.push(f.start)
+          NEps(targets)
+        }
+        _ => NEps([f.start])
+      }
+      return { start: s, outs: [s] }
+    }
+    RPlus(inner) => {
+      let f = re_build(inner, states, loc)
+      re_patch(states, f.outs, f.start)
+      return { start: f.start, outs: f.outs }
+    }
+    RQuest(inner) => {
+      let s = re_new_state(states, NEps([]))
+      let f = re_build(inner, states, loc)
+      states[s] = match states[s] {
+        NEps(targets) => {
+          targets.push(f.start)
+          NEps(targets)
+        }
+        _ => NEps([f.start])
+      }
+      let outs = [s]
+      for o in f.outs {
+        outs.push(o)
+      }
+      return { start: s, outs }
+    }
+    RRepeat(inner, min, max) => {
+      // Expand bounded repetition by rebuilding the fragment; the
+      // bound is capped so a pathological `{999}` cannot blow up
+      // extraction.
+      let max_exceeds = match max {
+        Some(m) => m > 32
+        None => false
+      }
+      if min > 32 || max_exceeds {
+        raise re_err(loc, "quantifier bound exceeds 32")
+      }
+      let mut frag : ReFrag? = None
+      let mut i = 0
+      while i < min {
+        let f = re_build(inner, states, loc)
+        match frag {
+          None => frag = Some(f)
+          Some(prev) => {
+            re_patch(states, prev.outs, f.start)
+            frag = Some(ReFrag::{ start: prev.start, outs: f.outs })
+          }
+        }
+        i = i + 1
+      }
+      match max {
+        Some(m) => {
+          let mut j = min
+          while j < m {
+            let f = re_build(inner, states, loc)
+            let s = re_new_state(states, NEps([]))
+            states[s] = match states[s] {
+              NEps(targets) => {
+                targets.push(f.start)
+                NEps(targets)
+              }
+              _ => NEps([f.start])
+            }
+            let outs = [s]
+            for o in f.outs {
+              outs.push(o)
+            }
+            match frag {
+              None => frag = Some(ReFrag::{ start: s, outs })
+              Some(prev) => {
+                re_patch(states, prev.outs, s)
+                frag = Some(ReFrag::{ start: prev.start, outs })
+              }
+            }
+            j = j + 1
+          }
+          match frag {
+            Some(f) => f
+            None => { start: re_new_state(states, NEps([])), outs: [] }
+          }
+        }
+        None => {
+          let f = re_build(inner, states, loc)
+          let s = re_new_state(states, NEps([]))
+          states[s] = match states[s] {
+            NEps(targets) => {
+              targets.push(f.start)
+              NEps(targets)
+            }
+            _ => NEps([f.start])
+          }
+          match frag {
+            None => { start: s, outs: [s] }
+            Some(prev) => {
+              re_patch(states, prev.outs, s)
+              { start: prev.start, outs: [s] }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn re_range_contains(ranges : Array[(Int32, Int32)], c : Int32) -> Bool {
+  for (lo, hi) in ranges {
+    if c >= lo && c <= hi {
+      return true
+    }
+  }
+  false
+}
+
+fn re_state_matches(state : ReNfaState, c : Int32) -> Bool {
+  match state {
+    NChar(ranges, negated, _) => re_range_contains(ranges, c) != negated
+    _ => false
+  }
+}
+
+fn re_closure(
+  states : Array[ReNfaState],
+  seed : Array[Int32],
+) -> Array[Int32] {
+  let set : Array[Int32] = []
+  let stack = seed
+  while stack.length() != 0 {
+    let s = stack[stack.length() - 1]
+    let _ = stack.pop()
+    let mut seen = false
+    for x in set {
+      if x == s {
+        seen = true
+      }
+    }
+    if seen {
+      continue
+    }
+    set.push(s)
+    match states[s] {
+      NEps(targets) => {
+        for t in targets {
+          stack.push(t)
+        }
+      }
+      _ => ()
+    }
+  }
+  // Sort for a canonical set encoding.
+  let mut i = 0
+  while i < set.length() {
+    let mut j = i + 1
+    while j < set.length() {
+      if set[j] < set[i] {
+        let tmp = set[i]
+        set[i] = set[j]
+        set[j] = tmp
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  set
+}
+
+fn re_set_key(set : Array[Int32]) -> String {
+  let mut key = ""
+  for s in set {
+    key = key + s.to_string() + ","
+  }
+  key
+}
+
+priv struct ReDfaState {
+  /// Sorted NFA state set.
+  set : Array[Int32]
+  accept : Bool
+  /// `(lo, hi, target)` segments covering every code unit that
+  /// moves to a live state; units outside all segments are dead.
+  segments : Array[(Int32, Int32, Int32)]
+}
+
+fn re_move(
+  states : Array[ReNfaState],
+  set : Array[Int32],
+  c : Int32,
+) -> Array[Int32] {
+  let targets : Array[Int32] = []
+  for s in set {
+    match states[s] {
+      NChar(_, _, next) if next >= 0 && re_state_matches(states[s], c) =>
+        targets.push(next)
+      _ => ()
+    }
+  }
+  if targets.length() == 0 {
+    []
+  } else {
+    re_closure(states, targets)
+  }
+}
+
+///|
+/// Build a DFA (subset construction) from the NFA; returns the DFA
+/// states in discovery order. The transition for each DFA state is
+/// computed over all 65536 code units and merged into segments.
+fn re_build_dfa(
+  states : Array[ReNfaState],
+  start : Int32,
+  loc : @basic.Location,
+) -> Array[ReDfaState] raise FrontendError {
+  let initial = re_closure(states, [start])
+  let dfa : Array[ReDfaState] = []
+  let ids : Map[String, Int32] = Map([])
+  let worklist : Array[Array[Int32]] = []
+  ids.set(re_set_key(initial), 0)
+  worklist.push(initial)
+  let mut cursor = 0
+  while cursor < worklist.length() {
+    let set = worklist[cursor]
+    cursor = cursor + 1
+    let mut accept = false
+    for s in set {
+      if states[s] is NAccept {
+        accept = true
+      }
+    }
+    let segments : Array[(Int32, Int32, Int32)] = []
+    let mut c : Int32 = 0
+    while c <= 65535 {
+      let target_set = re_move(states, set, c)
+      if target_set.length() == 0 {
+        c = c + 1
+        continue
+      }
+      let key = re_set_key(target_set)
+      let target_id = match ids.get(key) {
+        Some(id) => id
+        None => {
+          ids.set(key, worklist.length())
+          worklist.push(target_set)
+          worklist.length() - 1
+        }
+      }
+      // Merge with the previous segment when it ends at c - 1 and
+      // targets the same DFA state.
+      match segments[segments.length() - 1] {
+        (lo, hi, t) if hi == c - 1 && t == target_id =>
+          segments[segments.length() - 1] = (lo, c, target_id)
+        _ => segments.push((c, c, target_id))
+      }
+      c = c + 1
+    }
+    if dfa.length() > 64 {
+      raise re_err(loc, "pattern compiles to more than 64 DFA states")
+    }
+    dfa.push({ set: set, accept: accept, segments: segments })
+  }
+  dfa
+}
+
+///|
+/// Predicate `pred(c)` for an `NChar` state: an OR chain of range
+/// tests, inverted when `negated`.
+fn re_pred_expr(ranges : Array[(Int32, Int32)], negated : Bool, c : SubExpr) -> SubExpr {
+  let mut chain : SubExpr = SBoolLit(false)
+  let mut i = 0
+  while i < ranges.length() {
+    match ranges[i] {
+      (lo, hi) => {
+        chain = SBin(
+          "||",
+          SBin(
+            "&&",
+            SBin(">=", c, SIntLit(lo)),
+            SBin("<=", c, SIntLit(hi)),
+          ),
+          chain,
+        )
+      }
+    }
+    i = i + 1
+  }
+  if negated {
+    SUn("!", chain)
+  } else {
+    chain
+  }
+}
+
+///|
+/// Generate the NFA longest-prefix matcher for one `lexscan` case:
+/// returns the length (relative to `start`) of the longest match
+/// of `node` at `input[start..]`, or `-1` when nothing matches.
+/// `prefix` mangles the generated locals.
+fn lexscan_gen_case(
+  node : ReNode,
+  input : SubExpr,
+  start : SubExpr,
+  len : SubExpr,
+  prefix : String,
+  loc : @basic.Location,
+) -> SubExpr raise FrontendError {
+  let states : Array[ReNfaState] = []
+  let frag = re_build(node, states, loc)
+  let accept_id = re_new_state(states, NAccept)
+  re_patch(states, frag.outs, accept_id)
+  let initial = re_closure(states, [frag.start])
+  let n = states.length()
+  let best = prefix + "best"
+  let pos = prefix + "pos"
+  let cur = prefix + "cur"
+  let next = prefix + "next"
+  let c_var = prefix + "c"
+  let k_var = prefix + "k"
+  // Initial closure as an `Array[Bool]` literal.
+  let initial_lit : Array[SubExpr] = []
+  let mut i = 0
+  while i < n {
+    let mut in_set = false
+    for s in initial {
+      if s == i {
+        in_set = true
+      }
+    }
+    initial_lit.push(SBoolLit(in_set))
+    i = i + 1
+  }
+  let mut initial_accept = false
+  for s in initial {
+    if s == accept_id {
+      initial_accept = true
+    }
+  }
+  // Move: for each `NChar` state, `if cur[i] && pred(c) { next[t] = true }`.
+  let move_stmts : Array[SubExpr] = []
+  let mut si = 0
+  while si < n {
+    match states[si] {
+      NChar(ranges, negated, target) if target >= 0 =>
+        move_stmts.push(
+          SIf(
+            SBin(
+              "&&",
+              SIndexGet(SVar(cur), SIntLit(si)),
+              re_pred_expr(ranges, negated, SVar(c_var)),
+            ),
+            SIndexSet(SVar(next), SIntLit(target), SBoolLit(true), None),
+            None,
+          ),
+        )
+      _ => ()
+    }
+    si = si + 1
+  }
+  // Closure fixpoint: repeat `n` times, propagating `next[i]` along
+  // epsilon edges.
+  let closure_stmts : Array[SubExpr] = []
+  let mut ei = 0
+  while ei < n {
+    match states[ei] {
+      NEps(targets) =>
+        for t in targets {
+          closure_stmts.push(
+            SIf(
+              SIndexGet(SVar(next), SIntLit(ei)),
+              SIndexSet(SVar(next), SIntLit(t), SBoolLit(true), None),
+              None,
+            ),
+          )
+        }
+      _ => ()
+    }
+    ei = ei + 1
+  }
+  let closure_body = SSeq(
+    closure_stmts,
+    SAssign(k_var, SBin("+", SVar(k_var), SIntLit(1)), None),
+  )
+  let closure_loop = SWhile(
+    SBin("<", SVar(k_var), SIntLit(n)),
+    closure_body,
+    None,
+    None,
+  )
+  // Any-live check: break out of the scan loop when `next` is all
+  // false.
+  let mut any_chain : SubExpr = SBoolLit(false)
+  let mut ai = n - 1
+  while ai >= 0 {
+    any_chain = SBin("||", SIndexGet(SVar(next), SIntLit(ai)), any_chain)
+    ai = ai - 1
+  }
+  let loop_body = SLet(
+    c_var,
+    None,
+    SPrim("%string_get", [input, SBin("+", start, SVar(pos))]),
+    SLetMut(
+      next,
+      None,
+      SArrayLit(repeat_bool_lit(false, n)),
+      SSeq(
+        [
+          SSeq(move_stmts, SUnitLit),
+          SLetMut(k_var, None, SIntLit(0), closure_loop),
+          SIf(
+            SIndexGet(SVar(next), SIntLit(accept_id)),
+            SAssign(best, SBin("+", SVar(pos), SIntLit(1)), None),
+            None,
+          ),
+          SAssign(cur, SVar(next), None),
+          SAssign(pos, SBin("+", SVar(pos), SIntLit(1)), None),
+          SIf(SUn("!", any_chain), SBreak(None, None), None),
+        ],
+        SUnitLit,
+      ),
+    ),
+  )
+  let scan_loop = SWhile(SBin("<", SVar(pos), len), loop_body, None, None)
+  let init_accept = if initial_accept {
+    SAssign(best, SIntLit(0), None)
+  } else {
+    SUnitLit
+  }
+  SLetMut(
+    best,
+    None,
+    SIntLit(-1),
+    SLetMut(
+      pos,
+      None,
+      SIntLit(0),
+      SLetMut(
+        cur,
+        None,
+        SArrayLit(initial_lit),
+        SSeq(
+          [
+            init_accept,
+            scan_loop,
+          ],
+          SVar(best),
+        ),
+      ),
+    ),
+  )
+}
+
+fn repeat_bool_lit(value : Bool, count : Int32) -> Array[SubExpr] {
+  let out : Array[SubExpr] = []
+  let mut i = 0
+  while i < count {
+    out.push(SBoolLit(value))
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// Generate the `SubExpr` for `lexscan target { ... }`: evaluate
+/// every case's longest-prefix matcher over the `Scannable`
+/// input, select a case (`first` matching, or `longest`), advance
+/// the target's cursor to the end of the match, bind any whole-
+/// pattern aliases, and run the selected case body.
+fn lexscan_gen(
+  target : SubExpr,
+  cases : Array[@syntax.LexScanCase],
+  strategy : String,
+  loc : @basic.Location,
+  counter : Int32,
+  ctx : ExtractCtx,
+) -> SubExpr raise FrontendError {
+  let pfx = "__lx\{counter}_"
+  let input_var = pfx + "input"
+  let start_var = pfx + "start"
+  let len_var = pfx + "len"
+  let scan_input_call = SPrim(
+    "%stringview.str",
+    [SMethodCall(target, "scan_input", [], [])],
+  )
+  let start_call = SMethodCall(target, "scan_cursor", [], [])
+  // One matcher per case (wildcards match length 0 without
+  // scanning). Each case body is extracted lazily below so its
+  // alias binder is in scope only while extracting it.
+  let best_vars : Array[String] = []
+  // Each non-wildcard case is a list of match phases
+  // `(node, alias?, start_offset_var)`; the offset variable is
+  // bound (before the case body) to the phase's start relative
+  // to `start_var`, and the phase's matched length is kept in
+  // `phase_vars`.
+  let case_phases : Array[Array[(ReNode, String?, String, String)]?] = []
+  let case_spans : Array[Array[(String, Int32, Int32)]] = []
+  let mut ci = 0
+  while ci < cases.length() {
+    let case = cases[ci]
+    if case.bindings.length() != 0 {
+      raise error_at(
+        loc, "lexscan case bindings (after=/before=) are not supported in the subset",
+      )
+    }
+    match case.pat {
+      @syntax.Wildcard(..) => {
+        best_vars.push(pfx + "best" + ci.to_string())
+        case_phases.push(None)
+        case_spans.push([])
+      }
+      @syntax.Binder(binder) => {
+        raise error_at(
+          loc, "lexscan binder case '\{binder.name}' is not supported in the subset",
+        )
+      }
+      @syntax.Pattern(pat) => {
+        let (phases, spans) = lexscan_collect_pattern(pat, loc)
+        best_vars.push(pfx + "best" + ci.to_string())
+        let built : Array[(ReNode, String?, String, String)] = []
+        let mut pi = 0
+        while pi < phases.length() {
+          let (node, alias) = phases[pi]
+          built.push((
+            node,
+            alias,
+            pfx + "off" + ci.to_string() + "_" + pi.to_string(),
+            pfx + "phase" + ci.to_string() + "_" + pi.to_string(),
+          ))
+          pi = pi + 1
+        }
+        case_phases.push(Some(built))
+        // The whole-pattern alias binds the entire matched span:
+        // record it as a pseudo phase with no `ReNode` marker by
+        // storing it separately.
+        case_spans.push(spans)
+      }
+    }
+    ci = ci + 1
+  }
+  // Build the body chain: for `first`, the first case with
+  // `best >= 0` wins; for `longest`, the case whose `best` equals
+  // the maximum (earliest on ties). The selected case advances
+  // the cursor and binds its alias before its body runs.
+  let mut body_chain : SubExpr? = None
+  let mut k = cases.length() - 1
+  while k >= 0 {
+    let case = cases[k]
+    let best_expr = match case_phases[k] {
+      None => SIntLit(0)
+      Some(_) => SVar(best_vars[k])
+    }
+    let cond = if strategy == "longest" {
+      SBin("==", best_expr, SVar(pfx + "max_best"))
+    } else {
+      SBin(">=", best_expr, SIntLit(0))
+    }
+    // The case body, with its alias (if any) bound to the matched
+    // substring. `set_scan_cursor` runs first, like the real
+    // `lexscan` desugar.
+    let advance = SMethodCall(
+      target,
+      "set_scan_cursor",
+      [SBin("+", SVar(start_var), best_expr)],
+      [],
+    )
+    // Bind each alias span to its matched substring (all
+    // aliases in scope together while the body is extracted).
+    let alias_spans : Array[(String, String, String, String)] = []
+    match case_phases[k] {
+      Some(phases) => {
+        for (name, a, b) in case_spans[k] {
+          let (_, _, first_off, _) = phases[a]
+          let (_, _, last_off, last_phase) = phases[b]
+          alias_spans.push((name, first_off, last_off, last_phase))
+        }
+      }
+      None => ()
+    }
+    let bound_before = ctx.bound_names.length()
+    for (name, _, _, _) in alias_spans {
+      ctx.bound_names.push(name)
+    }
+    let inner = extract_expr(case.body, ctx)
+    while ctx.bound_names.length() > bound_before {
+      let _ = ctx.bound_names.pop()
+    }
+    let mut body_expr = inner
+    let mut ai = alias_spans.length() - 1
+    while ai >= 0 {
+      let (name, first_off, last_off, last_phase) = alias_spans[ai]
+      body_expr = SLet(
+        name,
+        None,
+        SPrim(
+          "%stringview.make",
+          [
+            SVar(input_var),
+            SBin("+", SVar(start_var), SVar(first_off)),
+            SBin(
+              "+",
+              SBin("+", SVar(start_var), SVar(last_off)),
+              SVar(last_phase),
+            ),
+          ],
+        ),
+        body_expr,
+      )
+      ai = ai - 1
+    }
+    let case_expr = SSeq([advance], body_expr)
+    // Every branch carries an `else` so the chain's type is the
+    // case-body type; the innermost tail is `%panic` (never
+    // reached: `first` always finds the wildcard/last case, and
+    // `longest` always has a case attaining `max_best`).
+    match body_chain {
+      None => body_chain = Some(SIf(cond, case_expr, Some(SPrim("%panic", []))))
+      Some(rest) => body_chain = Some(SIf(cond, case_expr, Some(rest)))
+    }
+    k = k - 1
+  }
+  let selected = match body_chain {
+    Some(expr) => expr
+    None => SUnitLit
+  }
+  // `max_best` for the `longest` strategy: the maximum of all
+  // case lengths (wildcards count as 0).
+  let max_init = if strategy == "longest" {
+    let mut max_expr : SubExpr = SIntLit(-1)
+    let mut m = 0
+    while m < cases.length() {
+      let best_expr = match case_phases[m] {
+        None => SIntLit(0)
+        Some(_) => SVar(best_vars[m])
+      }
+      max_expr = SIf(
+        SBin(">", best_expr, max_expr),
+        best_expr,
+        Some(max_expr),
+      )
+      m = m + 1
+    }
+    SLetMut(pfx + "max_best", None, max_expr, selected)
+  } else {
+    selected
+  }
+  // Wrap: input, start, len, then one matcher per case, then the
+  // selection. Each matcher is a `let` binding so the input/start
+  // expressions are evaluated once.
+  let mut wrapped : SubExpr = max_init
+  let mut w = cases.length() - 1
+  while w >= 0 {
+    match case_phases[w] {
+      Some(phases) => {
+        // Total: `-1` if any phase fails, else the sum of the
+        // phase lengths. Built right-to-left as nested ifs.
+        let mut total_expr : SubExpr = SIntLit(0)
+        let mut ti = phases.length() - 1
+        while ti >= 0 {
+          let (_, _, _, phase_var) = phases[ti]
+          total_expr = SIf(
+            SBin("<", SVar(phase_var), SIntLit(0)),
+            SIntLit(-1),
+            Some(SBin("+", SVar(phase_var), total_expr)),
+          )
+          ti = ti - 1
+        }
+        wrapped = SLet(best_vars[w], None, total_expr, wrapped)
+        // Phase bindings, innermost first: each phase matches at
+        // `start + consumed` over the remaining `len - consumed`,
+        // and records its offset in `off_var`.
+        let mut pi = phases.length() - 1
+        while pi >= 0 {
+          let (node, _, off_var, phase_var) = phases[pi]
+          let consumed : SubExpr = match pi {
+            0 => SIntLit(0)
+            _ => {
+              let mut sum : SubExpr = SIntLit(0)
+              let mut j = 0
+              while j < pi {
+                let (_, _, _, pv) = phases[j]
+                sum = SBin("+", sum, SVar(pv))
+                j = j + 1
+              }
+              sum
+            }
+          }
+          wrapped = SLet(
+            phase_var,
+            None,
+            lexscan_gen_case(
+              node,
+              SVar(input_var),
+              SBin("+", SVar(start_var), consumed),
+              SBin("-", SVar(len_var), consumed),
+              pfx + "case" + w.to_string() + "_" + pi.to_string() + "_",
+              loc,
+            ),
+            SLet(off_var, None, consumed, wrapped),
+          )
+          pi = pi - 1
+        }
+      }
+      None => wrapped = SLet(best_vars[w], None, SIntLit(0), wrapped)
+    }
+    w = w - 1
+  }
+  SLet(
+    input_var,
+    None,
+    scan_input_call,
+    SLet(
+      start_var,
+      None,
+      start_call,
+      SLet(
+        len_var,
+        None,
+        SBin("-", SPrim("%string_length", [SVar(input_var)]), SVar(start_var)),
+        wrapped,
+      ),
+    ),
+  )
+}
+
+///|
+/// Collect a case pattern into match phases plus alias spans.
+/// A `Sequence` concatenates the phases of its parts; each
+/// `Alias` records a span `(name, first_phase, last_phase)` over
+/// the phases of the pattern it directly wraps (a single phase,
+/// or a whole sub-sequence). Each phase is a single `ReNode`;
+/// phases run left to right, each continuing at the end of the
+/// previous phase's match.
+fn lexscan_collect_pattern(
+  pat : @syntax.RegexPattern,
+  loc : @basic.Location,
+) -> (Array[(ReNode, String?)], Array[(String, Int32, Int32)]) raise FrontendError {
+  match pat {
+    @syntax.Alias(pat~, binder~, ..) => {
+      let (phases, spans) = lexscan_collect_pattern(pat, loc)
+      if phases.length() == 0 {
+        raise error_at(loc, "lexscan alias wraps an empty pattern in the subset")
+      }
+      let out_spans : Array[(String, Int32, Int32)] = []
+      for span in spans {
+        out_spans.push(span)
+      }
+      out_spans.push((binder.name, 0, phases.length() - 1))
+      (phases, out_spans)
+    }
+    @syntax.Sequence(pat1~, pat2~, ..) => {
+      let (left, left_spans) = lexscan_collect_pattern(pat1, loc)
+      let (right, right_spans) = lexscan_collect_pattern(pat2, loc)
+      let out : Array[(ReNode, String?)] = []
+      for phase in left {
+        out.push(phase)
+      }
+      for phase in right {
+        out.push(phase)
+      }
+      let out_spans : Array[(String, Int32, Int32)] = []
+      for (name, a, b) in left_spans {
+        out_spans.push((name, a, b))
+      }
+      for (name, a, b) in right_spans {
+        out_spans.push((name, a + left.length(), b + left.length()))
+      }
+      (out, out_spans)
+    }
+    @syntax.Literal(lit~, ..) =>
+      ([(re_parse_scan_literal(lit, loc), None)], [])
+    @syntax.BytesLiteral(..) =>
+      raise error_at(loc, "byte regex patterns are not supported in the subset")
+    @syntax.Reference(..) =>
+      raise error_at(loc, "regex pattern references are not supported in the subset")
+    @syntax.Alternation(..) =>
+      raise error_at(
+        loc, "regex alternation outside a literal is not supported in the subset",
+      )
+  }
+}
+
+///|
+/// Generate the `SubExpr` for `scrutinee =~ re"..."`: a DFA walk
+/// over the scrutinee's code units, returning whether the whole
+/// string is accepted. Binder names are mangled with a counter so
+/// nested `=~` expressions do not collide.
+fn re_gen_match(
+  scrutinee : SubExpr,
+  node : ReNode,
+  loc : @basic.Location,
+  counter : Int32,
+) -> SubExpr raise FrontendError {
+  let states : Array[ReNfaState] = []
+  let frag = re_build(node, states, loc)
+  let accept_id = re_new_state(states, NAccept)
+  re_patch(states, frag.outs, accept_id)
+  let dfa = re_build_dfa(states, frag.start, loc)
+  let pfx = "__re\{counter}_"
+  let state_var = pfx + "state"
+  let pos_var = pfx + "pos"
+  let len_var = pfx + "len"
+  let ok_var = pfx + "ok"
+  let c_var = pfx + "c"
+  let cases : Array[SubMatchCase] = []
+  let mut dfa_id = 0
+  while dfa_id < dfa.length() {
+    let dfa_state = dfa[dfa_id]
+    let mut chain : SubExpr = SBoolLit(false)
+    // Build the segment chain from the last segment backwards so
+    // the first segment is the outermost test.
+    let mut k = dfa_state.segments.length() - 1
+    while k >= 0 {
+      let (lo, hi, target) = dfa_state.segments[k]
+      let step : SubExpr = SSeq(
+        [
+          SAssign(state_var, SIntLit(target), None),
+          SAssign(pos_var, SBin("+", SVar(pos_var), SIntLit(1)), None),
+        ],
+        SUnitLit,
+      )
+      let cond = SBin(
+        "&&",
+        SBin(">=", SVar(c_var), SIntLit(lo)),
+        SBin("<=", SVar(c_var), SIntLit(hi)),
+      )
+      chain = SIf(cond, step, Some(chain))
+      k = k - 1
+    }
+    let body = SIf(chain, SUnitLit, Some(SAssign(ok_var, SBoolLit(false), None)))
+    cases.push({ pattern: SPIntLit(dfa_id), guard_: None, body: body })
+    dfa_id = dfa_id + 1
+  }
+  // Defensive catch-all: a state outside the DFA table cannot be
+  // reached (transitions only target discovered states), but the
+  // match must be exhaustive.
+  cases.push({
+    pattern: SPWild,
+    guard_: None,
+    body: SAssign(ok_var, SBoolLit(false), None),
+  })
+  // Accept check: `accept[state]`, generated as a nested if-chain
+  // over the accept states (DFA ids are dense in discovery order).
+  let mut accept_chain : SubExpr = SBoolLit(false)
+  let mut a = dfa.length() - 1
+  while a >= 0 {
+    if dfa[a].accept {
+      accept_chain = SIf(SBin("==", SVar(state_var), SIntLit(a)), SBoolLit(true), Some(accept_chain))
+    }
+    a = a - 1
+  }
+  let loop_body = SLet(
+    c_var,
+    None,
+    SPrim("%string_get", [scrutinee, SVar(pos_var)]),
+    SMatch(SVar(state_var), cases),
+  )
+  let while_expr = SWhile(
+    SBin(
+      "&&",
+      SVar(ok_var),
+      SBin("<", SVar(pos_var), SVar(len_var)),
+    ),
+    loop_body,
+    None,
+    None,
+  )
+  let with_len = SLetMut(
+    len_var,
+    None,
+    SPrim("%string_length", [scrutinee]),
+    SLetMut(
+      ok_var,
+      None,
+      SBoolLit(true),
+      SLetMut(
+        state_var,
+        None,
+        SIntLit(0),
+        SLetMut(
+          pos_var,
+          None,
+          SIntLit(0),
+          SSeq([while_expr], SBin("&&", SVar(ok_var), accept_chain)),
+        ),
+      ),
+    ),
+  )
+  with_len
+}
+
+///|
 fn extract_expr(
   expr : @syntax.Expr,
   ctx : ExtractCtx,
@@ -5499,12 +7073,16 @@ fn extract_expr(
                       "unsupported 'Bytes::\{method_name.name}' in the subset",
                     )
                 }
-              } else if bare_receiver == "HashMap" {
+              } else if bare_receiver == "HashMap" || bare_receiver == "Map" {
+                // `Map` is core's builtin alias for the same parallel
+                // arrays map (`builtin/linked_hash_map.mbt`), so
+                // `Map::from_iter` lowers to the identical
+                // `SHashMapFromIter` as `HashMap::from_iter`.
                 match method_name.name {
                   "from_iter" => {
                     if arguments.length() != 1 {
                       raise error_at(
-                        loc, "'HashMap::from_iter' takes exactly one argument in the subset",
+                        loc, "'\{bare_receiver}::from_iter' takes exactly one argument in the subset",
                       )
                     }
                     SHashMapFromIter(arguments[0])
@@ -5512,7 +7090,7 @@ fn extract_expr(
                   _ =>
                     raise error_at(
                       loc,
-                      "unsupported 'HashMap::\{method_name.name}' in the subset",
+                      "unsupported '\{bare_receiver}::\{method_name.name}' in the subset",
                     )
                 }
               } else if bare_receiver == "FixedArray" {
@@ -6019,7 +7597,9 @@ fn extract_expr(
                 // (deprecated inline primitives `%f64.to_u32` /
                 // `%f64.to_u64`): unchecked Double -> integer
                 // truncation, dispatched through the existing
-                // `SPrim` / `check_prim` path.
+                // `SPrim` / `check_prim` path. `UInt32::min` /
+                // `UInt32::max` / `UInt64::min` / `UInt64::max`
+                // desugar to the `%uint.*` / `%u64.*` primitives.
                 match method_name.name {
                   "trunc_double" => {
                     if arguments.length() != 1 {
@@ -6036,6 +7616,23 @@ fn extract_expr(
                       arguments,
                     )
                   }
+                  "min" | "max" => {
+                    if arguments.length() != 2 {
+                      raise error_at(
+                        loc,
+                        "'\{type_name}::\{method_name.name}' takes exactly two arguments in the subset",
+                      )
+                    }
+                    SPrim(
+                      match (type_name, method_name.name) {
+                        ("UInt32", "min") => "%uint.min"
+                        ("UInt32", "max") => "%uint.max"
+                        (_, "min") => "%u64.min"
+                        _ => "%u64.max"
+                      },
+                      arguments,
+                    )
+                  }
                   _ =>
                     raise error_at(
                       loc,
@@ -6043,24 +7640,58 @@ fn extract_expr(
                     )
                 }
               } else if bare_receiver == "Int32" {
-                // Core `Int32::min(self, other)` (core
-                // `builtin/int.mbt`): the smaller of two `Int32`s.
-                // Desugared to the `%int.min` primitive so each
-                // operand is evaluated once (an `SIf` rewrite
-                // would re-evaluate the operands in the branches).
+                // Core `Int32::min(self, other)` / `Int32::max`
+                // (core `builtin/int.mbt`): the smaller / larger of
+                // two `Int32`s. Desugared to the `%int.min` /
+                // `%int.max` primitives so each operand is evaluated
+                // once (an `SIf` rewrite would re-evaluate the
+                // operands in the branches).
                 match method_name.name {
-                  "min" => {
+                  "min" | "max" => {
                     if arguments.length() != 2 {
                       raise error_at(
-                        loc, "'Int32::min' takes exactly two arguments in the subset",
+                        loc,
+                        "'Int32::\{method_name.name}' takes exactly two arguments in the subset",
                       )
                     }
-                    SPrim("%int.min", arguments)
+                    SPrim(
+                      match method_name.name {
+                        "min" => "%int.min"
+                        _ => "%int.max"
+                      },
+                      arguments,
+                    )
                   }
                   _ =>
                     raise error_at(
                       loc,
                       "unsupported 'Int32::\{method_name.name}' in the subset",
+                    )
+                }
+              } else if bare_receiver == "Int64" {
+                // Core `Int64::min` / `Int64::max` (core
+                // `builtin/int64.mbt`): desugared to the `%i64.min`
+                // / `%i64.max` primitives.
+                match method_name.name {
+                  "min" | "max" => {
+                    if arguments.length() != 2 {
+                      raise error_at(
+                        loc,
+                        "'Int64::\{method_name.name}' takes exactly two arguments in the subset",
+                      )
+                    }
+                    SPrim(
+                      match method_name.name {
+                        "min" => "%i64.min"
+                        _ => "%i64.max"
+                      },
+                      arguments,
+                    )
+                  }
+                  _ =>
+                    raise error_at(
+                      loc,
+                      "unsupported 'Int64::\{method_name.name}' in the subset",
                     )
                 }
               } else if bare_receiver == "Double" {
@@ -6121,13 +7752,19 @@ fn extract_expr(
                       "unsupported 'Float::\{method_name.name}' in the subset",
                     )
                 }
-              } else if bare_receiver == "Hash" || bare_receiver == "Compare" {
-                // Trait associated functions whose first argument is
-                // the `Self` value (`Hash::hash(value)`,
-                // `Compare::compare(x, y)`): dispatch through the
-                // program's impls at typecheck. Zero-argument
-                // associated functions (`Default::default`) have no
-                // `Self` value to dispatch on and stay unsupported.
+              } else if bare_receiver == "Hash" || bare_receiver == "Compare" ||
+                bare_receiver == "FromJson" || bare_receiver == "ToJson" ||
+                bare_receiver == "Debug" {
+                // Trait associated functions dispatched through the
+                // program's impls at typecheck: `Self`-first
+                // (`Hash::hash(value)`, `Compare::compare(x, y)`,
+                // `ToJson::to_json(value)`, `Debug::to_repr(value)`)
+                // and associated functions without a receiver
+                // (`FromJson::from_json(json, path)`). Typecheck
+                // reads the trait declaration to tell the two
+                // shapes apart. Zero-argument associated functions
+                // (`Default::default`) have no `Self` value to
+                // dispatch on and stay unsupported.
                 if arguments.length() == 0 {
                   raise error_at(
                     loc,
@@ -6584,10 +8221,45 @@ fn extract_expr(
       }
       STupleLit(elements)
     }
-    ArraySpread(loc~, ..) =>
-      raise error_at(
-        loc, "array spread literals are not supported in the subset",
-      )
+    ArraySpread(elems~, is_iter~, loc~) => {
+      // `[e1, ..xs, e2]` desugars to a left-associative `SConcat`
+      // chain of single-element literals and spread arrays (each
+      // `SConcat` allocates a fresh array, so the spread source is
+      // never mutated).
+      if is_iter {
+        raise error_at(
+          loc, "iterator spread literals are not supported in the subset",
+        )
+      }
+      let mut acc : SubExpr? = None
+      for elem in elems.to_array() {
+        let segment = match elem {
+          @syntax.Regular(expr) => SArrayLit([extract_expr(expr, ctx)])
+          @syntax.Spread(expr~, ..) => extract_expr(expr, ctx)
+        }
+        match acc {
+          None => acc = Some(segment)
+          Some(prev) => acc = Some(SConcat(prev, segment))
+        }
+      }
+      match acc {
+        Some(expr) => expr
+        None => SArrayLit([])
+      }
+    }
+    Map(elems~, loc~) => {
+      // A `{ k: e, ... }` map literal desugars to the `HashMap`
+      // constructor seeded with `(key, value)` tuples (the same
+      // `SHashMapNew` path as `HashMap([...])`); keys are constants
+      // only, as in the parser's `MapExprElem`.
+      let seed : Array[SubExpr] = []
+      for elem in elems.to_array() {
+        seed.push(
+          STupleLit([extract_constant_expr(elem.key, elem.key_loc), extract_expr(elem.expr, ctx)]),
+        )
+      }
+      SHashMapNew(SArrayLit(seed))
+    }
     ListComprehension(kind~, guard_~, body~, is_iter~, loc~) => {
       if is_iter {
         raise error_at(
@@ -7144,10 +8816,18 @@ fn extract_expr(
                       "any" => SIterAny(receiver, extract_expr(only.value, ctx))
                       _ => SIterAll(receiver, extract_expr(only.value, ctx))
                     }
-                  _ =>
-                    raise error_at(
-                      loc, "'.{method_name.name}' on a non-iterator receiver is not supported in the subset",
-                    )
+                  _ => {
+                    // A non-iterator-shaped receiver (`xs.all(...)`,
+                    // `compacted.lines.all(...)`) is an Array/String/
+                    // view in core; desugar through `.iter()` so
+                    // typecheck sees an Iter. A bound Iter variable
+                    // (`SVar`) stays bare above.
+                    let iter_receiver = SIter(receiver)
+                    match method_name.name {
+                      "any" => SIterAny(iter_receiver, extract_expr(only.value, ctx))
+                      _ => SIterAll(iter_receiver, extract_expr(only.value, ctx))
+                    }
+                  }
                 }
               }
               _ =>
@@ -8898,6 +10578,48 @@ fn extract_expr(
                 loc, "template writing '<+' requires an interpolated string template in the subset",
               )
           }
+        // A `#|...|` multiline template (`logger <+ $|{val: \{x}}`
+        // in core's `Show` impls): segments are already dedented
+        // text, holes interpolate like a normal `Interp`. Each
+        // segment becomes an `SStringLit` part and each hole an
+        // `SToString` part, mirroring the `Interp` arm above.
+        MultilineString(elems~, ..) => {
+          let parts : Array[SubExpr] = []
+          for elem in elems.to_array() {
+            let part = match elem {
+              @syntax.String(text) => SStringLit(string_units(text))
+              @syntax.Interp(sub_elems) => {
+                let mut hole : SubExpr? = None
+                for sub in sub_elems.to_array() {
+                  let sub_part = match sub {
+                    @syntax.Literal(repr~, loc~) =>
+                      SStringLit(decode_string_literal(repr, loc))
+                    @syntax.Expr(expr~, ..) =>
+                      SToString(extract_expr(expr, ctx))
+                    @syntax.Source({ source, loc: hole_loc, }) =>
+                      SToString(extract_interp_source(source, hole_loc, ctx))
+                  }
+                  hole = match hole {
+                    Some(acc) => Some(SBin("+", acc, sub_part))
+                    None => Some(sub_part)
+                  }
+                }
+                match hole {
+                  Some(h) => h
+                  None =>
+                    raise error_at(
+                      loc, "empty interpolation in '<+' template in the subset",
+                    )
+                }
+              }
+            }
+            parts.push(part)
+          }
+          if parts.length() == 0 {
+            raise error_at(loc, "empty template in '<+' in the subset")
+          }
+          STemplateWrite(extract_expr(expr, ctx), parts)
+        }
         _ =>
           raise error_at(
             loc, "template writing '<+' requires an interpolated string template in the subset",
@@ -9551,7 +11273,61 @@ fn extract_expr(
       let _ = ctx.bound_names.pop()
       SLet(name.name, None, closure, body_expr)
     }
-    _ => raise FrontendError("unsupported expression construct in the subset")
+    LexScan(streaming~, strategy~, expr~, cases~, loc~) => {
+      // `lexscan target { ... }` over a `Scannable` value: each
+      // case pattern is compiled to an NFA longest-prefix matcher
+      // (see `lexscan_gen_case`); the default strategy takes the
+      // first matching case, `with longest` takes the longest
+      // match. `lexmatch` (non-streaming) targets a bare input
+      // value and is not in the subset yet.
+      if !streaming {
+        raise error_at(loc, "'lexmatch' is not supported in the subset")
+      }
+      let strategy = match strategy {
+        Some(label) =>
+          if label.name == "longest" {
+            "longest"
+          } else {
+            raise error_at(
+              loc, "lexscan strategy '\{label.name}' is not supported in the subset",
+            )
+          }
+        None => "first"
+      }
+      let target = extract_expr(expr, ctx)
+      let case_list = cases.to_array()
+      if case_list.length() == 0 {
+        raise error_at(loc, "'lexscan' needs at least one case")
+      }
+      ctx.regex_counter.val = ctx.regex_counter.val + 1
+      lexscan_gen(
+        target, case_list, strategy, loc, ctx.regex_counter.val, ctx,
+      )
+    }
+    RegexMatch(expr~, pat~, bindings~, loc~) => {
+      // `expr =~ re"..."` over a `String`: only the anchored
+      // full-string subset is supported (see `re_parse_anchored`);
+      // named captures (`after=`/`before=`) and non-literal
+      // patterns are rejected by name.
+      if bindings.length() != 0 {
+        raise error_at(
+          loc, "regex match with named captures is not supported in the subset",
+        )
+      }
+      let scrutinee = extract_expr(expr, ctx)
+      // `re"a" + re"b"` builds a `Sequence` of literals; fold it
+      // back into one anchored literal text. `Alternation` and
+      // `Alias` only make sense with captures, which `=~` rejects.
+      let lit_text = re_collect_literal(pat, loc)
+      let node = re_parse_anchored(lit_text, loc)
+      ctx.regex_counter.val = ctx.regex_counter.val + 1
+      re_gen_match(scrutinee, node, loc, ctx.regex_counter.val)
+    }
+    _ =>
+      raise error_at(
+        const_init_loc(expr),
+        "unsupported expression construct in the subset: \{expr_variant_name(expr)}",
+      )
   }
 }
 
@@ -9586,10 +11362,9 @@ fn extract_closure(
     // accepted above.
     ErrorType(..) =>
       raise error_at(loc, "error types are not supported in the subset")
-    MaybeError(..) =>
-      raise error_at(
-        loc, "only a named error type is supported in the subset (no '?' error suffix)",
-      )
+    // `raise?` on a literal makes it a raising closure, like a
+    // bare `raise` declaration would.
+    MaybeError(..) => true
   }
   // Handler clause closures generated by the `handle` prepass carry
   // unannotated parameters (`fn(msg, __cont_idx, __cont_val)`); their
@@ -9676,10 +11451,9 @@ fn extract_error_type(
             "only a named error type is supported in the subset, got \{ty_name(other)}",
           )
       }
-    MaybeError(..) =>
-      raise error_at(
-        loc, "only a named error type is supported in the subset (no '?' error suffix)",
-      )
+    // `raise?` (any-error propagation) rides the same `Failure`
+    // channel as a bare `raise` clause.
+    MaybeError(..) => Some(TyNamed("Failure"))
   }
 }
 
@@ -10434,12 +12208,7 @@ fn extract_struct_decl(
       "declared struct '\{decl.tycon}' has no body in the subset",
     )
   }
-  if decl.deriving.length() != 0 || has_attr_named(decl.attrs, "derive") {
-    raise error_at(
-      decl.loc,
-      "deriving on struct '\{decl.tycon}' is not supported in the subset",
-    )
-  }
+  let deriving = deriving_traits(decl, ctx)
   check_attrs_accepted(decl.attrs, "struct '\{decl.tycon}'", decl.loc)
   match decl.components {
     Record(fields~, constr_decl~) => {
@@ -10478,6 +12247,7 @@ fn extract_struct_decl(
           Pub(..) => true
           _ => false
         },
+        deriving,
       }
     }
     TupleStruct(field_tys) => {
@@ -10522,6 +12292,7 @@ fn extract_struct_decl(
           Pub(..) => true
           _ => false
         },
+        deriving,
       }
     }
     _ =>
@@ -10567,21 +12338,10 @@ fn extract_enum_decl(
       "declared enum '\{decl.tycon}' has no body in the subset",
     )
   }
-  // A user `suberror` may carry `#derive(...)` / `#visibility(...)`
-  // (core's `encoding/hex` `Malformed` does): the payload channel
-  // carries no trait obligations in the subset, so those attributes
-  // are accepted there. Ordinary enums keep the rejection.
-  let is_suberror = match decl.components {
-    Error(_) => true
-    _ => false
-  }
-  if !is_suberror &&
-    (decl.deriving.length() != 0 || has_attr_named(decl.attrs, "derive")) {
-    raise error_at(
-      decl.loc,
-      "deriving on enum '\{decl.tycon}' is not supported in the subset",
-    )
-  }
+  // `#derive(...)` is recorded on the declaration (see
+  // `deriving_traits`); `#visibility` / `#non_exhaustive` are
+  // accepted and ignored (see `accepted_attr_names`).
+  let deriving = deriving_traits(decl, ctx)
   check_attrs_accepted(decl.attrs, "enum '\{decl.tycon}'", decl.loc)
   // A `suberror` declaration (`Error(EnumPayload)`) extracts as
   // an ordinary enum: its variants are the error constructors,
@@ -10607,19 +12367,15 @@ fn extract_enum_decl(
         )
       None => ()
     }
+    // Labelled variant parameters (`Number(Double, repr~ :
+    // String?)`) are accepted: the label is surface-only, the
+    // parameter is stored positionally (call/pattern sites with
+    // labelled arguments are reordered by name at typecheck).
     let args : Array[Ty] = []
     match constr.args {
       None => ()
       Some(arg_list) =>
         for arg in arg_list.to_array() {
-          match arg.label {
-            Some(label) =>
-              raise error_at(
-                label.loc,
-                "labelled enum variant parameter '\{label.name}' is not supported in the subset",
-              )
-            None => ()
-          }
           args.push(extract_type(arg.ty, type_params, ctx))
         }
     }
@@ -10639,6 +12395,7 @@ fn extract_enum_decl(
       Pub(..) => true
       _ => false
     },
+    deriving,
   }
 }
 
@@ -10711,14 +12468,14 @@ fn extract_trait_decl(
       method.loc,
       ctx,
     )
-    match method.error_type {
-      NoErrorType => ()
-      _ =>
-        raise error_at(
-          method.loc,
-          "error types on trait methods are not supported in the subset",
-        )
-    }
+    // Trait methods may declare an error channel (`raise E`,
+    // bare `raise`, or `raise?`), as core's `FromJson::from_json`
+    // does; it is recorded on the method so impl conformance can
+    // be checked against it. The channel itself is not enforced
+    // here: typecheck compares impl signatures.
+    let err_ty = extract_error_type(
+      method.error_type, method_type_params, method.loc, ctx,
+    )
     // Trait methods may be spelled with bare `Self` parameters
     // (`fn equal(Self, Self) -> Bool`, core's operator traits) or
     // with named `self : Self` parameters. A bare `Self` arrives
@@ -10778,22 +12535,21 @@ fn extract_trait_decl(
           )
       }
     }
-    if params.length() == 0 {
-      // Zero-parameter trait method (core `Default`): `self` is
-      // implicit; the method is stored with no parameters.
+    // The first parameter is a `Self` receiver when its type is
+    // `Self`; otherwise the method is an associated function with
+    // no receiver (`FromJson::from_json(Json, DecodeContext) ->
+    // Self`), and every parameter is stored. A zero-parameter
+    // method (`Default`) likewise stores no parameters.
+    let has_self = if params.length() == 0 {
+      false
     } else {
-      let (first_name, first_ty) = params[0]
-      match first_ty {
-        TyNamed(name) if name == "Self" => ()
-        _ =>
-          raise error_at(
-            method.loc,
-            "first parameter of trait method '\{method.name.name}' must be 'self : Self', got '\{first_name}'",
-          )
+      match params[0].1 {
+        TyNamed(name) => name == "Self"
+        _ => false
       }
     }
     let rest : Array[(String, Ty)] = []
-    let mut i = if params.length() == 0 { 0 } else { 1 }
+    let mut i = if has_self { 1 } else { 0 }
     while i < params.length() {
       rest.push(params[i])
       i = i + 1
@@ -10808,6 +12564,8 @@ fn extract_trait_decl(
       constraints: method_constraints,
       params: rest,
       ret,
+      err_ty,
+      has_self,
     })
   }
   {
@@ -11045,7 +12803,33 @@ fn extract_impl(
   // `self`. The remaining parameters go through the usual
   // annotated extraction.
   let param_list = params.to_array()
-  let self_binder_name : String = if param_list.length() == 0 {
+  // A first parameter whose binder name is `self` or starts with
+  // `self_`/`self-` style prefixes (`_self`, `self2`) or is a
+  // discard (`_`, including the parser's `DiscardPositional` form)
+  // is treated as a receiver here: its annotation, when present,
+  // is validated against the impl type below exactly as before,
+  // so `_ : Int` on a `Unit` impl still fails loudly. Any other
+  // first binder name keeps every parameter in `params` (including
+  // the first): it may be a receiver spelled with a data name
+  // (`fn not_equal(x, y)` for `fn not_equal(Self, Self)`) or a
+  // data parameter of a no-self associated function
+  // (`FromJson::from_json(json, path)`). The trait declaration
+  // is authoritative: typecheck re-types the kept receiver entry
+  // and synthesizes no receiver for no-self methods.
+  let has_self = if param_list.length() == 0 {
+    false
+  } else {
+    match param_list[0] {
+      @syntax.Positional(binder~, ..) =>
+        binder.name == "self" ||
+        binder.name.starts_with("self_") ||
+        binder.name.starts_with("_self") ||
+        binder.name == "_"
+      @syntax.DiscardPositional(..) => true
+      _ => false
+    }
+  }
+  let self_binder_name : String = if param_list.length() == 0 || !has_self {
     "self"
   } else {
     match param_list[0] {
@@ -11163,7 +12947,7 @@ fn extract_impl(
     }
   }
   let rest_list : Array[@syntax.Parameter] = []
-  let mut i = if param_list.length() == 0 { 0 } else { 1 }
+  let mut i = if param_list.length() == 0 || !has_self { 0 } else { 1 }
   while i < param_list.length() {
     rest_list.push(param_list[i])
     i = i + 1
@@ -11193,13 +12977,15 @@ fn extract_impl(
   }
   let body_expr = match body {
     DeclBody(expr~) => {
-      ctx.bound_names.push(self_binder_name)
+      if has_self {
+        ctx.bound_names.push(self_binder_name)
+      }
       for (param_name, _) in rest {
         ctx.bound_names.push(param_name)
       }
       let body_expr = extract_expr(expr, ctx)
       let mut i = 0
-      while i < 1 + rest.length() {
+      while i < (if has_self { 1 } else { 0 }) + rest.length() {
         let _ = ctx.bound_names.pop()
         i = i + 1
       }
@@ -11240,6 +13026,7 @@ fn extract_impl(
     // may refer to. Only the inline-primitive path marks a
     // zero-parameter impl as receiver-less.
     has_self_param: true,
+    has_self,
     self_mutable,
     is_blanket,
   }
@@ -11557,6 +13344,33 @@ fn cfg_accepted(
 }
 
 ///|
+/// Whether a `#cfg(...)` predicate written as raw text (the
+/// `moon.pkg` spelling of a guarded import block, e.g.
+/// `#cfg(any(target="native", target="wasm"))`) holds for
+/// `target`. The raw text is parsed as a declaration attribute
+/// through the same attribute parser the declaration path uses,
+/// then evaluated by `cfg_accepted`; an unparseable or unknown
+/// predicate raises, never silently accepts. The moonc shim
+/// uses this to select `moon.pkg` import blocks per target
+/// exactly as declarations are gated.
+pub fn cfg_predicate_holds(raw : String, target : String) -> Bool raise FrontendError {
+  let (impls, reports) = @parser.parse_string(
+    raw + "\npub fn __cfg_probe() { }",
+  )
+  if reports.length() > 0 {
+    raise FrontendError(format_parse_report(reports[0]))
+  }
+  for impl_ in impls.to_array() {
+    match impl_ {
+      @syntax.TopFuncDef(fun_decl~, ..) =>
+        return cfg_accepted(fun_decl.attrs, target)
+      _ => ()
+    }
+  }
+  raise FrontendError("no declaration found to evaluate '\{raw}'")
+}
+
+///|
 /// Validate the non-`#cfg` attributes of a declaration that
 /// survived `#cfg` evaluation (the caller checks `cfg_accepted`
 /// first and skips excluded declarations). Attributes are no
@@ -11614,6 +13428,57 @@ fn has_attr_named(
 }
 
 ///|
+/// Trait names named by a type declaration's `#derive(...)`,
+/// resolved to internal spellings (`Eq` stays `Eq`, `@debug.Debug`
+/// becomes the import-aliased `debug__Debug` through
+/// `resolve_type_name`). The parser fills `decl.deriving` for the
+/// structured form; when it is empty, fall back to a `#derive`
+/// attribute in `attrs` (its `Apply` props are `Ident` trait
+/// spellings). Duplicates are dropped, order preserved.
+fn deriving_traits(
+  decl : @syntax.TypeDecl,
+  ctx : ExtractCtx,
+) -> Array[String] raise FrontendError {
+  let out : Array[String] = []
+  let push = fn(name : String) {
+    if !out.contains(name) {
+      out.push(name)
+    }
+  }
+  for directive in decl.deriving.to_array() {
+    push(resolve_type_name(directive.type_name.name, ctx, directive.loc))
+  }
+  if decl.deriving.length() == 0 {
+    for attr in decl.attrs.to_array() {
+      match attr.parsed {
+        Some(@attribute.Apply(id, props)) if id.name == "derive" =>
+          for prop in props.to_array() {
+            match prop {
+              @attribute.Expr(@attribute.Ident(tid)) =>
+                // A qualified spelling (`@debug.Debug`) resolves
+                // through the import context like a type name.
+                push(
+                  match tid.qual {
+                    Some(qual) =>
+                      resolve_type_name(
+                        @syntax.LongIdent::Dot(pkg=qual, id=tid.name),
+                        ctx,
+                        attr.loc,
+                      )
+                    None => tid.name
+                  },
+                )
+              _ => ()
+            }
+          }
+        _ => ()
+      }
+    }
+  }
+  out
+}
+
+///|
 /// Full (possibly qualified) name of an attribute: `coverage.skip`
 /// for `#coverage.skip`, `valtype` for `#builtin.valtype` (whose
 /// last segment is `valtype`). `attr.name()` drops the qualifier,
@@ -11663,6 +13528,14 @@ fn accepted_attr_names() -> Array[String] {
     "doc", "deprecated", "internal", "inline", "warnings", "coverage.skip", "label_migration",
     "locals", "borrow", "owned", "unsafe", "callsite", "alias", "builtin", "builtin.valtype",
     "valtype", "unsafe_cycle_free", "must_implement_one", "as_free_fn",
+    // `#non_exhaustive` marks an enum open to future variants:
+    // matches carry an open `Variant(..)` catch-all (extracted as
+    // `SPWild`), so exhaustiveness is waived there rather than by
+    // the attribute itself. `#visibility` only restates API
+    // visibility policy. `#derive` is recorded on the declaration
+    // (see `deriving_traits`) and synthesized where the subset
+    // supports it.
+    "non_exhaustive", "visibility", "derive",
   ]
 }
 
@@ -11808,12 +13681,9 @@ fn register_type_alias(
       "declared alias '\{decl.tycon}' has no body in the subset",
     )
   }
-  if decl.deriving.length() != 0 || has_attr_named(decl.attrs, "derive") {
-    raise error_at(
-      decl.loc,
-      "deriving on alias '\{decl.tycon}' is not supported in the subset",
-    )
-  }
+  // `#derive(...)` on an alias derives the traits of the aliased
+  // type, which the subset treats as transparent: accepted and
+  // ignored (no declaration of its own is synthesized).
   check_attrs_accepted(decl.attrs, "alias '\{decl.tycon}'", decl.loc)
   if is_builtin_abstract_type(decl.tycon) || is_builtin_type_name(decl.tycon) {
     raise error_at(
@@ -12639,6 +14509,7 @@ fn extract_program_with_prefix(
     name_prefix: prefix,
     bound_names: [],
     continue_init_names: Ref(None),
+    regex_counter: Ref(0),
     const_table: Map([]),
     local_funcs,
     intrinsic_methods,
@@ -13505,6 +15376,76 @@ fn const_init_loc(expr : @syntax.Expr) -> @basic.Location {
 }
 
 ///|
+/// Variant tag of a syntax `Expr` for the unsupported-construct
+/// diagnostic.
+fn expr_variant_name(expr : @syntax.Expr) -> String {
+  match expr {
+    Constant(..) => "Constant"
+    Ident(..) => "Ident"
+    Apply(..) => "Apply"
+    Infix(..) => "Infix"
+    Unary(..) => "Unary"
+    Array(..) => "Array"
+    ArraySpread(..) => "ArraySpread"
+    ListComprehension(..) => "ListComprehension"
+    ArrayGet(..) => "ArrayGet"
+    ArrayGetSlice(..) => "ArrayGetSlice"
+    ArraySet(..) => "ArraySet"
+    ArrayAugmentedSet(..) => "ArrayAugmentedSet"
+    MultilineString(..) => "MultilineString"
+    Interp(..) => "Interp"
+    BytesInterp(..) => "BytesInterp"
+    Constraint(..) => "Constraint"
+    Constr(..) => "Constr"
+    LabelledBlock(..) => "LabelledBlock"
+    While(..) => "While"
+    Function(..) => "Function"
+    If(..) => "If"
+    Guard(..) => "Guard"
+    Is(..) => "Is"
+    RegexMatch(..) => "RegexMatch"
+    Defer(..) => "Defer"
+    ErrDefer(..) => "ErrDefer"
+    LetFn(..) => "LetFn"
+    LetAnd(..) => "LetAnd"
+    Let(..) => "Let"
+    Sequence(..) => "Sequence"
+    Tuple(..) => "Tuple"
+    Record(..) => "Record"
+    RecordUpdate(..) => "RecordUpdate"
+    Field(..) => "Field"
+    Method(..) => "Method"
+    DotApply(..) => "DotApply"
+    As(..) => "As"
+    Mutate(..) => "Mutate"
+    Match(..) => "Match"
+    LexScan(..) => "LexScan"
+    LetMut(..) => "LetMut"
+    Pipe(..) => "Pipe"
+    RevPipe(..) => "RevPipe"
+    Assign(..) => "Assign"
+    Hole(..) => "Hole"
+    Return(..) => "Return"
+    Raise(..) => "Raise"
+    Quantifier(..) => "Quantifier"
+    Implies(..) => "Implies"
+    ProofAssert(..) => "ProofAssert"
+    ProofLet(..) => "ProofLet"
+    Unit(..) => "Unit"
+    Break(..) => "Break"
+    Continue(..) => "Continue"
+    For(..) => "For"
+    ForEach(..) => "ForEach"
+    Try(..) => "Try"
+    TryOperator(..) => "TryOperator"
+    Map(..) => "Map"
+    Group(..) => "Group"
+    TemplateWriting(..) => "TemplateWriting"
+    StaticAssert(..) => "StaticAssert"
+  }
+}
+
+///|
 fn const_bare_name(name : String, ctx : ExtractCtx) -> String {
   match ctx.name_prefix {
     Some(alias_) => name.substring(start=alias_.length() + 2)
@@ -14078,6 +16019,7 @@ fn collect_import_ctx(
     name_prefix: None,
     bound_names: [],
     continue_init_names: Ref(None),
+    regex_counter: Ref(0),
     const_table: Map([]),
     local_funcs: [],
     intrinsic_methods: Map([]),
@@ -15462,6 +17404,7 @@ fn extract_inline_prim_impl(
     is_builtin: false,
     self_binder_name: "self",
     has_self_param,
+    has_self: true,
     self_mutable: false,
     is_blanket: false,
   }

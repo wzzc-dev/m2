@@ -1708,6 +1708,7 @@ fn is_catch_all(pattern : SubPattern) -> Bool {
   match pattern {
     SPWild => true
     SPBind(_) => true
+    SPAlias(inner, _) => is_catch_all(inner)
     _ => false
   }
 }
@@ -2474,6 +2475,37 @@ fn bind_constr_pattern(
             )
         }
       SPWild => ()
+      SPAlias(inner, name) => {
+        // Bind the inner pattern against the field (a nested
+        // `SPConstr`/`SPBind`/… through the same payload pointer),
+        // then bind the alias name to the field value itself.
+        bind_constr_pattern(
+          [inner],
+          [arg_tys[i]],
+          payload_ptr,
+          payload_ty,
+          base_index + i,
+          env,
+          scope,
+          self,
+        )
+        let field_ty = self.field_type_for_ty(arg_tys[i])
+        let value = self.builder.createLoad(
+          field_ty,
+          self.struct_field_ptr(payload_ptr, payload_ty, base_index + i),
+        )
+        let field_res = self.res_of_decl_ty(arg_tys[i])
+        if is_counted_ty(field_res) {
+          scope.push({
+            ty: field_res,
+            value: Some((value : &@IR.Value)),
+            slot: None,
+            cursor: None,
+          })
+        }
+        self.incref(field_res, value)
+        env.set(name, (value : &@IR.Value))
+      }
       _ =>
         raise FrontendError(
           "internal lowering error: literal pattern inside constructor pattern",
@@ -2548,6 +2580,46 @@ fn Lowerer::range_bound_value(
 /// sub-patterns always pass. The caller must `setInsertPoint` to
 /// the case's body block after this returns (success falls through;
 /// failure has terminated the block).
+///|
+/// Materialize a map-pattern key literal as a value (fresh owned
+/// reference for counted key types; released by the caller after
+/// the lookup). Mirrors the `SPStringLit` arm of `test_pattern`.
+fn Lowerer::pattern_key_value(
+  self : Lowerer,
+  key_pat : SubPattern,
+) -> &@IR.Value raise {
+  match key_pat {
+    SPStringLit(units) => {
+      let len_value = (self.ctx.getConstInt32(units.length()) : &@IR.Value)
+      let literal_ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
+        len_value,
+      ])
+      let i16_as_type = (self.i16_ty : &@IR.Type)
+      for i, unit in units {
+        let index_value = (self.ctx.getConstInt32(i) : &@IR.Value)
+        let elem_ptr = self.element_ptr(literal_ptr, i16_as_type, index_value)
+        let _ = self.builder.createStore(
+          (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+          elem_ptr,
+        )
+      }
+      literal_ptr
+    }
+    SPIntLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
+    SPInt64Lit(value) => (self.ctx.getConstInt64(value) : &@IR.Value)
+    SPUIntLit(value) => (self.ctx.getConstInt32(value.to_int()) : &@IR.Value)
+    SPUInt64Lit(value) =>
+      (self.ctx.getConstInt64(value.to_int64()) : &@IR.Value)
+    SPByteLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
+    SPCharLit(value) => (self.ctx.getConstInt32(value) : &@IR.Value)
+    SPBoolLit(value) => (self.ctx.getConstBool(value) : &@IR.Value)
+    _ =>
+      raise FrontendError(
+        "internal lowering error: map pattern key must be a literal pattern",
+      )
+  }
+}
+
 fn Lowerer::test_pattern(
   self : Lowerer,
   pattern : SubPattern,
@@ -2557,6 +2629,64 @@ fn Lowerer::test_pattern(
 ) -> Unit raise {
   match pattern {
     SPWild | SPBind(_) => ()
+    SPAlias(inner, _) => self.test_pattern(inner, ty, value, fail_bb)
+    SPMap(entries, is_closed) =>
+      match ty {
+        ResMap(key_ty, value_ty) => {
+          let func = self.builder.getInsertFunction()
+          let keys = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(value, 0),
+          )
+          let values = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(value, 1),
+          )
+          // A closed pattern requires the map to hold exactly the
+          // listed keys: check the key-array length up front.
+          if is_closed {
+            let length_value = self.builder.createLoad(
+              self.i32_ty,
+              self.header_meta_ptr(keys),
+            )
+            let count_ok = self.builder.createICmpEQ(
+              length_value,
+              (self.ctx.getConstInt32(entries.length()) : &@IR.Value),
+            )
+            let ok_bb = self.add_block(func, "map_pat_ok")
+            if !self.block_terminated() {
+              let _ = self.builder.createCondBr(count_ok, ok_bb, fail_bb)
+            }
+            self.builder.setInsertPoint(ok_bb)
+          }
+          for (key_pat, value_pat, match_absent) in entries {
+            let key_value = self.pattern_key_value(key_pat)
+            let hit = self.container_find(keys, key_ty, key_value)
+            let found = self.container_index_is_found(hit)
+            let ok_bb = self.add_block(func, "map_pat_ok")
+            let expect_found = if match_absent {
+              self.builder.createNot(found)
+            } else {
+              found
+            }
+            if !self.block_terminated() {
+              let _ = self.builder.createCondBr(expect_found, ok_bb, fail_bb)
+            }
+            self.builder.setInsertPoint(ok_bb)
+            if !match_absent {
+              let field_value = self.builder.createLoad(
+                self.elem_type(value_ty),
+                self.element_ptr(values, self.elem_type(value_ty), hit),
+              )
+              self.test_pattern(value_pat, value_ty, field_value, fail_bb)
+            }
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: map pattern against non-map value",
+          )
+      }
     SPStringLit(units) =>
       match ty {
         ResString => {
@@ -2984,6 +3114,14 @@ fn Lowerer::bind_pattern(
       self.incref(ty, value)
       env.set(name, value)
     }
+    SPAlias(inner, name) => {
+      self.bind_pattern(inner, ty, value, env, scope, loops)
+      if is_counted_ty(ty) {
+        scope.push({ ty, value: Some(value), slot: None, cursor: None, })
+      }
+      self.incref(ty, value)
+      env.set(name, value)
+    }
     SPWild => ()
     SPStringLit(_) | SPBytesLit(_) | SPRanged(_, _, _) => ()
     SPOr(branches) =>
@@ -3122,6 +3260,35 @@ fn Lowerer::bind_pattern(
         _ =>
           raise FrontendError(
             "internal lowering error: array pattern against non-array value",
+          )
+      }
+    SPMap(entries, _) =>
+      match ty {
+        ResMap(key_ty, value_ty) => {
+          let keys = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(value, 0),
+          )
+          let values = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(value, 1),
+          )
+          for (key_pat, value_pat, match_absent) in entries {
+            if match_absent {
+              continue
+            }
+            let key_value = self.pattern_key_value(key_pat)
+            let hit = self.container_find(keys, key_ty, key_value)
+            let field_value = self.builder.createLoad(
+              self.elem_type(value_ty),
+              self.element_ptr(values, self.elem_type(value_ty), hit),
+            )
+            self.bind_pattern(value_pat, value_ty, field_value, env, scope, loops)
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: map pattern against non-map value",
           )
       }
   }
@@ -6065,6 +6232,67 @@ fn Lowerer::lower_expr(
         receiver, env, mut_env, loops, "method receiver",
       )
       let arg_values : Array[&@IR.Value] = [receiver_value]
+      for arg in args {
+        arg_values.push(
+          self.lower_as_value(arg, env, mut_env, loops, "method argument"),
+        )
+      }
+      let call = self.builder.createCall(func, arg_values)
+      match expr.ty {
+        ResUnit => None
+        ResInt
+        | ResInt64
+        | ResUInt
+        | ResUInt64
+        | ResInt16
+        | ResUInt16
+        | ResByte
+        | ResChar
+        | ResFloat
+        | ResDouble
+        | ResBool
+        | ResArray(_)
+        | ResFixedArray(_)
+        | ResUninitializedArray(_)
+        | ResArrayView(_)
+        | ResMutArrayView(_)
+        | ResMap(_, _)
+        | ResSet(_)
+        | ResString
+        | ResBytes
+        | ResBytesView
+        | ResStringView
+        | ResV128
+        | ResReadOnlyArray(_)
+        | ResFn(_, _, _)
+        | ResStruct(_)
+        | ResEnum(_)
+        | ResTuple(_)
+        | ResError
+        | ResSourceLoc
+        | ResAny
+        | ResObject(_) => Some((call : &@IR.Value))
+        ResNever =>
+          raise FrontendError(
+            "internal lowering error: impl call has type Never",
+          )
+        ResIter(_) =>
+          raise FrontendError(
+            "internal lowering error: Iter value reached lowering as a materialized value",
+          )
+      }
+    }
+    TEStaticImplCall(func_name, args) => {
+      // No-self associated function: the impl function takes exactly
+      // `args`; no receiver value is materialized.
+      let func = match self.funcs.get(func_name) {
+        Some(func) => func
+        None =>
+          raise FrontendError(
+            "internal lowering error: unknown impl function '\{func_name}'",
+          )
+      }
+      let arg_values : Array[&@IR.Value] = []
       for arg in args {
         arg_values.push(
           self.lower_as_value(arg, env, mut_env, loops, "method argument"),
@@ -15183,25 +15411,59 @@ fn Lowerer::lower_prim(
       }
       None
     }
-    "%int.min" => {
-      // `Int32::min(a, b)`: `a` when `a < b`, else `b` — a branch
-      // on the already-lowered operands so each is evaluated once.
+    "%int.min" | "%int.max" | "%uint.min" | "%uint.max" |
+    "%i64.min" | "%i64.max" | "%u64.min" | "%u64.max" => {
+      // `Int32::min` / `max`, `UInt32::min` / `max`,
+      // `Int64::min` / `max`, `UInt64::min` / `max`: `a` when
+      // `a < b` (min) or `a > b` (max), else `b` — a branch on
+      // the already-lowered operands so each is evaluated once.
+      // Signedness follows the width (i32/i64 signed, u32/u64
+      // unsigned); the result type follows the operand type.
       let a = lower_arg(args[0], "first argument")
       let b = lower_arg(args[1], "second argument")
-      let less = self.builder.createICmpSLT(a, b)
+      let unsigned = name.has_prefix("%uint.") || name.has_prefix("%u64.")
+      let is_max = name.ends_with(".max")
+      let cmp = if unsigned {
+        if is_max {
+          self.builder.createICmpUGT(a, b)
+        } else {
+          self.builder.createICmpULT(a, b)
+        }
+      } else if is_max {
+        self.builder.createICmpSGT(a, b)
+      } else {
+        self.builder.createICmpSLT(a, b)
+      }
       let func = self.builder.getInsertFunction()
-      let a_bb = self.add_block(func, "int_min_a")
-      let b_bb = self.add_block(func, "int_min_b")
-      let merge_bb = self.add_block(func, "int_min_merge")
-      let _ = self.builder.createCondBr(less, a_bb, b_bb)
+      let tag = match name {
+        "%int.min" | "%int.max" => "int"
+        "%uint.min" | "%uint.max" => "uint"
+        "%i64.min" | "%i64.max" => "i64"
+        _ => "u64"
+      }
+      // `int_min_merge` is the historical block name for the
+      // `Int32` case (remaining3_test.mbt pins it); other widths
+      // keep the generic `*_minmax_merge` spelling.
+      let a_bb = self.add_block(func, tag + "_minmax_a")
+      let b_bb = self.add_block(func, tag + "_minmax_b")
+      let merge_bb = self.add_block(
+        func,
+        if tag == "int" { "int_min_merge" } else { tag + "_minmax_merge" },
+      )
+      let _ = self.builder.createCondBr(cmp, a_bb, b_bb)
       self.builder.setInsertPoint(a_bb)
       let _ = self.builder.createBr(merge_bb)
       self.builder.setInsertPoint(b_bb)
       let _ = self.builder.createBr(merge_bb)
       self.builder.setInsertPoint(merge_bb)
+      let int_ty : &@IR.IntegerType = if name.has_prefix("%i64.") || name.has_prefix("%u64.") {
+        (self.i64_ty : &@IR.IntegerType)
+      } else {
+        (self.i32_ty : &@IR.IntegerType)
+      }
       let phi = self.builder.createPHI(
-        (self.i32_ty : &@IR.IntegerType),
-        name=self.fresh_name("int_min_result"),
+        int_ty,
+        name=self.fresh_name(tag + "_minmax_result"),
       )
       let _ = phi.addIncoming(a, a_bb)
       let _ = phi.addIncoming(b, b_bb)
@@ -28689,6 +28951,10 @@ fn Lowerer::cell_back_pattern_bindings(
   scope : Array[OwnedBinding],
 ) -> Unit raise {
   match pattern {
+    SPAlias(inner, name) => {
+      self.cell_back_pattern_bindings(inner, ty, env, mut_env, scope)
+      self.cell_back_pattern_bindings(SPBind(name), ty, env, mut_env, scope)
+    }
     SPBind(name) =>
       match ty {
         ResStruct(struct_name) if self.struct_has_mut_field(struct_name) =>

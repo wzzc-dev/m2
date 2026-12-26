@@ -688,6 +688,10 @@ priv enum TeKind {
   /// `x.method(args...)` trait method call, resolved to the impl
   /// function `impl_<Trait>_<Type>_<method>`.
   TEImplCall(String, TypedExpr, Array[TypedExpr])
+  /// `Trait::associated(args...)` trait call on a no-self method
+  /// (`FromJson::from_json(json, path)`): the impl function takes
+  /// exactly `args` — no receiver value is materialized.
+  TEStaticImplCall(String, Array[TypedExpr])
   /// `HashMap([(k, v), ...])` constructor; `elements` are the
   /// checked seed tuples and `res` the full `ResMap` type (the
   /// element shapes ride along so lowering picks the right array
@@ -2729,6 +2733,7 @@ fn instantiate_struct_decl(decl : SubStruct, values : Array[Ty]) -> SubStruct {
     type_params: [],
     fields,
     is_pub: decl.is_pub,
+    deriving: [],
   }
 }
 
@@ -2750,6 +2755,7 @@ fn instantiate_enum_decl(decl : SubEnum, values : Array[Ty]) -> SubEnum {
     type_params: [],
     variants,
     is_pub: decl.is_pub,
+    deriving: [],
   }
 }
 
@@ -3063,12 +3069,20 @@ fn resolve_decl_ty(ty : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
     TyMap(key, value) =>
       TyMap(resolve_decl_ty(key, ctx), resolve_decl_ty(value, ctx))
     TySet(elem) => TySet(resolve_decl_ty(elem, ctx))
-    TyFn(params, ret, raising) => {
+    TyFn(params, ret, err_ty) => {
       let resolved : Array[Ty] = []
       for param in params {
         resolved.push(resolve_decl_ty(param, ctx))
       }
-      TyFn(resolved, resolve_decl_ty(ret, ctx), raising)
+      // A function type's error type names a declaration too
+      // (`(T) -> U raise?` extracts to `TyNamed("Failure")`), so
+      // resolve it like the parameters and return type; leaving
+      // it raw leaks an unresolved named type into `ty_to_res`.
+      let resolved_err = match err_ty {
+        Some(e) => Some(resolve_decl_ty(e, ctx))
+        None => None
+      }
+      TyFn(resolved, resolve_decl_ty(ret, ctx), resolved_err)
     }
     TyTuple(elems) => {
       let resolved : Array[Ty] = []
@@ -5033,6 +5047,9 @@ fn collect_break_types(
     TEEnumConstr(_, _, arguments) => subs(arguments)
     TEImplCall(_, receiver, arguments) => {
       sub(receiver)
+      subs(arguments)
+    }
+    TEStaticImplCall(_, arguments) => {
       subs(arguments)
     }
     TEIndexGet(array, index) => {
@@ -7079,10 +7096,19 @@ fn primitive_method_prim(
     ("Double", "reinterpret_as_int64") =>
       Some(("%f64_to_i64_reinterpret", [], ResInt64))
     ("Double", "is_nan") => Some(("%f64.is_nan", [], ResBool))
-    // `Int32::min(self, other)` (core `builtin/int.mbt`): dot
+    // `Int32::min` / `Int32::max` (core `builtin/int.mbt`): dot
     // spelling of the qualified form, which extracts directly to
-    // the `%int.min` primitive.
+    // the `%int.min` / `%int.max` primitives.
     ("Int32", "min") => Some(("%int.min", [ResInt], ResInt))
+    ("Int32", "max") => Some(("%int.max", [ResInt], ResInt))
+    // `UInt32::min` / `max`, `Int64::min` / `max`, `UInt64::min` /
+    // `max` (core `builtin/uint.mbt`, `int64.mbt`, `uint64.mbt`).
+    ("UInt32", "min") => Some(("%uint.min", [ResUInt], ResUInt))
+    ("UInt32", "max") => Some(("%uint.max", [ResUInt], ResUInt))
+    ("Int64", "min") => Some(("%i64.min", [ResInt64], ResInt64))
+    ("Int64", "max") => Some(("%i64.max", [ResInt64], ResInt64))
+    ("UInt64", "min") => Some(("%u64.min", [ResUInt64], ResUInt64))
+    ("UInt64", "max") => Some(("%u64.max", [ResUInt64], ResUInt64))
     ("Float", "is_nan") => Some(("%f32.is_nan", [], ResBool))
     ("Float", "from_int") => Some(("%i32.to_f32", [], ResFloat))
     ("Float", "from_double") => Some(("%f64.to_f32", [], ResFloat))
@@ -7797,6 +7823,7 @@ fn check_pattern(
 ) -> Unit raise FrontendError {
   match pat {
     SPWild | SPBind(_) => ()
+    SPAlias(inner, _) => check_pattern(inner, expected, ctx)
     SPStringLit(_) =>
       match expected {
         TyString => ()
@@ -7997,6 +8024,21 @@ fn check_pattern(
             "array pattern cannot match a \{ty_name(expected)} scrutinee",
           )
       }
+    SPMap(entries, _) =>
+      match expected {
+        TyMap(key_ty, value_ty) => {
+          for (key_pat, value_pat, match_absent) in entries {
+            check_pattern(key_pat, key_ty, ctx)
+            if !match_absent {
+              check_pattern(value_pat, value_ty, ctx)
+            }
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "map pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
   }
 }
 
@@ -8013,6 +8055,10 @@ fn bind_pattern(
 ) -> Unit raise FrontendError {
   match pat {
     SPBind(name) => env.set(name, expected)
+    SPAlias(inner, name) => {
+      bind_pattern(inner, expected, env, ctx)
+      env.set(name, expected)
+    }
     SPConstr(variant, arg_pats) =>
       match expected {
         TyEnum(enum_name) => {
@@ -8094,6 +8140,20 @@ fn bind_pattern(
       // Typecheck verified every branch binds the same names, so
       // binding from the first branch fixes the environment.
       bind_pattern(branches[0], expected, env, ctx)
+    SPMap(entries, _) =>
+      match expected {
+        TyMap(_, value_ty) => {
+          for (_, value_pat, match_absent) in entries {
+            if !match_absent {
+              bind_pattern(value_pat, value_ty, env, ctx)
+            }
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: map pattern against non-map type",
+          )
+      }
     _ => ()
   }
 }
@@ -8104,6 +8164,7 @@ fn bind_pattern(
 fn pattern_binds_name(pat : SubPattern) -> Bool {
   match pat {
     SPBind(_) => true
+    SPAlias(_, _) => true
     SPConstr(_, arg_pats) => {
       for arg_pat in arg_pats {
         if pattern_binds_name(arg_pat) {
@@ -8137,6 +8198,14 @@ fn pattern_binds_name(pat : SubPattern) -> Bool {
           false
         }
       }
+    SPMap(entries, _) => {
+      for (_, value_pat, match_absent) in entries {
+        if !match_absent && pattern_binds_name(value_pat) {
+          return true
+        }
+      }
+      false
+    }
     SPOr(branches) =>
       // All branches bind the same names (validated at check
       // time), so the first branch decides whether the pattern
@@ -8484,6 +8553,54 @@ fn check_iter_receiver(
 }
 
 ///|
+/// Like `check_iter_receiver`, but an Array/String/ArrayView/
+/// MutArrayView receiver is accepted and wrapped in a `TEIter`
+/// (core's `Array::all`/`any` iterate over the elements, exactly
+/// like `.iter().all(...)`).
+fn check_iter_receiver_or_container(
+  expr : SubExpr,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  context : String,
+) -> TypedExpr raise FrontendError {
+  let typed = check_expr_mut(
+    expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty,
+    ctx, expected,
+  )
+  match typed.ty {
+    ResIter(_) => typed
+    ResArray(_) | ResString | ResArrayView(_) | ResMutArrayView(_) =>
+      mk(TEIter(typed), iter_elem_ty(typed.ty))
+    ResNever => raise FrontendError("\{context}: expression never returns")
+    other =>
+      raise FrontendError(
+        "\{context}: expected an Iter type, found \{res_name(other)}",
+      )
+  }
+}
+
+fn iter_elem_ty(ty : ResTy) -> ResTy raise FrontendError {
+  match ty {
+    ResArray(elem) => ResIter(elem)
+    ResString => ResIter(ResChar)
+    ResArrayView(elem) => ResIter(elem)
+    ResMutArrayView(elem) => ResIter(elem)
+    _ =>
+      raise FrontendError("internal typecheck error: container has no Iter element type")
+  }
+}
+
+///|
 /// Check an `Iter` predicate closure: `(X) -> Bool`.
 fn check_iter_predicate(
   expr : SubExpr,
@@ -8767,17 +8884,26 @@ fn check_prim(
       }
       mk(TEPrim(name, [arg]), arg.ty)
     }
-    "%int.min" => {
-      // `Int32::min(self, other)` (core `builtin/int.mbt`): the
-      // smaller of two `Int32`s, both operands evaluated once.
-      // Hint both operands as `Int` so plain integer literals
-      // (which would otherwise infer `Int`) bind as `Int32`.
+    "%int.min" | "%int.max" | "%uint.min" | "%uint.max" |
+    "%i64.min" | "%i64.max" | "%u64.min" | "%u64.max" => {
+      // `Int32::min` / `Int32::max`, `UInt32::min` / `max`,
+      // `Int64::min` / `max`, `UInt64::min` / `max` (core
+      // `builtin/int.mbt`, `uint.mbt`, `int64.mbt`, `uint64.mbt`):
+      // the smaller / larger of two integers of one width, both
+      // operands evaluated once. Hint both operands as the width
+      // type so plain integer literals bind as that width.
+      let elem_ty = match name {
+        "%int.min" | "%int.max" => ResInt
+        "%uint.min" | "%uint.max" => ResUInt
+        "%i64.min" | "%i64.max" => ResInt64
+        _ => ResUInt64
+      }
       require_arity(2)
-      let a = check_arg(arg_exprs[0], Some(ResInt))
-      let b = check_arg(arg_exprs[1], Some(ResInt))
-      expect_res(a.ty, ResInt, "inline primitive '\{name}' first argument")
-      expect_res(b.ty, ResInt, "inline primitive '\{name}' second argument")
-      mk(TEPrim(name, [a, b]), ResInt)
+      let a = check_arg(arg_exprs[0], Some(elem_ty))
+      let b = check_arg(arg_exprs[1], Some(elem_ty))
+      expect_res(a.ty, elem_ty, "inline primitive '\{name}' first argument")
+      expect_res(b.ty, elem_ty, "inline primitive '\{name}' second argument")
+      mk(TEPrim(name, [a, b]), elem_ty)
     }
     "%i32_add"
     | "%i64_add"
@@ -13717,8 +13843,10 @@ fn check_expr_mut_try(
     }
     SIterAny(target, fun) => {
       // `it.any(f)` (core `Iter::any`): short-circuits at the first
-      // satisfying element.
-      let target_typed = check_iter_receiver(
+      // satisfying element. An Array/String/view receiver
+      // (`children.any(f)`) iterates over its elements, like the
+      // explicit `.iter()` spelling.
+      let target_typed = check_iter_receiver_or_container(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, "'.any()' on an iterator",
       )
@@ -13737,8 +13865,9 @@ fn check_expr_mut_try(
     }
     SIterAll(target, fun) => {
       // `it.all(f)` (core `Iter::all`): short-circuits at the first
-      // failing element.
-      let target_typed = check_iter_receiver(
+      // failing element. An Array/String/view receiver iterates
+      // over its elements, like the explicit `.iter()` spelling.
+      let target_typed = check_iter_receiver_or_container(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, "'.all()' on an iterator",
       )
@@ -18324,8 +18453,11 @@ fn check_expr_mut_try(
                 else_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
                 effects, resume_ty, ctx, expected, in_try,
               )
+              // A never-returning `else` cannot determine the `if`
+              // type, so the `then` branch must; forward the
+              // caller's `expected` hint to it.
               let then_expected = match else_typed.ty {
-                ResNever => None
+                ResNever => expected
                 _ => Some(else_typed.ty)
               }
               let then_typed = check_expr_mut_try(
@@ -21144,98 +21276,44 @@ fn check_expr_mut_try(
       }
     }
     STraitStaticCall(trait_name, method, arguments) => {
-      // Trait associated function in qualified form (`Hash::hash(v)`,
-      // `Compare::compare(x, y)`): the first argument is the `Self`
-      // value. Resolve it to the program's impl of `method` for the
-      // first argument's type, exactly like a dot call on that value,
-      // and lower through the same `TEImplCall`. Generic impls and
-      // unannotated-parameter impls use the same filling as the dot
-      // path; a generic impl template is rejected here (its type
-      // arguments cannot be bound from a single argument position
-      // without a receiver instantiation record).
+      // Trait associated function in qualified form. Two shapes:
+      // receiver methods (`Hash::hash(v)`, `Compare::compare(x, y)`)
+      // take the `Self` value as the first argument; no-self
+      // associated functions (`FromJson::from_json(json, path)`)
+      // take no `Self` argument and the target type comes from the
+      // call's `expected` type (the enclosing generic call is
+      // already instantiated, so `expected` is concrete). Resolve
+      // either shape to the program's impl of `method` for the
+      // target type, exactly like a dot call on that value. A
+      // generic impl template is rejected here (its type arguments
+      // cannot be bound without a receiver instantiation record).
       if !ctx.traits.contains(trait_name) {
         raise FrontendError(
           "static call '\{trait_name}::\{method}' requires unknown trait '\{trait_name}'",
         )
       }
-      if arguments.length() == 0 {
-        raise FrontendError(
-          "static call '\{trait_name}::\{method}' requires a Self argument in the subset",
-        )
-      }
-      let receiver_typed = check_expr_mut_try(
-        arguments[0],
-        env,
-        mut_env,
-        loops,
-        sigs,
-        ret_ty,
-        generic,
-        records,
-        seen,
-        effects,
-        resume_ty,
-        ctx,
-        expected,
-        in_try,
-      )
-      if receiver_typed.ty is ResNever {
-        raise FrontendError(
-          "static call '\{trait_name}::\{method}' Self argument: expression never returns",
-        )
-      }
-      let self_base = match impl_base_name(res_to_ty(receiver_typed.ty)) {
-        Some(base) => base
+      let trait_decl = match ctx.traits.get(trait_name) {
+        Some(decl) => decl
         None =>
           raise FrontendError(
-            "static call '\{trait_name}::\{method}' is not supported for Self type \{res_name(receiver_typed.ty)} in the subset",
+            "internal typecheck error: unknown trait '\{trait_name}'",
           )
       }
-      let impl_decl = match find_impl(ctx, self_base, method) {
-        Some(impl_decl) => impl_decl
+      let trait_method = match find_trait_method(trait_decl, method) {
+        Some(m) => m
         None =>
           raise FrontendError(
-            "no impl of method '\{method}' for type '\{self_base}' of trait '\{trait_name}'",
+            "trait '\{trait_name}' has no method '\{method}'",
           )
       }
-      if impl_decl.trait_name != trait_name {
-        raise FrontendError(
-          "impl of '\{method}' for '\{self_base}' is for trait '\{impl_decl.trait_name}', not '\{trait_name}'",
-        )
-      }
-      if impl_decl.type_params.length() != 0 ||
-        impl_decl.impl_type_params.length() != 0 {
-        raise FrontendError(
-          "static call '\{trait_name}::\{method}' on a generic impl for '\{self_base}' is not supported in the subset",
-        )
-      }
-      if impl_decl.is_blanket {
-        // A blanket impl is instantiated per receiver type through
-        // the dot-call worklist; a static call has no receiver
-        // instantiation record to bind `Self` against yet.
-        raise FrontendError(
-          "static call '\{trait_name}::\{method}' on a blanket impl for '\{self_base}' is not supported in the subset",
-        )
-      }
-      if arguments.length() != impl_decl.params.length() + 1 {
-        raise FrontendError(
-          "static call '\{trait_name}::\{method}' expects \{impl_decl.params.length() + 1} argument(s), got \{arguments.length()}",
-        )
-      }
-      let filled_params = fill_unannotated_impl_params(
-        impl_decl,
-        ctx,
-        if impl_decl.is_builtin || impl_decl.is_prim {
-          impl_decl.self_ty
-        } else {
-          TyNamed(self_base)
-        },
-      )
-      let typed_args : Array[TypedExpr] = []
-      let mut index = 1
-      while index < arguments.length() {
-        let typed = check_expr_mut_try(
-          arguments[index],
+      if trait_method.has_self {
+        if arguments.length() == 0 {
+          raise FrontendError(
+            "static call '\{trait_name}::\{method}' requires a Self argument in the subset",
+          )
+        }
+        let receiver_typed = check_expr_mut_try(
+          arguments[0],
           env,
           mut_env,
           loops,
@@ -21250,50 +21328,209 @@ fn check_expr_mut_try(
           expected,
           in_try,
         )
-        expect_strict(
-          typed.ty,
-          resolve_decl_ty(filled_params[index - 1].1, ctx),
-          "argument \{index + 1} of static call '\{trait_name}::\{method}'",
-        )
-        typed_args.push(typed)
-        index = index + 1
-      }
-      let call_ret = match impl_decl.ret {
-        TyUnit => {
-          let trait_decl = match ctx.traits.get(impl_decl.trait_name) {
-            Some(decl) => decl
-            None =>
-              raise FrontendError(
-                "internal typecheck error: unknown trait '\{impl_decl.trait_name}'",
-              )
-          }
-          let trait_method = match
-            find_trait_method(trait_decl, impl_decl.method) {
-            Some(method_) => method_
-            None =>
-              raise FrontendError(
-                "internal typecheck error: trait '\{impl_decl.trait_name}' has no method '\{impl_decl.method}'",
-              )
-          }
-          match trait_method.ret {
-            TyNamed(name) if name == "Self" =>
-              if impl_decl.is_builtin || impl_decl.is_prim {
-                impl_decl.self_ty
-              } else {
-                match impl_decl.self_ty {
-                  TyTuple(_) => impl_decl.self_ty
-                  _ => TyNamed(self_base)
-                }
-              }
-            _ => trait_method.ret
-          }
+        if receiver_typed.ty is ResNever {
+          raise FrontendError(
+            "static call '\{trait_name}::\{method}' Self argument: expression never returns",
+          )
         }
-        other => other
+        let self_base = match impl_base_name(res_to_ty(receiver_typed.ty)) {
+          Some(base) => base
+          None =>
+            raise FrontendError(
+              "static call '\{trait_name}::\{method}' is not supported for Self type \{res_name(receiver_typed.ty)} in the subset",
+            )
+        }
+        let impl_decl = match find_impl(ctx, self_base, method) {
+          Some(impl_decl) => impl_decl
+          None =>
+            raise FrontendError(
+              "no impl of method '\{method}' for type '\{self_base}' of trait '\{trait_name}'",
+            )
+        }
+        if impl_decl.trait_name != trait_name {
+          raise FrontendError(
+            "impl of '\{method}' for '\{self_base}' is for trait '\{impl_decl.trait_name}', not '\{trait_name}'",
+          )
+        }
+        if impl_decl.type_params.length() != 0 ||
+          impl_decl.impl_type_params.length() != 0 {
+          raise FrontendError(
+            "static call '\{trait_name}::\{method}' on a generic impl for '\{self_base}' is not supported in the subset",
+          )
+        }
+        if impl_decl.is_blanket {
+          // A blanket impl is instantiated per receiver type through
+          // the dot-call worklist; a static call has no receiver
+          // instantiation record to bind `Self` against yet.
+          raise FrontendError(
+            "static call '\{trait_name}::\{method}' on a blanket impl for '\{self_base}' is not supported in the subset",
+          )
+        }
+        if arguments.length() != impl_decl.params.length() + 1 {
+          raise FrontendError(
+            "static call '\{trait_name}::\{method}' expects \{impl_decl.params.length() + 1} argument(s), got \{arguments.length()}",
+          )
+        }
+        let filled_params = fill_unannotated_impl_params(
+          impl_decl,
+          ctx,
+          if impl_decl.is_builtin || impl_decl.is_prim {
+            impl_decl.self_ty
+          } else {
+            TyNamed(self_base)
+          },
+        )
+        let typed_args : Array[TypedExpr] = []
+        let mut index = 1
+        while index < arguments.length() {
+          let typed = check_expr_mut_try(
+            arguments[index],
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
+            in_try,
+          )
+          expect_strict(
+            typed.ty,
+            resolve_decl_ty(filled_params[index - 1].1, ctx),
+            "argument \{index + 1} of static call '\{trait_name}::\{method}'",
+          )
+          typed_args.push(typed)
+          index = index + 1
+        }
+        let call_ret = match impl_decl.ret {
+          TyUnit => {
+            match trait_method.ret {
+              TyNamed(name) if name == "Self" =>
+                if impl_decl.is_builtin || impl_decl.is_prim {
+                  impl_decl.self_ty
+                } else {
+                  match impl_decl.self_ty {
+                    TyTuple(_) => impl_decl.self_ty
+                    _ => TyNamed(self_base)
+                  }
+                }
+              _ => trait_method.ret
+            }
+          }
+          other => other
+        }
+        mk(
+          TEImplCall(impl_func_name(impl_decl), receiver_typed, typed_args),
+          ty_to_res(resolve_decl_ty(call_ret, ctx)),
+        )
+      } else {
+        // No-self associated function: the target type is the call's
+        // expected type, which is concrete in an instantiated
+        // generic body (`from_json[T : FromJson]`). Generic impl
+        // templates are rejected (binding `Self`'s type arguments
+        // without a receiver instantiation record is not done here).
+        if arguments.length() == 0 {
+          raise FrontendError(
+            "static call '\{trait_name}::\{method}' requires at least one argument in the subset",
+          )
+        }
+        let self_ty = match expected {
+          Some(res) => res_to_ty(res)
+          None =>
+            raise FrontendError(
+              "static call '\{trait_name}::\{method}' needs a type annotation to determine its Self type",
+            )
+        }
+        let self_base = match impl_base_name(self_ty) {
+          Some(base) => base
+          None =>
+            raise FrontendError(
+              "static call '\{trait_name}::\{method}' is not supported for Self type \{ty_name(self_ty)} in the subset",
+            )
+        }
+        let impl_decl = match find_impl(ctx, self_base, method) {
+          Some(impl_decl) => impl_decl
+          None =>
+            raise FrontendError(
+              "no impl of method '\{method}' for type '\{self_base}' of trait '\{trait_name}'",
+            )
+        }
+        if impl_decl.trait_name != trait_name {
+          raise FrontendError(
+            "impl of '\{method}' for '\{self_base}' is for trait '\{impl_decl.trait_name}', not '\{trait_name}'",
+          )
+        }
+        if impl_decl.type_params.length() != 0 ||
+          impl_decl.impl_type_params.length() != 0 {
+          raise FrontendError(
+            "static call '\{trait_name}::\{method}' on a generic impl for '\{self_base}' is not supported in the subset",
+          )
+        }
+        if impl_decl.is_blanket {
+          raise FrontendError(
+            "static call '\{trait_name}::\{method}' on a blanket impl for '\{self_base}' is not supported in the subset",
+          )
+        }
+        if arguments.length() != impl_decl.params.length() {
+          raise FrontendError(
+            "static call '\{trait_name}::\{method}' expects \{impl_decl.params.length()} argument(s), got \{arguments.length()}",
+          )
+        }
+        let filled_params = fill_unannotated_impl_params(
+          impl_decl,
+          ctx,
+          if impl_decl.is_builtin || impl_decl.is_prim {
+            impl_decl.self_ty
+          } else {
+            self_ty
+          },
+        )
+        let typed_args : Array[TypedExpr] = []
+        let mut index = 0
+        while index < arguments.length() {
+          let typed = check_expr_mut_try(
+            arguments[index],
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+            in_try,
+          )
+          expect_strict(
+            typed.ty,
+            resolve_decl_ty(filled_params[index].1, ctx),
+            "argument \{index + 1} of static call '\{trait_name}::\{method}'",
+          )
+          typed_args.push(typed)
+          index = index + 1
+        }
+        let call_ret = match impl_decl.ret {
+          TyUnit => {
+            match trait_method.ret {
+              TyNamed(name) if name == "Self" => self_ty
+              _ => trait_method.ret
+            }
+          }
+          other => other
+        }
+        mk(
+          TEStaticImplCall(impl_func_name(impl_decl), typed_args),
+          ty_to_res(resolve_decl_ty(call_ret, ctx)),
+        )
       }
-      mk(
-        TEImplCall(impl_func_name(impl_decl), receiver_typed, typed_args),
-        ty_to_res(resolve_decl_ty(call_ret, ctx)),
-      )
     }
     SMethodCall(receiver, method, arguments, labelled) => {
       // The receiver is typed without the enclosing `expected`:
@@ -21654,6 +21891,19 @@ fn check_expr_mut_try(
             "no impl of method '\{method}' for type '\{type_name}'",
           )
       }
+      // The dot-call argument count is the rest length: extraction
+      // keeps a receiver spelled with a data name (`fn lt(x, y)`)
+      // in `params`, so the count drops it when the trait method
+      // has a receiver and the impl kept it.
+      let trait_has_self = match ctx.traits.get(impl_decl.trait_name) {
+        Some(decl) => match find_trait_method(decl, impl_decl.method) {
+          Some(m) => m.has_self
+          None => false
+        }
+        None => false
+      }
+      let dot_rest_count = impl_decl.params.length() -
+        (if trait_has_self && !impl_decl.has_self { 1 } else { 0 })
       if impl_decl.is_blanket {
         // A blanket impl (`impl Trait with fn m(self) { ... }`) has
         // no concrete self type: instantiate it once per receiver
@@ -21671,9 +21921,9 @@ fn check_expr_mut_try(
             "generic blanket impl of method '\{method}' for '\{type_name}' is not supported in the subset",
           )
         }
-        if arguments.length() != impl_decl.params.length() {
+        if arguments.length() != dot_rest_count {
           raise FrontendError(
-            "method '\{method}' of '\{type_name}' expects \{impl_decl.params.length()} argument(s), got \{arguments.length()}",
+            "method '\{method}' of '\{type_name}' expects \{dot_rest_count} argument(s), got \{arguments.length()}",
           )
         }
         let concrete_self = res_to_ty(receiver_typed.ty)
@@ -21721,9 +21971,9 @@ fn check_expr_mut_try(
           ty_to_res(resolve_decl_ty(call_ret, ctx)),
         )
       }
-      if arguments.length() != impl_decl.params.length() {
+      if arguments.length() != dot_rest_count {
         raise FrontendError(
-          "method '\{method}' of '\{type_name}' expects \{impl_decl.params.length()} argument(s), got \{arguments.length()}",
+          "method '\{method}' of '\{type_name}' expects \{dot_rest_count} argument(s), got \{arguments.length()}",
         )
       }
       if impl_decl.type_params.length() == 0 &&
@@ -21741,6 +21991,21 @@ fn check_expr_mut_try(
             TyNamed(type_name)
           },
         )
+        // `filled_params` may still carry the receiver entry
+        // (data-name spelling); the dot-call arguments line up
+        // with the rest entries after it.
+        let arg_params : Array[(String, Ty)] = if impl_decl.params.length() >
+          dot_rest_count {
+          let rest : Array[(String, Ty)] = []
+          let mut j = 1
+          while j < filled_params.length() {
+            rest.push(filled_params[j])
+            j = j + 1
+          }
+          rest
+        } else {
+          filled_params
+        }
         let typed_args : Array[TypedExpr] = []
         let mut index = 0
         for arg in arguments {
@@ -21753,7 +22018,7 @@ fn check_expr_mut_try(
           // `ty_to_res` does not accept directly.
           expect_strict(
             typed.ty,
-            resolve_decl_ty(filled_params[index].1, ctx),
+            resolve_decl_ty(arg_params[index].1, ctx),
             "argument \{index + 1} of method '\{method}'",
           )
           typed_args.push(typed)
@@ -21989,6 +22254,10 @@ fn expect_function_result(
 fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
   match pat {
     SPBind(name) => bound.push(name)
+    SPAlias(inner, name) => {
+      collect_pattern_bindings(inner, bound)
+      bound.push(name)
+    }
     SPConstr(_, arg_pats) =>
       for arg_pat in arg_pats {
         collect_pattern_bindings(arg_pat, bound)
@@ -22014,6 +22283,12 @@ fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
       // first branch only, or each name would be recorded once
       // per branch.
       collect_pattern_bindings(branches[0], bound)
+    SPMap(entries, _) =>
+      for (_, value_pat, match_absent) in entries {
+        if !match_absent {
+          collect_pattern_bindings(value_pat, bound)
+        }
+      }
     _ => ()
   }
 }
@@ -22026,6 +22301,7 @@ fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
 /// `collect_name_refs`).
 fn collect_pattern_variant_refs(pat : SubPattern, out : Array[String]) -> Unit {
   match pat {
+    SPAlias(inner, _) => collect_pattern_variant_refs(inner, out)
     SPConstr(variant, arg_pats) => {
       if !out.contains(variant) {
         out.push(variant)
@@ -22049,6 +22325,12 @@ fn collect_pattern_variant_refs(pat : SubPattern, out : Array[String]) -> Unit {
     SPOr(branches) =>
       for branch in branches {
         collect_pattern_variant_refs(branch, out)
+      }
+    SPMap(entries, _) =>
+      for (_, value_pat, match_absent) in entries {
+        if !match_absent {
+          collect_pattern_variant_refs(value_pat, out)
+        }
       }
     _ => ()
   }
@@ -24104,6 +24386,7 @@ fn instantiate_impl(
     is_builtin: decl.is_builtin,
     self_binder_name: decl.self_binder_name,
     has_self_param: decl.has_self_param,
+    has_self: decl.has_self,
     self_mutable: decl.self_mutable,
     is_blanket: decl.is_blanket,
   }
@@ -24141,6 +24424,7 @@ fn instantiate_blanket_impl(decl : SubImpl, concrete_self : Ty) -> SubImpl {
     is_builtin: decl.is_builtin,
     self_binder_name: decl.self_binder_name,
     has_self_param: decl.has_self_param,
+    has_self: decl.has_self,
     self_mutable: decl.self_mutable,
     is_blanket: false,
   }
@@ -24206,7 +24490,15 @@ fn fill_unannotated_impl_params(
     Some(method) => method
     None => return impl_decl.params
   }
-  if trait_method.params.length() != impl_decl.params.length() {
+  // Extraction drops the receiver from `params` only when the
+  // first parameter is spelled `self`/`_`; a receiver spelled
+  // with a data name (`fn not_equal(x, y)`) stays in `params`.
+  // In that case the first entry fills from the trait's receiver
+  // position, which is already dropped from `trait_method.params`
+  // (the rest list), so the fill index is one less for the
+  // receiver entry and matches the rest list afterwards.
+  let offset = if trait_method.has_self && !impl_decl.has_self { 1 } else { 0 }
+  if trait_method.params.length() + offset != impl_decl.params.length() {
     return impl_decl.params
   }
   // The trait parameter type is taken as written: for a generic
@@ -24223,7 +24515,16 @@ fn fill_unannotated_impl_params(
     let (name, param_ty) = pair
     match param_ty {
       TyVar(var_name) if var_name == UNANNOTATED_PARAM =>
-        filled.push((name, subst_self_ty(trait_method.params[i].1, self_ty)))
+        // The receiver entry (kept only when the impl spelled it
+        // with a data name) fills from the self type directly;
+        // the rest fill from the trait's rest list.
+        if offset != 0 && i == 0 {
+          filled.push((name, self_ty))
+        } else {
+          filled.push(
+            (name, subst_self_ty(trait_method.params[i - offset].1, self_ty)),
+          )
+        }
       _ => filled.push(pair)
     }
     i = i + 1
@@ -24291,16 +24592,76 @@ fn check_impl_with_name(
   // parameters substituted by `instantiate_impl`, so the
   // substitution here covers the remaining `type_params` /
   // `impl_type_params` of the (possibly generic) declaration.
+  // The trait declaration is authoritative for receiver-ness.
+  // Extraction drops the receiver from `params` only when the
+  // first parameter is spelled `self`/`_`; a receiver spelled with
+  // a data name (`fn not_equal(x, y)`) stays in `params` and is
+  // re-typed as the self type here. A no-self trait method
+  // (`FromJson::from_json`) keeps every parameter as-is and
+  // synthesizes no receiver.
+  let trait_method = match ctx.traits.get(impl_decl.trait_name) {
+    Some(decl) => match find_trait_method(decl, impl_decl.method) {
+      Some(method) => Some(method)
+      None => None
+    }
+    None => None
+  }
   let filled_params = fill_unannotated_impl_params(impl_decl, ctx, self_ty)
   let params : Array[(String, Ty)] = []
-  // A zero-parameter inline-primitive impl has no receiver
-  // parameter at all; every other impl method binds the receiver
-  // first, under the declared binder (or the synthetic `self`).
-  if impl_decl.has_self_param {
-    params.push((impl_decl.self_binder_name, self_ty))
+  // Whether the receiver is bound as a separate first parameter
+  // (synthesized from `self_binder_name`) rather than carried as
+  // the first entry of `filled_params`. Prim stubs always bind it
+  // (the trait may not even be in scope for per-file builtin
+  // compiles), and a zero-parameter body impl binds the synthetic
+  // `self` the body may refer to even though extraction recorded
+  // no receiver. Otherwise the trait's `has_self` decides: a
+  // no-self trait method has no receiver parameter at all, and a
+  // has-self method whose impl spelled the receiver with a data
+  // name carries it in `filled_params`.
+  let trait_has_self = match trait_method {
+    Some(method_) => method_.has_self
+    None => true
   }
-  for pair in filled_params {
-    params.push(pair)
+  let bind_receiver = impl_decl.is_prim ||
+    (impl_decl.has_self_param && impl_decl.params.length() == 0) ||
+    (trait_has_self && impl_decl.has_self)
+  match trait_method {
+    Some(method_) if method_.has_self =>
+      if bind_receiver {
+        if impl_decl.has_self_param {
+          params.push((impl_decl.self_binder_name, self_ty))
+        }
+        for pair in filled_params {
+          params.push(pair)
+        }
+      } else {
+        // The receiver is still the first parameter (under its
+        // data binder name); keep its name and the rest as
+        // declared, but type it as the self type.
+        match filled_params {
+          [] => ()
+          [first, ..] => {
+            params.push((first.0, self_ty))
+            let mut j = 1
+            while j < filled_params.length() {
+              params.push(filled_params[j])
+              j = j + 1
+            }
+          }
+        }
+      }
+    _ => {
+      // No-self trait method: no receiver parameter is
+      // synthesized. Prim stubs and unknown-trait impls spelled
+      // with a `self` first parameter still bind the receiver
+      // first (the trait may not be in scope).
+      if bind_receiver && impl_decl.has_self_param {
+        params.push((impl_decl.self_binder_name, self_ty))
+      }
+      for pair in filled_params {
+        params.push(pair)
+      }
+    }
   }
   // The parser reports no return type on an impl method whose
   // header omits `-> T`; inherit it from the trait declaration
@@ -24335,14 +24696,29 @@ fn check_impl_with_name(
   // function so `check_one_func`'s receiver `mut_env` seeding and
   // `lower_function`'s receiver alloca apply, exactly as for
   // `Type::method` declarations. Primitive impls keep `None`:
-  // their bodies are `SPrim` stubs with no field assignment.
-  let receiver : String? = if impl_decl.is_prim {
+  // their bodies are `SPrim` stubs with no field assignment. A
+  // no-self associated function has no receiver binding at all.
+  let no_receiver = impl_decl.is_prim ||
+    (match trait_method {
+      Some(m) => !m.has_self
+      None => true
+    })
+  let receiver : String? = if no_receiver {
     None
   } else {
     match impl_decl.self_ty {
       TyNamed(_) | TyStruct(_) | TyEnum(_) => Some(impl_self_name(impl_decl))
       _ => None
     }
+  }
+  // The impl's error channel comes from its trait method (an impl
+  // may omit the `raise` clause, as most `FromJson` impls do);
+  // `check_one_func` keys `in_try` off `err_ty is Some(_)`, so a
+  // no-self impl of a raising trait must carry the channel or its
+  // `raise` sites would be rejected.
+  let err_ty = match trait_method {
+    Some(method) => method.err_ty
+    None => None
   }
   let func : SubFunc = {
     name: func_name,
@@ -24357,7 +24733,7 @@ fn check_impl_with_name(
       kinds
     },
     ret,
-    err_ty: None,
+    err_ty,
     body: Some(impl_decl.body),
     is_pub: false,
     intrinsic: None,
@@ -24518,6 +24894,7 @@ fn builtin_option_decl() -> SubEnum {
       { name: "None", args: [], },
     ],
     is_pub: false,
+    deriving: [],
   }
 }
 
@@ -24540,6 +24917,7 @@ fn builtin_result_decl() -> SubEnum {
       { name: "Ok", args: [TyVar("T")], },
     ],
     is_pub: false,
+    deriving: [],
   }
 }
 
@@ -24558,6 +24936,7 @@ fn builtin_stringbuilder_decl() -> SubStruct {
     type_params: [],
     fields: [{ name: "val", ty: TyString, mut_: true, is_priv: false, }],
     is_pub: false,
+    deriving: [],
   }
 }
 
@@ -24673,6 +25052,7 @@ fn builtin_failure_decl() -> SubEnum {
     type_params: [],
     variants: [{ name: "Failure", args: [TyString], }],
     is_pub: false,
+    deriving: [],
   }
 }
 
@@ -27996,6 +28376,18 @@ fn rewrite_variant_refs(
       }
       SPRanged(lo, hi, inclusive_hi) =>
         SPRanged(rewrite_pattern(lo), rewrite_pattern(hi), inclusive_hi)
+      SPAlias(inner, name) => SPAlias(rewrite_pattern(inner), name)
+      SPMap(entries, is_closed) => {
+        let new_entries : Array[(SubPattern, SubPattern, Bool)] = []
+        for (key_pat, value_pat, match_absent) in entries {
+          new_entries.push((
+            rewrite_pattern(key_pat),
+            rewrite_pattern(value_pat),
+            match_absent,
+          ))
+        }
+        SPMap(new_entries, is_closed)
+      }
       _ => pat
     }
   }
@@ -30458,6 +30850,7 @@ fn check_program_with_imports(
       is_builtin: decl.is_builtin,
       self_binder_name: decl.self_binder_name,
       has_self_param: decl.has_self_param,
+      has_self: decl.has_self,
       self_mutable: decl.self_mutable,
       is_blanket: decl.is_blanket,
     })
@@ -31529,6 +31922,11 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
           walk(arg)
         }
       }
+      TEStaticImplCall(_, args) => {
+        for arg in args {
+          walk(arg)
+        }
+      }
       TEHashMapNew(elements, _) =>
         for element in elements {
           walk(element)
@@ -31746,6 +32144,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
 fn is_catchall_pattern(pattern : SubPattern) -> Bool {
   match pattern {
     SPWild | SPBind(_) => true
+    SPAlias(inner, _) => is_catchall_pattern(inner)
     SPConstr(_, args) => {
       let mut index = 0
       while index < args.length() {
@@ -31793,6 +32192,11 @@ fn is_catchall_pattern(pattern : SubPattern) -> Bool {
       }
       true
     }
+    // A map pattern with a concrete key only matches maps holding
+    // that key, so it is never a catch-all (an empty open map
+    // pattern would match everything, but the subset treats the
+    // shape conservatively as non-catch-all).
+    SPMap(_, _) => false
     _ => false
   }
 }
@@ -32499,7 +32903,14 @@ fn check_program(
         )
       }
     }
-    if impl_decl.params.length() != trait_method.params.length() {
+    // Extraction drops the receiver only when the first parameter
+    // is spelled `self`/`_`; a receiver spelled with a data name
+    // (`fn not_equal(x, y)`) stays in `params`. So the impl list
+    // has either the trait's rest length or one more (the
+    // receiver), never fewer.
+    let expected_count = trait_method.params.length() +
+      (if trait_method.has_self && !impl_decl.has_self { 1 } else { 0 })
+    if impl_decl.params.length() != expected_count {
       raise FrontendError(
         "impl of '\{impl_decl.trait_name}.\{impl_decl.method}' for '\{self_base}' has \{impl_decl.params.length()} parameter(s), but the trait declares \{trait_method.params.length()}",
       )
@@ -33695,6 +34106,11 @@ fn collect_container_types(
             walk(arg)
           }
         }
+        TEStaticImplCall(_, args) => {
+          for arg in args {
+            walk(arg)
+          }
+        }
         TEHashMapNew(elements, _) =>
           for element in elements {
             walk(element)
@@ -34712,6 +35128,11 @@ fn collect_tuple_types(
         }
         TEImplCall(_, receiver, args) => {
           walk(receiver)
+          for arg in args {
+            walk(arg)
+          }
+        }
+        TEStaticImplCall(_, args) => {
           for arg in args {
             walk(arg)
           }
