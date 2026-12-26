@@ -511,7 +511,7 @@ test "HashMap and HashSet: clear/is_empty on a non-container is rejected" {
       #|  if n.is_empty() { 1 } else { 0 }
       #|}
     ),
-    "'.is_empty()' is only supported on Array, FixedArray, ArrayView, MutArrayView, Bytes, BytesView, HashMap and HashSet in the subset",
+    "'.is_empty()' is only supported on Array, FixedArray, ArrayView, MutArrayView, Bytes, BytesView, String, StringView, HashMap and HashSet in the subset",
   )
 }
 

@@ -334,8 +334,11 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
+  // Record patterns are supported on struct scrutinees (see
+  // mini_record); on an `Int` scrutinee they are rejected as a
+  // struct-only pattern.
   expect_failure(
-    record_pattern, "record patterns are not supported in the subset",
+    record_pattern, "record pattern can only match a struct scrutinee in the subset",
   )
   let map_pattern =
     #|fn f(x : Int) -> Int {
@@ -344,7 +347,11 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(map_pattern, "map patterns are not supported in the subset")
+  // Map patterns are supported on HashMap[String, _] scrutinees
+  // (see mini_map); on an `Int` scrutinee they are rejected.
+  expect_failure(
+    map_pattern, "map pattern can only match a HashMap[String, _] scrutinee in the subset",
+  )
   // Range and or-patterns are supported now (see
   // match_patterns_test.mbt); only non-literal bounds and
   // inconsistently-binding or-branches are rejected.
@@ -376,9 +383,9 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(
-    alias_pattern, "aliased patterns are not supported in the subset",
-  )
+  // Aliased patterns are supported (see SPMap-era tests); the
+  // alias binds the scrutinee value, so `0 as y` compiles.
+  let _ = ir_of(alias_pattern)
   let typed_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {

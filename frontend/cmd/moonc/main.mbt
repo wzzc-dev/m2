@@ -910,13 +910,14 @@ fn read_package_sources(dir : String, target : String) -> String? raise {
   let mut combined = ""
   for name_v in listing.split("\n") {
     let name = name_v.to_owned()
-    // `*_test.mbt` files are test-only: they are not part of the
-    // library surface, and a blackbox `*_test.mbt` may import
-    // the package it tests, which would look like a self-cycle
-    // when the dependency is merged.
+    // `*_test.mbt` / `*_wbtest.mbt` files are test-only: they are
+    // not part of the library surface, and a blackbox `*_test.mbt`
+    // may import the package it tests, which would look like a
+    // self-cycle when the dependency is merged.
     if name.ends_with(".mbt") &&
       !name.starts_with("__generated_driver") &&
-      !name.ends_with("_test.mbt") {
+      !name.ends_with("_test.mbt") &&
+      !name.ends_with("_wbtest.mbt") {
       match file_targets.get(name) {
         Some(gate) if !file_targets_include(gate, target) => ()
         _ => {

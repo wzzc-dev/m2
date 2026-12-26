@@ -242,7 +242,7 @@ test "trait static calls reject unknown traits, unknown impls and zero-argument 
     #|}
   expect_failure(
     source + "\nfn bad() -> Int32 { Nope::hash(1) }",
-    "unsupported 'Nope::hash' in the subset",
+    "static call 'Nope::hash' requires unknown trait 'Nope'",
   )
   expect_failure(
     source + "\nfn bad2() -> Int32 { Hash::hash(1) }",
@@ -250,6 +250,6 @@ test "trait static calls reject unknown traits, unknown impls and zero-argument 
   )
   expect_failure(
     source + "\nfn bad3() -> Int32 { Default::default() }",
-    "unsupported 'Default::default' in the subset",
+    "static call 'Default::default' requires a Self argument in the subset",
   )
 }

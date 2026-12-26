@@ -276,25 +276,21 @@ test "unsupported-intrinsic: rev_iter on a wrong receiver is rejected" {
 }
 
 ///|
-test "Show::output stays rejected (logger trait-object dispatch)" {
+test "Show::output on a non-Show type is rejected" {
   let bad =
     #|fn f(logger : &Logger) -> Unit { Show::output(1, logger) }
-  expect_failure(bad, "unsupported 'Show::output' in the subset")
+  expect_failure(bad, "no impl of method 'output' for type 'Int32' of trait 'Show'")
   let bad_zero =
     #|fn f() -> Unit { Show::output() }
-  expect_failure(bad_zero, "unsupported 'Show::output' in the subset")
+  expect_failure(bad_zero, "Show::output")
 }
 
 ///|
-test "TemplateWriting <+ stays rejected (char.mbt / v128.mbt trigger)" {
-  let bad_plain =
-    #|fn f(logger : &Logger) -> Unit { logger <+ "hi" }
-  expect_failure(
-    bad_plain, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
-  let bad_interp =
-    #|fn f(logger : &Logger, x : Int) -> Unit { logger <+ "v=\{x}" }
-  expect_failure(
-    bad_interp, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
+test "TemplateWriting <+ on a &Logger dispatches through the trait object" {
+  let source =
+    #|fn f(logger : &Logger, x : Int) -> Unit {
+    #|  logger <+ "v=\{x}"
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "impl_Logger_StringBuilder_write_string")
 }

@@ -54,13 +54,15 @@ test "bool to_int: Bool::to_int widens to Int 0/1" {
 }
 
 ///|
-test "bool to_int: to_int on a Double is rejected" {
-  expect_failure(
+test "bool to_int: to_int on a Double truncates" {
+  // `Double::to_int` is the saturating `%f64_to_i32_saturate` prim,
+  // so the dot spelling compiles.
+  let ir = ir_of(
     (
-      #|fn bad(x : Double) -> Int { x.to_int() }
+      #|fn f(x : Double) -> Int { x.to_int() }
     ),
-    "only supported on Char and Bool",
   )
+  assert_has(ir, "prim_sat_i32_mid")
 }
 
 ///|
@@ -319,13 +321,16 @@ test "fixedarray index set: writes through a let binding" {
 }
 
 ///|
-test "fixedarray index set: non-variable receiver is rejected" {
-  expect_failure(
+test "fixedarray index set: index-chain receiver writes in place" {
+  // A FixedArray write through an index chain is allowed: lowering
+  // evaluates the receiver to a fresh owned reference, writes the
+  // payload in place, and releases it.
+  let _ = ir_of(
     (
-      #|fn bad(xs : Array[FixedArray[Int]]) -> Unit {
+      #|fn f(xs : Array[FixedArray[Int]]) -> Int {
       #|  xs[0][1] = 7
+      #|  xs[0][1]
       #|}
     ),
-    "FixedArray receiver must be a variable",
   )
 }

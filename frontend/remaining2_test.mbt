@@ -241,26 +241,32 @@ test "Array::blit_to stays rejected (capacity model)" {
 
 ///|
 test "Default::default stays rejected (no Self to fill)" {
+  // A zero-argument static call of a `has_self_param` trait method
+  // is rejected naming the missing Self argument (the
+  // `STraitStaticCall` fallthrough), not as an unsupported form.
   let bad =
     #|fn zero() -> Int {
     #|  let zero = Default::default()
     #|  zero
     #|}
-  expect_failure(bad, "unsupported 'Default::default' in the subset")
+  expect_failure(
+    bad, "static call 'Default::default' requires a Self argument in the subset",
+  )
   let bad2 =
     #|fn zero2() -> Int {
     #|  (Default::default() : Int)
     #|}
-  expect_failure(bad2, "unsupported 'Default::default' in the subset")
+  expect_failure(
+    bad2, "static call 'Default::default' requires a Self argument in the subset",
+  )
 }
 
 ///|
-test "<+ stays rejected (no &Logger dispatch)" {
-  let bad =
+test "<+ on a &Logger dispatches through the trait object" {
+  let source =
     #|fn write_demo(logger : &Logger, msg : String) -> Unit {
     #|  logger <+ "value: \{msg}"
     #|}
-  expect_failure(
-    bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
+  let ir = ir_of(source)
+  assert_has(ir, "impl_Logger_StringBuilder_write_string")
 }

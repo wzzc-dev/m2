@@ -259,13 +259,25 @@ test "FixedArray slicing produces an ArrayView" {
 }
 
 ///|
-test "FixedArray rejects writes through immutable bindings" {
+test "FixedArray writes through a field or index chain receiver" {
   // Index writes through a `let` binding are allowed (core
-  // `FixedArray` values are mutable through any binding); only a
-  // non-variable receiver is rejected.
-  expect_failure(
-    "fn f(xs : Array[FixedArray[Int]]) -> Int { xs[0][0] = 9; xs[0][0] }", "index assignment target: FixedArray receiver must be a variable in the subset",
+  // `FixedArray` values are mutable through any binding), and so
+  // are writes through a field or index chain: lowering evaluates
+  // the receiver to a fresh owned reference, writes in place, and
+  // releases it.
+  let _ = ir_of(
+    "fn f(xs : Array[FixedArray[Int]]) -> Int { xs[0][0] = 9; xs[0][0] }",
   )
+  let struct_source =
+    #|struct Box {
+    #|  digits : FixedArray[Int]
+    #|}
+    #|fn f() -> Int {
+    #|  let mut b = Box::{ digits: [1, 2, 3] }
+    #|  b.digits[0] = 9
+    #|  b.digits[0]
+    #|}
+  let _ = ir_of(struct_source)
   // `.set()` on a FixedArray is allowed only through a `let mut`
   // binding (its lowering bounds-checks, unlike plain `Array::set`).
   expect_failure(
@@ -330,12 +342,13 @@ test "FixedArray unsafe_view lowers as an owned-reference transfer" {
   assert_not_has(ir, "icmp slt i32")
   assert_has(ir, "call ptr @mb_regular_make_raw(i32 ")
   assert_has(ir, "@moonbit_layout_table_data")
-  // The FixedArray parameter is incref'd on entry and the
-  // `unsafe_get` load increfs the (scalar) element a no-op — count
-  // exactly the 3 incref sites the module template emits for a
-  // parameter-only program; the view transfer itself adds none.
+  // The FixedArray parameter is incref'd on entry, and each read
+  // of the `let` binding (`v.length()`, `v.unsafe_get(1)`) takes a
+  // fresh owned reference on the view (dropped after each use) —
+  // the view transfer itself adds none. `debug_assert`'s template
+  // adds one more, for 5 splits.
   let incref_parts = ir.split("call void @moonbit_incref(ptr")
-  if incref_parts.length() != 4 {
+  if incref_parts.length() != 5 {
     fail("unexpected moonbit_incref count for a transfer-only unsafe_view")
   }
   let riscv = riscv_of(source)

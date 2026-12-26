@@ -285,11 +285,11 @@ test "template writing appends to a StringBuilder" {
 ///|
 test "template writing on a non-StringBuilder receiver is rejected" {
   let bad =
-    #|fn write_demo(logger : &Logger, msg : String) -> Unit {
+    #|fn write_demo(logger : Int, msg : String) -> Unit {
     #|  logger <+ "value: \{msg}"
     #|}
   expect_failure(
-    bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
+    bad, "template writing '<+' requires a 'StringBuilder' or '&Logger' receiver in the subset, found Int",
   )
 }
 

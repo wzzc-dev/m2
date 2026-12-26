@@ -179,12 +179,12 @@ test "Default::default stays rejected" {
 }
 
 ///|
-test "Show::output stays rejected" {
+test "Show::output on a non-Show type is rejected" {
   let bad =
     #|fn bad() -> Unit {
     #|  Show::output(1, 2)
     #|}
-  expect_failure(bad, "unsupported 'Show::output' in the subset")
+  expect_failure(bad, "no impl of method 'output' for type 'Int32' of trait 'Show'")
 }
 
 ///|
@@ -195,6 +195,6 @@ test "TemplateWriting <+ stays rejected" {
     #|  logger <+ "x"
     #|}
   expect_failure(
-    bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found Int",
+    bad, "template writing '<+' requires a 'StringBuilder' or '&Logger' receiver in the subset, found Int",
   )
 }

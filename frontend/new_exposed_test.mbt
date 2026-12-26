@@ -318,14 +318,13 @@ test "unsupported-intrinsic: code_unit_iter with map stage" {
 }
 
 ///|
-test "unsupported-intrinsic: code_unit_iter on String rejected" {
-  expect_failure(
+test "code_unit_iter on String lowers through the StringView path" {
+  let ir = ir_of(
     (
-      #|#intrinsic("%stringview.code_unit_iter")
-      #|pub fn String::code_unit_iter(self : String) -> Iter[UInt16] {
-      #|  self.iter()
+      #|fn f(s : String) -> Int {
+      #|  s.code_unit_iter().count()
       #|}
     ),
-    "only defined on StringView",
   )
+  assert_has(ir, "iter_string_view")
 }

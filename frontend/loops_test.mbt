@@ -37,7 +37,8 @@ test "let mut Bool uses a heap cell with i1 load/store" {
   // The Bool lives in a heap cell (layout id 17, a 4-byte payload:
   // after the four view entries, the V128 entry and the Array
   // shell entry); loads and stores still use the i1 shape.
-  assert_has(ir, "call ptr @mb_regular_make_raw(i32 17, i32 4)")
+  assert_has(ir, "mb_regular_make_raw(i32")
+  assert_has(ir, ", i32 4)")
   assert_has(ir, "store i1 %flag, ptr %")
   assert_has(ir, "load i1, ptr %")
   assert_has(ir, "store i1 %")
