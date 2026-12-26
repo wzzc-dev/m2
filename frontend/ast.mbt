@@ -923,6 +923,17 @@ priv enum SubExpr {
   /// `SStructLit`; without a resolvable struct expectation it is
   /// rejected. `loc` is kept for that diagnostic.
   SAnonRecordLit(Array[(String, SubExpr)], @basic.Location)
+  /// `{ ..record, field: expr, ... }` record update. `type_name`
+  /// is the explicit `T::{ ..record, ... }` spelling when present
+  /// (already resolved and prefixed like `SStructLit`); otherwise
+  /// the struct type is taken from the record expression's type
+  /// (or an enclosing `ResStruct` expectation). Typecheck checks
+  /// the record once, then builds a full field list — inherited
+  /// fields read through `SField` from the record, overridden
+  /// fields from the given expressions — and re-checks it as an
+  /// `SStructLit`, so the same field-count / duplicate / missing
+  /// validation applies exactly.
+  SRecordUpdate(String?, SubExpr, Array[(String, SubExpr)], @basic.Location)
   /// `x.field` (struct field read; also used for enum payload access
   /// only via `match` patterns, never directly).
   SField(SubExpr, String)
@@ -9983,9 +9994,28 @@ fn extract_expr(
       )
     }
     RecordUpdate(type_name~, record~, fields~, loc~) => {
-      raise error_at(
+      // `{ ..record, field: expr, ... }` (optionally spelled
+      // `T::{ ..record, ... }`): keep the record and the given
+      // fields as a dedicated node; typecheck resolves the struct
+      // type and re-checks the desugared full literal as an
+      // `SStructLit`. A pun field carries the label as its own
+      // expression, like in `Record`.
+      let extracted : Array[(String, SubExpr)] = []
+      for field in fields.to_array() {
+        extracted.push((field.label.name, extract_expr(field.expr, ctx)))
+      }
+      let record_type_name = match type_name {
+        Some(tn) =>
+          Some(
+            prefix_named_type(resolve_type_name(tn.name, ctx, tn.loc), ctx),
+          )
+        None => None
+      }
+      SRecordUpdate(
+        record_type_name,
+        extract_expr(record, ctx),
+        extracted,
         loc,
-        "record update expression is not supported in the subset",
       )
     }
     RegexMatch(expr~, pat~, bindings~, loc~) => {
@@ -16415,10 +16445,15 @@ fn extern_c_symbol(stubs : @syntax.FuncStubs) -> String? {
 /// boundary in this subset: the scalar widths (`Int`/`UInt`/
 /// `Int16`/`UInt16`/`Byte`/`Char` -> `i32`, `Int64`/`UInt64` ->
 /// `i64`, `Float` -> `f32`, `Double` -> `f64`, `Bool` -> `i1`,
-/// `Unit` -> `void` on the return side). Heap objects (String,
-/// containers, structs, enums, functions) and generic/type
-/// parameters have no agreed C representation here, so they are
-/// rejected explicitly instead of silently miscompiling.
+/// `Unit` -> `void` on the return side). The runtime-owned heap
+/// representations (`String`, `Bytes`, `BytesView`, `StringView`)
+/// also cross as a single `ptr` — the C side hands over (or takes
+/// ownership of) a refcounted heap object with the same layout the
+/// lowering already uses for these types (core's
+/// `async/test_programs/dump_env` returns `Bytes` from `next_entry`).
+/// Other heap objects (containers, structs, enums, functions) and
+/// generic/type parameters have no agreed C representation here, so
+/// they are rejected explicitly instead of silently miscompiling.
 fn is_extern_c_scalar(ty : Ty) -> Bool {
   match ty {
     TyInt
@@ -16432,17 +16467,22 @@ fn is_extern_c_scalar(ty : Ty) -> Bool {
     | TyFloat
     | TyDouble
     | TyBool
-    | TyUnit => true
+    | TyUnit
+    | TyString
+    | TyBytes
+    | TyBytesView
+    | TyStringView => true
     _ => false
   }
 }
 
 ///|
 /// Reject an `extern "C"` declaration whose signature leaves the
-/// scalar set. The diagnostic names the function and the
-/// offending position so a core declaration needing a heap
-/// representation (e.g. `extern "C" fn foo(s : String)`) fails
-/// loudly at extraction rather than at link time.
+/// scalar / runtime-owned heap set. The diagnostic names the
+/// function and the offending position so a core declaration
+/// needing a representation with no agreed C form (e.g.
+/// `extern "C" fn foo(xs : Array[Int])`) fails loudly at
+/// extraction rather than at link time.
 fn check_extern_c_shape(
   name : String,
   params : Array[(String, Ty)],
@@ -16453,14 +16493,14 @@ fn check_extern_c_shape(
     if !is_extern_c_scalar(param_ty) {
       raise error_at(
         loc,
-        "unsupported extern \"C\" shape for '\{name}': parameter '\{param_name}' has type \{ty_name(param_ty)} (only scalar types cross the C boundary in the subset)",
+        "unsupported extern \"C\" shape for '\{name}': parameter '\{param_name}' has type \{ty_name(param_ty)} (only scalar and runtime-owned heap types cross the C boundary in the subset)",
       )
     }
   }
   if !is_extern_c_scalar(ret) {
     raise error_at(
       loc,
-      "unsupported extern \"C\" shape for '\{name}': return type \{ty_name(ret)} (only scalar types cross the C boundary in the subset)",
+      "unsupported extern \"C\" shape for '\{name}': return type \{ty_name(ret)} (only scalar and runtime-owned heap types cross the C boundary in the subset)",
     )
   }
 }

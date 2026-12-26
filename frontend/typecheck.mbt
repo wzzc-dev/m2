@@ -6155,6 +6155,9 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       }
       false
     }
+    SRecordUpdate(_, record, fields, _) =>
+      expr_contains_break_to(record, target) ||
+      subexprs_contain_break_to(fields.map(fn(pair) { pair.1 }), target)
     SEnumConstr(_, arguments) =>
       subexprs_contain_break_to(arguments.map(fn(pair) { pair.1 }), target)
     SMethodCall(receiver, _, arguments, labelled) =>
@@ -22117,6 +22120,112 @@ fn check_expr_mut_try(
           }
       }
     }
+    SRecordUpdate(type_name_opt, record, fields, loc) => {
+      // `{ ..record, field: expr, ... }`: check the record once,
+      // then build the full field list (inherited fields read
+      // through `SField` from the record, overridden fields from
+      // the given expressions) and re-check it as an `SStructLit`,
+      // reusing the field-count, duplicate and missing-field
+      // validation exactly. The struct type comes from the
+      // explicit `T::{ ... }` spelling, else the record's own
+      // type, else an enclosing `ResStruct` expectation.
+      // The base value is only *typed* here to resolve the struct
+      // type; the `SStructLit` re-check below checks it once more
+      // through the inherited `SField` reads. Typing is pure, so
+      // the duplicate check has no observable side effect.
+      let record_typed = check_expr_mut_try(
+        record, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx, expected, in_try,
+      )
+      let type_name = match type_name_opt {
+        Some(name) => name
+        None =>
+          match record_typed.ty {
+            ResStruct(name) => name
+            _ =>
+              match expected {
+                Some(ResStruct(name)) => name
+                _ =>
+                  raise FrontendError(
+                    "record update has no resolvable struct type in the subset; use 'Type::{ ..record, ... }'",
+                  )
+              }
+          }
+      }
+      match record_typed.ty {
+        ResStruct(name) if name == type_name => ()
+        _ =>
+          raise FrontendError(
+            "record update base value has type \{res_name(record_typed.ty)}, not struct '\{type_name}'",
+          )
+      }
+      let decl = match ctx.structs.get(type_name) {
+        Some(decl) => decl
+        None =>
+          if ctx.enums.contains(type_name) {
+            raise FrontendError(
+              "cannot update enum '\{type_name}' with a record update in the subset",
+            )
+          } else {
+            raise FrontendError("unknown struct type '\{type_name}'")
+          }
+      }
+      let overrides : Array[String] = []
+      for (field_name, _) in fields {
+        if overrides.contains(field_name) {
+          raise FrontendError(
+            "duplicate field '\{field_name}' in record update for struct '\{type_name}'",
+          )
+        }
+        overrides.push(field_name)
+      }
+      // A record update omits no field, so a name the declaration
+      // does not declare is a plain unknown-field error.
+      for (field_name, _) in fields {
+        if find_struct_field(decl, field_name) is None {
+          raise FrontendError(
+            "struct '\{type_name}' has no field '\{field_name}'",
+          )
+        }
+      }
+      let _ = loc
+      // Build the full field list in declaration order: overridden
+      // fields use the given expressions, inherited fields read
+      // through `SField` from the base value. The base value is
+      // checked exactly once above and is then lowered once as a
+      // plain SSA value, so the inherited reads share that single
+      // fresh owned reference (no second `lower_as_value` of the
+      // base expression).
+      let full_fields : Array[(String, SubExpr)] = []
+      for field_decl in decl.fields {
+        let mut found : SubExpr? = None
+        for (field_name, field_expr) in fields {
+          if field_name == field_decl.name {
+            found = Some(field_expr)
+          }
+        }
+        match found {
+          Some(field_expr) => full_fields.push((field_decl.name, field_expr))
+          None => full_fields.push((field_decl.name, SField(record, field_decl.name)))
+        }
+      }
+      check_expr_mut_try(
+        SStructLit(type_name, full_fields),
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        expected,
+        in_try,
+      )
+    }
     SAnonRecordLit(fields, loc) => {
       // Anonymous `{ field: expr, ... }` literals carry no type
       // name: resolve through the enclosing `expected` type. Only
@@ -24288,6 +24397,12 @@ fn collect_free_vars(
       for (_, field_expr) in fields {
         collect_free_vars(field_expr, bound, out)
       }
+    SRecordUpdate(_, record, fields, _) => {
+      collect_free_vars(record, bound, out)
+      for (_, field_expr) in fields {
+        collect_free_vars(field_expr, bound, out)
+      }
+    }
     SAnonRecordLit(fields, _) =>
       for (_, field_expr) in fields {
         collect_free_vars(field_expr, bound, out)
@@ -28345,6 +28460,16 @@ fn collect_name_refs(
         collect_name_refs(field_expr, bound, out, type_refs)
       }
     }
+    SRecordUpdate(type_name_opt, record, fields, _) => {
+      match type_name_opt {
+        Some(name) => record_type(name)
+        None => ()
+      }
+      collect_name_refs(record, bound, out, type_refs)
+      for (_, field_expr) in fields {
+        collect_name_refs(field_expr, bound, out, type_refs)
+      }
+    }
     SAnonRecordLit(fields, _) =>
       for (_, field_expr) in fields {
         collect_name_refs(field_expr, bound, out, type_refs)
@@ -30738,6 +30863,20 @@ fn rewrite_reexport_refs(
       }
       SStructLit(name, new_fields)
     }
+    SRecordUpdate(type_name_opt, record, fields, loc) => {
+      let new_fields : Array[(String, SubExpr)] = []
+      for (field_name, field_expr) in fields {
+        new_fields.push(
+          (field_name, rewrite_reexport_refs(field_expr, bound, table)),
+        )
+      }
+      SRecordUpdate(
+        type_name_opt,
+        rewrite_reexport_refs(record, bound, table),
+        new_fields,
+        loc,
+      )
+    }
     SAnonRecordLit(fields, loc) => {
       let new_fields : Array[(String, SubExpr)] = []
       for (field_name, field_expr) in fields {
@@ -32727,6 +32866,27 @@ fn rewrite_variant_refs(
         )
       }
       SStructLit(name, new_fields)
+    }
+    SRecordUpdate(type_name_opt, record, fields, loc) => {
+      let new_fields : Array[(String, SubExpr)] = []
+      for (field_name, field_expr) in fields {
+        new_fields.push(
+          (
+            field_name,
+            rewrite_variant_refs(
+              field_expr, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+            ),
+          ),
+        )
+      }
+      SRecordUpdate(
+        type_name_opt,
+        rewrite_variant_refs(
+          record, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        new_fields,
+        loc,
+      )
     }
     SAnonRecordLit(fields, loc) => {
       let new_fields : Array[(String, SubExpr)] = []

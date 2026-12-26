@@ -75,6 +75,21 @@ test "extern C: Double/Int64/Bool scalar shapes register" {
 }
 
 ///|
+test "extern C: Bytes return crosses the boundary as a heap pointer" {
+  // Core's `async/test_programs/dump_env` declares
+  // `extern "C" fn next_entry() -> Bytes`: the runtime-owned heap
+  // representation is a single `ptr`, the same lowering already
+  // uses for `Bytes` returns, so the declaration registers as a
+  // plain `declare` and callers receive the heap object directly.
+  let source =
+    #|extern "C" fn next_entry() -> Bytes = "next_entry"
+    #|fn use_next() -> Int { next_entry().length() }
+  let ir = ir_of(source)
+  assert_has(ir, "declare ptr @next_entry()")
+  assert_has(ir, "call ptr @next_entry()")
+}
+
+///|
 test "extern C: container argument is an explicit error, not a miscompile" {
   expect_failure_a(
     (
