@@ -2519,7 +2519,15 @@ fn resolve_named_ty(
       TyFn(
         resolved,
         resolve_named_ty(ret, structs, enums, generic_structs, generic_enums),
-        raising,
+        match raising {
+          Some(err_ty) =>
+            Some(
+              resolve_named_ty(
+                err_ty, structs, enums, generic_structs, generic_enums,
+              ),
+            )
+          None => None
+        },
       )
     }
     TyTuple(elems) => {
@@ -3120,7 +3128,14 @@ fn resolve_decl_ty(ty : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
       for param in params {
         resolved.push(resolve_decl_ty(param, ctx))
       }
-      TyFn(resolved, resolve_decl_ty(ret, ctx), raising)
+      TyFn(
+        resolved,
+        resolve_decl_ty(ret, ctx),
+        match raising {
+          Some(err_ty) => Some(resolve_decl_ty(err_ty, ctx))
+          None => None
+        },
+      )
     }
     TyTuple(elems) => {
       let resolved : Array[Ty] = []
@@ -6035,6 +6050,17 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       }
       false
     }
+    SRecordUpdate(base, fields, _) => {
+      if expr_contains_break_to(base, target) {
+        return true
+      }
+      for (_, field_expr) in fields {
+        if expr_contains_break_to(field_expr, target) {
+          return true
+        }
+      }
+      false
+    }
     SEnumConstr(_, arguments) => subexprs_contain_break_to(arguments, target)
     SMethodCall(receiver, _, arguments, labelled) =>
       expr_contains_break_to(receiver, target) ||
@@ -6884,7 +6910,8 @@ fn check_builtin_method_call(
   // slot: dot calls never bind to it, since the receiver would
   // land in the data parameter. Only the qualified
   // `Type::method(...)` spelling calls it.
-  if raw_sig.params.length() != 0 && !is_receiver_type(recv, raw_sig.params[0]) {
+  if raw_sig.params.length() != 0 &&
+    !is_receiver_type(recv, raw_sig.params[0], None) {
     raise FrontendError(
       "method call '.\{method}()' on a non-struct/non-enum value of type \{res_name(receiver_typed.ty)}",
     )
@@ -7163,15 +7190,17 @@ fn primitive_method_prim(
     ("Double", "reinterpret_as_int64") =>
       Some(("%f64_to_i64_reinterpret", [], ResInt64))
     ("Double", "is_nan") => Some(("%f64.is_nan", [], ResBool))
-    // `Int32::min(self, other)` (core `builtin/int.mbt`): dot
-    // spelling of the qualified form, which extracts directly to
-    // the `%int.min` primitive.
+    // `Int32::min` / `Int32::max(self, other)` (core
+    // `builtin/int.mbt`): dot spelling of the qualified forms,
+    // which extract directly to the `%int.min` / `%int.max`
+    // primitives.
     ("Int32", "min") => Some(("%int.min", [ResInt], ResInt))
     // Scalar `Compare` impls (core `builtin/intrinsics.mbt`):
     // `compare` returns -1/0/1 as `Int`; `lt`/`le`/`gt`/`ge`
     // return `Bool`. The `Int32` comparison prims are shared by
     // `Char` receivers (code points); `UInt16` uses the same
     // prims with unsigned lowering.
+    ("Int32", "max") => Some(("%int.max", [ResInt], ResInt))
     ("Int32", "compare") => Some(("%i32_compare", [ResInt], ResInt))
     ("Int32", "lt") => Some(("%i32.lt", [ResInt], ResBool))
     ("Int32", "le") => Some(("%i32.le", [ResInt], ResBool))
@@ -8919,11 +8948,12 @@ fn check_prim(
       }
       mk(TEPrim(name, [arg]), arg.ty)
     }
-    "%int.min" => {
-      // `Int32::min(self, other)` (core `builtin/int.mbt`): the
-      // smaller of two `Int32`s, both operands evaluated once.
-      // Hint both operands as `Int` so plain integer literals
-      // (which would otherwise infer `Int`) bind as `Int32`.
+    "%int.min" | "%int.max" => {
+      // `Int32::min` / `Int32::max(self, other)` (core
+      // `builtin/int.mbt`): the smaller/larger of two `Int32`s,
+      // both operands evaluated once. Hint both operands as `Int`
+      // so plain integer literals (which would otherwise infer
+      // `Int`) bind as `Int32`.
       require_arity(2)
       let a = check_arg(arg_exprs[0], Some(ResInt))
       let b = check_arg(arg_exprs[1], Some(ResInt))
@@ -10375,6 +10405,22 @@ fn infer_closure_param_from_calls(
             seen, effects, resume_ty, ctx,
           )
       }
+    // `let _ = e` (a discarded binding) keeps the same scan
+    // shape: the continuation may be stored in `rhs` (e.g.
+    // `let _ = Suspend(cont)`).
+    SLetDiscard(rhs, body) =>
+      match
+        infer_closure_param_from_calls(
+          rhs, param_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+          effects, resume_ty, ctx,
+        ) {
+        Some(ty) => Some(ty)
+        None =>
+          infer_closure_param_from_calls(
+            body, param_name, env, mut_env, loops, sigs, ret_ty, generic, records,
+            seen, effects, resume_ty, ctx,
+          )
+      }
     SIf(cond, then_, else_) =>
       match
         infer_closure_param_from_calls(
@@ -11367,20 +11413,44 @@ fn check_expr_mut_try(
           let call_expected = match expected {
             Some(_) => expected
             None =>
-              match (arguments.length() == 0, raw_sig.ret) {
-                (true, TyVar(ret_param)) if ret_param == raw_sig.type_params[0] &&
-                  raw_sig.type_params.length() == 1 => {
-                  let ret_res : ResTy? = Some(ty_to_res(ret_ty)) catch {
+              // A generic call in a value position (function
+              // body, `let` RHS, struct field, ...) may still be
+              // bound by the enclosing function's return type
+              // when the return type is a generic instantiation
+              // naming this callee's type parameter (e.g. a
+              // `Set([])` body of `fn make() -> Set[Int]`):
+              // `bind_ret_from_expected_early` decodes the
+              // instance key and binds the parameter, so the
+              // first argument can be hinted before it is
+              // checked. A bare `TyVar` return qualifies only
+              // when the call has no arguments: with arguments
+              // (`async_suspend() -> T`) the parameter is
+              // determined by them (the continuation closure),
+              // and binding it to `ret_ty` here would poison
+              // the argument hint; with no arguments
+              // (`raise_cancellation_signal() -> X`) nothing
+              // else can determine it.
+              match raw_sig.ret {
+                TyNamedArgs(_, _) => Some(ty_to_res(ret_ty)) catch { _ => None }
+                TyVar(_) if raw_sig.params.length() == 0 =>
+                  Some(ty_to_res(ret_ty)) catch {
                     _ => None
                   }
-                  ret_res
-                }
                 _ => None
               }
           }
           let _ = bind_ret_from_expected_early(
             raw_sig, bindings, call_expected, ctx,
           )
+          // A parameter still mentioning an unbound variable after
+          // the return binding (`Set([])` in `fn make() -> Set[Int]`:
+          // the enclosing expectation reaches the call only through
+          // `ret_ty`) needs the alias-aware return binding below,
+          // which decodes the instance key even when the return
+          // type is a generic instantiation rather than a bare
+          // type variable. Run it once before the argument loop so
+          // the first argument can be hinted.
+          bind_ret_only_from_expected(raw_sig, bindings, call_expected, ctx)
           let typed_args : Array[TypedExpr] = []
           let mut index = 0
           for arg in arguments {
@@ -11434,7 +11504,38 @@ fn check_expr_mut_try(
               }
               _ =>
                 match ty_contains_var(substituted) {
-                  true => call_expected
+                  true => {
+                    // An unbound parameter may still be the
+                    // container of an empty array literal
+                    // (`Deque([])` / `Set([])` in a struct field
+                    // initializer): the enclosing `expected`
+                    // names the concrete return instance, so
+                    // re-run the return binding now that the
+                    // first argument is at hand and hint the
+                    // argument with the substituted parameter
+                    // type. Without this the empty literal has
+                    // no element type at all.
+                    let _ = bind_ret_from_expected_early(
+                      raw_sig, bindings, call_expected, ctx,
+                    )
+                    let re_substituted = subst_ty(
+                      raw_sig.params[index],
+                      raw_sig.type_params,
+                      partial_bindings_values(raw_sig.type_params, bindings),
+                    )
+                    match ty_contains_var(re_substituted) {
+                      true => call_expected
+                      false => {
+                        let converted : ResTy? = Some(ty_to_res(re_substituted)) catch {
+                          _ => None
+                        }
+                        match converted {
+                          Some(res) => Some(res)
+                          None => call_expected
+                        }
+                      }
+                    }
+                  }
                   false => {
                     let converted : ResTy? = Some(ty_to_res(substituted)) catch {
                       _ => None
@@ -13362,6 +13463,44 @@ fn check_expr_mut_try(
       mk(TEIndexGet(array_typed, index_typed), elem_ty)
     }
     SIndexSet(array, index, value, aug_op) => {
+      // `m[k] = v` on a `HashMap`/`Map` binding is the index form
+      // of `m.set(k, v)`: upsert through the same `TEHashMapSet`
+      // lowering, keyed by the binding's `TyMap` entry in
+      // `mut_env` (a `let mut` binding only, like `.set`).
+      match array {
+        SVar(name) =>
+          match mut_env.get(name) {
+            Some(TyMap(key_ty, value_ty)) => {
+              if aug_op is Some(_) {
+                raise FrontendError(
+                  "augmented index assignment is not supported for HashMap index assignment in the subset",
+                )
+              }
+              let key_res = ty_to_res(key_ty)
+              let value_res = ty_to_res(value_ty)
+              let key_typed = check_expr_mut_try(
+                index, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected, in_try,
+              )
+              expect_res(key_typed.ty, key_res, "HashMap index")
+              let value_typed = check_expr_mut_try(
+                value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected, in_try,
+              )
+              expect_res(
+                value_typed.ty,
+                value_res,
+                "HashMap index assignment value",
+              )
+              return mk(
+                TEHashMapSet(name, key_res, value_res, key_typed, value_typed),
+                ResUnit,
+              )
+            }
+            _ => ()
+          }
+        _ => ()
+      }
       let array_typed = check_expr_mut_try(
         array, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
@@ -21195,6 +21334,89 @@ fn check_expr_mut_try(
         in_try,
       )
     }
+    SRecordUpdate(base, fields, explicit) => {
+      // `{ ..base, field: expr, ... }` (optionally `T::{ ..base,
+      // ... }`): check the base, resolve its struct type, copy
+      // every unmentioned field from the base and re-check the
+      // expanded literal as an `SStructLit`, reusing its field
+      // validation. Generic struct instances resolve through the
+      // base's `ResStruct` instance name; a `ResNever` base never
+      // returns.
+      let base_typed = check_expr_mut_try(
+        base, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let type_name = match explicit {
+        Some(name) => name
+        None =>
+          match base_typed.ty {
+            ResStruct(name) => name
+            ResNever =>
+              raise FrontendError(
+                "record update base: expression never returns",
+              )
+            other =>
+              raise FrontendError(
+                "record update base: expected a struct type, found \{res_name(other)}",
+              )
+          }
+      }
+      match explicit {
+        Some(_) =>
+          match base_typed.ty {
+            ResStruct(name) if name == type_name => ()
+            other =>
+              raise FrontendError(
+                "record update base: expected '\{type_name}', found \{res_name(other)}",
+              )
+          }
+        None => ()
+      }
+      let decl = match ctx.structs.get(type_name) {
+        Some(decl) => decl
+        None =>
+          raise FrontendError(
+            "record update: unknown struct type '\{type_name}'",
+          )
+      }
+      for (field_name, _) in fields {
+        if !decl.fields.any(fn(f) { f.name == field_name }) {
+          raise FrontendError(
+            "struct '\{type_name}' has no field '\{field_name}'",
+          )
+        }
+      }
+      let expanded : Array[(String, SubExpr)] = []
+      for field_decl in decl.fields {
+        let mut overridden : SubExpr? = None
+        for (field_name, field_expr) in fields {
+          if field_name == field_decl.name {
+            overridden = Some(field_expr)
+          }
+        }
+        match overridden {
+          Some(expr) => expanded.push((field_decl.name, expr))
+          None =>
+            expanded.push((field_decl.name, SField(base, field_decl.name)))
+        }
+      }
+      check_expr_mut_try(
+        SStructLit(type_name, expanded),
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        expected,
+        in_try,
+      )
+    }
     SStructLit(type_name, fields) =>
       // A generic struct's instantiation is inferred from the field
       // values: check each field against the generic declaration's
@@ -23533,6 +23755,12 @@ fn collect_free_vars(
       for (_, field_expr) in fields {
         collect_free_vars(field_expr, bound, out)
       }
+    SRecordUpdate(base, fields, _) => {
+      collect_free_vars(base, bound, out)
+      for (_, field_expr) in fields {
+        collect_free_vars(field_expr, bound, out)
+      }
+    }
     SField(receiver, _) => collect_free_vars(receiver, bound, out)
     SFieldSet(receiver, _, value, _) => {
       collect_free_vars(receiver, bound, out)
@@ -25098,7 +25326,7 @@ fn check_one_func(
     Some(recv) =>
       match func.params.get(0) {
         Some((first_name, self_ty)) =>
-          if is_receiver_type(recv, self_ty) && env.contains(first_name) {
+          if is_receiver_type(recv, self_ty, None) && env.contains(first_name) {
             mut_env.set(first_name, env.get(first_name).unwrap())
           }
         None => ()
@@ -25449,7 +25677,13 @@ fn instantiate_impl(
     impl_type_params: [],
     impl_constraints: [],
     params,
+    param_kinds: decl.param_kinds,
     ret: subst_ty(decl.ret, decl.type_params + decl.impl_type_params, values),
+    err_ty: match decl.err_ty {
+      Some(ty) =>
+        Some(subst_ty(ty, decl.type_params + decl.impl_type_params, values))
+      None => None
+    },
     body: decl.body,
     is_prim: decl.is_prim,
     is_builtin: decl.is_builtin,
@@ -25486,7 +25720,9 @@ fn instantiate_blanket_impl(decl : SubImpl, concrete_self : Ty) -> SubImpl {
     impl_type_params: [],
     impl_constraints: [],
     params,
+    param_kinds: decl.param_kinds,
     ret: subst_self_ty(decl.ret, concrete_self),
+    err_ty: decl.err_ty,
     body: decl.body,
     is_prim: decl.is_prim,
     is_builtin: decl.is_builtin,
@@ -25695,20 +25931,64 @@ fn check_impl_with_name(
       _ => None
     }
   }
+  // The impl method's signature inherits the trait declaration
+  // where the impl header is silent: a `raise` clause omitted
+  // from the impl takes the trait method's `err_ty`, and a rest
+  // parameter the impl spelled positionally (`timeout`) takes
+  // the trait method's `QuestionOptional` kind when the trait
+  // declares `timeout?`. An impl that spells `timeout?` itself
+  // keeps its own kind (they agree), and a `raise` on the impl
+  // overrides the trait's. Primitive impls keep `None` / all-
+  // `Positional`: their signatures come from the prim tables.
+  let (inherited_err_ty, inherited_kinds) = if impl_decl.is_prim {
+    (None, [])
+  } else {
+    match ctx.traits.get(impl_decl.trait_name) {
+      Some(trait_decl) =>
+        match find_trait_method(trait_decl, impl_decl.method) {
+          Some(method) => (method.err_ty, method.param_kinds)
+          None => (None, [])
+        }
+      None => (None, [])
+    }
+  }
+  let param_kinds : Array[SubParamKind] = []
+  // `params` is `self` (when bound) followed by the rest; the
+  // receiver is always `Positional`, the rest take the impl's
+  // own kind when it is not `Positional`, else the trait's.
+  let mut kind_index = 0
+  for _ in params {
+    if kind_index == 0 && impl_decl.has_self_param {
+      param_kinds.push(Positional)
+    } else {
+      let rest_index = kind_index -
+        (if impl_decl.has_self_param { 1 } else { 0 })
+      match impl_decl.param_kinds.get(rest_index) {
+        Some(kind) =>
+          match kind {
+            Positional =>
+              match inherited_kinds.get(rest_index) {
+                Some(inherited) => param_kinds.push(inherited)
+                None => param_kinds.push(Positional)
+              }
+            _ => param_kinds.push(kind)
+          }
+        None => param_kinds.push(Positional)
+      }
+    }
+    kind_index = kind_index + 1
+  }
   let func : SubFunc = {
     name: func_name,
     type_params: [],
     constraints: [],
     params,
-    param_kinds: {
-      let kinds : Array[SubParamKind] = []
-      for _ in params {
-        kinds.push(Positional)
-      }
-      kinds
-    },
+    param_kinds,
     ret,
-    err_ty: None,
+    err_ty: match impl_decl.err_ty {
+      Some(_) => impl_decl.err_ty
+      None => inherited_err_ty
+    },
     body: Some(impl_decl.body),
     is_pub: false,
     intrinsic: None,
@@ -26864,6 +27144,12 @@ fn collect_name_refs(
       for (_, field_expr) in fields {
         collect_name_refs(field_expr, bound, out)
       }
+    SRecordUpdate(base, fields, _) => {
+      collect_name_refs(base, bound, out)
+      for (_, field_expr) in fields {
+        collect_name_refs(field_expr, bound, out)
+      }
+    }
     SField(receiver, _) => collect_name_refs(receiver, bound, out)
     SFieldSet(receiver, _, value, _) => {
       collect_name_refs(receiver, bound, out)
@@ -29129,6 +29415,19 @@ fn rewrite_reexport_refs(
       }
       SAnonRecordLit(new_fields, loc)
     }
+    SRecordUpdate(base, fields, explicit) => {
+      let new_fields : Array[(String, SubExpr)] = []
+      for (field_name, field_expr) in fields {
+        new_fields.push(
+          (field_name, rewrite_reexport_refs(field_expr, bound, table)),
+        )
+      }
+      SRecordUpdate(
+        rewrite_reexport_refs(base, bound, table),
+        new_fields,
+        explicit,
+      )
+    }
     SField(receiver, field) =>
       SField(rewrite_reexport_refs(receiver, bound, table), field)
     SFieldSet(receiver, field, value, aug) =>
@@ -31032,6 +31331,26 @@ fn rewrite_variant_refs(
       }
       SAnonRecordLit(new_fields, loc)
     }
+    SRecordUpdate(base, fields, explicit) => {
+      let new_fields : Array[(String, SubExpr)] = []
+      for (field_name, field_expr) in fields {
+        new_fields.push(
+          (
+            field_name,
+            rewrite_variant_refs(
+              field_expr, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+            ),
+          ),
+        )
+      }
+      SRecordUpdate(
+        rewrite_variant_refs(
+          base, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        new_fields,
+        explicit,
+      )
+    }
     SField(receiver, field) =>
       SField(
         rewrite_variant_refs(
@@ -31835,7 +32154,12 @@ fn check_program_with_imports(
       impl_type_params: decl.impl_type_params,
       impl_constraints: decl.impl_constraints,
       params,
+      param_kinds: decl.param_kinds,
       ret: rewrite_ty_reexports(decl.ret, reexport_aliases),
+      err_ty: match decl.err_ty {
+        Some(ty) => Some(rewrite_ty_reexports(ty, reexport_aliases))
+        None => None
+      },
       body: rewrite_variant_refs(
         rewrite_reexport_refs(decl.body, param_names, reexport_aliases),
         param_names,
