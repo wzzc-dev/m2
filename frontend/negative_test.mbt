@@ -82,8 +82,11 @@ test "errors: unsupported function declarations and modifiers" {
   // traits_test.mbt); a constraint naming an undeclared trait is
   // rejected. Multiple `+`-separated constraints are accepted and
   // checked independently (see small_classes_test.mbt).
+  // `Show` is a prelude-injected trait (see typecheck.mbt's
+  // `builtin_prelude_traits`), so only a truly undeclared name
+  // stays unknown.
   expect_failure(
-    "fn [T : Show] show(x : T) -> T { x }\nfn f() -> Int { show(1) }", "has a constraint on type parameter 'T' requiring unknown trait 'Show'",
+    "fn [T : Frobnicate] show(x : T) -> T { x }\nfn f() -> Int { show(1) }", "has a constraint on type parameter 'T' requiring unknown trait 'Frobnicate'",
   )
   // Attributes are accepted and ignored (see attributes_test.mbt);
   // only unknown attribute names are rejected.

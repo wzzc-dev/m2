@@ -736,25 +736,457 @@ fn derive_project_root(text : String) -> String {
 extern "C" fn mbmoonc_list_dir(dir : String, dir_len : Int32) -> String = "mbmoonc_list_dir"
 
 ///|
+/// Evaluate a `moon.pkg` `#cfg(...)` predicate (the text after
+/// `#cfg(`, up to the matching `)`) against the compile target.
+/// Mirrors the frontend's `eval_cfg_predicate` for the forms
+/// `moon.pkg` files use in core: `target="..."` atoms,
+/// `platform="..."` atoms (native is the linux host bucket),
+/// the bare `debug` ident, boolean literals, and the `not` /
+/// `any` / `all` / `and` / `or` combinators. Unknown atoms are
+/// an explicit `ShimError`, never a silent default.
+fn moon_pkg_cfg_accepted(pred : String, target : String) -> Bool raise {
+  let tokens = tokenize_moon_pkg_cfg(pred)
+  let (value, used) = moon_pkg_cfg_expr(tokens, 0, target)
+  if used != tokens.length() {
+    raise ShimError("malformed #cfg predicate '" + pred + "' in moon.pkg")
+  }
+  value
+}
+
+///|
+/// Split a `#cfg` predicate into tokens: identifiers, string
+/// literals (unquoted), `(`, `)` and `,`.
+fn tokenize_moon_pkg_cfg(pred : String) -> Array[String] {
+  let tokens : Array[String] = []
+  let mut i = 0
+  while i < pred.length() {
+    let c = Char::from_int(pred[i].to_int())
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+      i = i + 1
+    } else if c == '(' || c == ')' || c == ',' {
+      tokens.push(c.to_string())
+      i = i + 1
+    } else if c == '"' {
+      let mut j = i + 1
+      let mut value = ""
+      while j < pred.length() && pred[j].to_int() != '"'.to_int() {
+        value += Char::from_int(pred[j].to_int()).to_string()
+        j = j + 1
+      }
+      tokens.push("str:" + value)
+      i = j + 1
+    } else {
+      let mut j = i
+      let mut value = ""
+      while j < pred.length() &&
+        Char::from_int(pred[j].to_int()) != ' ' &&
+        Char::from_int(pred[j].to_int()) != '\t' &&
+        Char::from_int(pred[j].to_int()) != '\n' &&
+        Char::from_int(pred[j].to_int()) != '\r' &&
+        Char::from_int(pred[j].to_int()) != '(' &&
+        Char::from_int(pred[j].to_int()) != ')' &&
+        Char::from_int(pred[j].to_int()) != ',' &&
+        pred[j].to_int() != '"'.to_int() {
+        value += Char::from_int(pred[j].to_int()).to_string()
+        j = j + 1
+      }
+      tokens.push(value)
+      i = j
+    }
+  }
+  tokens
+}
+
+///|
+/// First index of `needle` in `s`, or -1. (MoonBit `String`
+/// has no `index_of` method in this toolchain; the frontend
+/// uses `find` returning `Int?`.)
+fn moon_pkg_find(s : String, needle : String) -> Int32 {
+  match s.find(needle) {
+    Some(i) => i
+    None => -1
+  }
+}
+
+///|
+/// Last index of `needle` in `s`, or -1.
+fn moon_pkg_rfind(s : String, needle : String) -> Int32 {
+  let mut found = -1
+  let mut i = 0
+  while i + needle.length() <= s.length() {
+    if s[i:i + needle.length()].to_owned() == needle {
+      found = i
+    }
+    i = i + 1
+  }
+  found
+}
+
+///|
+/// Parse one `#cfg` expression at `pos`; returns the value and
+/// the next unconsumed token index. A `name=...` / `name("...")`
+/// form is a labelled atom; a bare ident is `debug` (or an
+/// error); a bare string is a literal target/platform atom only
+/// in labelled position, handled by the caller.
+fn moon_pkg_cfg_expr(
+  tokens : Array[String],
+  pos : Int32,
+  target : String,
+) -> (Bool, Int32) raise {
+  match tokens.get(pos) {
+    None => raise ShimError("unexpected end of #cfg predicate")
+    Some(tok) => {
+      if tok == "true" {
+        return (true, pos + 1)
+      }
+      if tok == "false" {
+        return (false, pos + 1)
+      }
+      if tok == "debug" {
+        return (target == "native", pos + 1)
+      }
+      if tok == "not" || tok == "any" || tok == "all" ||
+        tok == "and" || tok == "or" {
+        match tokens.get(pos + 1) {
+          Some("(") => {
+            let mut idx = pos + 2
+            let result = tok == "all" || tok == "and"
+            while true {
+              match tokens.get(idx) {
+                Some(")") => {
+                  if tok == "not" {
+                    // `not` with no operand at all.
+                    raise ShimError("#cfg 'not' takes exactly one operand")
+                  }
+                  return (result, idx + 1)
+                }
+                None => raise ShimError("unterminated #cfg combinator '" + tok + "'")
+                _ => ()
+              }
+              let (operand, next) = moon_pkg_cfg_expr(tokens, idx, target)
+              if tok == "any" || tok == "or" {
+                if operand {
+                  // Short-circuit: skip the rest of the operand
+                  // list to the closing paren.
+                  let mut j = next
+                  while j < tokens.length() && tokens[j] != ")" {
+                    j = j + 1
+                  }
+                  return (true, j + 1)
+                }
+              } else if tok == "all" || tok == "and" {
+                if !operand {
+                  let mut j = next
+                  while j < tokens.length() && tokens[j] != ")" {
+                    j = j + 1
+                  }
+                  return (false, j + 1)
+                }
+              } else {
+                // `not` takes exactly one operand; the next
+                // token must be the closing paren.
+                match tokens.get(next) {
+                  Some(")") => return (!operand, next + 1)
+                  _ =>
+                    raise ShimError("#cfg 'not' takes exactly one operand")
+                }
+              }
+              idx = next
+              match tokens.get(idx) {
+                Some(",") => idx = idx + 1
+                Some(")") => return (result, idx + 1)
+                _ =>
+                  raise ShimError(
+                    "expected ',' or ')' in #cfg combinator '" + tok + "'",
+                  )
+              }
+            }
+          }
+          _ => raise ShimError("#cfg combinator '" + tok + "' requires '('")
+        }
+      }
+      if tok.has_prefix("str:") {
+        raise ShimError("unexpected string literal in #cfg predicate")
+      }
+      // Labelled atom: `target="native"`, `platform="linux"`.
+      let eq = moon_pkg_find(tok, "=")
+      if eq < 0 {
+        raise ShimError("unsupported #cfg predicate '" + tok + "' in moon.pkg")
+      }
+      let name = tok[0:eq].to_owned()
+      match tokens.get(pos + 1) {
+        Some(v) if v.has_prefix("str:") =>
+          return (
+            match name {
+              "target" => v[4:].to_owned() == target
+              "platform" => moon_pkg_cfg_platform(v[4:].to_owned(), target)
+              _ =>
+                raise ShimError(
+                  "unsupported #cfg predicate '" + name + "' in moon.pkg",
+                )
+            },
+            pos + 2,
+          )
+        _ =>
+          raise ShimError(
+            "#cfg predicate '" + name + "' requires a string operand in moon.pkg",
+          )
+      }
+    }
+  }
+}
+
+///|
+/// Whether the `platform="..."` atom holds for `target`,
+/// mirroring the frontend's host bucketing (native builds run
+/// on the linux host).
+fn moon_pkg_cfg_platform(value : String, target : String) -> Bool {
+  match target {
+    "native" => value == "linux"
+    "wasm" | "wasm-gc" => value == "wasm"
+    "js" => value == "js"
+    _ => false
+  }
+}
+
+///|
+/// The `options(targets: { ... })` file-gating map of a
+/// `moon.pkg` (basename -> target list), or an empty map when
+/// the file has no `options` block. Files not listed are
+/// ungated (kept for every target).
+fn moon_pkg_file_targets(dir : String) -> Map[String, Array[String]] raise {
+  let map : Map[String, Array[String]] = Map([])
+  let pkg_file = dir + "/moon.pkg"
+  if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 0 {
+    return map
+  }
+  let text = mbmoonc_read_file(pkg_file, pkg_file.length())
+  // Find the `targets:` table and scan `"file": [ ... ]` entries
+  // until the table's closing brace at depth 0.
+  let mut in_targets = false
+  let mut depth = 0
+  let mut current_file : String? = None
+  let mut current_list : Array[String] = []
+  for line_v in text.split("\n") {
+    let line = line_v.to_owned()
+    if !in_targets {
+      if line.trim().starts_with("targets") && line.contains("{") {
+        in_targets = true
+        depth = 1
+      }
+      continue
+    }
+    for ch in line.split("").to_array() {
+      match ch {
+        "{" => depth = depth + 1
+        "}" => {
+          depth = depth - 1
+          if depth == 0 {
+            return map
+          }
+        }
+        _ => ()
+      }
+    }
+    let trimmed = line.trim()
+    // A new `"file": [` entry starts a fresh list.
+    if trimmed.starts_with("\"") && trimmed.contains("\":") {
+      match current_file {
+        Some(f) => map.set(f, current_list)
+        None => ()
+      }
+      let owned = trimmed.to_owned()
+      let q1 = moon_pkg_find(owned, "\"")
+      let q2 = moon_pkg_find(owned[q1 + 1:].to_owned(), "\"")
+      if q2 > 0 {
+        current_file = Some(owned[q1 + 1:q1 + 1 + q2].to_owned())
+        current_list = []
+      }
+    }
+    // Collect quoted atoms on this line (target names).
+    let mut j = 0
+    while j < line.length() {
+      if line[j].to_int() == '"'.to_int() {
+        let mut k = j + 1
+        let mut atom = ""
+        while k < line.length() && line[k].to_int() != '"'.to_int() {
+          atom += Char::from_int(line[k].to_int()).to_string()
+          k = k + 1
+        }
+        // Only atoms inside a list entry belong to the gate;
+        // the file name itself was consumed above.
+        match current_file {
+          Some(_) if atom != current_file.unwrap_or("") => {
+            current_list.push(atom)
+          }
+          _ => ()
+        }
+        j = k + 1
+      } else {
+        j = j + 1
+      }
+    }
+  }
+  match current_file {
+    Some(f) => map.set(f, current_list)
+    None => ()
+  }
+  map
+}
+
+///|
+/// Whether a file gated by `targets` (from `moon.pkg`
+/// `options(targets: ...)`) is compiled for `target`: an
+/// unlisted file is kept; `[ "not", ... ]` excludes the listed
+/// atoms; otherwise the file is kept when any atom matches.
+/// `debug`/`release` atoms mirror the frontend's
+/// `file_targets_include`.
+fn moon_pkg_target_holds(targets : Array[String], target : String) -> Bool {
+  fn atom_holds(atom : String) -> Bool {
+    match atom {
+      "debug" => target == "native"
+      "release" => target != "native"
+      _ => atom == target
+    }
+  }
+  match targets.get(0) {
+    Some("not") => {
+      for atom in targets[1:] {
+        if atom_holds(atom) {
+          return false
+        }
+      }
+      true
+    }
+    _ => {
+      for atom in targets {
+        if atom_holds(atom) {
+          return true
+        }
+      }
+      false
+    }
+  }
+}
+
+///|
+/// The prod `import { ... }` blocks of a `moon.pkg` as one
+/// merged `import { ... }` block for the frontend: `#cfg(...)`
+/// guards are evaluated against `target` (a guarded block is
+/// dropped when the predicate is false), and `for "test"` /
+/// `for "wbtest"` blocks are skipped — they only apply to test
+/// builds, whose dependency collection moon drives through a
+/// separate `-test-mode` invocation. Returns `""` when the
+/// package declares no prod imports.
+fn moon_pkg_import_block(dir : String, target : String) -> String raise {
+  let pkg_file = dir + "/moon.pkg"
+  if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 0 {
+    return ""
+  }
+  let text = mbmoonc_read_file(pkg_file, pkg_file.length())
+  let kept_lines : Array[String] = []
+  let mut pending_cfg : String? = None
+  let mut in_block = false
+  let mut block_lines : Array[String] = []
+  let mut block_ok = true
+  let mut block_for_test = false
+  for line_v in text.split("\n") {
+    let line = line_v.to_owned()
+    let trimmed = line.trim()
+    if !in_block {
+      if trimmed.has_prefix("#cfg(") {
+        let owned = trimmed.to_owned()
+        let open = moon_pkg_find(owned, "(")
+        let close = moon_pkg_rfind(owned, ")")
+        if open >= 0 && close > open {
+          pending_cfg = Some(owned[open + 1:close].to_owned())
+        }
+        continue
+      }
+      if trimmed.starts_with("import") {
+        in_block = true
+        block_lines = [line]
+        block_ok = match pending_cfg {
+          Some(pred) => moon_pkg_cfg_accepted(pred, target)
+          None => true
+        }
+        pending_cfg = None
+        block_for_test = false
+      }
+      continue
+    }
+    block_lines.push(line)
+    if trimmed.contains("for \"") {
+      block_for_test = true
+    }
+    if trimmed.contains("}") {
+      // A trailing `for "kind"` suffix marks a test-only import
+      // block; drop it (the library compile never sees it).
+      if block_ok && !block_for_test {
+        kept_lines.push(block_lines.join("\n"))
+      }
+      in_block = false
+      block_lines = []
+      block_ok = true
+      block_for_test = false
+    }
+  }
+  if kept_lines.length() == 0 {
+    return ""
+  }
+  // Merge every kept block into one `import { ... }` block so the
+  // frontend sees a single import declaration.
+  let mut merged = "import {\n"
+  for block in kept_lines {
+    let mut first = true
+    for line_v in block.split("\n") {
+      let line = line_v.to_owned().trim().to_owned()
+      if first && line.starts_with("import") {
+        first = false
+        continue
+      }
+      if line == "}" || line == "" {
+        continue
+      }
+      merged += line + "\n"
+    }
+  }
+  merged + "}"
+}
+
+///|
 /// Read every `.mbt` source file directly inside `dir`
-/// (excluding generated test drivers and markdown files) and
-/// concatenate them in sorted order. Returns `None` when the
-/// directory cannot be listed or has no usable sources.
-fn read_package_sources(dir : String) -> String? raise {
+/// (excluding generated test drivers, markdown files and
+/// `*_test.mbt` / `*_wbtest.mbt` test files) and concatenate
+/// them in sorted order, prepending the package's prod
+/// `moon.pkg` import block (so the frontend and the recursive
+/// dependency collector see the same imports the package's
+/// sources use) and applying the `options(targets: ...)` file
+/// gates for `target`. Returns `None` when the directory
+/// cannot be listed or has no usable sources.
+fn read_package_sources(dir : String, target : String) -> String? raise {
   let listing = mbmoonc_list_dir(dir, dir.length())
   if listing == "" {
     return None
   }
+  let file_targets = moon_pkg_file_targets(dir)
   let mut combined = ""
   for name_v in listing.split("\n") {
     let name = name_v.to_owned()
-    // `*_test.mbt` files are test-only: they are not part of the
-    // library surface, and a blackbox `*_test.mbt` may import
-    // the package it tests, which would look like a self-cycle
-    // when the dependency is merged.
+    // `*_test.mbt` / `*_wbtest.mbt` files are test-only: they
+    // are not part of the library surface, and a blackbox
+    // `*_test.mbt` may import the package it tests, which
+    // would look like a self-cycle when the dependency is
+    // merged.
+    let gated = match file_targets.get(name) {
+      Some(targets) => moon_pkg_target_holds(targets, target)
+      None => true
+    }
     if name.ends_with(".mbt") &&
       !name.starts_with("__generated_driver") &&
-      !name.ends_with("_test.mbt") {
+      !name.ends_with("_test.mbt") &&
+      !name.ends_with("_wbtest.mbt") &&
+      gated {
       let text = read_file(dir + "/" + name)
       if combined != "" {
         combined += "\n\n"
@@ -763,10 +1195,17 @@ fn read_package_sources(dir : String) -> String? raise {
     }
   }
   if combined == "" {
-    None
-  } else {
-    Some(combined)
+    return None
   }
+  // Prepend the package's prod import block unless its own
+  // sources already carry an import declaration.
+  if scan_import_paths(combined).length() == 0 {
+    let block = moon_pkg_import_block(dir, target)
+    if block != "" {
+      combined = block + "\n" + combined
+    }
+  }
+  Some(combined)
 }
 
 ///|
@@ -869,7 +1308,7 @@ fn collect_import_sources(
           "' (no -pkg-sources / -all-pkgs entry)",
         )
     }
-    let dep_source = match read_package_sources(dir) {
+    let dep_source = match read_package_sources(dir, cfg_target(p.target)) {
       Some(s) => s
       None =>
         raise ShimError(
@@ -997,38 +1436,19 @@ fn do_build_package(p : Parsed) -> Unit raise {
   // Imports may live in the package's `moon.pkg` instead of a
   // `.mbt` file (official moon requires that form; demo3's
   // packages use the `.mbt` form). When the sources carry no
-  // import block, prepend the `moon.pkg` import block to the
-  // source handed to the frontend as well, so both the
+  // import block, prepend the package's prod `moon.pkg` import
+  // block (see `moon_pkg_import_block`: `#cfg` guards evaluated
+  // for this target, `for "test"/"wbtest"` blocks dropped) to
+  // the source handed to the frontend as well, so both the
   // dependency collection and the frontend's own import
   // context see the same imports.
   let mut compile_source = combined
   if scan_import_paths(combined).length() == 0 {
     match p.pkg_sources.get(pkg) {
       Some(dir) => {
-        let pkg_file = dir + "/moon.pkg"
-        if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 1 {
-          // Only the `import { ... }` block is valid `.mbt`
-          // syntax; `pkgtype(...)` and `options(...)` are
-          // `moon.pkg`-only statements the frontend parser
-          // rejects.
-          let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
-          let mut block = ""
-          let mut in_block = false
-          for line_v in pkg_text.split("\n") {
-            let line = line_v.to_owned()
-            if line.trim().starts_with("import") {
-              in_block = true
-            }
-            if in_block {
-              block += line + "\n"
-              if line.contains("}") {
-                break
-              }
-            }
-          }
-          if block != "" {
-            compile_source = block + "\n" + combined
-          }
+        let block = moon_pkg_import_block(dir, cfg_target(p.target))
+        if block != "" {
+          compile_source = block + "\n" + combined
         }
       }
       None => ()

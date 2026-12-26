@@ -209,16 +209,25 @@ test "anno: impl method parameter filled even when trait is declared later" {
 }
 
 ///|
-test "anno: unannotated impl parameter against an unknown trait is rejected" {
+test "anno: unannotated impl parameter against a prelude trait is filled" {
   let source =
     #|struct Word { value : String }
     #|pub impl Eq for Word with fn equal(self, other) -> Bool {
     #|  self.value == other.value
     #|}
+  // `Eq` is a prelude-injected trait now; the unannotated `other`
+  // is filled from the builtin `equal(Self, Self)` surface.
+  let _ = ir_of(source)
+}
+
+test "anno: impl parameter arity mismatch against a prelude trait is rejected" {
+  let source =
+    #|struct Word { value : String }
+    #|pub impl Eq for Word with fn equal(self) -> Bool {
+    #|  true
+    #|}
   let message = failure_of(source)
-  // The registration pass rejects the unknown trait before any
-  // parameter filling is attempted.
-  assert_has(message, "impl for unknown trait 'Eq'")
+  assert_has(message, "impl of 'Eq.equal' for 'Word' has 0 parameter(s)")
 }
 
 ///|

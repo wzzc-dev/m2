@@ -609,10 +609,16 @@ fn parse_effect_declarations(
           continue
         }
         if word == "handle" {
-          let (rewritten, next) = rewrite_handle(source, i)
-          out.push(rewritten)
-          i = next
-          continue
+          // Only `handle { ... } with E { ... }` is the effect
+          // syntax; a binding/field named `handle` (`for fd, handle
+          // in ...`, `handle.read = ...`, `let handle = ...`) is an
+          // ordinary identifier and passes through untouched.
+          if source.get(skip_ws(source, j)) is Some(123) {
+            let (rewritten, next) = rewrite_handle(source, i)
+            out.push(rewritten)
+            i = next
+            continue
+          }
         }
         if word == "raise" {
           // Statement-position `raise E.op(args)` -> `let _ = E.op(args)`.

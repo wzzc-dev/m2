@@ -75,11 +75,20 @@ test "extern C: Double/Int64/Bool scalar shapes register" {
 }
 
 ///|
-test "extern C: container argument is an explicit error, not a miscompile" {
+test "extern C: heap types cross as ptr (Array/String return)" {
+  let source =
+    #|extern "C" fn mb_async_probe_arr(n : Int) -> Array[Int] = "mb_async_probe_arr"
+    #|fn use_arr(n : Int) -> Array[Int] { mb_async_probe_arr(n) }
+  let ir = ir_of(source)
+  assert_has(ir, "declare ptr @mb_async_probe_arr(i32)")
+}
+
+///|
+test "extern C: Iter signature is an explicit error" {
   expect_failure_a(
     (
-      #|extern "C" fn bad(xs : Array[Int]) -> Int = "bad"
-      #|fn use_bad(xs : Array[Int]) -> Int { bad(xs) }
+      #|extern "C" fn bad() -> Iter[Int] = "bad"
+      #|fn use_bad() -> Int { 0 }
     ),
     "unsupported extern \"C\" shape",
   )
