@@ -54,13 +54,16 @@ test "bool to_int: Bool::to_int widens to Int 0/1" {
 }
 
 ///|
-test "bool to_int: to_int on a Double is rejected" {
-  expect_failure(
+test "bool to_int: to_int on a Double saturates" {
+  // `Double::to_int` (core `double_to_int_native.mbt`) truncates
+  // toward zero, saturating at the Int32 bounds (NaN -> 0); the
+  // frontend lowers it through the saturating prim.
+  let ir = ir_of(
     (
-      #|fn bad(x : Double) -> Int { x.to_int() }
+      #|fn good(x : Double) -> Int { x.to_int() }
     ),
-    "only supported on Char and Bool",
   )
+  assert_has(ir, "define i32 @good")
 }
 
 ///|

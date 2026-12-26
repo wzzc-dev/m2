@@ -73,7 +73,10 @@ test "errors: array iteration and string literal escapes" {
     "fn f() -> String { \"bad \\u{12\" }", "unterminated '\\u{...}' escape",
   )
   expect_failure(
-    "fn f() -> String { \"bad \\u{12345}\" }", "'\\u{...}' escape must have at most 4 hex digits",
+    "fn f() -> String { \"bad \\u{1234567}\" }", "'\\u{...}' escape must have at most 6 hex digits",
+  )
+  expect_failure(
+    "fn f() -> String { \"bad \\u{D800}\" }", "'\\u{...}' escape is not a valid Unicode scalar",
   )
   expect_failure(
     "fn f() -> String { \"bad \\u{}\" }", "'\\u{...}' escape must have at least one hex digit",
@@ -83,7 +86,7 @@ test "errors: array iteration and string literal escapes" {
 ///|
 test "errors: unsupported array and string constructs" {
   expect_failure(
-    "fn f() -> Array[Int] { [..[1, 2]] }", "array spread literals are not supported in the subset",
+    "fn f() -> Array[Int] { [..0..<3] }", "array spread source must be an Array, FixedArray or ReadOnlyArray in the subset, found Iter[Int]",
   )
   expect_failure(
     "fn f() -> Int { [for i, j in 0..<3 => i].length() }", "list comprehension over an Iter supports only a single loop variable",

@@ -186,6 +186,26 @@ int32_t mb_string_compare(const uint16_t *a, const uint16_t *b) {
   return 0;
 }
 
+/* Lexicographic comparison of UTF-16 code units for a
+ * `StringView` (core `StringView::lexical_compare`): compare
+ * code unit by code unit up to `min_len`, then the shorter
+ * view is smaller. Unlike `mb_string_compare`, length does
+ * not decide before the first mismatch. Each view is
+ * `(str, start, len)` with `len` code units starting at
+ * `start` in the underlying string's payload. `String` is
+ * the `start == 0, len == mb_length(str)` case. */
+int32_t mb_stringview_lexical_compare(const uint16_t *a, int32_t start_a,
+                                      int32_t len_a, const uint16_t *b,
+                                      int32_t start_b, int32_t len_b) {
+  int32_t min_len = len_a < len_b ? len_a : len_b;
+  for (int32_t i = 0; i < min_len; i++) {
+    if (a[start_a + i] != b[start_b + i]) {
+      return a[start_a + i] < b[start_b + i] ? -1 : 1;
+    }
+  }
+  return len_a < len_b ? -1 : (len_a > len_b ? 1 : 0);
+}
+
 /* Unsigned division / remainder helpers. MoonMIR lowers both
  * `UDiv`/`URem` and `SDiv`/`SRem` to the same signed `Div`/`Rem`,
  * so unsigned division must go through C, where `/` and `%` on
@@ -2771,6 +2791,254 @@ int32_t mb_regex_match_prefix(const uint16_t *text, int32_t text_len,
   return 1;
 }
 
+/* UTF-8 <-> UTF-16 conversions backing the `%utf16.*` /
+ * `%utf8.*` intrinsics of core `encoding/utf8`
+ * (`decode_nonjs.mbt` / `encode_nonjs.mbt`); ports of the
+ * fallback bodies. `src` is a `Bytes` (raw bytes) or `String`
+ * (UTF-16 code units); `dst` is a `FixedArray` of `int32_t`
+ * slots holding the element value. The caller's slice
+ * `[src_offset, src_offset + src_length)` is trusted (the
+ * intrinsics are unchecked by contract) and the helpers take
+ * no ownership. The strict decoder returns the number of
+ * UTF-16 units written, or `-(bad_byte_index - src_offset + 1)`
+ * on the first malformed sequence; the lossy decoder never
+ * fails, emitting U+FFFD for malformed input; the encoder
+ * returns the number of bytes written, or `-(bad_unit_index -
+ * src_offset + 1)` on a lone surrogate. */
+int32_t mb_utf16_len_from_utf8(const uint8_t *src, int32_t src_offset,
+                               int32_t src_length) {
+  int32_t len = 0;
+  int32_t index;
+  for (index = src_offset; index < src_offset + src_length; index++) {
+    uint8_t byte = src[index];
+    if (byte < 0x80) {
+      len += 1;
+    } else if (byte < 0xC0) {
+      /* continuation byte: contributes no unit of its own */
+    } else if (byte < 0xF0) {
+      len += 1;
+    } else {
+      len += 2;
+    }
+  }
+  return len;
+}
+
+int32_t mb_utf8_decode_into_utf16(const uint8_t *src, int32_t src_offset,
+                                  int32_t src_length, int32_t *dst,
+                                  int32_t dst_offset) {
+  int32_t written = 0;
+  int32_t index = src_offset;
+  int32_t end = src_offset + src_length;
+  while (index < end) {
+    uint8_t b0 = src[index];
+    if (b0 < 0x80) {
+      dst[dst_offset + written] = b0;
+      written++;
+      index++;
+      continue;
+    }
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+      if (index + 1 >= end) break;
+      uint8_t b1 = src[index + 1];
+      if (b1 < 0x80 || b1 > 0xBF) break;
+      dst[dst_offset + written] = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+      written++;
+      index += 2;
+      continue;
+    }
+    if (b0 >= 0xE0 && b0 <= 0xEF) {
+      if (index + 2 >= end) break;
+      uint8_t b1 = src[index + 1];
+      uint8_t b2 = src[index + 2];
+      if (b2 < 0x80 || b2 > 0xBF) break;
+      if (b0 == 0xE0) {
+        if (b1 < 0xA0 || b1 > 0xBF) break;
+      } else if (b0 == 0xED) {
+        if (b1 < 0x80 || b1 > 0x9F) break;
+      } else {
+        if (b1 < 0x80 || b1 > 0xBF) break;
+      }
+      dst[dst_offset + written] =
+          ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+      written++;
+      index += 3;
+      continue;
+    }
+    if (b0 >= 0xF0 && b0 <= 0xF4) {
+      if (index + 3 >= end) break;
+      uint8_t b1 = src[index + 1];
+      uint8_t b2 = src[index + 2];
+      uint8_t b3 = src[index + 3];
+      if (b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF) break;
+      if (b0 == 0xF0) {
+        if (b1 < 0x90 || b1 > 0xBF) break;
+      } else if (b0 == 0xF4) {
+        if (b1 < 0x80 || b1 > 0x8F) break;
+      } else {
+        if (b1 < 0x80 || b1 > 0xBF) break;
+      }
+      int32_t ch = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) |
+                   ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+      ch -= 0x10000;
+      dst[dst_offset + written] = (ch >> 10) + 0xD800;
+      dst[dst_offset + written + 1] = (ch & 0x3FF) + 0xDC00;
+      written += 2;
+      index += 4;
+      continue;
+    }
+    break;
+  }
+  if (index >= end) return written;
+  return -(index - src_offset + 1);
+}
+
+int32_t mb_utf8_decode_lossy_into_utf16(const uint8_t *src,
+                                        int32_t src_offset,
+                                        int32_t src_length, int32_t *dst,
+                                        int32_t dst_offset) {
+  int32_t written = 0;
+  int32_t index = src_offset;
+  int32_t end = src_offset + src_length;
+  while (index < end) {
+    uint8_t b0 = src[index];
+    if (b0 < 0x80) {
+      dst[dst_offset + written] = b0;
+      written++;
+      index++;
+      continue;
+    }
+    if (b0 >= 0xC2 && b0 <= 0xDF && index + 1 < end &&
+        src[index + 1] >= 0x80 && src[index + 1] <= 0xBF) {
+      dst[dst_offset + written] =
+          ((b0 & 0x1F) << 6) | (src[index + 1] & 0x3F);
+      written++;
+      index += 2;
+      continue;
+    }
+    if (b0 >= 0xE0 && b0 <= 0xEF && index + 2 < end) {
+      uint8_t b1 = src[index + 1];
+      uint8_t b2 = src[index + 2];
+      int32_t ok = 0;
+      if (b2 >= 0x80 && b2 <= 0xBF) {
+        if (b0 == 0xE0) {
+          ok = (b1 >= 0xA0 && b1 <= 0xBF);
+        } else if (b0 == 0xED) {
+          ok = (b1 >= 0x80 && b1 <= 0x9F);
+        } else {
+          ok = (b1 >= 0x80 && b1 <= 0xBF);
+        }
+      }
+      if (ok) {
+        dst[dst_offset + written] =
+            ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+        written++;
+        index += 3;
+        continue;
+      }
+    }
+    if (b0 >= 0xF0 && b0 <= 0xF4 && index + 3 < end) {
+      uint8_t b1 = src[index + 1];
+      uint8_t b2 = src[index + 2];
+      uint8_t b3 = src[index + 3];
+      int32_t ok = 0;
+      if (b2 >= 0x80 && b2 <= 0xBF && b3 >= 0x80 && b3 <= 0xBF) {
+        if (b0 == 0xF0) {
+          ok = (b1 >= 0x90 && b1 <= 0xBF);
+        } else if (b0 == 0xF4) {
+          ok = (b1 >= 0x80 && b1 <= 0x8F);
+        } else {
+          ok = (b1 >= 0x80 && b1 <= 0xBF);
+        }
+      }
+      if (ok) {
+        int32_t ch = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) |
+                     ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+        ch -= 0x10000;
+        dst[dst_offset + written] = (ch >> 10) + 0xD800;
+        dst[dst_offset + written + 1] = (ch & 0x3FF) + 0xDC00;
+        written += 2;
+        index += 4;
+        continue;
+      }
+    }
+    /* Malformed lead byte (or truncated sequence): one U+FFFD
+     * per byte, mirroring the fallback body's trailing arms. */
+    dst[dst_offset + written] = 0xFFFD;
+    written++;
+    index++;
+  }
+  return written;
+}
+
+int32_t mb_utf8_len_from_utf16(const uint16_t *src, int32_t src_offset,
+                               int32_t src_length) {
+  int32_t len = 0;
+  int32_t index;
+  for (index = src_offset; index < src_offset + src_length; index++) {
+    int32_t code = src[index];
+    if (code < 0x80) {
+      len += 1;
+    } else if (code < 0x800) {
+      len += 2;
+    } else if ((code >= 0xD800 && code <= 0xDBFF) ||
+               (code >= 0xDC00 && code <= 0xDFFF)) {
+      len += 2;
+    } else {
+      len += 3;
+    }
+  }
+  return len;
+}
+
+int32_t mb_utf8_encode_from_utf16(const uint16_t *src, int32_t src_offset,
+                                  int32_t src_length, int32_t *dst,
+                                  int32_t dst_offset) {
+  int32_t written = 0;
+  int32_t index = src_offset;
+  int32_t end = src_offset + src_length;
+  while (index < end) {
+    int32_t code = src[index];
+    if (code < 0x80) {
+      dst[dst_offset + written] = code;
+      written++;
+      index++;
+      continue;
+    }
+    if (code < 0x800) {
+      dst[dst_offset + written] = 0xC0 | (code >> 6);
+      dst[dst_offset + written + 1] = 0x80 | (code & 0x3F);
+      written += 2;
+      index++;
+      continue;
+    }
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      if (index + 1 < end && src[index + 1] >= 0xDC00 &&
+          src[index + 1] <= 0xDFFF) {
+        int32_t scalar = ((code - 0xD800) << 10) +
+                         (src[index + 1] - 0xDC00) + 0x10000;
+        dst[dst_offset + written] = 0xF0 | (scalar >> 18);
+        dst[dst_offset + written + 1] = 0x80 | ((scalar >> 12) & 0x3F);
+        dst[dst_offset + written + 2] = 0x80 | ((scalar >> 6) & 0x3F);
+        dst[dst_offset + written + 3] = 0x80 | (scalar & 0x3F);
+        written += 4;
+        index += 2;
+        continue;
+      }
+      return -(index - src_offset + 1);
+    }
+    if (code >= 0xDC00 && code <= 0xDFFF) {
+      return -(index - src_offset + 1);
+    }
+    dst[dst_offset + written] = 0xE0 | (code >> 12);
+    dst[dst_offset + written + 1] = 0x80 | ((code >> 6) & 0x3F);
+    dst[dst_offset + written + 2] = 0x80 | (code & 0x3F);
+    written += 3;
+    index++;
+  }
+  return written;
+}
+
 #if defined(__aarch64__)
 /* MoonMIR prefixes every AArch64 symbol with a leading underscore,
  * so the generated assembly calls `_mb_*` / `_moonbit_*` names
@@ -2780,6 +3048,16 @@ int32_t mb_regex_match_prefix(const uint16_t *text, int32_t text_len,
  * forwards to the plain-named implementation. */
 int32_t mb_regex_match_prefix_a64(const uint16_t *a, int32_t b, const char *c, int32_t *d) __asm__("_" "mb_regex_match_prefix");
 int32_t mb_regex_match_prefix_a64(const uint16_t *a, int32_t b, const char *c, int32_t *d) { return mb_regex_match_prefix(a, b, c, d); }
+int32_t mb_utf16_len_from_utf8_a64(const uint8_t *a, int32_t b, int32_t c) __asm__("_" "mb_utf16_len_from_utf8");
+int32_t mb_utf16_len_from_utf8_a64(const uint8_t *a, int32_t b, int32_t c) { return mb_utf16_len_from_utf8(a, b, c); }
+int32_t mb_utf8_decode_into_utf16_a64(const uint8_t *a, int32_t b, int32_t c, int32_t *d, int32_t e) __asm__("_" "mb_utf8_decode_into_utf16");
+int32_t mb_utf8_decode_into_utf16_a64(const uint8_t *a, int32_t b, int32_t c, int32_t *d, int32_t e) { return mb_utf8_decode_into_utf16(a, b, c, d, e); }
+int32_t mb_utf8_decode_lossy_into_utf16_a64(const uint8_t *a, int32_t b, int32_t c, int32_t *d, int32_t e) __asm__("_" "mb_utf8_decode_lossy_into_utf16");
+int32_t mb_utf8_decode_lossy_into_utf16_a64(const uint8_t *a, int32_t b, int32_t c, int32_t *d, int32_t e) { return mb_utf8_decode_lossy_into_utf16(a, b, c, d, e); }
+int32_t mb_utf8_len_from_utf16_a64(const uint16_t *a, int32_t b, int32_t c) __asm__("_" "mb_utf8_len_from_utf16");
+int32_t mb_utf8_len_from_utf16_a64(const uint16_t *a, int32_t b, int32_t c) { return mb_utf8_len_from_utf16(a, b, c); }
+int32_t mb_utf8_encode_from_utf16_a64(const uint16_t *a, int32_t b, int32_t c, int32_t *d, int32_t e) __asm__("_" "mb_utf8_encode_from_utf16");
+int32_t mb_utf8_encode_from_utf16_a64(const uint16_t *a, int32_t b, int32_t c, int32_t *d, int32_t e) { return mb_utf8_encode_from_utf16(a, b, c, d, e); }
 void * mb_regular_make_raw_a64(int32_t a, int32_t b) __asm__("_" "mb_regular_make_raw");
 void * mb_regular_make_raw_a64(int32_t a, int32_t b) { return mb_regular_make_raw(a, b); }
 void * mb_regular_make_raw_tagged_a64(int32_t a, int32_t b, int32_t c) __asm__("_" "mb_regular_make_raw_tagged");
@@ -2802,6 +3080,8 @@ void mb_free_raw_a64(void *a) __asm__("_" "mb_free_raw");
 void  mb_free_raw_a64(void *a) { mb_free_raw(a); }
 int32_t mb_string_compare_a64(const uint16_t *a, const uint16_t *b) __asm__("_" "mb_string_compare");
 int32_t mb_string_compare_a64(const uint16_t *a, const uint16_t *b) { return mb_string_compare(a, b); }
+int32_t mb_stringview_lexical_compare_a64(const uint16_t *a, int32_t start_a, int32_t len_a, const uint16_t *b, int32_t start_b, int32_t len_b) __asm__("_" "mb_stringview_lexical_compare");
+int32_t mb_stringview_lexical_compare_a64(const uint16_t *a, int32_t start_a, int32_t len_a, const uint16_t *b, int32_t start_b, int32_t len_b) { return mb_stringview_lexical_compare(a, start_a, len_a, b, start_b, len_b); }
 int32_t mb_udiv32_a64(int32_t a, int32_t b) __asm__("_" "mb_udiv32");
 int32_t mb_udiv32_a64(int32_t a, int32_t b) { return mb_udiv32(a, b); }
 int32_t mb_urem32_a64(int32_t a, int32_t b) __asm__("_" "mb_urem32");

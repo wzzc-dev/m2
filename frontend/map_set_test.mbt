@@ -494,15 +494,17 @@ test "HashMap: keys collect assembles on both architectures" {
 
 ///|
 test "HashMap and HashSet: clear/is_empty on a non-container is rejected" {
+  // `Array.clear()` is supported (it truncates the shell to
+  // length 0); a scalar receiver is rejected instead.
   expect_failure(
     (
       #|fn main() -> Int {
-      #|  let mut xs = [1, 2]
-      #|  xs.clear()
-      #|  xs.length()
+      #|  let mut n = 1
+      #|  n.clear()
+      #|  n
       #|}
     ),
-    "'.clear()' receiver 'xs' must be a HashMap or HashSet in the subset",
+    "'.clear()' receiver must be an Array, HashMap or HashSet in the subset, found Int",
   )
   expect_failure(
     (

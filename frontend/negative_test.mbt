@@ -83,7 +83,7 @@ test "errors: unsupported function declarations and modifiers" {
   // rejected. Multiple `+`-separated constraints are accepted and
   // checked independently (see small_classes_test.mbt).
   expect_failure(
-    "fn [T : Show] show(x : T) -> T { x }\nfn f() -> Int { show(1) }", "has a constraint on type parameter 'T' requiring unknown trait 'Show'",
+    "fn [T : NotATrait] show(x : T) -> T { x }\nfn f() -> Int { show(1) }", "has a constraint on type parameter 'T' requiring unknown trait 'NotATrait'",
   )
   // Attributes are accepted and ignored (see attributes_test.mbt);
   // only unknown attribute names are rejected.

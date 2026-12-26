@@ -219,14 +219,29 @@ test "nested fn without a return type annotation infers from the call" {
 }
 
 ///|
-test "recursive nested fn is rejected" {
-  let bad =
+test "recursive nested fn with an annotated return type works" {
+  let source =
     #|fn f(n : Int) -> Int {
     #|  fn recurse(v : Int) -> Int {
+    #|    if v <= 0 { 0 } else { recurse(v - 1) + 1 }
+    #|  }
+    #|  recurse(n)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @f__closure_")
+}
+
+///|
+test "recursive nested fn without a return type annotation is rejected" {
+  let bad =
+    #|fn f(n : Int) -> Int {
+    #|  fn recurse(v : Int) {
     #|    recurse(v - 1)
     #|  }
     #|  recurse(n)
     #|}
+  // Without the annotation the name is only bound after the
+  // body is checked, so the recursive call is unknown.
   expect_failure(bad, "unknown function 'recurse' in call")
 }
 

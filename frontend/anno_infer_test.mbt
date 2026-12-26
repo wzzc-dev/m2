@@ -209,16 +209,29 @@ test "anno: impl method parameter filled even when trait is declared later" {
 }
 
 ///|
-test "anno: unannotated impl parameter against an unknown trait is rejected" {
+test "anno: unannotated impl parameter against the synthesized Eq trait fills from the trait" {
+  // `Eq` is a synthesized builtin trait, so the unannotated
+  // `other` parameter fills from the trait declaration.
   let source =
     #|struct Word { value : String }
     #|pub impl Eq for Word with fn equal(self, other) -> Bool {
     #|  self.value == other.value
     #|}
+  let ir = ir_of(source)
+  assert_has(ir, "impl_Eq_Word_equal")
+}
+
+///|
+test "anno: unannotated impl parameter against an unknown trait is rejected" {
+  let source =
+    #|struct Word { value : String }
+    #|pub impl NotATrait for Word with fn equal(self, other) -> Bool {
+    #|  self.value == other.value
+    #|}
   let message = failure_of(source)
   // The registration pass rejects the unknown trait before any
   // parameter filling is attempted.
-  assert_has(message, "impl for unknown trait 'Eq'")
+  assert_has(message, "impl for unknown trait 'NotATrait'")
 }
 
 ///|
