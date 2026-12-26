@@ -245,3 +245,103 @@ test "lexscan: break and continue in case bodies reach enclosing loops" {
     #|}
   let _ = ir_of(source)
 }
+
+///|
+test "lexmatch: regex alternation inside a literal compiles" {
+  let source =
+    #|fn pick(text : String) -> String {
+    #|  lexmatch text {
+    #|    (re"^(cat|dog)s?" as word) => word.to_owned()
+    #|    _ => ""
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call i32 @mb_lexmatch(")
+  assert_has(ir, "__mb_lex_prog_")
+}
+
+///|
+test "lexmatch: top-level alternation in a literal compiles" {
+  let source =
+    #|fn pick(text : String) -> Int {
+    #|  lexmatch text {
+    #|    re"^red|blue" => 1
+    #|    _ => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call i32 @mb_lexmatch(")
+}
+
+///|
+test "lexmatch: alternation under a quantifier compiles" {
+  let source =
+    #|fn pick(text : String) -> Int {
+    #|  lexmatch text {
+    #|    re"^(ab|cd)+$" => 1
+    #|    _ => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call i32 @mb_lexmatch(")
+}
+
+///|
+/// The exact emitted bytecode for `re"^(cat|dog)s?"` under a
+/// capture: the group splice, the `?` split's skip target (the
+/// instruction after the relocated atom), and the closing
+/// capture. Pinned because a `?` skip target landing on the atom
+/// itself made the optional suffix loop forever / never skip.
+test "lexmatch: alternation with optional suffix emits exact bytecode" {
+  let source =
+    #|fn pick(text : String) -> String {
+    #|  lexmatch text {
+    #|    (re"^(cat|dog)s?" as word) => word.to_owned()
+    #|    _ => ""
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir,
+    "[i32 9, i32 0, i32 5, i32 3, i32 6, i32 14, i32 0, i32 99, i32 0, " +
+    "i32 97, i32 0, i32 116, i32 4, i32 20, i32 0, i32 100, i32 0, " +
+    "i32 111, i32 0, i32 103, i32 3, i32 23, i32 25, i32 0, i32 115, " +
+    "i32 9, i32 0, i32 10]",
+  )
+}
+
+///|
+/// A bare `?` at the start of a program: skip target is the
+/// continuation right after the atom.
+test "lexmatch: bare optional emits exact bytecode" {
+  let source =
+    #|fn pick(text : String) -> Int {
+    #|  lexmatch text {
+    #|    re"^a?" => 1
+    #|    _ => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "[i32 5, i32 3, i32 4, i32 6, i32 0, i32 97, i32 10]")
+}
+
+///|
+/// An alternation that is the last thing in a group: the branch
+/// JMPs and the split's second target land on the continuation
+/// just past the group (the `from + length` boundary of
+/// `shift_target`).
+test "lexmatch: trailing alternation emits exact bytecode" {
+  let source =
+    #|fn pick(text : String) -> Int {
+    #|  lexmatch text {
+    #|    re"^(a|b)$" => 1
+    #|    _ => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir,
+    "[i32 5, i32 3, i32 4, i32 8, i32 0, i32 97, i32 4, i32 10, " +
+    "i32 0, i32 98, i32 6, i32 10]",
+  )
+}

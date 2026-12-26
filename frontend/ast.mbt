@@ -5297,8 +5297,28 @@ fn regex_is_single_char(pat : @syntax.RegexPattern) -> Bool {
 fn regex_is_assertion(pat : @syntax.RegexPattern) -> Bool {
   match pat {
     @syntax.Literal(lit~, ..) => {
-      let units = regex_literal_units(lit)
-      units.length() > 0 && units.every(fn(u) { u == 94 || u == 36 })
+      // Every code unit is a `^` or `$` anchor, or a `\b` / `\B`
+      // assertion.
+      let mut i = 0
+      let mut any = false
+      while i < lit.length() {
+        match lit.get(i) {
+          None => break
+          Some(c) =>
+            if c == 94 || c == 36 {
+              any = true
+              i = i + 1
+            } else if c == 92 &&
+              i + 1 < lit.length() &&
+              (lit.get(i + 1) == Some(98) || lit.get(i + 1) == Some(66)) {
+              any = true
+              i = i + 2
+            } else {
+              return false
+            }
+        }
+      }
+      any
     }
     _ => false
   }
@@ -5307,84 +5327,126 @@ fn regex_is_assertion(pat : @syntax.RegexPattern) -> Bool {
 ///|
 /// Whether a regex literal is exactly one character atom (a single
 /// plain code unit, a character class, or `.`) optionally wrapped
-/// in `^` / `$` anchors.
+/// in `^` / `$` anchors — or an alternation of such branches, where
+/// every top-level `|` branch is a single char atom. Works on the
+/// raw escape-encoded source text, splitting on `|` outside
+/// character classes and escapes.
 fn regex_literal_is_single(lit : String) -> Bool {
-  let units = regex_literal_units(lit)
-  if units.length() == 0 {
-    return false
-  }
-  // Strip leading `^` and trailing `$`.
   let mut start = 0
-  let mut end = units.length()
-  if units[0] == 94 {
-    start = 1
-  }
-  if units[end - 1] == 36 {
-    end = end - 1
-  }
-  if end - start == 1 {
-    return true
-  }
-  // A single character class `[ ... ]` (leading `[^` included).
-  if end - start >= 3 && units[start] == 91 && units[end - 1] == 93 {
-    return true
-  }
-  // A single escape that denotes exactly one code unit:
-  // `\n` `\t` `\r` `\f` `\v` `\0` `\xNN` `\uNNNN` / `\u{...}`,
-  // or an escaped punctuation character.
-  if end - start >= 2 && units[start] == 92 {
-    match units[start + 1] {
-      110 | 116 | 114 | 102 | 118 | 48 => end - start == 2
-      120 => end - start == 4
-      117 =>
-        if start + 2 < end && units[start + 2] == 123 {
-          // `\u{...}`: the closing `}` must be the last unit.
-          end - start >= 5 && units[end - 1] == 125
-        } else {
-          end - start == 6
-        }
-      _ => end - start == 2
-    }
-  } else {
-    false
-  }
-}
-
-///|
-/// Decode a regex literal's raw source text into UTF-16 code units
-/// (the parser leaves escapes encoded). This is the unit view the
-/// single-char helpers inspect; `emit_regex_literal` does the full
-/// escape-aware compile.
-fn regex_literal_units(lit : String) -> Array[Int32] {
-  let units : Array[Int32] = []
   let mut i = 0
+  let mut in_class = false
   while i < lit.length() {
     match lit.get(i) {
       None => break
       Some(c) =>
         if c == 92 && i + 1 < lit.length() {
-          match lit.get(i + 1) {
-            Some(101) => units.push(101)
-            Some(110) => units.push(10)
-            Some(114) => units.push(13)
-            Some(116) => units.push(9)
-            Some(102) => units.push(12)
-            Some(118) => units.push(11)
-            Some(117) => units.push(117)
-            Some(120) => units.push(120)
-            Some(98) => units.push(98)
-            Some(66) => units.push(66)
-            Some(other) => units.push(other.to_int())
-            None => units.push(92)
-          }
           i = i + 2
+        } else if in_class {
+          if c == 93 {
+            in_class = false
+          }
+          i = i + 1
+        } else if c == 91 {
+          in_class = true
+          i = i + 1
+        } else if c == 124 {
+          if !regex_branch_is_single(lit, start, i) {
+            return false
+          }
+          start = i + 1
+          i = i + 1
         } else {
-          units.push(c.to_int())
           i = i + 1
         }
     }
   }
-  units
+  regex_branch_is_single(lit, start, lit.length())
+}
+
+///|
+/// Whether the raw regex source in `lit[start..end)` is exactly one
+/// character atom, optionally wrapped in `^` / `$` anchors.
+fn regex_branch_is_single(lit : String, start : Int32, end : Int32) -> Bool {
+  let mut s = start
+  let mut e = end
+  if s < e && lit.get(s) == Some(94) {
+    s = s + 1
+  }
+  if s < e && lit.get(e - 1) == Some(36) {
+    e = e - 1
+  }
+  if s >= e {
+    return false
+  }
+  match lit.get(s) {
+    None => false
+    Some(c) =>
+      if c == 91 {
+        // A single character class: the closing `]` must be the last
+        // unit of the branch (a `]` right after `[` or `[^` is a
+        // literal member).
+        let mut i = s + 1
+        if i < e && lit.get(i) == Some(94) {
+          i = i + 1
+        }
+        if i < e && lit.get(i) == Some(93) {
+          i = i + 1
+        }
+        while i < e {
+          match lit.get(i) {
+            None => return false
+            Some(d) =>
+              if d == 92 && i + 1 < e {
+                i = i + 2
+              } else if d == 93 {
+                i = i + 1
+                return i == e
+              } else {
+                i = i + 1
+              }
+          }
+        }
+        false
+      } else if c == 92 {
+        regex_escape_is_single(lit, s, e)
+      } else {
+        // A single plain code unit (including `.`).
+        s + 1 == e
+      }
+  }
+}
+
+///|
+/// Whether the escape at `lit[s]` (`\` is at `s`) denotes exactly
+/// one code unit and reaches exactly `e`.
+fn regex_escape_is_single(lit : String, s : Int32, e : Int32) -> Bool {
+  if s + 1 >= e {
+    return false
+  }
+  match lit.get(s + 1) {
+    None => false
+    Some(d) =>
+      match d {
+        110 | 116 | 114 | 102 | 118 | 48 => s + 2 == e
+        120 => s + 4 == e
+        117 =>
+          if s + 2 < e && lit.get(s + 2) == Some(123) {
+            // `\u{...}`: the closing `}` must be the last unit.
+            let mut i = s + 3
+            while i < e {
+              match lit.get(i) {
+                None => return false
+                Some(x) => if x == 125 { return i == e - 1 } else { i = i + 1 }
+              }
+            }
+            false
+          } else {
+            s + 6 == e
+          }
+        98 | 66 => false // `\b` / `\B` are zero-width assertions
+        _ => s + 2 == e // `\d` etc., or an escaped punctuation char
+      }
+  }
 }
 
 ///|
@@ -5417,7 +5479,9 @@ fn emit_regex_literal(
   ctx : ExtractCtx,
 ) -> Unit raise FrontendError {
   let i = [0]
-  emit_regex_sequence(lit, i, instrs, captures, capture_count, ctx, loc, false)
+  emit_regex_alternation(
+    lit, i, instrs, captures, capture_count, ctx, loc, false,
+  )
   if i[0] < lit.length() {
     raise error_at(
       loc,
@@ -5448,7 +5512,7 @@ fn emit_regex_sequence(
         )
       124 =>
         // alternation handled by emit_regex_alternation
-        raise error_at(loc, "unexpected '|' in regex literal")
+        return
       _ =>
         emit_regex_atom(lit, i, instrs, captures, capture_count, ctx, loc, ci)
     }
@@ -5630,7 +5694,17 @@ fn emit_regex_atom(
 }
 
 ///|
-/// Emit a `|`-separated alternation of sequences.
+/// Emit a `|`-separated alternation of sequences as a chain of
+/// `LEX_SPLIT`s: branch 1 is tried first, then branch 2, and so
+/// on (the backtracking VM pushes the next branch and falls
+/// through into the current one, so order is greedy). Each branch
+/// except the last ends with a `LEX_JMP` patched to the common
+/// continuation once every branch has been emitted. The chain is
+/// built by first emitting every branch into a scratch buffer and
+/// then splicing the splits/jumps in front of the branch bodies,
+/// which keeps nested groups' jump targets absolute and correct
+/// (a `LEX_SPLIT` written before a branch body would shift the
+/// targets the body recorded while emitting).
 fn emit_regex_alternation(
   lit : String,
   i : Array[Int32],
@@ -5641,10 +5715,88 @@ fn emit_regex_alternation(
   loc : @basic.Location,
   ci : Bool,
 ) -> Unit raise FrontendError {
-  emit_regex_sequence(lit, i, instrs, captures, capture_count, ctx, loc, ci)
-  while i[0] < lit.length() && char_of(lit, i[0]) == 124 {
-    i[0] = i[0] + 1
-    emit_regex_sequence(lit, i, instrs, captures, capture_count, ctx, loc, ci)
+  let branches : Array[Array[Int32]] = []
+  let branch_captures : Array[Array[(String, Bool)]] = []
+  let branch_start = capture_count[0]
+  let mut more = true
+  while more {
+    let scratch : Array[Int32] = []
+    let scratch_captures : Array[(String, Bool)] = []
+    let scratch_count = [capture_count[0]]
+    emit_regex_sequence(
+      lit, i, scratch, scratch_captures, scratch_count, ctx, loc, ci,
+    )
+    branches.push(scratch)
+    branch_captures.push(scratch_captures)
+    capture_count[0] = scratch_count[0]
+    if i[0] < lit.length() && char_of(lit, i[0]) == 124 {
+      i[0] = i[0] + 1
+    } else {
+      more = false
+    }
+  }
+  if branches.length() == 1 {
+    // Relocate, not copy verbatim: the branch was emitted into a
+    // scratch buffer at origin 0, so its internal jump targets
+    // need shifting by the current `instrs.length()` (non-zero
+    // whenever a capture or earlier atom precedes this literal).
+    let _ = relocate_instrs(branches[0], 0, instrs.length(), instrs)
+    for cap in branch_captures[0] {
+      captures.push(cap)
+    }
+    return
+  }
+  // Splice the chain: each branch except the last is preceded by
+  // a SPLIT (first target = its body, second = the next branch's
+  // SPLIT, or the last branch's body) and followed by a JMP to
+  // the common end; the last branch is emitted bare. Bodies are
+  // relocated by their final displacement so internal jump
+  // targets stay correct; split/jmp operands are patched once
+  // every position is known.
+  let split_positions : Array[Int32] = []
+  let jmp_positions : Array[Int32] = []
+  let body_positions : Array[Int32] = []
+  let mut b = 0
+  while b < branches.length() {
+    if b + 1 < branches.length() {
+      let split_pos = instrs.length()
+      instrs.push(lex_op_code(LexOp::LEX_SPLIT))
+      instrs.push(-1)
+      instrs.push(-1)
+      split_positions.push(split_pos)
+      let body_pos = instrs.length()
+      body_positions.push(body_pos)
+      instrs[split_pos + 1] = body_pos
+      let _ = relocate_instrs(branches[b], 0, body_pos, instrs)
+      let jmp_pos = instrs.length()
+      instrs.push(lex_op_code(LexOp::LEX_JMP))
+      instrs.push(-1)
+      jmp_positions.push(jmp_pos)
+    } else {
+      let body_pos = instrs.length()
+      body_positions.push(body_pos)
+      let _ = relocate_instrs(branches[b], 0, body_pos, instrs)
+    }
+    b = b + 1
+  }
+  let mut k = 0
+  while k < split_positions.length() {
+    if k + 1 < split_positions.length() {
+      instrs[split_positions[k] + 2] = split_positions[k + 1]
+    } else {
+      instrs[split_positions[k] + 2] = body_positions[body_positions.length() -
+        1]
+    }
+    k = k + 1
+  }
+  for jmp_pos in jmp_positions {
+    instrs[jmp_pos + 1] = instrs.length()
+  }
+  let _ = branch_start
+  for bc in branch_captures {
+    for cap in bc {
+      captures.push(cap)
+    }
   }
 }
 
@@ -5706,7 +5858,7 @@ fn emit_regex_quantifier(
       instrs.push(-1)
       instrs.push(-1)
       let body_pos = instrs.length()
-      let _ = relocate_instrs(atom, body_pos - body_start, instrs)
+      let _ = relocate_instrs(atom, body_start, body_pos, instrs)
       let jmp_pos = instrs.length()
       instrs.push(lex_op_code(LexOp::LEX_JMP))
       instrs.push(-1)
@@ -5731,9 +5883,14 @@ fn emit_regex_quantifier(
       instrs.push(-1)
       instrs.push(-1)
       let body_pos = instrs.length()
-      let _ = relocate_instrs(atom, body_pos - body_start, instrs)
+      let _ = relocate_instrs(atom, body_start, body_pos, instrs)
       instrs[split_pos + 1] = body_pos
-      instrs[split_pos + 2] = instrs.length()
+      // Skip target: the instruction right after the relocated
+      // atom (the continuation). Written explicitly from
+      // `body_pos + atom.length()` rather than re-reading
+      // `instrs.length()`, so it cannot drift if the atom's
+      // re-emission ever appends anything else.
+      instrs[split_pos + 2] = body_pos + atom.length()
     }
     123 => {
       let (min, max) = parse_regex_braces(lit, i, loc)
@@ -5770,34 +5927,37 @@ fn instrs_set_length(instrs : Array[Int32], length : Int32) -> Unit {
 /// (`LEX_SPLIT` operands and `LEX_JMP` targets) by `delta`: the
 /// atom was emitted at `body_start` and is now being re-emitted at
 /// `body_start + delta`, so absolute targets recorded during the
-/// original emission move with it. Targets outside the atom (an
-/// inner alternation's skip target always lies within the atom)
-/// would be left unchanged; the emitters only produce internal
-/// targets, so the `k < atom.length()` guard is defensive.
+/// original emission move with it. The shift applies only to
+/// targets inside `[from, from + atom.length())` — the emitters
+/// only produce internal targets, so a target outside the atom
+/// (a scratch buffer's continuation) is left unchanged. `from` is
+/// the absolute offset the atom was emitted at (`body_start` for
+/// quantifier rewrites, `0` for scratch alternation branches).
 fn relocate_instrs(
   atom : Array[Int32],
-  delta : Int32,
+  from : Int32,
+  to : Int32,
   instrs : Array[Int32],
 ) -> Unit {
+  let delta = to - from
   if delta == 0 {
     for v in atom {
       instrs.push(v)
     }
     return
   }
-  let base = instrs.length()
   let mut k = 0
   while k < atom.length() {
     match atom[k] {
       3 => {
         instrs.push(3)
-        instrs.push(atom[k + 1] + delta)
-        instrs.push(atom[k + 2] + delta)
+        instrs.push(shift_target(atom[k + 1], from, atom.length(), delta))
+        instrs.push(shift_target(atom[k + 2], from, atom.length(), delta))
         k = k + 3
       }
       4 => {
         instrs.push(4)
-        instrs.push(atom[k + 1] + delta)
+        instrs.push(shift_target(atom[k + 1], from, atom.length(), delta))
         k = k + 2
       }
       _ => {
@@ -5806,7 +5966,27 @@ fn relocate_instrs(
       }
     }
   }
-  let _ = base
+}
+
+///|
+/// Shift a jump target by `delta` when it lies inside the
+/// relocated window `[from, from + length]` — the right end
+/// included, since a jump to the instruction right after the atom
+/// (the continuation) is still an internal target of the atom and
+/// must move with it. Targets outside the window (a scratch
+/// buffer's continuation, which the caller patches separately) are
+/// left unchanged.
+fn shift_target(
+  target : Int32,
+  from : Int32,
+  length : Int32,
+  delta : Int32,
+) -> Int32 {
+  if target >= from && target <= from + length {
+    target + delta
+  } else {
+    target
+  }
 }
 
 ///|
@@ -5836,7 +6016,7 @@ fn emit_regex_counted(
   instrs_set_length(instrs, body_start)
   let mut k = 0
   while k < min {
-    let _ = relocate_instrs(atom, instrs.length() - body_start, instrs)
+    let _ = relocate_instrs(atom, body_start, instrs.length(), instrs)
     k = k + 1
   }
   match max {
@@ -5852,7 +6032,7 @@ fn emit_regex_counted(
         instrs.push(-1)
         instrs.push(-1)
         let copy_start = instrs.length()
-        let _ = relocate_instrs(atom, copy_start - body_start, instrs)
+        let _ = relocate_instrs(atom, body_start, copy_start, instrs)
         instrs[split_pos + 1] = copy_start
         fixups.push(split_pos)
         opt = opt + 1
@@ -5867,7 +6047,7 @@ fn emit_regex_counted(
       instrs.push(-1)
       instrs.push(-1)
       let copy_start = instrs.length()
-      let _ = relocate_instrs(atom, copy_start - body_start, instrs)
+      let _ = relocate_instrs(atom, body_start, copy_start, instrs)
       instrs[split_pos + 1] = copy_start
       instrs[split_pos + 2] = instrs.length()
     }
