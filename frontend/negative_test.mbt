@@ -343,7 +343,7 @@ test "errors: unsupported patterns and match guards" {
   // Record patterns on a non-struct scrutinee are still rejected
   // (the pattern is extracted, then typecheck reports the shape).
   expect_failure(
-    record_pattern, "record patterns are not supported in the subset",
+    record_pattern, "record pattern cannot match a Int scrutinee",
   )
   let map_pattern =
     #|fn f(x : Int) -> Int {

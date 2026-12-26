@@ -301,6 +301,7 @@ priv enum TeKind {
   /// `len <= 0` yields the empty array. The element type rides
   /// along (the lowering needs it to pick the payload kind).
   TEUninitMake(TypedExpr, ResTy)
+  TEArrayMakeUninit(TypedExpr, ResTy)
   /// `FixedArray::makei(len, f)` — element `i` is `f(i)` for
   /// `i` in `0..<len`; `len <= 0` yields the empty array. The
   /// element type rides along.
@@ -5151,6 +5152,7 @@ fn collect_break_types(
       sub(init)
     }
     TEUninitMake(len, _) => sub(len)
+    TEArrayMakeUninit(len, _) => sub(len)
     TEFixedArrayMakei(len, fun, _) => {
       sub(len)
       sub(fun)
@@ -6231,6 +6233,7 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(len, target) ||
       expr_contains_break_to(init, target)
     SUninitMake(len) => expr_contains_break_to(len, target)
+    SArrayMakeUninit(len) => expr_contains_break_to(len, target)
     STraitStaticCall(_, _, arguments) =>
       subexprs_contain_break_to(arguments, target)
     SFixedArrayMakei(len, fun) =>
@@ -8039,6 +8042,37 @@ fn check_pattern(
             "map pattern cannot match a \{ty_name(expected)} scrutinee",
           )
       }
+    SPRecord(entries, is_closed) =>
+      match expected {
+        TyStruct(struct_name) => {
+          let decl = match ctx.structs.get(struct_name) {
+            Some(decl) => decl
+            None =>
+              raise FrontendError(
+                "internal typecheck error: unknown struct '\{struct_name}'",
+              )
+          }
+          if is_closed && entries.length() != decl.fields.length() {
+            raise FrontendError(
+              "record pattern with \{entries.length()} field(s) cannot match struct '\{struct_name}' with \{decl.fields.length()} field(s)",
+            )
+          }
+          for (field_name, field_pat) in entries {
+            let field_decl = match find_struct_field(decl, field_name) {
+              Some(field_decl) => field_decl
+              None =>
+                raise FrontendError(
+                  "struct '\{struct_name}' has no field '\{field_name}'",
+                )
+            }
+            check_pattern(field_pat, resolve_pat_ty(field_decl.ty, ctx), ctx)
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "record pattern cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
   }
 }
 
@@ -8154,6 +8188,31 @@ fn bind_pattern(
             "internal typecheck error: map pattern against non-map type",
           )
       }
+    SPRecord(entries, _) =>
+      match expected {
+        TyStruct(struct_name) => {
+          let decl = match ctx.structs.get(struct_name) {
+            Some(decl) => decl
+            None =>
+              raise FrontendError(
+                "internal typecheck error: unknown struct '\{struct_name}'",
+              )
+          }
+          for (field_name, field_pat) in entries {
+            let field_decl = find_struct_field(decl, field_name).unwrap()
+            bind_pattern(
+              field_pat,
+              resolve_pat_ty(field_decl.ty, ctx),
+              env,
+              ctx,
+            )
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: record pattern against non-struct type",
+          )
+      }
     _ => ()
   }
 }
@@ -8201,6 +8260,14 @@ fn pattern_binds_name(pat : SubPattern) -> Bool {
     SPMap(entries, _) => {
       for (_, value_pat, match_absent) in entries {
         if !match_absent && pattern_binds_name(value_pat) {
+          return true
+        }
+      }
+      false
+    }
+    SPRecord(entries, _) => {
+      for (_, field_pat) in entries {
+        if pattern_binds_name(field_pat) {
           return true
         }
       }
@@ -10123,6 +10190,24 @@ fn check_prim(
       // declared enum's `Literal("Error")` variant. The declared
       // return type names that enum (core `debug/error.mbt`:
       // `fn error_to_repr(e : Error) -> Repr = "%error.to_repr"`).
+      require_arity(1)
+      let arg = check_arg(arg_exprs[0], None)
+      expect_res(arg.ty, ResError, "inline primitive '\{name}' argument")
+      let resolved = resolve_decl_ty(ret_ty, ctx)
+      match resolved {
+        TyEnum(_) => mk(TEPrim(name, [arg]), ty_to_res(resolved))
+        _ =>
+          raise FrontendError(
+            "inline primitive '\{name}' requires an enum return type, found \{ty_name(resolved)}",
+          )
+      }
+    }
+    "%error.to_json" => {
+      // `Error` is an opaque placeholder (`TyError`): the runtime
+      // value carries no readable payload, so lowering returns the
+      // declared enum's `String("Error")` variant. The declared
+      // return type names that enum (core `json/to_json.mbt`:
+      // `impl ToJson for Error with fn to_json(self) = "%error.to_json"`).
       require_arity(1)
       let arg = check_arg(arg_exprs[0], None)
       expect_res(arg.ty, ResError, "inline primitive '\{name}' argument")
@@ -14883,6 +14968,40 @@ fn check_expr_mut_try(
       )
       require_int(len_typed.ty, "'UninitializedArray::make' length")
       mk(TEUninitMake(len_typed, elem_ty), ResUninitializedArray(elem_ty))
+    }
+    SArrayMakeUninit(len) => {
+      // `Array::unsafe_make_uninit(len)`: `len` uninitialized
+      // slots in an `Array[T]` shell. The element type comes
+      // from the `expected` `Array[T]` context only.
+      let elem_ty = match expected {
+        Some(ResArray(elem)) => elem
+        Some(other) =>
+          raise FrontendError(
+            "'Array::unsafe_make_uninit' expects an Array type context, found \{res_name(other)}",
+          )
+        None =>
+          raise FrontendError(
+            "'Array::unsafe_make_uninit' requires an Array type context to determine the element type",
+          )
+      }
+      let len_typed = check_expr_mut_try(
+        len,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      require_int(len_typed.ty, "'Array::unsafe_make_uninit' length")
+      mk(TEArrayMakeUninit(len_typed, elem_ty), ResArray(elem_ty))
     }
     SFixedArrayMakei(len, fun) => {
       // `FixedArray::makei(len, f)`: element `i` is `f(i)`. The
@@ -22289,6 +22408,10 @@ fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
           collect_pattern_bindings(value_pat, bound)
         }
       }
+    SPRecord(entries, _) =>
+      for (_, field_pat) in entries {
+        collect_pattern_bindings(field_pat, bound)
+      }
     _ => ()
   }
 }
@@ -22331,6 +22454,10 @@ fn collect_pattern_variant_refs(pat : SubPattern, out : Array[String]) -> Unit {
         if !match_absent {
           collect_pattern_variant_refs(value_pat, out)
         }
+      }
+    SPRecord(entries, _) =>
+      for (_, field_pat) in entries {
+        collect_pattern_variant_refs(field_pat, out)
       }
     _ => ()
   }
@@ -22947,6 +23074,7 @@ fn collect_free_vars(
       collect_free_vars(init, bound, out)
     }
     SUninitMake(len) => collect_free_vars(len, bound, out)
+    SArrayMakeUninit(len) => collect_free_vars(len, bound, out)
     SFixedArrayMakei(len, fun) => {
       collect_free_vars(len, bound, out)
       collect_free_vars(fun, bound, out)
@@ -26331,6 +26459,7 @@ fn collect_name_refs(
       collect_name_refs(init, bound, out)
     }
     SUninitMake(len) => collect_name_refs(len, bound, out)
+    SArrayMakeUninit(len) => collect_name_refs(len, bound, out)
     SFixedArrayMakei(len, fun) => {
       collect_name_refs(len, bound, out)
       collect_name_refs(fun, bound, out)
@@ -27760,6 +27889,7 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(init, bound, table),
       )
     SUninitMake(len) => SUninitMake(rewrite_reexport_refs(len, bound, table))
+    SArrayMakeUninit(len) => SArrayMakeUninit(rewrite_reexport_refs(len, bound, table))
     SFixedArrayMakei(len, fun) =>
       SFixedArrayMakei(
         rewrite_reexport_refs(len, bound, table),
@@ -28387,6 +28517,13 @@ fn rewrite_variant_refs(
           ))
         }
         SPMap(new_entries, is_closed)
+      }
+      SPRecord(entries, is_closed) => {
+        let new_entries : Array[(String, SubPattern)] = []
+        for (field_name, field_pat) in entries {
+          new_entries.push((field_name, rewrite_pattern(field_pat)))
+        }
+        SPRecord(new_entries, is_closed)
       }
       _ => pat
     }
@@ -29334,6 +29471,12 @@ fn rewrite_variant_refs(
       )
     SUninitMake(len) =>
       SUninitMake(
+        rewrite_variant_refs(
+          len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SArrayMakeUninit(len) =>
+      SArrayMakeUninit(
         rewrite_variant_refs(
           len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
@@ -31512,6 +31655,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(init)
       }
       TEUninitMake(len, _) => walk(len)
+      TEArrayMakeUninit(len, _) => walk(len)
       TEFixedArrayMakei(len, fun, _) => {
         walk(len)
         walk(fun)
@@ -32197,6 +32341,10 @@ fn is_catchall_pattern(pattern : SubPattern) -> Bool {
     // pattern would match everything, but the subset treats the
     // shape conservatively as non-catch-all).
     SPMap(_, _) => false
+    // A record pattern with a concrete field pattern never
+    // catches everything; an all-wildcard closed pattern would,
+    // but the subset treats the shape conservatively.
+    SPRecord(_, _) => false
     _ => false
   }
 }
@@ -33690,6 +33838,8 @@ fn collect_container_types(
           walk(init)
         }
         TEUninitMake(len, _) => walk(len)
+        TEArrayMakeUninit(len, _) => walk(len)
+      TEArrayMakeUninit(len, _) => walk(len)
         TEFixedArrayMakei(len, fun, _) => {
           walk(len)
           walk(fun)
@@ -34716,6 +34866,8 @@ fn collect_tuple_types(
           walk(init)
         }
         TEUninitMake(len, _) => walk(len)
+        TEArrayMakeUninit(len, _) => walk(len)
+      TEArrayMakeUninit(len, _) => walk(len)
         TEFixedArrayMakei(len, fun, _) => {
           walk(len)
           walk(fun)

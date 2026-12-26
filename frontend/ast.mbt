@@ -244,6 +244,11 @@ priv enum SubPattern {
   /// (their value pattern is ignored); `is_closed` requires the
   /// map to hold exactly the listed keys.
   SPMap(Array[(SubPattern, SubPattern, Bool)], Bool)
+  /// `{ field: pat, .. }` record pattern over a `struct` scrutinee:
+  /// each entry is `(field name, pattern)`; a pun `field` becomes
+  /// `(field, SPBind(field))`. `is_closed` (no `..` rest) requires
+  /// the listed fields to be exactly the struct's fields.
+  SPRecord(Array[(String, SubPattern)], Bool)
   /// `Variant(args...)` constructor pattern for an `enum` scrutinee.
   /// Argument patterns are arbitrary nested patterns.
   SPConstr(String, Array[SubPattern])
@@ -927,6 +932,11 @@ priv enum SubExpr {
   /// from `expected` (annotation or call context) only — there is
   /// no initializer to infer from.
   SUninitMake(SubExpr)
+  /// `Array::unsafe_make_uninit(len)` (core): an `Array[T]` of
+  /// `len` uninitialized slots, i.e. `{ buf: UninitializedArray::make(len), len }`;
+  /// `len <= 0` yields the empty array. The element type comes
+  /// from `expected` (annotation or call context) only.
+  SArrayMakeUninit(SubExpr)
   /// `FixedArray::makei(len, f)` (core): element `i` is `f(i)` for
   /// `i` in `0..<len`; `len <= 0` yields the empty array. The
   /// function type comes from `expected` or from `f`'s own
@@ -4384,8 +4394,18 @@ fn extract_pattern(
       }
       SPTuple(extracted)
     }
-    Record(loc~, ..) =>
-      raise error_at(loc, "record patterns are not supported in the subset")
+    Record(fields~, is_closed~, loc~) => {
+      let entries : Array[(String, SubPattern)] = []
+      for field in fields.to_array() {
+        let sub = if field.is_pun {
+          SPBind(field.label.name)
+        } else {
+          extract_pattern(field.pattern, ctx)
+        }
+        entries.push((field.label.name, sub))
+      }
+      SPRecord(entries, is_closed)
+    }
     Map(elems~, is_closed~, loc~) => {
       let entries : Array[(SubPattern, SubPattern, Bool)] = []
       for elem in elems.to_array() {
@@ -7341,6 +7361,14 @@ fn extract_expr(
                 }
               } else if bare_receiver == "Array" {
                 match method_name.name {
+                  "unsafe_make_uninit" => {
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'Array::unsafe_make_uninit' takes exactly one argument in the subset",
+                      )
+                    }
+                    SArrayMakeUninit(arguments[0])
+                  }
                   "makei" => {
                     if arguments.length() != 2 {
                       raise error_at(
@@ -7754,7 +7782,7 @@ fn extract_expr(
                 }
               } else if bare_receiver == "Hash" || bare_receiver == "Compare" ||
                 bare_receiver == "FromJson" || bare_receiver == "ToJson" ||
-                bare_receiver == "Debug" {
+                bare_receiver == "Debug" || bare_receiver == "Show" {
                 // Trait associated functions dispatched through the
                 // program's impls at typecheck: `Self`-first
                 // (`Hash::hash(value)`, `Compare::compare(x, y)`,
@@ -17146,6 +17174,9 @@ fn prim_self_ty(name : String) -> Ty? {
     // `%string_eq`) handled by `check_prim` / lowering, so it is
     // accepted as an inline-primitive impl target.
     "String" => Some(TyString)
+    // `Error` is an opaque builtin type, but its `ToJson` impl is
+    // an inline primitive (`%error.to_json`), like `String`'s.
+    "Error" => Some(TyError)
     _ => None
   }
 }
@@ -17679,6 +17710,7 @@ fn inline_prim_known(name : String) -> Bool {
     | "%unsafe_is_unique_ref"
     | "%error.to_string"
     | "%error.to_repr"
+    | "%error.to_json"
     | "%loc_to_string"
     | "%async.suspend"
     | "%async.run"
@@ -17831,6 +17863,7 @@ fn prim_impl_sig(
     | ("default", TyDouble)
     | ("default", TyBool)
     | ("default", TyChar) if is_trait("Default") => []
+    ("to_json", TyError) if is_trait("ToJson") => []
     ("add", TyString) if is_trait("Add") => [TyString]
     ("equal", TyString) if is_trait("Eq") => [TyString]
     ("not_equal", TyString) if is_trait("Eq") => [TyString]
@@ -17980,6 +18013,10 @@ fn prim_impl_ret(
     | ("default", TyDouble)
     | ("default", TyBool)
     | ("default", TyChar) if is_trait("Default") => self_ty
+    // The `Json` enum of the package declaring the impl (core
+    // `json/to_json.mbt`): the opaque `Error` has no payload, so
+    // the stub lowers to `String("Error")` (see `%error.to_json`).
+    ("to_json", TyError) if is_trait("ToJson") => TyNamed("Json")
     _ =>
       raise error_at(
         loc,

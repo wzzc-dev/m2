@@ -88,3 +88,24 @@ test "lexscan with concatenated patterns compiles" {
   )
   assert_has(ir, "define")
 }
+
+///|
+test "record patterns with pun, explicit and rest compile" {
+  let ir = ir_of(
+    #|struct NumResult { value : Double; repr : String? }
+    #|fn pick(r : NumResult) -> Double {
+    #|  let { value, repr } = r
+    #|  match repr {
+    #|    Some(s) => value + s.length().to_double()
+    #|    None => value
+    #|  }
+    #|}
+    #|fn first_only(r : NumResult) -> Double {
+    #|  match r {
+    #|    { value: v, .. } => v
+    #|  }
+    #|}
+    ,
+  )
+  assert_has(ir, "define")
+}

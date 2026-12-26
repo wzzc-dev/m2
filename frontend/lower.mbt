@@ -2630,6 +2630,37 @@ fn Lowerer::test_pattern(
   match pattern {
     SPWild | SPBind(_) => ()
     SPAlias(inner, _) => self.test_pattern(inner, ty, value, fail_bb)
+    SPRecord(entries, _) =>
+      match ty {
+        ResStruct(struct_name) => {
+          let payload_ty = self.struct_payload_type(struct_name)
+          let fields = match self.struct_fields.get(struct_name) {
+            Some(fields) => fields
+            None =>
+              raise FrontendError(
+                "internal lowering error: unknown struct '\{struct_name}'",
+              )
+          }
+          for (field_name, field_pat) in entries {
+            let field_index = self.struct_field_index(struct_name, field_name)
+            let field_decl = fields[field_index]
+            let field_value = self.builder.createLoad(
+              self.field_type_for_ty(field_decl.ty),
+              self.struct_field_ptr(value, payload_ty, field_index),
+            )
+            self.test_pattern(
+              field_pat,
+              self.res_of_decl_ty(field_decl.ty),
+              field_value,
+              fail_bb,
+            )
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: record pattern against non-struct value",
+          )
+      }
     SPMap(entries, is_closed) =>
       match ty {
         ResMap(key_ty, value_ty) => {
@@ -3260,6 +3291,39 @@ fn Lowerer::bind_pattern(
         _ =>
           raise FrontendError(
             "internal lowering error: array pattern against non-array value",
+          )
+      }
+    SPRecord(entries, _) =>
+      match ty {
+        ResStruct(struct_name) => {
+          let payload_ty = self.struct_payload_type(struct_name)
+          let fields = match self.struct_fields.get(struct_name) {
+            Some(fields) => fields
+            None =>
+              raise FrontendError(
+                "internal lowering error: unknown struct '\{struct_name}'",
+              )
+          }
+          for (field_name, field_pat) in entries {
+            let field_index = self.struct_field_index(struct_name, field_name)
+            let field_decl = fields[field_index]
+            let field_value = self.builder.createLoad(
+              self.field_type_for_ty(field_decl.ty),
+              self.struct_field_ptr(value, payload_ty, field_index),
+            )
+            self.bind_pattern(
+              field_pat,
+              self.res_of_decl_ty(field_decl.ty),
+              field_value,
+              env,
+              scope,
+              loops,
+            )
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: record pattern against non-struct value",
           )
       }
     SPMap(entries, _) =>
@@ -7111,6 +7175,13 @@ fn Lowerer::lower_expr(
       self.lower_fixed_array_make(len, init, elem_ty, env, mut_env, loops)
     TEUninitMake(len, elem_ty) =>
       self.lower_uninit_make(len, elem_ty, env, mut_env, loops)
+    TEArrayMakeUninit(len, elem_ty) => {
+      let len_value = self.lower_as_value(
+        len, env, mut_env, loops, "'Array::unsafe_make_uninit' length",
+      )
+      let count = self.clamp_fixed_array_length(len_value)
+      Some(self.make_array_shell(self.alloc_array_payload(elem_ty, count), count))
+    }
     TEFixedArrayMakei(len, fun, elem_ty) =>
       self.lower_fixed_array_makei(len, fun, elem_ty, env, mut_env, loops)
     TEArrayMakei(len, fun, elem_ty) =>
@@ -17615,6 +17686,75 @@ fn Lowerer::lower_prim(
         _ =>
           raise FrontendError(
             "internal lowering error: '%error.to_repr' result is not an enum, found \{res_name(result_ty)}",
+          )
+      }
+    }
+    "%error.to_json" => {
+      // `Error` is an opaque placeholder with no readable payload:
+      // construct the declared enum's `String("Error")` variant
+      // (core `Json::String`), mirroring `TEEnumConstr`.
+      drop_arg(args[0], lower_arg(args[0], "argument"))
+      match result_ty {
+        ResEnum(enum_name) => {
+          let variants = self.enum_variant_decls(enum_name)
+          let mut tag = 0
+          let mut variant_args : Array[Ty] = []
+          for decl in variants {
+            if decl.name == "String" {
+              variant_args = decl.args
+              break
+            }
+            tag = tag + 1
+          }
+          if variant_args.length() != 1 {
+            raise FrontendError(
+              "internal lowering error: enum '\{enum_name}' has no 'String(String)' variant",
+            )
+          }
+          match variant_args[0] {
+            TyString => ()
+            _ =>
+              raise FrontendError(
+                "internal lowering error: enum '\{enum_name}' has no 'String(String)' variant",
+              )
+          }
+          let payload_ty = self.variant_payload_type(variant_args)
+          let size = self.ctx.getConstInt32(
+            self.builder
+            .getInsertFunction()
+            .getModule()
+            .getDataLayout()
+            .getTypeAllocSize((payload_ty : &@IR.Type)),
+          )
+          let ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
+            (
+              self.ctx.getConstInt32(self.layout_variant_offset(enum_name, tag)) :
+              &@IR.Value),
+            (self.ctx.getConstInt32(tag) : &@IR.Value),
+            size,
+          ])
+          let msg = self.call_runtime_ptr("moonbit_make_string_raw", [
+            (self.ctx.getConstInt32(5) : &@IR.Value),
+          ])
+          for i, unit in [69, 114, 114, 111, 114] {
+            let _ = self.builder.createStore(
+              (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+              self.element_ptr(
+                msg,
+                (self.i16_ty : &@IR.Type),
+                (self.ctx.getConstInt32(i) : &@IR.Value),
+              ),
+            )
+          }
+          let _ = self.builder.createStore(
+            msg,
+            self.struct_field_ptr(ptr, payload_ty, 0),
+          )
+          Some(ptr)
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '%error.to_json' result is not an enum, found \{res_name(result_ty)}",
           )
       }
     }
@@ -29036,6 +29176,32 @@ fn Lowerer::cell_back_pattern_bindings(
     SPOr(branches) =>
       if branches.length() > 0 {
         self.cell_back_pattern_bindings(branches[0], ty, env, mut_env, scope)
+      }
+    SPRecord(entries, _) =>
+      match ty {
+        ResStruct(struct_name) =>
+          for (field_name, field_pat) in entries {
+            let field_decl = match self.struct_fields.get(struct_name) {
+              Some(fields) => {
+                let mut found : SubStructField? = None
+                for field in fields {
+                  if field.name == field_name {
+                    found = Some(field)
+                  }
+                }
+                found.unwrap()
+              }
+              None => continue
+            }
+            self.cell_back_pattern_bindings(
+              field_pat,
+              self.res_of_decl_ty(field_decl.ty),
+              env,
+              mut_env,
+              scope,
+            )
+          }
+        _ => ()
       }
     _ => ()
   }
