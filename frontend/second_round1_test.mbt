@@ -274,19 +274,22 @@ test "super-trait: a trait cannot extend itself" {
 }
 
 ///|
-test "default trait impl without a 'for' type stays rejected (belongs to #496)" {
-  let source =
-    #|trait Eq {
-    #|  fn equal(Self, Self) -> Bool
-    #|  fn not_equal(Self, Self) -> Bool = _
-    #|}
-    #|impl Eq with fn not_equal(x, y) {
-    #|  !(x == y)
-    #|}
-    #|fn main() -> Int { 1 }
-  expect_failure(
-    source, "impl without a 'for' type is not supported in the subset",
+test "default trait impl without a 'for' type is a blanket impl" {
+  // A blanket impl is instantiated per concrete receiver on first
+  // use, so a bare `impl Eq with ...` compiles and dispatches.
+  let ir = ir_of(
+    (
+      #|trait Eq {
+      #|  fn equal(Self, Self) -> Bool
+      #|  fn not_equal(Self, Self) -> Bool = _
+      #|}
+      #|impl Eq with fn not_equal(x, y) {
+      #|  !(x == y)
+      #|}
+      #|fn main() -> Int { 1 }
+    ),
   )
+  assert_has(ir, "define i32 @main()")
 }
 
 ///|

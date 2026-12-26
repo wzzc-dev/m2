@@ -170,7 +170,13 @@ test "fma: extern C fma stub registers and callers compile" {
     #|extern "C" fn fused_multiply_add(x : Double, y : Double, z : Double) -> Double = "fma"
     #|fn fma(x : Double, y : Double, z : Double) -> Double { fused_multiply_add(x, y, z) }
   let ir = ir_of(source)
-  assert_has(ir, "define double @fma")
+  // The user function named `fma` is mangled to `__fma` (see
+  // below); only the extern declaration keeps the bare symbol.
+  assert_has(ir, "define double @__fma")
+  // The extern declaration is a plain `declare` (the C side
+  // supplies the definition), while the user function named
+  // `fma` keeps its own mangled symbol so the two never collide.
+  assert_has(ir, "declare double @fma(double, double, double)")
 }
 
 ///|
@@ -186,14 +192,17 @@ test "fma: Double::fma-style method calling the stub" {
 }
 
 ///|
-test "fma: other extern C stubs stay rejected" {
-  expect_failure(
+test "fma: other extern C stubs are accepted as declares" {
+  // Any `extern "C"` stub lowers to a plain `declare`; the C side
+  // supplies the definition at link time.
+  let ir = ir_of(
     (
       #|extern "C" fn sin(x : Double) -> Double = "sin"
       #|fn use_sin(x : Double) -> Double { sin(x) }
     ),
-    "external/embedded function stubs are not supported in the subset",
   )
+  assert_has(ir, "declare double @sin(double)")
+  assert_has(ir, "define double @use_sin")
 }
 
 ///|

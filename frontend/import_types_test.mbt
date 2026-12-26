@@ -232,7 +232,7 @@ test "import: priv field of an imported struct is not visible" {
   let message = types_import_failure(source)
   assert_true(
     message.contains(
-      "struct 'testpkg__Coord' has no field 'cache'".to_string_view(),
+      "field 'cache' of struct 'testpkg__Coord' is private".to_string_view(),
     ),
   )
 }

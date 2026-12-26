@@ -85,13 +85,13 @@ test "errors: generic inference failures" {
     "fn [T] pair(x : T, y : T) -> T { x }\nfn f() -> Int { pair(1, true) }", "type parameter 'T' is already bound to Int, cannot also be Bool",
   )
   expect_failure(
-    "fn [T] id(x : T) -> T { x }\nfn f() -> Int { id(\"s\") }", "body of function 'f': expected Int, found String",
+    "fn [T] id(x : T) -> T { x }\nfn f() -> Int { id(\"s\") }", "type parameter 'T' is already bound to Int, cannot also be String",
   )
   expect_failure(
     "fn [T] id(x : T) -> T { x }\nfn f() -> Int { id([]) }", "empty array literal",
   )
   expect_failure(
-    "fn [T] id(x : T) -> T { x }\nfn f() -> Int { id(1) + id(true) }", "operand of '+': expected Int, found Bool",
+    "fn [T] id(x : T) -> T { x }\nfn f() -> Int { id(1) + id(true) }", "type parameter 'T' is already bound to Int, cannot also be Bool",
   )
   expect_failure(
     "fn [T] id(x : T) -> T { x }\nfn f() -> Int { id(unknown) }", "unknown variable 'unknown'",

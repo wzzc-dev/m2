@@ -202,17 +202,20 @@ test "nested fn captures an enclosing binding" {
 }
 
 ///|
-test "nested fn without a return type annotation is rejected" {
-  let bad =
-    #|fn f(x : Int) -> Int {
-    #|  fn inc(v : Int) {
-    #|    v + 1
-    #|  }
-    #|  inc(x)
-    #|}
-  expect_failure(
-    bad, "inner function 'inc' needs an explicit return type annotation",
+test "nested fn without a return type annotation infers from the call" {
+  // A local `fn` desugars to a closure binding; the return type is
+  // inferred from the call sites, so the annotation is optional.
+  let ir = ir_of(
+    (
+      #|fn f(x : Int) -> Int {
+      #|  fn inc(v : Int) {
+      #|    v + 1
+      #|  }
+      #|  inc(x)
+      #|}
+    ),
   )
+  assert_has(ir, "define i32 @f(i32 %x)")
 }
 
 ///|

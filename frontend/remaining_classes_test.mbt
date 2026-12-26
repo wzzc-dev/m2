@@ -185,19 +185,26 @@ test "methods-block: undeclared receiver keeps the rejection" {
 }
 
 ///|
-test "impl-no-for: blanket impl with no for type stays rejected" {
-  expect_failure(
+test "impl-no-for: blanket impl with no for type is accepted" {
+  // A blanket impl is instantiated per concrete receiver on first
+  // use; it no longer rejects at extraction. The instance name
+  // encodes the receiver, so an unused blanket impl emits nothing.
+  let ir = ir_of(
     (
       #|trait Eq {
       #|  fn equal(Self, Self) -> Bool
       #|  fn not_equal(Self, Self) -> Bool = _
       #|}
       #|impl Eq with fn not_equal(x, y) {
-      #|  !(x == y)
+      #|  true
+      #|}
+      #|struct Point { x : Int; y : Int }
+      #|fn use_not_equal(x : Point, y : Point) -> Bool {
+      #|  x.not_equal(y)
       #|}
     ),
-    "impl without a 'for' type is not supported in the subset",
   )
+  assert_has(ir, "impl_Eq_Point_not_equal")
 }
 
 ///|

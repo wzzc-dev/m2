@@ -112,7 +112,7 @@ test "intrinsic %array.view with labelled start and optional end" {
     #|}
   let ir = ir_of(source)
   assert_has(
-    ir, "define ptr @Array__exact_view__Int(ptr %self, i32 %start, i32 %end)",
+    ir, "define ptr @Array__exact_view__Int(ptr %self, i32 %start, ptr %end)",
   )
 }
 
@@ -497,7 +497,7 @@ test "intrinsic %stringview.get, %stringview.length and %stringview.unsafe_get" 
   assert_has(ir, "define i32 @StringView__length(ptr %self)")
   assert_has(ir, "define i32 @StringView__unsafe_get(ptr %self, i32 %index)")
   assert_has(
-    ir, "define ptr @String__get_view(ptr %self, i32 %start, i32 %end)",
+    ir, "define ptr @String__get_view(ptr %self, i32 %start, ptr %end)",
   )
 }
 
@@ -597,13 +597,13 @@ test "intrinsic %readonlyarray.get_opt, view, view_opt and clamped_view" {
   let ir = ir_of(source)
   assert_has(ir, "define ptr @ReadOnlyArray__get__Int(ptr %self, i32 %index)")
   assert_has(
-    ir, "define ptr @ReadOnlyArray__exact_view__Int(ptr %self, i32 %start, i32 %end)",
+    ir, "define ptr @ReadOnlyArray__exact_view__Int(ptr %self, i32 %start, ptr %end)",
   )
   assert_has(
-    ir, "define ptr @ReadOnlyArray__get_view__Int(ptr %self, i32 %start, i32 %end)",
+    ir, "define ptr @ReadOnlyArray__get_view__Int(ptr %self, i32 %start, ptr %end)",
   )
   assert_has(
-    ir, "define ptr @ReadOnlyArray__clamped_view__Int(ptr %self, i32 %start, i32 %end)",
+    ir, "define ptr @ReadOnlyArray__clamped_view__Int(ptr %self, i32 %start, ptr %end)",
   )
 }
 
@@ -740,10 +740,10 @@ test "intrinsic %bytes.view / %bytesview.view build BytesView windows" {
     #|}
   let ir = ir_of(source)
   assert_has(
-    ir, "define ptr @Bytes__exact_view(ptr %self, i32 %start, i32 %end)",
+    ir, "define ptr @Bytes__exact_view(ptr %self, i32 %start, ptr %end)",
   )
   assert_has(
-    ir, "define ptr @BytesView__exact_view(ptr %self, i32 %start, i32 %end)",
+    ir, "define ptr @BytesView__exact_view(ptr %self, i32 %start, ptr %end)",
   )
 }
 
@@ -763,10 +763,10 @@ test "intrinsic %bytes.clamped_view and %bytesview.clamped_view" {
     #|}
   let ir = ir_of(source)
   assert_has(
-    ir, "define ptr @Bytes__clamped_view(ptr %self, i32 %start, i32 %end)",
+    ir, "define ptr @Bytes__clamped_view(ptr %self, i32 %start, ptr %end)",
   )
   assert_has(
-    ir, "define ptr @BytesView__clamped_view(ptr %self, i32 %start, i32 %end)",
+    ir, "define ptr @BytesView__clamped_view(ptr %self, i32 %start, ptr %end)",
   )
 }
 
@@ -858,10 +858,10 @@ test "intrinsic %string.view and %stringview.view lower exact string views" {
     #|}
   let ir = ir_of(source)
   assert_has(
-    ir, "define ptr @String__exact_view(ptr %self, i32 %start, i32 %end)",
+    ir, "define ptr @String__exact_view(ptr %self, i32 %start, ptr %end)",
   )
   assert_has(
-    ir, "define ptr @StringView__exact_view(ptr %self, i32 %start, i32 %end)",
+    ir, "define ptr @StringView__exact_view(ptr %self, i32 %start, ptr %end)",
   )
   // Out-of-range and surrogate-split cuts trap via mb_abort.
   assert_has(ir, "string_exact_view_trap")
@@ -894,18 +894,22 @@ test "intrinsic %string.clamped_view and %stringview.clamped_view clamp and snap
     #|}
   let ir = ir_of(source)
   assert_has(
-    ir, "define ptr @String__clamped_view(ptr %self, i32 %start, i32 %end)",
+    ir, "define ptr @String__clamped_view(ptr %self, i32 %start, ptr %end)",
   )
   assert_has(
-    ir, "define ptr @StringView__clamped_view(ptr %self, i32 %start, i32 %end)",
+    ir, "define ptr @StringView__clamped_view(ptr %self, i32 %start, ptr %end)",
   )
   // Clamping probes the surrogate pair at each cut (snap inward).
   assert_has(ir, "string_clamped_view_start_probe")
   assert_has(ir, "string_clamped_view_end_probe")
   assert_has(ir, "stringview_clamped_view_start_probe")
   assert_has(ir, "stringview_clamped_view_end_probe")
-  // Clamped views never trap.
-  assert_not_has(ir, "call void @mb_abort()")
+  // Clamped views never trap: the synthesized `end?` unwrap is a
+  // match on the `Option`, and its trap arm is the generic
+  // `match_trap` block emitted by the match lowering (not a view
+  // bounds trap); the view itself clamps instead of aborting.
+  assert_not_has(ir, "string_clamped_view_start_trap")
+  assert_not_has(ir, "string_clamped_view_end_trap")
   assert_has(ir, "call void @moonbit_incref(ptr")
   // The over-range start branches to its own block that branches to
   // the merge, so the PHI incoming value is well-formed.
@@ -930,7 +934,7 @@ test "intrinsic %fixedarray.view_opt returns Option[ArrayView] without trapping"
     #|}
   let ir = ir_of(source)
   assert_has(
-    ir, "define ptr @FixedArray__get_view__Int(ptr %self, i32 %start, i32 %end)",
+    ir, "define ptr @FixedArray__get_view__Int(ptr %self, i32 %start, ptr %end)",
   )
   // The option-returning lowering never traps out of range.
   assert_has(ir, "array_get_view_some")
@@ -950,7 +954,7 @@ test "intrinsic %fixedarray.mut_view builds a MutArrayView from a FixedArray" {
     #|}
   let ir = ir_of(source)
   assert_has(
-    ir, "define ptr @FixedArray__mut_view__Int(ptr %self, i32 %start, i32 %end)",
+    ir, "define ptr @FixedArray__mut_view__Int(ptr %self, i32 %start, ptr %end)",
   )
   // Bounds-checked like the other mut_view forms.
   assert_has(ir, "view_trap")

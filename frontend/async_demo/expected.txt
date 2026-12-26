@@ -1,0 +1,10 @@
+probe_add=42
+probe_mix=4.5
+suspend_once=42
+shielded=7
+defer_body log=0
+defer_trace=100
+defer_after_suspend body flag=0
+defer_after_suspend deferred flag=99
+defer_after_suspend=0
+done
