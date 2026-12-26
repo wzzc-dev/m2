@@ -736,25 +736,251 @@ fn derive_project_root(text : String) -> String {
 extern "C" fn mbmoonc_list_dir(dir : String, dir_len : Int32) -> String = "mbmoonc_list_dir"
 
 ///|
+/// Extract the unconditional `import { ... }` blocks of a
+/// package's `moon.pkg`. Blocks closed by `} for "test"` /
+/// `} for "wbtest"` are dropped whole: they belong to test
+/// files (supplied explicitly by `moon` in test mode), and
+/// merging their imports into a library surface duplicates
+/// aliases (e.g. a second `test`) and pulls test-only
+/// packages into the dependency closure.
+/// Only the import blocks are returned: `pkgtype(...)`,
+/// `options(...)`, `warnings = ...` and comments are
+/// `moon.pkg`-only syntax the frontend parser rejects.
+/// Returns `""` when there is no `moon.pkg` or no import block.
+fn moon_pkg_import_blocks(dir : String) -> String raise {
+  let pkg_file = dir + "/moon.pkg"
+  if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 0 {
+    return ""
+  }
+  let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
+  let mut blocks = ""
+  let mut in_block = false
+  let mut pending = ""
+  for line_v in pkg_text.split("\n") {
+    let line = line_v.to_owned()
+    if !in_block {
+      if line.trim().starts_with("import") {
+        in_block = true
+        pending = line + "\n"
+      }
+    } else {
+      pending += line + "\n"
+      if line.contains("}") {
+        // A block closed by `} for "test"` (or `"wbtest"`) belongs
+        // to test files only: drop the whole buffered block so
+        // test-only imports (e.g. `moonbitlang/core/test`) never
+        // enter the library surface. The frontend's import parser
+        // also rejects the `for` clause itself.
+        if !line.contains(" for ") {
+          blocks += pending
+        }
+        pending = ""
+        in_block = false
+      }
+    }
+  }
+  blocks
+}
+
+/// Parse the `options(targets: { "file.mbt": [ ... ], ... })`
+/// table of `dir`'s `moon.pkg` into a basename -> atom list map.
+/// The `targets` table is the only `options` field the build
+/// consults; other `options(...)` fields (e.g. `backend` /
+/// `backend_options`) are ignored. Returns an empty map when
+/// there is no `moon.pkg` or no `targets:` table. Atom lists
+/// may span lines (`"round.mbt": [ "not", "js", ... ],` on one
+/// line, or `[` ... `]` across lines); parsing is line-oriented
+/// and tolerant of comments / trailing commas.
+fn moon_pkg_file_targets(dir : String) -> Map[String, Array[String]] raise {
+  let pkg_file = dir + "/moon.pkg"
+  if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 0 {
+    return Map([])
+  }
+  let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
+  let targets : Map[String, Array[String]] = Map([])
+  let mut in_targets = false
+  let mut cur_name : String? = None
+  let mut cur_atoms : Array[String] = []
+  let mut in_list = false
+  for line_v in pkg_text.split("\n") {
+    let line = line_v.to_owned()
+    if !in_targets {
+      if line.trim().starts_with("targets") && line.contains(":") {
+        in_targets = true
+      }
+      continue
+    }
+    if in_list {
+      // Collect quoted atoms until the closing `]`.
+      for atom in quoted_atoms(line) {
+        cur_atoms.push(atom)
+      }
+      if line.contains("]") {
+        match cur_name {
+          Some(name) => targets.set(name, cur_atoms)
+          None => ()
+        }
+        cur_name = None
+        cur_atoms = []
+        in_list = false
+      }
+      continue
+    }
+    // `"file.mbt": [` starts a new entry; the `]` may be on the
+    // same line (`[ "js" ]`) or a later one.
+    let trimmed = line.trim()
+    if trimmed.starts_with("\"") {
+      match parse_target_entry(line) {
+        Some((name, atoms, closed)) => {
+          if closed {
+            targets.set(name, atoms)
+          } else {
+            cur_name = Some(name)
+            cur_atoms = atoms
+            in_list = true
+          }
+        }
+        None => ()
+      }
+    }
+    if trimmed == "}" {
+      in_targets = false
+    }
+  }
+  targets
+}
+
+///|
+/// All double-quoted strings on `line` (the `moon.pkg` `targets`
+/// table uses only plain string atoms).
+fn quoted_atoms(line : String) -> Array[String] {
+  let atoms : Array[String] = []
+  let mut i = 0
+  while i < line.length() {
+    if line[i].to_int() == '"'.to_int() {
+      let mut j = i + 1
+      while j < line.length() && line[j].to_int() != '"'.to_int() {
+        j = j + 1
+      }
+      if j < line.length() {
+        atoms.push(line[i + 1:j].to_owned())
+      }
+      i = j + 1
+    } else {
+      i = i + 1
+    }
+  }
+  atoms
+}
+
+///|
+/// Parse one `"file.mbt": [ ...` line of a `targets` table.
+/// Returns `(name, atoms-so-far, closed)` where `closed` is
+/// true when the line also contains the closing `]`; `None`
+/// when the line is not a `targets` entry.
+fn parse_target_entry(line : String) -> (String, Array[String], Bool)? {
+  let atoms = quoted_atoms(line)
+  if atoms.length() == 0 {
+    return None
+  }
+  let bracket = line.find("[")
+  if bracket is None {
+    return None
+  }
+  let head = line[0:bracket.unwrap()].to_owned()
+  if !head.trim().ends_with(":") {
+    return None
+  }
+  let entry_atoms : Array[String] = []
+  for atom in atoms[1:] {
+    entry_atoms.push(atom)
+  }
+  Some((atoms[0], entry_atoms, line.contains("]")))
+}
+
+///|
+/// Whether a `moon.pkg` `options(targets)` atom list includes
+/// `target` — mirrors the frontend's `file_targets_include`
+/// (`ast.mbt`): `["not", X, ...]` negates (excluded when any
+/// later atom holds), otherwise the file is included when any
+/// atom holds; `debug` holds for `native`, `release` for every
+/// non-`native` target, every other atom holds on equality.
+fn shim_file_targets_include(targets : Array[String], target : String) -> Bool {
+  fn atom_holds(atom : String) -> Bool {
+    match atom {
+      "debug" => target == "native"
+      "release" => target != "native"
+      _ => atom == target
+    }
+  }
+  match targets.get(0) {
+    Some("not") => {
+      for atom in targets[1:] {
+        if atom_holds(atom) {
+          return false
+        }
+      }
+      true
+    }
+    _ => {
+      for atom in targets {
+        if atom_holds(atom) {
+          return true
+        }
+      }
+      false
+    }
+  }
+}
+
+/// Whether `name` is excluded for `target` by a `moon.pkg`
+/// `options(targets)` table (no entry means included).
+fn excluded_by_file_targets(
+  file_targets : Map[String, Array[String]],
+  name : String,
+  target : String,
+) -> Bool {
+  match file_targets.get(name) {
+    Some(targets) => !shim_file_targets_include(targets, target)
+    None => false
+  }
+}
+
 /// Read every `.mbt` source file directly inside `dir`
 /// (excluding generated test drivers and markdown files) and
-/// concatenate them in sorted order. Returns `None` when the
-/// directory cannot be listed or has no usable sources.
-fn read_package_sources(dir : String) -> String? raise {
+/// concatenate them in sorted order, prefixed with the
+/// package's `moon.pkg` import blocks when the sources carry
+/// no import block of their own. Merged dependency packages
+/// declare their imports only in `moon.pkg` (official moon
+/// requires that form), so without the prefix their bodies
+/// qualify through aliases (`@buffer.Buffer`) that the
+/// frontend's import context never registers. Files excluded
+/// by the package's `options(targets)` table for `target`
+/// (e.g. `float`'s js/wasm-only stubs) are dropped. Returns
+/// `None` when the directory cannot be listed or has no
+/// usable sources.
+fn read_package_sources(dir : String, target : String) -> String? raise {
   let listing = mbmoonc_list_dir(dir, dir.length())
   if listing == "" {
     return None
   }
+  let file_targets = moon_pkg_file_targets(dir)
   let mut combined = ""
   for name_v in listing.split("\n") {
     let name = name_v.to_owned()
-    // `*_test.mbt` files are test-only: they are not part of the
-    // library surface, and a blackbox `*_test.mbt` may import
-    // the package it tests, which would look like a self-cycle
-    // when the dependency is merged.
+    // `*_test.mbt` / `*_wbtest.mbt` files are test-only: they are
+    // not part of the library surface (whitebox tests call
+    // package-private helpers and may import the package's own
+    // test imports), and a blackbox `*_test.mbt` may import the
+    // package it tests, which would look like a self-cycle when
+    // the dependency is merged. The main package's own test files
+    // are passed explicitly by moon and handled by
+    // `do_build_package`; only merged dependencies land here.
     if name.ends_with(".mbt") &&
       !name.starts_with("__generated_driver") &&
-      !name.ends_with("_test.mbt") {
+      !name.ends_with("_test.mbt") &&
+      !name.ends_with("_wbtest.mbt") &&
+      !excluded_by_file_targets(file_targets, name, target) {
       let text = read_file(dir + "/" + name)
       if combined != "" {
         combined += "\n\n"
@@ -764,6 +990,13 @@ fn read_package_sources(dir : String) -> String? raise {
   }
   if combined == "" {
     None
+  } else if scan_import_paths(combined).length() == 0 {
+    let blocks = moon_pkg_import_blocks(dir)
+    if blocks != "" {
+      Some(blocks + "\n" + combined)
+    } else {
+      Some(combined)
+    }
   } else {
     Some(combined)
   }
@@ -869,7 +1102,7 @@ fn collect_import_sources(
           "' (no -pkg-sources / -all-pkgs entry)",
         )
     }
-    let dep_source = match read_package_sources(dir) {
+    let dep_source = match read_package_sources(dir, cfg_target(p.target)) {
       Some(s) => s
       None =>
         raise ShimError(
@@ -963,8 +1196,20 @@ fn do_build_package(p : Parsed) -> Unit raise {
   // but `[]` for `math.mbt`, and the blackbox driver registers
   // only the former). Non-blackbox builds record tests from every
   // source file. The sources are still compiled either way (the
-  // generated driver calls into them).
+  // generated driver calls into them). Files excluded by the
+  // package's own `options(targets)` table for the build target
+  // (e.g. `lazy_list`'s `panic_test.mbt`, which is not a test
+  // file) are dropped before compilation.
+  let main_file_targets : Map[String, Array[String]] = match p.pkg_sources.get(pkg) {
+    Some(dir) => moon_pkg_file_targets(dir)
+    None => Map([])
+  }
   for path in sources {
+    if excluded_by_file_targets(
+      main_file_targets, basename(path), cfg_target(p.target),
+    ) {
+      continue
+    }
     let text = read_file(path)
     if combined != "" {
       combined += "\n\n"
@@ -1005,30 +1250,9 @@ fn do_build_package(p : Parsed) -> Unit raise {
   if scan_import_paths(combined).length() == 0 {
     match p.pkg_sources.get(pkg) {
       Some(dir) => {
-        let pkg_file = dir + "/moon.pkg"
-        if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 1 {
-          // Only the `import { ... }` block is valid `.mbt`
-          // syntax; `pkgtype(...)` and `options(...)` are
-          // `moon.pkg`-only statements the frontend parser
-          // rejects.
-          let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
-          let mut block = ""
-          let mut in_block = false
-          for line_v in pkg_text.split("\n") {
-            let line = line_v.to_owned()
-            if line.trim().starts_with("import") {
-              in_block = true
-            }
-            if in_block {
-              block += line + "\n"
-              if line.contains("}") {
-                break
-              }
-            }
-          }
-          if block != "" {
-            compile_source = block + "\n" + combined
-          }
+        let blocks = moon_pkg_import_blocks(dir)
+        if blocks != "" {
+          compile_source = blocks + "\n" + combined
         }
       }
       None => ()

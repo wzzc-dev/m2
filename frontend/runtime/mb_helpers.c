@@ -527,6 +527,133 @@ static void *mb_grow_ref_valtype_array(void *buf, int32_t new_len,
   return new_buf;
 }
 
+/* In-place `Array::blit_to` / `ArrayView::blit_to` for the
+ * `Array[T]` `{ buf, len }` shell: copies `len` elements from
+ * `src_buf + src_start` into `dst` at `dst_offset`, growing the
+ * destination shell when `dst_offset + len` exceeds its current
+ * length (the shell's `buf`/`len` are updated in place, so every
+ * alias observes the result). The caller has already trapped on
+ * the guard conditions (`len >= 0`, `dst_offset >= 0`,
+ * `dst_offset <= dst_len`). `src_buf` is a borrowed payload (an
+ * `Array`'s `buf`, or an `ArrayView`'s `buf`); `elem_kind` is 2
+ * for reference elements, 1 for value elements, and 3 for
+ * inline struct elements stored in a kind-3 payload.
+ *
+ * When the destination payload is uniquely owned and its capacity
+ * (header `meta`) covers `dst_offset + len`, the elements are
+ * written directly (memmove-ordered; reference elements are
+ * retained). Otherwise a fresh payload of `dst_offset + len` is
+ * allocated, the destination's existing elements are copied (and
+ * retained when the old payload is shared), the new elements are
+ * copied in, and the old payload is released. */
+void mb_array_blit_to(void *shell, void *src_buf, int32_t src_start,
+                      int32_t len, int32_t dst_offset, int32_t elem_kind,
+                      int32_t elem_size) {
+  void **shell_buf = (void **)shell;
+  int32_t *shell_len = (int32_t *)((uint8_t *)shell + sizeof(void *));
+  void *dst_buf = *shell_buf;
+  int32_t dst_len = *shell_len;
+  int32_t new_len = dst_offset + len;
+  struct moonbit_object *dst_header = (struct moonbit_object *)dst_buf - 1;
+  if (new_len <= dst_len) {
+    /* Destination already covers the range: write in place
+     * (memmove handles the self-overlap case; reference elements
+     * are retained because the source may alias the destination). */
+    memmove((uint8_t *)dst_buf + (size_t)dst_offset * (size_t)elem_size,
+            (uint8_t *)src_buf + (size_t)src_start * (size_t)elem_size,
+            (size_t)len * (size_t)elem_size);
+    if (elem_kind == 2) {
+      for (int32_t i = 0; i < len; i++) {
+        void *elem = ((void **)src_buf)[src_start + i];
+        if (elem) moonbit_incref(elem);
+      }
+    }
+    return;
+  }
+  if (mb_raw_rc_is_dynamic(dst_header->rc) &&
+      !mb_raw_rc_is_shared(dst_header->rc) &&
+      (int32_t)dst_header->meta >= new_len) {
+    /* Unique payload with spare capacity: write in place and
+     * advance `len` (elements past the old length are fresh
+     * slots, so no drop is needed for them). */
+    memmove((uint8_t *)dst_buf + (size_t)dst_offset * (size_t)elem_size,
+            (uint8_t *)src_buf + (size_t)src_start * (size_t)elem_size,
+            (size_t)len * (size_t)elem_size);
+    if (elem_kind == 2) {
+      for (int32_t i = 0; i < len; i++) {
+        void *elem = ((void **)src_buf)[src_start + i];
+        if (elem) moonbit_incref(elem);
+      }
+    }
+    *shell_len = new_len;
+    return;
+  }
+  if (elem_kind == 3) {
+    uint32_t elem_header = Moonbit_valtype_header(dst_buf)->elem_header;
+    void *new_buf =
+        mb_ref_valtype_array_make_raw(new_len, elem_size, elem_header);
+    memcpy(new_buf, dst_buf, (size_t)dst_len * (size_t)elem_size);
+    memcpy((uint8_t *)new_buf + (size_t)dst_offset * (size_t)elem_size,
+           (uint8_t *)src_buf + (size_t)src_start * (size_t)elem_size,
+           (size_t)len * (size_t)elem_size);
+    for (int32_t i = 0; i < dst_len; i++) {
+      mb_incref_ref_valtype_elem((uint8_t *)dst_buf +
+                                 (size_t)i * (size_t)elem_size);
+    }
+    for (int32_t i = 0; i < len; i++) {
+      mb_incref_ref_valtype_elem((uint8_t *)src_buf +
+                                 (size_t)(src_start + i) * (size_t)elem_size);
+    }
+    if (mb_raw_rc_is_dynamic(dst_header->rc) &&
+        !mb_raw_rc_is_shared(dst_header->rc)) {
+      for (int32_t i = 0; i < dst_len; i++) {
+        mb_null_ref_valtype_elem((uint8_t *)dst_buf +
+                                 (size_t)i * (size_t)elem_size);
+      }
+    }
+    moonbit_decref(dst_buf);
+    *shell_buf = new_buf;
+    *shell_len = new_len;
+    return;
+  }
+  int32_t kind = elem_kind == 2 ? moonbit_BLOCK_KIND_REF_ARRAY
+                                : moonbit_BLOCK_KIND_VAL_ARRAY;
+  void *new_buf = moonbit_malloc_array(
+      kind, elem_size == 1 ? 0 : elem_size == 2 ? 1
+                           : elem_size == 4 ? 2
+                           : elem_size == 8 ? 3 : 0, new_len);
+  memcpy(new_buf, dst_buf, (size_t)dst_len * (size_t)elem_size);
+  memcpy((uint8_t *)new_buf + (size_t)dst_offset * (size_t)elem_size,
+         (uint8_t *)src_buf + (size_t)src_start * (size_t)elem_size,
+         (size_t)len * (size_t)elem_size);
+  if (elem_kind == 2) {
+    if (mb_raw_rc_is_shared(dst_header->rc)) {
+      for (int32_t i = 0; i < dst_len; i++) {
+        void *elem = ((void **)dst_buf)[i];
+        if (elem) moonbit_incref(elem);
+      }
+    }
+    for (int32_t i = 0; i < len; i++) {
+      void *elem = ((void **)src_buf)[src_start + i];
+      if (elem) moonbit_incref(elem);
+    }
+  }
+  if (mb_raw_rc_is_dynamic(dst_header->rc) &&
+      !mb_raw_rc_is_shared(dst_header->rc)) {
+    /* Unique payload: the destination elements moved into the new
+     * payload; null the old slots before decref so the drop path
+     * does not see them again. */
+    if (elem_kind == 2) {
+      for (int32_t i = 0; i < dst_len; i++) {
+        ((void **)dst_buf)[i] = NULL;
+      }
+    }
+  }
+  moonbit_decref(dst_buf);
+  *shell_buf = new_buf;
+  *shell_len = new_len;
+}
+
 /* In-place push for the `Array[T]` `{ buf, len }` shell: appends
  * the element at `value_slot` (storage of `elem_size` bytes; for
  * reference elements a pointer-sized slot holding the owned
@@ -2083,6 +2210,8 @@ void mb_array_push_inplace_a64(void *a, void *b, int32_t c, int32_t d) __asm__("
 void mb_array_push_inplace_a64(void *a, void *b, int32_t c, int32_t d) { mb_array_push_inplace(a, b, c, d); }
 void mb_array_append_inplace_a64(void *a, void *b, int32_t c, int32_t d) __asm__("_" "mb_array_append_inplace");
 void mb_array_append_inplace_a64(void *a, void *b, int32_t c, int32_t d) { mb_array_append_inplace(a, b, c, d); }
+void mb_array_blit_to_a64(void *a, void *b, int32_t c, int32_t d, int32_t e, int32_t f, int32_t g) __asm__("_" "mb_array_blit_to");
+void mb_array_blit_to_a64(void *a, void *b, int32_t c, int32_t d, int32_t e, int32_t f, int32_t g) { mb_array_blit_to(a, b, c, d, e, f, g); }
 /* `mb_array_layout_offset` is generated by the frontend (a
  * zero-arg getter returning the "Array" layout-table offset), not
  * defined here. On AArch64 MoonMIR emits it only under the

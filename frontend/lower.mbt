@@ -1681,6 +1681,29 @@ fn Lowerer::show_value(
       self.call_runtime_ptr("mb_bool_to_string", [int_value])
     }
     ResString => show_string_value(value)
+    ResStringView => {
+      // `Show for StringView` is the view's text: copy it into a
+      // fresh owned String (mirrors `lower_string_view_to_owned`)
+      // and drop the view.
+      let source = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(value, 0, self.ptr_ty),
+      )
+      let start_value = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(value, 1, self.i32_ty),
+      )
+      let end_value = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(value, 2, self.i32_ty),
+      )
+      self.drop_value(ResStringView, value)
+      self.call_runtime_ptr("mb_string_substring", [
+        source,
+        start_value,
+        self.builder.createSub(end_value, start_value),
+      ])
+    }
     ResBytes => self.show_bytes_value(value)
     ResArray(_) | ResFixedArray(_) | ResUninitializedArray(_) =>
       self.show_array_value(ty, value)
@@ -6617,6 +6640,8 @@ fn Lowerer::lower_expr(
     TEIterCollect(target) =>
       self.lower_iter_collect(target, env, mut_env, loops)
     TEIterCount(target) => self.lower_iter_count(target, env, mut_env, loops)
+    TEArrayCount(target, value) =>
+      self.lower_array_count(target, value, env, mut_env, loops)
     TEIterNext(target) => self.lower_iter_next(target, env, mut_env, loops)
     TEIterEach(target, fun) =>
       self.lower_iter_each(target, fun, env, mut_env, loops)
@@ -6955,6 +6980,10 @@ fn Lowerer::lower_expr(
     TEFixedArrayBlitTo(src, dst, len, src_offset, dst_offset) =>
       self.lower_fixed_array_blit_to(
         src, dst, len, src_offset, dst_offset, env, mut_env, loops,
+      )
+    TEArrayBlitTo(src, dst, len, src_offset, dst_offset, is_view) =>
+      self.lower_array_blit_to(
+        src, dst, len, src_offset, dst_offset, is_view, env, mut_env, loops,
       )
     TEIsSorted(target, elem_ty) =>
       self.lower_fixed_array_is_sorted(target, elem_ty, env, mut_env, loops)
@@ -13001,6 +13030,165 @@ fn Lowerer::lower_array_contains(
 }
 
 ///|
+/// Lower `xs.count(value)` (core `Array::count` /
+/// `ArrayView::count` / `FixedArray::count`): scan the receiver
+/// once, counting elements equal to `value` under `Eq`. Mirrors
+/// `lower_array_contains`'s loop skeleton (view `buf[start + i]`
+/// vs array payload `buf[i]`, scalar `ICmp`/`FCmp` equality, and
+/// the `mb_string_range_equal` runtime for `String`), but
+/// increments a counter instead of early-exiting on the first
+/// match. The `needle` is lowered once and dropped after the
+/// scan; `String` operands are incref'd per comparison so the
+/// scan's needle survives for the next round.
+fn Lowerer::lower_array_count(
+  self : Lowerer,
+  target : TypedExpr,
+  value : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match target.ty {
+    ResArray(elem)
+    | ResFixedArray(elem)
+    | ResUninitializedArray(elem)
+    | ResArrayView(elem)
+    | ResMutArrayView(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.count()' target is not an Array, FixedArray, ArrayView or MutArrayView",
+      )
+  }
+  let is_view = match target.ty {
+    ResArrayView(_) | ResMutArrayView(_) => true
+    _ => false
+  }
+  let array_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.count()' target",
+  )
+  let length_value = match target.ty {
+    ResArrayView(_) | ResMutArrayView(_) =>
+      self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(array_ptr, 2, self.i32_ty),
+      )
+    ResArray(_) => self.array_len_value(array_ptr)
+    _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(array_ptr))
+  }
+  let needle = self.lower_as_value(
+    value, env, mut_env, loops, "'.count()' value",
+  )
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("count_idx"),
+  )
+  let count_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("count_total"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    count_ptr,
+  )
+  let cond_bb = self.add_block(func, "count_cond")
+  let body_bb = self.add_block(func, "count_body")
+  let step_bb = self.add_block(func, "count_step")
+  let done_bb = self.add_block(func, "count_done")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let in_range = self.builder.createICmpSLT(current, length_value)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, done_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let elem_ptr = if is_view {
+    self.view_element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
+  } else {
+    match target.ty {
+      ResArray(_) =>
+        self.array_element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
+      _ => self.element_ptr(array_ptr, self.elem_type(elem_ty), index_value)
+    }
+  }
+  let element = self.builder.createLoad(self.elem_type(elem_ty), elem_ptr)
+  let is_match = match elem_ty {
+    ResInt
+    | ResInt64
+    | ResUInt
+    | ResUInt64
+    | ResInt16
+    | ResUInt16
+    | ResByte
+    | ResChar => self.builder.createICmpEQ(element, needle)
+    ResFloat | ResDouble => self.builder.createFCmpOEQ(element, needle)
+    ResBool => self.builder.createICmpEQ(element, needle)
+    ResString => {
+      self.incref(ResString, element)
+      self.incref(ResString, needle)
+      self.call_runtime("mb_string_range_equal", [
+        element,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        needle,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        self.builder.createLoad(self.i32_ty, self.header_meta_ptr(needle)),
+      ])
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.count()' element type \{res_name(elem_ty)}",
+      )
+  }
+  let hit_bb = self.add_block(func, "count_hit")
+  let miss_bb = self.add_block(func, "count_miss")
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(is_match, hit_bb, miss_bb)
+  }
+  self.builder.setInsertPoint(hit_bb)
+  let total = self.builder.createLoad(self.i32_ty, count_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(
+      total,
+      (self.ctx.getConstInt32(1) : &@IR.Value),
+    ),
+    count_ptr,
+  )
+  let hit_end = self.builder.getInsertBlock()
+  if hit_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(miss_bb)
+  let miss_end = self.builder.getInsertBlock()
+  if miss_end.getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(
+      next_value,
+      (self.ctx.getConstInt32(1) : &@IR.Value),
+    ),
+    index_ptr,
+  )
+  let step_end = self.builder.getInsertBlock()
+  if step_end.getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(done_bb)
+  let result = self.builder.createLoad(self.i32_ty, count_ptr)
+  self.drop_value(value.ty, needle)
+  self.drop_value(target.ty, array_ptr)
+  Some(result)
+}
+
+///|
 /// Lower `xs[start:end]` (a read-only `ArrayView[T]`): core's
 /// `_[_:_]` alias of `clamped_view` — `start` and `end` are each
 /// clamped into `[0, length]`, then `hi = max(hi, lo)` so an
@@ -17353,6 +17541,78 @@ fn Lowerer::lower_prim(
         _ =>
           raise FrontendError(
             "internal lowering error: '%error.to_repr' result is not an enum, found \{res_name(result_ty)}",
+          )
+      }
+    }
+    "%error.to_json" => {
+      // `Error` is an opaque placeholder with no readable payload:
+      // construct the declared enum's `String("Error")` variant
+      // (core `json`'s `Json::String`), mirroring `%error.to_repr`.
+      // `ResError` is not counted, so the argument's drop is a
+      // no-op. The variant carrying the payload is located by
+      // name; a single `String` argument is required.
+      drop_arg(args[0], lower_arg(args[0], "argument"))
+      match result_ty {
+        ResEnum(enum_name) => {
+          let variants = self.enum_variant_decls(enum_name)
+          let mut tag = 0
+          let mut variant_args : Array[Ty] = []
+          for decl in variants {
+            if decl.name == "String" {
+              variant_args = decl.args
+              break
+            }
+            tag = tag + 1
+          }
+          if variant_args.length() != 1 {
+            raise FrontendError(
+              "internal lowering error: enum '\{enum_name}' has no 'String(String)' variant",
+            )
+          }
+          match variant_args[0] {
+            TyString => ()
+            _ =>
+              raise FrontendError(
+                "internal lowering error: enum '\{enum_name}' has no 'String(String)' variant",
+              )
+          }
+          let payload_ty = self.variant_payload_type(variant_args)
+          let size = self.ctx.getConstInt32(
+            self.builder
+            .getInsertFunction()
+            .getModule()
+            .getDataLayout()
+            .getTypeAllocSize((payload_ty : &@IR.Type)),
+          )
+          let ptr = self.call_runtime_ptr("mb_regular_make_raw_tagged", [
+            (
+              self.ctx.getConstInt32(self.layout_variant_offset(enum_name, tag)) :
+              &@IR.Value),
+            (self.ctx.getConstInt32(tag) : &@IR.Value),
+            size,
+          ])
+          let msg = self.call_runtime_ptr("moonbit_make_string_raw", [
+            (self.ctx.getConstInt32(5) : &@IR.Value),
+          ])
+          for i, unit in [69, 114, 114, 111, 114] {
+            let _ = self.builder.createStore(
+              (self.ctx.getConstInt16(Int16::from_int(unit)) : &@IR.Value),
+              self.element_ptr(
+                msg,
+                (self.i16_ty : &@IR.Type),
+                (self.ctx.getConstInt32(i) : &@IR.Value),
+              ),
+            )
+          }
+          let _ = self.builder.createStore(
+            msg,
+            self.struct_field_ptr(ptr, payload_ty, 0),
+          )
+          Some(ptr)
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: '%error.to_json' result is not an enum, found \{res_name(result_ty)}",
           )
       }
     }
@@ -23844,6 +24104,199 @@ fn Lowerer::lower_fixed_array_copy(
   self.builder.setInsertPoint(merge_bb)
   self.drop_value(dst.ty, dst_ptr)
   self.drop_value(src.ty, src_ptr)
+  None
+}
+
+///|
+/// Lower `src.blit_to(dst, len~?, src_offset~?, dst_offset~?)`
+/// (core `Array::blit_to` / `ArrayView::blit_to`): copy `len`
+/// elements from the receiver at `src_offset` into the `Array`
+/// destination `dst` at `dst_offset`, growing `dst` when the
+/// range exceeds its length. The guard conditions trap via a
+/// shared `mb_abort` block: `len >= 0`, `src_offset >= 0`,
+/// `src_offset + len <= receiver length`, `dst_offset >= 0`,
+/// `dst_offset <= dst.length()`. The copy itself goes through
+/// the `mb_array_blit_to` runtime helper, which updates the
+/// destination shell in place (aliases observe the growth).
+/// For an `ArrayView` receiver (`is_view`), the source payload
+/// is the view's `buf` and `src_offset` is the view's `start`;
+/// `len` is the view length. Both source and destination shell
+/// pointers are lowered once and dropped after the call.
+fn Lowerer::lower_array_blit_to(
+  self : Lowerer,
+  src : TypedExpr,
+  dst : TypedExpr,
+  len : TypedExpr,
+  src_offset : TypedExpr,
+  dst_offset : TypedExpr,
+  is_view : Bool,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let elem_ty = match src.ty {
+    ResArray(elem) | ResArrayView(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.blit_to()' source is not an Array or ArrayView",
+      )
+  }
+  match dst.ty {
+    ResArray(_) => ()
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.blit_to()' destination is not an Array",
+      )
+  }
+  let src_ptr = self.lower_as_value(
+    src, env, mut_env, loops, "'.blit_to()' source",
+  )
+  let dst_ptr = self.lower_as_value(
+    dst, env, mut_env, loops, "'.blit_to()' destination",
+  )
+  let len_value = self.lower_as_value(
+    len, env, mut_env, loops, "'.blit_to()' len",
+  )
+  let src_offset_value = self.lower_as_value(
+    src_offset, env, mut_env, loops, "'.blit_to()' src_offset",
+  )
+  let dst_offset_value = self.lower_as_value(
+    dst_offset, env, mut_env, loops, "'.blit_to()' dst_offset",
+  )
+  // Source payload pointer, source start, and receiver length.
+  let (src_buf, src_start, src_len) = if is_view {
+    (
+      self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(src_ptr, 0, self.ptr_ty),
+      ),
+      self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(src_ptr, 1, self.i32_ty),
+      ),
+      self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(src_ptr, 2, self.i32_ty),
+      ),
+    )
+  } else {
+    (
+      self.builder.createLoad(
+        self.ptr_ty,
+        self.array_shell_field_ptr(src_ptr, 0),
+      ),
+      src_offset_value,
+      self.builder.createLoad(
+        self.i32_ty,
+        self.array_shell_field_ptr(src_ptr, 1),
+      ),
+    )
+  }
+  let dst_len = self.builder.createLoad(
+    self.i32_ty,
+    self.array_shell_field_ptr(dst_ptr, 1),
+  )
+  let func = self.builder.getInsertFunction()
+  let check_src_off_bb = self.add_block(func, "array_blit_check_src_off")
+  let check_src_fit_bb = self.add_block(func, "array_blit_check_src_fit")
+  let check_dst_off_bb = self.add_block(func, "array_blit_check_dst_off")
+  let check_dst_fit_bb = self.add_block(func, "array_blit_check_dst_fit")
+  let body_bb = self.add_block(func, "array_blit_body")
+  let trap_bb = self.add_block(func, "array_blit_trap")
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSGE(
+        len_value,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ),
+      check_src_off_bb,
+      trap_bb,
+    )
+  }
+  self.builder.setInsertPoint(check_src_off_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSGE(
+        src_offset_value,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ),
+      check_src_fit_bb,
+      trap_bb,
+    )
+  }
+  self.builder.setInsertPoint(check_src_fit_bb)
+  let src_end = self.builder.createAdd(src_offset_value, len_value)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSLE(src_end, src_len),
+      check_dst_off_bb,
+      trap_bb,
+    )
+  }
+  self.builder.setInsertPoint(check_dst_off_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSGE(
+        dst_offset_value,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ),
+      check_dst_fit_bb,
+      trap_bb,
+    )
+  }
+  self.builder.setInsertPoint(check_dst_fit_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSLE(dst_offset_value, dst_len),
+      body_bb,
+      trap_bb,
+    )
+  }
+  self.builder.setInsertPoint(trap_bb)
+  self.trap_ret()
+  self.builder.setInsertPoint(body_bb)
+  let (elem_kind, elem_size) = match elem_ty {
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar => (1, 4)
+    ResInt64 | ResUInt64 => (1, 8)
+    ResFloat => (1, 4)
+    ResDouble => (1, 8)
+    ResBool => (1, 1)
+    ResStruct(name) =>
+      (
+        3,
+        self.builder
+        .getInsertFunction()
+        .getModule()
+        .getDataLayout()
+        .getTypeAllocSize((self.struct_payload_type(name) : &@IR.Type)),
+      )
+    ResString
+    | ResArray(_)
+    | ResFixedArray(_)
+    | ResUninitializedArray(_)
+    | ResArrayView(_)
+    | ResMutArrayView(_)
+    | ResBytesView
+    | ResEnum(_)
+    | ResTuple(_)
+    | ResFn(_, _, _) => (2, 8)
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.blit_to()' element type \{res_name(elem_ty)}",
+      )
+  }
+  let _ = self.call_runtime("mb_array_blit_to", [
+    dst_ptr,
+    src_buf,
+    src_start,
+    len_value,
+    dst_offset_value,
+    (self.ctx.getConstInt32(elem_kind) : &@IR.Value),
+    (self.ctx.getConstInt32(elem_size) : &@IR.Value),
+  ])
+  self.drop_value(src.ty, src_ptr)
+  self.drop_value(dst.ty, dst_ptr)
   None
 }
 

@@ -1114,6 +1114,11 @@ priv enum SubExpr {
   /// `it.count()` / `it.length()` on an `Iter[T]` (core `Iter::count`,
   /// alias `length`): consumes the iterator and returns `Int`.
   SIterCount(SubExpr)
+  /// `xs.count(value)` on an `Array[T]` / `ArrayView[T]` /
+  /// `FixedArray[T]` (core `Array::count` / `ArrayView::count` /
+  /// `FixedArray::count`): counts elements equal to `value`
+  /// under `Eq`. Returns `Int`.
+  SArrayCount(SubExpr, SubExpr)
   /// `it.next()` on an `Iter[T]` (core `Iter::next`, also
   /// `Iter2::next`): pulls exactly one element, or `None` when the
   /// iterator is exhausted. The chain is consumed in place (no
@@ -1825,8 +1830,26 @@ fn parse_int64_literal(text : String) -> Int64 raise FrontendError {
 }
 
 ///|
-/// Parse a `UInt` literal payload (`42U`).
+/// Parse a `UInt` literal payload (`42U`). Hex/binary/octal
+/// payloads (`0x7FFFFFU`, `0b101U`, `0o17U`) go through
+/// `@string.parse_uint64` — the same hex route `parse_int64_literal`
+/// uses — and are range-checked down to `UInt32`, so patterns
+/// above `UInt` maximum are still rejected.
 fn parse_uint_literal(text : String) -> UInt32 raise FrontendError {
+  if text.has_prefix("0x") || text.has_prefix("0X") ||
+    text.has_prefix("0b") || text.has_prefix("0B") ||
+    text.has_prefix("0o") || text.has_prefix("0O") {
+    let bits = @string.parse_uint64(text) catch {
+      e =>
+        raise FrontendError(
+          "invalid integer literal '\{text}': \{e.to_string()}",
+        )
+    }
+    if bits > 4294967295UL {
+      raise FrontendError("integer literal '\{text}' overflows UInt")
+    }
+    return bits.to_uint()
+  }
   let value = @string.parse_uint(text) catch {
     e =>
       raise FrontendError("invalid integer literal '\{text}': \{e.to_string()}")
@@ -1835,7 +1858,9 @@ fn parse_uint_literal(text : String) -> UInt32 raise FrontendError {
 }
 
 ///|
-/// Parse a `UInt64` literal payload (`42UL`).
+/// Parse a `UInt64` literal payload (`42UL`). Hex/binary/octal
+/// payloads (`0xFFUL`) go through `@string.parse_uint64` directly,
+/// since `@string.parse_uint64` already accepts those bases.
 fn parse_uint64_literal(text : String) -> UInt64 raise FrontendError {
   let value = @string.parse_uint64(text) catch {
     e =>
@@ -3629,11 +3654,10 @@ fn extract_type(
       // distinguished downstream, only that a call may raise.
       let raising = match err {
         NoErrorType | Noraise(..) => false
-        ErrorType(..) | DefaultErrorType(..) => true
-        MaybeError(..) =>
-          raise error_at(
-            loc, "only a named error type is supported in the subset (no '?' error suffix)",
-          )
+        // `raise?` (MaybeError) is "may raise, error type
+        // unknown": the subset tracks only the raising flag for
+        // function types, so it is accepted like a named raise.
+        ErrorType(..) | DefaultErrorType(..) | MaybeError(..) => true
       }
       // `async () -> X` / `+ nocancel` function types are accepted
       // (#490): the async marker has no distinct `Ty` shape in the
@@ -3655,10 +3679,9 @@ fn extract_type(
                 "only the 'Failure' error type or a user suberror type is supported in the subset, got \{ty_name(other)}",
               )
           }
-        MaybeError(..) =>
-          raise error_at(
-            loc, "only the 'Failure' error type or a user suberror type is supported in the subset (no '?' error suffix)",
-          )
+        // `raise?`: error type unknown; the `Failure` channel
+        // carries the raising flag like a bare `raise`.
+        MaybeError(..) => Some(TyNamed("Failure"))
       }
       let param_tys : Array[Ty] = []
       for arg in args.to_array() {
@@ -3797,7 +3820,10 @@ fn extract_quantifiers(
     }
     for constraint in binder.constraints.to_array() {
       let trait_name = match constraint.trait_ {
-        @syntax.Ident(name~) => name
+        // A bare constraint trait is a prelude trait (bare, e.g.
+        // `fn[T : Hash]`) or the extracting package's own trait;
+        // `resolve_bare_trait_name` keeps the former bare.
+        @syntax.Ident(name~) => resolve_bare_trait_name(name, ctx)
         @syntax.Dot(pkg~, id~) =>
           resolve_qualified_name(ctx, pkg, id, constraint.loc)
       }
@@ -5210,6 +5236,35 @@ fn extract_expr(
               )
             }
             SHashSetNew(arguments[0])
+          } else if name == "Iter" {
+            // Core `Iter::Iter(f, size_hint?)` in call form
+            // (`Iter(() => ...)` / `Iter(size_hint=n, () => ...)`):
+            // the same `SIterConstr` the reverse-pipe spelling
+            // desugars to. A labelled `size_hint~` may precede the
+            // next-closure; any other labelled argument is rejected
+            // here, and a non-closure next function is rejected by
+            // typecheck's `SIterConstr` arm.
+            let mut hint : SubExpr? = None
+            let mut next : SubExpr? = None
+            for (label, value, _) in labelled {
+              if label != "size_hint" {
+                raise error_at(
+                  loc,
+                  "'Iter' accepts only a 'size_hint~' argument in the subset, found '\{label}~'",
+                )
+              }
+              if hint is Some(_) {
+                raise error_at(loc, "duplicate 'size_hint~' argument for 'Iter'")
+              }
+              hint = Some(value)
+            }
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'Iter' takes exactly one next function in the subset, got \{arguments.length()}",
+              )
+            }
+            next = Some(arguments[0])
+            SIterConstr(hint, next.unwrap())
           } else {
             SCall(name, arguments)
           }
@@ -5217,6 +5272,34 @@ fn extract_expr(
         _ =>
           match func {
             Constr(constr~, ..) => {
+              // Core `Iter::Iter(f, size_hint?)` in call form
+              // (`Iter(() => ...)`): the capitalized callee parses
+              // as a constructor, not an `Ident`. Desugar to the
+              // same `SIterConstr` as the `Ident` spelling and the
+              // reverse-pipe form. A local binding named `Iter`
+              // shadows the constructor, mirroring the `Ident` arm.
+              if constr.name.name == "Iter" && !ctx.bound_names.contains("Iter") {
+                let mut hint : SubExpr? = None
+                for (label, value, _) in labelled {
+                  if label != "size_hint" {
+                    raise error_at(
+                      loc,
+                      "'Iter' accepts only a 'size_hint~' argument in the subset, found '\{label}~'",
+                    )
+                  }
+                  if hint is Some(_) {
+                    raise error_at(loc, "duplicate 'size_hint~' argument for 'Iter'")
+                  }
+                  hint = Some(value)
+                }
+                if arguments.length() != 1 {
+                  raise error_at(
+                    loc,
+                    "'Iter' takes exactly one next function in the subset, got \{arguments.length()}",
+                  )
+                }
+                return SIterConstr(hint, arguments[0])
+              }
               // A capitalized bare call `TypeName(args...)` whose
               // spelling is a declared `Type::TypeName` associated
               // function (e.g. `StringBuilder(capacity=16)`, parsed
@@ -6121,20 +6204,28 @@ fn extract_expr(
                       "unsupported 'Float::\{method_name.name}' in the subset",
                     )
                 }
-              } else if bare_receiver == "Hash" || bare_receiver == "Compare" {
+              } else if is_prelude_trait_name(bare_receiver) ||
+                is_generic_param_receiver(bare_receiver) {
                 // Trait associated functions whose first argument is
                 // the `Self` value (`Hash::hash(value)`,
-                // `Compare::compare(x, y)`): dispatch through the
-                // program's impls at typecheck. Zero-argument
-                // associated functions (`Default::default`) have no
-                // `Self` value to dispatch on and stay unsupported.
+                // `Compare::compare(x, y)`, a generic
+                // `T::direction(step)`): dispatch through the
+                // program's impls at typecheck, which resolves the
+                // impl from the first argument's type. A
+                // prelude-trait receiver is bare (synthesized
+                // declarations, see `prelude_trait_decls`); a
+                // single-uppercase generic type parameter is a
+                // trait-associated call in the generic body.
+                // Zero-argument associated functions
+                // (`Default::default`) have no `Self` value to
+                // dispatch on and stay unsupported.
                 if arguments.length() == 0 {
                   raise error_at(
                     loc,
                     "unsupported '\{type_name}::\{method_name.name}' in the subset",
                   )
                 }
-                STraitStaticCall(type_name, method_name.name, arguments)
+                STraitStaticCall(bare_receiver, method_name.name, arguments)
               } else {
                 raise error_at(
                   loc,
@@ -6897,10 +6988,25 @@ fn extract_expr(
             // Iter chain; anything else is a typecheck error.
             SIterCollect(extract_expr(self, ctx))
           } else if method_name.name == "count" {
-            if args.length() != 0 {
-              raise error_at(loc, "'.count()' takes no arguments in the subset")
+            match args.length() {
+              0 => SIterCount(extract_expr(self, ctx))
+              1 =>
+                match args.to_array()[0].kind {
+                  Positional =>
+                    SArrayCount(
+                      extract_expr(self, ctx),
+                      extract_expr(args.to_array()[0].value, ctx),
+                    )
+                  _ =>
+                    raise error_at(
+                      loc, "'.count()' takes a positional value argument in the subset",
+                    )
+                }
+              _ =>
+                raise error_at(
+                  loc, "'.count()' takes zero or one argument in the subset",
+                )
             }
-            SIterCount(extract_expr(self, ctx))
           } else if method_name.name == "next" {
             if args.length() != 0 {
               raise error_at(loc, "'.next()' takes no arguments in the subset")
@@ -7832,13 +7938,13 @@ fn extract_expr(
             // Core `FixedArray::blit_to(self, dst, len~, src_offset~?,
             // dst_offset~?)`: bounds-checked bulk copy, desugared to
             // the unchecked `SFixedArrayCopy` (dst, dst_offset, self,
-            // src_offset, len) — the bounds guard is the caller's
-            // responsibility in the subset, mirroring the
-            // `unsafe_blit` spellings. `len~` is required; offsets
-            // default to 0. `Array::blit_to` (which grows the
-            // destination) stays rejected at typecheck: the copy
-            // node requires a `FixedArray`/`UninitializedArray`
-            // destination family here.
+            // src_offset, len). `len~` is required for this spelling;
+            // offsets default to 0. When `len~` is omitted the call
+            // is `Array::blit_to` / `ArrayView::blit_to` (whose `len`
+            // defaults to the receiver length): fall through to the
+            // generic `SMethodCall` dispatch, where typecheck
+            // supplies the default and lowers through
+            // `TEArrayBlitTo` (the destination grows).
             let mut dst : SubExpr? = None
             let mut len : SubExpr? = None
             let mut src_offset : SubExpr? = None
@@ -7906,10 +8012,18 @@ fn extract_expr(
                   },
                   len_expr,
                 )
-              _ =>
-                raise error_at(
-                  loc, "'.blit_to()' requires a positional 'dst' and 'len~' in the subset",
+              _ => {
+                // No `len~` (or no `dst`): `Array::blit_to` /
+                // `ArrayView::blit_to` with the default length —
+                // let typecheck decide from the receiver type.
+                let (arguments, labelled) = extract_call_args(args, loc, ctx)
+                SMethodCall(
+                  extract_expr(self, ctx),
+                  method_name.name,
+                  arguments,
+                  labelled,
                 )
+              }
             }
           } else if method_name.name == "copy" {
             if args.length() != 0 {
@@ -9551,7 +9665,11 @@ fn extract_expr(
       let _ = ctx.bound_names.pop()
       SLet(name.name, None, closure, body_expr)
     }
-    _ => raise FrontendError("unsupported expression construct in the subset")
+    _ =>
+      raise error_at(
+        const_init_loc(expr),
+        "unsupported expression construct in the subset",
+      )
   }
 }
 
@@ -9579,17 +9697,16 @@ fn extract_closure(
     // A bare `raise` clause (`DefaultErrorType`) is the parser's
     // default and is accepted like `NoErrorType`: closures carry
     // only the raising flag, not a distinguished error type.
+    // `raise?` (MaybeError) may raise, so the body is checked
+    // like a raising closure.
     DefaultErrorType(..) => false
+    MaybeError(..) => true
     // A named error type on a function literal is not carried
     // by `SClosure` (only the raising flag), so it is rejected
     // here; a bare `raise` clause is the parser default and is
     // accepted above.
     ErrorType(..) =>
       raise error_at(loc, "error types are not supported in the subset")
-    MaybeError(..) =>
-      raise error_at(
-        loc, "only a named error type is supported in the subset (no '?' error suffix)",
-      )
   }
   // Handler clause closures generated by the `handle` prepass carry
   // unannotated parameters (`fn(msg, __cont_idx, __cont_val)`); their
@@ -9676,10 +9793,9 @@ fn extract_error_type(
             "only a named error type is supported in the subset, got \{ty_name(other)}",
           )
       }
-    MaybeError(..) =>
-      raise error_at(
-        loc, "only a named error type is supported in the subset (no '?' error suffix)",
-      )
+    // `raise?` (MaybeError): error type unknown; the `Failure`
+    // channel carries the raising flag like a bare `raise`.
+    MaybeError(..) => Some(TyNamed("Failure"))
   }
 }
 
@@ -9736,21 +9852,10 @@ fn extract_fun(
     fun_decl.loc,
     ctx,
   )
-  // A bare trait name in a function constraint is the extracting
-  // package's own trait, prefixed like type declarations when the
-  // package is imported under an alias (mirroring the impl-level
-  // constraint handling in `extract_impl`).
-  let constraints : Array[(String, String)] = []
-  for (param, trait_name) in constraints_raw {
-    // A qualified constraint trait already carries its `pkg__`
-    // mangling from `extract_quantifiers`; only bare names are
-    // this package's own traits.
-    if trait_name.contains("__") {
-      constraints.push((param, trait_name))
-    } else {
-      constraints.push((param, decl_type_prefix(ctx) + trait_name))
-    }
-  }
+  // `extract_quantifiers` already resolves a bare constraint
+  // trait against the prelude (bare) or the package prefix, and
+  // a qualified one carries its `pkg__` mangling.
+  let constraints = constraints_raw
   // `#cfg` was already evaluated by the dispatch loop; other
   // attributes are accepted (ignored) or rejected by name.
   check_attrs_accepted(
@@ -10434,12 +10539,7 @@ fn extract_struct_decl(
       "declared struct '\{decl.tycon}' has no body in the subset",
     )
   }
-  if decl.deriving.length() != 0 || has_attr_named(decl.attrs, "derive") {
-    raise error_at(
-      decl.loc,
-      "deriving on struct '\{decl.tycon}' is not supported in the subset",
-    )
-  }
+  check_derive_accepted(decl.deriving, decl.attrs, decl.loc, "struct", decl.tycon)
   check_attrs_accepted(decl.attrs, "struct '\{decl.tycon}'", decl.loc)
   match decl.components {
     Record(fields~, constr_decl~) => {
@@ -10570,16 +10670,19 @@ fn extract_enum_decl(
   // A user `suberror` may carry `#derive(...)` / `#visibility(...)`
   // (core's `encoding/hex` `Malformed` does): the payload channel
   // carries no trait obligations in the subset, so those attributes
-  // are accepted there. Ordinary enums keep the rejection.
+  // are accepted there. Ordinary enums go through the same
+  // trait-by-trait check as structs.
   let is_suberror = match decl.components {
     Error(_) => true
     _ => false
   }
-  if !is_suberror &&
-    (decl.deriving.length() != 0 || has_attr_named(decl.attrs, "derive")) {
-    raise error_at(
+  if !is_suberror {
+    check_derive_accepted(
+      decl.deriving,
+      decl.attrs,
       decl.loc,
-      "deriving on enum '\{decl.tycon}' is not supported in the subset",
+      "enum",
+      decl.tycon,
     )
   }
   check_attrs_accepted(decl.attrs, "enum '\{decl.tycon}'", decl.loc)
@@ -10667,7 +10770,9 @@ fn extract_trait_decl(
   let supers : Array[String] = []
   for super in decl.supers.to_array() {
     let resolved = match super.trait_ {
-      Ident(name~) => decl_type_prefix(ctx) + name
+      // A bare super-trait is a prelude trait (bare) or this
+      // package's own trait (prefixed under an import alias).
+      Ident(name~) => resolve_bare_trait_name(name, ctx)
       Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, super.loc)
       _ =>
         raise error_at(
@@ -10842,28 +10947,22 @@ fn extract_impl(
   let (impl_type_params, impl_constraints_raw) = extract_quantifiers(
     quantifiers, loc, ctx,
   )
-  // Impl-level constraints name traits like method-level ones: a bare
-  // trait name in an imported package is the package's own trait
-  // (prefixed at extraction); a qualified constraint trait already
-  // carries its `pkg__` mangling from `extract_quantifiers` and must
-  // not be prefixed again.
-  let impl_constraints : Array[(String, String)] = []
-  for (param, trait_name) in impl_constraints_raw {
-    if trait_name.contains("__") {
-      impl_constraints.push((param, trait_name))
-    } else {
-      impl_constraints.push((param, decl_type_prefix(ctx) + trait_name))
-    }
-  }
+  // Impl-level constraints name traits like method-level ones:
+  // `extract_quantifiers` already resolves a bare name against
+  // the prelude (bare) or the package prefix, and a qualified
+  // constraint trait already carries its `pkg__` mangling, so
+  // the raw names are used as-is.
+  let impl_constraints = impl_constraints_raw
   let (method_type_params, method_constraints) = extract_quantifiers(
     method_quantifiers, loc, ctx,
   )
-  // Bare trait names are the importing package's own traits; when
-  // extracting an imported package, its trait names take the
-  // package prefix like type declarations do. A qualified trait
-  // names an imported trait through the import context.
+  // A bare trait name is a prelude trait (bare, e.g. `impl Add
+  // for Int16`) or the extracting package's own trait (prefixed
+  // like type declarations when imported under an alias); a
+  // qualified trait names an imported trait through the import
+  // context.
   let trait_name = match trait_.name {
-    Ident(name~) => decl_type_prefix(ctx) + name
+    Ident(name~) => resolve_bare_trait_name(name, ctx)
     Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, trait_.loc)
     _ =>
       raise error_at(
@@ -11614,6 +11713,117 @@ fn has_attr_named(
 }
 
 ///|
+/// The qualified spelling of one `#derive(...)` trait operand:
+/// `Eq`, `Hash`, `debug.Debug` for `@debug.Debug`, and so on.
+/// `None` for an operand shape the subset cannot name (a
+/// labelled or non-identifier operand); such an operand is
+/// reported by name by `check_derive_accepted`.
+fn derive_trait_spelling(prop : @attribute.Prop) -> String? {
+  match prop {
+    @attribute.Expr(@attribute.Ident(id)) =>
+      match id.qual {
+        Some(qual) => Some(qual + "." + id.name)
+        None => Some(id.name)
+      }
+    _ => None
+  }
+}
+
+///|
+/// Whether a `#derive(...)` trait is one the subset accepts and
+/// ignores: `Eq`, `Hash` and `@debug.Debug`. Core derives only
+/// these three in the packages the frontend compiles (measured:
+/// `net/url`, `encoding/csv`, `crypto/aes`, `encoding/base32`,
+/// `encoding/base64`); the derived instances are never
+/// dispatched through in the subset — equality and hashing go
+/// through the hand-written `impl`/`extend` blocks that sit next
+/// to the declarations, and `Debug` rendering goes through the
+/// hand-written `to_repr` impls — so dropping the derivation
+/// changes no compiled behaviour. Any other trait (e.g.
+/// `Show`, `ToJson`) is still rejected by name, as before.
+fn derive_trait_accepted(spelling : String) -> Bool {
+  // Bare `Debug` is the same trait as `@debug.Debug` when the
+  // declaring package has `debug` in scope (core's `debug`
+  // package itself derives bare `Debug` on its test structs).
+  spelling == "Eq" ||
+  spelling == "Hash" ||
+  spelling == "debug.Debug" ||
+  spelling == "Debug"
+}
+
+///|
+/// Validate a struct/enum declaration's derivation: every trait
+/// named by `#derive(...)` (or the parser's `deriving` field)
+/// must be one of the accepted spellings, else the first
+/// unaccepted trait is rejected by name. `kind`/`tycon` only
+/// shape the diagnostic.
+fn check_derive_accepted(
+  deriving : @list.List[@syntax.DerivingDirective],
+  attrs : @list.List[@attribute.Attribute],
+  loc : @basic.Location,
+  kind : String,
+  tycon : String,
+) -> Unit raise FrontendError {
+  // The parser surfaces `#derive(...)` twice: as an `Attribute`
+  // in `attrs` and as `DerivingDirective`s in `deriving` (the
+  // payload parsed as type names). Check the directive form
+  // first — it is the authoritative spelling — and fall back to
+  // the attribute form only when the parser left `deriving`
+  // empty (an unparsed payload), so a declaration is never
+  // double-reported.
+  if deriving.length() != 0 {
+    for directive in deriving.to_array() {
+      let spelling = match directive.type_name.name {
+        @syntax.LongIdent::Ident(name~) => Some(name)
+        @syntax.LongIdent::Dot(pkg~, id~) => Some(pkg + "." + id)
+        _ => None
+      }
+      match spelling {
+        Some(spelling) if derive_trait_accepted(spelling) => ()
+        Some(spelling) =>
+          raise error_at(
+            directive.loc,
+            "deriving '\{spelling}' on \{kind} '\{tycon}' is not supported in the subset",
+          )
+        None =>
+          raise error_at(
+            directive.loc,
+            "deriving on \{kind} '\{tycon}' is not supported in the subset",
+          )
+      }
+    }
+    return ()
+  }
+  for attr in attrs.to_array() {
+    if attr_full_name(attr) == Some("derive") {
+      match attr.parsed {
+        Some(@attribute.Apply(_, props)) =>
+          for prop in props.to_array() {
+            match derive_trait_spelling(prop) {
+              Some(spelling) if derive_trait_accepted(spelling) => ()
+              Some(spelling) =>
+                raise error_at(
+                  attr.loc,
+                  "deriving '\{spelling}' on \{kind} '\{tycon}' is not supported in the subset",
+                )
+              None =>
+                raise error_at(
+                  attr.loc,
+                  "deriving on \{kind} '\{tycon}' is not supported in the subset",
+                )
+            }
+          }
+        _ =>
+          raise error_at(
+            attr.loc,
+            "deriving on \{kind} '\{tycon}' is not supported in the subset",
+          )
+      }
+    }
+  }
+}
+
+///|
 /// Full (possibly qualified) name of an attribute: `coverage.skip`
 /// for `#coverage.skip`, `valtype` for `#builtin.valtype` (whose
 /// last segment is `valtype`). `attr.name()` drops the qualifier,
@@ -11663,6 +11873,9 @@ fn accepted_attr_names() -> Array[String] {
     "doc", "deprecated", "internal", "inline", "warnings", "coverage.skip", "label_migration",
     "locals", "borrow", "owned", "unsafe", "callsite", "alias", "builtin", "builtin.valtype",
     "valtype", "unsafe_cycle_free", "must_implement_one", "as_free_fn",
+    // `#derive(...)` itself: `check_derive_accepted` validates
+    // the trait list trait-by-trait before this runs.
+    "derive",
   ]
 }
 
@@ -14691,6 +14904,24 @@ fn intrinsic_body(
       }
       SIterRev(SVar(params[0].0))
     }
+    "%array.rev_iter" | "%arrayview.rev_iter" | "%fixedarray.rev_iter" |
+    "%mutarrayview.rev_iter" => {
+      // Core `Array::rev_iter` / `ArrayView::rev_iter` /
+      // `FixedArray::rev_iter` / `MutArrayView::rev_iter`: the
+      // chain-root intrinsic spelling of the ordinary
+      // `.rev_iter()` method, desugared to the same `SIterRev`
+      // node the dot spelling produces.
+      if !is_receiver("Array") &&
+        !is_receiver("ArrayView") &&
+        !is_receiver("FixedArray") &&
+        !is_receiver("MutArrayView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array, ArrayView, FixedArray or MutArrayView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SIterRev(SVar(params[0].0))
+    }
     "%readonlyarray.get_opt" => {
       if !is_receiver("ReadOnlyArray") {
         raise error_at(
@@ -15204,6 +15435,7 @@ fn prim_self_ty(name : String) -> Ty? {
     // `%string_eq`) handled by `check_prim` / lowering, so it is
     // accepted as an inline-primitive impl target.
     "String" => Some(TyString)
+    "Error" => Some(TyError)
     _ => None
   }
 }
@@ -15390,7 +15622,7 @@ fn extract_inline_prim_impl(
       )
   }
   let trait_name = match trait_.name {
-    Ident(name~) => decl_type_prefix(ctx) + name
+    Ident(name~) => resolve_bare_trait_name(name, ctx)
     Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, trait_.loc)
     _ =>
       raise error_at(
@@ -15736,6 +15968,7 @@ fn inline_prim_known(name : String) -> Bool {
     | "%unsafe_is_unique_ref"
     | "%error.to_string"
     | "%error.to_repr"
+    | "%error.to_json"
     | "%loc_to_string"
     | "%async.suspend"
     | "%async.run"
@@ -15889,6 +16122,7 @@ fn prim_impl_sig(
     | ("default", TyBool)
     | ("default", TyChar) if is_trait("Default") => []
     ("add", TyString) if is_trait("Add") => [TyString]
+    ("to_json", TyError) if is_trait("ToJson") => []
     ("equal", TyString) if is_trait("Eq") => [TyString]
     ("not_equal", TyString) if is_trait("Eq") => [TyString]
     _ =>
@@ -16037,6 +16271,7 @@ fn prim_impl_ret(
     | ("default", TyDouble)
     | ("default", TyBool)
     | ("default", TyChar) if is_trait("Default") => self_ty
+    ("to_json", TyError) if is_trait("ToJson") => TyNamed("Json")
     _ =>
       raise error_at(
         loc,
@@ -16303,6 +16538,19 @@ fn intrinsic_return_type(
           "intrinsic '\{intrinsic}' is only defined on BytesView in the subset, found receiver '\{receiver_name}'",
         )
       }
+    "%array.rev_iter" | "%arrayview.rev_iter" | "%fixedarray.rev_iter" |
+    "%mutarrayview.rev_iter" =>
+      if receiver_name == "Array" ||
+        receiver_name == "ArrayView" ||
+        receiver_name == "FixedArray" ||
+        receiver_name == "MutArrayView" {
+        TyIter(elem_of("elem"))
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array, ArrayView, FixedArray or MutArrayView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
     "%readonlyarray.get_opt" =>
       if receiver_name == "ReadOnlyArray" {
         TyNamedArgs("Option", [elem_of("elem")])
@@ -16497,6 +16745,72 @@ fn is_double_receiver(receiver : String?) -> Bool {
   match receiver {
     Some("Double") => true
     _ => false
+  }
+}
+
+///|
+/// Whether `name` is a prelude trait (`builtin/operators.mbt` /
+/// `builtin/traits.mbt`, re-exported by `prelude`'s `pub using`
+/// blocks): the prelude-injected traits whose declarations the
+/// frontend synthesizes in `check_program` (see
+/// `prelude_trait_decls`) instead of merging from source, so a
+/// bare `impl Add for Int16` in an imported package resolves
+/// against the bare trait name, never a package-mangled
+/// `int16__Add`. The set is the prelude's bare re-exports of
+/// `builtin` traits plus `Debug` (from `debug`) and `ToJson` /
+/// `FromJson` (from `json`); `ToStringView` is `builtin`'s only
+/// other trait and is deliberately excluded (it is not
+/// prelude-re-exported, so a bare use is a package-local name).
+fn is_prelude_trait_name(name : String) -> Bool {
+  match name {
+    "Eq"
+    | "Compare"
+    | "Hash"
+    | "Logger"
+    | "Show"
+    | "Default"
+    | "Add"
+    | "Sub"
+    | "Mul"
+    | "Div"
+    | "Mod"
+    | "Neg"
+    | "Shl"
+    | "Shr"
+    | "BitAnd"
+    | "BitOr"
+    | "BitXOr"
+    | "Debug"
+    | "ToJson"
+    | "FromJson" => true
+    _ => false
+  }
+}
+
+///|
+/// Whether `name` is a single-uppercase generic type parameter
+/// spelling (`T`, `A`, `E`, ...): a `Type::method` call on such a
+/// receiver (`T::direction(step)`) is a trait-associated call in
+/// the generic body, dispatched at typecheck from the first
+/// argument's type (see the `Method` arm of `extract_expr`).
+fn is_generic_param_receiver(name : String) -> Bool {
+  name.length() == 1 && name[0].to_int() >= 65 && name[0].to_int() <= 90
+}
+
+///|
+/// Resolve a bare trait name in an `impl` / constraint position:
+/// prelude traits keep their bare spelling (the synthesized
+/// declarations are registered under the bare name by
+/// `check_program`), while every other bare name is the
+/// extracting package's own trait and takes the package prefix
+/// like type declarations do. Qualified names are unaffected:
+/// they resolve through `resolve_qualified_name` at their own
+/// site.
+fn resolve_bare_trait_name(name : String, ctx : ExtractCtx) -> String {
+  if is_prelude_trait_name(name) {
+    name
+  } else {
+    decl_type_prefix(ctx) + name
   }
 }
 
