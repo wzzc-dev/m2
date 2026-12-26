@@ -9783,7 +9783,7 @@ fn extract_expr(
       let _ = ctx.bound_names.pop()
       SLet(name.name, None, closure, body_expr)
     }
-    _ => raise FrontendError("unsupported expression construct in the subset")
+    _ => raise error_at(const_init_loc(expr), "unsupported expression construct in the subset")
   }
 }
 
