@@ -646,7 +646,16 @@ fn parse_effect_declarations(
           }
           let is_qualified = dot_scan < source.length() &&
             source.get(dot_scan) is Some(46)
-          if at_statement && is_qualified {
+          // Effect operations are raised on an effect type name, which
+          // starts with an uppercase letter (`Ask.ask()`, `Console.println`).
+          // A lowercase receiver is a value (`raise err.wrap_context(...)`,
+          // `raise x.op(...)`): a real user raise, not an effect
+          // operation, and the keyword must be preserved.
+          let recv_start = skip_ws(source, j)
+          let is_effect_receiver = recv_start < source.length() &&
+            source.get(recv_start).unwrap_or(0).to_int() >= 65 &&
+            source.get(recv_start).unwrap_or(0).to_int() <= 90
+          if at_statement && is_qualified && is_effect_receiver {
             // A raise that is the last expression of its block (next
             // non-space char after the call is `}`) keeps the `raise`
             // form: the parser accepts a lone `raise` as the final
@@ -676,7 +685,7 @@ fn parse_effect_declarations(
             i = skip_ws(source, j)
             continue
           }
-          if is_qualified {
+          if is_qualified && is_effect_receiver {
             // `let _ = raise E.op(args)` (or a similar `= raise ...`
             // position): drop the keyword so the bare call form
             // extracts as an effect call.

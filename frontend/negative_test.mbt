@@ -258,10 +258,11 @@ test "errors: unsupported expression constructs" {
   expect_failure(
     record_source, "anonymous record literal has no expected struct type",
   )
-  // `raise Failure("x")` outside a `try` / `raise`-declared function
-  // is rejected (see raise_try_test.mbt for the supported forms).
-  expect_failure(
-    "fn f() -> Int { raise Failure(\"x\") }", "'raise' requires an enclosing 'try' block",
+  // `raise Failure("x")` in a non-raising function is promoted
+  // through the raise channel (see raise_try_test.mbt).
+  assert_has(
+    ir_of("fn f() -> Int { raise Failure(\"x\") }"),
+    "raise_exit",
   )
   expect_failure(
     "fn f() -> Int { try g() catch { _ => 0 } }", "unknown function 'g'",

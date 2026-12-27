@@ -71,10 +71,13 @@ test "raise Failure inside try lowers to a store + branch to the catch block" {
 }
 
 ///|
-test "raise Failure outside try / raising function is rejected" {
-  expect_failure(
-    "fn f() -> Int { raise Failure(\"x\") }", "'raise' requires an enclosing 'try' block",
-  )
+test "raise Failure in a non-raising function promotes via the raise channel" {
+  // MoonBit functions do not need a `raise` declaration to
+  // propagate errors: the function is promoted to `err_ty =
+  // Some(TyError)` and lowering installs a `raise_exit` handler.
+  let ir = ir_of("fn f() -> Int { raise Failure(\"x\") }")
+  assert_has(ir, "raise_exit")
+  assert_has(ir, "__mb_raise_flag")
 }
 
 ///|

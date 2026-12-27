@@ -995,8 +995,11 @@ test "iter2 each with a wrong return type is rejected" {
 }
 
 ///|
-test "iter2 each with a raise in the callback is rejected" {
-  expect_failure(
+test "iter2 each with a raise in the callback promotes the function" {
+  // A fresh `raise Failure(...)` inside a closure body promotes
+  // the enclosing function through the raise channel, like a
+  // raise in the function body itself.
+  let ir = ir_of(
     (
       #|fn f() -> Int {
       #|  [10, 20, 30].iter2().each((i : Int, x : Int) => {
@@ -1005,8 +1008,8 @@ test "iter2 each with a raise in the callback is rejected" {
       #|  0
       #|}
     ),
-    "'raise' requires an enclosing 'try'",
   )
+  assert_has(ir, "raise_exit")
 }
 
 ///|
