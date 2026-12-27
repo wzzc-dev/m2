@@ -263,14 +263,39 @@ test "pattern-with: bare with (no or) is rejected" {
 }
 
 ///|
-test "pattern-with: with inside a tuple pattern is rejected" {
+test "pattern-with: with inside a tuple pattern expands per combination" {
   let source =
     #|fn f(x : (Int32?, Int32)) -> Int32 {
     #|  match x {
     #|    (Some(v), _) | ((None with v = 42), _) => v
+    #|    _ => 0
     #|  }
     #|}
-  expect_failure(
-    source, "pattern-with clauses are only supported as or-pattern branches in the subset",
-  )
+  let ir = small_ir(source)
+  assert_has(ir, "define i32 @f(")
+}
+
+///|
+/// A `with` inside each element of a tuple `Or` (core's
+/// `sorted_map.height_ge`): every combination binds its own
+/// default, so the cartesian expansion must carry the right
+/// binding per branch.
+test "pattern-with: with in both tuple elements of an or-pattern" {
+  let source =
+    #|struct Node {
+    #|  height : Int32
+    #|}
+    #|fn height_of(n : Node?) -> Int32 {
+    #|  match (n, n) {
+    #|    (
+    #|      Some({ height: h1, .. })
+    #|      | (None with h1 = 0),
+    #|      Some({ height: h2, .. })
+    #|      | (None with h2 = 0),
+    #|    ) => if h1 >= h2 { 1 } else { 0 }
+    #|    _ => 0
+    #|  }
+    #|}
+  let ir = small_ir(source)
+  assert_has(ir, "define i32 @height_of(")
 }

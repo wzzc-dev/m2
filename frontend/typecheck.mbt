@@ -1475,8 +1475,9 @@ fn check_generic_labelled_args(
   expected : ResTy?,
   in_try : Bool,
   callee_desc : String,
+  initial_bindings : Map[String, Ty],
 ) -> (Array[TypedExpr], String, ResTy) raise FrontendError {
-  let bindings : Map[String, Ty] = Map([])
+  let bindings : Map[String, Ty] = initial_bindings
   let _ = bind_ret_from_expected_early(raw_sig, bindings, expected, ctx)
   let typed_args : Array[TypedExpr] = []
   for (arg, kind, param_index) in ordered {
@@ -1718,9 +1719,18 @@ fn check_resolved_labelled_args(
 ) -> Array[TypedExpr] raise FrontendError {
   let typed_args : Array[TypedExpr] = []
   for (arg, kind, param_index) in ordered {
-    let inner = resolve_decl_ty(sig.params[param_index], ctx)
+    let inner = resolve_bound_ty(sig.params[param_index], ctx)
     match kind {
       "positional" | "default" => {
+        // A still-free type variable (template check of a generic
+        // declaration, before instantiation binds it) carries no
+        // hint and no strict check; the instance check re-runs
+        // this with the variable substituted.
+        let hint : ResTy? = if ty_contains_var(inner) {
+          None
+        } else {
+          Some(ty_to_res(inner)) catch { _ => None }
+        }
         let typed = check_expr_mut_try(
           arg,
           env,
@@ -1734,14 +1744,16 @@ fn check_resolved_labelled_args(
           effects,
           resume_ty,
           ctx,
-          Some(ty_to_res(inner)),
+          hint,
           in_try,
         )
-        expect_strict(
-          typed.ty,
-          inner,
-          "argument \{param_index + 1} of call to '\{callee_desc}'",
-        )
+        if !ty_contains_var(inner) {
+          expect_strict(
+            typed.ty,
+            inner,
+            "argument \{param_index + 1} of call to '\{callee_desc}'",
+          )
+        }
         typed_args.push(typed)
       }
       "option_value" => {
@@ -7049,11 +7061,21 @@ fn builtin_receiver_of(ty : ResTy, ctx : CheckCtx) -> String? {
       }
     ResEnum(instance_name) =>
       // `Result[T, E]` instances dispatch to `Result::method`
-      // declarations; other enums use the impl path.
+      // declarations; other enums use the impl path unless they
+      // declare `Type::method` functions of their own (immut's
+      // `Tree::get`): dispatch through `builtin_methods` only
+      // when such a declaration exists, exactly like structs.
       match decode_instance_key(instance_name) {
-        Some((base, values)) if base == "Result" && values.length() == 2 =>
-          Some("Result")
-        _ => None
+        Some((base, _)) =>
+          match find_instance_args_start(
+            instance_name,
+            ctx.generic_enums.keys().to_array(),
+          ) {
+            Some(start) =>
+              Some(last_segment(instance_name.substring(start=0, end=start - 2)))
+            None => Some(last_segment(base))
+          }
+        None => None
       }
     _ => None
   }
@@ -7282,6 +7304,29 @@ fn check_builtin_method_call(
       if entry.2 != 0 {
         rest.push(entry)
       }
+    }
+    if raw_sig.type_params.length() != 0 {
+      // Generic method with labelled arguments (e.g. immut's
+      // `SortedSet::fold(init~, f)`): bind the type parameters
+      // from the receiver first, then from the checked arguments
+      // in declaration order, and lower as a monomorphized call.
+      let initial_bindings : Map[String, Ty] = Map([])
+      unify_ty(
+        raw_sig.params[0],
+        res_to_ty(receiver_typed.ty),
+        initial_bindings,
+        "receiver of method '\{method}'",
+      )
+      let (checked_rest, instance, ret_res) = check_generic_labelled_args(
+        rest, raw_sig, env, mut_env, loops, sigs, ret_ty, generic, records,
+        seen, effects, resume_ty, ctx, expected, in_try, func.name,
+        initial_bindings,
+      )
+      let typed_args : Array[TypedExpr] = [receiver_typed]
+      for checked in checked_rest {
+        typed_args.push(checked)
+      }
+      return mk(TECall(instance, typed_args), ret_res)
     }
     let checked_rest = check_resolved_labelled_args(
       rest,
@@ -12817,7 +12862,7 @@ fn check_expr_mut_try(
         // monomorphized call like the `SCall` generic branch.
         let (typed_args, instance, ret_res) = check_generic_labelled_args(
           ordered, raw_sig, env, mut_env, loops, sigs, ret_ty, generic, records,
-          seen, effects, resume_ty, ctx, expected, in_try, name,
+          seen, effects, resume_ty, ctx, expected, in_try, name, Map([]),
         )
         mk(TECall(instance, typed_args), ret_res)
       }
@@ -16028,10 +16073,36 @@ fn check_expr_mut_try(
     SIterFold(target, init, fun) => {
       // `it.fold(init~, f)` (core `Iter::fold`): left fold with
       // `f : (R, X) -> R`, starting from `init`; result type `R`.
-      let target_typed = check_iter_receiver(
+      // A non-Iter receiver (a `Type::fold` declaration such as
+      // immut's `SortedSet::fold` / `List::fold`, whose recursion
+      // uses the same `init~` + `f` spelling) dispatches through
+      // the ordinary `Type::method` path instead.
+      let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.fold()' on an iterator",
+        resume_ty, ctx, expected, in_try,
       )
+      let is_iter = match target_typed.ty {
+        ResIter(_) => true
+        _ => false
+      }
+      if !is_iter {
+        match builtin_receiver_of(target_typed.ty, ctx) {
+          Some(recv) =>
+            return check_builtin_method_call(
+              recv,
+              "fold",
+              target_typed,
+              [fun],
+              [("init", init, false)],
+              env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+              effects, resume_ty, ctx, expected, in_try,
+            )
+          None => ()
+        }
+        raise FrontendError(
+          "'.fold()' on an iterator: expected an Iter type, found \{res_name(target_typed.ty)}",
+        )
+      }
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem
         _ =>
@@ -16044,9 +16115,12 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       let acc_ty = init_typed.ty
+      // Hint the closure with the required `(acc, elem) -> acc`
+      // shape so unannotated parameters bind from `init` and the
+      // receiver element type instead of staying unresolved.
       let fun_typed = check_expr_mut_try(
         fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        resume_ty, ctx, Some(ResFn([acc_ty, elem_ty], acc_ty, None)), in_try,
       )
       match fun_typed.ty {
         ResFn(params, ret, err_ty) => {
@@ -25273,8 +25347,16 @@ fn check_expr_mut_try(
               )
             _ => {
               let actual_ty = res_to_ty(typed.ty)
-              unify_ty(
+              // Resolve before unifying, as the concrete branch
+              // does: a named parameter type (`Hasher`) is stored
+              // as `TyNamed` in the impl, while the argument's
+              // type is the resolved `TyStruct`/`TyEnum` spelling.
+              let expected_ty = resolve_decl_ty(
                 impl_decl.params[index].1,
+                ctx,
+              )
+              unify_ty(
+                expected_ty,
                 actual_ty,
                 bindings,
                 "argument \{index + 1} of method '\{method}'",
@@ -28490,6 +28572,151 @@ fn synthesize_debug_derived_impls(
 }
 
 ///|
+/// Synthesize `Hash` impls for structs and enums carrying a
+/// `#derive(Hash)` / `#derive(@alias.Hash)` attribute. The derived
+/// form mirrors core's `hash_combine` convention: a struct folds
+/// every field through `h.combine(field)`, and an enum matches on
+/// the variant, folding each payload argument through `combine`
+/// and a payload-free variant through `combine_unit` (the variant
+/// tag is part of the generated hash in core's `Hasher`, so the
+/// derived form only needs to distinguish payload content). The
+/// trait is resolved from `traits` by its trailing segment (`Hash`
+/// bare or `alias__Hash` imported); the synthesized impl's return
+/// type stays the `TyUnit` placeholder so `check_impl` inherits
+/// the trait's `Unit` return type. Generic declarations synthesize
+/// a template impl (`impl[T : Hash] Hash for Decl[T]`) whose
+/// parameters are constrained by the trait itself: instantiating
+/// the template for a concrete argument requires that argument's
+/// own `Hash` impl, exactly as a hand-written generic impl does.
+/// `hash` needs no synthesized impl: core's blanket
+/// `impl Hash with fn hash` builds a `Hasher`, calls
+/// `hash_combine`, and finalizes.
+fn synthesize_hash_derived_impls(
+  structs : Array[SubStruct],
+  enums : Array[SubEnum],
+  traits : Array[SubTrait],
+) -> Array[SubImpl] {
+  let mut trait_name : String? = None
+  for trait_decl in traits {
+    if trait_decl.name == "Hash" || trait_decl.name.ends_with("__Hash") {
+      trait_name = Some(trait_decl.name)
+      break
+    }
+  }
+  let trait_name = match trait_name {
+    Some(name) => name
+    None => return []
+  }
+  let impls : Array[SubImpl] = []
+  fn make_impl(
+    self_ty : Ty,
+    impl_type_params : Array[String],
+    impl_constraints : Array[(String, String)],
+    body : SubExpr,
+  ) -> SubImpl {
+    {
+      trait_name,
+      self_ty,
+      method: "hash_combine",
+      type_params: [],
+      constraints: [],
+      impl_type_params,
+      impl_constraints,
+      params: [("__derived_h", TyNamed("Hasher"))],
+      ret: TyUnit,
+      err_ty: None,
+      body,
+      is_prim: false,
+      is_builtin: false,
+      self_binder_name: "self",
+      has_self_param: true,
+      self_mutable: false,
+      is_blanket: false,
+    }
+  }
+  fn self_ty_of(decl_name : String, type_params : Array[String]) -> Ty {
+    match type_params {
+      [] => TyNamed(decl_name)
+      _ => TyNamedArgs(decl_name, type_params.map(fn(param) { TyVar(param) }))
+    }
+  }
+  fn constraints_of(type_params : Array[String]) -> Array[(String, String)] {
+    type_params.map(fn(param) { (param, trait_name) })
+  }
+  fn combine_seq(calls : Array[SubExpr]) -> SubExpr {
+    match calls {
+      [] => SUnitLit
+      _ => SSeq(calls, SUnitLit)
+    }
+  }
+  for decl in structs {
+    if !decl.derives.contains("Hash") {
+      continue
+    }
+    let calls : Array[SubExpr] = []
+    for field in decl.fields {
+      calls.push(
+        SMethodCall(
+          SVar("__derived_h"),
+          "combine",
+          [SField(SVar("self"), field.name)],
+          [],
+        ),
+      )
+    }
+    impls.push(
+      make_impl(
+        self_ty_of(decl.name, decl.type_params),
+        decl.type_params,
+        constraints_of(decl.type_params),
+        combine_seq(calls),
+      ),
+    )
+  }
+  for decl in enums {
+    if !decl.derives.contains("Hash") {
+      continue
+    }
+    let cases : Array[SubMatchCase] = []
+    for variant in decl.variants {
+      if variant.args.length() == 0 {
+        cases.push({
+          pattern: SPConstr(variant.name, [], false),
+          guard_: None,
+          body: SMethodCall(SVar("__derived_h"), "combine_unit", [], []),
+        })
+        continue
+      }
+      let pats : Array[SubPattern] = []
+      let calls : Array[SubExpr] = []
+      let mut i = 0
+      while i < variant.args.length() {
+        let binder = "__derived_arg_" + i.to_string()
+        pats.push(SPBind(binder))
+        calls.push(
+          SMethodCall(SVar("__derived_h"), "combine", [SVar(binder)], []),
+        )
+        i = i + 1
+      }
+      cases.push({
+        pattern: SPConstr(variant.name, pats, false),
+        guard_: None,
+        body: combine_seq(calls),
+      })
+    }
+    impls.push(
+      make_impl(
+        self_ty_of(decl.name, decl.type_params),
+        decl.type_params,
+        constraints_of(decl.type_params),
+        SMatch(SVar("self"), cases),
+      ),
+    )
+  }
+  impls
+}
+
+///|
 fn synthesize_struct_derived_impls(
   structs : Array[SubStruct],
   enums : Array[SubEnum],
@@ -29232,12 +29459,16 @@ fn resolve_imported_package(
     let surface = nested.get(using_.pkg_alias).unwrap()
     let mangled = imported_name(using_.pkg_alias, using_.target_name)
     let mut found = false
-    for decl in surface.structs {
+    // A `using` may name a non-`pub` type of the imported package
+    // (core's `pub using @splitmix {type RandomState}` re-exports
+    // a package-private struct); the private lists are part of the
+    // package's own declarations.
+    for decl in surface.structs + surface.private_structs {
       if decl.name == mangled {
         found = true
       }
     }
-    for decl in surface.enums {
+    for decl in surface.enums + surface.private_enums {
       if decl.name == mangled {
         found = true
       }
@@ -35017,6 +35248,7 @@ fn check_program_with_imports(
   }
   // A `using @alias { type T }` / `{ trait Tr }` binding must name
   // a merged type of the package (or a re-exported type).
+  let using_type_names : Map[String, Bool] = Map([])
   for using_ in ctx.type_usings {
     let surface = match resolved_surfaces.get(using_.pkg_alias) {
       Some(s) => s
@@ -35025,19 +35257,35 @@ fn check_program_with_imports(
     }
     let mangled = imported_name(using_.pkg_alias, using_.target_name)
     let mut found = false
-    for decl in surface.structs {
+    // As in `resolve_imported_package`: a `using` may name a
+    // non-`pub` type of the imported package. Merge such a private
+    // declaration (once) so the importing package can name it, and
+    // record it so the hidden-name scan below does not reject the
+    // using-bound reference.
+    for decl in surface.structs + surface.private_structs {
       if decl.name == mangled {
         found = true
+        using_type_names.set(mangled, true)
+        if !seen_types.contains(decl.name) {
+          seen_types.set(decl.name, true)
+          merged_structs.push(decl)
+        }
       }
     }
-    for decl in surface.enums {
+    for decl in surface.enums + surface.private_enums {
       if decl.name == mangled {
         found = true
+        using_type_names.set(mangled, true)
+        if !seen_types.contains(decl.name) {
+          seen_types.set(decl.name, true)
+          merged_enums.push(decl)
+        }
       }
     }
     for decl in surface.traits {
       if decl.name == mangled {
         found = true
+        using_type_names.set(mangled, true)
       }
     }
     for (local_name, _) in surface.reexported_types {
@@ -35086,6 +35334,11 @@ fn check_program_with_imports(
   for surface in resolved_surfaces.values() {
     collect_hidden(surface)
   }
+  // A `using`-bound type is visible to the importing package even
+  // when its declaration is non-`pub` in the imported package.
+  for name in using_type_names.keys() {
+    hidden_types.set(name, false)
+  }
   if hidden_funcs.length() != 0 ||
     hidden_consts.length() != 0 ||
     hidden_types.length() != 0 {
@@ -35102,7 +35355,7 @@ fn check_program_with_imports(
         if hidden_consts.contains(name) {
           raise FrontendError("unknown variable '\{name}'")
         }
-        if hidden_types.contains(name) {
+        if hidden_types.get(name) == Some(true) {
           raise FrontendError("unknown struct type '\{name}'")
         }
       }
@@ -35111,7 +35364,7 @@ fn check_program_with_imports(
       let names : Array[String] = []
       collect_ty_names(ty, names)
       for name in names {
-        if hidden_types.contains(name) {
+        if hidden_types.get(name) == Some(true) {
           raise FrontendError("unknown struct type '\{name}'")
         }
       }
@@ -36879,6 +37132,11 @@ fn check_program(
       program.structs,
       program.enums,
       effective_traits,
+    ) +
+    synthesize_hash_derived_impls(
+      program.structs,
+      program.enums,
+      program.traits,
     ),
     consts: program.consts,
     tests: program.tests,

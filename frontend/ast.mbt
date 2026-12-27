@@ -2460,6 +2460,32 @@ fn extract_long_ident(id : @syntax.LongIdent) -> String raise FrontendError {
 /// spells the receiver qualified (`@json.Json::string`). The
 /// resolved declaration's internal name already carries the
 /// alias prefix, so the bare key is all the lookup needs.
+///|
+/// Whether this package declares a `Type::method` taking
+/// `arity` arguments besides the receiver (e.g. immut's
+/// `Tree::get(index, shift)`, next to the builtin one-argument
+/// `get` forms). The indexed count includes the receiver
+/// parameter, so it is compared against `arity + 1`. The
+/// dot-call arity gates for shared names (`get` / `set` /
+/// `contains`) consult it so a custom method with a distinct
+/// arity routes through the ordinary `SMethodCall` dispatch
+/// instead of being rejected as a malformed builtin call.
+fn has_builtin_method_with_arity(
+  ctx : ExtractCtx,
+  method : String,
+  arity : Int32,
+) -> Bool {
+  let suffix = "::" + method
+  for (key, count) in ctx.builtin_method_arities.iter() {
+    if count == arity + 1 && key.length() > suffix.length() &&
+      key.substring(start=key.length() - suffix.length(), end=key.length()) ==
+      suffix {
+      return true
+    }
+  }
+  false
+}
+
 fn builtin_receiver_key(type_name : String) -> String {
   let sep = type_name.find("__")
   match sep {
@@ -5234,74 +5260,302 @@ fn extract_case(
   ctx : ExtractCtx,
 ) -> Array[SubMatchCase] raise FrontendError {
   match case_.pattern {
-    @syntax.Or(pat1~, pat2~, loc~) => {
-      let branches : Array[@syntax.Pattern] = [pat1]
-      collect_or_patterns(pat2, branches)
-      let mut has_with = false
-      for branch in branches {
-        match branch {
-          @syntax.With(..) => has_with = true
-          _ => ()
-        }
-      }
-      if !has_with {
-        [extract_single_case(case_, ctx)]
-      } else {
-        let cases : Array[SubMatchCase] = []
-        for branch in branches {
-          cases.push(extract_with_branch_case(case_, branch, loc, ctx))
-        }
-        cases
-      }
-    }
     @syntax.With(loc~, ..) =>
       raise error_at(
         loc, "pattern-with clauses are only supported inside an or-pattern in the subset",
       )
-    _ => [extract_single_case(case_, ctx)]
+    _ =>
+      if pattern_contains_with(case_.pattern) && pattern_contains_or(case_.pattern) {
+        // A `with` clause nested anywhere in the pattern tree
+        // (an `Or` branch, a tuple element, or a constructor
+        // argument): expand the whole tree into one case per
+        // `Or` combination, each carrying its own `with`
+        // bindings. A `with` with no enclosing `Or` anywhere
+        // stays a rejection in `extract_pattern`.
+        let expanded = expand_with_pattern(case_.pattern, [])
+        let cases : Array[SubMatchCase] = []
+        for (pattern, bindings) in expanded {
+          cases.push(extract_expanded_case(case_, pattern, bindings, ctx))
+        }
+        cases
+      } else {
+        [extract_single_case(case_, ctx)]
+      }
   }
 }
 
 ///|
-/// Flatten a right-associative parser `Or` chain into `branches`,
-/// in source order.
-fn collect_or_patterns(
-  pattern : @syntax.Pattern,
-  branches : Array[@syntax.Pattern],
-) -> Unit {
+/// Whether a pattern tree contains a `With` clause anywhere
+/// (inside an `Or` branch, a tuple element, or a constructor
+/// argument). `extract_pattern` rejects a bare `With`, so a case
+/// carrying one only extracts through the `Or` expansion path.
+fn pattern_contains_with(pattern : @syntax.Pattern) -> Bool {
   match pattern {
-    @syntax.Or(pat1~, pat2~, ..) => {
-      branches.push(pat1)
-      collect_or_patterns(pat2, branches)
-    }
-    _ => branches.push(pattern)
+    @syntax.With(..) => true
+    @syntax.Or(pat1~, pat2~, ..) =>
+      pattern_contains_with(pat1) || pattern_contains_with(pat2)
+    @syntax.Tuple(pats~, ..) =>
+      pats.to_array().map(pattern_contains_with).contains(true)
+    @syntax.Constr(args~, ..) =>
+      match args {
+        Some(arg_list) =>
+          arg_list.to_array().map(fn(arg) { pattern_contains_with(arg.pat) }).contains(true)
+        None => false
+      }
+    @syntax.SpecialConstr(args~, ..) =>
+      args.to_array().map(fn(arg) { pattern_contains_with(arg.pat) }).contains(true)
+    @syntax.Alias(pat~, ..) => pattern_contains_with(pat)
+    @syntax.Constraint(pat~, ..) => pattern_contains_with(pat)
+    @syntax.Record(fields~, ..) =>
+      fields.to_array().map(fn(field) { pattern_contains_with(field.pattern) }).contains(true)
+    @syntax.Array(pats~, ..) =>
+      match pats {
+        Closed(items) =>
+          items.to_array().map(fn(item) {
+            match item {
+              @syntax.Pattern(pat) => pattern_contains_with(pat)
+              _ => false
+            }
+          }).contains(true)
+        Open(prefix, suffix, _binder) =>
+          prefix.to_array().map(fn(item) {
+            match item {
+              @syntax.Pattern(pat) => pattern_contains_with(pat)
+              _ => false
+            }
+          }).contains(true) ||
+          suffix.to_array().map(fn(item) {
+            match item {
+              @syntax.Pattern(pat) => pattern_contains_with(pat)
+              _ => false
+            }
+          }).contains(true)
+      }
+    _ => false
   }
 }
 
 ///|
-/// Extract one `Or` branch of a `with`-carrying case. A plain
-/// branch keeps its own bindings; a `With` branch extracts its
-/// inner pattern and wraps the case body in `SLet` bindings for
-/// each `with` entry (in source order), so the bound name is
-/// visible to the body and the guard exactly when this branch
-/// matches.
-fn extract_with_branch_case(
+/// Whether a pattern tree contains an `Or` anywhere (a `with`
+/// clause is only meaningful with a sibling branch to supply
+/// the name).
+fn pattern_contains_or(pattern : @syntax.Pattern) -> Bool {
+  match pattern {
+    @syntax.Or(..) => true
+    @syntax.Tuple(pats~, ..) =>
+      pats.to_array().map(pattern_contains_or).contains(true)
+    @syntax.Constr(args~, ..) =>
+      match args {
+        Some(arg_list) =>
+          arg_list.to_array().map(fn(arg) { pattern_contains_or(arg.pat) }).contains(true)
+        None => false
+      }
+    @syntax.SpecialConstr(args~, ..) =>
+      args.to_array().map(fn(arg) { pattern_contains_or(arg.pat) }).contains(true)
+    @syntax.Alias(pat~, ..) => pattern_contains_or(pat)
+    @syntax.Constraint(pat~, ..) => pattern_contains_or(pat)
+    @syntax.Record(fields~, ..) =>
+      fields.to_array().map(fn(field) { pattern_contains_or(field.pattern) }).contains(true)
+    @syntax.Array(pats~, ..) =>
+      match pats {
+        Closed(items) =>
+          items.to_array().map(fn(item) {
+            match item {
+              @syntax.Pattern(pat) => pattern_contains_or(pat)
+              _ => false
+            }
+          }).contains(true)
+        Open(prefix, suffix, _binder) =>
+          prefix.to_array().map(fn(item) {
+            match item {
+              @syntax.Pattern(pat) => pattern_contains_or(pat)
+              _ => false
+            }
+          }).contains(true) ||
+          suffix.to_array().map(fn(item) {
+            match item {
+              @syntax.Pattern(pat) => pattern_contains_or(pat)
+              _ => false
+            }
+          }).contains(true)
+      }
+    _ => false
+  }
+}
+
+///|
+/// Expand a pattern tree containing `With` clauses into one
+/// `(pattern, bindings)` pair per `Or` combination, in source
+/// order. `Or` branches expand independently; a `Tuple` (or
+/// constructor argument list) takes the cartesian product of its
+/// elements' expansions, so a `with` inside one element never
+/// leaks into a sibling's combination. `With` contributes its
+/// bindings to every expansion of its inner pattern; bindings
+/// accumulate outer-first, matching the `SLet` nesting in
+/// `extract_expanded_case`. Only `Or`, `Tuple`, `Constr`,
+/// `SpecialConstr`, `Alias`, `Constraint` and `Record` are
+/// recursed into: a `With` nested anywhere else is left in the
+/// pattern and rejected by `extract_pattern`.
+fn expand_with_pattern(
+  pattern : @syntax.Pattern,
+  inherited : Array[(String, @syntax.Expr)],
+) -> Array[(@syntax.Pattern, Array[(String, @syntax.Expr)])] {
+  match pattern {
+    @syntax.Or(pat1~, pat2~, ..) =>
+      expand_with_pattern(pat1, inherited) + expand_with_pattern(pat2, inherited)
+    @syntax.With(pat~, bindings~, ..) => {
+      let own : Array[(String, @syntax.Expr)] = []
+      for (binder, expr) in bindings.to_array() {
+        own.push((binder.name, expr))
+      }
+      expand_with_pattern(pat, inherited + own)
+    }
+    @syntax.Tuple(pats~, loc~) => {
+      let mut combos : Array[(Array[@syntax.Pattern], Array[(String, @syntax.Expr)])] =
+        [([], inherited)]
+      for pat in pats.to_array() {
+        let next : Array[(Array[@syntax.Pattern], Array[(String, @syntax.Expr)])] = []
+        for (chosen, bound) in combos {
+          for (expanded, extra) in expand_with_pattern(pat, bound) {
+            next.push((chosen + [expanded], extra))
+          }
+        }
+        combos = next
+      }
+      let result : Array[(@syntax.Pattern, Array[(String, @syntax.Expr)])] = []
+      for (chosen, bound) in combos {
+        result.push((
+          @syntax.Tuple(pats=@list.List::from_array(chosen), loc~),
+          bound,
+        ))
+      }
+      result
+    }
+    @syntax.Constr(constr~, args~, is_open~, loc~) =>
+      match args {
+        Some(arg_list) => {
+          let mut combos : Array[(Array[@syntax.ConstrPatArg], Array[(String, @syntax.Expr)])] =
+            [([], inherited)]
+          for arg in arg_list.to_array() {
+            let next : Array[(Array[@syntax.ConstrPatArg], Array[(String, @syntax.Expr)])] = []
+            for (chosen, bound) in combos {
+              for (expanded, extra) in expand_with_pattern(arg.pat, bound) {
+                next.push((
+                  chosen + [{ pat: expanded, kind: arg.kind, }],
+                  extra,
+                ))
+              }
+            }
+            combos = next
+          }
+          let result : Array[(@syntax.Pattern, Array[(String, @syntax.Expr)])] = []
+          for (chosen, bound) in combos {
+            result.push((
+              @syntax.Pattern::Constr(
+                constr~,
+                args=Some(@list.List::from_array(chosen)),
+                is_open~,
+                loc~,
+              ),
+              bound,
+            ))
+          }
+          result
+        }
+        None => [(@syntax.Pattern::Constr(constr~, args~, is_open~, loc~), inherited)]
+      }
+    @syntax.SpecialConstr(binder~, args~, loc~) => {
+      let mut combos : Array[(Array[@syntax.ConstrPatArg], Array[(String, @syntax.Expr)])] =
+        [([], inherited)]
+      for arg in args.to_array() {
+        let next : Array[(Array[@syntax.ConstrPatArg], Array[(String, @syntax.Expr)])] = []
+        for (chosen, bound) in combos {
+          for (expanded, extra) in expand_with_pattern(arg.pat, bound) {
+            next.push((
+              chosen + [{ pat: expanded, kind: arg.kind, }],
+              extra,
+            ))
+          }
+        }
+        combos = next
+      }
+      let result : Array[(@syntax.Pattern, Array[(String, @syntax.Expr)])] = []
+      for (chosen, bound) in combos {
+        result.push((
+          @syntax.Pattern::SpecialConstr(
+            binder~,
+            args=@list.List::from_array(chosen),
+            loc~,
+          ),
+          bound,
+        ))
+      }
+      result
+    }
+    @syntax.Alias(pat~, alias_~, loc~) =>
+      expand_with_pattern(pat, inherited).map(fn(pair) {
+        let (expanded, bound) = pair
+        (@syntax.Pattern::Alias(pat=expanded, alias_~, loc~), bound)
+      })
+    @syntax.Constraint(pat~, ty~, loc~) =>
+      expand_with_pattern(pat, inherited).map(fn(pair) {
+        let (expanded, bound) = pair
+        (@syntax.Pattern::Constraint(pat=expanded, ty~, loc~), bound)
+      })
+    @syntax.Record(fields~, is_closed~, loc~) => {
+      let mut combos : Array[(Array[@syntax.FieldPat], Array[(String, @syntax.Expr)])] =
+        [([], inherited)]
+      for field in fields.to_array() {
+        let next : Array[(Array[@syntax.FieldPat], Array[(String, @syntax.Expr)])] = []
+        for (chosen, bound) in combos {
+          for (expanded, extra) in expand_with_pattern(field.pattern, bound) {
+            next.push((
+              chosen + [
+                {
+                  label: field.label,
+                  pattern: expanded,
+                  is_pun: field.is_pun,
+                  loc: field.loc,
+                },
+              ],
+              extra,
+            ))
+          }
+        }
+        combos = next
+      }
+      let result : Array[(@syntax.Pattern, Array[(String, @syntax.Expr)])] = []
+      for (chosen, bound) in combos {
+        result.push((
+          @syntax.Record(
+            fields=@list.List::from_array(chosen),
+            is_closed~,
+            loc~,
+          ),
+          bound,
+        ))
+      }
+      result
+    }
+    _ => [(pattern, inherited)]
+  }
+}
+
+///|
+/// Extract one expanded `with`-carrying case: the pattern is
+/// already free of `Or`/`With` at the expanded positions, so it
+/// extracts directly; each `with` binding wraps the body in an
+/// `SLet` (innermost-first, so the first binding is outermost),
+/// making the name visible to the guard and body exactly when
+/// this combination matches.
+fn extract_expanded_case(
   case_ : @syntax.Case,
-  branch : @syntax.Pattern,
-  loc : @basic.Location,
+  pattern : @syntax.Pattern,
+  bindings : Array[(String, @syntax.Expr)],
   ctx : ExtractCtx,
 ) -> SubMatchCase raise FrontendError {
-  let (pattern, with_bindings) = match branch {
-    @syntax.With(pat~, bindings~, ..) => {
-      let extracted : Array[(String, SubExpr)] = []
-      for (binder, expr) in bindings.to_array() {
-        extracted.push((binder.name, extract_expr(expr, ctx)))
-      }
-      (extract_pattern(pat, ctx), extracted)
-    }
-    _ => (extract_pattern(branch, ctx), [])
-  }
-  let bound = pattern_bound_names(branch)
+  let extracted = extract_pattern(pattern, ctx)
+  let bound = pattern_bound_names(pattern)
   for name in bound {
     ctx.bound_names.push(name)
   }
@@ -5310,20 +5564,18 @@ fn extract_with_branch_case(
     None => None
   }
   let mut body = extract_expr(case_.body, ctx)
-  // Wrap innermost-first so the first `with` entry is the outermost
-  // binding, matching source order.
-  let mut i = with_bindings.length()
+  let mut i = bindings.length()
   while i > 0 {
     i = i - 1
-    let (name, value) = with_bindings[i]
-    body = SLet(name, None, value, body)
+    let (name, value) = bindings[i]
+    body = SLet(name, None, extract_expr(value, ctx), body)
   }
   let mut j = 0
   while j < bound.length() {
     let _ = ctx.bound_names.pop()
     j = j + 1
   }
-  { pattern, guard_, body, }
+  { pattern: extracted, guard_, body, }
 }
 
 ///|
@@ -9819,14 +10071,31 @@ fn extract_expr(
             // core `Iter::fold(self, init~, f)`: the initial value
             // is a named `init~` argument and `f` the only
             // positional one. Accept `init=` spelling plus the
-            // positional `fold(init, f)` spelling.
+            // positional `fold(init, f)` spelling. A two-positional
+            // `Type::fold(acc, f)` (immut's `Tree::fold`) routes
+            // through the ordinary method dispatch instead.
             let mut init_arg : SubExpr? = None
             let mut fun_arg : SubExpr? = None
+            let mut positional_count = 0
             for arg in args.to_array() {
               match arg.kind {
-                Labelled(label, ..) if label.name == "init" =>
+                Labelled(label, ..) | LabelledPun(label, ..) if label.name == "init" =>
                   init_arg = Some(extract_expr(arg.value, ctx))
-                Positional =>
+                Positional => {
+                  positional_count = positional_count + 1
+                  if positional_count == 2 &&
+                    has_builtin_method_with_arity(ctx, "fold", 2) {
+                    // `Tree::fold(self, acc, f)`: two positionals
+                    // (plus a possible `init=` that is not this
+                    // method's spelling) dispatch by declaration.
+                    let (arguments, labelled) = extract_call_args(args, loc, ctx)
+                    return SMethodCall(
+                      extract_expr(self, ctx),
+                      "fold",
+                      arguments,
+                      labelled,
+                    )
+                  }
                   match fun_arg {
                     None => fun_arg = Some(extract_expr(arg.value, ctx))
                     _ =>
@@ -9834,6 +10103,7 @@ fn extract_expr(
                         loc, "'.fold()' takes at most one positional argument in the subset",
                       )
                   }
+                }
                 _ =>
                   raise error_at(
                     loc, "'.fold()' takes an 'init~' argument and one function argument in the subset",
@@ -9951,10 +10221,23 @@ fn extract_expr(
             }
           } else if method_name.name == "push" || method_name.name == "append" {
             if args.length() != 1 {
-              raise error_at(
-                loc, "'.{method_name.name}' takes exactly one argument in the subset",
-              )
-            }
+              if has_builtin_method_with_arity(
+                ctx, method_name.name, args.length(),
+              ) {
+                let (arguments, labelled) = extract_call_args(args, loc, ctx)
+                SMethodCall(
+                  extract_expr(self, ctx),
+                  method_name.name,
+                  arguments,
+                  labelled,
+                )
+              } else {
+                raise error_at(
+                  loc,
+                  "'.{method_name.name}' takes exactly one argument in the subset",
+                )
+              }
+            } else {
             let only = args.to_array()[0]
             match only.kind {
               Positional =>
@@ -9974,6 +10257,7 @@ fn extract_expr(
                 raise error_at(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
+            }
             }
           } else if method_name.name == "iter" {
             if args.length() != 0 {
@@ -10083,43 +10367,71 @@ fn extract_expr(
             }
           } else if method_name.name == "get" {
             if args.length() != 1 {
-              raise error_at(
-                loc, "'.get()' takes exactly one argument in the subset",
-              )
-            }
-            let only = args.to_array()[0]
-            match only.kind {
-              Positional =>
-                SGet(extract_expr(self, ctx), extract_expr(only.value, ctx))
-              _ =>
+              // A non-builtin `Type::get` with a different arity
+              // (immut `Tree::get(index, shift)`) dispatches
+              // through the ordinary method path; the one-argument
+              // builtin `SGet` forms keep the arity rejection.
+              if has_builtin_method_with_arity(ctx, "get", args.length()) {
+                let (arguments, labelled) = extract_call_args(args, loc, ctx)
+                SMethodCall(extract_expr(self, ctx), "get", arguments, labelled)
+              } else {
                 raise error_at(
-                  loc, "labelled/optional arguments are not supported in the subset",
+                  loc, "'.get()' takes exactly one argument in the subset",
                 )
+              }
+            } else {
+              let only = args.to_array()[0]
+              match only.kind {
+                Positional =>
+                  SGet(extract_expr(self, ctx), extract_expr(only.value, ctx))
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
             }
           } else if method_name.name == "contains" {
             if args.length() != 1 {
-              raise error_at(
-                loc, "'.contains()' takes exactly one argument in the subset",
-              )
-            }
-            let only = args.to_array()[0]
-            match only.kind {
-              Positional =>
-                SContains(
+              if has_builtin_method_with_arity(
+                ctx, "contains", args.length(),
+              ) {
+                let (arguments, labelled) = extract_call_args(args, loc, ctx)
+                SMethodCall(
                   extract_expr(self, ctx),
-                  extract_expr(only.value, ctx),
+                  "contains",
+                  arguments,
+                  labelled,
                 )
-              _ =>
+              } else {
                 raise error_at(
-                  loc, "labelled/optional arguments are not supported in the subset",
+                  loc, "'.contains()' takes exactly one argument in the subset",
                 )
+              }
+            } else {
+              let only = args.to_array()[0]
+              match only.kind {
+                Positional =>
+                  SContains(
+                    extract_expr(self, ctx),
+                    extract_expr(only.value, ctx),
+                  )
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
             }
           } else if method_name.name == "set" {
             if args.length() != 2 {
-              raise error_at(
-                loc, "'.set()' takes exactly two arguments in the subset",
-              )
-            }
+              if has_builtin_method_with_arity(ctx, "set", args.length()) {
+                let (arguments, labelled) = extract_call_args(args, loc, ctx)
+                SMethodCall(extract_expr(self, ctx), "set", arguments, labelled)
+              } else {
+                raise error_at(
+                  loc, "'.set()' takes exactly two arguments in the subset",
+                )
+              }
+            } else {
             let positional : Array[SubExpr] = []
             for arg in args.to_array() {
               match arg.kind {
@@ -10131,6 +10443,7 @@ fn extract_expr(
               }
             }
             SSet(extract_expr(self, ctx), positional[0], positional[1])
+            }
           } else if method_name.name == "get_view" {
             // core `Bytes::get_view(start~ : Int32 = 0, end? : Int32)`
             // / `BytesView::get_view`: the option-returning variant.
@@ -10809,10 +11122,22 @@ fn extract_expr(
             }
           } else if method_name.name == "insert" {
             if args.length() != 1 {
-              raise error_at(
-                loc, "'.insert()' takes exactly one argument in the subset",
-              )
-            }
+              if has_builtin_method_with_arity(
+                ctx, "insert", args.length(),
+              ) {
+                let (arguments, labelled) = extract_call_args(args, loc, ctx)
+                SMethodCall(
+                  extract_expr(self, ctx),
+                  "insert",
+                  arguments,
+                  labelled,
+                )
+              } else {
+                raise error_at(
+                  loc, "'.insert()' takes exactly one argument in the subset",
+                )
+              }
+            } else {
             let only = args.to_array()[0]
             match only.kind {
               Positional =>
@@ -10840,6 +11165,7 @@ fn extract_expr(
                 raise error_at(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
+            }
             }
           } else if method_name.name == "clear" {
             if args.length() != 0 {
@@ -11032,9 +11358,23 @@ fn extract_expr(
                   SVar(name) =>
                     SHashMapEach(name, extract_expr(only.value, ctx))
                   _ =>
-                    raise error_at(
-                      loc, "'.each()' receiver must be an iterator chain or a 'let mut' variable in the subset",
-                    )
+                    // A non-variable receiver may still be a
+                    // declared `Type::each` (immut's
+                    // `self.tree.each(f)`): dispatch by
+                    // declaration instead of the Iter/HashMap
+                    // shape split.
+                    if has_builtin_method_with_arity(ctx, "each", 1) {
+                      SMethodCall(
+                        receiver,
+                        "each",
+                        [extract_expr(only.value, ctx)],
+                        [],
+                      )
+                    } else {
+                      raise error_at(
+                        loc, "'.each()' receiver must be an iterator chain or a 'let mut' variable in the subset",
+                      )
+                    }
                 }
               }
               _ =>
@@ -11047,10 +11387,23 @@ fn extract_expr(
             method_name.name == "difference" ||
             method_name.name == "symmetric_difference" {
             if args.length() != 1 {
-              raise error_at(
-                loc, "'.{method_name.name}()' takes exactly one argument in the subset",
-              )
-            }
+              if has_builtin_method_with_arity(
+                ctx, method_name.name, args.length(),
+              ) {
+                let (arguments, labelled) = extract_call_args(args, loc, ctx)
+                SMethodCall(
+                  extract_expr(self, ctx),
+                  method_name.name,
+                  arguments,
+                  labelled,
+                )
+              } else {
+                raise error_at(
+                  loc,
+                  "'.{method_name.name}()' takes exactly one argument in the subset",
+                )
+              }
+            } else {
             let only = args.to_array()[0]
             match only.kind {
               Positional =>
@@ -11063,6 +11416,7 @@ fn extract_expr(
                 raise error_at(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
+            }
             }
           } else if method_name.name == "is_disjoint" ||
             method_name.name == "is_subset" ||
@@ -14969,11 +15323,43 @@ fn derive_trait_names(
 }
 
 ///|
+/// Alias spellings declared by `#as_free_fn(alias)` / `#alias(alias)`
+/// on a `Type::method` declaration: the identifier operands of
+/// either attribute (`#as_free_fn(of, deprecated="...")` yields
+/// `of`). Bare `#as_free_fn` and payload-only forms such as
+/// `#alias("_[_]")` or `#as_free_fn(deprecated="...")` declare no
+/// alias. Both attributes expose the same qualified spelling
+/// (`Type::alias`), so both are indexed.
+fn free_fn_alias_names(
+  attrs : @list.List[@attribute.Attribute],
+) -> Array[String] {
+  let names : Array[String] = []
+  for attr in attrs.to_array() {
+    match attr.parsed {
+      Some(@attribute.Apply(id, props)) =>
+        if id.name == "as_free_fn" || id.name == "alias" {
+          for prop in props {
+            match prop {
+              @attribute.Expr(@attribute.Ident(inner)) =>
+                if !names.contains(inner.name) {
+                  names.push(inner.name)
+                }
+              _ => ()
+            }
+          }
+        }
+      _ => ()
+    }
+  }
+  names
+}
+
+///|
 /// Whether a `#derive(...)` list requests a trait the subset can
 /// synthesize for enums (`Eq`, `ToJson`, `Debug`): the derived impl
 /// is materialized at typecheck, so other traits keep the rejection.
 fn is_supported_enum_derive(name : String) -> Bool {
-  name == "Eq" || name == "ToJson" || name == "Debug"
+  name == "Eq" || name == "ToJson" || name == "Debug" || name == "Hash"
 }
 
 ///|
@@ -14982,7 +15368,7 @@ fn is_supported_enum_derive(name : String) -> Bool {
 /// impl is materialized at typecheck, so other traits keep the
 /// rejection.
 fn is_supported_struct_derive(name : String) -> Bool {
-  name == "Eq" || name == "ToJson" || name == "Debug"
+  name == "Eq" || name == "ToJson" || name == "Debug" || name == "Hash"
 }
 
 ///|
@@ -15948,24 +16334,38 @@ fn extract_program_with_prefix(
                       // find it through `builtin_receiver_of`; the
                       // declaration name stays the mangled
                       // `recv::method` spelling.
+                      let internal_name = match prefix {
+                        Some(alias_) =>
+                          imported_name(
+                            alias_,
+                            recv + "::" + fun_decl.name.name,
+                          )
+                        None => recv + "::" + fun_decl.name.name
+                      }
+                      let param_count = match fun_decl.decl_params {
+                        Some(parameter_list) => parameter_list.length()
+                        None => 0
+                      }
                       builtin_methods.set(
                         builtin_receiver_key(recv) + "::" + fun_decl.name.name,
-                        match prefix {
-                          Some(alias_) =>
-                            imported_name(
-                              alias_,
-                              recv + "::" + fun_decl.name.name,
-                            )
-                          None => recv + "::" + fun_decl.name.name
-                        },
+                        internal_name,
                       )
                       builtin_method_arities.set(
                         builtin_receiver_key(recv) + "::" + fun_decl.name.name,
-                        match fun_decl.decl_params {
-                          Some(parameter_list) => parameter_list.length()
-                          None => 0
-                        },
+                        param_count,
                       )
+                      // `#as_free_fn(alias)` / `#alias(alias)` expose
+                      // the same declaration under `Type::alias`;
+                      // index those spellings too so qualified calls
+                      // resolve instead of hitting the `unsupported`
+                      // fallback.
+                      for alias_ in free_fn_alias_names(fun_decl.attrs) {
+                        let alias_key = builtin_receiver_key(recv) +
+                          "::" +
+                          alias_
+                        builtin_methods.set(alias_key, internal_name)
+                        builtin_method_arities.set(alias_key, param_count)
+                      }
                     }
                     None => ()
                   }
@@ -16012,20 +16412,28 @@ fn extract_program_with_prefix(
                           "::" +
                           fun_decl.name.name
                         if !builtin_methods.contains(key) {
-                          builtin_methods.set(
-                            key,
-                            imported_name(
-                              imp.alias_,
-                              recv + "::" + fun_decl.name.name,
-                            ),
+                          let internal_name = imported_name(
+                            imp.alias_,
+                            recv + "::" + fun_decl.name.name,
                           )
-                          builtin_method_arities.set(
-                            key,
-                            match fun_decl.decl_params {
-                              Some(parameter_list) => parameter_list.length()
-                              None => 0
-                            },
-                          )
+                          let param_count = match fun_decl.decl_params {
+                            Some(parameter_list) => parameter_list.length()
+                            None => 0
+                          }
+                          builtin_methods.set(key, internal_name)
+                          builtin_method_arities.set(key, param_count)
+                          for alias_ in free_fn_alias_names(fun_decl.attrs) {
+                            let alias_key = builtin_receiver_key(recv) +
+                              "::" +
+                              alias_
+                            if !builtin_methods.contains(alias_key) {
+                              builtin_methods.set(alias_key, internal_name)
+                              builtin_method_arities.set(
+                                alias_key,
+                                param_count,
+                              )
+                            }
+                          }
                         }
                       }
                       None => ()
