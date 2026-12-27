@@ -1,3 +1,4 @@
+///|
 test "String::from_array builds from Array[Char]" {
   let source =
     #|fn main {
@@ -8,6 +9,7 @@ test "String::from_array builds from Array[Char]" {
   let _ = ir_of(source)
 }
 
+///|
 test "String::from_array rejects non-Char arrays" {
   let source =
     #|fn main {

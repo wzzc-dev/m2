@@ -89,12 +89,7 @@ pub fn compile_ir_with_imports_for_target_with_files(
       [],
     )
     let (program, ctx) = extract_program_with_file_targets(
-      source,
-      file_targets,
-      target,
-      import_sources,
-      imported_methods,
-      imported_trait_non_receiver,
+      source, file_targets, target, import_sources, imported_methods, imported_trait_non_receiver,
     )
     let typed = check_program_with_imports(program, import_sources, ctx, false)
     lower_program(typed, false)

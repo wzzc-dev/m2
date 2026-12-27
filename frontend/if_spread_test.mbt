@@ -36,6 +36,7 @@ test "if-spread with explicit else keeps the else branch" {
   let _ = riscv_of(source)
 }
 
+///|
 test "if-spread with is-pattern against a labelled tuple array" {
   let source =
     #|fn build(context : String?) -> Array[(Int?, String)] {

@@ -1,3 +1,4 @@
+///|
 test "regex match: unanchored search yields Bool" {
   let source =
     #|fn is_key(key : String) -> Bool {
@@ -14,6 +15,7 @@ test "regex match: unanchored search yields Bool" {
   let _ = aarch64_of(source)
 }
 
+///|
 test "regex match: unanchored hit on StringView" {
   let source =
     #|fn check(view : StringView) -> Bool {

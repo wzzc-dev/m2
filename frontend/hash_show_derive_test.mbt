@@ -20,6 +20,14 @@ let hash_trait_stub : String =
   #|  self.acc = self.acc + value.reinterpret_as_uint()
   #|}
   #|
+  #|pub fn[T : Hash] Hasher::combine(self : Hasher, value : T) -> Unit {
+  #|  value.hash_combine(self)
+  #|}
+  #|
+  #|pub fn Hasher::combine_unit(self : Hasher) -> Unit {
+  #|  self.acc = self.acc + 1U
+  #|}
+  #|
   #|trait Hash {
   #|  fn hash_combine(Self, Hasher) -> Unit
   #|}
@@ -57,7 +65,7 @@ test "derive Hash on a struct synthesizes a hash_combine impl" {
   )
   let ir = ir_of(source)
   assert_has(
-    ir, "define void @impl_Hash_Position_hash_combine(ptr %self, ptr %__derived_hasher)",
+    ir, "define void @impl_Hash_Position_hash_combine(ptr %self, ptr %__derived_h)",
   )
   assert_has(ir, "call void @impl_Hash_Position_hash_combine(")
   let _ = riscv_of(source)
@@ -84,7 +92,7 @@ test "derive Hash on an enum synthesizes a hash_combine impl" {
   )
   let ir = ir_of(source)
   assert_has(
-    ir, "define void @impl_Hash_Shape_hash_combine(ptr %self, ptr %__derived_hasher)",
+    ir, "define void @impl_Hash_Shape_hash_combine(ptr %self, ptr %__derived_h)",
   )
   assert_has(ir, "call void @impl_Hash_Shape_hash_combine(")
   let _ = riscv_of(source)
@@ -112,16 +120,17 @@ test "derive Hash recurses through a derived enum payload" {
   )
   let ir = ir_of(source)
   assert_has(
-    ir, "define void @impl_Hash_Wrapper_hash_combine(ptr %self, ptr %__derived_hasher)",
+    ir, "define void @impl_Hash_Wrapper_hash_combine(ptr %self, ptr %__derived_h)",
   )
   assert_has(ir, "call void @impl_Hash_Kind_hash_combine(")
   let _ = riscv_of(source)
 }
 
 ///|
-/// A `#derive(Hash)` enum whose payload type does not derive Hash
-/// is rejected at synthesis.
-test "derive Hash on an enum with a non-derived payload is rejected" {
+/// A `#derive(Hash)` enum whose payload type has no `Hash` impl
+/// is rejected at typecheck (the synthesized `h.combine` has no
+/// impl to dispatch to).
+test "derive Hash on an enum with a non-hashable payload is rejected" {
   let source = hash_show_source(
     (
       #|struct Plain {
@@ -131,10 +140,13 @@ test "derive Hash on an enum with a non-derived payload is rejected" {
       #|enum Bad {
       #|  Wrap(Plain)
       #|}
+      #|fn hash_bad(b : Bad, h : Hasher) -> Unit {
+      #|  b.hash_combine(h)
+      #|}
     ),
   )
   expect_failure(
-    source, "#derive(Hash) on enum 'Bad' requires variant 'Wrap' argument 0 to derive Hash",
+    source, "type 'Plain' does not implement trait 'Hash' required by type parameter 'T' of function 'Hasher::combine'",
   )
 }
 
@@ -157,23 +169,16 @@ test "derive Hash on a struct with a non-hashable field is rejected" {
       #|}
     ),
   )
-  expect_failure(source, "no impl of method 'hash_combine' for type 'Plain'")
+  expect_failure(
+    source, "type 'Plain' does not implement trait 'Hash' required by type parameter 'T' of function 'Hasher::combine'",
+  )
 }
 
 ///|
-/// Generic declarations stay rejected for both derives.
-test "derive Hash and Show on generic declarations are rejected" {
-  expect_failure(
-    hash_show_source(
-      (
-        #|#derive(Hash)
-        #|struct Box[T] {
-        #|  value : T
-        #|}
-      ),
-    ),
-    "#derive(Hash) on generic struct 'Box' is not supported in the subset",
-  )
+/// `#derive(Hash)` on generic declarations synthesizes a template
+/// impl constrained by the trait (covered by `hash_derive_test.mbt`);
+/// `#derive(Show)` on generic declarations stays rejected.
+test "derive Show on generic declarations is rejected" {
   expect_failure(
     hash_show_source(
       (
@@ -188,14 +193,14 @@ test "derive Hash and Show on generic declarations are rejected" {
   expect_failure(
     hash_show_source(
       (
-        #|#derive(Hash)
+        #|#derive(Show)
         #|enum Opt[T] {
         #|  Some(T)
         #|  None
         #|}
       ),
     ),
-    "#derive(Hash) on generic enum 'Opt' is not supported in the subset",
+    "#derive(Show) on generic enum 'Opt' is not supported in the subset",
   )
 }
 
@@ -286,6 +291,14 @@ test "derive Hash and Show discover imported traits by suffix" {
     #|  self.acc = self.acc + value.reinterpret_as_uint()
     #|}
     #|
+    #|pub fn[T : Hash] Hasher::combine(self : Hasher, value : T) -> Unit {
+    #|  value.hash_combine(self)
+    #|}
+    #|
+    #|pub fn Hasher::combine_unit(self : Hasher) -> Unit {
+    #|  self.acc = self.acc + 1U
+    #|}
+    #|
     #|pub trait Hash {
     #|  fn hash_combine(Self, Hasher) -> Unit
     #|}
@@ -321,7 +334,7 @@ test "derive Hash and Show discover imported traits by suffix" {
     FrontendError(message) => fail("unexpected FrontendError: " + message)
   }
   assert_has(
-    ir, "define void @impl_hashpkg__Hash_Entry_hash_combine(ptr %self, ptr %__derived_hasher)",
+    ir, "define void @impl_hashpkg__Hash_Entry_hash_combine(ptr %self, ptr %__derived_h)",
   )
   assert_has(ir, "define ptr @impl_showpkg__Show_Token_to_string(ptr %self)")
   let _ = @frontend.riscv64_assembly_with_imports(

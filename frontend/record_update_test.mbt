@@ -1,3 +1,4 @@
+///|
 test "struct update copies unlisted fields" {
   let source =
     #|struct Point {
@@ -16,6 +17,7 @@ test "struct update copies unlisted fields" {
   let _ = ir_of(source)
 }
 
+///|
 test "struct update rejects unknown field" {
   let source =
     #|struct Point {
@@ -32,6 +34,7 @@ test "struct update rejects unknown field" {
   expect_failure(source, "has no field 'z'")
 }
 
+///|
 test "struct update rejects non-struct base" {
   let source =
     #|fn updated(x : Int) -> Int {

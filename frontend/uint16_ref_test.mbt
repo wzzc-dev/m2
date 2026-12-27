@@ -1,3 +1,4 @@
+///|
 test "bare UInt32::to_uint16 reference" {
   let source =
     #|fn g(xs : Array[UInt32]) -> Array[UInt16] {

@@ -1,3 +1,4 @@
+///|
 test "qualified UInt32::compare and friends" {
   let source =
     #|fn main {

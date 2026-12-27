@@ -7240,6 +7240,7 @@ fn res_name(ty : ResTy) -> String {
 /// record the instantiation for the worklist. The qualified
 /// spelling `Type::method(x, ...)` goes through the ordinary
 /// `SCall` path with the same declaration.
+
 ///|
 /// Dispatch a method call on a trait-object receiver
 /// (`obj.method(args)` on `&Trait`). The subset has no vtable:
@@ -7301,7 +7302,8 @@ fn check_trait_object_method(
   // tracking does not record which instantiation was cast.
   let blanket_template = blanket_trait_impl(ctx, trait_decl.name, method)
   let blanket = match blanket_template {
-    Some(decl) => Some(instantiate_blanket_impl(decl, TyObject(trait_decl.name)))
+    Some(decl) =>
+      Some(instantiate_blanket_impl(decl, TyObject(trait_decl.name)))
     None => None
   }
   let impl_decl = match blanket {
@@ -7344,10 +7346,12 @@ fn check_trait_object_method(
         // The worklist looks the template up in `generic_impls`
         // by the template's own (Self-based) func name, not by
         // the instantiated name.
-        ctx.impl_records.push((
-          impl_func_name(blanket_template.unwrap()),
-          [TyObject(trait_decl.name)],
-        ))
+        ctx.impl_records.push(
+          (
+            impl_func_name(blanket_template.unwrap()),
+            [TyObject(trait_decl.name)],
+          ),
+        )
       }
       (key, decl.ret)
     }
@@ -8265,14 +8269,12 @@ fn tuple_template_matches(
 /// for `TyNamedArgs`) is returned. Generic templates are returned
 /// as templates (still containing `TyVar`s); the caller binds them
 /// from the receiver type and argument types.
+
 ///|
 /// Resolve a trait declaration by its (resolved) name, trying the
 /// bare spelling and the package-prefixed spelling the declaration
 /// table is keyed by.
-fn lookup_trait_decl(
-  ctx : CheckCtx,
-  trait_name : String,
-) -> SubTrait? {
+fn lookup_trait_decl(ctx : CheckCtx, trait_name : String) -> SubTrait? {
   match ctx.traits.get(trait_name) {
     Some(decl) => Some(decl)
     None => {
@@ -8319,17 +8321,17 @@ fn require_trait_impl(
   for (_, impl_decl) in ctx.impls.iter() {
     if impl_decl.trait_name == trait_name ||
       impl_decl.trait_name.has_suffix("__" + trait_name) {
-      if impl_decl.is_blanket ||
-        impl_self_base(impl_decl) == base {
+      if impl_decl.is_blanket || impl_self_base(impl_decl) == base {
         return
       }
     }
   }
   for template in ctx.impl_templates {
-    if (template.trait_name == trait_name ||
-      template.trait_name.has_suffix("__" + trait_name)) &&
-      (template.is_blanket ||
-        impl_self_base(template) == base) {
+    if (
+        template.trait_name == trait_name ||
+        template.trait_name.has_suffix("__" + trait_name)
+      ) &&
+      (template.is_blanket || impl_self_base(template) == base) {
       return
     }
   }
@@ -15878,9 +15880,9 @@ fn check_expr_mut_try(
         in_try,
       )
       match cast_ty {
-        TyObject(trait_name) => {
+        TyObject(trait_name) =>
           match lookup_trait_decl(ctx, trait_name) {
-            Some(trait_decl) => {
+            Some(trait_decl) =>
               match typed.ty {
                 ResNever =>
                   raise FrontendError(
@@ -15892,13 +15894,11 @@ fn check_expr_mut_try(
                   mk(TECast(typed), ResObject(trait_decl.name))
                 }
               }
-            }
             None =>
               raise FrontendError(
                 "trait cast 'as &\{trait_name}': unknown trait '\{trait_name}'",
               )
           }
-        }
         _ =>
           raise FrontendError(
             "internal typecheck error: 'as' cast target is not a trait-object type",
@@ -25270,22 +25270,8 @@ fn check_expr_mut_try(
       match receiver_typed.ty {
         ResObject(trait_name) if labelled.length() == 0 =>
           return check_trait_object_method(
-            trait_name,
-            method,
-            receiver_typed,
-            arguments,
-            env,
-            mut_env,
-            loops,
-            sigs,
-            ret_ty,
-            generic,
-            records,
-            seen,
-            effects,
-            resume_ty,
-            ctx,
-            in_try,
+            trait_name, method, receiver_typed, arguments, env, mut_env, loops, sigs,
+            ret_ty, generic, records, seen, effects, resume_ty, ctx, in_try,
           )
         _ => ()
       }
@@ -29097,6 +29083,7 @@ fn synthesize_debug_derived_impls(
   }
   impls
 }
+
 ///|
 /// Synthesize `Hash` impls for structs and enums carrying a
 /// `#derive(Hash)` / `#derive(@alias.Hash)` attribute. The trait is
@@ -29131,7 +29118,7 @@ fn synthesize_hash_derived_impls(
   structs : Array[SubStruct],
   enums : Array[SubEnum],
   traits : Array[SubTrait],
-) -> Array[SubImpl] raise FrontendError {
+) -> Array[SubImpl] {
   let mut trait_name : String? = None
   for trait_decl in traits {
     if trait_decl.name == "Hash" || trait_decl.name.ends_with("__Hash") {
@@ -29144,16 +29131,24 @@ fn synthesize_hash_derived_impls(
     None => return []
   }
   let impls : Array[SubImpl] = []
-  fn make_impl(self_ty : Ty, body : SubExpr) -> SubImpl {
+  fn make_impl(
+    self_ty : Ty,
+    impl_type_params : Array[String],
+    impl_constraints : Array[(String, String)],
+    body : SubExpr,
+  ) -> SubImpl {
     {
       trait_name,
       self_ty,
       method: "hash_combine",
       type_params: [],
       constraints: [],
-      impl_type_params: [],
-      impl_constraints: [],
-      params: [("__derived_hasher", TyVar(UNANNOTATED_PARAM))],
+      impl_type_params,
+      impl_constraints,
+      // Unannotated so `fill_unannotated_impl_params` fills the
+      // hasher type from the trait declaration (imported traits
+      // may name it with their own suffix, e.g. `hashpkg__Hasher`).
+      params: [("__derived_h", TyVar(UNANNOTATED_PARAM))],
       ret: TyUnit,
       err_ty: None,
       body,
@@ -29165,55 +29160,42 @@ fn synthesize_hash_derived_impls(
       is_blanket: false,
     }
   }
-  fn declares_derive_hash(name : String) -> Bool {
-    for decl in structs {
-      if decl.name == name && decl.derives.contains("Hash") {
-        return true
-      }
+  fn self_ty_of(decl_name : String, type_params : Array[String]) -> Ty {
+    match type_params {
+      [] => TyNamed(decl_name)
+      _ => TyNamedArgs(decl_name, type_params.map(fn(param) { TyVar(param) }))
     }
-    for decl in enums {
-      if decl.name == name && decl.derives.contains("Hash") {
-        return true
-      }
-    }
-    false
   }
-  fn is_user_named_type(name : String) -> Bool {
-    for decl in structs {
-      if decl.name == name {
-        return true
-      }
-    }
-    for decl in enums {
-      if decl.name == name {
-        return true
-      }
-    }
-    false
+  fn constraints_of(type_params : Array[String]) -> Array[(String, String)] {
+    type_params.map(fn(param) { (param, trait_name) })
   }
-  fn hash_combine_of(expr : SubExpr) -> SubExpr {
-    SMethodCall(expr, "hash_combine", [SVar("__derived_hasher")], [])
+  fn combine_seq(calls : Array[SubExpr]) -> SubExpr {
+    match calls {
+      [] => SUnitLit
+      _ => SSeq(calls, SUnitLit)
+    }
   }
   for decl in structs {
     if !decl.derives.contains("Hash") {
       continue
     }
-    if decl.type_params.length() != 0 {
-      raise FrontendError(
-        "#derive(Hash) on generic struct '\{decl.name}' is not supported in the subset",
-      )
-    }
     let calls : Array[SubExpr] = []
     for field in decl.fields {
-      calls.push(hash_combine_of(SField(SVar("self"), field.name)))
+      calls.push(
+        SMethodCall(
+          SVar("__derived_h"),
+          "combine",
+          [SField(SVar("self"), field.name)],
+          [],
+        ),
+      )
     }
     impls.push(
       make_impl(
-        TyNamed(decl.name),
-        match calls.length() {
-          0 => SUnitLit
-          _ => SSeq(calls, SUnitLit)
-        },
+        self_ty_of(decl.name, decl.type_params),
+        decl.type_params,
+        constraints_of(decl.type_params),
+        combine_seq(calls),
       ),
     )
   }
@@ -29221,69 +29203,46 @@ fn synthesize_hash_derived_impls(
     if !decl.derives.contains("Hash") {
       continue
     }
-    if decl.type_params.length() != 0 {
-      raise FrontendError(
-        "#derive(Hash) on generic enum '\{decl.name}' is not supported in the subset",
-      )
-    }
-    let mut variant_index = 0
     let cases : Array[SubMatchCase] = []
     for variant in decl.variants {
-      let calls : Array[SubExpr] = [
-        SMethodCall(
-          SVar("__derived_hasher"),
-          "combine_int",
-          [SIntLit(variant_index)],
-          [],
-        ),
-      ]
+      if variant.args.length() == 0 {
+        cases.push({
+          pattern: SPConstr(variant.name, [], false),
+          guard_: None,
+          body: SMethodCall(SVar("__derived_h"), "combine_unit", [], []),
+        })
+        continue
+      }
       let pats : Array[SubPattern] = []
+      let calls : Array[SubExpr] = []
       let mut i = 0
       while i < variant.args.length() {
         let binder = "__derived_arg_" + i.to_string()
         pats.push(SPBind(binder))
-        match variant.args[i] {
-          TyNamed(name) | TyEnum(name) if declares_derive_hash(name) =>
-            calls.push(hash_combine_of(SVar(binder)))
-          TyNamed(name) | TyEnum(name) if is_user_named_type(name) =>
-            raise FrontendError(
-              "#derive(Hash) on enum '\{decl.name}' requires variant '\{variant.name}' argument \{i} to derive Hash",
-            )
-          _ => calls.push(hash_combine_of(SVar(binder)))
-        }
+        calls.push(
+          SMethodCall(SVar("__derived_h"), "combine", [SVar(binder)], []),
+        )
         i = i + 1
       }
-      variant_index = variant_index + 1
       cases.push({
         pattern: SPConstr(variant.name, pats, false),
         guard_: None,
-        body: SSeq(calls, SUnitLit),
+        body: combine_seq(calls),
       })
     }
-    impls.push(make_impl(TyNamed(decl.name), SMatch(SVar("self"), cases)))
+    impls.push(
+      make_impl(
+        self_ty_of(decl.name, decl.type_params),
+        decl.type_params,
+        constraints_of(decl.type_params),
+        SMatch(SVar("self"), cases),
+      ),
+    )
   }
   impls
 }
 
 ///|
-/// Synthesize `Show` impls for structs and enums carrying a
-/// `#derive(Show)` / `#derive(@alias.Show)` attribute. The trait is
-/// resolved from `traits` by its trailing segment (`Show` bare or
-/// `alias__Show` imported), like `ToJson`/`Debug`. Core's `Show`
-/// (`builtin/traits.mbt:199-207`) defaults each of `output` /
-/// `to_string` from the other, so the derived impl provides only
-/// `to_string` (the `ret: TyUnit` placeholder inherits `String`
-/// from the trait method), matching hand-written impls such as
-/// `argparse/arg_spec.mbt:262-283` and `float/methods.mbt:22`.
-/// Structs render as `Name { field: value, ... }` and enums as
-/// `Variant(arg, ...)` (a bare `Variant` when payload-free, labelled
-/// arguments as `label=value`), following the rendering of
-/// `debug/pretty_print.mbt:119-128` and `171-185` (and
-/// `compress/flate/inflate.mbt:61-70` for labelled enum arguments).
-/// Only concrete (non-generic) types are synthesized. Each child
-/// renders through its own `to_string` dot call, so every child
-/// type needs its own `Show` impl — exactly the constraint the
-/// trait system enforces for hand-written impls.
 fn synthesize_show_derived_impls(
   structs : Array[SubStruct],
   enums : Array[SubEnum],
@@ -29447,7 +29406,6 @@ fn synthesize_show_derived_impls(
   impls
 }
 
-
 ///|
 /// Synthesize `Hash` impls for structs and enums carrying a
 /// `#derive(Hash)` / `#derive(@alias.Hash)` attribute. The derived
@@ -29468,132 +29426,6 @@ fn synthesize_show_derived_impls(
 /// `hash` needs no synthesized impl: core's blanket
 /// `impl Hash with fn hash` builds a `Hasher`, calls
 /// `hash_combine`, and finalizes.
-fn synthesize_hash_derived_impls(
-  structs : Array[SubStruct],
-  enums : Array[SubEnum],
-  traits : Array[SubTrait],
-) -> Array[SubImpl] {
-  let mut trait_name : String? = None
-  for trait_decl in traits {
-    if trait_decl.name == "Hash" || trait_decl.name.ends_with("__Hash") {
-      trait_name = Some(trait_decl.name)
-      break
-    }
-  }
-  let trait_name = match trait_name {
-    Some(name) => name
-    None => return []
-  }
-  let impls : Array[SubImpl] = []
-  fn make_impl(
-    self_ty : Ty,
-    impl_type_params : Array[String],
-    impl_constraints : Array[(String, String)],
-    body : SubExpr,
-  ) -> SubImpl {
-    {
-      trait_name,
-      self_ty,
-      method: "hash_combine",
-      type_params: [],
-      constraints: [],
-      impl_type_params,
-      impl_constraints,
-      params: [("__derived_h", TyNamed("Hasher"))],
-      ret: TyUnit,
-      err_ty: None,
-      body,
-      is_prim: false,
-      is_builtin: false,
-      self_binder_name: "self",
-      has_self_param: true,
-      self_mutable: false,
-      is_blanket: false,
-    }
-  }
-  fn self_ty_of(decl_name : String, type_params : Array[String]) -> Ty {
-    match type_params {
-      [] => TyNamed(decl_name)
-      _ => TyNamedArgs(decl_name, type_params.map(fn(param) { TyVar(param) }))
-    }
-  }
-  fn constraints_of(type_params : Array[String]) -> Array[(String, String)] {
-    type_params.map(fn(param) { (param, trait_name) })
-  }
-  fn combine_seq(calls : Array[SubExpr]) -> SubExpr {
-    match calls {
-      [] => SUnitLit
-      _ => SSeq(calls, SUnitLit)
-    }
-  }
-  for decl in structs {
-    if !decl.derives.contains("Hash") {
-      continue
-    }
-    let calls : Array[SubExpr] = []
-    for field in decl.fields {
-      calls.push(
-        SMethodCall(
-          SVar("__derived_h"),
-          "combine",
-          [SField(SVar("self"), field.name)],
-          [],
-        ),
-      )
-    }
-    impls.push(
-      make_impl(
-        self_ty_of(decl.name, decl.type_params),
-        decl.type_params,
-        constraints_of(decl.type_params),
-        combine_seq(calls),
-      ),
-    )
-  }
-  for decl in enums {
-    if !decl.derives.contains("Hash") {
-      continue
-    }
-    let cases : Array[SubMatchCase] = []
-    for variant in decl.variants {
-      if variant.args.length() == 0 {
-        cases.push({
-          pattern: SPConstr(variant.name, [], false),
-          guard_: None,
-          body: SMethodCall(SVar("__derived_h"), "combine_unit", [], []),
-        })
-        continue
-      }
-      let pats : Array[SubPattern] = []
-      let calls : Array[SubExpr] = []
-      let mut i = 0
-      while i < variant.args.length() {
-        let binder = "__derived_arg_" + i.to_string()
-        pats.push(SPBind(binder))
-        calls.push(
-          SMethodCall(SVar("__derived_h"), "combine", [SVar(binder)], []),
-        )
-        i = i + 1
-      }
-      cases.push({
-        pattern: SPConstr(variant.name, pats, false),
-        guard_: None,
-        body: combine_seq(calls),
-      })
-    }
-    impls.push(
-      make_impl(
-        self_ty_of(decl.name, decl.type_params),
-        decl.type_params,
-        constraints_of(decl.type_params),
-        SMatch(SVar("self"), cases),
-      ),
-    )
-  }
-  impls
-}
-
-///|
 fn synthesize_struct_derived_impls(
   structs : Array[SubStruct],
   enums : Array[SubEnum],
@@ -33384,7 +33216,8 @@ fn rewrite_reexport_refs(
       }
       SAnonRecordLit(new_fields, loc)
     }
-    SCast(expr, cast_ty) => SCast(rewrite_reexport_refs(expr, bound, table), cast_ty)
+    SCast(expr, cast_ty) =>
+      SCast(rewrite_reexport_refs(expr, bound, table), cast_ty)
     SField(receiver, field) =>
       SField(rewrite_reexport_refs(receiver, bound, table), field)
     SFieldSet(receiver, field, value, aug) =>
@@ -37588,7 +37421,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
           walk(e)
         }
       TEAscribe(inner) => walk(inner)
-        TECast(inner) => walk(inner)
+      TECast(inner) => walk(inner)
       TEIterRev(target) => walk(target)
       TEIter2(target) => walk(target)
       TERange(lo, hi, _, _, _) => {
