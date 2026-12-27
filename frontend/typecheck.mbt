@@ -1737,7 +1737,7 @@ fn check_resolved_labelled_args(
           Some(ty_to_res(inner)),
           in_try,
         )
-        expect_strict(
+        expect_iter_arg(
           typed.ty,
           inner,
           "argument \{param_index + 1} of call to '\{callee_desc}'",
@@ -3377,6 +3377,30 @@ fn ty_mentions_var(ty : Ty, name : String) -> Bool {
 }
 
 ///|
+/// Whether `ty` is a `TyIter` nested inside another type
+/// (`Array[Iter[Int]]`, `(Int, Iter[Int])`, ...): such a value has
+/// no cursor representation, so it is rejected wherever a bare
+/// `TyIter` parameter is now accepted. A bare top-level `TyIter`
+/// is not nested.
+fn ty_contains_nested_iter(ty : Ty) -> Bool {
+  match ty {
+    TyIter(elem) => ty_contains_nested_iter(elem)
+    // A function type's *parameters* may be `Iter[T]` (the closure
+    // installs a cursor like a top-level parameter); a `TyIter`
+    // return type still has no value representation.
+    TyFn(params, ret, _) => {
+      for param in params {
+        if ty_contains_nested_iter(param) {
+          return true
+        }
+      }
+      ty_contains_iter(ret)
+    }
+    _ => ty_contains_iter(ty)
+  }
+}
+
+///|
 /// Does `ty` mention `Iter[...]` anywhere (including nested)?
 fn ty_contains_iter(ty : Ty) -> Bool {
   match ty {
@@ -3601,6 +3625,14 @@ fn unify_ty(
     TyUninitializedArray(elem) =>
       match actual {
         TyUninitializedArray(other) => unify_ty(elem, other, bindings, context)
+        _ =>
+          raise FrontendError(
+            "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
+          )
+      }
+    TyIter(elem) =>
+      match actual {
+        TyIter(other) => unify_ty(elem, other, bindings, context)
         _ =>
           raise FrontendError(
             "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
@@ -4374,6 +4406,27 @@ fn is_assert_scalar(ty : ResTy) -> Bool {
 }
 
 ///|
+/// Like `expect_strict`, but a bare `TyIter` parameter accepts a
+/// `ResIter` argument (the call site materializes it as a
+/// next-closure; see `check_one_func`'s parameter gate). Any other
+/// actual still fails the Iter rejection.
+fn expect_iter_arg(
+  actual : ResTy,
+  expected : Ty,
+  context : String,
+) -> Unit raise FrontendError {
+  match expected {
+    TyIter(_) =>
+      if !res_eq(actual, ty_to_res(expected)) {
+        raise FrontendError(
+          "\{context}: expected \{ty_name(expected)}, found \{res_name(actual)}",
+        )
+      }
+    _ => expect_strict(actual, expected, context)
+  }
+}
+
+///|
 fn expect_strict(
   actual : ResTy,
   expected : Ty,
@@ -4419,7 +4472,14 @@ fn expect_res(
   expected : ResTy,
   context : String,
 ) -> Unit raise FrontendError {
-  require_not_iter(actual, context)
+  match expected {
+    ResIter(_) =>
+      // A bare `Iter[T]` parameter accepts an Iter argument (the
+      // call site materializes it as a next-closure); the equality
+      // check below still applies.
+      ()
+    _ => require_not_iter(actual, context)
+  }
   match actual {
     ResNever =>
       raise FrontendError(
@@ -7350,7 +7410,7 @@ fn check_builtin_method_call(
         (ResBytes, TyBytesView) => mk(TEBytesToView(typed), ResBytesView)
         _ => typed
       }
-      expect_strict(
+      expect_iter_arg(
         typed.ty,
         raw_sig.params[index],
         "argument \{index} of method '\{method}'",
@@ -12602,7 +12662,7 @@ fn check_expr_mut_try(
               Some(ty_to_res(sig.params[index])),
               in_try,
             )
-            expect_strict(
+            expect_iter_arg(
               typed.ty,
               sig.params[index],
               "argument \{index + 1} of call to '\{name}'",
@@ -24099,7 +24159,7 @@ fn check_expr_mut_try(
             arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected, in_try,
           )
-          expect_strict(
+          expect_iter_arg(
             typed.ty,
             resolve_decl_ty(filled_params[index].1, ctx),
             "argument \{index + 1} of static call '\{trait_name}::\{method}'",
@@ -24404,7 +24464,7 @@ fn check_expr_mut_try(
             expected,
             in_try,
           )
-          expect_strict(
+          expect_iter_arg(
             typed.ty,
             resolve_decl_ty(filled_params[index - 1].1, ctx),
             "argument \{index + 1} of static call '\{trait_name}::\{method}'",
@@ -24479,7 +24539,7 @@ fn check_expr_mut_try(
           expected,
           in_try,
         )
-        expect_strict(
+        expect_iter_arg(
           typed.ty,
           resolve_decl_ty(filled_params[index - 1].1, ctx),
           "argument \{index + 1} of static call '\{trait_name}::\{method}'",
@@ -25154,7 +25214,7 @@ fn check_expr_mut_try(
           // Resolve before comparing: a named self type (e.g.
           // `Point`) is stored as `TyNamed` in the impl, which
           // `ty_to_res` does not accept directly.
-          expect_strict(
+          expect_iter_arg(
             typed.ty,
             resolve_decl_ty(filled_params[index].1, ctx),
             "argument \{index + 1} of method '\{method}'",
@@ -27250,6 +27310,19 @@ fn check_one_func(
       }
       _ => resolve_decl_ty(param_ty, ctx)
     }
+    // A bare `Iter[T]` parameter crosses the boundary as a
+    // next-closure returning `Option[T]`; the callee's cursor and
+    // the call site's materialization both build `Option[T]`
+    // variant objects, so materialize the instance here (the
+    // `params` entry itself stays `TyIter`, and `resolve_decl_ty`
+    // would not touch it).
+    match resolved_ty {
+      TyIter(elem) =>
+        if !ty_contains_var(elem) {
+          ensure_instance("Option", false, [elem], ctx)
+        }
+      _ => ()
+    }
     env.set(param_name, resolved_ty)
     param_index = param_index + 1
   }
@@ -27265,10 +27338,9 @@ fn check_one_func(
     Some(ty) => Some(resolve_decl_ty(ty, ctx))
     None => None
   }
-  // A bound Iter is a local cursor only: it may not cross a
-  // function boundary, so a `TyIter` anywhere in a parameter or
-  // return type (including nested, e.g. `Array[Iter[Int]]`) is
-  // rejected here (the `TyIter` form is accepted in annotations,
+  // A bound Iter is a local cursor only. A return type mentioning
+  // `TyIter` anywhere (including nested, e.g. `Array[Iter[Int]]`)
+  // is rejected here (the `TyIter` form is accepted in annotations,
   // but only `let` bindings materialize it). Two exceptions: a
   // synthesized `#intrinsic` declaration, whose body produces a
   // chain-root Iter directly (e.g.
@@ -27288,10 +27360,16 @@ fn check_one_func(
       "function '\{func.name}' has an Iter return type; Iter values are local cursors and cannot be returned in the subset",
     )
   }
+  // A bare `TyIter` parameter is now accepted: the call site
+  // materializes the argument as a next-closure (a counted function
+  // value) and the callee installs it as a cursor for the body
+  // (`lower_function`'s Iter arm). Only a `TyIter` nested inside
+  // another type (`Array[Iter[Int]]`, `(Int, Iter[Int])`, ...) has
+  // no cursor representation and stays rejected.
   for (param_name, param_ty) in func.params {
-    if ty_contains_iter(resolve_decl_ty(param_ty, ctx)) {
+    if ty_contains_nested_iter(resolve_decl_ty(param_ty, ctx)) {
       raise FrontendError(
-        "function '\{func.name}' has an Iter parameter '\{param_name}'; Iter values are local cursors and cannot be passed in the subset",
+        "function '\{func.name}' has a nested Iter parameter '\{param_name}'; Iter values nested in another type cannot be passed in the subset",
       )
     }
   }
