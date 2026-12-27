@@ -1,3 +1,4 @@
+///|
 test "u32be pattern decodes big-endian word from Bytes" {
   let source =
     #|fn read_word(bs : Bytes) -> UInt {
@@ -12,6 +13,7 @@ test "u32be pattern decodes big-endian word from Bytes" {
   let _ = ir_of(source)
 }
 
+///|
 test "u32be and u32be patterns on a BytesView slice" {
   let source =
     #|fn read_view(v : BytesView) -> UInt {

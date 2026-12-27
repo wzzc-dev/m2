@@ -1,3 +1,4 @@
+///|
 test "dep impl for a builtin self type merges when the trait is merged" {
   let debug_src =
     #|pub trait Debug {
@@ -25,6 +26,9 @@ test "dep impl for a builtin self type merges when the trait is merged" {
     #|}
   let _ = @frontend.compile_ir_with_imports(
     main,
-    Map([("moonbitlang/core/quickcheck", quick_src), ("moonbitlang/core/debug", debug_src)]),
+    Map([
+      ("moonbitlang/core/quickcheck", quick_src),
+      ("moonbitlang/core/debug", debug_src),
+    ]),
   )
 }

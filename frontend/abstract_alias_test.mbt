@@ -1,3 +1,4 @@
+///|
 test "abstract type alias over a struct resolves to the struct" {
   let source =
     #|struct Wrap {
@@ -15,6 +16,7 @@ test "abstract type alias over a struct resolves to the struct" {
   assert_has(ir, "get")
 }
 
+///|
 test "abstract type alias over an enum resolves to the enum" {
   let source =
     #|enum Shape {
@@ -34,6 +36,7 @@ test "abstract type alias over an enum resolves to the enum" {
   let _ = ir_of(source)
 }
 
+///|
 test "abstract type alias over a struct uses before declaration" {
   let source =
     #|fn get(w : Wrap) -> Int32 {
@@ -49,6 +52,7 @@ test "abstract type alias over a struct uses before declaration" {
   let _ = ir_of(source)
 }
 
+///|
 test "bare abstract type without a matching declaration is rejected" {
   let source =
     #|type Ghost

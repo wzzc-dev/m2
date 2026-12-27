@@ -2349,10 +2349,14 @@ fn parse_hex_float(text : String) -> Double raise FrontendError {
   if i >= text.length() {
     // Digits beyond the 16 kept ones shift the mantissa right by
     // 4 bits each, so they belong in the scale.
-    let scale0 : Int64 =
-      -4L * frac_digits.to_int64() + 4L * (total_digits - kept).to_int64()
+    let scale0 : Int64 = -4L * frac_digits.to_int64() +
+      4L * (total_digits - kept).to_int64()
     return if mantissa == 0UL {
-      if negative { -0.0 } else { 0.0 }
+      if negative {
+        -0.0
+      } else {
+        0.0
+      }
     } else {
       hex_float_from_mantissa(mantissa, scale0, sticky, negative)
     }
@@ -2387,12 +2391,14 @@ fn parse_hex_float(text : String) -> Double raise FrontendError {
   if exp_digits == 0 || j != text.length() {
     raise invalid
   }
-  let scale : Int64 = sign * exp_value - 4L * frac_digits.to_int64() +
+  let scale : Int64 = sign * exp_value -
+    4L * frac_digits.to_int64() +
     4L * (total_digits - kept).to_int64()
   hex_float_from_mantissa(mantissa, scale, sticky, negative)
 }
 
-///| Convert an accumulated hex mantissa (value = mantissa * 2^scale,
+///|
+/// Convert an accumulated hex mantissa (value = mantissa * 2^scale,
 /// with `sticky` marking a non-zero discarded tail) into a Double
 /// with round-to-nearest-even, applying the sign by negation.
 fn hex_float_from_mantissa(
@@ -12535,8 +12541,7 @@ fn extract_expr(
       // `TyObject(name)` exactly as the `Object` type arm does.
       if !trait_.is_object {
         raise error_at(
-          loc,
-          "'as' casts only support trait-object targets ('&Trait') in the subset",
+          loc, "'as' casts only support trait-object targets ('&Trait') in the subset",
         )
       }
       SCast(
@@ -15619,19 +15624,28 @@ fn free_fn_alias_names(
 
 ///|
 /// Whether a `#derive(...)` list requests a trait the subset can
-/// synthesize for enums (`Eq`, `ToJson`, `Debug`): the derived impl
-/// is materialized at typecheck, so other traits keep the rejection.
+/// synthesize for enums (`Eq`, `ToJson`, `Debug`, `Hash`, `Show`):
+/// the derived impl is materialized at typecheck, so other traits
+/// keep the rejection.
 fn is_supported_enum_derive(name : String) -> Bool {
-  name == "Eq" || name == "ToJson" || name == "Debug" || name == "Hash"
+  name == "Eq" ||
+  name == "ToJson" ||
+  name == "Debug" ||
+  name == "Hash" ||
+  name == "Show"
 }
 
 ///|
 /// Whether a `#derive(...)` list requests a trait the subset can
-/// synthesize for structs (`Eq`, `ToJson`, `Debug`): the derived
-/// impl is materialized at typecheck, so other traits keep the
-/// rejection.
+/// synthesize for structs (`Eq`, `ToJson`, `Debug`, `Hash`, `Show`):
+/// the derived impl is materialized at typecheck, so other traits
+/// keep the rejection.
 fn is_supported_struct_derive(name : String) -> Bool {
-  name == "Eq" || name == "ToJson" || name == "Debug" || name == "Hash"
+  name == "Eq" ||
+  name == "ToJson" ||
+  name == "Debug" ||
+  name == "Hash" ||
+  name == "Show"
 }
 
 ///|

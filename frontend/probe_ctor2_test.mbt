@@ -1,3 +1,4 @@
+///|
 test "probe dep calling qualified Repr::ctor" {
   let debug_src =
     #|pub enum Repr {
@@ -27,6 +28,9 @@ test "probe dep calling qualified Repr::ctor" {
     #|}
   let _ = @frontend.compile_ir_with_imports(
     main,
-    Map([("moonbitlang/core/quickcheck", quick_src), ("moonbitlang/core/debug", debug_src)]),
+    Map([
+      ("moonbitlang/core/quickcheck", quick_src),
+      ("moonbitlang/core/debug", debug_src),
+    ]),
   )
 }

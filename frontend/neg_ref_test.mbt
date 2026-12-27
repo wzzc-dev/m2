@@ -1,3 +1,4 @@
+///|
 test "bare Double::neg reference" {
   let source =
     #|fn f(xs : Array[Double]) -> Array[Double] {
@@ -7,6 +8,7 @@ test "bare Double::neg reference" {
   let _ = ir_of(source)
 }
 
+///|
 test "qualified Type::neg calls" {
   let source =
     #|fn main {
