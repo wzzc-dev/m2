@@ -14892,19 +14892,22 @@ fn derive_trait_names(
 
 ///|
 /// Whether a `#derive(...)` list requests a trait the subset can
-/// synthesize for enums (`Eq`, `ToJson`, `Debug`): the derived impl
-/// is materialized at typecheck, so other traits keep the rejection.
+/// synthesize for enums (`Eq`, `ToJson`, `Debug`, `Hash`, `Show`):
+/// the derived impl is materialized at typecheck, so other traits
+/// keep the rejection.
 fn is_supported_enum_derive(name : String) -> Bool {
-  name == "Eq" || name == "ToJson" || name == "Debug"
+  name == "Eq" || name == "ToJson" || name == "Debug" ||
+  name == "Hash" || name == "Show"
 }
 
 ///|
 /// Whether a `#derive(...)` list requests a trait the subset can
-/// synthesize for structs (`Eq`, `ToJson`, `Debug`): the derived
-/// impl is materialized at typecheck, so other traits keep the
-/// rejection.
+/// synthesize for structs (`Eq`, `ToJson`, `Debug`, `Hash`, `Show`):
+/// the derived impl is materialized at typecheck, so other traits
+/// keep the rejection.
 fn is_supported_struct_derive(name : String) -> Bool {
-  name == "Eq" || name == "ToJson" || name == "Debug"
+  name == "Eq" || name == "ToJson" || name == "Debug" ||
+  name == "Hash" || name == "Show"
 }
 
 ///|
