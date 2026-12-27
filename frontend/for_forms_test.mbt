@@ -307,7 +307,10 @@ test "dual binder over Bytes binds index and Byte" {
 }
 
 ///|
-test "for over Iter with a dual binder is rejected" {
+test "for over Iter with a dual binder binds pull-order index and element" {
+  // A non-pair Iter element with two binders binds the pull-order
+  // index (0-based, tracked by lowering) plus the element, so
+  // `for i, tok in tokens` over a flate token Iter is supported.
   let source =
     #|fn f(xs : Array[Int]) -> Int {
     #|  for i, x in xs.iter() {
@@ -315,9 +318,8 @@ test "for over Iter with a dual binder is rejected" {
     #|  }
     #|  0
     #|}
-  expect_failure(
-    source, "for x in ... over an Iter supports only a single loop variable in the subset",
-  )
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @f")
 }
 
 ///|

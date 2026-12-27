@@ -10,13 +10,14 @@
 /// Prints `OK` or `ERR ... STAGE message` (stage recovered from a
 /// local prefix we add around the three frontend phases via the
 /// with_files entry points' error rethrowing).
-
 #borrow(path)
 extern "C" fn mbcensus_read_file(path : String, path_len : Int32) -> String = "mbmoonc_read_file"
 
+///|
 #borrow(dir)
 extern "C" fn mbcensus_list_dir(dir : String, dir_len : Int32) -> String = "mbmoonc_list_dir"
 
+///|
 fn load_file_targets(jobdir : String) -> Map[String, Array[String]] {
   let ft : Map[String, Array[String]] = Map([])
   let path = jobdir + "/file_targets.tsv"
@@ -27,7 +28,10 @@ fn load_file_targets(jobdir : String) -> Map[String, Array[String]] {
       if line != "" {
         let parts = line.split("\t").to_array()
         if parts.length() == 2 {
-          ft.set(parts[0].to_owned(), parts[1].split(",").map(p => p.to_owned()).to_array())
+          ft.set(
+            parts[0].to_owned(),
+            parts[1].split(",").map(p => p.to_owned()).to_array(),
+          )
         }
       }
     }
@@ -35,6 +39,7 @@ fn load_file_targets(jobdir : String) -> Map[String, Array[String]] {
   ft
 }
 
+///|
 fn main {
   let args = @env.args()[1:].to_array()
   if args.length() != 2 {
@@ -43,7 +48,10 @@ fn main {
   }
   let jobdir = args[0]
   let mode = args[1]
-  let main_text = mbcensus_read_file(jobdir + "/main.mbt", (jobdir + "/main.mbt").length())
+  let main_text = mbcensus_read_file(
+    jobdir + "/main.mbt",
+    (jobdir + "/main.mbt").length(),
+  )
   if main_text == "" {
     eprintln("ERR " + jobdir + " " + mode + " 0 IO main.mbt unreadable")
     @env.exit(1)
@@ -89,11 +97,29 @@ fn main {
     }
   } catch {
     @frontend.FrontendError(message) => {
-      eprintln("ERR " + jobdir + " " + mode + " " + dep_count.to_string() + " " + message.replace(old="\n", new="\\n"))
+      eprintln(
+        "ERR " +
+        jobdir +
+        " " +
+        mode +
+        " " +
+        dep_count.to_string() +
+        " " +
+        message.replace(old="\n", new="\\n"),
+      )
       @env.exit(1)
     }
     e => {
-      eprintln("ERR " + jobdir + " " + mode + " " + dep_count.to_string() + " unknown " + Show::to_string(e).replace(old="\n", new="\\n"))
+      eprintln(
+        "ERR " +
+        jobdir +
+        " " +
+        mode +
+        " " +
+        dep_count.to_string() +
+        " unknown " +
+        Show::to_string(e).replace(old="\n", new="\\n"),
+      )
       @env.exit(1)
     }
   } noraise {
