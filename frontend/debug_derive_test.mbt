@@ -91,14 +91,16 @@ test "derive Debug without a local trait injects the builtin Debug trait" {
 }
 
 ///|
-/// `#derive(Hash)` still stays unsupported after adding `Debug`.
-test "derive Hash remains unsupported" {
+/// `#derive(Hash)` now synthesizes a `hash_combine` impl (see
+/// `hash_show_derive_test.mbt`); an unknown derived trait still
+/// rejects.
+test "derive of an unknown trait remains unsupported" {
   let source =
-    #|#derive(Hash)
+    #|#derive(PartialEq)
     #|struct Entry {
     #|  key : Int
     #|}
   expect_failure(
-    source, "deriving trait 'Hash' on struct 'Entry' is not supported in the subset",
+    source, "deriving trait 'PartialEq' on struct 'Entry' is not supported in the subset",
   )
 }

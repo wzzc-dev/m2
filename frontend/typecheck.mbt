@@ -28432,6 +28432,356 @@ fn synthesize_debug_derived_impls(
   }
   impls
 }
+///|
+/// Synthesize `Hash` impls for structs and enums carrying a
+/// `#derive(Hash)` / `#derive(@alias.Hash)` attribute. The trait is
+/// resolved from `traits` by its trailing segment (`Hash` bare or
+/// `alias__Hash` imported), like `ToJson`/`Debug`. The synthesized
+/// impl implements only `hash_combine(Self, Hasher) -> Unit`; the
+/// trait's default `hash` (core `builtin/traits.mbt:125-129`) then
+/// builds a fresh `Hasher`, combines, and finalizes. The mixing is
+/// exactly core's own convention: `Hasher::combine` is literally
+/// `value.hash_combine(self)` (`builtin/hasher.mbt:158-160`), and
+/// core's composite impls — tuples (`builtin/tuple_hash.mbt:16-20`),
+/// `Array` (`builtin/array.mbt:1180-1183`), `FixedArray`
+/// (`builtin/fixedarray.mbt:1305-1307`) — call `combine` on each
+/// element in order, with no extra mixing step. A derived struct
+/// therefore combines each field in declaration order
+/// (`builtin/float/float_test.mbt:74-84` confirms a derived
+/// single-field struct hashes exactly like its field alone), and a
+/// derived enum combines a variant discriminant (`combine_int` of
+/// the variant index, mirroring `Option`/`Result` in
+/// `builtin/hasher.mbt:690-698` and `723-737`) followed by each
+/// payload in order. The `hasher` parameter is left unannotated so
+/// `fill_unannotated_impl_params` fills it from the trait
+/// declaration (core spells `fn hash_combine(Self, Hasher)`, and an
+/// imported trait may name the hasher type with its own suffix).
+/// Only concrete (non-generic) types are synthesized. Enum payload
+/// fields recurse only when the field type is a user struct/enum
+/// that itself derives `Hash` (the same gate as
+/// `enum_declares_derive_eq`); a payload of any other named shape
+/// is rejected at synthesis, while scalar and container payloads
+/// dispatch through their own `Hash` impls at typecheck.
+fn synthesize_hash_derived_impls(
+  structs : Array[SubStruct],
+  enums : Array[SubEnum],
+  traits : Array[SubTrait],
+) -> Array[SubImpl] raise FrontendError {
+  let mut trait_name : String? = None
+  for trait_decl in traits {
+    if trait_decl.name == "Hash" || trait_decl.name.ends_with("__Hash") {
+      trait_name = Some(trait_decl.name)
+      break
+    }
+  }
+  let trait_name = match trait_name {
+    Some(name) => name
+    None => return []
+  }
+  let impls : Array[SubImpl] = []
+  fn make_impl(self_ty : Ty, body : SubExpr) -> SubImpl {
+    {
+      trait_name,
+      self_ty,
+      method: "hash_combine",
+      type_params: [],
+      constraints: [],
+      impl_type_params: [],
+      impl_constraints: [],
+      params: [("__derived_hasher", TyVar(UNANNOTATED_PARAM))],
+      ret: TyUnit,
+      err_ty: None,
+      body,
+      is_prim: false,
+      is_builtin: false,
+      self_binder_name: "self",
+      has_self_param: true,
+      self_mutable: false,
+      is_blanket: false,
+    }
+  }
+  fn declares_derive_hash(name : String) -> Bool {
+    for decl in structs {
+      if decl.name == name && decl.derives.contains("Hash") {
+        return true
+      }
+    }
+    for decl in enums {
+      if decl.name == name && decl.derives.contains("Hash") {
+        return true
+      }
+    }
+    false
+  }
+  fn is_user_named_type(name : String) -> Bool {
+    for decl in structs {
+      if decl.name == name {
+        return true
+      }
+    }
+    for decl in enums {
+      if decl.name == name {
+        return true
+      }
+    }
+    false
+  }
+  fn hash_combine_of(expr : SubExpr) -> SubExpr {
+    SMethodCall(expr, "hash_combine", [SVar("__derived_hasher")], [])
+  }
+  for decl in structs {
+    if !decl.derives.contains("Hash") {
+      continue
+    }
+    if decl.type_params.length() != 0 {
+      raise FrontendError(
+        "#derive(Hash) on generic struct '\{decl.name}' is not supported in the subset",
+      )
+    }
+    let calls : Array[SubExpr] = []
+    for field in decl.fields {
+      calls.push(hash_combine_of(SField(SVar("self"), field.name)))
+    }
+    impls.push(
+      make_impl(
+        TyNamed(decl.name),
+        match calls.length() {
+          0 => SUnitLit
+          _ => SSeq(calls, SUnitLit)
+        },
+      ),
+    )
+  }
+  for decl in enums {
+    if !decl.derives.contains("Hash") {
+      continue
+    }
+    if decl.type_params.length() != 0 {
+      raise FrontendError(
+        "#derive(Hash) on generic enum '\{decl.name}' is not supported in the subset",
+      )
+    }
+    let mut variant_index = 0
+    let cases : Array[SubMatchCase] = []
+    for variant in decl.variants {
+      let calls : Array[SubExpr] = [
+        SMethodCall(
+          SVar("__derived_hasher"),
+          "combine_int",
+          [SIntLit(variant_index)],
+          [],
+        ),
+      ]
+      let pats : Array[SubPattern] = []
+      let mut i = 0
+      while i < variant.args.length() {
+        let binder = "__derived_arg_" + i.to_string()
+        pats.push(SPBind(binder))
+        match variant.args[i] {
+          TyNamed(name) | TyEnum(name) if declares_derive_hash(name) =>
+            calls.push(hash_combine_of(SVar(binder)))
+          TyNamed(name) | TyEnum(name) if is_user_named_type(name) =>
+            raise FrontendError(
+              "#derive(Hash) on enum '\{decl.name}' requires variant '\{variant.name}' argument \{i} to derive Hash",
+            )
+          _ => calls.push(hash_combine_of(SVar(binder)))
+        }
+        i = i + 1
+      }
+      variant_index = variant_index + 1
+      cases.push({
+        pattern: SPConstr(variant.name, pats, false),
+        guard_: None,
+        body: SSeq(calls, SUnitLit),
+      })
+    }
+    impls.push(make_impl(TyNamed(decl.name), SMatch(SVar("self"), cases)))
+  }
+  impls
+}
+
+///|
+/// Synthesize `Show` impls for structs and enums carrying a
+/// `#derive(Show)` / `#derive(@alias.Show)` attribute. The trait is
+/// resolved from `traits` by its trailing segment (`Show` bare or
+/// `alias__Show` imported), like `ToJson`/`Debug`. Core's `Show`
+/// (`builtin/traits.mbt:199-207`) defaults each of `output` /
+/// `to_string` from the other, so the derived impl provides only
+/// `to_string` (the `ret: TyUnit` placeholder inherits `String`
+/// from the trait method), matching hand-written impls such as
+/// `argparse/arg_spec.mbt:262-283` and `float/methods.mbt:22`.
+/// Structs render as `Name { field: value, ... }` and enums as
+/// `Variant(arg, ...)` (a bare `Variant` when payload-free, labelled
+/// arguments as `label=value`), following the rendering of
+/// `debug/pretty_print.mbt:119-128` and `171-185` (and
+/// `compress/flate/inflate.mbt:61-70` for labelled enum arguments).
+/// Only concrete (non-generic) types are synthesized. Each child
+/// renders through its own `to_string` dot call, so every child
+/// type needs its own `Show` impl — exactly the constraint the
+/// trait system enforces for hand-written impls.
+fn synthesize_show_derived_impls(
+  structs : Array[SubStruct],
+  enums : Array[SubEnum],
+  traits : Array[SubTrait],
+) -> Array[SubImpl] raise FrontendError {
+  let mut trait_name : String? = None
+  for trait_decl in traits {
+    if trait_decl.name == "Show" || trait_decl.name.ends_with("__Show") {
+      trait_name = Some(trait_decl.name)
+      break
+    }
+  }
+  let trait_name = match trait_name {
+    Some(name) => name
+    None => return []
+  }
+  let impls : Array[SubImpl] = []
+  fn make_impl(self_ty : Ty, body : SubExpr) -> SubImpl {
+    {
+      trait_name,
+      self_ty,
+      method: "to_string",
+      type_params: [],
+      constraints: [],
+      impl_type_params: [],
+      impl_constraints: [],
+      params: [],
+      ret: TyUnit,
+      err_ty: None,
+      body,
+      is_prim: false,
+      is_builtin: false,
+      self_binder_name: "self",
+      has_self_param: true,
+      self_mutable: false,
+      is_blanket: false,
+    }
+  }
+  fn name_units(name : String) -> Array[Int32] {
+    let units : Array[Int32] = []
+    for i in 0..<name.length() {
+      match name.get(i) {
+        Some(code) => units.push(code.to_int())
+        None => ()
+      }
+    }
+    units
+  }
+  fn string_lit(name : String) -> SubExpr {
+    SStringLit(name_units(name))
+  }
+  fn is_user_named_type(name : String) -> Bool {
+    for decl in structs {
+      if decl.name == name {
+        return true
+      }
+    }
+    for decl in enums {
+      if decl.name == name {
+        return true
+      }
+    }
+    false
+  }
+  // A user-defined child (a struct/enum type declared in the
+  // program, which renders through its own derived `Show` impl)
+  // calls through the impl dispatch (`SMethodCall`); every other
+  // child renders with `SToString` (the `.to_string()` extraction
+  // form), which handles primitive receivers through the
+  // primitive table. A user-defined child without a `Show` impl
+  // fails the `find_impl` dispatch at typecheck.
+  fn show_of(expr : SubExpr, ty : Ty) -> SubExpr {
+    match ty {
+      TyNamed(name) | TyEnum(name) if is_user_named_type(name) =>
+        SMethodCall(expr, "to_string", [], [])
+      _ => SToString(expr)
+    }
+  }
+  // Left-fold `String + String` concatenation: `parts` must be
+  // non-empty. `SBin("+", ...)` on two strings concatenates
+  // (core `String::add`).
+  fn concat(parts : Array[SubExpr]) -> SubExpr {
+    let mut result = parts[0]
+    let mut i = 1
+    while i < parts.length() {
+      result = SBin("+", result, parts[i])
+      i = i + 1
+    }
+    result
+  }
+  for decl in structs {
+    if !decl.derives.contains("Show") {
+      continue
+    }
+    if decl.type_params.length() != 0 {
+      raise FrontendError(
+        "#derive(Show) on generic struct '\{decl.name}' is not supported in the subset",
+      )
+    }
+    let parts : Array[SubExpr] = [string_lit(decl.name + " { ")]
+    let mut i = 0
+    for field in decl.fields {
+      if i != 0 {
+        parts.push(string_lit(", "))
+      }
+      parts.push(string_lit(field.name + ": "))
+      parts.push(show_of(SField(SVar("self"), field.name), field.ty))
+      i = i + 1
+    }
+    parts.push(string_lit(" }"))
+    impls.push(make_impl(TyNamed(decl.name), concat(parts)))
+  }
+  for decl in enums {
+    if !decl.derives.contains("Show") {
+      continue
+    }
+    if decl.type_params.length() != 0 {
+      raise FrontendError(
+        "#derive(Show) on generic enum '\{decl.name}' is not supported in the subset",
+      )
+    }
+    let cases : Array[SubMatchCase] = []
+    for variant in decl.variants {
+      if variant.args.length() == 0 {
+        cases.push({
+          pattern: SPConstr(variant.name, [], false),
+          guard_: None,
+          body: string_lit(variant.name),
+        })
+        continue
+      }
+      let parts : Array[SubExpr] = [string_lit(variant.name + "(")]
+      let pats : Array[SubPattern] = []
+      let mut i = 0
+      while i < variant.args.length() {
+        if i != 0 {
+          parts.push(string_lit(", "))
+        }
+        let binder = "__derived_arg_" + i.to_string()
+        pats.push(SPBind(binder))
+        match i < variant.arg_labels.length() {
+          true =>
+            match variant.arg_labels[i] {
+              Some(label) => parts.push(string_lit(label + "="))
+              None => ()
+            }
+          false => ()
+        }
+        parts.push(show_of(SVar(binder), variant.args[i]))
+        i = i + 1
+      }
+      parts.push(string_lit(")"))
+      cases.push({
+        pattern: SPConstr(variant.name, pats, false),
+        guard_: None,
+        body: concat(parts),
+      })
+    }
+    impls.push(make_impl(TyNamed(decl.name), SMatch(SVar("self"), cases)))
+  }
+  impls
+}
+
 
 ///|
 fn synthesize_struct_derived_impls(
@@ -36820,6 +37170,16 @@ fn check_program(
       program.traits,
     ) +
     synthesize_debug_derived_impls(
+      program.structs,
+      program.enums,
+      effective_traits,
+    ) +
+    synthesize_hash_derived_impls(
+      program.structs,
+      program.enums,
+      effective_traits,
+    ) +
+    synthesize_show_derived_impls(
       program.structs,
       program.enums,
       effective_traits,

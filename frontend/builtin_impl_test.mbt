@@ -413,21 +413,19 @@ test "derive Eq recurses into derived enum payload fields" {
 }
 
 ///|
-/// Deriving a trait other than Eq is rejected at extraction, and a
-/// hand-written Eq impl for a derived enum collides with the
-/// synthesized one.
+/// Deriving a trait the subset cannot synthesize is rejected at
+/// extraction, and a hand-written Eq impl for a derived enum
+/// collides with the synthesized one. (`Show` and `Hash` derive
+/// synthesis landed separately; see `hash_show_derive_test.mbt`.)
 test "derive Eq rejects other traits and duplicate impls" {
   let show_src =
-    #|trait Show {
-    #|  fn to_string(Self) -> String
-    #|}
-    #|#derive(Show)
+    #|#derive(PartialEq)
     #|enum Token {
     #|  A
     #|  B(Int)
     #|}
   expect_failure(
-    show_src, "deriving trait 'Show' on enum 'Token' is not supported in the subset",
+    show_src, "deriving trait 'PartialEq' on enum 'Token' is not supported in the subset",
   )
   let dup_src =
     #|trait Eq {
@@ -482,15 +480,12 @@ test "derive Eq on a struct synthesizes an equal impl" {
 /// unconditionally.
 test "derive Eq on a struct rejects other traits" {
   let show_src =
-    #|trait Show {
-    #|  fn to_string(Self) -> String
-    #|}
-    #|#derive(Show)
+    #|#derive(PartialEq)
     #|struct Token {
     #|  value : Int
     #|}
   expect_failure(
-    show_src, "deriving trait 'Show' on struct 'Token' is not supported in the subset",
+    show_src, "deriving trait 'PartialEq' on struct 'Token' is not supported in the subset",
   )
   let single_src =
     #|trait Eq {
