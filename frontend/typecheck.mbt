@@ -26644,18 +26644,25 @@ fn has_prefix_at(s : String, pos : Int32, prefix : String) -> Bool {
 
 ///|
 fn decode_instance_key(key : String) -> (String, Array[Ty])? {
-  let sep = find_substring(key, "__")
-  match sep {
-    None => None
-    Some(i) => {
-      let base = substring(key, 0, i)
-      let rest = substring(key, i + 2, key.length())
-      if rest.length() == 0 {
-        None
-      } else {
+  // A mangled declaration name may itself contain `__` (an
+  // imported generic enum's internal name is `list__List`), so
+  // the base/argument split is not the first separator. Try
+  // every separator from longest base to shortest and accept
+  // the first split whose arguments parse completely and
+  // re-encode to exactly `key`.
+  let mut sep = key.length()
+  while sep > 0 {
+    sep = sep - 1
+    if sep + 1 < key.length() &&
+      code_at(key, sep) == 95 &&
+      code_at(key, sep + 1) == 95 {
+      let base = substring(key, 0, sep)
+      let rest = substring(key, sep + 2, key.length())
+      if rest.length() != 0 {
         let args : Array[Ty] = []
         let mut pos = 0
-        while pos < rest.length() {
+        let mut ok = true
+        while pos < rest.length() && ok {
           match parse_ty_key(rest, pos) {
             Some((parsed, next)) => {
               args.push(parsed)
@@ -26664,13 +26671,17 @@ fn decode_instance_key(key : String) -> (String, Array[Ty])? {
                 pos = pos + 1
               }
             }
-            None => return None
+            None => ok = false
           }
         }
-        Some((base, args))
+        if ok && pos == rest.length() && args.length() != 0 &&
+          instance_key(base, args) == key {
+          return Some((base, args))
+        }
       }
     }
   }
+  None
 }
 
 ///|

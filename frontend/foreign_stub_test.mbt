@@ -210,7 +210,7 @@ test "type-param static call through an imported trait constraint" {
     #|pub impl[A : @json.FromJson] @json.FromJson for List[A] with fn from_json(json, path) -> List[A] {
     #|  match json {
     #|    @json.Json::Num(n) => {
-    #|      let value = A::from_json(@json.Json::Num(n), path)
+    #|      let value : Bool = A::from_json(@json.Json::Num(n), path)
     #|      Node(value, Empty)
     #|    }
     #|  }
