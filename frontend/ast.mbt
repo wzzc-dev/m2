@@ -16808,19 +16808,30 @@ fn extract_program_with_prefix(
       _ => ()
     }
   }
-  // `#external` abstract types (`#external priv type Name`) are
-  // collected in a first pass so stub signatures may precede the
-  // declaration. Uses degrade to `TyOpaque`; the declaration itself
-  // produces no type.
+  // `#external` abstract types (`#external priv type Name`) and
+  // bare abstract types (`type Timestamp`, a foreign handle with no
+  // layout) are collected in a first pass so stub signatures may
+  // precede the declaration. Uses degrade to `TyOpaque`; the
+  // declaration itself produces no type. Builtin abstract spellings
+  // and the `UnsafeMaybeUninit` placeholder keep their own
+  // accept-and-ignore arms, and an abstract alias of a real
+  // declaration resolves through `ctx.abstract_aliases` instead.
   for impl_ in impls {
     match impl_ {
       TopTypeDef(decl) =>
-        if cfg_accepted(decl.attrs, target) &&
-          decl.params.length() == 0 &&
-          has_attr_named(decl.attrs, "external") {
+        if cfg_accepted(decl.attrs, target) && decl.params.length() == 0 {
           match decl.components {
             @syntax.Abstract =>
-              ctx.opaque_types.set(decl_type_prefix(ctx) + decl.tycon, true)
+              if has_attr_named(decl.attrs, "external") ||
+                (!is_builtin_abstract_type(decl.tycon) &&
+                !is_builtin_unsafe_maybe_uninit_decl(decl) &&
+                !ctx.abstract_aliases.contains(
+                  decl_type_prefix(ctx) + decl.tycon,
+                )) {
+                ctx.opaque_types.set(
+                  decl_type_prefix(ctx) + decl.tycon, true,
+                )
+              }
             _ => ()
           }
         }
@@ -17141,6 +17152,21 @@ fn extract_program_with_prefix(
             // registered in the first pass) is accepted and ignored:
             // uses resolve to `TyOpaque` and carry no layout.
             @syntax.Abstract if has_attr_named(decl.attrs, "external") => {
+              if decl.is_declare {
+                raise error_at(
+                  decl.loc,
+                  "declared type '\{decl.tycon}' has no body in the subset",
+                )
+              }
+              check_attrs_accepted(decl.attrs, "type '\{decl.tycon}'", decl.loc)
+            }
+            // A bare abstract type (`type Timestamp`, a foreign
+            // handle with no layout, registered in the first pass
+            // as opaque) is accepted and ignored like `#external`:
+            // uses resolve to `TyOpaque`.
+            @syntax.Abstract if ctx.opaque_types.contains(
+                decl_type_prefix(ctx) + decl.tycon,
+              ) => {
               if decl.is_declare {
                 raise error_at(
                   decl.loc,

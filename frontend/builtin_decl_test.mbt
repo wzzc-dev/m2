@@ -176,12 +176,14 @@ test "reordered Option and Result enum declarations are still rejected" {
 }
 
 ///|
-test "unknown bare type declarations are still rejected" {
-  // A bare abstract type with no builtin arm has nothing to
-  // resolve against and keeps the extract rejection. (`FuncRef`
-  // declarations are now accepted at the declaration level only;
-  // see `type_decl_kind_test.mbt`.)
-  expect_failure(
-    "type Foo\nfn f() -> Int { 1 }", "only 'struct' and 'enum' type declarations are supported in the subset, got 'Foo'",
+test "bare abstract type declarations degrade to opaque placeholders" {
+  // A bare abstract type with no builtin arm is a foreign handle
+  // with no layout (core's `type Timestamp`): it registers as
+  // opaque and may name foreign stub signatures. (`FuncRef`
+  // declarations are accepted at the declaration level only; see
+  // `type_decl_kind_test.mbt`.) See `bare_abstract_type_test.mbt`.
+  let ir = ir_of(
+    "type Foo\nextern \"C\" fn make_foo() -> Foo = \"make_foo\"\nfn f() -> Int { 1 }",
   )
+  assert_has(ir, "define ptr @make_foo()")
 }

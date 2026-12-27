@@ -53,11 +53,14 @@ test "abstract type alias over a struct uses before declaration" {
 }
 
 ///|
-test "bare abstract type without a matching declaration is rejected" {
+test "bare abstract type without a matching declaration degrades to opaque" {
+  // A bare abstract type with no real declaration behind it is a
+  // foreign handle with no layout (`type Timestamp`): accepted
+  // and ignored, uses resolve to the opaque placeholder.
   let source =
     #|type Ghost
     #|fn main {
     #|  let _ = 0
     #|}
-  expect_failure(source, "only 'struct' and 'enum' type declarations")
+  let _ = ir_of(source)
 }
