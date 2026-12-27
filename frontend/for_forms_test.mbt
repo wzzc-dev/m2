@@ -307,7 +307,7 @@ test "dual binder over Bytes binds index and Byte" {
 }
 
 ///|
-test "for over Iter with a dual binder is rejected" {
+test "for over Iter with a dual binder binds the pull index" {
   let source =
     #|fn f(xs : Array[Int]) -> Int {
     #|  for i, x in xs.iter() {
@@ -315,9 +315,9 @@ test "for over Iter with a dual binder is rejected" {
     #|  }
     #|  0
     #|}
-  expect_failure(
-    source, "for x in ... over an Iter supports only a single loop variable in the subset",
-  )
+  let ir = ir_of(source)
+  assert_has(ir, "for_each_array_cond")
+  assert_has(ir, "for_each_array_body")
 }
 
 ///|

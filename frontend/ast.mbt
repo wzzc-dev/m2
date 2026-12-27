@@ -388,13 +388,17 @@ priv struct LexScanCase {
 /// A plain expression (`GBool`) must be `Bool`; an `is` guard
 /// (`GIs`) pattern-matches its scrutinee, and the pattern's
 /// bindings are in scope in the comprehension body only on a
-/// match. Only a top-level `Is` expression counts as a pattern
-/// guard: `x is P && y` (a `Bin` whose left side is `Is`) is a
-/// plain Bool guard and is rejected as such, since the pattern
-/// bindings would not be visible in the body.
+/// match. An `is` guard may also be `&&`-joined with further Bool
+/// conditions (`x is P && y`): the leftmost `is` becomes the
+/// pattern guard and the remaining `&&` chain is kept as its
+/// `rest`, checked after the pattern binds.
 priv enum ListCompGuard {
   GBool(SubExpr)
-  GIs(SubExpr, SubPattern)
+  /// `scrutinee is pat` plus an optional `&&`-joined Bool rest
+  /// (`scrutinee is pat && rest`): the rest is checked after the
+  /// pattern binds, in the pattern-binding environment, exactly
+  /// like the comprehension body.
+  GIs(SubExpr, SubPattern, SubExpr?)
 }
 
 ///|
@@ -569,6 +573,9 @@ priv enum SubExpr {
   SLength(SubExpr)
   /// `xs.push(v)` (core `Array::push`; receiver must be `let mut`)
   SPush(SubExpr, SubExpr)
+  /// `xs.pop()` (core `Array::pop`: `Some(last)` and shrink, or
+  /// `None` when empty; receiver must be a variable)
+  SPop(SubExpr)
   /// `xs.append(other)` (core `Array::append`; receiver must be `let mut`)
   SAppend(SubExpr, SubExpr)
   /// `xs.map(f)` (core `Array::map`; f is a `(T) -> U` closure value)
@@ -581,6 +588,11 @@ priv enum SubExpr {
   /// `Int32::to_byte`: low 8 bits). Argument must be `Int` or
   /// `Byte`; result `Byte`.
   SByteConv(SubExpr)
+  /// `Float(x)` / `Double(x)` / `Int64(x)` / `UInt64(x)` / `Int16(x)`
+  /// / `UInt16(x)` / `Int(x)` / `UInt(x)` (core numeric-type
+  /// constructors, spelled as capitalized calls): convert the
+  /// argument to the numeric type named by the second field.
+  SNumConv(SubExpr, String)
   /// `x.lnot()` (core's bitwise NOT on every integer type): flips
   /// all bits within the operand's width. parser 0.4.10 has no `~`
   /// prefix token, so `.lnot()` is the only spelling.
@@ -824,6 +836,10 @@ priv enum SubExpr {
   /// `s.substring(start, end?)` (core `String::substring`, UTF-16 code
   /// units; out-of-bounds traps via `mb_abort`)
   SSubstring(SubExpr, SubExpr, SubExpr?)
+  /// `s.unsafe_substring(start~, end~)` (core
+  /// `String::unsafe_substring`, UTF-16 code units; unchecked,
+  /// no range trap)
+  SUnsafeSubstring(SubExpr, SubExpr, SubExpr)
   /// `s.find(sub)` / `s.index_of(sub)` (core `String::find` -> `Int?`,
   /// UTF-16 code units; `index_of` is the pre-rename alias spelling)
   SStringFind(SubExpr, SubExpr)
@@ -890,9 +906,12 @@ priv enum SubExpr {
   /// `UInt64::to_string`): the radix expression is an `Int32`
   /// value, validated to `2..=36` at runtime by the helper.
   SToStringRadix(SubExpr, SubExpr)
-  /// `println(x)` / `print(x)` for `Int`/`Bool`/`String` (core
-  /// `println`/`print` via `println_mono`/`print_mono`)
-  SPrint(SubExpr, Bool)
+  /// `println(x)` / `print(x)` / `eprintln(x)` for `Int`/`Bool`/
+  /// `String` (core `println`/`print` via `println_mono`/
+  /// `print_mono`, `eprintln` via `eprintln_mono`): the second
+  /// field is the trailing newline, the third whether the output
+  /// goes to stderr.
+  SPrint(SubExpr, Bool, Bool)
   /// `inspect(value)` / `inspect(value, content="...")`: the
   /// test-only `inspect` builtin. The value is formatted via
   /// `Show`; with `content~`, the formatted string must equal
@@ -967,7 +986,7 @@ priv enum SubExpr {
   /// (the `is_iter` `|for …|` iterator form is rejected at
   /// extraction). `guard` is either a plain Bool expression
   /// (`Some(GBool(expr))`) or a pattern guard `scrutinee is pat`
-  /// (`Some(GIs(scrutinee, pattern))`): the pattern's bindings are
+  /// (`Some(GIs(scrutinee, pattern, rest))`): the pattern's bindings are
   /// in scope in `body` only when it matches. Typecheck desugars
   /// this into a `let mut` accumulator + `SForEachArray` loop +
   /// `if`/`match` push, so lowering needs no comprehension path.
@@ -1037,8 +1056,12 @@ priv enum SubExpr {
   /// `from_array`): the key/value types come from the `expected`
   /// type (a `let mut` annotation or a function return type); a
   /// non-empty array literal of `(key, value)` tuples is seeded
-  /// through the same path.
-  SHashMapNew(SubExpr)
+  /// through the same path. The second component carries an
+  /// optional `capacity~` hint (`Map([], capacity=n)`), validated
+  /// as an `Int32` and otherwise ignored: lowering allocates the
+  /// empty container and grows on insertion, so the hint only
+  /// reserves room.
+  SHashMapNew(SubExpr, SubExpr?)
   /// `Array::unsafe_make_uninit(len)` (core): a fresh `Array[T]`
   /// shell whose buffer holds `len` uninitialized slots; the
   /// element type comes from `expected`. The caller must write
@@ -1078,6 +1101,10 @@ priv enum SubExpr {
   /// function type comes from `expected` or from `f`'s own
   /// annotation.
   SFixedArrayMakei(SubExpr, SubExpr)
+  /// `ReadOnlyArray::makei(len, f)` (core): element `i` is `f(i)`
+  /// for `i` in `0..<len`; lowers like `FixedArray::makei` (a bare
+  /// payload) but types as `ReadOnlyArray[T]`.
+  SReadOnlyArrayMakei(SubExpr, SubExpr)
   /// `Array::makei(len, f)` (core): element `i` is `f(i)` for
   /// `i` in `0..<len`; `len <= 0` yields the empty array. The
   /// function type comes from `expected` or from `f`'s own
@@ -1094,6 +1121,10 @@ priv enum SubExpr {
   /// `FixedArray[T]` copy of an `Array[T]` (or `ArrayView` /
   /// `MutArrayView` / `FixedArray` source).
   SFixedArrayFromArray(SubExpr)
+  /// `ReadOnlyArray::from_array(xs)` (core): an independent
+  /// `ReadOnlyArray[T]` copy; lowers like `FixedArray::from_array`
+  /// (a bare payload) but types as `ReadOnlyArray[T]`.
+  SReadOnlyArrayFromArray(SubExpr)
   /// `Array::from_fixed_array(xs)` (core): an independent
   /// `Array[T]` copy of a `FixedArray[T]`.
   SArrayFromFixedArray(SubExpr)
@@ -1481,6 +1512,10 @@ priv struct SubVariant {
   /// `variant_runtime_tag`). Kept as the source literal text
   /// (e.g. `"4"`); parsed by `parse_variant_tag`.
   tag : String?
+  /// Per-parameter `mut` flags, parallel to `args`: a `mut i~`
+  /// variant parameter is writable through a binding of the
+  /// whole enum value (`frame.i = ...` in `json::stringify`).
+  mut_flags : Array[Bool]
 }
 
 ///|
@@ -1865,6 +1900,15 @@ priv struct ExtractCtx {
   /// `extract_program_with_prefix` in a first pass, like
   /// `valtype_tuples`.
   tuple_structs : Map[String, Int32]
+  /// Bare names of every variant declared by a top-level enum
+  /// (or `suberror`) of this package, plus their effective
+  /// internal (prefixed) spellings. A bare constructor call whose
+  /// name is registered here is an enum construction, not a
+  /// builtin container spelling (`Map(...)` is `debug::Repr`'s
+  /// variant, not the `HashMap` alias). Filled by
+  /// `extract_program_with_prefix` in a first pass, before any
+  /// function is extracted.
+  declared_variant_names : Map[String, Bool]
   /// Effective internal names of every top-level struct/enum
   /// declaration of this package (`<alias>__<Name>` when extracted
   /// under a prefix, else the bare name). Filled by
@@ -2407,6 +2451,21 @@ fn count_leading_zeros_u64(value : UInt64) -> Int32 {
 }
 
 ///|
+/// Synthesize an `lhs && rhs` infix node from two existing
+/// expressions (used to re-join a peeled `&&` chain after extracting
+/// an `is` guard from it). Location is a dummy: the node is only
+/// re-extracted, never diagnosed.
+fn mk_and_expr(lhs : @syntax.Expr, rhs : @syntax.Expr) -> @syntax.Expr {
+  let pos = @basic.Position::{ fname: "", lnum: 0, bol: 0, cnum: 0, }
+  let loc : @basic.Location = { start: pos, end: pos, }
+  @syntax.Expr::Infix(
+    op={ name: @syntax.LongIdent::Ident(name="&&"), loc, },
+    lhs=lhs,
+    rhs=rhs,
+    loc=loc,
+  )
+}
+
 fn extract_long_ident(id : @syntax.LongIdent) -> String raise FrontendError {
   match id {
     Ident(name~) => name
@@ -4734,10 +4793,17 @@ fn extract_pattern(
                 )
             }
           }
+          // An open pattern with no binder (`[first, ..]`) still
+          // needs to be distinguishable from a closed pattern
+          // (`[first]`) after extraction, since both would
+          // otherwise carry `rest is None`: record it as
+          // `Some("")` and skip the empty name at every binding
+          // site (exhaustiveness and lowering's catch-all check
+          // key off `rest is Some(_)` alone).
           let rest_name = match binder {
             Binder(b) => Some(b.name)
             BinderAs(b) => Some(b.name)
-            Underscore | NoBinder => None
+            Underscore | NoBinder => Some("")
           }
           SPArray(head, tail, rest_name)
         }
@@ -4890,20 +4956,66 @@ fn extract_pattern(
       // the reverse spellings `b>=..a` / `b>..a` as (b, a) with
       // InclusiveReverse / ExclusiveReverse; core's range patterns
       // are undirected intervals, so both forms denote the same set.
+      // A bound naming a top-level constant (`SURROGATE_LOW_CHAR
+      // ..<=SURROGATE_HIGH_CHAR` in core `json`) folds to its
+      // literal initializer, mirroring `resolve_value_name` for
+      // expression positions; unbound or non-literal bounds keep
+      // their `SPBind` form for typecheck to reject.
+      let fold_bound = fn(pat : @syntax.Pattern) -> SubPattern raise FrontendError {
+        let extracted = extract_pattern(pat, ctx)
+        match extracted {
+          SPIntLit(_) | SPInt64Lit(_) | SPUIntLit(_) | SPUInt64Lit(_) |
+          SPByteLit(_) | SPCharLit(_) | SPFloatLit(_) | SPDoubleLit(_) |
+          SPWild => extracted
+          SPBind(name) | SPConstr(name, []) if !ctx.bound_names.contains(name) => {
+            // A zero-argument constructor pattern naming a
+            // top-level constant (`SURROGATE_LOW_CHAR` in core
+            // `json` extracts as `SPConstr`): fold to its literal
+            // initializer, mirroring `resolve_value_name` for
+            // expression positions. Try the mangled name first,
+            // then the bare tail.
+            let mut decl : SubConstDecl? = ctx.const_table.get(name)
+            match decl {
+              Some(_) => ()
+              None =>
+                match last_segment_of(name) {
+                  Some(bare) => decl = ctx.const_table.get(bare)
+                  None => ()
+                }
+            }
+            match decl {
+              Some(decl) =>
+                match decl.value {
+                  SIntLit(value) => SPIntLit(value)
+                  SInt64Lit(value) => SPInt64Lit(value)
+                  SUIntLit(value) => SPUIntLit(value)
+                  SUInt64Lit(value) => SPUInt64Lit(value)
+                  SByteLit(value) => SPByteLit(value)
+                  SCharLit(value) => SPCharLit(value)
+                  SFloatLit(value) => SPFloatLit(value)
+                  SDoubleLit(value) => SPDoubleLit(value)
+                  _ => extracted
+                }
+              None => extracted
+            }
+          }
+          _ => extracted
+        }
+      }
       let (lo_pat, hi_pat, inclusive_hi) = match kind {
         Inclusive =>
-          (extract_pattern(lhs, ctx), extract_pattern(rhs, ctx), true)
+          (fold_bound(lhs), fold_bound(rhs), true)
         InclusiveMissingEqual =>
           // Legacy spelling only reachable through the untyped-CST
           // lowering (the handrolled parser never emits it); fmt
           // prints it as `..<=`, i.e. inclusive on both ends.
-          (extract_pattern(lhs, ctx), extract_pattern(rhs, ctx), true)
+          (fold_bound(lhs), fold_bound(rhs), true)
         Exclusive =>
-          (extract_pattern(lhs, ctx), extract_pattern(rhs, ctx), false)
+          (fold_bound(lhs), fold_bound(rhs), false)
         InclusiveReverse =>
-          (extract_pattern(rhs, ctx), extract_pattern(lhs, ctx), true)
+          (fold_bound(rhs), fold_bound(lhs), true)
         ExclusiveReverse =>
-          (extract_pattern(rhs, ctx), extract_pattern(lhs, ctx), false)
+          (fold_bound(rhs), fold_bound(lhs), false)
       }
       SPRanged(lo_pat, hi_pat, inclusive_hi)
     }
@@ -5576,6 +5688,35 @@ fn extract_call_args(
   }
   let _ = loc
   (positional, labelled)
+}
+
+///|
+/// Extract an optional `capacity~` hint from a container
+/// constructor's labelled arguments (`Map([], capacity=n)`); any
+/// other labelled argument is rejected. The hint is checked as an
+/// `Int32` and otherwise ignored (lowering grows on insertion).
+fn take_capacity_label(
+  labelled : Array[(String, SubExpr, Bool)],
+  loc : @basic.Location,
+  name : String,
+) -> SubExpr? raise FrontendError {
+  let mut capacity : SubExpr? = None
+  for (label_name, label_value, is_option) in labelled {
+    if is_option || label_name != "capacity" {
+      raise error_at(
+        loc,
+        "'\{name}' only takes a 'capacity~' labelled argument in the subset, got '\{label_name}'",
+      )
+    }
+    match capacity {
+      Some(_) =>
+        raise error_at(
+          loc, "duplicate 'capacity~' argument for '\{name}' in the subset",
+        )
+      None => capacity = Some(label_value)
+    }
+  }
+  capacity
 }
 
 ///|
@@ -6464,7 +6605,18 @@ fn extract_expr(
                 loc, "'{name}' takes exactly one argument in the subset",
               )
             }
-            SPrint(arguments[0], name == "println")
+            SPrint(arguments[0], name == "println", false)
+          } else if name == "eprintln" {
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'eprintln' takes exactly one argument in the subset",
+              )
+            }
+            // `eprintln[T : Show]` (core `builtin/console.mbt`):
+            // `eprintln_mono(input.to_string())`. Reuse `SPrint`
+            // with the stderr flag so the same `Show` fallback
+            // applies.
+            SPrint(arguments[0], true, true)
           } else if name == "assert_eq" {
             if arguments.length() != 2 {
               raise error_at(
@@ -6573,13 +6725,15 @@ fn extract_expr(
           } else if name == "HashMap" || name == "Map" {
             // Core `hashmap.HashMap::HashMap` / `from_array` (and
             // the `Map` alias spelling): one array literal argument
-            // of `(key, value)` tuples.
+            // of `(key, value)` tuples, plus an optional `capacity~`
+            // hint (`Map([], capacity=n)`).
+            let capacity = take_capacity_label(labelled, loc, name)
             if arguments.length() != 1 {
               raise error_at(
                 loc, "'\{name}' takes exactly one argument in the subset",
               )
             }
-            SHashMapNew(arguments[0])
+            SHashMapNew(arguments[0], capacity)
           } else if name == "HashSet" {
             // Core `hashset.HashSet::HashSet` / `from_array`: one
             // array literal argument.
@@ -6777,14 +6931,24 @@ fn extract_expr(
                   )
                 }
                 SByteConv(arguments[0])
-              } else if constr.name.name == "HashMap" ||
-                constr.name.name == "Map" ||
-                constr.name.name == "HashSet" {
+              } else if !ctx.declared_variant_names.contains(constr.name.name) &&
+                !ctx.declared_variant_names.contains(variant_name) &&
+                (constr.name.name == "HashMap" ||
+                  constr.name.name == "Map" ||
+                  constr.name.name == "HashSet") {
                 // `HashMap([...])` / `Map([...])` / `HashSet([...])`
                 // constructors (`Map` is the `HashMap` alias
                 // spelling; the parser treats capitalized calls as
                 // constructors, so the `Ident` arm above is never
-                // reached for them).
+                // reached for them). A locally declared variant of
+                // the same spelling (e.g. `debug::Repr`'s `Map`)
+                // takes precedence and falls through to the enum
+                // construction below.
+                let capacity = if constr.name.name == "HashSet" {
+                  None
+                } else {
+                  take_capacity_label(labelled, loc, constr.name.name)
+                }
                 if arguments.length() != 1 {
                   raise error_at(
                     loc,
@@ -6792,10 +6956,42 @@ fn extract_expr(
                   )
                 }
                 if constr.name.name == "HashSet" {
+                  if capacity is Some(_) {
+                    raise error_at(
+                      loc,
+                      "'HashSet' does not take a 'capacity~' argument in the subset",
+                    )
+                  }
                   SHashSetNew(arguments[0])
                 } else {
-                  SHashMapNew(arguments[0])
+                  SHashMapNew(arguments[0], capacity)
                 }
+              } else if constr.name.name == "Float" ||
+                constr.name.name == "Double" ||
+                constr.name.name == "Int64" ||
+                constr.name.name == "UInt64" ||
+                constr.name.name == "Int16" ||
+                constr.name.name == "UInt16" ||
+                constr.name.name == "Int" ||
+                constr.name.name == "Int32" ||
+                constr.name.name == "UInt" ||
+                constr.name.name == "UInt32" {
+                // Numeric-type constructors (`Float(1.0)`,
+                // `@float.Float(1.0)`): convert the argument to
+                // the named numeric type.
+                if arguments.length() != 1 {
+                  raise error_at(
+                    loc, "'\{constr.name.name}' takes exactly one argument in the subset",
+                  )
+                }
+                SNumConv(
+                  arguments[0],
+                  match constr.name.name {
+                    "Int32" => "Int"
+                    "UInt32" => "UInt"
+                    _ => constr.name.name
+                  },
+                )
               } else if constr.name.name == "StringBuilder" {
                 // The builtin `StringBuilder` constructor is spelled
                 // bare (`StringBuilder()` / `StringBuilder(capacity=5)`)
@@ -6958,6 +7154,30 @@ fn extract_expr(
                     raise error_at(
                       loc,
                       "unsupported '\{type_name}::\{method_name.name}' in the subset",
+                    )
+                }
+              } else if bare_receiver == "ReadOnlyArray" {
+                match method_name.name {
+                  "makei" => {
+                    if arguments.length() != 2 {
+                      raise error_at(
+                        loc, "'ReadOnlyArray::makei' takes exactly two arguments in the subset",
+                      )
+                    }
+                    SReadOnlyArrayMakei(arguments[0], arguments[1])
+                  }
+                  "from_array" => {
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'ReadOnlyArray::from_array' takes exactly one argument in the subset",
+                      )
+                    }
+                    SReadOnlyArrayFromArray(arguments[0])
+                  }
+                  _ =>
+                    raise error_at(
+                      loc,
+                      "unsupported 'ReadOnlyArray::\{method_name.name}' in the subset",
                     )
                 }
               } else if bare_receiver == "FixedArray" {
@@ -7735,13 +7955,24 @@ fn extract_expr(
       match cond {
         Is(expr~, pat~, ..) =>
           match pat {
-            // A bare `_` / binding condition matches everything, so
-            // the then branch is unconditional (a catch-all first
+            // A bare `_` condition matches everything, so the
+            // then branch is unconditional (a catch-all first
             // match case would trip the catch-all-must-be-last
             // rule); the else branch is dead but still extracted.
-            Any(..) | Var(_) => {
+            Any(..) => {
               let _ = extract_expr(expr, ctx)
               extract_expr(ifso, ctx)
+            }
+            // A bare binding condition (`if m.trim() is x`) matches
+            // everything and binds the name to the scrutinee in the
+            // then branch only: push the name while extracting the
+            // then branch (mirroring `extract_case`).
+            Var(binder) => {
+              let _ = extract_expr(expr, ctx)
+              ctx.bound_names.push(binder.name)
+              let then_expr = extract_expr(ifso, ctx)
+              let _ = ctx.bound_names.pop()
+              then_expr
             }
             _ => {
               let scrutinee = extract_expr(expr, ctx)
@@ -7771,6 +8002,83 @@ fn extract_expr(
                   },
                 },
               ])
+            }
+          }
+        Infix(op~, lhs~, rhs~, ..) if extract_long_ident(op.name) == "&&" =>
+          // A `&&` chain whose left spine ends in an `is` condition
+          // (`x is P && rest`, core `self.chunks is [.., last] &&
+          // last.length() ...`): the pattern bindings are visible
+          // to the rest of the chain and to the then branch. Peel
+          // the spine, lower the `is` to a two-case match whose
+          // first case guards on the re-joined rest.
+          {
+            let spine : Array[@syntax.Expr] = []
+            let mut cur : @syntax.Expr = lhs
+            while true {
+              match cur {
+                Infix(op~, lhs~, rhs~, ..) =>
+                  if extract_long_ident(op.name) == "&&" {
+                    spine.push(rhs)
+                    cur = lhs
+                  } else {
+                    break
+                  }
+                _ => break
+              }
+            }
+            match cur {
+              Is(expr~, pat~, ..) => {
+                let scrutinee = extract_expr(expr, ctx)
+                let pattern = extract_pattern(pat, ctx)
+                let bound = pattern_bound_names(pat)
+                for name in bound {
+                  ctx.bound_names.push(name)
+                }
+                // Rest of the chain, rightmost first: `rhs` is the
+                // outermost right operand, then the peeled spine
+                // right-to-left.
+                let mut rest : @syntax.Expr = rhs
+                var i = spine.length() - 1
+                while i >= 0 {
+                  rest = mk_and_expr(spine[i], rest)
+                  i = i - 1
+                }
+                let rest_expr = extract_expr(rest, ctx)
+                let then_expr = extract_expr(ifso, ctx)
+                let mut i2 = 0
+                while i2 < bound.length() {
+                  let _ = ctx.bound_names.pop()
+                  i2 = i2 + 1
+                }
+                let else_expr = match ifnot {
+                  Some(e) => Some(extract_expr(e, ctx))
+                  None => None
+                }
+                SMatch(scrutinee, [
+                  {
+                    pattern,
+                    guard_: Some(rest_expr),
+                    body: then_expr,
+                  },
+                  {
+                    pattern: SPWild,
+                    guard_: None,
+                    body: match else_expr {
+                      Some(e) => e
+                      None => SUnitLit
+                    },
+                  },
+                ])
+              }
+              _ =>
+                SIf(
+                  extract_expr(cond, ctx),
+                  extract_expr(ifso, ctx),
+                  match ifnot {
+                    Some(e) => Some(extract_expr(e, ctx))
+                    None => None
+                  },
+                )
             }
           }
         _ =>
@@ -7829,13 +8137,22 @@ fn extract_expr(
       match cond {
         Is(expr~, pat~, ..) =>
           match pat {
-            // A bare `_` / binding condition matches everything, so
-            // the body is unconditional (a catch-all first match
-            // case would trip the catch-all-must-be-last rule); the
-            // else branch is dead but still extracted.
-            Any(..) | Var(_) => {
+            // A bare `_` condition matches everything, so the
+            // body is unconditional (a catch-all first match
+            // case would trip the catch-all-must-be-last rule);
+            // the else branch is dead but still extracted.
+            Any(..) => {
               let _ = extract_expr(expr, ctx)
               extract_expr(body, ctx)
+            }
+            // A bare binding condition matches everything and
+            // binds the name to the scrutinee in the body only.
+            Var(binder) => {
+              let _ = extract_expr(expr, ctx)
+              ctx.bound_names.push(binder.name)
+              let body_expr = extract_expr(body, ctx)
+              let _ = ctx.bound_names.pop()
+              body_expr
             }
             _ => {
               let scrutinee = extract_expr(expr, ctx)
@@ -7980,11 +8297,31 @@ fn extract_expr(
       let result = match loop_cond {
         Is(expr~, pat~, ..) =>
           match pat {
-            Any(..) | Var(_) => {
+            Any(..) => {
               let _ = extract_expr(expr, ctx)
               SWhile(
                 SBoolLit(true),
                 extract_expr(loop_body, ctx),
+                match while_else {
+                  Some(else_expr) => Some(extract_expr(else_expr, ctx))
+                  None => None
+                },
+                match label {
+                  Some(l) => Some(l.name)
+                  None => None
+                },
+              )
+            }
+            // A bare binding condition matches everything and
+            // binds the name to the scrutinee in the body only.
+            Var(binder) => {
+              let _ = extract_expr(expr, ctx)
+              ctx.bound_names.push(binder.name)
+              let body_expr = extract_expr(loop_body, ctx)
+              let _ = ctx.bound_names.pop()
+              SWhile(
+                SBoolLit(true),
+                body_expr,
                 match while_else {
                   Some(else_expr) => Some(extract_expr(else_expr, ctx))
                   None => None
@@ -8165,30 +8502,66 @@ fn extract_expr(
       let (guard_opt, body_expr) = match guard_ {
         None => (None, extract_expr(body, ctx))
         Some(guard_expr) =>
-          match guard_expr {
-            Is(expr~, pat~, ..) => {
-              // Bind the pattern's names while extracting the body
-              // (mirroring `extract_case`); the scrutinee itself is
-              // extracted with only the loop binders in scope.
-              let scrutinee = extract_expr(expr, ctx)
-              let pattern = extract_pattern(pat, ctx)
-              let bound = pattern_bound_names(pat)
-              for name in bound {
-                ctx.bound_names.push(name)
+          // Peel `&&`-joined Bool conditions off the left spine: an
+          // `is` guard may appear anywhere in the chain
+          // (`x is P && y`, `a && x is P && y`), with the rest of
+          // the chain checked after the pattern binds. The
+          // scrutinee is extracted with only the loop binders in
+          // scope; the rest and body with the pattern bindings
+          // added (mirroring `extract_case`).
+          {
+            let spine : Array[@syntax.Expr] = []
+            let mut cur : @syntax.Expr = guard_expr
+            while true {
+              match cur {
+                Infix(op~, lhs~, rhs~, ..) => {
+                  let op_name = extract_long_ident(op.name) catch {
+                    FrontendError(message) => raise error_at(op.loc, message)
+                  }
+                  if op_name == "&&" {
+                    spine.push(rhs)
+                    cur = lhs
+                  } else {
+                    break
+                  }
+                }
+                _ => break
               }
-              let body_expr = extract_expr(body, ctx)
-              let mut i = 0
-              while i < bound.length() {
-                let _ = ctx.bound_names.pop()
-                i = i + 1
-              }
-              (Some(GIs(scrutinee, pattern)), body_expr)
             }
-            _ =>
-              (
-                Some(GBool(extract_expr(guard_expr, ctx))),
-                extract_expr(body, ctx),
-              )
+            match cur {
+              Is(expr~, pat~, ..) => {
+                let scrutinee = extract_expr(expr, ctx)
+                let pattern = extract_pattern(pat, ctx)
+                let bound = pattern_bound_names(pat)
+                for name in bound {
+                  ctx.bound_names.push(name)
+                }
+                let rest_expr = match spine.length() {
+                  0 => None
+                  _ => {
+                    let mut rest : @syntax.Expr = spine[spine.length() - 1]
+                    var i = spine.length() - 2
+                    while i >= 0 {
+                      rest = mk_and_expr(spine[i], rest)
+                      i = i - 1
+                    }
+                    Some(extract_expr(rest, ctx))
+                  }
+                }
+                let body_expr = extract_expr(body, ctx)
+                let mut i = 0
+                while i < bound.length() {
+                  let _ = ctx.bound_names.pop()
+                  i = i + 1
+                }
+                (Some(GIs(scrutinee, pattern, rest_expr)), body_expr)
+              }
+              _ =>
+                (
+                  Some(GBool(extract_expr(guard_expr, ctx))),
+                  extract_expr(body, ctx),
+                )
+            }
           }
       }
       for _ in bound_names {
@@ -8364,6 +8737,21 @@ fn extract_expr(
                   "unsupported 'Bytes::\{method_name.name}' in the subset",
                 )
             }
+          }
+          // A `Constr` head naming a top-level constant
+          // (`MAX_EXPONENT_FAST_PATH.to_int()` in core `json`) is a
+          // method call on the constant's value, not an effect
+          // operation: resolve it through `resolve_value_name`
+          // like a bare constant reference.
+          if ctx.const_table.contains(constr.name.name) {
+            let (positional, labelled) = extract_call_args(args, loc, ctx)
+            reject_labelled(labelled, loc)
+            return SMethodCall(
+              SVar(resolve_value_name(ctx, constr.name.name)),
+              method_name.name,
+              positional,
+              labelled,
+            )
           }
           // `Effect.op(args)` -- an effect operation call (also used as
           // the payload of `raise`).
@@ -8622,6 +9010,13 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
+          } else if method_name.name == "pop" {
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.pop()' takes no arguments in the subset",
+              )
+            }
+            SPop(extract_expr(self, ctx))
           } else if method_name.name == "push" || method_name.name == "append" {
             if args.length() != 1 {
               raise error_at(
@@ -9324,6 +9719,41 @@ fn extract_expr(
                   Some(positional[1]),
                 )
             }
+          } else if method_name.name == "unsafe_substring" {
+            // Core `String::unsafe_substring(start~, end~)`: both
+            // bounds are required labelled arguments; unchecked,
+            // no range trap.
+            let (positional, labelled) = extract_call_args(args, loc, ctx)
+            if positional.length() != 0 {
+              raise error_at(
+                loc, "'.unsafe_substring()' takes only labelled arguments in the subset",
+              )
+            }
+            let mut start : SubExpr? = None
+            let mut end : SubExpr? = None
+            for (label_name, label_value, is_option) in labelled {
+              if is_option {
+                raise error_at(
+                  loc, "'.unsafe_substring()' takes no optional arguments in the subset",
+                )
+              }
+              match label_name {
+                "start" => start = Some(label_value)
+                "end" => end = Some(label_value)
+                _ =>
+                  raise error_at(
+                    loc, "unknown '.unsafe_substring()' argument '\{label_name}'",
+                  )
+              }
+            }
+            match (start, end) {
+              (Some(s), Some(e)) =>
+                SUnsafeSubstring(extract_expr(self, ctx), s, e)
+              _ =>
+                raise error_at(
+                  loc, "'.unsafe_substring()' requires both 'start~' and 'end~'",
+                )
+            }
           } else if method_name.name == "find" || method_name.name == "index_of" {
             // `find` is core's current name; `index_of` is accepted as
             // an alias spelling (see `SStringFind`).
@@ -9821,6 +10251,18 @@ fn extract_expr(
               )
             }
             SStringCodeUnits(extract_expr(self, ctx))
+          } else if method_name.name == "code_unit_iter" {
+            // core `StringView::code_unit_iter` (an
+            // `#intrinsic("%stringview.code_unit_iter")` declaration
+            // in the prelude-injected `builtin` package, so no
+            // merged declaration reaches `builtin_methods`): a lazy
+            // `Iter[UInt16]` over the receiver's code units.
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.code_unit_iter()' takes no arguments in the subset",
+              )
+            }
+            SStringViewIter(extract_expr(self, ctx))
           } else if method_name.name == "unsafe_range_equal" {
             // core `Bytes::unsafe_range_equal(self, start~, other,
             // other_start~, len~)`: labelled `start` / `other_start`
@@ -11095,7 +11537,7 @@ fn extract_expr(
         }
         pairs.push(STupleLit([key, extract_expr(elem.expr, ctx)]))
       }
-      SHashMapNew(SArrayLit(pairs))
+      SHashMapNew(SArrayLit(pairs), None)
     }
     StaticAssert(..) =>
       raise error_at(
@@ -11700,7 +12142,11 @@ fn receiver_ty(receiver : String) -> Ty {
     "StringView" => TyStringView
     "Bytes" => TyBytes
     "BytesView" => TyBytesView
-    _ => TyUnit
+    // A user-defined struct/enum receiver (`Buffer::write_string_utf16le`,
+    // `Coroutine::wake`): the declaration-level spelling is the
+    // receiver name itself, which `resolve_decl_ty` resolves to
+    // `TyStruct`/`TyEnum` (mangled when the package is imported).
+    _ => TyNamed(receiver)
   }
 }
 
@@ -11728,6 +12174,14 @@ fn receiver_ty_args(receiver : String, args : Array[Ty]) -> Ty {
     "HashMap" | "Map" => TyMap(elem, match args.get(1) { Some(v) => v; None => TyInt })
     "HashSet" | "Set" => TySet(elem)
     "Iter" => TyIter(elem)
+    // `Iter2[X, Y]` degrades to `Iter[(X, Y)]` at extraction.
+    "Iter2" =>
+      TyIter(
+        TyTuple([
+          elem,
+          match args.get(1) { Some(v) => v; None => TyInt },
+        ]),
+      )
     // A user generic declaration of a synthesized name
     // (`impl Combine for Hasher[Int]` in a program that declares
     // its own `struct Hasher[T]`): keep the type arguments so the
@@ -12325,6 +12779,7 @@ fn extract_enum_decl(
     let args : Array[Ty] = []
     let param_names : Array[String] = []
     let param_kinds : Array[SubParamKind] = []
+    let mut_flags : Array[Bool] = []
     match constr.args {
       None => ()
       Some(arg_list) =>
@@ -12343,6 +12798,7 @@ fn extract_enum_decl(
               param_kinds.push(Positional)
             }
           }
+          mut_flags.push(arg.mut_)
           args.push(extract_type(arg.ty, type_params, ctx))
         }
     }
@@ -12358,6 +12814,7 @@ fn extract_enum_decl(
       param_names,
       param_kinds,
       tag,
+      mut_flags,
     })
   }
   // Explicit tags must fit the header's low byte and not collide
@@ -12760,6 +13217,10 @@ fn extract_impl(
       // its impls route through `receiver_ty_args` like the other
       // builtin containers.
       | "Iter"
+      // `Iter2[X, Y]` degrades to `Iter[(X, Y)]` at extraction
+      // (like `extract_type`'s `Iter2` arm), so an `impl Debug
+      // for Iter2[A, B]` keeps the degraded `TyIter` self type.
+      | "Iter2"
       // `StringBuilder` / `Hasher` / `ArgsLoc` are plain
       // prelude-injected structs (synthesized declarations); their
       // impls route through `receiver_ty` like the other builtin
@@ -14569,6 +15030,7 @@ fn extract_program_with_prefix(
     type_aliases: Map([]),
     valtype_tuples: Map([]),
     tuple_structs: Map([]),
+    declared_variant_names: Map([]),
     declared_types: Map([]),
     target,
   }
@@ -14619,6 +15081,34 @@ fn extract_program_with_prefix(
                 )
               }
             _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  // Enum variant names are collected in a first pass so a bare
+  // constructor call may precede the enum's declaration: the
+  // constructor site desugars `Variant(args...)` to the ordinary
+  // enum construction only when the name is registered here, which
+  // keeps a user variant spelled like a builtin container
+  // (`Map` in `debug::Repr`) from being mistaken for the builtin
+  // container constructor. Both the bare spelling and the
+  // effective internal (prefixed) spelling are registered.
+  for impl_ in impls {
+    match impl_ {
+      TopTypeDef(decl) =>
+        if cfg_accepted(decl.attrs, target) {
+          let constrs : @list.List[@syntax.ConstrDecl] = match decl.components {
+            Variant(constrs) => constrs
+            Error(EnumPayload(constrs)) => constrs
+            _ => @list.List([])
+          }
+          for constr in constrs.to_array() {
+            ctx.declared_variant_names.set(constr.name.name, true)
+            ctx.declared_variant_names.set(
+              decl_type_prefix(ctx) + constr.name.name,
+              true,
+            )
           }
         }
       _ => ()
@@ -16164,6 +16654,7 @@ fn collect_import_ctx(
     type_aliases: Map([]),
     valtype_tuples: Map([]),
     tuple_structs: Map([]),
+    declared_variant_names: Map([]),
     declared_types: Map([]),
     target: "native",
   }
