@@ -1012,6 +1012,16 @@ priv enum SubExpr {
   /// `SStructLit`; without a resolvable struct expectation it is
   /// rejected. `loc` is kept for that diagnostic.
   SAnonRecordLit(Array[(String, SubExpr)], @basic.Location)
+  /// `expr as &Trait` (core trait-object cast): coerce a concrete
+  /// value to the trait-object type `&Trait`. Typecheck validates
+  /// that an `impl Trait for Self` exists for the value's type and
+  /// lowers to an identity: the subset has no vtable, so the
+  /// object type is an opaque `ptr` placeholder exactly like
+  /// `TyObject`/`ResObject` elsewhere, and method dispatch on it
+  /// goes through the blanket impl (see `check_builtin_method_call`
+  /// / `find_impl`'s `Self` fallback). The trait name is the
+  /// resolved `TyObject` name, as extracted from `&Trait`.
+  SCast(SubExpr, Ty)
   /// `x.field` (struct field read; also used for enum payload access
   /// only via `match` patterns, never directly).
   SField(SubExpr, String)
@@ -2290,6 +2300,7 @@ fn parse_hex_float(text : String) -> Double raise FrontendError {
   // round-to-nearest-even decision needs.
   let mut mantissa : UInt64 = 0UL
   let mut kept = 0
+  let mut total_digits = 0
   let mut frac_digits = 0
   let mut sticky = false
   let mut saw_digit = false
@@ -2315,6 +2326,7 @@ fn parse_hex_float(text : String) -> Double raise FrontendError {
       None => raise invalid
       Some(d) => {
         saw_digit = true
+        total_digits = total_digits + 1
         if seen_point {
           frac_digits = frac_digits + 1
         }
@@ -2328,10 +2340,23 @@ fn parse_hex_float(text : String) -> Double raise FrontendError {
       }
     }
   }
-  if !saw_digit || i >= text.length() {
+  if !saw_digit {
     raise invalid
   }
-  // 'p' / 'P' exponent, required by the hex-float grammar.
+  // 'p' / 'P' exponent. MoonBit's grammar makes it optional
+  // (`0x3.243F6A8885A308CA8A54` means exponent 0); when present
+  // it follows the digits, when absent the exponent is 0.
+  if i >= text.length() {
+    // Digits beyond the 16 kept ones shift the mantissa right by
+    // 4 bits each, so they belong in the scale.
+    let scale0 : Int64 =
+      -4L * frac_digits.to_int64() + 4L * (total_digits - kept).to_int64()
+    return if mantissa == 0UL {
+      if negative { -0.0 } else { 0.0 }
+    } else {
+      hex_float_from_mantissa(mantissa, scale0, sticky, negative)
+    }
+  }
   let mut j = i + 1
   let mut sign : Int64 = 1L
   if j < text.length() {
@@ -2362,10 +2387,23 @@ fn parse_hex_float(text : String) -> Double raise FrontendError {
   if exp_digits == 0 || j != text.length() {
     raise invalid
   }
+  let scale : Int64 = sign * exp_value - 4L * frac_digits.to_int64() +
+    4L * (total_digits - kept).to_int64()
+  hex_float_from_mantissa(mantissa, scale, sticky, negative)
+}
+
+///| Convert an accumulated hex mantissa (value = mantissa * 2^scale,
+/// with `sticky` marking a non-zero discarded tail) into a Double
+/// with round-to-nearest-even, applying the sign by negation.
+fn hex_float_from_mantissa(
+  mantissa : UInt64,
+  scale : Int64,
+  sticky : Bool,
+  negative : Bool,
+) -> Double {
   if mantissa == 0UL {
     return if negative { -0.0 } else { 0.0 }
   }
-  let scale : Int64 = sign * exp_value - 4L * frac_digits.to_int64()
   // `unbiased` is the exponent of the most significant bit:
   // value = 1.f * 2^unbiased.
   let top_bit = 63 - count_leading_zeros_u64(mantissa)
@@ -12487,6 +12525,24 @@ fn extract_expr(
         entries.push((key_units, extract_expr(elem.expr, ctx)))
       }
       SMapLit(entries)
+    }
+    As(expr~, trait_~, loc~) => {
+      // `expr as &Trait`: a trait-object cast. The parser marks
+      // the target `TypeName` with `is_object` for the `&Trait`
+      // spelling; only that form is supported. The name is
+      // resolved like a type reference (qualified and `using`
+      // spellings mangle the same way), then carried as
+      // `TyObject(name)` exactly as the `Object` type arm does.
+      if !trait_.is_object {
+        raise error_at(
+          loc,
+          "'as' casts only support trait-object targets ('&Trait') in the subset",
+        )
+      }
+      SCast(
+        extract_expr(expr, ctx),
+        TyObject(resolve_type_name(trait_.name, ctx, trait_.loc)),
+      )
     }
     RecordUpdate(type_name~, record~, fields~, loc~) => {
       let extracted : Array[(String, SubExpr)] = []

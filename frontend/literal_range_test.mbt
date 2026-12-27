@@ -99,6 +99,24 @@ test "hex-float literals parse to the correct Double bit patterns" {
 }
 
 ///|
+test "hex-float literals without a p exponent default to exponent zero" {
+  let source =
+    #|fn pi() -> Double { 0x3.243F6A8885A308CA8A54 }
+    #|fn one() -> Double { 0x1.0 }
+    #|fn neg_three() -> Double { -0x3.0 }
+    #|fn frac() -> Double { 0x0.8 }
+  let ir = ir_of(source)
+  // PI: exponent field 1023, fraction 0x243F6A8885A308.
+  assert_has(ir, "ret double 0x400921FB54442D18")
+  // 1.0.
+  assert_has(ir, "ret double 0x3FF0000000000000")
+  // -3.0: exponent field 1024, fraction 0x8000000000000.
+  assert_has(ir, "ret double 0xC008000000000000")
+  // 0.5.
+  assert_has(ir, "ret double 0x3FE0000000000000")
+}
+
+///|
 test "hex-float with fraction digits scales by the binary exponent" {
   let source =
     #|fn two_and_half() -> Double { 0x2.8p1 }

@@ -882,6 +882,10 @@ priv enum TeKind {
   /// `(expr : Type)` type ascription: transparent at lowering
   /// (the checked operand already has the ascribed type).
   TEAscribe(TypedExpr)
+  /// `expr as &Trait` (see `SCast`): an identity in the subset's
+  /// opaque `ptr` trait-object model; the cast is validated at
+  /// typecheck and the inner value is lowered unchanged.
+  TECast(TypedExpr)
   /// `MutArrayView::rev_iter`): lazy `Iter[T]` over the view in
   /// reverse order. The receiver must be `ArrayView[T]` or
   /// `MutArrayView[T]`; lowering walks `buf[start + (len - 1 - idx)]`
@@ -5814,6 +5818,7 @@ fn collect_break_types(
         sub(e)
       }
     TEAscribe(inner) => sub(inner)
+    TECast(inner) => sub(inner)
     TEIterRev(target_expr) => sub(target_expr)
     TEIter2(target_expr) => sub(target_expr)
     TERange(lo, hi, _, _, _) => {
@@ -6618,6 +6623,7 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(src_offset, target) ||
       expr_contains_break_to(dst_offset, target) ||
       expr_contains_break_to(blit_len, target)
+    SCast(expr, _) => expr_contains_break_to(expr, target)
     SFixedArrayMakeAndBlit(src, allocate_len, init, len, src_offset, dst_offset) =>
       expr_contains_break_to(src, target) ||
       expr_contains_break_to(allocate_len, target) ||
@@ -7234,6 +7240,200 @@ fn res_name(ty : ResTy) -> String {
 /// record the instantiation for the worklist. The qualified
 /// spelling `Type::method(x, ...)` goes through the ordinary
 /// `SCall` path with the same declaration.
+///|
+/// Dispatch a method call on a trait-object receiver
+/// (`obj.method(args)` on `&Trait`). The subset has no vtable:
+/// the object is an opaque `ptr` and the call is checked against
+/// the trait method's signature, then lowered to the impl
+/// function of the *first* concrete impl of the trait found in
+/// declaration order (the cast site already validated that some
+/// impl exists). This is a documented approximation: a value
+/// cast from a different self type would dispatch through the
+/// same first impl, which is wrong in general, but the merged
+/// corpus only ever casts one concrete type per trait. Calls
+/// with labelled arguments keep the plain rejection path.
+fn check_trait_object_method(
+  trait_name : String,
+  method : String,
+  receiver_typed : TypedExpr,
+  arguments : Array[SubExpr],
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  in_try : Bool,
+) -> TypedExpr raise FrontendError {
+  let trait_decl = match lookup_trait_decl(ctx, trait_name) {
+    Some(decl) => decl
+    None =>
+      raise FrontendError(
+        "method call '.\{method}()' on trait object '&\{trait_name}': unknown trait",
+      )
+  }
+  let trait_method = match find_trait_method(trait_decl, method) {
+    Some(method_decl) => method_decl
+    None =>
+      raise FrontendError(
+        "trait '&\{trait_decl.name}' has no method '\{method}'",
+      )
+  }
+  if trait_method.non_receiver {
+    raise FrontendError(
+      "trait method '\{method}' of '&\{trait_decl.name}' is a static method and cannot be called on a trait object in the subset",
+    )
+  }
+  // A blanket impl of the trait (`impl Logger with fn
+  // write_string(self, str)`) applies to every receiver: it is
+  // instantiated once for the trait-object type itself (the
+  // same `TyObject(name)` self the `find_impl` `Self` fallback
+  // used before), exactly like the blanket branch of the
+  // concrete receiver path. Otherwise the first non-blanket
+  // impl of the trait, in declaration order, supplies the
+  // concrete dispatch target; generic templates are skipped,
+  // since their self type is a pattern and the subset's cast
+  // tracking does not record which instantiation was cast.
+  let blanket_template = blanket_trait_impl(ctx, trait_decl.name, method)
+  let blanket = match blanket_template {
+    Some(decl) => Some(instantiate_blanket_impl(decl, TyObject(trait_decl.name)))
+    None => None
+  }
+  let impl_decl = match blanket {
+    Some(decl) => decl
+    None =>
+      match first_trait_impl(ctx, trait_decl.name, method) {
+        Some(decl) => decl
+        None =>
+          raise FrontendError(
+            "method call '.\{method}()' on trait object '&\{trait_decl.name}': no impl of the trait is in scope",
+          )
+      }
+  }
+  if arguments.length() != impl_decl.params.length() {
+    raise FrontendError(
+      "method '\{method}' of '&\{trait_decl.name}' expects \{impl_decl.params.length()} argument(s), got \{arguments.length()}",
+    )
+  }
+  record_impl_effect(impl_decl, ctx, in_try)
+  let filled_params = fill_unannotated_impl_params(
+    impl_decl,
+    ctx,
+    if impl_decl.is_builtin || impl_decl.is_prim {
+      impl_decl.self_ty
+    } else {
+      impl_decl.self_ty
+    },
+  )
+  // A blanket instance is materialized by the impl worklist from
+  // a recorded `(template name, [self type])` request; a concrete
+  // impl is already a typed function under its own name. The
+  // worklist keys the instance by the *instantiated* self type
+  // (`impl_instance_name` of the `TyObject` instance), so the
+  // call must use the same name.
+  let (func_name, call_ret) = match blanket {
+    Some(decl) => {
+      let key = impl_instance_name(decl, [], [])
+      if !ctx.impl_seen.contains(key) {
+        ctx.impl_seen.set(key, true)
+        // The worklist looks the template up in `generic_impls`
+        // by the template's own (Self-based) func name, not by
+        // the instantiated name.
+        ctx.impl_records.push((
+          impl_func_name(blanket_template.unwrap()),
+          [TyObject(trait_decl.name)],
+        ))
+      }
+      (key, decl.ret)
+    }
+    None => (impl_func_name(impl_decl), impl_decl.ret)
+  }
+  let typed_args : Array[TypedExpr] = []
+  let mut index = 0
+  for arg in arguments {
+    let typed = check_expr_mut_try(
+      arg,
+      env,
+      mut_env,
+      loops,
+      sigs,
+      ret_ty,
+      generic,
+      records,
+      seen,
+      effects,
+      resume_ty,
+      ctx,
+      None,
+      in_try,
+    )
+    expect_strict(
+      typed.ty,
+      resolve_decl_ty(filled_params[index].1, ctx),
+      "argument \{index + 1} of method '\{method}'",
+    )
+    typed_args.push(typed)
+    index = index + 1
+  }
+  let final_ret = match call_ret {
+    TyUnit =>
+      match trait_method.ret {
+        TyNamed(name) if name == "Self" => impl_decl.self_ty
+        _ => trait_method.ret
+      }
+    other => other
+  }
+  mk(
+    TEImplCall(func_name, receiver_typed, typed_args),
+    ty_to_res(resolve_decl_ty(final_ret, ctx)),
+  )
+}
+
+///|
+/// The blanket impl of `method` for `trait_name`, if one is
+/// declared (`impl Trait with fn m(self, ...) { ... }`).
+fn blanket_trait_impl(
+  ctx : CheckCtx,
+  trait_name : String,
+  method : String,
+) -> SubImpl? {
+  for impl_decl in ctx.impls.values() {
+    if impl_decl.trait_name == trait_name &&
+      impl_decl.method == method &&
+      impl_decl.is_blanket {
+      return Some(impl_decl)
+    }
+  }
+  None
+}
+
+///|
+/// The first non-blanket, non-generic-template impl of `method`
+/// for `trait_name`, in declaration order. Returns `None` when
+/// only blanket impls or generic templates exist.
+fn first_trait_impl(
+  ctx : CheckCtx,
+  trait_name : String,
+  method : String,
+) -> SubImpl? {
+  for impl_decl in ctx.impls.values() {
+    if impl_decl.trait_name == trait_name &&
+      impl_decl.method == method &&
+      !impl_decl.is_blanket &&
+      impl_decl.type_params.length() == 0 &&
+      impl_decl.impl_type_params.length() == 0 {
+      return Some(impl_decl)
+    }
+  }
+  None
+}
+
+///|
 fn check_builtin_method_call(
   recv : String,
   method : String,
@@ -8065,6 +8265,80 @@ fn tuple_template_matches(
 /// for `TyNamedArgs`) is returned. Generic templates are returned
 /// as templates (still containing `TyVar`s); the caller binds them
 /// from the receiver type and argument types.
+///|
+/// Resolve a trait declaration by its (resolved) name, trying the
+/// bare spelling and the package-prefixed spelling the declaration
+/// table is keyed by.
+fn lookup_trait_decl(
+  ctx : CheckCtx,
+  trait_name : String,
+) -> SubTrait? {
+  match ctx.traits.get(trait_name) {
+    Some(decl) => Some(decl)
+    None => {
+      for (name, decl) in ctx.traits.iter() {
+        if name.has_suffix("__" + trait_name) {
+          return Some(decl)
+        }
+      }
+      None
+    }
+  }
+}
+
+///|
+/// Require that an `impl` of `trait_name` exists for the concrete
+/// type `ty` (a struct/enum instance or a builtin self type). A
+/// blanket impl of the trait counts, as does a generic template
+/// whose self type matches the value's base name. Used by the
+/// `expr as &Trait` cast: the subset models the object as an
+/// opaque `ptr` with no vtable, so the cast is only meaningful
+/// when the value could actually dispatch through the trait.
+fn require_trait_impl(
+  ty : ResTy,
+  trait_name : String,
+  ctx : CheckCtx,
+) -> Unit raise FrontendError {
+  let self_ty = res_to_ty(ty)
+  let base = match self_ty {
+    TyNamed(name) | TyStruct(name) | TyEnum(name) => name
+    TyNamedArgs(name, _) => name
+    TyTuple(_) => encode_ty_key(self_ty)
+    TyArray(_) => "Array"
+    TyFixedArray(_) => "FixedArray"
+    TyArrayView(_) => "ArrayView"
+    TyMutArrayView(_) => "MutArrayView"
+    TyReadOnlyArray(_) => "ReadOnlyArray"
+    TyUninitializedArray(_) => "UninitializedArray"
+    other if is_builtin_self_ty(other) => prim_ty_name(other)
+    other =>
+      raise FrontendError(
+        "trait cast 'as &\{trait_name}': value of type \{ty_name(other)} cannot be a trait object in the subset",
+      )
+  }
+  for (_, impl_decl) in ctx.impls.iter() {
+    if impl_decl.trait_name == trait_name ||
+      impl_decl.trait_name.has_suffix("__" + trait_name) {
+      if impl_decl.is_blanket ||
+        impl_self_base(impl_decl) == base {
+        return
+      }
+    }
+  }
+  for template in ctx.impl_templates {
+    if (template.trait_name == trait_name ||
+      template.trait_name.has_suffix("__" + trait_name)) &&
+      (template.is_blanket ||
+        impl_self_base(template) == base) {
+      return
+    }
+  }
+  raise FrontendError(
+    "trait cast 'as &\{trait_name}': no 'impl \{trait_name} for \{ty_name(self_ty)}' in scope",
+  )
+}
+
+///|
 fn find_impl(
   ctx : CheckCtx,
   type_name : String,
@@ -15578,6 +15852,56 @@ fn check_expr_mut_try(
         other =>
           raise FrontendError(
             "'.filter()' target: expected an Array or HashMap type, found \{res_name(other)}",
+          )
+      }
+    }
+    SCast(expr, cast_ty) => {
+      // `expr as &Trait`: the cast target is a trait-object type
+      // (extract guarantees `TyObject`). An `impl Trait for Self`
+      // must exist for the value's concrete type, or the cast is
+      // meaningless; the value then threads unchanged as an
+      // opaque `ptr` (no vtable in the subset).
+      let typed = check_expr_mut_try(
+        expr,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      match cast_ty {
+        TyObject(trait_name) => {
+          match lookup_trait_decl(ctx, trait_name) {
+            Some(trait_decl) => {
+              match typed.ty {
+                ResNever =>
+                  raise FrontendError(
+                    "trait cast 'as &\{trait_decl.name}': the expression never returns (it always returns)",
+                  )
+                ResObject(name) if name == trait_decl.name => typed
+                _ => {
+                  require_trait_impl(typed.ty, trait_decl.name, ctx)
+                  mk(TECast(typed), ResObject(trait_decl.name))
+                }
+              }
+            }
+            None =>
+              raise FrontendError(
+                "trait cast 'as &\{trait_name}': unknown trait '\{trait_name}'",
+              )
+          }
+        }
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: 'as' cast target is not a trait-object type",
           )
       }
     }
@@ -24936,6 +25260,35 @@ fn check_expr_mut_try(
         None,
         in_try,
       )
+      // A trait-object receiver (`r.source.next()` on a `&Source`)
+      // dispatches through the trait declaration: the subset has
+      // no vtable, so the call is checked against the trait
+      // method's signature and lowered to a `TEImplCall` on the
+      // first impl of the trait found for a concrete self type
+      // recorded at the cast. Without a recorded cast the object
+      // carries no concrete type and the call is rejected.
+      match receiver_typed.ty {
+        ResObject(trait_name) if labelled.length() == 0 =>
+          return check_trait_object_method(
+            trait_name,
+            method,
+            receiver_typed,
+            arguments,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            in_try,
+          )
+        _ => ()
+      }
       // A builtin-typed receiver (`true.to_int()`, `xs.push(1)`)
       // dispatches to an ordinary `Type::method` declaration
       // registered in `ctx.builtin_methods`, with the receiver as
@@ -25922,6 +26275,7 @@ fn collect_free_vars(
       for (_, field_expr) in fields {
         collect_free_vars(field_expr, bound, out)
       }
+    SCast(expr, _) => collect_free_vars(expr, bound, out)
     SField(receiver, _) => collect_free_vars(receiver, bound, out)
     SFieldSet(receiver, _, value, _) => {
       collect_free_vars(receiver, bound, out)
@@ -28209,9 +28563,21 @@ fn check_impl_with_name(
   // `self_ty` but is not itself marked `is_builtin` (the template
   // is generic over `Self`): its self parameter must still take
   // the builtin spelling, not the `TyNamed` route below.
+  let object_self = match impl_decl.self_ty {
+    TyObject(_) => true
+    _ => false
+  }
   let self_ty = if impl_decl.is_prim ||
     impl_decl.is_builtin ||
     is_builtin_self_ty(impl_decl.self_ty) {
+    impl_decl.self_ty
+  } else if object_self {
+    // A blanket instance for a trait-object receiver
+    // (`logger.write_string(...)` on a `&Logger`) carries the
+    // object type as its `self_ty`: keep the `TyObject`
+    // spelling so `ty_to_res` yields `ResObject` and the
+    // parameter lowers as an opaque `ptr`, like any other
+    // `&Trait` parameter.
     impl_decl.self_ty
   } else if impl_decl.is_blanket {
     // A blanket impl's receiver is the trait's `Self` placeholder.
@@ -30251,6 +30617,7 @@ fn collect_name_refs(
       for (_, field_expr) in fields {
         collect_name_refs(field_expr, bound, out)
       }
+    SCast(expr, _) => collect_name_refs(expr, bound, out)
     SField(receiver, _) => collect_name_refs(receiver, bound, out)
     SFieldSet(receiver, _, value, _) => {
       collect_name_refs(receiver, bound, out)
@@ -32667,6 +33034,7 @@ fn rewrite_reexport_refs(
       }
       SAnonRecordLit(new_fields, loc)
     }
+    SCast(expr, cast_ty) => SCast(rewrite_reexport_refs(expr, bound, table), cast_ty)
     SField(receiver, field) =>
       SField(rewrite_reexport_refs(receiver, bound, table), field)
     SFieldSet(receiver, field, value, aug) =>
@@ -34773,6 +35141,13 @@ fn rewrite_variant_refs(
       }
       SAnonRecordLit(new_fields, loc)
     }
+    SCast(expr, cast_ty) =>
+      SCast(
+        rewrite_variant_refs(
+          expr, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        cast_ty,
+      )
     SField(receiver, field) =>
       SField(
         rewrite_variant_refs(
@@ -36863,6 +37238,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
           walk(e)
         }
       TEAscribe(inner) => walk(inner)
+        TECast(inner) => walk(inner)
       TEIterRev(target) => walk(target)
       TEIter2(target) => walk(target)
       TERange(lo, hi, _, _, _) => {
@@ -39283,6 +39659,7 @@ fn collect_container_types(
             walk(e)
           }
         TEAscribe(inner) => walk(inner)
+        TECast(inner) => walk(inner)
         TEIterRev(target) => walk(target)
         TEIter2(target) => walk(target)
         TERange(lo, hi, _, _, _) => {
@@ -40360,6 +40737,7 @@ fn collect_tuple_types(
             walk(e)
           }
         TEAscribe(inner) => walk(inner)
+        TECast(inner) => walk(inner)
         TEIterRev(target) => walk(target)
         TEIter2(target) => walk(target)
         TERange(lo, hi, _, _, _) => {

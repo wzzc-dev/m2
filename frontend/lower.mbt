@@ -3997,6 +3997,7 @@ fn Lowerer::lower_expr(
     return None
   }
   match expr.kind {
+    TECast(inner) => self.lower_expr(inner, env, mut_env, loops)
     TEAscribe(inner) => self.lower_expr(inner, env, mut_env, loops)
     TEIntLit(value) => Some((self.ctx.getConstInt32(value) : &@IR.Value))
     TEInt64Lit(value) => Some((self.ctx.getConstInt64(value) : &@IR.Value))
