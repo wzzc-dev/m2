@@ -331,10 +331,12 @@ fn Lowerer::param_type_for_ty(
       raise FrontendError(
         "internal lowering error: uninstantiated type parameter '\{name}' reached lowering",
       )
-    TyIter(_) =>
-      raise FrontendError(
-        "internal lowering error: Iter type reached lowering as a value type",
-      )
+    // An `Iter[T]` parameter crosses the boundary as its
+    // heap-allocated next-closure (a counted function value), the
+    // same `ptr` representation as a closure-ified `Iter[T]`
+    // return; `lower_function` wraps the incoming pointer in an
+    // `IterConstrCursor` for the body.
+    TyIter(_) => (self.ptr_ty : &@IR.Type)
   }
 }
 
@@ -4789,8 +4791,10 @@ fn Lowerer::lower_expr(
               "internal lowering error: call argument never returns",
             )
           ResIter(_) =>
-            raise FrontendError(
-              "internal lowering error: Iter value reached lowering as a materialized value",
+            // An `Iter[T]` parameter receives the argument as its
+            // next-closure; the callee owns the transferred reference.
+            arg_values.push(
+              self.lower_iter_arg_as_closure(arg, env, mut_env, loops),
             )
         }
       }
@@ -6939,9 +6943,16 @@ fn Lowerer::lower_expr(
       )
       let arg_values : Array[&@IR.Value] = [receiver_value]
       for arg in args {
-        arg_values.push(
-          self.lower_as_value(arg, env, mut_env, loops, "method argument"),
-        )
+        match arg.ty {
+          ResIter(_) =>
+            arg_values.push(
+              self.lower_iter_arg_as_closure(arg, env, mut_env, loops),
+            )
+          _ =>
+            arg_values.push(
+              self.lower_as_value(arg, env, mut_env, loops, "method argument"),
+            )
+        }
       }
       let call = self.builder.createCall(func, arg_values)
       match expr.ty {
@@ -8835,6 +8846,10 @@ fn Lowerer::lower_closure(
   }
   let body_env : Map[String, &@IR.Value] = Map([])
   let body_mut : Map[String, &@IR.Value] = Map([])
+  // `TyIter` parameters arrive as a next-closure and are installed
+  // as cursors in `iter_bindings` by the parameter loop; the
+  // parameter scope owns them (see below).
+  let iter_param_cursors : Array[(String, IterCursor)] = []
   let mut arg_index = 1
   for pair in params {
     let (param_name, param_ty) = pair
@@ -8894,10 +8909,25 @@ fn Lowerer::lower_closure(
         raise FrontendError(
           "internal lowering error: closure parameter has uninstantiated type parameter '\{name}'",
         )
-      TyIter(_) =>
-        raise FrontendError(
-          "internal lowering error: Iter type reached lowering as a value type",
+      TyIter(elem) => {
+        // Like a top-level `TyIter` parameter: the caller passed the
+        // next-closure; install it as a cursor for the body. The
+        // parameter scope below owns it (see the `TyIter` arm after
+        // the loop), so it is dropped once on return / fall-through.
+        let elem_res = ty_to_res(elem)
+        body_env.set(param_name, (arg : &@IR.Value))
+        let cursor = IterConstrCursor(
+          (arg : &@IR.Value),
+          elem_res,
+          ResFn(
+            [],
+            ResEnum("Option__" + encode_ty_key(res_to_ty(elem_res))),
+            None,
+          ),
         )
+        self.iter_bindings.push((param_name, cursor))
+        iter_param_cursors.push((param_name, cursor))
+      }
     }
     arg_index = arg_index + 1
   }
@@ -9023,6 +9053,17 @@ fn Lowerer::lower_closure(
         None => ()
       }
     }
+  }
+  for (_, cursor) in iter_param_cursors {
+    // The cursor owns the next-closure reference the caller
+    // transferred; `iter_cursor_cleanup` drops it once, whether
+    // the body returns early (`unwind_scopes`) or falls through.
+    param_scope.push({
+      ty: ResFn([], ResUnit, None),
+      value: None,
+      slot: None,
+      cursor: Some(cursor),
+    })
   }
   let depth_before = self.drop_scopes.length()
   self.drop_scopes.push(param_scope)
@@ -9196,14 +9237,19 @@ fn Lowerer::call_closure_value(
           "internal lowering error: closure call argument never returns",
         )
       ResIter(_) =>
-        raise FrontendError(
-          "internal lowering error: Iter value reached lowering as a materialized value",
+        arg_values.push(
+          self.lower_iter_arg_as_closure(arg, env, mut_env, loops),
         )
     }
   }
   let ir_param_types : Array[&@IR.Type] = [(self.ptr_ty : &@IR.Type)]
   for param_ty in param_tys {
-    ir_param_types.push(self.value_type(param_ty))
+    match param_ty {
+      // An `Iter[T]` parameter crosses the boundary as its
+      // next-closure, like a top-level function parameter.
+      ResIter(_) => ir_param_types.push((self.ptr_ty : &@IR.Type))
+      _ => ir_param_types.push(self.value_type(param_ty))
+    }
   }
   let function_type = self.ctx.getFunctionType(
     match ret_res {
@@ -9297,6 +9343,10 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
   // parameters keep the plain `env` binding.
   let param_cell_names : Array[(String, &@IR.Value)] = []
   let param_cell_set : Map[String, Bool] = Map([])
+  // Iter-typed parameters are cursors installed in `iter_bindings`
+  // during the parameter loop; `param_scope` owns each cursor so
+  // the next-closure reference is dropped exactly once at exit.
+  let iter_param_cursors : Array[(String, IterCursor)] = []
   let mut index = 0
   for pair in func.params {
     let (param_name, param_ty) = pair
@@ -9376,10 +9426,25 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
         raise FrontendError(
           "internal lowering error: parameter '\{param_name}' of '\{func.name}' has uninstantiated type parameter '\{name}'",
         )
-      TyIter(_) =>
-        raise FrontendError(
-          "internal lowering error: Iter type reached lowering as a value type",
+      TyIter(elem) => {
+        // The caller materialized the argument as a heap-allocated
+        // next-closure (`ptr`, owned by this parameter). Install it
+        // as a cursor for the body, exactly like a bound `let` Iter
+        // (`lower_let_iter`): the cursor is owned by `param_scope`
+        // below and cleaned up once at function exit, so
+        // `for x in it` / `it.next()` / `it.collect()` borrow it
+        // through `iter_bindings`. The element type fixes the
+        // `Option` return shape of the next-closure.
+        let elem_res = ty_to_res(elem)
+        let option_ty = ResEnum("Option__" + encode_ty_key(res_to_ty(elem_res)))
+        let cursor = IterConstrCursor(
+          (arg : &@IR.Value),
+          elem_res,
+          ResFn([], option_ty, None),
         )
+        self.iter_bindings.push((param_name, cursor))
+        iter_param_cursors.push((param_name, cursor))
+      }
     }
     index = index + 1
   }
@@ -9414,6 +9479,17 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
         None => ()
       }
     }
+  }
+  for (_, cursor) in iter_param_cursors {
+    // The cursor owns the next-closure reference the caller
+    // transferred; `iter_cursor_cleanup` drops it once, whether
+    // the body returns early (`unwind_scopes`) or falls through.
+    param_scope.push({
+      ty: ResFn([], ResUnit, None),
+      value: None,
+      slot: None,
+      cursor: Some(cursor),
+    })
   }
   let depth_before = self.drop_scopes.length()
   self.drop_scopes.push(param_scope)
@@ -31456,6 +31532,209 @@ fn substitute_self(expr : TypedExpr, replacement : TypedExpr) -> TypedExpr {
       { kind: TEIterRev(replacement), ty: expr.ty, }
     }
     _ => expr
+  }
+}
+
+///|
+/// Materialize an `Iter[T]` argument expression as the heap-allocated
+/// next-closure (`ptr`, owned by the caller) that a `TyIter`
+/// parameter receives: the callee wraps the incoming pointer in an
+/// `IterConstrCursor` (`lower_function`). Supported shapes mirror the
+/// cursor roots `build_iter_cursor` knows how to drain:
+///
+/// - `TEIterConstr` (and `TEIf`/`TESeq`/`TEReturn` spines over it)
+///   via `lower_iter_constr_value`, whose result is already the
+///   next-closure;
+/// - `TEIterEmpty` (`[||]`) via the always-`None` closure synthesis
+///   `build_iter_cursor` uses;
+/// - `TEIter` over an `Array[T]` target: a synthesized next-closure
+///   capturing the array pointer and a fresh `i32` index cell, so
+///   each pull reads `array[idx]` and bumps the cell (the env keeps
+///   its own reference to the array, so the callee may outlive the
+///   call site's binding);
+/// - `TEIterLit` (`[| ... |]`): materialize the elements into a
+///   fresh `Array[T]` and reuse the `Array` next-closure.
+///
+/// Other chain shapes (ranges, views, stages, ...) have no
+/// next-closure form in the subset yet, so they fail with a clear
+/// error instead of materializing a wrong value.
+fn Lowerer::lower_iter_arg_as_closure(
+  self : Lowerer,
+  expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value raise {
+  let elem_ty = match expr.ty {
+    ResIter(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: Iter-typed parameter argument has non-Iter type \{res_name(expr.ty)}",
+      )
+  }
+  let instance = instance_key("Option", [res_to_ty(elem_ty)])
+  let option_ty = ResEnum(instance)
+  match expr.kind {
+    TEVar(name) => {
+      // A bound Iter variable: the binding's cursor is the source.
+      // An `IterConstrCursor` already holds the next-closure, so
+      // hand the callee its own reference (the binding's scope
+      // still owns the original); other cursor shapes are
+      // array/source drains with no next-closure form yet.
+      match self.lookup_iter_binding(name) {
+        Some(IterConstrCursor(closure, _, closure_ty)) => {
+          self.incref(closure_ty, closure)
+          closure
+        }
+        Some(_) =>
+          raise FrontendError(
+            "Iter-typed parameter arguments bound to a non-constructor Iter are not yet supported in the subset",
+          )
+        None =>
+          raise FrontendError(
+            "internal lowering error: Iter-typed parameter argument '\{name}' has no bound cursor",
+          )
+      }
+    }
+    TEIterConstr(_, _, _) | TEIf(_, _, _) | TESeq(_, _) | TEReturn(_) =>
+      match self.lower_iter_constr_value(expr, env, mut_env, loops) {
+        Some(closure) => closure
+        None =>
+          raise FrontendError(
+            "internal lowering error: Iter constructor argument produced no next-closure",
+          )
+      }
+    TEIterEmpty(_) => {
+      let parent = self.builder.getInsertFunction()
+      self.lower_closure(
+        [],
+        TyEnum(instance),
+        false,
+        mk(TEEnumConstr(instance, "None", []), option_ty),
+        [],
+        env,
+        mut_env,
+        loops,
+        parent.getName().unwrap(),
+      )
+    }
+    TEIter(_) | TEIterLit(_, _) => {
+      let (array_expr, array_ty) = match expr.kind {
+        TEIter(t) => (t, t.ty)
+        TEIterLit(elements, lit_elem) =>
+          (
+            { kind: TEArrayLit(elements), ty: ResArray(lit_elem), },
+            ResArray(lit_elem),
+          )
+        _ =>
+          raise FrontendError(
+            "internal lowering error: unexpected Iter argument shape in array next-closure build",
+          )
+      }
+      let array_ptr = match self.lower_expr(array_expr, env, mut_env, loops) {
+        Some(ptr) => ptr
+        None =>
+          raise FrontendError(
+            "internal lowering error: Iter argument array produced no value",
+          )
+      }
+      let elem_res = match array_ty {
+        ResArray(elem) => elem
+        _ =>
+          raise FrontendError(
+            "Iter-typed parameter arguments must iterate an Array, found \{res_name(array_ty)}",
+          )
+      }
+      let len_value = self.array_len_value(array_ptr)
+      let array_name = "__iter_param_array_" + self.fresh_name("a")
+      let idx_name = "__iter_param_idx_" + self.fresh_name("i")
+      let len_name = "__iter_param_len_" + self.fresh_name("l")
+      // The synthetic next-closure reads the array through an
+      // immutable capture (the env takes its own reference, so the
+      // array outlives this call), advances an `i32` index cell, and
+      // returns the captured length, so each pull is
+      // `if idx < len { idx = idx + 1; Some(array[idx]) } else { None }`
+      // — the same shape as `TEIter` over an `Array[T]` source.
+      let body = mk(
+        TEIf(
+          mk(
+            TEBin("<", mk(TEVar(idx_name), ResInt), mk(TEVar(len_name), ResInt)),
+            ResBool,
+          ),
+          mk(
+            TESeq(
+              [
+                mk(
+                  TEAssign(
+                    idx_name,
+                    mk(
+                      TEBin(
+                        "+",
+                        mk(TEVar(idx_name), ResInt),
+                        mk(TEIntLit(1), ResInt),
+                      ),
+                      ResInt,
+                    ),
+                    None,
+                  ),
+                  ResUnit,
+                ),
+              ],
+              mk(
+                TEEnumConstr(instance, "Some", [
+                  mk(
+                    TEIndexGet(
+                      mk(TEVar(array_name), ResArray(elem_res)),
+                      mk(TEVar(idx_name), ResInt),
+                    ),
+                    elem_res,
+                  ),
+                ]),
+                option_ty,
+              ),
+            ),
+            option_ty,
+          ),
+          Some(mk(TEEnumConstr(instance, "None", []), option_ty)),
+        ),
+        option_ty,
+      )
+      let capture_env = env.copy()
+      capture_env.set(array_name, array_ptr)
+      capture_env.set(len_name, len_value)
+      let capture_mut = mut_env.copy()
+      let idx_cell = self.make_mut_cell(
+        ResInt,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+      capture_mut.set(idx_name, idx_cell)
+      // `lower_closure` increfs both captures into the environment,
+      // so the fresh array reference from `lower_expr` and the
+      // index cell belong to the environment after the call; drop
+      // our own references here.
+      let closure = self.lower_closure(
+        [],
+        TyEnum(instance),
+        false,
+        body,
+        [
+          (array_name, TyArray(res_to_ty(elem_res)), false),
+          (idx_name, TyInt, true),
+          (len_name, TyInt, false),
+        ],
+        capture_env,
+        capture_mut,
+        loops,
+        self.builder.getInsertFunction().getName().unwrap(),
+      )
+      self.drop_value(array_ty, array_ptr)
+      self.drop_value(ResFn([], ResUnit, None), idx_cell)
+      closure
+    }
+    _ =>
+      raise FrontendError(
+        "Iter-typed parameter arguments of this shape are not yet supported in the subset (only '.iter()' on an Array, Iter constructor expressions, and [| ... |] / [||] literals)",
+      )
   }
 }
 

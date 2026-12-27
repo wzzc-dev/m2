@@ -408,19 +408,16 @@ test "iterator form evaluates a side-effecting init once on first entry" {
 }
 
 ///|
-test "an Iter parameter is rejected: Iter values are local cursors" {
-  // `Iter[T]` annotations are accepted for `let` bindings, but an
-  // Iter cannot cross a function boundary: it is a persistent
-  // cursor over its source, not a heap value that can be passed.
+test "a nested Iter parameter is rejected: only a bare Iter[T] crosses the boundary" {
+  // A bare `Iter[T]` parameter is accepted (the call site
+  // materializes it as a next-closure); an `Iter` nested inside
+  // another type has no cursor representation and stays rejected.
   let source =
-    #|fn f(it : Iter[Int]) -> Int {
-    #|  let mut total = 0
-    #|  for x in it {
-    #|    total = total + x
-    #|  }
-    #|  total
+    #|fn f(pair : (Int, Iter[Int])) -> Int {
+    #|  pair.0
     #|}
   expect_failure(
-    source, "has an Iter parameter 'it'; Iter values are local cursors",
+    source,
+    "has a nested Iter parameter 'pair'; Iter values nested in another type cannot be passed in the subset",
   )
 }
