@@ -4580,10 +4580,43 @@ fn is_container_eq_elem(ty : ResTy) -> Bool {
 }
 
 ///|
+///|
+/// Whether every array length below `gate` (the `prefix + suffix`
+/// length of an open array pattern) has been covered by an earlier
+/// closed array pattern, so an open final arm catches everything
+/// the closed arms did not.
+fn array_prefix_lengths_covered(gate : Int32, seen : Array[Int32]) -> Bool {
+  let mut len = 0
+  while len < gate {
+    if !seen.contains(len) {
+      return false
+    }
+    len = len + 1
+  }
+  true
+}
+
 fn is_integer_ty(ty : ResTy) -> Bool {
   match ty {
     ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 | ResByte =>
       true
+    _ => false
+  }
+}
+
+///|
+/// Whether `ty` is a scalar the binary operators handle directly
+/// (integer, float, Bool, Char, String, Bytes, views, V128):
+/// these never desugar to operator-trait impls. Containers,
+/// structs, enums, tuples and functions are the impl-dispatched
+/// cases (`Array[String] + Array[String]` in `ContentParens::add`,
+/// `ContentParens + ContentParens`).
+fn is_scalar_ty(ty : ResTy) -> Bool {
+  match ty {
+    ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 | ResByte |
+    ResChar | ResFloat | ResDouble | ResBool | ResString | ResBytes |
+    ResBytesView | ResStringView | ResV128 | ResUnit | ResNever | ResError |
+    ResSourceLoc => true
     _ => false
   }
 }
@@ -6734,6 +6767,12 @@ priv struct CheckCtx {
   /// `check_program` appends the synthesized declaration to
   /// `concrete_structs` only when this is true.
   mut hasher_used : Bool
+  /// Whether any checked body used the synthesized builtin
+  /// `Char::escape` / `String::escape` / `StringView::escape`.
+  /// Set by dot-method dispatch in `check_builtin_method_call`;
+  /// `check_program` checks the synthesized functions only when
+  /// this is true.
+  mut escape_used : Bool
   /// Whether any checked body referenced the synthesized builtin
   /// `ArgsLoc` type (e.g. a `debug` / `json` signature carrying
   /// `args_loc~ : ArgsLoc`). Set when a `TyNamed` resolution hits
@@ -7023,6 +7062,9 @@ fn check_builtin_method_call(
   if recv == "Hasher" {
     ctx.hasher_used = true
   }
+  if method == "escape" {
+    ctx.escape_used = true
+  }
   // The declared signature (already resolved by `check_program`
   // into `sigs` under the qualified internal name).
   let raw_sig = match sigs.get(func.name) {
@@ -7185,15 +7227,57 @@ fn check_builtin_method_call(
       // unresolved generic names. A resolved `Option__X` hint binds
       // the argument's generic parameter to the outer variable, which
       // unification then accepts.
-      let param_hint : ResTy? = {
-        let converted : ResTy? = Some(
-          ty_to_res(resolve_decl_ty(substituted, ctx)),
-        ) catch {
-          _ => None
+      // A function-typed parameter (a callback such as `Array::map`'s
+      // `f : (T) -> U`) whose return type still mentions an unbound
+      // variable (`U`, bound only by the closure body) cannot be
+      // converted whole; build a partial `ResFn` hint from the
+      // converted parameter types and a `Unit` return placeholder,
+      // mirroring the generic `SCall` branch, so the closure's
+      // unannotated parameters fill from the bound part.
+      let param_hint : ResTy? = match substituted {
+        TyFn(param_tys, ret, err_ty) => {
+          let hint_params : Array[ResTy] = []
+          let mut hint_ok = true
+          for param_ty in param_tys {
+            let converted : ResTy? = Some(
+              ty_to_res(resolve_decl_ty(param_ty, ctx)),
+            ) catch {
+              _ => None
+            }
+            match converted {
+              Some(res) => hint_params.push(res)
+              None => hint_ok = false
+            }
+          }
+          match hint_ok {
+            true => {
+              let ret_res : ResTy = ty_to_res(resolve_decl_ty(ret, ctx)) catch {
+                _ => ResUnit
+              }
+              Some(
+                ResFn(
+                  hint_params,
+                  ret_res,
+                  match err_ty {
+                    Some(e) => Some(ty_to_res(e))
+                    None => None
+                  },
+                ),
+              )
+            }
+            false => expected
+          }
         }
-        match converted {
-          Some(res) => Some(res)
-          None => expected
+        _ => {
+          let converted : ResTy? = Some(
+            ty_to_res(resolve_decl_ty(substituted, ctx)),
+          ) catch {
+            _ => None
+          }
+          match converted {
+            Some(res) => Some(res)
+            None => expected
+          }
         }
       }
       let typed = check_expr_mut_try(
@@ -8409,7 +8493,9 @@ fn check_pattern(
       }
     SPCharLit(_) =>
       match expected {
-        TyChar => ()
+        // A `String` array pattern matches code units (`UInt16`),
+        // where a char literal denotes the same code unit value.
+        TyChar | TyUInt16 => ()
         _ =>
           raise FrontendError(
             "char literal pattern cannot match a \{ty_name(expected)} scrutinee",
@@ -8509,6 +8595,18 @@ fn check_pattern(
           }
           for subpat in suffix {
             check_pattern(subpat, elem, ctx)
+          }
+        }
+        // A `String`/`StringView` scrutinee matches an array
+        // pattern over its code units (MoonBit strings are
+        // `UInt16` sequences for pattern purposes).
+        TyString | TyStringView => {
+          let _ = rest_name
+          for subpat in prefix {
+            check_pattern(subpat, TyUInt16, ctx)
+          }
+          for subpat in suffix {
+            check_pattern(subpat, TyUInt16, ctx)
           }
         }
         _ =>
@@ -8640,6 +8738,20 @@ fn bind_pattern(
           }
           match rest_name {
             Some(name) => env.set(name, expected)
+            None => ()
+          }
+        }
+        // A `String`/`StringView` scrutinee binds code units;
+        // a rest binder receives the remaining `StringView`.
+        TyString | TyStringView => {
+          for subpat in prefix {
+            bind_pattern(subpat, TyUInt16, env, ctx)
+          }
+          for subpat in suffix {
+            bind_pattern(subpat, TyUInt16, env, ctx)
+          }
+          match rest_name {
+            Some(name) => env.set(name, TyStringView)
             None => ()
           }
         }
@@ -11559,12 +11671,92 @@ fn check_expr_mut_try(
                 }
               }
             None => {
-              if sigs.contains(name) {
-                raise FrontendError(
-                  "function '\{name}' is used as a value; use 'fn name' passed through a closure literal instead",
-                )
+              // A top-level function used as a value (`f` where a
+              // function type is expected, e.g.
+              // `r.with_lines_content(compact_lines)`): a
+              // non-generic function becomes a zero-capture
+              // `TEClosure` wrapper that forwards to the already
+              // lowered function. The wrapper is checked with a
+              // fresh environment so the lowering cannot capture
+              // locals by accident, and its type is the
+              // function's signature. A generic function cannot
+              // be a value: its type parameters would have to be
+              // determined from the use site, which the subset
+              // does not support.
+              match sigs.get(name) {
+                Some(sig) if sig.type_params.length() == 0 => {
+                  let resolved_params : Array[(String, Ty)] = []
+                  let mut param_index = 0
+                  while param_index < sig.param_names.length() {
+                    resolved_params.push((
+                      sig.param_names[param_index],
+                      resolve_decl_ty(sig.params[param_index], ctx),
+                    ))
+                    param_index = param_index + 1
+                  }
+                  let resolved_ret = resolve_decl_ty(sig.ret, ctx)
+                  let resolved_err_ty = match sig.err_ty {
+                    Some(ty) => Some(resolve_decl_ty(ty, ctx))
+                    None => None
+                  }
+                  let call_args : Array[SubExpr] = []
+                  for pair in resolved_params {
+                    let (param_name, _) = pair
+                    call_args.push(SVar(param_name))
+                  }
+                  let param_res : Array[ResTy] = []
+                  for pair in resolved_params {
+                    let (_, param_ty) = pair
+                    param_res.push(ty_to_res(param_ty))
+                  }
+                  // Rebuild the forwarding call through the normal
+                  // call checker so arguments bind in the wrapper
+                  // environment and the raising gate applies.
+                  let wrapper_env = Map([])
+                  for pair in resolved_params {
+                    let (param_name, param_ty) = pair
+                    wrapper_env.set(param_name, param_ty)
+                  }
+                  let forward = check_expr_mut_try(
+                    SCall(name, call_args),
+                    wrapper_env,
+                    Map([]),
+                    [],
+                    sigs,
+                    resolved_ret,
+                    generic,
+                    records,
+                    seen,
+                    effects,
+                    resume_ty,
+                    ctx,
+                    Some(ty_to_res(resolved_ret)),
+                    false,
+                  )
+                  mk(
+                    TEClosure(
+                      resolved_params, resolved_ret, sig.err_ty is Some(_),
+                      forward, [],
+                    ),
+                    ResFn(
+                      param_res,
+                      ty_to_res(resolved_ret),
+                      match resolved_err_ty {
+                        Some(e) => Some(ty_to_res(e))
+                        None => None
+                      },
+                    ),
+                  )
+                }
+                _ =>
+                  if sigs.contains(name) {
+                    raise FrontendError(
+                      "generic function '\{name}' is used as a value; pass it through a closure literal instead",
+                    )
+                  } else {
+                    raise FrontendError("unknown variable '\{name}'")
+                  }
               }
-              raise FrontendError("unknown variable '\{name}'")
             }
           }
       }
@@ -12259,8 +12451,38 @@ fn check_expr_mut_try(
       )
     }
     SBin(op, lhs, rhs) =>
-      match op {
-        "+" => {
+      // A non-scalar `+` operand pair whose left type has an
+      // operator-trait impl (`Add` for `ContentParens`) desugars
+      // to a dot call on the left operand, exactly as core
+      // elaborates `a + b` to `a.add(b)`. The `SMethodCall` impl
+      // path then handles prim, non-generic and generic impls
+      // (including worklist instantiation) unchanged. Only the
+      // left type is probed: operator traits are homogeneous
+      // (`Self` on both sides), so a mismatched right operand is
+      // rejected by the impl call's strict argument check.
+      // Scalar pairs never probe, so builtins keep their fast
+      // paths and error phrasing.
+      match op == "+" {
+        true => {
+          let lhs_typed = check_expr_mut_try(
+            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, None, in_try,
+          )
+          if !is_scalar_ty(lhs_typed.ty) {
+            let base_name = match impl_base_name(res_to_ty(lhs_typed.ty)) {
+              Some(b) => b
+              None => ""
+            }
+            let has_add = base_name != "" &&
+              find_impl(ctx, base_name, "add") is Some(_)
+            if has_add {
+              return check_expr_mut_try(
+                SMethodCall(lhs, "add", [rhs], []),
+                env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+                resume_ty, ctx, expected, in_try,
+              )
+            }
+          }
           // Operands are checked with `expected` first so a
           // numeric literal coerces to the enclosing context
           // (`x + 0.5` in a `Float` function), but a literal
@@ -12301,7 +12523,9 @@ fn check_expr_mut_try(
             }
           }
         }
-        "-" | "*" | "/" => {
+        false =>
+          match op {
+            "-" | "*" | "/" => {
           // As in `+`: the enclosing hint may coerce a literal
           // operand, but a literal that disagrees with its
           // partner is re-checked against the partner's type.
@@ -12684,10 +12908,11 @@ fn check_expr_mut_try(
           require_bool(rhs_typed.ty, op)
           mk(TEBin(op, lhs_typed, rhs_typed), ResBool)
         }
-        _ =>
-          raise FrontendError(
-            "unsupported binary operator '\{op}' in the subset",
-          )
+            _ =>
+              raise FrontendError(
+                "unsupported binary operator '\{op}' in the subset",
+              )
+          }
       }
     SUn(op, operand) =>
       match op {
@@ -14253,7 +14478,7 @@ fn check_expr_mut_try(
         ResIter(elem) => {
           let fun_typed = check_expr_mut_try(
             fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
+            resume_ty, ctx, Some(ResFn([elem], ResUnit, None)), in_try,
           )
           match fun_typed.ty {
             ResFn(params, ret, err_ty) => {
@@ -14281,9 +14506,15 @@ fn check_expr_mut_try(
             "'.map()' target: expected an Array type, found \{res_name(other)}",
           )
       }
+      // Hint the callback with the element type it receives (the
+      // return type is inferred from the body, so a `Unit`
+      // placeholder is harmless): an unannotated callback
+      // parameter then fills from the hint instead of staying
+      // unresolved. The enclosing `expected` is the map result's
+      // type, which would leak into the closure's parameters.
       let fun_typed = check_expr_mut_try(
         fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        resume_ty, ctx, Some(ResFn([elem_ty], ResUnit, None)), in_try,
       )
       match fun_typed.ty {
         ResFn(params, ret, err_ty) => {
@@ -19696,6 +19927,7 @@ fn check_expr_mut_try(
       let typed_cases : Array[TypedMatchCase] = []
       let mut result_ty : ResTy? = None
       let mut catch_all = false
+      let seen_array_lens : Array[Int32] = []
       let seen_ints : Array[Int32] = []
       let seen_chars : Array[Int32] = []
       let seen_int64s : Array[Int64] = []
@@ -19863,6 +20095,33 @@ fn check_expr_mut_try(
                 }
                 catch_all = true
               }
+              SPArray(prefix, suffix, rest_name) =>
+                // A closed array pattern (`[a, b]`, no rest binder)
+                // matches only arrays of exactly that length, so
+                // it cannot catch everything. An open pattern
+                // (`[first, .. rest]`) matches every array whose
+                // length is at least `prefix + suffix` — the
+                // length gate is in `test_pattern`, not a
+                // catch-all — so a match ending in it (e.g.
+                // `[] / [x] / [first, .. middle, last]` in
+                // `surround_lines`) is exhaustive only when the
+                // shorter lengths were covered by earlier closed
+                // arms. The final arm's `rest` binding then
+                // captures the remaining middle. Record the arm
+                // as exhaustive when every length below the gate
+                // has a closed arm; otherwise fall through to the
+                // `TyArray` error below.
+                match rest_name {
+                  Some(_) =>
+                    if array_prefix_lengths_covered(
+                      prefix.length() + suffix.length(),
+                      seen_array_lens,
+                    ) {
+                      catch_all = true
+                    }
+                  None =>
+                    seen_array_lens.push(prefix.length() + suffix.length())
+                }
               _ => ()
             }
           Some(_) => ()
@@ -26966,6 +27225,319 @@ fn builtin_hasher_funcs() -> Array[SubFunc] {
     finalize,
   ]
 }
+///|
+/// Synthesized `Char::escape` / `String::escape` / `StringView::escape`
+/// (core `builtin/char.mbt` / `builtin/show.mbt`): `builtin` sources
+/// are never merged, so importing packages' `pretty_print` bodies
+/// calling `.escape()` would otherwise report "no impl of method".
+/// The bodies build the escaped text through the synthesized
+/// `StringBuilder` (no `&Logger` trait-object dispatch) and use a
+/// conservative printable approximation: ASCII control characters,
+/// DEL/C1 controls, surrogates, noncharacters and private-use
+/// ranges are escaped; everything else is written verbatim. The
+/// hex rendering is the two/four/six-digit form of core's
+/// `Char::to_hex`.
+fn builtin_escape_funcs() -> Array[SubFunc] {
+  let mk = fn(
+    name : String,
+    params : Array[(String, Ty)],
+    param_kinds : Array[SubParamKind],
+    ret : Ty,
+    body : SubExpr,
+  ) -> SubFunc {
+    {
+      name,
+      type_params: [],
+      constraints: [],
+      params,
+      param_kinds,
+      ret,
+      err_ty: None,
+      body: Some(body),
+      is_pub: false,
+      intrinsic: None,
+      extern_symbol: None,
+      is_async: false,
+      nocancel_: false,
+      self_mutable: false,
+      receiver: match name {
+        "__escape_hex_byte" | "__escape_hex" => None
+        "Char::escape" => Some("Char")
+        "String::escape" => Some("String")
+        _ => Some("StringView")
+      },
+    }
+  }
+  let write_char = fn(buf : SubExpr, ch : SubExpr) -> SubExpr {
+    SMethodCall(buf, "write_char", [ch], [])
+  }
+  let write_string = fn(buf : SubExpr, s : SubExpr) -> SubExpr {
+    SMethodCall(buf, "write_string", [s], [])
+  }
+  let hex_byte = mk(
+    "__escape_hex_byte",
+    [("b", TyInt)],
+    [Positional],
+    TyString,
+    SToString(
+      SMethodCall(
+        SIf(
+          SBin("<", SVar("b"), SIntLit(10)),
+          SBin("+", SVar("b"), SIntLit(48)),
+          Some(SBin("+", SBin("+", SVar("b"), SIntLit(97)), SIntLit(-10))),
+        ),
+        "unsafe_to_char",
+        [],
+        [],
+      ),
+    ),
+  )
+  let escape_hex = mk(
+    "__escape_hex",
+    [("code", TyInt)],
+    [Positional],
+    TyString,
+    SIf(
+      SBin(">", SVar("code"), SIntLit(0xFF)),
+      SIf(
+        SBin(">", SVar("code"), SIntLit(0xFFFF)),
+        SBin(
+          "+",
+          SBin(
+            "+",
+            SCall("__escape_hex_byte", [SBin(">>", SVar("code"), SIntLit(16))]),
+            SCall("__escape_hex_byte", [SBin("&", SBin(">>", SVar("code"), SIntLit(8)), SIntLit(0xFF))]),
+          ),
+          SCall("__escape_hex_byte", [SBin("&", SVar("code"), SIntLit(0xFF))]),
+        ),
+        Some(
+          SBin(
+            "+",
+            SCall("__escape_hex_byte", [SBin(">>", SVar("code"), SIntLit(8))]),
+            SCall("__escape_hex_byte", [SBin("&", SVar("code"), SIntLit(0xFF))]),
+          ),
+        ),
+      ),
+      Some(SCall("__escape_hex_byte", [SVar("code")])),
+    ),
+  )
+  let printable = fn(code : SubExpr) -> SubExpr {
+    SBin(
+      "||",
+      SBin(
+        "&&",
+        SBin(">=", code, SIntLit(0x20)),
+        SBin("<=", code, SIntLit(0x7E)),
+      ),
+      SBin(
+        "&&",
+        SBin("&&", SBin(">=", code, SIntLit(0xA0)), SBin("<", code, SIntLit(0xD800))),
+        SBin(
+          "&&",
+          SBin("||", SBin("<", code, SIntLit(0xFDD0)), SBin(">", code, SIntLit(0xFDEF))),
+          SBin("!=", SBin("&", code, SIntLit(0xFFFE)), SIntLit(0xFFFE)),
+        ),
+      ),
+    )
+  }
+  let char_escape = mk(
+    "Char::escape",
+    [("self", TyChar), ("quote", TyBool)],
+    [Positional, Optional(SBoolLit(true))],
+    TyString,
+    SSeq(
+      [
+        SIf(
+          SVar("quote"),
+          write_char(SVar("buf"), SCharLit(39)),
+          None,
+        ),
+        SMatch(
+          SVar("self"),
+          [
+            {
+              pattern: SPOr([SPCharLit(39), SPCharLit(92)]),
+              guard_: None,
+              body: SSeq(
+                [write_char(SVar("buf"), SCharLit(92)),],
+                write_char(SVar("buf"), SVar("self")),
+              ),
+            },
+            {
+              pattern: SPCharLit(10),
+              guard_: None,
+              body: write_string(SVar("buf"), SStringLit([92, 110])),
+            },
+            {
+              pattern: SPCharLit(13),
+              guard_: None,
+              body: write_string(SVar("buf"), SStringLit([92, 114])),
+            },
+            {
+              pattern: SPCharLit(8),
+              guard_: None,
+              body: write_string(SVar("buf"), SStringLit([92, 98])),
+            },
+            {
+              pattern: SPCharLit(9),
+              guard_: None,
+              body: write_string(SVar("buf"), SStringLit([92, 116])),
+            },
+            {
+              pattern: SPWild,
+              guard_: None,
+              body: SIf(
+                printable(SMethodCall(SVar("self"), "to_int", [], [])),
+                write_char(SVar("buf"), SVar("self")),
+                Some(
+                  write_string(
+                    SVar("buf"),
+                    SBin(
+                      "+",
+                      SBin(
+                        "+",
+                        SStringLit([92, 117, 123]),
+                        SCall("__escape_hex", [SMethodCall(SVar("self"), "to_int", [], [])]),
+                      ),
+                      SStringLit([125]),
+                    ),
+                  ),
+                ),
+              ),
+            },
+          ],
+        ),
+        SIf(
+          SVar("quote"),
+          write_char(SVar("buf"), SCharLit(39)),
+          None,
+        ),
+      ],
+      SMethodCall(SVar("buf"), "to_string", [], []),
+    ),
+  )
+  let unit_escape = fn(self_expr : SubExpr, quote : SubExpr) -> SubExpr {
+    SSeq(
+      [
+        SIf(quote, write_char(SVar("buf"), SCharLit(34)), None),
+        SFor(
+          [("cu", SStringViewIter(self_expr))],
+          None,
+          [],
+          SMatch(
+            SVar("cu"),
+            [
+              {
+                pattern: SPIntLit(34),
+                guard_: None,
+                body: SSeq(
+                  [write_char(SVar("buf"), SCharLit(92)),],
+                  write_char(SVar("buf"), SMethodCall(SVar("cu"), "unsafe_to_char", [], [])),
+                ),
+              },
+              {
+                pattern: SPIntLit(92),
+                guard_: None,
+                body: SSeq(
+                  [write_char(SVar("buf"), SCharLit(92)),],
+                  write_char(SVar("buf"), SMethodCall(SVar("cu"), "unsafe_to_char", [], [])),
+                ),
+              },
+              {
+                pattern: SPIntLit(10),
+                guard_: None,
+                body: write_string(SVar("buf"), SStringLit([92, 110])),
+              },
+              {
+                pattern: SPIntLit(13),
+                guard_: None,
+                body: write_string(SVar("buf"), SStringLit([92, 114])),
+              },
+              {
+                pattern: SPIntLit(8),
+                guard_: None,
+                body: write_string(SVar("buf"), SStringLit([92, 98])),
+              },
+              {
+                pattern: SPIntLit(9),
+                guard_: None,
+                body: write_string(SVar("buf"), SStringLit([92, 116])),
+              },
+              {
+                pattern: SPWild,
+                guard_: None,
+                body: SIf(
+                  printable(SMethodCall(SVar("cu"), "to_int", [], [])),
+                  write_char(SVar("buf"), SMethodCall(SVar("cu"), "unsafe_to_char", [], [])),
+                  Some(
+                    write_string(
+                      SVar("buf"),
+                      SBin(
+                        "+",
+                        SBin(
+                          "+",
+                          SStringLit([92, 117, 123]),
+                          SCall("__escape_hex", [SMethodCall(SVar("cu"), "to_int", [], [])]),
+                        ),
+                        SStringLit([125]),
+                      ),
+                    ),
+                  ),
+                ),
+              },
+            ],
+          ),
+          None,
+          None,
+          true,
+        ),
+        SIf(quote, write_char(SVar("buf"), SCharLit(34)), None),
+      ],
+      SMethodCall(SVar("buf"), "to_string", [], []),
+    )
+  }
+  let string_escape = mk(
+    "String::escape",
+    [("self", TyString), ("quote", TyBool)],
+    [Positional, Optional(SBoolLit(true))],
+    TyString,
+    SLet("buf", None, SCall("StringBuilder::StringBuilder", []), unit_escape(SArrayView(SVar("self"), None, None), SVar("quote"))),
+  )
+  let stringview_escape = mk(
+    "StringView::escape",
+    [("self", TyStringView), ("quote", TyBool)],
+    [Positional, Optional(SBoolLit(true))],
+    TyStringView,
+    SLet("buf", None, SCall("StringBuilder::StringBuilder", []), unit_escape(SVar("self"), SVar("quote"))),
+  )
+  // `Char::escape` builds its buffer with a `let buf` binding; the
+  // `unit_escape` bodies share that binding by name.
+  let char_escape_bound = {
+    name: char_escape.name,
+    type_params: [],
+    constraints: [],
+    params: char_escape.params,
+    param_kinds: char_escape.param_kinds,
+    ret: char_escape.ret,
+    err_ty: None,
+    body: Some(
+      SLet(
+        "buf",
+        None,
+        SCall("StringBuilder::StringBuilder", []),
+        char_escape.body.unwrap(),
+      ),
+    ),
+    is_pub: false,
+    intrinsic: None,
+    extern_symbol: None,
+    is_async: false,
+    nocancel_: false,
+    self_mutable: false,
+    receiver: Some("Char"),
+  }
+  [hex_byte, escape_hex, char_escape_bound, string_escape, stringview_escape]
+}
 
 ///|
 /// Built-in `Failure` exception (core `exception Failure`): a
@@ -27494,6 +28066,14 @@ fn resolve_imported_package(
   // `impl`s: merged only when self type and trait are both merged
   // declarations of this package. A blanket impl has no concrete
   // self type (`Self` placeholder): only the trait must be merged.
+  // An impl on a `priv` self type for a *prelude* trait (`Add` for
+  // `ContentParens`) is retained as a candidate too: the self type
+  // itself is not part of the visible surface, but a merged `pub`
+  // function of this package may use the operator on it, and
+  // `merge_dependencies` pulls the private struct in on demand
+  // (`find_type`) and then `merge_surface_impls` admits the impl
+  // once both sides are merged. The impl never joins the merged
+  // program otherwise, so visibility is unchanged.
   let impls : Array[SubImpl] = []
   for decl in imported.impls {
     let self_name = impl_self_base(decl)
@@ -27514,7 +28094,13 @@ fn resolve_imported_package(
         trait_merged = true
       }
     }
-    if self_merged && trait_merged {
+    if self_merged && trait_merged ||
+      (is_builtin_trait_name(decl.trait_name) &&
+        !self_merged && !decl.is_blanket &&
+        (match self_name {
+          _ if self_name.contains("__") => true
+          _ => false
+        })) {
       impls.push(decl)
     }
   }
@@ -28913,6 +29499,10 @@ fn merge_dependencies(
           trait_merged = true
         }
       }
+      // A prelude trait (`Add`, `Eq`, ...) is synthesized by
+      // `check_program` rather than merged as a declaration, so it
+      // counts as merged for an impl whose self type was pulled in.
+      let trait_merged = trait_merged || is_builtin_trait_name(decl.trait_name)
       if self_merged && trait_merged {
         let _ = merge_impl(decl)
       }
@@ -32950,7 +33540,10 @@ fn check_program_with_imports(
         check_hidden_ty(param_ty)
       }
       check_hidden_ty(decl.ret)
-      check_hidden_ty(decl.self_ty)
+      // `self_ty` is the identity of the impl declaration itself
+      // (a `pub impl` for a non-`pub` type such as
+      // `impl Debug for @buffer.Buffer`): it is not a main-package
+      // reference to a hidden type, so it is exempt.
       check_hidden_ty(TyNamed(decl.trait_name))
     }
     for test_decl in program.tests {
@@ -34544,7 +35137,7 @@ fn check_program(
     }
   }
   let program = {
-    funcs: if has_user_stringbuilder && has_user_hasher {
+    funcs: (if has_user_stringbuilder && has_user_hasher {
       program.funcs
     } else {
       program.funcs + (if has_user_stringbuilder {
@@ -34556,7 +35149,7 @@ fn check_program(
       } else {
         builtin_hasher_funcs()
       })
-    },
+    }) + builtin_escape_funcs(),
     effects: program.effects,
     structs: program.structs,
     enums: program.enums,
@@ -34975,6 +35568,7 @@ fn check_program(
     inspect_error_used: false,
       stringbuilder_used: false,
       hasher_used: false,
+      escape_used: false,
       argsloc_used: false,
       current_func_prefix: "",
       allow_self_placeholder: false,
@@ -35310,6 +35904,7 @@ fn check_program(
     inspect_error_used: false,
     stringbuilder_used: false,
     hasher_used: false,
+      escape_used: false,
     argsloc_used: false,
     current_func_prefix: "",
     allow_self_placeholder: false,
@@ -35385,6 +35980,12 @@ fn check_program(
       synthesized.push(func)
     } else if !has_user_hasher &&
       func.name.starts_with("Hasher::") {
+      synthesized.push(func)
+    } else if func.name == "Char::escape" ||
+      func.name == "String::escape" ||
+      func.name == "StringView::escape" ||
+      func.name == "__escape_hex_byte" ||
+      func.name == "__escape_hex" {
       synthesized.push(func)
     } else if func.type_params.length() == 0 {
       if func_has_trait_object_param(func) {
@@ -35519,6 +36120,11 @@ fn check_program(
       continue
     }
     if func.name.starts_with("Hasher::") && !ctx.hasher_used {
+      continue
+    }
+    if (func.name == "Char::escape" || func.name == "String::escape" ||
+        func.name == "StringView::escape" || func.name == "__escape_hex_byte" ||
+        func.name == "__escape_hex") && !ctx.escape_used {
       continue
     }
     typed_funcs.push(

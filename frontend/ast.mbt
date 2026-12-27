@@ -3362,6 +3362,18 @@ fn extract_type(
         }
         None => ()
       }
+      // A scalar type spelled through an import alias
+      // (`@int16.Int16`, extracted under the `int16__Int16`
+      // prefix) denotes the builtin scalar, not a package
+      // declaration: fall through to the bare-name scalar arms.
+      let name = match name {
+        _ if name.contains("__") && (match last_segment(name) {
+          "Int" | "Int32" | "Bool" | "Unit" | "Int64" | "UInt" | "UInt32" |
+          "UInt64" | "Int16" | "UInt16" | "Byte" | "Char" | "Float" | "Double" => true
+          _ => false
+        }) => last_segment(name)
+        _ => name
+      }
       match name {
         // `FuncRef[T]` is accepted as a declaration but has no
         // `Ty` representation; uses keep the rejection (clearer
@@ -7705,21 +7717,25 @@ fn extract_expr(
                   )
                 }
                 SByteConv(arguments[0])
-              } else if constr.name.name == "HashMap" ||
-                constr.name.name == "HashSet" ||
-                constr.name.name == "Map" {
+              } else if (constr.name.name == "HashMap" ||
+                  constr.name.name == "HashSet" ||
+                  constr.name.name == "Map") &&
+                arguments.length() == 1 &&
+                (match arguments[0] {
+                  SArrayLit(_) => true
+                  _ => false
+                }) {
                 // `HashMap([...])` / `HashSet([...])` / `Map([...])`
                 // constructors (the parser treats capitalized calls
                 // as constructors; the `Ident` arm above is never
                 // reached for them). `Map` is core's builtin alias
                 // for the same parallel-arrays map, so it lowers to
-                // the identical `SHashMapNew`.
-                if arguments.length() != 1 {
-                  raise error_at(
-                    loc,
-                    "'\{constr.name.name}' takes exactly one argument in the subset",
-                  )
-                }
+                // the identical `SHashMapNew`. The literal-seed
+                // guard keeps an enum variant of the same spelling
+                // (`Map(xs)` in `debug`'s `Repr` enum, built from a
+                // computed array) on the enum-construction path
+                // below: a map constructor in the subset only ever
+                // takes a literal seed.
                 if constr.name.name == "HashSet" {
                   SHashSetNew(arguments[0])
                 } else {
@@ -13754,7 +13770,9 @@ fn extract_impl(
       // `V128` likewise has a dedicated `TyV128` and no layout
       // declaration; its `impl Eq`/`impl Show` self types resolve
       // through `receiver_ty` the same way.
-      | "V128" => true
+      | "V128"
+      | "Iter"
+      | "Iter2" => true
       _ => false
     }
   }
@@ -13768,7 +13786,18 @@ fn extract_impl(
         } else {
           decl_type_prefix(ctx) + name
         }
-      Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+      Dot(pkg~, id~) => {
+        let resolved = resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+        // A builtin scalar spelled through an import alias
+        // (`@int16.Int16`) denotes the builtin scalar, not a
+        // package declaration: use the bare head so the builtin
+        // receiver mapping applies.
+        if resolved.contains("__") && is_builtin_self_head(last_segment(resolved)) {
+          last_segment(resolved)
+        } else {
+          resolved
+        }
+      }
       _ =>
         raise error_at(
           loc, "impl type must be a named struct/enum type in the subset",
@@ -13935,8 +13964,17 @@ fn extract_impl(
                     } else {
                       decl_type_prefix(ctx) + name
                     }
-                  Dot(pkg~, id~) =>
-                    resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+                  Dot(pkg~, id~) => {
+                    let resolved = resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+                    // A builtin scalar spelled through an import
+                    // alias (`@int16.Int16`) denotes the builtin
+                    // scalar: compare through the bare head.
+                    if resolved.contains("__") && is_builtin_self_head(last_segment(resolved)) {
+                      last_segment(resolved)
+                    } else {
+                      resolved
+                    }
+                  }
                   _ =>
                     raise error_at(
                       binder.loc,

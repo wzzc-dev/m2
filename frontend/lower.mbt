@@ -3213,6 +3213,90 @@ fn Lowerer::test_pattern(
             j = j + 1
           }
         }
+        // A `String`/`StringView` scrutinee matches an array
+        // pattern over its code units: view the string whole
+        // (start 0, length from the header) and read elements
+        // through the view's backing buffer.
+        // A `String`/`StringView` scrutinee matches an array
+        // pattern over its code units: view the string whole
+        // (start 0, end from the header) and read elements as
+        // `i16` code units through the view's backing buffer.
+        // Field 2 of a StringView is the absolute `end`, so the
+        // length is `end - start`.
+        ResString | ResStringView => {
+          let made_view = match ty {
+            ResString => true
+            _ => false
+          }
+          let view_ptr = match ty {
+            ResString => {
+              let len = self.builder.createLoad(
+                self.i32_ty,
+                self.header_meta_ptr(value),
+              )
+              self.construct_string_view(
+                value,
+                (self.ctx.getConstInt32(0) : &@IR.Value),
+                len,
+              )
+            }
+            _ => value
+          }
+          let start_value = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(view_ptr, 1, self.i32_ty),
+          )
+          let end_value = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(view_ptr, 2, self.i32_ty),
+          )
+          let length_value = self.builder.createSub(end_value, start_value)
+          let needed = prefix.length() + suffix.length()
+          let func = self.builder.getInsertFunction()
+          let ok_bb = self.add_block(func, "pat_test_ok")
+          if !self.block_terminated() {
+            let enough = self.builder.createICmpSGE(
+              length_value,
+              (self.ctx.getConstInt32(needed) : &@IR.Value),
+            )
+            let _ = self.builder.createCondBr(enough, ok_bb, fail_bb)
+          }
+          self.builder.setInsertPoint(ok_bb)
+          let mut i = 0
+          for subpat in prefix {
+            let unit = self.builder.createLoad(
+              self.i16_ty,
+              self.view_element_ptr(
+                view_ptr,
+                self.i16_ty,
+                (self.ctx.getConstInt32(i) : &@IR.Value),
+              ),
+            )
+            let element_value = self.zero_extend_i16(unit)
+            self.test_pattern(subpat, ResUInt16, element_value, fail_bb)
+            i = i + 1
+          }
+          let mut j = 0
+          while j < suffix.length() {
+            let index = self.builder.createSub(
+              self.builder.createAdd(
+                length_value,
+                (self.ctx.getConstInt32(j) : &@IR.Value),
+              ),
+              (self.ctx.getConstInt32(suffix.length()) : &@IR.Value),
+            )
+            let unit = self.builder.createLoad(
+              self.i16_ty,
+              self.view_element_ptr(view_ptr, self.i16_ty, index),
+            )
+            let element_value = self.zero_extend_i16(unit)
+            self.test_pattern(suffix[j], ResUInt16, element_value, fail_bb)
+            j = j + 1
+          }
+          if made_view && !self.block_terminated() {
+            self.drop_value(ResStringView, view_ptr)
+          }
+        }
         _ =>
           raise FrontendError(
             "internal lowering error: array pattern against non-array value",
@@ -3440,6 +3524,100 @@ fn Lowerer::bind_pattern(
               env.set(name, rest_ptr)
             }
             None => ()
+          }
+        }
+        // A `String`/`StringView` scrutinee: bind code-unit
+        // elements (`ResUInt16`) through the view; a rest binder
+        // receives the remaining `StringView` (start advanced by
+        // the prefix, length shrunk by prefix + suffix).
+        // A `String`/`StringView` scrutinee: bind code-unit
+        // elements (`ResUInt16`) through the view; a rest binder
+        // receives the remaining `StringView` (start advanced by
+        // the prefix, end unchanged). Field 2 of a StringView is
+        // the absolute `end`, so the length is `end - start`.
+        ResString | ResStringView => {
+          let made_view = match ty {
+            ResString => true
+            _ => false
+          }
+          let view_ptr = match ty {
+            ResString => {
+              let len = self.builder.createLoad(
+                self.i32_ty,
+                self.header_meta_ptr(value),
+              )
+              self.construct_string_view(
+                value,
+                (self.ctx.getConstInt32(0) : &@IR.Value),
+                len,
+              )
+            }
+            _ => value
+          }
+          let start_value = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(view_ptr, 1, self.i32_ty),
+          )
+          let end_value = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(view_ptr, 2, self.i32_ty),
+          )
+          let length_value = self.builder.createSub(end_value, start_value)
+          let mut i = 0
+          for subpat in prefix {
+            let unit = self.builder.createLoad(
+              self.i16_ty,
+              self.view_element_ptr(
+                view_ptr,
+                self.i16_ty,
+                (self.ctx.getConstInt32(i) : &@IR.Value),
+              ),
+            )
+            let element_value = self.zero_extend_i16(unit)
+            self.bind_pattern(subpat, ResUInt16, element_value, env, scope, loops)
+            i = i + 1
+          }
+          let mut j = 0
+          while j < suffix.length() {
+            let index = self.builder.createSub(
+              self.builder.createAdd(
+                length_value,
+                (self.ctx.getConstInt32(j) : &@IR.Value),
+              ),
+              (self.ctx.getConstInt32(suffix.length()) : &@IR.Value),
+            )
+            let unit = self.builder.createLoad(
+              self.i16_ty,
+              self.view_element_ptr(view_ptr, self.i16_ty, index),
+            )
+            let element_value = self.zero_extend_i16(unit)
+            self.bind_pattern(suffix[j], ResUInt16, element_value, env, scope, loops)
+            j = j + 1
+          }
+          match rest_name {
+            Some(name) => {
+              let rest_start = self.builder.createAdd(
+                start_value,
+                (self.ctx.getConstInt32(prefix.length()) : &@IR.Value),
+              )
+              let backing = self.builder.createLoad(
+                self.ptr_ty,
+                self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+              )
+              let rest_ptr = self.construct_string_view(backing, rest_start, end_value)
+              let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [backing])
+              scope.push({
+                ty: ResStringView,
+                value: Some(rest_ptr),
+                slot: None,
+                cursor: None,
+              })
+              env.set(name, rest_ptr)
+            }
+            None => ()
+          }
+          if made_view && !self.block_terminated() {
+            self.drop_value(ResStringView, view_ptr)
           }
         }
         _ =>
