@@ -13735,9 +13735,16 @@ fn extract_impl(
   // binder name (the receiver convention is `self` or `_`): such
   // an impl keeps every parameter in `rest` and
   // `has_self_param` is false.
+  // A `_`-prefixed first binder (`fn output(_self, logger)`) is
+  // the receiver under a discard-style name: a named receiver
+  // spelling is an ordinary binder, so `first_is_ctor_arg` must
+  // not claim it (that would keep it in `rest` and the body would
+  // see no `self` binding). The `_` branch below binds it under
+  // `self_binder_name`.
   let first_is_ctor_arg = match param_list {
     [@syntax.Positional(binder~, ty~), ..] =>
-      binder.name != "self" && binder.name != "_" && ty is None
+      binder.name != "self" && binder.name != "_" &&
+      !binder.name.starts_with("_") && ty is None
     _ => false
   }
   let self_binder_name : String = if param_list.length() == 0 {
@@ -13756,6 +13763,9 @@ fn extract_impl(
         // its annotation (if any) is validated as usual, and an
         // unannotated `_` receiver fills from the trait's first
         // parameter like the other unannotated rest parameters.
+        // A `_`-prefixed binder (`_self`) keeps its own name: it
+        // is a named receiver spelling, and the body may refer to
+        // it by that name.
         let self_binder_name = if binder.name == "_" {
           "__discard_self"
         } else {

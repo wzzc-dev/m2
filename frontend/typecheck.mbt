@@ -43311,7 +43311,10 @@ fn check_program(
           ),
           is_prim: false,
           is_builtin: impl_decl.is_builtin,
-          self_binder_name: impl_decl.self_binder_name,
+          // The synthesized body spells the receiver as `self`,
+          // regardless of the source `output` impl's binder name
+          // (core spells it `_self` in e.g. `utf8`'s Malformed).
+          self_binder_name: "self",
           has_self_param: impl_decl.has_self_param,
           self_mutable: false,
           is_blanket: false,
