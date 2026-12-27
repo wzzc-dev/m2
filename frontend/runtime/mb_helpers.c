@@ -1074,6 +1074,136 @@ uint16_t *mb_string_substring(const uint16_t *s, int32_t start,
   return payload;
 }
 
+/* `uint16_t *mb_char_escape(int32_t code, int32_t quote)` — the
+ * escaped representation of a `Char` code unit (core
+ * `Char::escape`): `'` and `\` are backslash-escaped, `\n`/`\r`/
+ * `\b`/`\t` use named escapes, printable characters pass through,
+ * and non-printable characters use `\u{hex}` (lowercase, no
+ * leading zeros, matching `Char::to_hex`). When `quote` is nonzero
+ * the result is wrapped in single quotes. Returns a fresh owned
+ * String. */
+static int mb_char_is_printable(int32_t c) {
+  if (c < 0 || c > 0x10FFFF) return 0;
+  if (c <= 0x1F || (c >= 0x7F && c <= 0x9F)) return 0; /* Cc */
+  if ((c >= 0xE000 && c <= 0xF8FF) ||
+      (c >= 0xF0000 && c <= 0xFFFFD) ||
+      (c >= 0x100000 && c <= 0x10FFFD)) return 0; /* Co */
+  if (c == 0x00AD || (c >= 0x0600 && c <= 0x0605) || c == 0x061C ||
+      c == 0x06DD || c == 0x070F || (c >= 0x0890 && c <= 0x0891) ||
+      c == 0x08E2 || c == 0x180E || (c >= 0x200B && c <= 0x200F) ||
+      (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x2064) ||
+      (c >= 0x2066 && c <= 0x206F) || c == 0xFEFF ||
+      (c >= 0xFFF9 && c <= 0xFFFB) || c == 0x110BD || c == 0x110CD ||
+      (c >= 0x13430 && c <= 0x1343F) || (c >= 0x1BCA0 && c <= 0x1BCA3) ||
+      (c >= 0x1D173 && c <= 0x1D17A) || c == 0xE0001 ||
+      (c >= 0xE0020 && c <= 0xE007F)) return 0; /* Cf */
+  if ((c >= 0xD800 && c <= 0xDBFF) || (c >= 0xDC00 && c <= 0xDFFF)) return 0; /* Cs */
+  if (c == 0x2028 || c == 0x2029) return 0; /* Zl, Zp */
+  if (c >= 0xFDD0 && c <= 0xFDEF) return 0; /* noncharacter */
+  if ((c & 0xFFFE) == 0xFFFE || (c & 0xFFFE) == 0xFFFF) return 0; /* noncharacter */
+  return 1;
+}
+
+uint16_t *mb_char_escape(int32_t code, int32_t quote) {
+  uint16_t buf[32];
+  int32_t n = 0;
+  if (quote) buf[n++] = 0x0027; /* ' */
+  if (code == 0x0027 || code == 0x005C) { /* ' or \ */
+    buf[n++] = 0x005C;
+    buf[n++] = (uint16_t)code;
+  } else if (code == 0x000A) {
+    buf[n++] = 0x005C; buf[n++] = 0x006E;
+  } else if (code == 0x000D) {
+    buf[n++] = 0x005C; buf[n++] = 0x0072;
+  } else if (code == 0x0008) {
+    buf[n++] = 0x005C; buf[n++] = 0x0062;
+  } else if (code == 0x0009) {
+    buf[n++] = 0x005C; buf[n++] = 0x0074;
+  } else if (code >= 0x0020 && code <= 0x007E) {
+    buf[n++] = (uint16_t)code;
+  } else if (mb_char_is_printable(code)) {
+    /* Encode the code point as UTF-16 code units. */
+    if (code < 0x10000) {
+      buf[n++] = (uint16_t)code;
+    } else {
+      int32_t v = code - 0x10000;
+      buf[n++] = (uint16_t)(0xD800 + (v >> 10));
+      buf[n++] = (uint16_t)(0xDC00 + (v & 0x3FF));
+    }
+  } else {
+    static const char hexd[] = "0123456789abcdef";
+    char digits[8];
+    int32_t d = 0;
+    int32_t v = code;
+    do {
+      digits[d++] = hexd[v & 0xF];
+      v >>= 4;
+    } while (v != 0);
+    buf[n++] = 0x005C; buf[n++] = 0x0075; buf[n++] = 0x007B; /* \u{ */
+    while (d > 0) buf[n++] = (uint16_t)digits[--d];
+    buf[n++] = 0x007D; /* } */
+  }
+  if (quote) buf[n++] = 0x0027; /* ' */
+  uint16_t *payload = moonbit_make_string_raw(n);
+  memcpy(payload, buf, (size_t)n * sizeof(uint16_t));
+  return payload;
+}
+
+/* `uint16_t *mb_string_escape(const uint16_t *buf, int32_t start,
+ *     int32_t len, int32_t quote)` — the escaped representation of
+ * the `len` code units of `buf` starting at `start` (core
+ * `String::escape` / `StringView::escape`): `"` and `\` are
+ * backslash-escaped, `\n`/`\r`/`\b`/`\t` use named escapes, other
+ * code units below U+0020 use `\u{hex}` (lowercase, no leading
+ * zeros), and all other code units pass through unchanged. When
+ * `quote` is nonzero the result is wrapped in double quotes.
+ * Borrows `buf` (the caller owns it); returns a fresh owned
+ * String. */
+uint16_t *mb_string_escape(const uint16_t *buf, int32_t start,
+                           int32_t len, int32_t quote) {
+  if (start < 0 || len < 0 || start + len > mb_length(buf)) {
+    abort();
+  }
+  uint16_t *out = (uint16_t *)malloc((size_t)(4 * len + 3) * sizeof(uint16_t));
+  if (!out) abort();
+  int32_t n = 0;
+  if (quote) out[n++] = 0x0022; /* " */
+  for (int32_t i = 0; i < len; i++) {
+    int32_t code = buf[start + i];
+    if (code == 0x0022 || code == 0x005C) { /* " or \ */
+      out[n++] = 0x005C;
+      out[n++] = (uint16_t)code;
+    } else if (code == 0x000A) {
+      out[n++] = 0x005C; out[n++] = 0x006E;
+    } else if (code == 0x000D) {
+      out[n++] = 0x005C; out[n++] = 0x0072;
+    } else if (code == 0x0008) {
+      out[n++] = 0x005C; out[n++] = 0x0062;
+    } else if (code == 0x0009) {
+      out[n++] = 0x005C; out[n++] = 0x0074;
+    } else if (code < 0x0020) {
+      static const char hexd[] = "0123456789abcdef";
+      char digits[4];
+      int32_t d = 0;
+      int32_t v = code;
+      do {
+        digits[d++] = hexd[v & 0xF];
+        v >>= 4;
+      } while (v != 0);
+      out[n++] = 0x005C; out[n++] = 0x0075; out[n++] = 0x007B; /* \u{ */
+      while (d > 0) out[n++] = (uint16_t)digits[--d];
+      out[n++] = 0x007D; /* } */
+    } else {
+      out[n++] = (uint16_t)code;
+    }
+  }
+  if (quote) out[n++] = 0x0022; /* " */
+  uint16_t *payload = moonbit_make_string_raw(n);
+  memcpy(payload, out, (size_t)n * sizeof(uint16_t));
+  free(out);
+  return payload;
+}
+
 /* `int32_t mb_string_index_of(...)` — UTF-16 code-unit offset of the
  * first occurrence of `needle` in `haystack`, or -1 when absent (the
  * empty needle matches at 0). Takes ownership of both references. */
@@ -3229,6 +3359,10 @@ void mb_fixedarray_write_64be_a64(int32_t *a, int32_t b, uint64_t c) __asm__("_"
 void mb_fixedarray_write_64be_a64(int32_t *a, int32_t b, uint64_t c) { mb_fixedarray_write_64be(a, b, c); }
 uint16_t * mb_string_substring_a64(const uint16_t *a, int32_t b, int32_t c) __asm__("_" "mb_string_substring");
 uint16_t * mb_string_substring_a64(const uint16_t *a, int32_t b, int32_t c) { return mb_string_substring(a, b, c); }
+uint16_t * mb_char_escape_a64(int32_t a, int32_t b) __asm__("_" "mb_char_escape");
+uint16_t * mb_char_escape_a64(int32_t a, int32_t b) { return mb_char_escape(a, b); }
+uint16_t * mb_string_escape_a64(const uint16_t *a, int32_t b, int32_t c, int32_t d) __asm__("_" "mb_string_escape");
+uint16_t * mb_string_escape_a64(const uint16_t *a, int32_t b, int32_t c, int32_t d) { return mb_string_escape(a, b, c, d); }
 int32_t mb_string_index_of_a64(const uint16_t *a, const uint16_t *b) __asm__("_" "mb_string_index_of");
 int32_t mb_string_index_of_a64(const uint16_t *a, const uint16_t *b) { return mb_string_index_of(a, b); }
 void ** mb_string_split_a64(const uint16_t *a, const uint16_t *b, int32_t *c) __asm__("_" "mb_string_split");
