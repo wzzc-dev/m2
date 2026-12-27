@@ -85,6 +85,12 @@ priv struct Lowerer {
   /// `TECall` to one of these checks the global raise flag after
   /// the call (see `lower_function`).
   raising_funcs : Map[String, Bool]
+  /// Trait-object vtables (see `TypedProgram.vtables`): built by
+  /// `lower_vtables` after all function bodies so every impl
+  /// function is declared; `lower_layout_table` then installs the
+  /// trampoline pointers into the `__mb_vt_*` globals. Empty when
+  /// the program coerces no trait object.
+  vtables : Array[VtableEntry]
   /// Typed functions by name, for `#intrinsic` chain-root
   /// substitution in `build_iter_cursor` (see `iter_intrinsic_body`).
   func_bodies : Map[String, TypedFunc]
@@ -2243,11 +2249,41 @@ fn Lowerer::zero_value_for_ty(self : Lowerer, ty : ResTy) -> &@IR.Value raise {
 /// IR type of the field payload of a struct declaration: one IR
 /// type per field in declaration order. Struct objects are headed
 /// heap allocations whose payload is exactly this struct type.
+///|
+/// Resolve a struct name to the declaration key used in
+/// `struct_fields`. Imported declarations register under their
+/// mangled name (`debug__ContentParens`) while resolved types
+/// carry the bare name (`ContentParens`); fall back to a unique
+/// `__`-suffixed registration when the bare lookup misses.
+fn Lowerer::struct_decl_name(
+  self : Lowerer,
+  name : String,
+) -> String raise FrontendError {
+  if self.struct_fields.contains(name) {
+    return name
+  }
+  let suffix = "__" + name
+  let mut found : String? = None
+  for key in self.struct_fields.keys() {
+    if key.has_suffix(suffix) {
+      match found {
+        Some(_) => return name
+        None => found = Some(key)
+      }
+    }
+  }
+  match found {
+    Some(key) => key
+    None => name
+  }
+}
+
+///|
 fn Lowerer::struct_payload_type(
   self : Lowerer,
   name : String,
 ) -> @IR.StructType raise {
-  let fields = match self.struct_fields.get(name) {
+  let fields = match self.struct_fields.get(self.struct_decl_name(name)) {
     Some(fields) => fields
     None =>
       raise FrontendError("internal lowering error: unknown struct '\{name}'")
@@ -2285,8 +2321,8 @@ fn Lowerer::resolve_decl_ty_to_ty(
 ) -> Ty raise FrontendError {
   match ty {
     TyNamed(name) =>
-      if self.struct_fields.contains(name) {
-        TyStruct(name)
+      if self.struct_fields.contains(self.struct_decl_name(name)) {
+        TyStruct(self.struct_decl_name(name))
       } else {
         TyEnum(name)
       }
@@ -2354,7 +2390,7 @@ fn Lowerer::struct_field_index(
   type_name : String,
   name : String,
 ) -> Int32 raise FrontendError {
-  let fields = match self.struct_fields.get(type_name) {
+  let fields = match self.struct_fields.get(self.struct_decl_name(type_name)) {
     Some(fields) => fields
     None =>
       raise FrontendError(
@@ -2628,7 +2664,7 @@ fn Lowerer::test_pattern(
           let payload_ty = self.struct_payload_type(name)
           for (field_name, field_pat) in fields {
             let index = self.struct_field_index(name, field_name)
-            let field_decl = match self.struct_fields.get(name) {
+            let field_decl = match self.struct_fields.get(self.struct_decl_name(name)) {
               Some(decl_fields) => {
                 let mut found : SubStructField? = None
                 for field in decl_fields {
@@ -3278,7 +3314,7 @@ fn Lowerer::bind_pattern(
           let payload_ty = self.struct_payload_type(name)
           for (field_name, field_pat) in fields {
             let index = self.struct_field_index(name, field_name)
-            let field_decl = match self.struct_fields.get(name) {
+            let field_decl = match self.struct_fields.get(self.struct_decl_name(name)) {
               Some(decl_fields) => {
                 let mut found : SubStructField? = None
                 for field in decl_fields {
@@ -4212,6 +4248,72 @@ fn Lowerer::lower_expr(
         self.drop_value(target.ty, bytes_ptr)
       }
       Some(self.make_array_shell(ptr, len_value))
+    }
+    TEBytesViewToArray(target) => {
+      // `BytesView::to_array()`: copy the view's window (backing
+      // `Bytes` payload at `start`, `length` bytes) into a fresh
+      // `Array[Byte]`, zero-extending each `i8` to `i32`. The
+      // view's fresh owned reference is released.
+      let view_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'.to_array()' target",
+      )
+      let buf = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+      )
+      let start_value = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(view_ptr, 1, self.i32_ty),
+      )
+      let length_value = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(view_ptr, 2, self.i32_ty),
+      )
+      let ptr = self.call_runtime_ptr("moonbit_make_int32_array_raw", [
+        length_value,
+      ])
+      let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
+      let func = self.builder.getInsertFunction()
+      let loop_bb = self.add_block(func, "bytes_view_to_array_loop")
+      let body_bb = self.add_block(func, "bytes_view_to_array_body")
+      let done_bb = self.add_block(func, "bytes_view_to_array_done")
+      let entry_block = self.builder.getInsertBlock()
+      let _ = self.builder.createBr(loop_bb)
+      self.builder.setInsertPoint(loop_bb)
+      let i_phi = self.builder.createPHI(
+        self.i32_ty,
+        name=self.fresh_name("bytes_view_to_array_i"),
+      )
+      let _ = self.builder.createCondBr(
+        self.builder.createICmpSLT((i_phi : &@IR.Value), length_value),
+        body_bb,
+        done_bb,
+      )
+      self.builder.setInsertPoint(body_bb)
+      let src_offset = self.builder.createAdd(start_value, (i_phi : &@IR.Value))
+      let src_byte = self.builder.createLoad(
+        i8_as_type,
+        self.element_ptr(buf, i8_as_type, src_offset),
+      )
+      let _ = self.builder.createStore(
+        self.builder.createZExt(src_byte, (self.i32_ty : &@IR.IntegerType)),
+        self.element_ptr(ptr, (self.i32_ty : &@IR.Type), (i_phi : &@IR.Value)),
+      )
+      let next = self.builder.createAdd(
+        (i_phi : &@IR.Value),
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      )
+      let _ = self.builder.createBr(loop_bb)
+      let _ = i_phi.addIncoming(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        entry_block,
+      )
+      let _ = i_phi.addIncoming(next, body_bb)
+      self.builder.setInsertPoint(done_bb)
+      if !self.block_terminated() {
+        self.drop_value(target.ty, view_ptr)
+      }
+      Some(self.make_array_shell(ptr, length_value))
     }
     TEBytesAdd(lhs, rhs) => {
       // `Bytes + Bytes`: runtime concatenates into a fresh object;
@@ -6121,7 +6223,7 @@ fn Lowerer::lower_expr(
             (self.ctx.getConstInt32(elem_size) : &@IR.Value),
             (self.ctx.getConstInt32(elem_header) : &@IR.Value),
           ])
-          let fields = match self.struct_fields.get(name) {
+          let fields = match self.struct_fields.get(self.struct_decl_name(name)) {
             Some(fields) => fields
             None =>
               raise FrontendError(
@@ -6339,7 +6441,7 @@ fn Lowerer::lower_expr(
       let index = self.struct_field_index(type_name, field_name)
       // The typed expression's own `ty` is ResUnit for a field read
       // in this subset; derive the field type from the declaration.
-      let field_decl = match self.struct_fields.get(type_name) {
+      let field_decl = match self.struct_fields.get(self.struct_decl_name(type_name)) {
         Some(fields) => {
           let mut found : SubStructField? = None
           for field in fields {
@@ -6564,7 +6666,7 @@ fn Lowerer::lower_expr(
           // old counted field value is released after the store.
           // The typed expression's own `ty` is ResUnit for a field
           // assignment; derive the field type from the declaration.
-          let field_decl = match self.struct_fields.get(type_name) {
+          let field_decl = match self.struct_fields.get(self.struct_decl_name(type_name)) {
             Some(fields) => {
               let mut found : SubStructField? = None
               for field in fields {
@@ -6600,7 +6702,7 @@ fn Lowerer::lower_expr(
           }
         }
         Some(op) => {
-          let field_res = match self.struct_fields.get(type_name) {
+          let field_res = match self.struct_fields.get(self.struct_decl_name(type_name)) {
             Some(fields) => {
               let mut found : SubStructField? = None
               for field in fields {
@@ -6693,6 +6795,135 @@ fn Lowerer::lower_expr(
         index = index + 1
       }
       Some(ptr)
+    }
+    TEObjectCoerce(data, trait_name, self_key) => {
+      // Build `{ data, vtable }` for `(trait, self_key)`. The
+      // data value transfers its fresh owned reference; a scalar
+      // is bit-encoded into the data slot. The vtable global is
+      // installed by `mb_init_layouts_entry` before any use.
+      let data_value = self.lower_as_value(
+        data, env, mut_env, loops, "trait object data",
+      )
+      let self_ty = match parse_ty_key(self_key, 0) {
+        Some((ty, pos)) if pos == self_key.length() => ty
+        _ =>
+          raise FrontendError(
+            "internal lowering error: trait object self key '\{self_key}' does not decode",
+          )
+      }
+      let self_base = match impl_base_name(self_ty) {
+        Some(base) => base
+        None =>
+          raise FrontendError(
+            "internal lowering error: trait object self '\{self_key}' has no base name",
+          )
+      }
+      let self_res = ty_to_res(self_ty)
+      let global_name = "__mb_vt_\{trait_name}_\{self_base}"
+      let vtable = match self.builder
+        .getInsertFunction()
+        .getModule()
+        .globals.get(global_name) {
+        Some(g) => (g : &@IR.Value)
+        None =>
+          raise FrontendError(
+            "internal lowering error: missing vtable '\{global_name}'",
+          )
+      }
+      Some(self.construct_object(self_res, data_value, vtable))
+    }
+    TEObjectCall(
+      trait_name,
+      method,
+      receiver,
+      arguments,
+      raising,
+      method_index,
+      method_count,
+      param_tys,
+      ret_ty,
+    ) => {
+      let _ = trait_name
+      let _ = method
+      let receiver_value = self.lower_as_value(
+        receiver, env, mut_env, loops, "trait object receiver",
+      )
+      let arg_values : Array[&@IR.Value] = []
+      for arg in arguments {
+        arg_values.push(
+          self.lower_as_value(arg, env, mut_env, loops, "trait object argument"),
+        )
+      }
+      // Load the vtable pointer, then slot `method_index` of the
+      // vtable array, and call it indirectly through `createCallPtr`
+      // with the (ptr obj, rest...) signature the trampoline
+      // expects (rest types are `param_tys`, result is `ret_ty`).
+      let vtable_ptr = self.builder.createLoad(
+        self.ptr_ty,
+        self.object_field_ptr(receiver_value, 1),
+      )
+      let array_ty = self.ctx.getArrayType((self.ptr_ty : &@IR.Type), method_count)
+      let slot_ptr = self.builder.createGEP(
+        vtable_ptr,
+        (array_ty : &@IR.Type),
+        [
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+          (self.ctx.getConstInt32(method_index) : &@IR.Value),
+        ],
+      )
+      let callee = self.builder.createLoad(self.ptr_ty, slot_ptr)
+      let param_ir : Array[&@IR.Type] = [(self.ptr_ty : &@IR.Type)]
+      for param_ty in param_tys {
+        param_ir.push(self.value_type(param_ty))
+      }
+      let ret_ir = match ret_ty {
+        ResUnit => (self.void_ty : &@IR.Type)
+        _ => self.value_type(ret_ty)
+      }
+      let fn_ty = self.ctx.getFunctionType(ret_ir, param_ir)
+      let call_args : Array[&@IR.Value] = [receiver_value]
+      for arg_value in arg_values {
+        call_args.push(arg_value)
+      }
+      let call = self.builder.createCallPtr(callee, fn_ty, call_args)
+      if raising {
+        // Mirror the `TECall` raise-flag check: route to the
+        // innermost `try` handler (or the function's raise_exit)
+        // when the trampoline's impl raised. `try_handlers` is
+        // non-empty by the same guarantee as `TECall`.
+        let func_ = self.builder.getInsertFunction()
+        let ok_bb = self.add_block(func_, "call_ok")
+        let raise_bb = self.add_block(func_, "call_raise")
+        let flag = self.builder.createLoad(
+          self.i32_ty,
+          (self.raise_flag_var() : &@IR.Value),
+        )
+        let raised = self.builder.createICmpNE(
+          flag,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+        )
+        if !self.block_terminated() {
+          let _ = self.builder.createCondBr(raised, raise_bb, ok_bb)
+        }
+        self.builder.setInsertPoint(raise_bb)
+        let msg = self.builder.createLoad(
+          self.ptr_ty,
+          (self.raise_msg_var() : &@IR.Value),
+        )
+        let handler = match self.try_handlers {
+          [] =>
+            raise FrontendError(
+              "internal lowering error: raising trait object call with no enclosing try handler",
+            )
+          _ => self.try_handlers[self.try_handlers.length() - 1]
+        }
+        let _ = self.builder.createBr(self.store_raise_channel(msg, handler))
+        self.builder.setInsertPoint(ok_bb)
+      }
+      match expr.ty {
+        ResUnit => None
+        _ => Some((call : &@IR.Value))
+      }
     }
     TEImplCall(func_name, receiver, args) => {
       let func = match self.funcs.get(func_name) {
@@ -6914,7 +7145,7 @@ fn Lowerer::lower_expr(
                 .getTypeAllocSize((payload_ty : &@IR.Type)),
               ) : &@IR.Value),
           ])
-          let fields = match self.struct_fields.get(name) {
+          let fields = match self.struct_fields.get(self.struct_decl_name(name)) {
             Some(fields) => fields
             None =>
               raise FrontendError(
@@ -6998,7 +7229,7 @@ fn Lowerer::lower_expr(
             raise FrontendError("internal lowering error: not a struct array")
         }
         let payload_ty = self.struct_payload_type(name)
-        let fields = match self.struct_fields.get(name) {
+        let fields = match self.struct_fields.get(self.struct_decl_name(name)) {
           Some(fields) => fields
           None =>
             raise FrontendError(
@@ -8356,7 +8587,7 @@ fn Lowerer::lower_expr(
                     .getTypeAllocSize((payload_ty : &@IR.Type)),
                   ) : &@IR.Value),
               ])
-              let fields = match self.struct_fields.get(name) {
+              let fields = match self.struct_fields.get(self.struct_decl_name(name)) {
                 Some(fields) => fields
                 None =>
                   raise FrontendError(
@@ -9922,6 +10153,7 @@ fn lower_program(
     handle_frames: [],
     try_handlers: [],
     raising_funcs: Map([]),
+    vtables: program.vtables,
     func_bodies: Map([]),
     struct_fields: Map([]),
     enum_variants: Map([]),
@@ -10437,6 +10669,17 @@ fn lower_program(
       _ => ()
     }
   }
+  // Trait-object entries (`{ ptr data, ptr vtable }`): two shapes,
+  // assigned only when the program coerces a trait object, so
+  // programs without one keep their existing word offsets. The
+  // counted shape drops field 0 through the layout table; the
+  // scalar shape holds a bit-encoded scalar and must not drop it.
+  if program.vtables.length() != 0 {
+    lowerer.layout_ids.set("Object", layout_offset)
+    layout_offset = layout_offset + entry_words([0])
+    lowerer.layout_ids.set("ObjectScalar", layout_offset)
+    layout_offset = layout_offset + entry_words([])
+  }
   // Closure environment entries start after the last static entry.
   lowerer.next_closure_layout_id = layout_offset
   // Degraded top-level `let`s: one zero-initialized global variable
@@ -10468,6 +10711,7 @@ fn lower_program(
   if emit_test_main {
     lowerer.lower_test_main(module_, program)
   }
+  lowerer.lower_vtables(module_)
   lowerer.lower_layout_table(
     module_,
     program.structs,
@@ -10476,6 +10720,277 @@ fn lower_program(
     program.container_types,
   )
   module_
+}
+
+///|
+/// Payload type of a trait-object value: `{ ptr data, ptr vtable }`.
+fn Lowerer::object_payload_type(self : Lowerer) -> @IR.StructType raise {
+  self.ctx.getStructType([(self.ptr_ty : &@IR.Type), (self.ptr_ty : &@IR.Type)])
+}
+
+///|
+/// Address of field `index` of a trait-object value (0 = data,
+/// 1 = vtable).
+fn Lowerer::object_field_ptr(
+  self : Lowerer,
+  obj : &@IR.Value,
+  index : Int32,
+) -> &@IR.Value raise {
+  self.struct_field_ptr(obj, self.object_payload_type(), index)
+}
+
+///|
+/// Whether `ty` is a scalar whose value can be bit-encoded into the
+/// `ptr` data slot of a trait object (see `encode_scalar_ptr`).
+/// Every other counted type stores its heap pointer directly.
+fn is_scalar_object_ty(ty : ResTy) -> Bool {
+  match ty {
+    ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 |
+    ResByte | ResChar | ResFloat | ResDouble | ResBool => true
+    _ => false
+  }
+}
+
+///|
+/// Encode a scalar value of type `ty` as a `ptr` (its bits, widened
+/// to 64 bits, reinterpreted). Inverse of `decode_scalar_ptr`.
+fn Lowerer::encode_scalar_ptr(
+  self : Lowerer,
+  ty : ResTy,
+  value : &@IR.Value,
+) -> &@IR.Value raise {
+  match ty {
+    ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 |
+    ResByte | ResChar => {
+      // i32-family values zero-extend to i64; i64-family values
+      // pass through. (All scalar containers are non-negative in
+      // the encoding: a signed value's low bits round-trip exactly
+      // through the zero-extend / trunc pair.)
+      let widened = match ty {
+        ResInt64 | ResUInt64 => value
+        _ => self.builder.createZExt(value, self.i64_ty)
+      }
+      self.builder.createIntToPtr(widened)
+    }
+    ResFloat => {
+      let bits = self.builder.createBitCast(value, self.i32_ty)
+      self.builder.createIntToPtr(self.builder.createZExt(bits, self.i64_ty))
+    }
+    ResDouble =>
+      self.builder.createIntToPtr(self.builder.createBitCast(value, self.i64_ty))
+    ResBool => {
+      let one = self.builder.createZExt(value, self.i32_ty)
+      self.builder.createIntToPtr(self.builder.createZExt(one, self.i64_ty))
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: encode_scalar_ptr on non-scalar type \{res_name(ty)}",
+      )
+  }
+}
+
+///|
+/// Decode a `ptr` data slot back into the scalar value of type
+/// `ty` (inverse of `encode_scalar_ptr`).
+fn Lowerer::decode_scalar_ptr(
+  self : Lowerer,
+  ty : ResTy,
+  slot : &@IR.Value,
+) -> &@IR.Value raise {
+  let bits = self.builder.createPtrToInt(slot, self.i64_ty)
+  match ty {
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
+      self.builder.createTrunc(bits, self.i32_ty)
+    ResInt64 | ResUInt64 => bits
+    ResFloat => {
+      let low = self.builder.createTrunc(bits, self.i32_ty)
+      self.builder.createBitCast(low, self.f32_ty)
+    }
+    ResDouble => self.builder.createBitCast(bits, self.f64_ty)
+    ResBool => {
+      let low = self.builder.createTrunc(bits, self.i32_ty)
+      self.builder.createTrunc(low, self.i1_ty)
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: decode_scalar_ptr on non-scalar type \{res_name(ty)}",
+      )
+  }
+}
+
+///|
+/// Build a trait-object value `{ data, vtable }` from a checked
+/// data value and the vtable global. A counted data value
+/// transfers its fresh owned reference into field 0; a scalar
+/// is bit-encoded. The layout is `Object` when the data is
+/// counted (its layout drops field 0) and `ObjectScalar`
+/// otherwise. Called from `TEObjectCoerce` (all coercions go
+/// through that node).
+fn Lowerer::construct_object(
+  self : Lowerer,
+  data_ty : ResTy,
+  data_value : &@IR.Value,
+  vtable : &@IR.Value,
+) -> &@IR.Value raise {
+  let layout = if is_counted_ty(data_ty) { "Object" } else { "ObjectScalar" }
+  let obj = self.call_runtime_ptr("mb_regular_make_raw", [
+    (self.ctx.getConstInt32(self.layout_id_of(layout)) : &@IR.Value),
+    (self.ctx.getConstInt32(
+      self.builder
+      .getInsertFunction()
+      .getModule()
+      .getDataLayout()
+      .getTypeAllocSize((self.object_payload_type() : &@IR.Type)),
+    ) : &@IR.Value),
+  ])
+  let data_slot = if is_scalar_object_ty(data_ty) {
+    self.encode_scalar_ptr(data_ty, data_value)
+  } else {
+    data_value
+  }
+  let _ = self.builder.createStore(data_slot, self.object_field_ptr(obj, 0))
+  let _ = self.builder.createStore(vtable, self.object_field_ptr(obj, 1))
+  obj
+}
+
+///|
+/// Generate one vtable global and one trampoline per method for
+/// every `TypedProgram.vtables` entry. The trampoline takes the
+/// trait object plus the rest arguments (each in the impl's
+/// parameter IR type), loads the data slot, decodes a scalar when
+/// needed, calls the concrete impl, and decrefs the object and
+/// the counted rest arguments. The vtable globals are zero
+/// initialized here; `lower_layout_table` stores each trampoline
+/// pointer into its slot inside `mb_init_layouts_entry` (MoonLLVM
+/// constants have no function-pointer form, so the entries cannot
+/// be initializers). Runs after all function bodies so every impl
+/// function is declared.
+fn Lowerer::lower_vtables(self : Lowerer, module_ : @IR.Module) -> Unit raise {
+  if self.vtables.length() == 0 {
+    return
+  }
+  for entry in self.vtables {
+    let self_res = ty_to_res(entry.self_ty)
+    let global_name = "__mb_vt_\{entry.trait_name}_\{entry.self_base}"
+    let array_ty = self.ctx.getArrayType(
+      (self.ptr_ty : &@IR.Type),
+      entry.methods.length(),
+    )
+    let nulls : Array[&@IR.Constant] = []
+    for _ in entry.methods {
+      nulls.push(self.ctx.getConstPointerNull(self.ptr_ty))
+    }
+    let _ = module_.addGlobalVariable(
+      (array_ty : &@IR.Type),
+      global_name,
+      initializer=(self.ctx.getConstArray(self.ptr_ty, nulls) : &@IR.Constant),
+      linkage=Internal,
+    )
+    let mut slot = 0
+    for (method, impl_name) in entry.methods {
+      let impl_func = match self.funcs.get(impl_name) {
+        Some(func) => func
+        None =>
+          raise FrontendError(
+            "internal lowering error: vtable impl function '\{impl_name}' for trait '\{entry.trait_name}' not declared",
+          )
+      }
+      let impl_ft = impl_func.getFunctionType()
+      let impl_params = impl_ft.getParamTypes()
+      let impl_ret = impl_ft.getReturnType()
+      // Trampoline signature: (ptr obj, rest...) -> impl ret.
+      let tramp_param_tys : Array[&@IR.Type] = [(self.ptr_ty : &@IR.Type)]
+      let mut i = 1
+      while i < impl_params.length() {
+        tramp_param_tys.push(impl_params[i])
+        i = i + 1
+      }
+      let tramp_ty = self.ctx.getFunctionType(impl_ret, tramp_param_tys)
+      let tramp_name = "__mb_vt_tramp_\{entry.trait_name}_\{method}_\{entry.self_base}"
+      let tramp = module_.addFunction(tramp_ty, tramp_name)
+      let entry_bb = tramp.addBasicBlock(name="entry")
+      self.builder.setInsertPoint(entry_bb)
+      let obj_arg = match tramp.getArg(0) {
+        Some(arg) => (arg : &@IR.Value)
+        None =>
+          raise FrontendError(
+            "internal lowering error: trampoline '\{tramp_name}' missing object argument",
+          )
+      }
+      let data_slot = self.builder.createLoad(
+        self.ptr_ty,
+        self.object_field_ptr(obj_arg, 0),
+      )
+      let data_value = if is_scalar_object_ty(self_res) {
+        self.decode_scalar_ptr(self_res, data_slot)
+      } else {
+        data_slot
+      }
+      let call_args : Array[&@IR.Value] = [data_value]
+      let mut ai = 1
+      while ai < impl_params.length() {
+        let arg = match tramp.getArg(ai) {
+          Some(a) => (a : &@IR.Value)
+          None =>
+            raise FrontendError(
+              "internal lowering error: trampoline '\{tramp_name}' missing argument \{ai}",
+            )
+        }
+        call_args.push(arg)
+        ai = ai + 1
+      }
+      // Counted data needs a fresh reference for the impl's owned
+      // `self` parameter; the object itself is decref'd below.
+      if is_counted_ty(self_res) {
+        let _ = self.builder.createCall(
+          self.runtime_func("moonbit_incref"),
+          [data_value],
+        )
+      }
+      let call = self.builder.createCall(impl_func, call_args)
+      // Release the caller-owned object and the counted rest
+      // arguments (the impl consumed its own `self` copy and the
+      // returned value, if any, is fresh). A raising impl leaves
+      // the raise channel set; the caller's flag check routes it.
+      let _ = self.builder.createCall(
+        self.runtime_func("moonbit_decref"),
+        [obj_arg],
+      )
+      // Counted rest arguments are caller-owned: decref each that
+      // the impl consumed as an owned parameter (skip index 0,
+      // the `self` slot, which the impl took its own copy of).
+      match self.func_bodies.get(impl_name) {
+        Some(typed_func) => {
+          let mut ri = 1
+          while ri < typed_func.params.length() {
+            let (_, param_ty) = typed_func.params[ri]
+            if is_counted_ty(ty_to_res(param_ty)) {
+              match tramp.getArg(ri) {
+                Some(a) => {
+                  let _ = self.builder.createCall(
+                    self.runtime_func("moonbit_decref"),
+                    [(a : &@IR.Value)],
+                  )
+                }
+                None => ()
+              }
+            }
+            ri = ri + 1
+          }
+        }
+        None => ()
+      }
+      match self.func_bodies.get(impl_name) {
+        Some(typed_func) if typed_func.ret is TyUnit => {
+          let _ = self.builder.createRetVoid()
+        }
+        _ => {
+          let _ = self.builder.createRet((call : &@IR.Value))
+        }
+      }
+      slot = slot + 1
+    }
+  }
 }
 
 ///|
@@ -10593,6 +11108,10 @@ fn Lowerer::lower_layout_table(
       _ => ()
     }
   }
+  if self.vtables.length() != 0 {
+    record(self.layout_id_of("Object"), self.object_payload_type(), [0])
+    record(self.layout_id_of("ObjectScalar"), self.object_payload_type(), [])
+  }
   for key in self.closure_layouts.keys() {
     let (id, struct_ty, counted) = match self.closure_layouts.get(key) {
       Some(entry_) => entry_
@@ -10678,6 +11197,47 @@ fn Lowerer::lower_layout_table(
   let _ = self.builder.createCall(self.runtime_func("mb_init_layouts"), [
     (module_.globals.get("moonbit_layout_table_data").unwrap() : &@IR.Value),
   ])
+  // Install the vtable trampoline pointers. MoonLLVM constants
+  // have no function-pointer form, so the `__mb_vt_*` globals
+  // are zero-initialized and filled here at startup; every
+  // coercion site reads the vtable after this entry runs.
+  for vtable in self.vtables {
+    let global = match module_.globals.get(
+      "__mb_vt_\{vtable.trait_name}_\{vtable.self_base}",
+    ) {
+      Some(g) => g
+      None =>
+        raise FrontendError(
+          "internal lowering error: missing vtable global for '\{vtable.trait_name}' on '\{vtable.self_base}'",
+        )
+    }
+    let array_ty = self.ctx.getArrayType(
+      (self.ptr_ty : &@IR.Type),
+      vtable.methods.length(),
+    )
+    let mut slot = 0
+    for (method, _) in vtable.methods {
+      let tramp = match module_.functions.get(
+        "__mb_vt_tramp_\{vtable.trait_name}_\{method}_\{vtable.self_base}",
+      ) {
+        Some(f) => f
+        None =>
+          raise FrontendError(
+            "internal lowering error: missing trampoline for '\{vtable.trait_name}::\{method}' on '\{vtable.self_base}'",
+          )
+      }
+      let slot_ptr = self.builder.createGEP(
+        (global : &@IR.Value),
+        (array_ty : &@IR.Type),
+        [
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+          (self.ctx.getConstInt32(slot) : &@IR.Value),
+        ],
+      )
+      let _ = self.builder.createStore((tramp : &@IR.Value), slot_ptr)
+      slot = slot + 1
+    }
+  }
   let _ = self.builder.createRetVoid()
 }
 
@@ -13794,7 +14354,7 @@ fn Lowerer::lower_set(
       // the slot's previous counted fields, then drop the source
       // struct object.
       let payload_ty = self.struct_payload_type(name)
-      let fields = match self.struct_fields.get(name) {
+      let fields = match self.struct_fields.get(self.struct_decl_name(name)) {
         Some(fields) => fields
         None =>
           raise FrontendError(
@@ -31906,7 +32466,7 @@ fn Lowerer::lower_push_into(
       // the source struct object.
       let payload_ty = self.struct_payload_type(name)
       let value_slot = self.builder.createAlloca((payload_ty : &@IR.Type))
-      let fields = match self.struct_fields.get(name) {
+      let fields = match self.struct_fields.get(self.struct_decl_name(name)) {
         Some(fields) => fields
         None =>
           raise FrontendError(
@@ -33955,7 +34515,7 @@ fn Lowerer::bind_let_value(
   // cell takes a second reference.
   match rhs.ty {
     ResStruct(struct_name) =>
-      match self.struct_fields.get(struct_name) {
+      match self.struct_fields.get(self.struct_decl_name(struct_name)) {
         Some(fields) => {
           let mut has_mut_field = false
           for field in fields {
@@ -34004,6 +34564,8 @@ fn Lowerer::bind_let_value(
 /// binding of the struct type is field-assignable (mirrors
 /// typecheck's `seed_mut_field_bindings`).
 fn Lowerer::struct_has_mut_field(self : Lowerer, struct_name : String) -> Bool {
+  // Non-raising: a bare lookup suffices here — this only seeds
+  // field-assignability hints; unknown names just report false.
   match self.struct_fields.get(struct_name) {
     Some(fields) => {
       let mut found = false
@@ -34236,7 +34798,7 @@ fn Lowerer::cell_back_pattern_bindings(
       match ty {
         ResStruct(name) =>
           for (field_name, field_pat) in fields {
-            let field_decl = match self.struct_fields.get(name) {
+            let field_decl = match self.struct_fields.get(self.struct_decl_name(name)) {
               Some(decl_fields) => {
                 let mut found : SubStructField? = None
                 for field in decl_fields {
@@ -37010,7 +37572,7 @@ fn Lowerer::iter_push_element_inplace(
     ResStruct(name) => {
       let payload_ty = self.struct_payload_type(name)
       let value_slot = self.builder.createAlloca((payload_ty : &@IR.Type))
-      let fields = match self.struct_fields.get(name) {
+      let fields = match self.struct_fields.get(self.struct_decl_name(name)) {
         Some(fields) => fields
         None =>
           raise FrontendError(

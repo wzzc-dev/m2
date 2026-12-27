@@ -617,6 +617,9 @@ priv enum TeKind {
   TEStringToBytes(TypedExpr)
   /// `bs.to_array()` — `Bytes` -> `Array[Byte]`.
   TEBytesToArray(TypedExpr)
+  /// `BytesView::to_array()`: copy the view's window into a
+  /// fresh `Array[Byte]`.
+  TEBytesViewToArray(TypedExpr)
   /// `bs + other` — `Bytes` concatenation.
   TEBytesAdd(TypedExpr, TypedExpr)
   /// `Bytes::makei(len, f)` — element `i` is `f(i)` for `i` in
@@ -845,6 +848,36 @@ priv enum TeKind {
   /// to the impl function `impl_<Trait>_<Type>_<method>`: there
   /// is no receiver argument.
   TEStaticImplCall(String, Array[TypedExpr])
+  /// Trait-object coercion: wrap the (freshly owned) concrete
+  /// `data` value in a `{ ptr data, ptr vtable }` object for
+  /// trait `trait` (canonical name, after `lookup_trait`). The
+  /// second component is the self type's encoding key used to
+  /// name the vtable global; lowering stores the data with
+  /// ownership transfer into field 0 and the vtable global's
+  /// address into field 1. The object's layout is `"Object"`
+  /// when the data type is counted (field 0 is a live child
+  /// reference) and `"ObjectScalar"` otherwise (field 0 holds a
+  /// bit-encoded scalar).
+  TEObjectCoerce(TypedExpr, String, String)
+  /// Trait-object method call through the receiver's vtable:
+  /// load the vtable from field 1, index `method_index` into
+  /// the `[method_count x ptr]` array, and call the trampoline
+  /// pointer with the receiver (object) as argument 0 followed
+  /// by the checked rest arguments. `param_tys` / `ret_ty` are
+  /// the trampoline signature (receiver `ptr` + rest params ->
+  /// result, void for Unit); `raising` drives the raise-flag
+  /// check after the call.
+  TEObjectCall(
+    String,
+    String,
+    TypedExpr,
+    Array[TypedExpr],
+    Bool,
+    Int32,
+    Int32,
+    Array[ResTy],
+    ResTy,
+  )
   /// `HashMap([(k, v), ...])` constructor; `elements` are the
   /// checked seed tuples and `res` the full `ResMap` type (the
   /// element shapes ride along so lowering picks the right array
@@ -1432,6 +1465,38 @@ fn generic_struct_field_hint(
 /// substituted type still mentions a type variable.
 
 ///|
+/// The bare declaration name for a mangled `TyNamed` (`pkg__Name`
+/// -> `Name`) when the declaration table registers it under the
+/// bare spelling; returns the input unchanged otherwise.
+fn bare_decl_name(name : String, decls : Map[String, SubStruct]) -> String {
+  let mut i = name.length() - 1
+  while i >= 1 {
+    if name.substring(start=i - 1, end=i + 1) == "__" {
+      let suffix = name.substring(start=i + 1)
+      if decls.contains(suffix) {
+        return suffix
+      }
+    }
+    i = i - 1
+  }
+  name
+}
+
+fn bare_decl_name_enum(name : String, decls : Map[String, SubEnum]) -> String {
+  let mut i = name.length() - 1
+  while i >= 1 {
+    if name.substring(start=i - 1, end=i + 1) == "__" {
+      let suffix = name.substring(start=i + 1)
+      if decls.contains(suffix) {
+        return suffix
+      }
+    }
+    i = i - 1
+  }
+  name
+}
+
+///|
 /// Resolve a type decoded from an instance key (`parse_ty_key`
 /// yields `TyNamed` for a bare declaration name) to its concrete
 /// `TyStruct`/`TyEnum` when the declaration is known. A name with
@@ -1637,6 +1702,12 @@ fn check_generic_labelled_args(
           arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
           resume_ty, ctx, param_hint, in_try,
         )
+        // A trait-object parameter coerces before unification binds
+        // the pattern (mirrors the generic `SCall` loop).
+        let typed = match substituted {
+          TyObject(_) => coerce_trait_object(typed, substituted, ctx)
+          _ => typed
+        }
         let context = "argument \{param_index + 1} of call to '\{callee_desc}'"
         match typed.ty {
           ResNever =>
@@ -1762,6 +1833,25 @@ priv struct TypedProgram {
   /// print each test's name before calling its `mbtest_<i>`
   /// function.
   tests : Array[SubTest]
+  /// Trait-object vtables discovered by coercion sites during
+  /// body checking (see `CheckCtx.trait_objects`). Lowering
+  /// emits one `[count x ptr]` vtable global and one trampoline
+  /// per method for each entry, and installs the entries' slots
+  /// in `mb_init_layouts_entry`.
+  vtables : Array[VtableEntry]
+}
+
+///|
+/// One trait-object vtable for a concrete self type: the
+/// canonical trait name, the self type (used for scalar
+/// bit-encoding and countedness), the self type's base name
+/// (the `find_impl` dispatch key), and the resolved impl
+/// function per `has_self_param` trait method in trait order.
+priv struct VtableEntry {
+  trait_name : String
+  self_ty : Ty
+  self_base : String
+  methods : Array[(String, String)]
 }
 
 ///|
@@ -1813,6 +1903,7 @@ fn check_resolved_labelled_args(
           _ => typed
         }
         let typed = coerce_view_param(typed, inner)
+        let typed = coerce_trait_object(typed, inner, ctx)
         expect_strict(
           typed.ty,
           inner,
@@ -1873,6 +1964,7 @@ fn check_resolved_labelled_args(
           _ => typed
         }
         let typed = coerce_view_param(typed, inner)
+        let typed = coerce_trait_object(typed, inner, ctx)
         expect_strict(
           typed.ty,
           inner,
@@ -2611,6 +2703,18 @@ fn resolve_named_ty(
         raise FrontendError(
           "type '\{name}' is generic and requires type arguments",
         )
+      } else if structs.contains(bare_decl_name(name, structs)) ||
+        enums.contains(bare_decl_name_enum(name, enums)) {
+        // A mangled occurrence (`debug__ContentParens`) of a
+        // declaration registered under the bare name (merged
+        // packages register decls bare; see `merge_package`).
+        // Resolve to the bare `TyStruct`/`TyEnum` so `ty_to_res`
+        // and `ResStruct` comparisons see one canonical name.
+        if structs.contains(bare_decl_name(name, structs)) {
+          TyStruct(bare_decl_name(name, structs))
+        } else {
+          TyEnum(bare_decl_name_enum(name, enums))
+        }
       } else {
         raise FrontendError(
           "unknown type '\{name}' (no struct or enum declaration)",
@@ -3309,6 +3413,16 @@ fn resolve_decl_ty(ty : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
       TyTuple(resolved)
     }
     TyIter(elem) => TyIter(resolve_decl_ty(elem, ctx))
+    TyNamed("Json") => {
+      ctx.json_enum_used = true
+      resolve_named_ty(
+        ty,
+        ctx.structs,
+        ctx.enums,
+        ctx.generic_structs,
+        ctx.generic_enums,
+      )
+    }
     _ =>
       resolve_named_ty(
         ty,
@@ -4432,6 +4546,426 @@ fn elem_shape_matches(elem : ResTy, elem_ty : Ty) -> Bool {
   }
 }
 
+
+///|
+/// Resolve the vtable for a trait-object coercion of a concrete
+/// `self_ty` to `trait_name`, recording it in `ctx.trait_objects`
+/// on first use. Every `has_self_param` method of the trait must
+/// have an impl for the concrete self type; each impl is resolved
+/// through the same dispatch `SMethodCall` uses — concrete impls
+/// via `find_impl`, generic templates (impl-level or method-level
+/// quantifiers) by binding the self type and instantiating, and
+/// blanket impls by binding `Self` — and generic instantiations
+/// are recorded in `ctx.impl_records` so `check_program`'s
+/// worklist checks and lowers the exact instance the trampoline
+/// will call. The trait name is canonicalized through
+/// `lookup_trait` so an alias-mangled spelling (`debug__Show`)
+/// and the bare spelling share one vtable. Returns the
+/// `(method, impl function name)` pairs in trait order.
+fn resolve_trait_object_vtable(
+  trait_name : String,
+  self_ty : Ty,
+  ctx : CheckCtx,
+) -> Array[(String, String)] raise FrontendError {
+  let trait_decl = match lookup_trait(ctx, trait_name) {
+    Some(decl) => decl
+    None =>
+      raise FrontendError(
+        "trait object '&\{trait_name}': unknown trait '\{trait_name}'",
+      )
+  }
+  let canonical = trait_decl.name
+  let self_base = match impl_base_name(self_ty) {
+    Some(base) => base
+    None =>
+      raise FrontendError(
+        "trait object '&\{canonical}': type '\{ty_name(self_ty)}' cannot implement a trait in the subset",
+      )
+  }
+  let key = canonical + "\u{1}" + self_base
+  match ctx.trait_objects.get(key) {
+    Some(methods) => methods
+    None => {
+      let methods : Array[(String, String)] = []
+      for method in trait_decl.methods {
+        if !method.has_self_param {
+          continue
+        }
+        if method.type_params.length() != 0 {
+          raise FrontendError(
+            "trait object '&\{canonical}': trait method '\{method.name}' is generic and cannot be dispatched through a trait object in the subset",
+          )
+        }
+        // The synthesized `StringBuilder` Logger impls
+        // (`write_string` / `write_char` / `write_view`) are
+        // `Type::method` declarations, not impl entries, so
+        // `find_impl` misses them; the other Logger methods come
+        // from the blanket impls below.
+        match (canonical, self_base, method.name) {
+          ("Logger", "StringBuilder", "write_string") =>
+            methods.push((method.name, "StringBuilder::write_string"))
+          ("Logger", "StringBuilder", "write_char") =>
+            methods.push((method.name, "StringBuilder::write_char"))
+          ("Logger", "StringBuilder", "write_view") =>
+            methods.push((method.name, "StringBuilder::write_view"))
+          _ => {
+            let impl_decl = match find_impl(ctx, self_base, method.name) {
+              Some(decl) => decl
+              None =>
+                raise FrontendError(
+                  "trait object '&\{canonical}': type '\{ty_name(self_ty)}' has no impl of method '\{method.name}'",
+                )
+            }
+            if impl_decl.trait_name != trait_name &&
+              !is_builtin_trait_name(impl_decl.trait_name) &&
+              builtin_receiver_key(impl_decl.trait_name) != canonical {
+              raise FrontendError(
+                "trait object '&\{canonical}': impl of '\{method.name}' for '\{self_base}' is for trait '\{impl_decl.trait_name}', not '\{canonical}'",
+              )
+            }
+            let func_name = resolve_trait_object_impl_name(
+              impl_decl,
+              self_ty,
+              self_base,
+              canonical,
+              method.name,
+              ctx,
+            )
+            methods.push((method.name, func_name))
+          }
+        }
+      }
+      ctx.trait_objects.set(key, methods)
+      ctx.trait_object_order.push((canonical, self_base))
+      ctx.trait_object_self_types.set(key, self_ty)
+      methods
+    }
+  }
+}
+
+///|
+/// The concrete impl function name for one `has_self_param`
+/// trait method of a trait-object vtable entry. Mirrors the
+/// resolution `SMethodCall` performs for a concrete receiver:
+/// blanket impls instantiate `Self` to the concrete self type,
+/// generic templates bind their quantifiers from the self type
+/// (and, for method-level quantifiers, require the self type to
+/// determine them — a trait object carries no argument types),
+/// and concrete impls use their registered name. Generic
+/// instantiations are recorded in `ctx.impl_records` exactly as
+/// the call-site dispatch does, so the worklist lowers the
+/// instance the trampoline calls.
+fn resolve_trait_object_impl_name(
+  impl_decl : SubImpl,
+  self_ty : Ty,
+  self_base : String,
+  canonical : String,
+  method : String,
+  ctx : CheckCtx,
+) -> String raise FrontendError {
+  if impl_decl.is_blanket {
+    if impl_decl.type_params.length() != 0 ||
+      impl_decl.impl_type_params.length() != 0 {
+      raise FrontendError(
+        "trait object '&\{canonical}': generic blanket impl of method '\{method}' for '\{self_base}' is not supported in the subset",
+      )
+    }
+    let instantiated = instantiate_blanket_impl(impl_decl, self_ty)
+    let key = impl_instance_name(instantiated, [], [])
+    if !ctx.impl_seen.contains(key) {
+      ctx.impl_seen.set(key, true)
+      ctx.impl_records.push((impl_func_name(impl_decl), [self_ty]))
+    }
+    key
+  } else if impl_decl.type_params.length() == 0 &&
+    impl_decl.impl_type_params.length() == 0 {
+    impl_func_name(impl_decl)
+  } else {
+    // Generic impl template: bind its impl-level quantifiers
+    // from the concrete self type (a `TyNamedArgs` self decodes
+    // through `decode_instance_args`, container/tuple self types
+    // unify directly), then instantiate. A method-level
+    // quantifier cannot be determined by the self type alone, so
+    // such impls are rejected for trait objects.
+    if impl_decl.type_params.length() != 0 {
+      raise FrontendError(
+        "trait object '&\{canonical}': impl of method '\{method}' for '\{self_base}' is generic in its method parameters and cannot be dispatched through a trait object in the subset",
+      )
+    }
+    let bindings : Map[String, Ty] = Map([])
+    match impl_decl.self_ty {
+      TyNamedArgs(base, self_args) =>
+        match decode_instance_args(base, self_base) {
+          Some(instance_args) =>
+            if instance_args.length() == self_args.length() {
+              let mut i = 0
+              while i < self_args.length() {
+                unify_ty(
+                  self_args[i],
+                  instance_args[i],
+                  bindings,
+                  "receiver type '\{self_base}'",
+                )
+                i = i + 1
+              }
+            }
+          None => ()
+        }
+      TyArray(_) | TyFixedArray(_) | TyArrayView(_) | TyMutArrayView(_) |
+      TyReadOnlyArray(_) | TyUninitializedArray(_) | TyTuple(_) =>
+        unify_ty(
+          impl_decl.self_ty,
+          self_ty,
+          bindings,
+          "receiver type '\{self_base}'",
+        )
+      _ => ()
+    }
+    let impl_values : Array[Ty] = []
+    for type_param in impl_decl.impl_type_params {
+      match bindings.get(type_param) {
+        Some(value) => impl_values.push(value)
+        None =>
+          raise FrontendError(
+            "trait object '&\{canonical}': impl type parameter '\{type_param}' of method '\{method}' for '\{self_base}' is not determined by the self type",
+          )
+      }
+    }
+    let key = impl_instance_name(impl_decl, impl_values, [])
+    if !ctx.impl_seen.contains(key) {
+      ctx.impl_seen.set(key, true)
+      ctx.impl_records.push((impl_func_name(impl_decl), impl_values))
+    }
+    key
+  }
+}
+
+///|
+/// Coerce a freshly checked value to a trait object `&Trait` at a
+/// boundary with a declared `TyObject` expected type (call
+/// argument, `let` annotation, assignment, return, struct field,
+/// enum variant argument). A value already of the object type
+/// passes through unchanged; any other concrete value is wrapped
+/// in a `TEObjectCoerce` whose vtable is resolved (and recorded)
+/// by `resolve_trait_object_vtable`. Values that cannot be trait
+/// object data (never-returning expressions, Iterators, function
+/// values, other trait objects, and `Self`-typed signatures) are
+/// rejected here so the error names the coercion instead of a
+/// generic mismatch. Callers wrap *before* `expect_strict`, which
+/// validates the resulting `ResObject`.
+fn coerce_trait_object(
+  typed : TypedExpr,
+  expected : Ty,
+  ctx : CheckCtx,
+) -> TypedExpr raise FrontendError {
+  match expected {
+    TyObject(trait_name) => {
+      if typed.ty is ResNever {
+        raise FrontendError(
+          "trait object coercion: expected \{ty_name(expected)}, but the expression never returns (it always returns)",
+        )
+      }
+      match lookup_trait(ctx, trait_name) {
+        Some(trait_decl) => {
+          let canonical = trait_decl.name
+          match typed.ty {
+            ResObject(name) if name == canonical => typed
+            _ => {
+              let self_ty = res_to_ty(typed.ty)
+              match self_ty {
+                TyIter(_) =>
+                  raise FrontendError(
+                    "trait object '&\{canonical}': Iter values are single-pass and cannot be coerced to a trait object",
+                  )
+                TyFn(_, _, _) | TyObject(_) =>
+                  raise FrontendError(
+                    "trait object '&\{canonical}': value of type \{ty_name(self_ty)} cannot be coerced to a trait object in the subset",
+                  )
+                _ => {
+                  let _ = resolve_trait_object_vtable(canonical, self_ty, ctx)
+                  mk(
+                    TEObjectCoerce(typed, canonical, encode_ty_key(self_ty)),
+                    ResObject(canonical),
+                  )
+                }
+              }
+            }
+          }
+        }
+        None => typed
+      }
+    }
+    _ => typed
+  }
+}
+///|
+/// Build a `TEObjectCall` for a method call on a trait-object
+/// receiver: look up the trait method, check each argument
+/// against the method's parameter types (wrapping nested trait
+/// object arguments through `coerce_trait_object`), and record
+/// raising dispatch in `ctx.raising_calls` so `check_one_func`
+/// promotes the caller's error type. `Self`-typed parameters and
+/// results are rejected: a trait object carries no concrete self
+/// type to substitute. The returned node carries the vtable
+/// slot index and the trampoline signature.
+fn trait_object_method_call(
+  trait_name : String,
+  method : String,
+  receiver_typed : TypedExpr,
+  arguments : Array[SubExpr],
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  in_try : Bool,
+) -> TypedExpr raise FrontendError {
+  let trait_decl = match lookup_trait(ctx, trait_name) {
+    Some(decl) => decl
+    None =>
+      raise FrontendError(
+        "method call '.\{method}()' on a trait object of unknown trait '\{trait_name}'",
+      )
+  }
+  let trait_name = trait_decl.name
+  let trait_method = match find_trait_method(trait_decl, method) {
+    Some(m) if m.has_self_param => m
+    Some(_) =>
+      raise FrontendError(
+        "method '.\{method}()' is a static trait method and cannot be called on a trait object '&\{trait_name}'",
+      )
+    None =>
+      raise FrontendError(
+        "trait '\{trait_name}' has no method '\{method}'",
+      )
+  }
+  if arguments.length() != trait_method.params.length() {
+    raise FrontendError(
+      "method '.\{method}()' on '&\{trait_name}' expects \{trait_method.params.length()} argument(s), got \{arguments.length()}",
+    )
+  }
+  let typed_args : Array[TypedExpr] = []
+  let param_tys : Array[ResTy] = []
+  let mut index = 0
+  for arg in arguments {
+    let param_ty = resolve_decl_ty(trait_method.params[index].1, ctx)
+    match param_ty {
+      TyNamed(name) if name == "Self" =>
+        raise FrontendError(
+          "method '.\{method}()' on a trait object '&\{trait_name}' takes a 'Self' argument, which is not representable through a trait object in the subset",
+        )
+      _ => ()
+    }
+    let typed = check_expr_mut_try(
+      arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+      resume_ty, ctx, Some(ty_to_res(param_ty)), in_try,
+    )
+    let typed = coerce_trait_object(typed, param_ty, ctx)
+    expect_strict(
+      typed.ty,
+      param_ty,
+      "argument \{index + 1} of method '.\{method}()' on '&\{trait_name}'",
+    )
+    typed_args.push(typed)
+    param_tys.push(typed.ty)
+    index = index + 1
+  }
+  trait_object_call_from_typed(
+    trait_name,
+    method,
+    receiver_typed,
+    typed_args,
+    param_tys,
+    ctx,
+  )
+}
+
+///|
+/// Build the `TEObjectCall` from already-checked rest arguments
+/// (each typed against its trait parameter, trait-object
+/// arguments already wrapped). Shared by `trait_object_method_call`
+/// (arguments checked from source) and `STemplateWrite` (the part
+/// was checked with a String expectation).
+fn trait_object_call_from_typed(
+  trait_name : String,
+  method : String,
+  receiver_typed : TypedExpr,
+  typed_args : Array[TypedExpr],
+  param_tys : Array[ResTy],
+  ctx : CheckCtx,
+) -> TypedExpr raise FrontendError {
+  let trait_decl = match lookup_trait(ctx, trait_name) {
+    Some(decl) => decl
+    None =>
+      raise FrontendError(
+        "method call '.\{method}()' on a trait object of unknown trait '\{trait_name}'",
+      )
+  }
+  let trait_name = trait_decl.name
+  let trait_method = match find_trait_method(trait_decl, method) {
+    Some(m) if m.has_self_param => m
+    _ =>
+      raise FrontendError(
+        "method '.\{method}()' is not a self-method of trait '\{trait_name}'",
+      )
+  }
+  let result_ty = match trait_method.ret {
+    TyNamed(name) if name == "Self" =>
+      raise FrontendError(
+        "method '.\{method}()' on a trait object '&\{trait_name}' returns 'Self', which is not representable through a trait object in the subset",
+      )
+    ret => ty_to_res(resolve_decl_ty(ret, ctx))
+  }
+  // The vtable slot index is the method's position among the
+  // trait's `has_self_param` methods (static methods occupy no
+  // slot). `resolve_trait_object_vtable` is a no-op hit when the
+  // coercion already built this self type's vtable.
+  let mut method_index : Int32 = 0
+  for candidate in trait_decl.methods {
+    if candidate.name == method {
+      break
+    }
+    if candidate.has_self_param {
+      method_index = method_index + 1
+    }
+  }
+  let method_count : Int32 = {
+    let mut count : Int32 = 0
+    for candidate in trait_decl.methods {
+      if candidate.has_self_param {
+        count = count + 1
+      }
+    }
+    count
+  }
+  match trait_method.err_ty {
+    Some(_) =>
+      ctx.raising_calls.set("trait_object:" + trait_name + "::" + method, true)
+    None => ()
+  }
+  mk(
+    TEObjectCall(
+      trait_name,
+      method,
+      receiver_typed,
+      typed_args,
+      trait_method.err_ty is Some(_),
+      method_index,
+      method_count,
+      param_tys,
+      result_ty,
+    ),
+    result_ty,
+  )
+}
+
 fn coerce_view_param(typed : TypedExpr, expected : Ty) -> TypedExpr {
   // Element shapes that `ty_to_res` resolves without a declaration
   // lookup (scalars, strings, containers) are compared directly;
@@ -4467,19 +5001,9 @@ fn expect_strict(
     _ => ()
   }
   if !res_eq(actual, ty_to_res(expected)) {
-    // A `StringBuilder` value coerces to the `&Logger` trait
-    // object (core's `Logger` impl for `StringBuilder`): the
-    // coercion is an identity at runtime, so accepting it here
-    // suffices for parameter positions checked through this
-    // helper.
-    match (actual, expected) {
-      (ResStruct(name), TyObject(trait_name)) if name == "StringBuilder" &&
-        trait_name == "Logger" => ()
-      _ =>
-        raise FrontendError(
-          "\{context}: expected \{ty_name(expected)}, found \{res_name(actual)}",
-        )
-    }
+    raise FrontendError(
+      "\{context}: expected \{ty_name(expected)}, found \{res_name(actual)}",
+    )
   }
 }
 
@@ -4811,7 +5335,8 @@ fn is_counted_ty(ty : ResTy) -> Bool {
     // A stored `Iter` is a heap-allocated next-closure (`ptr`),
     // so it decrefs through the same path as a function value.
     | ResIter(_)
-    | ResFn(_, _, _) => true
+    | ResFn(_, _, _)
+    | ResObject(_) => true
     _ => false
   }
 }
@@ -5643,6 +6168,11 @@ fn collect_break_types(
       sub(receiver)
       subs(arguments)
     }
+    TEObjectCoerce(data, _, _) => sub(data)
+    TEObjectCall(_, _, receiver, arguments, _, _, _, _, _) => {
+      sub(receiver)
+      subs(arguments)
+    }
     TEStaticImplCall(_, arguments) => subs(arguments)
     TEIndexGet(array, index) => {
       sub(array)
@@ -5804,6 +6334,7 @@ fn collect_break_types(
     TEBytesFromArray(target_expr) => sub(target_expr)
     TEStringToBytes(target_expr) => sub(target_expr)
     TEBytesToArray(target_expr) => sub(target_expr)
+    TEBytesViewToArray(target_expr) => sub(target_expr)
     TEBytesAdd(lhs, rhs) => {
       sub(lhs)
       sub(rhs)
@@ -7292,6 +7823,14 @@ priv struct CheckCtx {
   /// All generic impl templates (impl-level generic), in
   /// declaration order, for `find_impl`'s template search.
   impl_templates : Array[SubImpl]
+  /// Bare self-type name -> mangled registration keys for that
+  /// base (imported packages prefix their types, e.g. a
+  /// `ResStruct("ContentParens")` receiver against an impl
+  /// registered as `debug__ContentParens::add`). Built during
+  /// `check_program`'s impl registration; operator dispatch
+  /// (`trait_op_impl`) retries `find_impl` with these keys when
+  /// the bare lookup misses.
+  impl_self_keys : Map[String, Array[String]]
   /// Instantiation requests for generic impls, recorded by method
   /// call sites: `(template function name, impl-level values
   /// then method-level values)`. Mutable through the shared
@@ -7311,6 +7850,8 @@ priv struct CheckCtx {
   /// never build a `Failure` value keep their layout-table word
   /// offsets unchanged.
   mut failure_enum_used : Bool
+  /// Whether the bare synthesized `Json` enum was resolved.
+  mut json_enum_used : Bool
   /// Whether any checked body used the synthesized builtin
   /// `StringBuilder` (constructor / dot method / `<+`). Set by the
   /// `SCall`/`SLabelledCall` redirection and the `STemplateWrite`
@@ -7365,6 +7906,24 @@ priv struct CheckCtx {
   /// callers check the global raise flag. MoonBit functions do
   /// not need a `raise` declaration to propagate errors.
   mut raising_calls : Map[String, Bool]
+  /// Trait-object vtables built during body checking: key
+  /// `trait + "\0" + self_base` (canonical trait name, base
+  /// name from `impl_base_name` — the same key `find_impl`
+  /// uses) -> `(method, impl function name)` pairs in trait
+  /// method order, one entry per `has_self_param` trait method.
+  /// The `impl function name` is the concrete instance name
+  /// (see `resolve_trait_object_vtable`). Lowering turns each
+  /// distinct `(trait, self_base)` entry into a vtable global
+  /// and one trampoline per method.
+  trait_objects : Map[String, Array[(String, String)]]
+  /// Distinct `(trait, self_base)` keys in first-seen order
+  /// (mirrors `trait_objects`); `TypedProgram.vtables` is built
+  /// from this list.
+  trait_object_order : Array[(String, String)]
+  /// `trait + "\0" + self_base` -> the concrete self type that
+  /// first built the vtable (for scalar bit-encoding and
+  /// countedness at lowering time).
+  trait_object_self_types : Map[String, Ty]
 }
 
 ///|
@@ -7887,6 +8446,12 @@ fn check_builtin_method_call(
             arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, param_hint, in_try,
           )
+          // A trait-object parameter coerces before unification binds
+          // the pattern (mirrors the generic `SCall` loop).
+          let typed = match substituted {
+            TyObject(_) => coerce_trait_object(typed, substituted, ctx)
+            _ => typed
+          }
           match typed.ty {
             ResNever =>
               raise FrontendError(
@@ -7979,6 +8544,7 @@ fn check_builtin_method_call(
         _ => typed
       }
       let typed = coerce_view_param(typed, raw_sig.params[index])
+      let typed = coerce_trait_object(typed, raw_sig.params[index], ctx)
       expect_strict(
         typed.ty,
         raw_sig.params[index],
@@ -8037,6 +8603,12 @@ fn check_builtin_method_call(
         arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, param_hint, in_try,
       )
+      // A trait-object parameter coerces before unification binds
+      // the pattern (mirrors the generic `SCall` loop).
+      let typed = match substituted {
+        TyObject(_) => coerce_trait_object(typed, substituted, ctx)
+        _ => typed
+      }
       match typed.ty {
         ResNever =>
           raise FrontendError(
@@ -8281,6 +8853,9 @@ fn primitive_method_prim(
     ("Int32", "to_int") => Some(("%identity", [], ResInt))
     // `UInt16::to_int` / `Int16::to_int` (core `intrinsics.mbt` /
     // `int16.mbt`): zero-/sign-extend the i16 container to i32.
+    // `Byte::to_int` (core `byte.mbt`): zero-extend the i32
+    // container, the same width conversion as UInt16.
+    ("Byte", "to_int") => Some(("%u16_to_i32", [], ResInt))
     ("UInt16", "to_int") => Some(("%u16_to_i32", [], ResInt))
     ("Int16", "to_int") => Some(("%i16_to_i32", [], ResInt))
     // Saturating float -> int conversions (core `double_to_int*.mbt`
@@ -13114,6 +13689,7 @@ fn check_expr_mut_try(
               _ => typed
             }
             let typed = coerce_view_param(typed, sig.params[index])
+            let typed = coerce_trait_object(typed, sig.params[index], ctx)
             expect_strict(
               typed.ty,
               sig.params[index],
@@ -13230,6 +13806,13 @@ fn check_expr_mut_try(
               arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
               resume_ty, ctx, param_hint, in_try,
             )
+            // A trait-object parameter (`&Trait`, or a `TyObject`
+            // pattern bound from an earlier argument) coerces the
+            // argument before unification binds the pattern.
+            let typed = match substituted {
+              TyObject(_) => coerce_trait_object(typed, substituted, ctx)
+              _ => typed
+            }
             let context = "argument \{index + 1} of call to '\{name}'"
             match typed.ty {
               ResNever =>
@@ -15176,11 +15759,15 @@ fn check_expr_mut_try(
           )
         ResSet(elem_ty) => mk(TEHashSetToArray(typed), ResArray(elem_ty))
         ResBytes => mk(TEBytesToArray(typed), ResArray(ResByte))
+        // `BytesView::to_array()` (core `builtin/bytes.mbt`):
+        // copy the window into a fresh `Array[Byte]`; the view
+        // layout borrows the backing `Bytes` payload.
+        ResBytesView => mk(TEBytesViewToArray(typed), ResArray(ResByte))
         ResNever =>
           raise FrontendError("'.to_array()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.to_array()' is only supported on HashMap, HashSet and Bytes in the subset, found \{res_name(other)}",
+            "'.to_array()' is only supported on HashMap, HashSet, Bytes and BytesView in the subset, found \{res_name(other)}",
           )
       }
     }
@@ -18341,78 +18928,16 @@ fn check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
-      // A trait-object receiver (`&Show`) is a bare `ptr` at
-      // runtime; its `Show::to_string` forwards to the concrete
-      // type's zero-parameter impl with the object value passed
-      // through unchanged (like `&Logger` dot calls), for scalar
-      // builtin self types only.
+      // A trait-object receiver (`&Show`) dispatches `to_string`
+      // through the receiver's vtable (built at the coercion site
+      // that produced the object).
       match typed.ty {
-        ResObject(name) => {
-          // A `&Show` object is a bare `ptr` at runtime; when the
-          // concrete type only provides the blanket `Show`
-          // templates (`builtin/traits.mbt`, synthesized here),
-          // instantiate the template once for this object type
-          // through the `impl_records` worklist: the instance's
-          // `self` parameter is the object type itself, so the
-          // pass-through call typechecks and lowers unchanged.
-          // Only scalar builtin self types are supported (a heap
-          // type's layout is not carried by the object).
-          let impl_decl = match find_impl(ctx, name, "to_string") {
-            Some(decl) => decl
-            None =>
-              raise FrontendError(
-                "no impl of method 'to_string' for type '\{name}' of trait 'Show'",
-              )
-          }
-          if impl_decl.trait_name != "Show" && !is_builtin_trait_name(impl_decl.trait_name) {
-            raise FrontendError(
-              "impl of 'to_string' for '\{name}' is for trait '\{impl_decl.trait_name}', not 'Show'",
-            )
-          }
-          if impl_decl.is_blanket {
-            if impl_decl.type_params.length() != 0 ||
-              impl_decl.impl_type_params.length() != 0 ||
-              impl_decl.params.length() != 0 {
-              raise FrontendError(
-                "'.to_string()' on a trait object of '\{name}' requires a non-generic zero-parameter blanket 'Show' impl in the subset",
-              )
-            }
-            // The concrete type behind the object is unknown, so
-            // bind `Self` to the object type itself: the blanket
-            // `to_string` body (`StringBuilder()` + `self.output`
-            // + `logger.to_string()`) typechecks and lowers
-            // unchanged, with the object value passed through as
-            // the receiver.
-            let concrete_self : Ty = TyObject(name)
-            let instantiated = instantiate_blanket_impl(impl_decl, concrete_self)
-            let key = impl_instance_name(instantiated, [], [])
-            if !ctx.impl_seen.contains(key) {
-              ctx.impl_seen.set(key, true)
-              ctx.impl_records.push((impl_func_name(impl_decl), [concrete_self]))
-            }
-            mk(TEImplCall(key, typed, []), ResString)
-          } else {
-            if impl_decl.type_params.length() != 0 ||
-              impl_decl.impl_type_params.length() != 0 ||
-              impl_decl.params.length() != 0 {
-              raise FrontendError(
-                "'.to_string()' on a trait object of '\{name}' requires a non-generic zero-parameter 'Show' impl in the subset",
-              )
-            }
-            match impl_decl.self_ty {
-              TyInt | TyInt64 | TyUInt | TyUInt64 | TyInt16 | TyUInt16 |
-              TyByte | TyChar | TyFloat | TyDouble | TyBool | TyString |
-              TyStringView | TyBytes | TyBytesView | TyError | TySourceLoc |
-              TyV128 =>
-                ()
-              _ =>
-                raise FrontendError(
-                  "'.to_string()' on a trait object of '\{name}' is only supported for scalar builtin self types in the subset",
-                )
-            }
-            mk(TEImplCall(impl_func_name(impl_decl), typed, []), ResString)
-          }
-        }
+        ResObject(name) =>
+          return trait_object_method_call(
+            name, "to_string", typed, [],
+            env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected, in_try,
+          )
         _ => {
           match
             try_declared_builtin_method(
@@ -18622,12 +19147,22 @@ fn check_expr_mut_try(
               "template writing '<+' part must be a string in the subset, found \{res_name(part_typed.ty)}",
             )
         }
-        calls.push(
-          mk(
-            TECall("StringBuilder::write_string", [receiver_typed, part_typed]),
-            ResUnit,
-          ),
-        )
+        match receiver_typed.ty {
+          ResObject(name) if name == "Logger" =>
+            calls.push(
+              trait_object_call_from_typed(
+                "Logger", "write_string", receiver_typed, [part_typed],
+                [ResString], ctx,
+              ),
+            )
+          _ =>
+            calls.push(
+              mk(
+                TECall("StringBuilder::write_string", [receiver_typed, part_typed]),
+                ResUnit,
+              ),
+            )
+        }
       }
       mk(TESeq(calls, mk(TEUnitLit, ResUnit)), ResUnit)
     }
@@ -21874,10 +22409,22 @@ fn check_expr_mut_try(
             _ => None
           }
       }
-      let rhs_typed = check_expr_mut_with_expected(
-        rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, rhs_hint,
-      )
+      let rhs_typed = match ann_opt {
+        Some(ann) =>
+          coerce_trait_object(
+            check_expr_mut_with_expected(
+              rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              resume_ty, ctx, rhs_hint,
+            ),
+            ann,
+            ctx,
+          )
+        None =>
+          check_expr_mut_with_expected(
+            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, rhs_hint,
+          )
+      }
       match ann_res {
         Some(expected_ann) =>
           if !res_eq(rhs_typed.ty, expected_ann) {
@@ -23118,6 +23665,7 @@ fn check_expr_mut_try(
             in_try,
           )
           let typed = coerce_view_expected(typed, Some(ret_ty))
+          let typed = coerce_trait_object(typed, ret_ty, ctx)
           let typed_is_iter = match typed.ty {
             ResIter(_) => true
             _ => false
@@ -24299,10 +24847,22 @@ fn check_expr_mut_try(
             _ => None
           }
       }
-      let rhs_typed = check_expr_mut_with_expected(
-        rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, rhs_hint,
-      )
+      let rhs_typed = match ann_opt {
+        Some(ann) =>
+          coerce_trait_object(
+            check_expr_mut_with_expected(
+              rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              resume_ty, ctx, rhs_hint,
+            ),
+            ann,
+            ctx,
+          )
+        None =>
+          check_expr_mut_with_expected(
+            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, rhs_hint,
+          )
+      }
       // A `let mut` Iter binding is accepted: the binding owns a
       // persistent cursor like a plain `let` (lowering builds it
       // once in `TELetMut` and cleans it up with the binding's
@@ -24507,6 +25067,7 @@ fn check_expr_mut_try(
             Some(ty_to_res(resolve_decl_ty(target_ty, ctx))),
             in_try,
           )
+          let rhs_typed = coerce_trait_object(rhs_typed, target_ty, ctx)
           expect_strict(rhs_typed.ty, target_ty, "assigned value to '\{name}'")
           mk(TEAssign(name, rhs_typed, None), ResUnit)
         }
@@ -24719,14 +25280,19 @@ fn check_expr_mut_try(
           }
           // Re-check every field against the materialized instance so
           // errors name the concrete type, not the pattern.
+          let coerced_fields : Array[(String, TypedExpr)] = []
           for (field_name, typed) in typed_fields {
             let field_decl = find_struct_field(instance, field_name).unwrap()
+            let field_ty = resolve_decl_ty(field_decl.ty, ctx)
+            let typed = coerce_trait_object(typed, field_ty, ctx)
             expect_strict(
               typed.ty,
-              resolve_decl_ty(field_decl.ty, ctx),
+              field_ty,
               "field '\{field_name}' of struct '\{instance_name}'",
             )
+            coerced_fields.push((field_name, typed))
           }
+          let typed_fields = coerced_fields
           mk(TEStructLit(instance_name, typed_fields), ResStruct(instance_name))
         }
         None => {
@@ -24789,6 +25355,7 @@ fn check_expr_mut_try(
               Some(ty_to_res(resolved_field_ty)),
               in_try,
             )
+            let typed = coerce_trait_object(typed, resolved_field_ty, ctx)
             expect_strict(
               typed.ty,
               resolved_field_ty,
@@ -25078,6 +25645,7 @@ fn check_expr_mut_try(
             Some(ty_to_res(resolved_field_ty)),
             in_try,
           )
+          let value_typed = coerce_trait_object(value_typed, resolved_field_ty, ctx)
           expect_strict(
             value_typed.ty,
             resolved_field_ty,
@@ -25148,6 +25716,7 @@ fn check_expr_mut_try(
             Some(ty_to_res(resolved_field_ty)),
             in_try,
           )
+          let value_typed = coerce_trait_object(value_typed, resolved_field_ty, ctx)
           expect_strict(
             value_typed.ty,
             resolved_field_ty,
@@ -25399,6 +25968,11 @@ fn check_expr_mut_try(
             expected,
             in_try,
           )
+          let typed = coerce_trait_object(
+            typed,
+            resolve_decl_ty(variant_decl.args[index], ctx),
+            ctx,
+          )
           match (typed.ty, resolve_decl_ty(variant_decl.args[index], ctx)) {
             (ResError, TyString) | (ResString, TyError) => ()
             _ =>
@@ -25640,6 +26214,11 @@ fn check_expr_mut_try(
             // are the same opaque `ptr` on the raise channel: the
             // variant's declared `Error` slot accepts either, and a
             // `String` slot accepts the caught payload too.
+            let typed = coerce_trait_object(
+              typed,
+              resolve_decl_ty(variant_decl.args[index], ctx),
+              ctx,
+            )
             match (typed.ty, resolve_decl_ty(variant_decl.args[index], ctx)) {
               (ResError, TyString) | (ResString, TyError) => ()
               _ =>
@@ -25709,6 +26288,33 @@ fn check_expr_mut_try(
           "static call '\{trait_name}::\{method}' Self argument: expression never returns",
         )
       }
+      // A trait-object Self argument (`Trait::method(obj, ...)`)
+      // dispatches through the object's vtable, exactly like a
+      // dot call; the trait-object path validates the method
+      // against the trait declaration itself.
+      match receiver_typed.ty {
+        ResObject(name) => {
+          match lookup_trait(ctx, name) {
+            Some(decl) if decl.name == trait_name => {
+              return trait_object_method_call(
+                trait_name, method, receiver_typed, {
+              let rest : Array[SubExpr] = []
+              let mut ri = 1
+              while ri < arguments.length() {
+                rest.push(arguments[ri])
+                ri = ri + 1
+              }
+              rest
+            },
+            env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected, in_try,
+          )
+            }
+            None | Some(_) => ()
+          }
+        }
+        _ => ()
+      }
       let self_base = match impl_base_name(res_to_ty(receiver_typed.ty)) {
         Some(base) => base
         None =>
@@ -25732,93 +26338,6 @@ fn check_expr_mut_try(
         impl_decl.impl_type_params.length() != 0 {
         raise FrontendError(
           "static call '\{trait_name}::\{method}' on a generic impl for '\{self_base}' is not supported in the subset",
-        )
-      }
-      // A trait object (`&Show`) is a bare `ptr` at runtime, so a
-      // static call on it lowers through the concrete type's impl
-      // with the object value passed through unchanged (like the
-      // `&Logger` -> `StringBuilder` dot-call forwarding). Only a
-      // non-generic impl whose `self` type is a scalar builtin
-      // shape (`String`, `Int32`, ...) qualifies: heap types use
-      // the concrete layout, which the object does not carry.
-      if receiver_typed.ty is ResObject(_) && !impl_decl.is_blanket {
-        match impl_decl.self_ty {
-          TyInt | TyInt64 | TyUInt | TyUInt64 | TyInt16 | TyUInt16 |
-          TyByte | TyChar | TyFloat | TyDouble | TyBool | TyString |
-          TyStringView | TyBytes | TyBytesView | TyError | TySourceLoc |
-          TyV128 =>
-            ()
-          _ =>
-            raise FrontendError(
-              "static call '\{trait_name}::\{method}' on a trait object of '\{self_base}' is only supported for scalar builtin self types in the subset",
-            )
-        }
-        let object_args : Array[TypedExpr] = []
-        let mut object_index = 1
-        while object_index < arguments.length() {
-          let typed = check_expr_mut_try(
-            arguments[object_index],
-            env,
-            mut_env,
-            loops,
-            sigs,
-            ret_ty,
-            generic,
-            records,
-            seen,
-            effects,
-            resume_ty,
-            ctx,
-            expected,
-            in_try,
-          )
-          let param_ty = match impl_decl.params.get(object_index - 1) {
-            Some((_, ty)) => ty
-            None =>
-              raise FrontendError(
-                "static call '\{trait_name}::\{method}' expects \{impl_decl.params.length() + 1} argument(s), got \{arguments.length()}",
-              )
-          }
-          expect_strict(
-            typed.ty,
-            resolve_decl_ty(param_ty, ctx),
-            "argument \{object_index + 1} of static call '\{trait_name}::\{method}'",
-          )
-          object_args.push(typed)
-          object_index = object_index + 1
-        }
-        if object_args.length() + 1 != impl_decl.params.length() + 1 {
-          raise FrontendError(
-            "static call '\{trait_name}::\{method}' expects \{impl_decl.params.length() + 1} argument(s), got \{arguments.length()}",
-          )
-        }
-        let object_ret = match impl_decl.ret {
-          TyUnit => {
-            let trait_decl = match lookup_trait(ctx, impl_decl.trait_name) {
-              Some(decl) => decl
-              None =>
-                raise FrontendError(
-                  "internal typecheck error: unknown trait '\{impl_decl.trait_name}'",
-                )
-            }
-            let trait_method = match
-              find_trait_method(trait_decl, impl_decl.method) {
-              Some(method_) => method_
-              None =>
-                raise FrontendError(
-                  "internal typecheck error: trait '\{impl_decl.trait_name}' has no method '\{impl_decl.method}'",
-                )
-            }
-            match trait_method.ret {
-              TyNamed(name) if name == "Self" => impl_decl.self_ty
-              _ => trait_method.ret
-            }
-          }
-          other => other
-        }
-        return mk(
-          TEImplCall(impl_func_name(impl_decl), receiver_typed, object_args),
-          ty_to_res(resolve_decl_ty(object_ret, ctx)),
         )
       }
       if impl_decl.is_blanket {
@@ -26149,23 +26668,23 @@ fn check_expr_mut_try(
         _ => ()
       }
       match receiver_typed.ty {
-        // Trait-object receivers (`logger : &Logger`) dispatch to
-        // the concrete `StringBuilder` implementation in the
-        // subset: every `&Logger` in the merged core sources is
-        // backed by a `StringBuilder`, and the coercion is an
-        // identity at runtime (the trait object is a bare `ptr`).
-        // A method `StringBuilder` does not declare keeps falling
-        // through to the generic impl error below.
-        ResObject(name) if name == "Logger" =>
-          if ctx.builtin_methods.contains(
-            builtin_method_key("StringBuilder", method),
-          ) {
-            return check_builtin_method_call(
-              "StringBuilder", method, receiver_typed, arguments, labelled,
-              env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-              effects, resume_ty, ctx, expected, in_try,
+        // Trait-object receivers (`&Logger`, `&Show`, ...) dispatch
+        // through the receiver's vtable (built at the coercion
+        // site that produced the object). The vtable covers every
+        // `has_self_param` trait method, including the blanket
+        // `Logger` helpers synthesized for `StringBuilder`.
+        ResObject(name) => {
+          if labelled.length() != 0 {
+            raise FrontendError(
+              "labelled/optional arguments for trait object method '.\{method}()' on '&\{name}' are not supported in the subset",
             )
           }
+          return trait_object_method_call(
+            name, method, receiver_typed, arguments,
+            env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected, in_try,
+          )
+        }
         _ => ()
       }
       match builtin_receiver_of(receiver_typed.ty, ctx) {
@@ -26848,15 +27367,24 @@ fn trait_op_impl(
         _ => return None
       }
   }
-  match find_impl(ctx, type_name, method) {
-    Some(impl_decl) =>
-      Some(
-        check_impl_call_with_typed_args(
-          impl_decl, type_name, method, lhs, [rhs], ctx,
-        ),
-      )
-    None => None
+  // The impls table is keyed by the *mangled* self type
+  // (`debug__ContentParens` for an imported package's type), while
+  // `ResStruct` carries the *bare* name. Retry with the mangled
+  // key before giving up: `impl_self_keys` records every key a
+  // method was registered under for this base name.
+  let candidates : Array[String] = [type_name] + ctx.impl_self_keys.get(type_name).unwrap_or([])
+  for candidate in candidates {
+    match find_impl(ctx, candidate, method) {
+      Some(impl_decl) =>
+        return Some(
+          check_impl_call_with_typed_args(
+            impl_decl, type_name, method, lhs, [rhs], ctx,
+          ),
+        )
+      None => ()
+    }
   }
+  None
 }
 
 ///|
@@ -29135,6 +29663,7 @@ fn check_one_func(
           }
       }
       let body_typed = coerce_view_expected(body_typed, Some(ret))
+      let body_typed = coerce_trait_object(body_typed, ret, ctx)
       if func.intrinsic is Some(_) && is_res_iter_root(body_typed.ty) {
         // A synthesized `#intrinsic` body may produce a chain-root
         // Iter directly (e.g. `%stringview.code_unit_iter`); the
@@ -30023,6 +30552,29 @@ fn builtin_result_decl() -> SubEnum {
 }
 
 ///|
+/// Synthesized `ArgsLoc` struct (core `builtin/autoloc.mbt`):
+/// a single-field tuple struct wrapping `Array[SourceLoc?]`.
+/// Registered only when the program does not declare its own
+/// `ArgsLoc`; the subset threads it through signatures like
+/// `SourceLoc` itself (the `#callsite(autofill(...))` injection
+/// is dropped at extraction, so no value is ever constructed).
+fn builtin_args_loc_decl() -> SubStruct {
+  {
+    name: "ArgsLoc",
+    type_params: [],
+    fields: [
+      {
+        name: "0",
+        ty: TyArray(TyNamedArgs("Option", [TySourceLoc])),
+        mut_: false,
+        is_priv: false,
+      },
+    ],
+    is_pub: false,
+  }
+}
+
+///|
 /// Synthesized blanket default impls from core `builtin/traits.mbt`:
 /// `builtin` is prelude-injected with an empty surface, so these
 /// declarations never reach `check_program` through the import
@@ -30097,6 +30649,47 @@ fn builtin_blanket_impls(existing : Array[SubImpl]) -> Array[SubImpl] {
         [SMethodCall(SVar("self"), "to_string", [], [])],
         [],
       ),
+    ),
+    // The blanket `Logger` helpers of core `builtin/traits.mbt`:
+    // every `Logger` impl gets them for free. The trait-object
+    // vtable of a `StringBuilder` (the only synthesized `Logger`
+    // impl) resolves these through `resolve_trait_object_vtable`,
+    // so they must exist as blanket impls for the coercion to
+    // succeed. `write_substring` builds a `StringView` from the
+    // `String` slice (core spells it `value[start:start + len]`);
+    // `write_string_interpolation` / `write` forward to the
+    // value's `Show::output`.
+    make_blanket(
+      "Logger",
+      "write_substring",
+      [("s", TyString), ("start", TyInt), ("len", TyInt)],
+      TyUnit,
+      SMethodCall(
+        SVar("self"),
+        "write_view",
+        [
+          SArrayView(
+            SVar("s"),
+            Some(SVar("start")),
+            Some(SBin("+", SVar("start"), SVar("len"))),
+          ),
+        ],
+        [],
+      ),
+    ),
+    make_blanket(
+      "Logger",
+      "write_string_interpolation",
+      [("value", TyObject("Show"))],
+      TyUnit,
+      SMethodCall(SVar("value"), "output", [SVar("self")], []),
+    ),
+    make_blanket(
+      "Logger",
+      "write",
+      [("value", TyObject("Show"))],
+      TyUnit,
+      SMethodCall(SVar("value"), "output", [SVar("self")], []),
     ),
   ]
   let result : Array[SubImpl] = []
@@ -30348,6 +30941,51 @@ fn builtin_escape_funcs() -> Array[SubFunc] {
 /// otherwise, both `Byte` arithmetic) and are collected into a
 /// two-element `Array[Char]` — the array-literal form core uses
 /// for the `String` result.
+///|
+/// Synthesized `SourceLoc::to_json_string` (core `builtin/autoloc.mbt`):
+/// the subset's `SourceLoc` is an opaque placeholder with no
+/// compiler-injected values, so the JSON rendering is the fixed
+/// placeholder string (the `%loc_to_string` fidelity boundary).
+fn builtin_sourceloc_funcs() -> Array[SubFunc] {
+  [{
+    name: "SourceLoc::to_json_string",
+    type_params: [],
+    constraints: [],
+    params: [("self", TySourceLoc)],
+    param_kinds: [Positional],
+    ret: TyString,
+    err_ty: None,
+    body: Some(SStringLit([])),
+    is_pub: false,
+    intrinsic: None,
+    extern_symbol: None,
+    is_async: false,
+    nocancel_: false,
+    self_mutable: false,
+    receiver: Some("SourceLoc"),
+  }]
+}
+
+fn builtin_args_loc_funcs() -> Array[SubFunc] {
+  [{
+    name: "ArgsLoc::to_json",
+    type_params: [],
+    constraints: [],
+    params: [("self", TyNamed("ArgsLoc"))],
+    param_kinds: [Positional],
+    ret: TyString,
+    err_ty: None,
+    body: Some(SStringLit([])),
+    is_pub: false,
+    intrinsic: None,
+    extern_symbol: None,
+    is_async: false,
+    nocancel_: false,
+    self_mutable: false,
+    receiver: Some("ArgsLoc"),
+  }]
+}
+
 fn builtin_byte_to_hex_func() -> Array[SubFunc] {
   let to_hex_digit = {
     name: "__byte_to_hex_digit",
@@ -30360,18 +30998,21 @@ fn builtin_byte_to_hex_func() -> Array[SubFunc] {
     body: Some(
       SIf(
         SBin("<", SVar("i"), SByteLit(10)),
-        SMethodCall(
-          SBin("+", SVar("i"), SByteLit(48)),
-          "to_char",
-          [],
-          [],
+        SPrim(
+          "%char_from_int",
+          [SMethodCall(SBin("+", SVar("i"), SByteLit(48)), "to_int", [], [])],
         ),
         Some(
-          SMethodCall(
-            SBin("-", SBin("+", SVar("i"), SByteLit(97)), SByteLit(10)),
-            "to_char",
-            [],
-            [],
+          SPrim(
+            "%char_from_int",
+            [
+              SMethodCall(
+                SBin("-", SBin("+", SVar("i"), SByteLit(97)), SByteLit(10)),
+                "to_int",
+                [],
+                [],
+              ),
+            ],
           ),
         ),
       ),
@@ -30393,10 +31034,15 @@ fn builtin_byte_to_hex_func() -> Array[SubFunc] {
     ret: TyString,
     err_ty: None,
     body: Some(
-      SArrayLit([
-        SCall("__byte_to_hex_digit", [SBin("/", SVar("b"), SByteLit(16))]),
-        SCall("__byte_to_hex_digit", [SBin("%", SVar("b"), SByteLit(16))]),
-      ]),
+      SMethodCall(
+        SArrayLit([
+          SCall("__byte_to_hex_digit", [SBin("/", SVar("b"), SByteLit(16))]),
+          SCall("__byte_to_hex_digit", [SBin("%", SVar("b"), SByteLit(16))]),
+        ]),
+        "to_string",
+        [],
+        [],
+      ),
     ),
     is_pub: false,
     intrinsic: None,
@@ -30420,6 +31066,54 @@ fn builtin_byte_to_hex_func() -> Array[SubFunc] {
 /// (user enums may not declare it). `Failure` values are only ever
 /// constructed as the payload of `SUserRaise` and matched in
 /// `STry` catch handlers, which special-case the `String` payload.
+///|
+/// Synthesized `Json` enum (core `json/value.mbt`): registered
+/// under its bare name so the synthesized `ToJson` trait's
+/// `TyNamed("Json")` return resolves even when the `json`
+/// package's enum is not merged (trait-object-only use, e.g.
+/// `json_inspect`). User declarations win when the package
+/// declares its own `Json`.
+fn builtin_json_decl() -> SubEnum {
+  {
+    name: "Json",
+    type_params: [],
+    variants: [
+      { name: "Null", args: [], labels: [], is_optional: [], mut_args: [], },
+      { name: "True", args: [], labels: [], is_optional: [], mut_args: [], },
+      { name: "False", args: [], labels: [], is_optional: [], mut_args: [], },
+      {
+        name: "Number",
+        args: [TyDouble, TyNamedArgs("Option", [TyString])],
+        labels: [None, Some("repr")],
+        is_optional: [false, true],
+        mut_args: [false, false],
+      },
+      {
+        name: "String",
+        args: [TyString],
+        labels: [None],
+        is_optional: [false],
+        mut_args: [false],
+      },
+      {
+        name: "Array",
+        args: [TyArray(TyNamed("Json"))],
+        labels: [None],
+        is_optional: [false],
+        mut_args: [false],
+      },
+      {
+        name: "Object",
+        args: [TyMap(TyString, TyNamed("Json"))],
+        labels: [None],
+        is_optional: [false],
+        mut_args: [false],
+      },
+    ],
+    is_pub: false,
+  }
+}
+
 fn builtin_failure_decl() -> SubEnum {
   {
     name: "Failure",
@@ -30569,6 +31263,20 @@ fn builtin_traits() -> Array[SubTrait] {
       method("scan_input", [], TyBytesView, true),
       method("scan_cursor", [], TyInt, true),
       method("set_scan_cursor", [("cursor", TyInt)], TyUnit, true),
+    ]),
+    // `ToJson` / `Debug` (core `json/to_json.mbt` / `debug/debug.mbt`):
+    // their trait declarations live in the `json` / `debug` packages
+    // and are not merged into importers that only touch them through
+    // trait objects (`&ToJson`, `&Debug`), exactly like the
+    // prelude-injected traits above. The return types (`Json`,
+    // `Repr`) are resolved lazily through `resolve_decl_ty`, so a
+    // `TyNamed` placeholder suffices here. User declarations win
+    // when the package declares its own `ToJson` / `Debug`.
+    trait_decl("ToJson", [], [
+      method("to_json", [], TyNamed("Json"), true),
+    ]),
+    trait_decl("Debug", [], [
+      method("to_repr", [], TyNamed("Repr"), true),
     ]),
   ]
 }
@@ -37726,6 +38434,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       TEArrayPopExpr(target, _) => walk(target)
       TEStringToBytes(target) => walk(target)
       TEBytesToArray(target) => walk(target)
+      TEBytesViewToArray(target) => walk(target)
       TEBytesAdd(lhs, rhs) => {
         walk(lhs)
         walk(rhs)
@@ -38198,6 +38907,13 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
           walk(arg)
         }
       }
+      TEObjectCoerce(data, _, _) => walk(data)
+      TEObjectCall(_, _, receiver, args, _, _, _, _, _) => {
+        walk(receiver)
+        for arg in args {
+          walk(arg)
+        }
+      }
       TEStaticImplCall(_, args) => {
         for arg in args {
           walk(arg)
@@ -38594,9 +39310,13 @@ fn check_program(
   // mirroring `Failure` — so programs that never touch a
   // `StringBuilder` keep their layout-table word offsets unchanged.
   let mut has_user_stringbuilder = false
+  let mut has_user_args_loc = false
   for decl in program.structs {
     if decl.name == "StringBuilder" {
       has_user_stringbuilder = true
+    }
+    if decl.name == "ArgsLoc" {
+      has_user_args_loc = true
     }
   }
   let program = {
@@ -38604,7 +39324,8 @@ fn check_program(
         program.funcs
       } else {
         program.funcs + builtin_stringbuilder_funcs()
-      }) + builtin_escape_funcs() + builtin_byte_to_hex_func(),
+      }) + builtin_escape_funcs() + builtin_byte_to_hex_func() +
+        builtin_sourceloc_funcs() + builtin_args_loc_funcs(),
     effects: program.effects,
     structs: program.structs,
     enums: program.enums,
@@ -38636,6 +39357,9 @@ fn check_program(
   // flows through the ordinary table and duplicate checks.
   if !has_user_stringbuilder {
     structs.set("StringBuilder", builtin_stringbuilder_decl())
+  }
+  if !has_user_args_loc {
+    structs.set("ArgsLoc", builtin_args_loc_decl())
   }
   for decl in program.structs {
     if structs.contains(decl.name) || generic_structs.contains(decl.name) {
@@ -38671,6 +39395,12 @@ fn check_program(
   // and `raise Failure` signatures resolve; user `Failure` /
   // `Failure` variant declarations collide as duplicates.
   enums.set("Failure", builtin_failure_decl())
+  // Synthesized `Json` enum (see `builtin_json_decl`): only when
+  // the program does not declare its own `Json` (merged or local).
+  if !program.enums.iter().any(fn(decl) { decl.name == "Json" }) &&
+    !program.structs.iter().any(fn(decl) { decl.name == "Json" }) {
+    enums.set("Json", builtin_json_decl())
+  }
   let variant_owners : Map[String, String] = Map([])
   variant_owners.set("Some", "Option")
   variant_owners.set("None", "Option")
@@ -38997,26 +39727,32 @@ fn check_program(
       impls: Map([]),
       generic_impls: Map([]),
       impl_templates: [],
+      impl_self_keys: Map([]),
       impl_records: [],
       impl_seen: Map([]),
       // `Failure` is a synthesized builtin, not a program
       // declaration, so it must be listed explicitly for variant
       // lookups (a bare `Failure("...")` construction outside a
       // `raise` resolves through this list).
-      enum_decls: program.enums + [builtin_failure_decl()],
+      enum_decls: program.enums + [builtin_failure_decl(), builtin_json_decl()],
       materialized_structs: [],
       materialized_enums: [],
       builtin_methods: Map([]),
       failure_enum_used: false,
+    json_enum_used: false,
       stringbuilder_used: false,
       current_func_prefix: "",
       current_func_name: "",
       current_func_raising: false,
       allow_self_placeholder: false,
       raising_calls: Map([]),
+      trait_objects: Map([]),
+      trait_object_order: [],
+      trait_object_self_types: Map([]),
     })
   }
   let impls : Map[String, SubImpl] = Map([])
+  let impl_self_keys : Map[String, Array[String]] = Map([])
   let impl_func_names : Map[String, Bool] = Map([])
   for impl_decl in program.impls {
     // Primitive impls (`impl Trait for Primitive with fn m(...) =
@@ -39284,6 +40020,24 @@ fn check_program(
       )
     }
     impls.set(key, impl_decl)
+    // Record mangled registration keys under the bare base name
+    // so bare-name receivers can find this impl (see
+    // `CheckCtx.impl_self_keys`). Builtin self types register
+    // under their bare name already; skip the redundant entry.
+    if !impl_decl.is_blanket && !impl_decl.is_builtin {
+      match impl_decl.self_ty {
+        TyStruct(name) | TyEnum(name) if name != self_base =>
+          if impl_self_keys.contains(name) {
+            impl_self_keys.set(
+              name,
+              impl_self_keys.get(name).unwrap() + [self_base],
+            )
+          } else {
+            impl_self_keys.set(name, [self_base])
+          }
+        _ => ()
+      }
+    }
     // A concrete instance impl (`impl Greeter for Box[Int]`) lowers
     // to `impl_<Trait>_<instance name>_<method>`, not to the base
     // name `impl_func_name` would build; keep the two unique alike.
@@ -39351,23 +40105,28 @@ fn check_program(
     impls,
     generic_impls,
     impl_templates,
+    impl_self_keys,
     impl_records,
     impl_seen,
     // `Failure` is a synthesized builtin, not a program
     // declaration, so it must be listed explicitly for variant
     // lookups (a bare `Failure("...")` construction outside a
     // `raise` resolves through this list).
-    enum_decls: program.enums + [builtin_failure_decl()],
+    enum_decls: program.enums + [builtin_failure_decl(), builtin_json_decl()],
     materialized_structs,
     materialized_enums,
     builtin_methods,
     failure_enum_used: false,
+    json_enum_used: false,
     stringbuilder_used: false,
     current_func_prefix: "",
     current_func_name: "",
     current_func_raising: false,
     allow_self_placeholder: false,
     raising_calls: Map([]),
+    trait_objects: Map([]),
+    trait_object_order: [],
+    trait_object_self_types: Map([]),
   }
   let sigs : Map[String, FuncSig] = Map([])
   let generic : Map[String, SubFunc] = Map([])
@@ -39675,6 +40434,15 @@ fn check_program(
   if ctx.failure_enum_used {
     concrete_enums.push(builtin_failure_decl())
   }
+  // The synthesized `Json` enum is emitted only when a checked
+  // body resolved the bare `Json` name (trait-object dispatch or
+  // a direct mention): appending it unconditionally would shift
+  // every layout-table word offset and break pinned offsets.
+  // `resolve_decl_ty` marks the use through `ctx.json_enum_used`.
+  if ctx.json_enum_used &&
+    !program.enums.iter().any(fn(decl) { decl.name == "Json" }) {
+    concrete_enums.push(builtin_json_decl())
+  }
   // `enum_decls` (used by variant-name lookups) must list concrete
   // declarations only; rebuild it from the same set.
   ctx.enum_decls = concrete_enums
@@ -39696,6 +40464,19 @@ fn check_program(
       program.tests
     } else {
       []
+    },
+    vtables: {
+      let out : Array[VtableEntry] = []
+      for (trait_name, self_base) in ctx.trait_object_order {
+        let methods = ctx.trait_objects.get(
+          trait_name + "\u{1}" + self_base,
+        ).unwrap_or([])
+        let self_ty = ctx.trait_object_self_types.get(
+          trait_name + "\u{1}" + self_base,
+        ).unwrap_or(TyNamed(self_base))
+        out.push({ trait_name, self_ty, self_base, methods, })
+      }
+      out
     },
   }
 }
@@ -40076,6 +40857,7 @@ fn collect_container_types(
       TEArrayPopExpr(target, _) => walk(target)
         TEStringToBytes(target) => walk(target)
         TEBytesToArray(target) => walk(target)
+        TEBytesViewToArray(target) => walk(target)
         TEBytesAdd(lhs, rhs) => {
           walk(lhs)
           walk(rhs)
@@ -40549,6 +41331,13 @@ fn collect_container_types(
           walk(body)
         }
         TEImplCall(_, receiver, args) => {
+          walk(receiver)
+          for arg in args {
+            walk(arg)
+          }
+        }
+        TEObjectCoerce(data, _, _) => walk(data)
+        TEObjectCall(_, _, receiver, args, _, _, _, _, _) => {
           walk(receiver)
           for arg in args {
             walk(arg)
@@ -41209,6 +41998,7 @@ fn collect_tuple_types(
       TEArrayPopExpr(target, _) => walk(target)
         TEStringToBytes(target) => walk(target)
         TEBytesToArray(target) => walk(target)
+        TEBytesViewToArray(target) => walk(target)
         TEBytesAdd(lhs, rhs) => {
           walk(lhs)
           walk(rhs)
@@ -41682,6 +42472,13 @@ fn collect_tuple_types(
           walk(body)
         }
         TEImplCall(_, receiver, args) => {
+          walk(receiver)
+          for arg in args {
+            walk(arg)
+          }
+        }
+        TEObjectCoerce(data, _, _) => walk(data)
+        TEObjectCall(_, _, receiver, args, _, _, _, _, _) => {
           walk(receiver)
           for arg in args {
             walk(arg)
