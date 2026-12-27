@@ -7545,7 +7545,12 @@ fn extract_expr(
               // spelling (e.g. a declared `Bytes::from_array`).
               match
                 ctx.builtin_methods.get(bare_receiver + "::" + method_name.name) {
-                Some(internal) => return SCall(internal, arguments)
+                Some(internal) =>
+                  if labelled.length() != 0 {
+                    return SLabelledCall(internal, arguments, labelled)
+                  } else {
+                    return SCall(internal, arguments)
+                  }
                 None => ()
               }
               // A `Type::method` declaration of an imported package,
@@ -7563,7 +7568,12 @@ fn extract_expr(
                     ctx.imported_methods.get(
                       alias_ + "__" + type_name + "::" + method_name.name,
                     ) {
-                    Some(internal) => return SCall(internal, arguments)
+                    Some(internal) =>
+                      if labelled.length() != 0 {
+                        return SLabelledCall(internal, arguments, labelled)
+                      } else {
+                        return SCall(internal, arguments)
+                      }
                     None => ()
                   }
                 None => ()
@@ -12153,6 +12163,13 @@ fn extract_expr(
         )
       }
       let pattern_names : Array[String] = []
+      // A tuple pattern (`for (k, v) in iter`) desugars to a single
+      // hidden loop binding plus a `let` destructure of its fields
+      // at the head of the body, so the element stays one binder
+      // for `SForEachArray` and the fields read through
+      // `STupleField`. Only plain variable / discard elements are
+      // supported.
+      let mut tuple_fields : Array[String] = []
       for pattern in patterns_list {
         // A discarded `_` loop variable still iterates: bind the
         // counter to a hidden name the body cannot spell, so the
@@ -12161,11 +12178,55 @@ fn extract_expr(
         match pattern {
           Var(binder) if binder.name != "_" => pattern_names.push(binder.name)
           Var(_) | Any(..) => pattern_names.push(fresh_for_discard_name(ctx))
+          Tuple(pats~, ..) => {
+            let fields : Array[String] = []
+            for elem in pats.to_array() {
+              match elem {
+                @syntax.Var(binder) if binder.name != "_" =>
+                  fields.push(binder.name)
+                @syntax.Var(_) | @syntax.Any(..) =>
+                  raise error_at(
+                    loc,
+                    "for x in ... tuple patterns support only named variables in the subset",
+                  )
+                _ =>
+                  raise error_at(
+                    loc,
+                    "for x in ... tuple patterns support only variable elements in the subset",
+                  )
+              }
+            }
+            if fields.length() < 2 {
+              raise error_at(
+                loc,
+                "for x in ... tuple patterns need at least two elements in the subset, got \{fields.length()}",
+              )
+            }
+            pattern_names.push(fresh_for_discard_name(ctx))
+            tuple_fields = fields
+          }
           _ =>
             raise error_at(
               loc, "for x in ... only supports variable patterns in the subset",
             )
         }
+      }
+      // Wrap a body in the tuple destructure `let`s, innermost
+      // field first. The hidden loop binding is already in
+      // `pattern_names`, so the fields are bound only here.
+      let destructure_body = fn(body_expr : SubExpr) -> SubExpr {
+        let mut wrapped = body_expr
+        let mut index = tuple_fields.length()
+        while index > 0 {
+          index = index - 1
+          wrapped = SLet(
+            tuple_fields[index],
+            None,
+            STupleField(SVar(pattern_names[0]), index),
+            wrapped,
+          )
+        }
+        wrapped
       }
       match expr {
         Infix(op~, lhs~, rhs~, ..) => {
@@ -12321,6 +12382,9 @@ fn extract_expr(
           for name in pattern_names {
             ctx.bound_names.push(name)
           }
+          for field in tuple_fields {
+            ctx.bound_names.push(field)
+          }
           let continue_pairs : Array[(String, SubExpr)] = []
           for (binder, continue_expr) in continue_block.to_array() {
             let mut found = false
@@ -12337,7 +12401,11 @@ fn extract_expr(
             }
             continue_pairs.push((binder.name, extract_expr(continue_expr, ctx)))
           }
-          let body_expr = extract_expr(body, ctx)
+          let body_expr = if tuple_fields.length() != 0 {
+            destructure_body(extract_expr(body, ctx))
+          } else {
+            extract_expr(body, ctx)
+          }
           let else_expr = match else_block {
             Some(e) => Some(extract_expr(e, ctx))
             None => None
@@ -13253,6 +13321,16 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
     "UninitializedArray" =>
       match self_ty {
         TyUninitializedArray(_) => true
+        _ => false
+      }
+    "HashMap" | "Map" =>
+      match self_ty {
+        TyMap(_, _) => true
+        _ => false
+      }
+    "HashSet" =>
+      match self_ty {
+        TySet(_) => true
         _ => false
       }
     "Result" =>

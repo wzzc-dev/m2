@@ -1188,6 +1188,40 @@ fn bind_ret_from_expected_early(
                   }
                 _ => false
               }
+            TyMap(key_var, value_var) =>
+              match expected_ty {
+                ResMap(expected_key, expected_value) => {
+                  let mut bound_any = false
+                  match key_var {
+                    TyVar(var_name) if !bindings.contains(var_name) => {
+                      bindings.set(var_name, res_to_ty(expected_key))
+                      bound_any = true
+                    }
+                    _ => ()
+                  }
+                  match value_var {
+                    TyVar(var_name) if !bindings.contains(var_name) => {
+                      bindings.set(var_name, res_to_ty(expected_value))
+                      bound_any = true
+                    }
+                    _ => ()
+                  }
+                  bound_any
+                }
+                _ => false
+              }
+            TySet(elem_var) =>
+              match expected_ty {
+                ResSet(expected_elem) =>
+                  match elem_var {
+                    TyVar(var_name) if !bindings.contains(var_name) => {
+                      bindings.set(var_name, res_to_ty(expected_elem))
+                      true
+                    }
+                    _ => false
+                  }
+                _ => false
+              }
             TyNamedArgs(base, args) if args.length() == sig.type_params.length() => {
               let key = res_name(expected_ty)
               let head = base + "__"
@@ -4175,6 +4209,28 @@ fn bind_ret_only_from_expected(
               match sig.ret {
                 TyVar(ret_param) if ret_param == type_param =>
                   bindings.set(type_param, res_to_ty(expected_ty))
+                TyMap(key_var, value_var) =>
+                  match expected_ty {
+                    ResMap(expected_key, expected_value) =>
+                      match (key_var, value_var) {
+                        (TyVar(var_name), _) if var_name == type_param =>
+                          bindings.set(type_param, res_to_ty(expected_key))
+                        (_, TyVar(var_name)) if var_name == type_param =>
+                          bindings.set(type_param, res_to_ty(expected_value))
+                        _ => ()
+                      }
+                    _ => ()
+                  }
+                TySet(elem_var) =>
+                  match expected_ty {
+                    ResSet(expected_elem) =>
+                      match elem_var {
+                        TyVar(var_name) if var_name == type_param =>
+                          bindings.set(type_param, res_to_ty(expected_elem))
+                        _ => ()
+                      }
+                    _ => ()
+                  }
                 TyNamedArgs(base, args) if args.length() ==
                   sig.type_params.length() => {
                   // A generic constructor whose return type is the
