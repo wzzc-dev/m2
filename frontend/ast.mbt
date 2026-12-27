@@ -15711,7 +15711,7 @@ fn accepted_attr_names() -> Array[String] {
     "doc", "deprecated", "internal", "inline", "warnings", "coverage.skip", "label_migration",
     "locals", "borrow", "owned", "unsafe", "callsite", "alias", "builtin", "builtin.valtype",
     "valtype", "unsafe_cycle_free", "must_implement_one", "as_free_fn", "unsafe_skip_stub_check",
-    "external",
+    "external", "skip",
   ]
 }
 
@@ -17054,6 +17054,11 @@ fn extract_program_with_prefix(
           None => ()
         }
         check_attrs_accepted(attrs, "test", loc)
+        // `#skip` marks the test as not to run; drop it entirely
+        // (no emission, no runner entry) rather than executing it.
+        if has_attr_named(attrs, "skip") {
+          continue
+        }
         if prefix is None {
           let test_name = match name {
             Some((raw_name, _)) => Some(decode_string_literal(raw_name, loc))
