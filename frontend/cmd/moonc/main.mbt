@@ -1269,6 +1269,13 @@ fn do_build_package(p : Parsed) -> Unit raise {
       None => ()
     }
   }
+  // Blackbox tests are an external consumer of the package under
+  // test: they spell the package's own symbols `@pkg.Name`, so the
+  // package itself must be imported (its library sources merge as
+  // an import, exactly as in a real blackbox build).
+  if p.blackbox_test && !scan_import_paths(compile_source).contains(pkg) {
+    compile_source = "import {\n  \"" + pkg + "\"\n}\n" + compile_source
+  }
   collect_import_sources(
     p,
     compile_source,

@@ -7811,6 +7811,26 @@ fn Lowerer::lower_expr(
                 (self.ctx.getConstInt32(0) : &@IR.Value),
                 self.array_len_value(array_ptr),
               )
+            ResMap(_, _) =>
+              // A map walks its parallel key/value arrays: the
+              // keys shell drives the index and length; the
+              // value load below reads the values shell at the
+              // same index.
+              (
+                self.array_buf_ptr(
+                  self.builder.createLoad(
+                    self.ptr_ty,
+                    self.map_field_ptr(array_ptr, 0),
+                  ),
+                ),
+                (self.ctx.getConstInt32(0) : &@IR.Value),
+                self.array_len_value(
+                  self.builder.createLoad(
+                    self.ptr_ty,
+                    self.map_field_ptr(array_ptr, 0),
+                  ),
+                ),
+              )
             ResFixedArray(_)
             | ResReadOnlyArray(_)
             | ResUninitializedArray(_)
@@ -7878,6 +7898,61 @@ fn Lowerer::lower_expr(
               )
               self.zero_extend_i16(unit)
             }
+            ResMap(key_ty, value_ty) => {
+              // A map walks its parallel key/value shells in
+              // lockstep. Load both entries at the walk index and
+              // pack them into a fresh (key, value) tuple object;
+              // counted elements get an incref so the bindings
+              // own fresh references. The binding code below
+              // splits the tuple when `names.length() == 2`.
+              let key_shell = self.builder.createLoad(
+                self.ptr_ty,
+                self.map_field_ptr(array_ptr, 0),
+              )
+              let value_shell = self.builder.createLoad(
+                self.ptr_ty,
+                self.map_field_ptr(array_ptr, 1),
+              )
+              let key_ir = self.elem_type(key_ty)
+              let key_value = self.builder.createLoad(
+                key_ir,
+                self.element_ptr(
+                  self.array_buf_ptr(key_shell), key_ir, backing_index,
+                ),
+              )
+              self.incref(key_ty, key_value)
+              let value_ir = self.elem_type(value_ty)
+              let value_value = self.builder.createLoad(
+                value_ir,
+                self.element_ptr(
+                  self.array_buf_ptr(value_shell), value_ir, backing_index,
+                ),
+              )
+              self.incref(value_ty, value_value)
+              let pair_ty = self.tuple_payload_type([key_ty, value_ty])
+              let pair = self.call_runtime_ptr("mb_regular_make_raw", [
+                (
+                  self.ctx.getConstInt32(
+                    self.tuple_layout_id_of([key_ty, value_ty]),
+                  ) : &@IR.Value),
+                self.ctx.getConstInt32(
+                  self.builder
+                  .getInsertFunction()
+                  .getModule()
+                  .getDataLayout()
+                  .getTypeAllocSize((pair_ty : &@IR.Type)),
+                ),
+              ])
+              let _ = self.builder.createStore(
+                key_value,
+                self.struct_field_ptr(pair, pair_ty, 0),
+              )
+              let _ = self.builder.createStore(
+                value_value,
+                self.struct_field_ptr(pair, pair_ty, 1),
+              )
+              pair
+            }
             ResArray(ResStruct(name)) => {
               // Kind-3 inline storage: copy the struct payload out
               // of the array slot into a fresh struct object
@@ -7943,6 +8018,31 @@ fn Lowerer::lower_expr(
           }
           if names.length() == 1 {
             body_env.set(names[0], (element : &@IR.Value))
+          } else if (match iterable.ty {
+            ResMap(_, _) => true
+            _ => false
+          }) {
+            // Dual binder over a map: `element` is the (key,
+            // value) tuple object; unpack its two fields. The
+            // tuple is a fresh object, so it is dropped after
+            // the body (its fields were incref'd at the load).
+            match iterable.ty {
+              ResMap(key_ty, value_ty) => {
+                let pair_ty = self.tuple_payload_type([key_ty, value_ty])
+                let key_value = self.builder.createLoad(
+                  self.value_type(key_ty),
+                  self.struct_field_ptr(element, pair_ty, 0),
+                )
+                let value_value = self.builder.createLoad(
+                  self.value_type(value_ty),
+                  self.struct_field_ptr(element, pair_ty, 1),
+                )
+                body_env.set(names[0], key_value)
+                body_env.set(names[1], value_value)
+                self.drop_value(ResTuple([key_ty, value_ty]), element)
+              }
+              _ => ()
+            }
           } else {
             // Dual binder: the index value is the window-relative
             // counter (the same `index_value` used for the walk).
@@ -16588,6 +16688,22 @@ fn Lowerer::lower_prim(
       )
       Some(self.normalize_int16(truncated, ResInt16))
     }
+    "%u64_to_u16" => {
+      let value = lower_arg(args[0], "argument")
+      let truncated = self.builder.createTrunc(
+        value,
+        (self.i32_ty : &@IR.IntegerType),
+      )
+      Some(self.normalize_int16(truncated, ResUInt16))
+    }
+    "%u64_to_i16" => {
+      let value = lower_arg(args[0], "argument")
+      let truncated = self.builder.createTrunc(
+        value,
+        (self.i32_ty : &@IR.IntegerType),
+      )
+      Some(self.normalize_int16(truncated, ResInt16))
+    }
     "%i16_to_i64" => {
       let value = lower_arg(args[0], "argument")
       Some(self.builder.createSExt(value, (self.i64_ty : &@IR.IntegerType)))
@@ -16937,8 +17053,11 @@ fn Lowerer::lower_prim(
       Some(self.builder.createFPTrunc(value, self.f32_ty))
     }
     "%byte.to_f32" => {
+      // A Byte's i32 container holds a zero-extended byte, so
+      // `SIToFP` computes the same value as `UIToFP` and the
+      // RISC-V backend has a translation for it.
       let value = lower_arg(args[0], "argument")
-      Some(self.builder.createUIToFP(value, self.f32_ty))
+      Some(self.builder.createSIToFP(value, self.f32_ty))
     }
     "%i32.to_f32" => {
       let value = lower_arg(args[0], "argument")
@@ -16954,12 +17073,94 @@ fn Lowerer::lower_prim(
       Some(self.builder.createSIToFP(value, self.f32_ty))
     }
     "%u32.to_f32" => {
+      // RISC-V has no `uitofp.i32_to_f32` translation, so the
+      // correctly rounded result is built from the exact halves:
+      // both `hi` and `lo` fit in f32 exactly and `hi * 65536` is
+      // exact, so the single addition rounds once (same idiom as
+      // `lower_v128_cross`'s `convert_*_u`).
       let value = lower_arg(args[0], "argument")
-      Some(self.builder.createUIToFP(value, self.f32_ty))
+      let hi = self.builder.createSIToFP(
+        self.builder.createLShr(
+          value,
+          (self.ctx.getConstInt32(16) : &@IR.Value),
+        ),
+        self.f32_ty,
+      )
+      let hi_scaled = self.builder.createFMul(
+        hi,
+        (self.ctx.getConstFloat(65536.0) : &@IR.Value),
+      )
+      let lo = self.builder.createSIToFP(
+        self.builder.createAnd(
+          value,
+          (self.ctx.getConstInt32(0xFFFF) : &@IR.Value),
+        ),
+        self.f32_ty,
+      )
+      Some(self.builder.createFAdd(hi_scaled, lo))
     }
     "%u64.to_f32" => {
+      // No `uitofp.i64_to_f32` translation on RISC-V either: the
+      // high 32 bits are converted through the `u32.to_f32` hi/lo
+      // trick and scaled by 2^32, then the low 32 bits through the
+      // same trick; each addition rounds once (the low part is
+      // < 2^32, the high part is a multiple of 2^32, so this is
+      // the correctly rounded result).
       let value = lower_arg(args[0], "argument")
-      Some(self.builder.createUIToFP(value, self.f32_ty))
+      let hi_word = self.builder.createTrunc(
+        self.builder.createLShr(
+          value,
+          (self.ctx.getConstInt64(32) : &@IR.Value),
+        ),
+        (self.i32_ty : &@IR.IntegerType),
+      )
+      let hi_hi = self.builder.createSIToFP(
+        self.builder.createLShr(
+          hi_word,
+          (self.ctx.getConstInt32(16) : &@IR.Value),
+        ),
+        self.f32_ty,
+      )
+      let hi_hi_scaled = self.builder.createFMul(
+        hi_hi,
+        (self.ctx.getConstFloat(65536.0) : &@IR.Value),
+      )
+      let hi_lo = self.builder.createSIToFP(
+        self.builder.createAnd(
+          hi_word,
+          (self.ctx.getConstInt32(0xFFFF) : &@IR.Value),
+        ),
+        self.f32_ty,
+      )
+      let hi_f = self.builder.createFAdd(hi_hi_scaled, hi_lo)
+      let hi_f_scaled = self.builder.createFMul(
+        hi_f,
+        (self.ctx.getConstFloat(4294967296.0) : &@IR.Value),
+      )
+      let lo_word = self.builder.createTrunc(
+        value,
+        (self.i32_ty : &@IR.IntegerType),
+      )
+      let lo_hi = self.builder.createSIToFP(
+        self.builder.createLShr(
+          lo_word,
+          (self.ctx.getConstInt32(16) : &@IR.Value),
+        ),
+        self.f32_ty,
+      )
+      let lo_hi_scaled = self.builder.createFMul(
+        lo_hi,
+        (self.ctx.getConstFloat(65536.0) : &@IR.Value),
+      )
+      let lo_lo = self.builder.createSIToFP(
+        self.builder.createAnd(
+          lo_word,
+          (self.ctx.getConstInt32(0xFFFF) : &@IR.Value),
+        ),
+        self.f32_ty,
+      )
+      let lo_f = self.builder.createFAdd(lo_hi_scaled, lo_lo)
+      Some(self.builder.createFAdd(hi_f_scaled, lo_f))
     }
     "%f32.to_i32_reinterpret" => {
       // BitCast between the Float container (f32) and the Int32

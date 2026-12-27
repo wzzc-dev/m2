@@ -1764,11 +1764,18 @@ fn fresh_range_hi_name(ctx : ExtractCtx, loop_var : String) -> String {
 }
 
 ///|
-/// A hidden binder for a discarded `for _ in ...` loop variable:
-/// the iteration still needs a name to bind the counter to, but
-/// the body must not see a usable `_` (a body reference to `_`
-/// stays a free name, as in core). Derived and bumped until it is
-/// not already in scope.
+/// A fresh `__clamp_<base>` binding name for `extract_clamp` that
+/// does not collide with any name bound in scope.
+fn fresh_clamp_bound_name(ctx : ExtractCtx, base : String) -> String {
+  let mut candidate = "__clamp_\{base}"
+  let mut suffix = 1
+  while ctx.bound_names.contains(candidate) {
+    suffix = suffix + 1
+    candidate = "__clamp_\{base}_\{suffix}"
+  }
+  candidate
+}
+
 ///|
 /// A hidden binder for the hoisted scrutinee of a desugared
 /// `expr is pat && rhs` / `|| rhs` condition: bumped until it is
@@ -1784,6 +1791,12 @@ fn fresh_is_hidden_name(ctx : ExtractCtx) -> String {
   candidate
 }
 
+///|
+/// A hidden binder for a discarded `for _ in ...` loop variable:
+/// the iteration still needs a name to bind the counter to, but
+/// the body must not see a usable `_` (a body reference to `_`
+/// stays a free name, as in core). Derived and bumped until it is
+/// not already in scope.
 fn fresh_for_discard_name(ctx : ExtractCtx) -> String {
   let mut candidate = "__for_discard"
   let mut suffix = 1
@@ -7031,6 +7044,90 @@ fn re_gen_match(
   with_len
 }
 
+fn extract_clamp_desugar2(
+  recv : @syntax.Expr,
+  args : @list.List[@syntax.Argument],
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubExpr? raise FrontendError {
+  if args.length() != 2 {
+    return None
+  }
+  let mut min_expr : SubExpr? = None
+  let mut max_expr : SubExpr? = None
+  for arg in args.to_array() {
+    match arg.kind {
+      Labelled(label) =>
+        match label.name {
+          "min" =>
+            if min_expr.is_some() {
+              raise error_at(loc, "'.clamp()' takes duplicate 'min~' argument in the subset")
+            } else {
+              min_expr = Some(extract_expr(arg.value, ctx))
+            }
+          "max" =>
+            if max_expr.is_some() {
+              raise error_at(loc, "'.clamp()' takes duplicate 'max~' argument in the subset")
+            } else {
+              max_expr = Some(extract_expr(arg.value, ctx))
+            }
+          other =>
+            raise error_at(
+              loc, "'.clamp()' does not take a '\{other}~' argument in the subset",
+            )
+        }
+      _ => return None
+    }
+  }
+  match (min_expr, max_expr) {
+    (Some(min_value), Some(max_value)) => {
+      let receiver = extract_expr(recv, ctx)
+      let min_name = fresh_clamp_bound_name(ctx, "min")
+      let max_name = fresh_clamp_bound_name(ctx, "max")
+      // Bind the receiver once into a hidden name: the chain
+      // references it in both comparisons and the fallback
+      // branch, and a non-trivial receiver must not be
+      // re-evaluated. `guard! min <= max` precedes the chain,
+      // exactly like the core declarations: a violated
+      // precondition aborts.
+      let self_name = fresh_clamp_bound_name(ctx, "self")
+      Some(
+        SLet(
+          self_name,
+          None,
+          receiver,
+          SLet(
+            min_name,
+            None,
+            min_value,
+            SLet(
+              max_name,
+              None,
+              max_value,
+              SIf(
+                SBin("<=", SVar(min_name), SVar(max_name)),
+                SIf(
+                  SBin("<", SVar(self_name), SVar(min_name)),
+                  SVar(min_name),
+                  Some(
+                    SIf(
+                      SBin(">", SVar(self_name), SVar(max_name)),
+                      SVar(max_name),
+                      Some(SVar(self_name)),
+                    ),
+                  ),
+                ),
+                Some(SPrim("%abort", [SStringLit(guard_bang_message())])),
+              ),
+            ),
+          ),
+        ),
+      )
+    }
+    _ => None
+  }
+}
+
 ///|
 fn extract_expr(
   expr : @syntax.Expr,
@@ -7160,12 +7257,18 @@ fn extract_expr(
                 loc, "qualified identifiers are not supported in the subset",
               )
           }
-          if name == "inspect" {
+          if name == "inspect" || name == "debug_inspect" ||
+            name == "debug__debug_inspect" {
             // `inspect(value)` prints the value; `inspect(value,
             // content="expected")` asserts the Show formatting.
-            // Checked before the labelled-call early return below:
-            // `content~` is an `SInspect` argument, not a
-            // `SLabelledCall` parameter.
+            // `debug_inspect` (core `debug/debug.mbt`) is the
+            // `&Debug` analogue: its `to_repr` rendering agrees
+            // with `Show` on the subset's scalar/container types
+            // (integers, floats, bool, char, string, bytes, and
+            // arrays of those), so it lowers through the same
+            // `SInspect` node. Checked before the labelled-call
+            // early return below: `content~` is an `SInspect`
+            // argument, not a `SLabelledCall` parameter.
             if arguments.length() != 1 {
               raise error_at(
                 loc, "'inspect' takes exactly one positional argument in the subset",
@@ -7479,6 +7582,37 @@ fn extract_expr(
                     None => ()
                   }
                 }
+                // Core `Iter(f, size_hint=...)` parses as `Constr`
+                // with `NoExtraInfo` (the builtin `Iter::Iter`
+                // declaration is never merged, so the
+                // `builtin_methods` lookup below misses it and the
+                // call would fall through to enum construction).
+                // Desugar to `SIterConstr`, like the reverse-pipe
+                // `Iter(...) < | next` form.
+                NoExtraInfo if constr.name.name == "Iter" => {
+                  if arguments.length() != 1 {
+                    raise error_at(
+                      loc,
+                      "'Iter' takes exactly one positional argument in the subset, got \{arguments.length()}",
+                    )
+                  }
+                  let mut size_hint : SubExpr? = None
+                  for (label_name, label_value, _) in labelled {
+                    if label_name != "size_hint" {
+                      raise error_at(
+                        loc,
+                        "'Iter' does not take a '\{label_name}~' argument in the subset",
+                      )
+                    }
+                    if size_hint is Some(_) {
+                      raise error_at(
+                        loc, "'Iter' takes at most one 'size_hint~' argument in the subset",
+                      )
+                    }
+                    size_hint = Some(label_value)
+                  }
+                  return SIterConstr(size_hint, arguments[0])
+                }
                 // A bare capitalized call (`Adler32()`, `StringBuilder()`)
                 // parses as `Constr` with `NoExtraInfo`, not as a
                 // `Type::method` — but a declared zero-parameter
@@ -7646,6 +7780,25 @@ fn extract_expr(
               match
                 ctx.builtin_methods.get(bare_receiver + "::" + method_name.name) {
                 Some(internal) => return SCall(internal, arguments)
+                None => ()
+              }
+              // An intrinsic `Type::method` on a scalar receiver
+              // whose declaration lives in another package (e.g.
+              // `Int16::to_int` from `int16`, called bare from an
+              // importing test): the prim table covers the dot
+              // spelling, and the qualified form lowers to the
+              // same `SPrim` with the receiver as first argument.
+              match primitive_method_prim(bare_receiver, method_name.name) {
+                Some((prim, arg_tys, _)) =>
+                  if labelled.length() != 0 ||
+                    arguments.length() != arg_tys.length() + 1 {
+                    raise error_at(
+                      loc,
+                      "qualified '\{bare_receiver}::\{method_name.name}' takes exactly \{arg_tys.length() + 1} positional argument(s) in the subset",
+                    )
+                  } else {
+                    return SPrim(prim, arguments)
+                  }
                 None => ()
               }
               // A `Type::method` declaration of an imported package,
@@ -8430,7 +8583,8 @@ fn extract_expr(
                 }
               } else if bare_receiver == "Hash" || bare_receiver == "Compare" ||
                 bare_receiver == "FromJson" || bare_receiver == "ToJson" ||
-                bare_receiver == "Debug" || bare_receiver == "Show" {
+                bare_receiver == "Debug" || bare_receiver == "Show" ||
+                bare_receiver == "Eq" {
                 // Trait associated functions dispatched through the
                 // program's impls at typecheck: `Self`-first
                 // (`Hash::hash(value)`, `Compare::compare(x, y)`,
@@ -9193,6 +9347,17 @@ fn extract_expr(
       }
       match self {
         Constr(constr~) => {
+          // `.clamp(min~, max~)` on a qualified constant receiver
+          // (`@int16.MIN_VALUE.clamp(...)`): the generic fallback
+          // below rejects labelled arguments, and the variant
+          // arms do not apply to a constant, so desugar here
+          // before the variant match.
+          if method_name.name == "clamp" {
+            match extract_clamp_desugar2(self, args, loc, ctx) {
+              Some(clamped) => return clamped
+              None => ()
+            }
+          }
           // `Enum::Variant.method(args)` -- a method call on a
           // zero-argument enum variant (`@pkg.Wrapper::NoWrap.tag()`).
           // The parser reports `Enum::Variant` as a `Constr` whose
@@ -11341,6 +11506,24 @@ fn extract_expr(
               )
             }
             SCharToUInt(extract_expr(self, ctx))
+          } else if method_name.name == "clamp" {
+            // Scalar `.clamp(min~, max~)`: desugar to the
+            // declaration body (bind min/max, guard `min <=
+            // max`, then the if-chain) so labelled arguments
+            // never reach the `SMethodCall` dispatch. A
+            // non-`min~`/`max~` shape falls through unchanged.
+            match extract_clamp_desugar2(self, args, loc, ctx) {
+              Some(clamped) => clamped
+              None => {
+                let (arguments, labelled) = extract_call_args(args, loc, ctx)
+                SMethodCall(
+                  extract_expr(self, ctx),
+                  method_name.name,
+                  arguments,
+                  labelled,
+                )
+              }
+            }
           } else {
             // Trait method call on a struct/enum receiver, e.g.
             // `p.greet()`. Typecheck resolves the impl by the
