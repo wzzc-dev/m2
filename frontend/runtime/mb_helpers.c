@@ -379,6 +379,230 @@ int mb_bytes_equal(const uint8_t *a, const uint8_t *b) {
   return 1;
 }
 
+/* `int32_t mb_utf16_len_from_utf8(uint8_t *src, int32_t offset,
+ * int32_t length)` for the `%utf16.len_from_utf8` intrinsic (core
+ * `encoding/utf8.mbt` `utf16_len_from_utf8`): the UTF-16 code unit
+ * count of the `length` bytes of `src` starting at `offset`.
+ * ASCII bytes and 2/3-byte lead bytes add 1, continuation bytes
+ * add 0, and 4-byte lead bytes add 2 (a surrogate pair). The
+ * caller drops `src`. */
+int32_t mb_utf16_len_from_utf8(const uint8_t *src, int32_t offset,
+                               int32_t length) {
+  int32_t end = offset + length;
+  int32_t len = 0;
+  for (int32_t index = offset; index < end; index++) {
+    uint8_t byte = src[index];
+    if (byte < 0x80) {
+      len += 1;
+    } else if (byte < 0xC0) {
+      len += 0;
+    } else if (byte < 0xF0) {
+      len += 1;
+    } else {
+      len += 2;
+    }
+  }
+  return len;
+}
+
+/* `int32_t mb_utf8_decode_into_utf16(uint8_t *src, int32_t offset,
+ * int32_t length, uint16_t *dst, int32_t dst_offset)` for the
+ * `%utf8.decode_into_utf16` intrinsic: strict UTF-8 decode into
+ * `dst`, returning the number of UTF-16 units written, or
+ * `-(consumed + 1)` for the first malformed byte, where `consumed`
+ * counts the bytes before it within the window. Payload validity
+ * follows core's pattern guards exactly (overlong 2-byte leads,
+ * E0/ED/F0/F4 second-byte ranges, surrogates rejected); a
+ * sequence cut short by the window end is malformed at its lead
+ * byte. The caller drops `src`. */
+int32_t mb_utf8_decode_into_utf16(const uint8_t *src, int32_t offset,
+                                  int32_t length, uint16_t *dst,
+                                  int32_t dst_offset) {
+  int32_t end = offset + length;
+  int32_t index = offset;
+  int32_t written = 0;
+  while (index < end) {
+    uint8_t b0 = src[index];
+    if (b0 <= 0x7F) {
+      dst[dst_offset + written++] = b0;
+      index++;
+    } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+      if (index + 1 >= end || src[index + 1] < 0x80 || src[index + 1] > 0xBF)
+        return -(index - offset + 1);
+      dst[dst_offset + written++] =
+          (uint16_t)(((b0 & 0x1F) << 6) | (src[index + 1] & 0x3F));
+      index += 2;
+    } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+      int32_t b1_lo = (b0 == 0xE0) ? 0xA0 : 0x80;
+      int32_t b1_hi = (b0 == 0xED) ? 0x9F : 0xBF;
+      if (index + 2 >= end || src[index + 1] < b1_lo ||
+          src[index + 1] > b1_hi || src[index + 2] < 0x80 ||
+          src[index + 2] > 0xBF)
+        return -(index - offset + 1);
+      dst[dst_offset + written++] = (uint16_t)(((b0 & 0x0F) << 12) |
+                                              ((src[index + 1] & 0x3F) << 6) |
+                                              (src[index + 2] & 0x3F));
+      index += 3;
+    } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+      int32_t b1_lo = (b0 == 0xF0) ? 0x90 : 0x80;
+      int32_t b1_hi = (b0 == 0xF4) ? 0x8F : 0xBF;
+      if (index + 3 >= end || src[index + 1] < b1_lo ||
+          src[index + 1] > b1_hi || src[index + 2] < 0x80 ||
+          src[index + 2] > 0xBF || src[index + 3] < 0x80 ||
+          src[index + 3] > 0xBF)
+        return -(index - offset + 1);
+      int32_t ch = ((b0 & 0x07) << 18) | ((src[index + 1] & 0x3F) << 12) |
+                   ((src[index + 2] & 0x3F) << 6) | (src[index + 3] & 0x3F);
+      ch -= 0x10000;
+      dst[dst_offset + written++] = (uint16_t)((ch >> 10) + 0xD800);
+      dst[dst_offset + written++] = (uint16_t)((ch & 0x3FF) + 0xDC00);
+      index += 4;
+    } else {
+      return -(index - offset + 1);
+    }
+  }
+  return written;
+}
+
+/* `int32_t mb_utf8_decode_lossy_into_utf16(...)`: lossy variant
+ * of the strict decoder. Every malformed sequence emits one
+ * U+FFFD and advances by a single byte (including truncated
+ * sequences at the window end); valid sequences decode as in
+ * `mb_utf8_decode_into_utf16`. Never returns negative. */
+int32_t mb_utf8_decode_lossy_into_utf16(const uint8_t *src,
+                                        int32_t offset, int32_t length,
+                                        uint16_t *dst,
+                                        int32_t dst_offset) {
+  int32_t end = offset + length;
+  int32_t index = offset;
+  int32_t written = 0;
+  while (index < end) {
+    uint8_t b0 = src[index];
+    if (b0 <= 0x7F) {
+      dst[dst_offset + written++] = b0;
+      index++;
+    } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+      if (index + 1 < end && src[index + 1] >= 0x80 && src[index + 1] <= 0xBF) {
+        dst[dst_offset + written++] =
+            (uint16_t)(((b0 & 0x1F) << 6) | (src[index + 1] & 0x3F));
+        index += 2;
+      } else {
+        dst[dst_offset + written++] = 0xFFFD;
+        index++;
+      }
+    } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+      int32_t b1_lo = (b0 == 0xE0) ? 0xA0 : 0x80;
+      int32_t b1_hi = (b0 == 0xED) ? 0x9F : 0xBF;
+      if (index + 2 < end && src[index + 1] >= b1_lo &&
+          src[index + 1] <= b1_hi && src[index + 2] >= 0x80 &&
+          src[index + 2] <= 0xBF) {
+        dst[dst_offset + written++] = (uint16_t)(((b0 & 0x0F) << 12) |
+                                                ((src[index + 1] & 0x3F) << 6) |
+                                                (src[index + 2] & 0x3F));
+        index += 3;
+      } else {
+        dst[dst_offset + written++] = 0xFFFD;
+        index++;
+      }
+    } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+      int32_t b1_lo = (b0 == 0xF0) ? 0x90 : 0x80;
+      int32_t b1_hi = (b0 == 0xF4) ? 0x8F : 0xBF;
+      if (index + 3 < end && src[index + 1] >= b1_lo &&
+          src[index + 1] <= b1_hi && src[index + 2] >= 0x80 &&
+          src[index + 2] <= 0xBF && src[index + 3] >= 0x80 &&
+          src[index + 3] <= 0xBF) {
+        int32_t ch = ((b0 & 0x07) << 18) | ((src[index + 1] & 0x3F) << 12) |
+                     ((src[index + 2] & 0x3F) << 6) | (src[index + 3] & 0x3F);
+        ch -= 0x10000;
+        dst[dst_offset + written++] = (uint16_t)((ch >> 10) + 0xD800);
+        dst[dst_offset + written++] = (uint16_t)((ch & 0x3FF) + 0xDC00);
+        index += 4;
+      } else {
+        dst[dst_offset + written++] = 0xFFFD;
+        index++;
+      }
+    } else {
+      dst[dst_offset + written++] = 0xFFFD;
+      index++;
+    }
+  }
+  return written;
+}
+
+/* `int32_t mb_utf8_len_from_utf16(uint16_t *src, int32_t offset,
+ * int32_t length)` for the `%utf8.len_from_utf16` intrinsic: the
+ * UTF-8 byte length of the `length` UTF-16 units of `src`
+ * starting at `offset` (below 0x80: 1 byte, below 0x800: 2,
+ * surrogates: 2 bytes each, otherwise 3). The caller drops `src`. */
+int32_t mb_utf8_len_from_utf16(const uint16_t *src, int32_t offset,
+                               int32_t length) {
+  int32_t end = offset + length;
+  int32_t len = 0;
+  for (int32_t index = offset; index < end; index++) {
+    uint16_t code = src[index];
+    if (code < 0x80) {
+      len += 1;
+    } else if (code < 0x800) {
+      len += 2;
+    } else if ((code >= 0xD800 && code <= 0xDBFF) ||
+               (code >= 0xDC00 && code <= 0xDFFF)) {
+      len += 2;
+    } else {
+      len += 3;
+    }
+  }
+  return len;
+}
+
+/* `int32_t mb_utf8_encode_from_utf16(uint16_t *src, int32_t offset,
+ * int32_t length, uint8_t *dst, int32_t dst_offset)` for the
+ * `%utf8.encode_from_utf16` intrinsic: encode the `length`
+ * UTF-16 units of `src` starting at `offset` into `dst`,
+ * returning the number of bytes written, or `-(consumed + 1)`
+ * for an unpaired leading/trailing surrogate, where `consumed`
+ * counts the units before it within the window. The caller drops
+ * `src`. */
+int32_t mb_utf8_encode_from_utf16(const uint16_t *src, int32_t offset,
+                                  int32_t length, uint8_t *dst,
+                                  int32_t dst_offset) {
+  int32_t end = offset + length;
+  int32_t index = offset;
+  int32_t written = 0;
+  while (index < end) {
+    uint16_t unit = src[index];
+    int32_t code = unit;
+    if (code < 0x80) {
+      dst[dst_offset + written++] = (uint8_t)code;
+      index++;
+    } else if (code < 0x800) {
+      dst[dst_offset + written++] = (uint8_t)(0xC0 | (code >> 6));
+      dst[dst_offset + written++] = (uint8_t)(0x80 | (code & 0x3F));
+      index++;
+    } else if (code >= 0xD800 && code <= 0xDBFF) {
+      if (index + 1 >= end || src[index + 1] < 0xDC00 ||
+          src[index + 1] > 0xDFFF)
+        return -(index - offset + 1);
+      int32_t scalar = ((code - 0xD800) << 10) +
+                       (src[index + 1] - 0xDC00) + 0x10000;
+      dst[dst_offset + written++] = (uint8_t)(0xF0 | (scalar >> 18));
+      dst[dst_offset + written++] =
+          (uint8_t)(0x80 | ((scalar >> 12) & 0x3F));
+      dst[dst_offset + written++] =
+          (uint8_t)(0x80 | ((scalar >> 6) & 0x3F));
+      dst[dst_offset + written++] = (uint8_t)(0x80 | (scalar & 0x3F));
+      index += 2;
+    } else if (code >= 0xDC00 && code <= 0xDFFF) {
+      return -(index - offset + 1);
+    } else {
+      dst[dst_offset + written++] = (uint8_t)(0xE0 | (code >> 12));
+      dst[dst_offset + written++] = (uint8_t)(0x80 | ((code >> 6) & 0x3F));
+      dst[dst_offset + written++] = (uint8_t)(0x80 | (code & 0x3F));
+      index++;
+    }
+  }
+  return written;
+}
+
 /* Refcount raw-rc classification, mirroring the official runtime
  * (`runtime_core.c` / `runtime.c`): the count occupies the upper bits
  * of `rc` shifted by MOONBIT_RC_COUNT_SHIFT, so a raw rc of
@@ -2296,6 +2520,16 @@ int32_t mb_string_unsafe_char_at_a64(const uint16_t *a, int32_t b) __asm__("_" "
 int32_t mb_string_unsafe_char_at_a64(const uint16_t *a, int32_t b) { return mb_string_unsafe_char_at(a, b); }
 int mb_bytes_equal_a64(const uint8_t *a, const uint8_t *b) __asm__("_" "mb_bytes_equal");
 int mb_bytes_equal_a64(const uint8_t *a, const uint8_t *b) { return mb_bytes_equal(a, b); }
+int32_t mb_utf16_len_from_utf8_a64(const uint8_t *a, int32_t b, int32_t c) __asm__("_" "mb_utf16_len_from_utf8");
+int32_t mb_utf16_len_from_utf8_a64(const uint8_t *a, int32_t b, int32_t c) { return mb_utf16_len_from_utf8(a, b, c); }
+int32_t mb_utf8_decode_into_utf16_a64(const uint8_t *a, int32_t b, int32_t c, uint16_t *d, int32_t e) __asm__("_" "mb_utf8_decode_into_utf16");
+int32_t mb_utf8_decode_into_utf16_a64(const uint8_t *a, int32_t b, int32_t c, uint16_t *d, int32_t e) { return mb_utf8_decode_into_utf16(a, b, c, d, e); }
+int32_t mb_utf8_decode_lossy_into_utf16_a64(const uint8_t *a, int32_t b, int32_t c, uint16_t *d, int32_t e) __asm__("_" "mb_utf8_decode_lossy_into_utf16");
+int32_t mb_utf8_decode_lossy_into_utf16_a64(const uint8_t *a, int32_t b, int32_t c, uint16_t *d, int32_t e) { return mb_utf8_decode_lossy_into_utf16(a, b, c, d, e); }
+int32_t mb_utf8_len_from_utf16_a64(const uint16_t *a, int32_t b, int32_t c) __asm__("_" "mb_utf8_len_from_utf16");
+int32_t mb_utf8_len_from_utf16_a64(const uint16_t *a, int32_t b, int32_t c) { return mb_utf8_len_from_utf16(a, b, c); }
+int32_t mb_utf8_encode_from_utf16_a64(const uint16_t *a, int32_t b, int32_t c, uint8_t *d, int32_t e) __asm__("_" "mb_utf8_encode_from_utf16");
+int32_t mb_utf8_encode_from_utf16_a64(const uint16_t *a, int32_t b, int32_t c, uint8_t *d, int32_t e) { return mb_utf8_encode_from_utf16(a, b, c, d, e); }
 uint64_t mb_f64_to_u64_a64(double a) __asm__("_" "mb_f64_to_u64");
 uint64_t mb_f64_to_u64_a64(double a) { return mb_f64_to_u64(a); }
 void mb_eprintln_string_a64(const uint16_t *a) __asm__("_" "mb_eprintln_string");

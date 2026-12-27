@@ -609,10 +609,16 @@ fn parse_effect_declarations(
           continue
         }
         if word == "handle" {
-          let (rewritten, next) = rewrite_handle(source, i)
-          out.push(rewritten)
-          i = next
-          continue
+          // `handle` is also an ordinary identifier (a parameter or
+          // `let` binding in core's `env.mbt`); only the `handle {`
+          // expression form is rewritten. A `handle` not followed
+          // by `{` is copied verbatim.
+          if source.get(skip_ws(source, j)) == Some(123) {
+            let (rewritten, next) = rewrite_handle(source, i)
+            out.push(rewritten)
+            i = next
+            continue
+          }
         }
         if word == "raise" {
           // Statement-position `raise E.op(args)` -> `let _ = E.op(args)`.

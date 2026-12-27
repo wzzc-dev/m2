@@ -75,14 +75,17 @@ test "extern C: Double/Int64/Bool scalar shapes register" {
 }
 
 ///|
-test "extern C: container argument is an explicit error, not a miscompile" {
-  expect_failure_a(
-    (
-      #|extern "C" fn bad(xs : Array[Int]) -> Int = "bad"
-      #|fn use_bad(xs : Array[Int]) -> Int { bad(xs) }
-    ),
-    "unsupported extern \"C\" shape",
-  )
+test "extern C: container shape registers as a zero-value stub, not a miscompile" {
+  // A non-scalar `extern "C"` signature has no C ABI in this
+  // subset: the declaration registers as a zero-value stub body
+  // (like `declare fn`), never as a `declare` with a wrong
+  // signature.
+  let source =
+    #|extern "C" fn bad(xs : Array[Int]) -> Int = "bad"
+    #|fn use_bad(xs : Array[Int]) -> Int { bad(xs) }
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @bad(ptr %xs)")
+  assert_not_has(ir, "declare i32 @bad")
 }
 
 ///|

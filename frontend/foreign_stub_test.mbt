@@ -70,12 +70,14 @@ test "wasm embedded stub pairs with a native implementation" {
 }
 
 ///|
-test "platform runtime Import stub stays rejected" {
+/// Runtime `Import` stubs now register as zero-value stubs (see
+/// `import_stub_test.mbt`); the Embedded (`= "$..."`) form stays
+/// rejected.
+test "platform runtime Import stub registers as a zero-value stub" {
   let source =
     #|fn instant_elapsed_as_secs_f64(x : Int64) -> Double = "__moonbit_time_unstable" "instant_elapsed_as_secs_f64"
-  expect_failure(
-    source, "external/embedded function stubs are not supported in the subset",
-  )
+  let ir = ir_of(source)
+  assert_has(ir, "define double @instant_elapsed_as_secs_f64(i64 %x)")
 }
 
 ///|
@@ -138,6 +140,7 @@ test "unannotated non-receiver impl keeps all parameters" {
   assert_has(ir, "impl_Arbitrary_Array__Int_arbitrary")
 }
 
+///|
 test "bare trait method reference in generic fn" {
   let source =
     #|pub(open) trait Arbitrary {
@@ -157,6 +160,7 @@ test "bare trait method reference in generic fn" {
   assert_has(ir, "impl_Arbitrary_Int32_arbitrary")
 }
 
+///|
 test "extern js stub with a data first parameter skips the receiver check" {
   // Core `bigint.mbt`: `extern "js" fn BigInt::js_parse_string(str :
   // String, ...) -> BigInt?` is an associated function (data first
@@ -181,6 +185,7 @@ test "extern js stub with a data first parameter skips the receiver check" {
   assert_has(ir, "BigInt__js_parse_string")
 }
 
+///|
 test "type-param static call through an imported trait constraint" {
   // Core `list.mbt`: `impl[A : @json.FromJson] @json.FromJson for
   // List[A]` calls `A::from_json(...)` inside the impl body. The
@@ -229,6 +234,7 @@ test "type-param static call through an imported trait constraint" {
   )
 }
 
+///|
 test "dep-style trait static call in generic impl" {
   let source =
     #|pub(open) trait Arbitrary {

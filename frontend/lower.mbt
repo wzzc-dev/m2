@@ -261,7 +261,8 @@ fn Lowerer::return_type_for_ty(
     | TyMaybeError
     | TySourceLoc
     | TyAny
-    | TyObject(_) => (self.ptr_ty : &@IR.Type)
+    | TyObject(_)
+    | TyOpaque(_) => (self.ptr_ty : &@IR.Type)
     TyNamed(name) =>
       raise FrontendError(
         "internal lowering error: unresolved named type '\{name}' reached lowering",
@@ -316,7 +317,8 @@ fn Lowerer::param_type_for_ty(
     | TyMaybeError
     | TySourceLoc
     | TyAny
-    | TyObject(_) => (self.ptr_ty : &@IR.Type)
+    | TyObject(_)
+    | TyOpaque(_) => (self.ptr_ty : &@IR.Type)
     TyNamed(name) =>
       raise FrontendError(
         "internal lowering error: unresolved named type '\{name}' reached lowering",
@@ -369,7 +371,8 @@ fn Lowerer::phi_type(
     | ResMaybeError
     | ResSourceLoc
     | ResAny
-    | ResObject(_) => (self.ptr_ty : &@IR.Type)
+    | ResObject(_)
+    | ResOpaque(_) => (self.ptr_ty : &@IR.Type)
     _ =>
       raise FrontendError(
         "internal lowering error: no PHI type for \{res_name(ty)}",
@@ -411,7 +414,8 @@ fn Lowerer::value_type(
     | ResMaybeError
     | ResSourceLoc
     | ResAny
-    | ResObject(_) => (self.ptr_ty : &@IR.Type)
+    | ResObject(_)
+    | ResOpaque(_) => (self.ptr_ty : &@IR.Type)
     _ =>
       raise FrontendError(
         "internal lowering error: no value type for \{res_name(ty)}",
@@ -450,6 +454,7 @@ fn Lowerer::elem_type(
     | ResSourceLoc
     | ResAny
     | ResObject(_)
+    | ResOpaque(_)
     | ResMap(_, _)
     | ResSet(_) => (self.ptr_ty : &@IR.Type)
     _ =>
@@ -1911,7 +1916,8 @@ fn Lowerer::alloca_type(
     | ResMaybeError
     | ResSourceLoc
     | ResAny
-    | ResObject(_) => (self.ptr_ty : &@IR.Type)
+    | ResObject(_)
+    | ResOpaque(_) => (self.ptr_ty : &@IR.Type)
     _ =>
       raise FrontendError(
         "internal lowering error: no alloca type for \{res_name(ty)}",
@@ -2055,7 +2061,8 @@ fn Lowerer::join_branches(
     | ResMaybeError
     | ResSourceLoc
     | ResAny
-    | ResObject(_) => {
+    | ResObject(_)
+    | ResOpaque(_) => {
       if reaching_ends.length() == 1 {
         self.builder.setInsertPoint(merge_bb)
         return Some(reaching_vals[0])
@@ -2622,9 +2629,11 @@ fn Lowerer::range_bound_value(
 /// sub-patterns always pass. The caller must `setInsertPoint` to
 /// the case's body block after this returns (success falls through;
 /// failure has terminated the block).
+
 ///|
 /// The `ResTy` decoded by a fixed-width bitstring constr pattern
-/// (`u32be` -> `ResUInt`, `i64be` -> `ResInt64`, ...).
+/// (`u32be` -> `ResUInt`, `i64be` -> `ResInt64`, `v128le` ->
+/// `ResV128`, ...).
 fn bit_res_ty(width : Int32, signed : Bool) -> ResTy {
   match (width, signed) {
     (1, _) => ResByte
@@ -2634,28 +2643,45 @@ fn bit_res_ty(width : Int32, signed : Bool) -> ResTy {
     (4, false) => ResUInt
     (8, true) => ResInt64
     (8, false) => ResUInt64
+    (16, _) => ResV128
     _ => ResInt
   }
 }
 
 ///|
-/// Decode `width` big-endian bytes of a `Bytes` / `BytesView`
-/// scrutinee starting at byte offset `offset` into the integer
-/// container (`i32` for 1/2/4-byte widths, `i64` for 8 bytes).
-/// Used by the bitstring `u*be` / `i*be` array patterns.
-fn Lowerer::decode_be_int(
+/// Decode `width` bytes of a `Bytes` / `BytesView` scrutinee
+/// starting at byte offset `offset` into the integer container
+/// (`i32` for 1/2/4-byte widths, `i64` for 8 bytes), big-endian
+/// or little-endian (`le`). Used by the bitstring `u*be` /
+/// `u16le` array patterns.
+fn Lowerer::decode_fixed_int(
   self : Lowerer,
   value : &@IR.Value,
   ty : ResTy,
   width : Int32,
   offset : Int32,
+  le : Bool,
 ) -> &@IR.Value raise {
   let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
-  let result_ty = match ty {
-    ResInt64 | ResUInt64 => (self.ctx.getInt64Ty() : &@IR.IntegerType)
-    _ => (self.i32_ty : &@IR.IntegerType)
+  // `ty` is the scrutinee (`ResBytes` / `ResBytesView`); the
+  // result width follows the fixed width: 8-byte decodes are
+  // i64, narrower ones i32.
+  let result_ty = if width == 8 {
+    (self.ctx.getInt64Ty() : &@IR.IntegerType)
+  } else {
+    (self.i32_ty : &@IR.IntegerType)
   }
-  let mut acc : &@IR.Value? = None
+  // Seed the accumulator at 0 in the result width, so the first
+  // LE byte is zero-extended straight into an i64 accumulator
+  // (seeding from the first byte would leave an i32 value that
+  // the `i * 8` shift then promotes incorrectly).
+  let mut acc : &@IR.Value? = Some(
+    if width == 8 {
+      (self.ctx.getConstInt64(0) : &@IR.Value)
+    } else {
+      (self.ctx.getConstInt32(0) : &@IR.Value)
+    },
+  )
   let mut i = 0
   while i < width {
     let byte = self.builder.createLoad(
@@ -2675,23 +2701,107 @@ fn Lowerer::decode_be_int(
           )
       },
     )
-    let shifted = match acc {
-      Some(prev) => {
-        let shifted_prev = self.builder.createShl(
-          prev,
-          (self.ctx.getConstInt32(8) : &@IR.Value),
-        )
-        self.builder.createOr(
-          shifted_prev,
-          self.builder.createZExt(byte, (result_ty : &@IR.IntegerType)),
-        )
+    let shifted = if le {
+      // Byte `i` is the least significant of the remaining bytes:
+      // OR it in shifted by `i * 8`.
+      let shift_amt : &@IR.Value = if width == 8 {
+        (self.ctx.getConstInt64((i * 8).to_int64()) : &@IR.Value)
+      } else {
+        (self.ctx.getConstInt32(i * 8) : &@IR.Value)
       }
-      None => self.builder.createZExt(byte, (result_ty : &@IR.IntegerType))
+      let placed = self.builder.createShl(
+        self.builder.createZExt(byte, (result_ty : &@IR.IntegerType)),
+        shift_amt,
+      )
+      match acc {
+        Some(prev) => self.builder.createOr(prev, placed)
+        None => placed
+      }
+    } else {
+      match acc {
+        Some(prev) => {
+          let shifted_prev = self.builder.createShl(
+            prev,
+            if width == 8 {
+              (self.ctx.getConstInt64(8) : &@IR.Value)
+            } else {
+              (self.ctx.getConstInt32(8) : &@IR.Value)
+            },
+          )
+          self.builder.createOr(
+            shifted_prev,
+            self.builder.createZExt(byte, (result_ty : &@IR.IntegerType)),
+          )
+        }
+        None => self.builder.createZExt(byte, (result_ty : &@IR.IntegerType))
+      }
     }
     acc = Some(shifted)
     i = i + 1
   }
   acc.unwrap()
+}
+
+///|
+/// Narrow a fixed-width bitstring decode to the pattern's
+/// integer width: 16-bit widths live in an `i32` container, so
+/// mask / sign-extend like `normalize_int16`; wider widths are
+/// already in their final form.
+fn Lowerer::normalize_decoded_int(
+  self : Lowerer,
+  ty : ResTy,
+  value : &@IR.Value,
+) -> &@IR.Value raise {
+  self.normalize_int16(value, ty)
+}
+
+///|
+/// Load 16 little-endian bytes of a `Bytes` / `BytesView`
+/// scrutinee starting at byte offset `offset` into a fresh `V128`
+/// object: word `k / 4` holds bytes `k % 4 .. k % 4 + 3` with the
+/// first byte least significant (the `%v128.v128_load` layout).
+/// Used by the `v128le` array pattern.
+fn Lowerer::decode_v128_le(
+  self : Lowerer,
+  value : &@IR.Value,
+  ty : ResTy,
+  offset : Int32,
+) -> &@IR.Value raise {
+  let i8_as_type = (self.ctx.getInt8Ty() : &@IR.Type)
+  let words : Array[&@IR.Value] = []
+  let mut wi = 0
+  while wi < 4 {
+    let mut word = (self.ctx.getConstInt32(0) : &@IR.Value)
+    let mut bi = 0
+    while bi < 4 {
+      let byte = self.builder.createLoad(
+        i8_as_type,
+        match ty {
+          ResBytesView =>
+            self.view_element_ptr(
+              value,
+              i8_as_type,
+              (self.ctx.getConstInt32(offset + wi * 4 + bi) : &@IR.Value),
+            )
+          _ =>
+            self.element_ptr(
+              value,
+              i8_as_type,
+              (self.ctx.getConstInt32(offset + wi * 4 + bi) : &@IR.Value),
+            )
+        },
+      )
+      let shifted = self.builder.createShl(
+        self.builder.createZExt(byte, (self.i32_ty : &@IR.IntegerType)),
+        (self.ctx.getConstInt32(bi * 8) : &@IR.Value),
+      )
+      word = self.builder.createOr(word, shifted)
+      bi = bi + 1
+    }
+    words.push(word)
+    wi = wi + 1
+  }
+  self.make_v128(words)
 }
 
 ///|
@@ -2704,7 +2814,7 @@ fn Lowerer::test_pattern(
 ) -> Unit raise {
   match pattern {
     SPWild | SPBind(_) => ()
-    SPBitInt(_, _, _) =>
+    SPBitInt(_, _, _, _) =>
       raise FrontendError(
         "internal lowering error: bitstring integer pattern outside a byte array pattern",
       )
@@ -3149,12 +3259,13 @@ fn Lowerer::test_pattern(
                 self.i32_ty,
                 self.view_field_ptr(value, 2, self.i32_ty),
               )
-            _ => self.builder.createLoad(self.i32_ty, self.header_meta_ptr(value))
+            _ =>
+              self.builder.createLoad(self.i32_ty, self.header_meta_ptr(value))
           }
           let mut needed = 0
           for subpat in prefix {
             match subpat {
-              SPBitInt(width, _, _) => needed += width
+              SPBitInt(width, _, _, _) => needed += width
               _ => ()
             }
           }
@@ -3170,10 +3281,22 @@ fn Lowerer::test_pattern(
           let mut offset = 0
           for subpat in prefix {
             match subpat {
-              SPBitInt(width, signed, inner) => {
-                let int_ty = bit_res_ty(width, signed)
-                let decoded = self.decode_be_int(value, ty, width, offset)
-                self.test_pattern(inner, int_ty, decoded, fail_bb)
+              SPBitInt(width, signed, le, inner) => {
+                if width == 16 {
+                  let decoded = self.decode_v128_le(value, ty, offset)
+                  self.test_pattern(inner, ResV128, decoded, fail_bb)
+                } else {
+                  let int_ty = bit_res_ty(width, signed)
+                  let decoded = self.decode_fixed_int(
+                    value, ty, width, offset, le,
+                  )
+                  self.test_pattern(
+                    inner,
+                    int_ty,
+                    self.normalize_decoded_int(int_ty, decoded),
+                    fail_bb,
+                  )
+                }
                 offset += width
               }
               _ => ()
@@ -3328,7 +3451,7 @@ fn Lowerer::bind_pattern(
 ) -> Unit raise {
   let _ = loops
   match pattern {
-    SPBitInt(_, _, _) =>
+    SPBitInt(_, _, _, _) =>
       raise FrontendError(
         "internal lowering error: bitstring integer pattern outside a byte array pattern",
       )
@@ -3520,10 +3643,24 @@ fn Lowerer::bind_pattern(
           let mut offset = 0
           for subpat in prefix {
             match subpat {
-              SPBitInt(width, signed, inner) => {
-                let int_ty = bit_res_ty(width, signed)
-                let decoded = self.decode_be_int(value, ty, width, offset)
-                self.bind_pattern(inner, int_ty, decoded, env, scope, loops)
+              SPBitInt(width, signed, le, inner) => {
+                if width == 16 {
+                  let decoded = self.decode_v128_le(value, ty, offset)
+                  self.bind_pattern(inner, ResV128, decoded, env, scope, loops)
+                } else {
+                  let int_ty = bit_res_ty(width, signed)
+                  let decoded = self.decode_fixed_int(
+                    value, ty, width, offset, le,
+                  )
+                  self.bind_pattern(
+                    inner,
+                    int_ty,
+                    self.normalize_decoded_int(int_ty, decoded),
+                    env,
+                    scope,
+                    loops,
+                  )
+                }
                 offset += width
               }
               _ => ()
@@ -4484,7 +4621,8 @@ fn Lowerer::lower_expr(
             | ResMaybeError
             | ResSourceLoc
             | ResAny
-            | ResObject(_) => {
+            | ResObject(_)
+            | ResOpaque(_) => {
               let value = self.builder.createLoad(
                 self.alloca_type(expr.ty),
                 ptr,
@@ -4562,7 +4700,8 @@ fn Lowerer::lower_expr(
                 | ResMaybeError
                 | ResSourceLoc
                 | ResAny
-                | ResObject(_) =>
+                | ResObject(_)
+                | ResOpaque(_) =>
                   match env.get(name) {
                     Some(value) => {
                       // `env` values are owned by their binding (let RHS
@@ -4637,7 +4776,8 @@ fn Lowerer::lower_expr(
           | ResMaybeError
           | ResSourceLoc
           | ResAny
-          | ResObject(_) =>
+          | ResObject(_)
+          | ResOpaque(_) =>
             // The fresh owned reference transfers to the callee, which
             // drops it via its parameter scope.
             arg_values.push(
@@ -4727,7 +4867,8 @@ fn Lowerer::lower_expr(
         | ResMaybeError
         | ResSourceLoc
         | ResAny
-        | ResObject(_) => Some((call : &@IR.Value))
+        | ResObject(_)
+        | ResOpaque(_) => Some((call : &@IR.Value))
         ResNever =>
           raise FrontendError("internal lowering error: call has type Never")
         ResIter(_) =>
@@ -5431,7 +5572,8 @@ fn Lowerer::lower_expr(
               | ResMaybeError
               | ResSourceLoc
               | ResAny
-              | ResObject(_) => {
+              | ResObject(_)
+              | ResOpaque(_) => {
                 let value = match lowered {
                   Some(value) => value
                   None =>
@@ -6837,7 +6979,8 @@ fn Lowerer::lower_expr(
         | ResMaybeError
         | ResSourceLoc
         | ResAny
-        | ResObject(_) => Some((call : &@IR.Value))
+        | ResObject(_)
+        | ResOpaque(_) => Some((call : &@IR.Value))
         ResNever =>
           raise FrontendError(
             "internal lowering error: impl call has type Never",
@@ -8417,6 +8560,7 @@ fn Lowerer::closure_struct_type(
         | TySourceLoc
         | TyAny
         | TyObject(_)
+        | TyOpaque(_)
         | TyNamed(_)
         | TyNamedArgs(_, _) => fields.push((self.ptr_ty : &@IR.Type))
         TyVar(name) =>
@@ -8735,7 +8879,8 @@ fn Lowerer::lower_closure(
       | TyMaybeError
       | TySourceLoc
       | TyAny
-      | TyObject(_) => body_env.set(param_name, (arg : &@IR.Value))
+      | TyObject(_)
+      | TyOpaque(_) => body_env.set(param_name, (arg : &@IR.Value))
       TyNamed(name) =>
         raise FrontendError(
           "internal lowering error: closure parameter has unresolved named type '\{name}'",
@@ -8835,6 +8980,7 @@ fn Lowerer::lower_closure(
         | TySourceLoc
         | TyAny
         | TyObject(_)
+        | TyOpaque(_)
         | TyNamed(_)
         | TyNamedArgs(_, _) => {
           let value = self.builder.createLoad(self.ptr_ty, field_ptr)
@@ -8935,7 +9081,8 @@ fn Lowerer::lower_closure(
       | TyMaybeError
       | TySourceLoc
       | TyAny
-      | TyObject(_) => {
+      | TyObject(_)
+      | TyOpaque(_) => {
         let value = match body_value {
           Some(v) => v
           None =>
@@ -9036,7 +9183,8 @@ fn Lowerer::call_closure_value(
       | ResMaybeError
       | ResSourceLoc
       | ResAny
-      | ResObject(_) =>
+      | ResObject(_)
+      | ResOpaque(_) =>
         // Fresh owned references transfer to the closure, which drops
         // them via its parameter scope.
         arg_values.push(
@@ -9213,7 +9361,8 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyMaybeError
       | TySourceLoc
       | TyAny
-      | TyObject(_) => env.set(param_name, (arg : &@IR.Value))
+      | TyObject(_)
+      | TyOpaque(_) => env.set(param_name, (arg : &@IR.Value))
       TyNamed(name) =>
         raise FrontendError(
           "internal lowering error: parameter '\{param_name}' of '\{func.name}' has unresolved named type '\{name}'",
@@ -9429,7 +9578,8 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyMaybeError
       | TySourceLoc
       | TyAny
-      | TyObject(_) =>
+      | TyObject(_)
+      | TyOpaque(_) =>
         match body_value {
           Some(value) => {
             let _ = self.builder.createRet(self.materialize_float_return(value))
@@ -9947,6 +10097,31 @@ fn lower_program(
     ("mb_string_char_length", i32_as_type, [ptr_as_type]),
     ("mb_string_unsafe_char_at", i32_as_type, [ptr_as_type, i32_as_type]),
     ("mb_bytes_equal", (i1_ty : &@IR.Type), [ptr_as_type, ptr_as_type]),
+    (
+      "mb_utf16_len_from_utf8",
+      i32_as_type,
+      [ptr_as_type, i32_as_type, i32_as_type],
+    ),
+    (
+      "mb_utf8_decode_into_utf16",
+      i32_as_type,
+      [ptr_as_type, i32_as_type, i32_as_type, ptr_as_type, i32_as_type],
+    ),
+    (
+      "mb_utf8_decode_lossy_into_utf16",
+      i32_as_type,
+      [ptr_as_type, i32_as_type, i32_as_type, ptr_as_type, i32_as_type],
+    ),
+    (
+      "mb_utf8_len_from_utf16",
+      i32_as_type,
+      [ptr_as_type, i32_as_type, i32_as_type],
+    ),
+    (
+      "mb_utf8_encode_from_utf16",
+      i32_as_type,
+      [ptr_as_type, i32_as_type, i32_as_type, ptr_as_type, i32_as_type],
+    ),
     ("mb_f64_to_u64", i64_as_type, [f64_as_type]),
     // Coroutine runtime (`frontend/runtime/mb_async.c`): async
     // function entries call `mb_async_enter` and every return path
@@ -17951,6 +18126,72 @@ fn Lowerer::lower_prim(
       let b = lower_arg(args[1], "second argument")
       let result = self.call_runtime("mb_bytes_equal", [a, b])
       drop_operands((args[0], a), (args[1], b))
+      Some(result)
+    }
+    "%utf16.len_from_utf8" => {
+      // UTF-16 code unit count of `length` bytes of `src` from
+      // `offset` (ASCII +1, continuation +0, 2/3-byte +1, 4-byte
+      // +2); the runtime helper takes ownership of `src`.
+      let target = lower_arg(args[0], "target")
+      let offset = lower_arg(args[1], "offset")
+      let length = lower_arg(args[2], "length")
+      let result = self.call_runtime("mb_utf16_len_from_utf8", [
+        target, offset, length,
+      ])
+      drop_operands((args[0], target), (args[1], offset))
+      drop_arg(args[2], length)
+      Some(result)
+    }
+    "%utf8.decode_into_utf16" | "%utf8.decode_lossy_into_utf16" => {
+      // Strict (or lossy) decode of `length` bytes of `src` from
+      // `offset` into the UTF-16 `dst` at `dst_offset`. The
+      // runtime helper takes ownership of `src` and borrows `dst`
+      // (core marks both `#borrow`), so only `src` is dropped.
+      let target = lower_arg(args[0], "target")
+      let offset = lower_arg(args[1], "offset")
+      let length = lower_arg(args[2], "length")
+      let dst = lower_arg(args[3], "dst")
+      let dst_offset = lower_arg(args[4], "dst_offset")
+      let result = self.call_runtime(
+        if name == "%utf8.decode_into_utf16" {
+          "mb_utf8_decode_into_utf16"
+        } else {
+          "mb_utf8_decode_lossy_into_utf16"
+        },
+        [target, offset, length, dst, dst_offset],
+      )
+      drop_operands((args[0], target), (args[1], offset))
+      drop_operands((args[2], length), (args[4], dst_offset))
+      Some(result)
+    }
+    "%utf8.len_from_utf16" => {
+      // UTF-8 byte length of the `length` UTF-16 units of `src`
+      // from `offset`; the runtime helper takes ownership of `src`.
+      let target = lower_arg(args[0], "target")
+      let offset = lower_arg(args[1], "offset")
+      let length = lower_arg(args[2], "length")
+      let result = self.call_runtime("mb_utf8_len_from_utf16", [
+        target, offset, length,
+      ])
+      drop_operands((args[0], target), (args[1], offset))
+      drop_arg(args[2], length)
+      Some(result)
+    }
+    "%utf8.encode_from_utf16" => {
+      // Encode `length` UTF-16 units of `src` from `offset` into
+      // the byte `dst` at `dst_offset`. The runtime helper takes
+      // ownership of `src` and borrows `dst`, so only `src` is
+      // dropped.
+      let target = lower_arg(args[0], "target")
+      let offset = lower_arg(args[1], "offset")
+      let length = lower_arg(args[2], "length")
+      let dst = lower_arg(args[3], "dst")
+      let dst_offset = lower_arg(args[4], "dst_offset")
+      let result = self.call_runtime("mb_utf8_encode_from_utf16", [
+        target, offset, length, dst, dst_offset,
+      ])
+      drop_operands((args[0], target), (args[1], offset))
+      drop_operands((args[2], length), (args[4], dst_offset))
       Some(result)
     }
     "%bytesview.bytes" => {
@@ -30484,7 +30725,8 @@ fn Lowerer::bind_let_value(
     | ResMaybeError
     | ResSourceLoc
     | ResAny
-    | ResObject(_) =>
+    | ResObject(_)
+    | ResOpaque(_) =>
       self.lower_as_value(rhs, env, mut_env, [], "let binding value")
     ResNever => return None
     ResIter(_) => return None
@@ -30841,7 +31083,8 @@ fn Lowerer::bind_let_mut_value(
     | ResMaybeError
     | ResSourceLoc
     | ResAny
-    | ResObject(_) =>
+    | ResObject(_)
+    | ResOpaque(_) =>
       self.lower_as_value(rhs, env, mut_env, [], "let mut binding value")
     ResNever => return None
     ResIter(_) => return None
@@ -31260,13 +31503,8 @@ fn Lowerer::build_iter_cursor(
       // the ordinary `IterArray` source. A second drain of the
       // same literal re-evaluates the elements, like a fresh
       // array literal.
-      let array_expr = {
-        kind: TEArrayLit(elements),
-        ty: ResArray(elem_ty),
-      }
-      let array_ptr = match self.lower_expr(
-        array_expr, env, mut_env, loops,
-      ) {
+      let array_expr = { kind: TEArrayLit(elements), ty: ResArray(elem_ty), }
+      let array_ptr = match self.lower_expr(array_expr, env, mut_env, loops) {
         Some(ptr) => ptr
         None =>
           raise FrontendError(
@@ -31733,8 +31971,7 @@ fn Lowerer::iter_cursor_cleanup(
     BorrowedCursor(_) => ()
     IterTakeCursor(_, inner) => self.iter_cursor_cleanup(inner)
     IterDropCursor(_, _, inner, _) => self.iter_cursor_cleanup(inner)
-    IterLitCursor(ptr, _, elem_ty, _) =>
-      self.drop_value(ResArray(elem_ty), ptr)
+    IterLitCursor(ptr, _, elem_ty, _) => self.drop_value(ResArray(elem_ty), ptr)
     IterZipCursor(left, right, _, _) => {
       self.iter_cursor_cleanup(left)
       self.iter_cursor_cleanup(right)
@@ -31801,8 +32038,13 @@ fn Lowerer::iter_pull_cursor(
       self.iter_pull_source(source, elem_ty, elem_bb, merge_bb)
     IterLitCursor(ptr, idx_slot, elem_ty, len_value) =>
       self.iter_pull_array(
-        self.array_buf_ptr(ptr), len_value, idx_slot, false, elem_ty,
-        elem_bb, merge_bb,
+        self.array_buf_ptr(ptr),
+        len_value,
+        idx_slot,
+        false,
+        elem_ty,
+        elem_bb,
+        merge_bb,
       )
     IterConstrCursor(closure, elem_ty, _) => {
       // Call the next-closure once: `Some(x)` (header tag 0) yields
@@ -33324,7 +33566,8 @@ fn Lowerer::lower_effect_call(
       | ResMaybeError
       | ResSourceLoc
       | ResAny
-      | ResObject(_) =>
+      | ResObject(_)
+      | ResOpaque(_) =>
         arg_values.push(
           self.lower_as_value(arg, env, mut_env, loops, "effect argument"),
         )
@@ -33417,7 +33660,8 @@ fn Lowerer::lower_effect_call(
     | ResMaybeError
     | ResSourceLoc
     | ResAny
-    | ResObject(_) => (self.ptr_ty : &@IR.Type)
+    | ResObject(_)
+    | ResOpaque(_) => (self.ptr_ty : &@IR.Type)
     ResNever =>
       raise FrontendError(
         "internal lowering error: effect operation returns Never",
@@ -33459,7 +33703,8 @@ fn Lowerer::lower_effect_call(
       | ResMaybeError
       | ResSourceLoc
       | ResAny
-      | ResObject(_) => ir_param_types.push((self.ptr_ty : &@IR.Type))
+      | ResObject(_)
+      | ResOpaque(_) => ir_param_types.push((self.ptr_ty : &@IR.Type))
       ResNever =>
         raise FrontendError(
           "internal lowering error: never-returning effect argument",
@@ -33547,7 +33792,8 @@ fn Lowerer::lower_resume(
           | ResMaybeError
           | ResSourceLoc
           | ResAny
-          | ResObject(_) => {
+          | ResObject(_)
+          | ResOpaque(_) => {
             let value = match lowered {
               Some(value) => value
               None =>

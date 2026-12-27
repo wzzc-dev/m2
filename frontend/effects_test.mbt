@@ -1,4 +1,20 @@
 ///|
+/// `handle` as an ordinary identifier (a `let` binding / parameter,
+/// as in core's `env.mbt`) is not the handler expression: the
+/// prepass only rewrites `handle {`.
+test "handle as an identifier is not rewritten" {
+  let source =
+    #|fn read(handle : Int32) -> Int32 {
+    #|  let handle2 = handle + 1
+    #|  handle2
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @read(")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
 test "effect declaration and handle lower to handler frame and body" {
   let source =
     #|effect Console {

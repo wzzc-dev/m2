@@ -91,14 +91,39 @@ test "derive Debug without a local trait injects the builtin Debug trait" {
 }
 
 ///|
-/// `#derive(Hash)` still stays unsupported after adding `Debug`.
-test "derive Hash remains unsupported" {
+/// `#derive(Hash)` synthesizes a `hash_combine` impl (see
+/// `hash_derive_test.mbt`); the Debug derive keeps working
+/// alongside it.
+test "derive Hash on a struct synthesizes a hash_combine impl" {
   let source =
+    #|trait Hash {
+    #|  fn hash_combine(Self, Hasher) -> Unit
+    #|}
+    #|struct Hasher {
+    #|  mut acc : Int32
+    #|}
+    #|fn Hasher::Hasher() -> Hasher {
+    #|  { acc: 0 }
+    #|}
+    #|fn[T : Hash] Hasher::combine(self : Hasher, value : T) -> Unit {
+    #|  value.hash_combine(self)
+    #|}
+    #|fn Hasher::combine_unit(self : Hasher) -> Unit {
+    #|  self.acc = self.acc + 1
+    #|}
+    #|impl Hash for Int32 with fn hash_combine(self : Int32, h : Hasher) {
+    #|  h.combine_unit()
+    #|}
     #|#derive(Hash)
     #|struct Entry {
     #|  key : Int
     #|}
-  expect_failure(
-    source, "deriving trait 'Hash' on struct 'Entry' is not supported in the subset",
+    #|fn hash_of(e : Entry) -> Unit {
+    #|  let h = Hasher()
+    #|  e.hash_combine(h)
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir, "define void @impl_Hash_Entry_hash_combine(ptr %self, ptr %__derived_h)",
   )
 }
