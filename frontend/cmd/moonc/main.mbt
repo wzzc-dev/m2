@@ -929,18 +929,21 @@ fn file_target_included(
         break
       }
       if line.trim().starts_with("\"" + file + "\":") {
-        // Collect the bracketed target list on this line.
-        let mut include = false
+        // Collect the bracketed target list on this line: a
+        // leading `"not"` negates the rest, so `["not", "js"]`
+        // includes every target except `js` — a target matching
+        // no atom of a negated list is included, not excluded.
         let mut negate = false
+        let mut hit = false
         for tok in line.split("\"").to_array() {
           let t = tok.to_owned().trim()
           if t == "not" {
             negate = true
           } else if t == target {
-            include = !negate
+            hit = true
           }
         }
-        return include
+        return if negate { !hit } else { hit }
       }
     }
   }

@@ -240,6 +240,21 @@ priv enum TeKind {
     String,
     String,
   )
+  /// `lexscan` over a chunked lexbuf (`Lexbuf` / `AsyncLexbuf`):
+  /// the target's type declares the compiler `__*` protocol
+  /// methods (`__get_cursor`, `__buffer_end`, `__eof_reached`,
+  /// `__get_stringview`, `__retain_from_cursor`, `__advance`,
+  /// `__refill`, `__commit_to`) instead of a `Scannable` impl.
+  /// Lowering materializes the current buffer window per attempt
+  /// and refills while a match is cut off at the buffer end;
+  /// `struct_name` is the mangled `ResStruct` name whose
+  /// `<name>::__<method>` functions implement the protocol.
+  TELexScanProtocol(
+    TypedExpr,
+    Bool,
+    Array[TypedLexScanCase],
+    String,
+  )
   /// `lexmatch target { cases }`: the target is a `String` or
   /// `StringView`, matched anchored at its start by
   /// `mb_regex_match_at`; `longest` selects the farthest-ending
@@ -253,11 +268,20 @@ priv enum TeKind {
   /// `xs.push(v)` — requires `xs` to be a `let mut` binding of the
   /// same element type as `v`; result is Unit.
   TEPush(String, TypedExpr)
+  /// `recv.push(v)` — push through a non-variable `Array` receiver
+  /// expression (e.g. a struct field `self.chunks.push(chunk)`):
+  /// the receiver is loaded as an owned shell reference and
+  /// mutated in place; result is Unit.
+  TEPushExpr(TypedExpr, TypedExpr)
   /// `xs.append(other)` — requires `xs` to be a `let mut` binding
   /// whose element type matches `other`; result is Unit.
   TEAppend(String, TypedExpr)
   /// `xs.map(f)` — `f : (T) -> U` closure value; result Array[U].
   TEMap(TypedExpr, TypedExpr)
+  /// `x.map(f)` on an `Option[T]` — `f : (T) -> U` closure value;
+  /// result `Option[U]`. The input and output element types are
+  /// carried so lowering does not decode the enum name again.
+  TEOptionMap(TypedExpr, TypedExpr, ResTy, ResTy)
   /// `xs.filter(f)` — `f : (T) -> Bool` closure value; result Array[T].
   TEFilter(TypedExpr, TypedExpr)
   /// `x.to_string()` — Int/Bool/String -> String.
@@ -398,9 +422,15 @@ priv enum TeKind {
   /// `xs.pop()` — removes and returns the last element as `T?`
   /// (receiver is a `let mut` / cell-backed `let` array binding).
   TEArrayPop(String, ResTy)
+  /// `recv.pop()` — pop through a non-variable `Array` receiver
+  /// expression (e.g. a struct field `self.chunks.pop()`).
+  TEArrayPopExpr(TypedExpr, ResTy)
   /// `a.concat(b)` — fresh `Array[T]` with `a`'s then `b`'s elements;
   /// result Array[T].
   TEConcat(TypedExpr, TypedExpr)
+  /// `xs.join(sep)`: join string elements with a separator into
+  /// a fresh `String` (see `SJoin`).
+  TEJoin(TypedExpr, TypedExpr)
   /// `xs[start:end]` — read-only `ArrayView[T]`; start/end are
   /// `None` for the defaults 0 / length.
   TEArrayView(TypedExpr, TypedExpr?, TypedExpr?)
@@ -495,6 +525,12 @@ priv enum TeKind {
     TypedExpr,
     TypedExpr,
   )
+  /// `dst.blit_from_bytesview(bytes_offset, src)` (core
+  /// `FixedArray::blit_from_bytesview`): guarded bulk copy of the
+  /// `BytesView` `src` (length from its `length` field, offset from
+  /// its `start` field) into a `FixedArray[Byte]` receiver at
+  /// `bytes_offset`. Result `Unit`.
+  TEFixedArrayBlitFromBytesView(TypedExpr, TypedExpr, TypedExpr)
   /// `FixedArray::copy(self)`: a fresh `FixedArray` holding a
   /// copy of every element. Result `FixedArray[T]`.
   TEFixedArrayCopySelf(TypedExpr)
@@ -552,6 +588,9 @@ priv enum TeKind {
   TEBytesLit(Array[Int32])
   /// `Byte(x)` / `x.to_byte()` — `Int`/`Byte` -> `Byte`.
   TEByteConv(TypedExpr)
+  /// `Int16(x)` / `UInt16(x)`: truncate to 16 bits (sign-extend
+  /// for `Int16`, mask for `UInt16`). The `Bool` is `is_int16`.
+  TEInt16Conv(TypedExpr, Bool)
   /// A bare `[e0, e1, ...]` literal in a `Bytes` expected context:
   /// the `Byte` elements are stored directly into a fresh `Bytes`
   /// payload (no intermediate `Array[Byte]`).
@@ -609,13 +648,22 @@ priv enum TeKind {
   TEBytesSubbytes(TypedExpr, TypedExpr, TypedExpr?)
   /// `s.contains(sub)` — result Bool.
   TEStringContains(TypedExpr, TypedExpr)
+  /// `s.contains_code_unit(code)` — result Bool; `s` is a
+  /// `String` or `StringView`, `code` a `UInt16`.
+  TEStringContainsCodeUnit(TypedExpr, TypedExpr)
   /// `s.substring(start, end?)` — UTF-16 code units; result String.
-  TESubstring(TypedExpr, TypedExpr, TypedExpr?)
+  TESubstring(TypedExpr, TypedExpr, TypedExpr?, Bool)
   /// `s.unsafe_range_equal(start, other, other_start, len)` (core
   /// `String::unsafe_range_equal`) — `len` UTF-16 code units at
   /// `start` of `s` vs `other_start` of `other`; lowers to
   /// `mb_string_range_equal`. Result Bool.
   TEStringRangeEqual(TypedExpr, TypedExpr, TypedExpr, TypedExpr, TypedExpr)
+  /// `s.has_prefix(needle)` / `s.has_suffix(needle)` -> `Bool`
+  /// (see `SHasAffix`).
+  TEHasAffix(TypedExpr, TypedExpr, Bool)
+  /// `s.strip_prefix(needle)` / `s.strip_suffix(needle)` ->
+  /// `StringView?` (see `SStripAffix`).
+  TEStripAffix(TypedExpr, TypedExpr, Bool)
   /// `bs.unsafe_range_equal(start, other, other_start, len)` (core
   /// `Bytes::unsafe_range_equal`) — `len` bytes at `start` of `bs`
   /// vs `other_start` of `other`; lowers to
@@ -661,6 +709,11 @@ priv enum TeKind {
   /// unchecked `BytesView` sub-view (bounds relative to the
   /// current window). No bounds check.
   TEBytesUnsafeView(TypedExpr, TypedExpr, TypedExpr)
+  /// `s.unsafe_view(start, end)` / `v.unsafe_view(start, end)` (core
+  /// `String::unsafe_view` / `StringView::unsafe_view`) — unchecked
+  /// `StringView` sub-view (bounds absolute for `String`, relative
+  /// to the current window for `StringView`). No bounds check.
+  TEStringUnsafeView(TypedExpr, TypedExpr, TypedExpr)
   /// `bs.unsafe_read_uint{16,32,64}_{be,le}(index)` (core
   /// `Bytes::unsafe_read_uint*` / `fixedarray_read_*` on
   /// `FixedArray[Byte]`) — unchecked multi-byte read; the kind
@@ -705,6 +758,8 @@ priv enum TeKind {
   /// `s.to_lower()` / `s.to_upper()` — ASCII-only case fold; result
   /// a fresh `String`.
   TEStringCase(TypedExpr, Bool)
+  /// `s.repeat(n)` -> `String` (see `SRepeat`).
+  TERepeat(TypedExpr, TypedExpr)
   /// `v.trim_end(chars~?)` / `v.trim_start(chars~?)` (core
   /// `StringView::trim_end` / `StringView::trim_start`): the
   /// receiver view narrowed by dropping trailing / leading code
@@ -759,7 +814,9 @@ priv enum TeKind {
   /// `T::{ field: expr, ... }` struct literal; `fields` are in
   /// declaration order with checked types.
   TEStructLit(String, Array[(String, TypedExpr)])
-  /// `x.field` struct field read.
+  /// `x.field` struct field read. For an enum receiver the third
+  /// field is the enum name and `field_name` is a labelled variant
+  /// parameter, resolved to its payload slot at lowering.
   TEField(TypedExpr, String, String)
   /// `xs.buf` — the backing `UninitializedArray[T]` of an
   /// `Array[T]` shell.
@@ -888,6 +945,11 @@ priv enum TeKind {
   /// (a `let mut` variable; its current arrays are captured when
   /// the chain is drained).
   TEHashMapIter(String)
+  /// `m.iter()` on an immutable `let` / pattern-bound HashMap:
+  /// same parallel-array walk as `TEHashMapIter`, but the
+  /// receiver expression is materialized fresh in setup and
+  /// owned by the drain.
+  TEHashMapIterValue(TypedExpr)
   /// `m.keys()` (core `HashMap::keys`): lazy `Iter[K]`.
   TEHashMapKeys(TypedExpr)
   /// `m.values()` (core `HashMap::values`): lazy `Iter[V]`.
@@ -1204,6 +1266,12 @@ fn bind_ret_from_expected_early(
           let mut bound_any = false
           match sig.ret {
             TyVar(ret_param) if !bindings.contains(ret_param) => {
+              // A `ResUnit` hint is the default context of a
+              // statement-position call, not a real result type:
+              // `fn[T] ... -> T` (e.g. `ParseContext::invalid_char`)
+              // called as a statement must not bind `T = Unit`;
+              // the caller falls back to the enclosing function's
+              // return type instead.
               bindings.set(ret_param, res_to_ty(expected_ty))
               true
             }
@@ -1744,6 +1812,7 @@ fn check_resolved_labelled_args(
           (ResString, TyStringView) => mk(TEStringToView(typed), ResStringView)
           _ => typed
         }
+        let typed = coerce_view_param(typed, inner)
         expect_strict(
           typed.ty,
           inner,
@@ -1803,6 +1872,7 @@ fn check_resolved_labelled_args(
           (ResString, TyStringView) => mk(TEStringToView(typed), ResStringView)
           _ => typed
         }
+        let typed = coerce_view_param(typed, inner)
         expect_strict(
           typed.ty,
           inner,
@@ -1834,8 +1904,12 @@ fn check_resolved_labelled_args(
 
 ///|
 fn is_map_key_ty(ty : ResTy) -> Bool {
+  // Every integer type hashes by value in the runtime table, and
+  // `String` hashes by content; `Char`/`Byte` keys (core's
+  // `path/internal/unicode` lowercase map) are plain integers.
   match ty {
-    ResInt | ResString => true
+    ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 |
+    ResByte | ResChar | ResString => true
     _ => false
   }
 }
@@ -1874,7 +1948,7 @@ fn is_set_elem_ty(ty : ResTy) -> Bool {
 fn validate_map_shape(key : ResTy, value : ResTy) -> Unit raise FrontendError {
   if !is_map_key_ty(key) {
     raise FrontendError(
-      "'HashMap' keys must be Int or String in the subset, found \{res_name(key)}",
+      "'HashMap' keys must be an integer or String in the subset, found \{res_name(key)}",
     )
   }
   if !is_map_value_ty(value) {
@@ -2895,6 +2969,7 @@ fn instantiate_enum_decl(decl : SubEnum, values : Array[Ty]) -> SubEnum {
       args,
       labels: variant.labels,
       is_optional: variant.is_optional,
+      mut_args: variant.mut_args,
     })
   }
   {
@@ -4162,8 +4237,19 @@ fn bind_ret_only_from_expected(
             if !bindings.contains(type_param) &&
               !params_mention_var(sig.params, type_param) {
               match sig.ret {
-                TyVar(ret_param) if ret_param == type_param =>
-                  bindings.set(type_param, res_to_ty(expected_ty))
+                TyVar(ret_param) if ret_param == type_param => {
+                  // A `ResUnit` hint is the default statement context:
+                  // a return-type-only call in statement position
+                  // (`ctx.invalid_char()` inside a generic `fn[T] -> T`
+                  // body, where the enclosing `ret_ty` is itself a
+                  // type variable) binds to `TyUnit`. The function
+                  // always raises, so the instantiation's return
+                  // type is never observed.
+                  match expected_ty {
+                    ResUnit => bindings.set(type_param, TyUnit)
+                    _ => bindings.set(type_param, res_to_ty(expected_ty))
+                  }
+                }
                 TyNamedArgs(base, args) if args.length() ==
                   sig.type_params.length() => {
                   // A generic constructor whose return type is the
@@ -4307,12 +4393,72 @@ fn is_assert_scalar(ty : ResTy) -> Bool {
 }
 
 ///|
+/// Apply core's implicit whole-container view coercions at a call
+/// parameter position, before `expect_strict` validates the
+/// argument: `Array[T]` -> `ArrayView[T]` and `FixedArray[T]` ->
+/// `ArrayView[T]` (mirroring `Bytes` -> `BytesView` / `String` ->
+/// `StringView`). A `String`/`Bytes` against a view parameter is
+/// already coerced by the `expected` hint at check time.
+fn elem_shape_matches(elem : ResTy, elem_ty : Ty) -> Bool {
+  match elem_ty {
+      TyInt => res_eq(elem, ResInt)
+      TyInt64 => res_eq(elem, ResInt64)
+      TyUInt => res_eq(elem, ResUInt)
+      TyUInt64 => res_eq(elem, ResUInt64)
+      TyInt16 => res_eq(elem, ResInt16)
+      TyUInt16 => res_eq(elem, ResUInt16)
+      TyByte => res_eq(elem, ResByte)
+      TyChar => res_eq(elem, ResChar)
+      TyFloat => res_eq(elem, ResFloat)
+      TyDouble => res_eq(elem, ResDouble)
+      TyBool => res_eq(elem, ResBool)
+      TyString => res_eq(elem, ResString)
+      TyStringView => res_eq(elem, ResStringView)
+      TyBytes => res_eq(elem, ResBytes)
+      TyBytesView => res_eq(elem, ResBytesView)
+      TyArray(inner) => match elem {
+        ResArray(inner_elem) => elem_shape_matches(inner_elem, inner)
+        _ => false
+      }
+      TyFixedArray(inner) => match elem {
+        ResFixedArray(inner_elem) => elem_shape_matches(inner_elem, inner)
+        _ => false
+      }
+      TyArrayView(inner) => match elem {
+        ResArrayView(inner_elem) => elem_shape_matches(inner_elem, inner)
+        _ => false
+      }
+    _ => false
+  }
+}
+
+fn coerce_view_param(typed : TypedExpr, expected : Ty) -> TypedExpr {
+  // Element shapes that `ty_to_res` resolves without a declaration
+  // lookup (scalars, strings, containers) are compared directly;
+  // any other element shape (e.g. a `TyNamed` enum) falls through
+  // unchanged and `expect_strict` reports the mismatch.
+  match (typed.ty, expected) {
+    (ResArray(elem), TyArrayView(elem_ty)) if elem_shape_matches(elem, elem_ty) =>
+      mk(TEArrayView(typed, None, None), ResArrayView(elem))
+    (ResFixedArray(elem), TyArrayView(elem_ty)) if elem_shape_matches(elem, elem_ty) =>
+      mk(TEArrayView(typed, None, None), ResArrayView(elem))
+    _ => typed
+  }
+}
+
 fn expect_strict(
   actual : ResTy,
   expected : Ty,
   context : String,
 ) -> Unit raise FrontendError {
-  require_not_iter(actual, context)
+  // An `Iter[T]` actual is accepted only against a top-level
+  // `TyIter` parameter: call sites materialize it as a borrowed
+  // next-closure at the boundary. Every other position keeps the
+  // single-pass rejection.
+  match (actual, expected) {
+    (ResIter(_), TyIter(_)) => ()
+    _ => require_not_iter(actual, context)
+  }
   match actual {
     ResNever =>
       raise FrontendError(
@@ -4433,6 +4579,22 @@ fn mk(kind : TeKind, ty : ResTy) -> TypedExpr {
   { kind, ty, }
 }
 
+///|
+/// Apply core's implicit whole-value view coercions at a position
+/// with a declared expected type: `Bytes` -> `BytesView` and
+/// `String` -> `StringView` (mirroring the call-argument coercions).
+/// Takes ownership of the fresh owned reference, like the
+/// `TEBytesToView`/`TEStringToView` lowering.
+fn coerce_view_expected(typed : TypedExpr, expected : Ty?) -> TypedExpr {
+  match expected {
+    Some(TyBytesView) if res_eq(typed.ty, ResBytes) =>
+      mk(TEBytesToView(typed), ResBytesView)
+    Some(TyStringView) if res_eq(typed.ty, ResString) =>
+      mk(TEStringToView(typed), ResStringView)
+    _ => typed
+  }
+}
+
 /// Whether `name` names a `Json` enum: the merged program's
 /// `Json` declaration (local or imported under its `alias__Json`
 /// spelling) whose `Object` variant takes exactly one `Map`
@@ -4524,6 +4686,78 @@ fn subexpr_is_iter_constr_spine_stmt(expr : SubExpr) -> Bool {
       stmts.every(subexpr_is_iter_constr_spine_stmt) &&
         subexpr_is_iter_constr_spine_stmt(last)
     _ => false
+  }
+}
+
+
+///|
+/// Whether `body` never produces a value: every control path
+/// raises (`raise ...`) or returns a never-returning call. Such a
+/// function, when its return type is a free type variable, can be
+/// called in any context as a `never` value: the caller never
+/// observes a return, so no instantiation of the variable is
+/// needed (core `strconv`'s `range_err() -> T` / `syntax_err() -> T`,
+/// called as a statement in `if ... { range_err() }`).
+fn subexpr_is_never_returning(body : SubExpr?, generic : Map[String, SubFunc]) -> Bool {
+  subexpr_is_never_returning_inner(body, Map([]), generic)
+}
+
+///|
+/// Whether a named call never returns: its declaration's return
+/// type is a free type variable and its body is itself
+/// never-returning (see `subexpr_is_never_returning`). Recursion
+/// through further never-returning calls is followed with a
+/// visited set so mutually recursive helpers terminate.
+fn subexpr_is_never_returning_inner(
+  body : SubExpr?,
+  visited : Map[String, Bool],
+  generic : Map[String, SubFunc],
+) -> Bool {
+  match body {
+    Some(SUserRaise(_)) => true
+    Some(SCall(name, _)) | Some(SLabelledCall(name, _, _)) => {
+      match visited.get(name) {
+        Some(true) => false
+        _ => func_is_never_returning_visited(name, visited, generic)
+      }
+    }
+    Some(SIf(_, then_expr, else_expr)) => {
+      let then_ok = subexpr_is_never_returning_inner(Some(then_expr), visited, generic)
+      let else_ok = match else_expr {
+        Some(e) => subexpr_is_never_returning_inner(Some(e), visited, generic)
+        None => false
+      }
+      then_ok && else_ok
+    }
+    Some(SReturn(Some(value))) => subexpr_is_never_returning_inner(Some(value), visited, generic)
+    Some(SLet(_, _, _, body))
+    | Some(SLetMut(_, _, _, body))
+    | Some(SLetFn(_, _, body))
+    | Some(SLetDiscard(_, body)) => subexpr_is_never_returning_inner(Some(body), visited, generic)
+    Some(SSeq(stmts, last)) => {
+      let last_ok = subexpr_is_never_returning_inner(Some(last), visited, generic)
+      last_ok && stmts.every(fn(stmt) { subexpr_is_never_returning_inner(Some(stmt), visited, generic) })
+    }
+    _ => false
+  }
+}
+
+fn func_is_never_returning_visited(
+  name : String,
+  visited : Map[String, Bool],
+  generic : Map[String, SubFunc],
+) -> Bool {
+  if visited.get(name) is Some(true) {
+    return false
+  }
+  visited.set(name, true)
+  match generic.get(name) {
+    Some(func) =>
+      match func.ret {
+        TyVar(_) => subexpr_is_never_returning_inner(func.body, visited, generic)
+        _ => false
+      }
+    None => false
   }
 }
 
@@ -4658,6 +4892,7 @@ fn require_same_integer(
   l : ResTy,
   r : ResTy,
   op : String,
+  ctx : CheckCtx,
 ) -> Unit raise FrontendError {
   if !is_integer_ty(l) {
     expect_strict(l, TyInt, "operand of '\{op}'")
@@ -4667,7 +4902,7 @@ fn require_same_integer(
   }
   if !res_eq(l, r) {
     raise FrontendError(
-      "operator '\{op}' requires both operands to have the same integer type, found \{res_name(l)} and \{res_name(r)}",
+      "operator '\{op}' requires both operands to have the same integer type, found \{res_name(l)} and \{res_name(r)} (in '\{ctx.current_func_name}')",
     )
   }
 }
@@ -4867,6 +5102,140 @@ fn coerce_literal_operand(
 }
 
 ///|
+/// Re-check a `Char` literal operand against an integer partner:
+/// `unit.to_int() - '0'` subtracts the `'0'` code unit and
+/// `unsafe_get(i) == '-'` compares code units in core, but the
+/// literal checks as `ResChar` without a hint. Only a literal
+/// `SCharLit` is re-typed (a `Char` value keeps its type).
+fn coerce_char_literal_operand(
+  lhs : SubExpr,
+  rhs : SubExpr,
+  lhs_typed : TypedExpr,
+  rhs_typed : TypedExpr,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  in_try : Bool,
+) -> (TypedExpr, TypedExpr) raise FrontendError {
+  // A `Byte` literal against an integer partner retypes to the
+  // partner's type (`i + b'0'` in `Byte::to_hex`); the literal's
+  // container already holds the 0..255 value. A `Char` literal can
+  // also surface as `ResByte` when an enclosing `expected` hint
+  // (e.g. an index-set element type) retyped it (`(digit.to_int()
+  // - '0').to_byte()` in `parse_decimal_from_view`), so both
+  // literal forms re-check against the partner's type.
+  if res_eq(lhs_typed.ty, ResByte) && is_integer_ty(rhs_typed.ty) &&
+    !res_eq(lhs_typed.ty, rhs_typed.ty) {
+    match lhs {
+      SByteLit(_) | SCharLit(_) =>
+        (
+          check_expr_mut_try(
+            lhs,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            Some(rhs_typed.ty),
+            in_try,
+          ),
+          rhs_typed,
+        )
+      _ => (lhs_typed, rhs_typed)
+    }
+  } else if res_eq(rhs_typed.ty, ResByte) && is_integer_ty(lhs_typed.ty) &&
+    !res_eq(rhs_typed.ty, lhs_typed.ty) {
+    match rhs {
+      SByteLit(_) | SCharLit(_) =>
+        (
+          lhs_typed,
+          check_expr_mut_try(
+            rhs,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            Some(lhs_typed.ty),
+            in_try,
+          ),
+        )
+      _ => (lhs_typed, rhs_typed)
+    }
+  } else if res_eq(lhs_typed.ty, ResChar) && is_integer_ty(rhs_typed.ty) {
+    match lhs {
+      SCharLit(_) =>
+        (
+          check_expr_mut_try(
+            lhs,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            Some(rhs_typed.ty),
+            in_try,
+          ),
+          rhs_typed,
+        )
+      _ => (lhs_typed, rhs_typed)
+    }
+  } else if res_eq(rhs_typed.ty, ResChar) && is_integer_ty(lhs_typed.ty) {
+    match rhs {
+      SCharLit(_) =>
+        (
+          lhs_typed,
+          check_expr_mut_try(
+            rhs,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            Some(lhs_typed.ty),
+            in_try,
+          ),
+        )
+      _ => (lhs_typed, rhs_typed)
+    }
+  } else {
+    (lhs_typed, rhs_typed)
+  }
+}
+
+///|
 /// Whether `expr` is a numeric literal (`Int`/`Int64`/`UInt`/
 /// `UInt64`/`Float`/`Double`) whose type a numeric context can
 /// still coerce (the `SIntLit`/`SDoubleLit` expected arms). Used
@@ -4883,7 +5252,8 @@ fn is_numeric_literal(expr : SubExpr) -> Bool {
     | SUIntLit(_)
     | SUInt64Lit(_)
     | SFloatLit(_)
-    | SDoubleLit(_) => true
+    | SDoubleLit(_)
+    | SByteLit(_) => true
     _ => false
   }
 }
@@ -5292,8 +5662,13 @@ fn collect_break_types(
     TETupleField(receiver, _) => sub(receiver)
     TELength(target_expr) => sub(target_expr)
     TEPush(_, value) => sub(value)
+    TEPushExpr(target, value) => { sub(target); sub(value) }
     TEAppend(_, other) => sub(other)
     TEMap(target_expr, fun) => {
+      sub(target_expr)
+      sub(fun)
+    }
+    TEOptionMap(target_expr, fun, _, _) => {
       sub(target_expr)
       sub(fun)
     }
@@ -5391,7 +5766,12 @@ fn collect_break_types(
     TEIsEmpty(target_expr) => sub(target_expr)
     TEArrayLast(target_expr) => sub(target_expr)
     TEArrayPop(_, _) => ()
+    TEArrayPopExpr(target, _) => sub(target)
     TEConcat(target_expr, other) => {
+      sub(target_expr)
+      sub(other)
+    }
+    TEJoin(target_expr, other) => {
       sub(target_expr)
       sub(other)
     }
@@ -5411,6 +5791,7 @@ fn collect_break_types(
       opt(end_opt)
     }
     TEByteConv(target_expr) => sub(target_expr)
+    TEInt16Conv(target_expr, _) => sub(target_expr)
     TELNot(target_expr) => sub(target_expr)
     TECharFromInt(target_expr) => sub(target_expr)
     TECharToInt(target_expr) => sub(target_expr)
@@ -5517,6 +5898,12 @@ fn collect_break_types(
       sub(start)
       sub(end)
     }
+    TEStringUnsafeView(target, start, end) => {
+      sub(target)
+      sub(start)
+      sub(end)
+    }
+
     TEBytesReadInt(target, index, _) => {
       sub(target)
       sub(index)
@@ -5610,7 +5997,11 @@ fn collect_break_types(
       sub(target_expr)
       sub(sub_expr)
     }
-    TESubstring(target_expr, start, end_opt) => {
+    TEStringContainsCodeUnit(target_expr, code_expr) => {
+      sub(target_expr)
+      sub(code_expr)
+    }
+    TESubstring(target_expr, start, end_opt, _) => {
       sub(target_expr)
       sub(start)
       opt(end_opt)
@@ -5654,6 +6045,14 @@ fn collect_break_types(
       sub(target_expr)
       sub(sep)
     }
+    TEHasAffix(target_expr, needle_expr, _) => {
+      sub(target_expr)
+      sub(needle_expr)
+    }
+    TEStripAffix(target_expr, needle_expr, _) => {
+      sub(target_expr)
+      sub(needle_expr)
+    }
     TEStringTrim(target_expr, chars_opt) => {
       sub(target_expr)
       opt(chars_opt)
@@ -5665,6 +6064,10 @@ fn collect_break_types(
     TEStringTrimStart(target_expr, chars_opt) => {
       sub(target_expr)
       opt(chars_opt)
+    }
+    TERepeat(target_expr, count_expr) => {
+      sub(target_expr)
+      sub(count_expr)
     }
     TEStringCase(target_expr, _) => sub(target_expr)
     TEHashMapNew(elements, _) => subs(elements)
@@ -5735,6 +6138,7 @@ fn collect_break_types(
     TEHashMapCopy(target_expr) => sub(target_expr)
     TEHashSetCopy(target_expr) => sub(target_expr)
     TEHashMapIter(_) => ()
+    TEHashMapIterValue(target_expr) => sub(target_expr)
     TEHashMapKeys(target_expr) => sub(target_expr)
     TEHashMapValues(target_expr) => sub(target_expr)
     TEHashSetIter(_) => ()
@@ -5855,6 +6259,12 @@ fn collect_break_types(
         sub(case_.body)
       }
     }
+    TELexScanProtocol(target, _, cases, _) => {
+      sub(target)
+      for case_ in cases {
+        sub(case_.body)
+      }
+    }
     TELexMatch(target, _, cases) => {
       sub(target)
       for case_ in cases {
@@ -5886,6 +6296,11 @@ fn collect_break_types(
       sub(src)
       sub(src_offset)
       sub(length)
+    }
+    TEFixedArrayBlitFromBytesView(target, bytes_offset, src) => {
+      sub(target)
+      sub(bytes_offset)
+      sub(src)
     }
     TEFixedArrayCopySelf(target) => sub(target)
     TEFixedArrayBlitTo(src, dst, len, src_offset, dst_offset) => {
@@ -6237,6 +6652,11 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
           if expr_contains_break_to(scrutinee, target) {
             return true
           }
+        Some(GIsGuard(scrutinee, _, predicate)) =>
+          if expr_contains_break_to(scrutinee, target) ||
+          expr_contains_break_to(predicate, target) {
+            return true
+          }
       }
       expr_contains_break_to(body, target)
     }
@@ -6392,6 +6812,8 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(radix_expr, target)
     SByteConv(target_expr) => expr_contains_break_to(target_expr, target)
+    SInt16Conv(target_expr, _) =>
+      expr_contains_break_to(target_expr, target)
     SLNot(target_expr) => expr_contains_break_to(target_expr, target)
     SCharFromInt(target_expr) => expr_contains_break_to(target_expr, target)
     SCharToInt(target_expr) => expr_contains_break_to(target_expr, target)
@@ -6668,6 +7090,9 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SConcat(target_expr, other) =>
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(other, target)
+    SJoin(target_expr, other) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(other, target)
     SArrayView(target_expr, start_opt, end_opt) => {
       let mut found = expr_contains_break_to(target_expr, target)
       match start_opt {
@@ -6704,7 +7129,7 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       }
       found
     }
-    SSubstring(target_expr, start, end_opt) => {
+    SSubstring(target_expr, start, end_opt, _) => {
       let mut found = expr_contains_break_to(target_expr, target) ||
         expr_contains_break_to(start, target)
       match end_opt {
@@ -6728,6 +7153,12 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SStringViewSplit(target_expr, sep) =>
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(sep, target)
+    SHasAffix(target_expr, needle_expr, _) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(needle_expr, target)
+    SStripAffix(target_expr, needle_expr, _) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(needle_expr, target)
     SStringTrim(target_expr, chars_opt) => {
       let mut found = expr_contains_break_to(target_expr, target)
       match chars_opt {
@@ -6752,6 +7183,9 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       }
       found
     }
+    SRepeat(target_expr, count_expr) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(count_expr, target)
     SStringCase(target_expr, _) => expr_contains_break_to(target_expr, target)
     SStringCodeUnits(target_expr) => expr_contains_break_to(target_expr, target)
     SStringViewIter(target_expr) => expr_contains_break_to(target_expr, target)
@@ -6801,6 +7235,10 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(src, target) ||
       expr_contains_break_to(src_offset, target) ||
       expr_contains_break_to(length, target)
+    SFixedArrayBlitFromBytesView(target_expr, bytes_offset, src) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(bytes_offset, target) ||
+      expr_contains_break_to(src, target)
   }
 }
 
@@ -7347,33 +7785,148 @@ fn check_builtin_method_call(
         rest.push(entry)
       }
     }
-    let checked_rest = check_resolved_labelled_args(
-      rest,
-      raw_sig,
-      env,
-      mut_env,
-      loops,
-      sigs,
-      ret_ty,
-      generic,
-      records,
-      seen,
-      effects,
-      resume_ty,
-      ctx,
-      in_try,
-      raw_sig.param_names[0] + "." + method,
+    if raw_sig.type_params.length() == 0 {
+      let checked_rest = check_resolved_labelled_args(
+        rest,
+        raw_sig,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        in_try,
+        raw_sig.param_names[0] + "." + method,
+      )
+      let typed_args : Array[TypedExpr] = [receiver_typed]
+      for checked in checked_rest {
+        typed_args.push(checked)
+      }
+      if typed_args.length() != raw_sig.params.length() {
+        raise FrontendError(
+          "internal typecheck error: labelled method call '\{method}' resolved to \{typed_args.length()} argument(s) for \{raw_sig.params.length()} parameter(s)",
+        )
+      }
+      return mk(TECall(func.name, typed_args), ty_to_res(raw_sig.ret))
+    }
+    // Generic labelled method (e.g. `ParseContext::reject_char(
+    // blame=...)`, `ParseContext::invalid_char(shift=...)`): bind
+    // the type parameters from the receiver and the labelled
+    // arguments, then lower as a monomorphized call, mirroring the
+    // generic positional branch below and `check_generic_labelled_args`.
+    // Bind a return-type-only parameter from the enclosing hint
+    // first so gap-filled `default`/`none` arguments can be hinted
+    // against the resolved parameter type.
+    let bindings : Map[String, Ty] = Map([])
+    let _ = bind_ret_from_expected_early(raw_sig, bindings, expected, ctx)
+    unify_ty(
+      raw_sig.params[0],
+      res_to_ty(receiver_typed.ty),
+      bindings,
+      "receiver of method '\{method}'",
     )
     let typed_args : Array[TypedExpr] = [receiver_typed]
-    for checked in checked_rest {
-      typed_args.push(checked)
-    }
-    if typed_args.length() != raw_sig.params.length() {
-      raise FrontendError(
-        "internal typecheck error: labelled method call '\{method}' resolved to \{typed_args.length()} argument(s) for \{raw_sig.params.length()} parameter(s)",
+    for (arg, kind, param_index) in rest {
+      let substituted = subst_ty(
+        raw_sig.params[param_index],
+        raw_sig.type_params,
+        partial_bindings_values(raw_sig.type_params, bindings),
       )
+      match kind {
+        "none" => {
+          // A missing `QuestionOptional` argument: the placeholder
+          // `None` is checked against `Option[T]` once the parameter
+          // type is concrete; while it still mentions an unbound
+          // variable, the enclosing hint guides it.
+          let hint : ResTy? = match ty_contains_var(substituted) {
+            true => expected
+            false => {
+              let converted : ResTy? = Some(
+                ty_to_res(
+                  resolve_decl_ty(TyNamedArgs("Option", [substituted]), ctx),
+                ),
+              ) catch {
+                _ => None
+              }
+              match converted {
+                Some(res) => Some(res)
+                None => expected
+              }
+            }
+          }
+          let typed = check_expr_mut_try(
+            arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, hint, in_try,
+          )
+          unify_ty(
+            TyNamedArgs("Option", [raw_sig.params[param_index]]),
+            res_to_ty(typed.ty),
+            bindings,
+            "argument \{param_index + 1} of method '\{method}'",
+          )
+          typed_args.push(typed)
+        }
+        _ => {
+          let param_hint : ResTy? = {
+            let converted : ResTy? = Some(
+              ty_to_res(resolve_decl_ty(substituted, ctx)),
+            ) catch {
+              _ => None
+            }
+            match converted {
+              Some(res) => Some(res)
+              None => expected
+            }
+          }
+          let typed = check_expr_mut_try(
+            arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, param_hint, in_try,
+          )
+          match typed.ty {
+            ResNever =>
+              raise FrontendError(
+                "argument \{param_index + 1} of method '\{method}': expected \{ty_name(raw_sig.params[param_index])}, but the expression never returns (it always returns)",
+              )
+            _ =>
+              unify_ty(
+                raw_sig.params[param_index],
+                res_to_ty(typed.ty),
+                bindings,
+                "argument \{param_index + 1} of method '\{method}'",
+              )
+          }
+          typed_args.push(typed)
+        }
+      }
     }
-    return mk(TECall(func.name, typed_args), ty_to_res(raw_sig.ret))
+    let method_expected : ResTy? = match expected {
+      Some(_) => expected
+      None =>
+        match (arguments.length() == 0 && labelled.length() == 0, raw_sig.ret) {
+          (true, TyVar(ret_param)) if ret_param == raw_sig.type_params[0] &&
+            raw_sig.type_params.length() == 1 => {
+            Some(ty_to_res(ret_ty)) catch { _ => None }
+          }
+          _ => Some(ResUnit)
+        }
+    }
+    bind_ret_only_from_expected(raw_sig, bindings, method_expected, ctx)
+    let sig = instantiate_concrete(raw_sig, bindings, func.name, ctx)
+    check_constraints(raw_sig.constraints, bindings, func.name, ctx)
+    let values : Array[Ty] = []
+    for type_param in raw_sig.type_params {
+      values.push(bindings.get(type_param).unwrap())
+    }
+    record_instantiation(records, seen, func.name, values)
+    return mk(
+      TECall(instance_key(func.name, values), typed_args),
+      ty_to_res(sig.ret),
+    )
   }
   if arguments.length() + 1 != raw_sig.params.length() {
     raise FrontendError(
@@ -7425,6 +7978,7 @@ fn check_builtin_method_call(
         (ResString, TyStringView) => mk(TEStringToView(typed), ResStringView)
         _ => typed
       }
+      let typed = coerce_view_param(typed, raw_sig.params[index])
       expect_strict(
         typed.ty,
         raw_sig.params[index],
@@ -7499,6 +8053,26 @@ fn check_builtin_method_call(
       typed_args.push(typed)
       index = index + 1
     }
+    // A return-type-only type parameter (`fn[T] ParseContext::
+    // unexpected_char(ctx) -> T raise ...`, which always raises)
+    // is determined by the enclosing result hint (the `lexscan`
+    // case result), not by any argument; bind it before
+    // instantiation like the plain-call paths do. With no hint
+    // (the first `lexscan` case), a no-argument call whose only
+    // type parameter is the return type falls back to the
+    // enclosing function's own return type, mirroring `SCall`.
+    let method_expected : ResTy? = match expected {
+      Some(_) => expected
+      None =>
+        match (arguments.length() == 0, raw_sig.ret) {
+          (true, TyVar(ret_param)) if ret_param == raw_sig.type_params[0] &&
+            raw_sig.type_params.length() == 1 => {
+            Some(ty_to_res(ret_ty)) catch { _ => None }
+          }
+          _ => Some(ResUnit)
+        }
+    }
+    bind_ret_only_from_expected(raw_sig, bindings, method_expected, ctx)
     let sig = instantiate_concrete(raw_sig, bindings, func.name, ctx)
     check_constraints(raw_sig.constraints, bindings, func.name, ctx)
     let values : Array[Ty] = []
@@ -7602,6 +8176,9 @@ fn primitive_method_prim(
     ("Double", "reinterpret_as_int64") =>
       Some(("%f64_to_i64_reinterpret", [], ResInt64))
     ("Double", "is_nan") => Some(("%f64.is_nan", [], ResBool))
+    ("Double", "is_pos_inf") => Some(("%f64.is_pos_inf", [], ResBool))
+    ("Double", "is_neg_inf") => Some(("%f64.is_neg_inf", [], ResBool))
+    ("Double", "is_finite") => Some(("%f64.is_finite", [], ResBool))
     // `Int32::min(self, other)` / `Int32::max(self, other)` (core
     // `builtin/int.mbt`): dot spelling of the qualified form,
     // which extracts directly to the `%int.min` / `%int.max`
@@ -7654,6 +8231,11 @@ fn primitive_method_prim(
     ("UInt32", "popcnt") => Some(("%u32.popcnt", [], ResInt))
     ("Int64", "popcnt") => Some(("%i64_popcnt", [], ResInt))
     ("UInt64", "popcnt") => Some(("%u64.popcnt", [], ResInt))
+    // `UInt64::mul_hi` (core `builtin/uint64.mbt`): the high 64
+    // bits of the exact 128-bit product; its declaration lives in
+    // the prelude-injected `builtin` package, so dot calls
+    // resolve through the prim table.
+    ("UInt64", "mul_hi") => Some(("%u64.mul_hi", [ResUInt64], ResUInt64))
     // Narrow-width popcnt counts the widened value's bits: the
     // low 8/16 bits carry the value, the rest are zero (Int16
     // first masks to its low 16 bits).
@@ -7664,6 +8246,9 @@ fn primitive_method_prim(
       Some(("%i32.to_u32_reinterpret", [], ResUInt))
     ("Int32", "to_int64") => Some(("%i32_to_i64", [], ResInt64))
     ("Int32", "to_double") => Some(("%i32_to_f64", [], ResDouble))
+    ("Int64", "to_double") => Some(("%i64_to_f64", [], ResDouble))
+    ("UInt32", "to_double") => Some(("%u32.to_f64", [], ResDouble))
+    ("UInt64", "to_double") => Some(("%u64.to_f64", [], ResDouble))
     ("UInt32", "reinterpret_as_int") =>
       Some(("%u32.to_i32_reinterpret", [], ResInt))
     ("UInt32", "land") => Some(("%u32.bitand", [ResUInt], ResUInt))
@@ -7672,6 +8257,8 @@ fn primitive_method_prim(
     ("UInt64", "reinterpret_as_double") =>
       Some(("%i64_to_f64_reinterpret", [], ResDouble))
     ("StringView", "str") => Some(("%stringview.str", [], ResString))
+    // `StringView::data` is `self.str()` (core `builtin/stringview.mbt`).
+    ("StringView", "data") => Some(("%stringview.str", [], ResString))
     ("BytesView", "bytes") => Some(("%bytesview.bytes", [], ResBytes))
     ("BytesView", "data") => Some(("%bytesview.bytes", [], ResBytes))
     ("BytesView", "start") => Some(("%bytesview.start", [], ResInt))
@@ -7831,6 +8418,7 @@ fn is_primitive_method_name(method : String) -> Bool {
     | "to_uint16"
     | "to_uint64"
     | "unsafe_to_char"
+    | "mul_hi"
     | "floor"
     | "is_leading_surrogate"
     | "is_trailing_surrogate"
@@ -8386,7 +8974,11 @@ fn check_range_endpoint(
       }
     SPCharLit(_) =>
       match expected {
-        TyChar => ()
+        // Char literals are UTF-16 code units; they bound `UInt16`
+        // range patterns the same way (see `check_pattern`), and
+        // also bound an integer scrutinee of a `c.to_int()` value
+        // (`'0'..<='9' => c - '0'` in strconv).
+        TyChar | TyUInt16 | TyInt | TyUInt | TyInt64 | TyUInt64 => ()
         _ =>
           raise FrontendError(
             "char range bound cannot match a \{ty_name(expected)} scrutinee",
@@ -8543,7 +9135,10 @@ fn check_pattern(
       }
     SPCharLit(_) =>
       match expected {
-        TyChar => ()
+        // `UInt16` is a UTF-16 code unit: core matches `Char`
+        // literals against `StringView::unsafe_get` results
+        // (`'0'..='9' as c` on a `UInt16`), comparing by code unit.
+        TyChar | TyUInt16 => ()
         _ =>
           raise FrontendError(
             "char literal pattern cannot match a \{ty_name(expected)} scrutinee",
@@ -8654,7 +9249,17 @@ fn check_pattern(
     SPArray(prefix, suffix, rest_name) =>
       match expected {
         TyArray(elem) => {
-          let _ = rest_name
+          // A suffix-only open pattern (`[.., last]`) extracts with
+          // `rest_name == None` and a non-empty suffix: the
+          // `..` is unbound, but the suffix patterns bind normally.
+          // A closed pattern (rest_name None, empty suffix) must
+          // match the exact length.
+          if rest_name is None && suffix.length() != 0 &&
+            prefix.length() != 0 {
+            raise FrontendError(
+              "array pattern with an unbound rest and both prefix and suffix elements is not supported in the subset",
+            )
+          }
           for subpat in prefix {
             check_pattern(subpat, elem, ctx)
           }
@@ -8841,6 +9446,48 @@ fn bind_pattern(
 }
 
 ///|
+/// Whether an *unguarded* pattern matches every value of its
+/// scrutinee type: a wildcard, a bare binding, or a tuple whose
+/// every element pattern is itself exhaustive, or an or-pattern
+/// with an exhaustive branch. A tuple such as `([_, .. rest],
+/// _, _)` — the final arm of core's `check_underscore` loop — is
+/// a catch-all even though it is not spelled `_`, so the match
+/// needs no further case. `SPArray` is exhaustive only when it is
+/// open (`..` present, `rest_name == Some(_)` or a suffix-only
+/// pattern): a fixed element is always matchable by some array,
+/// and a closed pattern covers exactly one length. An or-pattern
+/// is exhaustive when any branch is; all branches bind the same
+/// names, so coverage is well defined.
+fn pattern_is_exhaustive(pat : SubPattern) -> Bool {
+  match pat {
+    SPWild | SPBind(_) => true
+    SPTuple(subpats) => {
+      for subpat in subpats {
+        if !pattern_is_exhaustive(subpat) {
+          return false
+        }
+      }
+      true
+    }
+    SPArray(prefix, suffix, rest_name) =>
+      match rest_name {
+        Some(_) => true
+        None => prefix.length() == 0 && suffix.length() > 0
+      }
+    SPOr(branches) => {
+      for branch in branches {
+        if pattern_is_exhaustive(branch) {
+          return true
+        }
+      }
+      false
+    }
+    SPAlias(inner, _) => pattern_is_exhaustive(inner)
+    _ => false
+  }
+}
+
+///|
 /// Whether `pat` binds any name (used for exhaustiveness reasoning
 /// in match typechecking).
 fn pattern_binds_name(pat : SubPattern) -> Bool {
@@ -8915,6 +9562,38 @@ fn pattern_binds_name(pat : SubPattern) -> Bool {
 /// fallthrough type (loose: a `Never` fallthrough does not
 /// constrain the breaks, matching core, where the result type is
 /// fixed by the breaks alone). Returns the unified result type.
+///|
+/// Unify the break values of a loop with no fall-through path: the
+/// result type is the common break type (all breaks must agree).
+/// Used by the iterator `for` form (`for offset = ctx.offset { ...
+/// break offset ... }`), which can only exit via `break`, so a
+/// valued break is legal without a `nobreak` block. A loop with no
+/// breaks at all diverges (`ResNever`).
+fn unify_break_types_only(
+  expr : TypedExpr,
+  label : String?,
+  context : String,
+) -> ResTy raise FrontendError {
+  let break_types : Array[ResTy] = []
+  collect_break_types(expr, label, break_types)
+  let mut result : ResTy? = None
+  for break_ty in break_types {
+    match result {
+      None => result = Some(break_ty)
+      Some(current) =>
+        if !res_eq(current, break_ty) {
+          raise FrontendError(
+            "\{context}: break values have incompatible types \{res_name(current)} and \{res_name(break_ty)}",
+          )
+        }
+    }
+  }
+  match result {
+    Some(ty) => ty
+    None => ResNever
+  }
+}
+
 fn unify_break_types(
   expr : TypedExpr,
   label : String?,
@@ -9358,7 +10037,7 @@ fn check_prim(
         "inline primitive '\{name}' \{what}: expected an integer type, found \{res_name(a.ty)}",
       )
     }
-    require_same_integer(a.ty, b.ty, name)
+    require_same_integer(a.ty, b.ty, name, ctx)
   }
   fn same_float(
     a : TypedExpr,
@@ -9606,6 +10285,89 @@ fn check_prim(
         same_int(a, b, "operands")
       }
       mk(TEPrim(name, [a, b]), a.ty)
+    }
+    "%u64.mul_hi" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      if a.ty is ResNever || b.ty is ResNever {
+        raise FrontendError(
+          "inline primitive '\{name}': an operand never returns",
+        )
+      }
+      expect_strict(a.ty, TyUInt64, "first operand of '\{name}'")
+      expect_strict(b.ty, TyUInt64, "second operand of '\{name}'")
+      mk(TEPrim(name, [a, b]), ResUInt64)
+    }
+    "%utf8.len_from_utf16" => {
+      // `(String, Int32, Int32) -> Int32`: UTF-8 byte count of a
+      // UTF-16 window. `#borrow(src)` keeps the source read-only.
+      require_arity(3)
+      let src = check_arg(arg_exprs[0], Some(ResString))
+      let offset = check_arg(arg_exprs[1], Some(ResInt))
+      let length = check_arg(arg_exprs[2], Some(ResInt))
+      expect_strict(src.ty, TyString, "source of '\{name}'")
+      require_int(offset.ty, "'\{name}' source offset")
+      require_int(length.ty, "'\{name}' source length")
+      mk(TEPrim(name, [src, offset, length]), ResInt)
+    }
+    "%utf8.encode_from_utf16" => {
+      // `(String, Int32, Int32, FixedArray[Byte], Int32) -> Int32`:
+      // encode a UTF-16 window into a byte array, returning the
+      // number of bytes written or a negative malformed position.
+      require_arity(5)
+      let src = check_arg(arg_exprs[0], Some(ResString))
+      let offset = check_arg(arg_exprs[1], Some(ResInt))
+      let length = check_arg(arg_exprs[2], Some(ResInt))
+      let dst = check_arg(arg_exprs[3], None)
+      let dst_offset = check_arg(arg_exprs[4], Some(ResInt))
+      expect_strict(src.ty, TyString, "source of '\{name}'")
+      require_int(offset.ty, "'\{name}' source offset")
+      require_int(length.ty, "'\{name}' source length")
+      match dst.ty {
+        ResFixedArray(ResByte) => ()
+        other =>
+          raise FrontendError(
+            "'\{name}' destination: expected FixedArray[Byte], found \{res_name(other)}",
+          )
+      }
+      require_int(dst_offset.ty, "'\{name}' destination offset")
+      mk(TEPrim(name, [src, offset, length, dst, dst_offset]), ResInt)
+    }
+    "%utf16.len_from_utf8" => {
+      // `(Bytes, Int32, Int32) -> Int32`: UTF-16 unit count of a
+      // UTF-8 window (continuation bytes do not add units).
+      require_arity(3)
+      let src = check_arg(arg_exprs[0], Some(ResBytes))
+      let offset = check_arg(arg_exprs[1], Some(ResInt))
+      let length = check_arg(arg_exprs[2], Some(ResInt))
+      expect_strict(src.ty, TyBytes, "source of '\{name}'")
+      require_int(offset.ty, "'\{name}' source offset")
+      require_int(length.ty, "'\{name}' source length")
+      mk(TEPrim(name, [src, offset, length]), ResInt)
+    }
+    "%utf8.decode_into_utf16" | "%utf8.decode_lossy_into_utf16" => {
+      // `(Bytes, Int32, Int32, FixedArray[UInt16], Int32) -> Int32`:
+      // decode a UTF-8 window into UTF-16 units, returning the
+      // number of units written or a negative malformed position.
+      require_arity(5)
+      let src = check_arg(arg_exprs[0], Some(ResBytes))
+      let offset = check_arg(arg_exprs[1], Some(ResInt))
+      let length = check_arg(arg_exprs[2], Some(ResInt))
+      let dst = check_arg(arg_exprs[3], None)
+      let dst_offset = check_arg(arg_exprs[4], Some(ResInt))
+      expect_strict(src.ty, TyBytes, "source of '\{name}'")
+      require_int(offset.ty, "'\{name}' source offset")
+      require_int(length.ty, "'\{name}' source length")
+      match dst.ty {
+        ResFixedArray(ResUInt16) => ()
+        other =>
+          raise FrontendError(
+            "'\{name}' destination: expected FixedArray[UInt16], found \{res_name(other)}",
+          )
+      }
+      require_int(dst_offset.ty, "'\{name}' destination offset")
+      mk(TEPrim(name, [src, offset, length, dst, dst_offset]), ResInt)
     }
     "%i32_div"
     | "%i64_div"
@@ -10957,6 +11719,75 @@ fn field_assign_expected(
 /// `guard! scheduler.curr_coro is Some(coro)` followed by
 /// `coro.state = ...` type-checks exactly like the `let coro = {...}`
 /// spelling. Names already in `mut_env` keep their entry.
+///|
+/// Whether enum `enum_name` declares a labelled variant parameter
+/// `field_name` with `mut` (e.g. `Array(Array[Json], mut i~)`).
+/// Used to admit `frame.i = ...` on a pattern-bound alias and to
+/// find the payload slot for the field.
+fn enum_has_mut_field(
+  enum_name : String,
+  field_name : String,
+  ctx : CheckCtx,
+) -> Bool {
+  match ctx.enums.get(enum_name) {
+    Some(decl) => {
+      let mut found = false
+      for variant in decl.variants {
+        let mut i = 0
+        for label in variant.labels {
+          match label {
+            Some(name) if name == field_name && i < variant.mut_args.length() =>
+              if variant.mut_args[i] {
+                found = true
+              }
+            _ => ()
+          }
+          i = i + 1
+        }
+      }
+      found
+    }
+    None => false
+  }
+}
+
+///|
+/// The `(variant, argument index)` of enum `enum_name`'s labelled
+/// variant parameter `field_name`, or `None` when no variant
+/// declares that label.
+fn enum_field_index(
+  enum_name : String,
+  field_name : String,
+  ctx : CheckCtx,
+) -> (String, Int32)? {
+  match ctx.enums.get(enum_name) {
+    Some(decl) => {
+      let mut found : (String, Int32)? = None
+      for variant in decl.variants {
+        let mut i = 0
+        for label in variant.labels {
+          match label {
+            Some(name) if name == field_name => found = Some((variant.name, i))
+            _ => ()
+          }
+          i = i + 1
+        }
+      }
+      found
+    }
+    None => None
+  }
+}
+
+///|
+/// Seed `mut_env` for each bound name in `names` whose bound type
+/// (looked up in `body_env`) is a struct declaration with at least
+/// one `mut` field, or an enum declaration with at least one `mut`
+/// variant parameter. The binding itself stays immutable; the
+/// struct's own mutability is what field assignment checks, so
+/// `guard! scheduler.curr_coro is Some(coro)` followed by
+/// `coro.state = ...` type-checks exactly like the `let coro = {...}`
+/// spelling.
 fn seed_mut_field_bindings(
   names : Array[String],
   body_env : Map[String, Ty],
@@ -10982,6 +11813,28 @@ fn seed_mut_field_bindings(
               }
               None => ()
             }
+          TyEnum(enum_name) =>
+            for variant in ctx.enums.get(enum_name).unwrap().variants {
+              for is_mut in variant.mut_args {
+                if is_mut {
+                  mut_env.set(name, ty)
+                }
+              }
+            }
+          TyMap(_, _) =>
+            // A `HashMap` is a heap object mutated through index
+            // assignment (`map[k] = v`) and `.set()`; an immutable
+            // `let` binding still owns the object, so seed it like
+            // a `let mut` for the mutation checks.
+            mut_env.set(name, ty)
+          TyArray(_) => {
+            // An `Array` is a heap object mutated through
+            // `.push()`/`.append()`/index assignment; an immutable
+            // `let` binding still owns the object (lowering backs
+            // it with a heap cell like a `let mut`), so seed it
+            // like a `let mut` for the mutation checks.
+            mut_env.set(name, ty)
+          }
           _ => ()
         }
       None => ()
@@ -11319,6 +12172,202 @@ fn infer_closure_expected_from_uses(
 /// substituting the receiver instance's type arguments for
 /// generic receivers. Returns `None` when no such assignment
 /// exists or the field type cannot be resolved yet.
+///|
+/// Forward hint for a `let`-bound `Map([])` / `HashMap([])` whose
+/// key/value types are only determined by a later use (`let map =
+/// Map([])` then `Json::object(map)` or `InsideObject(map, ...)`):
+/// scan `expr` for a use of `bound_name` as an argument of a named
+/// call (`SCall` / `SLabelledCall`) or an enum constructor
+/// (`SEnumConstr`) and return the callee's declared parameter type
+/// at that argument position. Only non-generic callees are
+/// considered (a generic parameter type would not be a concrete
+/// `ResTy`); the scan recurses through the same syntactic forms as
+/// `infer_field_expected_from_uses` but does not need `env` since
+/// it resolves through `sigs` and `ctx.enums` only. Returns `None`
+/// when no such use is found.
+fn infer_map_expected_from_uses(
+  expr : SubExpr,
+  bound_name : String,
+  sigs : Map[String, FuncSig],
+  ctx : CheckCtx,
+) -> ResTy? {
+  fn param_res_at(
+    sig : FuncSig,
+    index : Int32,
+  ) -> ResTy? {
+    match sig.type_params.length() == 0 && index >= 0 && index < sig.params.length() {
+      true =>
+        Some(ty_to_res(resolve_decl_ty(sig.params[index], ctx))) catch {
+          FrontendError(_) => None
+        }
+      false => None
+    }
+  }
+  match expr {
+    SCall(name, arguments) =>
+      match sigs.get(name) {
+        Some(sig) =>
+          if arguments.length() == sig.params.length() {
+            let mut index = 0
+            let mut found : ResTy? = None
+            for arg in arguments {
+              match arg {
+                SVar(use_name) if use_name == bound_name => found = param_res_at(sig, index)
+                _ => ()
+              }
+              index = index + 1
+            }
+            found
+          } else {
+            None
+          }
+        None => None
+      }
+    SLabelledCall(name, positional, _) =>
+      match sigs.get(name) {
+        Some(sig) =>
+          if positional.length() == sig.params.length() {
+            let mut index = 0
+            let mut found : ResTy? = None
+            for arg in positional {
+              match arg {
+                SVar(use_name) if use_name == bound_name => found = param_res_at(sig, index)
+                _ => ()
+              }
+              index = index + 1
+            }
+            found
+          } else {
+            None
+          }
+        None => None
+      }
+    SEnumConstr(variant, arguments) => {
+      let mut found : Ty? = None
+      try {
+        found = infer_closure_param_from_variant(variant, arguments, bound_name, ctx)
+      } catch {
+        FrontendError(_) => ()
+      }
+      match found {
+        Some(ty) => {
+          let mut converted : ResTy? = None
+          try {
+            converted = Some(ty_to_res(ty))
+          } catch {
+            FrontendError(_) => ()
+          }
+          converted
+        }
+        None => None
+      }
+    }
+    SLet(_, _, init, body) | SLetMut(_, _, init, body) =>
+      match infer_map_expected_from_uses(init, bound_name, sigs, ctx) {
+        Some(ty) => Some(ty)
+        None => infer_map_expected_from_uses(body, bound_name, sigs, ctx)
+      }
+    SLetFn(_, closure, body) =>
+      match infer_map_expected_from_uses(closure, bound_name, sigs, ctx) {
+        Some(ty) => Some(ty)
+        None => infer_map_expected_from_uses(body, bound_name, sigs, ctx)
+      }
+    SIf(cond, then_, else_) =>
+      match infer_map_expected_from_uses(cond, bound_name, sigs, ctx) {
+        Some(ty) => Some(ty)
+        None =>
+          match infer_map_expected_from_uses(then_, bound_name, sigs, ctx) {
+            Some(ty) => Some(ty)
+            None =>
+              match else_ {
+                Some(e) => infer_map_expected_from_uses(e, bound_name, sigs, ctx)
+                None => None
+              }
+          }
+      }
+    SBin(_, lhs, rhs) =>
+      match infer_map_expected_from_uses(lhs, bound_name, sigs, ctx) {
+        Some(ty) => Some(ty)
+        None => infer_map_expected_from_uses(rhs, bound_name, sigs, ctx)
+      }
+    SMethodCall(receiver, _, arguments, labelled) =>
+      match infer_map_expected_from_uses(receiver, bound_name, sigs, ctx) {
+        Some(ty) => Some(ty)
+        None => {
+          for arg in arguments {
+            match infer_map_expected_from_uses(arg, bound_name, sigs, ctx) {
+              Some(ty) => return Some(ty)
+              None => ()
+            }
+          }
+          for (_, arg, _) in labelled {
+            match infer_map_expected_from_uses(arg, bound_name, sigs, ctx) {
+              Some(ty) => return Some(ty)
+              None => ()
+            }
+          }
+          None
+        }
+      }
+    SUn(_, inner) => infer_map_expected_from_uses(inner, bound_name, sigs, ctx)
+    SSeq(exprs, last_expr) => {
+      for e in exprs {
+        match infer_map_expected_from_uses(e, bound_name, sigs, ctx) {
+          Some(ty) => return Some(ty)
+          None => ()
+        }
+      }
+      infer_map_expected_from_uses(last_expr, bound_name, sigs, ctx)
+    }
+    SMatch(scrutinee, cases) =>
+      match infer_map_expected_from_uses(scrutinee, bound_name, sigs, ctx) {
+        Some(ty) => Some(ty)
+        None => {
+          for case in cases {
+            match infer_map_expected_from_uses(case.body, bound_name, sigs, ctx) {
+              Some(ty) => return Some(ty)
+              None => ()
+            }
+          }
+          None
+        }
+      }
+    SReturn(value_opt) =>
+      match value_opt {
+        Some(e) => infer_map_expected_from_uses(e, bound_name, sigs, ctx)
+        None => None
+      }
+    SCallExpr(callee, arguments) =>
+      match infer_map_expected_from_uses(callee, bound_name, sigs, ctx) {
+        Some(ty) => Some(ty)
+        None => {
+          for arg in arguments {
+            match infer_map_expected_from_uses(arg, bound_name, sigs, ctx) {
+              Some(ty) => return Some(ty)
+              None => ()
+            }
+          }
+          None
+        }
+      }
+    SClosure(_, _, _, body) => infer_map_expected_from_uses(body, bound_name, sigs, ctx)
+    STry(body, cases, noraise_cases) =>
+      match infer_map_expected_from_uses(body, bound_name, sigs, ctx) {
+        Some(ty) => Some(ty)
+        None => {
+          for case in cases {
+            match infer_map_expected_from_uses(case.body, bound_name, sigs, ctx) {
+              Some(ty) => return Some(ty)
+              None => ()
+            }
+          }
+          None
+        }
+      }
+    SFieldSet(_, _, value, _) => infer_map_expected_from_uses(value, bound_name, sigs, ctx)
+    _ => None
+  }
+}
 fn infer_field_expected_from_uses(
   expr : SubExpr,
   bound_name : String,
@@ -11727,9 +12776,45 @@ fn check_expr_mut_try(
         Some(ResFloat) => mk(TEFloatLit(Float::from_double(value)), ResFloat)
         _ => mk(TEDoubleLit(value), ResDouble)
       }
-    SByteLit(value) => mk(TEByteLit(value), ResByte)
-    SCharLit(value) => mk(TECharLit(value), ResChar)
-    SBytesLit(bytes) => mk(TEBytesLit(bytes), ResBytes)
+    SByteLit(value) =>
+      // A `Byte` literal in another integer context is its 0..255
+      // container value (`i + b'0'` adds the ASCII code in core, the
+      // `Byte`'s container already holding it), so only the result
+      // type changes — exactly like a `Char` literal.
+      match expected {
+        Some(ResInt) => mk(TEByteLit(value), ResInt)
+        Some(ResInt64) => mk(TEByteLit(value), ResInt64)
+        Some(ResUInt) => mk(TEByteLit(value), ResUInt)
+        Some(ResUInt64) => mk(TEByteLit(value), ResUInt64)
+        Some(ResInt16) => mk(TEByteLit(value), ResInt16)
+        Some(ResUInt16) => mk(TEByteLit(value), ResUInt16)
+        Some(ResByte) => mk(TEByteLit(value), ResByte)
+        _ => mk(TEByteLit(value), ResByte)
+      }
+    SCharLit(value) =>
+      // A `Char` literal in an integer context is its code unit
+      // (`StringView::unsafe_get` results compare against `'x'`,
+      // `unit.to_int() - '0'` subtracts the `'0'` code unit in
+      // core); the `TECharLit` constant is already the code unit,
+      // so only the result type changes.
+      match expected {
+        Some(ResInt) => mk(TECharLit(value), ResInt)
+        Some(ResInt64) => mk(TECharLit(value), ResInt64)
+        Some(ResUInt) => mk(TECharLit(value), ResUInt)
+        Some(ResUInt64) => mk(TECharLit(value), ResUInt64)
+        Some(ResInt16) => mk(TECharLit(value), ResInt16)
+        Some(ResUInt16) => mk(TECharLit(value), ResUInt16)
+        Some(ResByte) => mk(TECharLit(value), ResByte)
+        _ => mk(TECharLit(value), ResChar)
+      }
+    SBytesLit(bytes) =>
+      // A bytes literal in a `BytesView` expected position is a
+      // whole-bytes view (`return b""` in a `-> BytesView`
+      // function); otherwise it is a plain `Bytes` value.
+      match expected {
+        Some(ResBytesView) => mk(TEBytesToView(mk(TEBytesLit(bytes), ResBytes)), ResBytesView)
+        _ => mk(TEBytesLit(bytes), ResBytes)
+      }
     SBoolLit(value) => mk(TEBoolLit(value), ResBool)
     SUnitLit => mk(TEUnitLit, ResUnit)
     SVar(name) =>
@@ -11910,6 +12995,19 @@ fn check_expr_mut_try(
         )
         return mk(TEUnitLit, ResUnit)
       }
+      // Core's `debug_assert` (prelude builtin): the thunk is
+      // evaluated only in debug builds, so the subset treats the
+      // call as a no-op like release mode (core's `%ignore`
+      // spelling) and does not check the thunk at all. Synthesized
+      // here since `builtin` sources are never merged.
+      if name == "debug_assert" && !env.contains(name) && !sigs.contains(name) {
+        if arguments.length() != 1 {
+          raise FrontendError(
+            "'debug_assert' takes exactly one argument in the subset",
+          )
+        }
+        return mk(TEUnitLit, ResUnit)
+      }
       // A bare name that is not a top-level function may be a local
       // function value (e.g. `let add = make_adder(10); add(5)`); the
       // extractor cannot tell the difference, so fall back to a
@@ -12015,6 +13113,7 @@ fn check_expr_mut_try(
               (ResString, TyStringView) => mk(TEStringToView(typed), ResStringView)
               _ => typed
             }
+            let typed = coerce_view_param(typed, sig.params[index])
             expect_strict(
               typed.ty,
               sig.params[index],
@@ -12146,6 +13245,37 @@ fn check_expr_mut_try(
             index = index + 1
           }
           bind_ret_only_from_expected(raw_sig, bindings, call_expected, ctx)
+          // A never-returning callee (`fn[T] range_err() -> T`
+          // whose body only raises) called in statement position
+          // has no observed return value: bind any still-unbound
+          // type parameters to `Unit` so the instantiation can be
+          // recorded, but type the call as `ResNever` so
+          // `if ... { range_err() }` (no else) and other
+          // never-returning positions accept it.
+          let never_returning = match generic.get(name) {
+            Some(func) if func.type_params.length() > 0 =>
+              match func.ret {
+                TyVar(_) => subexpr_is_never_returning(func.body, generic)
+                _ => false
+              }
+            _ => false
+          }
+
+          if never_returning {
+            for tp in raw_sig.type_params {
+              if !bindings.contains(tp) {
+                bindings.set(tp, TyUnit)
+              }
+            }
+            let sig = instantiate_concrete(raw_sig, bindings, name, ctx)
+            check_constraints(raw_sig.constraints, bindings, name, ctx)
+            let values : Array[Ty] = []
+            for type_param in raw_sig.type_params {
+              values.push(bindings.get(type_param).unwrap())
+            }
+            record_instantiation(records, seen, name, values)
+            return mk(TECall(instance_key(name, values), typed_args), ResNever)
+          }
           let sig = instantiate_concrete(raw_sig, bindings, name, ctx)
           check_constraints(raw_sig.constraints, bindings, name, ctx)
           // Record the instantiation so `check_program` typechecks and
@@ -12491,6 +13621,10 @@ fn check_expr_mut_try(
             lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
             records, seen, effects, resume_ty, ctx, in_try,
           )
+          let (lhs_typed, rhs_typed) = coerce_char_literal_operand(
+            lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
+            records, seen, effects, resume_ty, ctx, in_try,
+          )
           match lhs_typed.ty {
             ResString => {
               expect_strict(rhs_typed.ty, TyString, "right operand of '+'")
@@ -12509,7 +13643,7 @@ fn check_expr_mut_try(
               match trait_op_impl("Add", "add", lhs_typed, rhs_typed, ctx) {
                 Some(impl_call) => impl_call
                 None => {
-                  require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
+                  require_same_integer(lhs_typed.ty, rhs_typed.ty, op, ctx)
                   mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
                 }
               }
@@ -12532,6 +13666,10 @@ fn check_expr_mut_try(
             lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
             records, seen, effects, resume_ty, ctx, in_try,
           )
+          let (lhs_typed, rhs_typed) = coerce_char_literal_operand(
+            lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
+            records, seen, effects, resume_ty, ctx, in_try,
+          )
           if is_float_ty(lhs_typed.ty) {
             require_same_float(lhs_typed.ty, rhs_typed.ty, op)
             mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
@@ -12539,7 +13677,7 @@ fn check_expr_mut_try(
             match trait_op_impl(op_trait(op), op_method(op), lhs_typed, rhs_typed, ctx) {
               Some(impl_call) => impl_call
               None => {
-                require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
+                require_same_integer(lhs_typed.ty, rhs_typed.ty, op, ctx)
                 mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
               }
             }
@@ -12558,6 +13696,10 @@ fn check_expr_mut_try(
             lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
             records, seen, effects, resume_ty, ctx, in_try,
           )
+          let (lhs_typed, rhs_typed) = coerce_char_literal_operand(
+            lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
+            records, seen, effects, resume_ty, ctx, in_try,
+          )
           // `Float`/`Double` `%` is `frem` (truncated remainder,
           // sign of the dividend); integers keep the existing path.
           if is_float_ty(lhs_typed.ty) {
@@ -12567,7 +13709,7 @@ fn check_expr_mut_try(
             match trait_op_impl("Mod", "mod", lhs_typed, rhs_typed, ctx) {
               Some(impl_call) => impl_call
               None => {
-                require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
+                require_same_integer(lhs_typed.ty, rhs_typed.ty, op, ctx)
                 mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
               }
             }
@@ -12622,10 +13764,14 @@ fn check_expr_mut_try(
             lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
             records, seen, effects, resume_ty, ctx, in_try,
           )
+          let (lhs_typed, rhs_typed) = coerce_char_literal_operand(
+            lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
+            records, seen, effects, resume_ty, ctx, in_try,
+          )
           match trait_op_impl(op_trait(op), op_method(op), lhs_typed, rhs_typed, ctx) {
             Some(impl_call) => impl_call
             None => {
-              require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
+              require_same_integer(lhs_typed.ty, rhs_typed.ty, op, ctx)
               mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
             }
           }
@@ -12646,6 +13792,35 @@ fn check_expr_mut_try(
             lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
             records, seen, effects, resume_ty, ctx, in_try,
           )
+          let (lhs_typed, rhs_typed) = coerce_char_literal_operand(
+            lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
+            records, seen, effects, resume_ty, ctx, in_try,
+          )
+          // A `Char` literal against a `UInt16` operand compares by
+          // UTF-16 code unit (core's `StringView::unsafe_get`
+          // results); re-check the literal as a `UInt16` so the
+          // operands share a type.
+          let (lhs_typed, rhs_typed) = if res_eq(lhs_typed.ty, ResUInt16) &&
+            res_eq(rhs_typed.ty, ResChar) {
+            (
+              lhs_typed,
+              check_expr_mut_try(
+                rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+                resume_ty, ctx, Some(ResUInt16), in_try,
+              ),
+            )
+          } else if res_eq(rhs_typed.ty, ResUInt16) &&
+            res_eq(lhs_typed.ty, ResChar) {
+            (
+              check_expr_mut_try(
+                lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+                resume_ty, ctx, Some(ResUInt16), in_try,
+              ),
+              rhs_typed,
+            )
+          } else {
+            (lhs_typed, rhs_typed)
+          }
           match lhs_typed.ty {
             ResBool =>
               expect_strict(rhs_typed.ty, TyBool, "right operand of '\{op}'")
@@ -12909,6 +14084,10 @@ fn check_expr_mut_try(
               ),
             )
           }
+          let (lhs_typed, rhs_typed) = coerce_char_literal_operand(
+            lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
+            records, seen, effects, resume_ty, ctx, in_try,
+          )
           if is_float_ty(lhs_typed.ty) {
             require_same_float(lhs_typed.ty, rhs_typed.ty, op)
           } else if res_eq(lhs_typed.ty, ResString) {
@@ -12919,7 +14098,7 @@ fn check_expr_mut_try(
             // Ordered `Char` comparison by code point.
             expect_strict(rhs_typed.ty, TyChar, "right operand of '\{op}'")
           } else {
-            require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
+            require_same_integer(lhs_typed.ty, rhs_typed.ty, op, ctx)
           }
           mk(TEBin(op, lhs_typed, rhs_typed), ResBool)
         }
@@ -13062,6 +14241,7 @@ fn check_expr_mut_try(
         | ResDouble
         | ResBool
         | ResString
+        | ResStringView
         | ResArray(_)
         | ResFixedArray(_)
         | ResStruct(_)
@@ -13073,7 +14253,7 @@ fn check_expr_mut_try(
           raise FrontendError("array literal element: expression never returns")
         other =>
           raise FrontendError(
-            "array literal elements must be an integer, Float, Double, Bool, String, an Array, a FixedArray, a struct/enum value, a tuple or a function value in the subset, found \{res_name(other)}",
+            "array literal elements must be an integer, Float, Double, Bool, String, StringView, an Array, a FixedArray, a struct/enum value, a tuple or a function value in the subset, found \{res_name(other)}",
           )
       }
       let typed_elements : Array[TypedExpr] = [first]
@@ -13120,13 +14300,18 @@ fn check_expr_mut_try(
       // array literal of `(key, value)` tuples.
       let (key_ty, value_ty) = match expected {
         Some(ResMap(key_ty, value_ty)) => (key_ty, value_ty)
+        Some(ResEnum(json_name)) if is_json_enum(json_name, ctx) =>
+          // `Object(Map([]))` / a `Map([])` in Json return position:
+          // the Json enum's `Object(Map[String, Json])` variant
+          // fixes the key/value types (mirrors the `SMapLit` arm).
+          (ResString, ResEnum(json_name))
         Some(other) =>
           raise FrontendError(
-            "'HashMap(...)' expects a HashMap type context, found \{res_name(other)}",
+            "'HashMap(...) ' expects a HashMap type context, found \{res_name(other)}",
           )
         None =>
           raise FrontendError(
-            "'HashMap(...)' needs a type annotation, e.g. 'let mut m : HashMap[Int, Int] = HashMap([])'",
+            "'HashMap(...) ' needs a type annotation, e.g. 'let mut m : HashMap[Int, Int] = HashMap([])' (in '\{ctx.current_func_name}')",
           )
       }
       let res = ResMap(key_ty, value_ty)
@@ -13564,7 +14749,7 @@ fn check_expr_mut_try(
         }
         Some(field) => {
           let type_name = match base_ty {
-            TyNamed(n) => n
+            TyNamed(n) | TyStruct(n) => n
             _ =>
               raise FrontendError(
                 "'.clear()' on field '\{field}' requires a struct receiver, found \{ty_name(base_ty)}",
@@ -13924,6 +15109,15 @@ fn check_expr_mut_try(
                 TEIter(mk(TEVar(name), ty_to_res(TyMutArrayView(elem)))),
                 ResIter(ty_to_res(elem)),
               )
+            // An immutable `let` / pattern-bound HashMap: the
+            // receiver expression is materialized fresh in setup
+            // and owned by the drain (`TEHashMapIterValue`), like
+            // `.keys()` / `.values()` on a value receiver.
+            Some(TyMap(key, value)) =>
+              mk(
+                TEHashMapIterValue(mk(TEVar(name), ty_to_res(TyMap(key, value)))),
+                ResIter(ResTuple([ty_to_res(key), ty_to_res(value)])),
+              )
             Some(ty) =>
               raise FrontendError(
                 "'.iter()' receiver '\{name}' must be an Array, HashMap, HashSet, String, ArrayView or MutArrayView in the subset, found \{ty_name(ty)}",
@@ -14240,6 +15434,45 @@ fn check_expr_mut_try(
         array, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
+      // `m[k] = v` on a `HashMap` desugars to `m.set(k, v)` (core
+      // `Map::set` via index assignment): the key/value types
+      // come from the receiver's `ResMap`, and the write lowers
+      // through `TEHashMapSet` like `.set()`. Only a `let mut`
+      // binding can be indexed into (maps are heap objects, but
+      // core requires the `let mut` binding for mutation).
+      match array_typed.ty {
+        ResMap(key_ty, value_ty) =>
+          match array {
+            SVar(name) => {
+              if !mut_env.contains(name) {
+                raise FrontendError(
+                  "index assignment target: HashMap '\{name}' must be a 'let mut' variable in the subset",
+                )
+              }
+              if aug_op is Some(_) {
+                raise FrontendError(
+                  "augmented index assignment on a HashMap is not supported in the subset",
+                )
+              }
+              let key_typed = check_expr_mut_try(
+                index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+                resume_ty, ctx, None, in_try,
+              )
+              expect_res(key_typed.ty, key_ty, "HashMap index assignment key")
+              let value_typed = check_expr_mut_try(
+                value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+                resume_ty, ctx, Some(value_ty), in_try,
+              )
+              expect_res(value_typed.ty, value_ty, "HashMap index assignment value")
+              return mk(TEHashMapSet(name, key_ty, value_ty, key_typed, value_typed), ResUnit)
+            }
+            _ =>
+              raise FrontendError(
+                "index assignment target: HashMap receiver must be a 'let mut' variable in the subset",
+              )
+          }
+        _ => ()
+      }
       let elem_ty = match array_typed.ty {
         ResArray(elem) | ResFixedArray(elem) | ResMutArrayView(elem) => elem
         ResNever =>
@@ -14278,13 +15511,15 @@ fn check_expr_mut_try(
         ResFixedArray(_) =>
           // Core `FixedArray` values are mutable through any
           // binding (`let arr = FixedArray::make(...); arr[i] =
-          // ...`); lowering writes the payload in place, so only
-          // a variable receiver is required, not a `let mut` one.
+          // ...`) and through a field access (`self.digits[i] =
+          // ...` in strconv): lowering writes the payload in
+          // place, so only a variable or field receiver is
+          // required, not a `let mut` one.
           match array {
-            SVar(_) => ()
+            SVar(_) | SField(_, _) => ()
             _ =>
               raise FrontendError(
-                "index assignment target: FixedArray receiver must be a variable in the subset",
+                "index assignment target: FixedArray receiver must be a variable or field in the subset",
               )
           }
         _ => ()
@@ -14329,6 +15564,44 @@ fn check_expr_mut_try(
         }
         Some(op) =>
           match op {
+            "+" if elem_ty is ResString => {
+              // `xs[i] += suffix` on a `String` element concatenates
+              // (core `Array[String]::set` via `String::add`, e.g.
+              // `lines[last_i] += ","` in debug/printer.mbt). Store
+              // the concatenation through the `None` path, reusing
+              // the already-checked receiver/index so the receiver
+              // is lowered exactly once.
+              let value_typed = check_expr_mut_try(
+                value,
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                Some(ResString),
+                in_try,
+              )
+              expect_res(value_typed.ty, ResString, "augmented array element")
+              let current = mk(
+                TEIndexGet(array_typed, index_typed),
+                ResString,
+              )
+              mk(
+                TEIndexSet(
+                  array_typed,
+                  index_typed,
+                  mk(TEBin("+", current, value_typed), ResString),
+                  None,
+                ),
+                ResUnit,
+              )
+            }
             "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" => {
               if !is_integer_ty(elem_ty) && !is_float_ty(elem_ty) {
                 raise FrontendError(
@@ -14354,7 +15627,7 @@ fn check_expr_mut_try(
               if is_float_ty(elem_ty) {
                 require_same_float(elem_ty, value_typed.ty, op)
               } else {
-                require_same_integer(elem_ty, value_typed.ty, op)
+                require_same_integer(elem_ty, value_typed.ty, op, ctx)
               }
               mk(
                 TEIndexSet(array_typed, index_typed, value_typed, Some(op)),
@@ -14504,60 +15777,129 @@ fn check_expr_mut_try(
           mk(TEPush(name, value_typed), ResUnit)
         }
         _ => {
-          // A `Type::method` `push` (core `Queue::push` on a
-          // field receiver such as `cond.waiters.push(waiter)`)
-          // dispatches like any other declared builtin method;
-          // only the Array `push` needs a `let mut` binding.
+          // A non-variable `Array` receiver (`self.chunks.push(chunk)`
+          // on a struct field) pushes through the field's own
+          // `{ buf, len }` shell: the receiver expression is loaded
+          // as an owned reference and mutated in place.
           let receiver_typed = check_expr_mut_try(
             target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected, in_try,
           )
-          match builtin_receiver_of(receiver_typed.ty, ctx) {
-            Some(recv) if ctx.builtin_methods.contains(
-                builtin_method_key(recv, "push"),
-              ) =>
-              check_builtin_method_call(
-                recv,
-                "push",
-                receiver_typed,
-                [value],
-                [],
-                env,
-                mut_env,
-                loops,
-                sigs,
-                ret_ty,
-                generic,
-                records,
-                seen,
-                effects,
-                resume_ty,
-                ctx,
-                expected,
-                in_try,
+          match receiver_typed.ty {
+            ResArray(elem_ty) => {
+              let value_typed = check_expr_mut_try(
+                value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+                resume_ty, ctx, Some(elem_ty), in_try,
               )
-            _ =>
-              raise FrontendError(
-                "'.push()' receiver must be a 'let mut' variable in the subset",
-              )
+              let value_typed = match (value_typed.ty, elem_ty) {
+                (ResString, ResStringView) => mk(TEStringToView(value_typed), ResStringView)
+                _ => value_typed
+              }
+              expect_res(value_typed.ty, elem_ty, "argument of '.push'")
+              mk(TEPushExpr(receiver_typed, value_typed), ResUnit)
+            }
+            _ => {
+              // A `Type::method` `push` (core `Queue::push` on a
+              // field receiver such as `cond.waiters.push(waiter)`)
+              // dispatches like any other declared builtin method.
+              match builtin_receiver_of(receiver_typed.ty, ctx) {
+                Some(recv) if ctx.builtin_methods.contains(
+                    builtin_method_key(recv, "push"),
+                  ) =>
+                  check_builtin_method_call(
+                    recv,
+                    "push",
+                    receiver_typed,
+                    [value],
+                    [],
+                    env,
+                    mut_env,
+                    loops,
+                    sigs,
+                    ret_ty,
+                    generic,
+                    records,
+                    seen,
+                    effects,
+                    resume_ty,
+                    ctx,
+                    expected,
+                    in_try,
+                  )
+                _ =>
+                  raise FrontendError(
+                    "'.push()' receiver must be a 'let mut' variable in the subset",
+                  )
+              }
+            }
           }
         }
       }
     SAppend(target, other) =>
       match target {
         SVar(name) => {
-          let elem_ty = mut_array_elem_ty(name, mut_env, "append")
-          let other_typed = check_expr_mut_try(
-            other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
-          )
-          expect_res(other_typed.ty, ResArray(elem_ty), "argument of '.append'")
-          mk(TEAppend(name, other_typed), ResUnit)
+          // A variable whose type is not an `Array` (e.g. a struct
+          // field access is `SField`, but a plain `storage : LexbufStorage`
+          // binding used as `storage.append(chunk)`) may declare its
+          // own `Type::append`: probe the binding type before
+          // requiring an Array.
+          let is_array_binding = match mut_env.get(name) {
+            Some(TyArray(_)) => true
+            _ => match env.get(name) {
+              Some(TyArray(_)) => true
+              _ => false
+            }
+          }
+          if !is_array_binding {
+            let receiver_typed = check_expr_mut_try(
+              target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              resume_ty, ctx, None, in_try,
+            )
+            match builtin_receiver_of(receiver_typed.ty, ctx) {
+              Some(recv) if ctx.builtin_methods.contains(builtin_method_key(recv, "append")) =>
+                check_builtin_method_call(
+                  recv, "append", receiver_typed, [other], [], env, mut_env, loops,
+                  sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx,
+                  expected, in_try,
+                )
+              _ =>
+                raise FrontendError(
+                  "'.append()' receiver '\{name}' must be an Array in the subset",
+                )
+            }
+          } else {
+            let elem_ty = mut_array_elem_ty(name, mut_env, "append")
+            let other_typed = check_expr_mut_try(
+              other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              resume_ty, ctx, expected, in_try,
+            )
+            expect_res(other_typed.ty, ResArray(elem_ty), "argument of '.append'")
+            mk(TEAppend(name, other_typed), ResUnit)
+          }
         }
-        _ =>
-          raise FrontendError(
-            "'.append()' receiver must be a 'let mut' variable in the subset",
+        _ => {
+          // A non-Array receiver may declare its own `Type::append`
+          // (core `BytesLexbufStorage::append`): the extraction
+          // routes every `.append()` here, so dispatch through
+          // `builtin_methods` when the receiver's type declares
+          // one. `Array::append` keeps the `let mut` form above.
+          let receiver_typed = check_expr_mut_try(
+            target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, None, in_try,
           )
+          match builtin_receiver_of(receiver_typed.ty, ctx) {
+            Some(recv) if ctx.builtin_methods.contains(builtin_method_key(recv, "append")) =>
+              check_builtin_method_call(
+                recv, "append", receiver_typed, [other], [], env, mut_env, loops,
+                sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx,
+                expected, in_try,
+              )
+            _ =>
+              raise FrontendError(
+                "'.append()' receiver must be a 'let mut' variable in the subset",
+              )
+          }
+        }
       }
     SMap(target, fun) => {
       let target_typed = check_expr_mut_try(
@@ -14591,6 +15933,59 @@ fn check_expr_mut_try(
           }
         }
         _ => ()
+      }
+      // `Option::map` (core): a `ResEnum("Option__...")` receiver
+      // maps the payload, preserving `None`. The payload is
+      // decoded generically (tuple/struct/enum payloads are not
+      // in the scalar table), mirroring `SIterFilterMap`.
+      let option_elem : ResTy? = match target_typed.ty {
+        ResEnum(name) =>
+          match decode_instance_key(name) {
+            Some((base, values)) if base == "Option" && values.length() == 1 =>
+              Some(
+                ty_to_res(
+                  resolve_named_ty_with_generic(
+                    values[0],
+                    ctx.structs,
+                    ctx.enums,
+                    ctx.generic_structs,
+                    ctx.generic_enums,
+                  ),
+                ),
+              ) catch {
+                FrontendError(_) => None
+              }
+            _ => None
+          }
+        _ => None
+      }
+      match option_elem {
+        Some(elem) => {
+          let fun_typed = check_expr_mut_try(
+            fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, Some(ResFn([elem], ResNever, None)),
+            in_try,
+          )
+          match fun_typed.ty {
+            ResFn(params, ret, err_ty) =>
+              if params.length() != 1 || !res_eq(params[0], elem) {
+                raise FrontendError(
+                  "'.map()' function must take one \{res_name(elem)} argument, found \{res_name(fun_typed.ty)}",
+                )
+              } else {
+                ensure_instance("Option", false, [res_to_ty(ret)], ctx)
+                return mk(
+                  TEOptionMap(target_typed, fun_typed, elem, ret),
+                  ResEnum("Option__" + encode_ty_key(res_to_ty(ret))),
+                )
+              }
+            other =>
+              raise FrontendError(
+                "'.map()' function must be a function value, found \{res_name(other)}",
+              )
+          }
+        }
+        None => ()
       }
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
@@ -14803,6 +16198,83 @@ fn check_expr_mut_try(
         effects, resume_ty, ctx, None, in_try,
       )
       let target_ty = res_to_ty(target_typed.ty)
+      // Chunked lexbufs (`Lexbuf` / `AsyncLexbuf`) declare the
+      // compiler `__*` protocol methods on the struct itself
+      // instead of a `Scannable` impl; when the full protocol is
+      // declared, check the cases and lower through the protocol
+      // (refilling across chunk boundaries). A target whose type
+      // declares only part of the protocol falls through to the
+      // `Scannable` resolution below, which reports the missing
+      // impl.
+      let protocol_struct : String? = match target_typed.ty {
+        ResStruct(name) => Some(name)
+        _ => None
+      }
+      let mut protocol_ok = false
+      match protocol_struct {
+        Some(name) => {
+          let mut all_present = true
+          for proto_method in [
+            "__get_cursor",
+            "__buffer_end",
+            "__eof_reached",
+            "__get_stringview",
+            "__retain_from_cursor",
+            "__advance",
+            "__refill",
+            "__commit_to",
+          ] {
+            if !sigs.contains(name + "::" + proto_method) {
+              all_present = false
+            }
+          }
+          protocol_ok = all_present
+        }
+        None => ()
+      }
+      if protocol_ok {
+        let struct_name = protocol_struct.unwrap()
+        let mut result_ty : ResTy? = None
+        let typed_cases : Array[TypedLexScanCase] = []
+        for case_ in cases {
+          let body_env = env.copy()
+          for (name, _) in case_.bindings {
+            body_env.set(name, TyStringView)
+          }
+          let case_expected = match expected {
+            Some(_) => expected
+            None =>
+              match result_ty {
+                Some(prev) =>
+                  match prev {
+                    ResNever => None
+                    _ => Some(prev)
+                  }
+                None => None
+              }
+          }
+          let body_typed = check_expr_mut_try(
+            case_.body, body_env, mut_env, loops, sigs, ret_ty, generic,
+            records, seen, effects, resume_ty, ctx, case_expected, in_try,
+          )
+          result_ty = match result_ty {
+            Some(prev) =>
+              Some(loose_unify(prev, body_typed.ty, "lexscan case bodies", ctx))
+            None => Some(body_typed.ty)
+          }
+          typed_cases.push({
+            pattern: case_.pattern,
+            is_wildcard: case_.is_wildcard,
+            bindings: case_.bindings,
+            body: body_typed,
+          })
+        }
+        let final_ty = match result_ty {
+          Some(ty) => ty
+          None => raise FrontendError("lexscan requires at least one case")
+        }
+        return mk(TELexScanProtocol(target_typed, longest, typed_cases, struct_name), final_ty)
+      }
       let self_base = match impl_base_name(target_ty) {
         Some(base) => base
         None =>
@@ -15520,32 +16992,35 @@ fn check_expr_mut_try(
               "'.filter_map()' function must take one \{res_name(elem_ty)} argument, found \{res_name(fun_typed.ty)}",
             )
           }
+          // Decode the `Option` payload generically (mirroring
+          // `map_while`): tuple/struct/enum payloads such as
+          // `Option[(String, Json)]` are not in the scalar table.
           let out_elem = match ret {
             ResEnum(name) =>
-              if name.length() >= 8 && substring(name, 0, 8) == "Option__" {
-                match substring(name, 8, name.length()) {
-                  "Int" => Some(ResInt)
-                  "Int64" => Some(ResInt64)
-                  "UInt" => Some(ResUInt)
-                  "UInt64" => Some(ResUInt64)
-                  "Int16" => Some(ResInt16)
-                  "UInt16" => Some(ResUInt16)
-                  "Byte" => Some(ResByte)
-                  "Char" => Some(ResChar)
-                  "Float" => Some(ResFloat)
-                  "Double" => Some(ResDouble)
-                  "Bool" => Some(ResBool)
-                  "String" => Some(ResString)
-                  "Bytes" => Some(ResBytes)
-                  _ => None
-                }
-              } else {
-                None
+              match decode_instance_key(name) {
+                Some((base, values)) if base == "Option" && values.length() == 1 =>
+                  Some(
+                    ty_to_res(
+                      resolve_named_ty_with_generic(
+                        values[0],
+                        ctx.structs,
+                        ctx.enums,
+                        ctx.generic_structs,
+                        ctx.generic_enums,
+                      ),
+                    ),
+                  ) catch {
+                    FrontendError(_) => None
+                  }
+                _ => None
               }
             _ => None
           }
           match out_elem {
-            Some(y) => mk(TEIterFilterMap(target_typed, fun_typed), ResIter(y))
+            Some(y) => {
+              ensure_instance("Option", false, [res_to_ty(y)], ctx)
+              mk(TEIterFilterMap(target_typed, fun_typed), ResIter(y))
+            }
             None =>
               raise FrontendError(
                 "'.filter_map()' function must return an Option type, found \{res_name(fun_typed.ty)}",
@@ -15831,7 +17306,7 @@ fn check_expr_mut_try(
         // 8 bits (core `UInt32`/`UInt64::to_byte` funnel through
         // `Int32::to_byte`, `UInt16::to_byte` is `%u16_to_byte`).
         // `normalize_int16` masks to 8 bits for all of them.
-        ResInt | ResByte | ResUInt | ResUInt64 | ResUInt16 | ResInt16 =>
+        ResInt | ResByte | ResUInt | ResUInt64 | ResUInt16 | ResInt16 | ResInt64 =>
           mk(TEByteConv(typed), ResByte)
         _ =>
           match
@@ -15845,6 +17320,29 @@ fn check_expr_mut_try(
                 "'Byte(...)' / '.to_byte()' only supports integer arguments in the subset, found \{res_name(typed.ty)}",
               )
           }
+      }
+    }
+    SInt16Conv(argument, is_int16) => {
+      // `Int16(x)` / `UInt16(x)` (core `Int16::Int16` /
+      // `UInt16::UInt16` `%identity` constructors): an integer
+      // argument truncated to 16 bits — sign-extended for
+      // `Int16`, masked for `UInt16` — exactly like the `%i32_to_i16`
+      // / `%i32_to_u16` primitives. The argument is checked with
+      // the result type as hint so a plain integer literal
+      // retypes directly.
+      let result_ty = if is_int16 { ResInt16 } else { ResUInt16 }
+      let typed = check_expr_mut_try(
+        argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, Some(result_ty), in_try,
+      )
+      match typed.ty {
+        ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 |
+        ResByte | ResChar =>
+          mk(TEInt16Conv(typed, is_int16), result_ty)
+        _ =>
+          raise FrontendError(
+            "'Int16(...)' / 'UInt16(...)' only supports integer arguments in the subset, found \{res_name(typed.ty)}",
+          )
       }
     }
     SLNot(argument) => {
@@ -16069,15 +17567,17 @@ fn check_expr_mut_try(
         // A slice of an `Array[Byte]` (`data[position:end]`)
         // yields an `ArrayView[Byte]`; copying it into `Bytes`
         // is the same element copy, rebased through the view.
-        ResArray(ResByte) | ResArrayView(ResByte) | ResMutArrayView(ResByte) =>
-          mk(TEBytesFromArray(typed), ResBytes)
+        // A `FixedArray[Byte]` has the same element layout as an
+        // `Array[Byte]`, so the lowering already handles it.
+        ResArray(ResByte) | ResArrayView(ResByte) | ResMutArrayView(ResByte) |
+        ResFixedArray(ResByte) => mk(TEBytesFromArray(typed), ResBytes)
         ResNever =>
           raise FrontendError(
             "'Bytes::from_array' argument: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'Bytes::from_array' requires an Array[Byte], ArrayView[Byte] or MutArrayView[Byte] in the subset, found \{res_name(other)}",
+            "'Bytes::from_array' requires an Array[Byte], ArrayView[Byte], MutArrayView[Byte] or FixedArray[Byte] in the subset, found \{res_name(other)}",
           )
       }
     }
@@ -16816,10 +18316,25 @@ fn check_expr_mut_try(
           }
           mk(TEArrayPop(name, elem_ty), ResEnum(instance_key("Option", [res_to_ty(elem_ty)])))
         }
-        _ =>
-          raise FrontendError(
-            "'.pop()' receiver must be a 'let mut' variable in the subset",
+        _ => {
+          // A non-variable `Array` receiver (`self.chunks.pop()` on a
+          // struct field) pops through the field's own shell.
+          let receiver_typed = check_expr_mut_try(
+            target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
           )
+          match receiver_typed.ty {
+            ResArray(elem_ty) =>
+              mk(
+                TEArrayPopExpr(receiver_typed, elem_ty),
+                ResEnum(instance_key("Option", [res_to_ty(elem_ty)])),
+              )
+            other =>
+              raise FrontendError(
+                "'.pop()' receiver must be a 'let mut' variable in the subset, found \{res_name(other)}",
+              )
+          }
+        }
       }
     SToString(target) => {
       let typed = check_expr_mut_try(
@@ -17617,16 +19132,24 @@ fn check_expr_mut_try(
         | ResArrayView(elem_ty)
         | ResMutArrayView(elem_ty) => {
           match elem_ty {
-            ResInt | ResBool | ResString | ResChar => ()
+            ResInt | ResBool | ResString | ResChar | ResStringView => ()
             _ =>
               raise FrontendError(
-                "'.contains()' is only supported on Array[Int], Array[Bool], Array[String], FixedArray[Int], FixedArray[Bool], FixedArray[String] and the corresponding ArrayView/MutArrayView types in the subset, found \{res_name(target_typed.ty)}",
+                "'.contains()' is only supported on Array[Int], Array[Bool], Array[String], Array[StringView], FixedArray[Int], FixedArray[Bool], FixedArray[String], FixedArray[StringView] and the corresponding ArrayView/MutArrayView types in the subset, found \{res_name(target_typed.ty)}",
               )
           }
           let value_typed = check_expr_mut_try(
             value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
+            resume_ty, ctx, Some(elem_ty), in_try,
           )
+          // Core's implicit `String` -> `StringView` coercion: a
+          // `String` needle in a `StringView` element position
+          // becomes a whole-string view (mirrors the parameter
+          // coercion in call argument checking).
+          let value_typed = match (value_typed.ty, elem_ty) {
+            (ResString, ResStringView) => mk(TEStringToView(value_typed), ResStringView)
+            _ => value_typed
+          }
           expect_res(value_typed.ty, elem_ty, "argument of '.contains'")
           mk(TEContains(target_typed, value_typed), ResBool)
         }
@@ -18045,10 +19568,10 @@ fn check_expr_mut_try(
           )
       }
       match elem_ty {
-        ResInt | ResBool | ResString | ResChar => ()
+        ResInt | ResBool | ResString | ResChar | ResStringView => ()
         _ =>
           raise FrontendError(
-            "'.contains_all()' is only supported on Array[Int], Array[Bool], Array[String] and the corresponding ArrayView/MutArrayView types in the subset, found \{res_name(target_typed.ty)}",
+            "'.contains_all()' is only supported on Array[Int], Array[Bool], Array[String], Array[StringView] and the corresponding ArrayView/MutArrayView types in the subset, found \{res_name(target_typed.ty)}",
           )
       }
       let other_typed = check_expr_mut_try(
@@ -18073,6 +19596,47 @@ fn check_expr_mut_try(
       }
       mk(TEContainsAll(target_typed, other_typed), ResBool)
     }
+    SJoin(target, other) => {
+      // Core `Array::join` / `ArrayView::join` / `FixedArray::join` /
+      // `ReadOnlyArray::join` over `ToStringView` elements. The
+      // subset supports `String` and `StringView` elements only
+      // (the `ToStringView` instances used by the merged packages);
+      // the separator is a `String` or `StringView`.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, None, in_try,
+      )
+      let elem_ty = match target_typed.ty {
+        ResArray(elem)
+        | ResArrayView(elem)
+        | ResMutArrayView(elem)
+        | ResFixedArray(elem)
+        | ResReadOnlyArray(elem) if res_eq(elem, ResString) || res_eq(elem, ResStringView) => elem
+        ResNever =>
+          raise FrontendError(
+            "'.join()' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.join()' target: expected an Array, ArrayView, FixedArray or ReadOnlyArray of String or StringView, found \{res_name(other)}",
+          )
+      }
+      let _ = elem_ty
+      let sep_typed = check_expr_mut_try(
+        other, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, None, in_try,
+      )
+      match sep_typed.ty {
+        ResString | ResStringView => ()
+        ResNever => ()
+        other =>
+          raise FrontendError(
+            "'.join()' separator: expected a String or StringView, found \{res_name(other)}",
+          )
+      }
+      mk(TEJoin(target_typed, sep_typed), ResString)
+    }
+
     SConcat(target, other) => {
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -18635,7 +20199,11 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       let is_bytes_view = match target_typed.ty {
-        ResBytesView => true
+        ResBytes | ResBytesView => true
+        _ => false
+      }
+      let is_string_view = match target_typed.ty {
+        ResString | ResStringView => true
         _ => false
       }
       let elem_ty = match target_typed.ty {
@@ -18643,14 +20211,15 @@ fn check_expr_mut_try(
         | ResArrayView(elem)
         | ResMutArrayView(elem)
         | ResFixedArray(elem) => elem
-        ResBytesView => ResByte
+        ResBytes | ResBytesView => ResByte
+        ResString | ResStringView => ResChar
         ResNever =>
           raise FrontendError(
             "'.unsafe_view()' target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'.unsafe_view()' target: expected an Array, ArrayView, MutArrayView, FixedArray or BytesView type, found \{res_name(other)}",
+            "'.unsafe_view()' target: expected an Array, ArrayView, MutArrayView, FixedArray, Bytes, BytesView, String or StringView type, found \{res_name(other)}",
           )
       }
       let start_typed = check_expr_mut_try(
@@ -18667,6 +20236,11 @@ fn check_expr_mut_try(
         mk(
           TEBytesUnsafeView(target_typed, start_typed, end_typed),
           ResBytesView,
+        )
+      } else if is_string_view {
+        mk(
+          TEStringUnsafeView(target_typed, start_typed, end_typed),
+          ResStringView,
         )
       } else {
         mk(
@@ -19072,6 +20646,57 @@ fn check_expr_mut_try(
         ResUnit,
       )
     }
+    SFixedArrayBlitFromBytesView(target, bytes_offset, src) => {
+      // Core `FixedArray::blit_from_bytesview(self : FixedArray[Byte],
+      // bytes_offset, src : BytesView)`: guarded bulk byte copy of
+      // the whole view (core forwards to `blit_from_bytes` with
+      // `src.bytes()`, `src.start()` and `src.length()`). The
+      // lowering reads those three view fields directly.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match target_typed.ty {
+        ResFixedArray(ResByte) => ()
+        ResNever =>
+          raise FrontendError(
+            "'FixedArray::blit_from_bytesview' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'FixedArray::blit_from_bytesview' target: expected a FixedArray[Byte] type, found \{res_name(other)}",
+          )
+      }
+      let bytes_offset_typed = check_expr_mut_try(
+        bytes_offset, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx, expected, in_try,
+      )
+      require_int(
+        bytes_offset_typed.ty,
+        "'FixedArray::blit_from_bytesview' bytes_offset",
+      )
+      let src_typed = check_expr_mut_try(
+        src, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match src_typed.ty {
+        ResBytesView => ()
+        ResNever =>
+          raise FrontendError(
+            "'FixedArray::blit_from_bytesview' source: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'FixedArray::blit_from_bytesview' source: expected a BytesView type, found \{res_name(other)}",
+          )
+      }
+      mk(
+        TEFixedArrayBlitFromBytesView(
+          target_typed, bytes_offset_typed, src_typed,
+        ),
+        ResUnit,
+      )
+    }
     SUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) => {
       // `#intrinsic("%fixedarray.make_with_blit")`: fresh
       // `UninitializedArray` of `allocate_len`, blit `blit_len`
@@ -19365,7 +20990,7 @@ fn check_expr_mut_try(
           )
       }
     }
-    SSubstring(target, start, end_opt) => {
+    SSubstring(target, start, end_opt, unsafe) => {
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
@@ -19395,7 +21020,7 @@ fn check_expr_mut_try(
         }
         None => None
       }
-      mk(TESubstring(target_typed, start_typed, end_typed), ResString)
+      mk(TESubstring(target_typed, start_typed, end_typed, unsafe), ResString)
     }
     SStringFind(target, sub) => {
       // `find` is core's name; `index_of` is accepted as an alias
@@ -19584,20 +21209,99 @@ fn check_expr_mut_try(
       }
       mk(TEStringViewSplit(target_typed, sep_typed), ResIter(ResStringView))
     }
-    SStringTrim(target, chars_opt) => {
+    SHasAffix(target, needle, is_prefix) => {
+      // Core `String`/`StringView::has_prefix`/`has_suffix`: the
+      // receiver and needle may each be a `String` or a `StringView`.
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        resume_ty, ctx, None, in_try,
       )
       match target_typed.ty {
-        ResString => ()
-        ResNever =>
-          raise FrontendError("'.trim()' target: expression never returns")
+        ResString | ResStringView => ()
+        ResNever => ()
         other =>
           raise FrontendError(
-            "'.trim()' target: expected a String, found \{res_name(other)}",
+            "'.has_\{if is_prefix { "prefix" } else { "suffix" }}()' target: expected a String or StringView, found \{res_name(other)}",
           )
       }
+      let needle_typed = check_expr_mut_try(
+        needle, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, None, in_try,
+      )
+      match needle_typed.ty {
+        ResString | ResStringView => ()
+        ResNever => ()
+        other =>
+          raise FrontendError(
+            "'.has_\{if is_prefix { "prefix" } else { "suffix" }}()' needle: expected a String or StringView, found \{res_name(other)}",
+          )
+      }
+      mk(TEHasAffix(target_typed, needle_typed, is_prefix), ResBool)
+    }
+    SStripAffix(target, needle, is_prefix) => {
+      // Core `String`/`StringView::strip_prefix`/`strip_suffix` ->
+      // `StringView?`: the receiver and needle may each be a `String`
+      // or a `StringView`.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, None, in_try,
+      )
+      match target_typed.ty {
+        ResString | ResStringView => ()
+        ResNever => ()
+        other =>
+          raise FrontendError(
+            "'.strip_\{if is_prefix { "prefix" } else { "suffix" }}()' target: expected a String or StringView, found \{res_name(other)}",
+          )
+      }
+      let needle_typed = check_expr_mut_try(
+        needle, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, None, in_try,
+      )
+      match needle_typed.ty {
+        ResString | ResStringView => ()
+        ResNever => ()
+        other =>
+          raise FrontendError(
+            "'.strip_\{if is_prefix { "prefix" } else { "suffix" }}()' needle: expected a String or StringView, found \{res_name(other)}",
+          )
+      }
+      ensure_instance("Option", false, [TyStringView], ctx)
+      mk(
+        TEStripAffix(target_typed, needle_typed, is_prefix),
+        ResEnum(instance_key("Option", [TyStringView])),
+      )
+    }
+
+    SStringTrim(target, chars_opt) => {
+      // A non-String receiver may declare its own `Type::trim`
+      // (core `Decimal::trim`): the extraction routes every
+      // `.trim()` here, so dispatch through `builtin_methods`
+      // when the receiver's type declares one. `String::trim`
+      // keeps the dedicated node below.
+      let probe_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, None, in_try,
+      )
+      match probe_typed.ty {
+        ResString | ResNever => ()
+        other =>
+          match builtin_receiver_of(other, ctx) {
+            Some(recv) if ctx.builtin_methods.contains(builtin_method_key(recv, "trim")) =>
+              return check_builtin_method_call(
+                recv, "trim", probe_typed, [], match chars_opt {
+                  Some(chars) => [("chars", chars, false)]
+                  None => []
+                }, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected, in_try,
+              )
+            _ =>
+              raise FrontendError(
+                "'.trim()' target: expected a String, found \{res_name(other)}",
+              )
+          }
+      }
+      let target_typed = probe_typed
       let chars_typed = match chars_opt {
         Some(chars) => {
           let typed = check_expr_mut_try(
@@ -19631,6 +21335,30 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
     }
+    SRepeat(target, count) => {
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match target_typed.ty {
+        ResString => ()
+        ResNever =>
+          raise FrontendError(
+            "'.repeat()' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.repeat()' target: expected a String, found \{res_name(other)}",
+          )
+      }
+      let count_typed = check_expr_mut_try(
+        count, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(count_typed.ty, "'.repeat()' count")
+      mk(TERepeat(target_typed, count_typed), ResString)
+    }
+
     SStringCase(target, to_lower) => {
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -19796,7 +21524,34 @@ fn check_expr_mut_try(
         kind : V128ArgKind,
         what : String,
       ) -> TypedExpr raise FrontendError {
-        check_arg(expr, v128_arg_res(kind), what)
+        // A `Char` literal is a UTF-16 code unit: core's
+        // `i16x8_splat(' ')` passes a `Char` where the intrinsic
+        // declares `UInt16`, and the check hint (`ResUInt16`)
+        // retypes the literal (cf. the `SCharLit` expected arm).
+        // Hint the argument with its expected `ResTy` so the
+        // literal adapts; `expect_res` then validates the result.
+        let hint = match kind {
+          UInt16 => Some(ResUInt16)
+          _ => None
+        }
+        let typed = check_expr_mut_try(
+          expr,
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          hint,
+          in_try,
+        )
+        expect_res(typed.ty, v128_arg_res(kind), "'\{intrinsic}' \{what}")
+        typed
       }
       fn check_overloaded_target(
         expr : SubExpr,
@@ -20070,7 +21825,20 @@ fn check_expr_mut_try(
         Some(_) => ann_res
         None =>
           match rhs {
-            SArrayLit(elements) if elements.length() == 0 => expected
+            SArrayLit(elements) if elements.length() == 0 =>
+              match expected {
+                // Only a container expectation types an empty
+                // literal; a non-container `expected` (e.g. the
+                // enclosing function's return type) is useless
+                // here, so infer the element type from later
+                // uses instead.
+                Some(ResArray(_))
+                | Some(ResFixedArray(_))
+                | Some(ResReadOnlyArray(_))
+                | Some(ResUninitializedArray(_))
+                | Some(ResBytes) => expected
+                _ => infer_map_expected_from_uses(body, name, sigs, ctx)
+              }
             SUninitMake(_) => expected
             SArrayUninitMake(_) => expected
             SIntLit(_)
@@ -20095,6 +21863,14 @@ fn check_expr_mut_try(
             // hint the RHS with the field's type.
             SFixedArrayMake(_, _) =>
               infer_field_expected_from_uses(body, name, env, mut_env, ctx)
+            SHashMapNew(_) =>
+              match infer_map_expected_from_uses(body, name, sigs, ctx) {
+                Some(ty) => Some(ty)
+                // A map built and then returned directly (`let res
+                // = Map([])` in a `-> Map[K, V]` function) takes
+                // its type from the enclosing `expected` hint.
+                None => expected
+              }
             _ => None
           }
       }
@@ -20487,7 +22263,7 @@ fn check_expr_mut_try(
         match case_.guard_ {
           None =>
             match pattern {
-              SPConstr(_, _) | SPOr(_) =>
+              SPConstr(_, _) | SPOr(_) | SPAlias(_, _) =>
                 record_variant_coverage(
                   pattern, scrutinee_ty, seen_variants, ctx,
                 )
@@ -20599,29 +22375,53 @@ fn check_expr_mut_try(
                 }
                 catch_all = true
               }
+              SPTuple(_) =>
+                // A tuple of exhaustive element patterns (e.g.
+                // `([_, .. rest], _, _)` in core's `check_underscore`
+                // loop) matches every value, so it is a catch-all
+                // even though it is not spelled `_`. Unlike a
+                // wildcard it does not need to be last: later
+                // cases are simply unreachable, which core
+                // tolerates.
+                if pattern_is_exhaustive(pattern) {
+                  catch_all = true
+                }
               SPArray(prefix, suffix, rest_name) =>
                 // An open array pattern with at least one fixed
-                // element (`[first, .. rest]` or `[first, ..]`)
-                // covers every non-empty array, so paired with an
-                // unguarded `[]` case the match is exhaustive
-                // without a wildcard (core `match v.lines { [] =>
-                // ..., [first, .. rest] => ... }`). Only unguarded
-                // cases reach here; the `[]` complement is verified
-                // after the loop. `SPArray` distinguishes the three
-                // shapes by `rest_name` and the prefix/suffix
-                // lengths: closed `[]` is `SPArray([], [], None)`
-                // with no `..`; an open pattern carries a `..`
-                // (bound or not) and is only exhaustive when it
-                // has a fixed element.
-                match rest_name {
-                  Some(_) if prefix.length() + suffix.length() > 0 =>
+                // element (`[first, .. rest]`, `[first, ..]`, or a
+                // suffix-only `[.., last]`) covers every non-empty
+                // array, so paired with an unguarded `[]` case the
+                // match is exhaustive without a wildcard (core
+                // `match v.lines { [] => ..., [first, .. rest] =>
+                // ... }`, and `match stack { [] => ..., [..,
+                // Array(..) as frame] => ..., [.., Object(..) as
+                // frame] => ... }`). Only unguarded cases reach
+                // here; the `[]` complement is verified after the
+                // loop. `SPArray` distinguishes the three shapes
+                // by `rest_name` and the prefix/suffix lengths:
+                // closed `[]` is `SPArray([], [], None)` with no
+                // `..`; an open pattern carries a `..` (bound or
+                // not) and is only exhaustive when it has a fixed
+                // element. A suffix-only pattern (`[.., pat]`) is
+                // `rest_name == None` with an empty prefix and a
+                // non-empty suffix — the trailing `..` is implied
+                // by the missing rest binding. A closed fixed-length
+                // pattern (`[key, val]`, `[val]`) covers exactly
+                // one length: paired with an unguarded `_` catch-all
+                // the match is exhaustive, so a closed pattern
+                // alongside an explicit `[]` case is not required
+                // for the empty slot when a catch-all follows.
+                match (rest_name, prefix.length(), suffix.length()) {
+                  (Some(_), plen, slen) if plen + slen > 0 =>
                     array_covers_nonempty = true
-                  None if prefix.length() + suffix.length() == 0 =>
+                  (None, 0, slen) if slen > 0 =>
+                    array_covers_nonempty = true
+                  (None, 0, 0) =>
                     array_covers_empty = true
                   _ => ()
                 }
                 // A closed `[p0, p1, ...]` pattern (rest_name ==
-                // None with fixed elements) covers exactly one
+                // None with a non-empty prefix) covers exactly one
                 // length; it neither covers empty nor non-empty
                 // arrays in general.
               _ => ()
@@ -20872,8 +22672,22 @@ fn check_expr_mut_try(
                 )
             }
           } else {
-            raise FrontendError(
-              "'raise \{variant}(...)' takes exactly one String message in the subset",
+            // Multi-argument error constructors (core
+            // `suberror ParseError` variants such as
+            // `DuplicateKey(Position, String)`): the subset's
+            // raise channel carries a single `String` payload, so
+            // synthesize the variant name like the zero-argument
+            // case. Catch sites see a `String` as before; the
+            // variant identity and payload are not preserved.
+            if !in_try && !ctx.current_func_raising {
+              raise FrontendError(
+                "'raise' requires an enclosing 'try' block or a function declared with 'raise' in the subset (in \{ctx.current_func_name})",
+              )
+            }
+            ctx.raising_calls.set("<raise>", true)
+            mk(
+              TERaise(mk(TEStringLit(string_units(variant)), ResString)),
+              ResNever,
             )
           }
         _ => {
@@ -21303,6 +23117,7 @@ fn check_expr_mut_try(
             Some(ty_to_res(ret_ty)),
             in_try,
           )
+          let typed = coerce_view_expected(typed, Some(ret_ty))
           let typed_is_iter = match typed.ty {
             ResIter(_) => true
             _ => false
@@ -21320,7 +23135,7 @@ fn check_expr_mut_try(
               )
             }
           } else {
-            expect_loose(typed.ty, ret_ty, "return value")
+            expect_loose(typed.ty, ret_ty, "return value in '\{ctx.current_func_name}'")
           }
           mk(TEReturn(Some(typed)), ResNever)
         }
@@ -21692,6 +23507,15 @@ fn check_expr_mut_try(
       // typecheck already pushed the loop context there, so a
       // break in the step (core allows it) is collected too.
       let result_ty = match else_typed {
+        None if is_iterator => {
+          // The iterator form (`for offset = ctx.offset { ...
+          // break offset ... }`) has no condition and no fall-through
+          // exit: the body re-evaluates the init and loops until a
+          // `break`, so the loop's value comes from the breaks alone
+          // and valued breaks need no `nobreak` block. Steps are
+          // empty for the iterator form.
+          unify_break_types_only(body_typed, label, "for loop")
+        }
         None => {
           let break_types : Array[ResTy] = []
           collect_break_types(body_typed, label, break_types)
@@ -22018,6 +23842,104 @@ fn check_expr_mut_try(
             },
           )
         }
+        Some(GIsGuard(scrutinee, pattern, predicate)) => {
+          // `scrutinee is pattern && predicate`: the pattern
+          // bindings are in scope for both the predicate (the
+          // match case's guard) and the push body, exactly as for
+          // a match case; a failed pattern or a false predicate
+          // pushes nothing.
+          let scrutinee_typed = check_expr_mut_try(
+            scrutinee,
+            body_env,
+            mut_env,
+            body_loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+            in_try,
+          )
+          let scrutinee_ty = match scrutinee_typed.ty {
+            ResUnit =>
+              raise FrontendError(
+                "list comprehension 'is' guard: scrutinee has type Unit",
+              )
+            ResFn(_, _, _) =>
+              raise FrontendError(
+                "list comprehension 'is' guard: scrutinee has a function type",
+              )
+            _ => res_to_ty(scrutinee_typed.ty)
+          }
+          check_pattern(pattern, scrutinee_ty, ctx)
+          match pattern {
+            SPOr(branches) =>
+              for branch in branches {
+                if !same_pattern_bindings(branches[0], branch) {
+                  raise FrontendError(
+                    "or-pattern branches must bind the same names in list comprehension guard",
+                  )
+                }
+              }
+            _ => ()
+          }
+          let pat_env = body_env.copy()
+          bind_pattern(pattern, scrutinee_ty, pat_env, ctx)
+          let predicate_typed = check_expr_mut_try(
+            predicate,
+            pat_env,
+            mut_env,
+            body_loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            None,
+            in_try,
+          )
+          require_bool(predicate_typed.ty, "list comprehension 'is' guard predicate")
+          let body_typed = check_expr_mut_try(
+            body, pat_env, mut_env, body_loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, body_expected, in_try,
+          )
+          match body_typed.ty {
+            ResNever =>
+              raise FrontendError(
+                "list comprehension body never returns; the element type cannot be inferred",
+              )
+            _ => ()
+          }
+          match body_expected {
+            Some(elem) =>
+              expect_res(body_typed.ty, elem, "list comprehension body")
+            None => ()
+          }
+          (
+            mk(
+              TEMatch(scrutinee_typed, [
+                {
+                  pattern,
+                  guard_: Some(predicate_typed),
+                  body: mk(TEPush(acc_name, body_typed), ResUnit),
+                },
+                { pattern: SPWild, guard_: None, body: mk(TEUnitLit, ResUnit), },
+              ]),
+              ResUnit,
+            ),
+            match body_expected {
+              Some(elem) => elem
+              None => body_typed.ty
+            },
+          )
+        }
       }
       // The element type must be one the array literal / push paths
       // accept; reject the same shapes `SArrayLit` rejects.
@@ -22034,6 +23956,7 @@ fn check_expr_mut_try(
         | ResDouble
         | ResBool
         | ResString
+        | ResStringView
         | ResArray(_)
         | ResFixedArray(_)
         | ResStruct(_)
@@ -22043,7 +23966,7 @@ fn check_expr_mut_try(
         | ResFn(_, _, _) => ()
         _ =>
           raise FrontendError(
-            "list comprehension element must be an integer, Float, Double, Bool, String, an Array, a FixedArray, a struct/enum value, a tuple or a function value in the subset, found \{res_name(elem_ty)}",
+            "list comprehension element must be an integer, Float, Double, Bool, String, StringView, an Array, a FixedArray, a struct/enum value, a tuple or a function value in the subset, found \{res_name(elem_ty)}",
           )
       }
       let loop_typed = mk(
@@ -22143,11 +24066,17 @@ fn check_expr_mut_try(
             _ => [ResInt, ResChar]
           }
         ResIter(elem) =>
+          // A two-pattern form binds (index, element): the index
+          // is the pull count (0-based, window-relative for
+          // `code_unit_iter`, matching core's two-pattern
+          // `for i, u in s.code_unit_iter()`), maintained by the
+          // lowering as a counter slot.
           match names.length() {
             1 => [elem]
+            2 => [ResInt, elem]
             _ =>
               raise FrontendError(
-                "for x in ... over an Iter supports only a single loop variable in the subset",
+                "for x in ... over an Iter supports at most two loop variables in the subset",
               )
           }
         other =>
@@ -22269,14 +24198,31 @@ fn check_expr_mut_try(
     }
     SContinue(values, label) => {
       resolve_loop_target(label, loops, "continue")
+      // A valued `continue` supplies new binder values: hint each
+      // from its binder's declared type so a parameterless generic
+      // constructor (`continue None` for a `Json?` loop binder)
+      // infers from the loop instead of the enclosing `expected`
+      // (usually `None` at a statement). The strict check below
+      // still validates the inferred type against the binder.
+      let continue_target : JumpCtx? = find_continue_ctx(loops, label)
       let values_typed : Array[TypedExpr] = []
+      let mut value_index = 0
       for value in values {
+        let value_hint : ResTy? = match continue_target {
+          Some(target) if value_index < target.binders.length() =>
+            match mut_env.get(target.binders[value_index]) {
+              Some(binder_ty) => Some(ty_to_res(binder_ty))
+              None => expected
+            }
+          _ => expected
+        }
         let typed = check_expr_mut_try(
           value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-          resume_ty, ctx, expected, in_try,
+          resume_ty, ctx, value_hint, in_try,
         )
         expect_bindable(typed.ty, "continue value")
         values_typed.push(typed)
+        value_index = value_index + 1
       }
       // A plain `continue` (no values) re-evaluates the loop
       // head / advances normally; only a valued continue must
@@ -22343,9 +24289,19 @@ fn check_expr_mut_try(
         Some(ann) => Some(ty_to_res(resolve_decl_ty(ann, ctx)))
         None => None
       }
+      let rhs_hint : ResTy? = match ann_res {
+        Some(_) => ann_res
+        None =>
+          match rhs {
+            SHashMapNew(_) => infer_map_expected_from_uses(body, name, sigs, ctx)
+            SArrayLit(elements) if elements.length() == 0 =>
+              infer_map_expected_from_uses(body, name, sigs, ctx)
+            _ => None
+          }
+      }
       let rhs_typed = check_expr_mut_with_expected(
         rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, ann_res,
+        resume_ty, ctx, rhs_hint,
       )
       // A `let mut` Iter binding is accepted: the binding owns a
       // persistent cursor like a plain `let` (lowering builds it
@@ -22586,7 +24542,7 @@ fn check_expr_mut_try(
               if is_float_ty(target_res) {
                 require_same_float(target_res, rhs_typed.ty, op)
               } else {
-                require_same_integer(target_res, rhs_typed.ty, op)
+                require_same_integer(target_res, rhs_typed.ty, op, ctx)
               }
               mk(TEAssign(name, rhs_typed, Some(op)), ResUnit)
             }
@@ -22922,6 +24878,39 @@ fn check_expr_mut_try(
             ty_to_res(resolve_decl_ty(field_decl.ty, ctx)),
           )
         }
+        ResEnum(name) =>
+          // A labelled variant parameter (`frame.first` on a
+          // `WriteFrame`): reads the payload slot of the variant
+          // currently held by the value. Only a label declared on
+          // exactly one variant resolves; reads are allowed for
+          // `mut` and immutable parameters alike.
+          match enum_field_index(name, field_name, ctx) {
+            Some((variant_name, arg_index)) =>
+              match ctx.enums.get(name) {
+                Some(decl) =>
+                  match find_variant(decl, variant_name) {
+                    Some(variant_decl) =>
+                      mk(
+                        TEField(receiver_typed, field_name, name),
+                        ty_to_res(
+                          resolve_decl_ty(variant_decl.args[arg_index], ctx),
+                        ),
+                      )
+                    None =>
+                      raise FrontendError(
+                        "internal typecheck error: unknown variant '\{variant_name}' of enum '\{name}'",
+                      )
+                  }
+                None =>
+                  raise FrontendError(
+                    "internal typecheck error: unknown enum '\{name}'",
+                  )
+              }
+            None =>
+              raise FrontendError(
+                "enum '\{name}' has no field '\{field_name}'",
+              )
+          }
         _ =>
           raise FrontendError(
             "field access '.\{field_name}' on a non-struct value of type \{res_name(receiver_typed.ty)}",
@@ -23020,6 +25009,89 @@ fn check_expr_mut_try(
         }
         (TyArray(_), _) =>
           raise FrontendError("struct 'Array' has no field '\{field_name}'")
+        _ => ()
+      }
+      // A `mut` variant parameter of an enum (`frame.i = ...` on a
+      // pattern-bound alias) assigns into the variant payload the
+      // same way a struct field does: the binding must carry a
+      // `mut_env` seed (from `seed_mut_field_bindings`), the field
+      // must be declared `mut` on exactly one variant, and only
+      // plain assignment is supported. The lowering resolves the
+      // payload slot through the same `TEFieldSet` node, keyed by
+      // the enum name.
+      match target_ty {
+        TyEnum(enum_name) => {
+          if aug_op.is_some() {
+            raise FrontendError(
+              "augmented field assignment on '\{field_name}' of enum '\{enum_name}' is not supported in the subset",
+            )
+          }
+          if !enum_has_mut_field(enum_name, field_name, ctx) {
+            raise FrontendError(
+              "field '\{field_name}' of enum '\{enum_name}' is not mutable",
+            )
+          }
+          let (variant_name, arg_index) = match enum_field_index(
+            enum_name, field_name, ctx,
+          ) {
+            Some(found) => found
+            None =>
+              raise FrontendError(
+                "enum '\{enum_name}' has no field '\{field_name}'",
+              )
+          }
+          let decl = match ctx.enums.get(enum_name) {
+            Some(decl) => decl
+            None =>
+              raise FrontendError(
+                "internal typecheck error: unknown enum '\{enum_name}'",
+              )
+          }
+          let variant_decl = match find_variant(decl, variant_name) {
+            Some(variant_decl) => variant_decl
+            None =>
+              raise FrontendError(
+                "internal typecheck error: unknown variant '\{variant_name}' of enum '\{enum_name}'",
+              )
+          }
+          if !variant_decl.mut_args[arg_index] {
+            raise FrontendError(
+              "field '\{field_name}' of enum '\{enum_name}' is not mutable",
+            )
+          }
+          let resolved_field_ty = resolve_decl_ty(
+            variant_decl.args[arg_index], ctx,
+          )
+          let value_typed = check_expr_mut_try(
+            value,
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            Some(ty_to_res(resolved_field_ty)),
+            in_try,
+          )
+          expect_strict(
+            value_typed.ty,
+            resolved_field_ty,
+            "field '\{field_name}' of enum '\{enum_name}'",
+          )
+          let receiver_typed = check_expr_mut_try(
+            receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected, in_try,
+          )
+          return mk(
+            TEFieldSet(receiver_typed, field_name, value_typed, None),
+            ResUnit,
+          )
+        }
         _ => ()
       }
       let type_name = match target_ty {
@@ -23123,7 +25195,7 @@ fn check_expr_mut_try(
                 value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
                 effects, resume_ty, ctx, expected, in_try,
               )
-              require_same_integer(field_res, value_typed.ty, op)
+              require_same_integer(field_res, value_typed.ty, op, ctx)
               let receiver_typed = check_expr_mut_try(
                 receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
                 effects, resume_ty, ctx, expected, in_try,
@@ -23475,11 +25547,6 @@ fn check_expr_mut_try(
           }
           for type_param in generic_decl.type_params {
             if !bindings.contains(type_param) {
-              let exp_desc = match expected {
-                Some(ResEnum(n)) => "ResEnum(" + n + ")"
-                Some(other) => "other:" + res_name(other)
-                None => "None"
-              }
               raise FrontendError(
                 "cannot infer type parameter '\{type_param}' of enum '\{generic_name}': no variant argument determines it",
               )
@@ -23555,9 +25622,19 @@ fn check_expr_mut_try(
           let typed_args : Array[TypedExpr] = []
           let mut index = 0
           for arg in arguments {
+            // Hint the argument from the variant's declared parameter
+            // type (e.g. `Object(members)` expects a `Map`), not the
+            // enclosing `expected`: the outer hint names the enum
+            // itself and would leak into nested constructions
+            // (`Map::from_iter` then sees `json__Json`, not `Map`).
+            let arg_hint : ResTy? = Some(
+              ty_to_res(resolve_decl_ty(variant_decl.args[index], ctx)),
+            ) catch {
+              FrontendError(_) => expected
+            }
             let typed = check_expr_mut_try(
               arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-              resume_ty, ctx, expected, in_try,
+              resume_ty, ctx, arg_hint, in_try,
             )
             // A caught payload (`ResError`) and a `String` message
             // are the same opaque `ptr` on the raise channel: the
@@ -23914,6 +25991,58 @@ fn check_expr_mut_try(
       // the method result's type must not retype a numeric
       // literal inside the receiver expression (`(0x3ff + n)
       // .to_uint64()` must keep `n`'s `Int` type).
+      // `write_object` on a `StringBuilder` or `&Logger` receiver
+      // is core's one-line delegation to `Show::output` (`obj.output
+      // (self)`, `builtin/stringbuilder.mbt` and
+      // `builtin/traits.mbt`); the declarations live in the
+      // prelude-injected `builtin` package and never merge. Desugar
+      // by re-checking the object as an `output` method call on the
+      // receiver, which resolves through the concrete (or blanket)
+      // `Show` impl machinery, including the `StringBuilder` ->
+      // `&Logger` coercion in `expect_strict`. A `&Show` object
+      // receiver likewise forwards to its concrete impl instance.
+      if method == "write_object" && arguments.length() == 1 &&
+        labelled.length() == 0 {
+        let probe : TypedExpr = check_expr_mut_try(
+          receiver,
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          None,
+          in_try,
+        )
+        let is_logger_receiver = match probe.ty {
+          ResStruct(name) => name == "StringBuilder"
+          ResObject(name) => name == "Logger"
+          _ => false
+        }
+        if is_logger_receiver {
+          return check_expr_mut_try(
+            SMethodCall(arguments[0], "output", [receiver], []),
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
+            in_try,
+          )
+        }
+      }
       let raw_receiver : TypedExpr = check_expr_mut_try(
         receiver,
         env,
@@ -23981,6 +26110,42 @@ fn check_expr_mut_try(
               )
             _ => ()
           }
+        ResEnum(name) if method == "unwrap_or" &&
+          arguments.length() == 1 &&
+          labelled.length() == 0 =>
+          // `Option::unwrap_or` (core `builtin/option.mbt`): the
+          // `Some` value, else the default argument.
+          match decode_instance_key(name) {
+            Some((base, args)) if base == "Option" && args.length() == 1 =>
+              return check_expr_mut_try(
+                SMatch(receiver, [
+                  {
+                    pattern: SPConstr("Some", [SPBind("__unwrap_or_value")]),
+                    guard_: None,
+                    body: SVar("__unwrap_or_value"),
+                  },
+                  {
+                    pattern: SPConstr("None", []),
+                    guard_: None,
+                    body: arguments[0],
+                  },
+                ]),
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                expected,
+                in_try,
+              )
+            _ => ()
+          }
         _ => ()
       }
       match receiver_typed.ty {
@@ -24019,6 +26184,35 @@ fn check_expr_mut_try(
         // `Type::method` declarations and trait impls are
         // distinct namespaces.
         None => ()
+      }
+      // `s.contains_code_unit(code)` on a `String`/`StringView`
+      // (core `builtin/string_methods.mbt`): a UTF-16 code-unit
+      // scan of the window. The declarations live in the
+      // prelude-injected `builtin` package, whose surface is
+      // empty, so they never merge; check the scalar form
+      // directly. The argument is checked with a `UInt16`
+      // expectation so a `Char` literal (`UInt16('z')` /
+      // `'.'`) retypes to its code unit.
+      if method == "contains_code_unit" && arguments.length() == 1 &&
+        labelled.length() == 0 {
+        match receiver_typed.ty {
+          ResString | ResStringView => {
+            let code_typed = check_expr_mut_try(
+              arguments[0], env, mut_env, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx, Some(ResUInt16), in_try,
+            )
+            expect_strict(
+              code_typed.ty,
+              TyUInt16,
+              "argument of 'contains_code_unit'",
+            )
+            return mk(
+              TEStringContainsCodeUnit(receiver_typed, code_typed),
+              ResBool,
+            )
+          }
+          _ => ()
+        }
       }
       // No declared method: a core intrinsic spelling
       // (e.g. `.reinterpret_as_uint64()` whose declaration
@@ -25085,6 +27279,17 @@ fn collect_free_vars(
           collect_free_vars(body, pat_bound, out)
           return ()
         }
+        Some(GIsGuard(scrutinee, pattern, predicate)) => {
+          collect_free_vars(scrutinee, extended, out)
+          let pat_bound = bound.copy()
+          for name in names {
+            pat_bound.push(name)
+          }
+          collect_pattern_bindings(pattern, pat_bound)
+          collect_free_vars(predicate, pat_bound, out)
+          collect_free_vars(body, pat_bound, out)
+          return ()
+        }
       }
       collect_free_vars(body, extended, out)
     }
@@ -25537,6 +27742,7 @@ fn collect_free_vars(
       collect_free_vars(radix, bound, out)
     }
     SByteConv(target) => collect_free_vars(target, bound, out)
+    SInt16Conv(target, _) => collect_free_vars(target, bound, out)
     SLNot(target) => collect_free_vars(target, bound, out)
     SCharFromInt(target) => collect_free_vars(target, bound, out)
     SCharToInt(target) => collect_free_vars(target, bound, out)
@@ -25653,6 +27859,11 @@ fn collect_free_vars(
       collect_free_vars(src, bound, out)
       collect_free_vars(src_offset, bound, out)
       collect_free_vars(length, bound, out)
+    }
+    SFixedArrayBlitFromBytesView(target, bytes_offset, src) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(bytes_offset, bound, out)
+      collect_free_vars(src, bound, out)
     }
     SUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) => {
       collect_free_vars(src, bound, out)
@@ -25889,6 +28100,10 @@ fn collect_free_vars(
       collect_free_vars(target, bound, out)
       collect_free_vars(other, bound, out)
     }
+    SJoin(target, other) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(other, bound, out)
+    }
     SArrayView(target, start_opt, end_opt) => {
       collect_free_vars(target, bound, out)
       match start_opt {
@@ -25922,7 +28137,7 @@ fn collect_free_vars(
         None => ()
       }
     }
-    SSubstring(target, start, end_opt) => {
+    SSubstring(target, start, end_opt, _) => {
       collect_free_vars(target, bound, out)
       collect_free_vars(start, bound, out)
       match end_opt {
@@ -25950,6 +28165,14 @@ fn collect_free_vars(
       collect_free_vars(target, bound, out)
       collect_free_vars(sep, bound, out)
     }
+    SHasAffix(target, needle, _) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(needle, bound, out)
+    }
+    SStripAffix(target, needle, _) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(needle, bound, out)
+    }
     SStringTrim(target, chars_opt) => {
       collect_free_vars(target, bound, out)
       match chars_opt {
@@ -25970,6 +28193,10 @@ fn collect_free_vars(
         Some(chars) => collect_free_vars(chars, bound, out)
         None => ()
       }
+    }
+    SRepeat(target, count) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(count, bound, out)
     }
     SStringCase(target, _) => collect_free_vars(target, bound, out)
     SStringCodeUnits(target) => collect_free_vars(target, bound, out)
@@ -26792,10 +29019,22 @@ fn check_one_func(
     )
   }
   for (param_name, param_ty) in func.params {
-    if ty_contains_iter(resolve_decl_ty(param_ty, ctx)) {
-      raise FrontendError(
-        "function '\{func.name}' has an Iter parameter '\{param_name}'; Iter values are local cursors and cannot be passed in the subset",
-      )
+    // A top-level `Iter[T]` parameter is allowed: the caller hands
+    // over a borrowed next-closure (lowering's `lower_iter_arg`
+    // materializes one from a `TEVar` cursor binding or an
+    // `Iter < | next` constructor, and `lower_function` registers
+    // the argument as a borrowed `IterConstrCursor` binding for
+    // `for x in iter` / `iter.next()`). Nested `Iter`s (e.g.
+    // `Array[Iter[Int]]`) have no such boundary form and stay
+    // rejected.
+    let resolved_param = resolve_decl_ty(param_ty, ctx)
+    match resolved_param {
+      TyIter(_) => ()
+      _ if ty_contains_iter(resolved_param) =>
+        raise FrontendError(
+          "function '\{func.name}' has an Iter parameter '\{param_name}'; Iter values are local cursors and cannot be passed in the subset",
+        )
+      _ => ()
     }
   }
   // Synthesized `#intrinsic` bodies write through their receiver
@@ -26823,7 +29062,11 @@ fn check_one_func(
   // cell-allocates such parameters (see `lower_function`).
   for (param_name, param_ty) in func.params {
     match resolve_decl_ty(param_ty, ctx) {
-      TyStruct(_) => mut_env.set(param_name, env.get(param_name).unwrap())
+      // An `Array` parameter is likewise cell-allocated (see
+      // `lower_function`): its binding may be mutated in place
+      // through `.push()`/`.pop()` from the body or closures
+      // capturing it (core: `push_unix_component(components, ...)`).
+      TyStruct(_) | TyArray(_) => mut_env.set(param_name, env.get(param_name).unwrap())
       _ => ()
     }
   }
@@ -26891,6 +29134,7 @@ fn check_one_func(
             raise FrontendError(message)
           }
       }
+      let body_typed = coerce_view_expected(body_typed, Some(ret))
       if func.intrinsic is Some(_) && is_res_iter_root(body_typed.ty) {
         // A synthesized `#intrinsic` body may produce a chain-root
         // Iter directly (e.g. `%stringview.code_unit_iter`); the
@@ -27237,6 +29481,40 @@ fn instantiate_blanket_impl(decl : SubImpl, concrete_self : Ty) -> SubImpl {
     let (name, param_ty) = pair
     params.push((name, subst_self_ty(param_ty, concrete_self)))
   }
+  // A blanket instance on a primitive self type (`Double`, `Int`,
+  // ...) is a builtin impl, not a named-type impl: `impl_self_base`
+  // / `check_impl_with_name` key it by the primitive's bare name
+  // and keep the real builtin `Ty` as the `self` parameter. The
+  // template's own `is_builtin` flag refers to its `Self` placeholder
+  // and does not carry over.
+  let is_builtin = match concrete_self {
+    TyBool
+    | TyByte
+    | TyChar
+    | TyUnit
+    | TyInt
+    | TyInt64
+    | TyUInt
+    | TyUInt64
+    | TyInt16
+    | TyUInt16
+    | TyFloat
+    | TyDouble
+    | TyString
+    | TyStringView
+    | TyBytes
+    | TyBytesView
+    | TyError
+    | TySourceLoc
+    | TyV128
+    | TyArray(_)
+    | TyFixedArray(_)
+    | TyArrayView(_)
+    | TyMutArrayView(_)
+    | TyReadOnlyArray(_)
+    | TyUninitializedArray(_) => true
+    _ => decl.is_builtin
+  }
   {
     trait_name: decl.trait_name,
     self_ty: concrete_self,
@@ -27250,7 +29528,7 @@ fn instantiate_blanket_impl(decl : SubImpl, concrete_self : Ty) -> SubImpl {
     err_ty: decl.err_ty,
     body: decl.body,
     is_prim: decl.is_prim,
-    is_builtin: decl.is_builtin,
+    is_builtin,
     self_binder_name: decl.self_binder_name,
     has_self_param: decl.has_self_param,
     zero_param: decl.zero_param,
@@ -27691,8 +29969,20 @@ fn builtin_option_decl() -> SubEnum {
     name: "Option",
     type_params: ["T"],
     variants: [
-      { name: "Some", args: [TyVar("T")], labels: [None], is_optional: [false], },
-      { name: "None", args: [], labels: [], is_optional: [], },
+      {
+        name: "Some",
+        args: [TyVar("T")],
+        labels: [None],
+        is_optional: [false],
+        mut_args: [false],
+      },
+      {
+        name: "None",
+        args: [],
+        labels: [],
+        is_optional: [],
+        mut_args: [],
+      },
     ],
     is_pub: false,
   }
@@ -27713,8 +30003,20 @@ fn builtin_result_decl() -> SubEnum {
     name: "Result",
     type_params: ["T", "E"],
     variants: [
-      { name: "Err", args: [TyVar("E")], labels: [None], is_optional: [false], },
-      { name: "Ok", args: [TyVar("T")], labels: [None], is_optional: [false], },
+      {
+        name: "Err",
+        args: [TyVar("E")],
+        labels: [None],
+        is_optional: [false],
+        mut_args: [false],
+      },
+      {
+        name: "Ok",
+        args: [TyVar("T")],
+        labels: [None],
+        is_optional: [false],
+        mut_args: [false],
+      },
     ],
     is_pub: false,
   }
@@ -28036,6 +30338,78 @@ fn builtin_escape_funcs() -> Array[SubFunc] {
 }
 
 ///|
+/// The synthesized `Byte::to_hex` declaration (core
+/// `builtin/show.mbt`): a byte as a fixed two-digit lowercase
+/// hexadecimal string. Like `Char::escape`/`String::escape` it
+/// lives in the prelude-injected `builtin` package, whose surface
+/// is empty, so it never merges into importing packages. The body
+/// mirrors core: the high and low nibbles map through a local
+/// `to_hex_digit` helper (`i + b'0'` below 10, `i + b'a' - 10`
+/// otherwise, both `Byte` arithmetic) and are collected into a
+/// two-element `Array[Char]` — the array-literal form core uses
+/// for the `String` result.
+fn builtin_byte_to_hex_func() -> Array[SubFunc] {
+  let to_hex_digit = {
+    name: "__byte_to_hex_digit",
+    type_params: [],
+    constraints: [],
+    params: [("i", TyByte)],
+    param_kinds: [Positional],
+    ret: TyChar,
+    err_ty: None,
+    body: Some(
+      SIf(
+        SBin("<", SVar("i"), SByteLit(10)),
+        SMethodCall(
+          SBin("+", SVar("i"), SByteLit(48)),
+          "to_char",
+          [],
+          [],
+        ),
+        Some(
+          SMethodCall(
+            SBin("-", SBin("+", SVar("i"), SByteLit(97)), SByteLit(10)),
+            "to_char",
+            [],
+            [],
+          ),
+        ),
+      ),
+    ),
+    is_pub: false,
+    intrinsic: None,
+    extern_symbol: None,
+    is_async: false,
+    nocancel_: false,
+    self_mutable: false,
+    receiver: None,
+  }
+  let to_hex = {
+    name: "Byte::to_hex",
+    type_params: [],
+    constraints: [],
+    params: [("b", TyByte)],
+    param_kinds: [Positional],
+    ret: TyString,
+    err_ty: None,
+    body: Some(
+      SArrayLit([
+        SCall("__byte_to_hex_digit", [SBin("/", SVar("b"), SByteLit(16))]),
+        SCall("__byte_to_hex_digit", [SBin("%", SVar("b"), SByteLit(16))]),
+      ]),
+    ),
+    is_pub: false,
+    intrinsic: None,
+    extern_symbol: None,
+    is_async: false,
+    nocancel_: false,
+    self_mutable: false,
+    receiver: Some("Byte"),
+  }
+  [to_hex_digit, to_hex]
+}
+
+///|
 /// Built-in `Failure` exception (core `exception Failure`): a
 /// single-variant enum whose one variant `Failure` carries a single
 /// `String` payload (core's `Failure` is a suberror with a message).
@@ -28050,7 +30424,15 @@ fn builtin_failure_decl() -> SubEnum {
   {
     name: "Failure",
     type_params: [],
-    variants: [{ name: "Failure", args: [TyString], labels: [None], is_optional: [false], }],
+    variants: [
+      {
+        name: "Failure",
+        args: [TyString],
+        labels: [None],
+        is_optional: [false],
+        mut_args: [false],
+      },
+    ],
     is_pub: false,
   }
 }
@@ -28169,6 +30551,24 @@ fn builtin_traits() -> Array[SubTrait] {
     ]),
     trait_decl("Shr", [], [
       method("shr", [("other", TyInt)], self_ty, true),
+    ]),
+    // The `lexbuf` scanner protocols: `lexscan` resolves the
+    // three methods by `find_impl` on the target's type. The
+    // trait declarations themselves live in the unmerged
+    // `lexbuf` package (like `builtin`'s traits), so the
+    // synthesized shapes match core's (`fn scan_input(Self) ->
+    // StringView`, `fn scan_cursor(Self) -> Int32`,
+    // `fn set_scan_cursor(Self, Int32) -> Unit`); `BytesScannable`
+    // differs only in the `BytesView` input.
+    trait_decl("Scannable", [], [
+      method("scan_input", [], TyStringView, true),
+      method("scan_cursor", [], TyInt, true),
+      method("set_scan_cursor", [("cursor", TyInt)], TyUnit, true),
+    ]),
+    trait_decl("BytesScannable", [], [
+      method("scan_input", [], TyBytesView, true),
+      method("scan_cursor", [], TyInt, true),
+      method("set_scan_cursor", [("cursor", TyInt)], TyUnit, true),
     ]),
   ]
 }
@@ -28936,6 +31336,14 @@ fn collect_name_refs(
           collect_name_refs(body, pat_bound, out)
           return ()
         }
+        Some(GIsGuard(scrutinee, pattern, predicate)) => {
+          collect_name_refs(scrutinee, extended, out)
+          let pat_bound = extended.copy()
+          collect_pattern_bindings(pattern, pat_bound)
+          collect_name_refs(predicate, pat_bound, out)
+          collect_name_refs(body, pat_bound, out)
+          return ()
+        }
       }
       collect_name_refs(body, extended, out)
     }
@@ -29278,6 +31686,10 @@ fn collect_name_refs(
       collect_name_refs(index, bound, out)
       collect_name_refs(value, bound, out)
     }
+    SIndexGet(array, index) => {
+      collect_name_refs(array, bound, out)
+      collect_name_refs(index, bound, out)
+    }
     SLength(target) => collect_name_refs(target, bound, out)
     SPush(target, value) => {
       collect_name_refs(target, bound, out)
@@ -29385,6 +31797,7 @@ fn collect_name_refs(
       collect_name_refs(radix, bound, out)
     }
     SByteConv(target) => collect_name_refs(target, bound, out)
+    SInt16Conv(target, _) => collect_name_refs(target, bound, out)
     SLNot(target) => collect_name_refs(target, bound, out)
     SCharFromInt(target) => collect_name_refs(target, bound, out)
     SCharToInt(target) => collect_name_refs(target, bound, out)
@@ -29501,6 +31914,11 @@ fn collect_name_refs(
       collect_name_refs(src, bound, out)
       collect_name_refs(src_offset, bound, out)
       collect_name_refs(length, bound, out)
+    }
+    SFixedArrayBlitFromBytesView(target, bytes_offset, src) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(bytes_offset, bound, out)
+      collect_name_refs(src, bound, out)
     }
     SUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) => {
       collect_name_refs(src, bound, out)
@@ -29693,6 +32111,10 @@ fn collect_name_refs(
       collect_name_refs(target, bound, out)
       collect_name_refs(other, bound, out)
     }
+    SJoin(target, other) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(other, bound, out)
+    }
     SArrayView(target, start_opt, end_opt) => {
       collect_name_refs(target, bound, out)
       match start_opt {
@@ -29726,7 +32148,7 @@ fn collect_name_refs(
         None => ()
       }
     }
-    SSubstring(target, start, end_opt) => {
+    SSubstring(target, start, end_opt, _) => {
       collect_name_refs(target, bound, out)
       collect_name_refs(start, bound, out)
       match end_opt {
@@ -29797,6 +32219,14 @@ fn collect_name_refs(
       collect_name_refs(target, bound, out)
       collect_name_refs(sep, bound, out)
     }
+    SHasAffix(target, needle, _) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(needle, bound, out)
+    }
+    SStripAffix(target, needle, _) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(needle, bound, out)
+    }
     SStringTrim(target, chars_opt) => {
       collect_name_refs(target, bound, out)
       match chars_opt {
@@ -29817,6 +32247,10 @@ fn collect_name_refs(
         Some(chars) => collect_name_refs(chars, bound, out)
         None => ()
       }
+    }
+    SRepeat(target, count) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(count, bound, out)
     }
     SStringCase(target, _) => collect_name_refs(target, bound, out)
     SStringCodeUnits(target) => collect_name_refs(target, bound, out)
@@ -30553,7 +32987,7 @@ fn rewrite_reexport_refs(
         extended.push(name)
       }
       let body_bound = match guard_opt {
-        Some(GIs(_, pattern)) => {
+        Some(GIs(_, pattern)) | Some(GIsGuard(_, pattern, _)) => {
           let pat_bound = extended.copy()
           collect_pattern_bindings(pattern, pat_bound)
           pat_bound
@@ -30566,6 +33000,14 @@ fn rewrite_reexport_refs(
           Some(GBool(rewrite_reexport_refs(guard_expr, extended, table)))
         Some(GIs(scrutinee, pattern)) =>
           Some(GIs(rewrite_reexport_refs(scrutinee, extended, table), pattern))
+        Some(GIsGuard(scrutinee, pattern, predicate)) =>
+          Some(
+            GIsGuard(
+              rewrite_reexport_refs(scrutinee, extended, table),
+              pattern,
+              rewrite_reexport_refs(predicate, body_bound, table),
+            ),
+          )
       }
       SListComp(
         names,
@@ -30832,6 +33274,8 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(index, bound, table),
       )
     SByteConv(target) => SByteConv(rewrite_reexport_refs(target, bound, table))
+    SInt16Conv(target, is_int16) =>
+      SInt16Conv(rewrite_reexport_refs(target, bound, table), is_int16)
     SLNot(target) => SLNot(rewrite_reexport_refs(target, bound, table))
     SCharFromInt(target) =>
       SCharFromInt(rewrite_reexport_refs(target, bound, table))
@@ -30978,6 +33422,12 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(src, bound, table),
         rewrite_reexport_refs(src_offset, bound, table),
         rewrite_reexport_refs(length, bound, table),
+      )
+    SFixedArrayBlitFromBytesView(target, bytes_offset, src) =>
+      SFixedArrayBlitFromBytesView(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(bytes_offset, bound, table),
+        rewrite_reexport_refs(src, bound, table),
       )
     SUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) =>
       SUninitMakeWithBlit(
@@ -31211,6 +33661,11 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(target, bound, table),
         rewrite_reexport_refs(other, bound, table),
       )
+    SJoin(target, other) =>
+      SJoin(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(other, bound, table),
+      )
     SArrayView(target, start_opt, end_opt) =>
       SArrayView(
         rewrite_reexport_refs(target, bound, table),
@@ -31247,7 +33702,7 @@ fn rewrite_reexport_refs(
           None => None
         },
       )
-    SSubstring(target, start, end_opt) =>
+    SSubstring(target, start, end_opt, unsafe) =>
       SSubstring(
         rewrite_reexport_refs(target, bound, table),
         rewrite_reexport_refs(start, bound, table),
@@ -31255,6 +33710,7 @@ fn rewrite_reexport_refs(
           Some(e) => Some(rewrite_reexport_refs(e, bound, table))
           None => None
         },
+        unsafe,
       )
     SStringFind(target, other) =>
       SStringFind(
@@ -31597,6 +34053,18 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(target, bound, table),
         rewrite_reexport_refs(sep, bound, table),
       )
+    SHasAffix(target, needle, is_prefix) =>
+      SHasAffix(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(needle, bound, table),
+        is_prefix,
+      )
+    SStripAffix(target, needle, is_prefix) =>
+      SStripAffix(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(needle, bound, table),
+        is_prefix,
+      )
     SStringTrim(target, chars_opt) =>
       SStringTrim(
         rewrite_reexport_refs(target, bound, table),
@@ -31620,6 +34088,11 @@ fn rewrite_reexport_refs(
           Some(c) => Some(rewrite_reexport_refs(c, bound, table))
           None => None
         },
+      )
+    SRepeat(target, count) =>
+      SRepeat(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(count, bound, table),
       )
     SStringCase(target, flag) =>
       SStringCase(rewrite_reexport_refs(target, bound, table), flag)
@@ -31811,7 +34284,7 @@ fn rewrite_variant_refs(
         extended.push(name)
       }
       let body_bound = match guard_opt {
-        Some(GIs(_, pattern)) => {
+        Some(GIs(_, pattern)) | Some(GIsGuard(_, pattern, _)) => {
           let pat_bound = extended.copy()
           collect_pattern_bindings(pattern, pat_bound)
           pat_bound
@@ -31835,6 +34308,18 @@ fn rewrite_variant_refs(
                 scrutinee, extended, variant_aliases, qualified_variants, reexported_variant_forms,
               ),
               rewrite_pattern(pattern),
+            ),
+          )
+        Some(GIsGuard(scrutinee, pattern, predicate)) =>
+          Some(
+            GIsGuard(
+              rewrite_variant_refs(
+                scrutinee, extended, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+              rewrite_pattern(pattern),
+              rewrite_variant_refs(
+                predicate, body_bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
             ),
           )
       }
@@ -32321,6 +34806,13 @@ fn rewrite_variant_refs(
           target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
+    SInt16Conv(target, is_int16) =>
+      SInt16Conv(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        is_int16,
+      )
     SLNot(target) =>
       SLNot(
         rewrite_variant_refs(
@@ -32625,6 +35117,18 @@ fn rewrite_variant_refs(
         ),
         rewrite_variant_refs(
           length, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SFixedArrayBlitFromBytesView(target, bytes_offset, src) =>
+      SFixedArrayBlitFromBytesView(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          bytes_offset, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          src, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
     SUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) =>
@@ -33134,6 +35638,15 @@ fn rewrite_variant_refs(
           other, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
+    SJoin(target, other) =>
+      SJoin(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          other, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
     SArrayView(target, start_opt, end_opt) =>
       SArrayView(
         rewrite_variant_refs(
@@ -33206,7 +35719,7 @@ fn rewrite_variant_refs(
           None => None
         },
       )
-    SSubstring(target, start, end_opt) =>
+    SSubstring(target, start, end_opt, unsafe) =>
       SSubstring(
         rewrite_variant_refs(
           target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
@@ -33223,6 +35736,7 @@ fn rewrite_variant_refs(
             )
           None => None
         },
+        unsafe,
       )
     SStringFind(target, needle) =>
       SStringFind(
@@ -33269,6 +35783,26 @@ fn rewrite_variant_refs(
           sep, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
+    SHasAffix(target, needle, is_prefix) =>
+      SHasAffix(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          needle, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        is_prefix,
+      )
+    SStripAffix(target, needle, is_prefix) =>
+      SStripAffix(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          needle, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        is_prefix,
+      )
     SStringTrim(target, chars_opt) =>
       SStringTrim(
         rewrite_variant_refs(
@@ -33313,6 +35847,15 @@ fn rewrite_variant_refs(
             )
           None => None
         },
+      )
+    SRepeat(target, count) =>
+      SRepeat(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          count, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
       )
     SStringCase(target, upper) =>
       SStringCase(
@@ -35034,8 +37577,13 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       }
       TELength(target) => walk(target)
       TEPush(_, value) => walk(value)
+      TEPushExpr(target, value) => { walk(target); walk(value) }
       TEAppend(_, other) => walk(other)
       TEMap(target, fun) => {
+        walk(target)
+        walk(fun)
+      }
+      TEOptionMap(target, fun, _, _) => {
         walk(target)
         walk(fun)
       }
@@ -35103,6 +37651,10 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(target)
         walk(other)
       }
+      TEJoin(target, other) => {
+        walk(target)
+        walk(other)
+      }
       TEArrayView(target, start_opt, end_opt) => {
         walk(target)
         match start_opt {
@@ -35137,6 +37689,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         }
       }
       TEByteConv(argument) => walk(argument)
+      TEInt16Conv(argument, _) => walk(argument)
       TELNot(argument) => walk(argument)
       TECharFromInt(argument) => walk(argument)
       TECharToInt(argument) => walk(argument)
@@ -35170,6 +37723,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       TEIsEmpty(target) => walk(target)
       TEArrayLast(target) => walk(target)
       TEArrayPop(_, _) => ()
+      TEArrayPopExpr(target, _) => walk(target)
       TEStringToBytes(target) => walk(target)
       TEBytesToArray(target) => walk(target)
       TEBytesAdd(lhs, rhs) => {
@@ -35306,6 +37860,11 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(src_offset)
         walk(length)
       }
+      TEFixedArrayBlitFromBytesView(target, bytes_offset, src) => {
+        walk(target)
+        walk(bytes_offset)
+        walk(src)
+      }
       TEFixedArrayCopySelf(target) => walk(target)
       TEUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) => {
         walk(src)
@@ -35364,7 +37923,11 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(target)
         walk(sub)
       }
-      TESubstring(target, start, end_opt) => {
+      TEStringContainsCodeUnit(target, code) => {
+        walk(target)
+        walk(code)
+      }
+      TESubstring(target, start, end_opt, _) => {
         walk(target)
         walk(start)
         match end_opt {
@@ -35392,6 +37955,12 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(pattern)
       }
       TELexScan(target, _, cases, _, _, _) => {
+        walk(target)
+        for case_ in cases {
+          walk(case_.body)
+        }
+      }
+      TELexScanProtocol(target, _, cases, _) => {
         walk(target)
         for case_ in cases {
           walk(case_.body)
@@ -35450,6 +38019,12 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(start)
         walk(end)
       }
+      TEStringUnsafeView(target, start, end) => {
+        walk(target)
+        walk(start)
+        walk(end)
+      }
+
       TEBytesReadInt(target, index, _) => {
         walk(target)
         walk(index)
@@ -35516,6 +38091,14 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(target_expr)
         walk(sep)
       }
+      TEHasAffix(target, needle, _) => {
+        walk(target)
+        walk(needle)
+      }
+      TEStripAffix(target, needle, _) => {
+        walk(target)
+        walk(needle)
+      }
       TEStringTrim(target, chars_opt) => {
         walk(target)
         match chars_opt {
@@ -35536,6 +38119,10 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
           Some(chars) => walk(chars)
           None => ()
         }
+      }
+      TERepeat(target, count) => {
+        walk(target)
+        walk(count)
       }
       TEStringCase(target, _) => walk(target)
       TEClosure(_, _, _, body, _) => walk(body)
@@ -35694,6 +38281,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       TEHashMapCopy(target) => walk(target)
       TEHashSetCopy(target) => walk(target)
       TEHashMapIter(_) => ()
+      TEHashMapIterValue(target) => walk(target)
       TEHashMapKeys(target) => walk(target)
       TEHashMapValues(target) => walk(target)
       TEHashSetIter(_) => ()
@@ -36016,7 +38604,7 @@ fn check_program(
         program.funcs
       } else {
         program.funcs + builtin_stringbuilder_funcs()
-      }) + builtin_escape_funcs(),
+      }) + builtin_escape_funcs() + builtin_byte_to_hex_func(),
     effects: program.effects,
     structs: program.structs,
     enums: program.enums,
@@ -37339,8 +39927,13 @@ fn collect_container_types(
         }
         TELength(target) => walk(target)
         TEPush(_, value) => walk(value)
+      TEPushExpr(target, value) => { walk(target); walk(value) }
         TEAppend(_, other) => walk(other)
         TEMap(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEOptionMap(target, fun, _, _) => {
           walk(target)
           walk(fun)
         }
@@ -37408,6 +40001,10 @@ fn collect_container_types(
           walk(target)
           walk(other)
         }
+        TEJoin(target, other) => {
+          walk(target)
+          walk(other)
+        }
         TEArrayView(target, start_opt, end_opt) => {
           walk(target)
           match start_opt {
@@ -37442,6 +40039,7 @@ fn collect_container_types(
           }
         }
         TEByteConv(argument) => walk(argument)
+        TEInt16Conv(argument, _) => walk(argument)
         TELNot(argument) => walk(argument)
         TECharFromInt(argument) => walk(argument)
         TECharToInt(argument) => walk(argument)
@@ -37475,6 +40073,7 @@ fn collect_container_types(
         TEIsEmpty(target) => walk(target)
       TEArrayLast(target) => walk(target)
       TEArrayPop(_, _) => ()
+      TEArrayPopExpr(target, _) => walk(target)
         TEStringToBytes(target) => walk(target)
         TEBytesToArray(target) => walk(target)
         TEBytesAdd(lhs, rhs) => {
@@ -37611,6 +40210,11 @@ fn collect_container_types(
           walk(src_offset)
           walk(length)
         }
+        TEFixedArrayBlitFromBytesView(target, bytes_offset, src) => {
+          walk(target)
+          walk(bytes_offset)
+          walk(src)
+        }
         TEFixedArrayCopySelf(target) => walk(target)
         TEUninitMakeWithBlit(
           src,
@@ -37675,7 +40279,11 @@ fn collect_container_types(
           walk(target)
           walk(sub)
         }
-        TESubstring(target, start, end_opt) => {
+        TEStringContainsCodeUnit(target, code) => {
+          walk(target)
+          walk(code)
+        }
+        TESubstring(target, start, end_opt, _) => {
           walk(target)
           walk(start)
           match end_opt {
@@ -37711,6 +40319,12 @@ fn collect_container_types(
           walk(pattern)
         }
         TELexScan(target, _, cases, _, _, _) => {
+          walk(target)
+          for case_ in cases {
+            walk(case_.body)
+          }
+        }
+        TELexScanProtocol(target, _, cases, _) => {
           walk(target)
           for case_ in cases {
             walk(case_.body)
@@ -37761,6 +40375,12 @@ fn collect_container_types(
           walk(start)
           walk(end)
         }
+        TEStringUnsafeView(target, start, end) => {
+          walk(target)
+          walk(start)
+          walk(end)
+        }
+
         TEBytesReadInt(target, index, _) => {
           walk(target)
           walk(index)
@@ -37827,6 +40447,14 @@ fn collect_container_types(
           walk(target_expr)
           walk(sep)
         }
+        TEHasAffix(target, needle, _) => {
+          walk(target)
+          walk(needle)
+        }
+        TEStripAffix(target, needle, _) => {
+          walk(target)
+          walk(needle)
+        }
         TEStringTrim(target, chars_opt) => {
           walk(target)
           match chars_opt {
@@ -37847,6 +40475,10 @@ fn collect_container_types(
             Some(chars) => walk(chars)
             None => ()
           }
+        }
+        TERepeat(target, count) => {
+          walk(target)
+          walk(count)
         }
         TEStringCase(target, _) => walk(target)
         TEClosure(_, _, _, body, _) => walk(body)
@@ -38005,6 +40637,7 @@ fn collect_container_types(
         TEHashMapCopy(target) => walk(target)
         TEHashSetCopy(target) => walk(target)
         TEHashMapIter(_) => ()
+        TEHashMapIterValue(target) => walk(target)
         TEHashMapKeys(target) => walk(target)
         TEHashMapValues(target) => walk(target)
         TEHashSetIter(_) => ()
@@ -38427,8 +41060,13 @@ fn collect_tuple_types(
         }
         TELength(target) => walk(target)
         TEPush(_, value) => walk(value)
+      TEPushExpr(target, value) => { walk(target); walk(value) }
         TEAppend(_, other) => walk(other)
         TEMap(target, fun) => {
+          walk(target)
+          walk(fun)
+        }
+        TEOptionMap(target, fun, _, _) => {
           walk(target)
           walk(fun)
         }
@@ -38496,6 +41134,10 @@ fn collect_tuple_types(
           walk(target)
           walk(other)
         }
+        TEJoin(target, other) => {
+          walk(target)
+          walk(other)
+        }
         TEArrayView(target, start_opt, end_opt) => {
           walk(target)
           match start_opt {
@@ -38530,6 +41172,7 @@ fn collect_tuple_types(
           }
         }
         TEByteConv(argument) => walk(argument)
+        TEInt16Conv(argument, _) => walk(argument)
         TELNot(argument) => walk(argument)
         TECharFromInt(argument) => walk(argument)
         TECharToInt(argument) => walk(argument)
@@ -38563,6 +41206,7 @@ fn collect_tuple_types(
         TEIsEmpty(target) => walk(target)
       TEArrayLast(target) => walk(target)
       TEArrayPop(_, _) => ()
+      TEArrayPopExpr(target, _) => walk(target)
         TEStringToBytes(target) => walk(target)
         TEBytesToArray(target) => walk(target)
         TEBytesAdd(lhs, rhs) => {
@@ -38699,6 +41343,11 @@ fn collect_tuple_types(
           walk(src_offset)
           walk(length)
         }
+        TEFixedArrayBlitFromBytesView(target, bytes_offset, src) => {
+          walk(target)
+          walk(bytes_offset)
+          walk(src)
+        }
         TEFixedArrayCopySelf(target) => walk(target)
         TEUninitMakeWithBlit(
           src,
@@ -38763,7 +41412,11 @@ fn collect_tuple_types(
           walk(target)
           walk(sub)
         }
-        TESubstring(target, start, end_opt) => {
+        TEStringContainsCodeUnit(target, code) => {
+          walk(target)
+          walk(code)
+        }
+        TESubstring(target, start, end_opt, _) => {
           walk(target)
           walk(start)
           match end_opt {
@@ -38799,6 +41452,12 @@ fn collect_tuple_types(
           walk(pattern)
         }
         TELexScan(target, _, cases, _, _, _) => {
+          walk(target)
+          for case_ in cases {
+            walk(case_.body)
+          }
+        }
+        TELexScanProtocol(target, _, cases, _) => {
           walk(target)
           for case_ in cases {
             walk(case_.body)
@@ -38849,6 +41508,12 @@ fn collect_tuple_types(
           walk(start)
           walk(end)
         }
+        TEStringUnsafeView(target, start, end) => {
+          walk(target)
+          walk(start)
+          walk(end)
+        }
+
         TEBytesReadInt(target, index, _) => {
           walk(target)
           walk(index)
@@ -38915,6 +41580,14 @@ fn collect_tuple_types(
           walk(target_expr)
           walk(sep)
         }
+        TEHasAffix(target, needle, _) => {
+          walk(target)
+          walk(needle)
+        }
+        TEStripAffix(target, needle, _) => {
+          walk(target)
+          walk(needle)
+        }
         TEStringTrim(target, chars_opt) => {
           walk(target)
           match chars_opt {
@@ -38935,6 +41608,10 @@ fn collect_tuple_types(
             Some(chars) => walk(chars)
             None => ()
           }
+        }
+        TERepeat(target, count) => {
+          walk(target)
+          walk(count)
         }
         TEStringCase(target, _) => walk(target)
         TEClosure(_, _, _, body, _) => walk(body)
@@ -39093,6 +41770,7 @@ fn collect_tuple_types(
         TEHashMapCopy(target) => walk(target)
         TEHashSetCopy(target) => walk(target)
         TEHashMapIter(_) => ()
+        TEHashMapIterValue(target) => walk(target)
         TEHashMapKeys(target) => walk(target)
         TEHashMapValues(target) => walk(target)
         TEHashSetIter(_) => ()

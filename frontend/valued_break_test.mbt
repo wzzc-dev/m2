@@ -251,6 +251,62 @@ test "Unit nobreak accepts valued break ()" {
 }
 
 ///|
+test "iterator for valued break without a nobreak block" {
+  // `for offset = ctx.offset { ... break offset ... }`: no condition
+  // and no fall-through exit, so the valued break is the loop value
+  // even without a `nobreak` block.
+  let source =
+    #|fn lex_skip(end : Int, offset : Int) -> Int {
+    #|  for off = offset {
+    #|    if off >= end {
+    #|      break off
+    #|    }
+    #|    continue off + 1
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @lex_skip(i32 %end, i32 %offset)")
+  assert_has(ir, "for_merge_")
+}
+
+///|
+test "iterator for valued break of incompatible types is rejected" {
+  expect_failure(
+    (
+      #|fn f(c : Bool) -> Int {
+      #|  for off = 0 {
+      #|    if c {
+      #|      break 1
+      #|    } else {
+      #|      break "x"
+      #|    }
+      #|  }
+      #|}
+    ),
+    "for loop: break values have incompatible types",
+  )
+}
+
+///|
+test "for x in code_unit_iter with init binders and nobreak" {
+  let source =
+    #|fn offset_to_position(s : String) -> (Int, Int) {
+    #|  for c in s.code_unit_iter(); line = 1, column = 0 {
+    #|    if c == 10 {
+    #|      break (line + 1, 0)
+    #|    } else {
+    #|      continue line, column + 1
+    #|    }
+    #|  } nobreak {
+    #|    (line, column)
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @offset_to_position(ptr %s)")
+  assert_has(ir, "for_each_array_nobreak_")
+}
+
+///|
 test "errors: valued break in loops without nobreak is rejected" {
   expect_failure(
     (

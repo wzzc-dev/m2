@@ -329,13 +329,16 @@ priv struct SubLexMatchCase {
 /// A plain expression (`GBool`) must be `Bool`; an `is` guard
 /// (`GIs`) pattern-matches its scrutinee, and the pattern's
 /// bindings are in scope in the comprehension body only on a
-/// match. Only a top-level `Is` expression counts as a pattern
-/// guard: `x is P && y` (a `Bin` whose left side is `Is`) is a
-/// plain Bool guard and is rejected as such, since the pattern
-/// bindings would not be visible in the body.
+/// match. An `is` guard with a trailing `&&` predicate
+/// (`GIsGuard`) additionally evaluates the predicate with the
+/// pattern bindings in scope, pushing only on a match and a
+/// true predicate. A bare `Is` or an `Is` through a left-nested
+/// `&&` chain counts as a pattern guard; any other shape is a
+/// plain Bool guard.
 priv enum ListCompGuard {
   GBool(SubExpr)
   GIs(SubExpr, SubPattern)
+  GIsGuard(SubExpr, SubPattern, SubExpr)
 }
 
 ///|
@@ -535,6 +538,11 @@ priv enum SubExpr {
   /// `Int32::to_byte`: low 8 bits). Argument must be `Int` or
   /// `Byte`; result `Byte`.
   SByteConv(SubExpr)
+  /// `Int16(x)` / `UInt16(x)` (core `Int16::Int16` /
+  /// `UInt16::UInt16` identity constructors): an integer argument
+  /// truncated to 16 bits, sign-extended for `Int16` and masked
+  /// for `UInt16`.
+  SInt16Conv(SubExpr, Bool)
   /// `x.lnot()` (core's bitwise NOT on every integer type): flips
   /// all bits within the operand's width. parser 0.4.10 has no `~`
   /// prefix token, so `.lnot()` is the only spelling.
@@ -639,6 +647,11 @@ priv enum SubExpr {
   /// the nearest core spelling is `a + b` via `Add` / `a.append(b)`)
   /// returning a fresh `Array[T]` with the elements of `a` then `b`.
   SConcat(SubExpr, SubExpr)
+  /// `xs.join(sep)`: `Array[String]` / `Array[StringView]` /
+  /// `ArrayView[String]` / `ArrayView[StringView]` /
+  /// `FixedArray[String]` / `ReadOnlyArray[String]` joined with
+  /// `sep` (`String` or `StringView`) into a `String`.
+  SJoin(SubExpr, SubExpr)
   /// `xs[start:end]` / `xs[start:]` / `xs[:end]` / `xs[:]` — a read-only
   /// `ArrayView[T]` into `xs[start..end]` (defaults: start 0, end the
   /// length; out-of-bounds traps via `mb_abort`)
@@ -716,6 +729,11 @@ priv enum SubExpr {
   /// `FixedArray[Byte]` receiver; out-of-range ranges trap.
   /// Result `Unit`.
   SFixedArrayBlitFromBytes(SubExpr, SubExpr, SubExpr, SubExpr, SubExpr)
+  /// `dst.blit_from_bytesview(bytes_offset, src)` (core
+  /// `FixedArray::blit_from_bytesview`): copy `src.length()` bytes
+  /// from the `BytesView` `src` into a `FixedArray[Byte]` receiver
+  /// at `bytes_offset`.
+  SFixedArrayBlitFromBytesView(SubExpr, SubExpr, SubExpr)
   /// `FixedArray::copy(self)` (core `builtin/fixedarray.mbt`):
   /// a fresh `FixedArray` holding a copy of every element.
   /// Result `FixedArray[T]`.
@@ -776,8 +794,11 @@ priv enum SubExpr {
   /// rejected at typecheck).
   STOOwned(SubExpr)
   /// `s.substring(start, end?)` (core `String::substring`, UTF-16 code
-  /// units; out-of-bounds traps via `mb_abort`)
-  SSubstring(SubExpr, SubExpr, SubExpr?)
+  /// units; out-of-bounds traps via `mb_abort`) and
+  /// `s.unsafe_substring(start~, end~)` (core `String::unsafe_substring`,
+  /// unchecked bounds). `unsafe_substring` extracts with the `end`
+  /// present and `unsafe : Bool` marking the unchecked form.
+  SSubstring(SubExpr, SubExpr, SubExpr?, Bool)
   /// `s.find(sub)` / `s.index_of(sub)` (core `String::find` -> `Int?`,
   /// UTF-16 code units; `index_of` is the pre-rename alias spelling).
   /// A `StringView` receiver searches within its window and returns
@@ -816,6 +837,19 @@ priv enum SubExpr {
   SStringTrimStart(SubExpr, SubExpr?)
   /// `s.to_lower()` / `s.to_upper()` (core ASCII-only case fold)
   SStringCase(SubExpr, Bool)
+  /// `s.repeat(n)` (core `String::repeat` -> `String`): the string
+  /// concatenated `n` times; `n < 0` aborts, `n == 0` yields `""`.
+  SRepeat(SubExpr, SubExpr)
+  /// `s.has_prefix(needle)` / `s.has_suffix(needle)` (core
+  /// `String`/`StringView::has_prefix`/`has_suffix` -> `Bool`):
+  /// `is_prefix : Bool` selects the prefix form. The receiver and
+  /// needle may be `String` or `StringView`.
+  SHasAffix(SubExpr, SubExpr, Bool)
+  /// `s.strip_prefix(needle)` / `s.strip_suffix(needle)` (core
+  /// `String`/`StringView::strip_prefix`/`strip_suffix` ->
+  /// `StringView?`): `is_prefix : Bool` selects the prefix form.
+  /// The receiver and needle may be `String` or `StringView`.
+  SStripAffix(SubExpr, SubExpr, Bool)
   /// `s.unsafe_range_equal(start~, other, other_start~, len~)` (core
   /// `String::unsafe_range_equal`): compares `len` UTF-16 code units
   /// at offsets `start` / `other_start` of `s` / `other`. Synthesized
@@ -1447,6 +1481,10 @@ priv struct SubVariant {
   /// `?` form to wrap its value in `Some`.
   labels : Array[String?]
   is_optional : Array[Bool]
+  /// Per-argument `mut` flags (parallel to `args`): a `mut x~`
+  /// variant parameter is a mutable field of the variant payload,
+  /// assignable through a pattern-bound alias (`frame.i = ...`).
+  mut_args : Array[Bool]
 }
 
 ///|
@@ -1816,6 +1854,15 @@ priv struct ExtractCtx {
   /// before the builtin container arms. Filled by
   /// `extract_program_with_prefix` in a first pass.
   declared_types : Map[String, Bool]
+  /// Effective internal names of every variant declared by this
+  /// package's enums (`<alias>__Variant` when extracted under a
+  /// prefix, else the bare name). A local variant shadows a
+  /// prelude container spelling of the same name (`Map` in
+  /// `debug`, whose `enum Repr` has a `Map` variant): a bare
+  /// `Map(...)` call is the variant construction, not the
+  /// `HashMap` container constructor. Filled by
+  /// `extract_program_with_prefix` in a first pass.
+  enum_variants : Map[String, Bool]
   /// MoonBit compile target the source is being extracted for
   /// (`"native"`, `"wasm"`, `"js"` or `"wasm-gc"`). Used to
   /// evaluate `#cfg` predicates: a declaration guarded by a
@@ -3335,6 +3382,12 @@ fn extract_type(
         // never merged); normalize like the other builtins so
         // typecheck's synthesized declaration resolves it.
         _ if name.ends_with("__StringBuilder") => "StringBuilder"
+        // The `hashmap`/`hashset` packages' own spellings of the
+        // prelude containers (`@hashmap.HashMap[K, V]` /
+        // `@hashset.HashSet[T]`) normalize to the bare builtin
+        // container names, like `@float.Float`.
+        _ if name.ends_with("__HashMap") => "HashMap"
+        _ if name.ends_with("__HashSet") => "HashSet"
         _ => name
       }
       // A type alias (`type Tuple2[A, B] = (A, B)`) expands by
@@ -3458,6 +3511,7 @@ fn extract_type(
             | TyEnum(_)
             | TyTuple(_)
             | TyFn(_, _, _)
+            | TyIter(_)
             | TyAny => TyArray(elem)
             other =>
               raise error_at(
@@ -4391,6 +4445,27 @@ fn extract_pattern_constant(
 }
 
 ///|
+/// The literal pattern for a folded constant's value, or `None`
+/// when the value is not a scalar literal a pattern can spell
+/// (a degraded `let` keeps a placeholder `SUnitLit`, an enum
+/// construction has no literal-pattern form). Mirrors the
+/// `SubExpr` literals `fold_const_expr_with_consts` produces.
+fn const_literal_pattern(value : SubExpr) -> SubPattern? {
+  match value {
+    SIntLit(v) => Some(SPIntLit(v))
+    SInt64Lit(v) => Some(SPInt64Lit(v))
+    SUIntLit(v) => Some(SPUIntLit(v))
+    SUInt64Lit(v) => Some(SPUInt64Lit(v))
+    SByteLit(v) => Some(SPByteLit(v))
+    SCharLit(v) => Some(SPCharLit(v))
+    SBoolLit(v) => Some(SPBoolLit(v))
+    SFloatLit(v) => Some(SPFloatLit(v))
+    SDoubleLit(v) => Some(SPDoubleLit(v))
+    _ => None
+  }
+}
+
+///|
 /// Expand a `StringSpread` / `BytesSpread` array-pattern item
 /// (`[.. "::", .. tail]`) into one literal pattern per code unit
 /// or byte; a `ConstSpread` names a top-level constant whose
@@ -4475,6 +4550,26 @@ fn extract_pattern(
     Constraint(loc~, ..) =>
       raise error_at(loc, "typed patterns are not supported in the subset")
     Constr(constr~, args~, is_open~, loc~) => {
+      // A bare capitalized pattern naming a top-level constant of
+      // this package (`MIN..MAX` range bounds) parses as a
+      // constructor, not a `Constant`. Fold it to the constant's
+      // literal pattern when it has no arguments and the name is
+      // in the (already-folded) `const_table` — the same
+      // disambiguation the `Constr` expression arm makes against
+      // enum variants. A `using`-bound or unbound name keeps the
+      // variant path: its literal is not known at extraction.
+      match constr.extra_info {
+        NoExtraInfo if args is None =>
+          match ctx.const_table.get(constr.name.name) {
+            Some(decl) =>
+              match const_literal_pattern(decl.value) {
+                Some(pat) => return pat
+                None => ()
+              }
+            None => ()
+          }
+        _ => ()
+      }
       // An open pattern (`Variant(a, ..)`) binds only the written
       // prefix of the variant's fields; the remaining fields are
       // wildcards. `args` carries just the prefix, and typecheck /
@@ -5411,6 +5506,121 @@ fn regex_pattern_source_capturing(
   }
 }
 
+///|
+/// Extract an `if` / `guard` condition that is `scrutinee is pat`
+/// possibly wrapped in a left-nested `&&` chain, returning the
+/// two-case match whose first case carries the pattern (and the
+/// remaining `&&` chain as its guard, evaluated with the pattern
+/// bindings in scope) and whose second case is the else branch.
+/// Returns `None` when the condition is not an `Is` (possibly
+/// through `&&`), leaving the caller to extract a plain `SIf`.
+/// The then/else branch extraction order mirrors `extract_case`:
+/// pattern bindings are pushed while the guard and the then
+/// branch are extracted, popped before the else branch.
+fn extract_is_condition(
+  cond : @syntax.Expr,
+  then_expr : @syntax.Expr,
+  else_expr : @syntax.Expr?,
+  ctx : ExtractCtx,
+) -> SubExpr? raise FrontendError {
+  match unwrap_is_and_chain(cond) {
+    None => None
+    Some((is_expr, is_pat)) =>
+      match is_pat {
+        // A bare `_` / binding pattern always matches: the then
+        // branch is unconditional (a catch-all first match case
+        // would trip the catch-all-must-be-last rule); the else
+        // branch is dead but still extracted.
+        Any(..) | Var(_) => {
+          let _ = extract_expr(is_expr, ctx)
+          let then_ = extract_expr(then_expr, ctx)
+          match else_expr {
+            Some(e) => {
+              let _ = extract_expr(e, ctx)
+            }
+            None => ()
+          }
+          Some(then_)
+        }
+        _ => {
+          let scrutinee = extract_expr(is_expr, ctx)
+          let pattern = extract_pattern(is_pat, ctx)
+          let bound = pattern_bound_names(is_pat)
+          for name in bound {
+            ctx.bound_names.push(name)
+          }
+          let guard_ = match collect_is_guard_chain(cond) {
+            Some(guard_expr) => Some(extract_expr(guard_expr, ctx))
+            None => None
+          }
+          let then_ = extract_expr(then_expr, ctx)
+          let mut i = 0
+          while i < bound.length() {
+            let _ = ctx.bound_names.pop()
+            i = i + 1
+          }
+          let else_ = match else_expr {
+            Some(e) => extract_expr(e, ctx)
+            None => SUnitLit
+          }
+          Some(SMatch(scrutinee, [
+            { pattern, guard_, body: then_, },
+            { pattern: SPWild, guard_: None, body: else_, },
+          ]))
+        }
+      }
+  }
+}
+
+///|
+/// The right-hand operand of a left-nested `&&` chain over an
+/// `Is` condition (`scrutinee is pat && g1 && g2`): `g1 && g2`
+/// itself, so nested guards keep their own short-circuit shape
+/// and are evaluated as one expression after the pattern test.
+/// Returns `None` when the condition is a bare `Is`.
+fn collect_is_guard_chain(
+  cond : @syntax.Expr,
+) -> @syntax.Expr? raise FrontendError {
+  match cond {
+    Infix(op~, lhs~, rhs~, ..) =>
+      match extract_long_ident(op.name) {
+        "&&" =>
+          match unwrap_is_and_chain(lhs) {
+            Some(_) => Some(rhs)
+            None => None
+          }
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+/// Extract the predicate of an `is` guard chain: the part of
+/// `cond` after the leftmost `Is`, rebuilding any remaining
+/// left-nested `&&` spine (`(scrutinee is pat && g1) && g2` ->
+/// `SBin("&&", g1, g2)`), so every predicate conjunct is checked
+/// exactly once and the scrutinee/pattern are not re-extracted.
+/// The caller must have established `unwrap_is_and_chain(cond)`
+/// is `Some`, so the recursion terminates at the `Is` leaf.
+fn extract_is_guard_residual(
+  cond : @syntax.Expr,
+  ctx : ExtractCtx,
+) -> SubExpr raise FrontendError {
+  match cond {
+    Infix(op~, lhs~, rhs~, ..) =>
+      match extract_long_ident(op.name) {
+        "&&" =>
+          match lhs {
+            Is(..) => extract_expr(rhs, ctx)
+            _ => SBin("&&", extract_is_guard_residual(lhs, ctx), extract_expr(rhs, ctx))
+          }
+        _ => raise FrontendError("list comprehension 'is' guard chain must use '&&'")
+      }
+    _ => raise FrontendError("list comprehension 'is' guard chain must use '&&'")
+  }
+}
+
 fn extract_expr(
   expr : @syntax.Expr,
   ctx : ExtractCtx,
@@ -5749,6 +5959,13 @@ fn extract_expr(
               )
             }
             SByteConv(arguments[0])
+          } else if name == "Int16" || name == "UInt16" {
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'\{name}' takes exactly one argument in the subset",
+              )
+            }
+            SInt16Conv(arguments[0], name == "Int16")
           } else if name == "HashMap" {
             // Core `hashmap.HashMap::HashMap` / `from_array`: one
             // array literal argument of `(key, value)` tuples.
@@ -5788,6 +6005,7 @@ fn extract_expr(
                 @syntax.NoExtraInfo => true
                 _ => false
               }
+              let is_bare_map_constr = is_bare_ctor
               if is_bare_ctor &&
                 ctx.builtin_methods.contains(
                   constr.name.name + "::" + constr.name.name,
@@ -5951,6 +6169,15 @@ fn extract_expr(
                   )
                 }
                 SByteConv(arguments[0])
+              } else if constr.name.name == "Int16" ||
+                constr.name.name == "UInt16" {
+                if arguments.length() != 1 {
+                  raise error_at(
+                    loc,
+                    "'\{constr.name.name}' takes exactly one argument in the subset",
+                  )
+                }
+                SInt16Conv(arguments[0], constr.name.name == "Int16")
               } else if constr.name.name == "Iter" {
                 // `Iter(next)` (core `Iter::Iter`, the direct-call
                 // spelling of `Iter(...) < | next`): the parser
@@ -5981,6 +6208,23 @@ fn extract_expr(
                 } else {
                   SHashSetNew(arguments[0])
                 }
+              } else if constr.name.name == "Map" &&
+                is_bare_map_constr &&
+                !ctx.enum_variants.contains(variant_name) {
+                // `Map([...])` is the prelude spelling of the same
+                // `TyMap` container as `HashMap` (like `Map[K, V]`
+                // in `extract_type` and `Map::from_iter` above).
+                // A qualified `Type::Map` / `@alias.Map` spelling
+                // (non-`NoExtraInfo`) or a local enum variant named
+                // `Map` (`debug`'s `Repr::Map`) keeps the enum
+                // construction path below.
+                if arguments.length() != 1 {
+                  raise error_at(
+                    loc,
+                    "'Map' takes exactly one argument in the subset",
+                  )
+                }
+                SHashMapNew(arguments[0])
               } else if constr.name.name == "StringBuilder" {
                 // The builtin `StringBuilder` constructor is spelled
                 // bare (`StringBuilder()` / `StringBuilder(capacity=5)`)
@@ -6097,12 +6341,16 @@ fn extract_expr(
                       "unsupported 'Bytes::\{method_name.name}' in the subset",
                     )
                 }
-              } else if bare_receiver == "HashMap" {
+              } else if bare_receiver == "HashMap" || bare_receiver == "Map" {
+                // Core `Map` is the prelude spelling of the same
+                // `TyMap` container as `HashMap` (`builtin/
+                // linked_hash_map.mbt` vs `hashmap.HashMap`), so
+                // both spellings build through the same drain.
                 match method_name.name {
                   "from_iter" => {
                     if arguments.length() != 1 {
                       raise error_at(
-                        loc, "'HashMap::from_iter' takes exactly one argument in the subset",
+                        loc, "'\{bare_receiver}::from_iter' takes exactly one argument in the subset",
                       )
                     }
                     SHashMapFromIter(arguments[0])
@@ -6110,7 +6358,7 @@ fn extract_expr(
                   _ =>
                     raise error_at(
                       loc,
-                      "unsupported 'HashMap::\{method_name.name}' in the subset",
+                      "unsupported '\{bare_receiver}::\{method_name.name}' in the subset",
                     )
                 }
               } else if bare_receiver == "FixedArray" {
@@ -6834,48 +7082,9 @@ fn extract_expr(
       // pattern's bindings are in scope for the then branch only
       // (mirroring `extract_case`); the else branch is extracted
       // without them.
-      match cond {
-        Is(expr~, pat~, ..) =>
-          match pat {
-            // A bare `_` / binding condition matches everything, so
-            // the then branch is unconditional (a catch-all first
-            // match case would trip the catch-all-must-be-last
-            // rule); the else branch is dead but still extracted.
-            Any(..) | Var(_) => {
-              let _ = extract_expr(expr, ctx)
-              extract_expr(ifso, ctx)
-            }
-            _ => {
-              let scrutinee = extract_expr(expr, ctx)
-              let pattern = extract_pattern(pat, ctx)
-              let bound = pattern_bound_names(pat)
-              for name in bound {
-                ctx.bound_names.push(name)
-              }
-              let then_expr = extract_expr(ifso, ctx)
-              let mut i = 0
-              while i < bound.length() {
-                let _ = ctx.bound_names.pop()
-                i = i + 1
-              }
-              let else_expr = match ifnot {
-                Some(e) => Some(extract_expr(e, ctx))
-                None => None
-              }
-              SMatch(scrutinee, [
-                { pattern, guard_: None, body: then_expr, },
-                {
-                  pattern: SPWild,
-                  guard_: None,
-                  body: match else_expr {
-                    Some(e) => e
-                    None => SUnitLit
-                  },
-                },
-              ])
-            }
-          }
-        _ =>
+      match extract_is_condition(cond, ifso, ifnot, ctx) {
+        Some(expr) => expr
+        None =>
           SIf(
             extract_expr(cond, ctx),
             extract_expr(ifso, ctx),
@@ -6918,7 +7127,7 @@ fn extract_expr(
           ])
       }
     }
-    Guard(cond~, otherwise~, body~, exclamation~, guard_loc~, loc~) =>
+    Guard(cond~, otherwise~, body~, exclamation~, guard_loc~, loc~) => {
       // `guard cond else { otherwise }; body` is `if cond { body }
       // else { otherwise }`; `guard! cond; body` is the same with an
       // aborting else. MoonBit `guard` conditions are pure Bool
@@ -6928,48 +7137,18 @@ fn extract_expr(
       // an `Is` condition through the same two-case match the `If`
       // arm uses, with the body as the then branch and the abort
       // synthesis (for `guard!`) as the else branch.
-      match cond {
-        Is(expr~, pat~, ..) =>
-          match pat {
-            // A bare `_` / binding condition matches everything, so
-            // the body is unconditional (a catch-all first match
-            // case would trip the catch-all-must-be-last rule); the
-            // else branch is dead but still extracted.
-            Any(..) | Var(_) => {
-              let _ = extract_expr(expr, ctx)
-              extract_expr(body, ctx)
-            }
-            _ => {
-              let scrutinee = extract_expr(expr, ctx)
-              let pattern = extract_pattern(pat, ctx)
-              let bound = pattern_bound_names(pat)
-              for name in bound {
-                ctx.bound_names.push(name)
-              }
-              let then_expr = extract_expr(body, ctx)
-              let mut i = 0
-              while i < bound.length() {
-                let _ = ctx.bound_names.pop()
-                i = i + 1
-              }
-              let else_expr = match otherwise {
-                Some(e) => extract_expr(e, ctx)
-                None =>
-                  // `guard! ... is pat` without `else`: fall back to
-                  // the `guard!` abort below.
-                  if exclamation {
-                    SPrim("%abort", [SStringLit(guard_bang_message())])
-                  } else {
-                    SUnitLit
-                  }
-              }
-              SMatch(scrutinee, [
-                { pattern, guard_: None, body: then_expr, },
-                { pattern: SPWild, guard_: None, body: else_expr, },
-              ])
-            }
-          }
-        _ =>
+      // An `is` condition (possibly through `&&`) routes through
+      // the two-case match so pattern bindings are in scope for
+      // the body only, except `guard!` with no `else`: the helper
+      // would fall back to `SUnitLit` there, but a bang guard must
+      // abort on a non-match.
+      let guarded = match extract_is_condition(cond, body, otherwise, ctx) {
+        Some(expr) if !exclamation || otherwise is Some(_) => Some(expr)
+        _ => None
+      }
+      match guarded {
+        Some(expr) => expr
+        None =>
           SIf(
             extract_expr(cond, ctx),
             extract_expr(body, ctx),
@@ -6997,6 +7176,7 @@ fn extract_expr(
             },
           )
       }
+    }
     Let(pattern~, expr~, body~, loc~) => {
       // A type annotation on the binding (`let x : T = e`) parses
       // as `Constraint(Var(binder), ty)`: unwrap it and record the
@@ -7384,11 +7564,33 @@ fn extract_expr(
               }
               (Some(GIs(scrutinee, pattern)), body_expr)
             }
-            _ =>
-              (
-                Some(GBool(extract_expr(guard_expr, ctx))),
-                extract_expr(body, ctx),
-              )
+            _ => match unwrap_is_and_chain(guard_expr) {
+              Some((is_expr, is_pat)) => {
+                // `scrutinee is pat && predicate`: the scrutinee is
+                // extracted with only the loop binders in scope;
+                // the pattern bindings are in scope for the
+                // predicate and the body (mirroring `extract_case`).
+                let scrutinee = extract_expr(is_expr, ctx)
+                let pattern = extract_pattern(is_pat, ctx)
+                let bound = pattern_bound_names(is_pat)
+                for name in bound {
+                  ctx.bound_names.push(name)
+                }
+                let predicate = extract_is_guard_residual(guard_expr, ctx)
+                let body_expr = extract_expr(body, ctx)
+                let mut i = 0
+                while i < bound.length() {
+                  let _ = ctx.bound_names.pop()
+                  i = i + 1
+                }
+                (Some(GIsGuard(scrutinee, pattern, predicate)), body_expr)
+              }
+              None =>
+                (
+                  Some(GBool(extract_expr(guard_expr, ctx))),
+                  extract_expr(body, ctx),
+                )
+            }
           }
       }
       for _ in names {
@@ -7561,6 +7763,26 @@ fn extract_expr(
                   "unsupported 'Bytes::\{method_name.name}' in the subset",
                 )
             }
+          }
+          // A capitalized bare name may be a top-level constant
+          // (`MAX_EXPONENT_FAST_PATH.to_int()`), not only an effect
+          // type: a `const_table` hit is an ordinary method call on
+          // the constant value, mirroring the bare-`Constr` arm.
+          // Qualified (`@pkg.NAME`) and `using`-bound constants keep
+          // the same resolution through `resolve_value_name`.
+          if constr.extra_info is NoExtraInfo &&
+            (ctx.const_table.contains(constr.name.name) ||
+              using_binds_value(ctx, constr.name.name)) {
+            let (positional, labelled) = extract_call_args(args, loc, ctx)
+            let receiver = match resolve_value_name(ctx, constr.name.name) {
+              name if name == constr.name.name =>
+                match ctx.name_prefix {
+                  Some(alias_) => SVar(imported_name(alias_, name))
+                  None => SVar(name)
+                }
+              resolved => SVar(resolved)
+            }
+            return SMethodCall(receiver, method_name.name, positional, labelled)
           }
           // `Effect.op(args)` -- an effect operation call (also used as
           // the payload of `raise`).
@@ -7785,6 +8007,21 @@ fn extract_expr(
                     SConcat(receiver, extract_expr(only.value, ctx))
                 }
               }
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "join" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.join()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                SJoin(extract_expr(self, ctx), extract_expr(only.value, ctx))
               _ =>
                 raise error_at(
                   loc, "labelled/optional arguments are not supported in the subset",
@@ -8461,6 +8698,30 @@ fn extract_expr(
                   loc, "'.blit_from_array()' takes exactly one positional source argument in the subset",
                 )
             }
+          } else if method_name.name == "blit_from_bytesview" {
+            // `FixedArray::blit_from_bytesview(self, bytes_offset,
+            // src)`: exactly two positional arguments; labelled
+            // arguments are rejected.
+            if args.length() != 2 {
+              raise error_at(
+                loc, "'.blit_from_bytesview()' takes exactly two arguments in the subset",
+              )
+            }
+            let positional : Array[SubExpr] = []
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => positional.push(extract_expr(arg.value, ctx))
+                _ =>
+                  raise error_at(
+                    loc, "'.blit_from_bytesview()' takes only positional arguments in the subset",
+                  )
+              }
+            }
+            SFixedArrayBlitFromBytesView(
+              extract_expr(self, ctx),
+              positional[0],
+              positional[1],
+            )
           } else if method_name.name == "blit_from_bytes" {
             // `FixedArray::blit_from_bytes(self, bytes_offset, src,
             // src_offset, length)`: exactly four positional
@@ -8679,6 +8940,58 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
+          } else if method_name.name == "unsafe_substring" {
+            // core `String::unsafe_substring(start~ : Int32, end~ :
+            // Int32)` (`#intrinsic("%string.substring")`): both
+            // bounds are required labelled arguments, unchecked
+            // (no bounds trap, unlike `substring`). Positional,
+            // unknown or duplicate labels are rejected.
+            let mut start : SubExpr? = None
+            let mut end : SubExpr? = None
+            for arg in args.to_array() {
+              // `start~`/`end~` pun (`LabelledPun`, value is the
+              // parser-filled Ident of the label) and `start=v`/
+              // `end=v` (`Labelled`) both bind by name.
+              let label_name = match arg.kind {
+                Labelled(l, ..) => Some(l.name)
+                LabelledPun(l) => Some(l.name)
+                _ => None
+              }
+              match label_name {
+                Some("start") =>
+                  if start is Some(_) {
+                    raise error_at(
+                      loc, "duplicate 'start~' argument for '.unsafe_substring()' in the subset",
+                    )
+                  } else {
+                    start = Some(extract_expr(arg.value, ctx))
+                  }
+                Some("end") =>
+                  if end is Some(_) {
+                    raise error_at(
+                      loc, "duplicate 'end~' argument for '.unsafe_substring()' in the subset",
+                    )
+                  } else {
+                    end = Some(extract_expr(arg.value, ctx))
+                  }
+                Some(other) =>
+                  raise error_at(
+                    loc,
+                    "'.unsafe_substring()' only takes 'start~' and 'end~' labelled arguments in the subset, got '\{other}~'",
+                  )
+                None =>
+                  raise error_at(
+                    loc, "'.unsafe_substring()' takes only labelled 'start~'/'end~' arguments in the subset",
+                  )
+              }
+            }
+            match (start, end) {
+              (Some(s), Some(e)) => SSubstring(extract_expr(self, ctx), s, Some(e), true)
+              _ =>
+                raise error_at(
+                  loc, "'.unsafe_substring()' requires both 'start~' and 'end~' in the subset",
+                )
+            }
           } else if method_name.name == "substring" {
             if args.length() != 1 && args.length() != 2 {
               raise error_at(
@@ -8696,12 +9009,13 @@ fn extract_expr(
               }
             }
             match positional.length() {
-              1 => SSubstring(extract_expr(self, ctx), positional[0], None)
+              1 => SSubstring(extract_expr(self, ctx), positional[0], None, false)
               _ =>
                 SSubstring(
                   extract_expr(self, ctx),
                   positional[0],
                   Some(positional[1]),
+                  false,
                 )
             }
           } else if method_name.name == "find" || method_name.name == "index_of" {
@@ -8719,6 +9033,36 @@ fn extract_expr(
                   extract_expr(self, ctx),
                   extract_expr(only.value, ctx),
                 )
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "has_prefix" ||
+            method_name.name == "has_suffix" ||
+            method_name.name == "strip_prefix" ||
+            method_name.name == "strip_suffix" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                if method_name.name == "has_prefix" || method_name.name == "has_suffix" {
+                  SHasAffix(
+                    extract_expr(self, ctx),
+                    extract_expr(only.value, ctx),
+                    method_name.name == "has_prefix",
+                  )
+                } else {
+                  SStripAffix(
+                    extract_expr(self, ctx),
+                    extract_expr(only.value, ctx),
+                    method_name.name == "strip_prefix",
+                  )
+                }
               _ =>
                 raise error_at(
                   loc, "labelled/optional arguments are not supported in the subset",
@@ -8841,6 +9185,21 @@ fn extract_expr(
               SStringTrimEnd(extract_expr(self, ctx), chars)
             } else {
               SStringTrimStart(extract_expr(self, ctx), chars)
+            }
+          } else if method_name.name == "repeat" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.repeat()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                SRepeat(extract_expr(self, ctx), extract_expr(only.value, ctx))
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
             }
           } else if method_name.name == "to_lower" ||
             method_name.name == "to_upper" {
@@ -11710,6 +12069,7 @@ fn extract_enum_decl(
     let args : Array[Ty] = []
     let labels : Array[String?] = []
     let is_optional : Array[Bool] = []
+    let mut_args : Array[Bool] = []
     match constr.args {
       None => ()
       Some(arg_list) =>
@@ -11732,6 +12092,7 @@ fn extract_enum_decl(
             None => labels.push(None)
           }
           is_optional.push(optional)
+          mut_args.push(arg.mut_)
           args.push(extracted)
         }
     }
@@ -11746,6 +12107,7 @@ fn extract_enum_decl(
       args,
       labels,
       is_optional,
+      mut_args,
     })
   }
   {
@@ -13806,6 +14168,7 @@ fn extract_program_with_prefix(
     valtype_tuples: Map([]),
     tuple_structs: Map([]),
     declared_types: Map([]),
+    enum_variants: Map([]),
     target,
   }
   // `#valtype` tuple structs are collected in a first pass (like
@@ -13834,6 +14197,27 @@ fn extract_program_with_prefix(
           match decl.components {
             Record(..) | TupleStruct(_) | Variant(_) | Error(_) =>
               ctx.declared_types.set(decl_type_prefix(ctx) + decl.tycon, true)
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  // Local enum variants shadow prelude container spellings of
+  // the same name at construction sites (`Map` in `debug`):
+  // collect every variant name in a first pass so a bare
+  // `Map(...)` call may precede the enum declaration.
+  for impl_ in impls {
+    match impl_ {
+      TopTypeDef(decl) =>
+        if cfg_accepted(decl.attrs, target) {
+          match decl.components {
+            Variant(constrs) | Error(EnumPayload(constrs)) =>
+              for constr in constrs.to_array() {
+                ctx.enum_variants.set(
+                  prefix_variant_name(constr.name.name, ctx), true,
+                )
+              }
             _ => ()
           }
         }
@@ -15266,6 +15650,7 @@ fn collect_import_ctx(
     valtype_tuples: Map([]),
     tuple_structs: Map([]),
     declared_types: Map([]),
+    enum_variants: Map([]),
     target: "native",
   }
 }
@@ -15586,6 +15971,24 @@ fn intrinsic_body(
       }
     _ => ()
   }
+  // The UTF-8/UTF-16 conversion intrinsics (core
+  // `encoding/utf8/{encode,decode}_nonjs.mbt`) are plain
+  // functions with `#borrow` annotations; their `check_prim`
+  // arms implement the reference bodies directly.
+  if intrinsic == "%utf8.len_from_utf16" ||
+    intrinsic == "%utf8.encode_from_utf16" ||
+    intrinsic == "%utf16.len_from_utf8" ||
+    intrinsic == "%utf8.decode_into_utf16" ||
+    intrinsic == "%utf8.decode_lossy_into_utf16" {
+    match receiver {
+      None => return SPrim(intrinsic, params.map(fn(pair) { SVar(pair.0) }))
+      Some(recv) =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
+        )
+    }
+  }
   // `%u64.mul_wide` is a plain function (core `builtin/uint64.mbt`
   // `uint64_mul_wide` and `crypto/ecdh/field_native.mbt`
   // `umul_wide`): no `Type::` receiver, and the result is the
@@ -15823,7 +16226,7 @@ fn intrinsic_body(
           "intrinsic '\{intrinsic}' is only defined on String in the subset, found receiver '\{receiver_name}'",
         )
       }
-      SSubstring(SVar(params[0].0), SVar(params[1].0), Some(SVar(params[2].0)))
+      SSubstring(SVar(params[0].0), SVar(params[1].0), Some(SVar(params[2].0)), false)
     }
     "%f64.to_string" => {
       if !is_receiver("Double") {
@@ -17380,6 +17783,22 @@ fn intrinsic_return_type(
         )
     }
   }
+  // The UTF-8/UTF-16 conversion intrinsics are plain functions
+  // returning `Int32` (core `encoding/utf8/{encode,decode}_nonjs.mbt`).
+  if intrinsic == "%utf8.len_from_utf16" ||
+    intrinsic == "%utf8.encode_from_utf16" ||
+    intrinsic == "%utf16.len_from_utf8" ||
+    intrinsic == "%utf8.decode_into_utf16" ||
+    intrinsic == "%utf8.decode_lossy_into_utf16" {
+    match receiver {
+      None => return TyInt
+      Some(recv) =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
+        )
+    }
+  }
   // The `%v128.*` SIMD intrinsics are plain functions; the body
   // mapping has already validated the name and the absent
   // receiver. The return type comes from the signature table in
@@ -17835,7 +18254,7 @@ fn is_builtin_trait_name(name : String) -> Bool {
   match name {
     "Eq" | "Compare" | "Hash" | "Default" | "Logger" | "Show" | "Add" |
     "Sub" | "Mul" | "Div" | "Neg" | "Mod" | "BitAnd" | "BitOr" |
-    "BitXOr" | "Shl" | "Shr" => true
+    "BitXOr" | "Shl" | "Shr" | "Scannable" | "BytesScannable" => true
     _ => false
   }
 }
