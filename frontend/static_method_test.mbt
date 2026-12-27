@@ -248,8 +248,10 @@ test "trait static calls reject unknown traits, unknown impls and zero-argument 
     source + "\nfn bad2() -> Int32 { Hash::hash(1) }",
     "no impl of method 'hash' for type 'Int32'",
   )
+  // The return type fills the expected type; with no `Default`
+  // impl for `Int32` the call is still rejected.
   expect_failure(
     source + "\nfn bad3() -> Int32 { Default::default() }",
-    "trait-associated call 'Default::default' needs an expected type",
+    "trait-associated call 'Default::default' has no impl for expected type 'Int32' in the subset",
   )
 }

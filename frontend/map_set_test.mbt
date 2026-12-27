@@ -213,7 +213,7 @@ test "HashMap: unsupported key and value types are rejected" {
       #|  m.length()
       #|}
     ),
-    "'HashMap' keys must be Int or String in the subset",
+    "'HashMap' keys must be an integer width, Char, Byte or String in the subset",
   )
   expect_failure(
     (

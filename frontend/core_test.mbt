@@ -231,7 +231,9 @@ test "core calls reject unsupported receivers, arguments and shapes" {
     #|  [1, 2].push(3)
     #|  0
     #|}
-  expect_failure(bad_push_receiver, "receiver must be a 'let mut' variable")
+  // An array literal receiver is backed by a heap cell like a
+  // plain `let` binding, so the push lowers.
+  let _ = ir_of(bad_push_receiver)
   let bad_method =
     #|fn bad_method() -> Int {
     #|  let xs = [1, 2]

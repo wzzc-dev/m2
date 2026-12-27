@@ -254,12 +254,16 @@ priv enum SubPattern {
   /// single-element `(p,)` as a plain `Var`/`Constant` pattern).
   SPTuple(Array[SubPattern])
   /// `[p0, p1, ...]` closed array pattern, or an open pattern
-  /// `[p0, ..rest, pn]` / `[p0, .., pn]` when `rest` is `Some` /
-  /// `None` (see `SPArray` below). A literal `..` spread in the
-  /// prefix/suffix is decoded into a run of literal patterns of
-  /// the element type (a string spread is a run of char patterns,
-  /// a bytes spread a run of byte patterns).
-  SPArray(Array[SubPattern], Array[SubPattern], String?)
+  /// `[p0, ..rest, pn]` / `[p0, .., pn]` when the fourth field
+  /// (`is_open`) is `true`: the third field (`rest`) names the
+  /// rest binder (`Some`) or is `None` for a binder-less `..`.
+  /// `is_open` is what distinguishes `[.., last]` (length >= 1)
+  /// from the closed `[last]` (length == 1). A literal `..`
+  /// spread in the prefix/suffix is decoded into a run of
+  /// literal patterns of the element type (a string spread is a
+  /// run of char patterns, a bytes spread a run of byte
+  /// patterns).
+  SPArray(Array[SubPattern], Array[SubPattern], String?, Bool)
   /// String literal pattern (`"..."`); matches a `String` scrutinee
   /// by exact code-unit equality. Value is the decoded UTF-16 code
   /// units, mirroring `SStringLit`.
@@ -315,7 +319,10 @@ priv struct SubMatchCase {
 /// bindings would not be visible in the body.
 priv enum ListCompGuard {
   GBool(SubExpr)
-  GIs(SubExpr, SubPattern)
+  /// `scrutinee is pattern` optionally followed by `&& rest`
+  /// (3rd field `None` for a bare `is` guard): the pattern's
+  /// bindings are in scope in `rest` and in the body.
+  GIs(SubExpr, SubPattern, SubExpr?)
 }
 
 ///|
@@ -816,6 +823,26 @@ priv enum SubExpr {
   /// collected into an `Array[String]`; empty separator splits into
   /// single UTF-16 code units)
   SStringSplit(SubExpr, SubExpr)
+  /// `s.escape(quote~?)` (core `String::escape` / `StringView::escape`
+  /// / `Char::escape`): fresh escaped `String`.
+  SStringEscape(SubExpr, SubExpr?)
+  /// `s.repeat(n)` (core `String::repeat` -> `String`,
+  /// `StringView::repeat` -> `StringView`).
+  SStringRepeat(SubExpr, SubExpr)
+  /// `xs.join(sep)` (core `Array::join` / `ArrayView::join`): fresh
+  /// `String` joining `String`/`StringView` elements.
+  SStringJoin(SubExpr, SubExpr)
+  /// `b.to_unchecked_string(offset~?, len~?)` (core
+  /// `Bytes::to_unchecked_string`): reinterpret a byte window of a
+  /// `Bytes` / `BytesView` as a fresh `String` (no encoding
+  /// validation). Offset defaults to 0; length defaults to the
+  /// remaining window.
+  SBytesToUncheckedString(SubExpr, SubExpr?, SubExpr?)
+  /// `s.strip_prefix(p)` / `s.strip_suffix(p)`: `StringView?`
+  /// borrowing the target's string (3rd field picks the end).
+  SStringStrip(SubExpr, SubExpr, Bool)
+  /// `s.has_prefix(p)` / `s.has_suffix(p)`: Bool (3rd picks the end).
+  SStringHasPrefix(SubExpr, SubExpr, Bool)
   /// `s.trim(chars~?)` (core `String::trim` -> `StringView`; here a
   /// fresh `String`, default `chars` is `"\t\n\r "`)
   SStringTrim(SubExpr, SubExpr?)
@@ -1383,6 +1410,12 @@ priv struct SubFunc {
   /// by cancellation. Recorded for the runtime shield checks in
   /// `mb_async.c`; no IR shape of its own.
   nocancel_ : Bool
+  /// The alias names declared by a leading `#alias(name)` attribute
+  /// on the declaration (e.g. `#alias(contents)` on
+  /// `Buffer::to_bytes`): the alias spelling calls this same
+  /// function under the receiver's namespace. Empty when the
+  /// declaration carries no `#alias` attribute.
+  aliases : Array[String]
 }
 
 ///|
@@ -1531,7 +1564,13 @@ priv struct SubImpl {
   /// from the `TopImpl` header (an impl method may omit it and
   /// inherit the trait method's raise channel at typecheck).
   err_ty : Ty?
-  body : SubExpr
+  /// `None` when the impl method's body is unlowerable in the
+  /// subset (an `Iter` parameter or return, a trait-object
+  /// parameter or return, or a lexmatch/unsupported literal):
+  /// the impl stays registered for dispatch, but
+  /// `check_impl_with_name` synthesizes a signature-only
+  /// function, mirroring `extract_fun`'s degradation.
+  body : SubExpr?
   /// True for an `impl Trait for Primitive with fn m(...) = "%name"`
   /// stub synthesized by `extract_inline_prim_impl`: the self type
   /// is a primitive `Ty` (not a named struct/enum) and the return
@@ -1755,6 +1794,12 @@ priv struct ExtractCtx {
   /// types come from the use site's expected function type.
   /// Filled alongside `builtin_methods`.
   builtin_method_arities : Map[String, Int32]
+  /// `#alias(name)` spellings of this package's `Type::method`
+  /// declarations, keyed by the alias spelling `Type::alias`
+  /// (e.g. `Buffer::contents` -> the `Buffer::to_bytes` declaration).
+  /// Built alongside the `builtin_methods` index so qualified
+  /// alias calls resolve at extraction time.
+  alias_methods : Map[String, String]
   /// `Type::method` declarations of direct imports, keyed by
   /// `alias__Type::method` (the `Dot(pkg, id)` head of an
   /// `@alias.Type::method` call folded to the bare type name by
@@ -1783,6 +1828,15 @@ priv struct ExtractCtx {
   /// `extract_program_with_prefix` before any function is
   /// extracted.
   local_funcs : Array[String]
+  /// Bare source names of every top-level `let` declaration of
+  /// this package (`TopLetDef` binders, foldable constants and
+  /// degraded globals alike). `resolve_value_name` consults it
+  /// when extracting an imported package under a prefix: a bare
+  /// reference to a sibling top-level `let` takes the
+  /// `<alias>__<name>` mangling, like a `const` in `const_table`.
+  /// Filled by `extract_program_with_prefix` before any function
+  /// is extracted.
+  local_lets : Array[String]
   /// Type aliases (`type Alias[T, ...] = Target`) of this package,
   /// keyed by alias name. `extract_type` expands a reference to an
   /// alias by substituting its type arguments into the stored target
@@ -1837,6 +1891,14 @@ priv struct ExtractCtx {
   /// trait static call. Maintained with push/pop discipline by
   /// the declaration extractors (and empty at top level).
   mut type_param_scope : Array[String]
+  /// Effective internal names of enum declarations dropped at
+  /// extraction because a variant takes an `Iter` (`enum_uses_iter`).
+  /// A function whose signature or body names one degrades to
+  /// signature-only (like a `declare fn` stub), since the dropped
+  /// enum has no representation. Filled by
+  /// `extract_program_with_prefix` in a first pass, so uses may
+  /// precede the declaration.
+  dropped_iter_enums : Array[String]
 }
 
 ///|
@@ -2126,6 +2188,546 @@ fn expr_uses_lexmatch(expr : @syntax.Expr) -> Bool {
     _ => false
   }
   result
+}
+
+///|
+/// Whether `expr` (or any `Constraint` type annotation / match
+/// pattern inside it) names a dropped `Iter`-taking enum. Type
+/// annotations arrive as `Constraint(expr, ty)`; matching the
+/// enum's name in either position means extracting the body would
+/// fail on an unknown type, so the function degrades to
+/// signature-only. The traversal mirrors `expr_uses_lexmatch`
+/// (argument lists, bindings, closures, patterns, ...).
+fn expr_uses_dropped_iter_enum(
+  expr : @syntax.Expr,
+  names : Array[String],
+  ctx : ExtractCtx,
+) -> Bool {
+  let result = match expr {
+    Constraint(expr~, ty~, ..) =>
+      syntax_type_names_dropped_iter_enum(ty, names, ctx) ||
+      expr_uses_dropped_iter_enum(expr, names, ctx)
+    Apply(func~, args~, ..) =>
+      expr_uses_dropped_iter_enum(func, names, ctx) ||
+      any_arg_uses_dropped_iter_enum(args, names, ctx)
+    Infix(lhs~, rhs~, ..) =>
+      expr_uses_dropped_iter_enum(lhs, names, ctx) ||
+      expr_uses_dropped_iter_enum(rhs, names, ctx)
+    Unary(expr~, ..) => expr_uses_dropped_iter_enum(expr, names, ctx)
+    Array(exprs~, ..) => any_expr_uses_dropped_iter_enum(exprs, names, ctx)
+    ArraySpread(elems~, ..) => any_spread_uses_dropped_iter_enum(elems, names, ctx)
+    ListComprehension(guard_~, body~, ..) => {
+      let guard_found = match guard_ {
+        Some(g) => expr_uses_dropped_iter_enum(g, names, ctx)
+        None => false
+      }
+      guard_found || expr_uses_dropped_iter_enum(body, names, ctx)
+    }
+    ArrayGet(array~, index~, ..) =>
+      expr_uses_dropped_iter_enum(array, names, ctx) ||
+      expr_uses_dropped_iter_enum(index, names, ctx)
+    ArrayGetSlice(array~, start_index~, end_index~, ..) => {
+      let mut found = expr_uses_dropped_iter_enum(array, names, ctx)
+      if !found {
+        match start_index {
+          Some(e) => found = expr_uses_dropped_iter_enum(e, names, ctx)
+          None => ()
+        }
+      }
+      if !found {
+        match end_index {
+          Some(e) => found = expr_uses_dropped_iter_enum(e, names, ctx)
+          None => ()
+        }
+      }
+      found
+    }
+    ArraySet(array~, index~, value~, ..) =>
+      expr_uses_dropped_iter_enum(array, names, ctx) ||
+      expr_uses_dropped_iter_enum(index, names, ctx) ||
+      expr_uses_dropped_iter_enum(value, names, ctx)
+    ArrayAugmentedSet(array~, index~, value~, ..) =>
+      expr_uses_dropped_iter_enum(array, names, ctx) ||
+      expr_uses_dropped_iter_enum(index, names, ctx) ||
+      expr_uses_dropped_iter_enum(value, names, ctx)
+    MultilineString(elems~, ..) =>
+      any_multiline_elem_uses_dropped_iter_enum(elems, names, ctx)
+    Interp(elems~, ..) | BytesInterp(elems~, ..) =>
+      any_interp_elem_uses_dropped_iter_enum(elems, names, ctx)
+    LabelledBlock(body~, ..) => expr_uses_dropped_iter_enum(body, names, ctx)
+    While(loop_cond~, loop_body~, while_else~, ..) => {
+      let else_found = match while_else {
+        Some(e) => expr_uses_dropped_iter_enum(e, names, ctx)
+        None => false
+      }
+      expr_uses_dropped_iter_enum(loop_cond, names, ctx) ||
+      expr_uses_dropped_iter_enum(loop_body, names, ctx) || else_found
+    }
+    Function(func~, ..) =>
+      any_param_default_uses_dropped_iter_enum(func.parameters, names, ctx) ||
+      expr_uses_dropped_iter_enum(func.body, names, ctx)
+    If(cond~, ifso~, ifnot~, ..) => {
+      let else_found = match ifnot {
+        Some(e) => expr_uses_dropped_iter_enum(e, names, ctx)
+        None => false
+      }
+      expr_uses_dropped_iter_enum(cond, names, ctx) ||
+      expr_uses_dropped_iter_enum(ifso, names, ctx) || else_found
+    }
+    Guard(cond~, otherwise~, body~, ..) => {
+      let else_found = match otherwise {
+        Some(e) => expr_uses_dropped_iter_enum(e, names, ctx)
+        None => false
+      }
+      expr_uses_dropped_iter_enum(cond, names, ctx) ||
+      expr_uses_dropped_iter_enum(body, names, ctx) || else_found
+    }
+    Is(expr~, ..) => expr_uses_dropped_iter_enum(expr, names, ctx)
+    Defer(expr~, body~, ..) | ErrDefer(expr~, body~, ..) =>
+      expr_uses_dropped_iter_enum(expr, names, ctx) ||
+      expr_uses_dropped_iter_enum(body, names, ctx)
+    LetFn(name~, func~, body~, ..) => {
+      let _name = name
+      any_param_default_uses_dropped_iter_enum(func.parameters, names, ctx) ||
+      expr_uses_dropped_iter_enum(func.body, names, ctx) ||
+      expr_uses_dropped_iter_enum(body, names, ctx)
+    }
+    LetAnd(bindings~, body~, ..) => {
+      let mut found = expr_uses_dropped_iter_enum(body, names, ctx)
+      if !found {
+        for (_, _, func) in bindings.to_array() {
+          if any_param_default_uses_dropped_iter_enum(func.parameters, names, ctx) ||
+            expr_uses_dropped_iter_enum(func.body, names, ctx) {
+            found = true
+            break
+          }
+        }
+      }
+      found
+    }
+    Let(pattern~, expr~, body~, ..) =>
+      pattern_uses_dropped_iter_enum(pattern, names, ctx) ||
+      expr_uses_dropped_iter_enum(expr, names, ctx) ||
+      expr_uses_dropped_iter_enum(body, names, ctx)
+    Sequence(exprs~, last_expr~, ..) =>
+      any_expr_uses_dropped_iter_enum(exprs, names, ctx) ||
+      expr_uses_dropped_iter_enum(last_expr, names, ctx)
+    Tuple(exprs~, ..) => any_expr_uses_dropped_iter_enum(exprs, names, ctx)
+    Record(fields~, ..) => any_field_def_uses_dropped_iter_enum(fields, names, ctx)
+    RecordUpdate(record~, fields~, ..) =>
+      expr_uses_dropped_iter_enum(record, names, ctx) ||
+      any_field_def_uses_dropped_iter_enum(fields, names, ctx)
+    Field(record~, ..) => expr_uses_dropped_iter_enum(record, names, ctx)
+    DotApply(self~, args~, ..) =>
+      expr_uses_dropped_iter_enum(self, names, ctx) ||
+      any_arg_uses_dropped_iter_enum(args, names, ctx)
+    As(expr~, ..) => expr_uses_dropped_iter_enum(expr, names, ctx)
+    Mutate(record~, field~, ..) =>
+      expr_uses_dropped_iter_enum(record, names, ctx) ||
+      expr_uses_dropped_iter_enum(field, names, ctx)
+    Match(expr~, cases~, ..) =>
+      expr_uses_dropped_iter_enum(expr, names, ctx) ||
+      any_case_uses_dropped_iter_enum(cases, names, ctx)
+    LetMut(expr~, body~, ..) =>
+      expr_uses_dropped_iter_enum(expr, names, ctx) ||
+      expr_uses_dropped_iter_enum(body, names, ctx)
+    Pipe(lhs~, rhs~, ..) | RevPipe(lhs~, rhs~, ..) |
+    Implies(lhs~, rhs~, ..) =>
+      expr_uses_dropped_iter_enum(lhs, names, ctx) ||
+      expr_uses_dropped_iter_enum(rhs, names, ctx)
+    Assign(expr~, ..) => expr_uses_dropped_iter_enum(expr, names, ctx)
+    Return(return_value~, ..) => {
+      match return_value {
+        Some(e) => expr_uses_dropped_iter_enum(e, names, ctx)
+        None => false
+      }
+    }
+    Raise(err_value~, ..) => expr_uses_dropped_iter_enum(err_value, names, ctx)
+    Quantifier(body~, ..) => expr_uses_dropped_iter_enum(body, names, ctx)
+    ProofAssert(expr~, ..) => expr_uses_dropped_iter_enum(expr, names, ctx)
+    ProofLet(expr~, ..) => expr_uses_dropped_iter_enum(expr, names, ctx)
+    Break(arg~, ..) => {
+      match arg {
+        Some(e) => expr_uses_dropped_iter_enum(e, names, ctx)
+        None => false
+      }
+    }
+    Continue(args~, ..) => any_expr_uses_dropped_iter_enum(args, names, ctx)
+    For(binders~, condition~, continue_block~, body~, for_else~, ..) => {
+      let mut found = expr_uses_dropped_iter_enum(body, names, ctx)
+      if !found {
+        for (_, init) in binders.to_array() {
+          if expr_uses_dropped_iter_enum(init, names, ctx) {
+            found = true
+            break
+          }
+        }
+      }
+      if !found {
+        for (_, init) in continue_block.to_array() {
+          if expr_uses_dropped_iter_enum(init, names, ctx) {
+            found = true
+            break
+          }
+        }
+      }
+      if !found {
+        match condition {
+          Some(e) => found = expr_uses_dropped_iter_enum(e, names, ctx)
+          None => ()
+        }
+      }
+      if !found {
+        match for_else {
+          Some(e) => found = expr_uses_dropped_iter_enum(e, names, ctx)
+          None => ()
+        }
+      }
+      found
+    }
+    ForEach(expr~, init~, continue_block~, body~, else_block~, ..) => {
+      let mut found = expr_uses_dropped_iter_enum(expr, names, ctx) ||
+        expr_uses_dropped_iter_enum(body, names, ctx)
+      if !found {
+        for (_, init) in init.to_array() {
+          if expr_uses_dropped_iter_enum(init, names, ctx) {
+            found = true
+            break
+          }
+        }
+      }
+      if !found {
+        for (_, init) in continue_block.to_array() {
+          if expr_uses_dropped_iter_enum(init, names, ctx) {
+            found = true
+            break
+          }
+        }
+      }
+      if !found {
+        match else_block {
+          Some(e) => found = expr_uses_dropped_iter_enum(e, names, ctx)
+          None => ()
+        }
+      }
+      found
+    }
+    Try(body~, catch_~, try_else~, ..) => {
+      let else_found = match try_else {
+        Some(cases) => any_case_uses_dropped_iter_enum(cases, names, ctx)
+        None => false
+      }
+      expr_uses_dropped_iter_enum(body, names, ctx) ||
+      any_case_uses_dropped_iter_enum(catch_, names, ctx) || else_found
+    }
+    TryOperator(body~, ..) => expr_uses_dropped_iter_enum(body, names, ctx)
+    Map(elems~, ..) => any_map_elem_uses_dropped_iter_enum(elems, names, ctx)
+    Group(expr~, ..) => expr_uses_dropped_iter_enum(expr, names, ctx)
+    TemplateWriting(expr~, template~, ..) =>
+      expr_uses_dropped_iter_enum(expr, names, ctx) ||
+      expr_uses_dropped_iter_enum(template, names, ctx)
+    StaticAssert(body~, ..) => expr_uses_dropped_iter_enum(body, names, ctx)
+    _ => false
+  }
+  result
+}
+
+fn any_expr_uses_dropped_iter_enum(
+  exprs : @list.List[@syntax.Expr],
+  names : Array[String],
+  ctx : ExtractCtx,
+) -> Bool {
+  for e in exprs.to_array() {
+    if expr_uses_dropped_iter_enum(e, names, ctx) {
+      return true
+    }
+  }
+  false
+}
+
+fn any_arg_uses_dropped_iter_enum(
+  args : @list.List[@syntax.Argument],
+  names : Array[String],
+  ctx : ExtractCtx,
+) -> Bool {
+  for arg in args.to_array() {
+    if expr_uses_dropped_iter_enum(arg.value, names, ctx) {
+      return true
+    }
+  }
+  false
+}
+
+fn any_spread_uses_dropped_iter_enum(
+  elems : @list.List[@syntax.SpreadableElem],
+  names : Array[String],
+  ctx : ExtractCtx,
+) -> Bool {
+  for elem in elems.to_array() {
+    match elem {
+      Regular(e) => if expr_uses_dropped_iter_enum(e, names, ctx) { return true }
+      Spread(expr~, ..) => if expr_uses_dropped_iter_enum(expr, names, ctx) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn any_field_def_uses_dropped_iter_enum(
+  fields : @list.List[@syntax.FieldDef],
+  names : Array[String],
+  ctx : ExtractCtx,
+) -> Bool {
+  for field in fields.to_array() {
+    if expr_uses_dropped_iter_enum(field.expr, names, ctx) {
+      return true
+    }
+  }
+  false
+}
+
+fn any_map_elem_uses_dropped_iter_enum(
+  elems : @list.List[@syntax.MapExprElem],
+  names : Array[String],
+  ctx : ExtractCtx,
+) -> Bool {
+  for elem in elems.to_array() {
+    if expr_uses_dropped_iter_enum(elem.expr, names, ctx) {
+      return true
+    }
+  }
+  false
+}
+
+fn any_interp_elem_uses_dropped_iter_enum(
+  elems : @list.List[@syntax.InterpElem],
+  names : Array[String],
+  ctx : ExtractCtx,
+) -> Bool {
+  for elem in elems.to_array() {
+    match elem {
+      Expr(expr~, ..) => if expr_uses_dropped_iter_enum(expr, names, ctx) {
+        return true
+      }
+      Literal(..) | Source(_) => ()
+    }
+  }
+  false
+}
+
+fn any_multiline_elem_uses_dropped_iter_enum(
+  elems : @list.List[@syntax.MultilineStringElem],
+  names : Array[String],
+  ctx : ExtractCtx,
+) -> Bool {
+  for elem in elems.to_array() {
+    match elem {
+      Interp(interps) => if any_interp_elem_uses_dropped_iter_enum(interps, names, ctx) {
+        return true
+      }
+      String(_) => ()
+    }
+  }
+  false
+}
+
+fn any_param_default_uses_dropped_iter_enum(
+  params : @syntax.Parameters,
+  names : Array[String],
+  ctx : ExtractCtx,
+) -> Bool {
+  for param in params.to_array() {
+    match param {
+      Optional(default~, ..) => if expr_uses_dropped_iter_enum(default, names, ctx) {
+        return true
+      }
+      DiscardPositional(..) | Positional(..) | Labelled(..) |
+      QuestionOptional(..) => ()
+    }
+  }
+  false
+}
+
+fn any_case_uses_dropped_iter_enum(
+  cases : @list.List[@syntax.Case],
+  names : Array[String],
+  ctx : ExtractCtx,
+) -> Bool {
+  for case_ in cases.to_array() {
+    if expr_uses_dropped_iter_enum(case_.body, names, ctx) {
+      return true
+    }
+    if pattern_uses_dropped_iter_enum(case_.pattern, names, ctx) {
+      return true
+    }
+    match case_.guard_ {
+      Some(guard_) => if expr_uses_dropped_iter_enum(guard_, names, ctx) {
+        return true
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+///|
+/// Whether a pattern names a dropped `Iter`-taking enum, directly
+/// or through a `Constraint` type annotation.
+fn pattern_uses_dropped_iter_enum(
+  pattern : @syntax.Pattern,
+  names : Array[String],
+  ctx : ExtractCtx,
+) -> Bool {
+  match pattern {
+    Constraint(pat~, ty~, ..) =>
+      syntax_type_names_dropped_iter_enum(ty, names, ctx) ||
+      pattern_uses_dropped_iter_enum(pat, names, ctx)
+    Alias(pat~, ..) => pattern_uses_dropped_iter_enum(pat, names, ctx)
+    Array(pats~, ..) => {
+      let mut found = false
+      match pats {
+        Closed(items) =>
+          for item in items.to_array() {
+            match item {
+              Pattern(pat) =>
+                if pattern_uses_dropped_iter_enum(pat, names, ctx) {
+                  found = true
+                }
+              _ => ()
+            }
+          }
+        Open(prefix, suffix, _) => {
+          for item in prefix.to_array() {
+            match item {
+              Pattern(pat) =>
+                if pattern_uses_dropped_iter_enum(pat, names, ctx) {
+                  found = true
+                }
+              _ => ()
+            }
+          }
+          for item in suffix.to_array() {
+            match item {
+              Pattern(pat) =>
+                if pattern_uses_dropped_iter_enum(pat, names, ctx) {
+                  found = true
+                }
+              _ => ()
+            }
+          }
+        }
+      }
+      found
+    }
+    Constr(constr~, args~, ..) => {
+      let _constr = constr
+      match args {
+        Some(arg_list) =>
+          for arg in arg_list.to_array() {
+            if pattern_uses_dropped_iter_enum(arg.pat, names, ctx) {
+              return true
+            }
+          }
+        None => ()
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+/// Whether a syntax-level type names a dropped `Iter`-taking enum.
+/// Compares the effective (alias-prefixed) head name against
+/// `names`, so a qualified `@alias.WriteFrame` spelling (prefixed
+/// by `resolve_type_name`'s rules) matches the recorded drop.
+fn syntax_type_names_dropped_iter_enum(
+  ty : @syntax.Type,
+  names : Array[String],
+  ctx : ExtractCtx,
+) -> Bool {
+  match ty {
+    Name(constr_id~, tys~, ..) => {
+      // Only the effective head name matters: a bare spelling in an
+      // imported package carries `decl_type_prefix`, a qualified
+      // `@alias.Name` carries `alias__`; both are checked against
+      // the recorded drops without raising on exotic spellings.
+      let head = match constr_id.id {
+        Ident(name~) => decl_type_prefix(ctx) + name
+        Dot(pkg~, id~) => imported_name(pkg, id)
+        _ => ""
+      }
+      if names.contains(head) {
+        return true
+      }
+      for arg in tys.to_array() {
+        if syntax_type_names_dropped_iter_enum(arg, names, ctx) {
+          return true
+        }
+      }
+      false
+    }
+    Tuple(tys~, ..) => {
+      for ty in tys.to_array() {
+        if syntax_type_names_dropped_iter_enum(ty, names, ctx) {
+          return true
+        }
+      }
+      false
+    }
+    Option(ty~, ..) => syntax_type_names_dropped_iter_enum(ty, names, ctx)
+    _ => false
+  }
+}
+
+///|
+/// Whether a function body is an `Iter[T]`-returning construction
+/// spine: an `Iter(...)` constructor call (the direct form, whose
+/// next-closure is its first argument) or an empty iterator literal
+/// `[||]`, possibly behind `if` (both branches), `return`, `let`,
+/// `let mut`, or a `;`-sequence. Mirrors the spine
+/// `subexpr_is_iter_constr_only` accepts in typecheck and
+/// `lower_iter_constr_value` lowers; a body outside it degrades to a
+/// signature-only stub because the `Iter` cursor itself is not a
+/// heap value.
+fn expr_is_iter_constr_spine(expr : @syntax.Expr) -> Bool {
+  match expr {
+    Apply(func~, ..) =>
+      match func {
+        Ident(id~, ..) => is_iter_constructor_name(id)
+        Constr(constr~, ..) => is_iter_constr_name(constr)
+        _ => false
+      }
+    RevPipe(lhs~, rhs~, ..) =>
+      // `Iter(...) < | next`: the constructor is the lhs call.
+      match lhs {
+        Apply(func~, ..) =>
+          match func {
+            Ident(id~, ..) => is_iter_constructor_name(id)
+            Constr(constr~, ..) => is_iter_constr_name(constr)
+            _ => false
+          }
+        _ => false
+      }
+    Array(exprs~, is_iter~, ..) => is_iter && exprs.length() == 0
+    If(ifso~, ifnot~, ..) =>
+      match ifnot {
+        Some(e) => expr_is_iter_constr_spine(ifso) &&
+          expr_is_iter_constr_spine(e)
+        None => false
+      }
+    Return(return_value~, ..) =>
+      match return_value {
+        Some(e) => expr_is_iter_constr_spine(e)
+        None => false
+      }
+    Let(body~, ..) | LetMut(body~, ..) =>
+      expr_is_iter_constr_spine(body)
+    Sequence(last_expr~, ..) => expr_is_iter_constr_spine(last_expr)
+    Group(expr~, ..) => expr_is_iter_constr_spine(expr)
+    _ => false
+  }
 }
 
 fn any_expr_uses_lexmatch(exprs : @list.List[@syntax.Expr]) -> Bool {
@@ -3012,7 +3614,9 @@ fn builtin_receiver_key(type_name : String) -> String {
 /// `Method` arm routes them explicitly.
 fn builtin_trait_name(name : String) -> Bool {
   match name {
-    "Eq"
+    "Show"
+    | "Logger"
+    | "Eq"
     | "Compare"
     | "Hash"
     | "Default"
@@ -3080,8 +3684,9 @@ fn string_units(text : String) -> Array[Int32] {
 /// Decode a parser string literal into UTF-16 code units. The parser
 /// keeps the raw escape text (`"a\nb"` arrives as the characters
 /// `a`, `\`, `n`, `b`); supported escapes are `\n`, `\t`, `\r`, `\\`,
-/// `\"`, `\'`, `\0`, and `\u{XXXX}` (1-4 hex digits, one code unit).
-/// Surrogate-pair escapes and unknown escapes are rejected.
+/// `\"`, `\'`, `\0`, `\u{...}` (any Unicode scalar; code points above
+/// U+FFFF encode as a surrogate pair) and `\uXXXX` (one code unit).
+/// Surrogate and out-of-range escapes are rejected.
 fn decode_string_literal(
   text : String,
   loc : @basic.Location,
@@ -3185,9 +3790,9 @@ fn decode_string_literal(
                         }
                         value = value * 16 + digit
                         digits = digits + 1
-                        if digits > 4 {
+                        if value > 0x10FFFF {
                           raise error_at(
-                            loc, "'\\u{...}' escape must have at most 4 hex digits",
+                            loc, "'\\u{...}' escape exceeds U+10FFFF",
                           )
                         }
                         j = j + 1
@@ -3204,7 +3809,21 @@ fn decode_string_literal(
                       loc, "'\\u{...}' escape must have at least one hex digit",
                     )
                   }
-                  units.push(value)
+                  if !is_unicode_scalar(value) {
+                    raise error_at(
+                      loc, "'\\u{...}' escape is not a valid Unicode scalar",
+                    )
+                  }
+                  // Encode as UTF-16 code units: BMP values are a
+                  // single unit, higher code points a surrogate pair
+                  // (string payloads are UTF-16 code-unit arrays).
+                  if value < 0x10000 {
+                    units.push(value)
+                  } else {
+                    let rest = value - 0x10000
+                    units.push(0xD800 + (rest >> 10))
+                    units.push(0xDC00 + (rest & 0x3FF))
+                  }
                   i = j
                 }
                 _ =>
@@ -4137,6 +4756,39 @@ fn extract_type(
           }
         }
         _ => ()
+      }
+      // A qualified builtin container spelling (`@hashmap.HashMap`,
+      // `@hashset.HashSet`, `@hashmap.Map`): the package-qualified
+      // name mangles to `hashmap__HashMap` etc., but the container
+      // is the same builtin as the bare spelling. Route through the
+      // last segment so the `TyMap`/`TySet` arms below apply.
+      if name.contains("__") {
+        match last_segment(name) {
+          "HashMap" | "Map" => {
+            let elems = tys.to_array()
+            if elems.length() != 2 {
+              raise error_at(
+                loc,
+                "HashMap requires exactly two type arguments in the subset, got \{elems.length()}",
+              )
+            }
+            return TyMap(
+              extract_type(elems[0], type_params, ctx),
+              extract_type(elems[1], type_params, ctx),
+            )
+          }
+          "HashSet" => {
+            let elems = tys.to_array()
+            if elems.length() != 1 {
+              raise error_at(
+                loc,
+                "HashSet requires exactly one type argument in the subset, got \{elems.length()}",
+              )
+            }
+            return TySet(extract_type(elems[0], type_params, ctx))
+          }
+          _ => ()
+        }
       }
       match name {
         // `ArgsLoc` is the prelude tuple struct (core
@@ -5177,7 +5829,7 @@ fn extract_pattern(
           for item in items.to_array() {
             push_array_pattern_item(extracted, item)
           }
-          SPArray(extracted, [], None)
+          SPArray(extracted, [], None, false)
         }
         Open(prefix, suffix, binder) => {
           let head : Array[SubPattern] = []
@@ -5193,7 +5845,7 @@ fn extract_pattern(
             BinderAs(b) => Some(b.name)
             Underscore | NoBinder => None
           }
-          SPArray(head, tail, rest_name)
+          SPArray(head, tail, rest_name, true)
         }
       }
     }
@@ -6333,6 +6985,31 @@ fn extract_expr(
         _ =>
           match func {
             Constr(constr~, ..) => {
+              // The direct `Iter(f)` / `Iter(size_hint=..., f)` form
+              // of the builtin `Iter::Iter` constructor (capitalized,
+              // so parsed as a constructor): the same `SIterConstr`
+              // the `Iter(...) < | next` reverse-pipe form desugars
+              // to. Only the `size_hint~` label is accepted.
+              if constr.name.name == "Iter" &&
+                !ctx.bound_names.contains("Iter") {
+                let mut hint : SubExpr? = None
+                for (label_name, label_value, _) in labelled {
+                  if label_name != "size_hint" {
+                    raise error_at(
+                      loc,
+                      "'Iter' takes only a 'size_hint~' argument in the subset, found '\{label_name}~'",
+                    )
+                  }
+                  hint = Some(label_value)
+                }
+                match arguments.length() {
+                  1 => return SIterConstr(hint, arguments[0])
+                  _ =>
+                    raise error_at(
+                      loc, "'Iter' takes exactly one next function argument in the subset",
+                    )
+                }
+              }
               // A capitalized bare call `TypeName(args...)` whose
               // spelling is a declared `Type::TypeName` associated
               // function (e.g. `StringBuilder(capacity=16)`, parsed
@@ -6604,6 +7281,20 @@ fn extract_expr(
                     Some(internal) => return SCall(internal, arguments)
                     None => ()
                   }
+                None => ()
+              }
+              // `#alias` spellings of a `Type::method` declaration
+              // (e.g. `#alias(from_array)` on `Vector::Vector`,
+              // `#alias(contents)` on `Buffer::to_bytes`) are
+              // registered under their own name in `builtin_methods`
+              // during typecheck registration; the alias index
+              // (built alongside the `builtin_methods` index from
+              // the same declarations) routes the qualified alias
+              // spelling here.
+              match ctx.alias_methods.get(
+                bare_receiver + "::" + method_name.name,
+              ) {
+                Some(internal) => return SCall(internal, arguments)
                 None => ()
               }
               // `Bytes::make` / `Bytes::from_array` -- core
@@ -8061,7 +8752,39 @@ fn extract_expr(
                 let _ = ctx.bound_names.pop()
                 i = i + 1
               }
-              (Some(GIs(scrutinee, pattern)), body_expr)
+              (Some(GIs(scrutinee, pattern, None)), body_expr)
+            }
+            Infix(op~, lhs~, rhs~, ..) => {
+              // `scrutinee is pat && rest`: the pattern's bindings
+              // are in scope in `rest` and the body, so lift the
+              // `is` into a GIs with the remaining `&&` chain as
+              // its `rest` (checked inside the pattern branch).
+              let op_name = extract_long_ident(op.name) catch {
+                FrontendError(message) => raise error_at(op.loc, message)
+              }
+              match (op_name, lhs) {
+                ("&&", Is(expr~, pat~, ..)) => {
+                  let scrutinee = extract_expr(expr, ctx)
+                  let pattern = extract_pattern(pat, ctx)
+                  let bound = pattern_bound_names(pat)
+                  for name in bound {
+                    ctx.bound_names.push(name)
+                  }
+                  let rest = extract_expr(rhs, ctx)
+                  let body_expr = extract_expr(body, ctx)
+                  let mut i = 0
+                  while i < bound.length() {
+                    let _ = ctx.bound_names.pop()
+                    i = i + 1
+                  }
+                  (Some(GIs(scrutinee, pattern, Some(rest))), body_expr)
+                }
+                _ =>
+                  (
+                    Some(GBool(extract_expr(guard_expr, ctx))),
+                    extract_expr(body, ctx),
+                  )
+              }
             }
             _ =>
               (
@@ -8546,19 +9269,19 @@ fn extract_expr(
                   | SIterMapWhile(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
-                  | SHashMapValues(_)
-                  | SVar(_) =>
+                  | SHashMapValues(_) =>
                     match method_name.name {
                       "any" => SIterAny(receiver, extract_expr(only.value, ctx))
                       _ => SIterAll(receiver, extract_expr(only.value, ctx))
                     }
                   // A non-chain receiver (a field access such as
-                  // `compacted.lines.all(...)`, where `lines` is an
-                  // `Array`) is a container method, not an iterator
-                  // chain: fall through to the generic `SMethodCall`
-                  // dispatch, which wraps the receiver in an
-                  // iterator at typecheck for `Array` / view /
-                  // `String` receivers.
+                  // `compacted.lines.all(...)`, or a bare variable
+                  // such as `children.all(...)` where `children` is
+                  // an `Array`) is a container method, not an
+                  // iterator chain: fall through to the generic
+                  // `SMethodCall` dispatch, which wraps the
+                  // receiver in an iterator at typecheck for `Array`
+                  // / view / `String` receivers.
                   _ => {
                     let (arguments, labelled) = extract_call_args(
                       args, loc, ctx,
@@ -8577,35 +9300,41 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
-          } else if method_name.name == "fold" {
+          } else if method_name.name == "fold" && args.length() <= 2 {
             // core `Iter::fold(self, init~, f)`: the initial value
             // is a named `init~` argument and `f` the only
             // positional one. Accept `init=` spelling plus the
-            // positional `fold(init, f)` spelling.
+            // positional `fold(init, f)` spelling. A call with
+            // two positional arguments and no `init~` is a
+            // declared `Tree::fold(init, f)` and falls through to
+            // `SMethodCall`.
             let mut init_arg : SubExpr? = None
-            let mut fun_arg : SubExpr? = None
+            let positionals : Array[SubExpr] = []
             for arg in args.to_array() {
               match arg.kind {
                 Labelled(label, ..) if label.name == "init" =>
                   init_arg = Some(extract_expr(arg.value, ctx))
-                Positional =>
-                  match fun_arg {
-                    None => fun_arg = Some(extract_expr(arg.value, ctx))
-                    _ =>
-                      raise error_at(
-                        loc, "'.fold()' takes at most one positional argument in the subset",
-                      )
-                  }
+                Positional => positionals.push(extract_expr(arg.value, ctx))
                 _ =>
                   raise error_at(
                     loc, "'.fold()' takes an 'init~' argument and one function argument in the subset",
                   )
               }
             }
-            match (init_arg, fun_arg) {
-              (Some(init_expr), Some(fun_expr)) => {
-                let receiver = extract_expr(self, ctx)
-                match receiver {
+            if init_arg is None && positionals.length() == 2 {
+              // Two positionals (`fold(init, f)`) with no `init~`
+              // is a declared `Tree::fold`, not `Iter::fold`.
+              let (arguments, labelled) = extract_call_args(args, loc, ctx)
+              SMethodCall(
+                extract_expr(self, ctx),
+                method_name.name,
+                arguments,
+                labelled,
+              )
+            } else if init_arg is Some(init_expr) && positionals.length() == 1 {
+              let fun_expr = positionals[0]
+              let receiver = extract_expr(self, ctx)
+              match receiver {
                   SIter(_)
                   | SIterRev(_)
                   | SIter2(_)
@@ -8632,12 +9361,11 @@ fn extract_expr(
                   // (`Array` / view / `String`) in `SIter` and
                   // rejects anything else.
                   _ => SIterFold(SIter(receiver), init_expr, fun_expr)
-                }
               }
-              _ =>
-                raise error_at(
-                  loc, "'.fold()' needs an 'init~' argument and one function argument in the subset",
-                )
+            } else {
+              raise error_at(
+                loc, "'.fold()' needs an 'init~' argument and one function argument in the subset",
+              )
             }
           } else if method_name.name == "take_while" ||
             method_name.name == "drop_while" ||
@@ -8823,7 +9551,11 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
-          } else if method_name.name == "get" {
+          } else if method_name.name == "get" && args.length() == 1 {
+            // Only the one-argument builtin `HashMap::get` /
+            // `Vector::get` form is special-cased; a two-argument
+            // call (`tree.get(index, shift)`) is a declared method
+            // and falls through to `SMethodCall`.
             if args.length() != 1 {
               raise error_at(
                 loc, "'.get()' takes exactly one argument in the subset",
@@ -8856,7 +9588,11 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
-          } else if method_name.name == "set" {
+          } else if method_name.name == "set" && args.length() == 2 {
+            // Only the two-argument builtin `HashMap::set` /
+            // `Vector::set` form is special-cased; a three-argument
+            // call (`tree.set(index, shift, value)`) is a declared
+            // method and falls through to `SMethodCall`.
             if args.length() != 2 {
               raise error_at(
                 loc, "'.set()' takes exactly two arguments in the subset",
@@ -9427,6 +10163,111 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
+          } else if method_name.name == "join" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.join()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                SStringJoin(
+                  extract_expr(self, ctx),
+                  extract_expr(only.value, ctx),
+                )
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "escape" {
+            // `quote~` is a labelled Bool argument in core.
+            if args.length() > 1 {
+              raise error_at(
+                loc, "'.escape()' takes at most one labelled 'quote~' argument in the subset",
+              )
+            }
+            let mut quote : SubExpr? = None
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional =>
+                  raise error_at(
+                    loc, "'.escape()' argument must be labelled 'quote~' in the subset",
+                  )
+                Labelled(label) =>
+                  if label.name != "quote" {
+                    raise error_at(
+                      loc, "'.escape()' argument must be labelled 'quote~' in the subset",
+                    )
+                  } else {
+                    quote = Some(extract_expr(arg.value, ctx))
+                  }
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            SStringEscape(extract_expr(self, ctx), quote)
+          } else if method_name.name == "repeat" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.repeat()' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                SStringRepeat(
+                  extract_expr(self, ctx),
+                  extract_expr(only.value, ctx),
+                )
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "has_prefix" ||
+            method_name.name == "has_suffix" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                SStringHasPrefix(
+                  extract_expr(self, ctx),
+                  extract_expr(only.value, ctx),
+                  method_name.name == "has_prefix",
+                )
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
+          } else if method_name.name == "strip_prefix" ||
+            method_name.name == "strip_suffix" {
+            if args.length() != 1 {
+              raise error_at(
+                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+              )
+            }
+            let only = args.to_array()[0]
+            match only.kind {
+              Positional =>
+                SStringStrip(
+                  extract_expr(self, ctx),
+                  extract_expr(only.value, ctx),
+                  method_name.name == "strip_prefix",
+                )
+              _ =>
+                raise error_at(
+                  loc, "labelled/optional arguments are not supported in the subset",
+                )
+            }
           } else if method_name.name == "trim" {
             // `chars~` is a labelled argument in core; an unlabelled
             // positional argument is rejected, mirroring `contains`.
@@ -9549,12 +10390,26 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
-          } else if method_name.name == "insert" {
-            if args.length() != 1 {
+          } else if method_name.name == "insert" && args.length() <= 2 {
+            // A one-argument call is the mut `HashSet::insert`
+            // (below). A two-argument call is a declared
+            // `HashMap::insert(key, value)` / `VectorMap::insert`
+            // on an immutable map: fall through to the generic
+            // `SMethodCall` dispatch, which resolves the declared
+            // method through `builtin_methods`.
+            if args.length() == 2 {
+              let (arguments, labelled) = extract_call_args(args, loc, ctx)
+              SMethodCall(
+                extract_expr(self, ctx),
+                method_name.name,
+                arguments,
+                labelled,
+              )
+            } else if args.length() != 1 {
               raise error_at(
                 loc, "'.insert()' takes exactly one argument in the subset",
               )
-            }
+            } else {
             let only = args.to_array()[0]
             match only.kind {
               Positional =>
@@ -9582,6 +10437,7 @@ fn extract_expr(
                 raise error_at(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
+            }
             }
           } else if method_name.name == "clear" {
             if args.length() != 0 {
@@ -9780,10 +10636,22 @@ fn extract_expr(
                     SIterEach(receiver, extract_expr(only.value, ctx))
                   SVar(name) =>
                     SHashMapEach(name, extract_expr(only.value, ctx))
-                  _ =>
-                    raise error_at(
-                      loc, "'.each()' receiver must be an iterator chain or a 'let mut' variable in the subset",
+                  // A non-chain receiver (a field such as
+                  // `self.tree.each(f)`) is a declared `Tree::each`
+                  // / `Type::each` call, not an iterator chain:
+                  // fall through to the generic `SMethodCall`
+                  // dispatch.
+                  _ => {
+                    let (arguments, labelled) = extract_call_args(
+                      args, loc, ctx,
                     )
+                    SMethodCall(
+                      receiver,
+                      method_name.name,
+                      arguments,
+                      labelled,
+                    )
+                  }
                 }
               }
               _ =>
@@ -9791,13 +10659,18 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
-          } else if method_name.name == "union" ||
+          } else if (method_name.name == "union" ||
             method_name.name == "intersection" ||
             method_name.name == "difference" ||
-            method_name.name == "symmetric_difference" {
+            method_name.name == "symmetric_difference") &&
+            args.length() == 1 {
+            // Only the one-argument `HashSet` algebra form is a
+            // builtin; a two-argument call (`children.union(other,
+            // go)`) is a declared `List`/`Tree` method and falls
+            // through to `SMethodCall`.
             if args.length() != 1 {
               raise error_at(
-                loc, "'.{method_name.name}()' takes exactly one argument in the subset",
+                loc, "'.\{method_name.name}()' takes exactly one argument in the subset",
               )
             }
             let only = args.to_array()[0]
@@ -9813,12 +10686,13 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
-          } else if method_name.name == "is_disjoint" ||
+          } else if (method_name.name == "is_disjoint" ||
             method_name.name == "is_subset" ||
-            method_name.name == "is_superset" {
+            method_name.name == "is_superset") &&
+            args.length() == 1 {
             if args.length() != 1 {
               raise error_at(
-                loc, "'.{method_name.name}()' takes exactly one argument in the subset",
+                loc, "'.\{method_name.name}()' takes exactly one argument in the subset",
               )
             }
             let only = args.to_array()[0]
@@ -9912,6 +10786,19 @@ fn extract_expr(
               )
             }
             SStringCodeUnits(extract_expr(self, ctx))
+          } else if method_name.name == "code_unit_iter" {
+            // core `StringView::code_unit_iter` (an
+            // `#intrinsic("%stringview.code_unit_iter")` declaration):
+            // lazy `Iter[UInt16]` over the view's UTF-16 code units.
+            // `String::code_unit_iter` has no intrinsic spelling and
+            // stays a declared method; the view form is handled
+            // through `SStringViewIter`.
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.code_unit_iter()' takes no arguments in the subset",
+              )
+            }
+            SStringViewIter(extract_expr(self, ctx))
           } else if method_name.name == "unsafe_range_equal" {
             // core `Bytes::unsafe_range_equal(self, start~, other,
             // other_start~, len~)`: labelled `start` / `other_start`
@@ -10275,6 +11162,49 @@ fn extract_expr(
               )
             }
             SCharToUInt(extract_expr(self, ctx))
+          } else if method_name.name == "to_unchecked_string" {
+            // Core `Bytes::to_unchecked_string(offset~ = 0, len? )`:
+            // labelled/optional arguments only.
+            let mut offset : SubExpr? = None
+            let mut len : SubExpr? = None
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional =>
+                  raise error_at(
+                    loc, "'.to_unchecked_string()' arguments must be labelled 'offset~' or 'len~' in the subset",
+                  )
+                Labelled(label) =>
+                  match label.name {
+                    "offset" =>
+                      if offset is Some(_) {
+                        raise error_at(
+                          loc, "'.to_unchecked_string()': duplicate 'offset~' argument",
+                        )
+                      } else {
+                        offset = Some(extract_expr(arg.value, ctx))
+                      }
+                    "len" =>
+                      if len is Some(_) {
+                        raise error_at(
+                          loc, "'.to_unchecked_string()': duplicate 'len~' argument",
+                        )
+                      } else {
+                        len = Some(extract_expr(arg.value, ctx))
+                      }
+                    _ =>
+                      raise error_at(
+                        loc, "'.to_unchecked_string()': unknown labelled argument '\{label.name}~'",
+                      )
+                  }
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            SBytesToUncheckedString(
+              extract_expr(self, ctx), offset, len,
+            )
           } else {
             // Trait method call on a struct/enum receiver, e.g.
             // `p.greet()`. Typecheck resolves the impl by the
@@ -10432,6 +11362,7 @@ fn extract_expr(
           let name = constr.name.name
           if is_bound(ctx, name) ||
             ctx.const_table.contains(name) ||
+            ctx.local_lets.contains(name) ||
             using_binds_value(ctx, name) {
             // `resolve_value_name` rewrites a `using`-bound name to
             // the imported package's mangled form. A local constant
@@ -11476,8 +12407,9 @@ fn extract_fun(
   for (param, trait_name) in constraints_raw {
     // A qualified constraint trait already carries its `pkg__`
     // mangling from `extract_quantifiers`; only bare names are
-    // this package's own traits.
-    if trait_name.contains("__") {
+    // this package's own traits. A builtin trait (`Show`, ...)
+    // keeps its bare name, exactly as in `extract_impl`.
+    if trait_name.contains("__") || builtin_trait_name(trait_name) {
       constraints.push((param, trait_name))
     } else {
       constraints.push((param, decl_type_prefix(ctx) + trait_name))
@@ -11496,6 +12428,12 @@ fn extract_fun(
     fun_decl.loc,
     ctx,
   )
+  // A default expression may spell a type-parameter associated
+  // function (`step~ : T = T::step_one()`), so the function's
+  // type parameters are in scope for parameter extraction too,
+  // exactly as for the body below.
+  let saved_param_scope = ctx.type_param_scope
+  ctx.type_param_scope = saved_param_scope + type_params
   let (params, param_kinds) = match fun_decl.decl_params {
     Some(parameter_list) =>
       extract_fun_params(
@@ -11506,6 +12444,7 @@ fn extract_fun(
       )
     None => ([], [])
   }
+  ctx.type_param_scope = saved_param_scope
   // Set by the `DeclStubs` arm below for `extern "C"` declarations;
   // read by the `SubFunc` literal at the end of this function.
   let mut extern_symbol : String? = None
@@ -11632,22 +12571,40 @@ fn extract_fun(
   // (labelled/optional spellings included) and the body is
   // `SPrim(name, [SVar...])`. Non-`%` stubs keep the rejection.
   let body = match decl_body {
-    DeclBody(expr~) =>
-      // An imported package's function taking or returning a
-      // trait object (`&Show`, `&Logger`) or an `Iter` cursor
-      // cannot be extracted or lowered: trait objects are opaque
-      // `ptr`s (no vtable) and `Iter` values are stack cursors,
-      // so the body would hit `SToString` / `SShowOutput` /
-      // `Iter parameter` rejections. Only the importing package's
-      // own bodies are ever lowered, so degrade the declaration
-      // to signature-only (like a `declare fn` stub) instead of
-      // rejecting the import. The main package keeps its
-      // precise rejections.
-      if ctx.name_prefix is Some(_) &&
-        (params.iter().any(fn(pair) { ty_contains_object(pair.1) }) ||
-          ty_contains_iter(ret) ||
-          ty_contains_object(ret) ||
-          params.iter().any(fn(pair) { ty_contains_iter(pair.1) })) {
+    DeclBody(expr~) => {
+      // An `Iter[T]`-returning function whose body is an `Iter < | next`
+      // construction spine (`Iter(...)` / `[||]`, possibly behind
+      // `if`/`let`/`let mut`/`return`/`;`-sequences) is lowerable:
+      // `lower_iter_constr_value` walks that spine to the next-closure.
+      // Only an `Iter` return outside that spine degrades to a stub.
+      let iter_spine = ty_contains_iter(ret) &&
+        expr_is_iter_constr_spine(expr)
+      // A function whose body uses a lexmatch (`=~ re"..."`) /
+      // lexscan or an unsupported literal (`BigInt`, `Regex`
+      // constant) cannot be extracted, and a function taking or
+      // returning a trait object (`&Show`, `&Logger`) or an `Iter`
+      // cursor cannot be lowered (trait objects are opaque `ptr`s
+      // with no vtable; `Iter` values are stack cursors). Degrade
+      // such a declaration to signature-only (like a `declare fn`
+      // stub): the signature stays usable for call sites and
+      // lowering emits the default return. The degradation
+      // applies to every package: core's `debug` (the main
+      // package here) itself declares `debug_inspect(obj :
+      // &Debug, ...)` whose body calls `obj.to_repr()` on the
+      // trait object, and `is_unquoted_key` is a regex body;
+      // keeping both as signature-only stubs keeps the package's
+      // remaining functions reachable instead of rejecting the
+      // whole package.
+      if expr_uses_lexmatch(expr) || expr_uses_unsupported_literal(expr) ||
+        params.iter().any(fn(pair) { ty_contains_object(pair.1) }) ||
+        (ty_contains_iter(ret) && !iter_spine) ||
+        ty_contains_object(ret) ||
+        params.iter().any(fn(pair) { ty_contains_iter(pair.1) }) ||
+        params.iter().any(fn(pair) {
+          ty_names_dropped_iter_enum(pair.1, ctx.dropped_iter_enums)
+        }) ||
+        ty_names_dropped_iter_enum(ret, ctx.dropped_iter_enums) ||
+        expr_uses_dropped_iter_enum(expr, ctx.dropped_iter_enums, ctx) {
         None
       } else {
       for (param_name, _) in params {
@@ -11665,6 +12622,7 @@ fn extract_fun(
         i = i + 1
       }
       Some(body_expr)
+      }
     }
     DeclStubs(stubs) =>
       match extern_c_symbol(stubs) {
@@ -11679,27 +12637,22 @@ fn extract_fun(
           extern_symbol = Some(symbol)
           None
         }
-        None =>
-          if ctx.name_prefix is Some(_) {
-            // An imported package's stub (`"Math" "trunc"` in
-            // `float/round_js.mbt`, a wasm `(func ...)` stub in
-            // `round_wasm.mbt`) is gated by the package's
-            // `options(targets)` upstream, not by a `#cfg`: the
-            // shim's source merge does not apply file targets, so
-            // a foreign-target stub leaks into an imported
-            // package's concatenation. The declaration is never
-            // lowered for the importing package (its body comes
-            // from the current target's implementation, or from
-            // the default return when none is extracted), so
-            // keep the signature and drop the body like a
-            // `declare fn` stub instead of rejecting the import.
-            None
-          } else {
-            raise error_at(
-              loc,
-              "external/embedded function stubs are not supported in the subset",
-            )
-          }
+        None => {
+          // A foreign-target stub (`"Math" "trunc"` in
+          // `float/round_js.mbt`, a wasm `(func ...)` stub in
+          // `round_wasm.mbt`) is gated by the package's
+          // `options(targets)` upstream, not by a `#cfg`: the
+          // shim's source merge does not apply file targets, so
+          // the stub leaks into the concatenation for the current
+          // target too, whether the package is imported or is the
+          // direct build target. The current target's real
+          // implementation lives in another file of the package
+          // (`round.mbt`), so keep only the signature and drop
+          // the body like a `declare fn` stub; lowering uses the
+          // real body when one is extracted, else the default
+          // return.
+          None
+        }
       }
     DeclNone =>
       // A `declare fn` stub (core `bytes_find.mbt`): the signature
@@ -11749,6 +12702,7 @@ fn extract_fun(
     extern_symbol,
     is_async: fun_decl.is_async is Some(_),
     nocancel_: fun_decl.nocancel_ is Some(_),
+    aliases: alias_attr_names(fun_decl),
   }
 }
 
@@ -11908,6 +12862,22 @@ fn receiver_ty_args(receiver : String, args : Array[Ty], prefix : String) -> Ty 
     "MutArrayView" => TyMutArrayView(elem)
     "ReadOnlyArray" => TyReadOnlyArray(elem)
     "UninitializedArray" => TyUninitializedArray(elem)
+    // `Iter[T]` / `Iter2[X, Y]`: the degraded cursor form, matching
+    // `extract_type`'s `Iter`/`Iter2` arms.
+    "Iter" => TyIter(elem)
+    "Iter2" =>
+      match args.get(1) {
+        Some(second) => TyIter(TyTuple([elem, second]))
+        None => TyIter(elem)
+      }
+    // `HashMap[K, V]` / `Map[K, V]` / `HashSet[T]`: the container
+    // forms, matching `extract_type`'s arms.
+    "HashMap" | "Map" =>
+      match args.get(1) {
+        Some(value) => TyMap(elem, value)
+        None => TyMap(elem, TyInt)
+      }
+    "HashSet" => TySet(elem)
     // `Self[T, E]` on a `Result::method` declaration: keep both
     // type arguments in order.
     "Result" => TyNamedArgs("Result", args)
@@ -12718,10 +13688,12 @@ fn extract_impl(
   // trait name in an imported package is the package's own trait
   // (prefixed at extraction); a qualified constraint trait already
   // carries its `pkg__` mangling from `extract_quantifiers` and must
-  // not be prefixed again.
+  // not be prefixed again. A builtin trait (`Show`, `Eq`, ...) is
+  // prelude-injected and synthesized by typecheck, so it keeps its
+  // bare name exactly as the trait declaration does.
   let impl_constraints : Array[(String, String)] = []
   for (param, trait_name) in impl_constraints_raw {
-    if trait_name.contains("__") {
+    if trait_name.contains("__") || builtin_trait_name(trait_name) {
       impl_constraints.push((param, trait_name))
     } else {
       impl_constraints.push((param, decl_type_prefix(ctx) + trait_name))
@@ -12734,8 +13706,16 @@ fn extract_impl(
   // extracting an imported package, its trait names take the
   // package prefix like type declarations do. A qualified trait
   // names an imported trait through the import context.
+  // A builtin trait (prelude-injected, synthesized by typecheck)
+  // keeps its bare name regardless of the package prefix: only a
+  // package-local trait takes the `alias__` mangling.
   let trait_name = match trait_.name {
-    Ident(name~) => decl_type_prefix(ctx) + name
+    Ident(name~) =>
+      if builtin_trait_name(name) {
+        name
+      } else {
+        decl_type_prefix(ctx) + name
+      }
     Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, trait_.loc)
     _ =>
       raise error_at(
@@ -12778,6 +13758,20 @@ fn extract_impl(
       | "MutArrayView"
       | "ReadOnlyArray"
       | "UninitializedArray"
+      // `Iter`/`Iter2` self types resolve through `receiver_ty_args`
+      // to `TyIter` (the degraded cursor form), like the container
+      // heads above.
+      | "Iter"
+      | "Iter2"
+      // `HashMap`/`Map`/`HashSet` self types resolve through
+      // `receiver_ty_args` to `TyMap`/`TySet`, like `Iter` above.
+      | "HashMap"
+      | "Map"
+      | "HashSet"
+      // `Hasher` is a plain struct declared in the package itself;
+      // its self type resolves through `receiver_ty` to
+      // `TyStruct("Hasher")`, like `StringBuilder`.
+      | "Hasher"
       // Opaque builtin types (`TyError`, `TySourceLoc`): their
       // declarations are accepted and ignored by
       // `is_builtin_abstract_type`, so an `impl Trait for Error`
@@ -12804,7 +13798,18 @@ fn extract_impl(
         } else {
           decl_type_prefix(ctx) + name
         }
-      Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+      Dot(pkg~, id~) =>
+        // A qualified builtin self type (`@int16.Int16` in a
+        // package importing core's `int16` prelude package):
+        // the bare segment is the builtin head itself, never the
+        // qualified `int16__Int16` spelling — `receiver_ty_args`
+        // keys on the bare name, exactly as `builtin_receiver_name`
+        // returns the bare segment for qualified receivers.
+        if is_builtin_self_head(id) {
+          id
+        } else {
+          resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+        }
       _ =>
         raise error_at(
           loc, "impl type must be a named struct/enum type in the subset",
@@ -12955,7 +13960,16 @@ fn extract_impl(
                       decl_type_prefix(ctx) + name
                     }
                   Dot(pkg~, id~) =>
-                    resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+                    // A qualified builtin head (`@int16.Int16`)
+                    // resolves to the bare builtin name, exactly
+                    // as `self_head_name` does for the `for`
+                    // clause, so the annotation compares against
+                    // the impl's builtin self type.
+                    if is_builtin_self_head(id) {
+                      id
+                    } else {
+                      resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+                    }
                   _ =>
                     raise error_at(
                       binder.loc,
@@ -13107,8 +14121,23 @@ fn extract_impl(
     TyNamed(name) if name == "Self" => self_ty
     _ => ret
   }
-  let body_expr = match body {
-    DeclBody(expr~) => {
+  // An impl method whose body uses a lexmatch/lexscan or an
+  // unsupported literal, or takes/returns an `Iter` cursor or a
+  // trait object, cannot be lowered (the same boundary as
+  // `extract_fun`'s DeclBody degradation): keep only the
+  // signature so dispatch stays registered, and let
+  // `check_impl_with_name` synthesize a signature-only function.
+  let body_degraded = match body {
+    DeclBody(expr~) =>
+      expr_uses_lexmatch(expr) || expr_uses_unsupported_literal(expr) ||
+      ty_contains_iter(ret) || ty_contains_object(ret) ||
+      rest.iter().any(fn(pair) {
+        ty_contains_iter(pair.1) || ty_contains_object(pair.1)
+      })
+    _ => false
+  }
+  let body_expr : SubExpr? = match body {
+    DeclBody(expr~) if !body_degraded => {
       // Every declared parameter is in scope for the body
       // extraction (`rest` includes the receiver when there is
       // one, so no separate `self_binder_name` push is needed).
@@ -13119,15 +14148,16 @@ fn extract_impl(
       // associated-function calls in the body.
       let saved_scope = ctx.type_param_scope
       ctx.type_param_scope = saved_scope + all_type_params
-      let body_expr = extract_expr(expr, ctx)
+      let extracted = extract_expr(expr, ctx)
       ctx.type_param_scope = saved_scope
       let mut i = 0
       while i < rest.length() {
         let _ = ctx.bound_names.pop()
         i = i + 1
       }
-      body_expr
+      Some(extracted)
     }
+    DeclBody(_) => None
     DeclStubs(_) =>
       raise error_at(
         loc, "external/embedded impl method stubs are not supported in the subset",
@@ -13143,8 +14173,11 @@ fn extract_impl(
   // body extraction above bound the receiver under
   // `self_binder_name`, so scan the extracted body for a write
   // through that name and mark the receiver mutable for typecheck.
-  let self_mutable = has_self_param &&
-    expr_writes_self(body_expr, self_binder_name)
+  let body_writes_self = match body_expr {
+    Some(body) => expr_writes_self(body, self_binder_name)
+    None => false
+  }
+  let self_mutable = has_self_param && body_writes_self
   // An impl method's own `raise` clause (`impl FromJson for Bool
   // with fn from_json(json, path) raise JsonDecodeError`) records
   // the raise channel; an omitted clause inherits the trait
@@ -14587,6 +15620,16 @@ fn extract_program_with_prefix_own(
       _ => ()
     }
   }
+  let local_lets : Array[String] = []
+  for impl_ in impls {
+    match impl_ {
+      TopLetDef(binder~, attrs~, ..) =>
+        if cfg_accepted(attrs, target) {
+          local_lets.push(binder.name)
+        }
+      _ => ()
+    }
+  }
   // Index `#intrinsic` declarations by `Type::method` spelling so
   // calls in that spelling resolve to the synthesized function
   // (see the `Method` arm of `Apply`). The internal name carries
@@ -14625,6 +15668,7 @@ fn extract_program_with_prefix_own(
   // builtin are skipped here; `extract_fun` still rejects them.
   let builtin_methods : Map[String, String] = Map([])
   let builtin_method_arities : Map[String, Int32] = Map([])
+  let alias_methods : Map[String, String] = Map([])
   for impl_ in impls {
     match impl_ {
       TopFuncDef(fun_decl~, ..) =>
@@ -14654,6 +15698,19 @@ fn extract_program_with_prefix_own(
                           None => 0
                         },
                       )
+                      for alias_name in alias_attr_names(fun_decl) {
+                        alias_methods.set(
+                          recv + "::" + alias_name,
+                          match prefix {
+                            Some(alias_) =>
+                              imported_name(
+                                alias_,
+                                recv + "::" + fun_decl.name.name,
+                              )
+                            None => recv + "::" + fun_decl.name.name
+                          },
+                        )
+                      }
                     }
                     None => ()
                   }
@@ -14729,9 +15786,11 @@ fn extract_program_with_prefix_own(
     continue_init_names: Ref(None),
     const_table: Map([]),
     local_funcs,
+    local_lets,
     intrinsic_methods,
     builtin_methods,
     builtin_method_arities,
+    alias_methods,
     imported_methods,
     imported_method_arities,
     type_aliases: Map([]),
@@ -14740,6 +15799,7 @@ fn extract_program_with_prefix_own(
     target,
     trait_method_has_receiver: Map([]),
     type_param_scope: [],
+    dropped_iter_enums: [],
   }
   // Pre-scan this package's trait declarations so a
   // `Trait::method(...)` head can route by the method's
@@ -14772,6 +15832,25 @@ fn extract_program_with_prefix_own(
           is_valtype_tuple_struct_decl(decl) {
           register_valtype_tuple_struct(decl, ctx)
         }
+      _ => ()
+    }
+  }
+  // Enums whose variant takes an `Iter` are dropped at extraction
+  // (the main loop below); record their effective names first so a
+  // function whose signature or body names one degrades to
+  // signature-only regardless of declaration order.
+  for impl_ in impls {
+    match impl_ {
+      TopTypeDef(decl) => {
+        let is_dropped = cfg_accepted(decl.attrs, target) &&
+          (match decl.components {
+            Variant(_) => enum_uses_iter(decl)
+            _ => false
+          })
+        if is_dropped {
+          ctx.dropped_iter_enums.push(decl_type_prefix(ctx) + decl.tycon)
+        }
+      }
       _ => ()
     }
   }
@@ -15041,16 +16120,16 @@ fn extract_program_with_prefix_own(
               // ordinarily and keep the duplicate rejection.
               if is_builtin_enum_decl(decl) {
                 ()
-              } else if prefix is Some(_) && enum_uses_iter(decl) {
-                // An imported package's enum whose variant takes an
-                // `Iter` (core `json`'s private `WriteFrame::Object
+              } else if enum_uses_iter(decl) {
+                // An enum whose variant takes an `Iter` (core
+                // `json`'s private `WriteFrame::Object
                 // (Iter[(String, Json)], first~)`) cannot be
                 // represented: `Iter` values are stack cursors in
-                // the subset, not heap values. Only the importing
-                // package's own bodies are ever lowered, so
-                // dropping the declaration keeps the import's
-                // surface usable; functions that use it are
-                // dropped by the `TopFuncDef` guard below.
+                // the subset, not heap values. Dropping the
+                // declaration keeps the package usable; functions
+                // that use it degrade through `extract_fun`'s
+                // signature-only guards below (an `Iter` in a
+                // signature, or a body naming the dropped enum).
                 ()
               } else {
                 enums.push(extract_enum_decl(decl, ctx))
@@ -16421,9 +17500,11 @@ fn collect_import_ctx(
     continue_init_names: Ref(None),
     const_table: Map([]),
     local_funcs: [],
+    local_lets: [],
     intrinsic_methods: Map([]),
     builtin_methods: Map([]),
     builtin_method_arities: Map([]),
+    alias_methods: Map([]),
     imported_methods: Map([]),
     imported_method_arities: Map([]),
     type_aliases: Map([]),
@@ -16432,6 +17513,7 @@ fn collect_import_ctx(
     target: "native",
     trait_method_has_receiver: Map([]),
     type_param_scope: [],
+    dropped_iter_enums: [],
   }
 }
 
@@ -16473,6 +17555,38 @@ fn intrinsic_receiver_name_no_raise(fun_decl : @syntax.FunDecl) -> String? {
   intrinsic_receiver_name(fun_decl) catch {
     _ => None
   }
+}
+
+///|
+/// The alias names declared by `#alias(name)` attributes on a
+/// function declaration: each alias spelling calls the same
+/// function under the receiver's namespace (e.g. `#alias(contents)`
+/// on `Buffer::to_bytes`). A malformed `#alias` (no string payload)
+/// is ignored here: the declaration's own extraction is the
+/// authority, and alias registration is best-effort.
+fn alias_attr_names(fun_decl : @syntax.FunDecl) -> Array[String] {
+  let names : Array[String] = []
+  for attr in fun_decl.attrs.to_array() {
+    match attr.name() {
+      Some("alias") =>
+        match attr.parsed {
+          Some(@attribute.Apply(_, props)) =>
+            for prop in props.to_array() {
+              match prop {
+                // `#alias(contents)`: the payload is a bare
+                // identifier, not a string literal.
+                @attribute.Expr(@attribute.Ident(id)) => names.push(id.name)
+                @attribute.Expr(@attribute.String(value)) =>
+                  names.push(value)
+                _ => ()
+              }
+            }
+          _ => ()
+        }
+      _ => ()
+    }
+  }
+  names
 }
 
 ///|
@@ -17417,6 +18531,7 @@ fn extract_intrinsic_fun(
     extern_symbol: None,
     is_async: false,
     nocancel_: false,
+    aliases: alias_attr_names(fun_decl),
   }
 }
 
@@ -17665,6 +18780,7 @@ fn extract_inline_prim_fun(
     extern_symbol: None,
     is_async: fun_decl.is_async is Some(_),
     nocancel_: fun_decl.nocancel_ is Some(_),
+    aliases: alias_attr_names(fun_decl),
   }
 }
 
@@ -17740,8 +18856,16 @@ fn extract_inline_prim_impl(
         loc, "impl without a 'for' type is not supported in the subset",
       )
   }
+  // A builtin trait (prelude-injected, synthesized by typecheck)
+  // keeps its bare name regardless of the package prefix: only a
+  // package-local trait takes the `alias__` mangling.
   let trait_name = match trait_.name {
-    Ident(name~) => decl_type_prefix(ctx) + name
+    Ident(name~) =>
+      if builtin_trait_name(name) {
+        name
+      } else {
+        decl_type_prefix(ctx) + name
+      }
     Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, trait_.loc)
     _ =>
       raise error_at(
@@ -17825,7 +18949,7 @@ fn extract_inline_prim_impl(
     params: all_params,
     ret,
     err_ty: None,
-    body: SPrim(name, args),
+    body: Some(SPrim(name, args)),
     is_prim: true,
     is_builtin: false,
     self_binder_name: "self",
@@ -19005,7 +20129,9 @@ fn resolve_value_name(ctx : ExtractCtx, name : String) -> String {
   }
   match ctx.name_prefix {
     Some(alias_) =>
-      if ctx.const_table.contains(name) || ctx.local_funcs.contains(name) {
+      if ctx.const_table.contains(name) ||
+        ctx.local_funcs.contains(name) ||
+        ctx.local_lets.contains(name) {
         imported_name(alias_, name)
       } else {
         name

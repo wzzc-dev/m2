@@ -1189,6 +1189,332 @@ uint16_t *mb_string_trim(const uint16_t *s, const uint16_t *chars,
   return payload;
 }
 
+/* `uint16_t *mb_string_trim_window(const uint16_t *s, int32_t len,
+ *     const uint16_t *chars, int32_t chars_len)` — fresh owned
+ * String holding the borrowed window `s[0..len)` without the
+ * leading/trailing code units that occur in `chars`. Borrowed
+ * windows: no references are taken or dropped. */
+uint16_t *mb_string_trim_window(const uint16_t *s, int32_t len,
+                                const uint16_t *chars, int32_t chars_len) {
+  int32_t start = 0;
+  while (start < len) {
+    int32_t j = 0;
+    while (j < chars_len && chars[j] != s[start]) {
+      j++;
+    }
+    if (j == chars_len) {
+      break;
+    }
+    start++;
+  }
+  int32_t end = len;
+  while (end > start) {
+    int32_t j = 0;
+    while (j < chars_len && chars[j] != s[end - 1]) {
+      j++;
+    }
+    if (j == chars_len) {
+      break;
+    }
+    end--;
+  }
+  uint16_t *payload = moonbit_make_string_raw(end - start);
+  memcpy(payload, s + start, (size_t)(end - start) * sizeof(uint16_t));
+  return payload;
+}
+
+/* `uint16_t *mb_string_repeat(const uint16_t *s, int32_t len,
+ *     int32_t n)` — fresh owned String holding the borrowed
+ * window `s[0..len)` repeated `n` times. `n >= 2` at every call
+ * site (0/1 are handled by the caller); overflow traps. */
+uint16_t *mb_string_repeat(const uint16_t *s, int32_t len, int32_t n) {
+  if (len < 0 || n < 0 || len > INT32_MAX / n) {
+    abort();
+  }
+  int32_t total = len * n;
+  uint16_t *payload = moonbit_make_string_raw(total);
+  for (int32_t k = 0; k < n; k++) {
+    memcpy(payload + (int64_t)k * len, s, (size_t)len * sizeof(uint16_t));
+  }
+  payload[total] = 0;
+  Moonbit_set_meta(Moonbit_object_header(payload), (uint32_t)total);
+  return payload;
+}
+
+/* `uint16_t *mb_bytes_sub_string(const uint8_t *bytes, int32_t
+ *     byte_offset, int32_t byte_len)` — fresh owned String holding
+ * the `byte_len` raw bytes of `bytes` starting at `byte_offset`,
+ * reinterpreted as UTF-16 code units (core `Bytes::
+ * to_unchecked_string` semantics: no encoding validation). The
+ * payload is byte-for-byte: `byte_len` bytes occupy `byte_len / 2`
+ * code units. Borrowed window: the caller keeps its reference. */
+uint16_t *mb_bytes_sub_string(const uint8_t *bytes, int32_t byte_offset,
+                              int32_t byte_len) {
+  if (byte_offset < 0 || byte_len < 0 || byte_offset + byte_len > mb_length(bytes)) {
+    abort();
+  }
+  int32_t unit_len = byte_len / 2;
+  uint16_t *payload = moonbit_make_string_raw(unit_len);
+  memcpy(payload, bytes + byte_offset, (size_t)byte_len);
+  payload[unit_len] = 0;
+  Moonbit_set_meta(Moonbit_object_header(payload), (uint32_t)unit_len);
+  return payload;
+}
+
+/* `int mb_string_prefix_match(const uint16_t *s, int32_t len,
+ *     const uint16_t *needle, int32_t needle_len, int32_t is_prefix)`
+ * — 1 when the first (or last) `needle_len` code units of the
+ * borrowed window `s[0..len)` equal `needle`; 0 otherwise. An
+ * empty needle always matches. Borrowed windows only. */
+int mb_string_prefix_match(const uint16_t *s, int32_t len,
+                           const uint16_t *needle, int32_t needle_len,
+                           int32_t is_prefix) {
+  if (needle_len > len) {
+    return 0;
+  }
+  const uint16_t *window = is_prefix ? s : s + (len - needle_len);
+  for (int32_t i = 0; i < needle_len; i++) {
+    if (window[i] != needle[i]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* `uint16_t *mb_string_escape(const uint16_t *s, int32_t len,
+ *     int32_t quote)` — fresh owned String with the code units of
+ * the borrowed window `s[0..len)` escaped: `"` and `\` are
+ * backslash-escaped, `\n`/`\r`/`\b`/`\t` use their named forms,
+ * other code units below U+0020 become `\u{hex}` (lowercase hex
+ * of the code unit), everything else is copied verbatim. When
+ * `quote` is set the result is wrapped in double quotes. Borrowed
+ * window: no references are taken or dropped. */
+static void mb_escape_append(uint16_t *out, int32_t *pos, uint16_t unit) {
+  out[(*pos)++] = unit;
+}
+
+static void mb_escape_append_hex(uint16_t *out, int32_t *pos,
+                                 uint16_t value) {
+  static const char digits[] = "0123456789abcdef";
+  mb_escape_append(out, pos, (uint16_t)'\\');
+  mb_escape_append(out, pos, (uint16_t)'u');
+  mb_escape_append(out, pos, (uint16_t)'{');
+  if (value >= 0x100) {
+    mb_escape_append(out, pos, (uint16_t)digits[value >> 8 & 0xF]);
+  }
+  if (value >= 0x10) {
+    mb_escape_append(out, pos, (uint16_t)digits[value >> 4 & 0xF]);
+  }
+  mb_escape_append(out, pos, (uint16_t)digits[value & 0xF]);
+  mb_escape_append(out, pos, (uint16_t)'}');
+}
+
+uint16_t *mb_string_escape(const uint16_t *s, int32_t len, int32_t quote) {
+  int32_t capacity = len * 6 + 2;
+  uint16_t *payload = moonbit_make_string_raw(capacity);
+  int32_t pos = 0;
+  if (quote) {
+    mb_escape_append(payload, &pos, (uint16_t)'"');
+  }
+  for (int32_t i = 0; i < len; i++) {
+    uint16_t unit = s[i];
+    switch (unit) {
+      case '"':
+      case '\\':
+        mb_escape_append(payload, &pos, (uint16_t)'\\');
+        mb_escape_append(payload, &pos, unit);
+        break;
+      case '\n':
+        mb_escape_append(payload, &pos, (uint16_t)'\\');
+        mb_escape_append(payload, &pos, (uint16_t)'n');
+        break;
+      case '\r':
+        mb_escape_append(payload, &pos, (uint16_t)'\\');
+        mb_escape_append(payload, &pos, (uint16_t)'r');
+        break;
+      case '\b':
+        mb_escape_append(payload, &pos, (uint16_t)'\\');
+        mb_escape_append(payload, &pos, (uint16_t)'b');
+        break;
+      case '\t':
+        mb_escape_append(payload, &pos, (uint16_t)'\\');
+        mb_escape_append(payload, &pos, (uint16_t)'t');
+        break;
+      default:
+        if (unit < 0x20) {
+          mb_escape_append_hex(payload, &pos, unit);
+        } else {
+          mb_escape_append(payload, &pos, unit);
+        }
+        break;
+    }
+  }
+  if (quote) {
+    mb_escape_append(payload, &pos, (uint16_t)'"');
+  }
+  payload[pos] = 0;
+  Moonbit_set_meta(Moonbit_object_header(payload), (uint32_t)pos);
+  return payload;
+}
+
+/* `uint16_t *mb_char_escape(int32_t code, int32_t quote)` — fresh
+ * owned String for a single `Char` code point, following core
+ * `Char::escape`: `'` and `\` are backslash-escaped, `\n`/`\r`/
+ * `\b`/`\t` use their named forms, printable code points in
+ * U+0020..U+007E are verbatim, non-printable code points become
+ * `\u{hex}` (lowercase hex of the full code point), and other
+ * printable code points are copied verbatim. When `quote` is set
+ * the result is wrapped in single quotes. */
+static int mb_char_printable(uint32_t code) {
+  if (code < 0x20) {
+    return 0;
+  }
+  if (code == 0x7F) {
+    return 0;
+  }
+  if (code >= 0x80 && code <= 0x9F) {
+    return 0;
+  }
+  return 1;
+}
+
+uint16_t *mb_char_escape(int32_t code, int32_t quote) {
+  uint16_t *payload = moonbit_make_string_raw(10);
+  int32_t pos = 0;
+  if (quote) {
+    mb_escape_append(payload, &pos, (uint16_t)'\'');
+  }
+  switch (code) {
+    case '\'':
+    case '\\':
+      mb_escape_append(payload, &pos, (uint16_t)'\\');
+      mb_escape_append(payload, &pos, (uint16_t)code);
+      break;
+    case '\n':
+      mb_escape_append(payload, &pos, (uint16_t)'\\');
+      mb_escape_append(payload, &pos, (uint16_t)'n');
+      break;
+    case '\r':
+      mb_escape_append(payload, &pos, (uint16_t)'\\');
+      mb_escape_append(payload, &pos, (uint16_t)'r');
+      break;
+    case '\b':
+      mb_escape_append(payload, &pos, (uint16_t)'\\');
+      mb_escape_append(payload, &pos, (uint16_t)'b');
+      break;
+    case '\t':
+      mb_escape_append(payload, &pos, (uint16_t)'\\');
+      mb_escape_append(payload, &pos, (uint16_t)'t');
+      break;
+    default:
+      if (code >= 0x20 && code <= 0x7E) {
+        mb_escape_append(payload, &pos, (uint16_t)code);
+      } else if (!mb_char_printable((uint32_t)code)) {
+        mb_escape_append_hex(payload, &pos, (uint16_t)code);
+      } else {
+        mb_escape_append(payload, &pos, (uint16_t)code);
+      }
+      break;
+  }
+  if (quote) {
+    mb_escape_append(payload, &pos, (uint16_t)'\'');
+  }
+  payload[pos] = 0;
+  Moonbit_set_meta(Moonbit_object_header(payload), (uint32_t)pos);
+  return payload;
+}
+
+/* `uint16_t *mb_byte_to_hex(int32_t value)` — fresh owned String
+ * with the two lowercase hex digits of a `Byte` (core
+ * `Byte::to_hex`). */
+uint16_t *mb_byte_to_hex(int32_t value) {
+  static const char digits[] = "0123456789abcdef";
+  uint16_t *payload = moonbit_make_string_raw(2);
+  payload[0] = (uint16_t)digits[(value >> 4) & 0xF];
+  payload[1] = (uint16_t)digits[value & 0xF];
+  payload[2] = 0;
+  Moonbit_set_meta(Moonbit_object_header(payload), 2);
+  return payload;
+}
+
+/* `uint16_t *mb_string_join(const void *parts, const void *sep,
+ *     int32_t shape, int32_t sep_kind)` — fresh owned String joining
+ * the `String`/`StringView` elements of `parts` with `sep`.
+ * `shape` selects the element container: 0 = `Array[String]`
+ * shell `{ ptr buf, i32 len }`, 1 = `Array[StringView]` shell,
+ * 2 = `ArrayView[String]` shell `{ ptr buf, i32 start, i32 len }`
+ * (element is a whole `String`), 3 = `ArrayView[StringView]`
+ * shell (element is a `StringView` window), 4 = raw ref-array
+ * payload (`FixedArray`/`ReadOnlyArray[String]`, length from the
+ * header meta), 5 = raw payload of `StringView` elements.
+ * `sep_kind` is 0 for a `String` separator and 1 for a
+ * `StringView` window. Element entries are `{ ptr backing,
+ * i32 start, i32 len }` for view elements and plain payload
+ * pointers for `String` elements. Takes ownership of `parts`
+ * and `sep`. */
+uint16_t *mb_string_join(const void *parts, const void *sep,
+                         int32_t shape, int32_t sep_kind) {
+  int32_t count;
+  const void *elems;
+  const uint16_t *sep_data;
+  int32_t sep_len;
+  int is_view_elem = (shape == 1 || shape == 3 || shape == 5);
+  if (shape == 0 || shape == 1) {
+    elems = ((const void **)parts)[0];
+    count = ((const int32_t *)parts)[1];
+  } else if (shape == 2 || shape == 3) {
+    elems = ((const void **)parts)[0];
+    count = ((const int32_t *)parts)[2];
+    elems = (const char *)elems + ((const int32_t *)parts)[1] * 8;
+  } else {
+    elems = parts;
+    count = mb_length(parts);
+  }
+  if (sep_kind == 0) {
+    sep_data = (const uint16_t *)sep;
+    sep_len = mb_length(sep);
+  } else {
+    sep_data = ((const void **)sep)[0];
+    sep_len = ((const int32_t *)sep)[2] - ((const int32_t *)sep)[1];
+    sep_data += ((const int32_t *)sep)[1];
+  }
+  int32_t total = sep_len * (count > 0 ? count - 1 : 0);
+  int32_t i;
+  for (i = 0; i < count; i++) {
+    const void *elem = ((const void **)elems)[i];
+    if (is_view_elem) {
+      total += ((const int32_t *)elem)[2];
+    } else {
+      total += mb_length(elem);
+    }
+  }
+  uint16_t *payload = moonbit_make_string_raw(total);
+  int32_t pos = 0;
+  for (i = 0; i < count; i++) {
+    const void *elem = ((const void **)elems)[i];
+    const uint16_t *data;
+    int32_t len;
+    if (is_view_elem) {
+      data = ((const uint16_t **)elem)[0] + ((const int32_t *)elem)[1];
+      len = ((const int32_t *)elem)[2];
+    } else {
+      data = (const uint16_t *)elem;
+      len = mb_length(elem);
+    }
+    if (len > 0) {
+      memcpy(payload + pos, data, (size_t)len * sizeof(uint16_t));
+      pos += len;
+    }
+    if (i + 1 < count && sep_len > 0) {
+      memcpy(payload + pos, sep_data, (size_t)sep_len * sizeof(uint16_t));
+      pos += sep_len;
+    }
+  }
+  moonbit_decref((void *)parts);
+  moonbit_decref((void *)sep);
+  return payload;
+}
+
 /* `uint16_t *mb_string_case_fold(const uint16_t *s, int32_t to_lower)`
  * — fresh owned String with ASCII letters folded. Takes ownership
  * of `s`. */
@@ -2176,6 +2502,22 @@ uint16_t * mb_string_trim_a64(const uint16_t *a, const uint16_t *b, int32_t c) _
 uint16_t * mb_string_trim_a64(const uint16_t *a, const uint16_t *b, int32_t c) { return mb_string_trim(a, b, c); }
 uint16_t * mb_string_case_fold_a64(const uint16_t *a, int32_t b) __asm__("_" "mb_string_case_fold");
 uint16_t * mb_string_case_fold_a64(const uint16_t *a, int32_t b) { return mb_string_case_fold(a, b); }
+uint16_t * mb_string_trim_window_a64(const uint16_t *a, int32_t b, const uint16_t *c, int32_t d) __asm__("_" "mb_string_trim_window");
+uint16_t * mb_string_trim_window_a64(const uint16_t *a, int32_t b, const uint16_t *c, int32_t d) { return mb_string_trim_window(a, b, c, d); }
+uint16_t * mb_bytes_sub_string_a64(const uint8_t *a, int32_t b, int32_t c) __asm__("_" "mb_bytes_sub_string");
+uint16_t * mb_bytes_sub_string_a64(const uint8_t *a, int32_t b, int32_t c) { return mb_bytes_sub_string(a, b, c); }
+int mb_string_prefix_match_a64(const uint16_t *a, int32_t b, const uint16_t *c, int32_t d, int32_t e) __asm__("_" "mb_string_prefix_match");
+int mb_string_prefix_match_a64(const uint16_t *a, int32_t b, const uint16_t *c, int32_t d, int32_t e) { return mb_string_prefix_match(a, b, c, d, e); }
+uint16_t * mb_string_escape_a64(const uint16_t *a, int32_t b, int32_t c) __asm__("_" "mb_string_escape");
+uint16_t * mb_string_escape_a64(const uint16_t *a, int32_t b, int32_t c) { return mb_string_escape(a, b, c); }
+uint16_t * mb_char_escape_a64(int32_t a, int32_t b) __asm__("_" "mb_char_escape");
+uint16_t * mb_char_escape_a64(int32_t a, int32_t b) { return mb_char_escape(a, b); }
+uint16_t * mb_byte_to_hex_a64(int32_t a) __asm__("_" "mb_byte_to_hex");
+uint16_t * mb_byte_to_hex_a64(int32_t a) { return mb_byte_to_hex(a); }
+uint16_t * mb_string_join_a64(const void *a, const void *b, int32_t c, int32_t d) __asm__("_" "mb_string_join");
+uint16_t * mb_string_join_a64(const void *a, const void *b, int32_t c, int32_t d) { return mb_string_join(a, b, c, d); }
+uint16_t * mb_string_repeat_a64(const uint16_t *a, int32_t b, int32_t c) __asm__("_" "mb_string_repeat");
+uint16_t * mb_string_repeat_a64(const uint16_t *a, int32_t b, int32_t c) { return mb_string_repeat(a, b, c); }
 uint16_t * mb_int_to_string_a64(int32_t a) __asm__("_" "mb_int_to_string");
 uint16_t * mb_int_to_string_a64(int32_t a) { return mb_int_to_string(a); }
 uint16_t * mb_int64_to_string_a64(int64_t a) __asm__("_" "mb_int64_to_string");

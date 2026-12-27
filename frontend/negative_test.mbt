@@ -83,8 +83,10 @@ test "errors: unsupported function declarations and modifiers" {
   // traits_test.mbt); a constraint naming an undeclared trait is
   // rejected. Multiple `+`-separated constraints are accepted and
   // checked independently (see small_classes_test.mbt).
+  // `Show` is a synthesized builtin trait; the call-site check
+  // rejects `Int` against the constraint instead.
   expect_failure(
-    "fn [T : Show] show(x : T) -> T { x }\nfn f() -> Int { show(1) }", "has a constraint on type parameter 'T' requiring unknown trait 'Show'",
+    "fn [T : Show] show(x : T) -> T { x }\nfn f() -> Int { show(1) }", "type 'Int' does not implement trait 'Show' required by type parameter 'T' of function 'show'",
   )
   // Attributes are accepted and ignored (see attributes_test.mbt);
   // only unknown attribute names are rejected.
@@ -207,8 +209,10 @@ test "errors: unsupported expression constructs" {
     #|  let g = fn(x) { x }
     #|  g(1)
     #|}
+  // An unannotated parameter seeds as `Unit`, so the call fails
+  // on the argument type instead of the placeholder.
   expect_failure(
-    closure_source, "unresolved type parameter '$unannotated_param'",
+    closure_source, "argument 1 of call to a function value: expected Unit, found Int",
   )
   let assign_source =
     #|fn f(x : Int) -> Int {
@@ -344,7 +348,9 @@ test "errors: unsupported patterns and match guards" {
     #|    _ => 2
     #|  }
     #|}
-  expect_failure(map_pattern, "map patterns are not supported in the subset")
+  // Map patterns are supported against HashMap scrutinees; a
+  // non-map scrutinee reports the shape mismatch.
+  expect_failure(map_pattern, "map pattern cannot match a Int scrutinee")
   // Range and or-patterns are supported now (see
   // match_patterns_test.mbt); only non-literal bounds and
   // inconsistently-binding or-branches are rejected.
@@ -442,8 +448,11 @@ test "errors: unsupported patterns and match guards" {
 test "errors: variables, function values and calls" {
   expect_failure("fn f() -> Int { x }", "unknown variable 'x'")
   expect_failure("fn f() -> Int { g(1) }", "unknown function 'g' in call")
+  // A generic function cannot be used as a value (its type
+  // parameters have no instantiation); a non-generic function
+  // becomes a forwarding closure instead.
   let function_value =
-    #|fn g(x : Int) -> Int { x }
+    #|fn g[T](x : T) -> T { x }
     #|fn f() -> Int {
     #|  let h = g
     #|  0

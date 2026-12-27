@@ -359,11 +359,11 @@ test "top_let: imported pub let with a foldable division initializer is a consta
   ).to_string() catch {
     FrontendError(message) => fail("unexpected FrontendError: " + message)
   }
-  assert_not_has(
-    ir, "@__mb_top_let_pkg__derived = internal global i32 zeroinitializer",
-  )
+  // A folded constant is inlined at the use site, so no top-let
+  // global or initializer survives for it at all.
+  assert_not_has(ir, "@__mb_top_let_pkg__derived")
   assert_has(ir, "define void @mb_init_top_lets()")
-  assert_has(ir, "load i32, ptr @__mb_top_let_pkg__derived")
+  assert_has(ir, "ret i32 4")
 }
 
 ///|

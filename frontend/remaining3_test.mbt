@@ -284,7 +284,7 @@ test "Show::output stays rejected (logger trait-object dispatch)" {
   )
   let bad_zero =
     #|fn f() -> Unit { Show::output() }
-  expect_failure(bad_zero, "static call 'Show::output' requires a Self argument")
+  expect_failure(bad_zero, "'Show::output' takes exactly two arguments in the subset")
 }
 
 ///|
