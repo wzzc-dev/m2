@@ -11679,43 +11679,39 @@ fn check_enum_constr(
         // by the corresponding type argument of the expected
         // instance: the outer `Some` expects `Option__Option__Int`,
         // so the inner `Some` expects `Option__Int`, not the
-        // whole outer instance.
-        let arg_expected = match (expected, generic_variant.args[index]) {
-          (Some(ResEnum(instance_name)), TyVar(param_name)) =>
-            match decode_instance_key(instance_name) {
-              Some((base, values)) if base == generic_name => {
+        // whole outer instance. A variant argument that is itself
+        // a generic spelling of this enum (`List[A]` in `Node`)
+        // substitutes every type parameter, so a parameterless
+        // nested variant (`Empty`) infers from the outer instance
+        // the same way a bare `TyVar` argument does.
+        let arg_expected = match expected {
+          Some(ResEnum(instance_name)) =>
+            match decode_instance_key_for_base(instance_name, generic_name) {
+              Some(values) => {
                 let generic_decl = ctx.generic_enums.get(generic_name).unwrap()
-                let mut slot : Int32? = None
-                let mut k = 0
-                for candidate in generic_decl.type_params {
-                  if candidate == param_name {
-                    slot = Some(k)
-                  }
-                  k = k + 1
-                }
-                match slot {
-                  Some(s) if s < values.length() =>
-                    // `decode_instance_key` yields declaration-level
-                    // types (`TyNamedArgs` for nested generics);
-                    // resolve to a concrete `TyEnum`/`TyStruct`
-                    // before converting to `ResTy`.
-                    Some(
-                      ty_to_res(
-                        resolve_named_ty_with_generic(
-                          values[s],
-                          ctx.structs,
-                          ctx.enums,
-                          ctx.generic_structs,
-                          ctx.generic_enums,
+                if values.length() == generic_decl.type_params.length() {
+                  Some(
+                    ty_to_res(
+                      resolve_named_ty_with_generic(
+                        subst_ty(
+                          generic_variant.args[index],
+                          generic_decl.type_params,
+                          values,
                         ),
+                        ctx.structs,
+                        ctx.enums,
+                        ctx.generic_structs,
+                        ctx.generic_enums,
                       ),
-                    ) catch {
-                      FrontendError(_) => None
-                    }
-                  _ => None
+                    ),
+                  ) catch {
+                    FrontendError(_) => None
+                  }
+                } else {
+                  None
                 }
               }
-              _ => None
+              None => None
             }
           _ => None
         }
@@ -11740,7 +11736,6 @@ fn check_enum_constr(
         index = index + 1
       }
       let generic_decl = ctx.generic_enums.get(generic_name).unwrap()
-      // A parameterless variant (`None`) determines no type
       // parameter from its arguments; when the enclosing context
       // already expects a concrete instance of this enum (a call
       // argument, a field value, an annotation, ...), decode the
@@ -11749,9 +11744,8 @@ fn check_enum_constr(
       // bindings are otherwise complete.
       match expected {
         Some(ResEnum(instance_name)) =>
-          match decode_instance_key(instance_name) {
-            Some((base, values)) if base == generic_name &&
-              values.length() == generic_decl.type_params.length() => {
+          match decode_instance_key_for_base(instance_name, generic_name) {
+            Some(values) if values.length() == generic_decl.type_params.length() => {
               let mut param_index = 0
               for type_param in generic_decl.type_params {
                 if !bindings.contains(type_param) {
@@ -15505,9 +15499,8 @@ fn check_expr_mut_try(
           } else {
             match ret {
               ResEnum(instance_name) =>
-                match decode_instance_key(instance_name) {
-                  Some((base, values)) if base == "Option" &&
-                    values.length() == 1 =>
+                match decode_instance_key_for_base(instance_name, "Option") {
+                  Some(values) if values.length() == 1 =>
                     ty_to_res(
                       resolve_named_ty_with_generic(
                         values[0],
@@ -24677,8 +24670,8 @@ fn check_expr_mut_try(
         ResEnum(name) if method == "unwrap" &&
           arguments.length() == 0 &&
           labelled.length() == 0 =>
-          match decode_instance_key(name) {
-            Some((base, _)) if base == "Option" =>
+          match decode_instance_key_for_base(name, "Option") {
+            Some(_) =>
               return check_expr_mut_try(
                 SMatch(receiver, [
                   {
@@ -24706,7 +24699,7 @@ fn check_expr_mut_try(
                 expected,
                 in_try,
               )
-            _ => ()
+            None => ()
           }
         _ => ()
       }
@@ -26682,6 +26675,44 @@ fn decode_instance_key(key : String) -> (String, Array[Ty])? {
     }
   }
   None
+}
+
+///|
+/// Decode `key` as an instance of the specific declaration
+/// `base`: the arguments are parsed from the suffix after
+/// `base + "__"` and must re-encode to exactly `key`. Unlike
+/// `decode_instance_key`, this never picks a longer base that
+/// re-encodes to the same key (`Option__Array__Int` is
+/// `Option[Array[Int]]`, not a base `Option__Array` with one
+/// argument).
+fn decode_instance_key_for_base(key : String, base : String) -> Array[Ty]? {
+  let prefix = base + "__"
+  if key.length() <= prefix.length() ||
+    substring(key, 0, prefix.length()) != prefix {
+    return None
+  }
+  let rest = substring(key, prefix.length(), key.length())
+  let args : Array[Ty] = []
+  let mut pos = 0
+  let mut ok = true
+  while pos < rest.length() && ok {
+    match parse_ty_key(rest, pos) {
+      Some((parsed, next)) => {
+        args.push(parsed)
+        pos = next
+        if pos < rest.length() && code_at(rest, pos) == 95 {
+          pos = pos + 1
+        }
+      }
+      None => ok = false
+    }
+  }
+  if ok && pos == rest.length() && args.length() != 0 &&
+    instance_key(base, args) == key {
+    Some(args)
+  } else {
+    None
+  }
 }
 
 ///|

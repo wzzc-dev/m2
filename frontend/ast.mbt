@@ -14234,28 +14234,46 @@ fn extract_impl(
       }
     None => false
   }
-  let first_is_receiver = match trait_declared_non_receiver {
-    Some(non_receiver) => !non_receiver
-    None =>
-      if param_list.length() == 0 {
-        false
-      } else {
-        match param_list[0] {
-      @syntax.Positional(binder~, ty~) => {
-        let _ = binder
-        match ty {
-        Some(ty) =>
-          match ty {
-            @syntax.Name(constr_id~, tys~, ..) =>
-              match (constr_id.id, tys.length()) {
-                (@syntax.Ident(name~), 0) => name == "Self"
+  // A first parameter named `self` is the receiver by convention:
+  // a non-receiver method's first parameter is data and never
+  // carries the `self` binder. The trait-table verdict only
+  // applies when the impl header spells a data binder, so a
+  // `-> Self` trait method whose impl writes `fn m(self, ...)`
+  // keeps the receiver even though the trait declaration's
+  // data-first shape reads as non-receiver.
+  let first_is_self_binder = match param_list {
+    [ first, .. ] =>
+      match first {
+        @syntax.Positional(binder~, ..) => binder.name == "self"
+        _ => false
+      }
+    [] => false
+  }
+  let first_is_receiver = if first_is_self_binder {
+    true
+  } else {
+      match trait_declared_non_receiver {
+        Some(non_receiver) => !non_receiver
+        None =>
+          if param_list.length() == 0 {
+            false
+          } else {
+            match param_list[0] {
+          @syntax.Positional(binder~, ty~) => {
+            let _ = binder
+            match ty {
+            Some(ty) =>
+              match ty {
+                @syntax.Name(constr_id~, tys~, ..) =>
+                  match (constr_id.id, tys.length()) {
+                    (@syntax.Ident(name~), 0) => name == "Self"
+                    _ => false
+                  }
                 _ => false
               }
-            _ => false
+            None => !returns_self
+            }
           }
-        None => !returns_self
-        }
-      }
       @syntax.DiscardPositional(loc~, ty~) => {
         let _ = loc
         match ty {
@@ -14273,6 +14291,7 @@ fn extract_impl(
       }
         _ => true
         }
+          }
       }
   }
   let self_binder_name : String = if param_list.length() == 0 ||
