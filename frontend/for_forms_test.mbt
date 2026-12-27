@@ -417,7 +417,6 @@ test "a nested Iter parameter is rejected: only a bare Iter[T] crosses the bound
     #|  pair.0
     #|}
   expect_failure(
-    source,
-    "has a nested Iter parameter 'pair'; Iter values nested in another type cannot be passed in the subset",
+    source, "has a nested Iter parameter 'pair'; Iter values nested in another type cannot be passed in the subset",
   )
 }

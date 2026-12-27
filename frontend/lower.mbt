@@ -31575,7 +31575,7 @@ fn Lowerer::lower_iter_arg_as_closure(
   let instance = instance_key("Option", [res_to_ty(elem_ty)])
   let option_ty = ResEnum(instance)
   match expr.kind {
-    TEVar(name) => {
+    TEVar(name) =>
       // A bound Iter variable: the binding's cursor is the source.
       // An `IterConstrCursor` already holds the next-closure, so
       // hand the callee its own reference (the binding's scope
@@ -31595,7 +31595,6 @@ fn Lowerer::lower_iter_arg_as_closure(
             "internal lowering error: Iter-typed parameter argument '\{name}' has no bound cursor",
           )
       }
-    }
     TEIterConstr(_, _, _) | TEIf(_, _, _) | TESeq(_, _) | TEReturn(_) =>
       match self.lower_iter_constr_value(expr, env, mut_env, loops) {
         Some(closure) => closure
