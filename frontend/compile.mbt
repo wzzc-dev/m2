@@ -92,10 +92,11 @@ pub fn compile_ir_with_imports_for_target_with_files(
       source, file_targets, target, import_sources, imported_methods,
     )
     let typed = check_program_with_imports(program, import_sources, ctx, false)
-    lower_program(typed, false)
+    let lowered = lower_program(typed, false)
+    lowered
   } catch {
     FrontendError(message) => raise FrontendError(message)
-    e => raise FrontendError(e.to_string())
+    e => raise FrontendError("internal compile error: " + Show::to_string(e))
   }
 }
 
@@ -159,7 +160,7 @@ pub fn compile_test_main_with_imports_for_target(
     lower_program(typed, true)
   } catch {
     FrontendError(message) => raise FrontendError(message)
-    e => raise FrontendError(e.to_string())
+    _ => raise FrontendError("internal compile error")
   }
 }
 

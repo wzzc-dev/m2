@@ -2292,6 +2292,25 @@ uint16_t *mb_string_case_fold(const uint16_t *s, int32_t to_lower) {
   return payload;
 }
 
+/* `int32_t mb_string_contains_any(const uint16_t *hay, int32_t
+ *     hay_start, int32_t hay_len, const uint16_t *set, int32_t
+ *     set_start, int32_t set_len)` — 1 iff any code unit of the
+ * hay window occurs in the set window, else 0. Does not take
+ * ownership of either buffer. */
+int32_t mb_string_contains_any(const uint16_t *hay, int32_t hay_start,
+                               int32_t hay_len, const uint16_t *set,
+                               int32_t set_start, int32_t set_len) {
+  for (int32_t i = 0; i < hay_len; i++) {
+    uint16_t unit = hay[hay_start + i];
+    for (int32_t j = 0; j < set_len; j++) {
+      if (set[set_start + j] == unit) {
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 static uint16_t *mb_string_from_ascii(const char *text, int32_t len) {
   uint16_t *payload = moonbit_make_string_raw(len);
   for (int32_t i = 0; i < len; i++) {

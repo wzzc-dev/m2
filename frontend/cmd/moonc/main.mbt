@@ -532,8 +532,7 @@ fn compile_assembly(
         )
     }
   } catch {
-    @frontend.FrontendError(message) =>
-      raise ShimError("frontend error: " + message)
+    @frontend.FrontendError(message) => raise ShimError("frontend error: " + message)
   }
 }
 
