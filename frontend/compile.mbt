@@ -82,14 +82,19 @@ pub fn compile_ir_with_imports_for_target_with_files(
     // Two-phase extraction: resolve the direct imports'
     // `Type::method` declarations first so `@alias.Type::method(...)`
     // calls in the main package resolve at extraction time.
-    let imported_methods = collect_imported_methods(
+    let (imported_methods, imported_trait_non_receiver) = collect_imported_methods(
       import_decls_of(source, file_targets, target),
       import_sources,
       target,
       [],
     )
     let (program, ctx) = extract_program_with_file_targets(
-      source, file_targets, target, import_sources, imported_methods,
+      source,
+      file_targets,
+      target,
+      import_sources,
+      imported_methods,
+      imported_trait_non_receiver,
     )
     let typed = check_program_with_imports(program, import_sources, ctx, false)
     lower_program(typed, false)
@@ -142,7 +147,7 @@ pub fn compile_test_main_with_imports_for_target(
     // Two-phase extraction, as in
     // `compile_ir_with_imports_for_target_with_files`: seed the
     // imports' `Type::method` index before extracting the tests.
-    let imported_methods = collect_imported_methods(
+    let (imported_methods, imported_trait_non_receiver) = collect_imported_methods(
       import_decls_of(source, Map([]), target),
       import_sources,
       target,
@@ -154,6 +159,7 @@ pub fn compile_test_main_with_imports_for_target(
       target,
       import_sources,
       imported_methods,
+      imported_trait_non_receiver,
     )
     let typed = check_program_with_imports(program, import_sources, ctx, true)
     lower_program(typed, true)

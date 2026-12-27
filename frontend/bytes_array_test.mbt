@@ -45,6 +45,36 @@ test "Array[Bytes] literal and index read back" {
 }
 
 ///|
+test "Array field clear empties the shell in place" {
+  // `self.chunks.clear()` on a `mut Array[Bytes]` field (lexbuf):
+  // the shell's `buf` is replaced with an empty ref payload and
+  // `len` zeroed, with no store-back into the struct.
+  let source =
+    #|priv struct Chunks {
+    #|  mut chunks : Array[Bytes]
+    #|  mut total : Int32
+    #|}
+    #|
+    #|fn Chunks::Chunks() -> Chunks {
+    #|  { chunks: [], total: 0 }
+    #|}
+    #|
+    #|fn Chunks::clear(self : Chunks) -> Unit {
+    #|  self.chunks.clear()
+    #|}
+    #|
+    #|fn use_chunks() -> Int32 {
+    #|  let mut c = Chunks()
+    #|  c.clear()
+    #|  c.chunks.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "moonbit_make_ref_array_raw")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
 test "Array[BytesView] and Array[StringView] extract" {
   let source =
     #|priv struct Views {

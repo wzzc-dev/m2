@@ -21,6 +21,16 @@ test "list comprehension without guard lowers to a push loop" {
 }
 
 ///|
+test "list comprehension with a discarded loop variable builds a constant array" {
+  let source =
+    #|fn sixteen() -> Array[Int32] {
+    #|  [ for _ in 0..<16 => 7 ]
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "for_each_array_cond")
+  assert_has(ir, "mb_array_push_int")
+}
+
 test "list comprehension with Bool guard lowers to a guarded push" {
   let source =
     #|fn evens(xs : Array[Int]) -> Array[Int] {
@@ -106,12 +116,71 @@ test "list comprehension with is-pattern guard binds nested patterns" {
 }
 
 ///|
-test "C-style list comprehension is rejected" {
+test "C-style list comprehension lowers to a push loop" {
+  let source =
+    #|fn halving(n : Int) -> Array[Int] {
+    #|  [ for k = n / 2; k > 0; k = k / 2 => k ]
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "for_cond")
+  assert_has(ir, "for_body")
+  assert_has(ir, "for_merge")
+  assert_has(ir, "mb_array_push_int")
+}
+
+///|
+test "C-style list comprehension with Bool guard and steps lowers guarded push" {
+  let source =
+    #|fn squares(n : Int) -> Array[Int] {
+    #|  [ for i = 0; i < n; i = i + 1 if i % 2 == 0 => i * i ]
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "for_cond")
+  assert_has(ir, "for_body")
+  assert_has(ir, "mb_array_push_int")
+  assert_has(ir, "br i1")
+}
+
+///|
+test "C-style list comprehension with is-pattern guard lowers to a match" {
+  let source =
+    #|fn from_opt(n : Int) -> Array[Int] {
+    #|  [ for i = 0; i < n; i = i + 1 if Some(i * 10) is Some(y) => y + 1 ]
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "for_body")
+  assert_has(ir, "match_test")
+  assert_has(ir, "mb_array_push_int")
+}
+
+///|
+test "C-style list comprehension with multiple binders updates each step" {
+  let source =
+    #|fn chained() -> Array[Int] {
+    #|  [ for i = 1, j = 0; i < 4; i = i + 1, j = j + 1 => i * 10 + j ]
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "for_cond")
+  assert_has(ir, "mb_array_push_int")
+}
+
+///|
+test "C-style list comprehension step type mismatch is rejected" {
   let source =
     #|fn f() -> Array[Int] {
-    #|  [ for i = 0; i < 3; i = i + 1 => i ]
+    #|  [ for i = 0; i < 3; i = 1.0 => i ]
     #|}
-  expect_failure(source, "C-style 'for' list comprehensions")
+  expect_failure(source, "step value for 'i'")
+}
+
+///|
+test "C-style list comprehension init may see earlier binders" {
+  let source =
+    #|fn f(n : Int) -> Array[Int] {
+    #|  [ for i = 0, j = i + n; i < 2; i = i + 1, j = j => j ]
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "mb_array_push_int")
 }
 
 ///|

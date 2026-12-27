@@ -127,6 +127,33 @@ test "Int32::min picks the smaller operand" {
 }
 
 ///|
+test "Int32::max picks the larger operand" {
+  let source =
+    #|fn pick_max(a : Int32, b : Int32) -> Int32 { Int32::max(a, b) }
+  let ir = ir_of(source)
+  assert_has(ir, "int_min_merge")
+  assert_has(ir, "icmp sge")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "Int32::max dot form and literals" {
+  let source =
+    #|fn pick_max_lit(a : Int32) -> Int32 { a.max(7) }
+  let ir = ir_of(source)
+  assert_has(ir, "int_min_merge")
+}
+
+///|
+test "Int32::max binds plain literals as Int32" {
+  let source =
+    #|fn pick_max_lit2() -> Int32 { Int32::max(3, 7) }
+  let ir = ir_of(source)
+  assert_has(ir, "int_min_merge")
+}
+
+///|
 test "Int32::min binds plain literals as Int32" {
   let source =
     #|fn pick_min_lit() -> Int32 { Int32::min(3, 7) }

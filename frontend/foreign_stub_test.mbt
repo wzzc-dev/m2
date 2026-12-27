@@ -86,3 +86,165 @@ test "non-foreign Embedded stub stays rejected" {
     source, "external/embedded function stubs are not supported in the subset",
   )
 }
+
+///|
+test "non-receiver trait impls keep every parameter" {
+  // `Arbitrary::arbitrary(Int32, RandomState) -> Self` is a
+  // non-receiver trait method: the impl header's first parameter
+  // is data, not the receiver. Extraction keeps the whole
+  // parameter list, and a static call resolves the impl by the
+  // call site's expected return type.
+  let source =
+    #|pub trait Arbitrary {
+    #|  fn arbitrary(Int32, Int32) -> Self
+    #|}
+    #|pub impl Arbitrary for Int with fn arbitrary(_size : Int32, _rs : Int32) -> Int {
+    #|  0
+    #|}
+    #|pub impl[X : Arbitrary] Arbitrary for Array[X] with fn arbitrary(size : Int32, rs : Int32) -> Array[X] {
+    #|  let values : Array[X] = Arbitrary::arbitrary(size, rs)
+    #|  values
+    #|}
+    #|fn use_arbitrary(size : Int32, rs : Int32) -> Int32 {
+    #|  let xs : Array[Int] = Arbitrary::arbitrary(size, rs)
+    #|  xs.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "impl_Arbitrary_Array__Int_arbitrary")
+  assert_has(ir, "impl_Arbitrary_Int32_arbitrary")
+}
+
+///|
+test "unannotated non-receiver impl keeps all parameters" {
+  // The impl header omits both the first parameter's annotation
+  // and the return type; the trait declaration (first-pass) is
+  // authoritative that `arbitrary` is non-receiver, so `size`
+  // and `rs` both stay as rest parameters.
+  let source =
+    #|pub trait Arbitrary {
+    #|  fn arbitrary(Int32, Int32) -> Self
+    #|}
+    #|pub impl[X : Arbitrary] Arbitrary for Array[X] with fn arbitrary(size, rs) {
+    #|  Arbitrary::arbitrary(size, rs)
+    #|}
+    #|pub impl Arbitrary for Int with fn arbitrary(_size : Int32, _rs : Int32) -> Int {
+    #|  0
+    #|}
+    #|fn use_it(size : Int32, rs : Int32) -> Int32 {
+    #|  let xs : Array[Int] = Arbitrary::arbitrary(size, rs)
+    #|  xs.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "impl_Arbitrary_Array__Int_arbitrary")
+}
+
+test "bare trait method reference in generic fn" {
+  let source =
+    #|pub(open) trait Arbitrary {
+    #|  fn arbitrary(Int32, Int32) -> Self
+    #|}
+    #|pub impl Arbitrary for Int with fn arbitrary(_size : Int32, _rs : Int32) -> Int {
+    #|  0
+    #|}
+    #|pub fn[T : Arbitrary] spawn() -> T {
+    #|  let f : (Int32, Int32) -> T = Arbitrary::arbitrary
+    #|  f(1, 2)
+    #|}
+    #|fn use_spawn() -> Int {
+    #|  spawn()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "impl_Arbitrary_Int32_arbitrary")
+}
+
+test "extern js stub with a data first parameter skips the receiver check" {
+  // Core `bigint.mbt`: `extern "js" fn BigInt::js_parse_string(str :
+  // String, ...) -> BigInt?` is an associated function (data first
+  // parameter), not a method; the native duplicate selected on
+  // native targets is elsewhere in the package. The stub registers
+  // its signature without the receiver-type rejection.
+  let source =
+    #|struct BigInt {
+    #|  limbs : Int32
+    #|}
+    #|type BigInt
+    #|extern "js" fn BigInt::js_parse_string(str : String, base : Int32) -> BigInt? =
+    #|  #| (str, base) => null
+    #|
+    #|fn use_parse(s : String) -> Int32 {
+    #|  match BigInt::js_parse_string(s, 10) {
+    #|    Some(_) => 1
+    #|    None => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "BigInt__js_parse_string")
+}
+
+test "type-param static call through an imported trait constraint" {
+  // Core `list.mbt`: `impl[A : @json.FromJson] @json.FromJson for
+  // List[A]` calls `A::from_json(...)` inside the impl body. The
+  // constraint trait lives in an imported package, so its mangled
+  // key (`json__FromJson`) is used directly as the dispatch trait.
+  let json_src =
+    #|pub enum Json {
+    #|  Num(Int32)
+    #|}
+    #|pub enum DecodeContext {
+    #|  Root
+    #|}
+    #|pub(open) trait FromJson {
+    #|  fn from_json(Json, DecodeContext) -> Self
+    #|}
+    #|pub impl FromJson for Bool with fn from_json(json, _path) -> Bool {
+    #|  match json {
+    #|    Num(n) => n != 0
+    #|  }
+    #|}
+  let list_src =
+    #|import { "moonbitlang/core/json" }
+    #|pub enum List[A] {
+    #|  Empty
+    #|  Node(A, List[A])
+    #|}
+    #|pub impl[A : @json.FromJson] @json.FromJson for List[A] with fn from_json(json, path) -> List[A] {
+    #|  match json {
+    #|    @json.Json::Num(n) => {
+    #|      let value = A::from_json(@json.Json::Num(n), path)
+    #|      Node(value, Empty)
+    #|    }
+    #|  }
+    #|}
+  let main =
+    #|import { "moonbitlang/core/json" @json, "moonbitlang/core/list" @list }
+    #|fn f() -> @list.List[Bool] {
+    #|  @json.FromJson::from_json(@json.Json::Num(1), @json.DecodeContext::Root)
+    #|}
+  let _ = @frontend.compile_ir_with_imports(
+    main,
+    Map([
+      ("moonbitlang/core/json", json_src),
+      ("moonbitlang/core/list", list_src),
+    ]),
+  )
+}
+
+test "dep-style trait static call in generic impl" {
+  let source =
+    #|pub(open) trait Arbitrary {
+    #|  fn arbitrary(Int32, Int32) -> Self
+    #|}
+    #|pub impl[K : Arbitrary, V : Arbitrary] Arbitrary for Array[(K, V)] with fn arbitrary(size, rs) {
+    #|  let values : Array[(K, V)] = Arbitrary::arbitrary(size, rs)
+    #|  values
+    #|}
+    #|pub impl Arbitrary for Int with fn arbitrary(_size : Int32, _rs : Int32) -> Int {
+    #|  0
+    #|}
+    #|fn use_it(size : Int32, rs : Int32) -> Int32 {
+    #|  let xs : Array[(Int, Int)] = Arbitrary::arbitrary(size, rs)
+    #|  xs.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "impl_Arbitrary_Array__")
+}

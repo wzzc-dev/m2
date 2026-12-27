@@ -311,6 +311,24 @@ test "lexmatch: alternation with optional suffix emits exact bytecode" {
 }
 
 ///|
+/// A `*` loop jumps back to its SPLIT, not the atom: each
+/// iteration must push a fresh exit frame, or the second
+/// iteration falls through to the continuation and patterns
+/// like `^[a-z]*$` reject every multi-character input.
+test "lexmatch: star loop jumps back to the split" {
+  let source =
+    #|fn pick(text : String) -> Bool {
+    #|  text =~ re"^[a-z]*$"
+    #|}
+  let ir = ir_of(source)
+  assert_has(
+    ir,
+    "[i32 5, i32 3, i32 4, i32 13, i32 2, i32 0, i32 1, i32 97, " +
+    "i32 122, i32 -1, i32 -1, i32 4, i32 1, i32 6, i32 10]",
+  )
+}
+
+///|
 /// A bare `?` at the start of a program: skip target is the
 /// continuation right after the atom.
 test "lexmatch: bare optional emits exact bytecode" {

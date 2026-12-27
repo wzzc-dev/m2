@@ -493,16 +493,40 @@ test "HashMap: keys collect assembles on both architectures" {
 }
 
 ///|
+test "Array clear empties a let mut binding" {
+  let source =
+    #|fn cleared_len() -> Int32 {
+    #|  let mut xs = [1, 2, 3]
+    #|  xs.clear()
+    #|  xs.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "moonbit_make_int32_array_raw")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
 test "HashMap and HashSet: clear/is_empty on a non-container is rejected" {
   expect_failure(
     (
       #|fn main() -> Int {
-      #|  let mut xs = [1, 2]
+      #|  let xs = [1, 2]
       #|  xs.clear()
       #|  xs.length()
       #|}
     ),
-    "'.clear()' receiver 'xs' must be a HashMap or HashSet in the subset",
+    "'.clear()' receiver 'xs' must be a 'let mut' variable in the subset",
+  )
+  expect_failure(
+    (
+      #|fn main() -> Int {
+      #|  let mut n = 1
+      #|  n.clear()
+      #|  n
+      #|}
+    ),
+    "'.clear()' receiver 'n' must be a HashMap or HashSet in the subset",
   )
   expect_failure(
     (

@@ -173,8 +173,10 @@ test "Default::default stays rejected" {
     #|fn bad() -> Int {
     #|  Default::default[Int]()
     #|}
+  // The core-builtin fallback desugars the reference, and
+  // typecheck then rejects the undeclared trait.
   expect_failure(
-    bad, "bare 'TypeName::method' reference is not supported in the subset",
+    bad, "static call 'Default::default' requires unknown trait 'Default'",
   )
 }
 
