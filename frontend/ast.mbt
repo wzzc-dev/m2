@@ -484,11 +484,20 @@ priv enum SubExpr {
   /// Typecheck requires a `StringBuilder` receiver; other
   /// receivers keep the rejection.
   STemplateWrite(SubExpr, Array[SubExpr])
+  /// A closure hole in an interpolated string (`\{sb => ...}`):
+  /// the closure is called with a fresh `StringBuilder` as its
+  /// `&Logger` argument and the builder's string is the hole's
+  /// value. Extracted from `extract_interp` when a hole extracts
+  /// to an `SClosure`; other holes stay `SToString`.
+  SStringBuilderInterp(SubExpr)
   /// Function literal `fn(params) -> Ret { body }` or `(params) => body`.
   /// Parameters carry explicit annotations; the return type is optional
   /// (omitted means `Unit`). The body is an ordinary subset expression;
-  /// free variables are captured at typecheck time.
-  SClosure(Array[(String, Ty)], Ty?, Bool, SubExpr)
+  /// free variables are captured at typecheck time. The last field is
+  /// the name of a named inner function (`fn name(...) { ... }`, a
+  /// `LetFn` statement), when the body may call itself recursively;
+  /// `None` for ordinary literals.
+  SClosure(Array[(String, Ty)], Ty?, Bool, SubExpr, String?)
   /// Call of an arbitrary expression value `callee(args...)`. This is how
   /// closures are invoked; direct calls to top-level functions use
   /// `SCall` instead. (Top-level function names used as values are
@@ -536,6 +545,10 @@ priv enum SubExpr {
   /// `Byte::to_char`): `Int`/`UInt`/`Byte` code point -> `Char?`
   /// (`Some` when the value is a valid Unicode scalar).
   SCharFromInt(SubExpr)
+  /// `x.unsafe_to_char()` (core `Int32::unsafe_to_char`): code
+  /// point -> `Char` unconditionally (the `#unsafe` spelling of
+  /// the same `%char_from_int` conversion).
+  SUnsafeToChar(SubExpr)
   /// `c.to_int()` (core `Char::to_int`): code point -> `Int`;
   /// identity on the `i32` container.
   SCharToInt(SubExpr)
@@ -3199,6 +3212,8 @@ fn is_builtin_scalar_type_name(name : String) -> Bool {
     | "Error"
     | "SourceLoc"
     | "ArgsLoc"
+    | "StringBuilder"
+    | "Hasher"
     | "Bytes"
     | "BytesView"
     | "StringView"
@@ -3437,7 +3452,7 @@ fn extract_type(
         }
         None => ()
       }
-      match name {
+      let result = match name {
         // `FuncRef[T]` is accepted as a declaration but has no
         // `Ty` representation; uses keep the rejection (clearer
         // than the named-type fallback, which would look for a
@@ -3934,9 +3949,15 @@ fn extract_type(
                 loc, "suberror '\{name}' does not take type arguments in the subset",
               )
             }
-            return TyNamed(name)
-          }
-          if tys.length() == 0 {
+            TyNamed(name)
+          } else if name == "StringBuilder" || name == "Hasher" {
+            if tys.length() != 0 {
+              raise error_at(
+                loc, "'\{name}' does not take type arguments in the subset",
+              )
+            }
+            TyNamed(name)
+          } else if tys.length() == 0 {
             match ctx.valtype_tuples.get(prefix_named_type(name, ctx)) {
               Some(fields) => TyTuple(fields)
               None => TyNamed(prefix_named_type(name, ctx))
@@ -3949,6 +3970,7 @@ fn extract_type(
             TyNamedArgs(prefix_named_type(name, ctx), args)
           }
       }
+      return result
     }
     Any(..) => TyAny
     Arrow(args~, res~, err~, is_async~, nocancel_~, loc~) => {
@@ -4935,11 +4957,18 @@ fn extract_interp(
     let part = match elem {
       @syntax.Literal(repr~, loc~) =>
         SStringLit(decode_string_literal(repr, loc))
-      @syntax.Expr(expr~, ..) => SToString(extract_expr(expr, ctx))
+      @syntax.Expr(expr~, ..) =>
+        match extract_expr(expr, ctx) {
+          SClosure(_, _, _, _, _) as closure => SStringBuilderInterp(closure)
+          other => SToString(other)
+        }
       // `Source` carries the raw text of one `\{...}` hole; parse
       // and extract it (see `extract_interp_source`).
       @syntax.Source({ source, loc: hole_loc, }) =>
-        SToString(extract_interp_source(source, hole_loc, ctx))
+        match extract_interp_source(source, hole_loc, ctx) {
+          SClosure(_, _, _, _, _) as closure => SStringBuilderInterp(closure)
+          other => SToString(other)
+        }
     }
     result = match result {
       Some(acc) => Some(SBin("+", acc, part))
@@ -6191,10 +6220,18 @@ fn extract_expr(
               // like the dot spelling. This takes precedence over
               // the constructor fallbacks below for the same
               // spelling (e.g. a declared `Bytes::from_array`).
-              match
-                ctx.builtin_methods.get(bare_receiver + "::" + method_name.name) {
-                Some(internal) => return SCall(internal, arguments)
-                None => ()
+              // A call with labelled arguments (`FixedArray::make_and_blit(src, allocate_len~, init~, len~)`)
+              // must not take the positional shortcut: the labelled
+              // fallbacks below (or `SLabelledCall`) resolve the labels.
+              if labelled.length() == 0 &&
+                !(bare_receiver == "Bytes" && method_name.name == "from_array") {
+                match
+                  ctx.builtin_methods.get(
+                    bare_receiver + "::" + method_name.name,
+                  ) {
+                  Some(internal) => return SCall(internal, arguments)
+                  None => ()
+                }
               }
               // A `Type::method` declaration of an imported package,
               // spelled `@alias.Type::method` in the importing
@@ -6592,10 +6629,18 @@ fn extract_expr(
                     )
                   }
                   _ =>
-                    raise error_at(
-                      loc,
-                      "unsupported 'Array::\{method_name.name}' in the subset",
-                    )
+                    if labelled.length() != 0 {
+                      SLabelledCall(
+                        bare_receiver + "::" + method_name.name,
+                        arguments,
+                        labelled,
+                      )
+                    } else {
+                      raise error_at(
+                        loc,
+                        "unsupported 'Array::\{method_name.name}' in the subset",
+                      )
+                    }
                 }
               } else if bare_receiver == "UninitializedArray" {
                 // Core `UninitializedArray::make` (`%fixedarray.make_uninit`),
@@ -7431,7 +7476,7 @@ fn extract_expr(
       ctx.continue_init_names.val = saved_continue
       result
     }
-    Function(func~, loc~) => extract_closure(func, loc, ctx)
+    Function(func~, loc~) => extract_closure(func, loc, ctx, None)
     LetMut(binder~, ty~, expr~, body~, loc~) => {
       match binder.name {
         "_" =>
@@ -8793,29 +8838,76 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
-          } else if method_name.name == "substring" {
+          } else if method_name.name == "substring" ||
+            method_name.name == "unsafe_substring" {
             if args.length() != 1 && args.length() != 2 {
               raise error_at(
                 loc, "'.substring()' takes one or two arguments in the subset",
               )
             }
-            let positional : Array[SubExpr] = []
+            // Positional, `start~`/`end~` and `start=`/`end=` spellings
+            // all name the same two bounds (`String::unsafe_substring`
+            // declares them labelled); resolve by name, not position.
+            let mut start : SubExpr? = None
+            let mut end : SubExpr? = None
+            let mut saw_positional = false
             for arg in args.to_array() {
               match arg.kind {
-                Positional => positional.push(extract_expr(arg.value, ctx))
-                _ =>
-                  raise error_at(
-                    loc, "labelled/optional arguments are not supported in the subset",
-                  )
+                Positional =>
+                  if !saw_positional {
+                    start = Some(extract_expr(arg.value, ctx))
+                    saw_positional = true
+                  } else {
+                    end = Some(extract_expr(arg.value, ctx))
+                  }
+                Labelled(label) =>
+                  match label.name {
+                    "start" => start = Some(extract_expr(arg.value, ctx))
+                    "end" => end = Some(extract_expr(arg.value, ctx))
+                    _ =>
+                      raise error_at(
+                        loc,
+                        "'.substring()' only takes 'start~' and 'end~' labelled arguments in the subset, got '\{label.name}~'",
+                      )
+                  }
+                LabelledPun(label) =>
+                  match label.name {
+                    "start" => start = Some(extract_expr(arg.value, ctx))
+                    "end" => end = Some(extract_expr(arg.value, ctx))
+                    _ =>
+                      raise error_at(
+                        loc,
+                        "'.substring()' only takes 'start~' and 'end~' labelled arguments in the subset, got '\{label.name}~'",
+                      )
+                  }
+                LabelledOption(label~) =>
+                  match label.name {
+                    "start" => start = Some(extract_expr(arg.value, ctx))
+                    "end" => end = Some(extract_expr(arg.value, ctx))
+                    _ =>
+                      raise error_at(
+                        loc,
+                        "'.substring()' only takes 'start~' and 'end~' labelled arguments in the subset, got '\{label.name}~'",
+                      )
+                  }
+                LabelledOptionPun(label~) =>
+                  match label.name {
+                    "start" => start = Some(extract_expr(arg.value, ctx))
+                    "end" => end = Some(extract_expr(arg.value, ctx))
+                    _ =>
+                      raise error_at(
+                        loc,
+                        "'.substring()' only takes 'start~' and 'end~' labelled arguments in the subset, got '\{label.name}~'",
+                      )
+                  }
               }
             }
-            match positional.length() {
-              1 => SSubstring(extract_expr(self, ctx), positional[0], None)
-              _ =>
-                SSubstring(
-                  extract_expr(self, ctx),
-                  positional[0],
-                  Some(positional[1]),
+            match start {
+              Some(start_expr) =>
+                SSubstring(extract_expr(self, ctx), start_expr, end)
+              None =>
+                raise error_at(
+                  loc, "'.substring()' requires a start argument in the subset",
                 )
             }
           } else if method_name.name == "find" || method_name.name == "index_of" {
@@ -9690,6 +9782,13 @@ fn extract_expr(
               )
             }
             SCharFromInt(extract_expr(self, ctx))
+          } else if method_name.name == "unsafe_to_char" {
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.unsafe_to_char()' takes no arguments in the subset",
+              )
+            }
+            SUnsafeToChar(extract_expr(self, ctx))
           } else if method_name.name == "to_int" {
             if args.length() != 0 {
               raise error_at(
@@ -9925,7 +10024,7 @@ fn extract_expr(
                 args.push(SVar(param_name))
                 i = i + 1
               }
-              SClosure(params, None, false, SCall(internal, args))
+              SClosure(params, None, false, SCall(internal, args), None)
             }
             None =>
               raise error_at(
@@ -10393,7 +10492,23 @@ fn extract_expr(
       match ctx.continue_init_names.val {
         Some(init_names) if values.length() != 0 &&
           values.length() == init_names.length() &&
-          label_name is None => {
+          label_name is None &&
+          // A `let` inside the body may shadow an init binder name
+          // (`let current = ...` inside the loop body): the
+          // assignment target would resolve to the shadowing
+          // immutable binding, so keep the valued `continue` and
+          // let typecheck / lowering store into the loop's binder
+          // slots directly (the `SFor` continue-binder set drops
+          // the range variable and the hoisted hi binder).
+          !init_names.any(fn(name) {
+            let mut count = 0
+            for bound in ctx.bound_names {
+              if bound == name {
+                count = count + 1
+              }
+            }
+            count > 1
+          }) => {
           let assigns : Array[SubExpr] = []
           for (name, value) in init_names.zip(values) {
             assigns.push(SAssign(name, value, None))
@@ -10409,13 +10524,13 @@ fn extract_expr(
     }
     LetFn(name~, func~, body~, loc~) => {
       // A named inner function (`fn name(...) { ... }` as a
-      // statement) with explicit parameter annotations and a
-      // return-type annotation lowers to a closure binding: the
-      // body may not call the inner function by name (recursion
-      // is rejected by typecheck, which sees the binding only
-      // after the closure is checked), and a generic or `raise`
-      // inner function keeps the rejection. A non-`Lambda` kind
-      // (e.g. an arrow-notation spelling) is rejected too.
+      // statement) lowers to a closure binding carrying the name
+      // as its self-reference, so the body may call itself by
+      // name (recursion): typecheck seeds the name into the body
+      // environment and lowering backs it with a self field in
+      // the closure environment. A generic or `raise` inner
+      // function keeps the rejection. A non-`Lambda` kind (e.g.
+      // an arrow-notation spelling) is rejected too.
       match func.kind {
         Lambda => ()
         Arrow =>
@@ -10428,12 +10543,10 @@ fn extract_expr(
       // like a function literal, it defaults to `Unit` (core's
       // `fn run(_) { ... }` trampoline is unannotated), and a
       // discarded `_` parameter is accepted through
-      // `extract_params`' inner-function branch.
-      // The closure is checked before the name is bound, so a
-      // recursive self-reference falls through to the free-name
-      // check instead of capturing itself; the binding is in scope
-      // for the continuation only, like `let`.
-      let closure = extract_closure(func, loc, ctx)
+      // `extract_params`' inner-function branch. The self-name
+      // binding is in scope inside the closure body only, like
+      // `let` for the continuation.
+      let closure = extract_closure(func, loc, ctx, Some(name.name))
       ctx.bound_names.push(name.name)
       let body_expr = extract_expr(body, ctx)
       let _ = ctx.bound_names.pop()
@@ -10475,6 +10588,7 @@ fn extract_closure(
   func : @syntax.Func,
   loc : @basic.Location,
   ctx : ExtractCtx,
+  self_name : String?,
 ) -> SubExpr raise FrontendError {
   // `async` / `+ nocancel` function literals are accepted (#490):
   // they lower as ordinary closures; the `%async.run` wrapper
@@ -10535,18 +10649,33 @@ fn extract_closure(
   for (param_name, _) in params {
     ctx.bound_names.push(param_name)
   }
+  // A named inner function (`LetFn`) may call itself by name. Bind
+  // the name while extracting the body so the recursive call keeps
+  // the bare name (a function value, not a top-level `SCall`): the
+  // binding is only in scope inside the body, and typecheck/lowering
+  // resolve it through the closure's self-reference field.
+  match self_name {
+    Some(self_) => ctx.bound_names.push(self_)
+    None => ()
+  }
   // A closure is a function boundary: a `continue` inside it never
   // targets the desugared range loop outside.
   let saved_continue = ctx.continue_init_names.val
   ctx.continue_init_names.val = None
   let body = extract_expr(func.body, ctx)
   ctx.continue_init_names.val = saved_continue
+  match self_name {
+    Some(_) => {
+      let _ = ctx.bound_names.pop()
+    }
+    None => ()
+  }
   let mut i = 0
   while i < params.length() {
     let _ = ctx.bound_names.pop()
     i = i + 1
   }
-  SClosure(params, ret, raising, body)
+  SClosure(params, ret, raising, body, self_name)
 }
 
 ///|
@@ -10776,12 +10905,18 @@ fn extract_fun(
       }
     None => false
   }
+  let object_receiver = match fun_decl.type_name {
+    Some(type_name) => is_object_receiver_name(type_name)
+    None => false
+  }
   let params = if self_materialized {
     match receiver {
       Some(recv) => {
         let rewritten : Array[(String, Ty)] = []
         for (param_name, param_ty) in params {
-          rewritten.push((param_name, materialize_self_ty(param_ty, recv)))
+          rewritten.push(
+            (param_name, materialize_self_ty(param_ty, recv, object_receiver)),
+          )
         }
         rewritten
       }
@@ -10796,7 +10931,7 @@ fn extract_fun(
   }
   let ret = if self_materialized {
     match receiver {
-      Some(recv) => materialize_self_ty(ret, recv)
+      Some(recv) => materialize_self_ty(ret, recv, object_receiver)
       None => ret
     }
   } else {
@@ -10915,6 +11050,15 @@ fn extract_fun(
 /// Builtin types without a `Ty` representation (`Hasher`, ...)
 /// and any qualified or user-defined receiver return `None` and
 /// keep the `methods/impl blocks are not supported` rejection.
+///|
+/// Whether a `Type::method` receiver is spelled as a trait
+/// object (`&Logger`): the parser marks `TypeName.is_object`
+/// on the head. Only such declarations materialize `Self` as
+/// `TyObject` rather than a struct of the same name.
+fn is_object_receiver_name(type_name : @syntax.TypeName) -> Bool {
+  type_name.is_object
+}
+
 fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
   match type_name.name {
     @syntax.Ident(name~) =>
@@ -11032,9 +11176,21 @@ fn receiver_ty_args(receiver : String, args : Array[Ty]) -> Ty {
     "MutArrayView" => TyMutArrayView(elem)
     "ReadOnlyArray" => TyReadOnlyArray(elem)
     "UninitializedArray" => TyUninitializedArray(elem)
+    // `Self[K, V]` on a `Map::method` declaration: the association
+    // container's own `TyMap` shape (the `HashMap` spelling maps
+    // the same way).
+    "Map" | "HashMap" =>
+      match args.get(1) {
+        Some(value) => TyMap(elem, value)
+        None => TyMap(elem, TyInt)
+      }
+    // `Self[T]` on a `Set::method` declaration.
+    "Set" | "HashSet" => TySet(elem)
     // `Self[T, E]` on a `Result::method` declaration: keep both
     // type arguments in order.
     "Result" => TyNamedArgs("Result", args)
+    // `Self[T]` on an `Option::method` declaration.
+    "Option" => TyNamedArgs("Option", args)
     _ => receiver_ty(receiver)
   }
 }
@@ -11051,42 +11207,50 @@ fn receiver_ty_args(receiver : String, args : Array[Ty]) -> Ty {
 /// may spell a non-receiver type, so its `Self` occurrences keep
 /// the ordinary rejection. The first parameter's existing
 /// rewrite is the special case of this pass at position 0.
-fn materialize_self_ty(ty : Ty, receiver : String) -> Ty {
+fn materialize_self_ty(ty : Ty, receiver : String, object_receiver : Bool) -> Ty {
   match ty {
-    TyNamed(name) if name == "Self" => receiver_ty(receiver)
+    // `Self` on a `&Trait::method` declaration denotes the
+    // trait object itself (`TyObject`), not a struct of that
+    // name: the receiver head is the trait, spelled `&Trait`.
+    TyNamed(name) if name == "Self" =>
+      if object_receiver {
+        TyObject(receiver)
+      } else {
+        receiver_ty(receiver)
+      }
     TyNamedArgs(name, args) if name == "Self" =>
       receiver_ty_args(receiver, args)
-    TyArray(elem) => TyArray(materialize_self_ty(elem, receiver))
-    TyFixedArray(elem) => TyFixedArray(materialize_self_ty(elem, receiver))
-    TyArrayView(elem) => TyArrayView(materialize_self_ty(elem, receiver))
-    TyMutArrayView(elem) => TyMutArrayView(materialize_self_ty(elem, receiver))
+    TyArray(elem) => TyArray(materialize_self_ty(elem, receiver, object_receiver))
+    TyFixedArray(elem) => TyFixedArray(materialize_self_ty(elem, receiver, object_receiver))
+    TyArrayView(elem) => TyArrayView(materialize_self_ty(elem, receiver, object_receiver))
+    TyMutArrayView(elem) => TyMutArrayView(materialize_self_ty(elem, receiver, object_receiver))
     TyReadOnlyArray(elem) =>
-      TyReadOnlyArray(materialize_self_ty(elem, receiver))
+      TyReadOnlyArray(materialize_self_ty(elem, receiver, object_receiver))
     TyUninitializedArray(elem) =>
-      TyUninitializedArray(materialize_self_ty(elem, receiver))
+      TyUninitializedArray(materialize_self_ty(elem, receiver, object_receiver))
     TyMap(key, value) =>
       TyMap(
-        materialize_self_ty(key, receiver),
-        materialize_self_ty(value, receiver),
+        materialize_self_ty(key, receiver, object_receiver),
+        materialize_self_ty(value, receiver, object_receiver),
       )
-    TySet(elem) => TySet(materialize_self_ty(elem, receiver))
+    TySet(elem) => TySet(materialize_self_ty(elem, receiver, object_receiver))
     TyNamedArgs(name, args) => {
       let substituted : Array[Ty] = []
       for arg in args {
-        substituted.push(materialize_self_ty(arg, receiver))
+        substituted.push(materialize_self_ty(arg, receiver, object_receiver))
       }
       TyNamedArgs(name, substituted)
     }
     TyFn(params, ret, err_ty) => {
       let substituted : Array[Ty] = []
       for param in params {
-        substituted.push(materialize_self_ty(param, receiver))
+        substituted.push(materialize_self_ty(param, receiver, object_receiver))
       }
       TyFn(
         substituted,
-        materialize_self_ty(ret, receiver),
+        materialize_self_ty(ret, receiver, object_receiver),
         match err_ty {
-          Some(e) => Some(materialize_self_ty(e, receiver))
+          Some(e) => Some(materialize_self_ty(e, receiver, object_receiver))
           None => None
         },
       )
@@ -11094,11 +11258,11 @@ fn materialize_self_ty(ty : Ty, receiver : String) -> Ty {
     TyTuple(elems) => {
       let substituted : Array[Ty] = []
       for elem in elems {
-        substituted.push(materialize_self_ty(elem, receiver))
+        substituted.push(materialize_self_ty(elem, receiver, object_receiver))
       }
       TyTuple(substituted)
     }
-    TyIter(elem) => TyIter(materialize_self_ty(elem, receiver))
+    TyIter(elem) => TyIter(materialize_self_ty(elem, receiver, object_receiver))
     _ => ty
   }
 }
@@ -11118,6 +11282,13 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
   match self_ty {
     TyNamed(name) if name == "Self" => return true
     TyNamedArgs(name, _) if name == "Self" => return true
+    _ => ()
+  }
+  // A `&Trait::method` declaration takes the trait object as its
+  // first parameter (`self : &Logger`): accept the `TyObject`
+  // spelling of the same trait before the head dispatch below.
+  match self_ty {
+    TyObject(name) if name == receiver => return true
     _ => ()
   }
   match receiver {
@@ -11226,6 +11397,21 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
         TyUninitializedArray(_) => true
         _ => false
       }
+    // `Map` / `HashMap` are the prelude re-export / subset
+    // spellings of the same association container, and `Set` /
+    // `HashSet` likewise; a `Type::method` declaration's first
+    // parameter spells either, so both heads accept the
+    // container `Ty`.
+    "Map" | "HashMap" =>
+      match self_ty {
+        TyMap(_, _) => true
+        _ => false
+      }
+    "Set" | "HashSet" =>
+      match self_ty {
+        TySet(_) => true
+        _ => false
+      }
     "Iter" =>
       match self_ty {
         TyIter(_) => true
@@ -11249,6 +11435,12 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
           true
         _ => false
       }
+    "Option" =>
+      match self_ty {
+        TyNamedArgs(name, args) if name == "Option" && args.length() == 1 =>
+          true
+        _ => false
+      }
     "Error" =>
       match self_ty {
         TyError => true
@@ -11268,9 +11460,11 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
       match self_ty {
         // At extraction time the declared struct name is still
         // the unresolved `TyNamed` spelling; typecheck resolves
-        // it to `TyStruct("StringBuilder")` before dispatch.
-        TyStruct(name) if name == "StringBuilder" => true
-        TyNamed(name) if name == "StringBuilder" => true
+        // it to `TyStruct("StringBuilder")` before dispatch. A
+        // reference inside an imported package may carry the
+        // alias prefix (`json__StringBuilder`); the tail matches.
+        TyStruct(name) if name == "StringBuilder" || name.ends_with("__StringBuilder") => true
+        TyNamed(name) if name == "StringBuilder" || name.ends_with("__StringBuilder") => true
         _ => false
       }
     "Hasher" =>
@@ -11293,6 +11487,7 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
       match self_ty {
         TyNamed(name) if receiver_matches_instance(name, receiver) => true
         TyStruct(name) if receiver_matches_instance(name, receiver) => true
+        TyEnum(name) if receiver_matches_instance(name, receiver) => true
         TyNamedArgs(name, _) if receiver_matches_instance(name, receiver) =>
           true
         _ => false
@@ -12233,7 +12428,9 @@ fn expr_writes_self(expr : SubExpr, name : String) -> Bool {
       expr_writes_self(rhs, name) || expr_writes_self(body, name)
     SLetMut(_, _, rhs, body) =>
       expr_writes_self(rhs, name) || expr_writes_self(body, name)
-    SClosure(_, _, _, body) => expr_writes_self(body, name)
+    SClosure(_, _, _, body, _) => expr_writes_self(body, name)
+    SStringBuilderInterp(SClosure(_, _, _, body, _)) => expr_writes_self(body, name)
+    SStringBuilderInterp(_) => false
     _ => false
   }
 }
@@ -16412,14 +16609,14 @@ fn extract_moonbit_prim_fun(
     Some(recv_) => {
       let rewritten : Array[(String, Ty)] = []
       for (param_name, param_ty) in params {
-        rewritten.push((param_name, materialize_self_ty(param_ty, recv_)))
+        rewritten.push((param_name, materialize_self_ty(param_ty, recv_, false)))
       }
       rewritten
     }
     None => params
   }
   let ret = match recv {
-    Some(recv_) => materialize_self_ty(ret, recv_)
+    Some(recv_) => materialize_self_ty(ret, recv_, false)
     None => ret
   }
   let bare_name = match recv {
@@ -16620,14 +16817,14 @@ fn extract_inline_prim_fun(
     Some(recv_) => {
       let rewritten : Array[(String, Ty)] = []
       for (param_name, param_ty) in params {
-        rewritten.push((param_name, materialize_self_ty(param_ty, recv_)))
+        rewritten.push((param_name, materialize_self_ty(param_ty, recv_, false)))
       }
       rewritten
     }
     None => params
   }
   let ret = match recv {
-    Some(recv_) => materialize_self_ty(ret, recv_)
+    Some(recv_) => materialize_self_ty(ret, recv_, false)
     None => ret
   }
   let args : Array[SubExpr] = []
@@ -18151,7 +18348,7 @@ fn extract_mb_clause(
       )
   }
   match arguments[1] {
-    SClosure(params, ret_opt, raising, body) => {
+    SClosure(params, ret_opt, raising, body, self_name) => {
       match ret_opt {
         Some(_) =>
           raise error_at(
@@ -18166,7 +18363,7 @@ fn extract_mb_clause(
       }
       let marked = params.copy()
       marked[0] = ("__op_" + op_name, marked[0].1)
-      SClosure(marked, ret_opt, raising, body)
+      SClosure(marked, ret_opt, raising, body, self_name)
     }
     _ => raise error_at(loc, "handler clause must be a closure literal")
   }
@@ -18209,7 +18406,7 @@ fn extract_handle_call(
   }
   for clause_fn in clause_fns {
     match clause_fn {
-      SClosure(params, ret_opt, raising, clause_body) => {
+      SClosure(params, ret_opt, raising, clause_body, _) => {
         match ret_opt {
           Some(_) =>
             raise error_at(

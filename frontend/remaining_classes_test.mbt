@@ -173,7 +173,10 @@ test "methods-block: Hasher associated constructor in qualified spelling" {
 
 ///|
 test "methods-block: undeclared receiver keeps the rejection" {
-  // The first parameter must spell the receiver type.
+  // The first parameter must spell the receiver type (a `Map`
+  // receiver is the association container itself, not a data
+  // parameter, so a non-container first parameter with a
+  // non-container return type is still rejected).
   expect_failure(
     (
       #|pub fn Map::Map(arr : ArrayView[(Int32, Int32)]) -> Int32 {
