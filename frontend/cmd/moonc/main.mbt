@@ -1178,9 +1178,24 @@ fn read_package_sources(dir : String, target : String) -> String? raise {
     // `*_test.mbt` may import the package it tests, which
     // would look like a self-cycle when the dependency is
     // merged.
-    let gated = match file_targets.get(name) {
-      Some(targets) => moon_pkg_target_holds(targets, target)
-      None => true
+    // MoonBit's file-name suffix convention gates a file to one
+    // target family even when `options(targets:)` omits it
+    // (core `async/internal/event_loop/timer.js.mbt` has no
+    // entry): `.js.mbt` is js-only, `.wasm.mbt` is wasm-only.
+    let suffix_gated = if name.ends_with(".js.mbt") {
+      target == "js"
+    } else if name.ends_with(".wasm.mbt") {
+      target == "wasm" || target == "wasm-gc"
+    } else {
+      true
+    }
+    let gated = if suffix_gated {
+      match file_targets.get(name) {
+        Some(targets) => moon_pkg_target_holds(targets, target)
+        None => true
+      }
+    } else {
+      false
     }
     if name.ends_with(".mbt") &&
       !name.starts_with("__generated_driver") &&
@@ -1383,6 +1398,19 @@ fn do_build_package(p : Parsed) -> Unit raise {
   }
   // Filter out generated drivers, markdown, and doctest-only
   // files; the remaining sources are compiled as one package.
+  // Positionals are gated the same way dependency sources are
+  // (`read_package_sources`): the file-name suffix convention
+  // (`.js.mbt` is js-only, `.wasm.mbt` is wasm-only) and the
+  // package's `options(targets:)` table exclude files that do
+  // not apply to this target (e.g. `event_loop`'s
+  // `unimplemented.mbt` is `wasm-gc`-only, so its duplicate
+  // `Timer::cancel` must not reach the frontend for `native`).
+  // The package dir comes from `-pkg-sources` for this package.
+  let file_targets = match p.pkg_sources.get(pkg) {
+    Some(dir) => moon_pkg_file_targets(dir)
+    None => Map([])
+  }
+  let target = cfg_target(p.target)
   let sources : Array[String] = []
   for path in p.positionals {
     if is_generated_driver(path) ||
@@ -1390,7 +1418,25 @@ fn do_build_package(p : Parsed) -> Unit raise {
       p.doctest_only.contains(path) {
       continue
     }
-    sources.push(path)
+    let name = basename(path)
+    let suffix_gated = if name.ends_with(".js.mbt") {
+      target == "js"
+    } else if name.ends_with(".wasm.mbt") {
+      target == "wasm" || target == "wasm-gc"
+    } else {
+      true
+    }
+    let gated = if suffix_gated {
+      match file_targets.get(name) {
+        Some(targets) => moon_pkg_target_holds(targets, target)
+        None => true
+      }
+    } else {
+      false
+    }
+    if gated {
+      sources.push(path)
+    }
   }
   let arch = detect_arch()
   let mut combined = ""

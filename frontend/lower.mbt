@@ -269,6 +269,7 @@ fn Lowerer::return_type_for_ty(
     | TySourceLoc
     | TyAny
     | TyObject(_)
+    | TyExternal(_)
     // A named struct/enum in an `extern "C"` signature crosses the
     // C boundary as a heap pointer (the declaration only needs the
     // LLVM type; the C symbol's representation is the runtime's).
@@ -324,6 +325,7 @@ fn Lowerer::param_type_for_ty(
     | TySourceLoc
     | TyAny
     | TyObject(_)
+    | TyExternal(_)
     // Named struct/enum extern "C" parameters cross as heap
     // pointers (see `return_type_for_ty`).
     | TyNamed(_)
@@ -371,7 +373,7 @@ fn Lowerer::phi_type(
     | ResError
     | ResSourceLoc
     | ResAny
-    | ResObject(_) => (self.ptr_ty : &@IR.Type)
+    | ResObject(_) | ResExternal(_) => (self.ptr_ty : &@IR.Type)
     _ =>
       raise FrontendError(
         "internal lowering error: no PHI type for \{res_name(ty)}",
@@ -412,7 +414,7 @@ fn Lowerer::value_type(
     | ResError
     | ResSourceLoc
     | ResAny
-    | ResObject(_) => (self.ptr_ty : &@IR.Type)
+    | ResObject(_) | ResExternal(_) => (self.ptr_ty : &@IR.Type)
     _ =>
       raise FrontendError(
         "internal lowering error: no value type for \{res_name(ty)}",
@@ -1711,8 +1713,8 @@ fn Lowerer::block_terminated(self : Lowerer) -> Bool {
 ///|
 fn is_catch_all(pattern : SubPattern) -> Bool {
   match pattern {
-    SPWild => true
-    SPBind(_) => true
+    SPWild | SPBind(_) => true
+    SPWith(inner, _) => is_catch_all(inner)
     _ => false
   }
 }
@@ -1909,7 +1911,7 @@ fn Lowerer::alloca_type(
     | ResError
     | ResSourceLoc
     | ResAny
-    | ResObject(_) => (self.ptr_ty : &@IR.Type)
+    | ResObject(_) | ResExternal(_) => (self.ptr_ty : &@IR.Type)
     _ =>
       raise FrontendError(
         "internal lowering error: no alloca type for \{res_name(ty)}",
@@ -2052,7 +2054,7 @@ fn Lowerer::join_branches(
     | ResError
     | ResSourceLoc
     | ResAny
-    | ResObject(_) => {
+    | ResObject(_) | ResExternal(_) => {
       if reaching_ends.length() == 1 {
         self.builder.setInsertPoint(merge_bb)
         return Some(reaching_vals[0])
@@ -2629,6 +2631,7 @@ fn bind_constr_pattern(
                 env,
                 scope,
                 [],
+                [],
               )
             }
           }
@@ -2651,6 +2654,7 @@ fn bind_constr_pattern(
               value,
               env,
               scope,
+              [],
               [],
             )
           _ =>
@@ -2733,6 +2737,31 @@ fn Lowerer::range_bound_value(
 /// sub-patterns always pass. The caller must `setInsertPoint` to
 /// the case's body block after this returns (success falls through;
 /// failure has terminated the block).
+///|
+/// Test the inner pattern of a bitstring slice against the decoded
+/// value. Only a range inner pattern can fail (bindings and `_`
+/// always match); the decoded value's `ResTy` selects the
+/// comparison width, reusing the `SPRanged` lowering.
+fn Lowerer::test_bit_slice_inner(
+  self : Lowerer,
+  kind : String,
+  inner : SubPattern,
+  decoded : &@IR.Value,
+  fail_bb : @IR.BasicBlock,
+) -> Unit raise {
+  match inner {
+    SPRanged(lo, hi, inclusive_hi) =>
+      match bit_slice_res_ty(kind) {
+        Some(res_ty) => self.test_pattern(SPRanged(lo, hi, inclusive_hi), res_ty, decoded, fail_bb)
+        None =>
+          raise FrontendError(
+            "internal lowering error: unknown bitstring pattern '\{kind}'",
+          )
+      }
+    _ => ()
+  }
+}
+
 fn Lowerer::test_pattern(
   self : Lowerer,
   pattern : SubPattern,
@@ -2742,6 +2771,10 @@ fn Lowerer::test_pattern(
 ) -> Unit raise {
   match pattern {
     SPWild | SPBind(_) => ()
+    SPWith(inner, _) =>
+      // `with` bindings do not affect whether the pattern matches;
+      // they are bound by `bind_pattern` once the branch succeeds.
+      self.test_pattern(inner, ty, value, fail_bb)
     SPStringLit(units) =>
       match ty {
         ResString => {
@@ -3176,11 +3209,16 @@ fn Lowerer::test_pattern(
                 }
                 i = i + bytes.length()
               }
-              SPBitSlice(kind, _) =>
+              SPBitSlice(kind, inner) => {
+                let decoded = self.decode_bit_slice(
+                  value, false, (self.ctx.getConstInt32(i) : &@IR.Value), kind,
+                )
+                self.test_bit_slice_inner(kind, inner, decoded, fail_bb)
                 match bit_slice_width(kind) {
                   Some(w) => i = i + w
                   None => ()
                 }
+              }
               _ => {
                 let element_value = self.builder.createLoad(
                   self.elem_type(elem),
@@ -3215,6 +3253,119 @@ fn Lowerer::test_pattern(
                   self.test_pattern(SPIntLit(bytes[k]), elem, element_value, fail_bb)
                   k = k + 1
                 }
+              }
+              SPBitSlice(kind, inner) => {
+                let start = self.builder.createSub(
+                  length_value,
+                  (self.ctx.getConstInt32(pattern_width_from(suffix, j + 1)) : &@IR.Value),
+                )
+                let decoded = self.decode_bit_slice(value, false, start, kind)
+                self.test_bit_slice_inner(kind, inner, decoded, fail_bb)
+              }
+              _ => {
+                let index = self.builder.createSub(
+                  length_value,
+                  (self.ctx.getConstInt32(
+                    pattern_width_from(suffix, j + 1) + 1,
+                  ) : &@IR.Value),
+                )
+                let element_value = self.builder.createLoad(
+                  self.elem_type(elem),
+                  self.element_ptr(value, self.elem_type(elem), index),
+                )
+                self.test_pattern(subpat, elem, element_value, fail_bb)
+              }
+            }
+            j = j + 1
+          }
+        }
+        ResFixedArray(elem) | ResReadOnlyArray(elem) => {
+          // Raw payloads like `Bytes`: length in the header meta,
+          // elements directly at the pointer.
+          let length_value = self.builder.createLoad(
+            self.i32_ty,
+            self.header_meta_ptr(value),
+          )
+          let needed = pattern_width(prefix) + pattern_width(suffix)
+          let func = self.builder.getInsertFunction()
+          let ok_bb = self.add_block(func, "pat_test_ok")
+          if !self.block_terminated() {
+            let enough = self.builder.createICmpSGE(
+              length_value,
+              (self.ctx.getConstInt32(needed) : &@IR.Value),
+            )
+            let _ = self.builder.createCondBr(enough, ok_bb, fail_bb)
+          }
+          self.builder.setInsertPoint(ok_bb)
+          let mut i = 0
+          for subpat in prefix {
+            match subpat {
+              SPBytesSpread(bytes, _) => {
+                for k, byte in bytes {
+                  let element_value = self.builder.createLoad(
+                    self.elem_type(elem),
+                    self.element_ptr(
+                      value,
+                      self.elem_type(elem),
+                      (self.ctx.getConstInt32(i + k) : &@IR.Value),
+                    ),
+                  )
+                  self.test_pattern(SPIntLit(byte), elem, element_value, fail_bb)
+                }
+                i = i + bytes.length()
+              }
+              SPBitSlice(kind, inner) => {
+                let decoded = self.decode_bit_slice(
+                  value, true, (self.ctx.getConstInt32(i) : &@IR.Value), kind,
+                )
+                self.test_bit_slice_inner(kind, inner, decoded, fail_bb)
+                match bit_slice_width(kind) {
+                  Some(w) => i = i + w
+                  None => ()
+                }
+              }
+              _ => {
+                let element_value = self.builder.createLoad(
+                  self.elem_type(elem),
+                  self.element_ptr(
+                    value,
+                    self.elem_type(elem),
+                    (self.ctx.getConstInt32(i) : &@IR.Value),
+                  ),
+                )
+                self.test_pattern(subpat, elem, element_value, fail_bb)
+                i = i + 1
+              }
+            }
+          }
+          let mut j = 0
+          while j < suffix.length() {
+            let subpat = suffix[j]
+            match subpat {
+              SPBytesSpread(bytes, _) => {
+                let mut k = 0
+                while k < bytes.length() {
+                  let index = self.builder.createSub(
+                    length_value,
+                    (self.ctx.getConstInt32(
+                      pattern_width_from(suffix, j + 1) + bytes.length() - 1 - k,
+                    ) : &@IR.Value),
+                  )
+                  let element_value = self.builder.createLoad(
+                    self.elem_type(elem),
+                    self.element_ptr(value, self.elem_type(elem), index),
+                  )
+                  self.test_pattern(SPIntLit(bytes[k]), elem, element_value, fail_bb)
+                  k = k + 1
+                }
+              }
+              SPBitSlice(kind, inner) => {
+                let start = self.builder.createSub(
+                  length_value,
+                  (self.ctx.getConstInt32(pattern_width_from(suffix, j + 1)) : &@IR.Value),
+                )
+                let decoded = self.decode_bit_slice(value, true, start, kind)
+                self.test_bit_slice_inner(kind, inner, decoded, fail_bb)
               }
               _ => {
                 let index = self.builder.createSub(
@@ -3489,6 +3640,21 @@ fn Lowerer::test_bytes_pattern(
 }
 
 ///|
+/// The `ResTy` of the value decoded by a bitstring integer pattern
+/// spelling (the `Res` counterpart of `bit_slice_result_ty` in
+/// typecheck.mbt), or `None` for spellings outside the modeled
+/// 8/16/32/64 set.
+fn bit_slice_res_ty(kind : String) -> ResTy? {
+  match kind {
+    "u8" | "i8" => Some(ResByte)
+    "u16be" | "u16le" | "i16be" | "i16le" => Some(ResUInt16)
+    "u32be" | "u32le" | "i32be" | "i32le" => Some(ResUInt)
+    "u64be" | "u64le" | "i64be" | "i64le" => Some(ResUInt64)
+    _ => None
+  }
+}
+
+///|
 /// Width in bytes of a bitstring integer pattern spelling.
 fn bit_slice_width(kind : String) -> Int32? {
   match kind {
@@ -3590,6 +3756,24 @@ fn Lowerer::decode_bit_slice(
 /// `bind_constr_pattern` but recursive over every pattern form.
 /// Must be called after `test_pattern` succeeded, so every nested
 /// value is known to have the shape the pattern expects.
+///|
+/// The checked `with` expression bound to `name` by the current
+/// case (see `TypedMatchCase.with_typed`), or `None` when the
+/// pattern carries no `SPWith` for it.
+fn Lowerer::lookup_with_expr(
+  self : Lowerer,
+  with_typed : Array[(String, TypedExpr)],
+  name : String,
+) -> TypedExpr? {
+  let _ = self
+  for (entry_name, entry_value) in with_typed {
+    if entry_name == name {
+      return Some(entry_value)
+    }
+  }
+  None
+}
+
 fn Lowerer::bind_pattern(
   self : Lowerer,
   pattern : SubPattern,
@@ -3598,6 +3782,7 @@ fn Lowerer::bind_pattern(
   env : Map[String, &@IR.Value],
   scope : Array[OwnedBinding],
   loops : Array[LoopTarget],
+  with_typed : Array[(String, TypedExpr)],
 ) -> Unit raise {
   let _ = loops
   match pattern {
@@ -3616,7 +3801,36 @@ fn Lowerer::bind_pattern(
       // The successful branch binds exactly the names of the
       // first branch (verified at typecheck), so binding from the
       // first branch is correct for every successful branch.
-      self.bind_pattern(branches[0], ty, value, env, scope, loops)
+      self.bind_pattern(branches[0], ty, value, env, scope, loops, with_typed)
+    SPWith(inner, bindings) => {
+      // Bind the inner pattern first, then evaluate each `with`
+      // expression and bind its name. `bind_pattern` has no
+      // `mut_env` in scope; `with` expressions are value
+      // expressions (constants, outer variables, calls), never
+      // assignments, so an empty mut env is sufficient.
+      self.bind_pattern(inner, ty, value, env, scope, loops, with_typed)
+      for (name, _) in bindings {
+        match self.lookup_with_expr(with_typed, name) {
+          Some(expr) =>
+            match self.lower_expr(expr, env, Map([]), loops) {
+              Some(v) => {
+                if is_counted_ty(expr.ty) {
+                  scope.push({
+                    ty: expr.ty,
+                    value: Some(v),
+                    slot: None,
+                    cursor: None,
+                  })
+                }
+                self.incref(expr.ty, v)
+                env.set(name, v)
+              }
+              None => ()
+            }
+          None => ()
+        }
+      }
+    }
     SPIntLit(_)
     | SPInt64Lit(_)
     | SPUIntLit(_)
@@ -3655,8 +3869,7 @@ fn Lowerer::bind_pattern(
               field_value,
               env,
               scope,
-              loops,
-            )
+              loops, with_typed)
             i = i + 1
           }
         }
@@ -3694,8 +3907,7 @@ fn Lowerer::bind_pattern(
               field_value,
               env,
               scope,
-              loops,
-            )
+              loops, with_typed)
             i = i + 1
           }
           match alias_name {
@@ -3715,7 +3927,7 @@ fn Lowerer::bind_pattern(
           )
       }
     SPAlias(inner, name) => {
-      self.bind_pattern(inner, ty, value, env, scope, loops)
+      self.bind_pattern(inner, ty, value, env, scope, loops, with_typed)
       if is_counted_ty(ty) {
         scope.push({ ty, value: Some(value), slot: None, cursor: None, })
       }
@@ -3743,8 +3955,7 @@ fn Lowerer::bind_pattern(
               element_value,
               env,
               scope,
-              loops,
-            )
+              loops, with_typed)
             i = i + 1
           }
         }
@@ -3777,8 +3988,7 @@ fn Lowerer::bind_pattern(
               field_value,
               env,
               scope,
-              loops,
-            )
+              loops, with_typed)
           }
         }
         _ =>
@@ -3798,11 +4008,18 @@ fn Lowerer::bind_pattern(
           for subpat in prefix {
             match subpat {
               SPBytesSpread(bytes, _) => i = i + bytes.length()
-              SPBitSlice(kind, name) => {
+              SPBitSlice(kind, inner) => {
                 let decoded = self.decode_bit_slice(
                   value, true, (self.ctx.getConstInt32(i) : &@IR.Value), kind,
                 )
-                env.set(name, decoded)
+                match bit_slice_res_ty(kind) {
+                  Some(res_ty) =>
+                    self.bind_pattern(inner, res_ty, decoded, env, scope, loops, with_typed)
+                  None =>
+                    raise FrontendError(
+                      "internal lowering error: unknown bitstring pattern '\{kind}'",
+                    )
+                }
                 match bit_slice_width(kind) {
                   Some(w) => i = i + w
                   None => ()
@@ -3816,7 +4033,7 @@ fn Lowerer::bind_pattern(
                   ),
                   (self.i32_ty : &@IR.IntegerType),
                 )
-                self.bind_pattern(subpat, ResByte, element_value, env, scope, loops)
+                self.bind_pattern(subpat, ResByte, element_value, env, scope, loops, with_typed)
                 i = i + 1
               }
             }
@@ -3826,12 +4043,20 @@ fn Lowerer::bind_pattern(
             let subpat = suffix[j]
             match subpat {
               SPBytesSpread(bytes, _) => ()
-              SPBitSlice(kind, name) => {
+              SPBitSlice(kind, inner) => {
                 let start = self.builder.createSub(
                   length_value,
                   (self.ctx.getConstInt32(pattern_width_from(suffix, j + 1)) : &@IR.Value),
                 )
-                env.set(name, self.decode_bit_slice(value, true, start, kind))
+                let decoded = self.decode_bit_slice(value, true, start, kind)
+                match bit_slice_res_ty(kind) {
+                  Some(res_ty) =>
+                    self.bind_pattern(inner, res_ty, decoded, env, scope, loops, with_typed)
+                  None =>
+                    raise FrontendError(
+                      "internal lowering error: unknown bitstring pattern '\{kind}'",
+                    )
+                }
               }
               _ => {
                 let index = self.builder.createSub(
@@ -3847,7 +4072,7 @@ fn Lowerer::bind_pattern(
                   ),
                   (self.i32_ty : &@IR.IntegerType),
                 )
-                self.bind_pattern(subpat, ResByte, element_value, env, scope, loops)
+                self.bind_pattern(subpat, ResByte, element_value, env, scope, loops, with_typed)
               }
             }
             j = j + 1
@@ -3859,6 +4084,7 @@ fn Lowerer::bind_pattern(
                 ResByte,
                 pattern_width(prefix),
                 pattern_width(suffix),
+                true,
               )
               scope.push({
                 ty: ResArray(ResByte),
@@ -3877,11 +4103,18 @@ fn Lowerer::bind_pattern(
           for subpat in prefix {
             match subpat {
               SPBytesSpread(bytes, _) => i = i + bytes.length()
-              SPBitSlice(kind, name) => {
+              SPBitSlice(kind, inner) => {
                 let decoded = self.decode_bit_slice(
                   value, false, (self.ctx.getConstInt32(i) : &@IR.Value), kind,
                 )
-                env.set(name, decoded)
+                match bit_slice_res_ty(kind) {
+                  Some(res_ty) =>
+                    self.bind_pattern(inner, res_ty, decoded, env, scope, loops, with_typed)
+                  None =>
+                    raise FrontendError(
+                      "internal lowering error: unknown bitstring pattern '\{kind}'",
+                    )
+                }
                 match bit_slice_width(kind) {
                   Some(w) => i = i + w
                   None => ()
@@ -3896,7 +4129,7 @@ fn Lowerer::bind_pattern(
                     (self.ctx.getConstInt32(i) : &@IR.Value),
                   ),
                 )
-                self.bind_pattern(subpat, elem, element_value, env, scope, loops)
+                self.bind_pattern(subpat, elem, element_value, env, scope, loops, with_typed)
                 i = i + 1
               }
             }
@@ -3907,12 +4140,20 @@ fn Lowerer::bind_pattern(
             let subpat = suffix[j]
             match subpat {
               SPBytesSpread(bytes, _) => ()
-              SPBitSlice(kind, name) => {
+              SPBitSlice(kind, inner) => {
                 let start = self.builder.createSub(
                   length_value,
                   (self.ctx.getConstInt32(pattern_width_from(suffix, j + 1)) : &@IR.Value),
                 )
-                env.set(name, self.decode_bit_slice(value, false, start, kind))
+                let decoded = self.decode_bit_slice(value, false, start, kind)
+                match bit_slice_res_ty(kind) {
+                  Some(res_ty) =>
+                    self.bind_pattern(inner, res_ty, decoded, env, scope, loops, with_typed)
+                  None =>
+                    raise FrontendError(
+                      "internal lowering error: unknown bitstring pattern '\{kind}'",
+                    )
+                }
               }
               _ => {
                 let index = self.builder.createSub(
@@ -3925,7 +4166,7 @@ fn Lowerer::bind_pattern(
                   self.elem_type(elem),
                   self.array_element_ptr(value, self.elem_type(elem), index),
                 )
-                self.bind_pattern(subpat, elem, element_value, env, scope, loops)
+                self.bind_pattern(subpat, elem, element_value, env, scope, loops, with_typed)
               }
             }
             j = j + 1
@@ -3937,9 +4178,111 @@ fn Lowerer::bind_pattern(
                 elem,
                 pattern_width(prefix),
                 pattern_width(suffix),
+                false,
               )
               scope.push({
                 ty,
+                value: Some(rest_ptr),
+                slot: None,
+                cursor: None,
+              })
+              env.set(name, rest_ptr)
+            }
+            None => ()
+          }
+        }
+        ResFixedArray(elem) | ResReadOnlyArray(elem) => {
+          // Raw payloads like `Bytes`: length in the header meta,
+          // elements directly at the pointer. Bitstring slices
+          // decode with `is_bytes=true` (direct GEP); other
+          // sub-patterns bind against the loaded element.
+          let i8_ty = (self.ctx.getInt8Ty() : &@IR.Type)
+          let length_value = self.builder.createLoad(
+            self.i32_ty,
+            self.header_meta_ptr(value),
+          )
+          let mut i = 0
+          for subpat in prefix {
+            match subpat {
+              SPBytesSpread(bytes, _) => i = i + bytes.length()
+              SPBitSlice(kind, inner) => {
+                let decoded = self.decode_bit_slice(
+                  value, true, (self.ctx.getConstInt32(i) : &@IR.Value), kind,
+                )
+                match bit_slice_res_ty(kind) {
+                  Some(res_ty) =>
+                    self.bind_pattern(inner, res_ty, decoded, env, scope, loops, with_typed)
+                  None =>
+                    raise FrontendError(
+                      "internal lowering error: unknown bitstring pattern '\{kind}'",
+                    )
+                }
+                match bit_slice_width(kind) {
+                  Some(w) => i = i + w
+                  None => ()
+                }
+              }
+              _ => {
+                let element_value = self.builder.createLoad(
+                  self.elem_type(elem),
+                  self.element_ptr(
+                    value,
+                    self.elem_type(elem),
+                    (self.ctx.getConstInt32(i) : &@IR.Value),
+                  ),
+                )
+                self.bind_pattern(subpat, elem, element_value, env, scope, loops, with_typed)
+                i = i + 1
+              }
+            }
+          }
+          let mut j = 0
+          while j < suffix.length() {
+            let subpat = suffix[j]
+            match subpat {
+              SPBytesSpread(bytes, _) => ()
+              SPBitSlice(kind, inner) => {
+                let start = self.builder.createSub(
+                  length_value,
+                  (self.ctx.getConstInt32(pattern_width_from(suffix, j + 1)) : &@IR.Value),
+                )
+                let decoded = self.decode_bit_slice(value, true, start, kind)
+                match bit_slice_res_ty(kind) {
+                  Some(res_ty) =>
+                    self.bind_pattern(inner, res_ty, decoded, env, scope, loops, with_typed)
+                  None =>
+                    raise FrontendError(
+                      "internal lowering error: unknown bitstring pattern '\{kind}'",
+                    )
+                }
+              }
+              _ => {
+                let index = self.builder.createSub(
+                  length_value,
+                  (self.ctx.getConstInt32(
+                    pattern_width_from(suffix, j + 1) + 1,
+                  ) : &@IR.Value),
+                )
+                let element_value = self.builder.createLoad(
+                  self.elem_type(elem),
+                  self.element_ptr(value, self.elem_type(elem), index),
+                )
+                self.bind_pattern(subpat, elem, element_value, env, scope, loops, with_typed)
+              }
+            }
+            j = j + 1
+          }
+          match rest_name {
+            Some(name) => {
+              let rest_ptr = self.build_rest_slice(
+                value,
+                elem,
+                pattern_width(prefix),
+                pattern_width(suffix),
+                true,
+              )
+              scope.push({
+                ty: ResArray(elem),
                 value: Some(rest_ptr),
                 slot: None,
                 cursor: None,
@@ -4004,7 +4347,7 @@ fn Lowerer::bind_pattern(
                 self.element_ptr(values, self.elem_type(value_ty), hit),
               )
               self.drop_value(key_ty, key_value)
-              self.bind_pattern(value_pat, value_ty, value_value, env, scope, loops)
+              self.bind_pattern(value_pat, value_ty, value_value, env, scope, loops, with_typed)
             } else {
               let hit_bb = self.add_block(func, "pat_map_bind_some")
               let miss_bb = self.add_block(func, "pat_map_bind_none")
@@ -4078,8 +4421,7 @@ fn Lowerer::bind_pattern(
                 option_value,
                 env,
                 scope,
-                loops,
-              )
+                loops, with_typed)
             }
           }
         }
@@ -4102,12 +4444,18 @@ fn Lowerer::build_rest_slice(
   elem : ResTy,
   head_count : Int32,
   tail_count : Int32,
+  is_raw : Bool,
 ) -> &@IR.Value raise {
-  // `source` is an `Array[T]` shell; read `len` from the shell
-  // and copy through its `buf` payload. The result is a fresh
-  // shell wrapping a raw payload of the middle range.
-  let buf = self.array_buf_ptr(source)
-  let length_value = self.array_len_value(source)
+  // `source` is an `Array[T]` shell (read `len` from the shell and
+  // copy through its `buf` payload) or a raw payload (`Bytes` /
+  // `FixedArray` / `ReadOnlyArray`: length in the header meta,
+  // elements directly at the pointer). The result is a fresh shell
+  // wrapping a raw payload of the middle range.
+  let (buf, length_value) = if is_raw {
+    (source, self.builder.createLoad(self.i32_ty, self.header_meta_ptr(source)))
+  } else {
+    (self.array_buf_ptr(source), self.array_len_value(source))
+  }
   let count = self.builder.createSub(
     length_value,
     (self.ctx.getConstInt32(head_count + tail_count) : &@IR.Value),
@@ -4884,7 +5232,7 @@ fn Lowerer::lower_expr(
             | ResError
             | ResSourceLoc
             | ResAny
-            | ResObject(_) => {
+            | ResObject(_) | ResExternal(_) => {
               let value = self.builder.createLoad(
                 self.alloca_type(expr.ty),
                 ptr,
@@ -4955,7 +5303,7 @@ fn Lowerer::lower_expr(
                 | ResError
                 | ResSourceLoc
                 | ResAny
-                | ResObject(_) =>
+                | ResObject(_) | ResExternal(_) =>
                   match env.get(name) {
                     Some(value) => {
                       // `env` values are owned by their binding (let RHS
@@ -5026,7 +5374,7 @@ fn Lowerer::lower_expr(
           | ResError
           | ResSourceLoc
           | ResAny
-          | ResObject(_) =>
+          | ResObject(_) | ResExternal(_) =>
             // The fresh owned reference transfers to the callee, which
             // drops it via its parameter scope.
             arg_values.push(
@@ -5113,7 +5461,7 @@ fn Lowerer::lower_expr(
         | ResError
         | ResSourceLoc
         | ResAny
-        | ResObject(_) => Some((call : &@IR.Value))
+        | ResObject(_) | ResExternal(_) => Some((call : &@IR.Value))
         ResNever =>
           raise FrontendError("internal lowering error: call has type Never")
         ResIter(_) =>
@@ -5378,7 +5726,7 @@ fn Lowerer::lower_expr(
         ResIter(_) => self.lower_let_iter(name, rhs, body, env, mut_env, loops)
         _ => self.lower_let_value(name, rhs, body, env, mut_env, loops)
       }
-    TELetPattern(pattern, rhs, body) => {
+    TELetPattern(pattern, with_typed, rhs, body) => {
       // Lower the scrutinee, then bind the pattern's names from it
       // (the binding helper tests nothing: a `let` pattern always
       // matches, and nested literal patterns in a `let` are checked
@@ -5400,6 +5748,7 @@ fn Lowerer::lower_expr(
       self.drop_scopes.push(scope)
       self.bind_pattern(
         pattern, rhs_ty, scrutinee_value, body_env, scope, loops,
+        with_typed,
       )
       let body_mut = mut_env.copy()
       let bound_names : Array[String] = []
@@ -5526,6 +5875,7 @@ fn Lowerer::lower_expr(
           body_env,
           scope,
           loops,
+          last_case.with_typed,
         )
         let result = self.lower_expr(last_case.body, body_env, mut_env, loops)
         if !self.block_terminated() {
@@ -5562,6 +5912,7 @@ fn Lowerer::lower_expr(
           body_env,
           scope,
           loops,
+          last_case.with_typed,
         )
         let body_mut = mut_env.copy()
         self.cell_back_pattern_bindings(
@@ -5633,6 +5984,7 @@ fn Lowerer::lower_expr(
           body_env,
           scope,
           loops,
+          case_.with_typed,
         )
         let body_mut = mut_env.copy()
         self.cell_back_pattern_bindings(
@@ -5789,7 +6141,7 @@ fn Lowerer::lower_expr(
               | ResError
               | ResSourceLoc
               | ResAny
-              | ResObject(_) => {
+              | ResObject(_) | ResExternal(_) => {
                 let value = match lowered {
                   Some(value) => value
                   None =>
@@ -5814,7 +6166,7 @@ fn Lowerer::lower_expr(
           None
         }
       }
-    TEWhileIs(scrutinee, pattern, scrutinee_ty, body, else_opt, label) => {
+    TEWhileIs(scrutinee, pattern, with_typed, scrutinee_ty, body, else_opt, label) => {
       // The scrutinee is re-evaluated at the loop head each
       // iteration; the body runs only when the pattern matches,
       // with the pattern's bindings in scope. A non-match exits
@@ -5856,6 +6208,7 @@ fn Lowerer::lower_expr(
       let scope : Array[OwnedBinding] = []
       self.bind_pattern(
         pattern, scrutinee_ty, scrutinee_value, body_env, scope, loops,
+        with_typed,
       )
       let depth_before = self.drop_scopes.length()
       self.drop_scopes.push(scope)
@@ -7080,7 +7433,7 @@ fn Lowerer::lower_expr(
         | ResError
         | ResSourceLoc
         | ResAny
-        | ResObject(_) => Some((call : &@IR.Value))
+        | ResObject(_) | ResExternal(_) => Some((call : &@IR.Value))
         ResNever =>
           raise FrontendError(
             "internal lowering error: impl call has type Never",
@@ -7608,6 +7961,7 @@ fn Lowerer::lower_expr(
       self.lower_iter_collect(target, env, mut_env, loops)
     TEIterCount(target) => self.lower_iter_count(target, env, mut_env, loops)
     TEIterNext(target) => self.lower_iter_next(target, env, mut_env, loops)
+    TEIdentity(inner) => self.lower_expr(inner, env, mut_env, loops)
     TEIterEach(target, fun) =>
       self.lower_iter_each(target, fun, env, mut_env, loops)
     TEIterFindFirst(target, fun) =>
@@ -7870,7 +8224,9 @@ fn Lowerer::lower_expr(
     TEFileExists(target) => self.lower_file_exists(target, env, mut_env, loops)
     TEGet(target, index) => self.lower_get(target, index, env, mut_env, loops)
     TEFixedArrayMake(len, init, elem_ty) =>
-      self.lower_fixed_array_make(len, init, elem_ty, env, mut_env, loops)
+      self.lower_fixed_array_make(len, init, elem_ty, env, mut_env, loops, false)
+    TEArrayMake(len, init, elem_ty) =>
+      self.lower_fixed_array_make(len, init, elem_ty, env, mut_env, loops, true)
     TEUninitMake(len, elem_ty) =>
       self.lower_uninit_make(len, elem_ty, env, mut_env, loops)
     TEArrayUnsafeMakeUninit(len, elem_ty) => {
@@ -8722,6 +9078,7 @@ fn Lowerer::closure_struct_type(
         | TySourceLoc
         | TyAny
         | TyObject(_)
+        | TyExternal(_)
         | TyNamed(_)
         | TyNamedArgs(_, _) => fields.push((self.ptr_ty : &@IR.Type))
         TyVar(name) =>
@@ -9043,7 +9400,8 @@ fn Lowerer::lower_closure(
       | TyError
       | TySourceLoc
       | TyAny
-      | TyObject(_) => body_env.set(param_name, (arg : &@IR.Value))
+      | TyObject(_)
+      | TyExternal(_) => body_env.set(param_name, (arg : &@IR.Value))
       TyNamed(name) =>
         raise FrontendError(
           "internal lowering error: closure parameter has unresolved named type '\{name}'",
@@ -9142,6 +9500,7 @@ fn Lowerer::lower_closure(
         | TySourceLoc
         | TyAny
         | TyObject(_)
+        | TyExternal(_)
         | TyNamed(_)
         | TyNamedArgs(_, _) => {
           let value = self.builder.createLoad(self.ptr_ty, field_ptr)
@@ -9241,7 +9600,8 @@ fn Lowerer::lower_closure(
       | TyError
       | TySourceLoc
       | TyAny
-      | TyObject(_) => {
+      | TyObject(_)
+      | TyExternal(_) => {
         let value = match body_value {
           Some(v) => v
           None =>
@@ -9340,7 +9700,7 @@ fn Lowerer::call_closure_value(
       | ResError
       | ResSourceLoc
       | ResAny
-      | ResObject(_) =>
+      | ResObject(_) | ResExternal(_) =>
         // Fresh owned references transfer to the closure, which drops
         // them via its parameter scope.
         arg_values.push(
@@ -9517,7 +9877,8 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyError
       | TySourceLoc
       | TyAny
-      | TyObject(_) => env.set(param_name, (arg : &@IR.Value))
+      | TyObject(_)
+      | TyExternal(_) => env.set(param_name, (arg : &@IR.Value))
       TyNamed(name) =>
         raise FrontendError(
           "internal lowering error: parameter '\{param_name}' of '\{func.name}' has unresolved named type '\{name}'",
@@ -9732,7 +10093,8 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       | TyError
       | TySourceLoc
       | TyAny
-      | TyObject(_) =>
+      | TyObject(_)
+      | TyExternal(_) =>
         match body_value {
           Some(value) => {
             let _ = self.builder.createRet(self.materialize_float_return(value))
@@ -11020,6 +11382,98 @@ fn Lowerer::container_find(
         (self.ctx.getConstInt32(0) : &@IR.Value),
         needle,
         (self.ctx.getConstInt32(0) : &@IR.Value),
+        needle_len,
+      ])
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(same, hit_bb, step_bb)
+      }
+    }
+    ResStringView => {
+      // A `StringView` is `{ ptr str, i32 start, i32 end }`:
+      // compare by length (`end - start`) and, on a length match,
+      // by the underlying code units via `mb_string_range_equal`
+      // (mirrors the `ResString` arm).
+      let elem_str = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(element, 0, self.ptr_ty),
+      )
+      let elem_start = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(element, 1, self.i32_ty),
+      )
+      let elem_end = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(element, 2, self.i32_ty),
+      )
+      let needle_str = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(needle, 0, self.ptr_ty),
+      )
+      let needle_start = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(needle, 1, self.i32_ty),
+      )
+      let needle_end = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(needle, 2, self.i32_ty),
+      )
+      let elem_len = self.builder.createSub(elem_end, elem_start)
+      let needle_len = self.builder.createSub(needle_end, needle_start)
+      let len_ok = self.builder.createICmpEQ(elem_len, needle_len)
+      let cmp_bb = self.add_block(func, "find_view_cmp")
+      let _ = self.builder.createCondBr(len_ok, cmp_bb, step_bb)
+      self.builder.setInsertPoint(cmp_bb)
+      let same = self.call_runtime("mb_string_range_equal", [
+        elem_str,
+        elem_start,
+        needle_str,
+        needle_start,
+        needle_len,
+      ])
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(same, hit_bb, step_bb)
+      }
+    }
+    ResStringView => {
+      // A `StringView` is `{ ptr str, i32 start, i32 end }`:
+      // compare by length (`end - start`) and, on a length match,
+      // by the underlying code units via `mb_string_range_equal`
+      // (mirrors the `ResString` arm).
+      let elem_str = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(element, 0, self.ptr_ty),
+      )
+      let elem_start = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(element, 1, self.i32_ty),
+      )
+      let elem_end = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(element, 2, self.i32_ty),
+      )
+      let needle_str = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(needle, 0, self.ptr_ty),
+      )
+      let needle_start = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(needle, 1, self.i32_ty),
+      )
+      let needle_end = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(needle, 2, self.i32_ty),
+      )
+      let elem_len = self.builder.createSub(elem_end, elem_start)
+      let needle_len = self.builder.createSub(needle_end, needle_start)
+      let len_ok = self.builder.createICmpEQ(elem_len, needle_len)
+      let cmp_bb = self.add_block(func, "find_view_cmp")
+      let _ = self.builder.createCondBr(len_ok, cmp_bb, step_bb)
+      self.builder.setInsertPoint(cmp_bb)
+      let same = self.call_runtime("mb_string_range_equal", [
+        elem_str,
+        elem_start,
+        needle_str,
+        needle_start,
         needle_len,
       ])
       if self.builder.getInsertBlock().getTerminator() is None {
@@ -13269,6 +13723,7 @@ fn Lowerer::lower_try(
       body_env,
       scope,
       loops,
+      last_case.with_typed,
     )
     let handler_value = self.lower_expr(
       last_case.body,
@@ -13346,6 +13801,7 @@ fn Lowerer::lower_try(
       body_env,
       scope,
       loops,
+      case_.with_typed,
     )
     let depth_before = self.drop_scopes.length()
     self.drop_scopes.push(scope)
@@ -13410,6 +13866,7 @@ fn Lowerer::lower_try(
               body_env,
               scope,
               loops,
+              last_else.with_typed,
             )
             let handler_value = self.lower_expr(
               last_else.body,
@@ -13472,6 +13929,7 @@ fn Lowerer::lower_try(
                 body_env,
                 scope,
                 loops,
+                case_.with_typed,
               )
               let depth_before = self.drop_scopes.length()
               self.drop_scopes.push(scope)
@@ -18030,6 +18488,7 @@ fn Lowerer::lower_prim(
           env,
           mut_env,
           loops,
+          false,
         ) {
         Some(value) => Some(value)
         None =>
@@ -25204,6 +25663,7 @@ fn Lowerer::lower_fixed_array_make(
   env : Map[String, &@IR.Value],
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
+  wrap_shell : Bool,
 ) -> &@IR.Value? raise {
   let len_value = self.lower_as_value(
     len, env, mut_env, loops, "'FixedArray::make' length",
@@ -25257,7 +25717,11 @@ fn Lowerer::lower_fixed_array_make(
   }
   self.builder.setInsertPoint(merge_bb)
   self.drop_value(elem_ty, init_value)
-  Some(result_ptr)
+  if wrap_shell {
+    Some(self.make_array_shell(result_ptr, count))
+  } else {
+    Some(result_ptr)
+  }
 }
 
 ///|
@@ -30500,7 +30964,7 @@ fn Lowerer::bind_let_value(
     | ResError
     | ResSourceLoc
     | ResAny
-    | ResObject(_) =>
+    | ResObject(_) | ResExternal(_) =>
       self.lower_as_value(rhs, env, mut_env, [], "let binding value")
     ResNever => return None
     ResIter(_) => return None
@@ -30734,6 +31198,8 @@ fn Lowerer::cell_back_pattern_bindings(
       if branches.length() > 0 {
         self.cell_back_pattern_bindings(branches[0], ty, env, mut_env, scope)
       }
+    SPWith(inner, _) =>
+      self.cell_back_pattern_bindings(inner, ty, env, mut_env, scope)
     _ => ()
   }
 }
@@ -30744,6 +31210,7 @@ fn pattern_variant_name(pattern : SubPattern) -> String {
     SPConstr(variant, _) => variant
     SPConstrOpen(variant, _, _) => variant
     SPAlias(inner, _) => pattern_variant_name(inner)
+    SPWith(inner, _) => pattern_variant_name(inner)
     _ => ""
   }
 }
@@ -30797,7 +31264,7 @@ fn Lowerer::bind_let_mut_value(
     | ResError
     | ResSourceLoc
     | ResAny
-    | ResObject(_) =>
+    | ResObject(_) | ResExternal(_) =>
       self.lower_as_value(rhs, env, mut_env, [], "let mut binding value")
     ResNever => return None
     ResIter(_) => return None
@@ -33242,7 +33709,7 @@ fn Lowerer::lower_effect_call(
       | ResError
       | ResSourceLoc
       | ResAny
-      | ResObject(_) =>
+      | ResObject(_) | ResExternal(_) =>
         arg_values.push(
           self.lower_as_value(arg, env, mut_env, loops, "effect argument"),
         )
@@ -33334,7 +33801,7 @@ fn Lowerer::lower_effect_call(
     | ResError
     | ResSourceLoc
     | ResAny
-    | ResObject(_) => (self.ptr_ty : &@IR.Type)
+    | ResObject(_) | ResExternal(_) => (self.ptr_ty : &@IR.Type)
     ResNever =>
       raise FrontendError(
         "internal lowering error: effect operation returns Never",
@@ -33374,7 +33841,7 @@ fn Lowerer::lower_effect_call(
       | ResError
       | ResSourceLoc
       | ResAny
-      | ResObject(_) => ir_param_types.push((self.ptr_ty : &@IR.Type))
+      | ResObject(_) | ResExternal(_) => ir_param_types.push((self.ptr_ty : &@IR.Type))
       ResNever =>
         raise FrontendError(
           "internal lowering error: never-returning effect argument",
@@ -33458,7 +33925,7 @@ fn Lowerer::lower_resume(
           | ResError
           | ResSourceLoc
           | ResAny
-          | ResObject(_) => {
+          | ResObject(_) | ResExternal(_) => {
             let value = match lowered {
               Some(value) => value
               None =>
