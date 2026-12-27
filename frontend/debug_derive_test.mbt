@@ -91,39 +91,16 @@ test "derive Debug without a local trait injects the builtin Debug trait" {
 }
 
 ///|
-/// `#derive(Hash)` synthesizes a `hash_combine` impl (see
-/// `hash_derive_test.mbt`); the Debug derive keeps working
-/// alongside it.
-test "derive Hash on a struct synthesizes a hash_combine impl" {
+/// `#derive(Hash)` now synthesizes a `hash_combine` impl (see
+/// `hash_show_derive_test.mbt`); an unknown derived trait still
+/// rejects.
+test "derive of an unknown trait remains unsupported" {
   let source =
-    #|trait Hash {
-    #|  fn hash_combine(Self, Hasher) -> Unit
-    #|}
-    #|struct Hasher {
-    #|  mut acc : Int32
-    #|}
-    #|fn Hasher::Hasher() -> Hasher {
-    #|  { acc: 0 }
-    #|}
-    #|fn[T : Hash] Hasher::combine(self : Hasher, value : T) -> Unit {
-    #|  value.hash_combine(self)
-    #|}
-    #|fn Hasher::combine_unit(self : Hasher) -> Unit {
-    #|  self.acc = self.acc + 1
-    #|}
-    #|impl Hash for Int32 with fn hash_combine(self : Int32, h : Hasher) {
-    #|  h.combine_unit()
-    #|}
-    #|#derive(Hash)
+    #|#derive(PartialEq)
     #|struct Entry {
     #|  key : Int
     #|}
-    #|fn hash_of(e : Entry) -> Unit {
-    #|  let h = Hasher()
-    #|  e.hash_combine(h)
-    #|}
-  let ir = ir_of(source)
-  assert_has(
-    ir, "define void @impl_Hash_Entry_hash_combine(ptr %self, ptr %__derived_h)",
+  expect_failure(
+    source, "deriving trait 'PartialEq' on struct 'Entry' is not supported in the subset",
   )
 }
