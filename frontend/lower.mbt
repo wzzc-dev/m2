@@ -12266,17 +12266,25 @@ fn Lowerer::anchor_unused_phis(
   let mut changed = true
   while changed {
     changed = false
-    let reachable : Array[@IR.BasicBlock] = []
+    // `BasicBlock` is a value type: `BranchInst` stores a copy
+    // whose `users` field is updated by `addUser`, so a copy
+    // handed out by `getSuccessors()` is never structurally `==`
+    // to the copy in `func.basicBlocks`. Track reachability by
+    // the block `uid` instead.
+    let reachable_uids : Array[UInt64] = []
     let worklist : Array[@IR.BasicBlock] = [entry_bb]
     while !worklist.is_empty() {
       let bb = worklist.pop().unwrap()
-      if reachable.contains(bb) {
+      if reachable_uids.contains(bb.uid) {
         continue
       }
-      reachable.push(bb)
+      reachable_uids.push(bb.uid)
       for succ in bb.getSuccessors() {
         worklist.push(succ)
       }
+    }
+    let is_reachable = fn(bb : @IR.BasicBlock) -> Bool {
+      reachable_uids.contains(bb.uid)
     }
     let mut bb_index = 0
     while bb_index < func.getNumBasicBlocks() {
@@ -12291,7 +12299,7 @@ fn Lowerer::anchor_unused_phis(
             // valid.
             let mut keep_index = phi.incomings.length() - 1
             while keep_index >= 0 {
-              if !reachable.contains(phi.incomings[keep_index].1) {
+              if !is_reachable(phi.incomings[keep_index].1) {
                 let _ = phi.incomings.remove(keep_index)
                 changed = true
               }
@@ -12302,15 +12310,11 @@ fn Lowerer::anchor_unused_phis(
         }
       }
     }
-    let dead : Array[@IR.BasicBlock] = []
     for bb in func.basicBlocks {
-      if !reachable.contains(bb) {
-        dead.push(bb)
+      if !is_reachable(bb) {
+        bb.removeFromParent()
+        changed = true
       }
-    }
-    for bb in dead {
-      bb.removeFromParent()
-      changed = true
     }
   }
   let mut bb_index = 0

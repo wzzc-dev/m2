@@ -4780,18 +4780,10 @@ fn extract_pattern(
       SPRanged(lo_pat, hi_pat, inclusive_hi)
     }
     With(loc~, ..) => {
-      let _ = println(
-        "DBG_WITH prefix=" + (match ctx.name_prefix {
-          Some(p) => p
-          None => "<none>"
-        }),
-      )
-      // `with` bindings are only handled by the `extract_case`
-      // `Or`-branch split (see `extract_with_branch_case`), which
-      // extracts the inner pattern directly. Any other position
-      // (nested in a tuple/constructor/array pattern, or a bare
-      // `with` case) has no sibling branch to supply the name, so
-      // it is rejected rather than silently dropping the binding.
+      // `with` bindings are eliminated by `expand_pattern_cases`
+      // before `extract_pattern` runs, so a `With` reaching here
+      // is a bare `with` case whose binding no sibling branch
+      // supplies; reject it rather than silently dropping it.
       raise error_at(
         loc, "pattern-with clauses are only supported as or-pattern branches in the subset",
       )
@@ -5324,134 +5316,453 @@ fn extract_rev_pipe_general(
 /// pattern). A `With` without an enclosing `Or` (or an `Or`
 /// branch that is not a `With`) is rejected: the `with` default
 /// would have no sibling branch to supply the name.
-fn extract_case(
-  case_ : @syntax.Case,
-  ctx : ExtractCtx,
-) -> Array[SubMatchCase] raise FrontendError {
-  match case_.pattern {
-    @syntax.Or(pat1~, pat2~, loc~) => {
-      let branches : Array[@syntax.Pattern] = [pat1]
-      collect_or_patterns(pat2, branches)
-      let mut has_with = false
-      for branch in branches {
-        match branch {
-          @syntax.With(..) => has_with = true
-          _ => ()
-        }
+/// Whether `pattern` contains an `Or` or `With` anywhere inside it
+/// (including inside tuple, constructor, array and record patterns).
+fn pattern_contains_or_with(pattern : @syntax.Pattern) -> Bool {
+  match pattern {
+    @syntax.Or(..) | @syntax.With(..) => true
+    @syntax.Tuple(pats~, ..) =>
+      pats.to_array().any(fn(pat) { pattern_contains_or_with(pat) })
+    @syntax.Constr(args~, ..) =>
+      match args {
+        Some(arg_list) =>
+          arg_list.to_array().any(fn(arg) { pattern_contains_or_with(arg.pat) })
+        None => false
       }
-      let _ = println(
-        "DBG_CASE prefix=" + (match ctx.name_prefix {
-          Some(p) => p
-          None => "<none>"
-        }) + " branches=" + branches.length().to_string() +
-        " has_with=" + has_with.to_string(),
-      )
-      if !has_with {
-        [extract_single_case(case_, ctx)]
-      } else {
-        let cases : Array[SubMatchCase] = []
-        for branch in branches {
-          cases.push(extract_with_branch_case(case_, branch, loc, ctx))
-        }
-        cases
+    @syntax.Array(pats~, ..) =>
+      match pats {
+        Closed(items) =>
+          items
+          .to_array()
+          .any(fn(item) {
+            match item {
+              Pattern(pat) => pattern_contains_or_with(pat)
+              _ => false
+            }
+          })
+        Open(prefix, suffix, _) =>
+          prefix
+          .to_array()
+          .any(fn(item) {
+            match item {
+              Pattern(pat) => pattern_contains_or_with(pat)
+              _ => false
+            }
+          }) ||
+          suffix
+          .to_array()
+          .any(fn(item) {
+            match item {
+              Pattern(pat) => pattern_contains_or_with(pat)
+              _ => false
+            }
+          })
       }
-    }
-    @syntax.With(loc~, ..) =>
-      // A single `with` case binds its entries from the case
-      // body just like an `Or` branch does.
-      [extract_with_branch_case(case_, case_.pattern, loc, ctx)]
-    _ => [extract_single_case(case_, ctx)]
+    @syntax.Record(fields~, ..) =>
+      fields
+      .to_array()
+      .any(fn(field) { pattern_contains_or_with(field.pattern) })
+    @syntax.Map(elems~, ..) =>
+      elems.to_array().any(fn(elem) { pattern_contains_or_with(elem.pat) })
+    @syntax.Alias(pat~, ..) => pattern_contains_or_with(pat)
+    @syntax.Constraint(pat~, ..) => pattern_contains_or_with(pat)
+    @syntax.Range(lhs~, rhs~, ..) =>
+      pattern_contains_or_with(lhs) || pattern_contains_or_with(rhs)
+    @syntax.SpecialConstr(args~, ..) =>
+      args.to_array().any(fn(arg) { pattern_contains_or_with(arg.pat) })
+    _ => false
   }
 }
 
 ///|
-/// Flatten a right-associative parser `Or` chain into `branches`,
-/// in source order.
-fn collect_or_patterns(
+/// Expand a case pattern into one entry per `Or`/`With` combination,
+/// rebuilding the syntax pattern with each `Or`/`With` eliminated.
+/// A `With` binding applies only when its branch matches, so a
+/// pattern with `Or`/`With` anywhere inside it (including inside
+/// tuple, constructor, array and record patterns) expands into the
+/// cartesian product of its branches; each expanded pattern is
+/// `With`-free and carries the `with` bindings of the branches it
+/// came from. Patterns without `Or`/`With` yield a single entry
+/// no bindings, exactly like a plain case.
+fn expand_pattern_cases(
   pattern : @syntax.Pattern,
-  branches : Array[@syntax.Pattern],
-) -> Unit {
+  ctx : ExtractCtx,
+) -> Array[(@syntax.Pattern, Array[(String, SubExpr)])] raise FrontendError {
+  if !pattern_contains_or_with(pattern) {
+    return [(pattern, [])]
+  }
   match pattern {
     @syntax.Or(pat1~, pat2~, ..) => {
-      branches.push(pat1)
-      collect_or_patterns(pat2, branches)
+      let branches = expand_pattern_cases(pat1, ctx)
+      for extra in expand_pattern_cases(pat2, ctx) {
+        branches.push(extra)
+      }
+      branches
     }
-    _ => branches.push(pattern)
-  }
-}
-
-///|
-/// Extract one `Or` branch of a `with`-carrying case. A plain
-/// branch keeps its own bindings; a `With` branch extracts its
-/// inner pattern and wraps the case body in `SLet` bindings for
-/// each `with` entry (in source order), so the bound name is
-/// visible to the body and the guard exactly when this branch
-/// matches.
-fn extract_with_branch_case(
-  case_ : @syntax.Case,
-  branch : @syntax.Pattern,
-  loc : @basic.Location,
-  ctx : ExtractCtx,
-) -> SubMatchCase raise FrontendError {
-  let (pattern, with_bindings) = match branch {
     @syntax.With(pat~, bindings~, ..) => {
       let extracted : Array[(String, SubExpr)] = []
       for (binder, expr) in bindings.to_array() {
         extracted.push((binder.name, extract_expr(expr, ctx)))
       }
-      (extract_pattern(pat, ctx), extracted)
+      let out : Array[(@syntax.Pattern, Array[(String, SubExpr)])] = []
+      for (sub, sub_bindings) in expand_pattern_cases(pat, ctx) {
+        out.push((sub, sub_bindings + extracted))
+      }
+      out
     }
-    _ => (extract_pattern(branch, ctx), [])
+    @syntax.Tuple(pats~, loc~) => {
+      let mut acc : Array[(Array[@syntax.Pattern], Array[(String, SubExpr)])] = [
+        ([], []),
+      ]
+      for pat in pats.to_array() {
+        let next : Array[(Array[@syntax.Pattern], Array[(String, SubExpr)])] = []
+        for (elems, bindings) in acc {
+          for (sub, sub_bindings) in expand_pattern_cases(pat, ctx) {
+            next.push((elems + [sub], bindings + sub_bindings))
+          }
+        }
+        acc = next
+      }
+      let result : Array[(@syntax.Pattern, Array[(String, SubExpr)])] = []
+      for pair in acc {
+        let (elems, bindings) = pair
+        result.push(
+          (@syntax.Tuple(pats=@list.List::from_array(elems), loc~), bindings),
+        )
+      }
+      result
+    }
+    @syntax.Constr(constr~, args~, is_open~, loc~) =>
+      match args {
+        Some(arg_list) => {
+          let mut acc : Array[
+            (Array[@syntax.ConstrPatArg], Array[(String, SubExpr)]),
+          ] = [([], [])]
+          for arg in arg_list.to_array() {
+            let next : Array[
+              (Array[@syntax.ConstrPatArg], Array[(String, SubExpr)]),
+            ] = []
+            for (arg_pats, bindings) in acc {
+              for (sub, sub_bindings) in expand_pattern_cases(arg.pat, ctx) {
+                next.push(
+                  (
+                    arg_pats + [{ pat: sub, kind: arg.kind, }],
+                    bindings + sub_bindings,
+                  ),
+                )
+              }
+            }
+            acc = next
+          }
+          let result : Array[(@syntax.Pattern, Array[(String, SubExpr)])] = []
+          for pair in acc {
+            let (arg_pats, bindings) = pair
+            result.push(
+              (
+                @syntax.Constr(
+                  constr~,
+                  args=Some(@list.List::from_array(arg_pats)),
+                  is_open~,
+                  loc~,
+                ),
+                bindings,
+              ),
+            )
+          }
+          result
+        }
+        None => [(pattern, [])]
+      }
+    @syntax.Record(fields~, is_closed~, loc~) => {
+      let mut acc : Array[(Array[@syntax.FieldPat], Array[(String, SubExpr)])] = [
+        ([], []),
+      ]
+      for field in fields.to_array() {
+        let next : Array[(Array[@syntax.FieldPat], Array[(String, SubExpr)])] = []
+        for (field_pats, bindings) in acc {
+          for (sub, sub_bindings) in expand_pattern_cases(field.pattern, ctx) {
+            next.push(
+              (
+                field_pats +
+                [
+                  {
+                    label: field.label,
+                    pattern: sub,
+                    is_pun: field.is_pun,
+                    loc: field.loc,
+                  },
+                ],
+                bindings + sub_bindings,
+              ),
+            )
+          }
+        }
+        acc = next
+      }
+      let result : Array[(@syntax.Pattern, Array[(String, SubExpr)])] = []
+      for pair in acc {
+        let (field_pats, bindings) = pair
+        result.push(
+          (
+            @syntax.Record(
+              fields=@list.List::from_array(field_pats),
+              is_closed~,
+              loc~,
+            ),
+            bindings,
+          ),
+        )
+      }
+      result
+    }
+    @syntax.Array(pats~, loc~) =>
+      match pats {
+        Closed(items) => {
+          let mut acc : Array[
+            (Array[@syntax.ArrayPattern], Array[(String, SubExpr)]),
+          ] = [([], [])]
+          for item in items.to_array() {
+            match item {
+              Pattern(pat) => {
+                let next : Array[
+                  (Array[@syntax.ArrayPattern], Array[(String, SubExpr)]),
+                ] = []
+                for (elems, bindings) in acc {
+                  for (sub, sub_bindings) in expand_pattern_cases(pat, ctx) {
+                    next.push((elems + [Pattern(sub)], bindings + sub_bindings))
+                  }
+                }
+                acc = next
+              }
+              _ => {
+                let next : Array[
+                  (Array[@syntax.ArrayPattern], Array[(String, SubExpr)]),
+                ] = []
+                for pair in acc {
+                  let (elems, bindings) = pair
+                  next.push((elems + [item], bindings))
+                }
+                acc = next
+              }
+            }
+          }
+          let result : Array[(@syntax.Pattern, Array[(String, SubExpr)])] = []
+          for pair in acc {
+            let (elems, bindings) = pair
+            result.push(
+              (
+                @syntax.Array(pats=Closed(@list.List::from_array(elems)), loc~),
+                bindings,
+              ),
+            )
+          }
+          result
+        }
+        Open(prefix, suffix, binder) => {
+          let mut acc : Array[
+            (
+              Array[@syntax.ArrayPattern],
+              Array[@syntax.ArrayPattern],
+              Array[(String, SubExpr)],
+            ),
+          ] = [([], [], [])]
+          for item in prefix.to_array() {
+            match item {
+              Pattern(pat) => {
+                let next : Array[
+                  (
+                    Array[@syntax.ArrayPattern],
+                    Array[@syntax.ArrayPattern],
+                    Array[(String, SubExpr)],
+                  ),
+                ] = []
+                for (pre, suf, bindings) in acc {
+                  for (sub, sub_bindings) in expand_pattern_cases(pat, ctx) {
+                    next.push(
+                      (pre + [Pattern(sub)], suf, bindings + sub_bindings),
+                    )
+                  }
+                }
+                acc = next
+              }
+              _ => {
+                let next : Array[
+                  (
+                    Array[@syntax.ArrayPattern],
+                    Array[@syntax.ArrayPattern],
+                    Array[(String, SubExpr)],
+                  ),
+                ] = []
+                for (pre, suf, bindings) in acc {
+                  next.push((pre + [item], suf, bindings))
+                }
+                acc = next
+              }
+            }
+          }
+          for item in suffix.to_array() {
+            match item {
+              Pattern(pat) => {
+                let next : Array[
+                  (
+                    Array[@syntax.ArrayPattern],
+                    Array[@syntax.ArrayPattern],
+                    Array[(String, SubExpr)],
+                  ),
+                ] = []
+                for (pre, suf, bindings) in acc {
+                  for (sub, sub_bindings) in expand_pattern_cases(pat, ctx) {
+                    next.push(
+                      (pre, suf + [Pattern(sub)], bindings + sub_bindings),
+                    )
+                  }
+                }
+                acc = next
+              }
+              _ => {
+                let next : Array[
+                  (
+                    Array[@syntax.ArrayPattern],
+                    Array[@syntax.ArrayPattern],
+                    Array[(String, SubExpr)],
+                  ),
+                ] = []
+                for (pre, suf, bindings) in acc {
+                  next.push((pre, suf + [item], bindings))
+                }
+                acc = next
+              }
+            }
+          }
+          let result : Array[(@syntax.Pattern, Array[(String, SubExpr)])] = []
+          for (pre, suf, bindings) in acc {
+            result.push(
+              (
+                @syntax.Array(
+                  pats=Open(
+                    @list.List::from_array(pre),
+                    @list.List::from_array(suf),
+                    binder,
+                  ),
+                  loc~,
+                ),
+                bindings,
+              ),
+            )
+          }
+          result
+        }
+      }
+    @syntax.Alias(pat~, alias_~, loc~) => {
+      let result : Array[(@syntax.Pattern, Array[(String, SubExpr)])] = []
+      for pair in expand_pattern_cases(pat, ctx) {
+        let (sub, bindings) = pair
+        result.push((@syntax.Alias(pat=sub, alias_~, loc~), bindings))
+      }
+      result
+    }
+    @syntax.Constraint(pat~, ty~, loc~) => {
+      let result : Array[(@syntax.Pattern, Array[(String, SubExpr)])] = []
+      for pair in expand_pattern_cases(pat, ctx) {
+        let (sub, bindings) = pair
+        result.push((@syntax.Constraint(pat=sub, ty~, loc~), bindings))
+      }
+      result
+    }
+    @syntax.Range(lhs~, rhs~, kind~, loc~) => {
+      let mut acc : Array[(Array[@syntax.Pattern], Array[(String, SubExpr)])] = [
+        ([], []),
+      ]
+      for sub_pat in [lhs, rhs] {
+        let next : Array[(Array[@syntax.Pattern], Array[(String, SubExpr)])] = []
+        for (elems, bindings) in acc {
+          for (sub, sub_bindings) in expand_pattern_cases(sub_pat, ctx) {
+            next.push((elems + [sub], bindings + sub_bindings))
+          }
+        }
+        acc = next
+      }
+      let result : Array[(@syntax.Pattern, Array[(String, SubExpr)])] = []
+      for pair in acc {
+        let (elems, bindings) = pair
+        result.push(
+          (@syntax.Range(lhs=elems[0], rhs=elems[1], kind~, loc~), bindings),
+        )
+      }
+      result
+    }
+    @syntax.SpecialConstr(binder~, args~, loc~) => {
+      let mut acc : Array[
+        (Array[@syntax.ConstrPatArg], Array[(String, SubExpr)]),
+      ] = [([], [])]
+      for arg in args.to_array() {
+        let next : Array[
+          (Array[@syntax.ConstrPatArg], Array[(String, SubExpr)]),
+        ] = []
+        for (arg_pats, bindings) in acc {
+          for (sub, sub_bindings) in expand_pattern_cases(arg.pat, ctx) {
+            next.push(
+              (
+                arg_pats + [{ pat: sub, kind: arg.kind, }],
+                bindings + sub_bindings,
+              ),
+            )
+          }
+        }
+        acc = next
+      }
+      let result : Array[(@syntax.Pattern, Array[(String, SubExpr)])] = []
+      for pair in acc {
+        let (arg_pats, bindings) = pair
+        result.push(
+          (
+            @syntax.SpecialConstr(
+              binder~,
+              args=@list.List::from_array(arg_pats),
+              loc~,
+            ),
+            bindings,
+          ),
+        )
+      }
+      result
+    }
+    _ => [(pattern, [])]
   }
-  let bound = pattern_bound_names(branch)
-  for name in bound {
-    ctx.bound_names.push(name)
-  }
-  let guard_ = match case_.guard_ {
-    Some(guard_expr) => Some(extract_expr(guard_expr, ctx))
-    None => None
-  }
-  let mut body = extract_expr(case_.body, ctx)
-  // Wrap innermost-first so the first `with` entry is the outermost
-  // binding, matching source order.
-  let mut i = with_bindings.length()
-  while i > 0 {
-    i = i - 1
-    let (name, value) = with_bindings[i]
-    body = SLet(name, None, value, body)
-  }
-  let mut j = 0
-  while j < bound.length() {
-    let _ = ctx.bound_names.pop()
-    j = j + 1
-  }
-  { pattern, guard_, body, }
 }
 
 ///|
-/// Extract a case whose pattern is not an `Or` with `with`
-/// clauses: extract the pattern, bind its names while extracting
-/// the guard and body, then restore the bound-name stack.
-fn extract_single_case(
+fn extract_case(
   case_ : @syntax.Case,
   ctx : ExtractCtx,
-) -> SubMatchCase raise FrontendError {
-  let pattern = extract_pattern(case_.pattern, ctx)
-  let bound = pattern_bound_names(case_.pattern)
-  for name in bound {
-    ctx.bound_names.push(name)
+) -> Array[SubMatchCase] raise FrontendError {
+  let expansions = expand_pattern_cases(case_.pattern, ctx)
+  let cases : Array[SubMatchCase] = []
+  for (pattern, with_bindings) in expansions {
+    let pattern = extract_pattern(pattern, ctx)
+    let bound = pattern_bound_names(case_.pattern)
+    for name in bound {
+      ctx.bound_names.push(name)
+    }
+    let guard_ = match case_.guard_ {
+      Some(guard_expr) => Some(extract_expr(guard_expr, ctx))
+      None => None
+    }
+    let mut body = extract_expr(case_.body, ctx)
+    let mut i = with_bindings.length()
+    while i > 0 {
+      i = i - 1
+      let (name, value) = with_bindings[i]
+      body = SLet(name, None, value, body)
+    }
+    let mut j = 0
+    while j < bound.length() {
+      let _ = ctx.bound_names.pop()
+      j = j + 1
+    }
+    cases.push({ pattern, guard_, body, })
   }
-  let guard_ = match case_.guard_ {
-    Some(guard_expr) => Some(extract_expr(guard_expr, ctx))
-    None => None
-  }
-  let body = extract_expr(case_.body, ctx)
-  let mut i = 0
-  while i < bound.length() {
-    let _ = ctx.bound_names.pop()
-    i = i + 1
-  }
-  { pattern, guard_, body, }
+  cases
 }
 
 ///|
