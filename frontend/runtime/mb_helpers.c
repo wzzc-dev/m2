@@ -314,6 +314,144 @@ uint16_t *mb_string_repeat(const uint16_t *s, int32_t n) {
   return payload;
 }
 
+/* `uint16_t *mb_string_escape(const uint16_t *s, int32_t quote)`
+ * for the `"%string.escape"` primitive: core `String::escape`
+ * (`builtin/show.mbt`), the scalar `StringView::escape_to` rules
+ * per UTF-16 code unit — `"` and `\` are backslash-escaped, `\n`,
+ * `\r`, `\b`, `\t` use their named escapes, other code units
+ * below U+0020 use `\u{hex}`, and everything else passes through
+ * unchanged; `quote` wraps the result in double quotes. The
+ * input reference is consumed (decref'd) exactly once. */
+uint16_t *mb_string_escape(const uint16_t *s, int32_t quote) {
+  int32_t len = mb_length(s);
+  /* Worst case: every code unit becomes a 6-unit `\u{hex}`. */
+  uint16_t *payload = moonbit_make_string_raw(quote ? 6 * len + 2 : 6 * len);
+  int32_t out = 0;
+  if (quote) {
+    payload[out++] = '"';
+  }
+  for (int32_t i = 0; i < len; i++) {
+    uint16_t c = s[i];
+    const char *named = NULL;
+    if (c == '\n') {
+      named = "\\n";
+    } else if (c == '\r') {
+      named = "\\r";
+    } else if (c == '\b') {
+      named = "\\b";
+    } else if (c == '\t') {
+      named = "\\t";
+    }
+    if (named != NULL) {
+      payload[out++] = '\\';
+      payload[out++] = (uint16_t)named[1];
+    } else if (c == '"' || c == '\\') {
+      payload[out++] = '\\';
+      payload[out++] = c;
+    } else if (c < 0x20) {
+      /* `\u{hex}`: lowercase hex, no padding (matches
+       * `code.to_byte().to_hex()`). */
+      char hex[8];
+      int n = 0;
+      int v = c;
+      if (v == 0) {
+        hex[n++] = '0';
+      }
+      char rev[8];
+      int r = 0;
+      while (v != 0) {
+        int d = v & 0xF;
+        rev[r++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+        v >>= 4;
+      }
+      while (r > 0) {
+        hex[n++] = rev[--r];
+      }
+      payload[out++] = '\\';
+      payload[out++] = 'u';
+      payload[out++] = '{';
+      for (int k = 0; k < n; k++) {
+        payload[out++] = (uint16_t)hex[k];
+      }
+      payload[out++] = '}';
+    } else {
+      payload[out++] = c;
+    }
+  }
+  if (quote) {
+    payload[out++] = '"';
+  }
+  moonbit_decref((void *)s);
+  return payload;
+}
+
+/* `uint16_t *mb_char_escape(int32_t code, int32_t quote)` for the
+ * `"%char.escape"` primitive: core `Char::escape`
+ * (`builtin/char.mbt`). `'` and `\` are backslash-escaped, `\n`,
+ * `\r`, `\b`, `\t` use their named escapes, printable ASCII
+ * (`' '`..`'~'`) passes through, and any other code point uses
+ * `\u{hex}` unless it is printable — approximated here by the
+ * C0/C1 control ranges, since the full Unicode printable table
+ * is not available in this helper. `quote` wraps the result in
+ * single quotes. */
+uint16_t *mb_char_escape(int32_t code, int32_t quote) {
+  /* `\u{10ffff}` is the longest escape (10 units). */
+  uint16_t *payload = moonbit_make_string_raw(quote ? 12 : 10);
+  int32_t out = 0;
+  if (quote) {
+    payload[out++] = '\'';
+  }
+  const char *named = NULL;
+  if (code == '\n') {
+    named = "\\n";
+  } else if (code == '\r') {
+    named = "\\r";
+  } else if (code == '\b') {
+    named = "\\b";
+  } else if (code == '\t') {
+    named = "\\t";
+  }
+  if (named != NULL) {
+    payload[out++] = '\\';
+    payload[out++] = (uint16_t)named[1];
+  } else if (code == '\'' || code == '\\') {
+    payload[out++] = '\\';
+    payload[out++] = (uint16_t)code;
+  } else if (code >= ' ' && code <= '~') {
+    payload[out++] = (uint16_t)code;
+  } else if (code < 0x20 || (code >= 0x7F && code <= 0x9F)) {
+    char hex[8];
+    int n = 0;
+    int v = code;
+    if (v == 0) {
+      hex[n++] = '0';
+    }
+    char rev[8];
+    int r = 0;
+    while (v != 0) {
+      int d = v & 0xF;
+      rev[r++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+      v >>= 4;
+    }
+    while (r > 0) {
+      hex[n++] = rev[--r];
+    }
+    payload[out++] = '\\';
+    payload[out++] = 'u';
+    payload[out++] = '{';
+    for (int k = 0; k < n; k++) {
+      payload[out++] = (uint16_t)hex[k];
+    }
+    payload[out++] = '}';
+  } else {
+    payload[out++] = (uint16_t)code;
+  }
+  if (quote) {
+    payload[out++] = '\'';
+  }
+  return payload;
+}
+
 /* `int32_t mb_string_unsafe_char_at(uint16_t *, int32_t)` for
  * the inline `"%string.unsafe_char_at"` primitive: the
  * unchecked code point at a UTF-16 index, joining a
@@ -3015,6 +3153,10 @@ int32_t mb_string_unsafe_char_at_a64(const uint16_t *a, int32_t b) __asm__("_" "
 int32_t mb_string_unsafe_char_at_a64(const uint16_t *a, int32_t b) { return mb_string_unsafe_char_at(a, b); }
 uint16_t * mb_string_repeat_a64(const uint16_t *a, int32_t b) __asm__("_" "mb_string_repeat");
 uint16_t * mb_string_repeat_a64(const uint16_t *a, int32_t b) { return mb_string_repeat(a, b); }
+uint16_t * mb_string_escape_a64(const uint16_t *a, int32_t b) __asm__("_" "mb_string_escape");
+uint16_t * mb_string_escape_a64(const uint16_t *a, int32_t b) { return mb_string_escape(a, b); }
+uint16_t * mb_char_escape_a64(int32_t a, int32_t b) __asm__("_" "mb_char_escape");
+uint16_t * mb_char_escape_a64(int32_t a, int32_t b) { return mb_char_escape(a, b); }
 int mb_bytes_equal_a64(const uint8_t *a, const uint8_t *b) __asm__("_" "mb_bytes_equal");
 int mb_bytes_equal_a64(const uint8_t *a, const uint8_t *b) { return mb_bytes_equal(a, b); }
 void mb_hasher_combine_bytes_a64(uint32_t *acc, const uint8_t *bytes) __asm__("_" "mb_hasher_combine_bytes");
