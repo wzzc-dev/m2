@@ -11300,7 +11300,7 @@ fn extract_expr(
             // declaration. Route every spelling through
             // `SMethodCall` when the declaration is registered so
             // typecheck resolves the signature (defaults, `len?`).
-            if ctx.builtin_methods.contains("Bytes::to_unchecked_string") {
+            if has_builtin_method_on_head(ctx, "Bytes", "to_unchecked_string") {
               let (positional, labelled) = extract_call_args(args, loc, ctx)
               return SMethodCall(
                 extract_expr(self, ctx),
@@ -20444,6 +20444,32 @@ fn extract_inline_prim_impl(
     self_mutable: false,
     is_blanket: false,
   }
+}
+
+///|
+/// Whether `method` has a registered `Type::method` declaration
+/// on a receiver whose bare head is `head` (the `::`-separated
+/// prefix of any `builtin_method_arities` key, e.g. `Bytes` for
+/// `Bytes::to_unchecked_string`). The arities table is seeded for
+/// every `Type::method` declaration before any expression is
+/// extracted, so this sees the whole program regardless of
+/// declaration order; a qualified `pkg__Bytes::method` spelling
+/// also matches through `builtin_receiver_key`.
+fn has_builtin_method_on_head(
+  ctx : ExtractCtx,
+  head : String,
+  method : String,
+) -> Bool {
+  let suffix = "::" + method
+  for key in ctx.builtin_method_arities.keys() {
+    if key.ends_with(suffix) {
+      let recv = key.substring(start=0, end=key.length() - suffix.length())
+      if builtin_receiver_key(recv) == head {
+        return true
+      }
+    }
+  }
+  false
 }
 
 ///|

@@ -23,6 +23,32 @@ test "Bytes::to_unchecked_string with labelled offset and len dispatches through
 }
 
 ///|
+test "Bytes::to_unchecked_string routes a call written before the declaration" {
+  // The registration check reads the pre-seeded arity table, not
+  // the declaration loop's `builtin_methods` (which only fills
+  // once extraction reaches the declaration): a caller placed
+  // before `Bytes::to_unchecked_string` must still dispatch
+  // through the declaration.
+  let source =
+    #|pub fn sub_string(bytes : Bytes) -> String {
+    #|  bytes.to_unchecked_string(offset=0, len=3)
+    #|}
+    #|pub fn Bytes::to_unchecked_string(
+    #|  self : Bytes,
+    #|  offset~ : Int32 = 0,
+    #|  len? : Int32,
+    #|) -> String {
+    #|  match len {
+    #|    Some(l) => if offset == 0 && l == 3 { "abc" } else { "" }
+    #|    None => ""
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @Bytes__to_unchecked_string")
+  assert_has(ir, "call ptr @Bytes__to_unchecked_string")
+}
+
+///|
 test "Bytes::to_unchecked_string without a declaration lowers the zero-argument form" {
   let source =
     #|pub fn whole(bytes : Bytes) -> String {
