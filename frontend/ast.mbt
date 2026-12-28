@@ -5936,11 +5936,92 @@ fn extract_is_chain(
                   ]))
                 }
               }
-            _ => None
+            _ =>
+              // `lhs && expr is pat` (core: `if !ignore_whitespace &&
+              // decode_v128(...) is Some(bytes) { ... }`): the
+              // pattern's bindings are in scope for the then branch
+              // only, and the `is` test runs only when `lhs` holds.
+              // Keep the short-circuit with an `SIf` whose then
+              // branch is the two-case match.
+              match rhs {
+                Is(expr~, pat~, ..) =>
+                  match pat {
+                    Any(..) | Var(_) => None
+                    _ => {
+                      let then_expr = {
+                        let scrutinee = extract_expr(expr, ctx)
+                        let pattern = extract_pattern(pat, ctx)
+                        let bound = pattern_bound_names(pat)
+                        for name_ in bound {
+                          ctx.bound_names.push(name_)
+                        }
+                        let body_expr = extract_expr(body, ctx)
+                        let mut i = 0
+                        while i < bound.length() {
+                          let _ = ctx.bound_names.pop()
+                          i = i + 1
+                        }
+                        SMatch(scrutinee, [
+                          { pattern, guard_: None, body: body_expr, },
+                          {
+                            pattern: SPWild,
+                            guard_: None,
+                            body: match otherwise {
+                              Some(e) => e
+                              None => SUnitLit
+                            },
+                          },
+                        ])
+                      }
+                      Some(
+                        SIf(
+                          extract_expr(lhs, ctx),
+                          then_expr,
+                          match otherwise {
+                            Some(e) => Some(e)
+                            None => None
+                          },
+                        ),
+                      )
+                    }
+                  }
+                _ => None
+              }
           }
         _ => None
       }
     }
+    // A bare `expr is pat` reached through `&&` recursion: build the
+    // two-case match directly.
+    Is(expr~, pat~, ..) =>
+      match pat {
+        Any(..) | Var(_) => None
+        _ => {
+          let scrutinee = extract_expr(expr, ctx)
+          let pattern = extract_pattern(pat, ctx)
+          let bound = pattern_bound_names(pat)
+          for name_ in bound {
+            ctx.bound_names.push(name_)
+          }
+          let body_expr = extract_expr(body, ctx)
+          let mut i = 0
+          while i < bound.length() {
+            let _ = ctx.bound_names.pop()
+            i = i + 1
+          }
+          Some(SMatch(scrutinee, [
+            { pattern, guard_: None, body: body_expr, },
+            {
+              pattern: SPWild,
+              guard_: None,
+              body: match otherwise {
+                Some(e) => e
+                None => SUnitLit
+              },
+            },
+          ]))
+        }
+      }
     _ => None
   }
 }
