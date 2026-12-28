@@ -2323,7 +2323,6 @@ fn ret_ty_res(ctx : CheckCtx, ret_ty : Ty) -> ResTy raise FrontendError {
 fn ty_to_res_named(ty : Ty) -> ResTy raise FrontendError {
   match ty {
     TyNamed(name) => {
-      eprintln("DIAG ty_to_res_named FAIL: \{name}")
       raise FrontendError(
         "unresolved named type '\{name}': declaration was not resolved",
       )
@@ -2387,7 +2386,6 @@ fn ty_to_res_rest(ty : Ty) -> ResTy raise FrontendError {
     TyStruct(name) => ResStruct(name)
     TyEnum(name) => ResEnum(name)
     TyNamed(name) => {
-      eprintln("DIAG ty_to_res_rest FAIL: \{name}")
       raise FrontendError(
         "unresolved named type '\{name}': declaration was not resolved",
       )
@@ -2397,7 +2395,6 @@ fn ty_to_res_rest(ty : Ty) -> ResTy raise FrontendError {
         "unresolved generic named type '\{name}': instantiation was not resolved",
       )
     TyVar(name) => {
-      eprintln("DIAG UNRESOLVED TyVar@rest: \{name}")
       raise FrontendError(
         "unresolved type parameter '\{name}': generic function was not instantiated",
       )
@@ -2427,7 +2424,6 @@ fn ty_to_res_rest(ty : Ty) -> ResTy raise FrontendError {
     TyAny => ResAny
     TyObject(name) => ResObject(name)
     TyVar(name) => {
-      eprintln("DIAG UNRESOLVED TyVar: \{name}")
       raise FrontendError(
         "unresolved type parameter '\{name}': generic function was not instantiated",
       )
@@ -15783,7 +15779,6 @@ fn check_expr_mut_try_inner(
       let param_res : Array[ResTy] = []
       for pair in resolved_params {
         let (_, param_ty) = pair
-        eprintln("DIAG closure param: \{pair.0} = \{ty_name(param_ty)}")
         param_res.push(ty_to_res(param_ty))
       }
       let fn_ty = ResFn(
@@ -28685,9 +28680,6 @@ fn check_expr_mut_try_inner(
           }
           for type_param in generic_decl.type_params {
             if !bindings.contains(type_param) {
-              eprintln(
-                "DIAG variant infer fail: \{generic_name}.\{variant} expected=\{match expected { Some(e) => res_name(e); None => "<none>" }}",
-              )
               raise FrontendError(
                 "cannot infer type parameter '\{type_param}' of enum '\{generic_name}': no variant argument determines it",
               )
@@ -32186,7 +32178,6 @@ fn check_one_func(
   ctx : CheckCtx,
   defer_unknown_types : Bool,
 ) -> TypedFunc raise FrontendError {
-  eprintln("ENTER check_one_func: \{func.name} defer=\{defer_unknown_types}")
   // The mangled prefix of this function's internal name is its
   // package alias (`coroutine__Coroutine::wake` -> `coroutine`);
   // `SField`/`SFieldSet` compare it against a struct's prefix to
@@ -32413,7 +32404,6 @@ fn check_one_func(
   // and the body comes from a cfg-gated implementation elsewhere
   // in the package (or from a default return when no implementation
   // is extracted). The stub's `TypedFunc.body` stays `None`.
-  eprintln("PHASE params-done: \{func.name}")
   let ret_hint : ResTy = try {
     ty_to_res(ret)
   } catch {
@@ -32421,7 +32411,6 @@ fn check_one_func(
     FrontendError(_) if is_prelude_seeded_name(func.ret) => ResAny
     other => raise other
   }
-  eprintln("PHASE ret-hint-done: \{func.name}")
   if (defer_unknown_types || is_prelude_seeded_name(func.ret)) && ret_hint is ResAny {
     // The declared return type did not resolve. The body is
     // checked with no return hint, and the trailing result
@@ -32431,7 +32420,6 @@ fn check_one_func(
   }
   let body : TypedExpr? = match func.body {
     Some(body_expr) => {
-      eprintln("PHASE body-start: \{func.name}")
       let body_typed = try {
         check_expr_mut_try(
           body_expr,
@@ -32453,7 +32441,6 @@ fn check_one_func(
         FrontendError(msg) =>
           raise FrontendError("in body of '\{func.name}': " + msg)
       }
-      eprintln("PHASE body-ok: \{func.name} ty=\{res_name(body_typed.ty)} ret=\{ty_name(ret)}")
       if func.intrinsic is Some(_) && is_res_iter_root(body_typed.ty) {
         // A synthesized `#intrinsic` body may produce a chain-root
         // Iter directly (e.g. `%stringview.code_unit_iter`); the
@@ -32483,19 +32470,16 @@ fn check_one_func(
         // than failing on an unresolvable `TyNamed`.
         ()
       } else {
-        eprintln("PHASE expect-result: \{func.name}")
         expect_function_result(body_typed.ty, ret, func.name, ctx)
       }
       Some(body_typed)
     }
     None => None
   }
-  eprintln("PHASE resolved-params-start: \{func.name}")
   let resolved_params : Array[(String, Ty)] = []
   let mut rp_index = 0
   for pair in func.params {
     let (param_name, param_ty) = pair
-    eprintln("PHASE resolved-param: \{func.name} \{param_name} ty=\{ty_name(param_ty)}")
     let resolved_ty = match func.param_kinds.get(rp_index) {
       Some(QuestionOptional) =>
         try {
@@ -32526,14 +32510,12 @@ fn check_one_func(
         }
     }
     resolved_params.push((param_name, resolved_ty))
-    eprintln("PHASE resolved-param-done: \{func.name} \{param_name} -> \{ty_name(resolved_ty)}")
     rp_index = rp_index + 1
   }
   ctx.current_func_prefix = saved_prefix
   ctx.current_func_name = saved_func_name
   ctx.current_func_err_ty = saved_err_ty
   ctx.defer_return_ty = saved_defer_return
-  eprintln("PHASE check-one-func-return: \{func.name}")
   // Keep the body-edge recording for `check_program`'s raise
   // fixpoint; it is cleared at the next `check_one_func` entry.
   // The promotion is driven by `raising_names` (the fixpoint seed
@@ -32579,7 +32561,6 @@ fn check_test_body(
   ctx : CheckCtx,
 ) -> TypedFunc raise FrontendError {
   let name = "mbtest_" + index.to_string()
-  eprintln("CHECKING TEST: \{name}")
   // A test body that calls a raising function (e.g. a helper
   // declared `-> T raise`) needs the same `raise_exit` frame as a
   // raising top-level function: record its calls like
@@ -45504,7 +45485,6 @@ fn check_program(
   }
   let typed_funcs : Array[TypedFunc] = []
   for func in plain {
-    eprintln("CHECKING: \{func.name}")
     typed_funcs.push(
       check_one_func(func, sigs, generic, records, seen, effects, ctx, false),
     )
@@ -45583,7 +45563,6 @@ fn check_program(
     while cursor < records.length() {
       let (name, _key, values) = records[cursor]
       cursor = cursor + 1
-      eprintln("WORKLIST generic: \{name}")
       let base = match generic.get(name) {
         Some(func) => func
         None => continue
@@ -45627,7 +45606,6 @@ fn check_program(
       typed_funcs.push(
         check_one_func(renamed, sigs, generic, records, seen, effects, ctx, true),
       )
-      eprintln("WORKLIST generic-done: \{renamed.name}")
       record_checked_edges(renamed.name, ctx)
     }
     // Worklist over generic impl instantiations discovered by method
@@ -45635,7 +45613,6 @@ fn check_program(
     while impl_cursor < ctx.impl_records.length() {
       let (base_name, values) = ctx.impl_records[impl_cursor]
       impl_cursor = impl_cursor + 1
-      eprintln("WORKLIST impl: \{base_name}")
       let base = match ctx.generic_impls.get(base_name) {
         Some(decl) => decl
         None => continue
@@ -45681,7 +45658,6 @@ fn check_program(
           instantiated, instance_name, sigs, generic, records, seen, effects, ctx,
         ),
       )
-      eprintln("WORKLIST impl-done: \{instance_name}")
       record_checked_edges(instance_name, ctx)
     }
   }
@@ -45791,15 +45767,12 @@ fn check_program(
   // `enum_decls` (used by variant-name lookups) must list concrete
   // declarations only; rebuild it from the same set.
   ctx.enum_decls = concrete_enums
-  eprintln("PHASE collect-tuple-types")
   let tuple_types = collect_tuple_types(
     concrete_structs, concrete_enums, typed_funcs,
   )
-  eprintln("PHASE collect-container-types")
   let container_types = collect_container_types(
     concrete_structs, concrete_enums, typed_funcs,
   )
-  eprintln("PHASE check-program-return")
   {
     funcs: typed_funcs,
     consts: const_table,

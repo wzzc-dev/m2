@@ -504,9 +504,6 @@ fn Lowerer::call_runtime_ptr(
     (call : &@IR.Value)
   } catch {
     e => {
-      eprintln(
-        "DIAG call_runtime_ptr FAIL name=\{name} nargs=\{args.length()}",
-      )
       raise e
     }
   }
@@ -525,7 +522,6 @@ fn Lowerer::call_runtime(
     (call : &@IR.Value)
   } catch {
     e => {
-      eprintln("DIAG call_runtime FAIL name=\{name} nargs=\{args.length()}")
       raise e
     }
   }
@@ -914,11 +910,6 @@ fn Lowerer::header_meta_ptr(
   self : Lowerer,
   ptr : &@IR.Value,
 ) -> &@IR.Value raise {
-  match ptr.tryAsConstantEnum() {
-    Some(ConstantPointerNull(_)) =>
-      eprintln("DIAG GEP-NULL-BASE header_meta_ptr fn=\{self.builder.getInsertFunction().getName().unwrap()}")
-    _ => ()
-  }
   let i8_ty = self.ctx.getInt8Ty()
   let header_ptr = self.builder.createGEP(ptr, (i8_ty : &@IR.Type), [
     (self.ctx.getConstInt32(-8) : &@IR.Value),
@@ -927,11 +918,6 @@ fn Lowerer::header_meta_ptr(
     (self.i32_ty : &@IR.Type),
     (self.i32_ty : &@IR.Type),
   ])
-  match header_ptr.tryAsConstantEnum() {
-    Some(ConstantPointerNull(_)) =>
-      eprintln("DIAG GEP-NULL-BASE header_meta_ptr-step2 fn=\{self.builder.getInsertFunction().getName().unwrap()}")
-    _ => ()
-  }
   self.builder.createGEP(header_ptr, (header_ty : &@IR.Type), [
     (self.ctx.getConstInt32(0) : &@IR.Value),
     (self.ctx.getConstInt32(1) : &@IR.Value),
@@ -949,11 +935,6 @@ fn Lowerer::element_ptr(
   elem_ty : &@IR.Type,
   index : &@IR.Value,
 ) -> &@IR.Value raise {
-  match base.tryAsConstantEnum() {
-    Some(ConstantPointerNull(_)) =>
-      eprintln("DIAG GEP-NULL-BASE element_ptr fn=\{self.builder.getInsertFunction().getName().unwrap()}")
-    _ => ()
-  }
   let array_ty = self.ctx.getArrayType(elem_ty, 0)
   self.builder.createGEP(base, (array_ty : &@IR.Type), [
     (self.ctx.getConstInt32(0) : &@IR.Value),
@@ -2242,7 +2223,6 @@ fn Lowerer::join_branches(
       self.builder.setInsertPoint(merge_bb)
       let phi_type = self.phi_type(result_ty)
       let phi = self.builder.createPHI(phi_type, name=self.fresh_name("phi"))
-      eprintln("DIAG join-phi fn=\{self.builder.getInsertFunction().getName().unwrap()} merge=\{merge_bb.getName().unwrap()} incomings=\{reaching_ends.map(fn(b) { b.getName().unwrap() }).join(",")}")
       for i in 0..<reaching_ends.length() {
         let _ = phi.addIncoming(
           self.coerce_int_width(reaching_vals[i], result_ty),
@@ -2277,11 +2257,6 @@ fn Lowerer::struct_field_ptr(
   field : Int32,
 ) -> &@IR.Value raise {
   let zero = (self.ctx.getConstInt32(0) : &@IR.Value)
-  match base.tryAsConstantEnum() {
-    Some(ConstantPointerNull(_)) =>
-      eprintln("DIAG GEP-NULL-BASE struct_field_ptr fn=\{self.builder.getInsertFunction().getName().unwrap()} field=\{field}")
-    _ => ()
-  }
   self.builder.createGEP(base, (struct_ty : &@IR.Type), [
     zero,
     (self.ctx.getConstInt32(field) : &@IR.Value),
@@ -2483,7 +2458,6 @@ fn Lowerer::resolve_decl_ty_to_ty(
       } else if self.enum_variants.contains(name) {
         TyEnum(name)
       } else {
-        eprintln("DIAG resolve_decl_ty_to_ty UNRESOLVED: \{name}")
         ty
       }
     TyNamedArgs(name, args) => {
@@ -2547,7 +2521,6 @@ fn Lowerer::res_of_decl_ty(
   ty : Ty,
 ) -> ResTy raise FrontendError {
   let resolved = self.resolve_decl_ty_to_ty(ty)
-  eprintln("DIAG res_of_decl_ty: \{ty_name(ty)} -> \{ty_name(resolved)}")
   ty_to_res(resolved)
 }
 
@@ -5249,7 +5222,6 @@ fn Lowerer::lower_expr(
   if self.block_terminated() {
     return None
   }
-  eprintln("DIAG lower_expr: \{res_name(expr.ty)} kind=\{match expr.kind { TEReturn(_) => "TEReturn"; TEMatch(_, _) => "TEMatch"; TEIf(_, _, _) => "TEIf"; TEWhile(_, _, _, _) => "TEWhile"; TEFor(_, _, _, _, _, _, _) => "TEFor"; TESeq(_, _) => "TESeq"; TEArrayAdd(_, _) => "TEArrayAdd"; TEIndexSet(_, _, _, _) => "TEIndexSet"; TEFieldSet(_, _, _, _) => "TEFieldSet"; TEPrim(_, _) => "TEPrim"; TEBin(_, _, _) => "TEBin"; TECall(_, _) => "TECall"; _ => "other" }}")
   match expr.kind {
     TEAscribe(inner) => self.lower_expr(inner, env, mut_env, loops)
     TEIntLit(value) => Some((self.ctx.getConstInt32(value) : &@IR.Value))
@@ -6806,7 +6778,6 @@ fn Lowerer::lower_expr(
         }
         let end_block = self.builder.getInsertBlock()
         let branch_reaches = end_block.getTerminator() is None
-        eprintln("DIAG match-end i=\{i} block=\{end_block.getName().unwrap()} reaches=\{branch_reaches}")
         if branch_reaches {
           let _ = self.builder.createBr(merge_bb)
         }
@@ -7223,7 +7194,6 @@ fn Lowerer::lower_expr(
         continue_slots,
         valued_continue_bb: valued_bb,
       })
-      eprintln("DIAG TEFor label=\{match label { Some(l) => l; None => "<none>" }} is_iterator=\{is_iterator} body_loops=\{body_loops.length()}")
       if is_iterator {
         // Iterator form `for x = expr { ... }`: a plain `continue`
         // and body fall-through branch to `head_bb`, which
@@ -7609,7 +7579,6 @@ fn Lowerer::lower_expr(
             }
             loop_texts.push(name + ":" + target.is_loop.to_string())
           }
-          eprintln("DIAG continue-miss label=\{label_text} loops=\{loop_texts.join(",")}")
           raise FrontendError(
             "internal lowering error: 'continue' without an enclosing loop",
           )
@@ -7911,7 +7880,6 @@ fn Lowerer::lower_expr(
       let receiver_ptr = self.lower_as_value(
         receiver, env, mut_env, loops, "field access target",
       )
-      eprintln("DIAG TEField name=\{field_name} type=\{type_name} field_ty=\{res_name(expr.ty)}")
       let payload_ty = self.struct_payload_type(type_name)
       let index = self.struct_field_index(type_name, field_name)
       // The typed expression's own `ty` is ResUnit for a field read
@@ -10446,7 +10414,6 @@ fn Lowerer::lower_closure(
   // environment referencing itself would create a refcount cycle —
   // and it is not incref'ed when stored; the `let` binding that owns
   // the environment is the single owner of that reference.
-  eprintln("DIAG lower_closure: parent=\{parent_func_name} ret=\{ty_name(ret_ty)} params=\{params.map(fn(p) { p.0 + ":" + ty_name(p.1) }).join(", ")}")
   let struct_ty = self.closure_struct_type(captures, self_name is Some(_))
   let module_ = self.builder.getInsertFunction().getModule()
   // `__closure_` (not `$closure_`): GAS on aarch64 treats `$` as an
@@ -11064,7 +11031,6 @@ fn Lowerer::drain_defers(self : Lowerer) -> Unit raise {
 
 ///|
 fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
-  eprintln("DIAG lower_function: \{func.name} ret=\{ty_name(func.ret)}")
   self.drop_scopes = []
   self.iter_bindings = []
   self.handle_frames = []
@@ -11351,7 +11317,6 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
           (self.raise_flag_var() : &@IR.Value),
         )
       }
-      eprintln("DIAG raise_exit: \{func.name} ret=\{ty_name(func.ret)}")
       // Lower the exit block now: the body may already have branched
       // to it from deep inside loops/handles, so it must be filled
       // before the fall-through return below moves the insert point.
@@ -11369,7 +11334,6 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
     }
     None => ()
   }
-  eprintln("DIAG fallthrough: \{func.name} terminated=\{self.block_terminated()}")
   if !self.block_terminated() {
     self.drop_scope(param_scope)
     self.drain_defers()
@@ -11472,48 +11436,6 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
             }
         }
     }
-  }
-  // DIAG: verify every PHI incoming block is DFS-reachable from the
-  // entry block (MoonMIR only translates reachable blocks).
-  match self.builder.getInsertFunction().getEntryBlock() {
-    Some(entry) => {
-      let reachable : Array[@IR.BasicBlock] = []
-      let stack : Array[@IR.BasicBlock] = [entry]
-      while !stack.is_empty() {
-        let bb = stack.pop().unwrap()
-        if !reachable.contains(bb) {
-          reachable.push(bb)
-          for succ in bb.getSuccessors() {
-            stack.push(succ)
-          }
-        }
-      }
-      for inst in self.builder.getInsertFunction().instIter() {
-        match @IR.Value::tryAsInstEnum(inst) {
-          Some(PHINode(phi)) => {
-            let phi_bb = phi.getBasicBlock().unwrap()
-            let phi_reachable = reachable.contains(phi_bb)
-            for inc_bb in phi.getIncomingBlocks() {
-              if !reachable.contains(inc_bb) {
-                let term = inc_bb.getTerminator()
-                let term_str = match term {
-                  Some(t) => match t.getInstName() {
-                    Some(n) => "term=\{n}"
-                    None => "term=unnamed"
-                  }
-                  None => "term=NONE"
-                }
-                eprintln(
-                  "DIAG BAD-PHI fn=\{self.builder.getInsertFunction().getName().unwrap()} phi=\{phi.getName().unwrap()} phi_bb=\{phi_bb.getName().unwrap()} phi_reachable=\{phi_reachable} incoming=\{inc_bb.getName().unwrap()} \{term_str} succs=\{inc_bb.getSuccessors().map(fn(b) { b.getName().unwrap() }).join(",")}",
-                )
-              }
-            }
-          }
-          _ => ()
-        }
-      }
-    }
-    None => ()
   }
 }
 
@@ -11702,7 +11624,6 @@ fn lower_program(
   program : TypedProgram,
   emit_test_main : Bool,
 ) -> @IR.Module raise {
-  eprintln("PHASE lower-program-enter")
   let ctx = @IR.Context::new()
   let module_ = ctx.addModule("frontend")
   let builder = ctx.createBuilder()
@@ -12075,7 +11996,6 @@ fn lower_program(
   for decl in program.enums {
     lowerer.enum_variants.set(decl.name, decl.variants)
   }
-  eprintln("DIAG lower decls: structs=\{program.structs.map(fn(d) { d.name }).join(", ")} enums=\{program.enums.map(fn(d) { d.name }).join(", ")}")
   // Raw C symbols taken by `extern "C"` declarations, so a user
   // function with the same name can be mangled away from them.
   let extern_symbols : Array[String] = []
@@ -19332,7 +19252,6 @@ fn Lowerer::lower_prim(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
-  eprintln("DIAG lower_prim: \{name} ret=\{res_name(result_ty)}")
   fn lower_arg(expr : TypedExpr, what : String) -> &@IR.Value raise {
     self.lower_as_value(expr, env, mut_env, loops, "'\{name}' \{what}")
   }
@@ -21697,7 +21616,6 @@ fn Lowerer::lower_prim(
             for decl in variants {
               names.push(decl.name + "(" + decl.args.length().to_string() + ")")
             }
-            eprintln("DIAG error.to_repr enum=\{enum_name} variants=\{names.join(",")}")
           }
           let mut tag = 0
           let mut variant_args : Array[Ty] = []
@@ -28150,7 +28068,6 @@ fn Lowerer::lower_lex_scan(
     }
     loop_texts.push(name + ":" + target.is_loop.to_string())
   }
-  eprintln("DIAG lex_scan-entry target=\{res_name(target.ty)} loops=\{loop_texts.join(",")}")
   let target_value = self.lower_as_value(
     target, env, mut_env, loops, "lexmatch/lexscan target",
   )
@@ -28210,7 +28127,6 @@ fn Lowerer::lower_lex_scan(
       let window_base = self.element_ptr(buf, (self.i16_ty : &@IR.Type), win_start)
       let window_len = self.builder.createSub(win_end, win_start)
       let func = self.builder.getInsertFunction()
-      eprintln("DIAG lex_scan: result_ty=\{res_name(result_ty)} func=\{self.builder.getInsertFunction().getName().unwrap()} cases=\{cases.length()}")
       let merge_bb = self.add_block(func, "lexscan.merge")
       let trap_bb = self.add_block(func, "lexscan.trap")
       let ends : Array[@IR.BasicBlock] = []
@@ -31315,7 +31231,6 @@ fn Lowerer::lower_fixed_array_make_and_blit(
 /// is only reachable if `mb_abort` ever returns (it does not), but
 /// the builder requires a terminator of the right type.
 fn Lowerer::trap_ret(self : Lowerer) -> Unit raise {
-  eprintln("DIAG trap_ret: fn=\{self.builder.getInsertFunction().getName().unwrap()} block=\{self.builder.getInsertBlock().getName().unwrap()} ret=\{self.builder.getInsertFunction().getReturnType().asTypeEnum()}")
   let _ = self.builder.createCall(self.runtime_func("mb_abort"), [])
   self.trap_ret_zero()
 }
