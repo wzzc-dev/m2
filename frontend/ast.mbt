@@ -10246,7 +10246,8 @@ fn extract_expr(
           } else if method_name.name == "take" || method_name.name == "drop" {
             if args.length() != 1 {
               raise error_at(
-                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+                loc,
+                "'.\{method_name.name}' takes exactly one argument in the subset",
               )
             }
             let only = args.to_array()[0]
@@ -10446,7 +10447,8 @@ fn extract_expr(
           } else if method_name.name == "any" || method_name.name == "all" {
             if args.length() != 1 {
               raise error_at(
-                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+                loc,
+                "'.\{method_name.name}' takes exactly one argument in the subset",
               )
             }
             let only = args.to_array()[0]
@@ -10586,7 +10588,8 @@ fn extract_expr(
             method_name.name == "map_while" {
             if args.length() != 1 {
               raise error_at(
-                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+                loc,
+                "'.\{method_name.name}' takes exactly one argument in the subset",
               )
             }
             let only = args.to_array()[0]
@@ -10662,7 +10665,8 @@ fn extract_expr(
                 )
               } else {
                 raise error_at(
-                  loc, "'.{method_name.name}' takes exactly one argument in the subset",
+                  loc,
+                  "'.\{method_name.name}' takes exactly one argument in the subset",
                 )
               }
             } else {
@@ -10729,7 +10733,8 @@ fn extract_expr(
           } else if method_name.name == "map" || method_name.name == "filter" {
             if args.length() != 1 {
               raise error_at(
-                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+                loc,
+                "'.\{method_name.name}' takes exactly one argument in the subset",
               )
             }
             let only = args.to_array()[0]
@@ -11001,13 +11006,18 @@ fn extract_expr(
             method_name.name == "view" ||
             method_name.name == "sub" {
             // core: `mut_view(start~ : Int32 = 0, end? : Int32)` /
-            // `exact_view(start~ : Int32 = 0, end? : Int32)`. `view`
-            // and `sub` are deprecated aliases of `exact_view` (trap
-            // semantics, not `clamped_view`) and share its argument
-            // parsing. Accept the labelled `start~`/`end?` spelling
-            // (the only core spelling) and positional arguments in
-            // `start`, `end` order; both defaults are represented as
-            // `None`.
+            // `exact_view(start~ : Int32 = 0, end? : Int32)`. The
+            // deprecated `String::view` / `StringView::view` use
+            // the legacy `start_offset~` / `end_offset?` labels
+            // with the same raw code-unit bounds checks (trap
+            // semantics, not `clamped_view`): accepted here as
+            // aliases of `start`/`end`, and routed to the string
+            // exact-view lowering by receiver type below. `sub`
+            // is a deprecated alias of `exact_view` and shares
+            // its argument parsing. Accept the labelled
+            // `start~`/`end?` spelling and positional arguments
+            // in `start`, `end` order; both defaults are
+            // represented as `None`.
             let mut start : SubExpr? = None
             let mut end : SubExpr? = None
             let positional : Array[SubExpr] = []
@@ -11015,11 +11025,18 @@ fn extract_expr(
               name : String,
               value : SubExpr,
             ) -> Unit raise FrontendError {
-              if name == "start" {
+              // `start_offset~` / `end_offset?` (String::view
+              // legacy labels) bind the same slots as
+              // `start~` / `end?`.
+              let slot = match name {
+                "start" | "start_offset" => "start"
+                _ => "end"
+              }
+              if slot == "start" {
                 if start is Some(_) {
                   raise error_at(
                     loc,
-                    "duplicate 'start~' argument for '.\{method_name.name}' in the subset",
+                    "duplicate '\{name}~' argument for '.\{method_name.name}' in the subset",
                   )
                 } else {
                   start = Some(value)
@@ -11027,7 +11044,7 @@ fn extract_expr(
               } else if end is Some(_) {
                 raise error_at(
                   loc,
-                  "duplicate 'end?' argument for '.\{method_name.name}' in the subset",
+                  "duplicate '\{name}?' argument for '.\{method_name.name}' in the subset",
                 )
               } else {
                 end = Some(value)
@@ -11038,22 +11055,22 @@ fn extract_expr(
                 Positional => positional.push(extract_expr(arg.value, ctx))
                 Labelled(label, ..) =>
                   match label.name {
-                    "start" | "end" =>
+                    "start" | "end" | "start_offset" | "end_offset" =>
                       set_bound(label.name, extract_expr(arg.value, ctx))
                     _ =>
                       raise error_at(
                         loc,
-                        "'.{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}~'",
+                        "'.\{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}~'",
                       )
                   }
                 LabelledOption(label~, ..) =>
                   match label.name {
-                    "start" | "end" =>
+                    "start" | "end" | "start_offset" | "end_offset" =>
                       set_bound(label.name, extract_expr(arg.value, ctx))
                     _ =>
                       raise error_at(
                         loc,
-                        "'.{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}?'",
+                        "'.\{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}?'",
                       )
                   }
                 LabelledPun(label) =>
@@ -11062,12 +11079,12 @@ fn extract_expr(
                   // exactly like `Labelled`; unknown pun names are
                   // rejected with the same whitelist.
                   match label.name {
-                    "start" | "end" =>
+                    "start" | "end" | "start_offset" | "end_offset" =>
                       set_bound(label.name, extract_expr(arg.value, ctx))
                     _ =>
                       raise error_at(
                         loc,
-                        "'.{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}~'",
+                        "'.\{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}~'",
                       )
                   }
                 _ =>
@@ -11078,14 +11095,16 @@ fn extract_expr(
             }
             if positional.length() > 2 {
               raise error_at(
-                loc, "'.{method_name.name}' takes at most two arguments in the subset",
+                loc,
+                "'.\{method_name.name}' takes at most two arguments in the subset",
               )
             }
             match positional.length() {
               1 =>
                 if start is Some(_) {
                   raise error_at(
-                    loc, "'.{method_name.name}' takes both labelled 'start~' and positional arguments in the subset",
+                    loc,
+                    "'.\{method_name.name}' takes both labelled 'start~' and positional arguments in the subset",
                   )
                 } else {
                   start = Some(positional[0])
@@ -11093,7 +11112,8 @@ fn extract_expr(
               2 =>
                 if start is Some(_) || end is Some(_) {
                   raise error_at(
-                    loc, "'.{method_name.name}' takes both labelled 'start~'/'end?' and positional arguments in the subset",
+                    loc,
+                    "'.\{method_name.name}' takes both labelled 'start~'/'end?' and positional arguments in the subset",
                   )
                 } else {
                   start = Some(positional[0])
@@ -11511,7 +11531,8 @@ fn extract_expr(
             // an alias spelling (see `SStringFind`).
             if args.length() != 1 {
               raise error_at(
-                loc, "'.{method_name.name}' takes exactly one argument in the subset",
+                loc,
+                "'.\{method_name.name}' takes exactly one argument in the subset",
               )
             }
             let only = args.to_array()[0]
@@ -11731,7 +11752,8 @@ fn extract_expr(
           } else if method_name.name == "keys" || method_name.name == "values" {
             if args.length() != 0 {
               raise error_at(
-                loc, "'.{method_name.name}()' takes no arguments in the subset",
+                loc,
+                "'.\{method_name.name}()' takes no arguments in the subset",
               )
             }
             let receiver = extract_expr(self, ctx)
@@ -11950,7 +11972,8 @@ fn extract_expr(
                 )
               } else {
                 raise error_at(
-                  loc, "'.{method_name.name}()' takes exactly one argument in the subset",
+                  loc,
+                  "'.\{method_name.name}()' takes exactly one argument in the subset",
                 )
               }
             } else {
@@ -11973,7 +11996,8 @@ fn extract_expr(
             method_name.name == "is_superset" {
             if args.length() != 1 {
               raise error_at(
-                loc, "'.{method_name.name}()' takes exactly one argument in the subset",
+                loc,
+                "'.\{method_name.name}()' takes exactly one argument in the subset",
               )
             }
             let only = args.to_array()[0]
