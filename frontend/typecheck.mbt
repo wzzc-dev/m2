@@ -22529,13 +22529,16 @@ fn check_expr_mut_try(
         | ResReadOnlyArray(elem) => {
           let index_typed = check_expr_mut_try(
             index, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
+            resume_ty, ctx, None, in_try,
           )
           // A 64-bit index is narrowed to the `Int32` slot exactly
           // like the `%fixedarray.unsafe_get` primitive's own
-          // parameter (`FixedArray::unsafe_get(idx : Int32)`).
+          // parameter (`FixedArray::unsafe_get(idx : Int32)`). A
+          // `UInt` index is the same 32-bit slot in unsigned
+          // spelling (`UInt` and `Int` share the i32 container);
+          // the prim's own index slot is an i32 either way.
           let index_typed = match index_typed.ty {
-            ResInt | ResByte => index_typed
+            ResInt | ResByte | ResUInt => index_typed
             ResInt64 =>
               mk(TEPrim("%i64_to_i32", [index_typed]), ResInt)
             ResUInt64 =>
@@ -22588,11 +22591,14 @@ fn check_expr_mut_try(
       // A `Byte` index is accepted as its `i32` container value,
       // like `SIndexGet` / `SGet` (the `expected` hint can type a
       // numeric literal as `Byte` when the enclosing function
-      // returns `Byte`). 64-bit indices are narrowed to the `Int32`
-      // slot through the same truncating prims the declared
-      // `unsafe_get(idx : Int32)` signatures use.
+      // returns `Byte`). A `UInt` index is the same 32-bit slot in
+      // unsigned spelling (`UInt` and `Int` share the i32
+      // container, and the lowering reads the slot as an i32
+      // offset either way). 64-bit indices are narrowed to the
+      // `Int32` slot through the same truncating prims the
+      // declared `unsafe_get(idx : Int32)` signatures use.
       let index_typed = match index_typed.ty {
-        ResInt | ResByte => index_typed
+        ResInt | ResByte | ResUInt => index_typed
         ResInt64 => mk(TEPrim("%i64_to_i32", [index_typed]), ResInt)
         ResUInt64 => mk(TEPrim("%u64.to_i32", [index_typed]), ResInt)
         other =>
