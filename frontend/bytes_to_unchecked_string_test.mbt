@@ -93,6 +93,34 @@ test "Bytes::to_unchecked_string without a declaration lowers the zero-argument 
 }
 
 ///|
+test "Bytes::to_unchecked_string on an uppercase constant routes through the generic method chain" {
+  // A bare uppercase constant parses as `Constr` with
+  // `NoExtraInfo`, the same shape as a zero-argument enum variant.
+  // The DotApply `Constr` branch must re-enter the generic method
+  // chain for constants, or `HELLO_WORLD.to_unchecked_string(...)`
+  // is rejected by the variant/effect-op path before the builtin
+  // arms see the labelled arguments.
+  let source =
+    #|const HELLO_WORLD = b"H\x00e\x00l\x00l\x00o\x00"
+    #|pub fn Bytes::to_unchecked_string(
+    #|  self : Bytes,
+    #|  offset~ : Int32 = 0,
+    #|  len? : Int32,
+    #|) -> String {
+    #|  match len {
+    #|    Some(l) => if offset == 0 && l == 5 { "Hello" } else { "" }
+    #|    None => ""
+    #|  }
+    #|}
+    #|pub fn sub_string() -> String {
+    #|  HELLO_WORLD.to_unchecked_string(offset=0, len=5 * 2)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @Bytes__to_unchecked_string")
+  assert_has(ir, "call ptr @Bytes__to_unchecked_string")
+}
+
+///|
 test "Bytes::to_unchecked_string rejects positional arguments without a declaration" {
   let source =
     #|pub fn bad(bytes : Bytes) -> String {

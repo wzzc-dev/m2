@@ -9847,6 +9847,31 @@ fn extract_expr(
         )
       }
       match self {
+        Constr(constr~) if is_constant_constr(ctx, constr) =>
+          // A bare uppercase constant (`HELLO_WORLD.to_unchecked_string(...)`)
+          // parses as `Constr` with `NoExtraInfo`, exactly like a
+          // zero-argument enum variant, but it is a value, not a
+          // constructor: re-enter the generic method chain as an
+          // `Ident` receiver so builtin arms (e.g. `to_unchecked_string`)
+          // and the `SMethodCall` fallthrough see it. Without this the
+          // variant/effect-op path below rejected labelled arguments
+          // before the builtin arms could route them.
+          extract_expr(
+            @syntax.Expr::DotApply(
+              self=@syntax.Expr::Ident(
+                id=@syntax.Var::{
+                  name: @syntax.LongIdent::Ident(name=constr.name.name),
+                  loc: constr.loc,
+                },
+                loc=constr.loc,
+              ),
+              method_name~,
+              args~,
+              return_self~,
+              loc~,
+            ),
+            ctx,
+          )
         Constr(constr~) => {
           // `Enum::Variant.method(args)` -- a method call on a
           // zero-argument enum variant (`@pkg.Wrapper::NoWrap.tag()`).
@@ -16839,6 +16864,22 @@ fn extract_program_with_file_targets(
 /// top-level constant of the same spelling.
 fn is_bound(ctx : ExtractCtx, name : String) -> Bool {
   ctx.bound_names.contains(name)
+}
+
+///|
+/// Whether a bare `Constr` receiver names a value rather than an
+/// enum variant: a `NoExtraInfo` constructor whose name is a local
+/// binding, a top-level constant of this package, or a `using`-
+/// bound value — the same test the bare-`Constr` expression arm
+/// uses to choose `SVar` over `SEnumConstr`.
+fn is_constant_constr(ctx : ExtractCtx, constr : @syntax.Constructor) -> Bool {
+  match constr.extra_info {
+    NoExtraInfo =>
+      is_bound(ctx, constr.name.name) ||
+      ctx.const_table.contains(constr.name.name) ||
+      using_binds_value(ctx, constr.name.name)
+    _ => false
+  }
 }
 
 ///|
