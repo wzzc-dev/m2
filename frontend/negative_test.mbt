@@ -135,10 +135,13 @@ test "errors: unsupported function declarations and modifiers" {
 
 ///|
 test "errors: unsupported types in signatures" {
-  // Array[String], Array[Array[Int]] and deeper nestings are now
-  // supported with reference counting (see object-model-design.md).
+  // Array[String], Array[Array[Int]], Array[Unit] and deeper
+  // nestings are now supported with reference counting
+  // (see object-model-design.md).
+  // `Array[Unit]` is now supported (see unit_element_test.mbt);
+  // a `V128` element is the remaining unsupported array element.
   expect_failure(
-    "fn f(x : Array[Unit]) -> Int { 0 }", "unsupported array element type in the subset, got Array[Unit]",
+    "fn f(x : Array[V128]) -> Int { 0 }", "unsupported array element type in the subset, got Array[V128]",
   )
   expect_failure(
     "fn f(x : Array[Int, Int]) -> Int { 0 }", "Array requires exactly one type argument in the subset",

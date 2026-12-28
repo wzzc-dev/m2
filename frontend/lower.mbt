@@ -432,7 +432,11 @@ fn Lowerer::elem_type(
   elem : ResTy,
 ) -> &@IR.Type raise FrontendError {
   match elem {
-    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar =>
+    // `Unit` elements are stored as zero-width `i32` slots: an
+    // empty `FixedArray[Unit]` / `Array[Unit]` has no payload
+    // bytes, and a non-empty one keeps one dummy slot per
+    // element (core's `Unit` values carry no data).
+    ResInt | ResUInt | ResInt16 | ResUInt16 | ResByte | ResChar | ResUnit =>
       (self.i32_ty : &@IR.Type)
     ResInt64 | ResUInt64 => (self.i64_ty : &@IR.Type)
     ResFloat => (self.f32_ty : &@IR.Type)

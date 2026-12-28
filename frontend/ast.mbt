@@ -3716,6 +3716,7 @@ fn extract_type(
             | TyEnum(_)
             | TyTuple(_)
             | TyFn(_, _, _)
+            | TyUnit
             | TyAny => TyArray(elem)
             other =>
               raise error_at(
@@ -3762,6 +3763,7 @@ fn extract_type(
             | TyEnum(_)
             | TyTuple(_)
             | TyFn(_, _, _)
+            | TyUnit
             | TyAny => TyFixedArray(elem)
             other =>
               raise error_at(
@@ -3807,7 +3809,8 @@ fn extract_type(
             | TyStruct(_)
             | TyEnum(_)
             | TyTuple(_)
-            | TyFn(_, _, _) => TyArrayView(elem)
+            | TyFn(_, _, _)
+            | TyUnit => TyArrayView(elem)
             other =>
               raise error_at(
                 loc,
@@ -3851,7 +3854,8 @@ fn extract_type(
             | TyNamedArgs(_, _)
             | TyStruct(_)
             | TyEnum(_)
-            | TyFn(_, _, _) => TyMutArrayView(elem)
+            | TyFn(_, _, _)
+            | TyUnit => TyMutArrayView(elem)
             other =>
               raise error_at(
                 loc,
@@ -4046,7 +4050,8 @@ fn extract_type(
             | TyStruct(_)
             | TyEnum(_)
             | TyTuple(_)
-            | TyFn(_, _, _) => TyReadOnlyArray(elem)
+            | TyFn(_, _, _)
+            | TyUnit => TyReadOnlyArray(elem)
             other =>
               raise error_at(
                 loc,
@@ -4088,7 +4093,8 @@ fn extract_type(
             | TyStruct(_)
             | TyEnum(_)
             | TyTuple(_)
-            | TyFn(_, _, _) => TyUninitializedArray(elem)
+            | TyFn(_, _, _)
+            | TyUnit => TyUninitializedArray(elem)
             other =>
               raise error_at(
                 loc,
