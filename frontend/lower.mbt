@@ -28236,6 +28236,7 @@ fn Lowerer::lower_lex_scan(
         let case_env = env.copy()
         let case_mut = mut_env.copy()
         let scope : Array[OwnedBinding] = []
+        let depth_before = self.drop_scopes.length()
         self.drop_scopes.push(scope)
         let caps = match caps_ptr {
           Some(ptr) => ptr
@@ -28289,7 +28290,13 @@ fn Lowerer::lower_lex_scan(
           None => ()
         }
         let body_value = self.lower_expr(body, case_env, case_mut, loops)
-        let _ = self.pop_scope()
+        // A `return`/`break`/`continue` in the body unwinds every
+        // scope above its target (including this case scope) via
+        // `unwind_scopes`; only pop when the scope is still open
+        // on the fall-through path.
+        if !self.block_terminated() && self.drop_scopes.length() > depth_before {
+          let _ = self.pop_scope()
+        }
         if self.block_terminated() {
           ends.push(self.builder.getInsertBlock())
           vals.push(None)
@@ -28424,6 +28431,7 @@ fn Lowerer::lower_lex_scan_scannable(
     let case_env = env.copy()
     let case_mut = mut_env.copy()
     let scope : Array[OwnedBinding] = []
+    let depth_before = self.drop_scopes.length()
     self.drop_scopes.push(scope)
     let caps = match caps_ptr {
       Some(ptr) => ptr
@@ -28494,7 +28502,9 @@ fn Lowerer::lower_lex_scan_scannable(
       [target_value, match_end_rel],
     )
     let body_value = self.lower_expr(body, case_env, case_mut, loops)
-    let _ = self.pop_scope()
+    if !self.block_terminated() && self.drop_scopes.length() > depth_before {
+      let _ = self.pop_scope()
+    }
     if self.block_terminated() {
       ends.push(self.builder.getInsertBlock())
       vals.push(None)
@@ -28572,6 +28582,7 @@ fn Lowerer::lower_lex_scan_protocol(
       let case_env = env.copy()
       let case_mut = mut_env.copy()
       let scope : Array[OwnedBinding] = []
+      let depth_before = self.drop_scopes.length()
       self.drop_scopes.push(scope)
       match before {
         Some(name) => {
@@ -28602,7 +28613,9 @@ fn Lowerer::lower_lex_scan_protocol(
         [target_value, cursor],
       )
       let body_value = self.lower_expr(body, case_env, case_mut, loops)
-      let _ = self.pop_scope()
+      if !self.block_terminated() && self.drop_scopes.length() > depth_before {
+        let _ = self.pop_scope()
+      }
       if self.block_terminated() {
         ends.push(self.builder.getInsertBlock())
         vals.push(None)
@@ -28704,6 +28717,7 @@ fn Lowerer::lower_lex_scan_protocol(
     let case_env = env.copy()
     let case_mut = mut_env.copy()
     let scope : Array[OwnedBinding] = []
+    let depth_before = self.drop_scopes.length()
     self.drop_scopes.push(scope)
     let caps = match caps_ptr {
       Some(ptr) => ptr
@@ -28778,7 +28792,9 @@ fn Lowerer::lower_lex_scan_protocol(
       [target_value, match_end],
     )
     let body_value = self.lower_expr(body, case_env, case_mut, loops)
-    let _ = self.pop_scope()
+    if !self.block_terminated() && self.drop_scopes.length() > depth_before {
+      let _ = self.pop_scope()
+    }
     if self.block_terminated() {
       ends.push(self.builder.getInsertBlock())
       vals.push(None)
@@ -33548,14 +33564,46 @@ fn Lowerer::lower_string_case(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
-  let source = self.lower_as_value(
-    target, env, mut_env, loops, "'.to_lower()' / '.to_upper()' target",
-  )
-  let result = self.call_runtime_ptr("mb_string_case_fold", [
-    source,
-    (self.ctx.getConstInt32(if to_lower { 1 } else { 0 }) : &@IR.Value),
-  ])
-  Some(result)
+  match target.ty {
+    ResStringView => {
+      // `StringView::to_lower` folds the window and returns a
+      // `StringView` over the fresh folded string: materialize
+      // the window as an owned String, fold it, and re-view the
+      // result at offset 0.
+      let owned = match self.lower_string_view_to_owned(
+        target, env, mut_env, loops,
+      ) {
+        Some(value) => value
+        None =>
+          raise FrontendError(
+            "internal lowering error: '.to_lower()' / '.to_upper()' on a StringView produced no value",
+          )
+      }
+      let folded = self.call_runtime_ptr("mb_string_case_fold", [
+        owned,
+        (self.ctx.getConstInt32(if to_lower { 1 } else { 0 }) : &@IR.Value),
+      ])
+      let count = self.builder.createLoad(self.i32_ty, self.header_meta_ptr(folded))
+      Some(
+        self.construct_view(
+          "StringView",
+          folded,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+          count,
+        ),
+      )
+    }
+    _ => {
+      let source = self.lower_as_value(
+        target, env, mut_env, loops, "'.to_lower()' / '.to_upper()' target",
+      )
+      let result = self.call_runtime_ptr("mb_string_case_fold", [
+        source,
+        (self.ctx.getConstInt32(if to_lower { 1 } else { 0 }) : &@IR.Value),
+      ])
+      Some(result)
+    }
+  }
 }
 
 ///|

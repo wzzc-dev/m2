@@ -3461,6 +3461,7 @@ fn instantiate_struct_decl(decl : SubStruct, values : Array[Ty]) -> SubStruct {
     name: instance_key(decl.name, values),
     type_params: [],
     fields,
+    derives: decl.derives,
     is_pub: decl.is_pub,
   }
 }
@@ -3487,6 +3488,7 @@ fn instantiate_enum_decl(decl : SubEnum, values : Array[Ty]) -> SubEnum {
     name: instance_key(decl.name, values),
     type_params: [],
     variants,
+    derives: decl.derives,
     is_pub: decl.is_pub,
   }
 }
@@ -4609,6 +4611,50 @@ fn template_matches_concrete(
 }
 
 ///|
+///|
+/// Whether a `#derive(...)` spelling satisfies a trait constraint:
+/// bare names match exactly, and qualified spellings (`debug.Debug`,
+/// `builtin.Hash`, `json.ToJson`) match by their last segment —
+/// the trait is the same one regardless of the alias the declaring
+/// package imported it under.
+fn derive_satisfies(derives : Array[String], trait_name : String) -> Bool {
+  derives.any(fn(spelling) {
+    let parts = spelling.split(".").to_array()
+    parts[parts.length() - 1].to_string() == trait_name
+  })
+}
+
+///|
+/// Whether the struct/enum declaration named `base` (or its
+/// pre-`__` base, for monomorphized instances) carries a
+/// `#derive(...)` for `trait_name`.
+fn type_has_derive(ctx : CheckCtx, base : String, trait_name : String) -> Bool {
+  let base_name = base.split("__").to_array()[0].to_string()
+  for decl_name in [base, base_name] {
+    match ctx.enums.get(decl_name) {
+      Some(decl) if derive_satisfies(decl.derives, trait_name) => return true
+      _ => ()
+    }
+    match ctx.structs.get(decl_name) {
+      Some(decl) if derive_satisfies(decl.derives, trait_name) => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+/// The merged declaration name of the `Repr` enum (`debug__Repr`
+/// under an import alias, bare `Repr` locally), if present.
+fn find_repr_enum_name(ctx : CheckCtx) -> String? {
+  for (name, _) in ctx.enums {
+    if last_segment(name) == "Repr" {
+      return Some(name)
+    }
+  }
+  None
+}
+
 fn type_has_trait_impl(
   ctx : CheckCtx,
   concrete : Ty,
@@ -4660,8 +4706,26 @@ fn type_has_trait_impl(
       _ => ()
     }
   }
+  // A `#derive(...)` on the type's declaration satisfies the
+  // corresponding trait constraint: the subset does not
+  // synthesize derived impl bodies, but constraint checking only
+  // needs existence. Instance names (`Box__Int`) carry the
+  // derivation from their base declaration (propagated by
+  // `instantiate_*_decl`), so check the resolved declaration by
+  // the full name first, then the pre-`__` base.
   match impl_base_name(concrete) {
-    Some(name) =>
+    Some(name) => {
+      let base_name = name.split("__").to_array()[0].to_string()
+      for decl_name in [name, base_name] {
+        match ctx.enums.get(decl_name) {
+          Some(decl) if derive_satisfies(decl.derives, trait_name) => return true
+          _ => ()
+        }
+        match ctx.structs.get(decl_name) {
+          Some(decl) if derive_satisfies(decl.derives, trait_name) => return true
+          _ => ()
+        }
+      }
       // Any impl of this trait for this type satisfies the constraint;
       // the impl table is keyed by (self type, method), so probe one
       // method of the trait (the subset requires at least one method
@@ -4688,6 +4752,7 @@ fn type_has_trait_impl(
         }
         None => false
       }
+    }
     None => false
   }
 }
@@ -5271,6 +5336,77 @@ fn expect_loose(
 }
 
 ///|
+///|
+/// Retry match cases deferred before any hint existed (e.g.
+/// `None => None` ahead of `Some(x) => Some(...)`) with the
+/// result type a later case established, rebuilding
+/// `typed_cases` in original case order.
+fn retry_deferred_match_cases(
+  cases : Array[SubMatchCase],
+  typed_cases : Array[TypedMatchCase],
+  deferred : Array[(Int32, SubMatchCase, Map[String, Ty], Map[String, Ty], TypedExpr?, String)],
+  result_ty : ResTy?,
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  in_try : Bool,
+) -> Unit raise FrontendError {
+  match result_ty {
+    Some(hint) if !(hint is ResNever) => {
+      let rebuilt : Array[TypedMatchCase] = []
+      let deferred_iter = deferred.iter()
+      let mut head = deferred_iter.next()
+      let mut next_typed = 0
+      for ri, _rcase_ in cases {
+        match head {
+          Some((head_index, deferred_case, body_env, case_mut, deferred_guard, _)) if head_index == ri => {
+            head = deferred_iter.next()
+            let retried = check_expr_mut_try(
+              deferred_case.body,
+              body_env,
+              case_mut,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              Some(hint),
+              in_try,
+            )
+            rebuilt.push({
+              pattern: deferred_case.pattern,
+              guard_: deferred_guard,
+              body: retried,
+            })
+          }
+          _ => {
+            rebuilt.push(typed_cases[next_typed])
+            next_typed = next_typed + 1
+          }
+        }
+      }
+      typed_cases.clear()
+      for rebuilt_case in rebuilt {
+        typed_cases.push(rebuilt_case)
+      }
+    }
+    _ =>
+      for entry in deferred {
+        raise FrontendError(entry.5)
+      }
+  }
+}
+
 fn loose_unify(
   a : ResTy,
   b : ResTy,
@@ -23882,22 +24018,26 @@ fn check_expr_mut_try_inner(
       }
     }
     SStringCase(target, to_lower) => {
+      // Core has both spellings: `String::to_lower` -> `String`
+      // and `StringView::to_lower` -> `StringView` (the folded
+      // window, materialized by the caller via `.to_owned()`).
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
-        ResString => ()
+        ResString => mk(TEStringCase(target_typed, to_lower), ResString)
+        ResStringView =>
+          mk(TEStringCase(target_typed, to_lower), ResStringView)
         ResNever =>
           raise FrontendError(
             "'.\{if to_lower { "to_lower" } else { "to_upper" }}()' target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'.\{if to_lower { "to_lower" } else { "to_upper" }}()' target: expected a String, found \{res_name(other)}",
+            "'.\{if to_lower { "to_lower" } else { "to_upper" }}()' target: expected a String or StringView, found \{res_name(other)}",
           )
       }
-      mk(TEStringCase(target_typed, to_lower), ResString)
     }
     SRangeEqual(target, start, other, other_start, len) => {
       // Dot-call form (`.unsafe_range_equal`): dispatch by the
@@ -25036,6 +25176,7 @@ fn check_expr_mut_try_inner(
         _ => res_to_ty(scrutinee_typed.ty)
       }
       let typed_cases : Array[TypedMatchCase] = []
+      let deferred : Array[(Int32, SubMatchCase, Map[String, Ty], Map[String, Ty], TypedExpr?, String)] = []
       let mut result_ty : ResTy? = None
       let mut catch_all = false
       let seen_ints : Array[Int32] = []
@@ -25279,6 +25420,15 @@ fn check_expr_mut_try_inner(
         // enclosing context gave no expectation, so a later case
         // whose body is a parameterless variant (`None => ...` in a
         // nested `match inner { ... }`) infers from it.
+        // A parameterless variant in an EARLIER case (`None => None`
+        // before `Some(x) => Some(...)`) has no hint yet and cannot
+        // infer the enum's type parameter; defer such a case until
+        // a later case establishes `result_ty`, then retry it with
+        // that hint (mirrors the handler-first hint in `STry`).
+        // Only defer when the enclosing context gave no expectation
+        // and no case has established a result type yet; every
+        // other failure is a real error. The deferred error is
+        // re-raised if no hint ever materializes.
         let case_expected = match expected {
           Some(_) => expected
           None =>
@@ -25291,7 +25441,7 @@ fn check_expr_mut_try_inner(
               None => None
             }
         }
-        let mut body_typed = check_expr_mut_try(
+        let mut body_typed : TypedExpr = check_expr_mut_try(
           case_.body,
           body_env,
           case_mut,
@@ -25306,7 +25456,29 @@ fn check_expr_mut_try_inner(
           ctx,
           case_expected,
           in_try,
-        )
+        ) catch {
+          FrontendError(msg) => {
+            if expected is None && result_ty is None {
+              deferred.push((i, case_, body_env, case_mut, guard_typed, msg))
+              mk(TEPrim("%unit", []), ResUnit)
+            } else {
+              raise FrontendError(msg)
+            }
+          }
+        }
+        // Deferrals are appended in case order, so the case just
+        // pushed (if any) is the last entry. Indexing `deferred`
+        // directly here would lift this arm into a capture helper
+        // and report a spurious definition cycle, so scan instead.
+        let mut is_deferred = false
+        for entry in deferred {
+          if entry.0 == i {
+            is_deferred = true
+          }
+        }
+        if is_deferred {
+          continue
+        }
         // A spread literal in a `StringView`-expected position
         // checked without an expectation (the first case, or a
         // case whose previous branch was `ResNever`) types as
@@ -25375,6 +25547,24 @@ fn check_expr_mut_try_inner(
         }
         result_ty = unified_ty
         typed_cases.push({ pattern, guard_: guard_typed, body: body_typed, })
+      }
+      if deferred.length() != 0 {
+        retry_deferred_match_cases(
+          cases,
+          typed_cases,
+          deferred,
+          result_ty,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          in_try,
+        )
       }
       if !catch_all {
         match scrutinee_ty {
@@ -28687,6 +28877,30 @@ fn check_expr_mut_try_inner(
       let impl_decl = match find_impl(ctx, self_base, method) {
         Some(impl_decl) => impl_decl
         None => {
+          // A `#derive(Debug)` declaration has no synthesized impl
+          // body in the subset, but the trait is satisfied: the
+          // derived `to_repr` renders a variant/record node, and
+          // `Repr` values are only ever consumed by the debug
+          // rendering pipeline. Return the `Omitted` leaf, the
+          // same placeholder `Repr::omitted()` constructs, instead
+          // of rejecting the dispatch.
+          if trait_name == "Debug" && method == "to_repr" &&
+            arguments.length() == 1 &&
+            type_has_derive(ctx, self_base, "Debug") {
+            match find_repr_enum_name(ctx) {
+              Some(repr_name) => {
+                // Variant names are prefixed by the owning package
+                // alias (`debug__Omitted`), mirroring
+                // `prefix_variant_name` at extraction.
+                let omitted = match find_substring(repr_name, "__") {
+                  Some(idx) => repr_name.substring(start=0, end=idx + 2) + "Omitted"
+                  None => "Omitted"
+                }
+                return mk(TEEnumConstr(repr_name, omitted, []), ResEnum(repr_name))
+              }
+              None => ()
+            }
+          }
           if trait_name == "Show" && method == "output" &&
             (is_show_ty(receiver_typed.ty) || receiver_typed.ty is ResEnum(_) ||
               receiver_typed.ty is ResMap(_, _) || receiver_typed.ty is ResSet(_) ||
@@ -33593,6 +33807,7 @@ fn builtin_option_decl() -> SubEnum {
       { name: "Some", args: [TyVar("T")], arg_labels: [None], arg_mut: [false], },
       { name: "None", args: [], arg_labels: [], arg_mut: [], },
     ],
+    derives: [],
     is_pub: false,
   }
 }
@@ -33615,6 +33830,7 @@ fn builtin_result_decl() -> SubEnum {
       { name: "Err", args: [TyVar("E")], arg_labels: [None], arg_mut: [false], },
       { name: "Ok", args: [TyVar("T")], arg_labels: [None], arg_mut: [false], },
     ],
+    derives: [],
     is_pub: false,
   }
 }
@@ -33883,6 +34099,7 @@ fn builtin_hasher_decl() -> SubStruct {
     name: "Hasher",
     type_params: [],
     fields: [{ name: "acc", ty: TyUInt, mut_: true, is_priv: false, }],
+    derives: [],
     is_pub: false,
   }
 }
@@ -33893,6 +34110,7 @@ fn builtin_stringbuilder_decl() -> SubStruct {
     name: "StringBuilder",
     type_params: [],
     fields: [{ name: "val", ty: TyString, mut_: true, is_priv: false, }],
+    derives: [],
     is_pub: false,
   }
 }
@@ -35739,6 +35957,7 @@ fn builtin_failure_decl() -> SubEnum {
     name: "Failure",
     type_params: [],
     variants: [{ name: "Failure", args: [TyString], arg_labels: [None], arg_mut: [false], }],
+    derives: [],
     is_pub: false,
   }
 }
@@ -35762,6 +35981,7 @@ fn builtin_suberror_decls() -> Array[SubEnum] {
       name,
       type_params: [],
       variants: [{ name, args: [TyString], arg_labels: [None], arg_mut: [false], }],
+      derives: [],
       is_pub: false,
     }
   }

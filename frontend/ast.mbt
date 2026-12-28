@@ -1505,6 +1505,11 @@ priv struct SubStruct {
   /// instantiation (`Box[T]` -> `Box__Int`).
   type_params : Array[String]
   fields : Array[SubStructField]
+  /// Traits named by `#derive(...)`, as accepted spellings
+  /// (`"Debug"`, `"Eq"`, ...). The subset does not synthesize
+  /// derived impl bodies, but constraint checks accept a
+  /// derivation as satisfying the corresponding trait.
+  derives : Array[String]
   /// Declared `pub` (cross-package visibility). Local declarations
   /// ignore it; imported declarations must be `pub` to be merged
   /// into the importing package's type table (see
@@ -1538,6 +1543,11 @@ priv struct SubEnum {
   /// instantiation (`Wrapper[T]` -> `Wrapper__Int`).
   type_params : Array[String]
   variants : Array[SubVariant]
+  /// Traits named by `#derive(...)`, as accepted spellings
+  /// (`"Debug"`, `"Eq"`, ...). The subset does not synthesize
+  /// derived impl bodies, but constraint checks accept a
+  /// derivation as satisfying the corresponding trait.
+  derives : Array[String]
   /// Declared `pub` (cross-package visibility). Local declarations
   /// ignore it; imported declarations must be `pub` to be merged
   /// into the importing package's type table (see
@@ -8349,6 +8359,20 @@ fn extract_expr(
             } else {
               SEnumConstr(prefix_variant_name(constr.name.name, ctx), [])
             }
+            // `unsafe_get` on a value head (`HEX_UPPER.unsafe_get(i)`
+            // on a `Bytes` constant) is the same unchecked load as
+            // the general `DotApply` arm below: emit `SUnsafeGet`
+            // directly so typecheck dispatches on the receiver's
+            // concrete type (Bytes/BytesView/Array/...) instead of
+            // falling through to the impl lookup.
+            if method_name.name == "unsafe_get" {
+              if positional.length() != 1 {
+                raise error_at(
+                  loc, "'.unsafe_get()' takes exactly one argument in the subset",
+                )
+              }
+              return SUnsafeGet(receiver, positional[0])
+            }
             return SMethodCall(
               receiver,
               method_name.name,
@@ -12321,6 +12345,7 @@ fn extract_struct_decl(
         name: decl_type_prefix(ctx) + decl.tycon,
         type_params,
         fields: extracted,
+        derives: collect_derives(decl.deriving, decl.attrs),
         is_pub: match decl.type_vis {
           Pub(..) => true
           _ => false
@@ -12365,6 +12390,7 @@ fn extract_struct_decl(
         name: decl_type_prefix(ctx) + decl.tycon,
         type_params,
         fields: extracted,
+        derives: collect_derives(decl.deriving, decl.attrs),
         is_pub: match decl.type_vis {
           Pub(..) => true
           _ => false
@@ -12493,6 +12519,7 @@ fn extract_enum_decl(
     name: decl_type_prefix(ctx) + decl.tycon,
     type_params,
     variants,
+    derives: collect_derives(decl.deriving, decl.attrs),
     is_pub: match decl.type_vis {
       Pub(..) => true
       _ => false
@@ -13703,6 +13730,49 @@ fn check_derive_accepted(
       }
     }
   }
+}
+
+///|
+/// The accepted trait spellings named by a struct/enum
+/// declaration's `#derive(...)`, for recording on the extracted
+/// declaration. Mirrors `check_derive_accepted`'s source order
+/// (directive form first, attribute form only when no directives
+/// were parsed); callers validate first, so unaccepted spellings
+/// never reach here.
+fn collect_derives(
+  deriving : @list.List[@syntax.DerivingDirective],
+  attrs : @list.List[@attribute.Attribute],
+) -> Array[String] {
+  let collected : Array[String] = []
+  if deriving.length() != 0 {
+    for directive in deriving.to_array() {
+      let spelling = match directive.type_name.name {
+        @syntax.LongIdent::Ident(name~) => Some(name)
+        @syntax.LongIdent::Dot(pkg~, id~) => Some(pkg + "." + id)
+        _ => None
+      }
+      match spelling {
+        Some(spelling) => collected.push(spelling)
+        None => ()
+      }
+    }
+    return collected
+  }
+  for attr in attrs.to_array() {
+    if attr_full_name(attr) == Some("derive") {
+      match attr.parsed {
+        Some(@attribute.Apply(_, props)) =>
+          for prop in props.to_array() {
+            match derive_trait_spelling(prop) {
+              Some(spelling) => collected.push(spelling)
+              None => ()
+            }
+          }
+        _ => ()
+      }
+    }
+  }
+  collected
 }
 
 ///|
