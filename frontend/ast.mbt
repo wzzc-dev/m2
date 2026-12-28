@@ -14038,6 +14038,16 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
         TyError => true
         _ => false
       }
+    "Iter" | "Iter2" =>
+      // `Iter2[X, Y]` degrades to `Iter[(X, Y)]` at extraction
+      // (see `extract_type`'s `Iter2` arm), so both receivers
+      // match the degraded `TyIter` form — for the return type
+      // of associated constructors like `Iter2::new` as well as
+      // for a `self : Iter[...]` first parameter.
+      match self_ty {
+        TyIter(_) => true
+        _ => false
+      }
     "SourceLoc" =>
       match self_ty {
         TySourceLoc => true
