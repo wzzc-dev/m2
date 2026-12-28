@@ -248,9 +248,11 @@ test "trait static calls reject unknown traits, unknown impls and zero-argument 
     source + "\nfn bad2() -> Int32 { Hash::hash(1) }",
     "no impl of method 'hash' for type 'Int32'",
   )
+  // `Default` is a synthesized prelude trait now; a genuinely
+  // undeclared head is rejected at extraction.
   expect_failure(
-    source + "\nfn bad3() -> Int32 { Default::default() }",
-    "static call 'Default::default' requires unknown trait 'Default'",
+    source + "\nfn bad3() -> Int32 { UndeclaredTrait::default() }",
+    "unsupported 'UndeclaredTrait::default' in the subset",
   )
 }
 

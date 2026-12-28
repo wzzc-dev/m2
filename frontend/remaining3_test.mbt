@@ -303,19 +303,19 @@ test "unsupported-intrinsic: rev_iter on a wrong receiver is rejected" {
 }
 
 ///|
-test "Show::output without a declared Show trait reports the unknown trait" {
-  // `Show::output` now extracts as a static trait call (see
-  // `static_method_test.mbt` for the positive dispatch); with no
-  // `Show` declaration in scope the failure moves to typecheck.
+test "an undeclared trait static call reports the unknown trait" {
+  // `Show` is a synthesized prelude trait now (see
+  // `static_method_test.mbt` for the positive dispatch), so use a
+  // genuinely undeclared trait head here.
   let bad =
-    #|fn f(logger : &Logger) -> Unit { Show::output(1, logger) }
+    #|fn f(logger : &Logger) -> Unit { UndeclaredTrait::output(1, logger) }
   expect_failure(
-    bad, "static call 'Show::output' requires unknown trait 'Show'",
+    bad, "unsupported 'UndeclaredTrait::output' in the subset",
   )
   let bad_zero =
-    #|fn f() -> Unit { Show::output() }
+    #|fn f() -> Unit { UndeclaredTrait::output() }
   expect_failure(
-    bad_zero, "static call 'Show::output' requires unknown trait 'Show'",
+    bad_zero, "unsupported 'UndeclaredTrait::output' in the subset",
   )
 }
 

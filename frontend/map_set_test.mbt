@@ -508,6 +508,9 @@ test "Array clear empties a let mut binding" {
 
 ///|
 test "HashMap and HashSet: clear/is_empty on a non-container is rejected" {
+  // `xs.clear()` on an Array is accepted (truncates the shell's
+  // `len` to 0) since batch 7; a non-container receiver is still
+  // rejected.
   expect_failure(
     (
       #|fn main() -> Int {
@@ -526,7 +529,7 @@ test "HashMap and HashSet: clear/is_empty on a non-container is rejected" {
       #|  n
       #|}
     ),
-    "'.clear()' receiver 'n' must be a HashMap or HashSet in the subset",
+    "'.clear()' receiver 'n' must be a HashMap, HashSet or Array in the subset",
   )
   expect_failure(
     (

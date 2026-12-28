@@ -240,24 +240,22 @@ test "Array::blit_to stays rejected (capacity model)" {
 }
 
 ///|
-test "Default::default without a declared Default trait reports the unknown trait" {
-  // `Default::default()` now extracts as a static trait call (the
-  // core builtin trait whitelist); with no `Default` declaration
-  // in scope the failure moves to typecheck.
+test "an undeclared trait static call reports the unknown trait" {
+  // `Default`/`Show` are synthesized prelude traits now, so use a
+  // genuinely undeclared trait head here; extraction rejects a
+  // bare head with no declaration in scope.
   let bad =
     #|fn zero() -> Int {
-    #|  let zero = Default::default()
+    #|  let zero = UndeclaredTrait::default()
     #|  zero
     #|}
-  expect_failure(
-    bad, "static call 'Default::default' requires unknown trait 'Default'",
-  )
+  expect_failure(bad, "unsupported 'UndeclaredTrait::default' in the subset")
   let bad2 =
     #|fn zero2() -> Int {
-    #|  (Default::default() : Int)
+    #|  (UndeclaredTrait::default() : Int)
     #|}
   expect_failure(
-    bad2, "static call 'Default::default' requires unknown trait 'Default'",
+    bad2, "unsupported 'UndeclaredTrait::default' in the subset",
   )
 }
 

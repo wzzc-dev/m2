@@ -118,7 +118,7 @@ test "array view rejects writes, mutation and iteration" {
     "fn f(xs : Array[Int]) -> Int { let mut v = xs[0:1]; v[0] = 9; v[0] }", "index assignment target: expected an Array, FixedArray or MutArrayView type, found ArrayView[Int]",
   )
   expect_failure(
-    "fn f(xs : Int) -> Int { xs[0:1].length() }", "array view target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes or BytesView type",
+    "fn f(xs : Int) -> Int { xs[0:1].length() }", "array view target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes, BytesView, String or StringView type, found Int",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs[true:1].length() }", "operand of 'array view start': expected Int, found Bool",

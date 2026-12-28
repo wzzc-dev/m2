@@ -54,13 +54,13 @@ test "bool to_int: Bool::to_int widens to Int 0/1" {
 }
 
 ///|
-test "bool to_int: to_int on a Double is rejected" {
-  expect_failure(
-    (
-      #|fn bad(x : Double) -> Int { x.to_int() }
-    ),
-    "only supported on Char and Bool",
+test "bool to_int: to_int on a Double saturates (Double::to_int)" {
+  // `Double::to_int` is the saturating clamp (`%f64_to_i32_saturate`),
+  // matching core `builtin/double_to_int.mbt`.
+  let ir = ir_of(
+    #|fn good(x : Double) -> Int { x.to_int() }
   )
+  assert_has(ir, "define i32 @good")
 }
 
 ///|

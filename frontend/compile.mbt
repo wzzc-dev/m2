@@ -87,11 +87,14 @@ pub fn compile_ir_with_imports_for_target_with_files(
       import_sources,
       target,
       [],
+      file_targets,
     )
     let (program, ctx) = extract_program_with_file_targets(
       source, file_targets, target, import_sources, imported_methods, imported_trait_non_receiver,
     )
-    let typed = check_program_with_imports(program, import_sources, ctx, false)
+    let typed = check_program_with_imports(
+      program, import_sources, ctx, false, file_targets,
+    )
     lower_program(typed, false)
   } catch {
     FrontendError(message) => raise FrontendError(message)
@@ -147,6 +150,7 @@ pub fn compile_test_main_with_imports_for_target(
       import_sources,
       target,
       [],
+      Map([]),
     )
     let (program, ctx) = extract_program_with_prefix(
       source,
@@ -156,7 +160,9 @@ pub fn compile_test_main_with_imports_for_target(
       imported_methods,
       imported_trait_non_receiver,
     )
-    let typed = check_program_with_imports(program, import_sources, ctx, true)
+    let typed = check_program_with_imports(
+      program, import_sources, ctx, true, Map([]),
+    )
     lower_program(typed, true)
   } catch {
     FrontendError(message) => raise FrontendError(message)

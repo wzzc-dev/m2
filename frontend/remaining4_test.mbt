@@ -168,26 +168,28 @@ test "Array::blit_to stays rejected" {
 }
 
 ///|
-test "Default::default stays rejected" {
+test "an undeclared trait static call stays rejected" {
   let bad =
     #|fn bad() -> Int {
-    #|  Default::default[Int]()
+    #|  UndeclaredTrait::default()
     #|}
-  // The core-builtin fallback desugars the reference, and
-  // typecheck then rejects the undeclared trait.
+  // `Default` is a synthesized prelude trait now; a genuinely
+  // undeclared head is rejected at extraction.
   expect_failure(
-    bad, "static call 'Default::default' requires unknown trait 'Default'",
+    bad, "unsupported 'UndeclaredTrait::default' in the subset",
   )
 }
 
 ///|
-test "Show::output without a declared Show trait reports the unknown trait" {
+test "an undeclared trait static call reports the unknown trait" {
+  // `Show` is a synthesized prelude trait now, so use a genuinely
+  // undeclared trait head here.
   let bad =
     #|fn bad() -> Unit {
-    #|  Show::output(1, 2)
+    #|  UndeclaredTrait::output(1, 2)
     #|}
   expect_failure(
-    bad, "static call 'Show::output' requires unknown trait 'Show'",
+    bad, "unsupported 'UndeclaredTrait::output' in the subset",
   )
 }
 
