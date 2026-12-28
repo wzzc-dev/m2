@@ -11816,7 +11816,11 @@ fn extract_expr(
             let mut len : SubExpr? = None
             for arg in args.to_array() {
               match arg.kind {
-                Labelled(label, ..) =>
+                // `start~`/`other_start~`/`len~` pun (`LabelledPun`,
+                // value is the parser-filled Ident of the label)
+                // and `start=v`/`other_start=v`/`len=v`
+                // (`Labelled`) both bind by name.
+                Labelled(label, ..) | LabelledPun(label, ..) =>
                   match label.name {
                     "start" =>
                       if start is Some(_) {
