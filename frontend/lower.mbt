@@ -914,6 +914,11 @@ fn Lowerer::header_meta_ptr(
   self : Lowerer,
   ptr : &@IR.Value,
 ) -> &@IR.Value raise {
+  match ptr.tryAsConstantEnum() {
+    Some(ConstantPointerNull(_)) =>
+      eprintln("DIAG GEP-NULL-BASE header_meta_ptr fn=\{self.builder.getInsertFunction().getName().unwrap()}")
+    _ => ()
+  }
   let i8_ty = self.ctx.getInt8Ty()
   let header_ptr = self.builder.createGEP(ptr, (i8_ty : &@IR.Type), [
     (self.ctx.getConstInt32(-8) : &@IR.Value),
@@ -922,6 +927,11 @@ fn Lowerer::header_meta_ptr(
     (self.i32_ty : &@IR.Type),
     (self.i32_ty : &@IR.Type),
   ])
+  match header_ptr.tryAsConstantEnum() {
+    Some(ConstantPointerNull(_)) =>
+      eprintln("DIAG GEP-NULL-BASE header_meta_ptr-step2 fn=\{self.builder.getInsertFunction().getName().unwrap()}")
+    _ => ()
+  }
   self.builder.createGEP(header_ptr, (header_ty : &@IR.Type), [
     (self.ctx.getConstInt32(0) : &@IR.Value),
     (self.ctx.getConstInt32(1) : &@IR.Value),
@@ -939,6 +949,11 @@ fn Lowerer::element_ptr(
   elem_ty : &@IR.Type,
   index : &@IR.Value,
 ) -> &@IR.Value raise {
+  match base.tryAsConstantEnum() {
+    Some(ConstantPointerNull(_)) =>
+      eprintln("DIAG GEP-NULL-BASE element_ptr fn=\{self.builder.getInsertFunction().getName().unwrap()}")
+    _ => ()
+  }
   let array_ty = self.ctx.getArrayType(elem_ty, 0)
   self.builder.createGEP(base, (array_ty : &@IR.Type), [
     (self.ctx.getConstInt32(0) : &@IR.Value),
@@ -1835,6 +1850,25 @@ fn is_catch_all(pattern : SubPattern) -> Bool {
 }
 
 ///|
+/// Whether a `try/catch` handler pattern is the builtin
+/// `Failure` message-extraction spelling (`Failure::Failure(msg)`,
+/// extracted as `SPConstr("Failure", [..])`): the catch payload
+/// travels as the bare `String` message, so the pattern always
+/// succeeds and binds the payload itself. Mirrors the
+/// `TyString`-scrutinee normalization in `check_pattern` /
+/// `bind_pattern`, which typecheck these patterns against the
+/// synthesized `Failure` enum.
+fn is_failure_catch_pattern(pattern : SubPattern) -> Bool {
+  match pattern {
+    SPConstr(variant, arg_pats) if variant == "Failure" &&
+      arg_pats.length() == 1 => true
+    SPConstrLabelled(variant, positional, labelled) if variant == "Failure" && positional.length() == 1 && labelled.length() == 0 => true
+    SPBindAlias(inner, _) => is_failure_catch_pattern(inner)
+    _ => false
+  }
+}
+
+///|
 
 ///|
 /// Materialize a `Float` constant into a register value. MoonMIR's
@@ -2208,6 +2242,7 @@ fn Lowerer::join_branches(
       self.builder.setInsertPoint(merge_bb)
       let phi_type = self.phi_type(result_ty)
       let phi = self.builder.createPHI(phi_type, name=self.fresh_name("phi"))
+      eprintln("DIAG join-phi fn=\{self.builder.getInsertFunction().getName().unwrap()} merge=\{merge_bb.getName().unwrap()} incomings=\{reaching_ends.map(fn(b) { b.getName().unwrap() }).join(",")}")
       for i in 0..<reaching_ends.length() {
         let _ = phi.addIncoming(
           self.coerce_int_width(reaching_vals[i], result_ty),
@@ -2242,6 +2277,11 @@ fn Lowerer::struct_field_ptr(
   field : Int32,
 ) -> &@IR.Value raise {
   let zero = (self.ctx.getConstInt32(0) : &@IR.Value)
+  match base.tryAsConstantEnum() {
+    Some(ConstantPointerNull(_)) =>
+      eprintln("DIAG GEP-NULL-BASE struct_field_ptr fn=\{self.builder.getInsertFunction().getName().unwrap()} field=\{field}")
+    _ => ()
+  }
   self.builder.createGEP(base, (struct_ty : &@IR.Type), [
     zero,
     (self.ctx.getConstInt32(field) : &@IR.Value),
@@ -3068,13 +3108,56 @@ fn Lowerer::test_pattern(
       }
       self.builder.setInsertPoint(ok_bb)
     }
+    SPBoolLit(bool_value) =>
+      // A `true`/`false` literal pattern on an enum scrutinee with
+      // zero-argument `True`/`False` variants (core `Json`: `match
+      // json { true => ... }` in `Bool::from_json`) tests the
+      // variant tag, not the boolean value.
+      match ty {
+        ResEnum(enum_name) => {
+          let wanted = if bool_value { "True" } else { "False" }
+          let mut tag = 0
+          let mut found = false
+          for decl in self.enum_variant_decls(enum_name) {
+            if decl.args.length() == 0 && last_segment(decl.name) == wanted {
+              found = true
+              break
+            }
+            tag = tag + 1
+          }
+          if !found {
+            raise FrontendError(
+              "internal lowering error: enum '\{enum_name}' has no '\{wanted}' variant for boolean pattern",
+            )
+          }
+          let comparison = self.builder.createICmpEQ(
+            self.meta_tag_value(value),
+            (self.ctx.getConstInt32(tag) : &@IR.Value),
+          )
+          let func = self.builder.getInsertFunction()
+          let ok_bb = self.add_block(func, "pat_test_ok")
+          if !self.block_terminated() {
+            let _ = self.builder.createCondBr(comparison, ok_bb, fail_bb)
+          }
+          self.builder.setInsertPoint(ok_bb)
+        }
+        _ => {
+          let literal = self.literal_pattern_value(pattern)
+          let comparison = self.builder.createICmpEQ(value, literal)
+          let func = self.builder.getInsertFunction()
+          let ok_bb = self.add_block(func, "pat_test_ok")
+          if !self.block_terminated() {
+            let _ = self.builder.createCondBr(comparison, ok_bb, fail_bb)
+          }
+          self.builder.setInsertPoint(ok_bb)
+        }
+      }
     SPIntLit(_)
     | SPInt64Lit(_)
     | SPUIntLit(_)
     | SPUInt64Lit(_)
     | SPByteLit(_)
-    | SPCharLit(_)
-    | SPBoolLit(_) => {
+    | SPCharLit(_) => {
       let literal = self.literal_pattern_value(pattern)
       let comparison = self.builder.createICmpEQ(value, literal)
       let func = self.builder.getInsertFunction()
@@ -3164,7 +3247,10 @@ fn Lowerer::test_pattern(
             let _ = self.builder.createCondBr(comparison, ok_bb, fail_bb)
           }
           self.builder.setInsertPoint(ok_bb)
-          if arg_pats.length() != variant_args.length() {
+          // A prefix (open `Variant(..)`) pattern binds fewer
+          // arguments than the payload; the unbound tail is
+          // wildcarded (mirroring typecheck).
+          if arg_pats.length() > variant_args.length() {
             raise FrontendError(
               "internal lowering error: variant '\{variant}' argument pattern count mismatch",
             )
@@ -3280,7 +3366,10 @@ fn Lowerer::test_pattern(
             let _ = self.builder.createCondBr(comparison, ok_bb, fail_bb)
           }
           self.builder.setInsertPoint(ok_bb)
-          if arg_pats.length() != decl.args.length() {
+          // `reorder_labelled_arg_patterns` drops unfilled slots
+          // (open `Variant(..)`); the result is a prefix of the
+          // payload, so only over-long results are an error.
+          if arg_pats.length() > decl.args.length() {
             raise FrontendError(
               "internal lowering error: variant '\{variant}' argument pattern count mismatch",
             )
@@ -3816,6 +3905,38 @@ fn Lowerer::bind_pattern(
 }
 
 ///|
+/// Bind a `try/catch` `Failure::Failure(msg)` handler pattern
+/// against the String payload channel: the payload *is* the
+/// message, so the single argument pattern binds directly against
+/// it (an alias wrapper also registers its own name, mirroring
+/// `SPBindAlias`).
+fn Lowerer::bind_failure_catch_pattern(
+  self : Lowerer,
+  pattern : SubPattern,
+  value : &@IR.Value,
+  env : Map[String, &@IR.Value],
+  scope : Array[OwnedBinding],
+  loops : Array[LoopTarget],
+) -> Unit raise {
+  match pattern {
+    SPConstr(_, arg_pats) if arg_pats.length() == 1 =>
+      self.bind_pattern(arg_pats[0], ResString, value, env, scope, loops)
+    SPConstrLabelled(_, positional, _) if positional.length() == 1 =>
+      self.bind_pattern(positional[0], ResString, value, env, scope, loops)
+    SPBindAlias(inner, name) => {
+      self.bind_failure_catch_pattern(inner, value, env, scope, loops)
+      scope.push({ ty: ResString, value: Some(value), slot: None, cursor: None, })
+      self.incref(ResString, value)
+      env.set(name, value)
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: not a Failure catch pattern",
+      )
+  }
+}
+
+///|
 /// Bind a bitstring helper from the bytes at `offset` in a
 /// view/`Bytes` container: assemble the fixed-width integer from
 /// `width` consecutive `i8` loads. Width-8 helpers assemble in
@@ -4005,7 +4126,7 @@ fn Lowerer::bind_pattern_inner(
               break
             }
           }
-          if arg_pats.length() != variant_args.length() {
+          if arg_pats.length() > variant_args.length() {
             raise FrontendError(
               "internal lowering error: variant '\{variant}' argument pattern count mismatch",
             )
@@ -4140,7 +4261,7 @@ fn Lowerer::bind_pattern_inner(
                 FrontendError(message) =>
                   raise FrontendError("internal lowering error: \{message}")
               }
-              if arg_pats.length() != decl.args.length() {
+              if arg_pats.length() > decl.args.length() {
                 raise FrontendError(
                   "internal lowering error: variant '\{variant}' argument pattern count mismatch",
                 )
@@ -6565,6 +6686,7 @@ fn Lowerer::lower_expr(
         }
         let end_block = self.builder.getInsertBlock()
         let branch_reaches = end_block.getTerminator() is None
+        eprintln("DIAG match-end i=\{i} block=\{end_block.getName().unwrap()} reaches=\{branch_reaches}")
         if branch_reaches {
           let _ = self.builder.createBr(merge_bb)
         }
@@ -9483,8 +9605,19 @@ fn Lowerer::lower_expr(
           let cond_bb = self.add_block(func, "for_each_array_cond")
           let _ = self.builder.createBr(cond_bb)
           self.builder.setInsertPoint(cond_bb)
+          // Exhaustion goes to the `nobreak` block when the loop
+          // has an `else`, so the else body joins the break values
+          // through the merge PHI; without one, straight to merge.
           let pulled = self.iter_pull_cursor(
-            cursor, body_bb, merge_bb, env, mut_env, loops,
+            cursor,
+            body_bb,
+            match nobreak_bb {
+              Some(bb) => bb
+              None => merge_bb
+            },
+            env,
+            mut_env,
+            loops,
           )
           match pulled {
             Some(element) => {
@@ -11173,6 +11306,48 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
         }
     }
   }
+  // DIAG: verify every PHI incoming block is DFS-reachable from the
+  // entry block (MoonMIR only translates reachable blocks).
+  match self.builder.getInsertFunction().getEntryBlock() {
+    Some(entry) => {
+      let reachable : Array[@IR.BasicBlock] = []
+      let stack : Array[@IR.BasicBlock] = [entry]
+      while !stack.is_empty() {
+        let bb = stack.pop().unwrap()
+        if !reachable.contains(bb) {
+          reachable.push(bb)
+          for succ in bb.getSuccessors() {
+            stack.push(succ)
+          }
+        }
+      }
+      for inst in self.builder.getInsertFunction().instIter() {
+        match @IR.Value::tryAsInstEnum(inst) {
+          Some(PHINode(phi)) => {
+            let phi_bb = phi.getBasicBlock().unwrap()
+            let phi_reachable = reachable.contains(phi_bb)
+            for inc_bb in phi.getIncomingBlocks() {
+              if !reachable.contains(inc_bb) {
+                let term = inc_bb.getTerminator()
+                let term_str = match term {
+                  Some(t) => match t.getInstName() {
+                    Some(n) => "term=\{n}"
+                    None => "term=unnamed"
+                  }
+                  None => "term=NONE"
+                }
+                eprintln(
+                  "DIAG BAD-PHI fn=\{self.builder.getInsertFunction().getName().unwrap()} phi=\{phi.getName().unwrap()} phi_bb=\{phi_bb.getName().unwrap()} phi_reachable=\{phi_reachable} incoming=\{inc_bb.getName().unwrap()} \{term_str} succs=\{inc_bb.getSuccessors().map(fn(b) { b.getName().unwrap() }).join(",")}",
+                )
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
 }
 
 ///|
@@ -11713,6 +11888,22 @@ fn lower_program(
   }
   for decl in program.structs {
     lowerer.struct_fields.set(decl.name, decl.fields)
+  }
+  // `ArgsLoc` is the prelude's opaque tuple struct
+  // `ArgsLoc(Array[SourceLoc?])` (core `builtin/autoloc.mbt`):
+  // typecheck folds it to `TyArgsLoc`/`ResArgsLoc`, so no struct
+  // declaration reaches `program.structs`, yet `let ArgsLoc(arr) =
+  // self` destructures in user code (e.g. `impl Debug for ArgsLoc`)
+  // lower through the `ResArgsLoc` pattern arms, which read the
+  // single payload field via `struct_payload_type("ArgsLoc")`.
+  // Synthesize the one-field layout matching those arms.
+  if !lowerer.struct_fields.contains("ArgsLoc") {
+    lowerer.struct_fields.set("ArgsLoc", [{
+      name: "0",
+      ty: TyArray(TyNamedArgs("Option", [TySourceLoc])),
+      mut_: false,
+      is_priv: false,
+    }])
   }
   for decl in program.enums {
     lowerer.enum_variants.set(decl.name, decl.variants)
@@ -14876,7 +15067,7 @@ fn Lowerer::lower_try(
       trap_bb
     }
     self.builder.setInsertPoint(test_blocks[i])
-    if !is_catch_all(case_.pattern) {
+    if !is_catch_all(case_.pattern) && !is_failure_catch_pattern(case_.pattern) {
       self.test_pattern(case_.pattern, ResString, payload_value, next_test)
     }
     if self.builder.getInsertBlock() != body_blocks[i] {
@@ -14885,14 +15076,27 @@ fn Lowerer::lower_try(
     self.builder.setInsertPoint(body_blocks[i])
     let body_env = env.copy()
     let scope : Array[OwnedBinding] = []
-    self.bind_pattern(
-      case_.pattern,
-      ResString,
-      payload_value,
-      body_env,
-      scope,
-      loops,
-    )
+    if is_failure_catch_pattern(case_.pattern) {
+      // `Failure::Failure(msg)` on the String payload channel:
+      // the payload *is* the message; bind it directly instead
+      // of destructuring a `Failure` enum object.
+      self.bind_failure_catch_pattern(
+        case_.pattern,
+        payload_value,
+        body_env,
+        scope,
+        loops,
+      )
+    } else {
+      self.bind_pattern(
+        case_.pattern,
+        ResString,
+        payload_value,
+        body_env,
+        scope,
+        loops,
+      )
+    }
     let depth_before = self.drop_scopes.length()
     self.drop_scopes.push(scope)
     match case_.guard_ {
@@ -20084,12 +20288,16 @@ fn Lowerer::lower_prim(
       let a_less = self.builder.createFCmpOLT(a, b)
       let next_bb = self.add_block(func, "f_minmax_next")
       let _ = self.builder.createCondBr(a_less, merge_bb, next_bb)
-      leaf(if is_min { a } else { b })
+      // The true edge of the CondBr already branches to merge; only
+      // record the incoming here (a second `createBr` would stack
+      // terminators and hide the `next_bb` edge from
+      // `getSuccessors`, orphaning the false successor).
+      let _ = phi.addIncoming(if is_min { a } else { b }, self.builder.getInsertBlock())
       self.builder.setInsertPoint(next_bb)
       let b_less = self.builder.createFCmpOLT(b, a)
       let sign_bb = self.add_block(func, "f_minmax_sign")
       let _ = self.builder.createCondBr(b_less, merge_bb, sign_bb)
-      leaf(if is_min { b } else { a })
+      let _ = phi.addIncoming(if is_min { b } else { a }, self.builder.getInsertBlock())
       self.builder.setInsertPoint(sign_bb)
       let a_bits = if is_f32 {
         self.builder.createBitCast(a, self.i32_ty)
@@ -20109,7 +20317,7 @@ fn Lowerer::lower_prim(
       }
       let neg_bb = self.add_block(func, "f_minmax_neg")
       let _ = self.builder.createCondBr(a_negative, merge_bb, neg_bb)
-      leaf(if is_min { a } else { b })
+      let _ = phi.addIncoming(if is_min { a } else { b }, self.builder.getInsertBlock())
       self.builder.setInsertPoint(neg_bb)
       leaf(if is_min { b } else { a })
       self.builder.setInsertPoint(merge_bb)
@@ -21289,9 +21497,22 @@ fn Lowerer::lower_prim(
       // return the zero value for the trait method's declared
       // return type and drop the borrowed receiver (a no-op:
       // `ResObject` is not counted). Only test-support paths
-      // (`debug_inspect`) reach this.
+      // (`debug_inspect`) reach this. A `String` result needs a
+      // real heap object: the null zero value would fault the
+      // first header read (e.g. the `String` -> `StringView`
+      // coercion in `Buffer::write_object`'s
+      // `write_string_utf16le(value.to_string())`), so return
+      // an empty string instead.
       drop_arg(args[0], lower_arg(args[0], "receiver"))
-      Some(self.zero_value_for_ty(result_ty))
+      match result_ty {
+        ResString =>
+          Some(
+            self.call_runtime_ptr("moonbit_make_string_raw", [
+              (self.ctx.getConstInt32(0) : &@IR.Value),
+            ]),
+          )
+        _ => Some(self.zero_value_for_ty(result_ty))
+      }
     }
     "%error.to_repr" => {
       // `Error` is an opaque placeholder with no readable payload:
