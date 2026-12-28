@@ -413,6 +413,33 @@ test "open map patterns bind listed keys and ignore extra keys" {
 }
 
 ///|
+test "absent-key map patterns test key absence (census 70632:41)" {
+  // `guard! m is { "a": 1, "b": 2, "c": 3, "d"? : None, .. }`
+  // requires "d" to be missing; an absent entry binds nothing.
+  let source =
+    #|fn probe(m : HashMap[String, Int32]) -> Int32 {
+    #|  match m {
+    #|    { "a": 1, "b": 2, "c": 3, "d"? : None, .. } => 7
+    #|    _ => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @probe")
+  // A binding pattern on an absent key has no value to bind.
+  expect_failure(
+    (
+      #|fn bad(m : HashMap[String, Int32]) -> Int32 {
+      #|  match m {
+      #|    { "a"? : v, .. } => 1
+      #|    _ => 0
+      #|  }
+      #|}
+    ),
+    "absent-key map pattern entries require a wildcard or 'None' pattern",
+  )
+}
+
+///|
 test "map patterns against a non-string key map are rejected" {
   let source =
     #|fn f(m : HashMap[Int, Int]) -> Int {

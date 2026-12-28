@@ -4927,12 +4927,6 @@ fn extract_pattern(
       // A trailing `..` opens the pattern: extra keys are allowed.
       let entries : Array[(Array[Int32], SubPattern, Bool)] = []
       for elem in elems.to_array() {
-        if elem.match_absent {
-          raise error_at(
-            elem.loc,
-            "absent-key map patterns ('- \"key\": pat') are not supported in the subset",
-          )
-        }
         let key_units = match elem.key {
           @syntax.String(text) => decode_string_literal(text, elem.key_loc)
           _ =>
@@ -4941,7 +4935,12 @@ fn extract_pattern(
               "map pattern keys must be string literals in the subset",
             )
         }
-        entries.push((key_units, extract_pattern(elem.pat, ctx), true))
+        // An absent-key entry (`"d"? : None`) tests that the key
+        // is missing; the pattern shape is validated in
+        // `check_pattern` (only `None` / `_` are supported).
+        entries.push(
+          (key_units, extract_pattern(elem.pat, ctx), !elem.match_absent),
+        )
       }
       SPMap(entries, !is_closed)
     }

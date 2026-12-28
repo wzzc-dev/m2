@@ -9295,8 +9295,23 @@ fn check_pattern(
                 "map patterns require a Map[String, _] scrutinee in the subset",
               )
           }
-          for (_, subpat, _) in entries {
-            check_pattern(subpat, value_ty, ctx)
+          for (_, subpat, present) in entries {
+            if present {
+              check_pattern(subpat, value_ty, ctx)
+            } else {
+              // Absent entries only match when the value pattern
+              // is a no-op shape (`None` / `_`); a binding would
+              // have no value to bind.
+              match subpat {
+                SPWild => ()
+                SPConstr(name, arg_pats, _) if name == "None" &&
+                  arg_pats.length() == 0 => ()
+                _ =>
+                  raise FrontendError(
+                    "absent-key map pattern entries require a wildcard or 'None' pattern in the subset",
+                  )
+              }
+            }
           }
         }
         _ =>
@@ -9539,8 +9554,10 @@ fn bind_pattern(
     SPMap(entries, _) =>
       match expected {
         TyMap(_, value_ty) =>
-          for (_, subpat, _) in entries {
-            bind_pattern(subpat, value_ty, env, ctx)
+          for (_, subpat, present) in entries {
+            if present {
+              bind_pattern(subpat, value_ty, env, ctx)
+            }
           }
         _ =>
           raise FrontendError(
@@ -9585,8 +9602,8 @@ fn pattern_binds_name(pat : SubPattern) -> Bool {
     SPBind(_) => true
     SPAlias(_, _) => true
     SPMap(entries, _) => {
-      for (_, subpat, _) in entries {
-        if pattern_binds_name(subpat) {
+      for (_, subpat, present) in entries {
+        if present && pattern_binds_name(subpat) {
           return true
         }
       }
@@ -26491,8 +26508,10 @@ fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
       bound.push(name)
     }
     SPMap(entries, _) =>
-      for (_, subpat, _) in entries {
-        collect_pattern_bindings(subpat, bound)
+      for (_, subpat, present) in entries {
+        if present {
+          collect_pattern_bindings(subpat, bound)
+        }
       }
     SPRecord(fields, _) =>
       for (_, subpat) in fields {
@@ -38520,7 +38539,7 @@ fn is_catchall_pattern(pattern : SubPattern) -> Bool {
     SPMap(entries, _) => {
       let mut index = 0
       while index < entries.length() {
-        if !is_catchall_pattern(entries[index].1) {
+        if !entries[index].2 || !is_catchall_pattern(entries[index].1) {
           return false
         }
         index = index + 1

@@ -2879,7 +2879,7 @@ fn Lowerer::test_pattern(
             }
             self.builder.setInsertPoint(ok_bb)
           }
-          for (key_units, subpat, _) in entries {
+          for (key_units, subpat, present) in entries {
             let key_ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
               (self.ctx.getConstInt32(key_units.length()) : &@IR.Value),
             ])
@@ -2894,20 +2894,24 @@ fn Lowerer::test_pattern(
             }
             let hit = self.container_find(keys, ResString, key_ptr)
             let ok_bb = self.add_block(func, "pat_test_ok")
+            let found = self.container_index_is_found(hit)
+            let condition = if present {
+              found
+            } else {
+              self.builder.createNot(found)
+            }
             if !self.block_terminated() {
-              let _ = self.builder.createCondBr(
-                self.container_index_is_found(hit),
-                ok_bb,
-                fail_bb,
-              )
+              let _ = self.builder.createCondBr(condition, ok_bb, fail_bb)
             }
             self.builder.setInsertPoint(ok_bb)
             self.drop_value(ResString, key_ptr)
-            let elem_value = self.builder.createLoad(
-              self.elem_type(value_ty),
-              self.element_ptr(values, self.elem_type(value_ty), hit),
-            )
-            self.test_pattern(subpat, value_ty, elem_value, fail_bb)
+            if present {
+              let elem_value = self.builder.createLoad(
+                self.elem_type(value_ty),
+                self.element_ptr(values, self.elem_type(value_ty), hit),
+              )
+              self.test_pattern(subpat, value_ty, elem_value, fail_bb)
+            }
           }
         }
         _ =>
@@ -3613,7 +3617,10 @@ fn Lowerer::bind_pattern(
             self.ptr_ty,
             self.map_field_ptr(value, 1),
           )
-          for (key_units, subpat, _) in entries {
+          for (key_units, subpat, present) in entries {
+            if !present {
+              continue
+            }
             let key_ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
               (self.ctx.getConstInt32(key_units.length()) : &@IR.Value),
             ])
