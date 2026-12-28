@@ -51,6 +51,8 @@ priv struct Lowerer {
   struct_fields : Map[String, Array[SubStructField]]
   /// Enum layouts: name -> variants in declaration order.
   enum_variants : Map[String, Array[SubVariant]]
+  /// Suberror enum names, whose values are `Error` values.
+  suberror_enums : Map[String, Bool]
   /// Layout table word offsets: struct/enum name -> word offset of
   /// the first variant's entry in the flattened static
   /// `moonbit_layout_table_data` (see `lower_layout_table`). A
@@ -2460,6 +2462,26 @@ fn Lowerer::enum_variant_decls(
 }
 
 ///|
+/// Resolve a constructor pattern against an `Error` value to the
+/// suberror enum and variant declaring it (typecheck already
+/// validated the pattern; this is the lowering-side lookup).
+fn Lowerer::suberror_variant(
+  self : Lowerer,
+  variant : String,
+) -> (String, SubVariant) raise FrontendError {
+  for name in self.suberror_enums.keys() {
+    for decl in self.enum_variant_decls(name) {
+      if decl.name == variant || last_segment(decl.name) == variant {
+        return (name, decl)
+      }
+    }
+  }
+  raise FrontendError(
+    "internal lowering error: unknown variant '\{variant}' for Error",
+  )
+}
+
+///|
 /// Bind the payload fields of a constructor pattern into `env`.
 /// `payload_ty` describes the variant payload at GEP offset
 /// `base_index` (0 for a top-level pattern, the parent field index
@@ -3108,6 +3130,55 @@ fn Lowerer::test_pattern(
       }
     SPConstr(variant, arg_pats, _) =>
       match ty {
+        ResError => {
+          let (enum_name, variant_decl) = self.suberror_variant(variant)
+          let variants = self.enum_variant_decls(enum_name)
+          let mut tag = 0
+          let mut found = false
+          for decl in variants {
+            if decl.name == variant || last_segment(decl.name) == variant {
+              found = true
+              break
+            }
+            tag = tag + 1
+          }
+          if !found {
+            raise FrontendError(
+              "internal lowering error: unknown variant '\{variant}' in pattern",
+            )
+          }
+          let tag_value = self.meta_tag_value(value)
+          let comparison = self.builder.createICmpEQ(
+            tag_value,
+            (self.ctx.getConstInt32(tag) : &@IR.Value),
+          )
+          let func = self.builder.getInsertFunction()
+          let ok_bb = self.add_block(func, "pat_test_ok")
+          if !self.block_terminated() {
+            let _ = self.builder.createCondBr(comparison, ok_bb, fail_bb)
+          }
+          self.builder.setInsertPoint(ok_bb)
+          if arg_pats.length() > variant_decl.args.length() {
+            raise FrontendError(
+              "internal lowering error: variant '\{variant}' argument pattern count exceeds payload arity",
+            )
+          }
+          let payload_ty = self.variant_payload_type(variant_decl.args)
+          let mut i = 0
+          for arg_pat in arg_pats {
+            let field_value = self.builder.createLoad(
+              self.field_type_for_ty(variant_decl.args[i]),
+              self.struct_field_ptr(value, payload_ty, i),
+            )
+            self.test_pattern(
+              arg_pat,
+              self.res_of_decl_ty(variant_decl.args[i]),
+              field_value,
+              fail_bb,
+            )
+            i = i + 1
+          }
+        }
         ResEnum(enum_name) => {
           let variants = self.enum_variant_decls(enum_name)
           let mut tag = 0
@@ -3171,6 +3242,56 @@ fn Lowerer::test_pattern(
       }
     SPLabelledConstr(variant, pos_pats, labelled_pats, _) =>
       match ty {
+        ResError => {
+          let (enum_name, variant_decl) = self.suberror_variant(variant)
+          let variants = self.enum_variant_decls(enum_name)
+          let mut tag = 0
+          let mut found = false
+          for decl in variants {
+            if decl.name == variant || last_segment(decl.name) == variant {
+              found = true
+              break
+            }
+            tag = tag + 1
+          }
+          if !found {
+            raise FrontendError(
+              "internal lowering error: unknown variant '\{variant}' in pattern",
+            )
+          }
+          let merged = merge_pattern_args(
+            variant,
+            pos_pats,
+            labelled_pats,
+            variant_decl.arg_labels,
+          )
+          let tag_value = self.meta_tag_value(value)
+          let comparison = self.builder.createICmpEQ(
+            tag_value,
+            (self.ctx.getConstInt32(tag) : &@IR.Value),
+          )
+          let func = self.builder.getInsertFunction()
+          let ok_bb = self.add_block(func, "pat_test_ok")
+          if !self.block_terminated() {
+            let _ = self.builder.createCondBr(comparison, ok_bb, fail_bb)
+          }
+          self.builder.setInsertPoint(ok_bb)
+          let payload_ty = self.variant_payload_type(variant_decl.args)
+          let mut i = 0
+          for arg_pat in merged {
+            let field_value = self.builder.createLoad(
+              self.field_type_for_ty(variant_decl.args[i]),
+              self.struct_field_ptr(value, payload_ty, i),
+            )
+            self.test_pattern(
+              arg_pat,
+              self.res_of_decl_ty(variant_decl.args[i]),
+              field_value,
+              fail_bb,
+            )
+            i = i + 1
+          }
+        }
         ResEnum(enum_name) => {
           let variants = self.enum_variant_decls(enum_name)
           let mut tag = 0
@@ -3535,6 +3656,31 @@ fn Lowerer::bind_pattern(
     | SPDoubleLit(_) => ()
     SPConstr(variant, arg_pats, _) =>
       match ty {
+        ResError => {
+          let (enum_name, variant_decl) = self.suberror_variant(variant)
+          if arg_pats.length() > variant_decl.args.length() {
+            raise FrontendError(
+              "internal lowering error: variant '\{variant}' argument pattern count exceeds payload arity",
+            )
+          }
+          let payload_ty = self.variant_payload_type(variant_decl.args)
+          let mut i = 0
+          for arg_pat in arg_pats {
+            let field_value = self.builder.createLoad(
+              self.field_type_for_ty(variant_decl.args[i]),
+              self.struct_field_ptr(value, payload_ty, i),
+            )
+            self.bind_pattern(
+              arg_pat,
+              self.res_of_decl_ty(variant_decl.args[i]),
+              field_value,
+              env,
+              scope,
+              loops,
+            )
+            i = i + 1
+          }
+        }
         ResEnum(enum_name) => {
           let variants = self.enum_variant_decls(enum_name)
           let mut variant_args : Array[Ty] = []
@@ -3574,6 +3720,32 @@ fn Lowerer::bind_pattern(
       }
     SPLabelledConstr(variant, pos_pats, labelled_pats, _) =>
       match ty {
+        ResError => {
+          let (_, variant_decl) = self.suberror_variant(variant)
+          let merged = merge_pattern_args(
+            variant,
+            pos_pats,
+            labelled_pats,
+            variant_decl.arg_labels,
+          )
+          let payload_ty = self.variant_payload_type(variant_decl.args)
+          let mut i = 0
+          for arg_pat in merged {
+            let field_value = self.builder.createLoad(
+              self.field_type_for_ty(variant_decl.args[i]),
+              self.struct_field_ptr(value, payload_ty, i),
+            )
+            self.bind_pattern(
+              arg_pat,
+              self.res_of_decl_ty(variant_decl.args[i]),
+              field_value,
+              env,
+              scope,
+              loops,
+            )
+            i = i + 1
+          }
+        }
         ResEnum(enum_name) => {
           let variants = self.enum_variant_decls(enum_name)
           let mut variant_args : Array[Ty] = []
@@ -10056,6 +10228,7 @@ fn lower_program(
     func_bodies: Map([]),
     struct_fields: Map([]),
     enum_variants: Map([]),
+    suberror_enums: Map([]),
     layout_ids: Map([]),
     layout_variant_offsets: Map([]),
     closure_layouts: Map([]),
@@ -10371,6 +10544,9 @@ fn lower_program(
   }
   for decl in program.enums {
     lowerer.enum_variants.set(decl.name, decl.variants)
+    if decl.is_suberror {
+      lowerer.suberror_enums.set(decl.name, true)
+    }
   }
   // Raw C symbols taken by `extern "C"` declarations, so a user
   // function with the same name can be mangled away from them.

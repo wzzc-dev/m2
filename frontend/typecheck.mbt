@@ -2966,6 +2966,7 @@ fn instantiate_enum_decl(decl : SubEnum, values : Array[Ty]) -> SubEnum {
     variants,
     is_pub: decl.is_pub,
     derives: decl.derives,
+    is_suberror: decl.is_suberror,
   }
 }
 
@@ -8899,6 +8900,36 @@ fn bit_int_ty(width : Int32, signed : Bool) -> Ty {
 }
 
 ///|
+/// Resolve a constructor pattern against an `Error` scrutinee:
+/// the variant belongs to the unique suberror enum declaring it
+/// (by exact or bare name). `Error` values are suberror enum
+/// values, so the pattern is checked against that enum's variant.
+fn resolve_suberror_enum(
+  variant : String,
+  ctx : CheckCtx,
+) -> (String, SubVariant) raise FrontendError {
+  let mut found : (String, SubVariant)? = None
+  for enum_decl in ctx.enum_decls {
+    if !enum_decl.is_suberror {
+      continue
+    }
+    match find_variant(enum_decl, variant) {
+      Some(decl) => found = Some((enum_decl.name, decl))
+      None =>
+        for candidate in enum_decl.variants {
+          if last_segment(candidate.name) == variant {
+            found = Some((enum_decl.name, candidate))
+          }
+        }
+    }
+  }
+  match found {
+    Some(pair) => pair
+    None => raise FrontendError("unknown variant '\{variant}' for Error")
+  }
+}
+
+///|
 fn check_pattern(
   pat : SubPattern,
   expected : Ty,
@@ -9025,6 +9056,29 @@ fn check_pattern(
       }
     SPConstr(variant, arg_pats, is_open) =>
       match expected {
+        TyError => {
+          let (_, variant_decl) = resolve_suberror_enum(variant, ctx)
+          if is_open {
+            if arg_pats.length() > variant_decl.args.length() {
+              raise FrontendError(
+                "open variant pattern '\{variant}' binds \{arg_pats.length()} argument pattern(s), more than the variant's \{variant_decl.args.length()} payload(s)",
+              )
+            }
+          } else if arg_pats.length() != variant_decl.args.length() {
+            raise FrontendError(
+              "variant '\{variant}' expects \{variant_decl.args.length()} argument pattern(s), got \{arg_pats.length()}",
+            )
+          }
+          let mut j = 0
+          for arg_pat in arg_pats {
+            check_pattern(
+              arg_pat,
+              resolve_pat_ty(variant_decl.args[j], ctx),
+              ctx,
+            )
+            j = j + 1
+          }
+        }
         TyEnum(enum_name) => {
           let decl = match ctx.enums.get(enum_name) {
             Some(decl) => decl
@@ -9087,6 +9141,35 @@ fn check_pattern(
       }
     SPLabelledConstr(variant, pos_pats, labelled_pats, is_open) =>
       match expected {
+        TyError => {
+          let (_, variant_decl) = resolve_suberror_enum(variant, ctx)
+          let merged = merge_pattern_args(
+            variant,
+            pos_pats,
+            labelled_pats,
+            variant_decl.arg_labels,
+          )
+          if is_open {
+            if merged.length() > variant_decl.args.length() {
+              raise FrontendError(
+                "open variant pattern '\{variant}' binds \{merged.length()} argument pattern(s), more than the variant's \{variant_decl.args.length()} payload(s)",
+              )
+            }
+          } else if merged.length() != variant_decl.args.length() {
+            raise FrontendError(
+              "variant '\{variant}' expects \{variant_decl.args.length()} argument pattern(s), got \{merged.length()}",
+            )
+          }
+          let mut j = 0
+          for arg_pat in merged {
+            check_pattern(
+              arg_pat,
+              resolve_pat_ty(variant_decl.args[j], ctx),
+              ctx,
+            )
+            j = j + 1
+          }
+        }
         TyEnum(enum_name) => {
           let decl = match ctx.enums.get(enum_name) {
             Some(decl) => decl
@@ -9277,6 +9360,19 @@ fn bind_pattern(
     SPBind(name) => env.set(name, expected)
     SPConstr(variant, arg_pats, is_open) =>
       match expected {
+        TyError => {
+          let (_, variant_decl) = resolve_suberror_enum(variant, ctx)
+          let mut j = 0
+          for arg_pat in arg_pats {
+            bind_pattern(
+              arg_pat,
+              resolve_pat_ty(variant_decl.args[j], ctx),
+              env,
+              ctx,
+            )
+            j = j + 1
+          }
+        }
         TyEnum(enum_name) => {
           let decl = match ctx.enums.get(enum_name) {
             Some(decl) => decl
@@ -9321,6 +9417,25 @@ fn bind_pattern(
       }
     SPLabelledConstr(variant, pos_pats, labelled_pats, _) =>
       match expected {
+        TyError => {
+          let (_, variant_decl) = resolve_suberror_enum(variant, ctx)
+          let merged = merge_pattern_args(
+            variant,
+            pos_pats,
+            labelled_pats,
+            variant_decl.arg_labels,
+          )
+          let mut j = 0
+          for arg_pat in merged {
+            bind_pattern(
+              arg_pat,
+              resolve_pat_ty(variant_decl.args[j], ctx),
+              env,
+              ctx,
+            )
+            j = j + 1
+          }
+        }
         TyEnum(enum_name) => {
           let decl = match ctx.enums.get(enum_name) {
             Some(decl) => decl
@@ -12526,8 +12641,26 @@ fn check_enum_constr(
         typed_args.push(typed)
         index = index + 1
       }
-      mk(TEEnumConstr(enum_name, variant, typed_args), ResEnum(enum_name))
+      // A suberror construction checked against an expected
+      // `Error` is an `Error` value: the `TEEnumConstr` still
+      // names the suberror enum (lowering allocates its variant
+      // layout), but the expression's type folds to `ResError` so
+      // `Array[Error]` / `let v : Error` annotations accept it.
+      match expected {
+        Some(ResError) if enum_decl_is_suberror(ctx, enum_name) =>
+          mk(TEEnumConstr(enum_name, variant, typed_args), ResError)
+        _ =>
+          mk(TEEnumConstr(enum_name, variant, typed_args), ResEnum(enum_name))
+      }
     }
+  }
+}
+
+///|
+fn enum_decl_is_suberror(ctx : CheckCtx, name : String) -> Bool {
+  match ctx.enums.get(name) {
+    Some(decl) => decl.is_suberror
+    None => false
   }
 }
 
@@ -14276,6 +14409,7 @@ fn check_expr_mut_try(
         | ResFixedArray(_)
         | ResStruct(_)
         | ResEnum(_)
+        | ResError
         | ResTuple(_)
         | ResFn(_, _, _) => first.ty
         ResNever =>
@@ -30427,6 +30561,7 @@ fn builtin_option_decl() -> SubEnum {
     ],
     is_pub: false,
     derives: [],
+    is_suberror: false,
   }
 }
 
@@ -30450,6 +30585,7 @@ fn builtin_result_decl() -> SubEnum {
     ],
     is_pub: false,
     derives: [],
+    is_suberror: false,
   }
 }
 
@@ -30592,6 +30728,7 @@ fn builtin_failure_decl() -> SubEnum {
     ],
     is_pub: false,
     derives: [],
+    is_suberror: false,
   }
 }
 

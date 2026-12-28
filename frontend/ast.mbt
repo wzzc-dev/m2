@@ -1592,6 +1592,12 @@ priv struct SubEnum {
   /// `check_program`'s derive pass; other names are rejected at
   /// extraction.
   derives : Array[String]
+  /// The declaration was a `suberror`, not an `enum`: its variants
+  /// are error constructors whose values are `Error` values. A
+  /// construction checked against an expected `Error` folds to
+  /// `ResError`, and constructor patterns against an `Error`
+  /// scrutinee resolve the variant through this flag.
+  is_suberror : Bool
 }
 
 ///|
@@ -3766,7 +3772,9 @@ fn extract_type(
             | TyTuple(_)
             | TyFn(_, _, _)
             | TyUnit
-            | TyAny => TyArray(elem)
+            | TyAny
+            | TyError
+            | TySourceLoc => TyArray(elem)
             other =>
               raise error_at(
                 loc,
@@ -3813,7 +3821,9 @@ fn extract_type(
             | TyTuple(_)
             | TyFn(_, _, _)
             | TyUnit
-            | TyAny => TyFixedArray(elem)
+            | TyAny
+            | TyError
+            | TySourceLoc => TyFixedArray(elem)
             other =>
               raise error_at(
                 loc,
@@ -3859,7 +3869,9 @@ fn extract_type(
             | TyEnum(_)
             | TyTuple(_)
             | TyFn(_, _, _)
-            | TyUnit => TyArrayView(elem)
+            | TyUnit
+            | TyError
+            | TySourceLoc => TyArrayView(elem)
             other =>
               raise error_at(
                 loc,
@@ -3904,7 +3916,9 @@ fn extract_type(
             | TyStruct(_)
             | TyEnum(_)
             | TyFn(_, _, _)
-            | TyUnit => TyMutArrayView(elem)
+            | TyUnit
+            | TyError
+            | TySourceLoc => TyMutArrayView(elem)
             other =>
               raise error_at(
                 loc,
@@ -4100,7 +4114,9 @@ fn extract_type(
             | TyEnum(_)
             | TyTuple(_)
             | TyFn(_, _, _)
-            | TyUnit => TyReadOnlyArray(elem)
+            | TyUnit
+            | TyError
+            | TySourceLoc => TyReadOnlyArray(elem)
             other =>
               raise error_at(
                 loc,
@@ -4143,7 +4159,9 @@ fn extract_type(
             | TyEnum(_)
             | TyTuple(_)
             | TyFn(_, _, _)
-            | TyUnit => TyUninitializedArray(elem)
+            | TyUnit
+            | TyError
+            | TySourceLoc => TyUninitializedArray(elem)
             other =>
               raise error_at(
                 loc,
@@ -14730,6 +14748,7 @@ fn extract_enum_decl(
       _ => false
     },
     derives: derive_trait_names(decl.attrs),
+    is_suberror,
   }
 }
 
