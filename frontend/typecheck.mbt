@@ -34823,8 +34823,10 @@ priv struct ImportedSurface {
   /// `Method` arm of `Apply` in extraction); the declarations
   /// themselves merge through `funcs` / `private_funcs` as usual.
   builtin_methods : Map[String, String]
-  /// Positional parameter counts of the `builtin_methods` entries.
-  builtin_method_arities : Map[String, Int32]
+  /// (Total, required) parameter counts of the `builtin_methods`
+  /// entries; `Optional` parameters carry a default and may be
+  /// omitted at a call site.
+  builtin_method_arities : Map[String, (Int32, Int32)]
 }
 
 ///|
@@ -40683,7 +40685,7 @@ fn check_program_with_imports(
   // (the `Method` arm looks up `alias__Type::method` in the
   // merged index; see `rewrite_imported_method_refs` below).
   let imported_method_index : Map[String, String] = Map([])
-  let imported_method_arities : Map[String, Int32] = Map([])
+  let imported_method_arities : Map[String, (Int32, Int32)] = Map([])
   for imp in ctx.imports {
     let surface = resolve_imported_package(
       imp.path,

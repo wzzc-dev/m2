@@ -1723,7 +1723,7 @@ priv struct ExtractCtx {
   /// declaration fact the desugar needs, since the parameter
   /// types come from the use site's expected function type.
   /// Filled alongside `builtin_methods`.
-  builtin_method_arities : Map[String, Int32]
+  builtin_method_arities : Map[String, (Int32, Int32)]
   /// `Type::method` declarations of direct imports, keyed by
   /// `alias__Type::method` (the `Dot(pkg, id)` head of an
   /// `@alias.Type::method` call folded to the bare type name by
@@ -6209,7 +6209,9 @@ fn extract_expr(
               // `Sha1::Sha1()`), not an ill-arity call.
               let ctor_key = constr.name.name + "::" + constr.name.name
               let ctor_arity_ok = match ctx.builtin_method_arities.get(ctor_key) {
-                Some(arity) => arguments.length() == arity
+                Some((total, required)) =>
+                  arguments.length() + labelled.length() >= required &&
+                  arguments.length() + labelled.length() <= total
                 None => true
               }
               if is_bare_ctor &&
@@ -6298,8 +6300,15 @@ fn extract_expr(
                     // enum variant of the same spelling (core `hmac`'s
                     // `Inner::Sha1(h)` vs `sha1`'s `Sha1::Sha1()`),
                     // not an ill-arity call to the constructor.
-                    Some(internal) if arguments.length() == ctx.builtin_method_arities.get(constr.name.name + "::" + constr.name.name).unwrap_or(0) =>
-                      return SCall(internal, arguments)
+                    // Labelled arguments count toward the arity
+                    // (`Buffer(capacity=16)`), and a labelled call
+                    // routes as a labelled call.
+                    Some(internal) if ctor_arity_ok =>
+                      if labelled.length() != 0 {
+                        return SLabelledCall(internal, arguments, labelled)
+                      } else {
+                        return SCall(internal, arguments)
+                      }
                     _ => ()
                   }
                 // A package-qualified `@pkg.Type(args)` spelling of a
@@ -10799,7 +10808,7 @@ fn extract_expr(
       }
       let key = builtin_receiver_key(type_name_str) + "::" + method_name.name
       match ctx.builtin_method_arities.get(key) {
-        Some(arity) =>
+        Some((arity, _)) =>
           match ctx.builtin_methods.get(key) {
             Some(internal) => {
               let params : Array[(String, Ty)] = []
@@ -12497,9 +12506,41 @@ fn is_builtin_receiver_head(name : String) -> Bool {
 /// The bare (unprefixed) receiver name for a `Type::method`
 /// declaration, for the pre-`ExtractCtx` first-pass registration
 /// scans, which apply the alias prefix themselves.
+/// (total parameter count, required parameter count) of a
+/// declaration's parameter list: `Optional` parameters carry a
+/// default and may be omitted at a call site, so a `Type::Type`
+/// constructor with only optional parameters (`Buffer::Buffer
+/// (capacity~ : Int32 = 0)`) accepts both `Buffer()` and
+/// `Buffer(capacity=16)`.
+fn decl_arity_and_required(params : @syntax.Parameters?) -> (Int32, Int32) {
+  match params {
+    Some(list) => {
+      let mut total = 0
+      let mut required = 0
+      for param in list {
+        total = total + 1
+        match param {
+          @syntax.Optional(..) => ()
+          _ => required = required + 1
+        }
+      }
+      (total, required)
+    }
+    None => (0, 0)
+  }
+}
+
 fn builtin_receiver_name_bare(type_name : @syntax.TypeName) -> String? {
   match type_name.name {
     @syntax.Ident(name~) => Some(name)
+    // An imported package's own `Type::method` declarations spell
+    // the receiver with its import alias (`@buffer.Buffer::Buffer`
+    // in `buffer`'s own sources scanned as an import); the bare
+    // receiver is the id part, as for the local spelling.
+    @syntax.Dot(pkg~, id~) => {
+      let _ = pkg
+      Some(id)
+    }
     _ => None
   }
 }
@@ -15389,7 +15430,7 @@ fn extract_program_with_prefix(
   // fallback. Declarations whose receiver is not a supported
   // builtin are skipped here; `extract_fun` still rejects them.
   let builtin_methods : Map[String, String] = Map([])
-  let builtin_method_arities : Map[String, Int32] = Map([])
+  let builtin_method_arities : Map[String, (Int32, Int32)] = Map([])
   for impl_ in impls {
     match impl_ {
       TopFuncDef(fun_decl~, ..) =>
@@ -15420,10 +15461,7 @@ fn extract_program_with_prefix(
                       )
                       builtin_method_arities.set(
                         recv + "::" + fun_decl.name.name,
-                        match fun_decl.decl_params {
-                          Some(parameter_list) => parameter_list.length()
-                          None => 0
-                        },
+                        decl_arity_and_required(fun_decl.decl_params),
                       )
                     }
                     None => ()
@@ -15475,10 +15513,7 @@ fn extract_program_with_prefix(
                           )
                           builtin_method_arities.set(
                             key,
-                            match fun_decl.decl_params {
-                              Some(parameter_list) => parameter_list.length()
-                              None => 0
-                            },
+                            decl_arity_and_required(fun_decl.decl_params),
                           )
                         }
                       }
