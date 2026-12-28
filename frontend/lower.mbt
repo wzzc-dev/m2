@@ -33955,7 +33955,7 @@ fn Lowerer::lower_map(
   self.builder.setInsertPoint(body_bb)
   let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
   let src_elem_ty_ = match target.ty {
-    ResArray(elem) => elem
+    ResArray(elem) | ResReadOnlyArray(elem) => elem
     _ =>
       raise FrontendError(
         "internal lowering error: '.map()' target is not an Array",

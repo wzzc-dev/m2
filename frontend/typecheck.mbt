@@ -7949,37 +7949,151 @@ fn subexprs_raises(exprs : Array[SubExpr], raising : Map[String, Bool]) -> Bool 
 /// checked, so a caller checked earlier than its callee still sees
 /// the callee as raising (see `check_one_func`).
 fn subexpr_raises(expr : SubExpr, raising : Map[String, Bool]) -> Bool {
+  subexpr_raises_bound(expr, raising, [])
+}
+
+///|
+/// `subexpr_raises` seeded with the function's parameters whose
+/// declared type is a raising `TyFn` (`cancel_func : () -> T raise`):
+/// calls through such a parameter may raise, promoting the
+/// function itself before any body is checked.
+fn subexpr_raises_params(
+  expr : SubExpr,
+  params : Array[(String, Ty)],
+  raising : Map[String, Bool],
+) -> Bool {
+  let raising_values : Array[String] = []
+  for (name, param_ty) in params {
+    match param_ty {
+      TyFn(_, _, Some(_)) =>
+        if !raising_values.contains(name) {
+          raising_values.push(name)
+        }
+      _ => ()
+    }
+  }
+  subexpr_raises_bound(expr, raising, raising_values)
+}
+
+///|
+/// `subexpr_raises` with the set of in-scope function-value names
+/// whose declared `TyFn` carries an error slot (`() -> T raise`):
+/// calling such a name (`cancel_func()`) may raise even though it
+/// is not a named function in `raising`. The names come from the
+/// enclosing function's parameters and `let` bindings annotated
+/// with a raising `TyFn`; a non-raising binding shadows an outer
+/// raising name of the same spelling.
+fn subexpr_raises_bound(
+  expr : SubExpr,
+  raising : Map[String, Bool],
+  raising_values : Array[String],
+) -> Bool {
+  fn is_raising_value(name : String) -> Bool {
+    for candidate in raising_values {
+      if candidate == name {
+        return true
+      }
+    }
+    false
+  }
+  fn with_raising_value(
+    name : String,
+    is_raising : Bool,
+    body : SubExpr,
+  ) -> Bool {
+    let extended = raising_values.copy()
+    let mut found = false
+    for candidate in extended {
+      if candidate == name {
+        found = true
+      }
+    }
+    if found {
+      if is_raising {
+        subexpr_raises_bound(body, raising, extended)
+      } else {
+        let trimmed : Array[String] = []
+        for candidate in extended {
+          if candidate != name {
+            trimmed.push(candidate)
+          }
+        }
+        subexpr_raises_bound(body, raising, trimmed)
+      }
+    } else if is_raising {
+      extended.push(name)
+      subexpr_raises_bound(body, raising, extended)
+    } else {
+      subexpr_raises_bound(body, raising, extended)
+    }
+  }
+  fn subexprs_raises_bound(
+    exprs : Array[SubExpr],
+    raising : Map[String, Bool],
+    raising_values : Array[String],
+  ) -> Bool {
+    let mut found = false
+    for e in exprs {
+      found = found || subexpr_raises_bound(e, raising, raising_values)
+    }
+    found
+  }
+  fn with_params(
+    params : Array[(String, Ty?)],
+    body : SubExpr,
+  ) -> Bool {
+    let mut extended = raising_values.copy()
+    for (name, ann) in params {
+      match ann {
+        Some(TyFn(_, _, Some(_))) =>
+          if !extended.contains(name) {
+            extended.push(name)
+          }
+        Some(_) => {
+          let trimmed : Array[String] = []
+          for candidate in extended {
+            if candidate != name {
+              trimmed.push(candidate)
+            }
+          }
+          extended = trimmed
+        }
+        None => ()
+      }
+    }
+    subexpr_raises_bound(body, raising, extended)
+  }
   match expr {
 
     SBreak(_, _) => false
     SContinue(values, _) => {
       let mut found = false
       for value in values {
-        found = found || subexpr_raises(value, raising)
+        found = found || subexpr_raises_bound(value, raising, raising_values)
       }
       found
     }
-    SLabelledBlock(_, body) => subexpr_raises(body, raising)
+    SLabelledBlock(_, body) => subexpr_raises_bound(body, raising, raising_values)
     SClosure(_, _, _, _) => false
-    SHandle(body, _, _) => subexpr_raises(body, raising)
+    SHandle(body, _, _) => subexpr_raises_bound(body, raising, raising_values)
     SUserRaise(_) => true
     STry(body, cases, noraise_cases) => {
-      let mut found = subexpr_raises(body, raising)
+      let mut found = subexpr_raises_bound(body, raising, raising_values)
       for case_ in cases {
         match case_.guard_ {
-          Some(g) => found = found || subexpr_raises(g, raising)
+          Some(g) => found = found || subexpr_raises_bound(g, raising, raising_values)
           None => ()
         }
-        found = found || subexpr_raises(case_.body, raising)
+        found = found || subexpr_raises_bound(case_.body, raising, raising_values)
       }
       match noraise_cases {
         Some(else_cases) =>
           for case_ in else_cases {
             match case_.guard_ {
-              Some(g) => found = found || subexpr_raises(g, raising)
+              Some(g) => found = found || subexpr_raises_bound(g, raising, raising_values)
               None => ()
             }
-            found = found || subexpr_raises(case_.body, raising)
+            found = found || subexpr_raises_bound(case_.body, raising, raising_values)
           }
         None => ()
       }
@@ -7989,11 +8103,11 @@ fn subexpr_raises(expr : SubExpr, raising : Map[String, Bool]) -> Bool {
       if false {
         false
       } else {
-        let mut found = subexpr_raises(cond, raising) ||
-          subexpr_raises(body, raising)
+        let mut found = subexpr_raises_bound(cond, raising, raising_values) ||
+          subexpr_raises_bound(body, raising, raising_values)
         match else_opt {
           Some(else_expr) =>
-            found = found || subexpr_raises(else_expr, raising)
+            found = found || subexpr_raises_bound(else_expr, raising, raising_values)
           None => ()
         }
         found
@@ -8004,19 +8118,19 @@ fn subexpr_raises(expr : SubExpr, raising : Map[String, Bool]) -> Bool {
       } else {
         let mut found = false
         for (_, init) in binders {
-          found = found || subexpr_raises(init, raising)
+          found = found || subexpr_raises_bound(init, raising, raising_values)
         }
         match cond_opt {
-          Some(cond) => found = found || subexpr_raises(cond, raising)
+          Some(cond) => found = found || subexpr_raises_bound(cond, raising, raising_values)
           None => ()
         }
         for (_, step) in steps {
-          found = found || subexpr_raises(step, raising)
+          found = found || subexpr_raises_bound(step, raising, raising_values)
         }
-        found = found || subexpr_raises(body, raising)
+        found = found || subexpr_raises_bound(body, raising, raising_values)
         match else_opt {
           Some(else_expr) =>
-            found = found || subexpr_raises(else_expr, raising)
+            found = found || subexpr_raises_bound(else_expr, raising, raising_values)
           None => ()
         }
         found
@@ -8025,12 +8139,12 @@ fn subexpr_raises(expr : SubExpr, raising : Map[String, Bool]) -> Bool {
       if false {
         false
       } else {
-        let mut found = subexpr_raises(lo, raising) ||
-          subexpr_raises(hi, raising) ||
-          subexpr_raises(body, raising)
+        let mut found = subexpr_raises_bound(lo, raising, raising_values) ||
+          subexpr_raises_bound(hi, raising, raising_values) ||
+          subexpr_raises_bound(body, raising, raising_values)
         match else_opt {
           Some(else_expr) =>
-            found = found || subexpr_raises(else_expr, raising)
+            found = found || subexpr_raises_bound(else_expr, raising, raising_values)
           None => ()
         }
         found
@@ -8047,17 +8161,17 @@ fn subexpr_raises(expr : SubExpr, raising : Map[String, Bool]) -> Bool {
       if false {
         false
       } else {
-        let mut found = subexpr_raises(iterable, raising)
+        let mut found = subexpr_raises_bound(iterable, raising, raising_values)
         for (_, init) in init_pairs {
-          found = found || subexpr_raises(init, raising)
+          found = found || subexpr_raises_bound(init, raising, raising_values)
         }
         for (_, cont) in continue_pairs {
-          found = found || subexpr_raises(cont, raising)
+          found = found || subexpr_raises_bound(cont, raising, raising_values)
         }
-        found = found || subexpr_raises(body, raising)
+        found = found || subexpr_raises_bound(body, raising, raising_values)
         match else_opt {
           Some(else_expr) =>
-            found = found || subexpr_raises(else_expr, raising)
+            found = found || subexpr_raises_bound(else_expr, raising, raising_values)
           None => ()
         }
         found
@@ -8085,62 +8199,80 @@ fn subexpr_raises(expr : SubExpr, raising : Map[String, Bool]) -> Bool {
     | SClear(_)
     | SFieldArrayClear(_, _)
     | SContainerIter(_) => false
-    SSortBy(_, cmp) => subexpr_raises(cmp, raising)
+    SSortBy(_, cmp) => subexpr_raises_bound(cmp, raising, raising_values)
     SSortByView(receiver, cmp) =>
-      subexpr_raises(receiver, raising) ||
-      subexpr_raises(cmp, raising)
-    SSortByKey(_, map) => subexpr_raises(map, raising)
+      subexpr_raises_bound(receiver, raising, raising_values) ||
+      subexpr_raises_bound(cmp, raising, raising_values)
+    SSortByKey(_, map) => subexpr_raises_bound(map, raising, raising_values)
     SSortByKeyView(receiver, map) =>
-      subexpr_raises(receiver, raising) ||
-      subexpr_raises(map, raising)
+      subexpr_raises_bound(receiver, raising, raising_values) ||
+      subexpr_raises_bound(map, raising, raising_values)
     SCall(name, arguments) =>
-      raising.contains(name) ||
-      subexprs_raises(arguments, raising)
+      raising.contains(name) || is_raising_value(name) ||
+      subexprs_raises_bound(arguments, raising, raising_values)
     SLabelledCall(name, positional, labelled) =>
-      raising.contains(name) ||
-      subexprs_raises(positional, raising) ||
-      subexprs_raises(labelled.map(fn(triple) { triple.1 }), raising)
+      raising.contains(name) || is_raising_value(name) ||
+      subexprs_raises_bound(positional, raising, raising_values) ||
+      subexprs_raises_bound(labelled.map(fn(triple) { triple.1 }), raising, raising_values)
     SCallExpr(callee, arguments) =>
-      subexpr_raises(callee, raising) ||
-      subexprs_raises(arguments, raising)
+      match callee {
+        SVar(name) if is_raising_value(name) => true
+        _ =>
+          subexpr_raises_bound(callee, raising, raising_values) ||
+          subexprs_raises_bound(arguments, raising, raising_values)
+      }
     SBin(_, lhs, rhs) =>
-      subexpr_raises(lhs, raising) || subexpr_raises(rhs, raising)
-    SUn(_, operand) => subexpr_raises(operand, raising)
-    SLet(_, _, rhs, body) =>
-      subexpr_raises(rhs, raising) ||
-      subexpr_raises(body, raising)
-    SLetMut(_, _, rhs, body) =>
-      subexpr_raises(rhs, raising) ||
-      subexpr_raises(body, raising)
+      subexpr_raises_bound(lhs, raising, raising_values) || subexpr_raises_bound(rhs, raising, raising_values)
+    SUn(_, operand) => subexpr_raises_bound(operand, raising, raising_values)
+    SLet(name, ann, rhs, body) =>
+      subexpr_raises_bound(rhs, raising, raising_values) ||
+      with_raising_value(
+        name,
+        match ann {
+          Some(TyFn(_, _, Some(_))) => true
+          _ => false
+        },
+        body,
+      )
+    SLetMut(name, ann, rhs, body) =>
+      subexpr_raises_bound(rhs, raising, raising_values) ||
+      with_raising_value(
+        name,
+        match ann {
+          Some(TyFn(_, _, Some(_))) => true
+          _ => false
+        },
+        body,
+      )
     SLetDiscard(rhs, body) =>
-      subexpr_raises(rhs, raising) ||
-      subexpr_raises(body, raising)
+      subexpr_raises_bound(rhs, raising, raising_values) ||
+      subexpr_raises_bound(body, raising, raising_values)
     SLetPattern(_, rhs, body) =>
-      subexpr_raises(rhs, raising) ||
-      subexpr_raises(body, raising)
+      subexpr_raises_bound(rhs, raising, raising_values) ||
+      subexpr_raises_bound(body, raising, raising_values)
     SIf(cond, then_expr, else_opt) => {
-      let mut found = subexpr_raises(cond, raising) ||
-        subexpr_raises(then_expr, raising)
+      let mut found = subexpr_raises_bound(cond, raising, raising_values) ||
+        subexpr_raises_bound(then_expr, raising, raising_values)
       match else_opt {
         Some(else_expr) =>
-          found = found || subexpr_raises(else_expr, raising)
+          found = found || subexpr_raises_bound(else_expr, raising, raising_values)
         None => ()
       }
       found
     }
     SMatch(scrutinee, cases) => {
-      if subexpr_raises(scrutinee, raising) {
+      if subexpr_raises_bound(scrutinee, raising, raising_values) {
         return true
       }
       for case_ in cases {
         match case_.guard_ {
           Some(guard_expr) =>
-            if subexpr_raises(guard_expr, raising) {
+            if subexpr_raises_bound(guard_expr, raising, raising_values) {
               return true
             }
           None => ()
         }
-        if subexpr_raises(case_.body, raising) {
+        if subexpr_raises_bound(case_.body, raising, raising_values) {
           return true
         }
       }
@@ -8148,29 +8280,29 @@ fn subexpr_raises(expr : SubExpr, raising : Map[String, Bool]) -> Bool {
     }
     SReturn(value_opt) =>
       match value_opt {
-        Some(value) => subexpr_raises(value, raising)
+        Some(value) => subexpr_raises_bound(value, raising, raising_values)
         None => false
       }
     SResume(value_opt) =>
       match value_opt {
-        Some(value) => subexpr_raises(value, raising)
+        Some(value) => subexpr_raises_bound(value, raising, raising_values)
         None => false
       }
     SSeq(exprs, last_expr) =>
-      subexprs_raises(exprs, raising) ||
-      subexpr_raises(last_expr, raising)
-    SAssign(_, rhs, _) => subexpr_raises(rhs, raising)
-    SArrayLit(elements) => subexprs_raises(elements, raising)
+      subexprs_raises_bound(exprs, raising, raising_values) ||
+      subexpr_raises_bound(last_expr, raising, raising_values)
+    SAssign(_, rhs, _) => subexpr_raises_bound(rhs, raising, raising_values)
+    SArrayLit(elements) => subexprs_raises_bound(elements, raising, raising_values)
     SArraySpreadLit(entries) => {
       for (entry, _) in entries {
-        if subexpr_raises(entry, raising) {
+        if subexpr_raises_bound(entry, raising, raising_values) {
           return true
         }
       }
       false
     }
     SListComp(_, iterable, guard_opt, body) => {
-      if subexpr_raises(iterable, raising) {
+      if subexpr_raises_bound(iterable, raising, raising_values) {
         return true
       }
       match guard_opt {
@@ -8180,12 +8312,12 @@ fn subexpr_raises(expr : SubExpr, raising : Map[String, Bool]) -> Bool {
             return true
           }
       }
-      subexpr_raises(body, raising)
+      subexpr_raises_bound(body, raising, raising_values)
     }
-    STupleLit(elements) => subexprs_raises(elements, raising)
+    STupleLit(elements) => subexprs_raises_bound(elements, raising, raising_values)
     SStructLit(_, fields) => {
       for (_, field_expr) in fields {
-        if subexpr_raises(field_expr, raising) {
+        if subexpr_raises_bound(field_expr, raising, raising_values) {
           return true
         }
       }
@@ -8193,172 +8325,172 @@ fn subexpr_raises(expr : SubExpr, raising : Map[String, Bool]) -> Bool {
     }
     SAnonRecordLit(fields, _) => {
       for (_, field_expr) in fields {
-        if subexpr_raises(field_expr, raising) {
+        if subexpr_raises_bound(field_expr, raising, raising_values) {
           return true
         }
       }
       false
     }
     SEnumConstr(_, arguments, labelled) =>
-      subexprs_raises(arguments, raising) ||
-      labelled.any(fn(triple) { subexpr_raises(triple.1, raising) })
+      subexprs_raises_bound(arguments, raising, raising_values) ||
+      labelled.any(fn(triple) { subexpr_raises_bound(triple.1, raising, raising_values) })
     SMethodCall(receiver, _, arguments, labelled) =>
-      subexpr_raises(receiver, raising) ||
-      subexprs_raises(arguments, raising) ||
-      subexprs_raises(labelled.map(fn(triple) { triple.1 }), raising)
+      subexpr_raises_bound(receiver, raising, raising_values) ||
+      subexprs_raises_bound(arguments, raising, raising_values) ||
+      subexprs_raises_bound(labelled.map(fn(triple) { triple.1 }), raising, raising_values)
     SIndexGet(array, index) =>
-      subexpr_raises(array, raising) ||
-      subexpr_raises(index, raising)
+      subexpr_raises_bound(array, raising, raising_values) ||
+      subexpr_raises_bound(index, raising, raising_values)
     SIndexSet(array, index, value, _) =>
-      subexpr_raises(array, raising) ||
-      subexpr_raises(index, raising) ||
-      subexpr_raises(value, raising)
-    SField(receiver, _) => subexpr_raises(receiver, raising)
+      subexpr_raises_bound(array, raising, raising_values) ||
+      subexpr_raises_bound(index, raising, raising_values) ||
+      subexpr_raises_bound(value, raising, raising_values)
+    SField(receiver, _) => subexpr_raises_bound(receiver, raising, raising_values)
     SFieldSet(receiver, _, value, _) =>
-      subexpr_raises(receiver, raising) ||
-      subexpr_raises(value, raising)
-    STupleField(receiver, _) => subexpr_raises(receiver, raising)
-    SLength(target_expr) => subexpr_raises(target_expr, raising)
+      subexpr_raises_bound(receiver, raising, raising_values) ||
+      subexpr_raises_bound(value, raising, raising_values)
+    STupleField(receiver, _) => subexpr_raises_bound(receiver, raising, raising_values)
+    SLength(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
     SPush(target_expr, value) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(value, raising)
-    SPop(target_expr) => subexpr_raises(target_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(value, raising, raising_values)
+    SPop(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
     SAppend(target_expr, other) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(other, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(other, raising, raising_values)
     SMap(target_expr, fun) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(fun, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
     SHashMapFilter(target_expr, fun) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(fun, raising)
-    SIter(target_expr) => subexpr_raises(target_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
+    SIter(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
     SIterConstr(size_hint, next) => {
       let hint_found = match size_hint {
-        Some(hint) => subexpr_raises(hint, raising)
+        Some(hint) => subexpr_raises_bound(hint, raising, raising_values)
         None => false
       }
-      hint_found || subexpr_raises(next, raising)
+      hint_found || subexpr_raises_bound(next, raising, raising_values)
     }
     SIterEmpty => false
-    SAscribe(expr, _) => subexpr_raises(expr, raising)
-    SIterRev(target_expr) => subexpr_raises(target_expr, raising)
-    SIter2(target_expr) => subexpr_raises(target_expr, raising)
+    SAscribe(expr, _) => subexpr_raises_bound(expr, raising, raising_values)
+    SIterRev(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SIter2(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
     SRange(lo, hi, _, _) =>
-      subexpr_raises(lo, raising) || subexpr_raises(hi, raising)
+      subexpr_raises_bound(lo, raising, raising_values) || subexpr_raises_bound(hi, raising, raising_values)
     SIterMap(target_expr, fun) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(fun, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
     SIterFilter(target_expr, fun) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(fun, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
     SIterTake(target_expr, count) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(count, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(count, raising, raising_values)
     SIterDrop(target_expr, count) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(count, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(count, raising, raising_values)
     SIterZip(target_expr, other) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(other, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(other, raising, raising_values)
     SIterConcat(target_expr, other) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(other, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(other, raising, raising_values)
     SIterFindFirst(target_expr, fun) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(fun, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
     SIterAny(target_expr, fun) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(fun, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
     SIterAll(target_expr, fun) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(fun, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
     SArrayAny(target_expr, fun) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(fun, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
     SArrayAll(target_expr, fun) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(fun, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
     SIterFold(target_expr, init, fun) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(init, raising) ||
-      subexpr_raises(fun, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(init, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
     SIterTakeWhile(target_expr, fun) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(fun, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
     SIterDropWhile(target_expr, fun) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(fun, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
     SIterFilterMap(target_expr, fun) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(fun, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
     SIterFlatMap(target_expr, fun) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(fun, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
     SIterMapWhile(target_expr, fun) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(fun, raising)
-    SIterCollect(target_expr) => subexpr_raises(target_expr, raising)
-    SIterCount(target_expr) => subexpr_raises(target_expr, raising)
-    SIterNext(target_expr) => subexpr_raises(target_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
+    SIterCollect(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SIterCount(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SIterNext(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
     SIterEach(target_expr, fun) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(fun, raising)
-    SToString(target_expr) => subexpr_raises(target_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
+    SToString(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
     SToStringRadix(target_expr, radix_expr) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(radix_expr, raising)
-    SByteConv(target_expr) => subexpr_raises(target_expr, raising)
-    SLNot(target_expr) => subexpr_raises(target_expr, raising)
-    SCharFromInt(target_expr) => subexpr_raises(target_expr, raising)
-    SCharToInt(target_expr) => subexpr_raises(target_expr, raising)
-    SCharToUInt(target_expr) => subexpr_raises(target_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(radix_expr, raising, raising_values)
+    SByteConv(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SLNot(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SCharFromInt(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SCharToInt(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SCharToUInt(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
     SBytesMake(len, init) =>
-      subexpr_raises(len, raising) ||
-      subexpr_raises(init, raising)
-    SBytesFromArray(target_expr) => subexpr_raises(target_expr, raising)
+      subexpr_raises_bound(len, raising, raising_values) ||
+      subexpr_raises_bound(init, raising, raising_values)
+    SBytesFromArray(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
     SBytesMakei(len, fun) =>
-      subexpr_raises(len, raising) || subexpr_raises(fun, raising)
+      subexpr_raises_bound(len, raising, raising_values) || subexpr_raises_bound(fun, raising, raising_values)
     SGetView(target_expr, start_opt, end_opt) => {
-      let mut found = subexpr_raises(target_expr, raising)
+      let mut found = subexpr_raises_bound(target_expr, raising, raising_values)
       match start_opt {
-        Some(start) => found = found || subexpr_raises(start, raising)
+        Some(start) => found = found || subexpr_raises_bound(start, raising, raising_values)
         None => ()
       }
       match end_opt {
-        Some(end) => found = found || subexpr_raises(end, raising)
+        Some(end) => found = found || subexpr_raises_bound(end, raising, raising_values)
         None => ()
       }
       found
     }
     SClampedView(target_expr, start_opt, end_opt) => {
-      let mut found = subexpr_raises(target_expr, raising)
+      let mut found = subexpr_raises_bound(target_expr, raising, raising_values)
       match start_opt {
-        Some(start) => found = found || subexpr_raises(start, raising)
+        Some(start) => found = found || subexpr_raises_bound(start, raising, raising_values)
         None => ()
       }
       match end_opt {
-        Some(end) => found = found || subexpr_raises(end, raising)
+        Some(end) => found = found || subexpr_raises_bound(end, raising, raising_values)
         None => ()
       }
       found
     }
-    SStartOffset(target_expr) => subexpr_raises(target_expr, raising)
+    SStartOffset(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
     SUnsafeGet(target_expr, index_expr) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(index_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(index_expr, raising, raising_values)
     SUnsafeSet(target_expr, index_expr, value_expr) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(index_expr, raising) ||
-      subexpr_raises(value_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(index_expr, raising, raising_values) ||
+      subexpr_raises_bound(value_expr, raising, raising_values)
     SUnsafeView(target_expr, start_expr, end_expr) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(start_expr, raising) ||
-      subexpr_raises(end_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(start_expr, raising, raising_values) ||
+      subexpr_raises_bound(end_expr, raising, raising_values)
     SUnsafeMutView(target_expr, start_expr, end_expr) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(start_expr, raising) ||
-      subexpr_raises(end_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(start_expr, raising, raising_values) ||
+      subexpr_raises_bound(end_expr, raising, raising_values)
     SBytesRangeEqual(
       target_expr,
       start_expr,
@@ -8366,18 +8498,18 @@ fn subexpr_raises(expr : SubExpr, raising : Map[String, Bool]) -> Bool {
       other_start_expr,
       len_expr,
     ) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(start_expr, raising) ||
-      subexpr_raises(other_expr, raising) ||
-      subexpr_raises(other_start_expr, raising) ||
-      subexpr_raises(len_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(start_expr, raising, raising_values) ||
+      subexpr_raises_bound(other_expr, raising, raising_values) ||
+      subexpr_raises_bound(other_start_expr, raising, raising_values) ||
+      subexpr_raises_bound(len_expr, raising, raising_values)
     SBytesReadInt(target_expr, index_expr, _) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(index_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(index_expr, raising, raising_values)
     SV128(_, arg_exprs) => {
       let mut found = false
       for arg_expr in arg_exprs {
-        if subexpr_raises(arg_expr, raising) {
+        if subexpr_raises_bound(arg_expr, raising, raising_values) {
           found = true
         }
       }
@@ -8386,50 +8518,50 @@ fn subexpr_raises(expr : SubExpr, raising : Map[String, Bool]) -> Bool {
     SPrim(_, arg_exprs) => {
       let mut found = false
       for arg_expr in arg_exprs {
-        if subexpr_raises(arg_expr, raising) {
+        if subexpr_raises_bound(arg_expr, raising, raising_values) {
           found = true
         }
       }
       found
     }
     SBytesWriteInt(target_expr, index_expr, value_expr, _) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(index_expr, raising) ||
-      subexpr_raises(value_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(index_expr, raising, raising_values) ||
+      subexpr_raises_bound(value_expr, raising, raising_values)
     SBlitFromArray(target_expr, source, dst_offset_opt) => {
-      let mut found = subexpr_raises(target_expr, raising) ||
-        subexpr_raises(source, raising)
+      let mut found = subexpr_raises_bound(target_expr, raising, raising_values) ||
+        subexpr_raises_bound(source, raising, raising_values)
       match dst_offset_opt {
         Some(dst_offset) =>
-          found = found || subexpr_raises(dst_offset, raising)
+          found = found || subexpr_raises_bound(dst_offset, raising, raising_values)
         None => ()
       }
       found
     }
     SFixedArrayFill(target_expr, start, value, len) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(start, raising) ||
-      subexpr_raises(value, raising) ||
-      subexpr_raises(len, raising)
-    SIsSorted(target_expr) => subexpr_raises(target_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(start, raising, raising_values) ||
+      subexpr_raises_bound(value, raising, raising_values) ||
+      subexpr_raises_bound(len, raising, raising_values)
+    SIsSorted(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
     SFixedArrayCopy(dst, dst_offset, src, src_offset, len) =>
-      subexpr_raises(dst, raising) ||
-      subexpr_raises(dst_offset, raising) ||
-      subexpr_raises(src, raising) ||
-      subexpr_raises(src_offset, raising) ||
-      subexpr_raises(len, raising)
+      subexpr_raises_bound(dst, raising, raising_values) ||
+      subexpr_raises_bound(dst_offset, raising, raising_values) ||
+      subexpr_raises_bound(src, raising, raising_values) ||
+      subexpr_raises_bound(src_offset, raising, raising_values) ||
+      subexpr_raises_bound(len, raising, raising_values)
     SUninitMakeWithBlit(src, allocate_len, src_offset, dst_offset, blit_len) =>
-      subexpr_raises(src, raising) ||
-      subexpr_raises(allocate_len, raising) ||
-      subexpr_raises(src_offset, raising) ||
-      subexpr_raises(dst_offset, raising) ||
-      subexpr_raises(blit_len, raising)
+      subexpr_raises_bound(src, raising, raising_values) ||
+      subexpr_raises_bound(allocate_len, raising, raising_values) ||
+      subexpr_raises_bound(src_offset, raising, raising_values) ||
+      subexpr_raises_bound(dst_offset, raising, raising_values) ||
+      subexpr_raises_bound(blit_len, raising, raising_values)
     SUninitMakeAndBlit(src, allocate_len, len, src_offset, dst_offset) =>
-      subexpr_raises(src, raising) ||
-      subexpr_raises(allocate_len, raising) ||
-      subexpr_raises(len, raising) ||
-      subexpr_raises(src_offset, raising) ||
-      subexpr_raises(dst_offset, raising)
+      subexpr_raises_bound(src, raising, raising_values) ||
+      subexpr_raises_bound(allocate_len, raising, raising_values) ||
+      subexpr_raises_bound(len, raising, raising_values) ||
+      subexpr_raises_bound(src_offset, raising, raising_values) ||
+      subexpr_raises_bound(dst_offset, raising, raising_values)
     SUninitMakeWithInitBlit(
       src,
       allocate_len,
@@ -8438,59 +8570,59 @@ fn subexpr_raises(expr : SubExpr, raising : Map[String, Bool]) -> Bool {
       dst_offset,
       blit_len,
     ) =>
-      subexpr_raises(src, raising) ||
-      subexpr_raises(allocate_len, raising) ||
-      subexpr_raises(init, raising) ||
-      subexpr_raises(src_offset, raising) ||
-      subexpr_raises(dst_offset, raising) ||
-      subexpr_raises(blit_len, raising)
+      subexpr_raises_bound(src, raising, raising_values) ||
+      subexpr_raises_bound(allocate_len, raising, raising_values) ||
+      subexpr_raises_bound(init, raising, raising_values) ||
+      subexpr_raises_bound(src_offset, raising, raising_values) ||
+      subexpr_raises_bound(dst_offset, raising, raising_values) ||
+      subexpr_raises_bound(blit_len, raising, raising_values)
     SFixedArrayMakeAndBlit(src, allocate_len, init, len, src_offset, dst_offset) =>
-      subexpr_raises(src, raising) ||
-      subexpr_raises(allocate_len, raising) ||
-      subexpr_raises(init, raising) ||
-      subexpr_raises(len, raising) ||
-      subexpr_raises(src_offset, raising) ||
-      subexpr_raises(dst_offset, raising)
-    STOOwned(target_expr) => subexpr_raises(target_expr, raising)
+      subexpr_raises_bound(src, raising, raising_values) ||
+      subexpr_raises_bound(allocate_len, raising, raising_values) ||
+      subexpr_raises_bound(init, raising, raising_values) ||
+      subexpr_raises_bound(len, raising, raising_values) ||
+      subexpr_raises_bound(src_offset, raising, raising_values) ||
+      subexpr_raises_bound(dst_offset, raising, raising_values)
+    STOOwned(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
     SBytesSubbytes(target_expr, start, end_opt) => {
-      let mut found = subexpr_raises(target_expr, raising) ||
-        subexpr_raises(start, raising)
+      let mut found = subexpr_raises_bound(target_expr, raising, raising_values) ||
+        subexpr_raises_bound(start, raising, raising_values)
       match end_opt {
-        Some(end) => found = found || subexpr_raises(end, raising)
+        Some(end) => found = found || subexpr_raises_bound(end, raising, raising_values)
         None => ()
       }
       found
     }
     SFixedArrayMake(len, init) =>
-      subexpr_raises(len, raising) ||
-      subexpr_raises(init, raising)
-    SUninitMake(len) => subexpr_raises(len, raising)
-    SArrayUnsafeMakeUninit(len) => subexpr_raises(len, raising)
+      subexpr_raises_bound(len, raising, raising_values) ||
+      subexpr_raises_bound(init, raising, raising_values)
+    SUninitMake(len) => subexpr_raises_bound(len, raising, raising_values)
+    SArrayUnsafeMakeUninit(len) => subexpr_raises_bound(len, raising, raising_values)
     STraitStaticCall(_, _, arguments) =>
-      subexprs_raises(arguments, raising)
+      subexprs_raises_bound(arguments, raising, raising_values)
     SFixedArrayMakei(len, fun) =>
-      subexpr_raises(len, raising) || subexpr_raises(fun, raising)
+      subexpr_raises_bound(len, raising, raising_values) || subexpr_raises_bound(fun, raising, raising_values)
     SArrayMakei(len, fun) =>
-      subexpr_raises(len, raising) || subexpr_raises(fun, raising)
+      subexpr_raises_bound(len, raising, raising_values) || subexpr_raises_bound(fun, raising, raising_values)
     SReadOnlyArrayMakei(len, fun) =>
-      subexpr_raises(len, raising) || subexpr_raises(fun, raising)
+      subexpr_raises_bound(len, raising, raising_values) || subexpr_raises_bound(fun, raising, raising_values)
     SFixedArrayFromArray(target_expr) =>
-      subexpr_raises(target_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values)
     SReadOnlyArrayFromArray(target_expr) =>
-      subexpr_raises(target_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values)
     SArrayFromFixedArray(target_expr) =>
-      subexpr_raises(target_expr, raising)
-    SIsEmpty(target_expr) => subexpr_raises(target_expr, raising)
-    SStringToBytes(target_expr) => subexpr_raises(target_expr, raising)
-    SHashMapNew(seed) => subexpr_raises(seed, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values)
+    SIsEmpty(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SStringToBytes(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SHashMapNew(seed) => subexpr_raises_bound(seed, raising, raising_values)
     SRegexMatch(target_expr, _, _) =>
-      subexpr_raises(target_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values)
     SLexScan(receiver, _, _, cases) => {
-      if subexpr_raises(receiver, raising) {
+      if subexpr_raises_bound(receiver, raising, raising_values) {
         return true
       }
       for case_ in cases {
-        if subexpr_raises(case_.body, raising) {
+        if subexpr_raises_bound(case_.body, raising, raising_values) {
           return true
         }
       }
@@ -8500,221 +8632,221 @@ fn subexpr_raises(expr : SubExpr, raising : Map[String, Bool]) -> Bool {
       let mut found = false
       for (key, value) in entries {
         found = found ||
-          subexpr_raises(key, raising) ||
-          subexpr_raises(value, raising)
+          subexpr_raises_bound(key, raising, raising_values) ||
+          subexpr_raises_bound(value, raising, raising_values)
       }
       found
     }
-    SHashSetNew(seed) => subexpr_raises(seed, raising)
+    SHashSetNew(seed) => subexpr_raises_bound(seed, raising, raising_values)
     SHashMapSet(_, key, value) =>
-      subexpr_raises(key, raising) ||
-      subexpr_raises(value, raising)
+      subexpr_raises_bound(key, raising, raising_values) ||
+      subexpr_raises_bound(value, raising, raising_values)
     SHashMapGet(target_expr, key) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(key, raising)
-    SContainerRemove(_, arg) => subexpr_raises(arg, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(key, raising, raising_values)
+    SContainerRemove(_, arg) => subexpr_raises_bound(arg, raising, raising_values)
     SHashMapContains(target_expr, key) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(key, raising)
-    SHashSetInsert(_, value) => subexpr_raises(value, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(key, raising, raising_values)
+    SHashSetInsert(_, value) => subexpr_raises_bound(value, raising, raising_values)
     SHashSetContains(target_expr, value) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(value, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(value, raising, raising_values)
     SHashSetAlgebra(_, target_expr, other_expr) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(other_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(other_expr, raising, raising_values)
     SHashSetPredicate(_, target_expr, other_expr) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(other_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(other_expr, raising, raising_values)
     SHashMapMerge(target_expr, other_expr) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(other_expr, raising)
-    SContainerRetain(_, fun) => subexpr_raises(fun, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(other_expr, raising, raising_values)
+    SContainerRetain(_, fun) => subexpr_raises_bound(fun, raising, raising_values)
     SHashMapGetOrDefault(target_expr, key, default) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(key, raising) ||
-      subexpr_raises(default, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(key, raising, raising_values) ||
+      subexpr_raises_bound(default, raising, raising_values)
     SHashMapUpdate(_, key, fun) =>
-      subexpr_raises(key, raising) || subexpr_raises(fun, raising)
-    SHashMapRemoveAndGet(_, key) => subexpr_raises(key, raising)
+      subexpr_raises_bound(key, raising, raising_values) || subexpr_raises_bound(fun, raising, raising_values)
+    SHashMapRemoveAndGet(_, key) => subexpr_raises_bound(key, raising, raising_values)
     SHashMapGetOrInit(_, key, fun) =>
-      subexpr_raises(key, raising) || subexpr_raises(fun, raising)
+      subexpr_raises_bound(key, raising, raising_values) || subexpr_raises_bound(fun, raising, raising_values)
     SHashMapUpdateOrDefault(_, key, default, fun) =>
-      subexpr_raises(key, raising) ||
-      subexpr_raises(default, raising) ||
-      subexpr_raises(fun, raising)
-    SHashMapEach(_, fun) => subexpr_raises(fun, raising)
+      subexpr_raises_bound(key, raising, raising_values) ||
+      subexpr_raises_bound(default, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
+    SHashMapEach(_, fun) => subexpr_raises_bound(fun, raising, raising_values)
     SHashMapFilter(target_expr, fun) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(fun, raising)
-    SHashMapToArray(target_expr) => subexpr_raises(target_expr, raising)
-    SHashMapFromIter(target_expr) => subexpr_raises(target_expr, raising)
-    SHashMapKeys(target_expr) => subexpr_raises(target_expr, raising)
-    SHashMapValues(target_expr) => subexpr_raises(target_expr, raising)
-    SPrint(target_expr, _) => subexpr_raises(target_expr, raising)
-    SInspect(target_expr, _) => subexpr_raises(target_expr, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(fun, raising, raising_values)
+    SHashMapToArray(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SHashMapFromIter(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SHashMapKeys(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SHashMapValues(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SPrint(target_expr, _) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SInspect(target_expr, _) => subexpr_raises_bound(target_expr, raising, raising_values)
     STemplateWrite(target_expr, parts) => {
-      let mut found = subexpr_raises(target_expr, raising)
+      let mut found = subexpr_raises_bound(target_expr, raising, raising_values)
       for part in parts {
-        found = found || subexpr_raises(part, raising)
+        found = found || subexpr_raises_bound(part, raising, raising_values)
       }
       found
     }
     SAssertEq(lhs, rhs) =>
-      subexpr_raises(lhs, raising) || subexpr_raises(rhs, raising)
-    SAssertTrue(target_expr) => subexpr_raises(target_expr, raising)
-    SAssertFalse(target_expr) => subexpr_raises(target_expr, raising)
-    SDebugAssert(target_expr) => subexpr_raises(target_expr, raising)
-    SParseInt(target_expr) => subexpr_raises(target_expr, raising)
-    SParseInt64(target_expr) => subexpr_raises(target_expr, raising)
-    SParseUInt(target_expr) => subexpr_raises(target_expr, raising)
-    SParseUInt64(target_expr) => subexpr_raises(target_expr, raising)
-    SParseDouble(target_expr) => subexpr_raises(target_expr, raising)
-    SGetenv(target_expr) => subexpr_raises(target_expr, raising)
+      subexpr_raises_bound(lhs, raising, raising_values) || subexpr_raises_bound(rhs, raising, raising_values)
+    SAssertTrue(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SAssertFalse(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SDebugAssert(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SParseInt(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SParseInt64(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SParseUInt(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SParseUInt64(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SParseDouble(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SGetenv(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
     SSetenv(key_expr, value_expr) =>
-      subexpr_raises(key_expr, raising) ||
-      subexpr_raises(value_expr, raising)
-    SUnsetenv(target_expr) => subexpr_raises(target_expr, raising)
-    SFileRead(target_expr) => subexpr_raises(target_expr, raising)
+      subexpr_raises_bound(key_expr, raising, raising_values) ||
+      subexpr_raises_bound(value_expr, raising, raising_values)
+    SUnsetenv(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SFileRead(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
     SFileWrite(path_expr, data_expr) =>
-      subexpr_raises(path_expr, raising) ||
-      subexpr_raises(data_expr, raising)
-    SFileExists(target_expr) => subexpr_raises(target_expr, raising)
+      subexpr_raises_bound(path_expr, raising, raising_values) ||
+      subexpr_raises_bound(data_expr, raising, raising_values)
+    SFileExists(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
     SGet(target_expr, index) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(index, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(index, raising, raising_values)
     SSet(target_expr, index, value) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(index, raising) ||
-      subexpr_raises(value, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(index, raising, raising_values) ||
+      subexpr_raises_bound(value, raising, raising_values)
     SContains(target_expr, value) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(value, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(value, raising, raising_values)
     SSlice(target_expr, start, end_opt) => {
-      let mut found = subexpr_raises(target_expr, raising) ||
-        subexpr_raises(start, raising)
+      let mut found = subexpr_raises_bound(target_expr, raising, raising_values) ||
+        subexpr_raises_bound(start, raising, raising_values)
       match end_opt {
-        Some(end) => found = found || subexpr_raises(end, raising)
+        Some(end) => found = found || subexpr_raises_bound(end, raising, raising_values)
         None => ()
       }
       found
     }
-    SRev(target_expr) => subexpr_raises(target_expr, raising)
-    SCopy(target_expr) => subexpr_raises(target_expr, raising)
+    SRev(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SCopy(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
     SContainsAll(target_expr, other) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(other, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(other, raising, raising_values)
     SConcat(target_expr, other) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(other, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(other, raising, raising_values)
     SArrayView(target_expr, start_opt, end_opt) => {
-      let mut found = subexpr_raises(target_expr, raising)
+      let mut found = subexpr_raises_bound(target_expr, raising, raising_values)
       match start_opt {
-        Some(start) => found = found || subexpr_raises(start, raising)
+        Some(start) => found = found || subexpr_raises_bound(start, raising, raising_values)
         None => ()
       }
       match end_opt {
-        Some(end) => found = found || subexpr_raises(end, raising)
+        Some(end) => found = found || subexpr_raises_bound(end, raising, raising_values)
         None => ()
       }
       found
     }
     SMutArrayView(target_expr, start_opt, end_opt) => {
-      let mut found = subexpr_raises(target_expr, raising)
+      let mut found = subexpr_raises_bound(target_expr, raising, raising_values)
       match start_opt {
-        Some(start) => found = found || subexpr_raises(start, raising)
+        Some(start) => found = found || subexpr_raises_bound(start, raising, raising_values)
         None => ()
       }
       match end_opt {
-        Some(end) => found = found || subexpr_raises(end, raising)
+        Some(end) => found = found || subexpr_raises_bound(end, raising, raising_values)
         None => ()
       }
       found
     }
     SExactView(target_expr, start_opt, end_opt) => {
-      let mut found = subexpr_raises(target_expr, raising)
+      let mut found = subexpr_raises_bound(target_expr, raising, raising_values)
       match start_opt {
-        Some(start) => found = found || subexpr_raises(start, raising)
+        Some(start) => found = found || subexpr_raises_bound(start, raising, raising_values)
         None => ()
       }
       match end_opt {
-        Some(end) => found = found || subexpr_raises(end, raising)
+        Some(end) => found = found || subexpr_raises_bound(end, raising, raising_values)
         None => ()
       }
       found
     }
     SSubstring(target_expr, start, end_opt) => {
-      let mut found = subexpr_raises(target_expr, raising) ||
-        subexpr_raises(start, raising)
+      let mut found = subexpr_raises_bound(target_expr, raising, raising_values) ||
+        subexpr_raises_bound(start, raising, raising_values)
       match end_opt {
-        Some(end) => found = found || subexpr_raises(end, raising)
+        Some(end) => found = found || subexpr_raises_bound(end, raising, raising_values)
         None => ()
       }
       found
     }
     SStringFind(target_expr, sub) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(sub, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(sub, raising, raising_values)
     SStringSplit(target_expr, sep) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(sep, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(sep, raising, raising_values)
     SStringTrim(target_expr, chars_opt, _) => {
-      let mut found = subexpr_raises(target_expr, raising)
+      let mut found = subexpr_raises_bound(target_expr, raising, raising_values)
       match chars_opt {
-        Some(chars) => found = found || subexpr_raises(chars, raising)
+        Some(chars) => found = found || subexpr_raises_bound(chars, raising, raising_values)
         None => ()
       }
       found
     }
-    SStringCase(target_expr, _) => subexpr_raises(target_expr, raising)
-    SStringCodeUnits(target_expr) => subexpr_raises(target_expr, raising)
-    SStringViewIter(target_expr) => subexpr_raises(target_expr, raising)
-    SStringIter(target_expr) => subexpr_raises(target_expr, raising)
-    SStringCodeUnitIter(target_expr) => subexpr_raises(target_expr, raising)
+    SStringCase(target_expr, _) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SStringCodeUnits(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SStringViewIter(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SStringIter(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
+    SStringCodeUnitIter(target_expr) => subexpr_raises_bound(target_expr, raising, raising_values)
     SStringRangeEqual(s, start, other, other_start, len) => {
-      let mut found = subexpr_raises(s, raising)
-      found = found || subexpr_raises(start, raising)
-      found = found || subexpr_raises(other, raising)
-      found = found || subexpr_raises(other_start, raising)
-      found = found || subexpr_raises(len, raising)
+      let mut found = subexpr_raises_bound(s, raising, raising_values)
+      found = found || subexpr_raises_bound(start, raising, raising_values)
+      found = found || subexpr_raises_bound(other, raising, raising_values)
+      found = found || subexpr_raises_bound(other_start, raising, raising_values)
+      found = found || subexpr_raises_bound(len, raising, raising_values)
       found
     }
-    SRaise(_, _, args) => subexprs_raises(args, raising)
+    SRaise(_, _, args) => subexprs_raises_bound(args, raising, raising_values)
     SWhileIs(scrutinee, _, body, else_opt, label) =>
       if false {
         false
       } else {
-        let mut found = subexpr_raises(scrutinee, raising) ||
-          subexpr_raises(body, raising)
+        let mut found = subexpr_raises_bound(scrutinee, raising, raising_values) ||
+          subexpr_raises_bound(body, raising, raising_values)
         match else_opt {
           Some(else_expr) =>
-            found = found || subexpr_raises(else_expr, raising)
+            found = found || subexpr_raises_bound(else_expr, raising, raising_values)
           None => ()
         }
         found
       }
     SDefer(deferred, body) =>
-      subexpr_raises(deferred, raising) ||
-      subexpr_raises(body, raising)
+      subexpr_raises_bound(deferred, raising, raising_values) ||
+      subexpr_raises_bound(body, raising, raising_values)
     SErrDefer(deferred, body) =>
-      subexpr_raises(deferred, raising) ||
-      subexpr_raises(body, raising)
+      subexpr_raises_bound(deferred, raising, raising_values) ||
+      subexpr_raises_bound(body, raising, raising_values)
     SFixedArrayFillChecked(target_expr, start, value, end_opt) => {
-      let mut found = subexpr_raises(target_expr, raising) ||
-        subexpr_raises(start, raising) ||
-        subexpr_raises(value, raising)
+      let mut found = subexpr_raises_bound(target_expr, raising, raising_values) ||
+        subexpr_raises_bound(start, raising, raising_values) ||
+        subexpr_raises_bound(value, raising, raising_values)
       match end_opt {
-        Some(end) => found = found || subexpr_raises(end, raising)
+        Some(end) => found = found || subexpr_raises_bound(end, raising, raising_values)
         None => ()
       }
       found
     }
     SFixedArrayBlitFromBytes(target_expr, bytes_offset, src, src_offset, length) =>
-      subexpr_raises(target_expr, raising) ||
-      subexpr_raises(bytes_offset, raising) ||
-      subexpr_raises(src, raising) ||
-      subexpr_raises(src_offset, raising) ||
-      subexpr_raises(length, raising)
+      subexpr_raises_bound(target_expr, raising, raising_values) ||
+      subexpr_raises_bound(bytes_offset, raising, raising_values) ||
+      subexpr_raises_bound(src, raising, raising_values) ||
+      subexpr_raises_bound(src_offset, raising, raising_values) ||
+      subexpr_raises_bound(length, raising, raising_values)
   }
 }
 
@@ -8751,17 +8883,19 @@ fn seed_checked_err_ty(
     for func in program.funcs {
       if !raising.contains(func.name) {
         match func.body {
-          Some(body) if subexpr_raises(body, raising) => {
-            raising.set(func.name, true)
-            changed = true
-          }
-          _ => ()
+          Some(body) =>
+            if subexpr_raises_params(body, func.params, raising) {
+              raising.set(func.name, true)
+              changed = true
+            }
+          None => ()
         }
       }
     }
     for impl_decl in program.impls {
       let name = impl_func_name(impl_decl)
-      if !raising.contains(name) && subexpr_raises(impl_decl.body, raising) {
+      if !raising.contains(name) &&
+        subexpr_raises_params(impl_decl.body, impl_decl.params, raising) {
         raising.set(name, true)
         changed = true
       }
@@ -20792,8 +20926,9 @@ fn check_expr_mut_try(
         }
         _ => ()
       }
-      let elem_ty = match target_typed.ty {
-        ResArray(elem) => elem
+      let (elem_ty, is_readonly) = match target_typed.ty {
+        ResArray(elem) => (elem, false)
+        ResReadOnlyArray(elem) => (elem, true)
         ResNever =>
           raise FrontendError("'.map()' target: expression never returns")
         other =>
@@ -20816,7 +20951,14 @@ fn check_expr_mut_try(
               "'.map()' function must take one \{res_name(elem_ty)} argument, found \{res_name(fun_typed.ty)}",
             )
           }
-          mk(TEMap(target_typed, fun_typed), ResArray(ret))
+          // `ReadOnlyArray::map` returns a `ReadOnlyArray` (core);
+          // its value representation is the same `{ buf, len }`
+          // shell as `Array`, so `lower_map` needs no separate path.
+          if is_readonly {
+            mk(TEMap(target_typed, fun_typed), ResReadOnlyArray(ret))
+          } else {
+            mk(TEMap(target_typed, fun_typed), ResArray(ret))
+          }
         }
         other =>
           raise FrontendError(
@@ -36698,6 +36840,53 @@ fn resolve_imported_package(
       ),
     )
   }
+  // Substitute this package's nested imports' `pub` zero-parameter
+  // type aliases (`pub type Fd = @types.Fd` in `fd_util`, spelled
+  // `fd_util__Fd` in this package's signatures) into its own
+  // declarations before the surface is built: as a dependency the
+  // package never goes through `check_program_with_imports`, so
+  // without this the alias spelling survives into the importer's
+  // merged tables and fails resolution there. Merged declarations
+  // of nested imports were already substituted in their own
+  // `resolve_imported_package` pass.
+  let nested_type_aliases : Map[String, Ty] = Map([])
+  for surface in nested.values() {
+    for (name, target) in surface.type_aliases.to_array() {
+      nested_type_aliases.set(name, target)
+    }
+  }
+  let imported = if nested_type_aliases.length() == 0 {
+    imported
+  } else {
+    let funcs : Array[SubFunc] = []
+    for func in imported.funcs {
+      funcs.push(subst_func_type_aliases(func, nested_type_aliases))
+    }
+    let impls : Array[SubImpl] = []
+    for decl in imported.impls {
+      impls.push(subst_impl_type_aliases(decl, nested_type_aliases))
+    }
+    let structs : Array[SubStruct] = []
+    for decl in imported.structs {
+      structs.push(subst_struct_type_aliases(decl, nested_type_aliases))
+    }
+    let enums : Array[SubEnum] = []
+    for decl in imported.enums {
+      enums.push(subst_enum_type_aliases(decl, nested_type_aliases))
+    }
+    let consts : Array[SubConstDecl] = []
+    for decl in imported.consts {
+      consts.push(subst_const_type_aliases(decl, nested_type_aliases))
+    }
+    {
+      ..imported,
+      funcs,
+      impls,
+      structs,
+      enums,
+      consts,
+    }
+  }
   // A using binding must name a symbol of the package it imports:
   // a function or constant for `Value`/`Const`, a type/trait for
   // `Type`/`Trait` (the latter checked by mangled name against the
@@ -37255,6 +37444,35 @@ fn merge_reexports(
           self_merged = true
         }
       }
+      // A nested surface's self type may not have been merged yet
+      // when this runs (the top-level loop merges only its direct
+      // imports' types, and `merge_reexports` runs before the
+      // nested surface's types are pulled in). An impl whose self
+      // type is declared by this same surface is self-contained:
+      // treat it as merged and let `merge_dependencies` pull the
+      // type and the body dependencies in on demand.
+      if !self_merged {
+        for candidate in surface.structs {
+          if candidate.name == self_name {
+            self_merged = true
+          }
+        }
+        for candidate in surface.enums {
+          if candidate.name == self_name {
+            self_merged = true
+          }
+        }
+        for candidate in surface.private_structs {
+          if candidate.name == self_name {
+            self_merged = true
+          }
+        }
+        for candidate in surface.private_enums {
+          if candidate.name == self_name {
+            self_merged = true
+          }
+        }
+      }
       let mut trait_merged = false
       for candidate in merged_traits {
         if candidate.name == decl.trait_name {
@@ -37264,6 +37482,15 @@ fn merge_reexports(
       // A prelude operator trait (`Add`, `Sub`, ...) is synthesized
       // by typecheck, so an impl of it merges on the self type alone.
       if is_operator_trait_name(decl.trait_name) {
+        trait_merged = true
+      }
+      // Prelude traits (`Show` / `Eq` / `Hash` / `Compare` /
+      // `Logger`) are likewise synthesized by typecheck and never
+      // appear as merged `SubTrait` declarations, so an impl of
+      // one (e.g. `impl Show for OsError` calling a nested
+      // `@errno.errno_to_string`) must merge on the self type
+      // alone or its body never reaches `merge_dependencies`.
+      if is_prelude_trait_name(decl.trait_name) {
         trait_merged = true
       }
       if self_merged && trait_merged {
@@ -42965,6 +43192,18 @@ fn check_program_with_imports(
       }
     }
   }
+  // The main package's own `pub` aliases are expanded at
+  // extraction (`pub type Fd = @types.Fd` in `fd_util` becomes
+  // `types__Fd` in every main-package signature), so the alias
+  // target is equally visible through the main package's own
+  // declarations and must not be hidden either.
+  for (_, alias_) in ctx.type_aliases.to_array() {
+    let names : Array[String] = []
+    collect_ty_names(alias_.target, names)
+    for name in names {
+      hidden_types.remove(name)
+    }
+  }
   // The main package may itself declare a private symbol under a
   // mangled name that an imported package also declares privately
   // (e.g. `fn @fd_util.Fd::from_unix` in `event_loop/fs.mbt` and
@@ -43490,7 +43729,15 @@ fn check_top_lets(
   let degraded : Array[SubConstDecl] = []
   for decl in program.consts {
     match decl.init {
-      Some(_) => degraded.push(decl)
+      Some(_) =>
+        // A `Unit` top-level `let` needs no storage slot: reads of
+        // it lower to `None` without touching a global, so
+        // degrading it would only allocate a `Unit` global that
+        // `value_type` cannot represent. Drop it here so neither
+        // the initializer check nor `mb_init_top_lets` sees it.
+        if !(decl.ty is TyUnit) {
+          degraded.push(decl)
+        }
       None => ()
     }
   }
@@ -44689,7 +44936,7 @@ fn canonical_variant_name(
             None => {
               let mut resolved = variant
               for candidate in decl.variants {
-                if last_segment(candidate.name) == variant {
+                if last_segment(candidate.name) == last_segment(variant) {
                   resolved = candidate.name
                 }
               }
@@ -45774,10 +46021,15 @@ fn check_program_with_foreign_abstracts(
         let parts = func.name.split("::").to_array()
         let method_name = parts[parts.length() - 1].to_owned()
         let key = builtin_method_key(last_segment(recv), method_name)
-        if builtin_methods.contains(key) {
-          raise FrontendError("duplicate builtin method '\{key}'")
+        // First declaration wins: the same `(receiver, method)`
+        // may be declared by two merged packages (e.g. `Fd::from_unix`
+        // in `fd_util` and a local `@fd_util.Fd::from_unix` in
+        // `event_loop/fs.mbt`); both bodies are identical `%identity`
+        // shims, and the merge already dedupes by internal name, so
+        // the dot-call dispatch table just keeps the first.
+        if !builtin_methods.contains(key) {
+          builtin_methods.set(key, func)
         }
-        builtin_methods.set(key, func)
         // `#alias(name)` on a `Type::method` declaration (core
         // `buffer`: `#alias(contents)` on `Buffer::to_bytes`) makes
         // the alias a second dot-call spelling of the same

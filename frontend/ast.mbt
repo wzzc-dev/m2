@@ -4952,6 +4952,16 @@ fn pattern_bound_names(pattern : @syntax.Pattern) -> Array[String] {
       }
       names
     }
+    // Bitstring constructors (`u32le(mask)`, `i64le(kind)`, ...):
+    // the binder is a primitive name, not a binding; the names
+    // live in the argument patterns.
+    SpecialConstr(args~, ..) => {
+      let names : Array[String] = []
+      for arg in args.to_array() {
+        push_all_names(names, pattern_bound_names(arg.pat))
+      }
+      names
+    }
     _ => []
   }
 }
@@ -11551,8 +11561,19 @@ fn extract_fun(
     // `pub` function can call a (possibly non-`pub`) sibling helper
     // without the merge having to rename declarations after the
     // fact. The importing package itself keeps bare names.
+    // A foreign-abstract receiver already carries the package
+    // prefix in `bare_name` (`prefix_named_type` in the receiver
+    // branch above, e.g. `event_loop__Job::openat`); prefixing
+    // again would double it and the caller's `builtin_methods`
+    // index (keyed on the single-prefixed spelling) would never
+    // find the declaration.
     name: match ctx.name_prefix {
-      Some(alias_) => imported_name(alias_, bare_name)
+      Some(alias_) =>
+        if bare_name.contains("__") {
+          bare_name
+        } else {
+          imported_name(alias_, bare_name)
+        }
       None => bare_name
     },
     type_params,
