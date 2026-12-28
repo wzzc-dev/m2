@@ -2585,6 +2585,25 @@ fn string_units(text : String) -> Array[Int32] {
 }
 
 ///|
+/// Fold a constant string expression (a plain `SStringLit`, or a
+/// `+` chain of literal parts produced by a multiline string with
+/// no holes, or an interpolated string whose parts are all
+/// literals) to its UTF-16 code units, or `None` when any part is
+/// dynamic. Used for literal-only positions such as `inspect`'s
+/// `content~` argument.
+fn const_string_units(expr : SubExpr) -> Array[Int32]? {
+  match expr {
+    SStringLit(units) => Some(units)
+    SBin("+", lhs, rhs) =>
+      match (const_string_units(lhs), const_string_units(rhs)) {
+        (Some(a), Some(b)) => Some(a + b)
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
 /// Decode a parser string literal into UTF-16 code units. The parser
 /// keeps the raw escape text (`"a\nb"` arrives as the characters
 /// `a`, `\`, `n`, `b`); supported escapes are `\n`, `\t`, `\r`, `\\`,
@@ -7610,9 +7629,9 @@ fn extract_expr(
                   )
                 None => ()
               }
-              match label_value {
-                SStringLit(units) => content = Some(units)
-                _ =>
+              match const_string_units(label_value) {
+                Some(units) => content = Some(units)
+                None =>
                   raise error_at(
                     loc, "'inspect' 'content~' must be a string literal in the subset",
                   )
