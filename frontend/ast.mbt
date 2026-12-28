@@ -9986,10 +9986,29 @@ fn extract_expr(
             // Iter chain; anything else is a typecheck error.
             SIterCollect(extract_expr(self, ctx))
           } else if method_name.name == "count" {
-            if args.length() != 0 {
+            if args.length() == 1 {
+              // A one-argument `count(value)` on a container with a
+              // declared `Type::count(self, value)` (Array /
+              // ArrayView) routes to the ordinary method call;
+              // the zero-argument spelling is the Iter builtin.
+              if has_builtin_method_with_arity(ctx, "count", 1) {
+                let (arguments, labelled) = extract_call_args(args, loc, ctx)
+                SMethodCall(
+                  extract_expr(self, ctx),
+                  "count",
+                  arguments,
+                  labelled,
+                )
+              } else {
+                raise error_at(
+                  loc, "'.count()' takes no arguments in the subset",
+                )
+              }
+            } else if args.length() != 0 {
               raise error_at(loc, "'.count()' takes no arguments in the subset")
+            } else {
+              SIterCount(extract_expr(self, ctx))
             }
-            SIterCount(extract_expr(self, ctx))
           } else if method_name.name == "next" {
             if args.length() != 0 {
               raise error_at(loc, "'.next()' takes no arguments in the subset")
