@@ -11058,87 +11058,116 @@ fn extract_expr(
               receiver => SSortByKeyView(receiver, map)
             }
           } else if method_name.name == "blit_to" {
-            // Core `FixedArray::blit_to(self, dst, len~, src_offset~?,
-            // dst_offset~?)`: bounds-checked bulk copy, desugared to
-            // the unchecked `SFixedArrayCopy` (dst, dst_offset, self,
-            // src_offset, len) — the bounds guard is the caller's
-            // responsibility in the subset, mirroring the
-            // `unsafe_blit` spellings. `len~` is required; offsets
-            // default to 0. `Array::blit_to` (which grows the
-            // destination) stays rejected at typecheck: the copy
-            // node requires a `FixedArray`/`UninitializedArray`
-            // destination family here.
-            let mut dst : SubExpr? = None
-            let mut len : SubExpr? = None
-            let mut src_offset : SubExpr? = None
-            let mut dst_offset : SubExpr? = None
-            for arg in args.to_array() {
-              match arg.kind {
-                Positional =>
-                  if dst is Some(_) {
-                    raise error_at(
-                      loc, "'.blit_to()' takes exactly one positional 'dst' argument in the subset",
-                    )
-                  } else {
-                    dst = Some(extract_expr(arg.value, ctx))
-                  }
-                Labelled(label) =>
-                  match label.name {
-                    "len" =>
-                      if len is Some(_) {
-                        raise error_at(
-                          loc, "duplicate 'len~' argument for '.blit_to()' in the subset",
-                        )
-                      } else {
-                        len = Some(extract_expr(arg.value, ctx))
-                      }
-                    "src_offset" =>
-                      if src_offset is Some(_) {
-                        raise error_at(
-                          loc, "duplicate 'src_offset~' argument for '.blit_to()' in the subset",
-                        )
-                      } else {
-                        src_offset = Some(extract_expr(arg.value, ctx))
-                      }
-                    "dst_offset" =>
-                      if dst_offset is Some(_) {
-                        raise error_at(
-                          loc, "duplicate 'dst_offset~' argument for '.blit_to()' in the subset",
-                        )
-                      } else {
-                        dst_offset = Some(extract_expr(arg.value, ctx))
-                      }
-                    _ =>
+            // `Array::blit_to` / `ArrayView::blit_to` take one
+            // positional `dst` and only optional offsets (no
+            // `len~`); they grow the destination and dispatch by
+            // declaration. `FixedArray::blit_to` always carries a
+            // `len~`, so the absence of `len~` distinguishes the
+            // two families at extraction.
+            let has_len_label = args
+              .to_array()
+              .any(fn(arg) {
+                match arg.kind {
+                  Labelled(label) => label.name == "len"
+                  _ => false
+                }
+              })
+            if !has_len_label &&
+              (
+                ctx.builtin_methods.contains("Array::blit_to") ||
+                ctx.builtin_methods.contains("ArrayView::blit_to")
+              ) {
+              // Receiver-typed dispatch at typecheck: `SMethodCall`
+              // resolves `Array::blit_to` vs `ArrayView::blit_to`
+              // from the receiver type and forwards the labelled
+              // offsets through `check_builtin_method_call`.
+              let (arguments, labelled) = extract_call_args(args, loc, ctx)
+              SMethodCall(
+                extract_expr(self, ctx),
+                "blit_to",
+                arguments,
+                labelled,
+              )
+            } else {
+              // Core `FixedArray::blit_to(self, dst, len~, src_offset~?,
+              // dst_offset~?)`: bounds-checked bulk copy, desugared to
+              // the unchecked `SFixedArrayCopy` (dst, dst_offset, self,
+              // src_offset, len) — the bounds guard is the caller's
+              // responsibility in the subset, mirroring the
+              // `unsafe_blit` spellings. `len~` is required; offsets
+              // default to 0.
+              let mut dst : SubExpr? = None
+              let mut len : SubExpr? = None
+              let mut src_offset : SubExpr? = None
+              let mut dst_offset : SubExpr? = None
+              for arg in args.to_array() {
+                match arg.kind {
+                  Positional =>
+                    if dst is Some(_) {
                       raise error_at(
-                        loc,
-                        "'.blit_to()' only takes 'len~', 'src_offset~' and 'dst_offset~' labelled arguments in the subset, got '\{label.name}~'",
+                        loc, "'.blit_to()' takes exactly one positional 'dst' argument in the subset",
                       )
-                  }
+                    } else {
+                      dst = Some(extract_expr(arg.value, ctx))
+                    }
+                  Labelled(label) =>
+                    match label.name {
+                      "len" =>
+                        if len is Some(_) {
+                          raise error_at(
+                            loc, "duplicate 'len~' argument for '.blit_to()' in the subset",
+                          )
+                        } else {
+                          len = Some(extract_expr(arg.value, ctx))
+                        }
+                      "src_offset" =>
+                        if src_offset is Some(_) {
+                          raise error_at(
+                            loc, "duplicate 'src_offset~' argument for '.blit_to()' in the subset",
+                          )
+                        } else {
+                          src_offset = Some(extract_expr(arg.value, ctx))
+                        }
+                      "dst_offset" =>
+                        if dst_offset is Some(_) {
+                          raise error_at(
+                            loc, "duplicate 'dst_offset~' argument for '.blit_to()' in the subset",
+                          )
+                        } else {
+                          dst_offset = Some(extract_expr(arg.value, ctx))
+                        }
+                      _ =>
+                        raise error_at(
+                          loc,
+                          "'.blit_to()' only takes 'len~', 'src_offset~' and 'dst_offset~' labelled arguments in the subset, got '\{label.name}~'",
+                        )
+                    }
+                  _ =>
+                    raise error_at(
+                      loc, "labelled/optional arguments are not supported in the subset",
+                    )
+                }
+              }
+              match (dst, len) {
+                (Some(dst_expr), Some(len_expr)) =>
+                  SFixedArrayCopy(
+                    dst_expr,
+                    match dst_offset {
+                      Some(offset) => offset
+                      None => SIntLit(0)
+                    },
+                    extract_expr(self, ctx),
+                    match src_offset {
+                      Some(offset) => offset
+                      None => SIntLit(0)
+                    },
+                    len_expr,
+                  )
                 _ =>
                   raise error_at(
-                    loc, "labelled/optional arguments are not supported in the subset",
+                    loc, "'.blit_to()' requires a positional 'dst' and 'len~' in the subset",
                   )
               }
-            }
-            match (dst, len) {
-              (Some(dst_expr), Some(len_expr)) =>
-                SFixedArrayCopy(
-                  dst_expr,
-                  match dst_offset {
-                    Some(offset) => offset
-                    None => SIntLit(0)
-                  },
-                  extract_expr(self, ctx),
-                  match src_offset {
-                    Some(offset) => offset
-                    None => SIntLit(0)
-                  },
-                  len_expr,
-                )
-              _ =>
-                raise error_at(
-                  loc, "'.blit_to()' requires a positional 'dst' and 'len~' in the subset",
-                )
             }
           } else if method_name.name == "copy" {
             if args.length() != 0 {
@@ -16842,14 +16871,14 @@ fn extract_program_with_prefix(
           match decl.components {
             @syntax.Abstract =>
               if has_attr_named(decl.attrs, "external") ||
-                (!is_builtin_abstract_type(decl.tycon) &&
-                !is_builtin_unsafe_maybe_uninit_decl(decl) &&
-                !ctx.abstract_aliases.contains(
-                  decl_type_prefix(ctx) + decl.tycon,
-                )) {
-                ctx.opaque_types.set(
-                  decl_type_prefix(ctx) + decl.tycon, true,
-                )
+                (
+                  !is_builtin_abstract_type(decl.tycon) &&
+                  !is_builtin_unsafe_maybe_uninit_decl(decl) &&
+                  !ctx.abstract_aliases.contains(
+                    decl_type_prefix(ctx) + decl.tycon,
+                  )
+                ) {
+                ctx.opaque_types.set(decl_type_prefix(ctx) + decl.tycon, true)
               }
             _ => ()
           }
