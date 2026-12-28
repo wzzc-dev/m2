@@ -175,3 +175,65 @@ test "errors: resume outside a handler clause" {
     outside, "'resume' is only supported inside an effect handler clause",
   )
 }
+
+///|
+/// A string literal and a line comment carrying multi-byte content
+/// pass through the prepass verbatim: the prepass indexes by UTF-16
+/// code unit (the `String::get` basis), so a surrogate pair must not
+/// be split or dropped while copying them, and a `handle` mentioned
+/// inside a comment must not trigger a rewrite. The literal is
+/// lowered into a string constant, so a successful compile of a
+/// source that uses it proves the copy survived whole (a split
+/// pair would fail to lex or typecheck downstream).
+test "prepass preserves multi-byte strings and comments" {
+  let source =
+    #|// 注释：🤣 emoji 与 中文
+    #|fn greet() -> Int {
+    #|  let msg = "héllo 🤣 中文"
+    #|  // handle 在注释里不改写
+    #|  msg.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @greet")
+  let _ = riscv_of(source)
+}
+
+///|
+/// Multi-byte content inside a `handle` body survives the rewrite:
+/// the body is copied through a second prepass pass before the
+/// `__mb_handle` call is assembled. The literal is used (its length
+/// is returned), so a split surrogate pair in the rewrite would
+/// break lexing of the reassembled source.
+test "prepass handle rewrite keeps multi-byte body" {
+  let source =
+    #|effect Ask {
+    #|  ask() -> Int
+    #|}
+    #|
+    #|fn ask_once() -> Int {
+    #|  handle {
+    #|    let msg = "🤣 中文"
+    #|    // 注释 🤣
+    #|    raise Ask.ask()
+    #|  } with Ask {
+    #|    ask() => resume("🤣 中文".length())
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @ask_once")
+  assert_has(ir, "__mb_handler_stack")
+  let _ = riscv_of(source)
+}
+
+///|
+/// A multi-byte operation type in an `effect` declaration is echoed
+/// verbatim in the unsupported-type diagnostic: the declaration body
+/// is sliced out of the source by code-unit indices, so a split
+/// surrogate pair would corrupt the reported type name.
+test "prepass effect type diagnostic keeps multi-byte name" {
+  let bad =
+    #|effect Ask {
+    #|  ask(x : 🤣中文) -> Int
+    #|}
+  expect_failure(bad, "unsupported effect type '🤣中文'")
+}
