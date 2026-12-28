@@ -736,18 +736,25 @@ fn derive_project_root(text : String) -> String {
 extern "C" fn mbmoonc_list_dir(dir : String, dir_len : Int32) -> String = "mbmoonc_list_dir"
 
 ///|
-/// Extract the unconditional `import { ... }` blocks of a
-/// package's `moon.pkg`. Blocks closed by `} for "test"` /
-/// `} for "wbtest"` are dropped whole: they belong to test
-/// files (supplied explicitly by `moon` in test mode), and
-/// merging their imports into a library surface duplicates
-/// aliases (e.g. a second `test`) and pulls test-only
-/// packages into the dependency closure.
+/// Extract the `import { ... }` blocks of a package's
+/// `moon.pkg`. Blocks closed by `} for "wbtest"` are dropped
+/// whole: they belong to whitebox test files (not supplied in
+/// test mode), and merging their imports into a library
+/// surface duplicates aliases (e.g. a second `test`) and
+/// pulls test-only packages into the dependency closure.
+/// A `} for "test"` block is kept only when `include_test_blocks`
+/// is set (the main package's test-mode build, where the
+/// `*_test.mbt` files are supplied and may use those imports,
+/// e.g. builtin's `test::assert_eq`); its `for` clause is
+/// stripped so the frontend sees a plain import block.
 /// Only the import blocks are returned: `pkgtype(...)`,
 /// `options(...)`, `warnings = ...` and comments are
 /// `moon.pkg`-only syntax the frontend parser rejects.
 /// Returns `""` when there is no `moon.pkg` or no import block.
-fn moon_pkg_import_blocks(dir : String) -> String raise {
+fn moon_pkg_import_blocks(
+  dir : String,
+  include_test_blocks : Bool,
+) -> String raise {
   let pkg_file = dir + "/moon.pkg"
   if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 0 {
     return ""
@@ -766,15 +773,23 @@ fn moon_pkg_import_blocks(dir : String) -> String raise {
     } else {
       pending += line + "\n"
       if line.contains("}") {
-        // A block closed by `} for "test"` (or `"wbtest"`) belongs
-        // to test files only: drop the whole buffered block so
-        // test-only imports (e.g. `moonbitlang/core/test`) never
-        // enter the library surface. The frontend's import parser
-        // also rejects the `for` clause itself.
-        if !line.contains(" for ") {
+        if line.contains(" for \"wbtest\"") {
+          // Whitebox-test-only imports: never part of the
+          // surface compiled here.
+          pending = ""
+        } else if line.contains(" for \"test\"") && !include_test_blocks {
+          // Test-only imports in a library build: drop the
+          // whole buffered block so test-only packages never
+          // enter the library surface.
+          pending = ""
+        } else if line.contains(" for \"test\"") {
+          // Test mode: keep the imports as a plain block.
+          pending = pending[0:pending.find("}").unwrap()].to_owned() + "}\n"
+          blocks += pending
+          pending = ""
+        } else {
           blocks += pending
         }
-        pending = ""
         in_block = false
       }
     }
@@ -991,7 +1006,7 @@ fn read_package_sources(dir : String, target : String) -> String? raise {
   if combined == "" {
     None
   } else if scan_import_paths(combined).length() == 0 {
-    let blocks = moon_pkg_import_blocks(dir)
+    let blocks = moon_pkg_import_blocks(dir, false)
     if blocks != "" {
       Some(blocks + "\n" + combined)
     } else {
@@ -1250,7 +1265,7 @@ fn do_build_package(p : Parsed) -> Unit raise {
   if scan_import_paths(combined).length() == 0 {
     match p.pkg_sources.get(pkg) {
       Some(dir) => {
-        let blocks = moon_pkg_import_blocks(dir)
+        let blocks = moon_pkg_import_blocks(dir, p.test_mode)
         if blocks != "" {
           compile_source = blocks + "\n" + combined
         }

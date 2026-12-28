@@ -336,6 +336,77 @@ int32_t mb_string_char_length(const uint16_t *s) {
   return count;
 }
 
+/* `int32_t mb_string_char_length_range(uint16_t *, int32_t, int32_t)`
+ * for the labelled `String::char_length(start~, end?)` form: the
+ * code-point count of the UTF-16 range [start, end), with the same
+ * surrogate-pair rules as `mb_string_char_length`. */
+int32_t mb_string_char_length_range(const uint16_t *s, int32_t start, int32_t end) {
+  int32_t count = 0;
+  for (int32_t i = start; i < end; ) {
+    uint16_t c1 = s[i];
+    if (c1 >= 0xD800 && c1 <= 0xDBFF && i + 1 < end) {
+      uint16_t c2 = s[i + 1];
+      if (c2 >= 0xDC00 && c2 <= 0xDFFF) {
+        count++;
+        i += 2;
+        continue;
+      }
+      fprintf(stderr, "invalid surrogate pair\n");
+      abort();
+    }
+    count++;
+    i++;
+  }
+  return count;
+}
+
+/* `uint16_t *mb_escape_unit(uint16_t unit, int quote, int is_char)`
+ * — the MoonBit string-literal spelling of one code unit, as a
+ * fresh owned String: `\n`, `\r`, `\t`, `\\`, `\"` (or `\'` for a
+ * Char when `quote` is true; quote characters pass through
+ * verbatim when `quote` is false), `\u{XX}` for other control
+ * units, and the unit itself otherwise. */
+uint16_t *mb_escape_unit(uint16_t unit, int quote, int is_char) {
+  const char *hex = "0123456789abcdef";
+  if (unit == 10) {
+    uint16_t *p = moonbit_make_string_raw(2);
+    p[0] = 92; p[1] = 110;
+    return p;
+  }
+  if (unit == 13) {
+    uint16_t *p = moonbit_make_string_raw(2);
+    p[0] = 92; p[1] = 114;
+    return p;
+  }
+  if (unit == 9) {
+    uint16_t *p = moonbit_make_string_raw(2);
+    p[0] = 92; p[1] = 116;
+    return p;
+  }
+  if (unit == 92) {
+    uint16_t *p = moonbit_make_string_raw(2);
+    p[0] = 92; p[1] = 92;
+    return p;
+  }
+  if (quote && ((is_char && unit == 39) || (!is_char && unit == 34))) {
+    uint16_t *p = moonbit_make_string_raw(2);
+    p[0] = 92; p[1] = (uint16_t)unit;
+    return p;
+  }
+  if (unit < 0x20 || unit == 0x7F) {
+    uint16_t *p = moonbit_make_string_raw(7);
+    p[0] = 92; p[1] = 117; p[2] = 123;
+    p[3] = (uint16_t)hex[(unit >> 12) & 0xF];
+    p[4] = (uint16_t)hex[(unit >> 8) & 0xF];
+    p[5] = (uint16_t)hex[(unit >> 4) & 0xF];
+    p[6] = (uint16_t)hex[unit & 0xF];
+    return p;
+  }
+  uint16_t *p = moonbit_make_string_raw(1);
+  p[0] = unit;
+  return p;
+}
+
 /* `double mb_floor64(double)` for the inline `"%f64_floor"`
  * primitive (MoonMIR has no floor IR builder). */
 double mb_floor64(double a) { return floor(a); }
@@ -1867,6 +1938,46 @@ uint16_t *mb_string_substring(const uint16_t *s, int32_t start,
   return payload;
 }
 
+/* `int32_t mb_string_char_count(const uint16_t *s)` — number of
+ * Unicode code points in `s`: surrogate pairs count once, lone
+ * halves count once each. Borrows `s`. */
+int32_t mb_string_char_count(const uint16_t *s) {
+  int32_t len = mb_length(s);
+  int32_t count = 0;
+  int32_t i = 0;
+  while (i < len) {
+    uint16_t unit = s[i];
+    if (unit >= 0xD800 && unit <= 0xDBFF && i + 1 < len &&
+        s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) {
+      i += 2;
+    } else {
+      i += 1;
+    }
+    count++;
+  }
+  return count;
+}
+
+/* `int32_t mb_string_char_count_range(const uint16_t *s, int32_t start,
+ *     int32_t end)` — number of Unicode code points in `s[start:end]`
+ *     (surrogate pairs count once, lone halves once each). Borrows `s`. */
+int32_t mb_string_char_count_range(const uint16_t *s, int32_t start,
+                                   int32_t end) {
+  int32_t count = 0;
+  int32_t i = start;
+  while (i < end) {
+    uint16_t unit = s[i];
+    if (unit >= 0xD800 && unit <= 0xDBFF && i + 1 < end &&
+        s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) {
+      i += 2;
+    } else {
+      i += 1;
+    }
+    count++;
+  }
+  return count;
+}
+
 /* `int32_t mb_string_index_of(...)` — UTF-16 code-unit offset of the
  * first occurrence of `needle` in `haystack`, or -1 when absent (the
  * empty needle matches at 0). Takes ownership of both references. */
@@ -1966,6 +2077,83 @@ void **mb_string_split(const uint16_t *s, const uint16_t *sep,
   return result;
 }
 
+/* `int32_t *mb_string_split_ranges(const uint16_t *s,
+ *     int32_t s_start, int32_t s_end, const uint16_t *sep,
+ *     int32_t sep_start, int32_t sep_end, int32_t *count_out)` —
+ * fresh `Array[Int]` of the piece boundaries of `s[s_start..s_end]`
+ * split on `sep[sep_start..sep_end]`, following core
+ * `StringView::split`: consecutive separators yield empty pieces,
+ * an empty separator splits into single code units, and a missing
+ * separator yields the whole window. The array holds `2 * n`
+ * absolute `[start, end)` pairs into `s`, one per piece, so the
+ * caller can build a `StringView` per pair over the same backing
+ * string. Borrows both strings: the caller keeps them alive (the
+ * drained array's first view keeps `s` alive through the
+ * next-closure). */
+int32_t *mb_string_split_ranges(const uint16_t *s,
+                                int32_t s_start, int32_t s_end,
+                                const uint16_t *sep,
+                                int32_t sep_start, int32_t sep_end,
+                                int32_t *count_out) {
+  int32_t len = s_end - s_start;
+  int32_t sep_len = sep_end - sep_start;
+  int32_t count = 0;
+  if (sep_len == 0) {
+    count = len;
+  } else {
+    int32_t pos = 0;
+    for (;;) {
+      int32_t found = -1;
+      for (int32_t i = pos; i + sep_len <= len; i++) {
+        int32_t j = 0;
+        while (j < sep_len && s[s_start + i + j] == sep[sep_start + j]) {
+          j++;
+        }
+        if (j == sep_len) {
+          found = i;
+          break;
+        }
+      }
+      count++;
+      if (found < 0) {
+        break;
+      }
+      pos = found + sep_len;
+    }
+  }
+  int32_t *result = moonbit_make_int32_array_raw(2 * count);
+  int32_t out = 0;
+  if (sep_len == 0) {
+    for (int32_t i = 0; i < len; i++) {
+      result[out++] = s_start + i;
+      result[out++] = s_start + i + 1;
+    }
+  } else {
+    int32_t start = 0;
+    for (;;) {
+      int32_t found = -1;
+      for (int32_t i = start; i + sep_len <= len; i++) {
+        int32_t j = 0;
+        while (j < sep_len && s[s_start + i + j] == sep[sep_start + j]) {
+          j++;
+        }
+        if (j == sep_len) {
+          found = i;
+          break;
+        }
+      }
+      result[out++] = s_start + start;
+      result[out++] = s_start + (found < 0 ? len : found);
+      if (found < 0) {
+        break;
+      }
+      start = found + sep_len;
+    }
+  }
+  *count_out = count;
+  return result;
+}
+
 /* `int64_t mb_string_trim_view(const uint16_t *str, int32_t start,
  *     int32_t end, const uint16_t *chars, int32_t chars_start,
  *     int32_t chars_end)` — the `[new_start, new_end)` window of
@@ -1999,6 +2187,85 @@ int64_t mb_string_trim_view(const uint16_t *str, int32_t start,
     end--;
   }
   return ((int64_t)start << 32) | (uint32_t)end;
+}
+
+/* `uint16_t *mb_string_escape(const uint16_t *s, int32_t start,
+ *     int32_t end, int32_t quote, int32_t quote_byte)` — fresh
+ * owned String holding the MoonBit string-literal spelling of
+ * `s[start..end]`, as in core `String::escape` /
+ * `StringView::escape`: `"` and `\` are backslash-escaped,
+ * `\n` / `\r` / `\b` / `\t` use their named escapes, other code
+ * units below U+0020 become `\u{hex}` (lowercase hex, no leading
+ * zeros), and all other code units pass through verbatim. When
+ * `quote` is nonzero the result is wrapped in `quote_byte`
+ * (34 for `"`; `Char::escape` passes 39 for `'`). Borrows `s`. */
+uint16_t *mb_string_escape(const uint16_t *s, int32_t start,
+                           int32_t end, int32_t quote,
+                           int32_t quote_byte) {
+  static const char hexdigits[] = "0123456789abcdef";
+  int32_t cap = 2 * (end - start) + 2;
+  if (cap < 2) {
+    cap = 2;
+  }
+  uint16_t *result = moonbit_make_string_raw(cap);
+  int32_t out = 0;
+  if (quote) {
+    result[out++] = (uint16_t)quote_byte;
+  }
+  for (int32_t i = start; i < end; i++) {
+    uint16_t code = s[i];
+    switch (code) {
+      case '"':
+      case '\\':
+        result[out++] = (uint16_t)'\\';
+        result[out++] = code;
+        break;
+      case '\n':
+        result[out++] = (uint16_t)'\\';
+        result[out++] = (uint16_t)'n';
+        break;
+      case '\r':
+        result[out++] = (uint16_t)'\\';
+        result[out++] = (uint16_t)'r';
+        break;
+      case '\b':
+        result[out++] = (uint16_t)'\\';
+        result[out++] = (uint16_t)'b';
+        break;
+      case '\t':
+        result[out++] = (uint16_t)'\\';
+        result[out++] = (uint16_t)'t';
+        break;
+      default:
+        if (code < 0x20) {
+          char buf[8];
+          int32_t n = 0;
+          if (code == 0) {
+            buf[n++] = '0';
+          } else {
+            while (code != 0) {
+              buf[n++] = hexdigits[code & 0xF];
+              code >>= 4;
+            }
+          }
+          result[out++] = (uint16_t)'\\';
+          result[out++] = (uint16_t)'u';
+          result[out++] = (uint16_t)'{';
+          for (int32_t k = n - 1; k >= 0; k--) {
+            result[out++] = (uint16_t)buf[k];
+          }
+          result[out++] = (uint16_t)'}';
+        } else {
+          result[out++] = s[i];
+        }
+        break;
+    }
+  }
+  if (quote) {
+    result[out++] = (uint16_t)quote_byte;
+  }
+  moonbit_string_set_length(result, out);
+  return result;
 }
 
 /* `uint16_t *mb_string_trim(const uint16_t *s, const uint16_t *chars,
@@ -3052,10 +3319,18 @@ void mb_fixedarray_write_64be_a64(int32_t *a, int32_t b, uint64_t c) __asm__("_"
 void mb_fixedarray_write_64be_a64(int32_t *a, int32_t b, uint64_t c) { mb_fixedarray_write_64be(a, b, c); }
 uint16_t * mb_string_substring_a64(const uint16_t *a, int32_t b, int32_t c) __asm__("_" "mb_string_substring");
 uint16_t * mb_string_substring_a64(const uint16_t *a, int32_t b, int32_t c) { return mb_string_substring(a, b, c); }
+int32_t mb_string_char_count_a64(const uint16_t *a) __asm__("_" "mb_string_char_count");
+int32_t mb_string_char_count_a64(const uint16_t *a) { return mb_string_char_count(a); }
+int32_t mb_string_char_count_range_a64(const uint16_t *a, int32_t b, int32_t c) __asm__("_" "mb_string_char_count_range");
+int32_t mb_string_char_count_range_a64(const uint16_t *a, int32_t b, int32_t c) { return mb_string_char_count_range(a, b, c); }
 int32_t mb_string_index_of_a64(const uint16_t *a, const uint16_t *b) __asm__("_" "mb_string_index_of");
 int32_t mb_string_index_of_a64(const uint16_t *a, const uint16_t *b) { return mb_string_index_of(a, b); }
 void ** mb_string_split_a64(const uint16_t *a, const uint16_t *b, int32_t *c) __asm__("_" "mb_string_split");
 void ** mb_string_split_a64(const uint16_t *a, const uint16_t *b, int32_t *c) { return mb_string_split(a, b, c); }
+int32_t * mb_string_split_ranges_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e, int32_t f, int32_t *g) __asm__("_" "mb_string_split_ranges");
+int32_t * mb_string_split_ranges_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e, int32_t f, int32_t *g) { return mb_string_split_ranges(a, b, c, d, e, f, g); }
+uint16_t * mb_string_escape_a64(const uint16_t *a, int32_t b, int32_t c, int32_t d, int32_t e) __asm__("_" "mb_string_escape");
+uint16_t * mb_string_escape_a64(const uint16_t *a, int32_t b, int32_t c, int32_t d, int32_t e) { return mb_string_escape(a, b, c, d, e); }
 uint16_t * mb_string_trim_a64(const uint16_t *a, const uint16_t *b, int32_t c) __asm__("_" "mb_string_trim");
 uint16_t * mb_string_trim_a64(const uint16_t *a, const uint16_t *b, int32_t c) { return mb_string_trim(a, b, c); }
 int64_t mb_string_trim_view_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e, int32_t f) __asm__("_" "mb_string_trim_view");
