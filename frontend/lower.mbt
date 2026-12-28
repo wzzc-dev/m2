@@ -7532,6 +7532,7 @@ fn Lowerer::lower_expr(
     | TEIterRev(_)
     | TEIter2(_)
     | TEStringViewIter(_)
+    | TEStringCodeUnitIter(_)
     | TEIterConstr(_, _, _)
     | TEIterEmpty(_)
     | TEIterLit(_, _)
@@ -29409,6 +29410,14 @@ priv enum IterSource {
   /// reads `str_ptr[start + idx]` as an `i16` and zero-extends it
   /// to the `UInt16` `i32` container, like `StringView::unsafe_get`.
   IterStringView(&@IR.Value, &@IR.Value, &@IR.Value, &@IR.Value, &@IR.Value)
+  /// `s.code_unit_iter()` (core `String::code_unit_iter`): walk the
+  /// owned string's UTF-16 code units. `string_ptr` is the owned
+  /// reference (released by the drain via `drop_value(ResString,
+  /// ...)`); `len_value` is the cached code-unit length and
+  /// `idx_slot` counts up from 0. Each pull reads
+  /// `string_ptr[idx]` as an `i16` and zero-extends it to the
+  /// `UInt16` container.
+  IterStringCodeUnits(&@IR.Value, &@IR.Value, &@IR.Value)
   /// `xs.iter2()` on an owned `Array[T]` / `FixedArray[T]` /
   /// `Bytes`: released by the drain via `drop_value(base_ty, ...)`
   /// (`ResArray` / `ResFixedArray` / `ResBytes` — all drop through
@@ -29601,6 +29610,27 @@ fn Lowerer::setup_iter_source(
           )
         }
       }
+    }
+    TEStringCodeUnitIter(target) => {
+      // `String::code_unit_iter`: lazy `Iter[UInt16]` over the
+      // string's UTF-16 code units; the length is cached at setup
+      // and each pull reads `string[idx]` as an `i16`.
+      let string_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'.code_unit_iter()' target",
+      )
+      let len_value = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(string_ptr),
+      )
+      let idx_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_idx"),
+      )
+      let _ = self.builder.createStore(
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        idx_slot,
+      )
+      (IterStringCodeUnits(string_ptr, len_value, idx_slot), ResUInt16)
     }
     TEStringViewIter(target) => {
       // `StringView::code_unit_iter`: lazy `Iter[UInt16]` over the
@@ -30026,6 +30056,34 @@ fn Lowerer::iter_pull_source(
       self.iter_pull_array(
         array_ptr, len_value, idx_slot, false, elem_ty, elem_bb, merge_bb,
       )
+    IterStringCodeUnits(string_ptr, len_value, idx_slot) => {
+      // `String::code_unit_iter`: `idx` counts up from 0; each
+      // pull reads the `i16` code unit at `string[idx]` and
+      // zero-extends it to the `UInt16` container.
+      let cond_bb = self.add_block(
+        self.builder.getInsertFunction(),
+        "iter_string_code_units_cond",
+      )
+      let _ = self.builder.createBr(cond_bb)
+      self.builder.setInsertPoint(cond_bb)
+      let current = self.builder.createLoad(self.i32_ty, idx_slot)
+      let in_range = self.builder.createICmpSLT(current, len_value)
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(in_range, elem_bb, merge_bb)
+      }
+      self.builder.setInsertPoint(elem_bb)
+      let idx_value = self.builder.createLoad(self.i32_ty, idx_slot)
+      let next_idx = self.builder.createAdd(
+        idx_value,
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      )
+      let _ = self.builder.createStore(next_idx, idx_slot)
+      let unit = self.builder.createLoad(
+        self.i16_ty,
+        self.element_ptr(string_ptr, (self.i16_ty : &@IR.Type), idx_value),
+      )
+      Some(self.zero_extend_i16(unit))
+    }
     IterStringView(_, str_ptr, start, len_value, idx_slot) => {
       // `StringView::code_unit_iter`: `idx` counts up from 0; each
       // pull reads the `i16` code unit at `str[start + idx]` and
@@ -31347,7 +31405,11 @@ fn Lowerer::iter_intrinsic_body(
 ///|
 fn is_iter_chain_root(expr : TypedExpr) -> Bool {
   match expr.kind {
-    TEIter(_) | TEIterRev(_) | TEIter2(_) | TEStringViewIter(_) => true
+    TEIter(_)
+    | TEIterRev(_)
+    | TEIter2(_)
+    | TEStringViewIter(_)
+    | TEStringCodeUnitIter(_) => true
     _ => false
   }
 }
@@ -31575,6 +31637,11 @@ fn substitute_self(expr : TypedExpr, replacement : TypedExpr) -> TypedExpr {
       // original `self` var would have no binding in the caller.
       let _ = expr
       { kind: TEStringViewIter(replacement), ty: expr.ty, }
+    }
+    TEStringCodeUnitIter(_) => {
+      // `%string.code_unit_iter` chain root: same substitution.
+      let _ = expr
+      { kind: TEStringCodeUnitIter(replacement), ty: expr.ty, }
     }
     TEIterRev(_) => {
       // `%bytesview.rev_iter` chain root: same substitution, so a
@@ -31877,6 +31944,7 @@ fn Lowerer::build_iter_cursor(
     | TEIterRev(_)
     | TEIter2(_)
     | TEStringViewIter(_)
+    | TEStringCodeUnitIter(_)
     | TERange(_, _, _, _, _)
     | TEUntil(_, _, _, _, _)
     | TEHashMapIter(_)
@@ -32286,6 +32354,10 @@ fn Lowerer::iter_cursor_cleanup(
         // it decref's the view's backing string.
         IterStringView(view_ptr, _, _, _, _) =>
           self.drop_value(ResStringView, view_ptr)
+        // The `String::code_unit_iter` drain holds its own fresh
+        // String reference (taken by `lower_as_value` in setup).
+        IterStringCodeUnits(string_ptr, _, _) =>
+          self.drop_value(ResString, string_ptr)
         // The `TEIter2` owned drain holds its own fresh reference to
         // the array / FixedArray / Bytes (taken by `lower_as_value`
         // in setup); release it here via the exact receiver type,

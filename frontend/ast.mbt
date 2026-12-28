@@ -642,6 +642,10 @@ priv enum SubExpr {
   /// `Iter[UInt16]` over the view's UTF-16 code units. Synthesized
   /// only for that one `#intrinsic` declaration.
   SStringViewIter(SubExpr)
+  /// `s.code_unit_iter()` (core `String::code_unit_iter`, an
+  /// `#intrinsic("%string.code_unit_iter")` declaration) — lazy
+  /// `Iter[UInt16]` over the string's UTF-16 code units.
+  SStringCodeUnitIter(SubExpr)
   /// `s.to_bytes()` (core `String::to_bytes`: UTF-16LE bytes).
   SStringToBytes(SubExpr)
   /// `xs.set(i, v)` (core `Array::set`; receiver must be `let mut`,
@@ -19246,6 +19250,15 @@ fn intrinsic_body(
       }
       SStringViewIter(SVar(params[0].0))
     }
+    "%string.code_unit_iter" => {
+      if !is_receiver("String") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SStringCodeUnitIter(SVar(params[0].0))
+    }
     "%bytesview.rev_iter" => {
       // Core `BytesView::rev_iter` (core `builtin/bytesview.mbt`):
       // the chain-root intrinsic spelling of the ordinary
@@ -21064,6 +21077,15 @@ fn intrinsic_return_type(
         raise error_at(
           loc,
           "intrinsic '\{intrinsic}' is only defined on StringView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%string.code_unit_iter" =>
+      if receiver_name == "String" {
+        TyIter(TyUInt16)
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on String in the subset, found receiver '\{receiver_name}'",
         )
       }
     "%bytesview.rev_iter" =>

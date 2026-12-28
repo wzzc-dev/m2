@@ -594,6 +594,7 @@ priv enum TeKind {
   /// `#intrinsic("%stringview.code_unit_iter")` declaration) —
   /// `Iter[UInt16]` over the view's UTF-16 code units; a chain root.
   TEStringViewIter(TypedExpr)
+  TEStringCodeUnitIter(TypedExpr)
   /// `bs.subbytes(start, end?)` (frontend extension — core has no
   /// `subbytes`) — a fresh owned `Bytes` copy of `bs[start..end]`;
   /// out-of-bounds traps.
@@ -5810,6 +5811,7 @@ fn collect_break_types(
     }
     TEStringCodeUnits(target_expr) => sub(target_expr)
     TEStringViewIter(target_expr) => sub(target_expr)
+    TEStringCodeUnitIter(target_expr) => sub(target_expr)
     TEStringFind(target_expr, sub_expr) => {
       sub(target_expr)
       sub(sub_expr)
@@ -6933,6 +6935,8 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SStringCase(target_expr, _) => expr_contains_break_to(target_expr, target)
     SStringCodeUnits(target_expr) => expr_contains_break_to(target_expr, target)
     SStringViewIter(target_expr) => expr_contains_break_to(target_expr, target)
+    SStringCodeUnitIter(target_expr) =>
+      expr_contains_break_to(target_expr, target)
     SStringRangeEqual(s, start, other, other_start, len) => {
       let mut found = expr_contains_break_to(s, target)
       found = found || expr_contains_break_to(start, target)
@@ -21089,6 +21093,25 @@ fn check_expr_mut_try(
           )
       }
     }
+    SStringCodeUnitIter(target) => {
+      // Synthesized only for `#intrinsic("%string.code_unit_iter")`:
+      // a lazy `Iter[UInt16]` over the receiver's UTF-16 code units.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match target_typed.ty {
+        ResString => mk(TEStringCodeUnitIter(target_typed), ResIter(ResUInt16))
+        ResNever =>
+          raise FrontendError(
+            "'.code_unit_iter()' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.code_unit_iter()' target: expected a String, found \{res_name(other)}",
+          )
+      }
+    }
     SLet(name, ann_opt, rhs, body) => {
       // A `let x : T = rhs` annotation drives the RHS `expected`
       // hint (anonymous record literals resolve through it) and
@@ -27203,6 +27226,7 @@ fn collect_free_vars(
     SStringCase(target, _) => collect_free_vars(target, bound, out)
     SStringCodeUnits(target) => collect_free_vars(target, bound, out)
     SStringViewIter(target) => collect_free_vars(target, bound, out)
+    SStringCodeUnitIter(target) => collect_free_vars(target, bound, out)
     SStringRangeEqual(s, start, other, other_start, len) => {
       collect_free_vars(s, bound, out)
       collect_free_vars(start, bound, out)
@@ -31765,6 +31789,7 @@ fn collect_name_refs(
     SStringCase(target, _) => collect_name_refs(target, bound, out)
     SStringCodeUnits(target) => collect_name_refs(target, bound, out)
     SStringViewIter(target) => collect_name_refs(target, bound, out)
+    SStringCodeUnitIter(target) => collect_name_refs(target, bound, out)
     SStringRangeEqual(s, start, other, other_start, len) => {
       collect_name_refs(s, bound, out)
       collect_name_refs(start, bound, out)
@@ -33586,6 +33611,8 @@ fn rewrite_reexport_refs(
       SStringCodeUnits(rewrite_reexport_refs(target, bound, table))
     SStringViewIter(target) =>
       SStringViewIter(rewrite_reexport_refs(target, bound, table))
+    SStringCodeUnitIter(target) =>
+      SStringCodeUnitIter(rewrite_reexport_refs(target, bound, table))
     SStringRangeEqual(s, start, other, other_start, len) =>
       SStringRangeEqual(
         rewrite_reexport_refs(s, bound, table),
@@ -35369,6 +35396,12 @@ fn rewrite_variant_refs(
       )
     SStringViewIter(target) =>
       SStringViewIter(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SStringCodeUnitIter(target) =>
+      SStringCodeUnitIter(
         rewrite_variant_refs(
           target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
@@ -37503,6 +37536,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       }
       TEStringCodeUnits(target) => walk(target)
       TEStringViewIter(target) => walk(target)
+      TEStringCodeUnitIter(target) => walk(target)
       TEStringFind(target, sub) => {
         walk(target)
         walk(sub)
@@ -39938,6 +39972,8 @@ fn collect_container_types(
         }
         TEStringCodeUnits(target) => walk(target)
         TEStringViewIter(target) => walk(target)
+        TEStringCodeUnitIter(target) => walk(target)
+        TEStringCodeUnitIter(target) => walk(target)
         TEStringFind(target, sub) => {
           walk(target)
           walk(sub)
@@ -41025,6 +41061,8 @@ fn collect_tuple_types(
         }
         TEStringCodeUnits(target) => walk(target)
         TEStringViewIter(target) => walk(target)
+        TEStringCodeUnitIter(target) => walk(target)
+        TEStringCodeUnitIter(target) => walk(target)
         TEStringFind(target, sub) => {
           walk(target)
           walk(sub)
