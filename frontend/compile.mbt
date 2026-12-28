@@ -95,7 +95,7 @@ pub fn compile_ir_with_imports_for_target_with_files(
     lower_program(typed, false)
   } catch {
     FrontendError(message) => raise FrontendError(message)
-    e => raise FrontendError(e.to_string())
+    e => raise FrontendError("DIAG compile stage=\{diag_stage.val} stack=\{diag_expr_stack.val.to_string()} : \{e.to_string()}")
   }
 }
 

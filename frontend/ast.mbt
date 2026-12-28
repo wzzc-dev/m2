@@ -916,9 +916,10 @@ priv enum SubExpr {
   /// test-only `inspect` builtin. The value is formatted via
   /// `Show`; with `content~`, the formatted string must equal
   /// the expected string (as UTF-16 code units), else the test
-  /// traps. `Some(expected)` for the content form, `None` for
-  /// the print-only form.
-  SInspect(SubExpr, Array[Int32]?)
+  /// traps. `Some(expected)` for the content form (any `String`
+  /// expression, not just a literal), `None` for the print-only
+  /// form.
+  SInspect(SubExpr, SubExpr?)
   /// `assert_eq(a, b)` in a `test` block: both operands must be of
   /// one scalar type (`Int`/`Int64`/`UInt`/`UInt64`/`Int16`/
   /// `UInt16`/`Byte`/`Char`/`Float`/`Double`/`Bool`/`String`);
@@ -1451,6 +1452,19 @@ priv struct SubFunc {
   /// by cancellation. Recorded for the runtime shield checks in
   /// `mb_async.c`; no IR shape of its own.
   nocancel_ : Bool
+  /// Alternate spellings from `#alias(name, ...)` (core's
+  /// `Buffer::to_bytes` alias `contents`): the declaration is
+  /// callable under each alias exactly as under its canonical
+  /// name, so dot-call dispatch registers the same declaration
+  /// under the alias keys. Empty for declarations without the
+  /// attribute.
+  alias_names : Array[String]
+  /// Parameter names declared `#owned(param)` on the function:
+  /// the callee takes ownership of the caller's fresh owned
+  /// reference for each, so lowering must not drop them at
+  /// return (they moved into the return value). Empty for
+  /// declarations without the attribute.
+  owned_params : Array[String]
 }
 
 ///|
@@ -1532,6 +1546,21 @@ priv struct SubEnum {
   /// into the importing package's type table (see
   /// `check_program_with_imports`).
   is_pub : Bool
+  /// Declared with the `suberror` keyword (its components were
+  /// `Error(...)`). Suberror variants are error constructors on the
+  /// `Failure` channel, not ordinary enum values: a `try`/`catch`
+  /// may match them against the `String` payload with the
+  /// `<Variant>:<int>` encoding (see `check_pattern`'s `TyString`
+  /// `SPConstr` arm and `lower_try`).
+  is_suberror : Bool
+  /// `#derive(...)` trait spellings extracted from the
+  /// declaration (e.g. `@debug.Debug` -> `debug__Debug`), or
+  /// `[]` when the declaration carries no `#derive` attribute.
+  /// Typecheck synthesizes the corresponding impls for the
+  /// derived traits it models (currently `debug__Debug` for
+  /// scalar-payload non-generic enums); other derived traits
+  /// keep the missing-impl error at use sites.
+  derived_traits : Array[String]
 }
 
 ///|
@@ -2455,6 +2484,229 @@ fn count_leading_zeros_u64(value : UInt64) -> Int32 {
 /// expressions (used to re-join a peeled `&&` chain after extracting
 /// an `is` guard from it). Location is a dummy: the node is only
 /// re-extracted, never diagnosed.
+fn mk_or_expr(lhs : @syntax.Expr, rhs : @syntax.Expr) -> @syntax.Expr {
+  let pos = @basic.Position::{ fname: "", lnum: 0, bol: 0, cnum: 0, }
+  let loc : @basic.Location = { start: pos, end: pos, }
+  @syntax.Expr::Infix(
+    op={ name: @syntax.LongIdent::Ident(name="||"), loc, },
+    lhs=lhs,
+    rhs=rhs,
+    loc=loc,
+  )
+}
+
+/// Peel a boolean left spine of operator `op` (`||` / `&&`):
+/// returns the scrutinee expression, pattern, and the peeled
+/// right operands in chain order (leftmost first) when the spine
+/// ends in an `Is` node, else `None`. The peel pushes operands
+/// outermost-first, so the array is reversed before returning.
+fn peel_bool_is_spine(
+  expr : @syntax.Expr,
+  wanted : String,
+) -> (@syntax.Expr, @syntax.Pattern, Array[@syntax.Expr])? raise FrontendError {
+  let spine : Array[@syntax.Expr] = []
+  let mut cur : @syntax.Expr = expr
+  while true {
+    match cur {
+      Infix(op~, lhs~, rhs~, ..) =>
+        if extract_long_ident(op.name) == wanted {
+          spine.push(rhs)
+          cur = lhs
+        } else {
+          break
+        }
+      _ => break
+    }
+  }
+  match cur {
+    Is(expr~, pat~, ..) => {
+      let ordered : Array[@syntax.Expr] = []
+      var i = spine.length() - 1
+      while i >= 0 {
+        ordered.push(spine[i])
+        i = i - 1
+      }
+      Some((expr, pat, ordered))
+    }
+    _ => None
+  }
+}
+
+/// Re-join a peeled boolean chain: `spine` holds the operands in
+/// chain order (leftmost first) and `tail` is the remaining
+/// rightmost operand (`None` when the peel consumed the whole
+/// chain). Folds right-to-left so the re-joined expression
+/// evaluates in the original left-to-right order.
+fn rejoin_bool_chain(
+  spine : Array[@syntax.Expr],
+  tail : @syntax.Expr?,
+  mk : (@syntax.Expr, @syntax.Expr) -> @syntax.Expr,
+) -> @syntax.Expr raise FrontendError {
+  // A standalone `x is P` (empty spine, no tail) has no rest: the
+  // caller only reaches here with a non-empty chain, but stay total
+  // by returning the scrutinee's own `is` form is impossible, so
+  // assert via the tail: an empty spine with a tail is the tail.
+  if spine.length() == 0 {
+    return match tail {
+      Some(t) => t
+      None =>
+        raise FrontendError("internal error: empty boolean chain with no tail")
+    }
+  }
+  let mut rest = match tail {
+    Some(t) => t
+    None => spine[spine.length() - 1]
+  }
+  let mut i = match tail {
+    Some(_) => spine.length() - 1
+    None => spine.length() - 2
+  }
+  while i >= 0 {
+    rest = mk(spine[i], rest)
+    i = i - 1
+  }
+  rest
+}
+
+/// Lower `x is P <op> rest` (a peeled boolean chain ending in an
+/// `Is`) to a two-case match: the first case tests the pattern
+/// and guards on the re-joined rest (with the pattern bindings
+/// in scope); the wildcard case evaluates the re-joined rest
+/// without the bindings. `tail` is the remaining rightmost
+/// operand, `None` when the peel consumed the whole chain.
+fn extract_is_bool_chain(
+  expr : @syntax.Expr,
+  pat : @syntax.Pattern,
+  spine : Array[@syntax.Expr],
+  tail : @syntax.Expr?,
+  mk : (@syntax.Expr, @syntax.Expr) -> @syntax.Expr,
+  is_or : Bool,
+  ctx : ExtractCtx,
+) -> SubExpr raise FrontendError {
+  let scrutinee = extract_expr(expr, ctx)
+  let pattern = extract_pattern(pat, ctx)
+  let bound = pattern_bound_names(pat)
+  // A bare `x is P` (empty spine, no tail) has no rest: both the
+  // guarded case and the wildcard case are constant `true`.
+  let has_rest = spine.length() != 0 || tail is Some(_)
+  let rest : @syntax.Expr? = match has_rest {
+    true => Some(rejoin_bool_chain(spine, tail, mk))
+    false => None
+  }
+  for name in bound {
+    ctx.bound_names.push(name)
+  }
+  let guard_expr = match rest {
+    Some(r) => extract_expr(r, ctx)
+    None => SBoolLit(true)
+  }
+  // `||` evaluates the rest when the pattern fails (the bindings are
+  // out of scope there); `&&` short-circuits to `false` without
+  // evaluating it, since the rest may mention the pattern's bindings
+  // (`fatal_error is Some(f) && f(err)`).
+  let rest_expr = match is_or {
+    true =>
+      match rest {
+        Some(r) => extract_expr(r, ctx)
+        None => SBoolLit(false)
+      }
+    false => SBoolLit(false)
+  }
+  let mut i2 = 0
+  while i2 < bound.length() {
+    let _ = ctx.bound_names.pop()
+    i2 = i2 + 1
+  }
+  SMatch(scrutinee, [
+    {
+      pattern,
+      guard_: Some(guard_expr),
+      body: SBoolLit(true),
+    },
+    {
+      pattern: SPWild,
+      guard_: None,
+      body: rest_expr,
+    },
+  ])
+}
+
+/// Lower a `guard x is P <op> rest else { otherwise }; body`
+/// whose condition's left spine ends in an `Is` (see the `Guard`
+/// arm in `extract_expr`): a two-case match whose first case
+/// guards on the re-joined rest with the pattern bindings in
+/// scope and runs `body`; the wildcard case runs `otherwise`
+/// (for `&&`, the rest is never evaluated; for `||`, the rest is
+/// re-evaluated without the bindings and a true rest still runs
+/// `body`).
+fn extract_guard_is_chain(
+  expr : @syntax.Expr,
+  pat : @syntax.Pattern,
+  spine : Array[@syntax.Expr],
+  mk : (@syntax.Expr, @syntax.Expr) -> @syntax.Expr,
+  is_or : Bool,
+  body : @syntax.Expr,
+  otherwise : @syntax.Expr?,
+  exclamation : Bool,
+  guard_loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubExpr raise FrontendError {
+  let scrutinee = extract_expr(expr, ctx)
+  let pattern = extract_pattern(pat, ctx)
+  let bound = pattern_bound_names(pat)
+  let rest : @syntax.Expr? = match spine.length() != 0 {
+    true => Some(rejoin_bool_chain(spine, None, mk))
+    false => None
+  }
+  for name in bound {
+    ctx.bound_names.push(name)
+  }
+  let guard_expr = match rest {
+    Some(r) => extract_expr(r, ctx)
+    None => SBoolLit(true)
+  }
+  let then_expr = extract_expr(body, ctx)
+  let mut i2 = 0
+  while i2 < bound.length() {
+    let _ = ctx.bound_names.pop()
+    i2 = i2 + 1
+  }
+  let else_expr = match otherwise {
+    Some(e) => extract_expr(e, ctx)
+    None =>
+      if exclamation {
+        SPrim("%abort", [SStringLit(guard_bang_message())])
+      } else {
+        raise error_at(
+          guard_loc, "guard without 'else' requires 'guard!' in the subset",
+        )
+      }
+  }
+  match is_or {
+    false =>
+      SMatch(scrutinee, [
+        { pattern, guard_: Some(guard_expr), body: then_expr, },
+        { pattern: SPWild, guard_: None, body: else_expr, },
+      ])
+    true => {
+      // `x is P || rest`: when the pattern fails, `rest` (without
+      // bindings) decides between `body` and `else`.
+      let rest_expr = match rest {
+        Some(r) => extract_expr(r, ctx)
+        None => SBoolLit(false)
+      }
+      SMatch(scrutinee, [
+        { pattern, guard_: Some(guard_expr), body: then_expr, },
+        {
+          pattern: SPWild,
+          guard_: None,
+          body: SIf(rest_expr, then_expr, Some(else_expr)),
+        },
+      ])
+    }
+  }
+}
+
 fn mk_and_expr(lhs : @syntax.Expr, rhs : @syntax.Expr) -> @syntax.Expr {
   let pos = @basic.Position::{ fname: "", lnum: 0, bol: 0, cnum: 0, }
   let loc : @basic.Location = { start: pos, end: pos, }
@@ -3404,6 +3656,22 @@ fn resolve_type_name(
 /// every reference inside the imported package is renamed by the
 /// same rule, so the merged program needs no per-package
 /// namespace tracking downstream.
+///|
+/// Whether a bare constraint trait name is one of the
+/// prelude-injected traits (core `builtin/traits.mbt`,
+/// `builtin/operators.mbt`, `debug/debug.mbt`). Such traits are
+/// never merged from source under a package alias, so constraint
+/// extraction must keep their bare spelling when importing a
+/// package (mirrors `is_prelude_trait_name` in typecheck.mbt).
+fn is_prelude_trait_spelling(name : String) -> Bool {
+  match name {
+    "Eq" | "Compare" | "Hash" | "Default" | "Logger" | "Show" |
+    "Debug" | "Add" | "Sub" | "Mul" | "Div" | "Neg" | "Mod" |
+    "BitAnd" | "BitOr" | "BitXOr" | "Shl" | "Shr" => true
+    _ => false
+  }
+}
+
 fn decl_type_prefix(ctx : ExtractCtx) -> String {
   match ctx.name_prefix {
     Some(alias_) => imported_name(alias_, "")
@@ -6531,7 +6799,7 @@ fn extract_expr(
                 loc, "'inspect' takes exactly one positional argument in the subset",
               )
             }
-            let mut content : Array[Int32]? = None
+            let mut content : SubExpr? = None
             for (label_name, label_value, _) in labelled {
               if label_name != "content" {
                 raise error_at(
@@ -6545,13 +6813,7 @@ fn extract_expr(
                   )
                 None => ()
               }
-              match label_value {
-                SStringLit(units) => content = Some(units)
-                _ =>
-                  raise error_at(
-                    loc, "'inspect' 'content~' must be a string literal in the subset",
-                  )
-              }
+              content = Some(label_value)
             }
             SInspect(arguments[0], content)
           } else if name == "Iter" {
@@ -6856,8 +7118,62 @@ fn extract_expr(
                       "::" +
                       constr.name.name,
                     ) {
-                    Some(internal) => return SCall(internal, arguments)
+                    Some(internal) =>
+                      if labelled.length() != 0 {
+                        return SLabelledCall(internal, arguments, labelled)
+                      } else {
+                        return SCall(internal, arguments)
+                      }
                     None => ()
+                  }
+                }
+                TypeNameWithConstrPackage(type_name~, ..) => {
+                  let type_name_str = extract_long_ident(type_name.name) catch {
+                    FrontendError(_) => ""
+                  }
+                  // A `Type::Type(args...)` spelling on a named
+                  // (non-builtin) type is the type's associated
+                  // constructor function (`@buffer.Buffer(capacity=...)`
+                  // calls `buffer__Buffer::Buffer`), not an enum
+                  // variant of the type. The declaration is indexed
+                  // in `ctx.builtin_methods` under the bare receiver
+                  // spelling by `seed_builtin_methods_from_source`
+                  // (any `Type::method` declaration, including
+                  // user-defined receivers, is seeded), with the
+                  // value already mangled to `alias__Type::method`.
+                  match
+                    ctx.builtin_methods.get(
+                      alias_receiver_key(type_name_str, ctx) +
+                      "::" +
+                      constr.name.name,
+                    ) {
+                    Some(internal) =>
+                      if labelled.length() != 0 {
+                        return SLabelledCall(internal, arguments, labelled)
+                      } else {
+                        return SCall(internal, arguments)
+                      }
+                    None => {
+                      // Fallback: the constructor's own name matches
+                      // the bare type name, so call the qualified
+                      // name directly even when the index missed
+                      // (the declaration still merges under that
+                      // name via `check_program_with_imports`).
+                      if type_name_str.contains("__") {
+                        let sep = type_name_str.find("__").unwrap()
+                        if constr.name.name ==
+                          type_name_str.substring(
+                            start=sep + 2, end=type_name_str.length(),
+                          ) {
+                          let qualified = type_name_str + "::" + constr.name.name
+                          if labelled.length() != 0 {
+                            return SLabelledCall(qualified, arguments, labelled)
+                          } else {
+                            return SCall(qualified, arguments)
+                          }
+                        }
+                      }
+                    }
                   }
                 }
                 // A bare capitalized call (`Adler32()`, `StringBuilder()`)
@@ -7048,7 +7364,12 @@ fn extract_expr(
                 ctx.intrinsic_methods.get(
                   bare_receiver + "::" + method_name.name,
                 ) {
-                Some(internal) => return SCall(internal, arguments)
+                Some(internal) =>
+                  if labelled.length() != 0 {
+                    return SLabelledCall(internal, arguments, labelled)
+                  } else {
+                    return SCall(internal, arguments)
+                  }
                 None => ()
               }
               // An ordinary `Type::method` declaration on a builtin
@@ -7060,7 +7381,12 @@ fn extract_expr(
               // spelling (e.g. a declared `Bytes::from_array`).
               match
                 ctx.builtin_methods.get(bare_receiver + "::" + method_name.name) {
-                Some(internal) => return SCall(internal, arguments)
+                Some(internal) =>
+                  if labelled.length() != 0 {
+                    return SLabelledCall(internal, arguments, labelled)
+                  } else {
+                    return SCall(internal, arguments)
+                  }
                 None => ()
               }
               // A `Type::method` declaration of an imported package,
@@ -7078,7 +7404,12 @@ fn extract_expr(
                     ctx.imported_methods.get(
                       alias_ + "__" + type_name + "::" + method_name.name,
                     ) {
-                    Some(internal) => return SCall(internal, arguments)
+                    Some(internal) =>
+                      if labelled.length() != 0 {
+                        return SLabelledCall(internal, arguments, labelled)
+                      } else {
+                        return SCall(internal, arguments)
+                      }
                     None => ()
                   }
                 // A bare `Type::method` spelling can also name a
@@ -7099,7 +7430,12 @@ fn extract_expr(
                       ctx.imported_methods.get(
                         imp.alias_ + "__" + type_name + "::" + method_name.name,
                       ) {
-                      Some(internal) => return SCall(internal, arguments)
+                      Some(internal) =>
+                        if labelled.length() != 0 {
+                          return SLabelledCall(internal, arguments, labelled)
+                        } else {
+                          return SCall(internal, arguments)
+                        }
                       None => ()
                     }
                   }
@@ -7934,6 +8270,83 @@ fn extract_expr(
             reverse,
           )
         }
+        // An `||` chain whose left spine ends in an `is` condition
+        // (`x is P || rest`, core `err is BreakFromSpawnLoop ||
+        // (fatal_error is Some(f) && f(err))`): the pattern
+        // bindings are visible to the rest of the chain only after
+        // the left disjunct matches, so peel the spine, lower the
+        // `is` to a two-case match whose first case guards on the
+        // re-joined rest. A standalone `is` keeps the plain Bool
+        // desugaring below.
+        "||" =>
+          match peel_bool_is_spine(lhs, "||") {
+            Some((expr, pat, spine)) =>
+              extract_is_bool_chain(
+                expr, pat, spine, Some(rhs), fn(a, b) { mk_or_expr(a, b) }, true, ctx,
+              )
+            None =>
+              match peel_bool_is_spine(rhs, "||") {
+                Some((expr, pat, spine)) =>
+                  // `lhs || (x is P || rest)`: the right spine's
+                  // pattern bindings are visible only to its own
+                  // rest, and `lhs` must be evaluated first.
+                  // Lower to `lhs || match x { P if rest => true,
+                  // _ => false }` with the peel's rightmost operand
+                  // as the chain tail.
+                  SBin(
+                    "||",
+                    extract_expr(lhs, ctx),
+                    extract_is_bool_chain(
+                      expr, pat, spine, None, fn(a, b) { mk_or_expr(a, b) }, true, ctx,
+                    ),
+                  )
+                None => SBin(op_name, extract_expr(lhs, ctx), extract_expr(rhs, ctx))
+              }
+          }
+        "&&" =>
+          match peel_bool_is_spine(lhs, "&&") {
+            Some((expr, pat, spine)) =>
+              extract_is_bool_chain(
+                expr, pat, spine, Some(rhs), fn(a, b) { mk_and_expr(a, b) }, false, ctx,
+              )
+            None =>
+              match peel_bool_is_spine(rhs, "&&") {
+                Some((expr, pat, spine)) =>
+                  // `lhs && (x is P && rest)`: the right spine's
+                  // pattern bindings are visible only to its own
+                  // rest, and `lhs` must be evaluated first.
+                  // Lower to `lhs && match x { P if rest => true,
+                  // _ => false }` with the peel's rightmost operand
+                  // as the chain tail.
+                  SBin(
+                    "&&",
+                    extract_expr(lhs, ctx),
+                    extract_is_bool_chain(
+                      expr, pat, spine, None, fn(a, b) { mk_and_expr(a, b) }, false, ctx,
+                    ),
+                  )
+                None => {
+                  // `lhs && rhs` where `rhs` is a single `Is`
+                  // (`(events & ReadEvent) != 0 && handle.read is Waiting(coro)`):
+                  // `lhs` must be evaluated first, and the
+                  // pattern bindings are visible only to the
+                  // `is` itself. Lower to `lhs && match scrutinee {
+                  // P => true, _ => false }` via
+                  // `extract_is_bool_chain` with no rest.
+                  match rhs {
+                    Is(expr~, pat~, ..) =>
+                      SBin(
+                        op_name,
+                        extract_expr(lhs, ctx),
+                        extract_is_bool_chain(
+                          expr, pat, [], None, fn(a, b) { mk_and_expr(a, b) }, false, ctx,
+                        ),
+                      )
+                    _ => SBin(op_name, extract_expr(lhs, ctx), extract_expr(rhs, ctx))
+                  }
+                }
+              }
+          }
         _ => SBin(op_name, extract_expr(lhs, ctx), extract_expr(rhs, ctx))
       }
     }
@@ -8071,14 +8484,78 @@ fn extract_expr(
                 ])
               }
               _ =>
-                SIf(
-                  extract_expr(cond, ctx),
-                  extract_expr(ifso, ctx),
-                  match ifnot {
-                    Some(e) => Some(extract_expr(e, ctx))
-                    None => None
-                  },
-                )
+                // RHS side: `lhs && (x is P && rest...)` -- the
+                // mirror of the lhs peel above. Peel the rhs `&&`
+                // spine; when it ends in an `is`, lower to a
+                // two-case match whose first case guards on
+                // `lhs` joined with the peeled rest, and extract
+                // the then branch while the pattern bindings are
+                // pushed (the plain `SIf` fall-through would
+                // extract the condition first, popping the
+                // bindings before the then branch is seen).
+                {
+                  let spine_r : Array[@syntax.Expr] = []
+                  var rhs_cur : @syntax.Expr = rhs
+                  while true {
+                    match rhs_cur {
+                      Infix(op~, lhs~, rhs~, ..) =>
+                        if extract_long_ident(op.name) == "&&" {
+                          spine_r.push(rhs)
+                          rhs_cur = lhs
+                        } else {
+                          break
+                        }
+                      _ => break
+                    }
+                  }
+                  match rhs_cur {
+                    Is(expr~, pat~, ..) => {
+                      let scrutinee = extract_expr(expr, ctx)
+                      let pattern = extract_pattern(pat, ctx)
+                      let bound = pattern_bound_names(pat)
+                      for name in bound {
+                        ctx.bound_names.push(name)
+                      }
+                      var guard_expr : @syntax.Expr = lhs
+                      var i = spine_r.length() - 1
+                      while i >= 0 {
+                        guard_expr = mk_and_expr(guard_expr, spine_r[i])
+                        i = i - 1
+                      }
+                      let guard_typed = extract_expr(guard_expr, ctx)
+                      let then_expr = extract_expr(ifso, ctx)
+                      let mut i2 = 0
+                      while i2 < bound.length() {
+                        let _ = ctx.bound_names.pop()
+                        i2 = i2 + 1
+                      }
+                      let else_expr = match ifnot {
+                        Some(e) => Some(extract_expr(e, ctx))
+                        None => None
+                      }
+                      SMatch(scrutinee, [
+                        { pattern, guard_: Some(guard_typed), body: then_expr, },
+                        {
+                          pattern: SPWild,
+                          guard_: None,
+                          body: match else_expr {
+                            Some(e) => e
+                            None => SUnitLit
+                          },
+                        },
+                      ])
+                    }
+                    _ =>
+                      SIf(
+                        extract_expr(cond, ctx),
+                        extract_expr(ifso, ctx),
+                        match ifnot {
+                          Some(e) => Some(extract_expr(e, ctx))
+                          None => None
+                        },
+                      )
+                  }
+                }
             }
           }
         _ =>
@@ -8185,32 +8662,57 @@ fn extract_expr(
             }
           }
         _ =>
-          SIf(
-            extract_expr(cond, ctx),
-            extract_expr(body, ctx),
-            match otherwise {
-              Some(e) => Some(extract_expr(e, ctx))
-              None =>
-                // `guard! cond; body`: abort when the condition
-                // fails. Synthesize the call as the `%abort` inline
-                // primitive directly (the same node a declared
-                // `fn abort(msg : String) -> T = "%abort"` produces,
-                // whose typecheck arm yields `ResNever`), so the
-                // `SIf` branches unify at any body type and lowering
-                // traps via `mb_abort` with no new node or call
-                // resolution. The message is a fixed string: the
-                // parser carries no user message for `guard!`.
-                // A non-exclamation `guard` without `else` never
-                // occurs in core and has no defined fallback here.
-                if exclamation {
-                  Some(SPrim("%abort", [SStringLit(guard_bang_message())]))
-                } else {
-                  raise error_at(
-                    guard_loc, "guard without 'else' requires 'guard!' in the subset",
+          // A boolean chain whose left spine ends in an `is`
+          // (`guard x is P && rest else { ... }`, core `json`'s
+          // `guard json is Number(n, ..) && n != ...`): the
+          // pattern bindings are visible to `rest` and to the
+          // body, but not to the `else` branch. Lower to a
+          // two-case match like the `Is` arm, with the re-joined
+          // rest as the first case's guard. `||` chains evaluate
+          // the rest in the wildcard case too (bindings out of
+          // scope there); `&&` short-circuits to the `else`.
+          match peel_bool_is_spine(cond, "&&") {
+            Some((expr, pat, spine)) =>
+              extract_guard_is_chain(
+                expr, pat, spine, fn(a, b) { mk_and_expr(a, b) },
+                false, body, otherwise, exclamation, guard_loc, ctx,
+              )
+            None =>
+              match peel_bool_is_spine(cond, "||") {
+                Some((expr, pat, spine)) =>
+                  extract_guard_is_chain(
+                    expr, pat, spine, fn(a, b) { mk_or_expr(a, b) },
+                    true, body, otherwise, exclamation, guard_loc, ctx,
                   )
-                }
-            },
-          )
+                None =>
+                  SIf(
+                    extract_expr(cond, ctx),
+                    extract_expr(body, ctx),
+                    match otherwise {
+                      Some(e) => Some(extract_expr(e, ctx))
+                      None =>
+                        // `guard! cond; body`: abort when the condition
+                        // fails. Synthesize the call as the `%abort` inline
+                        // primitive directly (the same node a declared
+                        // `fn abort(msg : String) -> T = "%abort"` produces,
+                        // whose typecheck arm yields `ResNever`), so the
+                        // `SIf` branches unify at any body type and lowering
+                        // traps via `mb_abort` with no new node or call
+                        // resolution. The message is a fixed string: the
+                        // parser carries no user message for `guard!`.
+                        // A non-exclamation `guard` without `else` never
+                        // occurs in core and has no defined fallback here.
+                        if exclamation {
+                          Some(SPrim("%abort", [SStringLit(guard_bang_message())]))
+                        } else {
+                          raise error_at(
+                            guard_loc, "guard without 'else' requires 'guard!' in the subset",
+                          )
+                        }
+                    },
+                  )
+              }
+          }
       }
     Let(pattern~, expr~, body~, loc~) => {
       // A type annotation on the binding (`let x : T = e`) parses
@@ -8825,6 +9327,13 @@ fn extract_expr(
             // `Iter::next` / `Iter2::next`: any receiver routes
             // here; the receiver's type is checked at typecheck,
             // where a non-Iter receiver is rejected.
+            SIterNext(extract_expr(self, ctx))
+          } else if method_name.name == "head" {
+            if args.length() != 0 {
+              raise error_at(loc, "'.head()' takes no arguments in the subset")
+            }
+            // `Iter::next` alias `head` (builtin `iterator.mbt`):
+            // pull exactly one element, exactly like `next`.
             SIterNext(extract_expr(self, ctx))
           } else if method_name.name == "take" || method_name.name == "drop" {
             if args.length() != 1 {
@@ -11561,19 +12070,20 @@ fn extract_closure(
   // `async` / `+ nocancel` function literals are accepted (#490):
   // they lower as ordinary closures; the `%async.run` wrapper
   // marks its closure async via `lower_prim`.
-  let _ = func.is_async
   let _ = func.nocancel_
   // A `raise` clause on a function literal makes it a raising
   // closure: the body is checked with `in_try = true` (like a
   // `raise`-declared top-level function) and the closure's call
   // sites check the raise flag. The error type itself is not
-  // distinguished, only the raising flag.
+  // distinguished, only the raising flag. An `async fn` literal
+  // raises `Error` implicitly (core's async error model), so it
+  // is raising too.
   let raising = match func.error_type {
-    NoErrorType | Noraise(..) => false
+    NoErrorType | Noraise(..) => func.is_async is Some(_)
     // A bare `raise` clause (`DefaultErrorType`) is the parser's
     // default and is accepted like `NoErrorType`: closures carry
     // only the raising flag, not a distinguished error type.
-    DefaultErrorType(..) => false
+    DefaultErrorType(..) => func.is_async is Some(_)
     // A named error type on a function literal is not carried
     // by `SClosure` (only the raising flag), so it is rejected
     // here; a bare `raise` clause is the parser default and is
@@ -11758,9 +12268,11 @@ fn extract_fun(
   let constraints : Array[(String, String)] = []
   for (param, trait_name) in constraints_raw {
     // A qualified constraint trait already carries its `pkg__`
-    // mangling from `extract_quantifiers`; only bare names are
-    // this package's own traits.
-    if trait_name.contains("__") {
+    // mangling from `extract_quantifiers`; bare prelude trait
+    // names (`Hash`, `Eq`, `Show`, ...) belong to the prelude,
+    // not to this package, and keep their bare spelling. Only
+    // other bare names are this package's own traits.
+    if trait_name.contains("__") || is_prelude_trait_spelling(trait_name) {
       constraints.push((param, trait_name))
     } else {
       constraints.push((param, decl_type_prefix(ctx) + trait_name))
@@ -12018,6 +12530,8 @@ fn extract_fun(
     extern_symbol,
     is_async: fun_decl.is_async is Some(_),
     nocancel_: fun_decl.nocancel_ is Some(_),
+    alias_names: alias_attr_names(fun_decl.attrs),
+    owned_params: owned_attr_names(fun_decl.attrs),
   }
 }
 
@@ -12460,6 +12974,10 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
         // (e.g. `Json::stringify` in `json`), which the name-only
         // arms above never see.
         TyEnum(name) if receiver_matches_instance(name, receiver) => true
+        // An opaque `#external` abstract type's `self` resolves to
+        // `TyExternal` at typecheck (e.g. `Event::fd` in
+        // `event_loop`), which the name-only arms above never see.
+        TyExternal(name) if receiver_matches_instance(name, receiver) => true
         _ => false
       }
   }
@@ -12507,6 +13025,15 @@ fn type_params_or_builtin(name : String) -> Bool {
 /// a plain `ends_with` test misses them.
 fn receiver_matches_instance(name : String, receiver : String) -> Bool {
   if name == receiver {
+    return true
+  }
+  // An alias-mangled receiver spelling (`fd_util__Fd`, from
+  // `fn @fd_util.Fd::to_unix`) and the resolved declaration name
+  // (`types__Fd`) share only their last `__`-segment: the
+  // parameter resolves through the tail fallback to the real
+  // declaration, so a shared last segment counts as a match.
+  if last_segment_of(name) == last_segment_of(receiver) &&
+    last_segment_of(name) is Some(_) {
     return true
   }
   // A monomorphized instance key carries the declaration name as
@@ -12714,9 +13241,13 @@ fn extract_enum_decl(
     Error(_) => true
     _ => false
   }
-  // `deriving` / `#derive(...)` on a non-suberror enum are
-  // accepted but not expanded (see the struct arm): the
-  // declaration extracts without synthesized trait impls.
+  // `#derive(...)` trait spellings (`@debug.Debug` ->
+  // `debug__Debug`, bare `Eq` -> `Eq`): typecheck synthesizes the
+  // derived impls it models (see `derived_debug_impl_for_enum`);
+  // the declaration itself extracts unchanged. The parser's
+  // `deriving` field is ignored (the subset only models the
+  // `#derive(...)` attribute form).
+  let derived_traits = derive_attr_traits(decl.attrs, ctx)
   let _ = decl.deriving
   if is_suberror {
     // `#derive(...)` on a suberror is accepted (as above): the
@@ -12849,6 +13380,8 @@ fn extract_enum_decl(
       Pub(..) => true
       _ => false
     },
+    is_suberror,
+    derived_traits,
   }
 }
 
@@ -13134,7 +13667,7 @@ fn extract_impl(
   // not be prefixed again.
   let impl_constraints : Array[(String, String)] = []
   for (param, trait_name) in impl_constraints_raw {
-    if trait_name.contains("__") {
+    if trait_name.contains("__") || is_prelude_trait_spelling(trait_name) {
       impl_constraints.push((param, trait_name))
     } else {
       impl_constraints.push((param, decl_type_prefix(ctx) + trait_name))
@@ -13293,14 +13826,21 @@ fn extract_impl(
             (TyNamedArgs(head, args), false)
           }
         }
-        @syntax.Tuple(_) | @syntax.Option(_) =>
-          // Non-named impl targets: a tuple self type (`(T0, T1)`)
-          // extracts to `TyTuple` and an `X?` self type extracts
-          // through the `T?` sugar to `TyNamedArgs("Option", ...)`,
-          // both by the ordinary `extract_type` path. They are not
-          // builtin/prim receivers; typecheck keys them by their
+        @syntax.Tuple(_) =>
+          // A tuple self type (`(T0, T1)`) extracts to `TyTuple` by
+          // the ordinary `extract_type` path; it is not a
+          // builtin/prim receiver, so typecheck keys it by its
           // encoded self type.
           (extract_type(ty, impl_type_params, ctx), false)
+        @syntax.Option(_) =>
+          // An `X?` self type extracts through the `T?` sugar to
+          // `TyNamedArgs("Option", ...)` — a builtin generic enum,
+          // like `Result` (marked builtin through the `Name`
+          // branch above). Marking it builtin keeps the impl in
+          // imported surfaces (`resolve_imported_package` gates
+          // impls on `is_builtin` for builtin self types) and
+          // makes `impl_self_base` key it by the `Option` base.
+          (extract_type(ty, impl_type_params, ctx), true)
         _ =>
           raise error_at(
             loc, "impl type must be a named struct/enum type in the subset",
@@ -13847,6 +14387,111 @@ fn has_attr_named(
     }
   }
   false
+}
+
+///|
+/// The trait spellings of a `#derive(...)` attribute
+/// (`#derive(Eq, @debug.Debug)` -> `["Eq", "debug__Debug"]`),
+/// resolved like the trait spellings of `impl` constraints: a
+/// qualified `@alias.Trait` resolves through the import context,
+/// a bare name is the extracting package's own trait (prefixed
+/// like type declarations), and bare prelude trait names
+/// (`Eq`, `Hash`, `Show`, ...) keep their bare spelling. Only the
+/// `#derive` attribute's positional identifier arguments count;
+/// string and other arguments are ignored. Returns `[]` when the
+/// declaration carries no `#derive` attribute.
+fn derive_attr_traits(
+  attrs : @list.List[@attribute.Attribute],
+  ctx : ExtractCtx,
+) -> Array[String] {
+  let out : Array[String] = []
+  for attr in attrs.to_array() {
+    match attr.parsed {
+      Some(@attribute.Apply(id, props)) if id.name == "derive" =>
+        for prop in props.to_array() {
+          match prop {
+            @attribute.Expr(@attribute.Ident(trait_id)) =>
+              match trait_id.qual {
+                Some(pkg) =>
+                  out.push(imported_name(pkg, trait_id.name))
+                None =>
+                  if is_prelude_trait_spelling(trait_id.name) {
+                    out.push(trait_id.name)
+                  } else {
+                    out.push(decl_type_prefix(ctx) + trait_id.name)
+                  }
+              }
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  out
+}
+
+///|
+/// The alias names of a `#alias(name, ...)` attribute (core's
+/// `Buffer::to_bytes` alias `contents`): every positional
+/// identifier argument. Aliases are alternate spellings of the
+/// same declaration; the subset accepts them and ignores them,
+/// so the canonical name is the one registered in the tables and
+/// alias spellings at use sites fall back to it. Returns `[]`
+/// when no `#alias` attribute carries a positional identifier.
+fn alias_attr_names(
+  attrs : @list.List[@attribute.Attribute],
+) -> Array[String] {
+  let out : Array[String] = []
+  for attr in attrs.to_array() {
+    match attr.parsed {
+      Some(@attribute.Apply(id, props)) if id.name == "alias" =>
+        for prop in props.to_array() {
+          match prop {
+            // `#alias(contents)` / `#alias(view, deprecated="...")`:
+            // the alias name is the first positional `Ident` prop.
+            @attribute.Expr(@attribute.Ident(alias_id)) if alias_id.qual is None =>
+              out.push(alias_id.name)
+            // `#alias("_[_]")` / `#alias("_[_:_]")` (indexing
+            // spellings): the alias is a string literal
+            // (`StringLiteral` is a `String` alias).
+            @attribute.Expr(@attribute.String(lit)) =>
+              out.push(lit)
+            _ => ()
+          }
+        }
+      // The attribute parser represents a bare attribute as
+      // `Expr::Ident(id)`; a `#alias` with no payload at all has
+      // no name to register, so it contributes nothing.
+      _ => ()
+    }
+  }
+  out
+}
+
+///|
+/// The parameter names of `#owned(param, ...)` attributes (core's
+/// `Json::array(array : Array[Json])`): the callee takes ownership
+/// of the caller's fresh owned reference for each named parameter.
+/// Returns `[]` when no `#owned` attribute carries a positional
+/// identifier.
+fn owned_attr_names(
+  attrs : @list.List[@attribute.Attribute],
+) -> Array[String] {
+  let out : Array[String] = []
+  for attr in attrs.to_array() {
+    match attr.parsed {
+      Some(@attribute.Apply(id, props)) if id.name == "owned" =>
+        for prop in props.to_array() {
+          match prop {
+            @attribute.Expr(@attribute.Ident(param_id)) if param_id.qual is None =>
+              out.push(param_id.name)
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  out
 }
 
 ///|
@@ -15308,6 +15953,8 @@ fn extract_program_with_prefix(
                 extern_symbol: extracted.extern_symbol,
                 is_async: extracted.is_async,
                 nocancel_: extracted.nocancel_,
+                alias_names: extracted.alias_names,
+                owned_params: extracted.owned_params,
               })
             }
           }
@@ -18141,6 +18788,8 @@ fn extract_intrinsic_fun(
     extern_symbol: None,
     is_async: false,
     nocancel_: false,
+    alias_names: [],
+    owned_params: [],
   }
 }
 
@@ -18471,6 +19120,8 @@ fn extract_inline_prim_fun(
     extern_symbol: None,
     is_async: fun_decl.is_async is Some(_),
     nocancel_: fun_decl.nocancel_ is Some(_),
+    alias_names: alias_attr_names(fun_decl.attrs),
+    owned_params: owned_attr_names(fun_decl.attrs),
   }
 }
 
@@ -18907,6 +19558,7 @@ fn inline_prim_known(name : String) -> Bool {
     | "%error.to_repr"
     | "%error.to_json"
     | "%loc_to_string"
+    | "%autoloc"
     | "%async.suspend"
     | "%async.run"
     | "%async.raise_cancellation_signal"

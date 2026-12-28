@@ -1702,6 +1702,50 @@ uint16_t *mb_string_from_bytes(const uint8_t *data) {
   return result;
 }
 
+/* `uint16_t *mb_bytes_range_to_string(const uint8_t *data, int32_t offset,
+ *     int32_t len)` — decode the `len` UTF-8 bytes of a Bytes
+ * payload starting at `offset` into a fresh String. The Bytes
+ * itself is NOT decref'd (the caller owns it). On an invalid
+ * sequence returns a fresh empty String. */
+uint16_t *mb_bytes_range_to_string(const uint8_t *data, int32_t offset,
+                                   int32_t len) {
+  if (data == NULL || offset < 0 || len < 0 || offset + len > mb_length(data)) {
+    return moonbit_make_string_raw(0);
+  }
+  uint16_t *result = mb_utf8_to_string(data + offset, (size_t)len);
+  if (result == NULL) {
+    result = moonbit_make_string_raw(0);
+  }
+  return result;
+}
+
+/* `int mb_string_contains_any_windowed(const uint16_t *s,
+ *     int32_t s_start, int32_t s_end, const uint16_t *chars,
+ *     int32_t chars_start, int32_t chars_end)` — 1 when the
+ * `[s_start, s_end)` window of `s` shares any UTF-16 code unit
+ * with the `[chars_start, chars_end)` window of `chars`
+ * (`StringView::contains_any` / `String::contains_any`, core
+ * `builtin/string_methods.mbt`). Code-unit comparison matches
+ * the core scan: every code unit of the chars window is tried
+ * against the subject window. Neither string is decref'd. */
+int mb_string_contains_any_windowed(const uint16_t *s, int32_t s_start,
+                                    int32_t s_end, const uint16_t *chars,
+                                    int32_t chars_start, int32_t chars_end) {
+  if (s == NULL || chars == NULL || s_start < 0 || s_end < s_start ||
+      s_end > mb_length(s) || chars_start < 0 ||
+      chars_end < chars_start || chars_end > mb_length(chars)) {
+    return 0;
+  }
+  for (int32_t i = s_start; i < s_end; i++) {
+    for (int32_t j = chars_start; j < chars_end; j++) {
+      if (s[i] == chars[j]) {
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 static uint16_t *mb_utf8_to_string(const uint8_t *data, size_t len) {
   uint16_t *units = (uint16_t *)malloc((len + 1) * sizeof(uint16_t));
   if (units == NULL) {
@@ -2214,6 +2258,10 @@ uint16_t * mb_parse_error_a64() __asm__("_" "mb_parse_error");
 uint16_t * mb_parse_error_a64() { return mb_parse_error(); }
 uint16_t * mb_string_from_bytes_a64(const uint8_t *a) __asm__("_" "mb_string_from_bytes");
 uint16_t * mb_string_from_bytes_a64(const uint8_t *a) { return mb_string_from_bytes(a); }
+uint16_t * mb_bytes_range_to_string_a64(const uint8_t *a, int32_t b, int32_t c) __asm__("_" "mb_bytes_range_to_string");
+uint16_t * mb_bytes_range_to_string_a64(const uint8_t *a, int32_t b, int32_t c) { return mb_bytes_range_to_string(a, b, c); }
+int mb_string_contains_any_windowed_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e, int32_t f) __asm__("_" "mb_string_contains_any_windowed");
+int mb_string_contains_any_windowed_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e, int32_t f) { return mb_string_contains_any_windowed(a, b, c, d, e, f); }
 uint8_t * mb_bytes_from_string_a64(const uint16_t *a) __asm__("_" "mb_bytes_from_string");
 uint8_t * mb_bytes_from_string_a64(const uint16_t *a) { return mb_bytes_from_string(a); }
 int32_t mb_fs_read_file_a64(const uint16_t *a, uint16_t **b) __asm__("_" "mb_fs_read_file");
