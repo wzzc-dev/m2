@@ -11244,6 +11244,28 @@ fn extract_expr(
                 )
             }
           } else if method_name.name == "substring" {
+            let mut has_labelled = false
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => ()
+                _ => has_labelled = true
+              }
+            }
+            if (has_labelled || args.length() == 0) &&
+              ctx.builtin_methods.contains("String::substring") {
+              // `String::substring(self, start~ = 0, end?)` is a
+              // declared `Type::method`: route labelled/optional
+              // spellings through `SMethodCall` so typecheck
+              // resolves the signature (defaults, question-optional
+              // `end?`).
+              let (positional, labelled) = extract_call_args(args, loc, ctx)
+              return SMethodCall(
+                extract_expr(self, ctx),
+                "substring",
+                positional,
+                labelled,
+              )
+            }
             if args.length() != 1 && args.length() != 2 {
               raise error_at(
                 loc, "'.substring()' takes one or two arguments in the subset",
