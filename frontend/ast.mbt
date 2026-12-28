@@ -5981,20 +5981,62 @@ fn extract_pattern(
       // the reverse spellings `b>=..a` / `b>..a` as (b, a) with
       // InclusiveReverse / ExclusiveReverse; core's range patterns
       // are undirected intervals, so both forms denote the same set.
+      // An endpoint naming a top-level integer `const`
+      // (`SURROGATE_LOW_CHAR..<=SURROGATE_HIGH_CHAR`) folds to its
+      // literal value, exactly as a bare constant reference folds
+      // in expressions; other non-literal endpoints still extract
+      // to `SPBind` and are rejected by `check_range_endpoint`.
+      fn const_range_bound(name : String) -> SubPattern? {
+        match ctx.const_table.get(name) {
+          Some(decl) =>
+            match decl.value {
+              SIntLit(value) => Some(SPIntLit(value))
+              SInt64Lit(value) => Some(SPInt64Lit(value))
+              SUIntLit(value) => Some(SPUIntLit(value))
+              SUInt64Lit(value) => Some(SPUInt64Lit(value))
+              SByteLit(value) => Some(SPByteLit(value))
+              SCharLit(value) => Some(SPCharLit(value))
+              _ => None
+            }
+          None => None
+        }
+      }
+      fn range_endpoint(p : @syntax.Pattern) -> SubPattern raise FrontendError {
+        match p {
+          // Lowercase names parse as `Var`; uppercase names parse
+          // as a zero-argument `Constr` (the same distinction
+          // `extract_expr` makes for constant references).
+          Var(binder) if !ctx.bound_names.contains(binder.name) =>
+            match const_range_bound(binder.name) {
+              Some(bound) => bound
+              None => SPBind(binder.name)
+            }
+          Constr(constr~, args~, ..) if args is None =>
+            match constr.extra_info {
+              NoExtraInfo if !is_bound(ctx, constr.name.name) =>
+                match const_range_bound(constr.name.name) {
+                  Some(bound) => bound
+                  None =>
+                    raise error_at(
+                      loc,
+                      "range pattern bound '\{constr.name.name}' is not an integer constant",
+                    )
+                }
+              _ => extract_pattern(p, ctx)
+            }
+          _ => extract_pattern(p, ctx)
+        }
+      }
       let (lo_pat, hi_pat, inclusive_hi) = match kind {
-        Inclusive =>
-          (extract_pattern(lhs, ctx), extract_pattern(rhs, ctx), true)
+        Inclusive => (range_endpoint(lhs), range_endpoint(rhs), true)
         InclusiveMissingEqual =>
           // Legacy spelling only reachable through the untyped-CST
           // lowering (the handrolled parser never emits it); fmt
           // prints it as `..<=`, i.e. inclusive on both ends.
-          (extract_pattern(lhs, ctx), extract_pattern(rhs, ctx), true)
-        Exclusive =>
-          (extract_pattern(lhs, ctx), extract_pattern(rhs, ctx), false)
-        InclusiveReverse =>
-          (extract_pattern(rhs, ctx), extract_pattern(lhs, ctx), true)
-        ExclusiveReverse =>
-          (extract_pattern(rhs, ctx), extract_pattern(lhs, ctx), false)
+          (range_endpoint(lhs), range_endpoint(rhs), true)
+        Exclusive => (range_endpoint(lhs), range_endpoint(rhs), false)
+        InclusiveReverse => (range_endpoint(rhs), range_endpoint(lhs), true)
+        ExclusiveReverse => (range_endpoint(rhs), range_endpoint(lhs), false)
       }
       SPRanged(lo_pat, hi_pat, inclusive_hi)
     }

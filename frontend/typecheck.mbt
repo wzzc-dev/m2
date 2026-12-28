@@ -7489,6 +7489,11 @@ fn check_builtin_method_call(
       typed_args.push(typed)
       index = index + 1
     }
+    // A type parameter occurring only in the return type
+    // (`fn[T] ParseContext::unexpected_char(ctx) -> T raise
+    // ParseError`) binds from the enclosing `expected`, exactly
+    // as in the `SCall` / `SLabelledCall` paths.
+    bind_ret_only_from_expected(raw_sig, bindings, expected, ctx)
     let sig = instantiate_concrete(raw_sig, bindings, func.name, ctx)
     check_constraints(raw_sig.constraints, bindings, func.name, ctx)
     let values : Array[Ty] = []
@@ -8460,8 +8465,10 @@ fn check_range_endpoint(
         // `UInt` range bounds written as plain integer literals
         // (`_..<0x80` on a `Char::to_uint()` value) are ordinary
         // `SPIntLit`s; lowering materializes them as `i32`
-        // constants and compares unsigned.
-        TyInt | TyInt16 | TyUInt16 | TyByte | TyUInt => ()
+        // constants and compares unsigned. `Char` scrutinees are
+        // the same `i32` code unit (`lex_string.mbt`'s
+        // `0xD800..<=0xDBFF` on a `lex_hex_digits` result).
+        TyInt | TyInt16 | TyUInt16 | TyByte | TyUInt | TyChar => ()
         _ =>
           raise FrontendError(
             "integer range bound cannot match a \{ty_name(expected)} scrutinee",
@@ -8513,6 +8520,7 @@ fn check_range_endpoint(
       raise FrontendError(
         "range pattern bound '\{name}' must be a literal or '_' (named constants are not supported in the subset)",
       )
+    SPAlias(inner, _) => check_range_endpoint(inner, expected)
     _ =>
       raise FrontendError(
         "range pattern bounds must be integer, byte, char, float or double literals or '_'",
@@ -21336,57 +21344,51 @@ fn check_expr_mut_try(
     }
     SUserRaise(value) =>
       // `raise <error>` requires an enclosing `try` (the subset
-      // has no cross-function error propagation) and a single
+      // has no cross-function error propagation) and carries a
       // `String` payload: either a bare `String` value, or an
-      // error-constructor call `Variant("...")` whose sole
-      // argument is a `String` (core `exception Failure` and the
-      // `suberror` spellings such as `InspectError(String)`).
-      // The payload travels through the `Failure` channel as a
-      // `String`, so a raised error is indistinguishable from a
-      // `Failure` at the catch site; multi-argument error
-      // constructors keep the rejection. A fresh payload requires
+      // error-constructor call `Variant(...)` (core `exception
+      // Failure` and the `suberror` spellings such as
+      // `InspectError(String)`, parameterless `InvalidEof`, or
+      // multi-field `InvalidChar(Position, Char)`), whose variant
+      // name is the payload. The payload travels through the
+      // `Failure` channel as a `String`, so a raised error is
+      // indistinguishable from a `Failure` at the catch site.
+      // A fresh payload requires
       // an enclosing `try` (the subset has no cross-function
       // error propagation); re-raising a caught `Error` payload
       // (`Fail(err) => raise err`) is exempt, handled below.
       match value {
-        SEnumConstr(variant, args, _) =>
-          if args.length() == 1 {
-            let typed = check_expr_mut_try(
-              args[0],
-              env,
-              mut_env,
-              loops,
-              sigs,
-              ret_ty,
-              generic,
-              records,
-              seen,
-              effects,
-              resume_ty,
-              ctx,
-              None,
-              in_try,
-            )
-            match typed.ty {
-              ResString => {
-                if !in_try {
-                  raise FrontendError(
-                    "'raise' requires an enclosing 'try' block or a function declared with 'raise' in the subset",
-                  )
-                }
-                ctx.raising_calls.set("<raise>", true)
-                mk(TERaise(typed), ResNever)
-              }
-              _ =>
-                raise FrontendError(
-                  "'raise \{variant}(...)' expects a String message in the subset, found \{res_name(typed.ty)}",
-                )
-            }
-          } else {
+        SEnumConstr(variant, args, _) => {
+          // Any error-constructor spelling (`Variant`, `Variant(x)`,
+          // `Variant(x, y)` — core `suberror` variants such as the
+          // parameterless `InvalidEof` or multi-field
+          // `InvalidChar(Position, Char)`) raises through the same
+          // `String` failure channel: the variant's name is the
+          // payload, exactly like the single-`String` spellings
+          // above (the channel is opaque at the catch site).
+          // Check the constructor first so a bad variant/argument
+          // still reports its own error.
+          let _ = check_expr_mut_try(
+            value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, None, in_try,
+          )
+          if !in_try {
             raise FrontendError(
-              "'raise \{variant}(...)' takes exactly one String message in the subset",
+              "'raise' requires an enclosing 'try' block or a function declared with 'raise' in the subset",
             )
           }
+          ctx.raising_calls.set("<raise>", true)
+          let units : Array[Int32] = []
+          let mut index = 0
+          while index < variant.length() {
+            match variant.get(index) {
+              Some(code) => units.push(code.to_int())
+              None => ()
+            }
+            index = index + 1
+          }
+          mk(TERaise(mk(TEStringLit(units), ResString)), ResNever)
+        }
         _ => {
           let typed = check_expr_mut_try(
             value,
