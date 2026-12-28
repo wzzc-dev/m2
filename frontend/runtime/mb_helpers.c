@@ -405,7 +405,7 @@ static int32_t regex_decode_escape(RegexParser *p) {
   switch (c) {
     case '.': case '+': case '*': case '?': case '(': case ')':
     case '[': case ']': case '|': case '^': case '$': case '{':
-    case '}': case '\\': case '/': return c;
+    case '}': case '\\': case '/': case '"': return c;
     case 'n': return '\n';
     case 't': return '\t';
     case 'r': return '\r';
@@ -455,6 +455,7 @@ struct RegexNode {
   int kind; /* 0 empty, 1 scalar, 2 any, 3 class, 4 group, 5 alt */
   int32_t scalar; /* kind 1 */
   int negated; /* kind 3, or quantifier code for kind 4 */
+  int case_insensitive; /* from a `(?i:...)` group */
   RegexRange *ranges;
   int32_t range_count;
   RegexNode *child; /* kind 4 */
@@ -482,6 +483,18 @@ typedef struct RegexFrame RegexFrame;
 static int regex_scan_mode;
 static int regex_match_node(RegexNode *node, RegexInput *in, int32_t pos, RegexFrame *rest);
 
+/* Mark every scalar and class node in the subtree case-insensitive
+ * (a `(?i:...)` group applies to its whole content). */
+static void regex_mark_case_insensitive(RegexNode *node) {
+  if (!node) return;
+  if (node->kind == 1 || node->kind == 3) {
+    node->case_insensitive = 1;
+  }
+  regex_mark_case_insensitive(node->child);
+  regex_mark_case_insensitive(node->left);
+  regex_mark_case_insensitive(node->right);
+}
+
 /* Parse one atom (literal, escape, `.`, class, or group). The
  * quantifier is applied by the caller. Returns NULL on an
  * unsupported construct. */
@@ -489,8 +502,13 @@ static RegexNode *regex_parse_atom(RegexParser *p) {
   int32_t c = regex_peek(p);
   if (c == '(') {
     regex_next(p);
+    int case_insensitive = 0;
     if (regex_peek(p) == '?' && p->pos + 1 < p->len && p->pat[p->pos + 1] == ':') {
       p->pos += 2;
+    } else if (regex_peek(p) == '?' && p->pos + 2 < p->len &&
+               p->pat[p->pos + 1] == 'i' && p->pat[p->pos + 2] == ':') {
+      p->pos += 3;
+      case_insensitive = 1;
     } else if (regex_peek(p) == '?') {
       return NULL; /* capturing groups / lookaround */
     }
@@ -498,6 +516,9 @@ static RegexNode *regex_parse_atom(RegexParser *p) {
     if (!inner || regex_next(p) != ')') {
       regex_free_node(inner);
       return NULL;
+    }
+    if (case_insensitive) {
+      regex_mark_case_insensitive(inner);
     }
     RegexNode *group = regex_new_node(4);
     group->child = inner;
@@ -688,10 +709,24 @@ static RegexNode *regex_parse_alt(RegexParser *p) {
   return first;
 }
 
+/* ASCII case fold for `(?i:...)` groups: letters compare
+ * case-insensitively, everything else exactly. */
+static int32_t regex_fold(int32_t scalar) {
+  if (scalar >= 'A' && scalar <= 'Z') return scalar + 32;
+  return scalar;
+}
+
 static int regex_class_matches(RegexNode *node, int32_t scalar) {
+  if (node->case_insensitive) {
+    scalar = regex_fold(scalar);
+  }
   int found = 0;
   for (int32_t i = 0; i < node->range_count; i++) {
-    if (scalar >= node->ranges[i].lo && scalar <= node->ranges[i].hi) {
+    int32_t lo = node->case_insensitive ? regex_fold(node->ranges[i].lo)
+                                        : node->ranges[i].lo;
+    int32_t hi = node->case_insensitive ? regex_fold(node->ranges[i].hi)
+                                        : node->ranges[i].hi;
+    if (scalar >= lo && scalar <= hi) {
       found = 1;
       break;
     }
@@ -758,8 +793,15 @@ static int regex_match_node(RegexNode *node, RegexInput *in, int32_t pos,
     case 0: /* empty */
       return regex_match_frames(rest, in, pos);
     case 1: /* scalar */
-      if (pos < in->len && regex_decode_scalar(in, &pos) == node->scalar) {
-        return regex_match_frames(rest, in, pos);
+      if (pos < in->len) {
+        int32_t got = regex_decode_scalar(in, &pos);
+        if (node->case_insensitive) {
+          got = regex_fold(got);
+        }
+        if (got == (node->case_insensitive ? regex_fold(node->scalar)
+                                           : node->scalar)) {
+          return regex_match_frames(rest, in, pos);
+        }
       }
       return 0;
     case 2: /* any except newline */
@@ -1618,6 +1660,96 @@ int mb_string_range_equal(const uint16_t *a, int32_t a_start,
   return equal;
 }
 
+/* `int mb_string_has_suffix(...)` — 1 when the `len` code units of
+ * `a` ending at `a_end` equal those of `b` ending at `b_end`.
+ * Takes ownership of both owned references and decrefs them. A
+ * suffix longer than `a` (or than `b`) is a plain `0` match,
+ * mirroring core's `guard str_len <= self_len else { return
+ * false }`; negative offsets/lengths still abort. */
+int mb_string_has_suffix(const uint16_t *a, int32_t a_end,
+                         const uint16_t *b, int32_t b_end, int32_t len) {
+  int equal = 1;
+  if (len < 0 || a_end < 0 || b_end < 0 ||
+      a_end > mb_length(a) || b_end > mb_length(b)) {
+    abort();
+  }
+  if (len > a_end || len > b_end) {
+    moonbit_decref((void *)a);
+    moonbit_decref((void *)b);
+    return 0;
+  }
+  for (int32_t i = 0; i < len; i++) {
+    if (a[a_end - len + i] != b[b_end - len + i]) {
+      equal = 0;
+      break;
+    }
+  }
+  moonbit_decref((void *)a);
+  moonbit_decref((void *)b);
+  return equal;
+}
+
+/* `int mb_string_contains_code_unit(const uint16_t *s, int32_t start,
+ *     int32_t end, int32_t code)` — 1 when the UTF-16 code unit
+ * `code` occurs in `s[start, end)` (core
+ * `StringView::contains_code_unit`, `builtin/string_methods.mbt`).
+ * Takes ownership of `s`. */
+int mb_string_contains_code_unit(const uint16_t *s, int32_t start,
+                                 int32_t end, int32_t code) {
+  if (start < 0 || end < start || end > mb_length(s)) {
+    abort();
+  }
+  int found = 0;
+  for (int32_t i = start; i < end; i++) {
+    if (s[i] == (uint16_t)code) {
+      found = 1;
+      break;
+    }
+  }
+  moonbit_decref((void *)s);
+  return found;
+}
+
+/* `int mb_string_contains_any(const uint16_t *s, int32_t start,
+ *     int32_t end, const uint16_t *chars, int32_t chars_start,
+ *     int32_t chars_end)` — 1 when any code unit of `s[start, end)`
+ * occurs in `chars[chars_start, chars_end)` (core
+ * `String::contains_any` / `StringView::contains_any`,
+ * `builtin/string_methods.mbt`). Takes ownership of both
+ * backing Strings. */
+int mb_string_contains_any(const uint16_t *s, int32_t start, int32_t end,
+                           const uint16_t *chars, int32_t chars_start,
+                           int32_t chars_end) {
+  if (start < 0 || end < start || end > mb_length(s) ||
+      chars_start < 0 || chars_end < chars_start ||
+      chars_end > mb_length(chars)) {
+    abort();
+  }
+  int found = 0;
+  for (int32_t i = start; i < end && !found; i++) {
+    for (int32_t j = chars_start; j < chars_end; j++) {
+      if (s[i] == chars[j]) {
+        found = 1;
+        break;
+      }
+    }
+  }
+  moonbit_decref((void *)s);
+  moonbit_decref((void *)chars);
+  return found;
+}
+
+/* `uint16_t *mb_byte_to_hex(int32_t b)` — fresh owned String
+ * holding the two lowercase hexadecimal digits of the byte `b`
+ * (core `Byte::to_hex`, `builtin/show.mbt`). */
+uint16_t *mb_byte_to_hex(int32_t b) {
+  static const char digits[] = "0123456789abcdef";
+  uint16_t *payload = moonbit_make_string_raw(2);
+  payload[0] = (uint16_t)digits[(b >> 4) & 0xF];
+  payload[1] = (uint16_t)digits[b & 0xF];
+  return payload;
+}
+
 /* `uint16_t *mb_string_substring(const uint16_t *s, int32_t start,
  *     int32_t len)` — fresh owned String holding the `len` code
  * units of `s` starting at `start`. Takes ownership of `s`. */
@@ -1629,6 +1761,21 @@ uint16_t *mb_string_substring(const uint16_t *s, int32_t start,
   uint16_t *payload = moonbit_make_string_raw(len);
   memcpy(payload, s + start, (size_t)len * sizeof(uint16_t));
   moonbit_decref((void *)s);
+  return payload;
+}
+
+/* `uint16_t *mb_bytes_to_string(const uint8_t *b, int32_t offset,
+ *     int32_t len)` — fresh owned String holding the `len` bytes of
+ * `b` starting at `offset`, reinterpreted as UTF-16 code units
+ * (core `Bytes::to_unchecked_string`). Takes ownership of `b`. */
+uint16_t *mb_bytes_to_string(const uint8_t *b, int32_t offset,
+                             int32_t len) {
+  if (offset < 0 || len < 0 || offset + len > mb_length(b)) {
+    abort();
+  }
+  uint16_t *payload = moonbit_make_string_raw(len);
+  memcpy(payload, b + offset, (size_t)len * sizeof(uint16_t));
+  moonbit_decref((void *)b);
   return payload;
 }
 
@@ -1732,33 +1879,39 @@ void **mb_string_split(const uint16_t *s, const uint16_t *sep,
 }
 
 /* `uint16_t *mb_string_trim(const uint16_t *s, const uint16_t *chars,
- *     int32_t chars_len)` — fresh owned String holding `s` without
- * the leading/trailing code units that occur in `chars`. Takes
- * ownership of both references. */
+ *     int32_t chars_len, int32_t mode)` — fresh owned String holding
+ * `s` without the leading (`mode >= 1`) and/or trailing (`mode !=
+ * 1`) code units that occur in `chars`: `mode` 0 trims both ends
+ * (`trim`), 1 leading only (`trim_start`), 2 trailing only
+ * (`trim_end`). Takes ownership of both references. */
 uint16_t *mb_string_trim(const uint16_t *s, const uint16_t *chars,
-                         int32_t chars_len) {
+                         int32_t chars_len, int32_t mode) {
   int32_t len = mb_length(s);
   int32_t start = 0;
-  while (start < len) {
-    int32_t j = 0;
-    while (j < chars_len && chars[j] != s[start]) {
-      j++;
+  if (mode != 2) {
+    while (start < len) {
+      int32_t j = 0;
+      while (j < chars_len && chars[j] != s[start]) {
+        j++;
+      }
+      if (j == chars_len) {
+        break;
+      }
+      start++;
     }
-    if (j == chars_len) {
-      break;
-    }
-    start++;
   }
   int32_t end = len;
-  while (end > start) {
-    int32_t j = 0;
-    while (j < chars_len && chars[j] != s[end - 1]) {
-      j++;
+  if (mode != 1) {
+    while (end > start) {
+      int32_t j = 0;
+      while (j < chars_len && chars[j] != s[end - 1]) {
+        j++;
+      }
+      if (j == chars_len) {
+        break;
+      }
+      end--;
     }
-    if (j == chars_len) {
-      break;
-    }
-    end--;
   }
   uint16_t *payload = moonbit_make_string_raw(end - start);
   memcpy(payload, s + start, (size_t)(end - start) * sizeof(uint16_t));
@@ -2750,12 +2903,16 @@ void mb_fixedarray_write_64be_a64(int32_t *a, int32_t b, uint64_t c) __asm__("_"
 void mb_fixedarray_write_64be_a64(int32_t *a, int32_t b, uint64_t c) { mb_fixedarray_write_64be(a, b, c); }
 uint16_t * mb_string_substring_a64(const uint16_t *a, int32_t b, int32_t c) __asm__("_" "mb_string_substring");
 uint16_t * mb_string_substring_a64(const uint16_t *a, int32_t b, int32_t c) { return mb_string_substring(a, b, c); }
+uint16_t * mb_bytes_to_string_a64(const uint8_t *a, int32_t b, int32_t c) __asm__("_" "mb_bytes_to_string");
+uint16_t * mb_bytes_to_string_a64(const uint8_t *a, int32_t b, int32_t c) { return mb_bytes_to_string(a, b, c); }
+int mb_string_contains_any_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e, int32_t f) __asm__("_" "mb_string_contains_any");
+int mb_string_contains_any_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e, int32_t f) { return mb_string_contains_any(a, b, c, d, e, f); }
 int32_t mb_string_index_of_a64(const uint16_t *a, const uint16_t *b) __asm__("_" "mb_string_index_of");
 int32_t mb_string_index_of_a64(const uint16_t *a, const uint16_t *b) { return mb_string_index_of(a, b); }
 void ** mb_string_split_a64(const uint16_t *a, const uint16_t *b, int32_t *c) __asm__("_" "mb_string_split");
 void ** mb_string_split_a64(const uint16_t *a, const uint16_t *b, int32_t *c) { return mb_string_split(a, b, c); }
-uint16_t * mb_string_trim_a64(const uint16_t *a, const uint16_t *b, int32_t c) __asm__("_" "mb_string_trim");
-uint16_t * mb_string_trim_a64(const uint16_t *a, const uint16_t *b, int32_t c) { return mb_string_trim(a, b, c); }
+uint16_t * mb_string_trim_a64(const uint16_t *a, const uint16_t *b, int32_t c, int32_t d) __asm__("_" "mb_string_trim");
+uint16_t * mb_string_trim_a64(const uint16_t *a, const uint16_t *b, int32_t c, int32_t d) { return mb_string_trim(a, b, c, d); }
 uint16_t * mb_string_case_fold_a64(const uint16_t *a, int32_t b) __asm__("_" "mb_string_case_fold");
 uint16_t * mb_string_case_fold_a64(const uint16_t *a, int32_t b) { return mb_string_case_fold(a, b); }
 uint16_t * mb_int_to_string_a64(int32_t a) __asm__("_" "mb_int_to_string");

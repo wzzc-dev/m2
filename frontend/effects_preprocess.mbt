@@ -494,7 +494,11 @@ fn rewrite_handle(
 ) -> (String, Int32) raise FrontendError {
   let open_body = skip_ws(source, kw_start + 6)
   if source.get(open_body) != Some(123) {
-    raise FrontendError("expected '{' after 'handle'")
+    raise FrontendError(
+      "expected '{' after 'handle', found code unit " +
+        source.get(open_body).map(fn(u) { u.to_string() }).unwrap_or("EOF") +
+        " (handle at index " + kw_start.to_string() + ")",
+    )
   }
   let close_body = match_brace(source, open_body)
   let raw_body = trim_str(sub_str(source, open_body + 1, close_body - 1))
@@ -613,14 +617,27 @@ fn parse_effect_declarations(
           // it opens a handler expression (`handle { ... } with E
           // { ... }`). A plain identifier named `handle` (a
           // parameter or local variable, e.g. `handle : IoHandle`
-          // or a bare `handle` value) is copied verbatim.
+          // or a bare `handle` value) is copied verbatim — and so
+          // is a `for handle in ... { ... }` loop, whose next
+          // non-space char is also `{`. Only a `{`-block whose
+          // matching `}` is followed by the `with` keyword is a
+          // handler.
           let after = skip_ws(source, j)
           if source.get(after) is Some(123) {
-            let (rewritten, next) = rewrite_handle(source, i)
-            out.push(rewritten)
-            i = next
-            continue
+            let close = match_brace(source, after) catch {
+              FrontendError(_) => -1
+            }
+            let (next_word, _) = read_word(source, close)
+            if next_word == "with" {
+              let (rewritten, next) = rewrite_handle(source, i)
+              out.push(rewritten)
+              i = next
+              continue
+            }
           }
+          // Not a handler: fall through and copy the word verbatim.
+          // (Do not call `rewrite_handle` here — a plain `handle`
+          // identifier would raise "expected '{' after 'handle'".)
         }
         if word == "raise" {
           // Statement-position `raise E.op(args)` -> `let _ = E.op(args)`.

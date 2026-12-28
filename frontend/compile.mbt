@@ -317,7 +317,49 @@ pub fn riscv64_assembly_with_imports_for_target(
     let module_ = compile_ir_with_imports_for_target(
       source, import_sources, target,
     )
-    @riscv64.compile(module_).to_string()
+    if @env.get_env_var("MB_FUNC_TRACE") == Some("1") {
+      for (name, func) in module_.functions {
+        if !func.isDeclaration() {
+          eprintln("FUNCTRC \{name}")
+        }
+      }
+    }
+    match @env.get_env_var("MB_FUNC_LIMIT") {
+      Some(limit_str) => {
+        let mut keep = 0
+        let drop_keys : Array[String] = []
+        let mut limit = 0
+        let mut ci = 0
+        while ci < limit_str.length() {
+          let code = limit_str.get(ci).unwrap().to_int()
+          if code >= 48 && code <= 57 {
+            limit = limit * 10 + (code - 48)
+          }
+          ci += 1
+        }
+        for (name, func) in module_.functions {
+          if !func.isDeclaration() {
+            keep += 1
+            if keep > limit {
+              drop_keys.push(name)
+            }
+          }
+        }
+        for k in drop_keys {
+          module_.functions.remove(k)
+        }
+        eprintln("FUNCLIMIT kept_first=\{limit_str} dropped=\{drop_keys.length()}")
+      }
+      None => ()
+    }
+    if @env.get_env_var("MB_FN_MARK") == Some("1") {
+      eprintln("BEFORE_COMPILE")
+    }
+    let asm = @riscv64.compile(module_).to_string()
+    if @env.get_env_var("MB_FN_MARK") == Some("1") {
+      eprintln("AFTER_COMPILE")
+    }
+    asm
   } catch {
     FrontendError(message) => raise FrontendError(message)
     e =>

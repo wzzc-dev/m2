@@ -48,6 +48,24 @@ test "char literals lower to i32 code point constants" {
 }
 
 ///|
+test "string \\u{...} escapes above U+FFFF decode to surrogate pairs" {
+  // U+1F600 is surrogate pair D83D DE00; the literal materializes
+  // two UTF-16 code units (length 2).
+  let ir = ir_of(
+    (
+      #|fn f() -> String {
+      #|  "a\u{1F600}b"
+      #|}
+    ),
+  )
+  assert_has(ir, "getConstInt32(2)")
+  assert_has(ir, "getConstInt16(55357)")
+  assert_has(ir, "getConstInt16(56832)")
+  assert_has(ir, "getConstInt16(97)")
+  assert_has(ir, "getConstInt16(98)")
+}
+
+///|
 test "char comparison uses unsigned i32 predicate" {
   let ir = ir_of(
     (
