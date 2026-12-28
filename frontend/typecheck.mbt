@@ -3979,6 +3979,15 @@ fn type_has_trait_impl(
   concrete : Ty,
   trait_name : String,
 ) -> Bool {
+  // `Error` is a core builtin trait with no declaration: any named
+  // error type (an enum, `Failure`, or a generic instance name)
+  // satisfies it.
+  if trait_name == "Error" {
+    return match concrete {
+      TyEnum(_) | TyNamed(_) | TyNamedArgs(_, _) => true
+      _ => false
+    }
+  }
   // Bindings from a receiver-type decode (`decode_instance_args`)
   // are `TyNamed` instance names (`Box__Int`); the impl table is
   // keyed by the same names, so accept `TyNamed` alongside the
@@ -4232,7 +4241,9 @@ fn check_constraints(
   ctx : CheckCtx,
 ) -> Unit raise FrontendError {
   for (param, trait_name) in constraints {
-    if !ctx.traits.contains(trait_name) {
+    // `Error` is a core builtin trait with no declaration in the
+    // subset: any error type (an enum or `Failure`) satisfies it.
+    if trait_name != "Error" && !ctx.traits.contains(trait_name) {
       raise FrontendError(
         "function '\{name}' has a constraint on type parameter '\{param}' requiring unknown trait '\{trait_name}'",
       )
@@ -21920,6 +21931,29 @@ fn check_expr_mut_try(
                 ctx.raising_calls.set("<raise>", true)
                 mk(TERaise(typed), ResNever)
               }
+              // A value of the function's declared error type
+              // (`raise err` in a generic `raise Err` body, once
+              // instantiated to `Failure` or a user suberror enum):
+              // the raise channel carries the error object as an
+              // opaque `ptr`, like `ResError`.
+              ResEnum(name) =>
+                match ctx.current_func_err_ty {
+                  Some(err_ty) =>
+                    match resolve_decl_ty(err_ty, ctx) {
+                      TyEnum(declared) if declared == name => {
+                        ctx.raising_calls.set("<raise>", true)
+                        mk(TERaise(typed), ResNever)
+                      }
+                      _ =>
+                        raise FrontendError(
+                          "'raise' expects a String-payload error value in the subset, found \{res_name(typed.ty)}",
+                        )
+                    }
+                  None =>
+                    raise FrontendError(
+                      "'raise' expects a String-payload error value in the subset, found \{res_name(typed.ty)}",
+                    )
+                }
               ResString => {
                 if !in_try {
                   raise FrontendError(

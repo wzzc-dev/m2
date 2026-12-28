@@ -13304,8 +13304,11 @@ fn extract_closure(
 /// `Some` of that name — typecheck only distinguishes "declares
 /// an error type" from `None`, and `raise` sites accept the
 /// single-`String`-payload variant shape through the `Failure`
-/// channel. `NoErrorType` yields `None`; `noraise` is accepted
-/// as `None` (it is the explicit absence of errors, not a
+/// channel. A type-parameter error type (`raise Err` on a
+/// generic `Err : Error` parameter) yields `Some(TyVar(name))`;
+/// instantiation substitutes the concrete error type before the
+/// body is checked. `NoErrorType` yields `None`; `noraise` is
+/// accepted as `None` (it is the explicit absence of errors, not a
 /// distinct subset feature). A `MaybeError` (`raise?`) yields
 /// `Some(TyMaybeError)`, a distinct effect kind (see
 /// `EffectKind`); a non-named error type is rejected.
@@ -13328,6 +13331,7 @@ fn extract_error_type(
     ErrorType(ty~) =>
       match extract_type(ty, type_params, ctx) {
         TyNamed(name) => Some(TyNamed(name))
+        TyVar(name) => Some(TyVar(name))
         other =>
           raise error_at(
             loc,
