@@ -19322,6 +19322,16 @@ fn check_expr_mut_try(
       // Core `_[_:_]` alias of `clamped_view`: `MutArrayView` is
       // also a valid receiver (its result is still a read-only
       // `ArrayView[T]`, clamped against the current window).
+      // Core `s[:]` on a String is the whole-string `StringView`;
+      // bounded String slices stay rejected here.
+      if target_typed.ty is ResString {
+        if start_opt is Some(_) || end_opt is Some(_) {
+          raise FrontendError(
+            "array view target: bounded String slices are not supported in the subset",
+          )
+        }
+        return mk(TEStringToView(target_typed), ResStringView)
+      }
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
         ResFixedArray(elem) => elem
@@ -20668,12 +20678,12 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
-        ResString => ()
+        ResString | ResStringView => ()
         ResNever =>
           raise FrontendError("'.trim()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.trim()' target: expected a String, found \{res_name(other)}",
+            "'.trim()' target: expected a String or StringView, found \{res_name(other)}",
           )
       }
       let chars_typed = match chars_opt {
@@ -20683,10 +20693,10 @@ fn check_expr_mut_try(
             resume_ty, ctx, expected, in_try,
           )
           match typed.ty {
-            ResString => ()
+            ResString | ResStringView => ()
             _ =>
               raise FrontendError(
-                "'.trim()' 'chars~' argument must be a String in the subset, found \{res_name(typed.ty)}",
+                "'.trim()' 'chars~' argument must be a String or StringView in the subset, found \{res_name(typed.ty)}",
               )
           }
           Some(typed)

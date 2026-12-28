@@ -11348,7 +11348,7 @@ fn extract_expr(
                   raise error_at(
                     loc, "'.trim()' argument must be labelled 'chars~' in the subset",
                   )
-                Labelled(label) =>
+                Labelled(label) | LabelledPun(label) =>
                   if label.name != "chars" {
                     raise error_at(
                       loc, "'.trim()' argument must be labelled 'chars~' in the subset",

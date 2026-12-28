@@ -28759,16 +28759,69 @@ fn Lowerer::lower_string_trim(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
-  let source = self.lower_as_value(
-    target, env, mut_env, loops, "'.trim()' target",
-  )
-  let (chars_value, chars_len) = match chars_opt {
-    Some(chars_expr) => {
-      let chars = self.lower_as_value(
-        chars_expr, env, mut_env, loops, "'.trim()' 'chars~' argument",
+  let source = match target.ty {
+    ResStringView => {
+      // `StringView::trim`: materialize the window as a fresh
+      // owned String (`mb_string_substring` takes the view's
+      // backing reference) before trimming.
+      let view_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'.trim()' target",
       )
-      (chars, self.builder.createLoad(self.i32_ty, self.header_meta_ptr(chars)))
+      let buf = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+      )
+      let start = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(view_ptr, 1, self.i32_ty),
+      )
+      let length = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(view_ptr, 2, self.i32_ty),
+      )
+      let result = self.call_runtime_ptr("mb_string_substring", [
+        buf, start, length,
+      ])
+      self.drop_value(ResStringView, view_ptr)
+      result
     }
+    _ => self.lower_as_value(target, env, mut_env, loops, "'.trim()' target")
+  }
+  let (chars_value, chars_len) = match chars_opt {
+    Some(chars_expr) =>
+      match chars_expr.ty {
+        ResStringView => {
+          let view_ptr = self.lower_as_value(
+            chars_expr, env, mut_env, loops, "'.trim()' 'chars~' argument",
+          )
+          let buf = self.builder.createLoad(
+            self.ptr_ty,
+            self.view_field_ptr(view_ptr, 0, self.ptr_ty),
+          )
+          let start = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(view_ptr, 1, self.i32_ty),
+          )
+          let length = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(view_ptr, 2, self.i32_ty),
+          )
+          let chars = self.call_runtime_ptr("mb_string_substring", [
+            buf, start, length,
+          ])
+          self.drop_value(ResStringView, view_ptr)
+          (chars, length)
+        }
+        _ => {
+          let chars = self.lower_as_value(
+            chars_expr, env, mut_env, loops, "'.trim()' 'chars~' argument",
+          )
+          (
+            chars,
+            self.builder.createLoad(self.i32_ty, self.header_meta_ptr(chars)),
+          )
+        }
+      }
     None => {
       let chars_ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
         (self.ctx.getConstInt32(4) : &@IR.Value),
