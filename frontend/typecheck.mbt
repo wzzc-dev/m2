@@ -15531,7 +15531,32 @@ fn check_expr_mut_try_inner(
         fn_ty,
       )
     }
-    SBin(op, lhs, rhs) =>
+    SBin(op, lhs, rhs) => {
+      // Left-associative chains (`a | b | c | ...`) parse into a
+      // left-deep `SBin` tree; checking the spine recursively
+      // overflows the native stack on long chains (e.g. the
+      // `|`-joined `unsafe_get` shifts in `crypto/aes`). The
+      // `+`/`-`/`&`/`|`/`^`/`&&`/`||` arms flatten the spine and
+      // fold left iteratively, checking each operand once with
+      // the same `expected` hint and the same per-step
+      // `coerce_literal_operand` the recursive form applied at
+      // every node.
+      let flatten_chain = fn(expr : SubExpr, op : String) -> Array[SubExpr] {
+        let operands : Array[SubExpr] = []
+        let mut cur = expr
+        let mut done = false
+        while !done {
+          match cur {
+            SBin(inner_op, inner_lhs, inner_rhs) if inner_op == op => {
+              operands.push(inner_rhs)
+              cur = inner_lhs
+            }
+            _ => done = true
+          }
+        }
+        operands.push(cur)
+        operands.rev()
+      }
       match op {
         "+" => {
           // Operands are checked with `expected` first so a
@@ -15542,93 +15567,153 @@ fn check_expr_mut_try_inner(
           // type: the enclosing hint must not retype a literal
           // that belongs to the other operand (`(0x1UL << 11) - 1`
           // keeps the `1` as `UInt64`).
-          let lhs_typed = check_expr_mut_try(
-            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+          let chain = flatten_chain(SBin(op, lhs, rhs), op)
+          let mut acc = check_expr_mut_try(
+            chain[0], env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected, in_try,
           )
-          let rhs_typed = check_expr_mut_try(
-            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
-          )
-          let (lhs_typed, rhs_typed) = coerce_literal_operand(
-            lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
-            records, seen, effects, resume_ty, ctx, in_try,
-          )
-          match lhs_typed.ty {
-            ResString => {
-              expect_strict(rhs_typed.ty, TyString, "right operand of '+'")
-              mk(TEBin(op, lhs_typed, rhs_typed), ResString)
-            }
-            ResBytes => {
-              // `Bytes + Bytes` concatenates (core `Bytes::add`).
-              expect_strict(rhs_typed.ty, TyBytes, "right operand of '+'")
-              mk(TEBytesAdd(lhs_typed, rhs_typed), ResBytes)
-            }
-            ResArray(elem) => {
-              // `Array[T] + Array[T]` concatenates into a fresh
-              // array (core's `Add` impl for `Array`).
-              expect_strict(rhs_typed.ty, res_to_ty(ResArray(elem)), "right operand of '+'")
-              mk(TEArrayAdd(lhs_typed, rhs_typed), ResArray(elem))
-            }
-            ResFloat | ResDouble => {
-              require_same_float(lhs_typed.ty, rhs_typed.ty, op)
-              mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
-            }
-            _ =>
-              // A non-scalar left operand dispatches through its
-              // `Add` impl (e.g. `ContentParens`, `Complex`); the
-              // scalar path keeps the historical integer check.
-              match check_binary_operator_impl(
-                "Add", "add", lhs_typed, rhs, env, mut_env, loops, sigs,
-                ret_ty, generic, records, seen, effects, resume_ty, ctx,
-                in_try,
-              ) {
-                Some(impl_call) => impl_call
-                None => {
-                  require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
-                  mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
-                }
+          let mut ci = 1
+          while ci < chain.length() {
+            let rhs_typed = check_expr_mut_try(
+              chain[ci], env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              resume_ty, ctx, expected, in_try,
+            )
+            let (lhs_typed, rhs_typed) = coerce_literal_operand(
+              chain[ci - 1], chain[ci], acc, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
+              records, seen, effects, resume_ty, ctx, in_try,
+            )
+            acc = lhs_typed
+            match lhs_typed.ty {
+              ResString => {
+                expect_strict(rhs_typed.ty, TyString, "right operand of '+'")
+                acc = mk(TEBin(op, lhs_typed, rhs_typed), ResString)
               }
+              ResBytes => {
+                expect_strict(rhs_typed.ty, TyBytes, "right operand of '+'")
+                acc = mk(TEBytesAdd(lhs_typed, rhs_typed), ResBytes)
+              }
+              ResArray(elem) => {
+                expect_strict(rhs_typed.ty, res_to_ty(ResArray(elem)), "right operand of '+'")
+                acc = mk(TEArrayAdd(lhs_typed, rhs_typed), ResArray(elem))
+              }
+              ResFloat | ResDouble => {
+                require_same_float(lhs_typed.ty, rhs_typed.ty, op)
+                acc = mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
+              }
+              _ =>
+                match check_binary_operator_impl(
+                  "Add", "add", lhs_typed, chain[ci], env, mut_env, loops, sigs,
+                  ret_ty, generic, records, seen, effects, resume_ty, ctx,
+                  in_try,
+                ) {
+                  Some(impl_call) => acc = impl_call
+                  None => {
+                    require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
+                    acc = mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
+                  }
+                }
+            }
+            ci = ci + 1
           }
+          acc
         }
         "-" | "*" | "/" => {
           // As in `+`: the enclosing hint may coerce a literal
           // operand, but a literal that disagrees with its
           // partner is re-checked against the partner's type.
-          let lhs_typed = check_expr_mut_try(
-            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+          let chain = flatten_chain(SBin(op, lhs, rhs), op)
+          let mut acc = check_expr_mut_try(
+            chain[0], env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected, in_try,
           )
-          let rhs_typed = check_expr_mut_try(
-            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
-          )
-          let (lhs_typed, rhs_typed) = coerce_literal_operand(
-            lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
-            records, seen, effects, resume_ty, ctx, in_try,
-          )
-          if is_float_ty(lhs_typed.ty) {
-            require_same_float(lhs_typed.ty, rhs_typed.ty, op)
-          } else {
-            // Non-scalar left operands dispatch through their
-            // `Sub`/`Mul`/`Div` impl (e.g. `Complex`); scalar
-            // operands keep the integer check.
-            let (trait_name, method) = match op {
-              "-" => ("Sub", "sub")
-              "*" => ("Mul", "mul")
-              _ => ("Div", "div")
+          let mut ci = 1
+          while ci < chain.length() {
+            let rhs_typed = check_expr_mut_try(
+              chain[ci], env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              resume_ty, ctx, expected, in_try,
+            )
+            let (lhs_typed, rhs_typed) = coerce_literal_operand(
+              chain[ci - 1], chain[ci], acc, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
+              records, seen, effects, resume_ty, ctx, in_try,
+            )
+            acc = lhs_typed
+            let mut via_impl = false
+            if is_float_ty(lhs_typed.ty) {
+              require_same_float(lhs_typed.ty, rhs_typed.ty, op)
+            } else {
+              let (trait_name, method) = match op {
+                "-" => ("Sub", "sub")
+                "*" => ("Mul", "mul")
+                _ => ("Div", "div")
+              }
+              match check_binary_operator_impl(
+                trait_name, method, lhs_typed, chain[ci], env, mut_env, loops, sigs,
+                ret_ty, generic, records, seen, effects, resume_ty, ctx,
+                in_try,
+              ) {
+                // An impl call already is the whole expression
+                // (as the recursive form returned it directly);
+                // do not re-wrap it in a `TEBin`.
+                Some(impl_call) => {
+                  acc = impl_call
+                  via_impl = true
+                }
+                None =>
+                  require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
+              }
             }
-            match check_binary_operator_impl(
-              trait_name, method, lhs_typed, rhs, env, mut_env, loops, sigs,
-              ret_ty, generic, records, seen, effects, resume_ty, ctx,
-              in_try,
-            ) {
-              Some(impl_call) => return impl_call
-              None =>
-                require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
+            if !via_impl {
+              acc = mk(TEBin(op, acc, rhs_typed), acc.ty)
             }
+            ci = ci + 1
           }
-          mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
+          acc
+        }
+        "&" | "|" | "^" => {
+          // As in `+`: the enclosing hint may coerce a literal
+          // operand, but a literal that disagrees with its
+          // partner is re-checked against the partner's type
+          // (`(a >> shift) & 0xFF` keeps the `0xFF` as `UInt64`).
+          let chain = flatten_chain(SBin(op, lhs, rhs), op)
+          let mut acc = check_expr_mut_try(
+            chain[0], env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          let mut ci = 1
+          while ci < chain.length() {
+            let rhs_typed = check_expr_mut_try(
+              chain[ci], env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              resume_ty, ctx, expected, in_try,
+            )
+            let (lhs_typed, rhs_typed) = coerce_literal_operand(
+              chain[ci - 1], chain[ci], acc, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
+              records, seen, effects, resume_ty, ctx, in_try,
+            )
+            acc = lhs_typed
+            require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
+            acc = mk(TEBin(op, acc, rhs_typed), acc.ty)
+            ci = ci + 1
+          }
+          acc
+        }
+        "&&" | "||" => {
+          let chain = flatten_chain(SBin(op, lhs, rhs), op)
+          let mut acc = check_expr_mut_try(
+            chain[0], env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          require_bool(acc.ty, op)
+          let mut ci = 1
+          while ci < chain.length() {
+            let rhs_typed = check_expr_mut_try(
+              chain[ci], env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              resume_ty, ctx, expected, in_try,
+            )
+            require_bool(rhs_typed.ty, op)
+            acc = mk(TEBin(op, acc, rhs_typed), ResBool)
+            ci = ci + 1
+          }
+          acc
         }
         "%" => {
           let lhs_typed = check_expr_mut_try(
@@ -15690,26 +15775,6 @@ fn check_expr_mut_try_inner(
             )
           }
           require_shift_amount(rhs_typed.ty, op)
-          mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
-        }
-        "&" | "|" | "^" => {
-          // As in `+`: the enclosing hint may coerce a literal
-          // operand, but a literal that disagrees with its
-          // partner is re-checked against the partner's type
-          // (`(a >> shift) & 0xFF` keeps the `0xFF` as `UInt64`).
-          let lhs_typed = check_expr_mut_try(
-            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
-          )
-          let rhs_typed = check_expr_mut_try(
-            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
-          )
-          let (lhs_typed, rhs_typed) = coerce_literal_operand(
-            lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
-            records, seen, effects, resume_ty, ctx, in_try,
-          )
-          require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
           mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
         }
         "==" | "!=" => {
@@ -16126,24 +16191,12 @@ fn check_expr_mut_try_inner(
           }
           mk(TEBin(op, lhs_typed, rhs_typed), ResBool)
         }
-        "&&" | "||" => {
-          let lhs_typed = check_expr_mut_try(
-            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
-          )
-          let rhs_typed = check_expr_mut_try(
-            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
-          )
-          require_bool(lhs_typed.ty, op)
-          require_bool(rhs_typed.ty, op)
-          mk(TEBin(op, lhs_typed, rhs_typed), ResBool)
-        }
         _ =>
           raise FrontendError(
             "unsupported binary operator '\{op}' in the subset",
           )
       }
+    }
     SUn(op, operand) =>
       match op {
         "!" => {
@@ -24010,6 +24063,22 @@ fn check_expr_mut_try_inner(
       }
     }
     SLet(name, ann_opt, rhs, body) => {
+      // A chain of `let`s is right-deep in the AST;
+      // checking each binder's body recursively overflows
+      // the native stack on long chains (e.g. the ~120
+      // `let`s in `crypto/aes`'s `decrypt_block_scalar`).
+      // Collect the chain iteratively, checking each RHS
+      // against the env extended by the previous binders,
+      // then check the deepest body once and wrap the
+      // `TELet`s from the inside out.
+      let check_one_let = fn(
+        name : String,
+        ann_opt : Ty?,
+        rhs : SubExpr,
+        body : SubExpr,
+        cur_env : Map[String, Ty],
+        cur_mut : Map[String, Ty],
+      ) -> (TypedExpr, Map[String, Ty], Map[String, Ty]) raise FrontendError {
       // A `let x : T = rhs` annotation drives the RHS `expected`
       // hint (anonymous record literals resolve through it) and
       // the RHS must match it strictly, mirroring `SLetMut`. An
@@ -24088,7 +24157,7 @@ fn check_expr_mut_try_inner(
             // new_buf`): scan the body for such an assignment and
             // hint the RHS with the field's type.
             SFixedArrayMake(_, _) =>
-              infer_field_expected_from_uses(body, name, env, mut_env, ctx)
+              infer_field_expected_from_uses(body, name, cur_env, cur_mut, ctx)
             // `Array::unsafe_make_uninit(len)` whose element type is
             // only determined by a later `name.unsafe_set(i, value)`
             // in the body: hint the call with `ResArray(value_ty)`
@@ -24119,7 +24188,7 @@ fn check_expr_mut_try_inner(
           let typed_elements : Array[TypedExpr] = []
           for element in elements {
             let typed = check_expr_mut_try(
-              element, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              element, cur_env, cur_mut, loops, sigs, ret_ty, generic, records, seen, effects,
               resume_ty, ctx, Some(ResByte), in_try,
             )
             expect_res(typed.ty, ResByte, "bytes literal element")
@@ -24129,7 +24198,7 @@ fn check_expr_mut_try_inner(
         }
         _ =>
           check_expr_mut_try(
-            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            rhs, cur_env, cur_mut, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, rhs_hint, in_try,
           )
       }
@@ -24158,10 +24227,10 @@ fn check_expr_mut_try_inner(
         _ => ()
       }
       let binding_ty = res_to_ty(rhs_typed.ty)
-      let body_env = env.copy()
+      let body_env = cur_env.copy()
       body_env.set(name, binding_ty)
       // An immutable `let` shadows any outer `let mut` of the same name.
-      let body_mut = mut_env.copy()
+      let body_mut = cur_mut.copy()
       body_mut.remove(name)
       // A `let` binding of a struct type whose declaration has
       // `mut` fields may assign through those fields (`coro.state =
@@ -24169,11 +24238,36 @@ fn check_expr_mut_try_inner(
       // immutable, but the struct's own mutability is what field
       // assignment checks. Seed `mut_env` for such bindings.
       seed_mut_field_bindings([name], body_env, body_mut, ctx)
-      let body_typed = check_expr_mut_try(
-        body, body_env, body_mut, loops, sigs, ret_ty, generic, records, seen, effects,
+        (rhs_typed, body_env, body_mut)
+      }
+      let pending : Array[(String, TypedExpr)] = []
+      let mut cur_env = env
+      let mut cur_mut = mut_env
+      let mut cur : SubExpr = SLet(name, ann_opt, rhs, body)
+      let mut done = false
+      while !done {
+        match cur {
+          SLet(n, a, r, b) => {
+            let (rhs_typed, next_env, next_mut) = check_one_let(n, a, r, b, cur_env, cur_mut)
+            pending.push((n, rhs_typed))
+            cur_env = next_env
+            cur_mut = next_mut
+            cur = b
+          }
+          _ => done = true
+        }
+      }
+      let mut result = check_expr_mut_try(
+        cur, cur_env, cur_mut, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
-      mk(TELet(name, rhs_typed, body_typed), body_typed.ty)
+      let mut pi = pending.length() - 1
+      while pi >= 0 {
+        let (n, rhs_typed) = pending[pi]
+        result = mk(TELet(n, rhs_typed, result), result.ty)
+        pi = pi - 1
+      }
+      result
     }
     SLetPattern(pattern, rhs, body) => {
       let rhs_typed = check_expr_mut_try(

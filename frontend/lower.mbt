@@ -6391,10 +6391,9 @@ fn Lowerer::lower_expr(
       }
     }
     TELet(name, rhs, body) =>
-      match rhs.ty {
-        ResIter(_) => self.lower_let_iter(name, rhs, body, env, mut_env, loops)
-        _ => self.lower_let_value(name, rhs, body, env, mut_env, loops)
-      }
+      // Iterative chain lowering: a deep `let` chain must not
+      // recurse once per binding (see `lower_let_chain`).
+      self.lower_let_chain(expr, env, mut_env, loops)
     TELetPattern(pattern, rhs, body) => {
       // Lower the scrutinee, then bind the pattern's names from it
       // (the binding helper tests nothing: a `let` pattern always
@@ -10015,17 +10014,14 @@ fn Lowerer::lower_expr(
       result
     }
     TELetMut(name, rhs, body) =>
-      match rhs.ty {
-        // A `let mut` Iter binding owns a persistent cursor like a
-        // plain `let` (typecheck rejects reassignment), so it
-        // lowers through the same cursor path; only the body scope
-        // differs (the binding stays in `mut_env` for typecheck,
-        // but lowering keeps it out of the slot `mut_env` so
-        // `TEVar` never materializes the cursor as a value).
-        ResIter(_) =>
-          self.lower_let_iter_mut(name, rhs, body, env, mut_env, loops)
-        _ => self.lower_let_mut_value(name, rhs, body, env, mut_env, loops)
-      }
+      // A `let mut` Iter binding owns a persistent cursor like a
+      // plain `let` (typecheck rejects reassignment), so it
+      // lowers through the same cursor path; only the body scope
+      // differs (the binding stays in `mut_env` for typecheck,
+      // but lowering keeps it out of the slot `mut_env` so
+      // `TEVar` never materializes the cursor as a value).
+      // Iterative chain lowering (see `lower_let_chain`).
+      self.lower_let_chain(expr, env, mut_env, loops)
     TEAssign(name, rhs, aug_op) => {
       let ptr = match mut_env.get(name) {
         Some(ptr) => ptr
@@ -34974,126 +34970,8 @@ fn Lowerer::lookup_iter_binding(self : Lowerer, name : String) -> IterCursor? {
   None
 }
 
-///|
-/// Lower `let name = <Iter expression>`: build the cursor once
-/// and bind it for the body. The binding owns the cursor through
-/// its scope entry, so normal completion and early exits
-/// (`return`/`break`/`continue`, via `unwind_scopes`) release the
-/// source references exactly once. Consumers borrow the cursor
-/// through `BorrowedCursor` and never clean it up.
-fn Lowerer::lower_let_iter(
-  self : Lowerer,
-  name : String,
-  rhs : TypedExpr,
-  body : TypedExpr,
-  env : Map[String, &@IR.Value],
-  mut_env : Map[String, &@IR.Value],
-  loops : Array[LoopTarget],
-) -> &@IR.Value? raise {
-  let cursor = self.build_iter_cursor(rhs, env, mut_env, loops)
-  let body_env = env.copy()
-  // An immutable `let` shadows any outer `let mut` of the same name.
-  let body_mut = mut_env.copy()
-  body_mut.remove(name)
-  let scope : Array[OwnedBinding] = [
-    { ty: rhs.ty, value: None, slot: None, cursor: Some(cursor), },
-  ]
-  let depth_before = self.drop_scopes.length()
-  self.drop_scopes.push(scope)
-  self.iter_bindings.push((name, cursor))
-  let result = self.lower_expr(body, body_env, body_mut, loops)
-  let _ = self.iter_bindings.pop()
-  if !self.block_terminated() {
-    self.drop_scope(scope)
-  }
-  if self.drop_scopes.length() > depth_before {
-    let _ = self.pop_scope()
-  }
-  result
-}
 
-///|
-/// Lower `let mut name = <Iter expression>`: delegate to
-/// `lower_let_iter` — the binding is cursor-owned, not slot-owned
-/// (reassignment is rejected at typecheck), so the name stays
-/// out of lowering's slot `mut_env` and the cursor is reached
-/// only through `iter_bindings`.
-fn Lowerer::lower_let_iter_mut(
-  self : Lowerer,
-  name : String,
-  rhs : TypedExpr,
-  body : TypedExpr,
-  env : Map[String, &@IR.Value],
-  mut_env : Map[String, &@IR.Value],
-  loops : Array[LoopTarget],
-) -> &@IR.Value? raise {
-  self.lower_let_iter(name, rhs, body, env, mut_env, loops)
-}
 
-///|
-/// Lower `let mut name = <value>`: materialize the RHS into an
-/// alloca slot, bind the slot for the body, and drop the binding
-/// when the body ends normally (early exits unwind through
-/// `unwind_scopes`). Iter RHS values are handled by
-/// `lower_let_iter_mut`, not here.
-fn Lowerer::lower_let_mut_value(
-  self : Lowerer,
-  name : String,
-  rhs : TypedExpr,
-  body : TypedExpr,
-  env : Map[String, &@IR.Value],
-  mut_env : Map[String, &@IR.Value],
-  loops : Array[LoopTarget],
-) -> &@IR.Value? raise {
-  // Bind the RHS into a heap cell via the shared helper, then lower
-  // the body in the extended environment. The cell (not the value)
-  // is dropped when the binding's own scope ends normally.
-  match self.bind_let_mut_value(name, rhs, env, mut_env, loops) {
-    Some((body_env, body_mut)) => {
-      let scope : Array[OwnedBinding] = []
-      // The cell pointer lives in `body_mut` for every non-`ResUnit`
-      // binding; the drop path keys off its presence.
-      match (rhs.ty, body_mut.get(name)) {
-        (ResUnit, _) | (_, None) => ()
-        (_, Some(cell_ptr)) =>
-          // The placeholder type only selects the counted drop path
-          // (`moonbit_decref` on the cell pointer); the runtime reads
-          // the cell's own header/layout, not this ResTy.
-          scope.push({
-            ty: ResFn([], ResUnit, None),
-            value: Some(cell_ptr),
-            slot: None,
-            cursor: None,
-          })
-      }
-      let depth_before = self.drop_scopes.length()
-      self.drop_scopes.push(scope)
-      let result = self.lower_expr(body, body_env, body_mut, loops)
-      if !self.block_terminated() {
-        self.drop_scope(scope)
-      }
-      if self.drop_scopes.length() > depth_before {
-        let _ = self.pop_scope()
-      }
-      result
-    }
-    None =>
-      match rhs.ty {
-        ResNever =>
-          raise FrontendError(
-            "internal lowering error: let mut binding value never returns",
-          )
-        ResIter(_) =>
-          raise FrontendError(
-            "internal lowering error: Iter value reached lowering as a materialized value",
-          )
-        _ =>
-          raise FrontendError(
-            "internal lowering error: let mut binding value is not a value",
-          )
-      }
-  }
-}
 
 ///|
 /// Materialize a `let name = <value>` RHS and extend `env`/`mut_env`
@@ -35544,87 +35422,6 @@ fn Lowerer::bind_let_mut_value(
   Some((body_env, body_mut))
 }
 
-///|
-/// Lower `let name = <value>`: materialize the RHS and bind the
-/// owned value for the body, dropping it when the body ends
-/// normally (early exits unwind through `unwind_scopes`).
-fn Lowerer::lower_let_value(
-  self : Lowerer,
-  name : String,
-  rhs : TypedExpr,
-  body : TypedExpr,
-  env : Map[String, &@IR.Value],
-  mut_env : Map[String, &@IR.Value],
-  loops : Array[LoopTarget],
-) -> &@IR.Value? raise {
-  // Bind the RHS via the shared helper, then lower the body in the
-  // extended environment. The binding owns `stored`; it is dropped
-  // when the body ends normally. Early exits unwind through
-  // `unwind_scopes`.
-  match self.bind_let_value(name, rhs, env, mut_env, loops) {
-    Some((body_env, body_mut)) => {
-      let scope : Array[OwnedBinding] = []
-      // A struct-with-`mut`-fields binding is backed by a heap
-      // cell in `body_mut`: dropping the cell releases both the
-      // cell and its contained reference, so the scope must not
-      // also drop the `env` entry's `stored` value.
-      match body_mut.get(name) {
-        Some(cell_ptr) if rhs.ty is ResStruct(_) =>
-          scope.push({
-            ty: ResFn([], ResUnit, None),
-            value: Some(cell_ptr),
-            slot: None,
-            cursor: None,
-          })
-        _ =>
-          if is_counted_ty(rhs.ty) {
-            match body_env.get(name) {
-              Some(stored) =>
-                scope.push({
-                  ty: rhs.ty,
-                  value: Some(stored),
-                  slot: None,
-                  cursor: None,
-                })
-              None => ()
-            }
-          }
-      }
-      let depth_before = self.drop_scopes.length()
-      self.drop_scopes.push(scope)
-      let result = self.lower_expr(body, body_env, body_mut, loops)
-      if !self.block_terminated() {
-        self.drop_scope(scope)
-      }
-      if self.drop_scopes.length() > depth_before {
-        let _ = self.pop_scope()
-      }
-      result
-    }
-    None =>
-      match rhs.ty {
-        ResNever =>
-          raise FrontendError(
-            "internal lowering error: let binding value never returns",
-          )
-        ResIter(_) =>
-          raise FrontendError(
-            "internal lowering error: Iter value reached lowering as a materialized value",
-          )
-        _ =>
-          raise FrontendError(
-            "internal lowering error: let binding value is not a value",
-          )
-      }
-  }
-}
-
-///|
-/// Build the `IterCursor` for a chain, evaluating sources and
-/// closures exactly once, in source order (innermost first).
-/// `take`/`drop` counts are evaluated here, at chain setup, and
-/// stored in fresh slots; `zip`/`concat` recurse into their second
-/// chain so nested chains compose.
 
 ///|
 /// When `name` is a `#intrinsic` chain-root declaration (its
@@ -35820,6 +35617,199 @@ fn Lowerer::lower_iter_constr_value(
       )
   }
 }
+///|
+/// Lower a chain of `let`/`let mut` bindings iteratively. The typed
+/// form nests each binding's body as the next expression, so
+/// lowering recursively once per binding overflowed the native stack
+/// on deep chains (e.g. `sub_word_scalar`'s ~120 `let`s). Bind every
+/// RHS in order (each in the environment extended by the previous
+/// bindings), push one drop scope per binding, lower the deepest
+/// body once, then unwind the scopes in reverse order, preserving
+/// the single-step helpers' drop/pop semantics.
+fn Lowerer::lower_let_chain(
+  self : Lowerer,
+  expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  // (is_mut, name, rhs) per binding, outermost first.
+  let items : Array[(Bool, String, TypedExpr)] = []
+  let mut cur = expr
+  let mut done = false
+  while !done {
+    match cur.kind {
+      TELet(name, rhs, body) => {
+        items.push((false, name, rhs))
+        cur = body
+      }
+      TELetMut(name, rhs, body) => {
+        items.push((true, name, rhs))
+        cur = body
+      }
+      _ => done = true
+    }
+  }
+  let mut cur_env = env
+  let mut cur_mut = mut_env
+  // Per pushed scope: the scope itself and the drop_scopes length
+  // right after its push, to tell at unwind time whether an early
+  // exit already popped it.
+  let pushed : Array[(Array[OwnedBinding], Int32)] = []
+  let mut iter_pushed = 0
+  let mut bind_failed = false
+  let mut bind_error : FrontendError? = None
+  let mut ii = 0
+  while ii < items.length() && !bind_failed {
+    let (is_mut, name, rhs) = items[ii]
+    match rhs.ty {
+      ResIter(_) => {
+        let cursor = self.build_iter_cursor(rhs, cur_env, cur_mut, loops)
+        let body_env = cur_env.copy()
+        let body_mut = cur_mut.copy()
+        // An immutable `let` shadows any outer `let mut` of the same
+        // name; a `let mut` Iter binding likewise stays out of the
+        // slot `mut_env` (the cursor is reached only through
+        // `iter_bindings`).
+        body_mut.remove(name)
+        let scope : Array[OwnedBinding] = [
+          { ty: rhs.ty, value: None, slot: None, cursor: Some(cursor), },
+        ]
+        self.drop_scopes.push(scope)
+        pushed.push((scope, self.drop_scopes.length()))
+        self.iter_bindings.push((name, cursor))
+        iter_pushed = iter_pushed + 1
+        cur_env = body_env
+        cur_mut = body_mut
+      }
+      _ if is_mut => {
+        match self.bind_let_mut_value(name, rhs, cur_env, cur_mut, loops) {
+          Some((body_env, body_mut)) => {
+            let scope : Array[OwnedBinding] = []
+            // The cell pointer lives in `body_mut` for every
+            // non-`ResUnit` binding; the drop path keys off its
+            // presence.
+            match (rhs.ty, body_mut.get(name)) {
+              (ResUnit, _) | (_, None) => ()
+              (_, Some(cell_ptr)) =>
+                // The placeholder type only selects the counted drop
+                // path (`moonbit_decref` on the cell pointer); the
+                // runtime reads the cell's own header/layout, not
+                // this ResTy.
+                scope.push({
+                  ty: ResFn([], ResUnit, None),
+                  value: Some(cell_ptr),
+                  slot: None,
+                  cursor: None,
+                })
+            }
+            self.drop_scopes.push(scope)
+            pushed.push((scope, self.drop_scopes.length()))
+            cur_env = body_env
+            cur_mut = body_mut
+          }
+          None => {
+            bind_failed = true
+            bind_error = Some(match rhs.ty {
+              ResNever =>
+                FrontendError(
+                  "internal lowering error: let mut binding value never returns",
+                )
+              ResIter(_) =>
+                FrontendError(
+                  "internal lowering error: Iter value reached lowering as a materialized value",
+                )
+              _ =>
+                FrontendError(
+                  "internal lowering error: let mut binding value is not a value",
+                )
+            })
+          }
+        }
+      }
+      _ => {
+        match self.bind_let_value(name, rhs, cur_env, cur_mut, loops) {
+          Some((body_env, body_mut)) => {
+            let scope : Array[OwnedBinding] = []
+            // A struct-with-`mut`-fields binding is backed by a heap
+            // cell in `body_mut`: dropping the cell releases both the
+            // cell and its contained reference, so the scope must not
+            // also drop the `env` entry's `stored` value.
+            match body_mut.get(name) {
+              Some(cell_ptr) if rhs.ty is ResStruct(_) =>
+                scope.push({
+                  ty: ResFn([], ResUnit, None),
+                  value: Some(cell_ptr),
+                  slot: None,
+                  cursor: None,
+                })
+              _ =>
+                if is_counted_ty(rhs.ty) {
+                  match body_env.get(name) {
+                    Some(stored) =>
+                      scope.push({
+                        ty: rhs.ty,
+                        value: Some(stored),
+                        slot: None,
+                        cursor: None,
+                      })
+                    None => ()
+                  }
+                }
+            }
+            self.drop_scopes.push(scope)
+            pushed.push((scope, self.drop_scopes.length()))
+            cur_env = body_env
+            cur_mut = body_mut
+          }
+          None => {
+            bind_failed = true
+            bind_error = Some(match rhs.ty {
+              ResNever =>
+                FrontendError(
+                  "internal lowering error: let binding value never returns",
+                )
+              ResIter(_) =>
+                FrontendError(
+                  "internal lowering error: Iter value reached lowering as a materialized value",
+                )
+              _ =>
+                FrontendError(
+                  "internal lowering error: let binding value is not a value",
+                )
+            })
+          }
+        }
+      }
+    }
+    ii = ii + 1
+  }
+  let mut result : &@IR.Value? = None
+  if !bind_failed {
+    result = self.lower_expr(cur, cur_env, cur_mut, loops)
+  }
+  let mut ri = pushed.length()
+  while ri > 0 {
+    ri = ri - 1
+    let (scope, depth_after) = pushed[ri]
+    if !self.block_terminated() {
+      self.drop_scope(scope)
+    }
+    if self.drop_scopes.length() >= depth_after {
+      let _ = self.pop_scope()
+    }
+  }
+  let mut pi = 0
+  while pi < iter_pushed {
+    let _ = self.iter_bindings.pop()
+    pi = pi + 1
+  }
+  match bind_error {
+    Some(e) => raise e
+    None => result
+  }
+}
+
 
 ///|
 /// Lower an `if` whose branches are both `Iter < | next`
