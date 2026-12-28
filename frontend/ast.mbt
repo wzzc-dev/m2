@@ -11295,12 +11295,26 @@ fn extract_expr(
           } else if method_name.name == "to_unchecked_string" {
             // `Bytes::to_unchecked_string(self, offset~ = 0, len?)`
             // is a declared `Type::method` with a defaulted
-            // labelled parameter and a question-optional one; the
-            // zero-argument spelling is a no-op form of the same
-            // declaration. Route every spelling through
-            // `SMethodCall` when the declaration is registered so
-            // typecheck resolves the signature (defaults, `len?`).
-            if has_builtin_method_on_head(ctx, "Bytes", "to_unchecked_string") {
+            // labelled parameter and a question-optional one.
+            // Any labelled/optional spelling routes through
+            // `SMethodCall` unconditionally: the declaration may
+            // live in another package (extracted as an import
+            // surface and merged by `check_program_with_imports`),
+            // so the local registration check cannot see it.
+            // Typecheck resolves the signature (defaults, `len?`)
+            // against the merged declaration. Only the
+            // zero-argument form may fall back to the dedicated
+            // `SBytesToString` lowering when no declaration is
+            // registered in this extraction.
+            let mut has_labelled = false
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => ()
+                _ => has_labelled = true
+              }
+            }
+            if has_labelled ||
+              has_builtin_method_on_head(ctx, "Bytes", "to_unchecked_string") {
               let (positional, labelled) = extract_call_args(args, loc, ctx)
               return SMethodCall(
                 extract_expr(self, ctx),
