@@ -515,16 +515,6 @@ fn Lowerer::call_runtime_ptr(
   args : Array[&@IR.Value],
 ) -> &@IR.Value raise {
   if args.length() > 0 {
-    let dbg_t = match args[0].getType().asTypeEnum() {
-      PointerType(_) => "ptr"
-      Int32Type(_) => "int32"
-      Int64Type(_) => "int64"
-      Int1Type(_) => "int1"
-      FloatType(_) => "float"
-      DoubleType(_) => "double"
-      VoidType(_) => "void"
-      _ => "other"
-    }
   }
   let call = self.builder.createCall(self.runtime_func(name), args)
   (call : &@IR.Value)
@@ -539,16 +529,6 @@ fn Lowerer::call_runtime(
   args : Array[&@IR.Value],
 ) -> &@IR.Value raise {
   if args.length() > 0 {
-    let dbg_t = match args[0].getType().asTypeEnum() {
-      PointerType(_) => "ptr"
-      Int32Type(_) => "int32"
-      Int64Type(_) => "int64"
-      Int1Type(_) => "int1"
-      FloatType(_) => "float"
-      DoubleType(_) => "double"
-      VoidType(_) => "void"
-      _ => "other"
-    }
   }
   let call = self.builder.createCall(self.runtime_func(name), args)
   (call : &@IR.Value)
@@ -566,21 +546,6 @@ fn Lowerer::incref(
   value : &@IR.Value,
 ) -> Unit raise {
   if is_counted_ty(ty) {
-    let dbg_t = match value.getType().asTypeEnum() {
-      PointerType(_) => "ptr"
-      Int32Type(_) => "int32"
-      Int64Type(_) => "int64"
-      Int1Type(_) => "int1"
-      _ => "other"
-    }
-    let dbg_fn2 = match self.builder.getInsertFunction().getName() {
-      Some(n) => n
-      None => "<anon>"
-    }
-    let dbg_blk2 = match self.builder.getInsertBlock().getName() {
-      Some(n) => n
-      None => "<unnamed>"
-    }
     let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [value])
   }
 }
@@ -659,17 +624,6 @@ fn Lowerer::decref(
   value : &@IR.Value,
 ) -> Unit raise {
   if is_counted_ty(ty) {
-    let dbg_t = match value.getType().asTypeEnum() {
-      PointerType(_) => "ptr"
-      Int32Type(_) => "int32"
-      Int64Type(_) => "int64"
-      Int1Type(_) => "int1"
-      _ => "other"
-    }
-    let dbg_fn = match self.builder.getInsertFunction().getName() {
-      Some(n) => n
-      None => "<anon>"
-    }
     let _ = self.builder.createCall(self.runtime_func("moonbit_decref"), [value])
   }
 }
@@ -711,17 +665,6 @@ fn Lowerer::drop_value(
   ty : ResTy,
   value : &@IR.Value,
 ) -> Unit raise {
-  let dbg_t = match value.getType().asTypeEnum() {
-    PointerType(_) => "ptr"
-    Int32Type(_) => "int32"
-    Int64Type(_) => "int64"
-    Int1Type(_) => "int1"
-    _ => "other"
-  }
-  let dbg_blk = match self.builder.getInsertBlock().getName() {
-    Some(n) => n
-    None => "<unnamed>"
-  }
   self.decref(ty, value)
 }
 
@@ -739,28 +682,12 @@ fn Lowerer::drop_binding(self : Lowerer, binding : OwnedBinding) -> Unit raise {
   }
   match binding.slot {
     Some(slot) => {
-      let dbg_slot_t = match self.alloca_type(binding.ty).asTypeEnum() {
-        PointerType(_) => "ptr"
-        Int32Type(_) => "int32"
-        _ => "other"
-      }
       let value = self.builder.createLoad(self.alloca_type(binding.ty), slot)
       self.drop_value(binding.ty, value)
     }
     None =>
       match binding.value {
         Some(value) => {
-          let dbg_blk = match self.builder.getInsertBlock().getName() {
-            Some(n) => n
-            None => "<unnamed>"
-          }
-          let dbg_t = match value.getType().asTypeEnum() {
-            PointerType(_) => "ptr"
-            Int32Type(_) => "int32"
-            Int64Type(_) => "int64"
-            Int1Type(_) => "int1"
-            _ => "other"
-          }
           self.drop_value(binding.ty, value)
         }
         None => ()
@@ -2141,32 +2068,6 @@ fn Lowerer::join_branches(
               reaching_vals.push(self.zero_value_for_ty(result_ty))
             ResUnit => ()
             _ => {
-              let _dbg_kind = match result_ty {
-                ResUnit => "Unit"
-                ResNever => "Never"
-                ResString => "String"
-                ResStringView => "StringView"
-                ResBytes => "Bytes"
-                ResBytesView => "BytesView"
-                ResInt => "Int"
-                ResInt64 => "Int64"
-                ResUInt => "UInt"
-                ResUInt64 => "UInt64"
-                ResBool => "Bool"
-                ResChar => "Char"
-                ResByte => "Byte"
-                ResFloat => "Float"
-                ResDouble => "Double"
-                ResInt16 => "Int16"
-                ResUInt16 => "UInt16"
-                ResEnum(_) => "Enum"
-                ResStruct(_) => "Struct"
-                ResArray(_) => "Array"
-                ResTuple(_) => "Tuple"
-                ResFn(_, _, _) => "Fn"
-                ResIter(_) => "Iter"
-                _ => "Other"
-              }
               raise FrontendError(
                 "internal lowering error: reaching branch has no value",
               )
@@ -4403,28 +4304,11 @@ fn Lowerer::bind_pattern(
           let payload_ty = self.variant_payload_type(variant_args)
           let mut i = 0
           for arg_pat in arg_pats {
-            let dbg_ft = self.field_type_for_ty(variant_args[i])
-            let dbg_vt = match value.getType().asTypeEnum() {
-              PointerType(_) => "ptr"
-              Int32Type(_) => "int32"
-              _ => "other"
-            }
-            let dbg_ft_kind = match dbg_ft.asTypeEnum() {
-              PointerType(_) => "ptr"
-              Int32Type(_) => "int32"
-              Int64Type(_) => "int64"
-              Int1Type(_) => "int1"
-              _ => "other"
-            }
+            let field_ty = self.field_type_for_ty(variant_args[i])
             let field_value = self.builder.createLoad(
-              dbg_ft,
+              field_ty,
               self.struct_field_ptr(value, payload_ty, i),
             )
-            let dbg_fv = match field_value.getType().asTypeEnum() {
-              PointerType(_) => "ptr"
-              Int32Type(_) => "int32"
-              _ => "other"
-            }
             self.bind_pattern(
               arg_pat,
               self.res_of_decl_ty(variant_args[i]),
@@ -6646,10 +6530,6 @@ fn Lowerer::lower_expr(
             arg_values.push(tag)
           }
           ResStruct(name) if is_extern => {
-            let dbg_field = match self.single_scalar_field_res(name) {
-              Some(fr) => "scalar:" + res_name(fr)
-              None => "none"
-            }
             // A single-scalar-field newtype crosses the `extern
             // "C"` boundary as its scalar field (the declared
             // parameter type is the scalar, see
@@ -6735,83 +6615,6 @@ fn Lowerer::lower_expr(
             }
           }
         }
-      }
-      if is_extern {
-        let dbg_ft = func.getFunctionType()
-        let dbg_param_count = dbg_ft.getParamTypes().length().to_string()
-        let dbg_fname = match func.getName() {
-          Some(n) => n
-          None => "<none>"
-        }
-        let dbg_pt0 = match dbg_ft.getParamType(0) {
-          Some(t) =>
-            match t.asTypeEnum() {
-              PointerType(_) => "ptr"
-              Int32Type(_) => "int32"
-              Int64Type(_) => "int64"
-              _ => "other"
-            }
-          None => "<none>"
-        }
-        let dbg_pt1 = match dbg_ft.getParamType(1) {
-          Some(t) =>
-            match t.asTypeEnum() {
-              PointerType(_) => "ptr"
-              Int32Type(_) => "int32"
-              Int64Type(_) => "int64"
-              _ => "other"
-            }
-          None => "<none>"
-        }
-        let dbg_pt2 = match dbg_ft.getParamType(2) {
-          Some(t) =>
-            match t.asTypeEnum() {
-              PointerType(_) => "ptr"
-              Int32Type(_) => "int32"
-              Int64Type(_) => "int64"
-              Int1Type(_) => "int1"
-              _ => "other"
-            }
-          None => "<none>"
-        }
-        let mut dbg_i = 0
-        for av in arg_values {
-          let dbg_ty = match av.getType().asTypeEnum() {
-            PointerType(_) => "ptr"
-            Int32Type(_) => "int32"
-            Int64Type(_) => "int64"
-            Int1Type(_) => "int1"
-            _ => "other"
-          }
-          dbg_i += 1
-        }
-      }
-      let dbg_ft = func.getFunctionType()
-      let dbg_desc = match func.getName() {
-        Some(n) => n
-        None => "<none>"
-      }
-      let mut dbg_i = 0
-      for av in arg_values {
-        let dbg_ty = match av.getType().asTypeEnum() {
-          PointerType(_) => "ptr"
-          Int32Type(_) => "int32"
-          Int64Type(_) => "int64"
-          Int1Type(_) => "int1"
-          _ => "other"
-        }
-        let dbg_pt = match dbg_ft.getParamType(dbg_i) {
-          Some(t) =>
-            match t.asTypeEnum() {
-              PointerType(_) => "ptr"
-              Int32Type(_) => "int32"
-              Int64Type(_) => "int64"
-              Int1Type(_) => "int1"
-              _ => "other"
-            }
-          None => "<none>"
-        }
-        dbg_i += 1
       }
       let call = self.builder.createCall(func, arg_values)
       if is_extern {
@@ -7364,13 +7167,6 @@ fn Lowerer::lower_expr(
       if !self.block_terminated() {
         match discarded {
           Some(value) => {
-            let dbg_t = match value.getType().asTypeEnum() {
-              PointerType(_) => "ptr"
-              Int32Type(_) => "int32"
-              Int64Type(_) => "int64"
-              Int1Type(_) => "int1"
-              _ => "other"
-            }
             self.drop_value(rhs.ty, value)
             self.keep_phi_used(rhs.ty, value)
           }
@@ -8377,10 +8173,6 @@ fn Lowerer::lower_expr(
       None
     }
     TEContinue(values, label) => {
-      let _dbg_n = match label {
-        Some(n) => n
-        None => "<none>"
-      }
       match find_continue_target(label, loops) {
         Some(target) => {
           if !target.is_loop {
@@ -9580,29 +9372,6 @@ fn Lowerer::lower_expr(
         arg_values.push(
           self.lower_as_value(arg, env, mut_env, loops, "method argument"),
         )
-      }
-      let dbg_ft = func.getFunctionType()
-      let mut dbg_i = 0
-      for av in arg_values {
-        let dbg_ty = match av.getType().asTypeEnum() {
-          PointerType(_) => "ptr"
-          Int32Type(_) => "int32"
-          Int64Type(_) => "int64"
-          Int1Type(_) => "int1"
-          _ => "other"
-        }
-        let dbg_pt = match dbg_ft.getParamType(dbg_i) {
-          Some(t) =>
-            match t.asTypeEnum() {
-              PointerType(_) => "ptr"
-              Int32Type(_) => "int32"
-              Int64Type(_) => "int64"
-              Int1Type(_) => "int1"
-              _ => "other"
-            }
-          None => "<none>"
-        }
-        dbg_i += 1
       }
       let call = self.builder.createCall(func, arg_values)
       match expr.ty {
@@ -12314,13 +12083,6 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
         )
     }
     let _ = arg.setName(param_name)
-    let dbg_arg_t = match (arg : &@IR.Value).getType().asTypeEnum() {
-      PointerType(_) => "ptr"
-      Int32Type(_) => "int32"
-      Int64Type(_) => "int64"
-      Int1Type(_) => "int1"
-      _ => "other"
-    }
     match param_ty {
       TyUnit => env.set(param_name, self.unit_value())
       TyStruct(_) => {
@@ -16787,13 +16549,6 @@ fn Lowerer::lower_try(
     (ResUnit | ResNever, _) => None
     (_, Some(slot)) => {
       let loaded = self.builder.createLoad(self.alloca_type(result_ty), slot)
-      let dbg_t = match loaded.getType().asTypeEnum() {
-        PointerType(_) => "ptr"
-        Int32Type(_) => "int32"
-        Int64Type(_) => "int64"
-        Int1Type(_) => "int1"
-        _ => "other"
-      }
       Some(loaded)
     }
     (_, None) =>

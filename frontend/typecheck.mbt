@@ -2042,10 +2042,6 @@ fn check_generic_labelled_args(
           arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
           resume_ty, ctx, param_hint, in_try,
         )
-        let dbg_hint = match param_hint {
-          Some(h) => res_name(h)
-          None => "<none>"
-        }
         let context = "argument \{param_index + 1} of call to '\{callee_desc}'"
         // Core's implicit `Array[T]` -> `ArrayView[T]` coercion in
         // a parameter position: when the parameter is a concrete
@@ -4838,22 +4834,7 @@ fn drop_index_pattern(
   out
 }
 
-fn dbg_pattern_shape(pat : SubPattern) -> String {
-  match pat {
-    SPWild => "wild"
-    SPBind(n) => "bind:" + n
-    SPTuple(elems) => "tuple:" + elems.map(dbg_pattern_shape).join(",")
-    SPConstr(v, _, _, _) => "constr:" + v
-    SPIntLit(v) => "int:" + v.to_string()
-    SPBoolLit(v) => "bool:" + v.to_string()
-    _ => "other"
-  }
-}
 
-fn dbg_case_shape(case_ : SubMatchCase) -> String {
-  dbg_pattern_shape(case_.pattern) +
-  (match case_.guard_ { Some(_) => "!guard"; None => "" })
-}
 
 fn drop_index_ty(elem_tys : Array[Ty], index : Int) -> Array[Ty] {
   let out : Array[Ty] = []
@@ -9646,14 +9627,6 @@ fn check_builtin_method_call(
       index = index + 1
     }
     if !bindings.contains(raw_sig.type_params[0]) {
-      let dbg_exp = match call_expected {
-        Some(t) => res_name(t)
-        None => "<none>"
-      }
-      let dbg_expected = match expected {
-        Some(t) => res_name(t)
-        None => "<none>"
-      }
     }
     let sig = instantiate_concrete(raw_sig, bindings, func.name, ctx)
     check_constraints(raw_sig.constraints, bindings, func.name, ctx)
@@ -16331,7 +16304,6 @@ fn check_field_set_path(
         SMatch(_, _) => "SMatch"
         _ => "other"
       }
-      let dbg_path = path.join(".")
       raise FrontendError(
         "field assignment requires a variable receiver, e.g. 'p.field = value'",
       )
@@ -16997,22 +16969,11 @@ fn check_expr_mut_try(
                       }
                   }
                 _ if sigs.contains(name) => {
-                  let dbg_exp = match expected {
-                    Some(r) => res_name(r)
-                    None => "<none>"
-                  }
-                  let dbg_sig = sigs.get(name).unwrap()
-                  let dbg_params = dbg_sig.params.map(fn(p) { ty_name(p) }).join(",")
-                  let dbg_keys = env.keys().join(",")
                   raise FrontendError(
                     "function '\{name}' is used as a value; use 'fn name' passed through a closure literal instead",
                   )
                 }
                 _ => {
-                  let dbg_exp = match expected {
-                    Some(r) => res_name(r)
-                    None => "<none>"
-                  }
                   raise FrontendError("unknown variable '\{name}'")
                 }
               }
@@ -17022,10 +16983,6 @@ fn check_expr_mut_try(
     }
     SCall(name, arguments) => {
       if name.has_suffix("__height") {
-        let dbg_exp = match expected {
-          Some(r) => res_name(r)
-          None => "<none>"
-        }
       }
       // The builtin `StringBuilder` constructor is spelled bare in
       // core (`StringBuilder()` / `StringBuilder(capacity=5)`); the
@@ -17298,10 +17255,6 @@ fn check_expr_mut_try(
               resume_ty, ctx, param_hint, in_try,
             )
             let context = "argument \{index + 1} of call to '\{name}'"
-            let dbg_hint2 = match param_hint {
-              Some(h) => res_name(h)
-              None => "<none>"
-            }
             // Core's implicit `T -> &Trait` coercion in a parameter
             // position: the value passes through as an opaque
             // trait-object pointer, so `unify_ty` below sees a
@@ -17316,10 +17269,6 @@ fn check_expr_mut_try(
                 let actual_ty = res_to_ty(typed.ty)
                 unify_ty(raw_sig.params[index], actual_ty, bindings, context, ctx.generic_structs.keys().to_array() + ctx.generic_enums.keys().to_array(), ctx_known_names(ctx))
               }
-            }
-            let dbg_coerced = match typed.ty {
-              ResFn(_, _, _) => "fn"
-              _ => res_name(typed.ty)
             }
             typed_args.push(typed)
             index = index + 1
@@ -17522,10 +17471,6 @@ fn check_expr_mut_try(
             param_index < filled.length() => filled[param_index]
           _ => param_ty
         }
-        let dbg_expected : String = match expected_param_tys {
-          Some(f) => f.map(ty_name).join(",")
-          None => "<none>"
-        }
         // A continuation parameter with no expected hint (e.g. the
         // `cont` of `async_suspend()< | cont => { cont(Continue) }`,
         // where the callee's `T` is only bound by the call itself)
@@ -17619,14 +17564,6 @@ fn check_expr_mut_try(
       let body_expected = match (body_expected, annotated_ret) {
         (Some(ResUnit), None) => None
         _ => body_expected
-      }
-      let dbg_expected_str = match expected {
-        Some(e) => res_name(e)
-        None => "<none>"
-      }
-      let dbg_body_expected_str = match body_expected {
-        Some(e) => res_name(e)
-        None => "<none>"
       }
       // Save and restore the outer `ctx.raising_calls` around the
       // body check so raising calls inside this closure do not leak
@@ -18614,10 +18551,6 @@ fn check_expr_mut_try(
               ResArrayView(elem),
             )
           _ => {
-            let dbg_exp = match expected {
-              Some(t) => res_name(t)
-              None => "<none>"
-            }
             raise FrontendError(
               "empty array literal has no element type in the subset; annotate it with a 'let mut' type, e.g. 'let mut xs : Array[Int] = []', or give it a non-empty initial value",
             )
@@ -20296,16 +20229,6 @@ fn check_expr_mut_try(
       )
       match typed.ty {
         ResError => {
-          let dbg_chain = match field_chain_path(target, "length") {
-            Some((base, path)) => {
-              let root = match base {
-                SVar(n) => n
-                _ => "?"
-              }
-              root + "." + path.join(".")
-            }
-            None => "<none>"
-          }
           // A field-chain receiver whose root type cannot be resolved
           // syntactically (e.g. `scheduler.run_later.length()` on a
           // degraded top-level `let`): resolve the chain from the
@@ -20408,8 +20331,6 @@ fn check_expr_mut_try(
       match target {
         SVar(name) => {
           if name == "parents" {
-            let dbg_env = match env.get(name) { Some(t) => ty_name(t); None => "<absent>" }
-            let dbg_mut = match mut_env.get(name) { Some(t) => ty_name(t); None => "<absent>" }
           }
           // A `let` probe seeds the binding at `TyError`; the
           // first `push` records the pushed value's type as a
@@ -22627,7 +22548,6 @@ fn check_expr_mut_try(
       // `UninitializedArray[T]` context (annotation / return
       // type); without one there is nothing to infer from, so it
       // is rejected rather than guessed.
-      let dbg_uninit_exp = match expected { Some(r) => res_name(r); None => "<none>" }
       let elem_ty = match expected {
         Some(ResUninitializedArray(elem)) => elem
         Some(other) =>
@@ -27427,7 +27347,6 @@ fn check_expr_mut_try(
             }
           }
           TyTuple(_) => {
-            let dbg_shapes = cases.map(dbg_case_shape).join(" | ")
             if !last_case_is_catch_all_tuple(cases) &&
               !tuple_cases_exhaustive(cases, scrutinee_ty, ctx) {
               raise FrontendError(
@@ -30926,13 +30845,6 @@ fn check_expr_mut_try(
           }
           for type_param in generic_decl.type_params {
             if !bindings.contains(type_param) {
-              let dbg_expected = match expected {
-                Some(t) => res_name(t)
-                None => "<none>"
-              }
-              let dbg_ret = ty_name(ret_ty)
-              let dbg_bindings = bindings.to_array().map(fn(pair) { pair.0 + "=" + ty_name(pair.1) }).join(",")
-              let dbg_env = env.keys().map(fn(k) { k + "=" + ty_name(env.get(k).unwrap()) }).join(",")
               raise FrontendError(
                 "cannot infer type parameter '\{type_param}' of enum '\{generic_name}': no variant argument determines it",
               )
@@ -31214,7 +31126,6 @@ fn check_expr_mut_try(
         Some(TyNamed(name)) => name == "Self"
         _ => false
       }
-      let dbg_exp = match expected { Some(r) => res_name(r); None => "<none>" }
       if !receiver_is_self {
         // Return-keyed dispatch: the dispatch key comes from
         // `expected`, so this branch returns its own `mk()`.
