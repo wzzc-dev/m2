@@ -6202,10 +6202,19 @@ fn extract_expr(
                 @syntax.NoExtraInfo => true
                 _ => false
               }
+              // Only a call matching the indexed declaration's
+              // positional arity is the `Type::Type` constructor:
+              // a bare call of another arity is an enum variant of
+              // the same spelling (`Sha1(h)` for `Inner::Sha1` vs
+              // `Sha1::Sha1()`), not an ill-arity call.
+              let ctor_key = constr.name.name + "::" + constr.name.name
+              let ctor_arity_ok = match ctx.builtin_method_arities.get(ctor_key) {
+                Some(arity) => arguments.length() == arity
+                None => true
+              }
               if is_bare_ctor &&
-                ctx.builtin_methods.contains(
-                  constr.name.name + "::" + constr.name.name,
-                ) {
+                ctor_arity_ok &&
+                ctx.builtin_methods.contains(ctor_key) {
                 if labelled.length() != 0 {
                   return SLabelledCall(
                     ctx.builtin_methods
@@ -6283,7 +6292,13 @@ fn extract_expr(
                     ctx.builtin_methods.get(
                       constr.name.name + "::" + constr.name.name,
                     ) {
-                    Some(internal) if arguments.length() == 0 =>
+                    // Only a call with the declaration's arity is a
+                    // constructor: a bare call whose arity disagrees
+                    // with the indexed `Type::Type` declaration is an
+                    // enum variant of the same spelling (core `hmac`'s
+                    // `Inner::Sha1(h)` vs `sha1`'s `Sha1::Sha1()`),
+                    // not an ill-arity call to the constructor.
+                    Some(internal) if arguments.length() == ctx.builtin_method_arities.get(constr.name.name + "::" + constr.name.name).unwrap_or(0) =>
                       return SCall(internal, arguments)
                     _ => ()
                   }
