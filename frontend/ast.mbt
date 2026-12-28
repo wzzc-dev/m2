@@ -13134,9 +13134,12 @@ fn extract_expr(
       // hidden loop binding plus a `let` destructure of its fields
       // at the head of the body, so the element stays one binder
       // for `SForEachArray` and the fields read through
-      // `STupleField`. Only plain variable / discard elements are
-      // supported.
-      let mut tuple_fields : Array[String] = []
+      // `STupleField`. Named, `_`, and `..` elements are supported:
+      // a discard element gets a hidden name so the `let` binding
+      // can be skipped entirely (no `bound_names` entry is added
+      // for it), and the field count is preserved for the other
+      // elements' indices.
+      let mut tuple_fields : Array[String?] = []
       for pattern in patterns_list {
         // A discarded `_` loop variable still iterates: bind the
         // counter to a hidden name the body cannot spell, so the
@@ -13146,15 +13149,12 @@ fn extract_expr(
           Var(binder) if binder.name != "_" => pattern_names.push(binder.name)
           Var(_) | Any(..) => pattern_names.push(fresh_for_discard_name(ctx))
           Tuple(pats~, ..) => {
-            let fields : Array[String] = []
+            let fields : Array[String?] = []
             for elem in pats.to_array() {
               match elem {
                 @syntax.Var(binder) if binder.name != "_" =>
-                  fields.push(binder.name)
-                @syntax.Var(_) | @syntax.Any(..) =>
-                  raise error_at(
-                    loc, "for x in ... tuple patterns support only named variables in the subset",
-                  )
+                  fields.push(Some(binder.name))
+                @syntax.Var(_) | @syntax.Any(..) => fields.push(None)
                 _ =>
                   raise error_at(
                     loc, "for x in ... tuple patterns support only variable elements in the subset",
@@ -13178,18 +13178,23 @@ fn extract_expr(
       }
       // Wrap a body in the tuple destructure `let`s, innermost
       // field first. The hidden loop binding is already in
-      // `pattern_names`, so the fields are bound only here.
+      // `pattern_names`, so the fields are bound only here; a
+      // discard element (`None`) emits no `let` and binds nothing.
       let destructure_body = fn(body_expr : SubExpr) -> SubExpr {
         let mut wrapped = body_expr
         let mut index = tuple_fields.length()
         while index > 0 {
           index = index - 1
-          wrapped = SLet(
-            tuple_fields[index],
-            None,
-            STupleField(SVar(pattern_names[0]), index),
-            wrapped,
-          )
+          match tuple_fields[index] {
+            Some(name) =>
+              wrapped = SLet(
+                name,
+                None,
+                STupleField(SVar(pattern_names[0]), index),
+                wrapped,
+              )
+            None => ()
+          }
         }
         wrapped
       }
@@ -13353,7 +13358,10 @@ fn extract_expr(
             ctx.bound_names.push(name)
           }
           for field in tuple_fields {
-            ctx.bound_names.push(field)
+            match field {
+              Some(name) => ctx.bound_names.push(name)
+              None => ()
+            }
           }
           let continue_pairs : Array[(String, SubExpr)] = []
           for (binder, continue_expr) in continue_block.to_array() {
