@@ -19871,6 +19871,10 @@ fn prim_self_ty(name : String) -> Ty? {
     // but its `ToJson` impl is an inline primitive
     // (`%error.to_json`) handled by `check_prim` / lowering.
     "Error" => Some(TyError)
+    // `Bytes` is a builtin heap type, like `String`, but its `Eq`
+    // impl is an inline primitive (`%bytes.equal`) handled by
+    // `check_prim` / lowering.
+    "Bytes" => Some(TyBytes)
     _ => None
   }
 }
@@ -20567,6 +20571,7 @@ fn prim_impl_sig(
     ("add", TyString) if is_trait("Add") => [TyString]
     ("equal", TyString) if is_trait("Eq") => [TyString]
     ("not_equal", TyString) if is_trait("Eq") => [TyString]
+    ("equal", TyBytes) if is_trait("Eq") => [TyBytes]
     // `impl ToJson for Error with fn to_json(self) = "%error.to_json"`
     // (core `json`): no rest parameters; the return type is the
     // trait's `Json` enum, inherited via the `TyUnit` placeholder.
@@ -20663,7 +20668,8 @@ fn prim_impl_ret(
     | ("equal", TyFloat)
     | ("equal", TyBool)
     | ("equal", TyChar)
-    | ("equal", TyString) if is_trait("Eq") => TyBool
+    | ("equal", TyString)
+    | ("equal", TyBytes) if is_trait("Eq") => TyBool
     ("not_equal", TyInt)
     | ("not_equal", TyInt64)
     | ("not_equal", TyUInt)

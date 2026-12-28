@@ -11150,6 +11150,14 @@ fn check_prim(
       expect_res(b.ty, ResString, "inline primitive '\{name}' second argument")
       mk(TEPrim(name, [a, b]), ResBool)
     }
+    "%bytes.equal" => {
+      require_arity(2)
+      let a = check_arg(arg_exprs[0], None)
+      let b = check_arg(arg_exprs[1], None)
+      expect_res(a.ty, ResBytes, "inline primitive '\{name}' first argument")
+      expect_res(b.ty, ResBytes, "inline primitive '\{name}' second argument")
+      mk(TEPrim(name, [a, b]), ResBool)
+    }
     "%fixedarray.get" | "%fixedarray.unsafe_get" => {
       require_arity(2)
       let target = check_arg(arg_exprs[0], None)

@@ -18435,6 +18435,13 @@ fn Lowerer::lower_prim(
       drop_operands((args[0], a), (args[1], b))
       Some(result)
     }
+    "%bytes.equal" => {
+      let a = lower_arg(args[0], "first argument")
+      let b = lower_arg(args[1], "second argument")
+      let result = self.call_runtime("mb_bytes_equal", [a, b])
+      drop_operands((args[0], a), (args[1], b))
+      Some(result)
+    }
     "%fixedarray.get" | "%fixedarray.unsafe_get" => {
       let target = lower_arg(args[0], "target")
       let index = lower_arg(args[1], "index")
