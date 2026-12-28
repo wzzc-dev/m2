@@ -6328,7 +6328,7 @@ fn Lowerer::lower_expr(
     TELet(name, rhs, body) =>
       match rhs.ty {
         ResIter(_) => self.lower_let_iter(name, rhs, body, env, mut_env, loops)
-        _ => self.lower_let_value(name, rhs, body, env, mut_env, loops)
+        _ => self.lower_let_chain(name, rhs, body, env, mut_env, loops, false)
       }
     TELetPattern(pattern, rhs, body) => {
       // Lower the scrutinee, then bind the pattern's names from it
@@ -10773,7 +10773,7 @@ fn Lowerer::lower_expr(
         // `TEVar` never materializes the cursor as a value).
         ResIter(_) =>
           self.lower_let_iter_mut(name, rhs, body, env, mut_env, loops)
-        _ => self.lower_let_mut_value(name, rhs, body, env, mut_env, loops)
+        _ => self.lower_let_chain(name, rhs, body, env, mut_env, loops, true)
       }
     TEAssign(name, rhs, aug_op) => {
       let ptr = match mut_env.get(name) {
@@ -35261,6 +35261,163 @@ fn Lowerer::lower_let_mut_value(
           )
       }
   }
+}
+
+///|
+/// Lower a chain of `let`/`let mut` bindings iteratively instead of
+/// recursing once per binding. A recursive descent would push one
+/// `lower_expr` frame per binding, so a function with hundreds of
+/// sequential bindings overflows the host stack; the loop binds each
+/// RHS in turn (each RHS lowers against the environment extended by
+/// the previous bindings, exactly as the recursive form did), pushes
+/// one drop scope per binding, and recurses only into the innermost
+/// body once. The scopes are popped in reverse introduction order on
+/// normal exit, matching the recursive form's drop order, and early
+/// exits unwind through `unwind_scopes` keyed by `drop_scopes`
+/// length, which the chain keeps identical. A chain ends at the
+/// first binding whose RHS is `ResIter` (lowered by the cursor
+/// paths) or whose body is not itself a `let`/`let mut`.
+fn Lowerer::lower_let_chain(
+  self : Lowerer,
+  name : String,
+  rhs : TypedExpr,
+  body : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+  is_mut : Bool,
+) -> &@IR.Value? raise {
+  let mut cur_env = env
+  let mut cur_mut = mut_env
+  let mut cur_body = body
+  let mut cur_name = name
+  let mut cur_rhs = rhs
+  let mut cur_is_mut = is_mut
+  let mut remaining_iter : (String, TypedExpr, TypedExpr, Bool)? = None
+  let scopes : Array[Array[OwnedBinding]] = []
+  let depth_before = self.drop_scopes.length()
+  while true {
+    let bound = match cur_is_mut {
+      true => self.bind_let_mut_value(cur_name, cur_rhs, cur_env, cur_mut)
+      false => self.bind_let_value(cur_name, cur_rhs, cur_env, cur_mut, loops)
+    }
+    match bound {
+      Some((body_env, body_mut)) => {
+        let scope : Array[OwnedBinding] = []
+        match cur_is_mut {
+          true => {
+            match (cur_rhs.ty, body_mut.get(cur_name)) {
+              (ResUnit, _) | (_, None) => ()
+              (_, Some(cell_ptr)) =>
+                scope.push({
+                  ty: ResFn([], ResUnit, None),
+                  value: Some(cell_ptr),
+                  slot: None,
+                  cursor: None,
+                })
+            }
+          }
+          false => {
+            match body_mut.get(cur_name) {
+              Some(cell_ptr) if cur_rhs.ty is ResStruct(_) =>
+                scope.push({
+                  ty: ResFn([], ResUnit, None),
+                  value: Some(cell_ptr),
+                  slot: None,
+                  cursor: None,
+                })
+              Some(cell_ptr) if cur_rhs.ty is ResArray(_) ||
+                cur_rhs.ty is ResMap(_, _) ||
+                cur_rhs.ty is ResSet(_) =>
+                scope.push({
+                  ty: ResFn([], ResUnit, None),
+                  value: Some(cell_ptr),
+                  slot: None,
+                  cursor: None,
+                })
+              _ =>
+                if is_counted_ty(cur_rhs.ty) {
+                  match body_env.get(cur_name) {
+                    Some(stored) =>
+                      scope.push({
+                        ty: cur_rhs.ty,
+                        value: Some(stored),
+                        slot: None,
+                        cursor: None,
+                      })
+                    None => ()
+                  }
+                }
+            }
+          }
+        }
+        self.drop_scopes.push(scope)
+        scopes.push(scope)
+        cur_env = body_env
+        cur_mut = body_mut
+        match cur_body.kind {
+          TELet(next_name, next_rhs, next_body) =>
+            if next_rhs.ty is ResIter(_) {
+              remaining_iter = Some((next_name, next_rhs, next_body, false))
+              break
+            } else {
+              cur_name = next_name
+              cur_rhs = next_rhs
+              cur_body = next_body
+              cur_is_mut = false
+              continue
+            }
+          TELetMut(next_name, next_rhs, next_body) =>
+            if next_rhs.ty is ResIter(_) {
+              remaining_iter = Some((next_name, next_rhs, next_body, true))
+              break
+            } else {
+              cur_name = next_name
+              cur_rhs = next_rhs
+              cur_body = next_body
+              cur_is_mut = true
+              continue
+            }
+          _ => break
+        }
+      }
+      None =>
+        match cur_rhs.ty {
+          ResNever =>
+            raise FrontendError(
+              "internal lowering error: let binding value never returns",
+            )
+          ResIter(_) =>
+            raise FrontendError(
+              "internal lowering error: Iter value reached lowering as a materialized value",
+            )
+          _ =>
+            raise FrontendError(
+              "internal lowering error: let binding value is not a value",
+            )
+        }
+    }
+  }
+  let result = match remaining_iter {
+    Some((iter_name, iter_rhs, iter_body, iter_is_mut)) =>
+      if iter_is_mut {
+        self.lower_let_iter_mut(iter_name, iter_rhs, iter_body, cur_env, cur_mut, loops)
+      } else {
+        self.lower_let_iter(iter_name, iter_rhs, iter_body, cur_env, cur_mut, loops)
+      }
+    None => self.lower_expr(cur_body, cur_env, cur_mut, loops)
+  }
+  if !self.block_terminated() {
+    let mut i = scopes.length()
+    while i > 0 {
+      i = i - 1
+      self.drop_scope(scopes[i])
+    }
+  }
+  while self.drop_scopes.length() > depth_before {
+    let _ = self.pop_scope()
+  }
+  result
 }
 
 ///|
