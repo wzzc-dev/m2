@@ -16871,6 +16871,235 @@ fn intrinsic_body(
         )
     }
   }
+  // `%utf16.len_from_utf8` is a plain function counting UTF-16
+  // code units over a `Bytes` window without validating: a lead
+  // byte's class alone determines the unit count (1-byte and
+  // 2/3-byte sequences count one unit, 4-byte sequences two).
+  // Synthesize the same `for` walk from the declared parameter
+  // names; the declared body is never extracted.
+  if intrinsic == "%utf16.len_from_utf8" {
+    match receiver {
+      Some(recv) =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
+        )
+      None => ()
+    }
+    if params.length() != 3 {
+      raise error_at(
+        loc,
+        "intrinsic '\{intrinsic}' expects (src, src_offset, src_length) in the subset",
+      )
+    }
+    let (src, offset, length) = (params[0].0, params[1].0, params[2].0)
+    let next = SBin("+", SVar("index"), SIntLit(1))
+    return SFor(
+      [
+        ("index", SVar(offset)),
+        ("len", SIntLit(0)),
+      ],
+      Some(
+        SBin("<", SVar("index"), SBin("+", SVar(offset), SVar(length))),
+      ),
+      [
+        ("index", SVar("index")),
+        ("len", SVar("len")),
+      ],
+      SLet(
+        "byte",
+        None,
+        SCharToInt(SUnsafeGet(SVar(src), SVar("index"))),
+        SIf(
+          SBin("<", SVar("byte"), SIntLit(0x80)),
+          SContinue([next, SBin("+", SVar("len"), SIntLit(1))], None),
+          Some(
+            SIf(
+              SBin("<", SVar("byte"), SIntLit(0xC0)),
+              SContinue([next, SVar("len")], None),
+              Some(
+                SIf(
+                  SBin("<", SVar("byte"), SIntLit(0xF0)),
+                  SContinue([next, SBin("+", SVar("len"), SIntLit(1))], None),
+                  Some(
+                    SContinue([next, SBin("+", SVar("len"), SIntLit(2))], None),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+      Some(SVar("len")),
+      None,
+      false,
+    )
+  }
+  // `%utf8.decode_into_utf16` is a plain function decoding a
+  // `Bytes` window into a `FixedArray[UInt16]`: 1/2/3-byte
+  // sequences write one unit, 4-byte sequences a surrogate
+  // pair, and malformed input exits with
+  // `-(consumed_bytes + 1)`. Synthesize the same `for` walk
+  // from the declared parameter names; the declared body is
+  // never extracted.
+  if intrinsic == "%utf8.decode_into_utf16" {
+    match receiver {
+      Some(recv) =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
+        )
+      None => ()
+    }
+    if params.length() != 5 {
+      raise error_at(
+        loc,
+        "intrinsic '\{intrinsic}' expects (src, src_offset, src_length, dst, dst_offset) in the subset",
+      )
+    }
+    let (src, src_offset, src_length, dst, dst_offset) =
+      (params[0].0, params[1].0, params[2].0, params[3].0, params[4].0)
+    return SFor(
+      [
+        ("index", SVar(src_offset)),
+        ("written", SIntLit(0)),
+      ],
+      Some(
+        SBin("<", SVar("index"), SBin("+", SVar(src_offset), SVar(src_length))),
+      ),
+      [
+        ("index", SVar("index")),
+        ("written", SVar("written")),
+      ],
+      SLet("b0", None, SCharToInt(SUnsafeGet(SVar(src), SVar("index"))), SIf(SBin("<", SVar("b0"), SIntLit(128)), SSeq([SUnsafeSet(SVar(dst), SBin("+", SVar(dst_offset), SVar("written")), SPrim("%i32_to_u16", [SVar("b0")]))], SContinue([SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("written"), SIntLit(1))], None)), Some(SIf(SBin("<", SVar("b0"), SIntLit(192)), SBreak(Some(SBin("*", SIntLit(-1), SBin("+", SBin("-", SVar("index"), SVar(src_offset)), SIntLit(1)))), None), Some(SIf(SBin("<", SVar("b0"), SIntLit(224)), SLet("b1", None, SCharToInt(SUnsafeGet(SVar(src), SBin("+", SVar("index"), SIntLit(1)))), SIf(SUn("!", SBin("&&", SBin(">=", SVar("b1"), SIntLit(0x80)), SBin("<=", SVar("b1"), SIntLit(0xBF)))), SBreak(Some(SBin("*", SIntLit(-1), SBin("+", SBin("-", SVar("index"), SVar(src_offset)), SIntLit(1)))), None), Some(SIf(SBin("<", SVar("b0"), SIntLit(194)), SBreak(Some(SBin("*", SIntLit(-1), SBin("+", SBin("-", SVar("index"), SVar(src_offset)), SIntLit(1)))), None), Some(SSeq([SUnsafeSet(SVar(dst), SBin("+", SVar(dst_offset), SVar("written")), SPrim("%i32_to_u16", [SBin("|", SBin("<<", SBin("&", SVar("b0"), SIntLit(31)), SIntLit(6)), SBin("&", SVar("b1"), SIntLit(63)))]))], SContinue([SBin("+", SVar("index"), SIntLit(2)), SBin("+", SVar("written"), SIntLit(1))], None))))))), Some(SIf(SBin("<", SVar("b0"), SIntLit(240)), SLet("b2", None, SCharToInt(SUnsafeGet(SVar(src), SBin("+", SVar("index"), SIntLit(2)))), SIf(SUn("!", SBin("&&", SBin(">=", SVar("b2"), SIntLit(0x80)), SBin("<=", SVar("b2"), SIntLit(0xBF)))), SBreak(Some(SBin("*", SIntLit(-1), SBin("+", SBin("-", SVar("index"), SVar(src_offset)), SIntLit(1)))), None), Some(SIf(SBin("||", SBin("&&", SBin("==", SVar("b0"), SIntLit(224)), SBin("<", SVar("b1"), SIntLit(160))), SBin("&&", SBin("==", SVar("b0"), SIntLit(237)), SBin(">", SVar("b1"), SIntLit(159)))), SBreak(Some(SBin("*", SIntLit(-1), SBin("+", SBin("-", SVar("index"), SVar(src_offset)), SIntLit(1)))), None), Some(SSeq([SUnsafeSet(SVar(dst), SBin("+", SVar(dst_offset), SVar("written")), SPrim("%i32_to_u16", [SBin("|", SBin("|", SBin("<<", SBin("&", SVar("b0"), SIntLit(15)), SIntLit(12)), SBin("<<", SBin("&", SVar("b1"), SIntLit(63)), SIntLit(6))), SBin("&", SVar("b2"), SIntLit(63)))]))], SContinue([SBin("+", SVar("index"), SIntLit(3)), SBin("+", SVar("written"), SIntLit(1))], None))))))), Some(SIf(SBin(">", SVar("b0"), SIntLit(244)), SBreak(Some(SBin("*", SIntLit(-1), SBin("+", SBin("-", SVar("index"), SVar(src_offset)), SIntLit(1)))), None), Some(SLet("b3", None, SCharToInt(SUnsafeGet(SVar(src), SBin("+", SVar("index"), SIntLit(3)))), SIf(SUn("!", SBin("&&", SBin(">=", SVar("b3"), SIntLit(0x80)), SBin("<=", SVar("b3"), SIntLit(0xBF)))), SBreak(Some(SBin("*", SIntLit(-1), SBin("+", SBin("-", SVar("index"), SVar(src_offset)), SIntLit(1)))), None), Some(SIf(SBin("||", SBin("&&", SBin("==", SVar("b0"), SIntLit(240)), SBin("<", SVar("b1"), SIntLit(144))), SBin("&&", SBin("==", SVar("b0"), SIntLit(244)), SBin(">", SVar("b1"), SIntLit(143)))), SBreak(Some(SBin("*", SIntLit(-1), SBin("+", SBin("-", SVar("index"), SVar(src_offset)), SIntLit(1)))), None), Some(SSeq([SUnsafeSet(SVar(dst), SBin("+", SVar(dst_offset), SVar("written")), SPrim("%i32_to_u16", [SBin("+", SBin(">>", SBin("-", SBin("|", SBin("|", SBin("|", SBin("<<", SBin("&", SVar("b0"), SIntLit(7)), SIntLit(18)), SBin("<<", SBin("&", SVar("b1"), SIntLit(63)), SIntLit(12))), SBin("<<", SBin("&", SVar("b2"), SIntLit(63)), SIntLit(6))), SBin("&", SVar("b3"), SIntLit(63))), SIntLit(0x10000)), SIntLit(10)), SIntLit(0xD800))])), SUnsafeSet(SVar(dst), SBin("+", SBin("+", SVar(dst_offset), SVar("written")), SIntLit(1)), SPrim("%i32_to_u16", [SBin("+", SBin("&", SBin("-", SBin("|", SBin("|", SBin("|", SBin("<<", SBin("&", SVar("b0"), SIntLit(7)), SIntLit(18)), SBin("<<", SBin("&", SVar("b1"), SIntLit(63)), SIntLit(12))), SBin("<<", SBin("&", SVar("b2"), SIntLit(63)), SIntLit(6))), SBin("&", SVar("b3"), SIntLit(63))), SIntLit(0x10000)), SIntLit(1023)), SIntLit(0xDC00))]))], SContinue([SBin("+", SVar("index"), SIntLit(4)), SBin("+", SVar("written"), SIntLit(2))], None)))))))))))))))))),
+      Some(SVar("written")),
+      None,
+      false,
+    )
+  }
+  // `%utf8.decode_lossy_into_utf16` is a plain function decoding a
+  // `Bytes` window into a `FixedArray[UInt16]`: 1/2/3-byte
+  // sequences write one unit, 4-byte sequences a surrogate
+  // pair, and malformed input emits one U+FFFD and advances one byte. Synthesize the same `for` walk
+  // from the declared parameter names; the declared body is
+  // never extracted.
+  if intrinsic == "%utf8.decode_lossy_into_utf16" {
+    match receiver {
+      Some(recv) =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
+        )
+      None => ()
+    }
+    if params.length() != 5 {
+      raise error_at(
+        loc,
+        "intrinsic '\{intrinsic}' expects (src, src_offset, src_length, dst, dst_offset) in the subset",
+      )
+    }
+    let (src, src_offset, src_length, dst, dst_offset) =
+      (params[0].0, params[1].0, params[2].0, params[3].0, params[4].0)
+    return SFor(
+      [
+        ("index", SVar(src_offset)),
+        ("written", SIntLit(0)),
+      ],
+      Some(
+        SBin("<", SVar("index"), SBin("+", SVar(src_offset), SVar(src_length))),
+      ),
+      [
+        ("index", SVar("index")),
+        ("written", SVar("written")),
+      ],
+      SLet("b0", None, SCharToInt(SUnsafeGet(SVar(src), SVar("index"))), SIf(SBin("<", SVar("b0"), SIntLit(128)), SSeq([SUnsafeSet(SVar(dst), SBin("+", SVar(dst_offset), SVar("written")), SPrim("%i32_to_u16", [SVar("b0")]))], SContinue([SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("written"), SIntLit(1))], None)), Some(SIf(SBin("<", SVar("b0"), SIntLit(192)), SSeq([SUnsafeSet(SVar(dst), SBin("+", SVar(dst_offset), SVar("written")), SIntLit(0xFFFD))], SContinue([SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("written"), SIntLit(1))], None)), Some(SIf(SBin("<", SVar("b0"), SIntLit(224)), SLet("b1", None, SCharToInt(SUnsafeGet(SVar(src), SBin("+", SVar("index"), SIntLit(1)))), SIf(SUn("!", SBin("&&", SBin(">=", SVar("b1"), SIntLit(0x80)), SBin("<=", SVar("b1"), SIntLit(0xBF)))), SSeq([SUnsafeSet(SVar(dst), SBin("+", SVar(dst_offset), SVar("written")), SIntLit(0xFFFD))], SContinue([SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("written"), SIntLit(1))], None)), Some(SIf(SBin("<", SVar("b0"), SIntLit(194)), SSeq([SUnsafeSet(SVar(dst), SBin("+", SVar(dst_offset), SVar("written")), SIntLit(0xFFFD))], SContinue([SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("written"), SIntLit(1))], None)), Some(SSeq([SUnsafeSet(SVar(dst), SBin("+", SVar(dst_offset), SVar("written")), SPrim("%i32_to_u16", [SBin("|", SBin("<<", SBin("&", SVar("b0"), SIntLit(31)), SIntLit(6)), SBin("&", SVar("b1"), SIntLit(63)))]))], SContinue([SBin("+", SVar("index"), SIntLit(2)), SBin("+", SVar("written"), SIntLit(1))], None))))))), Some(SIf(SBin("<", SVar("b0"), SIntLit(240)), SLet("b2", None, SCharToInt(SUnsafeGet(SVar(src), SBin("+", SVar("index"), SIntLit(2)))), SIf(SUn("!", SBin("&&", SBin(">=", SVar("b2"), SIntLit(0x80)), SBin("<=", SVar("b2"), SIntLit(0xBF)))), SSeq([SUnsafeSet(SVar(dst), SBin("+", SVar(dst_offset), SVar("written")), SIntLit(0xFFFD))], SContinue([SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("written"), SIntLit(1))], None)), Some(SIf(SBin("||", SBin("&&", SBin("==", SVar("b0"), SIntLit(224)), SBin("<", SVar("b1"), SIntLit(160))), SBin("&&", SBin("==", SVar("b0"), SIntLit(237)), SBin(">", SVar("b1"), SIntLit(159)))), SSeq([SUnsafeSet(SVar(dst), SBin("+", SVar(dst_offset), SVar("written")), SIntLit(0xFFFD))], SContinue([SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("written"), SIntLit(1))], None)), Some(SSeq([SUnsafeSet(SVar(dst), SBin("+", SVar(dst_offset), SVar("written")), SPrim("%i32_to_u16", [SBin("|", SBin("|", SBin("<<", SBin("&", SVar("b0"), SIntLit(15)), SIntLit(12)), SBin("<<", SBin("&", SVar("b1"), SIntLit(63)), SIntLit(6))), SBin("&", SVar("b2"), SIntLit(63)))]))], SContinue([SBin("+", SVar("index"), SIntLit(3)), SBin("+", SVar("written"), SIntLit(1))], None))))))), Some(SIf(SBin(">", SVar("b0"), SIntLit(244)), SSeq([SUnsafeSet(SVar(dst), SBin("+", SVar(dst_offset), SVar("written")), SIntLit(0xFFFD))], SContinue([SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("written"), SIntLit(1))], None)), Some(SLet("b3", None, SCharToInt(SUnsafeGet(SVar(src), SBin("+", SVar("index"), SIntLit(3)))), SIf(SUn("!", SBin("&&", SBin(">=", SVar("b3"), SIntLit(0x80)), SBin("<=", SVar("b3"), SIntLit(0xBF)))), SSeq([SUnsafeSet(SVar(dst), SBin("+", SVar(dst_offset), SVar("written")), SIntLit(0xFFFD))], SContinue([SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("written"), SIntLit(1))], None)), Some(SIf(SBin("||", SBin("&&", SBin("==", SVar("b0"), SIntLit(240)), SBin("<", SVar("b1"), SIntLit(144))), SBin("&&", SBin("==", SVar("b0"), SIntLit(244)), SBin(">", SVar("b1"), SIntLit(143)))), SSeq([SUnsafeSet(SVar(dst), SBin("+", SVar(dst_offset), SVar("written")), SIntLit(0xFFFD))], SContinue([SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("written"), SIntLit(1))], None)), Some(SSeq([SUnsafeSet(SVar(dst), SBin("+", SVar(dst_offset), SVar("written")), SPrim("%i32_to_u16", [SBin("+", SBin(">>", SBin("-", SBin("|", SBin("|", SBin("|", SBin("<<", SBin("&", SVar("b0"), SIntLit(7)), SIntLit(18)), SBin("<<", SBin("&", SVar("b1"), SIntLit(63)), SIntLit(12))), SBin("<<", SBin("&", SVar("b2"), SIntLit(63)), SIntLit(6))), SBin("&", SVar("b3"), SIntLit(63))), SIntLit(0x10000)), SIntLit(10)), SIntLit(0xD800))])), SUnsafeSet(SVar(dst), SBin("+", SBin("+", SVar(dst_offset), SVar("written")), SIntLit(1)), SPrim("%i32_to_u16", [SBin("+", SBin("&", SBin("-", SBin("|", SBin("|", SBin("|", SBin("<<", SBin("&", SVar("b0"), SIntLit(7)), SIntLit(18)), SBin("<<", SBin("&", SVar("b1"), SIntLit(63)), SIntLit(12))), SBin("<<", SBin("&", SVar("b2"), SIntLit(63)), SIntLit(6))), SBin("&", SVar("b3"), SIntLit(63))), SIntLit(0x10000)), SIntLit(1023)), SIntLit(0xDC00))]))], SContinue([SBin("+", SVar("index"), SIntLit(4)), SBin("+", SVar("written"), SIntLit(2))], None)))))))))))))))))),
+      Some(SVar("written")),
+      None,
+      false,
+    )
+  }
+  // `%utf8.len_from_utf16` is a plain function counting
+  // UTF-8 bytes over a `String` window: a code unit's class
+  // alone determines the byte count (1/2/3 bytes; surrogates
+  // count two). Synthesize the same `for` walk from the
+  // declared parameter names; the declared body is never
+  // extracted.
+  if intrinsic == "%utf8.len_from_utf16" {
+    match receiver {
+      Some(recv) =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
+        )
+      None => ()
+    }
+    if params.length() != 3 {
+      raise error_at(
+        loc,
+        "intrinsic '\{intrinsic}' expects (src, src_offset, src_length) in the subset",
+      )
+    }
+    let (src, src_offset, src_length) = (params[0].0, params[1].0, params[2].0)
+    return SFor(
+      [
+        ("index", SVar(src_offset)),
+        ("len", SIntLit(0)),
+      ],
+      Some(
+        SBin("<", SVar("index"), SBin("+", SVar(src_offset), SVar(src_length))),
+      ),
+      [
+        ("index", SVar("index")),
+        ("len", SVar("len")),
+      ],
+      SLet("code", None, SCharToInt(SUnsafeGet(SVar("src"), SVar("index"))), SIf(SBin("<", SVar("code"), SIntLit(128)), SContinue([SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("len"), SIntLit(1))], None), Some(SIf(SBin("<", SVar("code"), SIntLit(2048)), SContinue([SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("len"), SIntLit(2))], None), Some(SIf(SBin("||", SBin("&&", SBin(">=", SVar("code"), SIntLit(55296)), SBin("<=", SVar("code"), SIntLit(56319))), SBin("&&", SBin(">=", SVar("code"), SIntLit(56320)), SBin("<=", SVar("code"), SIntLit(57343)))), SContinue([SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("len"), SIntLit(2))], None), Some(SContinue([SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("len"), SIntLit(3))], None)))))))),
+      Some(SVar("len")),
+      None,
+      false,
+    )
+  }
+  // `%utf8.encode_from_utf16` is a plain function encoding a
+  // `String` window into a `FixedArray[Byte]`: ASCII writes one
+  // byte, 2-byte units two, leading/trailing surrogate pairs
+  // four (a lone surrogate exits with
+  // `-(consumed_bytes + 1)`), other units three. Synthesize
+  // the same `for` walk from the declared parameter names; the
+  // declared body is never extracted.
+  if intrinsic == "%utf8.encode_from_utf16" {
+    match receiver {
+      Some(recv) =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
+        )
+      None => ()
+    }
+    if params.length() != 5 {
+      raise error_at(
+        loc,
+        "intrinsic '\{intrinsic}' expects (src, src_offset, src_length, dst, dst_offset) in the subset",
+      )
+    }
+    let (src, src_offset, src_length, dst, dst_offset) =
+      (params[0].0, params[1].0, params[2].0, params[3].0, params[4].0)
+    return SFor(
+      [
+        ("index", SVar(src_offset)),
+        ("written", SIntLit(0)),
+      ],
+      Some(
+        SBin("<", SVar("index"), SBin("+", SVar(src_offset), SVar(src_length))),
+      ),
+      [
+        ("index", SVar("index")),
+        ("written", SVar("written")),
+      ],
+      SLet("code", None, SCharToInt(SUnsafeGet(SVar("src"), SVar("index"))), SIf(SBin("<", SVar("code"), SIntLit(128)), SSeq([SUnsafeSet(SVar("dst"), SBin("+", SVar("dst_offset"), SVar("written")), SPrim("%i32_to_byte", [SVar("code")]))], SContinue([SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("written"), SIntLit(1))], None)), Some(SIf(SBin("<", SVar("code"), SIntLit(2048)), SSeq([SUnsafeSet(SVar("dst"), SBin("+", SVar("dst_offset"), SVar("written")), SPrim("%i32_to_byte", [SBin("|", SIntLit(192), SBin(">>", SVar("code"), SIntLit(6)))])), SUnsafeSet(SVar("dst"), SBin("+", SBin("+", SVar("dst_offset"), SVar("written")), SIntLit(1)), SPrim("%i32_to_byte", [SBin("|", SIntLit(128), SBin("&", SVar("code"), SIntLit(63)))]))], SContinue([SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("written"), SIntLit(2))], None)), Some(SIf(SBin("&&", SBin(">=", SVar("code"), SIntLit(55296)), SBin("<=", SVar("code"), SIntLit(56319))), SIf(SBin("<", SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("src_offset"), SVar("src_length"))), SLet("trail", None, SCharToInt(SUnsafeGet(SVar("src"), SBin("+", SVar("index"), SIntLit(1)))), SLet("scalar", None, SBin("+", SBin("+", SBin("<<", SBin("-", SVar("code"), SIntLit(55296)), SIntLit(10)), SBin("-", SVar("trail"), SIntLit(56320))), SIntLit(65536)), SIf(SBin("&&", SBin(">=", SVar("trail"), SIntLit(56320)), SBin("<=", SVar("trail"), SIntLit(57343))), SSeq([SUnsafeSet(SVar("dst"), SBin("+", SVar("dst_offset"), SVar("written")), SPrim("%i32_to_byte", [SBin("|", SIntLit(240), SBin(">>", SVar("scalar"), SIntLit(18)))])), SUnsafeSet(SVar("dst"), SBin("+", SBin("+", SVar("dst_offset"), SVar("written")), SIntLit(1)), SPrim("%i32_to_byte", [SBin("|", SIntLit(128), SBin("&", SBin(">>", SVar("scalar"), SIntLit(12)), SIntLit(63)))])), SUnsafeSet(SVar("dst"), SBin("+", SBin("+", SVar("dst_offset"), SVar("written")), SIntLit(2)), SPrim("%i32_to_byte", [SBin("|", SIntLit(128), SBin("&", SBin(">>", SVar("scalar"), SIntLit(6)), SIntLit(63)))])), SUnsafeSet(SVar("dst"), SBin("+", SBin("+", SVar("dst_offset"), SVar("written")), SIntLit(3)), SPrim("%i32_to_byte", [SBin("|", SIntLit(128), SBin("&", SVar("scalar"), SIntLit(63)))]))], SContinue([SBin("+", SVar("index"), SIntLit(2)), SBin("+", SVar("written"), SIntLit(4))], None)), Some(SBreak(Some(SBin("*", SIntLit(-1), SBin("+", SBin("-", SVar("index"), SVar("src_offset")), SIntLit(1)))), None))))), Some(SBreak(Some(SBin("*", SIntLit(-1), SBin("+", SBin("-", SVar("index"), SVar("src_offset")), SIntLit(1)))), None))), Some(SIf(SBin("&&", SBin(">=", SVar("code"), SIntLit(56320)), SBin("<=", SVar("code"), SIntLit(57343))), SBreak(Some(SBin("*", SIntLit(-1), SBin("+", SBin("-", SVar("index"), SVar("src_offset")), SIntLit(1)))), None), Some(SSeq([SUnsafeSet(SVar("dst"), SBin("+", SVar("dst_offset"), SVar("written")), SPrim("%i32_to_byte", [SBin("|", SIntLit(224), SBin(">>", SVar("code"), SIntLit(12)))])), SUnsafeSet(SVar("dst"), SBin("+", SBin("+", SVar("dst_offset"), SVar("written")), SIntLit(1)), SPrim("%i32_to_byte", [SBin("|", SIntLit(128), SBin("&", SBin(">>", SVar("code"), SIntLit(6)), SIntLit(63)))])), SUnsafeSet(SVar("dst"), SBin("+", SBin("+", SVar("dst_offset"), SVar("written")), SIntLit(2)), SPrim("%i32_to_byte", [SBin("|", SIntLit(128), SBin("&", SVar("code"), SIntLit(63)))]))], SContinue([SBin("+", SVar("index"), SIntLit(1)), SBin("+", SVar("written"), SIntLit(3))], None))))))))))),
+      Some(SVar("written")),
+      None,
+      false,
+    )
+  }
   let receiver_name = match receiver {
     Some(name) => name
     None =>
@@ -18775,6 +19004,90 @@ fn intrinsic_return_type(
   // declaration (`check_prim` resolves the `TyNamed` spelling
   // against the program's struct declarations).
   if intrinsic == "%u64.mul_wide" {
+    match receiver {
+      None => ()
+      Some(recv) =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
+        )
+    }
+    return match fun_decl.return_type {
+      Some(ty) => extract_type(ty, [], ctx)
+      None =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' needs an explicit return type in the subset",
+        )
+    }
+  }
+  // `%utf16.len_from_utf8` is a plain function whose body is
+  // synthesized by `intrinsic_body`; the return type is the
+  // declared `Int32`.
+  if intrinsic == "%utf16.len_from_utf8" {
+    match receiver {
+      None => ()
+      Some(recv) =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
+        )
+    }
+    return match fun_decl.return_type {
+      Some(ty) => extract_type(ty, [], ctx)
+      None =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' needs an explicit return type in the subset",
+        )
+    }
+  }
+  // `%utf8.decode_into_utf16` is a plain function; its body is
+  // synthesized by `intrinsic_body`. The return type is the
+  // declared `Int32`.
+  if intrinsic == "%utf8.decode_into_utf16" {
+    match receiver {
+      None => ()
+      Some(recv) =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
+        )
+    }
+    return match fun_decl.return_type {
+      Some(ty) => extract_type(ty, [], ctx)
+      None =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' needs an explicit return type in the subset",
+        )
+    }
+  }
+  // `%utf8.decode_lossy_into_utf16` is a plain function; its
+  // body is synthesized by `intrinsic_body`. The return type is
+  // the declared `Int32`.
+  if intrinsic == "%utf8.decode_lossy_into_utf16" {
+    match receiver {
+      None => ()
+      Some(recv) =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is a plain function in the subset, found receiver '\{recv}'",
+        )
+    }
+    return match fun_decl.return_type {
+      Some(ty) => extract_type(ty, [], ctx)
+      None =>
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' needs an explicit return type in the subset",
+        )
+    }
+  }
+  // `%utf8.len_from_utf16` / `%utf8.encode_from_utf16` are plain
+  // functions whose bodies are synthesized by `intrinsic_body`.
+  // The return types are the declared `Int32`s.
+  if intrinsic == "%utf8.len_from_utf16" || intrinsic == "%utf8.encode_from_utf16" {
     match receiver {
       None => ()
       Some(recv) =>
