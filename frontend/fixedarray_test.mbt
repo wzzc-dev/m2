@@ -291,7 +291,7 @@ test "FixedArray rejects two type arguments and Array-only operations" {
   )
   expect_failure(
     "fn f() -> Int { let mut xs : FixedArray[Int] = [1, 2]; xs.push(3); xs.length() }",
-    "'.push()' receiver 'xs' must be an Array in the subset, found FixedArray[Int]",
+    "method call '.push()' on a non-struct/non-enum value of type FixedArray[Int]",
   )
   expect_failure(
     "fn f() -> Int { let mut xs : FixedArray[Int] = [1, 2]; xs.rev()[0] }", "'.rev()' target: expected an Array type, found FixedArray[Int]",

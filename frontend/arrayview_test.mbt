@@ -118,7 +118,7 @@ test "array view rejects writes, mutation and iteration" {
     "fn f(xs : Array[Int]) -> Int { let mut v = xs[0:1]; v[0] = 9; v[0] }", "index assignment target: expected an Array, FixedArray or MutArrayView type, found ArrayView[Int]",
   )
   expect_failure(
-    "fn f(xs : Int) -> Int { xs[0:1].length() }", "array view target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes or BytesView type",
+    "fn f(xs : Int) -> Int { xs[0:1].length() }", "array view target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes, BytesView, String or StringView type, found Int",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs[true:1].length() }", "operand of 'array view start': expected Int, found Bool",
@@ -621,7 +621,7 @@ test "array view methods reject wrong receivers and bad arguments" {
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=2); v.to_owned().length() }",
-    "'.to_owned()' target: expected an ArrayView or StringView type, found MutArrayView[Int]",
+    "'.to_owned()' target: expected an ArrayView, StringView or BytesView type, found MutArrayView[Int]",
   )
   // `String` is now a valid clamped-view receiver
   // (`%string.clamped_view`); unrelated receivers are still rejected.
@@ -645,7 +645,7 @@ test "array view methods reject wrong receivers and bad arguments" {
     "fn f(xs : Array[Int]) -> Int { xs.start_offset() }", "'.start_offset()' target: expected an ArrayView, MutArrayView, StringView or BytesView type, found Array[Int]",
   )
   expect_failure(
-    "fn f(xs : Array[Int]) -> Int { xs.to_owned().length() }", "'.to_owned()' target: expected an ArrayView or StringView type, found Array[Int]",
+    "fn f(xs : Array[Int]) -> Int { xs.to_owned().length() }", "'.to_owned()' target: expected an ArrayView, StringView or BytesView type, found Array[Int]",
   )
   // Bounds must be Int.
   let bad_start =
@@ -954,9 +954,15 @@ test "mut array view rejects wrong sources, immutable writes and iteration" {
     "fn f(xs : Array[Int]) -> Int { let v = xs.mut_view(start=0, end=1); v.set(0, 9); v[0] }",
     "'.set()' receiver 'v' must be a 'let mut' variable in the subset",
   )
-  expect_failure(
-    "fn f(xs : Array[Int]) -> Int { let v = xs.mut_view(start=0, end=1); v[0] = 9; v[0] }",
-    "index assignment target: MutArrayView 'v' must be a 'let mut' variable in the subset",
+  // A writable view writes through any variable binding: the
+  // view is a handle onto a shared backing buffer, so a plain
+  // `let` binding writes through the same heap buffer as a
+  // `let mut` one (matching `FixedArray` writes).
+  assert_has(
+    ir_of(
+      "fn f(xs : Array[Int]) -> Int { let v = xs.mut_view(start=0, end=1); v[0] = 9; v[0] }",
+    ),
+    "define i32 @f",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=1); xs[0:1][0] = 9; v[0] }",
@@ -1229,9 +1235,14 @@ test "unsafe_get/unsafe_set/unsafe_view reject bad receivers and arguments" {
     "'.unsafe_set()' takes exactly two arguments in the subset",
   )
   // unsafe_view rejects non-container receivers (Array is now valid
-  // through %array.unsafe_view).
+  // through %array.unsafe_view, and String/StringView through
+  // %string.view).
+  assert_has(
+    ir_of("fn f(s : String) -> Int { s.unsafe_view(start=0, end=1).length() }"),
+    "define i32 @f",
+  )
   expect_failure(
-    "fn f(s : String) -> Int { s.unsafe_view(start=0, end=1).length() }", "'.unsafe_view()' target: expected an Array, ArrayView, MutArrayView, FixedArray or BytesView type, found String",
+    "fn f(n : Int) -> Int { n.unsafe_view(start=0, end=1).length() }", "'.unsafe_view()' target: expected an Array, ArrayView, MutArrayView, FixedArray, BytesView, String or StringView type, found Int",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs[0:2].unsafe_view(start=\"x\", end=1).length() }",

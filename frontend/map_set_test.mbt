@@ -1092,6 +1092,6 @@ test "HashMap: new methods reject wrong receivers and callback shapes" {
       #|  n.to_array().length()
       #|}
     ),
-    "'.to_array()' is only supported on HashMap, HashSet and Bytes in the subset",
+    "'.to_array()' is only supported on HashMap, HashSet, Bytes and BytesView in the subset",
   )
 }

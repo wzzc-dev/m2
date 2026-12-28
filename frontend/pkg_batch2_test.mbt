@@ -283,14 +283,16 @@ test "template writing appends to a StringBuilder" {
 }
 
 ///|
-test "template writing on a non-StringBuilder receiver is rejected" {
-  let bad =
+test "template writing on a &Logger receiver evaluates and drops the parts" {
+  // `&Logger` values are never constructed in the subset and
+  // `Logger::write_string` has no concrete body, so the parts are
+  // checked and evaluated, then dropped by the enclosing `TESeq`.
+  let source =
     #|fn write_demo(logger : &Logger, msg : String) -> Unit {
     #|  logger <+ "value: \{msg}"
     #|}
-  expect_failure(
-    bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
+  let ir = ir_of(source)
+  assert_has(ir, "define void @write_demo")
 }
 
 ///|

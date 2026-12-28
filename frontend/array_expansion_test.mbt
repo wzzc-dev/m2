@@ -305,8 +305,12 @@ test "sort_by requires a let mut array receiver" {
 }
 
 ///|
-test "sort_by rejects non-scalar element types" {
-  expect_failure(
+test "sort_by accepts non-scalar element types" {
+  // The element type is unrestricted: the comparator takes
+  // ownership of its (incref'd) element copies, so counted
+  // elements such as `String` sort through the same insertion
+  // sort as scalars.
+  let ir = ir_of(
     (
       #|fn f() -> Int {
       #|  let mut xs = ["b", "a"]
@@ -314,8 +318,9 @@ test "sort_by rejects non-scalar element types" {
       #|  xs.length()
       #|}
     ),
-    "sort_by",
   )
+  assert_has(ir, "sort_by_outer_cond")
+  assert_has(ir, "sort_by_inner_check")
 }
 
 ///|

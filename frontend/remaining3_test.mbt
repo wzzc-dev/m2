@@ -286,15 +286,14 @@ test "Show::output stays rejected (logger trait-object dispatch)" {
 }
 
 ///|
-test "TemplateWriting <+ stays rejected (char.mbt / v128.mbt trigger)" {
-  let bad_plain =
+test "TemplateWriting <+ on a &Logger receiver evaluates and drops (char.mbt / v128.mbt trigger)" {
+  // `&Logger` values are never constructed in the subset and
+  // `Logger::write_string` has no concrete body, so the parts are
+  // checked and evaluated, then dropped by the enclosing `TESeq`.
+  let plain =
     #|fn f(logger : &Logger) -> Unit { logger <+ "hi" }
-  expect_failure(
-    bad_plain, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
-  let bad_interp =
+  assert_has(ir_of(plain), "define void @f")
+  let interp =
     #|fn f(logger : &Logger, x : Int) -> Unit { logger <+ "v=\{x}" }
-  expect_failure(
-    bad_interp, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
+  assert_has(ir_of(interp), "define void @f")
 }
