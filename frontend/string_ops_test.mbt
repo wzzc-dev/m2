@@ -177,3 +177,22 @@ test "String comparisons reject non-String operands" {
     "fn f(a : String, b : Int) -> Bool { a == b }", "right operand of '==': expected String, found Int",
   )
 }
+
+///|
+test "string \\u{...} supplementary escape emits a UTF-16 surrogate pair" {
+  // `\u{1F600}` (U+1F600) is above the BMP: the string literal
+  // stores the surrogate pair D83D DC00 (2 UTF-16 code units),
+  // exactly like a literal 😀 in the source text.
+  let source =
+    #|fn f() -> Int {
+    #|  "\u{1F600}".length()
+    #|}
+  let ir = ir_of(source)
+  // `i16` constants print signed in IR: 0xD83D -> -10179 and
+  // 0xDC00 -> -8704, stored into a 2-unit string payload.
+  assert_has(ir, "store i16 -10179")
+  assert_has(ir, "store i16 -8704")
+  assert_has(ir, "moonbit_make_string_raw(i32 2)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}

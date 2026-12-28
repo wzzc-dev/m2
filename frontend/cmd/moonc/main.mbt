@@ -748,13 +748,14 @@ fn read_package_sources(dir : String) -> String? raise {
   let mut combined = ""
   for name_v in listing.split("\n") {
     let name = name_v.to_owned()
-    // `*_test.mbt` files are test-only: they are not part of the
-    // library surface, and a blackbox `*_test.mbt` may import
-    // the package it tests, which would look like a self-cycle
-    // when the dependency is merged.
+    // `*_test.mbt` / `*_wbtest.mbt` files are test-only: they are
+    // not part of the library surface, and a blackbox `*_test.mbt`
+    // may import the package it tests, which would look like a
+    // self-cycle when the dependency is merged.
     if name.ends_with(".mbt") &&
       !name.starts_with("__generated_driver") &&
-      !name.ends_with("_test.mbt") {
+      !name.ends_with("_test.mbt") &&
+      !name.ends_with("_wbtest.mbt") {
       let text = read_file(dir + "/" + name)
       if combined != "" {
         combined += "\n\n"
@@ -763,10 +764,39 @@ fn read_package_sources(dir : String) -> String? raise {
     }
   }
   if combined == "" {
-    None
-  } else {
-    Some(combined)
+    return None
   }
+  // Core packages declare their imports in `moon.pkg`, not in
+  // `.mbt` files: prepend the `import { ... }` block so the
+  // frontend's extraction sees the same import context as the
+  // main package (whose block `do_build_package` prepends the
+  // same way). Only the first import block is kept — later
+  // blocks are `for "test"`-gated. Without this, a merged
+  // dependency's qualified references (`@buffer.Buffer` in
+  // `debug/buffer.mbt`) fail with "unimported package" and its
+  // nested imports never enter the dependency graph.
+  let pkg_file = dir + "/moon.pkg"
+  if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 1 {
+    let pkg_text = mbmoonc_read_file(pkg_file, pkg_file.length())
+    let mut block = ""
+    let mut in_block = false
+    for line_v in pkg_text.split("\n") {
+      let line = line_v.to_owned()
+      if line.trim().starts_with("import") {
+        in_block = true
+      }
+      if in_block {
+        block += line + "\n"
+        if line.contains("}") {
+          break
+        }
+      }
+    }
+    if block != "" {
+      combined = block + "\n" + combined
+    }
+  }
+  Some(combined)
 }
 
 ///|

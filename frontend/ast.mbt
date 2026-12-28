@@ -2585,8 +2585,11 @@ fn string_units(text : String) -> Array[Int32] {
 /// Decode a parser string literal into UTF-16 code units. The parser
 /// keeps the raw escape text (`"a\nb"` arrives as the characters
 /// `a`, `\`, `n`, `b`); supported escapes are `\n`, `\t`, `\r`, `\\`,
-/// `\"`, `\'`, `\0`, and `\u{XXXX}` (1-4 hex digits, one code unit).
-/// Surrogate-pair escapes and unknown escapes are rejected.
+/// `\"`, `\'`, `\0`, `\uXXXX` (fixed width) and `\u{...}` (1-6 hex
+/// digits, one Unicode scalar). A scalar above U+FFFF is emitted as
+/// its UTF-16 surrogate pair, like the parser does for a literal
+/// character in the source text. Surrogate code points, values
+/// above U+10FFFF and unknown escapes are rejected.
 fn decode_string_literal(
   text : String,
   loc : @basic.Location,
@@ -2690,9 +2693,9 @@ fn decode_string_literal(
                         }
                         value = value * 16 + digit
                         digits = digits + 1
-                        if digits > 4 {
+                        if digits > 6 {
                           raise error_at(
-                            loc, "'\\u{...}' escape must have at most 4 hex digits",
+                            loc, "'\\u{...}' escape must have at most 6 hex digits",
                           )
                         }
                         j = j + 1
@@ -2709,7 +2712,21 @@ fn decode_string_literal(
                       loc, "'\\u{...}' escape must have at least one hex digit",
                     )
                   }
-                  units.push(value)
+                  if !is_unicode_scalar(value) {
+                    raise error_at(
+                      loc, "'\\u{...}' escape is not a valid Unicode scalar",
+                    )
+                  }
+                  if value <= 0xFFFF {
+                    units.push(value)
+                  } else {
+                    // Supplementary scalar: emit its UTF-16
+                    // surrogate pair, matching the raw-character
+                    // path below.
+                    let cp = value - 0x10000
+                    units.push(0xD800 + (cp >> 10))
+                    units.push(0xDC00 + (cp & 0x3FF))
+                  }
                   i = j
                 }
                 _ =>
@@ -15172,7 +15189,18 @@ fn extract_impl(
                       decl_type_prefix(ctx) + name
                     }
                   Dot(pkg~, id~) =>
-                    resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+                    // A qualified spelling of a builtin scalar
+                    // (`self : @int16.Int16`): keep the bare head so
+                    // the expected type resolves through
+                    // `receiver_ty_args` like the `for` clause's
+                    // `self_head_name` does, instead of mangling to
+                    // an alias-prefixed name that falls back to
+                    // `TyUnit`.
+                    if is_builtin_self_head(id) {
+                      id
+                    } else {
+                      resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+                    }
                   _ =>
                     raise error_at(
                       binder.loc,
