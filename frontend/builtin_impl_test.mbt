@@ -107,7 +107,7 @@ test "Show impls on Bool, String and Unit keep their bodies" {
 }
 
 ///|
-test "Default impl with zero parameters synthesizes a self binding" {
+test "Default impl with zero parameters has no receiver" {
   let source =
     #|trait Default {
     #|  fn default() -> Self
@@ -119,8 +119,8 @@ test "Default impl with zero parameters synthesizes a self binding" {
     #|  0
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "define i32 @impl_Default_Byte_default(i32 %self)")
-  assert_has(ir, "define i32 @impl_Default_Int32_default(i32 %self)")
+  assert_has(ir, "define i32 @impl_Default_Byte_default()")
+  assert_has(ir, "define i32 @impl_Default_Int32_default()")
 }
 
 ///|

@@ -761,6 +761,11 @@ priv enum TeKind {
   /// `x.method(args...)` trait method call, resolved to the impl
   /// function `impl_<Trait>_<Type>_<method>`.
   TEImplCall(String, TypedExpr, Array[TypedExpr])
+  /// A zero-receiver impl call (`Default::default()`): the
+  /// synthesized function takes exactly the declared parameters
+  /// (no receiver slot), so unlike `TEImplCall` there is no
+  /// receiver value to lower as the first argument.
+  TEImplCall0(String, Array[TypedExpr])
   /// `HashMap([(k, v), ...])` constructor; `elements` are the
   /// checked seed tuples and `res` the full `ResMap` type (the
   /// element shapes ride along so lowering picks the right array
@@ -5437,6 +5442,7 @@ fn collect_break_types(
       sub(receiver)
       subs(arguments)
     }
+    TEImplCall0(_, arguments) => subs(arguments)
     TEIndexGet(array, index) => {
       sub(array)
       sub(index)
@@ -8671,6 +8677,25 @@ fn find_struct_field(decl : SubStruct, name : String) -> SubStructField? {
     }
   }
   None
+}
+
+///|
+
+///|
+/// Whether the impl's trait method is non-receiver (its first
+/// parameter is data, not `Self`): such impl functions take no
+/// receiver parameter, so a dot call on them must not pass the
+/// receiver as an argument. Mirrors the trait lookup in
+/// `check_impl_with_name`.
+fn impl_method_is_non_receiver(impl_decl : SubImpl, ctx : CheckCtx) -> Bool {
+  match ctx.traits.get(impl_decl.trait_name) {
+    Some(trait_decl) =>
+      match find_trait_method(trait_decl, impl_decl.method) {
+        Some(trait_method) => trait_method.non_receiver
+        None => false
+      }
+    None => false
+  }
 }
 
 ///|
@@ -24848,8 +24873,13 @@ fn check_expr_mut_try(
           }
           let (receiver, rest_args) = match typed_args {
             [first, .. rest] => (first, rest.to_array())
+            // A parameterless non-receiver method (`Default::default`)
+            // has no receiver value: call the impl directly.
             [] =>
-              return mk(TEUnitLit, ty_to_res(resolve_decl_ty(call_ret, ctx)))
+              return mk(
+                TEImplCall0(key, []),
+                ty_to_res(resolve_decl_ty(call_ret, ctx)),
+              )
           }
           return mk(
             TEImplCall(key, receiver, rest_args),
@@ -24901,7 +24931,13 @@ fn check_expr_mut_try(
         // the args list carries the remaining ones.
         let (receiver, rest_args) = match typed_args {
           [first, .. rest] => (first, rest.to_array())
-          [] => return mk(TEUnitLit, ty_to_res(resolve_decl_ty(call_ret, ctx)))
+          // A parameterless non-receiver method (`Default::default`)
+          // has no receiver value: call the impl directly.
+          [] =>
+            return mk(
+              TEImplCall0(impl_func_name(impl_decl), []),
+              ty_to_res(resolve_decl_ty(call_ret, ctx)),
+            )
         }
         return mk(
           TEImplCall(impl_func_name(impl_decl), receiver, rest_args),
@@ -25908,6 +25944,21 @@ fn check_expr_mut_try(
           }
           other => other
         }
+        // A non-receiver impl function takes no receiver
+        // parameter: evaluate and drop the receiver, then call
+        // with only the declared arguments.
+        if impl_method_is_non_receiver(impl_decl, ctx) {
+          return mk(
+            TESeq(
+              [receiver_typed],
+              mk(
+                TEImplCall0(key, typed_args),
+                ty_to_res(resolve_decl_ty(call_ret, ctx)),
+              ),
+            ),
+            ty_to_res(resolve_decl_ty(call_ret, ctx)),
+          )
+        }
         return mk(
           TEImplCall(key, receiver_typed, typed_args),
           ty_to_res(resolve_decl_ty(call_ret, ctx)),
@@ -25990,10 +26041,23 @@ fn check_expr_mut_try(
           }
           other => other
         }
-        mk(
-          TEImplCall(impl_func_name(impl_decl), receiver_typed, typed_args),
-          ty_to_res(resolve_decl_ty(call_ret, ctx)),
-        )
+        if impl_method_is_non_receiver(impl_decl, ctx) {
+          mk(
+            TESeq(
+              [receiver_typed],
+              mk(
+                TEImplCall0(impl_func_name(impl_decl), typed_args),
+                ty_to_res(resolve_decl_ty(call_ret, ctx)),
+              ),
+            ),
+            ty_to_res(resolve_decl_ty(call_ret, ctx)),
+          )
+        } else {
+          mk(
+            TEImplCall(impl_func_name(impl_decl), receiver_typed, typed_args),
+            ty_to_res(resolve_decl_ty(call_ret, ctx)),
+          )
+        }
       } else {
         // Generic impl: bind the impl-level quantifier from the
         // receiver type (a `Box__Int` instance name decodes to the
@@ -26152,10 +26216,23 @@ fn check_expr_mut_try(
           }
           other => other
         }
-        mk(
-          TEImplCall(key, receiver_typed, typed_args),
-          ty_to_res(resolve_decl_ty(call_ret, ctx)),
-        )
+        if impl_method_is_non_receiver(impl_decl, ctx) {
+          mk(
+            TESeq(
+              [receiver_typed],
+              mk(
+                TEImplCall0(key, typed_args),
+                ty_to_res(resolve_decl_ty(call_ret, ctx)),
+              ),
+            ),
+            ty_to_res(resolve_decl_ty(call_ret, ctx)),
+          )
+        } else {
+          mk(
+            TEImplCall(key, receiver_typed, typed_args),
+            ty_to_res(resolve_decl_ty(call_ret, ctx)),
+          )
+        }
       }
     }
   }
@@ -29708,6 +29785,269 @@ fn synthesize_show_derived_impls(
 /// `hash` needs no synthesized impl: core's blanket
 /// `impl Hash with fn hash` builds a `Hasher`, calls
 /// `hash_combine`, and finalizes.
+
+///|
+/// Synthesize `Default` impls for structs and enums carrying a
+/// `#derive(Default)` attribute. The derived form builds a value
+/// from each field's own `Default::default()` (structs) or picks
+/// the first unit variant (enums); generic declarations
+/// synthesize a template impl constrained by `Default` on every
+/// type parameter, like the `Hash` synthesis. A field whose type
+/// has no `Default` impl fails the static dispatch at typecheck,
+/// exactly as a hand-written derived form would.
+fn synthesize_default_derived_impls(
+  structs : Array[SubStruct],
+  enums : Array[SubEnum],
+  traits : Array[SubTrait],
+) -> Array[SubImpl] raise FrontendError {
+  let mut trait_name : String? = None
+  for trait_decl in traits {
+    if trait_decl.name == "Default" || trait_decl.name.ends_with("__Default") {
+      trait_name = Some(trait_decl.name)
+      break
+    }
+  }
+  let trait_name = match trait_name {
+    Some(name) => name
+    None => return []
+  }
+  let impls : Array[SubImpl] = []
+  fn make_impl(
+    self_ty : Ty,
+    impl_type_params : Array[String],
+    impl_constraints : Array[(String, String)],
+    body : SubExpr,
+  ) -> SubImpl {
+    {
+      trait_name,
+      self_ty,
+      method: "default",
+      type_params: [],
+      constraints: [],
+      impl_type_params,
+      impl_constraints,
+      params: [],
+      ret: self_ty,
+      err_ty: None,
+      body,
+      is_prim: false,
+      is_builtin: false,
+      self_binder_name: "",
+      has_self_param: false,
+      self_mutable: false,
+      is_blanket: false,
+    }
+  }
+  fn struct_ty_of(decl_name : String, type_params : Array[String]) -> Ty {
+    match type_params {
+      [] => TyStruct(decl_name)
+      _ => TyNamedArgs(decl_name, type_params.map(fn(param) { TyVar(param) }))
+    }
+  }
+  fn enum_ty_of(decl_name : String, type_params : Array[String]) -> Ty {
+    match type_params {
+      [] => TyEnum(decl_name)
+      _ => TyNamedArgs(decl_name, type_params.map(fn(param) { TyVar(param) }))
+    }
+  }
+  fn constraints_of(type_params : Array[String]) -> Array[(String, String)] {
+    type_params.map(fn(param) { (param, trait_name) })
+  }
+  for decl in structs {
+    if !decl.derives.contains("Default") {
+      continue
+    }
+    let fields : Array[(String, SubExpr)] = []
+    for field in decl.fields {
+      fields.push((field.name, STraitStaticCall(trait_name, "default", [])))
+    }
+    impls.push(
+      make_impl(
+        struct_ty_of(decl.name, decl.type_params),
+        decl.type_params,
+        constraints_of(decl.type_params),
+        SStructLit(decl.name, fields),
+      ),
+    )
+  }
+  for decl in enums {
+    if !decl.derives.contains("Default") {
+      continue
+    }
+    let body = match decl.variants {
+      [first, ..] if first.args.length() == 0 => SEnumConstr(first.name, [])
+      _ =>
+        raise FrontendError(
+          "#derive(Default) on enum '\{decl.name}' requires a unit first variant in the subset",
+        )
+    }
+    impls.push(
+      make_impl(
+        enum_ty_of(decl.name, decl.type_params),
+        decl.type_params,
+        constraints_of(decl.type_params),
+        body,
+      ),
+    )
+  }
+  impls
+}
+
+///|
+/// Synthesize `Compare` impls for structs and enums carrying a
+/// `#derive(Compare)` attribute. The derived form compares
+/// fields left-to-right, returning the first non-zero field
+/// comparison (enums: the variant index, then the payload), so
+/// `lt`/`le`/`gt`/`ge` come from the trait's blanket impls.
+/// Generic declarations synthesize a template impl constrained
+/// by `Compare` on every type parameter.
+fn synthesize_compare_derived_impls(
+  structs : Array[SubStruct],
+  enums : Array[SubEnum],
+  traits : Array[SubTrait],
+) -> Array[SubImpl] {
+  let mut trait_name : String? = None
+  for trait_decl in traits {
+    if trait_decl.name == "Compare" || trait_decl.name.ends_with("__Compare") {
+      trait_name = Some(trait_decl.name)
+      break
+    }
+  }
+  let trait_name = match trait_name {
+    Some(name) => name
+    None => return []
+  }
+  let impls : Array[SubImpl] = []
+  fn make_impl(
+    self_ty : Ty,
+    impl_type_params : Array[String],
+    impl_constraints : Array[(String, String)],
+    body : SubExpr,
+  ) -> SubImpl {
+    {
+      trait_name,
+      self_ty,
+      method: "compare",
+      type_params: [],
+      constraints: [],
+      impl_type_params,
+      impl_constraints,
+      params: [("__derived_other", self_ty)],
+      ret: TyInt,
+      err_ty: None,
+      body,
+      is_prim: false,
+      is_builtin: false,
+      self_binder_name: "self",
+      has_self_param: true,
+      self_mutable: false,
+      is_blanket: false,
+    }
+  }
+  fn struct_ty_of(decl_name : String, type_params : Array[String]) -> Ty {
+    match type_params {
+      [] => TyStruct(decl_name)
+      _ => TyNamedArgs(decl_name, type_params.map(fn(param) { TyVar(param) }))
+    }
+  }
+  fn enum_ty_of(decl_name : String, type_params : Array[String]) -> Ty {
+    match type_params {
+      [] => TyEnum(decl_name)
+      _ => TyNamedArgs(decl_name, type_params.map(fn(param) { TyVar(param) }))
+    }
+  }
+  fn constraints_of(type_params : Array[String]) -> Array[(String, String)] {
+    type_params.map(fn(param) { (param, trait_name) })
+  }
+  fn compare_of(lhs : SubExpr, rhs : SubExpr) -> SubExpr {
+    STraitStaticCall(trait_name, "compare", [lhs, rhs])
+  }
+  // First non-zero field comparison, falling back to 0 when all
+  // fields compare equal; `Int32::is_zero` / `Int32::is_neg`
+  // spellings are not needed — a plain `c == 0` test suffices.
+  fn field_chain(comparisons : Array[SubExpr], last : SubExpr) -> SubExpr {
+    let mut result = last
+    let mut i = comparisons.length() - 1
+    while i >= 0 {
+      let c = comparisons[i]
+      // `SIf(cond, then, else?)`: zero comparison falls through
+      // to the rest of the chain, non-zero returns this one.
+      result = SIf(SBin("==", c, SIntLit(0)), result, Some(c))
+      i = i - 1
+    }
+    result
+  }
+  for decl in structs {
+    if !decl.derives.contains("Compare") {
+      continue
+    }
+    let comparisons : Array[SubExpr] = []
+    for field in decl.fields {
+      comparisons.push(
+        compare_of(
+          SField(SVar("self"), field.name),
+          SField(SVar("__derived_other"), field.name),
+        ),
+      )
+    }
+    impls.push(
+      make_impl(
+        struct_ty_of(decl.name, decl.type_params),
+        decl.type_params,
+        constraints_of(decl.type_params),
+        field_chain(comparisons, SIntLit(0)),
+      ),
+    )
+  }
+  for decl in enums {
+    if !decl.derives.contains("Compare") {
+      continue
+    }
+    // Match `self` first: a same-variant arm binds both payloads
+    // and compares them field-wise; the catch-all arm orders by
+    // variant index against `__derived_other`'s variant.
+    let cases : Array[SubMatchCase] = []
+    for variant in decl.variants {
+      let self_pats : Array[SubPattern] = []
+      let other_pats : Array[SubPattern] = []
+      let comparisons : Array[SubExpr] = []
+      let mut i = 0
+      while i < variant.args.length() {
+        let sb = "__derived_self_" + i.to_string()
+        let ob = "__derived_other_" + i.to_string()
+        self_pats.push(SPBind(sb))
+        other_pats.push(SPBind(ob))
+        comparisons.push(compare_of(SVar(sb), SVar(ob)))
+        i = i + 1
+      }
+      let inner : Array[SubMatchCase] = [
+        {
+          pattern: SPConstr(variant.name, other_pats, false),
+          guard_: None,
+          body: field_chain(comparisons, SIntLit(0)),
+        },
+        { pattern: SPWild, guard_: None, body: SIntLit(1), },
+      ]
+      cases.push({
+        pattern: SPConstr(variant.name, self_pats, false),
+        guard_: None,
+        body: SMatch(SVar("__derived_other"), inner),
+      })
+    }
+    cases.push({ pattern: SPWild, guard_: None, body: SIntLit(-1), })
+    impls.push(
+      make_impl(
+        enum_ty_of(decl.name, decl.type_params),
+        decl.type_params,
+        constraints_of(decl.type_params),
+        SMatch(SVar("self"), cases),
+      ),
+    )
+  }
+  impls
+}
+
+///|
 fn synthesize_struct_derived_impls(
   structs : Array[SubStruct],
   enums : Array[SubEnum],
@@ -37670,6 +38010,10 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
           walk(arg)
         }
       }
+      TEImplCall0(_, args) =>
+        for arg in args {
+          walk(arg)
+        }
       TEHashMapNew(elements, _) =>
         for element in elements {
           walk(element)
@@ -38206,6 +38550,16 @@ fn check_program(
       effective_traits,
     ) +
     synthesize_show_derived_impls(
+      program.structs,
+      program.enums,
+      effective_traits,
+    ) +
+    synthesize_default_derived_impls(
+      program.structs,
+      program.enums,
+      effective_traits,
+    ) +
+    synthesize_compare_derived_impls(
       program.structs,
       program.enums,
       effective_traits,
@@ -40107,6 +40461,10 @@ fn collect_container_types(
             walk(arg)
           }
         }
+        TEImplCall0(_, args) =>
+          for arg in args {
+            walk(arg)
+          }
         TEHashMapNew(elements, _) =>
           for element in elements {
             walk(element)
@@ -41196,6 +41554,10 @@ fn collect_tuple_types(
             walk(arg)
           }
         }
+        TEImplCall0(_, args) =>
+          for arg in args {
+            walk(arg)
+          }
         TEHashMapNew(elements, _) =>
           for element in elements {
             walk(element)

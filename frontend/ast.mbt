@@ -14584,10 +14584,28 @@ fn is_non_receiver_trait_method(method : @syntax.TraitMethodDecl) -> Bool {
     first = Some(param)
     break
   }
-  let first = match first {
-    Some(param) => param
-    None => return false
+  // A parameterless method returning `Self` (`Default::default`)
+  // is non-receiver too: the receiver is the impl's `Self` type
+  // and the static dispatch resolves it from the expected return
+  // type. A parameterless method returning anything else is a
+  // receiver method with no arguments to dispatch on.
+  match first {
+    None =>
+      return match method.return_type {
+        Some(ty) =>
+          match ty {
+            @syntax.Name(constr_id~, tys~, ..) =>
+              match (constr_id.id, tys.length()) {
+                (@syntax.Ident(name~), 0) => name == "Self"
+                _ => false
+              }
+            _ => false
+          }
+        None => false
+      }
+    Some(_) => ()
   }
+  let first = first.unwrap()
   let first_ty = match first {
     @syntax.Positional(binder~, ty~) => {
       let _ = binder
@@ -15858,28 +15876,42 @@ fn free_fn_alias_names(
 
 ///|
 /// Whether a `#derive(...)` list requests a trait the subset can
-/// synthesize for enums (`Eq`, `ToJson`, `Debug`, `Hash`, `Show`):
-/// the derived impl is materialized at typecheck, so other traits
-/// keep the rejection.
+/// synthesize for enums (`Eq`, `ToJson`, `Debug`, `Hash`, `Show`,
+/// `Default`, `Compare`): the derived impl is materialized at
+/// typecheck, so other traits keep the rejection. A qualified
+/// spelling (`@json.ToJson`) reaches this gate as its last
+/// segment (`ToJson`); a qualified `Default`/`Compare` keeps the
+/// package prefix (`json__Default`), so the trailing-segment
+/// forms are matched too.
 fn is_supported_enum_derive(name : String) -> Bool {
   name == "Eq" ||
   name == "ToJson" ||
   name == "Debug" ||
   name == "Hash" ||
-  name == "Show"
+  name == "Show" ||
+  name == "Default" ||
+  name == "Compare" ||
+  name.ends_with("__Default") ||
+  name.ends_with("__Compare")
 }
 
 ///|
 /// Whether a `#derive(...)` list requests a trait the subset can
-/// synthesize for structs (`Eq`, `ToJson`, `Debug`, `Hash`, `Show`):
-/// the derived impl is materialized at typecheck, so other traits
-/// keep the rejection.
+/// synthesize for structs (`Eq`, `ToJson`, `Debug`, `Hash`, `Show`,
+/// `Default`, `Compare`): the derived impl is materialized at
+/// typecheck, so other traits keep the rejection. Qualified
+/// spellings match by trailing segment, as in
+/// `is_supported_enum_derive`.
 fn is_supported_struct_derive(name : String) -> Bool {
   name == "Eq" ||
   name == "ToJson" ||
   name == "Debug" ||
   name == "Hash" ||
-  name == "Show"
+  name == "Show" ||
+  name == "Default" ||
+  name == "Compare" ||
+  name.ends_with("__Default") ||
+  name.ends_with("__Compare")
 }
 
 ///|

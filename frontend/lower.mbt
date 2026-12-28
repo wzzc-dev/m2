@@ -7042,6 +7042,69 @@ fn Lowerer::lower_expr(
           )
       }
     }
+    TEImplCall0(func_name, args) => {
+      // A parameterless non-receiver impl (`Default::default`):
+      // no receiver value, so the call takes exactly `args`.
+      let func = match self.funcs.get(func_name) {
+        Some(func) => func
+        None =>
+          raise FrontendError(
+            "internal lowering error: unknown impl function '\{func_name}'",
+          )
+      }
+      let arg_values : Array[&@IR.Value] = []
+      for arg in args {
+        arg_values.push(
+          self.lower_as_value(arg, env, mut_env, loops, "impl argument"),
+        )
+      }
+      let call = self.builder.createCall(func, arg_values)
+      match expr.ty {
+        ResUnit => None
+        ResInt
+        | ResInt64
+        | ResUInt
+        | ResUInt64
+        | ResInt16
+        | ResUInt16
+        | ResByte
+        | ResChar
+        | ResFloat
+        | ResDouble
+        | ResBool
+        | ResArray(_)
+        | ResFixedArray(_)
+        | ResUninitializedArray(_)
+        | ResArrayView(_)
+        | ResMutArrayView(_)
+        | ResMap(_, _)
+        | ResSet(_)
+        | ResString
+        | ResBytes
+        | ResBytesView
+        | ResStringView
+        | ResV128
+        | ResReadOnlyArray(_)
+        | ResFn(_, _, _)
+        | ResStruct(_)
+        | ResEnum(_)
+        | ResTuple(_)
+        | ResError
+        | ResMaybeError
+        | ResSourceLoc
+        | ResAny
+        | ResObject(_)
+        | ResOpaque(_) => Some((call : &@IR.Value))
+        ResNever =>
+          raise FrontendError(
+            "internal lowering error: impl call has type Never",
+          )
+        ResIter(_) =>
+          raise FrontendError(
+            "internal lowering error: Iter value reached lowering as a materialized value",
+          )
+      }
+    }
     TEIndexGet(array, index) => {
       let array_ptr = self.lower_as_value(
         array, env, mut_env, loops, "indexing target",
