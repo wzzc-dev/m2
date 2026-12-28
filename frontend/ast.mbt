@@ -19196,6 +19196,18 @@ fn intrinsic_body(
       }
       SIterRev(SVar(params[0].0))
     }
+    "%arrayview.rev_iter" => {
+      // Core `ArrayView::rev_iter` (core `builtin/arrayview.mbt`):
+      // same `SIterRev` desugaring as `%array.rev_iter`; the
+      // `ResArrayView` arm of the typecheck already handles it.
+      if !is_receiver("ArrayView") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on ArrayView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SIterRev(SVar(params[0].0))
+    }
     "%readonlyarray.get_opt" => {
       if !is_receiver("ReadOnlyArray") {
         raise error_at(
@@ -20887,6 +20899,15 @@ fn intrinsic_return_type(
         raise error_at(
           loc,
           "intrinsic '\{intrinsic}' is only defined on Array in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%arrayview.rev_iter" =>
+      if receiver_name == "ArrayView" {
+        TyIter(elem_of("elem"))
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on ArrayView in the subset, found receiver '\{receiver_name}'",
         )
       }
     "%readonlyarray.get_opt" =>
