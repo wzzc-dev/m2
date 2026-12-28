@@ -31,14 +31,21 @@ fn is_space(c : Int32) -> Bool {
 
 ///|
 /// Slice `s[start..end]` (code-unit indices) as a new String.
+///
+/// Code-unit indices match `String::get` / `String::length`: `s[start:end]`
+/// would return a `StringView` and snap surrogate-splitting bounds inward,
+/// so the intrinsic `unsafe_substring` (a raw code-unit blit) is used.
+/// Bounds are clamped exactly like the old per-code-unit loop:
+/// `start` below 0 clamps to 0, `end` above `length()` clamps to
+/// `length()`, and an empty or inverted range yields `""`.
 fn sub_str(s : String, start : Int32, end : Int32) -> String {
-  let mut out = ""
-  let mut i = start
-  while i < end && i < s.length() {
-    out = out + Char::from_int(s.get(i).unwrap().to_int()).to_string()
-    i = i + 1
+  let lo = if start < 0 { 0 } else { start }
+  let hi = if end > s.length() { s.length() } else { end }
+  if lo >= hi {
+    ""
+  } else {
+    s.unsafe_substring(start=lo, end=hi)
   }
-  out
 }
 
 ///|
@@ -77,18 +84,9 @@ fn trim_str(s : String) -> String {
 }
 
 ///|
-/// Join `parts` with `sep`.
+/// Join `parts` with `sep` in a single linear pass.
 fn join_str(parts : Array[String], sep : String) -> String {
-  let mut out = ""
-  let mut first = true
-  for part in parts {
-    if !first {
-      out = out + sep
-    }
-    first = false
-    out = out + part
-  }
-  out
+  parts.join(sep)
 }
 
 ///|
@@ -340,13 +338,14 @@ fn parse_effect_decl(
       continue
     }
     // An op declaration may end with a comma or semicolon.
-    let mut cleaned = ""
+    let cleaned_builder = StringBuilder(capacity=trimmed.length().max(8))
     for ch in trimmed {
       let code = ch.to_int()
       if code != 44 && code != 59 {
-        cleaned = cleaned + ch.to_string()
+        cleaned_builder.write_char(ch)
       }
     }
+    let cleaned = StringBuilder::to_string(cleaned_builder)
     if trim_str(cleaned) == "" {
       continue
     }
@@ -558,9 +557,13 @@ fn parse_effect_declarations(
   source : String,
 ) -> (Array[SubEffect], String) raise FrontendError {
   let effects : Array[SubEffect] = []
-  let out : Array[String] = []
-  let mut i = 0
+  // Single linear build: the rewritten source is at most the input
+  // length plus `handle` rewrites, so one pre-sized `StringBuilder`
+  // avoids the per-piece copies of the old `Array[String]` +
+  // `join_str` accumulation.
   let n = source.length()
+  let out = StringBuilder(capacity=n.max(8))
+  let mut i = 0
   while i < n {
     match source.get(i) {
       Some(34) => {
@@ -577,7 +580,7 @@ fn parse_effect_declarations(
             _ => j = j + 1
           }
         }
-        out.push(sub_str(source, i, j))
+        out.write_string(sub_str(source, i, j))
         i = j
       }
       Some(47) if source.get(i + 1) is Some(47) => {
@@ -585,7 +588,7 @@ fn parse_effect_declarations(
         while j < n && source.get(j) != Some(10) {
           j = j + 1
         }
-        out.push(sub_str(source, i, j))
+        out.write_string(sub_str(source, i, j))
         i = j
       }
       Some(c) if is_word_start(c.to_int()) &&
@@ -615,7 +618,7 @@ fn parse_effect_declarations(
           // by `{` is copied verbatim.
           if source.get(skip_ws(source, j)) == Some(123) {
             let (rewritten, next) = rewrite_handle(source, i)
-            out.push(rewritten)
+            out.write_string(rewritten)
             i = next
             continue
           }
@@ -666,11 +669,11 @@ fn parse_effect_declarations(
             let is_last = after_raise >= source.length() ||
               source.get(after_raise) is Some(125)
             if is_last {
-              out.push(word)
+              out.write_string(word)
               i = j
               continue
             }
-            out.push("let _ = ")
+            out.write_string("let _ = ")
             i = skip_ws(source, j)
             continue
           }
@@ -678,22 +681,34 @@ fn parse_effect_declarations(
             // `let _ = raise E.op(args)` (or a similar `= raise ...`
             // position): drop the keyword so the bare call form
             // extracts as an effect call.
-            out.push("")
             i = skip_ws(source, j)
             continue
           }
-          out.push(word)
+          out.write_string(word)
           i = j
           continue
         }
-        out.push(word)
+        out.write_string(word)
         i = j
       }
       _ => {
-        out.push(sub_str(source, i, i + 1))
-        i = i + 1
+        // Copy the maximal run of ordinary characters verbatim, so a
+        // long stretch of punctuation / whitespace costs one slice
+        // instead of one per code unit.
+        let mut j = i + 1
+        while j < n {
+          match source.get(j) {
+            Some(34) => break
+            Some(47) if source.get(j + 1) is Some(47) => break
+            Some(c) if is_word_start(c.to_int()) &&
+              !is_word_char(source.get(j - 1).unwrap_or(0).to_int()) => break
+            _ => j = j + 1
+          }
+        }
+        out.write_string(sub_str(source, i, j))
+        i = j
       }
     }
   }
-  (effects, join_str(out, ""))
+  (effects, StringBuilder::to_string(out))
 }
