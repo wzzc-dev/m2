@@ -93,13 +93,17 @@ test "map literal rejects a key of the wrong scalar kind" {
 }
 
 ///|
-test "map literal rejects non-scalar keys" {
-  let bad =
-    #|fn bad() -> Int {
-    #|  let m : Map[Bytes, Int] = { b"a": 1 }
-    #|  0
+test "map literal accepts Bytes keys (census 69453:41)" {
+  let source =
+    #|fn probe() -> Int32 {
+    #|  let bytes_map : Map[Bytes, Int32] = { b"abc": 10, b"xyz": 20 }
+    #|  bytes_map.length()
     #|}
-  expect_failure(bad, "map literal keys must be scalar literals in the subset")
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @probe")
+  assert_has(ir, "mb_array_push_ref")
+  // Bytes keys dedupe through `mb_bytes_equal` in the seed loop.
+  assert_has(ir, "mb_bytes_equal")
 }
 
 ///|

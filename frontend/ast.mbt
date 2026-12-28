@@ -6056,6 +6056,12 @@ fn extract_map_key(
           FrontendError(message) => raise error_at(loc, message)
         },
       )
+    @syntax.Bytes(text) =>
+      SBytesLit(
+        decode_bytes_literal(text, loc) catch {
+          FrontendError(message) => raise error_at(loc, message)
+        },
+      )
     _ =>
       raise error_at(
         loc, "map literal keys must be scalar literals in the subset",

@@ -1853,7 +1853,8 @@ fn is_map_key_ty(ty : ResTy) -> Bool {
     | ResFloat
     | ResDouble
     | ResBool
-    | ResString => true
+    | ResString
+    | ResBytes => true
     _ => false
   }
 }
@@ -1893,7 +1894,7 @@ fn is_set_elem_ty(ty : ResTy) -> Bool {
 fn validate_map_shape(key : ResTy, value : ResTy) -> Unit raise FrontendError {
   if !is_map_key_ty(key) {
     raise FrontendError(
-      "'HashMap' keys must be a scalar (Int, UInt, Int64, UInt64, Float, Double, Bool or String) in the subset, found \{res_name(key)}",
+      "'HashMap' keys must be a scalar (Int, UInt, Int64, UInt64, Float, Double, Bool, String or Bytes) in the subset, found \{res_name(key)}",
     )
   }
   if !is_map_value_ty(value) {

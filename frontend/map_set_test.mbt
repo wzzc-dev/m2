@@ -206,14 +206,15 @@ test "HashMap and HashSet: unannotated constructors are rejected" {
 
 ///|
 test "HashMap: unsupported key and value types are rejected" {
-  expect_failure(
+  // `Bytes` is now a valid key type (census 69453:41): the seed
+  // dedupes through `mb_bytes_equal`.
+  let _ = ir_of(
     (
       #|fn main() -> Int {
       #|  let mut m : HashMap[Bytes, Int] = HashMap([])
       #|  m.length()
       #|}
     ),
-    "'HashMap' keys must be a scalar (Int, UInt, Int64, UInt64, Float, Double, Bool or String) in the subset",
   )
   expect_failure(
     (

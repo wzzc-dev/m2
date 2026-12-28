@@ -11019,7 +11019,8 @@ fn Lowerer::container_push(
         array,
         self.builder.createZExt(value, self.i32_ty),
       ])
-    ResString => self.call_runtime_ptr("mb_array_push_ref", [array, value])
+    ResString | ResBytes =>
+      self.call_runtime_ptr("mb_array_push_ref", [array, value])
     _ =>
       raise FrontendError(
         "internal lowering error: container element type \{res_name(elem_ty)}",
@@ -11035,7 +11036,7 @@ fn Lowerer::empty_container_array(
   elem_ty : ResTy,
 ) -> &@IR.Value raise {
   match elem_ty {
-    ResString =>
+    ResString | ResBytes =>
       self.call_runtime_ptr("moonbit_make_ref_array_raw", [
         (self.ctx.getConstInt32(0) : &@IR.Value),
       ])
@@ -11313,6 +11314,15 @@ fn Lowerer::container_find(
           step_bb,
         )
       }
+    ResBytes => {
+      // Bytes equality is length + bytewise memcmp via
+      // `mb_bytes_equal` (the `%bytes.equal` prim); the runtime
+      // borrows both operands, so no incref is needed.
+      let same = self.call_runtime("mb_bytes_equal", [element, needle])
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(same, hit_bb, step_bb)
+      }
+    }
     ResString => {
       let elem_len = self.builder.createLoad(
         self.i32_ty,
