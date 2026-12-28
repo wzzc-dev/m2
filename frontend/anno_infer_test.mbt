@@ -220,6 +220,7 @@ test "anno: unannotated impl parameter against a prelude trait is filled" {
   let _ = ir_of(source)
 }
 
+///|
 test "anno: impl parameter arity mismatch against a prelude trait is rejected" {
   let source =
     #|struct Word { value : String }

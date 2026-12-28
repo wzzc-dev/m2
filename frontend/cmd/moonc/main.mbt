@@ -779,14 +779,14 @@ fn tokenize_moon_pkg_cfg(pred : String) -> Array[String] {
       let mut j = i
       let mut value = ""
       while j < pred.length() &&
-        Char::from_int(pred[j].to_int()) != ' ' &&
-        Char::from_int(pred[j].to_int()) != '\t' &&
-        Char::from_int(pred[j].to_int()) != '\n' &&
-        Char::from_int(pred[j].to_int()) != '\r' &&
-        Char::from_int(pred[j].to_int()) != '(' &&
-        Char::from_int(pred[j].to_int()) != ')' &&
-        Char::from_int(pred[j].to_int()) != ',' &&
-        pred[j].to_int() != '"'.to_int() {
+            Char::from_int(pred[j].to_int()) != ' ' &&
+            Char::from_int(pred[j].to_int()) != '\t' &&
+            Char::from_int(pred[j].to_int()) != '\n' &&
+            Char::from_int(pred[j].to_int()) != '\r' &&
+            Char::from_int(pred[j].to_int()) != '(' &&
+            Char::from_int(pred[j].to_int()) != ')' &&
+            Char::from_int(pred[j].to_int()) != ',' &&
+            pred[j].to_int() != '"'.to_int() {
         value += Char::from_int(pred[j].to_int()).to_string()
         j = j + 1
       }
@@ -845,8 +845,11 @@ fn moon_pkg_cfg_expr(
       if tok == "debug" {
         return (target == "native", pos + 1)
       }
-      if tok == "not" || tok == "any" || tok == "all" ||
-        tok == "and" || tok == "or" {
+      if tok == "not" ||
+        tok == "any" ||
+        tok == "all" ||
+        tok == "and" ||
+        tok == "or" {
         match tokens.get(pos + 1) {
           Some("(") => {
             let mut idx = pos + 2
@@ -860,7 +863,8 @@ fn moon_pkg_cfg_expr(
                   }
                   return (result, idx + 1)
                 }
-                None => raise ShimError("unterminated #cfg combinator '" + tok + "'")
+                None =>
+                  raise ShimError("unterminated #cfg combinator '" + tok + "'")
                 _ => ()
               }
               let (operand, next) = moon_pkg_cfg_expr(tokens, idx, target)
@@ -887,8 +891,7 @@ fn moon_pkg_cfg_expr(
                 // token must be the closing paren.
                 match tokens.get(next) {
                   Some(")") => return (!operand, next + 1)
-                  _ =>
-                    raise ShimError("#cfg 'not' takes exactly one operand")
+                  _ => raise ShimError("#cfg 'not' takes exactly one operand")
                 }
               }
               idx = next
@@ -929,7 +932,9 @@ fn moon_pkg_cfg_expr(
           )
         _ =>
           raise ShimError(
-            "#cfg predicate '" + name + "' requires a string operand in moon.pkg",
+            "#cfg predicate '" +
+            name +
+            "' requires a string operand in moon.pkg",
           )
       }
     }
@@ -1016,9 +1021,8 @@ fn moon_pkg_file_targets(dir : String) -> Map[String, Array[String]] raise {
         // Only atoms inside a list entry belong to the gate;
         // the file name itself was consumed above.
         match current_file {
-          Some(_) if atom != current_file.unwrap_or("") => {
+          Some(_) if atom != current_file.unwrap_or("") =>
             current_list.push(atom)
-          }
           _ => ()
         }
         j = k + 1

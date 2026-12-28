@@ -65,6 +65,7 @@ test "bool to_int: to_int on a Double is accepted" {
   assert_has(ir, "define i32 @good")
 }
 
+///|
 test "bool to_int: to_int16 on a Double is rejected" {
   expect_failure(
     (

@@ -340,9 +340,7 @@ test "errors: unsupported patterns and match guards" {
   // Record patterns are supported on structs (see structs_test.mbt);
   // a record pattern against a non-struct scrutinee is rejected by
   // the pattern checker.
-  expect_failure(
-    record_pattern, "record pattern cannot match a Int scrutinee",
-  )
+  expect_failure(record_pattern, "record pattern cannot match a Int scrutinee")
   let map_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {

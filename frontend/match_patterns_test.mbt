@@ -516,5 +516,7 @@ test "map patterns: integer keys and closed patterns are checked" {
       #|}
     ),
   )
-  assert_true(err.contains("string literal pattern cannot match a Int scrutinee"))
+  assert_true(
+    err.contains("string literal pattern cannot match a Int scrutinee"),
+  )
 }

@@ -1,3 +1,4 @@
+///|
 test "regex: lexmatch with literal and wildcard cases lowers" {
   let ir = ir_of(
     (
@@ -15,6 +16,7 @@ test "regex: lexmatch with literal and wildcard cases lowers" {
   assert_has(ir, "define ptr @regex_match_case(")
 }
 
+///|
 test "regex: lexmatch with longest and named capture alias" {
   let ir = ir_of(
     (
@@ -30,6 +32,7 @@ test "regex: lexmatch with longest and named capture alias" {
   assert_has(ir, "call ptr @regex_match_case(")
 }
 
+///|
 test "regex: =~ search form lowers through the engine" {
   let ir = ir_of(
     (
@@ -42,6 +45,7 @@ test "regex: =~ search form lowers through the engine" {
   assert_has(ir, "call ptr @regex_match_case(")
 }
 
+///|
 test "regex: lexmatch on StringView scrutinee materializes it" {
   let ir = ir_of(
     (
@@ -57,6 +61,7 @@ test "regex: lexmatch on StringView scrutinee materializes it" {
   assert_has(ir, "call ptr @regex_match_case(")
 }
 
+///|
 test "regex: unsupported lookahead is rejected at extraction" {
   let err = failure_of(
     (

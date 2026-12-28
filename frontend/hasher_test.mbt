@@ -1,3 +1,4 @@
+///|
 test "hasher: synthesized Hasher combines and finalizes" {
   let ir = ir_of(
     (
@@ -13,6 +14,7 @@ test "hasher: synthesized Hasher combines and finalizes" {
   assert_has(ir, "call void @Hasher__combine_int(ptr %4, i32 42)")
 }
 
+///|
 test "hasher: combine_int64 splits the value into two consume4 steps" {
   let ir = ir_of(
     (
