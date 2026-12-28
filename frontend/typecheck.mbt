@@ -2046,7 +2046,6 @@ fn check_generic_labelled_args(
           Some(h) => res_name(h)
           None => "<none>"
         }
-        eprintln("DBG generic_arg callee=" + callee_desc + " index=" + param_index.to_string() + " substituted=" + ty_name(substituted) + " typed_ty=" + res_name(typed.ty) + " hint=" + dbg_hint)
         let context = "argument \{param_index + 1} of call to '\{callee_desc}'"
         // Core's implicit `Array[T]` -> `ArrayView[T]` coercion in
         // a parameter position: when the parameter is a concrete
@@ -2560,7 +2559,6 @@ fn ty_to_res(ty : Ty) -> ResTy raise FrontendError {
     TyStruct(name) => ResStruct(name)
     TyEnum(name) => ResEnum(name)
     TyNamed(name) => {
-      eprintln("DBG ty_to_res unresolved name=" + name)
       raise FrontendError(
         "unresolved named type '\{name}': declaration was not resolved",
       )
@@ -3155,7 +3153,6 @@ fn resolve_named_ty(
           "type '\{name}' is generic and requires type arguments",
         )
       } else {
-        eprintln("DBG resolve_named_ty unknown name=" + name)
         raise FrontendError(
           "unknown type '\{name}' (no struct or enum declaration)",
         )
@@ -3936,7 +3933,6 @@ fn resolve_decl_ty(ty : Ty, ctx : CheckCtx) -> Ty raise FrontendError {
       // is carried as an opaque heap pointer.
       TyObject(name)
     TyNamed(name) => {
-      eprintln("DBG resolve_decl_ty TyNamed name=" + name + " in_enums=" + ctx.enums.contains(name).to_string() + " in_structs=" + ctx.structs.contains(name).to_string())
       resolve_named_ty(
         ty,
         ctx.structs,
@@ -5459,7 +5455,6 @@ fn expect_strict(
     _ => ()
   }
   if !res_eq(actual, ty_to_res(expected)) {
-    eprintln("DBG expect_strict_fail context=" + context + " expected=" + ty_name(expected) + " actual=" + res_name(actual))
     raise FrontendError(
       "\{context}: expected \{ty_name(expected)}, found \{res_name(actual)}",
     )
@@ -5481,7 +5476,6 @@ fn expect_res(
     _ => ()
   }
   if !res_eq(actual, expected) {
-    eprintln("DBG expect_res_fail context=" + context + " expected=" + res_name(expected) + " actual=" + res_name(actual))
     raise FrontendError(
       "\{context}: expected \{res_name(expected)}, found \{res_name(actual)}",
     )
@@ -9660,7 +9654,6 @@ fn check_builtin_method_call(
         Some(t) => res_name(t)
         None => "<none>"
       }
-      eprintln("DBG generic_method method=" + method + " recv=" + recv + " func=" + func.name + " nargs=" + arguments.length().to_string() + " call_expected=" + dbg_exp + " expected=" + dbg_expected + " ret_ty=" + ty_name(ret_ty) + " params=" + raw_sig.params.map(fn(p) { ty_name(p) }).join(",") + " ret=" + ty_name(raw_sig.ret))
     }
     let sig = instantiate_concrete(raw_sig, bindings, func.name, ctx)
     check_constraints(raw_sig.constraints, bindings, func.name, ctx)
@@ -14161,7 +14154,6 @@ fn infer_closure_param_from_calls(
     SCall(name, arguments) if name == param_name =>
       match arguments {
         [first, ..] => {
-          eprintln("DBG infer_from_calls param=" + param_name + " prefix=" + ctx.current_func_prefix)
           let typed = check_expr_mut_try(
             first,
             env,
@@ -16340,7 +16332,6 @@ fn check_field_set_path(
         _ => "other"
       }
       let dbg_path = path.join(".")
-      eprintln("DBG fieldset_path prefix=" + ctx.current_func_prefix + " base_kind=" + base_kind + " path=" + dbg_path + " path_len=" + path.length().to_string())
       raise FrontendError(
         "field assignment requires a variable receiver, e.g. 'p.field = value'",
       )
@@ -17013,7 +17004,6 @@ fn check_expr_mut_try(
                   let dbg_sig = sigs.get(name).unwrap()
                   let dbg_params = dbg_sig.params.map(fn(p) { ty_name(p) }).join(",")
                   let dbg_keys = env.keys().join(",")
-                  eprintln("DBG fn_as_value name=" + name + " prefix=" + ctx.current_func_prefix + " expected=" + dbg_exp + " ret_ty=" + ty_name(ret_ty) + " params=" + dbg_params + " env=" + dbg_keys)
                   raise FrontendError(
                     "function '\{name}' is used as a value; use 'fn name' passed through a closure literal instead",
                   )
@@ -17023,7 +17013,6 @@ fn check_expr_mut_try(
                     Some(r) => res_name(r)
                     None => "<none>"
                   }
-                  eprintln("DBG SVar unknown '" + name + "' prefix=" + ctx.current_func_prefix + " expected=" + dbg_exp + " env_keys=" + env.keys().length().to_string() + " mut_keys=" + mut_env.keys().length().to_string() + " consts=" + ctx.consts.contains(name).to_string() + " keys=" + env.keys().join(","))
                   raise FrontendError("unknown variable '\{name}'")
                 }
               }
@@ -17037,7 +17026,6 @@ fn check_expr_mut_try(
           Some(r) => res_name(r)
           None => "<none>"
         }
-        eprintln("DBG sc_height nargs=" + arguments.length().to_string() + " expected=" + dbg_exp + " prefix=" + ctx.current_func_prefix)
       }
       // The builtin `StringBuilder` constructor is spelled bare in
       // core (`StringBuilder()` / `StringBuilder(capacity=5)`); the
@@ -17309,13 +17297,11 @@ fn check_expr_mut_try(
               arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
               resume_ty, ctx, param_hint, in_try,
             )
-            eprintln("DBG scall_pre_unify name=" + name + " index=" + index.to_string() + " substituted=" + ty_name(substituted) + " typed_ty=" + res_name(typed.ty) + " raw_param=" + ty_name(raw_sig.params[index]))
             let context = "argument \{index + 1} of call to '\{name}'"
             let dbg_hint2 = match param_hint {
               Some(h) => res_name(h)
               None => "<none>"
             }
-            eprintln("DBG scall_generic name=" + name + " index=" + index.to_string() + " substituted=" + ty_name(substituted) + " typed_ty=" + res_name(typed.ty) + " hint=" + dbg_hint2)
             // Core's implicit `T -> &Trait` coercion in a parameter
             // position: the value passes through as an opaque
             // trait-object pointer, so `unify_ty` below sees a
@@ -17328,20 +17314,16 @@ fn check_expr_mut_try(
                 )
               _ => {
                 let actual_ty = res_to_ty(typed.ty)
-                eprintln("DBG scall_unify name=" + name + " pattern=" + ty_name(raw_sig.params[index]) + " actual=" + ty_name(actual_ty))
                 unify_ty(raw_sig.params[index], actual_ty, bindings, context, ctx.generic_structs.keys().to_array() + ctx.generic_enums.keys().to_array(), ctx_known_names(ctx))
-                eprintln("DBG scall_unify_done name=" + name)
               }
             }
             let dbg_coerced = match typed.ty {
               ResFn(_, _, _) => "fn"
               _ => res_name(typed.ty)
             }
-            eprintln("DBG scall_coerced name=" + name + " typed_ty=" + dbg_coerced)
             typed_args.push(typed)
             index = index + 1
           }
-          eprintln("DBG scall_bind_ret name=" + name + " bindings=" + bindings.to_array().map(fn(p) { p.0 + "=" + ty_name(p.1) }).join(","))
           bind_ret_only_from_expected(raw_sig, bindings, call_expected, ctx)
           let sig = instantiate_concrete(raw_sig, bindings, name, ctx)
           check_constraints(raw_sig.constraints, bindings, name, ctx)
@@ -17487,7 +17469,6 @@ fn check_expr_mut_try(
         // Core's implicit `T -> &Trait` coercion in a parameter
         // position (e.g. passing an `Error` where a `&Logger` is
         // expected), as in the named-call paths.
-        eprintln("DBG SCallExpr arg=" + (index + 1).to_string() + " typed_ty=" + res_name(typed.ty) + " param=" + res_name(param_tys[index]) + " callee=" + res_name(callee_typed.ty) + " prefix=" + ctx.current_func_prefix)
         let typed = coerce_to_trait_object(
           typed, res_to_ty(param_tys[index]), ctx,
         )
@@ -17541,7 +17522,6 @@ fn check_expr_mut_try(
             param_index < filled.length() => filled[param_index]
           _ => param_ty
         }
-        eprintln("DBG SClosure param=" + param_name + " param_ty=" + ty_name(param_ty) + " filled=" + ty_name(filled_ty) + " prefix=" + ctx.current_func_prefix)
         let dbg_expected : String = match expected_param_tys {
           Some(f) => f.map(ty_name).join(",")
           None => "<none>"
@@ -17648,7 +17628,6 @@ fn check_expr_mut_try(
         Some(e) => res_name(e)
         None => "<none>"
       }
-      eprintln("DBG closure_body_expected expected=" + dbg_expected_str + " body_expected=" + dbg_body_expected_str)
       // Save and restore the outer `ctx.raising_calls` around the
       // body check so raising calls inside this closure do not leak
       // into the enclosing function's promotion. A `defer`/`errdefer`
@@ -18639,7 +18618,6 @@ fn check_expr_mut_try(
               Some(t) => res_name(t)
               None => "<none>"
             }
-            eprintln("DBG empty_arr prefix=" + ctx.current_func_prefix + " expected=" + dbg_exp + " ret_ty=" + ty_name(ret_ty))
             raise FrontendError(
               "empty array literal has no element type in the subset; annotate it with a 'let mut' type, e.g. 'let mut xs : Array[Int] = []', or give it a non-empty initial value",
             )
@@ -20328,7 +20306,6 @@ fn check_expr_mut_try(
             }
             None => "<none>"
           }
-          eprintln("DBG SLength ResError chain=" + dbg_chain)
           // A field-chain receiver whose root type cannot be resolved
           // syntactically (e.g. `scheduler.run_later.length()` on a
           // degraded top-level `let`): resolve the chain from the
@@ -20433,7 +20410,6 @@ fn check_expr_mut_try(
           if name == "parents" {
             let dbg_env = match env.get(name) { Some(t) => ty_name(t); None => "<absent>" }
             let dbg_mut = match mut_env.get(name) { Some(t) => ty_name(t); None => "<absent>" }
-            eprintln("DBG push_parents env=" + dbg_env + " mut=" + dbg_mut)
           }
           // A `let` probe seeds the binding at `TyError`; the
           // first `push` records the pushed value's type as a
@@ -20452,13 +20428,11 @@ fn check_expr_mut_try(
               )
             } catch {
               FrontendError(msg) => {
-                eprintln("DBG push_probe_fail name=" + name + " err=" + msg)
                 None
               }
             }
             match probe_value_typed {
               Some(typed) => {
-                eprintln("DBG push_probe_hit name=" + name + " ty=" + res_name(typed.ty))
                 if !ctx.binding_hints.contains(name) {
                   ctx.binding_hints.set(name, ResArray(typed.ty))
                 }
@@ -20906,7 +20880,6 @@ fn check_expr_mut_try(
             "'.map()' target: expected an Array type, found \{res_name(other)}",
           )
       }
-      eprintln("DBG SMap ResArray elem=" + res_name(elem_ty) + " prefix=" + ctx.current_func_prefix)
       // Hint the closure with the element type so an unannotated
       // parameter (`loc => loc.to_string()`) fills from the Array
       // instead of reaching `ty_to_res` as an unresolved
@@ -22655,7 +22628,6 @@ fn check_expr_mut_try(
       // type); without one there is nothing to infer from, so it
       // is rejected rather than guessed.
       let dbg_uninit_exp = match expected { Some(r) => res_name(r); None => "<none>" }
-      eprintln("DBG SUninitMake expected=" + dbg_uninit_exp)
       let elem_ty = match expected {
         Some(ResUninitializedArray(elem)) => elem
         Some(other) =>
@@ -26521,7 +26493,6 @@ fn check_expr_mut_try(
       // original failure surfaces.
       let rhs_typed = match (ann_res, rhs, rhs_hint) {
         (None, SArrayLit(elements), None) if elements.length() == 0 => {
-          eprintln("DBG let_probe_enter name=" + name)
           let first_attempt : TypedExpr? = try {
             Some(
               check_expr_mut_with_expected(
@@ -26550,7 +26521,6 @@ fn check_expr_mut_try(
                 )
               } catch {
                 FrontendError(msg) => {
-                  eprintln("DBG let_probe_body_fail name=" + name + " err=" + msg)
                   None
                 }
               }
@@ -27458,7 +27428,6 @@ fn check_expr_mut_try(
           }
           TyTuple(_) => {
             let dbg_shapes = cases.map(dbg_case_shape).join(" | ")
-            eprintln("DBG tuple_gate ty=" + ty_name(scrutinee_ty) + " cases=" + dbg_shapes + " last=" + last_case_is_catch_all_tuple(cases).to_string() + " exhaustive=" + tuple_cases_exhaustive(cases, scrutinee_ty, ctx).to_string())
             if !last_case_is_catch_all_tuple(cases) &&
               !tuple_cases_exhaustive(cases, scrutinee_ty, ctx) {
               raise FrontendError(
@@ -29602,7 +29571,6 @@ fn check_expr_mut_try(
               "cannot assign to immutable variable '\{name}' in the subset; use 'let mut' to declare it",
             )
           }
-          eprintln("DBG SAssign unknown '" + name + "' prefix=" + ctx.current_func_prefix)
           raise FrontendError("unknown variable '\{name}'")
         }
       }
@@ -30285,7 +30253,6 @@ fn check_expr_mut_try(
             SMatch(_, _) => "SMatch"
             _ => "other"
           }
-          eprintln("DBG fieldset prefix=" + ctx.current_func_prefix + " recv_kind=" + recv_kind + " field=" + field_name)
           raise FrontendError(
             "field assignment requires a variable receiver, e.g. 'p.field = value'",
           )
@@ -30966,7 +30933,6 @@ fn check_expr_mut_try(
               let dbg_ret = ty_name(ret_ty)
               let dbg_bindings = bindings.to_array().map(fn(pair) { pair.0 + "=" + ty_name(pair.1) }).join(",")
               let dbg_env = env.keys().map(fn(k) { k + "=" + ty_name(env.get(k).unwrap()) }).join(",")
-              eprintln("DBG enum_infer variant=" + variant + " generic=" + generic_name + " param=" + type_param + " nargs=" + arguments.length().to_string() + " expected=" + dbg_expected + " ret_ty=" + dbg_ret + " bindings=" + dbg_bindings + " prefix=" + ctx.current_func_prefix + " env=" + dbg_env)
               raise FrontendError(
                 "cannot infer type parameter '\{type_param}' of enum '\{generic_name}': no variant argument determines it",
               )
@@ -31249,7 +31215,6 @@ fn check_expr_mut_try(
         _ => false
       }
       let dbg_exp = match expected { Some(r) => res_name(r); None => "<none>" }
-      eprintln("DBG static_call trait=" + trait_name + " method=" + method + " self=" + receiver_is_self.to_string() + " expected=" + dbg_exp)
       if !receiver_is_self {
         // Return-keyed dispatch: the dispatch key comes from
         // `expected`, so this branch returns its own `mk()`.
@@ -34951,7 +34916,6 @@ fn check_one_func(
   // package alias (`coroutine__Coroutine::wake` -> `coroutine`);
   // `SField`/`SFieldSet` compare it against a struct's prefix to
   // enforce `priv` field visibility. Restored after the body.
-  eprintln("DBG check_one_func enter name=" + func.name + " params=" + func.params.map(fn(p) { p.0 + ":" + ty_name(p.1) }).join(",") + " ret=" + ty_name(func.ret))
   let saved_prefix = ctx.current_func_prefix
   // Synthetic impl function names embed the mangled self type
   // (`impl_Eq_coroutine__Coroutine_equal`): cutting at the first
@@ -35567,7 +35531,6 @@ fn fill_unannotated_impl_params(
   if !needs_fill {
     return impl_decl.params
   }
-  eprintln("DBG fill enter trait=" + impl_decl.trait_name + " method=" + impl_decl.method + " impl_params=" + impl_decl.params.map(fn(p) { p.0 + ":" + ty_name(p.1) }).join(",") + " traits=" + ctx.traits.keys().join(","))
   let trait_decl = match ctx.traits.get(impl_decl.trait_name) {
     Some(decl) => decl
     None => return impl_decl.params
@@ -35582,7 +35545,6 @@ fn fill_unannotated_impl_params(
   // by `extract_trait_decl`, built by `builtin_trait_method`)
   // and the fill below index the rest parameters positionally.
   if impl_decl.params.length() != trait_method.params.length() {
-    eprintln("DBG fill arity impl=" + impl_decl.trait_name + "::" + impl_decl.method + " impl_n=" + impl_decl.params.length().to_string() + " trait_n=" + trait_method.params.length().to_string() + " self=" + ty_name(self_ty))
     return impl_decl.params
   }
   // The trait parameter type is taken as written: for a generic
@@ -35817,7 +35779,6 @@ fn check_impl_with_name(
       }
     _ => ()
   }
-  eprintln("DBG impl_prefix trait=" + impl_decl.trait_name + " self_ty=" + ty_name(impl_decl.self_ty) + " prefix=" + ctx.current_func_prefix)
   let typed = check_one_func(func, sigs, generic, records, seen, effects, ctx)
   ctx.current_func_prefix = saved_prefix
   ctx.allow_self_placeholder = saved_self_placeholder
@@ -37109,7 +37070,6 @@ fn resolve_imported_package(
     type_aliases: pub_type_aliases(imported_ctx, alias_),
   }
   resolved_package_cache.set(cache_key, surface)
-  eprintln("DBG resolve_pkg path=" + path + " alias=" + alias_ + " pub_funcs=" + surface.funcs.length().to_string() + " names=" + surface.funcs.map(fn(f) { f.name }).join(","))
   surface
 }
 
@@ -43635,9 +43595,7 @@ fn check_top_lets(
   // initializer is checked (and before `concrete_structs` is
   // built from `ctx.materialized_structs`).
   for decl in degraded {
-    eprintln("DBG check_top_lets ensure decl=" + decl.name + " ty=" + ty_name(decl.ty))
     ensure_in_ty(decl.ty, ctx)
-    eprintln("DBG check_top_lets after ensure structs_has_ref_resize=" + ctx.structs.contains("ref__Ref__Option__Resize").to_string() + " materialized=" + ctx.materialized_structs.length().to_string())
   }
   let checked : Map[String, TopLet] = Map([])
   for decl in degraded {
@@ -45292,7 +45250,6 @@ fn check_program_with_foreign_abstracts(
       generic_enums.set(decl.name, decl)
     }
   }
-  eprintln("DBG enums has json__Json=" + enums.contains("json__Json").to_string() + " n=" + enums.keys().length().to_string())
   // Validate generic declaration bodies: every `TyVar` must be one
   // of the declaration's own type parameters, and every
   // `TyNamedArgs` must name a generic declaration with matching
@@ -46126,7 +46083,6 @@ fn check_program_with_foreign_abstracts(
     if !impl_decl.is_blanket &&
       impl_decl.type_params.length() == 0 &&
       impl_decl.impl_type_params.length() == 0 {
-      eprintln("DBG checking impl trait=" + impl_decl.trait_name + " method=" + impl_decl.method + " self=" + ty_name(impl_decl.self_ty))
       typed_funcs.push(
         check_impl(impl_decl, sigs, generic, records, seen, effects, ctx),
       )
@@ -46254,11 +46210,9 @@ fn check_program_with_foreign_abstracts(
   }
   for decl in ctx.materialized_structs {
     if decl.name.contains("Ref") {
-      eprintln("DBG concrete_structs materialized=" + decl.name + " total_materialized=" + ctx.materialized_structs.length().to_string())
     }
     concrete_structs.push(decl)
   }
-  eprintln("DBG concrete_structs done total=" + concrete_structs.length().to_string() + " has_ref_resize=" + concrete_structs.any(fn(d) { d.name == "ref__Ref__Option__Resize" }).to_string() + " ctx_has_ref_resize=" + ctx.structs.contains("ref__Ref__Option__Resize").to_string() + " ctx_materialized_total=" + ctx.materialized_structs.length().to_string())
   // The synthesized `StringBuilder` struct is not a program
   // declaration; append it only when a checked body actually used
   // it (recorded in `ctx.stringbuilder_used`), like `Failure`
@@ -46349,7 +46303,6 @@ fn collect_container_types(
   enums : Array[SubEnum],
   funcs : Array[TypedFunc],
 ) -> Array[ResTy] {
-  eprintln("DBG collect_container_types enter structs=" + structs.length().to_string() + " enums=" + enums.length().to_string() + " funcs=" + funcs.length().to_string())
   let out : Array[ResTy] = []
   fn add_ty(ty : ResTy) -> Unit {
     match ty {
@@ -46391,7 +46344,6 @@ fn collect_container_types(
     }
   }
   fn add_ty_decl(ty : Ty) -> Unit {
-    eprintln("DBG collect_container add_ty_decl ty=" + ty_name(ty))
     let res = Some(ty_to_res(resolve_decl_ty_safe(ty))) catch {
       FrontendError(_) => None
     }
@@ -46413,13 +46365,11 @@ fn collect_container_types(
     }
   }
   for func in funcs {
-    eprintln("DBG collect_container func=" + func.name)
     for pair in func.params {
       add_ty_decl(pair.1)
     }
     add_ty_decl(func.ret)
     fn walk(expr : TypedExpr) -> Unit {
-      eprintln("DBG collect_container walk ty=" + res_name(expr.ty))
       add_ty(expr.ty)
       match expr.kind {
         TECall(_, args) =>
@@ -47460,9 +47410,7 @@ fn collect_tuple_types(
   enums : Array[SubEnum],
   funcs : Array[TypedFunc],
 ) -> Array[ResTy] {
-  eprintln("DBG collect_tuple_types enter structs=" + structs.length().to_string() + " enums=" + enums.length().to_string() + " funcs=" + funcs.length().to_string())
   for func in funcs {
-    eprintln("DBG collect_tuple func=" + func.name + " params=" + func.params.map(fn(p) { p.0 + ":" + ty_name(p.1) }).join(",") + " ret=" + ty_name(func.ret))
   }
   let out : Array[ResTy] = []
   fn add_ty(ty : ResTy) -> Unit {

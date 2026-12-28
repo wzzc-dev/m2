@@ -525,7 +525,6 @@ fn Lowerer::call_runtime_ptr(
       VoidType(_) => "void"
       _ => "other"
     }
-    eprintln("DBG call_runtime_ptr name=\{name} arg0=\{dbg_t}")
   }
   let call = self.builder.createCall(self.runtime_func(name), args)
   (call : &@IR.Value)
@@ -550,7 +549,6 @@ fn Lowerer::call_runtime(
       VoidType(_) => "void"
       _ => "other"
     }
-    eprintln("DBG call_runtime name=\{name} arg0=\{dbg_t}")
   }
   let call = self.builder.createCall(self.runtime_func(name), args)
   (call : &@IR.Value)
@@ -583,7 +581,6 @@ fn Lowerer::incref(
       Some(n) => n
       None => "<unnamed>"
     }
-    eprintln("DBG incref fn=\{dbg_fn2} blk=\{dbg_blk2} ty=\{res_name(ty)} arg0=\{dbg_t}")
     let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [value])
   }
 }
@@ -673,7 +670,6 @@ fn Lowerer::decref(
       Some(n) => n
       None => "<anon>"
     }
-    eprintln("DBG decref fn=\{dbg_fn} ty=\{res_name(ty)} arg0=\{dbg_t}")
     let _ = self.builder.createCall(self.runtime_func("moonbit_decref"), [value])
   }
 }
@@ -726,7 +722,6 @@ fn Lowerer::drop_value(
     Some(n) => n
     None => "<unnamed>"
   }
-  eprintln("DBG drop_value blk=\{dbg_blk} ty=\{res_name(ty)} arg0=\{dbg_t}")
   self.decref(ty, value)
 }
 
@@ -749,7 +744,6 @@ fn Lowerer::drop_binding(self : Lowerer, binding : OwnedBinding) -> Unit raise {
         Int32Type(_) => "int32"
         _ => "other"
       }
-      eprintln("DBG drop_binding slot_branch ty=\{res_name(binding.ty)} slot_ir=\{dbg_slot_t}")
       let value = self.builder.createLoad(self.alloca_type(binding.ty), slot)
       self.drop_value(binding.ty, value)
     }
@@ -760,7 +754,6 @@ fn Lowerer::drop_binding(self : Lowerer, binding : OwnedBinding) -> Unit raise {
             Some(n) => n
             None => "<unnamed>"
           }
-          eprintln("DBG drop_binding_value_blk blk=\{dbg_blk} ty=\{res_name(binding.ty)}")
           let dbg_t = match value.getType().asTypeEnum() {
             PointerType(_) => "ptr"
             Int32Type(_) => "int32"
@@ -768,7 +761,6 @@ fn Lowerer::drop_binding(self : Lowerer, binding : OwnedBinding) -> Unit raise {
             Int1Type(_) => "int1"
             _ => "other"
           }
-          eprintln("DBG drop_binding ty=\{res_name(binding.ty)} arg0=\{dbg_t}")
           self.drop_value(binding.ty, value)
         }
         None => ()
@@ -2175,7 +2167,6 @@ fn Lowerer::join_branches(
                 ResIter(_) => "Iter"
                 _ => "Other"
               }
-              eprintln("DBG join_branches no value kind=\{_dbg_kind}")
               raise FrontendError(
                 "internal lowering error: reaching branch has no value",
               )
@@ -2556,7 +2547,6 @@ fn Lowerer::res_of_decl_ty(
   ty : Ty,
 ) -> ResTy raise FrontendError {
   let resolved = self.resolve_decl_ty_to_ty(ty)
-  eprintln("DBG res_of_decl_ty ty=" + ty_name(ty) + " resolved=" + ty_name(resolved))
   ty_to_res(resolved)
 }
 
@@ -4426,7 +4416,6 @@ fn Lowerer::bind_pattern(
               Int1Type(_) => "int1"
               _ => "other"
             }
-            eprintln("DBG bind_constr enum=\{enum_name} variant=\{variant} idx=\{i.to_string()} field_ir=\{dbg_ft_kind} value_ir=\{dbg_vt}")
             let field_value = self.builder.createLoad(
               dbg_ft,
               self.struct_field_ptr(value, payload_ty, i),
@@ -4436,7 +4425,6 @@ fn Lowerer::bind_pattern(
               Int32Type(_) => "int32"
               _ => "other"
             }
-            eprintln("DBG bind_constr field_value idx=\{i.to_string()} ir=\{dbg_fv} ty=\{res_name(self.res_of_decl_ty(variant_args[i]))}")
             self.bind_pattern(
               arg_pat,
               self.res_of_decl_ty(variant_args[i]),
@@ -5765,7 +5753,6 @@ fn Lowerer::lower_expr(
             _ => ()
           }
         }
-        eprintln("DBG lexscan case body loops=\{loops.length()} case_i=\{i}")
         let result = self.lower_expr(case_.body, body_env, mut_env, loops)
         if !self.block_terminated() {
           match result {
@@ -6164,7 +6151,6 @@ fn Lowerer::lower_expr(
       let string_ptr = self.lower_as_value(
         target, env, mut_env, loops, "'.to_bytes()' target",
       )
-      eprintln("DBG TEStringToBytes target.ty=" + res_name(target.ty) + " string_ptr type=" + (string_ptr.getType().asTypeEnum().to_string()))
       let len_value = self.builder.createLoad(
         self.i32_ty,
         self.header_meta_ptr(string_ptr),
@@ -6626,7 +6612,6 @@ fn Lowerer::lower_expr(
           }
       }
     TECall(name, args) => {
-      eprintln("DBG TECall name=" + name + " nargs=" + args.length().to_string())
       let func = match self.funcs.get(name) {
         Some(func) => func
         None =>
@@ -6647,7 +6632,6 @@ fn Lowerer::lower_expr(
       }
       let arg_values : Array[&@IR.Value] = []
       for arg in args {
-        eprintln("DBG TECall arg name=" + name + " arg_ty=" + res_name(arg.ty))
         match arg.ty {
           ResUnit => {
             let _ = self.lower_expr(arg, env, mut_env, loops)
@@ -6666,7 +6650,6 @@ fn Lowerer::lower_expr(
               Some(fr) => "scalar:" + res_name(fr)
               None => "none"
             }
-            eprintln("DBG extern struct arg name=" + name + " field=" + dbg_field)
             // A single-scalar-field newtype crosses the `extern
             // "C"` boundary as its scalar field (the declared
             // parameter type is the scalar, see
@@ -6760,7 +6743,6 @@ fn Lowerer::lower_expr(
           Some(n) => n
           None => "<none>"
         }
-        eprintln("DBG extern func name=" + name + " fname=" + dbg_fname + " params=" + dbg_param_count)
         let dbg_pt0 = match dbg_ft.getParamType(0) {
           Some(t) =>
             match t.asTypeEnum() {
@@ -6792,7 +6774,6 @@ fn Lowerer::lower_expr(
             }
           None => "<none>"
         }
-        eprintln("DBG extern decl name=" + name + " pt0=" + dbg_pt0 + " pt1=" + dbg_pt1 + " pt2=" + dbg_pt2)
         let mut dbg_i = 0
         for av in arg_values {
           let dbg_ty = match av.getType().asTypeEnum() {
@@ -6802,7 +6783,6 @@ fn Lowerer::lower_expr(
             Int1Type(_) => "int1"
             _ => "other"
           }
-          eprintln("DBG extern callarg name=" + name + " idx=" + dbg_i.to_string() + " irtype=" + dbg_ty)
           dbg_i += 1
         }
       }
@@ -6831,7 +6811,6 @@ fn Lowerer::lower_expr(
             }
           None => "<none>"
         }
-        eprintln("DBG TECall check name=" + name + " fname=" + dbg_desc + " idx=" + dbg_i.to_string() + " arg=" + dbg_ty + " param=" + dbg_pt)
         dbg_i += 1
       }
       let call = self.builder.createCall(func, arg_values)
@@ -7042,7 +7021,6 @@ fn Lowerer::lower_expr(
       }
     }
     TEBin(op, lhs, rhs) => {
-      eprintln("DBG TEBin op=" + op + " lhs=" + res_name(lhs.ty) + " rhs=" + res_name(rhs.ty))
       if op == "&&" || op == "||" {
         // Short-circuit: evaluate the RHS only when the LHS does not
         // decide the result. `&&` needs RHS only when LHS is true;
@@ -7225,7 +7203,6 @@ fn Lowerer::lower_expr(
                       )
                   }
                   let first_res = self.res_of_decl_ty(first_field.ty)
-                  eprintln("DBG TEBin struct_eq name=" + name + " first_res=" + res_name(first_res))
                   let l0 = self.builder.createLoad(
                     self.value_type(first_res),
                     self.struct_field_ptr(lhs_value, payload_ty, 0),
@@ -7394,7 +7371,6 @@ fn Lowerer::lower_expr(
               Int1Type(_) => "int1"
               _ => "other"
             }
-            eprintln("DBG TELetDiscard rhs_ty=\{res_name(rhs.ty)} value_ir=\{dbg_t}")
             self.drop_value(rhs.ty, value)
             self.keep_phi_used(rhs.ty, value)
           }
@@ -8064,9 +8040,6 @@ fn Lowerer::lower_expr(
         valued_continue_bb: valued_bb,
       })
       if is_iterator {
-        eprintln(
-          "DBG TEFor iterator body_loops=\{body_loops.length()} loops=\{loops.length()}",
-        )
         // Iterator form `for x = expr { ... }`: a plain `continue`
         // and body fall-through branch to `head_bb`, which
         // re-evaluates every init expression and stores the fresh
@@ -8108,14 +8081,6 @@ fn Lowerer::lower_expr(
         }
         let body_end = self.builder.getInsertBlock()
         if body_end.getTerminator() is None {
-          eprintln(
-            "DBG TEFor iter fallthrough from=" +
-            body_end.getName().unwrap() +
-            " head=" +
-            head_bb.getName().unwrap() +
-            " body=" +
-            body_bb.getName().unwrap(),
-          )
           let _ = self.builder.createBr(head_bb)
         }
       } else {
@@ -8416,9 +8381,6 @@ fn Lowerer::lower_expr(
         Some(n) => n
         None => "<none>"
       }
-      eprintln(
-        "DBG TEContinue label=\{_dbg_n} nvalues=\{values.length()} loops=\{loops.length()}",
-      )
       match find_continue_target(label, loops) {
         Some(target) => {
           if !target.is_loop {
@@ -8912,7 +8874,6 @@ fn Lowerer::lower_expr(
           )
       }
       let field_res = self.res_of_decl_ty(field_decl.ty)
-      eprintln("DBG TEField type=" + type_name + " field=" + field_name + " field_res=" + res_name(field_res))
       let loaded = self.builder.createLoad(
         self.value_type(field_res),
         self.struct_field_ptr(receiver_ptr, payload_ty, index),
@@ -9559,7 +9520,6 @@ fn Lowerer::lower_expr(
         }
       }
       if variant_args.length() != args.length() {
-        eprintln("DBG TEEnumConstr enum=\{enum_name} variant=\{variant} decl_args=\{variant_args.length()} call_args=\{args.length()}")
         raise FrontendError(
           "internal lowering error: variant '\{variant}' argument count mismatch",
         )
@@ -9605,7 +9565,6 @@ fn Lowerer::lower_expr(
       Some(ptr)
     }
     TEImplCall(func_name, receiver, args) => {
-      eprintln("DBG TEImplCall name=" + func_name + " nargs=" + args.length().to_string())
       let func = match self.funcs.get(func_name) {
         Some(func) => func
         None =>
@@ -9643,7 +9602,6 @@ fn Lowerer::lower_expr(
             }
           None => "<none>"
         }
-        eprintln("DBG TEImplCall check name=" + func_name + " idx=" + dbg_i.to_string() + " arg=" + dbg_ty + " param=" + dbg_pt)
         dbg_i += 1
       }
       let call = self.builder.createCall(func, arg_values)
@@ -11660,7 +11618,6 @@ fn Lowerer::lower_closure(
   parent_func_name : String,
   self_name : String?,
 ) -> &@IR.Value raise {
-  eprintln("DBG lower_closure parent=" + parent_func_name + " ret=" + ty_name(ret_ty) + " raising=" + raising.to_string())
   let struct_ty = self.closure_struct_type(captures)
   let module_ = self.builder.getInsertFunction().getModule()
   // `__closure_` (not `$closure_`): GAS on aarch64 treats `$` as an
@@ -12301,7 +12258,6 @@ fn Lowerer::discard_errdefers(self : Lowerer) -> Unit raise {
 
 ///|
 fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
-  eprintln("DBG lower_function enter name=" + func.name)
   self.drop_scopes = []
   self.iter_bindings = []
   self.handle_frames = []
@@ -12365,7 +12321,6 @@ fn Lowerer::lower_function(self : Lowerer, func : TypedFunc) -> Unit raise {
       Int1Type(_) => "int1"
       _ => "other"
     }
-    eprintln("DBG param_bind fn=\{func.name} name=\{param_name} ty=\{ty_name(param_ty)} arg_ir=\{dbg_arg_t}")
     match param_ty {
       TyUnit => env.set(param_name, self.unit_value())
       TyStruct(_) => {
@@ -12788,7 +12743,6 @@ fn Lowerer::lower_top_lets(
   self.handle_frames = []
   self.try_handlers = []
   for top_let in top_lets {
-    eprintln("DBG lower_top_lets let=" + top_let.name + " ty=" + res_name(top_let.ty))
     let value = match self.lower_expr(top_let.init, Map([]), Map([]), []) {
       Some(v) => v
       None =>
@@ -13303,7 +13257,6 @@ fn lower_program(
   }
   for decl in program.structs {
     if decl.name.contains("Resize") || decl.name.contains("ref__Ref") {
-      eprintln("DBG lower_program struct=" + decl.name + " fields=" + decl.fields.length().to_string())
     }
     lowerer.struct_fields.set(decl.name, decl.fields)
   }
@@ -13542,7 +13495,6 @@ fn lower_program(
     // `extern "C"` declarations have no body: the `declare` was
     // registered above and the C side supplies the definition.
     if func.extern_symbol is None {
-      eprintln("DBG lower_program fn=" + func.name)
       lowerer.lower_function(func)
     }
   }
@@ -13556,9 +13508,6 @@ fn lower_program(
     program.tuple_types,
     program.container_types,
   )
-  if @env.get_env_var("MB_DUMP_IR") == Some("1") {
-    module_.dump()
-  }
   module_
 }
 
@@ -16553,7 +16502,6 @@ fn Lowerer::lower_try(
       if self.drop_scopes.length() > depth_before {
         let _ = self.pop_scope()
       }
-      eprintln("DBG TRY_DROP site=CATCH_FAST")
       self.drop_value(last_scrutinee, payload_value)
       self.drop_scope(scope)
       match (handler_value, result_slot) {
@@ -16644,7 +16592,6 @@ fn Lowerer::lower_try(
       if self.drop_scopes.length() > depth_before {
         let _ = self.pop_scope()
       }
-      eprintln("DBG TRY_DROP site=CATCH_CHAIN")
       self.drop_value(case_scrutinee, payload_value)
       self.drop_scope(scope)
       match (handler_value, result_slot) {
@@ -16836,7 +16783,6 @@ fn Lowerer::lower_try(
     None => ()
   }
   self.builder.setInsertPoint(merge_bb)
-  eprintln("DBG lower_try_tail result_ty=\{res_name(result_ty)} body_ty=\{res_name(body.ty)}")
   match (result_ty, result_slot) {
     (ResUnit | ResNever, _) => None
     (_, Some(slot)) => {
@@ -16848,7 +16794,6 @@ fn Lowerer::lower_try(
         Int1Type(_) => "int1"
         _ => "other"
       }
-      eprintln("DBG lower_try_tail loaded_ir=\{dbg_t}")
       Some(loaded)
     }
     (_, None) =>
@@ -19720,7 +19665,6 @@ fn Lowerer::lower_prim(
     )
     self.builder.createSub(greater_bit, less_bit)
   }
-  eprintln("DBG lower_prim name=" + name + " nargs=" + args.length().to_string() + " result=" + res_name(result_ty) + " in=" + self.builder.getInsertFunction().getName().unwrap())
   match name {
     "%utf16.len_from_utf8" | "%utf8.len_from_utf16" => {
       // UTF-16/UTF-8 length helpers (core `encoding/utf8`): the
@@ -22569,7 +22513,6 @@ fn Lowerer::lower_prim(
       Some(str_ptr)
     }
     "%panic" => {
-      eprintln("DBG %panic arm entered, insert_block_terminated=" + self.block_terminated().to_string())
       // Never-returning: `moonbit_panic` prints `PanicError` and
       // aborts; the following zero-value `ret` is unreachable but
       // terminates the block for the builder. `lower_function` skips
