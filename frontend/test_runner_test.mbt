@@ -130,9 +130,48 @@ test "test_runner: async and parameterized tests are rejected" {
   expect_test_failure(
     "async test \"bad\" {\n  assert_true(true)\n}", "async tests are not supported",
   )
+  // A single positional parameter of a non-struct type has no
+  // harness value the subset can supply.
   expect_test_failure(
-    "test \"bad\" (x : Int) {\n  assert_eq(x, 1)\n}", "parameterized tests are not supported",
+    "test \"bad\" (x : Int) {\n  assert_eq(x, 1)\n}", "parameterized test 'x' has unsupported type 'Int'",
   )
+  expect_test_failure(
+    "test \"bad\" (x : Int, y : Int) {\n  assert_eq(x, 1)\n}", "parameterized tests are not supported",
+  )
+}
+
+///|
+test "test_runner: a bench-parameterized test injects a fresh Bench" {
+  // The single supported parameterized shape is `(it : @bench.T)`;
+  // `T` is `Bench`'s `#alias(T)`, and the subset constructs one
+  // `Bench` per test like `moon test` does.
+  let ir = @frontend.compile_test_main_with_imports(
+    (
+      #|import { "moonbitlang/core/bench" @bench }
+      #|test "bench array conversions Int32 n=32" (it : @bench.T) {
+      #|  it.keep(42)
+      #|}
+    ),
+    Map([
+      (
+        "moonbitlang/core/bench",
+        (
+          #|#alias(T)
+          #|pub struct Bench { buffer : Int32 }
+          #|pub fn Bench::Bench() -> Bench {
+          #|  { buffer: 0, }
+          #|}
+          #|pub fn[Any] Bench::keep(self : Bench, value : Any) -> Unit {
+          #|  ()
+          #|}
+        ),
+      ),
+    ]),
+  ).to_string() catch {
+    FrontendError(message) => fail("unexpected FrontendError: " + message)
+  }
+  assert_has(ir, "define void @mbtest_0()")
+  assert_has(ir, "call ptr @bench__Bench__Bench()")
 }
 
 ///|

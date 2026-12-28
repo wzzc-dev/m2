@@ -1763,12 +1763,15 @@ priv struct SubProgram {
 /// One top-level `test` block (parser `TopTest`): no expected
 /// value, only a body expression. `name` is the optional test
 /// name as decoded UTF-16 code units (`Some` for
-/// `test "name" { ... }`, `None` for `test { ... }`); `params`
-/// is always absent in the subset (parameterized and `async`
-/// tests are rejected at extraction).
+/// `test "name" { ... }`, `None` for `test { ... }`). `params`
+/// carries the declared parameters of a parameterized test
+/// (only the single `(it : @bench.T)` bench shape is supported);
+/// empty for a parameterless test. `async` tests are rejected
+/// at extraction.
 priv struct SubTest {
   name : Array[Int32]?
   body : SubExpr
+  params : Array[(String, Ty)]
 }
 
 ///|
@@ -4448,6 +4451,38 @@ fn extract_fun_params(
   }
   let _ = what
   (params, kinds)
+}
+
+///|
+/// Extract a parameterized `test` block's parameter list. Only
+/// the single positional `(it : @bench.T)` bench shape is
+/// supported: `check_test_body` injects a fresh `Bench` for it.
+/// Anything else (multiple parameters, labelled/optional/
+/// discarded spellings, a missing annotation) keeps the
+/// rejection, since there is no other test-harness value the
+/// subset can supply.
+fn extract_test_params(
+  parameters : @list.List[@syntax.Parameter],
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> Array[(String, Ty)] raise FrontendError {
+  let list = parameters.to_array()
+  if list.length() != 1 {
+    raise error_at(loc, "parameterized tests are not supported in the subset")
+  }
+  match list[0] {
+    @syntax.Positional(binder~, ty~) =>
+      match ty {
+        Some(ty) => [(binder.name, extract_type(ty, [], ctx))]
+        None =>
+          raise error_at(
+            binder.loc,
+            "parameter '\{binder.name}' needs an explicit type annotation in the subset",
+          )
+      }
+    _ =>
+      raise error_at(loc, "parameterized tests are not supported in the subset")
+  }
 }
 
 ///|
@@ -15768,6 +15803,35 @@ fn derive_trait_names(
 /// `#alias("_[_]")` or `#as_free_fn(deprecated="...")` declare no
 /// alias. Both attributes expose the same qualified spelling
 /// (`Type::alias`), so both are indexed.
+
+///|
+/// The alias spellings declared by a `#alias(Name)` attribute on
+/// a type declaration (`#alias(T)` on `struct Bench`), distinct
+/// from `#as_free_fn` function aliases. Only bare identifier
+/// payloads count; a string payload names a deprecation note.
+fn type_alias_names(attrs : @list.List[@attribute.Attribute]) -> Array[String] {
+  let names : Array[String] = []
+  for attr in attrs.to_array() {
+    match attr.parsed {
+      Some(@attribute.Apply(id, props)) =>
+        if id.name == "alias" {
+          for prop in props {
+            match prop {
+              @attribute.Expr(@attribute.Ident(inner)) =>
+                if !names.contains(inner.name) {
+                  names.push(inner.name)
+                }
+              _ => ()
+            }
+          }
+        }
+      _ => ()
+    }
+  }
+  names
+}
+
+///|
 fn free_fn_alias_names(
   attrs : @list.List[@attribute.Attribute],
 ) -> Array[String] {
@@ -16765,6 +16829,9 @@ fn extract_program_with_prefix(
   // builtin are skipped here; `extract_fun` still rejects them.
   let builtin_methods : Map[String, String] = Map([])
   let builtin_method_arities : Map[String, Int32] = Map([])
+  // `#alias(Name)` type aliases of direct imports, seeded into
+  // the `ctx.type_aliases` table at its construction below.
+  let ctx_type_aliases : Map[String, SubTypeAlias] = Map([])
   for impl_ in impls {
     match impl_ {
       TopFuncDef(fun_decl~, ..) =>
@@ -16850,6 +16917,27 @@ fn extract_program_with_prefix(
         let imp_impls = parse_impls(imp_rewritten)
         for impl_ in imp_impls {
           match impl_ {
+            TopTypeDef(decl) =>
+              // A `#alias(Name)` on an imported struct/enum
+              // (`#alias(T)` on `Bench`) seeds the importing
+              // package's `type_aliases` under the import's
+              // mangled prefix, so qualified uses (`@bench.T`)
+              // expand to the real declaration's mangled name.
+              if cfg_accepted(decl.attrs, target) && decl.params.length() == 0 {
+                match decl.components {
+                  Record(..) | TupleStruct(_) | Variant(_) =>
+                    for alias_ in type_alias_names(decl.attrs) {
+                      let key = imp.alias_ + "__" + alias_
+                      if !ctx_type_aliases.contains(key) {
+                        ctx_type_aliases.set(key, {
+                          params: [],
+                          target: TyNamed(imp.alias_ + "__" + decl.tycon),
+                        })
+                      }
+                    }
+                  _ => ()
+                }
+              }
             TopFuncDef(fun_decl~, ..) =>
               if cfg_accepted(fun_decl.attrs, target) &&
                 intrinsic_attr_name_no_raise(fun_decl) is None {
@@ -16915,7 +17003,7 @@ fn extract_program_with_prefix(
     builtin_methods,
     builtin_method_arities,
     imported_methods,
-    type_aliases: Map([]),
+    type_aliases: ctx_type_aliases,
     declared_types: [],
     abstract_aliases: Map([]),
     declared_traits: [],
@@ -17066,6 +17154,35 @@ fn extract_program_with_prefix(
         if cfg_accepted(decl.attrs, target) {
           match decl.components {
             Alias(target_ty) => register_type_alias(decl, target_ty, ctx)
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  // `#alias(Name)` on a struct/enum declaration (`#alias(T)` on
+  // core's `Bench`) registers the alias spelling as a zero-argument
+  // type alias to the declaration's effective internal name, so
+  // qualified uses (`@bench.T`) expand through the same
+  // `extract_type` alias arm as `type` aliases. Generic
+  // declarations keep the rejection: their alias would need the
+  // type arguments the alias spelling does not carry.
+  for impl_ in impls {
+    match impl_ {
+      TopTypeDef(decl) =>
+        if cfg_accepted(decl.attrs, target) {
+          match decl.components {
+            Record(..) | TupleStruct(_) | Variant(_) if decl.params.length() ==
+              0 =>
+              for alias_ in type_alias_names(decl.attrs) {
+                let key = decl_type_prefix(ctx) + alias_
+                if !ctx.type_aliases.contains(key) {
+                  ctx.type_aliases.set(key, {
+                    params: [],
+                    target: TyNamed(decl_type_prefix(ctx) + decl.tycon),
+                  })
+                }
+              }
             _ => ()
           }
         }
@@ -17234,12 +17351,9 @@ fn extract_program_with_prefix(
             )
           None => ()
         }
-        match params {
-          Some(_) =>
-            raise error_at(
-              loc, "parameterized tests are not supported in the subset",
-            )
-          None => ()
+        let test_params = match params {
+          Some(parameter_list) => extract_test_params(parameter_list, loc, ctx)
+          None => []
         }
         check_attrs_accepted(attrs, "test", loc)
         // `#skip` marks the test as not to run; drop it entirely
@@ -17252,7 +17366,11 @@ fn extract_program_with_prefix(
             Some((raw_name, _)) => Some(decode_string_literal(raw_name, loc))
             None => None
           }
-          tests.push({ name: test_name, body: extract_expr(expr, ctx), })
+          tests.push({
+            name: test_name,
+            body: extract_expr(expr, ctx),
+            params: test_params,
+          })
         }
       }
       TopTypeDef(decl) =>

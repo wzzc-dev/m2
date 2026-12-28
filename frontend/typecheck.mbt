@@ -28304,8 +28304,40 @@ fn check_test_body(
   ctx : CheckCtx,
 ) -> TypedFunc raise FrontendError {
   let name = "mbtest_" + index.to_string()
+  // A parameterized test takes one harness value (the bench `T`
+  // alias of core's `Bench` struct); `moon test` supplies a fresh
+  // instance per test. The subset injects the same shape: a
+  // zero-argument `Bench::Bench()` construction bound to the
+  // declared parameter name, checked as an ordinary `let` so the
+  // body's calls (`it.bench(...)`, `it.keep(...)`) resolve through
+  // the normal `builtin_methods` dispatch. Only the bench shape
+  // is supported: a parameter whose type resolves to any other
+  // struct has no constructor the subset can supply.
+  let mut body_expr = test_decl.body
+  for pair in test_decl.params {
+    let (param_name, param_ty) = pair
+    let resolved = resolve_decl_ty(param_ty, ctx)
+    let bench_name = match resolved {
+      TyStruct(bench) => bench
+      _ =>
+        raise FrontendError(
+          "parameterized test '\{param_name}' has unsupported type '\{ty_name(resolved)}' in the subset",
+        )
+    }
+    if !ctx.structs.contains(bench_name) {
+      raise FrontendError(
+        "parameterized test '\{param_name}' has unsupported type '\{ty_name(resolved)}' in the subset",
+      )
+    }
+    body_expr = SLet(
+      param_name,
+      Some(param_ty),
+      SCall(bench_name + "::" + last_segment(bench_name), []),
+      body_expr,
+    )
+  }
   let body = check_expr_mut_try(
-    test_decl.body,
+    body_expr,
     Map([]),
     Map([]),
     [],
@@ -36551,6 +36583,7 @@ fn check_program_with_imports(
         qualified_variants,
         reexported_variant_forms,
       ),
+      params: test_decl.params,
     })
   }
   // Fold the importing package's deferred constants now that the
