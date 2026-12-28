@@ -4170,11 +4170,24 @@ fn Lowerer::bind_pattern_inner(
         ResEnum(enum_name) => {
           let variants = self.enum_variant_decls(enum_name)
           let mut variant_args : Array[Ty] = []
+          let mut found = false
           for decl in variants {
-            if decl.name == variant {
+            // A bare variant pattern (`String(string)`) extracted
+            // without a package prefix resolves against the
+            // scrutinee's own enum: declarations in an imported
+            // package prefix their variants (`json__String`), so
+            // look the variant up by bare name too (mirroring
+            // `test_pattern` and `check_pattern`).
+            if decl.name == variant || last_segment(decl.name) == variant {
               variant_args = decl.args
+              found = true
               break
             }
+          }
+          if !found {
+            raise FrontendError(
+              "internal lowering error: unknown variant '\{variant}' in pattern",
+            )
           }
           if arg_pats.length() > variant_args.length() {
             raise FrontendError(
