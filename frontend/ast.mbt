@@ -3594,12 +3594,21 @@ fn variant_name_for_type(type_name : String, variant : String) -> String {
 /// extra info) to its mangled variant name. The package must be
 /// imported; an unimported alias is rejected like every other
 /// qualified spelling. Built-in variants are never prefixed.
+/// `@builtin` is the prelude package: a same-named
+/// `Type::Type` associated constructor (`@builtin.Hasher(seed=0)`)
+/// is a local builtin-receiver declaration, so it resolves to the
+/// bare `Type::Type` spelling and the caller routes it through
+/// `builtin_methods`; any other `@builtin` spelling keeps the
+/// unimported rejection.
 fn resolve_qualified_variant(
   ctx : ExtractCtx,
   pkg : String,
   variant : String,
   loc : @basic.Location,
 ) -> String raise FrontendError {
+  if pkg == "builtin" && ctx.builtin_methods.contains(variant + "::" + variant) {
+    return variant
+  }
   let mut found = false
   for imp in ctx.imports {
     if imp.alias_ == pkg {
@@ -8076,6 +8085,25 @@ fn extract_expr(
                       Some(internal) if arguments.length() == 0 =>
                         return SCall(internal, arguments)
                       _ => ()
+                    }
+                  // `@builtin.Type(args)` for a declared builtin-
+                  // receiver associated constructor (the prelude
+                  // package is never imported, but the declaration
+                  // lives in this package): route like the
+                  // `Type::method` arm, preserving labelled
+                  // arguments (`@builtin.Hasher(seed=0)`).
+                  Package(pkg) if pkg == "builtin" =>
+                    match
+                      ctx.builtin_methods.get(
+                        constr.name.name + "::" + constr.name.name,
+                      ) {
+                      Some(internal) =>
+                        if labelled.length() != 0 {
+                          return SLabelledCall(internal, arguments, labelled)
+                        } else {
+                          return SCall(internal, arguments)
+                        }
+                      None => ()
                     }
                   _ => ()
                 }

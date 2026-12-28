@@ -158,6 +158,43 @@ test "methods-block: Hasher struct methods dispatch through builtin_methods" {
 }
 
 ///|
+test "methods-block: @builtin.Hasher(seed=) resolves to the local constructor (census 61270:16)" {
+  // Core's hash tests spell the constructor `@builtin.Hasher(seed=0)`
+  // even though the declaration lives in the same package; the
+  // prelude `builtin` package is never imported, so the spelling
+  // routes through `builtin_methods` like the bare form.
+  let source =
+    #|struct Hasher {
+    #|  mut acc : UInt32
+    #|}
+    #|pub fn Hasher::Hasher(seed~ : Int32 = 0) -> Hasher {
+    #|  { acc: 0U, }
+    #|}
+    #|pub fn Hasher::finalize(self : Hasher) -> UInt32 {
+    #|  self.acc
+    #|}
+    #|fn hash_one() -> UInt32 {
+    #|  let h = @builtin.Hasher(seed=0)
+    #|  h.finalize()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @Hasher__Hasher(")
+  assert_has(ir, "define i32 @hash_one()")
+}
+
+///|
+test "methods-block: @builtin undeclared constructor stays rejected" {
+  expect_failure(
+    (
+      #|fn f() -> Int {
+      #|  @builtin.Nope(1)
+      #|}
+    ),
+    "uses unimported package 'builtin'",
+  )
+}
+
+///|
 test "methods-block: Hasher associated constructor in qualified spelling" {
   let source =
     #|struct Hasher {
