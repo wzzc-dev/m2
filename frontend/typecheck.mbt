@@ -7159,6 +7159,7 @@ fn builtin_receiver_of(ty : ResTy, ctx : CheckCtx) -> String? {
     ResReadOnlyArray(_) => Some("ReadOnlyArray")
     ResUninitializedArray(_) => Some("UninitializedArray")
     ResError => Some("Error")
+    ResObject(name) => Some("&" + name)
     ResSourceLoc => Some("SourceLoc")
     ResV128 => Some("V128")
     ResStruct(name) =>

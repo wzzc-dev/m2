@@ -384,16 +384,17 @@ test "errors: unsupported patterns and match guards" {
   // Alias patterns (`0 as y`) extract and bind; a literal arm
   // never binds `y`, so the body must not reference it.
   let _ = ir_of(alias_pattern)
+  // Typed patterns (`(y : Int)`) extract now (see
+  // typed_pattern_test.mbt); the annotation is unwrapped at
+  // extraction and the binder takes the scrutinee's type.
   let typed_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
-    #|    (y : Int) => 1
-    #|    _ => 2
+    #|    0 => 0
+    #|    (y : Int) => y
     #|  }
     #|}
-  expect_failure(
-    typed_pattern, "typed patterns are not supported in the subset",
-  )
+  let _ = ir_of(typed_pattern)
   // String literal patterns are supported on `String` scrutinees
   // now (see match_patterns_test.mbt); a string literal against an
   // `Int` scrutinee is still rejected.

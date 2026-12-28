@@ -296,13 +296,14 @@ test "default trait impl without a 'for' type is a blanket impl" {
 test "method block on a user-defined receiver with a wrong first parameter is rejected" {
   // #490: user-defined struct/enum receivers dispatch like the
   // builtins; a first parameter that does not spell the receiver
-  // type keeps the rejection.
+  // type keeps the rejection. A trait-object receiver spells
+  // itself `&Logger`, which the error message now keeps verbatim.
   let source =
-    #|pub fn &Logger::write_object(self : &Logger, obj : Int) -> Unit {
+    #|pub fn &Logger::write_object(self : Int, obj : Int) -> Unit {
     #|  ()
     #|}
     #|fn main() -> Int { 1 }
   expect_failure(
-    source, "method 'Logger::write_object' first parameter must be 'Logger'",
+    source, "method '&Logger::write_object' first parameter must be '&Logger'",
   )
 }

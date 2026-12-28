@@ -2563,10 +2563,27 @@ fn has_builtin_method_with_arity(
 
 ///|
 fn builtin_receiver_key(type_name : String) -> String {
-  let sep = type_name.find("__")
-  match sep {
-    Some(index) => type_name.substring(start=index + 2)
-    None => type_name
+  if type_name.starts_with("&") {
+    "&" + builtin_receiver_key(type_name.substring(start=1))
+  } else {
+    let sep = type_name.find("__")
+    match sep {
+      Some(index) => type_name.substring(start=index + 2)
+      None => type_name
+    }
+  }
+}
+
+///|
+/// The internal declaration name for a receiver spelling, with a
+/// trait-object `&` prefix stripped: `&Logger::write_object` is
+/// keyed under `&Logger` for dispatch, but `&` is not a legal
+/// LLVM identifier, so the emitted function is `Logger__write_object`.
+fn builtin_internal_receiver_name(receiver : String) -> String {
+  if receiver.starts_with("&") {
+    receiver.substring(start=1)
+  } else {
+    receiver
   }
 }
 
@@ -4716,8 +4733,13 @@ fn extract_pattern(
           SPArray(head, tail, rest_name)
         }
       }
-    Constraint(loc~, ..) =>
-      raise error_at(loc, "typed patterns are not supported in the subset")
+    Constraint(pat~, ..) =>
+      // A typed pattern (`Some(x : Int)`, `[x : Int, ..]`, ...):
+      // extract the inner pattern; the annotation only narrows
+      // the scrutinee-derived binding type, which the subset
+      // already infers from the scrutinee, so it is not carried
+      // further (mirroring the `Let` unwrap for `let x : T = e`).
+      extract_pattern(pat, ctx)
     Constr(constr~, args~, is_open~, loc~) => {
       // An open pattern (`Variant(first, ..)`) binds only the
       // leading arguments; the variant's remaining payloads are
@@ -13698,7 +13720,8 @@ fn extract_fun(
   // and the qualified call spelling resolves through
   // `ctx.builtin_methods`. Plain functions keep the bare name.
   let bare_name = match receiver {
-    Some(recv) => recv + "::" + fun_decl.name.name
+    Some(recv) =>
+      builtin_internal_receiver_name(recv) + "::" + fun_decl.name.name
     None => fun_decl.name.name
   }
   {
@@ -13760,6 +13783,11 @@ fn extract_fun(
 /// and any qualified or user-defined receiver return `None` and
 /// keep the `methods/impl blocks are not supported` rejection.
 fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
+  // A trait-object receiver (`&Logger::write_object`) keeps the
+  // `&` spelling: the declaration name, `builtin_methods` key and
+  // dispatch lookup all use `&Logger`, so a dot call on a
+  // `ResObject` receiver routes through the same table.
+  let object_prefix = if type_name.is_object { "&" } else { "" }
   match type_name.name {
     @syntax.Dot(pkg~, id~) =>
       // A qualified receiver (`@splitmix.RandomState::pick` in
@@ -13767,7 +13795,7 @@ fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
       // mangled `pkg__Name` spelling is the declaration's key in
       // the merged program, and `is_receiver_type` matches the
       // `Self` annotation through `receiver_matches_instance`.
-      Some(imported_name(pkg, id))
+      Some(object_prefix + imported_name(pkg, id))
     @syntax.Ident(name~) =>
       match name {
         "Bool"
@@ -13814,7 +13842,7 @@ fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
         // associated `Hasher::Hasher(seed~)` constructor) extract
         // through the same path and dispatch on
         // `ResStruct("Hasher")`.
-        | "Hasher" => Some(name)
+        | "Hasher" => Some(object_prefix + name)
         // User-defined struct/enum types also spell methods as
         // `Type::method` in core (`Coroutine::wake`, `Cond::wait`):
         // the declaration extracts as an ordinary function named
@@ -13822,7 +13850,7 @@ fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
         // `builtin_methods` only when such a declaration exists
         // (see `builtin_receiver_of`); every other struct keeps
         // the impl path.
-        _ => Some(name)
+        _ => Some(object_prefix + name)
       }
     _ => None
   }
@@ -13835,6 +13863,7 @@ fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
 /// unreachable for the scalar arms used by `extract_fun`.
 fn receiver_ty(receiver : String) -> Ty {
   match receiver {
+    _ if receiver.starts_with("&") => TyObject(receiver.substring(start=1))
     "Error" => TyError
     "SourceLoc" => TySourceLoc
     "V128" => TyV128
@@ -13967,6 +13996,13 @@ fn is_receiver_type(receiver : String, self_ty : Ty) -> Bool {
     _ => ()
   }
   match receiver {
+    _ if receiver.starts_with("&") =>
+      // A trait-object receiver (`&Logger::write_object`): the
+      // first parameter spells the same object type.
+      match self_ty {
+        TyObject(name) => name == receiver.substring(start=1)
+        _ => false
+      }
     "Bool" =>
       match self_ty {
         TyBool => true
@@ -16750,9 +16786,14 @@ fn extract_program_with_prefix(
                         Some(alias_) =>
                           imported_name(
                             alias_,
-                            recv + "::" + fun_decl.name.name,
+                            builtin_internal_receiver_name(recv) +
+                            "::" +
+                            fun_decl.name.name,
                           )
-                        None => recv + "::" + fun_decl.name.name
+                        None =>
+                          builtin_internal_receiver_name(recv) +
+                          "::" +
+                          fun_decl.name.name
                       }
                       let param_count = match fun_decl.decl_params {
                         Some(parameter_list) => parameter_list.length()
@@ -16826,7 +16867,9 @@ fn extract_program_with_prefix(
                         if !builtin_methods.contains(key) {
                           let internal_name = imported_name(
                             imp.alias_,
-                            recv + "::" + fun_decl.name.name,
+                            builtin_internal_receiver_name(recv) +
+                            "::" +
+                            fun_decl.name.name,
                           )
                           let param_count = match fun_decl.decl_params {
                             Some(parameter_list) => parameter_list.length()
