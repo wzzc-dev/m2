@@ -19151,6 +19151,22 @@ fn intrinsic_body(
       }
       SIterRev(SVar(params[0].0))
     }
+    "%array.rev_iter" => {
+      // Core `Array::rev_iter` (core `builtin/array.mbt`): the
+      // chain-root intrinsic spelling of the ordinary
+      // `.rev_iter()` method, desugared to the same `SIterRev`
+      // node (the `ResArray` arm of the typecheck already handles
+      // it). `Array::rev_iter` is not yet in a released moonc, so
+      // the declaration is `#intrinsic` + `#warnings` gated in
+      // core; the subset knows it directly.
+      if !is_receiver("Array") {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+      SIterRev(SVar(params[0].0))
+    }
     "%readonlyarray.get_opt" => {
       if !is_receiver("ReadOnlyArray") {
         raise error_at(
@@ -20833,6 +20849,15 @@ fn intrinsic_return_type(
         raise error_at(
           loc,
           "intrinsic '\{intrinsic}' is only defined on BytesView in the subset, found receiver '\{receiver_name}'",
+        )
+      }
+    "%array.rev_iter" =>
+      if receiver_name == "Array" {
+        TyIter(elem_of("elem"))
+      } else {
+        raise error_at(
+          loc,
+          "intrinsic '\{intrinsic}' is only defined on Array in the subset, found receiver '\{receiver_name}'",
         )
       }
     "%readonlyarray.get_opt" =>
