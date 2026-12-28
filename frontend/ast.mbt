@@ -1091,6 +1091,11 @@ priv enum SubExpr {
   /// only accepts non-raising closures (the same restriction as
   /// `FixedArray::makei`).
   SArrayMakei(SubExpr, SubExpr)
+  /// `Array::make(len, init)` (core): an `Array[T]` of `len`
+  /// copies of `init`; `len <= 0` yields the empty array. The
+  /// element type comes from `expected` (annotation or call
+  /// context), falling back to the initializer's type.
+  SArrayMake(SubExpr, SubExpr)
   /// `FixedArray::from_array(xs)` (core): an independent
   /// `FixedArray[T]` copy of an `Array[T]` (or `ArrayView` /
   /// `MutArrayView` / `FixedArray` source).
@@ -1291,6 +1296,10 @@ priv enum SubExpr {
   /// `Iter::to_array`, alias `collect`): consumes the iterator and
   /// returns a fresh `Array[T]`.
   SIterCollect(SubExpr)
+  /// `bytes.to_fixedarray(len?)` (core `Bytes::to_fixedarray`): a
+  /// fresh `FixedArray[Byte]` of `len` (or the whole input when
+  /// `len` is absent); `len` outside `0..=length` traps.
+  SBytesToFixedArray(SubExpr, SubExpr?)
   /// `it.count()` / `it.length()` on an `Iter[T]` (core `Iter::count`,
   /// alias `length`): consumes the iterator and returns `Int`.
   SIterCount(SubExpr)
@@ -1369,6 +1378,15 @@ priv enum SubParamKind {
   Labelled
   Optional(SubExpr)
   QuestionOptional
+  /// A parameter named by the declaration's `#callsite(autofill(...))`
+  /// attribute (core's `loc~ : SourceLoc` / `args_loc~ : ArgsLoc` on
+  /// `debug.assert_eq`, `inspect`, `Test::snapshot`, ...). The
+  /// compiler injects the call-site location, so a caller may omit
+  /// it: typecheck fills the gap with a `%null_loc` placeholder
+  /// (`SourceLoc`/`ArgsLoc` are opaque `ptr` placeholders in the
+  /// subset, like every other compiler-injected location value).
+  /// An explicitly supplied labelled argument still binds normally.
+  Autofill
 }
 
 ///|
@@ -3475,6 +3493,12 @@ fn resolve_qualified_variant(
     }
   }
   if !found {
+    // A test file may qualify a local variant through the package's
+    // own alias (`@aes.Cipher(...)` in aes's tests): the bare name
+    // is the declaration itself, as in `resolve_qualified_name`.
+    if ctx.local_decl_names.contains(variant) {
+      return variant
+    }
     raise error_at(
       loc,
       "qualified constructor '\{pkg}::\{variant}' uses unimported package '\{pkg}' in the subset",
@@ -4294,11 +4318,62 @@ fn extract_quantifiers(
 /// defaults in core builtin are literals, and a default
 /// referencing an earlier parameter is rejected by the bound-name
 /// check (the name is unbound at extraction).
+/// The parameter names named by the declaration's
+/// `#callsite(autofill(...))` attribute, in declaration order.
+/// Each operand is a bare identifier (`#callsite(autofill(loc))`,
+/// `#callsite(autofill(args_loc, loc))`); any other payload shape
+/// is rejected by name so an unsupported callsite form is never
+/// silently dropped. A declaration with no `#callsite` attribute
+/// yields no names.
+fn autofill_param_names(
+  attrs : @list.List[@attribute.Attribute],
+  loc : @basic.Location,
+) -> Array[String] raise FrontendError {
+  let names : Array[String] = []
+  for attr in attrs.to_array() {
+    if attr_full_name(attr) == Some("callsite") {
+      match attr.parsed {
+        Some(@attribute.Apply(_, props)) =>
+          for prop in props.to_array() {
+            match prop {
+              @attribute.Expr(@attribute.Apply(id, args)) if id.name == "autofill" =>
+                for arg in args.to_array() {
+                  match arg {
+                    @attribute.Expr(@attribute.Ident(name)) =>
+                      if !names.contains(name.name) {
+                        names.push(name.name)
+                      }
+                    _ =>
+                      raise error_at(
+                        loc,
+                        "#callsite(autofill(...)) operands must be parameter names in the subset",
+                      )
+                  }
+                }
+              _ =>
+                raise error_at(
+                  loc,
+                  "unsupported '#callsite' form in the subset: only '#callsite(autofill(...))' is supported",
+                )
+            }
+          }
+        _ =>
+          raise error_at(
+            loc,
+            "unsupported '#callsite' form in the subset: only '#callsite(autofill(...))' is supported",
+          )
+      }
+    }
+  }
+  names
+}
+
 fn extract_fun_params(
   parameters : @list.List[@syntax.Parameter],
   type_params : Array[String],
   what : String,
   ctx : ExtractCtx,
+  autofill : Array[String],
 ) -> (Array[(String, Ty)], Array[SubParamKind]) raise FrontendError {
   let params : Array[(String, Ty)] = []
   let kinds : Array[SubParamKind] = []
@@ -4344,7 +4419,12 @@ fn extract_fun_params(
         }
         check_dup(binder.name, binder.loc)
         params.push((binder.name, param_ty))
-        kinds.push(Labelled)
+        // A `#callsite(autofill(...))` parameter is a labelled
+        // parameter the compiler injects at each call site; the
+        // caller may omit it (typecheck fills a placeholder).
+        kinds.push(
+          if autofill.contains(binder.name) { Autofill } else { Labelled },
+        )
       }
       @syntax.Optional(binder~, default~, ty~) => {
         let param_ty = match ty {
@@ -4572,7 +4652,8 @@ fn is_byte_pattern_helper(name : String) -> Bool {
     | "u32le" | "u32be"
     | "u64le" | "u64be"
     | "i32le" | "i32be"
-    | "i64le" | "i64be" => true
+    | "i64le" | "i64be"
+    | "v128le" => true
     _ => false
   }
 }
@@ -6033,6 +6114,26 @@ fn extract_expr(
               }
             }
             SInspect(arguments[0], content)
+          } else if name == "fail" && !is_bound(ctx, name) && !ctx.local_funcs.contains(name) {
+            // Core's `fail(msg, loc~)` (prelude `builtin`): the
+            // `loc~` argument is dropped (the subset has no
+            // source-location values), exactly as `@builtin.fail`
+            // above. Checked before the labelled-call early
+            // return so the labelled `loc~` does not route to
+            // `SLabelledCall` (no `fail` signature is registered).
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'fail' takes exactly one positional argument in the subset",
+              )
+            }
+            for (label, _, _) in labelled {
+              if label != "loc" {
+                raise error_at(
+                  loc, "'fail' does not take a '\{label}~' argument in the subset",
+                )
+              }
+            }
+            SPrim("%fail", arguments)
           } else if labelled.length() != 0 {
             return SLabelledCall(name, arguments, labelled)
           } else if name == "resume" {
@@ -6967,6 +7068,14 @@ fn extract_expr(
                 }
               } else if bare_receiver == "Array" {
                 match method_name.name {
+                  "make" => {
+                    if arguments.length() != 2 {
+                      raise error_at(
+                        loc, "'Array::make' takes exactly two arguments in the subset",
+                      )
+                    }
+                    SArrayMake(arguments[0], arguments[1])
+                  }
                   "makei" => {
                     if arguments.length() != 2 {
                       raise error_at(
@@ -9537,6 +9646,33 @@ fn extract_expr(
             // form, anything else is a declared method such as
             // core `Buffer::to_bytes`).
             SStringToBytes(extract_expr(self, ctx))
+          } else if method_name.name == "to_fixedarray" {
+            // `bytes.to_fixedarray(len?)`: at most one optional
+            // `len~` argument (`Labelled("len")` /
+            // `LabelledOption("len")`); no other shape.
+            let mut len_expr : SubExpr? = None
+            for arg in args.to_array() {
+              match arg.kind {
+                Labelled(label, ..) | LabelledOption(label~, ..) =>
+                  if label.name == "len" {
+                    if len_expr is Some(_) {
+                      raise error_at(
+                        loc, "duplicate 'len~' argument for '.to_fixedarray()' in the subset",
+                      )
+                    }
+                    len_expr = Some(extract_expr(arg.value, ctx))
+                  } else {
+                    raise error_at(
+                      loc, "'.to_fixedarray()' only takes a 'len~' argument in the subset, got '\{label.name}~'",
+                    )
+                  }
+                _ =>
+                  raise error_at(
+                    loc, "'.to_fixedarray()' takes an optional 'len~' argument in the subset",
+                  )
+              }
+            }
+            SBytesToFixedArray(extract_expr(self, ctx), len_expr)
           } else if method_name.name == "to_array" {
             if args.length() != 0 {
               raise error_at(
@@ -11356,6 +11492,7 @@ fn extract_fun(
         type_params,
         "function '\{fun_decl.name.name}'",
         ctx,
+        autofill_param_names(fun_decl.attrs, fun_decl.loc),
       )
     None => ([], [])
   }

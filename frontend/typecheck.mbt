@@ -340,6 +340,10 @@ priv enum TeKind {
   /// `i` in `0..<len`; `len <= 0` yields the empty array. The
   /// element type rides along.
   TEArrayMakei(TypedExpr, TypedExpr, ResTy)
+  /// `Array::make(len, init)` — `len` copies of `init`;
+  /// `len <= 0` yields the empty array. The element type rides
+  /// along (the lowering needs it to pick the payload kind).
+  TEArrayMake(TypedExpr, TypedExpr, ResTy)
   /// `FixedArray::from_array(xs)` — independent copy of an
   /// `Array`/`ArrayView`/`MutArrayView`/`FixedArray` source.
   TEFixedArrayFromArray(TypedExpr, ResTy)
@@ -567,6 +571,9 @@ priv enum TeKind {
   TEStringToBytes(TypedExpr)
   /// `bs.to_array()` — `Bytes` -> `Array[Byte]`.
   TEBytesToArray(TypedExpr)
+  /// `bs.to_fixedarray(len?)` — `Bytes` -> `FixedArray[Byte]`;
+  /// `len` is `None` for the whole input.
+  TEBytesToFixedArray(TypedExpr, TypedExpr?)
   /// `bs + other` — `Bytes` concatenation.
   TEBytesAdd(TypedExpr, TypedExpr)
   /// `a + b` — `Array[T]` concatenation (fresh array holding the
@@ -1113,7 +1120,10 @@ fn resolve_labelled_args(
             raise FrontendError(
               "call to '\{callee_desc}': parameter '\{label}~' is not a labelled parameter",
             )
-          Labelled => {
+          Labelled | Autofill => {
+            // An `Autofill` parameter supplied explicitly binds
+            // like a labelled one; only a *missing* one is
+            // compiler-injected (see the gap fill below).
             if is_question {
               raise FrontendError(
                 "call to '\{callee_desc}': parameter '\{label}~' does not take the '?' form",
@@ -1158,6 +1168,7 @@ fn resolve_labelled_args(
           )
         Optional(default) => resolved.push((default, "default", i))
         QuestionOptional => resolved.push((SEnumConstr("None", []), "none", i))
+        Autofill => resolved.push((SPrim("%null_loc", []), "autofill", i))
       }
       used[i] = true
     }
@@ -1178,6 +1189,18 @@ fn has_optional_param(sig : FuncSig) -> Bool {
   sig.param_kinds.any(fn(kind) {
     match kind {
       Optional(_) | QuestionOptional => true
+      _ => false
+    }
+  })
+}
+
+/// Whether a signature declares any `#callsite(autofill(...))`
+/// parameter (whose gaps `resolve_labelled_args` fills with a
+/// `%null_loc` placeholder), so a call may omit it.
+fn has_autofill_param(sig : FuncSig) -> Bool {
+  sig.param_kinds.any(fn(kind) {
+    match kind {
+      Autofill => true
       _ => false
     }
   })
@@ -1561,6 +1584,23 @@ fn check_generic_labelled_args(
         )
         typed_args.push(typed)
       }
+      "autofill" => {
+        // A missing `#callsite(autofill(...))` parameter: the
+        // compiler-injected location placeholder. The parameter
+        // type is an opaque location type (never a type variable
+        // or a function type), so the placeholder types directly.
+        let substituted = subst_ty(
+          raw_sig.params[param_index],
+          raw_sig.type_params,
+          partial_bindings_values(raw_sig.type_params, bindings),
+        )
+        typed_args.push(
+          mk(
+            TEPrim("%null_loc", []),
+            ty_to_res_defer(resolve_decl_ty(substituted, ctx)),
+          ),
+        )
+      }
       _ => {
         let substituted = subst_ty(
           raw_sig.params[param_index],
@@ -1843,6 +1883,22 @@ fn check_generic_labelled_method_args(
         )
         typed_args.push(typed)
       }
+      "autofill" => {
+        // A missing `#callsite(autofill(...))` parameter (e.g. a
+        // `loc~` on a generic method): the compiler-injected
+        // location placeholder.
+        let substituted = subst_ty(
+          raw_sig.params[param_index],
+          raw_sig.type_params,
+          partial_bindings_values(raw_sig.type_params, bindings),
+        )
+        typed_args.push(
+          mk(
+            TEPrim("%null_loc", []),
+            ty_to_res_defer(resolve_decl_ty(substituted, ctx)),
+          ),
+        )
+      }
       _ => ()
     }
   }
@@ -2121,6 +2177,13 @@ fn check_resolved_labelled_args(
           mk(TEEnumConstr(instance, "None", []), ResEnum(instance)),
         )
       }
+      "autofill" => {
+        // A missing `#callsite(autofill(...))` parameter: the
+        // compiler-injected `SourceLoc`/`ArgsLoc` placeholder
+        // (`inner` is the declared opaque location type, so
+        // `ty_to_res_defer` yields `ResSourceLoc`/`ResArgsLoc`).
+        typed_args.push(mk(TEPrim("%null_loc", []), ty_to_res_defer(inner)))
+      }
       _ => ()
     }
   }
@@ -2334,6 +2397,7 @@ fn ty_to_res_rest(ty : Ty) -> ResTy raise FrontendError {
         "unresolved generic named type '\{name}': instantiation was not resolved",
       )
     TyVar(name) => {
+      eprintln("DIAG UNRESOLVED TyVar@rest: \{name}")
       raise FrontendError(
         "unresolved type parameter '\{name}': generic function was not instantiated",
       )
@@ -2362,10 +2426,12 @@ fn ty_to_res_rest(ty : Ty) -> ResTy raise FrontendError {
     TyArgsLoc => ResArgsLoc
     TyAny => ResAny
     TyObject(name) => ResObject(name)
-    TyVar(name) =>
+    TyVar(name) => {
+      eprintln("DIAG UNRESOLVED TyVar: \{name}")
       raise FrontendError(
         "unresolved type parameter '\{name}': generic function was not instantiated",
       )
+    }
   }
 }
 
@@ -4277,7 +4343,13 @@ fn unify_ty(
     TyFn(params, ret, raising) =>
       match actual {
         TyFn(other_params, other_ret, other_raising) => {
-          if !ty_eq_opt(raising, other_raising) ||
+          // The error channel is matched by raising flag only:
+          // a closure checked against a hinted function type
+          // carries the generic `Failure` marker, not the
+          // callee's specific error type (`AesError`). Two
+          // concrete error types on both sides are unified as
+          // before.
+          if (raising is Some(_)) != (other_raising is Some(_)) ||
             params.length() != other_params.length() {
             raise FrontendError(
               "\{context}: expected \{ty_name(pattern)}, found \{ty_name(actual)}",
@@ -4290,8 +4362,7 @@ fn unify_ty(
           }
           unify_ty(ret, other_ret, bindings, context)
           match (raising, other_raising) {
-            (Some(e), Some(o)) => unify_ty(e, o, bindings, context)
-            (None, None) => ()
+            (Some(e), Some(o)) if e is TyNamed(_) && o is TyNamed(_) => unify_ty(e, o, bindings, context)
             _ => ()
           }
         }
@@ -4569,6 +4640,25 @@ fn type_has_trait_impl(
   }
   if trait_name == "Show" && show_shape {
     return true
+  }
+  // The prelude-injected `builtin` package is never merged into
+  // importing packages, so the `Eq` / `Debug` / `Hash` / `Compare`
+  // impls core declares for its scalar and view types (e.g.
+  // `impl Eq for String`, `impl Debug for String`) never land in
+  // `ctx.impls`. Accept exactly the shapes those declarations
+  // cover (measured from the pinned core; `StringBuilder` /
+  // `Hasher` / `Json` etc. keep the impl-table path).
+  let builtin_trait_shape = match concrete {
+    TyInt | TyInt64 | TyUInt | TyUInt64 | TyInt16 | TyUInt16 |
+    TyByte | TyChar | TyFloat | TyDouble | TyBool | TyString |
+    TyStringView | TyBytes | TyBytesView | TyUnit => true
+    _ => false
+  }
+  if builtin_trait_shape {
+    match trait_name {
+      "Eq" | "Debug" | "Hash" | "Compare" => return true
+      _ => ()
+    }
   }
   match impl_base_name(concrete) {
     Some(name) =>
@@ -6504,6 +6594,10 @@ fn collect_break_types(
       sub(len)
       sub(init)
     }
+    TEArrayMake(len, init, _) => {
+      sub(len)
+      sub(init)
+    }
     TEUninitMake(len, _) => sub(len)
     TEArrayUnsafeMakeUninit(len, _) => sub(len)
     TEFixedArrayMakei(len, fun, _) => {
@@ -6555,6 +6649,13 @@ fn collect_break_types(
     TEBytesFromArray(target_expr) => sub(target_expr)
     TEStringToBytes(target_expr) => sub(target_expr)
     TEBytesToArray(target_expr) => sub(target_expr)
+    TEBytesToFixedArray(target_expr, len_opt) => {
+      sub(target_expr)
+      match len_opt {
+        Some(len) => sub(len)
+        None => ()
+      }
+    }
     TEBytesAdd(lhs, rhs) => {
       sub(lhs)
       sub(rhs)
@@ -7561,6 +7662,14 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SBytesFromArray(target_expr) => expr_contains_break_to(target_expr, target)
     SBytesMakei(len, fun) =>
       expr_contains_break_to(len, target) || expr_contains_break_to(fun, target)
+    SBytesToFixedArray(target_expr, len_opt) => {
+      let mut found = expr_contains_break_to(target_expr, target)
+      match len_opt {
+        Some(len) => found = found || expr_contains_break_to(len, target)
+        None => ()
+      }
+      found
+    }
     SGetView(target_expr, start_opt, end_opt) => {
       let mut found = expr_contains_break_to(target_expr, target)
       match start_opt {
@@ -7726,6 +7835,9 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(offset, target) ||
       expr_contains_break_to(len, target)
     SFixedArrayMake(len, init) =>
+      expr_contains_break_to(len, target) ||
+      expr_contains_break_to(init, target)
+    SArrayMake(len, init) =>
       expr_contains_break_to(len, target) ||
       expr_contains_break_to(init, target)
     SUninitMake(len) => expr_contains_break_to(len, target)
@@ -8501,7 +8613,8 @@ fn check_builtin_method_call(
   // (positionals fill `Positional` parameters in order, labels
   // match by name, defaults / `None` fill the gaps). The
   // positional-only path below is unchanged.
-  if labelled.length() != 0 || has_optional_param(raw_sig) {
+  if labelled.length() != 0 || has_optional_param(raw_sig) ||
+    has_autofill_param(raw_sig) {
     if raw_sig.type_params.length() != 0 {
       // A generic method called with labelled/default arguments
       // (`logger.write_iter(self.iter())` on `&Logger::write_iter`
@@ -10760,6 +10873,7 @@ fn bind_pattern(
         "u64le" | "u64be" => env.set(binder, TyUInt64)
         "i32le" | "i32be" => env.set(binder, TyInt)
         "i64le" | "i64be" => env.set(binder, TyInt64)
+        "v128le" => env.set(binder, TyV128)
         _ => ()
       }
     SPArray(prefix, suffix, rest_name, _) => {
@@ -14831,6 +14945,22 @@ fn check_expr_mut_try_inner(
           seen, effects, resume_ty, ctx, expected, in_try,
         )
       }
+      // Core's `fn[T] fail(StringView, loc~ : SourceLoc) -> T
+      // raise Failure` is a prelude declaration the merged
+      // `builtin` surface never carries; resolve the bare
+      // spelling directly to the inline primitive (exactly what
+      // the `@builtin.fail` extraction produces), so `fail(msg)`
+      // in an instantiated generic body traps like the declared
+      // form. A local binding or a declared function named
+      // `fail` shadows it. `fail` takes one positional message;
+      // a labelled `loc~` (or any other labelled argument) is
+      // dropped by the primitive, matching `@builtin.fail`.
+      if name == "fail" && !env.contains(name) && !sigs.contains(name) {
+        return check_prim(
+          "%fail", arguments, ret_ty, env, mut_env, loops, sigs, generic, records,
+          seen, effects, resume_ty, ctx, expected, in_try,
+        )
+      }
       // Core's `fn[T] physical_equal(a : T, b : T) -> Bool =
       // "%refeq"` is a prelude declaration the merged `builtin`
       // surface never carries; resolve the bare spelling
@@ -14904,7 +15034,7 @@ fn check_expr_mut_try_inner(
       // defaults / `None` by `resolve_labelled_args`. (Extraction
       // only builds `SLabelledCall` when a labelled argument is
       // present; a plain `scaled(21)` stays an `SCall`.)
-      if has_optional_param(raw_sig) && raw_sig.type_params.length() == 0 {
+      if has_optional_param(raw_sig) || has_autofill_param(raw_sig) {
         let ordered = resolve_labelled_args(
           raw_sig.param_names,
           raw_sig,
@@ -14913,11 +15043,24 @@ fn check_expr_mut_try_inner(
           name,
           false,
         )
-        let typed_args = check_resolved_labelled_args(
-          ordered, raw_sig, env, mut_env, loops, sigs, ret_ty, generic, records,
-          seen, effects, resume_ty, ctx, in_try, name,
-        )
-        mk(TECall(name, typed_args), ty_to_res_defer(raw_sig.ret))
+        if raw_sig.type_params.length() == 0 {
+          let typed_args = check_resolved_labelled_args(
+            ordered, raw_sig, env, mut_env, loops, sigs, ret_ty, generic, records,
+            seen, effects, resume_ty, ctx, in_try, name,
+          )
+          mk(TECall(name, typed_args), ty_to_res_defer(raw_sig.ret))
+        } else {
+          // Generic callee with optional / autofill parameters
+          // (`debug.assert_eq(a, b)`: a `msg?` and an autofill
+          // `loc~` omitted from a positional call): resolve the
+          // gaps first, then bind the type parameters from the
+          // supplied arguments.
+          let (typed_args, instance, ret_res) = check_generic_labelled_args(
+            ordered, raw_sig, env, mut_env, loops, sigs, ret_ty, generic, records,
+            seen, effects, resume_ty, ctx, expected, in_try, name,
+          )
+          mk(TECall(instance, typed_args), ret_res)
+        }
       } else {
         if arguments.length() != raw_sig.params.length() {
           raise FrontendError(
@@ -15062,16 +15205,28 @@ fn check_expr_mut_try_inner(
                 // The return type may still mention an unbound
                 // variable (`K` in `(T) -> K`); the closure
                 // infers its return from the body, so a `Unit`
-                // placeholder hint is harmless there.
+                // placeholder hint is harmless there. The error
+                // type is carried as a bare `ResError` marker
+                // (a specific error type such as `AesError` has
+                // no `ResTy` shape and must not fall back to
+                // `None`: the closure's own `raising` flag is
+                // derived from `err_ty is Some(_)` when it is
+                // checked against the hint, and a `None` hint
+                // would leave a raising closure unflagged).
                 match hint_ok {
                   true => {
-                    let ret_res : ResTy = ty_to_res(ret) catch { _ => ResUnit }
+                    // An unbound return variable (`T` in
+                    // `() -> T`) is left as a `ResAny` wildcard
+                    // so the closure infers its return from the
+                    // body; a `Unit` placeholder would force the
+                    // body to `Unit` and defeat binding.
+                    let ret_res : ResTy = ty_to_res(ret) catch { _ => ResAny }
                     Some(
                       ResFn(
                         hint_params,
                         ret_res,
                         match err_ty {
-                          Some(e) => Some(ty_to_res(e))
+                          Some(_) => Some(ResError)
                           None => None
                         },
                       ),
@@ -15433,6 +15588,19 @@ fn check_expr_mut_try_inner(
             _ => TyUnit
           }
       }
+      // A closure literal with a bare `raise` clause extracts as
+      // non-raising (`DefaultErrorType` carries no error type), but
+      // an expected function type whose error channel is present
+      // (`raise AesError`, a `raise?` marker hint) makes the
+      // literal raising: its body must be checked with
+      // `in_try = true` and the resulting `ResFn` flagged raising,
+      // or the `unify_ty` against the callee signature fails on
+      // the error-channel mismatch.
+      let expected_raising = match expected {
+        Some(ResFn(_, _, err_ty)) => err_ty is Some(_)
+        _ => false
+      }
+      let effective_raising = raising || expected_raising
       let body_typed = check_expr_mut_try(
         body,
         body_env,
@@ -15450,9 +15618,10 @@ fn check_expr_mut_try_inner(
         // A closure is a function boundary: a `try` outside it does
         // not catch raises inside it (it may be called later, outside
         // the `try`), so the body is checked with `in_try = false` —
-        // unless the closure itself declares `raise`, in which case
-        // its body is checked like a raising top-level function.
-        raising,
+        // unless the closure itself declares `raise` (or the
+        // expected function type demands one), in which case its
+        // body is checked like a raising top-level function.
+        effective_raising,
       )
       let ret_ty_ = match annotated_ret {
         Some(ty) => {
@@ -15478,12 +15647,13 @@ fn check_expr_mut_try_inner(
       let param_res : Array[ResTy] = []
       for pair in resolved_params {
         let (_, param_ty) = pair
+        eprintln("DIAG closure param: \{pair.0} = \{ty_name(param_ty)}")
         param_res.push(ty_to_res(param_ty))
       }
       let fn_ty = ResFn(
         param_res,
         ty_to_res(ret_ty_),
-        if raising { Some(ResEnum("Failure")) } else { None },
+        if effective_raising { Some(ResEnum("Failure")) } else { None },
       )
       // The self-reference seed used `Unit` when the return type
       // was omitted; if the body infers a different return type,
@@ -15527,7 +15697,10 @@ fn check_expr_mut_try_inner(
         }
       }
       mk(
-        TEClosure(resolved_params, ret_ty_, raising, body_typed, captures, self_name),
+        TEClosure(
+          resolved_params, ret_ty_, effective_raising, body_typed, captures,
+          self_name,
+        ),
         fn_ty,
       )
     }
@@ -15814,6 +15987,11 @@ fn check_expr_mut_try_inner(
                 TyBytesView,
                 "right operand of '\{op}'",
               )
+            ResBytes =>
+              // `Bytes == Bytes` (core `Eq for Bytes`): content
+              // equality via the `%bytes.equal` intrinsic, not
+              // identity. Both operands must be `Bytes`.
+              expect_strict(rhs_typed.ty, TyBytes, "right operand of '\{op}'")
             ResStringView => {
               // `StringView == StringView` (core `Eq for StringView`):
               // window contents, not identity. A string literal on
@@ -15995,7 +16173,16 @@ fn check_expr_mut_try_inner(
               }
             }
           }
-          if res_eq(lhs_typed.ty, ResBytesView) {
+          if res_eq(lhs_typed.ty, ResBytes) {
+            // `Bytes` equality is content equality (core `Eq for
+            // Bytes`); `!=` is its negation.
+            let eq = mk(TEPrim("%bytes.equal", [lhs_typed, rhs_typed]), ResBool)
+            if op == "!=" {
+              mk(TEUn("!", eq), ResBool)
+            } else {
+              eq
+            }
+          } else if res_eq(lhs_typed.ty, ResBytesView) {
             // `BytesView` equality is window-content equality;
             // `!=` is its negation. `TEBytesViewEq` always computes
             // `==`, so `!=` wraps it in a negation.
@@ -19732,7 +19919,11 @@ fn check_expr_mut_try_inner(
         // A slice of an `Array[Byte]` (`data[position:end]`)
         // yields an `ArrayView[Byte]`; copying it into `Bytes`
         // is the same element copy, rebased through the view.
-        ResArray(ResByte) | ResArrayView(ResByte) | ResMutArrayView(ResByte) =>
+        // A `FixedArray[Byte]` is a raw payload (header `meta`
+        // is its length), so it copies through `element_ptr`
+        // like the other raw-payload sources.
+        ResArray(ResByte) | ResArrayView(ResByte) | ResMutArrayView(ResByte)
+        | ResFixedArray(ResByte) =>
           mk(TEBytesFromArray(typed), ResBytes)
         ResNever =>
           raise FrontendError(
@@ -19740,7 +19931,7 @@ fn check_expr_mut_try_inner(
           )
         other =>
           raise FrontendError(
-            "'Bytes::from_array' requires an Array[Byte], ArrayView[Byte] or MutArrayView[Byte] in the subset, found \{res_name(other)}",
+            "'Bytes::from_array' requires an Array[Byte], ArrayView[Byte], MutArrayView[Byte] or FixedArray[Byte] in the subset, found \{res_name(other)}",
           )
       }
     }
@@ -19766,6 +19957,10 @@ fn check_expr_mut_try_inner(
         in_try,
       )
       require_int(len_typed.ty, "'Bytes::makei' length")
+      // The closure's shape is fixed by the declaration
+      // (`(Int32) -> Byte`): hint it so an unannotated parameter
+      // (`i => ...`) fills from the `Int` index instead of staying
+      // `UNANNOTATED_PARAM`.
       let fun_typed = check_expr_mut_try(
         fun,
         env,
@@ -19779,7 +19974,7 @@ fn check_expr_mut_try_inner(
         effects,
         resume_ty,
         ctx,
-        None,
+        Some(ResFn([ResInt], ResByte, None)),
         in_try,
       )
       match fun_typed.ty {
@@ -19814,6 +20009,36 @@ fn check_expr_mut_try_inner(
           )
       }
       mk(TEBytesMakei(len_typed, fun_typed), ResBytes)
+    }
+    SBytesToFixedArray(target, len_opt) => {
+      // `bs.to_fixedarray(len?)` (core `Bytes::to_fixedarray`):
+      // the whole input when `len` is absent, else the first `len`
+      // bytes; lowering traps on `len` outside `0..=length`.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      let len_typed = match len_opt {
+        Some(len) => {
+          let typed = check_expr_mut_try(
+            len, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, None, in_try,
+          )
+          require_int(typed.ty, "'.to_fixedarray()' length")
+          Some(typed)
+        }
+        None => None
+      }
+      match target_typed.ty {
+        ResBytes | ResBytesView =>
+          mk(TEBytesToFixedArray(target_typed, len_typed), ResFixedArray(ResByte))
+        ResNever =>
+          raise FrontendError("'.to_fixedarray()' target: expression never returns")
+        other =>
+          raise FrontendError(
+            "'.to_fixedarray()' is only supported on Bytes and BytesView in the subset, found \{res_name(other)}",
+          )
+      }
     }
     SGetView(target, start_opt, end_opt) => {
       // Core `Bytes::get_view(start~, end?)` / `BytesView::get_view`:
@@ -20116,6 +20341,46 @@ fn check_expr_mut_try_inner(
         ResFixedArray(elem_res),
       )
     }
+    SArrayMake(len, init) => {
+      // `Array::make(len, init)`: `len` copies of `init`. The
+      // element type comes from the `expected` `Array[T]` context
+      // (annotation / return type); without one it is inferred
+      // from the initializer.
+      let elem_ty = match expected {
+        Some(ResArray(elem)) => Some(elem)
+        _ => None
+      }
+      let len_typed = check_expr_mut_try(
+        len,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      require_int(len_typed.ty, "'Array::make' length")
+      let init_typed = check_expr_mut_try(
+        init, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, elem_ty, in_try,
+      )
+      let elem_res = match elem_ty {
+        Some(elem) => elem
+        None => init_typed.ty
+      }
+      expect_res(init_typed.ty, elem_res, "initial value of 'Array::make'")
+      mk(
+        TEArrayMake(len_typed, init_typed, elem_res),
+        ResArray(elem_res),
+      )
+    }
     SArrayUnsafeMakeUninit(len) => {
       // `Array::unsafe_make_uninit(len)`: `len` uninitialized
       // slots. The element type comes from the `expected`
@@ -20259,6 +20524,11 @@ fn check_expr_mut_try_inner(
         in_try,
       )
       require_int(len_typed.ty, "'FixedArray::makei' length")
+      // Hint the closure's index parameter as `Int` (its return
+      // stays unconstrained: the element type comes from the
+      // outer `expected` or the body's own type). Without the
+      // hint an unannotated `i => ...` parameter stays
+      // `UNANNOTATED_PARAM`.
       let fun_typed = check_expr_mut_try(
         fun,
         env,
@@ -20272,7 +20542,7 @@ fn check_expr_mut_try_inner(
         effects,
         resume_ty,
         ctx,
-        None,
+        Some(ResFn([ResInt], ResAny, None)),
         in_try,
       )
       let (param_ty, ret_ty_) = match fun_typed.ty {
@@ -20345,6 +20615,11 @@ fn check_expr_mut_try_inner(
         in_try,
       )
       require_int(len_typed.ty, "'Array::makei' length")
+      // Hint the closure's index parameter as `Int` (its return
+      // stays unconstrained: the element type comes from the
+      // outer `expected` or the body's own type). Without the
+      // hint an unannotated `i => ...` parameter stays
+      // `UNANNOTATED_PARAM`.
       let fun_typed = check_expr_mut_try(
         fun,
         env,
@@ -20358,7 +20633,7 @@ fn check_expr_mut_try_inner(
         effects,
         resume_ty,
         ctx,
-        None,
+        Some(ResFn([ResInt], ResAny, None)),
         in_try,
       )
       let (param_ty, ret_ty_) = match fun_typed.ty {
@@ -23093,6 +23368,13 @@ fn check_expr_mut_try_inner(
         src, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
+      // Core's implicit `Bytes` -> `BytesView` coercion (see
+      // `check_expr_mut_try_inner`): a `Bytes` source becomes a
+      // whole-bytes view for the blit.
+      let src_typed = match src_typed.ty {
+        ResBytes => mk(TEBytesToView(src_typed), ResBytesView)
+        _ => src_typed
+      }
       match src_typed.ty {
         ResBytesView => ()
         ResNever =>
@@ -23386,6 +23668,8 @@ fn check_expr_mut_try_inner(
       // rejected. `StringView::to_owned` materializes a fresh
       // owned `String` over the view's window (core's
       // `self.str().unsafe_substring(start, end)`).
+      // `BytesView::to_owned` materializes a fresh owned `Bytes`
+      // over the window (core's `blit_from_bytes` + `unsafe_to_bytes`).
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
@@ -23393,11 +23677,12 @@ fn check_expr_mut_try_inner(
       match target_typed.ty {
         ResArrayView(elem) => mk(TEToOwned(target_typed), ResArray(elem))
         ResStringView => mk(TEToOwned(target_typed), ResString)
+        ResBytesView => mk(TEToOwned(target_typed), ResBytes)
         ResNever =>
           raise FrontendError("'.to_owned()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.to_owned()' target: expected an ArrayView or StringView type, found \{res_name(other)}",
+            "'.to_owned()' target: expected an ArrayView, StringView or BytesView type, found \{res_name(other)}",
           )
       }
     }
@@ -25347,14 +25632,16 @@ fn check_expr_mut_try_inner(
         }
       }
     STry(body, cases, noraise_cases) => {
-      // The body is checked with `in_try = true` (the innermost
-      // `try` catches its `raise` / fallible `parse_*` calls);
-      // catch handlers are checked with the *outer* `in_try`, so a
-      // raise inside a handler targets the next enclosing `try`.
-      let body_typed = check_expr_mut_try(
-        body, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, true,
-      )
+      // Catch handlers are checked before the body: a handler's
+      // type (e.g. `Some(err.to_string())` -> `Option[String]`)
+      // determines the `try` expression's type, which the body
+      // needs as a hint when its own value is a parameterless
+      // variant (`None` in `let _ = f(); None`) that cannot infer
+      // its type parameter on its own. The body is checked with
+      // `in_try = true` (the innermost `try` catches its `raise` /
+      // fallible `parse_*` calls); handlers are checked with the
+      // *outer* `in_try`, so a raise inside a handler targets the
+      // next enclosing `try`.
       let typed_cases : Array[TypedMatchCase] = []
       let mut result_ty : ResTy? = None
       let mut catch_all = false
@@ -25451,6 +25738,25 @@ fn check_expr_mut_try_inner(
           "try/catch must end with a wildcard '_' or binding catch-all pattern",
         )
       }
+      // Check the body against the handler-established type when
+      // the enclosing context gave no expectation.
+      let body_typed = check_expr_mut_try(
+        body, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx,
+        match expected {
+          Some(_) => expected
+          None =>
+            match result_ty {
+              Some(prev) =>
+                match prev {
+                  ResNever => None
+                  _ => Some(prev)
+                }
+              None => None
+            }
+        },
+        true,
+      )
       // Every handler body must produce the body's type (the `try`
       // expression's type is the body's type; a Never handler is
       // compatible, matching `loose_unify`).
@@ -28189,6 +28495,9 @@ fn check_expr_mut_try_inner(
           }
           for type_param in generic_decl.type_params {
             if !bindings.contains(type_param) {
+              eprintln(
+                "DIAG variant infer fail: \{generic_name}.\{variant} expected=\{match expected { Some(e) => res_name(e); None => "<none>" }}",
+              )
               raise FrontendError(
                 "cannot infer type parameter '\{type_param}' of enum '\{generic_name}': no variant argument determines it",
               )
@@ -30412,6 +30721,13 @@ fn collect_free_vars(
       collect_free_vars(len, bound, out)
       collect_free_vars(fun, bound, out)
     }
+    SBytesToFixedArray(target, len_opt) => {
+      collect_free_vars(target, bound, out)
+      match len_opt {
+        Some(len) => collect_free_vars(len, bound, out)
+        None => ()
+      }
+    }
     SGetView(target, start_opt, end_opt) => {
       collect_free_vars(target, bound, out)
       match start_opt {
@@ -30587,6 +30903,10 @@ fn collect_free_vars(
       collect_free_vars(len, bound, out)
     }
     SFixedArrayMake(len, init) => {
+      collect_free_vars(len, bound, out)
+      collect_free_vars(init, bound, out)
+    }
+    SArrayMake(len, init) => {
       collect_free_vars(len, bound, out)
       collect_free_vars(init, bound, out)
     }
@@ -32045,6 +32365,15 @@ fn check_test_body(
   ctx : CheckCtx,
 ) -> TypedFunc raise FrontendError {
   let name = "mbtest_" + index.to_string()
+  eprintln("CHECKING TEST: \{name}")
+  // A test body that calls a raising function (e.g. a helper
+  // declared `-> T raise`) needs the same `raise_exit` frame as a
+  // raising top-level function: record its calls like
+  // `check_one_func` and promote `err_ty` when the body called a
+  // raising callee, so the fixpoint in `check_program` can patch
+  // it further and lowering installs the handler.
+  ctx.raising_calls = Map([])
+  ctx.called_funcs = Map([])
   let body = check_expr_mut_try(
     test_decl.body,
     Map([]),
@@ -32066,7 +32395,7 @@ fn check_test_body(
     name,
     params: [],
     ret: TyUnit,
-    err_ty: None,
+    err_ty: if ctx.raising_calls.length() != 0 { Some(TyError) } else { None },
     body: Some(body),
     intrinsic: None,
     extern_symbol: None,
@@ -36672,6 +37001,13 @@ fn collect_name_refs(
       collect_name_refs(len, bound, out)
       collect_name_refs(fun, bound, out)
     }
+    SBytesToFixedArray(target, len_opt) => {
+      collect_name_refs(target, bound, out)
+      match len_opt {
+        Some(len) => collect_name_refs(len, bound, out)
+        None => ()
+      }
+    }
     SGetView(target, start_opt, end_opt) => {
       collect_name_refs(target, bound, out)
       match start_opt {
@@ -36847,6 +37183,10 @@ fn collect_name_refs(
       collect_name_refs(len, bound, out)
     }
     SFixedArrayMake(len, init) => {
+      collect_name_refs(len, bound, out)
+      collect_name_refs(init, bound, out)
+    }
+    SArrayMake(len, init) => {
       collect_name_refs(len, bound, out)
       collect_name_refs(init, bound, out)
     }
@@ -38241,6 +38581,14 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(len, bound, table),
         rewrite_reexport_refs(fun, bound, table),
       )
+    SBytesToFixedArray(target, len_opt) =>
+      SBytesToFixedArray(
+        rewrite_reexport_refs(target, bound, table),
+        match len_opt {
+          Some(len) => Some(rewrite_reexport_refs(len, bound, table))
+          None => None
+        },
+      )
     SGetView(target, start_opt, end_opt) =>
       SGetView(
         rewrite_reexport_refs(target, bound, table),
@@ -38450,6 +38798,11 @@ fn rewrite_reexport_refs(
       )
     SFixedArrayMake(len, init) =>
       SFixedArrayMake(
+        rewrite_reexport_refs(len, bound, table),
+        rewrite_reexport_refs(init, bound, table),
+      )
+    SArrayMake(len, init) =>
+      SArrayMake(
         rewrite_reexport_refs(len, bound, table),
         rewrite_reexport_refs(init, bound, table),
       )
@@ -39837,6 +40190,21 @@ fn rewrite_variant_refs(
           fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
+    SBytesToFixedArray(target, len_opt) =>
+      SBytesToFixedArray(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        match len_opt {
+          Some(len) =>
+            Some(
+              rewrite_variant_refs(
+                len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+              ),
+            )
+          None => None
+        },
+      )
     SGetView(target, start_opt, end_opt) =>
       SGetView(
         rewrite_variant_refs(
@@ -40268,6 +40636,15 @@ fn rewrite_variant_refs(
       )
     SFixedArrayMake(len, init) =>
       SFixedArrayMake(
+        rewrite_variant_refs(
+          len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          init, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SArrayMake(len, init) =>
+      SArrayMake(
         rewrite_variant_refs(
           len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
@@ -42711,6 +43088,10 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(len)
         walk(init)
       }
+      TEArrayMake(len, init, _) => {
+        walk(len)
+        walk(init)
+      }
       TEUninitMake(len, _) => walk(len)
       TEArrayUnsafeMakeUninit(len, _) => walk(len)
       TEFixedArrayMakei(len, fun, _) => {
@@ -42727,6 +43108,13 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       TEIsEmpty(target) => walk(target)
       TEStringToBytes(target) => walk(target)
       TEBytesToArray(target) => walk(target)
+      TEBytesToFixedArray(target, len_opt) => {
+        walk(target)
+        match len_opt {
+          Some(len) => walk(len)
+          None => ()
+        }
+      }
       TEBytesAdd(lhs, rhs) => {
         walk(lhs)
         walk(rhs)
@@ -44919,11 +45307,11 @@ fn check_program(
   if check_tests {
     let mut test_index = 0
     for test_decl in program.tests {
-      typed_funcs.push(
-        check_test_body(
-          test_decl, test_index, sigs, generic, records, seen, effects, ctx,
-        ),
+      let typed = check_test_body(
+        test_decl, test_index, sigs, generic, records, seen, effects, ctx,
       )
+      typed_funcs.push(typed)
+      record_checked_edges(typed.name, ctx)
       test_index = test_index + 1
     }
   }
@@ -45574,6 +45962,10 @@ fn collect_container_types(
           walk(len)
           walk(init)
         }
+        TEArrayMake(len, init, _) => {
+          walk(len)
+          walk(init)
+        }
         TEUninitMake(len, _) => walk(len)
       TEArrayUnsafeMakeUninit(len, _) => walk(len)
         TEFixedArrayMakei(len, fun, _) => {
@@ -45590,6 +45982,13 @@ fn collect_container_types(
         TEIsEmpty(target) => walk(target)
         TEStringToBytes(target) => walk(target)
         TEBytesToArray(target) => walk(target)
+        TEBytesToFixedArray(target, len_opt) => {
+          walk(target)
+          match len_opt {
+            Some(len) => walk(len)
+            None => ()
+          }
+        }
         TEBytesAdd(lhs, rhs) => {
           walk(lhs)
           walk(rhs)
@@ -46712,6 +47111,10 @@ fn collect_tuple_types(
           walk(len)
           walk(init)
         }
+        TEArrayMake(len, init, _) => {
+          walk(len)
+          walk(init)
+        }
         TEUninitMake(len, _) => walk(len)
       TEArrayUnsafeMakeUninit(len, _) => walk(len)
         TEFixedArrayMakei(len, fun, _) => {
@@ -46728,6 +47131,13 @@ fn collect_tuple_types(
         TEIsEmpty(target) => walk(target)
         TEStringToBytes(target) => walk(target)
         TEBytesToArray(target) => walk(target)
+        TEBytesToFixedArray(target, len_opt) => {
+          walk(target)
+          match len_opt {
+            Some(len) => walk(len)
+            None => ()
+          }
+        }
         TEBytesAdd(lhs, rhs) => {
           walk(lhs)
           walk(rhs)
