@@ -66,6 +66,23 @@ test "Bytes::to_unchecked_string labelled call without a local declaration route
 }
 
 ///|
+test "String::substring labelled call without a local declaration routes through SMethodCall" {
+  // The declaration lives in an imported package (merged by
+  // typecheck); extraction alone must not reject the labelled
+  // spelling. Single-package `ir_of` has no such declaration, so
+  // typecheck rejects on the impl path — the point is the error
+  // is the typecheck "impl method" one, not the extract-time
+  // `'.substring()' takes one or two arguments` guard.
+  let source =
+    #|pub fn sub_string(s : String) -> String {
+    #|  s.substring(start=1, end=3)
+    #|}
+  expect_failure(
+    source, "labelled/optional arguments for impl method 'substring'",
+  )
+}
+
+///|
 test "Bytes::to_unchecked_string without a declaration lowers the zero-argument form" {
   let source =
     #|pub fn whole(bytes : Bytes) -> String {

@@ -11355,13 +11355,19 @@ fn extract_expr(
                 _ => has_labelled = true
               }
             }
-            if (has_labelled || args.length() == 0) &&
-              ctx.builtin_methods.contains("String::substring") {
+            if has_labelled ||
+              (
+                args.length() == 0 &&
+                has_builtin_method_on_head(ctx, "String", "substring")
+              ) {
               // `String::substring(self, start~ = 0, end?)` is a
               // declared `Type::method`: route labelled/optional
               // spellings through `SMethodCall` so typecheck
               // resolves the signature (defaults, question-optional
-              // `end?`).
+              // `end?`). Labelled spellings route unconditionally,
+              // as for `to_unchecked_string`: the declaration may
+              // be extracted as an import surface, invisible to
+              // the local registration tables.
               let (positional, labelled) = extract_call_args(args, loc, ctx)
               return SMethodCall(
                 extract_expr(self, ctx),
