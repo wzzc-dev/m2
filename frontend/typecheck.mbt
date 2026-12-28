@@ -563,6 +563,8 @@ priv enum TeKind {
   TEStringFromArray(TypedExpr)
   /// `unsafe_sub_string(bytes, offset, len)` — UTF-8 slice -> `String`.
   TEUnsafeBytesSubString(TypedExpr, TypedExpr, TypedExpr)
+  /// `bytes.to_unchecked_string()` — whole `Bytes` -> `String`.
+  TEBytesToString(TypedExpr)
   /// `unsafe_make_string(length, value)` — repeated code unit -> `String`.
   TEUnsafeMakeString(TypedExpr, TypedExpr)
   /// `s.to_bytes()` — `String` -> `Bytes` (UTF-16LE).
@@ -5595,11 +5597,13 @@ fn collect_break_types(
     }
     TEBytesFromArray(target_expr) => sub(target_expr)
     TEStringFromArray(target_expr) => sub(target_expr)
+    TEBytesToString(target_expr) => sub(target_expr)
     TEUnsafeBytesSubString(target_expr, offset, len) => {
       sub(target_expr)
       sub(offset)
       sub(len)
     }
+    TEBytesToString(target_expr) => sub(target_expr)
     TEUnsafeMakeString(len, value) => {
       sub(len)
       sub(value)
@@ -6593,6 +6597,7 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(init, target)
     SBytesFromArray(target_expr) => expr_contains_break_to(target_expr, target)
     SStringFromArray(target_expr) => expr_contains_break_to(target_expr, target)
+    SBytesToString(target_expr) => expr_contains_break_to(target_expr, target)
     SUnsafeBytesSubString(target_expr, offset, len) =>
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(offset, target) ||
@@ -17366,6 +17371,26 @@ fn check_expr_mut_try(
           )
       }
     }
+    SBytesToString(target) => {
+      // `Bytes::to_unchecked_string()` with no `offset~`/`len?`:
+      // decode the whole `Bytes` (offset 0, length = header
+      // length). The runtime primitive takes ownership of `bytes`.
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match target_typed.ty {
+        ResBytes => mk(TEBytesToString(target_typed), ResString)
+        ResNever =>
+          raise FrontendError(
+            "'.to_unchecked_string()' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.to_unchecked_string()' requires Bytes, found \{res_name(other)}",
+          )
+      }
+    }
     SUnsafeBytesSubString(target, offset, len) => {
       // Core `$moonbit.unsafe_bytes_sub_string`: an unchecked
       // UTF-8 decode of `target[offset .. offset+len]` (the
@@ -26900,6 +26925,7 @@ fn collect_free_vars(
     }
     SBytesFromArray(target) => collect_free_vars(target, bound, out)
     SStringFromArray(target) => collect_free_vars(target, bound, out)
+    SBytesToString(target) => collect_free_vars(target, bound, out)
     SUnsafeBytesSubString(target, offset, len) => {
       collect_free_vars(target, bound, out)
       collect_free_vars(offset, bound, out)
@@ -31759,6 +31785,7 @@ fn collect_name_refs(
     }
     SBytesFromArray(target) => collect_name_refs(target, bound, out)
     SStringFromArray(target) => collect_name_refs(target, bound, out)
+    SBytesToString(target) => collect_name_refs(target, bound, out)
     SUnsafeBytesSubString(target, offset, len) => {
       collect_name_refs(target, bound, out)
       collect_name_refs(offset, bound, out)
@@ -33254,6 +33281,8 @@ fn rewrite_reexport_refs(
       SBytesFromArray(rewrite_reexport_refs(target, bound, table))
     SStringFromArray(target) =>
       SStringFromArray(rewrite_reexport_refs(target, bound, table))
+    SBytesToString(target) =>
+      SBytesToString(rewrite_reexport_refs(target, bound, table))
     SUnsafeBytesSubString(target, offset, len) =>
       SUnsafeBytesSubString(
         rewrite_reexport_refs(target, bound, table),
@@ -34815,6 +34844,12 @@ fn rewrite_variant_refs(
       )
     SStringFromArray(target) =>
       SStringFromArray(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SBytesToString(target) =>
+      SBytesToString(
         rewrite_variant_refs(
           target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
@@ -37579,6 +37614,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       }
       TEBytesFromArray(target) => walk(target)
       TEStringFromArray(target) => walk(target)
+      TEBytesToString(target) => walk(target)
       TEUnsafeBytesSubString(target, offset, len) => {
         walk(target)
         walk(offset)
@@ -40023,6 +40059,7 @@ fn collect_container_types(
         }
         TEBytesFromArray(target) => walk(target)
         TEStringFromArray(target) => walk(target)
+        TEBytesToString(target) => walk(target)
         TEUnsafeBytesSubString(target, offset, len) => {
           walk(target)
           walk(offset)
@@ -41116,6 +41153,7 @@ fn collect_tuple_types(
         }
         TEBytesFromArray(target) => walk(target)
         TEStringFromArray(target) => walk(target)
+        TEBytesToString(target) => walk(target)
         TEUnsafeBytesSubString(target, offset, len) => {
           walk(target)
           walk(offset)

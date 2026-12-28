@@ -604,6 +604,12 @@ priv enum SubExpr {
   /// `Array[Char]`): the Char code units copied into a fresh
   /// UTF-16 String payload.
   SStringFromArray(SubExpr)
+  /// `bytes.to_unchecked_string()` (core `Bytes::to_unchecked_string`
+  /// with no `offset~`/`len?` supplied): decode the whole `Bytes`
+  /// into a fresh String. Only used when the declaration is not
+  /// registered (see the `to_unchecked_string` DotApply arm); the
+  /// runtime primitive takes ownership of `bytes`.
+  SBytesToString(SubExpr)
   /// `unsafe_sub_string(bytes, offset, len)` (core
   /// `$moonbit.unsafe_bytes_sub_string`): decode the UTF-8 slice
   /// `bytes[offset .. offset+len]` into a fresh String. The
@@ -11286,6 +11292,29 @@ fn extract_expr(
             } else {
               SCopy(extract_expr(self, ctx))
             }
+          } else if method_name.name == "to_unchecked_string" {
+            // `Bytes::to_unchecked_string(self, offset~ = 0, len?)`
+            // is a declared `Type::method` with a defaulted
+            // labelled parameter and a question-optional one; the
+            // zero-argument spelling is a no-op form of the same
+            // declaration. Route every spelling through
+            // `SMethodCall` when the declaration is registered so
+            // typecheck resolves the signature (defaults, `len?`).
+            if ctx.builtin_methods.contains("Bytes::to_unchecked_string") {
+              let (positional, labelled) = extract_call_args(args, loc, ctx)
+              return SMethodCall(
+                extract_expr(self, ctx),
+                "to_unchecked_string",
+                positional,
+                labelled,
+              )
+            }
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.to_unchecked_string()' takes no arguments in the subset",
+              )
+            }
+            SBytesToString(extract_expr(self, ctx))
           } else if method_name.name == "contains_all" {
             if args.length() != 1 {
               raise error_at(

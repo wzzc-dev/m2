@@ -4393,6 +4393,25 @@ fn Lowerer::lower_expr(
       }
       Some(ptr)
     }
+    TEBytesToString(target) => {
+      // `bytes.to_unchecked_string()`: decode the whole `Bytes`
+      // (offset 0, length from the header) with the same
+      // ownership-taking helper as `TEUnsafeBytesSubString`.
+      let bytes_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'.to_unchecked_string()' target",
+      )
+      let len_value = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(bytes_ptr),
+      )
+      Some(
+        self.call_runtime_ptr("mb_string_bytes_substring", [
+          bytes_ptr,
+          self.ctx.getConstInt32(0),
+          len_value,
+        ]),
+      )
+    }
     TEUnsafeBytesSubString(target, offset, len) => {
       // `$moonbit.unsafe_bytes_sub_string`: decode the UTF-8
       // slice `target[offset .. offset+len]` (range unchecked,

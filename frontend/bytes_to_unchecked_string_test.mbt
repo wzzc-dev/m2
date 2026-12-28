@@ -1,0 +1,44 @@
+///|
+test "Bytes::to_unchecked_string with labelled offset and len dispatches through the declaration" {
+  let source =
+    #|pub fn Bytes::to_unchecked_string(
+    #|  self : Bytes,
+    #|  offset~ : Int32 = 0,
+    #|  len? : Int32,
+    #|) -> String {
+    #|  match len {
+    #|    Some(l) => if offset == 0 && l == 5 { "Hello" } else { "" }
+    #|    None => ""
+    #|  }
+    #|}
+    #|pub fn sub_string(bytes : Bytes) -> String {
+    #|  bytes.to_unchecked_string(offset=0, len=5)
+    #|}
+    #|pub fn whole(bytes : Bytes) -> String {
+    #|  bytes.to_unchecked_string()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @Bytes__to_unchecked_string")
+  assert_has(ir, "call ptr @Bytes__to_unchecked_string")
+}
+
+///|
+test "Bytes::to_unchecked_string without a declaration lowers the zero-argument form" {
+  let source =
+    #|pub fn whole(bytes : Bytes) -> String {
+    #|  bytes.to_unchecked_string()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call ptr @mb_string_bytes_substring")
+}
+
+///|
+test "Bytes::to_unchecked_string rejects positional arguments without a declaration" {
+  let source =
+    #|pub fn bad(bytes : Bytes) -> String {
+    #|  bytes.to_unchecked_string(1)
+    #|}
+  expect_failure(
+    source, "'.to_unchecked_string()' takes no arguments in the subset",
+  )
+}
