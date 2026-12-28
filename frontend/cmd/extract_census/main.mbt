@@ -99,7 +99,7 @@ fn main {
   let jobs_dir = args[0]
   let out_tsv = args[1]
   let out_summary = args[2]
-  let source = read_file(jobs_dir + "/main.mbt").to_string())
+  let source = read_file(jobs_dir + "/main.mbt")
   let _ = read_file(jobs_dir + "/manifest.tsv") // presence check
   let sections = parse_sections(source)
   let result = @frontend.extract_program_recover(
