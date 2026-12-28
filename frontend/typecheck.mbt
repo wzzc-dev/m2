@@ -561,6 +561,10 @@ priv enum TeKind {
   TEBytesFromArray(TypedExpr)
   /// `String::from_array(xs)` — `Array[Char]` -> `String`.
   TEStringFromArray(TypedExpr)
+  /// `unsafe_sub_string(bytes, offset, len)` — UTF-8 slice -> `String`.
+  TEUnsafeBytesSubString(TypedExpr, TypedExpr, TypedExpr)
+  /// `unsafe_make_string(length, value)` — repeated code unit -> `String`.
+  TEUnsafeMakeString(TypedExpr, TypedExpr)
   /// `s.to_bytes()` — `String` -> `Bytes` (UTF-16LE).
   TEStringToBytes(TypedExpr)
   /// `bs.to_array()` — `Bytes` -> `Array[Byte]`.
@@ -5573,6 +5577,15 @@ fn collect_break_types(
     }
     TEBytesFromArray(target_expr) => sub(target_expr)
     TEStringFromArray(target_expr) => sub(target_expr)
+    TEUnsafeBytesSubString(target_expr, offset, len) => {
+      sub(target_expr)
+      sub(offset)
+      sub(len)
+    }
+    TEUnsafeMakeString(len, value) => {
+      sub(len)
+      sub(value)
+    }
     TEStringToBytes(target_expr) => sub(target_expr)
     TEBytesToArray(target_expr) => sub(target_expr)
     TEBytesAdd(lhs, rhs) => {
@@ -6561,6 +6574,13 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(init, target)
     SBytesFromArray(target_expr) => expr_contains_break_to(target_expr, target)
     SStringFromArray(target_expr) => expr_contains_break_to(target_expr, target)
+    SUnsafeBytesSubString(target_expr, offset, len) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(offset, target) ||
+      expr_contains_break_to(len, target)
+    SUnsafeMakeString(len, value) =>
+      expr_contains_break_to(len, target) ||
+      expr_contains_break_to(value, target)
     SBytesMakei(len, fun) =>
       expr_contains_break_to(len, target) || expr_contains_break_to(fun, target)
     SGetView(target_expr, start_opt, end_opt) => {
@@ -17297,6 +17317,67 @@ fn check_expr_mut_try(
           )
       }
     }
+    SUnsafeBytesSubString(target, offset, len) => {
+      // Core `$moonbit.unsafe_bytes_sub_string`: an unchecked
+      // UTF-8 decode of `target[offset .. offset+len]` (the
+      // caller guards the range, like `Bytes::to_unchecked_string`
+      // does before calling it).
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match target_typed.ty {
+        ResBytes => ()
+        ResNever =>
+          raise FrontendError(
+            "'unsafe_sub_string' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'unsafe_sub_string' target: expected Bytes, found \{res_name(other)}",
+          )
+      }
+      let offset_typed = check_expr_mut_try(
+        offset, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(offset_typed.ty, "'unsafe_sub_string' offset")
+      let len_typed = check_expr_mut_try(
+        len, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(len_typed.ty, "'unsafe_sub_string' length")
+      mk(
+        TEUnsafeBytesSubString(target_typed, offset_typed, len_typed),
+        ResString,
+      )
+    }
+    SUnsafeMakeString(len, value) => {
+      // Core `$moonbit.unsafe_make_string`: `length` UTF-16 code
+      // units, each `value`'s code unit (the caller guards
+      // `length >= 0` and `value <= 0xFFFF`).
+      let len_typed = check_expr_mut_try(
+        len, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(len_typed.ty, "'unsafe_make_string' length")
+      let value_typed = check_expr_mut_try(
+        value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match value_typed.ty {
+        ResChar => ()
+        ResNever =>
+          raise FrontendError(
+            "'unsafe_make_string' value: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'unsafe_make_string' value: expected Char, found \{res_name(other)}",
+          )
+      }
+      mk(TEUnsafeMakeString(len_typed, value_typed), ResString)
+    }
     SBytesMakei(len, fun) => {
       // Core `Bytes::makei(len, f)`: element `i` is `f(i)`. The
       // closure must take an `Int` index and return a `Byte`
@@ -26666,6 +26747,15 @@ fn collect_free_vars(
     }
     SBytesFromArray(target) => collect_free_vars(target, bound, out)
     SStringFromArray(target) => collect_free_vars(target, bound, out)
+    SUnsafeBytesSubString(target, offset, len) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(offset, bound, out)
+      collect_free_vars(len, bound, out)
+    }
+    SUnsafeMakeString(len, value) => {
+      collect_free_vars(len, bound, out)
+      collect_free_vars(value, bound, out)
+    }
     SBytesMakei(len, fun) => {
       collect_free_vars(len, bound, out)
       collect_free_vars(fun, bound, out)
@@ -31220,6 +31310,15 @@ fn collect_name_refs(
     }
     SBytesFromArray(target) => collect_name_refs(target, bound, out)
     SStringFromArray(target) => collect_name_refs(target, bound, out)
+    SUnsafeBytesSubString(target, offset, len) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(offset, bound, out)
+      collect_name_refs(len, bound, out)
+    }
+    SUnsafeMakeString(len, value) => {
+      collect_name_refs(len, bound, out)
+      collect_name_refs(value, bound, out)
+    }
     SBytesMakei(len, fun) => {
       collect_name_refs(len, bound, out)
       collect_name_refs(fun, bound, out)
@@ -32705,6 +32804,17 @@ fn rewrite_reexport_refs(
       SBytesFromArray(rewrite_reexport_refs(target, bound, table))
     SStringFromArray(target) =>
       SStringFromArray(rewrite_reexport_refs(target, bound, table))
+    SUnsafeBytesSubString(target, offset, len) =>
+      SUnsafeBytesSubString(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(offset, bound, table),
+        rewrite_reexport_refs(len, bound, table),
+      )
+    SUnsafeMakeString(len, value) =>
+      SUnsafeMakeString(
+        rewrite_reexport_refs(len, bound, table),
+        rewrite_reexport_refs(value, bound, table),
+      )
     SBytesMakei(len, fun) =>
       SBytesMakei(
         rewrite_reexport_refs(len, bound, table),
@@ -34255,6 +34365,27 @@ fn rewrite_variant_refs(
       SStringFromArray(
         rewrite_variant_refs(
           target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SUnsafeBytesSubString(target, offset, len) =>
+      SUnsafeBytesSubString(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          offset, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SUnsafeMakeString(len, value) =>
+      SUnsafeMakeString(
+        rewrite_variant_refs(
+          len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          value, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
     SBytesMakei(len, fun) =>
@@ -36989,6 +37120,15 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       }
       TEBytesFromArray(target) => walk(target)
       TEStringFromArray(target) => walk(target)
+      TEUnsafeBytesSubString(target, offset, len) => {
+        walk(target)
+        walk(offset)
+        walk(len)
+      }
+      TEUnsafeMakeString(len, value) => {
+        walk(len)
+        walk(value)
+      }
       TEFixedArrayMake(len, init, _) => {
         walk(len)
         walk(init)
@@ -39409,6 +39549,15 @@ fn collect_container_types(
         }
         TEBytesFromArray(target) => walk(target)
         TEStringFromArray(target) => walk(target)
+        TEUnsafeBytesSubString(target, offset, len) => {
+          walk(target)
+          walk(offset)
+          walk(len)
+        }
+        TEUnsafeMakeString(len, value) => {
+          walk(len)
+          walk(value)
+        }
         TEFixedArrayMake(len, init, _) => {
           walk(len)
           walk(init)
@@ -40487,6 +40636,15 @@ fn collect_tuple_types(
         }
         TEBytesFromArray(target) => walk(target)
         TEStringFromArray(target) => walk(target)
+        TEUnsafeBytesSubString(target, offset, len) => {
+          walk(target)
+          walk(offset)
+          walk(len)
+        }
+        TEUnsafeMakeString(len, value) => {
+          walk(len)
+          walk(value)
+        }
         TEFixedArrayMake(len, init, _) => {
           walk(len)
           walk(init)

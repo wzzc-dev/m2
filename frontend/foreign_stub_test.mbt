@@ -83,7 +83,7 @@ test "platform runtime Import stub registers as a zero-value stub" {
 ///|
 test "non-foreign Embedded stub stays rejected" {
   let source =
-    #|fn unsafe_make_string(length : Int32, value : Char) -> String = "$moonbit.unsafe_make_string"
+    #|fn frobnicate(n : Int32) -> Int32 = "some_unrelated_runtime_primitive"
   expect_failure(
     source, "external/embedded function stubs are not supported in the subset",
   )

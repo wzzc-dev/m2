@@ -4389,6 +4389,41 @@ fn Lowerer::lower_expr(
       }
       Some(ptr)
     }
+    TEUnsafeBytesSubString(target, offset, len) => {
+      // `$moonbit.unsafe_bytes_sub_string`: decode the UTF-8
+      // slice `target[offset .. offset+len]` (range unchecked,
+      // as in core; callers guard it). The runtime helper takes
+      // ownership of `target`.
+      let target_ptr = self.lower_as_value(
+        target, env, mut_env, loops, "'unsafe_sub_string' target",
+      )
+      let offset_value = self.lower_as_value(
+        offset, env, mut_env, loops, "'unsafe_sub_string' offset",
+      )
+      let len_value = self.lower_as_value(
+        len, env, mut_env, loops, "'unsafe_sub_string' length",
+      )
+      Some(
+        self.call_runtime_ptr("mb_string_bytes_substring", [
+          target_ptr, offset_value, len_value,
+        ]),
+      )
+    }
+    TEUnsafeMakeString(len, value) => {
+      // `$moonbit.unsafe_make_string`: `len` UTF-16 code units,
+      // each `value`'s code unit (unchecked, as in core).
+      let len_value = self.lower_as_value(
+        len, env, mut_env, loops, "'unsafe_make_string' length",
+      )
+      let value_value = self.lower_as_value(
+        value, env, mut_env, loops, "'unsafe_make_string' value",
+      )
+      Some(
+        self.call_runtime_ptr("mb_string_make_repeated", [
+          len_value, value_value,
+        ]),
+      )
+    }
     TEStringToBytes(target) => {
       // `String::to_bytes()` in core produces the string's UTF-16LE
       // byte sequence. The String payload is already `i16` units in
@@ -10012,6 +10047,12 @@ fn lower_program(
     ),
     ("moonbit_rt_unset_env_var", (void_ty : &@IR.Type), [ptr_as_type]),
     ("mb_string_from_bytes", ptr_as_type, [ptr_as_type]),
+    (
+      "mb_string_bytes_substring",
+      ptr_as_type,
+      [ptr_as_type, i32_as_type, i32_as_type],
+    ),
+    ("mb_string_make_repeated", ptr_as_type, [i32_as_type, i32_as_type]),
     ("mb_bytes_from_string", ptr_as_type, [ptr_as_type]),
     ("mb_fs_read_file", i32_as_type, [ptr_as_type, ptr_as_type]),
     ("mb_fs_write_file", i32_as_type, [ptr_as_type, ptr_as_type]),

@@ -604,6 +604,15 @@ priv enum SubExpr {
   /// `Array[Char]`): the Char code units copied into a fresh
   /// UTF-16 String payload.
   SStringFromArray(SubExpr)
+  /// `unsafe_sub_string(bytes, offset, len)` (core
+  /// `$moonbit.unsafe_bytes_sub_string`): decode the UTF-8 slice
+  /// `bytes[offset .. offset+len]` into a fresh String. The
+  /// runtime primitive takes ownership of `bytes`.
+  SUnsafeBytesSubString(SubExpr, SubExpr, SubExpr)
+  /// `unsafe_make_string(length, value)` (core
+  /// `$moonbit.unsafe_make_string`): a fresh String of `length`
+  /// UTF-16 code units, each set to `value`'s code unit.
+  SUnsafeMakeString(SubExpr, SubExpr)
   /// `{ ..base, field: value, ... }` (core struct update): a fresh
   /// struct of the base's type, copying every field from the base
   /// and replacing the listed ones. The base's type fixes the
@@ -13602,6 +13611,14 @@ fn extract_fun(
           // program links; the native-only subset cannot call the
           // real runtime function.
           None
+        None if is_moonbit_prim_stub(stubs) =>
+          // A `$moonbit.*` runtime primitive stub (core's
+          // `unsafe_sub_string` / `unsafe_make_string`): the
+          // implementation is a MoonBit runtime primitive, so the
+          // declaration desugars to a dedicated lowering node
+          // validated against the declared signature (see
+          // `moonbit_prim_body`).
+          Some(moonbit_prim_body(stubs, params, ret, loc))
         None =>
           raise error_at(
             loc, "external/embedded function stubs are not supported in the subset",
@@ -19617,6 +19634,101 @@ fn inline_prim_name(stubs : @syntax.FuncStubs) -> String? {
         Some(_) => None
       }
     _ => None
+  }
+}
+
+///|
+/// Whether a `DeclStubs` is a `$moonbit.*` runtime primitive stub
+/// (`fn unsafe_make_string(length : Int32, value : Char) -> String
+/// = "$moonbit.unsafe_make_string"`): the implementation lives in
+/// the MoonBit runtime itself, so the declaration desugars to a
+/// dedicated lowering node (`SUnsafeMakeString` /
+/// `SUnsafeBytesSubString`, see `moonbit_prim_body`) instead of
+/// being rejected like other embedded stubs.
+fn is_moonbit_prim_stub(stubs : @syntax.FuncStubs) -> Bool {
+  match stubs {
+    @syntax.Embedded(language~, code~) =>
+      match language {
+        None =>
+          match code {
+            @syntax.CodeString(text) => text.starts_with("$moonbit.")
+            _ => false
+          }
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
+/// Desugar a `$moonbit.*` runtime primitive stub to its lowering
+/// node. Only the two shapes the merged corpus declares are
+/// known: `unsafe_bytes_sub_string(Bytes, Int32, Int32) -> String`
+/// and `unsafe_make_string(Int32, Char) -> String`; anything else
+/// is rejected by name rather than guessed.
+fn moonbit_prim_body(
+  stubs : @syntax.FuncStubs,
+  params : Array[(String, Ty)],
+  ret : Ty,
+  loc : @basic.Location,
+) -> SubExpr raise FrontendError {
+  let prim = match stubs {
+    @syntax.Embedded(code=@syntax.CodeString(text), ..) => text
+    _ => raise error_at(loc, "unsupported '$moonbit.*' runtime primitive stub")
+  }
+  let arg = fn(
+    index : Int32,
+    kind : String,
+    what : String,
+  ) -> SubExpr raise FrontendError {
+    match params.get(index) {
+      Some((name, param_ty)) =>
+        if (match (kind, param_ty) {
+            ("Bytes", TyBytes) => true
+            ("Int", TyInt) => true
+            ("Char", TyChar) => true
+            _ => false
+          }) {
+          SVar(name)
+        } else {
+          raise error_at(
+            loc,
+            "'\{prim}' parameter \{index} must be \{what}, found a different type",
+          )
+        }
+      None => raise error_at(loc, "'\{prim}' requires a \{what} parameter")
+    }
+  }
+  let ret_is_string = match ret {
+    TyString => true
+    _ => false
+  }
+  match prim {
+    "$moonbit.unsafe_bytes_sub_string" => {
+      if params.length() != 3 || !ret_is_string {
+        raise error_at(
+          loc, "'$moonbit.unsafe_bytes_sub_string' requires (Bytes, Int32, Int32) -> String",
+        )
+      }
+      SUnsafeBytesSubString(
+        arg(0, "Bytes", "Bytes"),
+        arg(1, "Int", "Int32 offset"),
+        arg(2, "Int", "Int32 length"),
+      )
+    }
+    "$moonbit.unsafe_make_string" => {
+      if params.length() != 2 || !ret_is_string {
+        raise error_at(
+          loc, "'$moonbit.unsafe_make_string' requires (Int32, Char) -> String",
+        )
+      }
+      SUnsafeMakeString(arg(0, "Int", "Int32 length"), arg(1, "Char", "Char"))
+    }
+    _ =>
+      raise error_at(
+        loc,
+        "unsupported '$moonbit.*' runtime primitive '\{prim}'",
+      )
   }
 }
 

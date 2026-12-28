@@ -1926,6 +1926,39 @@ uint16_t *mb_string_from_bytes(const uint8_t *data) {
   return result;
 }
 
+/* `uint16_t *mb_string_bytes_substring(const uint8_t *data,
+ *     int32_t offset, int32_t len)` — decode the UTF-8 slice
+ * `data[offset .. offset+len]` into a fresh owned String,
+ * decref'ing `data` (core `$moonbit.unsafe_bytes_sub_string`;
+ * the range is unchecked — callers guard it). An out-of-range
+ * slice or an invalid sequence yields a fresh empty String,
+ * matching `mb_string_from_bytes`'s fallback. */
+uint16_t *mb_string_bytes_substring(const uint8_t *data, int32_t offset,
+                                    int32_t len) {
+  uint16_t *result = NULL;
+  if (data != NULL && offset >= 0 && len >= 0 &&
+      offset + len <= mb_length(data)) {
+    result = mb_utf8_to_string(data + offset, (size_t)len);
+  }
+  moonbit_decref((void *)data);
+  if (result == NULL) {
+    result = moonbit_make_string_raw(0);
+  }
+  return result;
+}
+
+/* `uint16_t *mb_string_make_repeated(int32_t len, int32_t value)`
+ * — fresh owned String of `len` UTF-16 code units, each set to
+ * `value` (core `$moonbit.unsafe_make_string`; unchecked —
+ * callers guard `len >= 0` and `value <= 0xFFFF`). */
+uint16_t *mb_string_make_repeated(int32_t len, int32_t value) {
+  uint16_t *payload = moonbit_make_string_raw(len > 0 ? len : 0);
+  for (int32_t i = 0; i < len; i++) {
+    payload[i] = (uint16_t)value;
+  }
+  return payload;
+}
+
 static uint16_t *mb_utf8_to_string(const uint8_t *data, size_t len) {
   uint16_t *units = (uint16_t *)malloc((len + 1) * sizeof(uint16_t));
   if (units == NULL) {
@@ -2671,6 +2704,10 @@ uint16_t * mb_parse_error_a64() __asm__("_" "mb_parse_error");
 uint16_t * mb_parse_error_a64() { return mb_parse_error(); }
 uint16_t * mb_string_from_bytes_a64(const uint8_t *a) __asm__("_" "mb_string_from_bytes");
 uint16_t * mb_string_from_bytes_a64(const uint8_t *a) { return mb_string_from_bytes(a); }
+uint16_t * mb_string_bytes_substring_a64(const uint8_t *a, int32_t b, int32_t c) __asm__("_" "mb_string_bytes_substring");
+uint16_t * mb_string_bytes_substring_a64(const uint8_t *a, int32_t b, int32_t c) { return mb_string_bytes_substring(a, b, c); }
+uint16_t * mb_string_make_repeated_a64(int32_t a, int32_t b) __asm__("_" "mb_string_make_repeated");
+uint16_t * mb_string_make_repeated_a64(int32_t a, int32_t b) { return mb_string_make_repeated(a, b); }
 uint8_t * mb_bytes_from_string_a64(const uint16_t *a) __asm__("_" "mb_bytes_from_string");
 uint8_t * mb_bytes_from_string_a64(const uint16_t *a) { return mb_bytes_from_string(a); }
 int32_t mb_fs_read_file_a64(const uint16_t *a, uint16_t **b) __asm__("_" "mb_fs_read_file");
