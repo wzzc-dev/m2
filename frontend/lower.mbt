@@ -10160,6 +10160,11 @@ fn lower_program(
     ("mb_urem64", i64_as_type, [i64_as_type, i64_as_type]),
     ("moonbit_make_int64_array_raw", ptr_as_type, [i32_as_type]),
     (
+      "moonbit_make_scalar_valtype_array_raw",
+      ptr_as_type,
+      [i32_as_type, i64_as_type],
+    ),
+    (
       "mb_array_push_inplace",
       (void_ty : &@IR.Type),
       [ptr_as_type, ptr_as_type, i32_as_type, i32_as_type],
@@ -10829,6 +10834,15 @@ fn Lowerer::container_push(
   match elem_ty {
     ResInt | ResUInt =>
       self.call_runtime_ptr("mb_array_push_int", [array, value])
+    ResInt64 | ResUInt64 =>
+      self.call_runtime_ptr("mb_array_push_int64", [array, value])
+    ResFloat => self.call_runtime_ptr("mb_array_push_float", [array, value])
+    ResDouble => self.call_runtime_ptr("mb_array_push_double", [array, value])
+    ResBool =>
+      self.call_runtime_ptr("mb_array_push_bool", [
+        array,
+        self.builder.createZExt(value, self.i32_ty),
+      ])
     ResString => self.call_runtime_ptr("mb_array_push_ref", [array, value])
     _ =>
       raise FrontendError(
@@ -10852,6 +10866,26 @@ fn Lowerer::empty_container_array(
     ResInt | ResUInt =>
       self.call_runtime_ptr("moonbit_make_int32_array_raw", [
         (self.ctx.getConstInt32(0) : &@IR.Value),
+      ])
+    ResInt64 | ResUInt64 =>
+      self.call_runtime_ptr("moonbit_make_int64_array_raw", [
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ])
+    ResFloat =>
+      self.call_runtime_ptr("moonbit_make_float_array_raw", [
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ])
+    ResDouble =>
+      self.call_runtime_ptr("moonbit_make_double_array_raw", [
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      ])
+    ResBool =>
+      // Bool elements are stored as one byte; the scalar-valtype
+      // constructor allocates a plain val array with an empty
+      // singleton for len 0, matching `mb_array_push_bool`.
+      self.call_runtime_ptr("moonbit_make_scalar_valtype_array_raw", [
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+        (self.ctx.getConstInt32(1) : &@IR.Value),
       ])
     _ =>
       raise FrontendError(
@@ -11070,7 +11104,7 @@ fn Lowerer::container_find(
     self.element_ptr(array, self.elem_type(elem_ty), index_value),
   )
   match elem_ty {
-    ResInt | ResUInt => {
+    ResInt | ResUInt | ResInt64 | ResUInt64 => {
       let lhs = element
       let rhs = needle
       if self.builder.getInsertBlock().getTerminator() is None {
@@ -11081,6 +11115,28 @@ fn Lowerer::container_find(
         )
       }
     }
+    ResBool =>
+      // Bool elements are stored as one byte, but `elem_type`
+      // loads them as `i1` (truncating the byte), so both sides
+      // compare in `i1` form.
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(
+          self.builder.createICmpEQ(element, needle),
+          hit_bb,
+          step_bb,
+        )
+      }
+    ResFloat | ResDouble =>
+      // IEEE equality on the stored bits: `-0.0` and `0.0` compare
+      // equal, NaN compares unequal to itself, matching core's
+      // `Double::equal` used by `HashMap` lookup.
+      if self.builder.getInsertBlock().getTerminator() is None {
+        let _ = self.builder.createCondBr(
+          self.builder.createFCmpOEQ(element, needle),
+          hit_bb,
+          step_bb,
+        )
+      }
     ResString => {
       let elem_len = self.builder.createLoad(
         self.i32_ty,

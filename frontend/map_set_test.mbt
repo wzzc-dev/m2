@@ -209,21 +209,36 @@ test "HashMap: unsupported key and value types are rejected" {
   expect_failure(
     (
       #|fn main() -> Int {
-      #|  let mut m : HashMap[Bool, Int] = HashMap([])
+      #|  let mut m : HashMap[Bytes, Int] = HashMap([])
       #|  m.length()
       #|}
     ),
-    "'HashMap' keys must be Int or String in the subset",
+    "'HashMap' keys must be a scalar (Int, UInt, Int64, UInt64, Float, Double, Bool or String) in the subset",
   )
   expect_failure(
     (
       #|fn main() -> Int {
-      #|  let mut m : HashMap[Int, Bool] = HashMap([])
+      #|  let mut m : HashMap[Int, Bytes] = HashMap([])
       #|  m.length()
       #|}
     ),
-    "'HashMap' values must be Int or String in the subset",
+    "'HashMap' values must be a scalar (Int, UInt, Int64, UInt64, Float, Double, Bool or String) in the subset",
   )
+}
+
+///|
+test "HashMap: scalar key and value types lower through the parallel arrays" {
+  let source =
+    #|fn main() -> Int {
+    #|  let mut m : HashMap[Double, Int] = HashMap([])
+    #|  m.set(1.5, 7)
+    #|  match m.get(1.5) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "mb_array_push_double")
 }
 
 ///|

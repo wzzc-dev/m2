@@ -56,13 +56,50 @@ test "map literal in a match arm" {
 }
 
 ///|
-test "map literal rejects non-string keys" {
+test "map literal accepts scalar keys of any kind" {
+  let source =
+    #|fn map_lit_double_key() -> Int {
+    #|  let m : Map[Double, Int32] = { 0.0: 42 }
+    #|  match m.get(-0.0) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call ptr @mb_regular_make_raw(")
+}
+
+///|
+test "map literal accepts Int keys" {
+  let source =
+    #|fn map_lit_int_key() -> Int {
+    #|  let m : Map[Int, Int] = { 1: 10, 2: 20 }
+    #|  match m.get(2) {
+    #|    Some(v) => v
+    #|    None => -1
+    #|  }
+    #|}
+  let _ = ir_of(source)
+}
+
+///|
+test "map literal rejects a key of the wrong scalar kind" {
   let bad =
     #|fn bad() -> Int {
     #|  let m : Map[String, Int] = { 1: 2 }
     #|  0
     #|}
-  expect_failure(bad, "map literal keys must be string literals in the subset")
+  expect_failure(bad, "map literal key: expected String, found Int")
+}
+
+///|
+test "map literal rejects non-scalar keys" {
+  let bad =
+    #|fn bad() -> Int {
+    #|  let m : Map[Bytes, Int] = { b"a": 1 }
+    #|  0
+    #|}
+  expect_failure(bad, "map literal keys must be scalar literals in the subset")
 }
 
 ///|
@@ -78,13 +115,11 @@ test "map literal requires a Map type context" {
 }
 
 ///|
-test "map literal rejects a non-String key context" {
+test "map literal rejects a non-Map context" {
   let bad =
     #|fn bad() -> Int {
-    #|  let m : Map[Int, Int] = { "k": 1 }
+    #|  let m : Int = { "k": 1 }
     #|  0
     #|}
-  expect_failure(
-    bad, "map literal expects a Map[String, V] type context, found HashMap[Int, Int]",
-  )
+  expect_failure(bad, "map literal expects a Map[K, V] type context, found Int")
 }

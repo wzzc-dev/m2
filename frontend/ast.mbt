@@ -1077,7 +1077,7 @@ priv enum SubExpr {
   /// the `Map` pattern arm; the value type comes from the
   /// `expected` `Map[String, V]` context. Lowered through the
   /// `HashMap(...)` seed path.
-  SMapLit(Array[(Array[Int32], SubExpr)])
+  SMapLit(Array[(SubExpr, SubExpr)])
   /// `HashSet([])` constructor (core `hashset.HashSet::HashSet` /
   /// `from_array`): the element type comes from `expected`; a
   /// non-empty array literal is seeded through the same path.
@@ -5967,6 +5967,73 @@ fn extract_call_args(
   }
   let _ = loc
   (positional, labelled)
+}
+
+///|
+/// Extract a map-literal key constant. Scalar literal kinds map
+/// onto the same `SubExpr` forms as their expression counterparts
+/// (the key is checked against the expected `Map[K, V]` key type
+/// at typecheck, so an `Int` key literal may widen to `Int64` or
+/// `UInt` there). Compound constants (`Bytes`, `Regex`, `BigInt`)
+/// have no scalar key representation and are rejected.
+fn extract_map_key(
+  key : @syntax.Constant,
+  loc : @basic.Location,
+) -> SubExpr raise FrontendError {
+  match key {
+    @syntax.String(text) => SStringLit(decode_string_literal(text, loc))
+    @syntax.Int(text) =>
+      parse_plain_int_literal(text) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+    @syntax.Int64(text) =>
+      SInt64Lit(
+        parse_int64_literal(text) catch {
+          FrontendError(message) => raise error_at(loc, message)
+        },
+      )
+    @syntax.UInt(text) =>
+      SUIntLit(
+        parse_uint_literal(text) catch {
+          FrontendError(message) => raise error_at(loc, message)
+        },
+      )
+    @syntax.UInt64(text) =>
+      SUInt64Lit(
+        parse_uint64_literal(text) catch {
+          FrontendError(message) => raise error_at(loc, message)
+        },
+      )
+    @syntax.Float(text) =>
+      SFloatLit(
+        parse_float_literal(text) catch {
+          FrontendError(message) => raise error_at(loc, message)
+        },
+      )
+    @syntax.Double(text) =>
+      SDoubleLit(
+        parse_double_literal(text) catch {
+          FrontendError(message) => raise error_at(loc, message)
+        },
+      )
+    @syntax.Bool(value) => SBoolLit(value)
+    @syntax.Byte(text) =>
+      SByteLit(
+        decode_byte_literal(text, loc) catch {
+          FrontendError(message) => raise error_at(loc, message)
+        },
+      )
+    @syntax.Char(text) =>
+      SCharLit(
+        decode_char_literal(text, loc) catch {
+          FrontendError(message) => raise error_at(loc, message)
+        },
+      )
+    _ =>
+      raise error_at(
+        loc, "map literal keys must be scalar literals in the subset",
+      )
+  }
 }
 
 ///|
@@ -12769,23 +12836,18 @@ fn extract_expr(
       }
     }
     Map(elems~, loc~) => {
-      // `{ "key": value, ... }`: a `Map[String, V]` literal (the
+      // `{ "key": value, ... }`: a `Map[K, V]` literal (the
       // parser's `Expr::Map`, distinct from the struct `Record`
-      // literal below). Keys must be string literals; the value
-      // type comes from `expected` at typecheck. The `loc` is
-      // unused beyond extraction diagnostics.
+      // literal below). The key is a literal constant of any
+      // scalar kind (`String`, `Int`, `Double`, `Bool`, ...); its
+      // type comes from `expected` at typecheck, and the key
+      // expression is checked against that key type. The `loc`
+      // is unused beyond extraction diagnostics.
       let _ = loc
-      let entries : Array[(Array[Int32], SubExpr)] = []
+      let entries : Array[(SubExpr, SubExpr)] = []
       for elem in elems.to_array() {
-        let key_units = match elem.key {
-          @syntax.String(text) => decode_string_literal(text, elem.key_loc)
-          _ =>
-            raise error_at(
-              elem.key_loc,
-              "map literal keys must be string literals in the subset",
-            )
-        }
-        entries.push((key_units, extract_expr(elem.expr, ctx)))
+        let key_expr = extract_map_key(elem.key, elem.key_loc)
+        entries.push((key_expr, extract_expr(elem.expr, ctx)))
       }
       SMapLit(entries)
     }

@@ -1846,18 +1846,32 @@ fn check_resolved_labelled_args(
 ///|
 fn is_map_key_ty(ty : ResTy) -> Bool {
   match ty {
-    ResInt | ResString => true
+    ResInt
+    | ResUInt
+    | ResInt64
+    | ResUInt64
+    | ResFloat
+    | ResDouble
+    | ResBool
+    | ResString => true
     _ => false
   }
 }
 
 ///|
-/// Whether `ty` may be a `HashMap` value in the subset: `Int` or
-/// `String` (the only element shapes the lowering's key/value
-/// parallel arrays can store).
+/// Whether `ty` may be a `HashMap` value in the subset: scalar
+/// integer/floating/bool shapes plus `String` (the element shapes
+/// the lowering's key/value parallel arrays can store).
 fn is_map_value_ty(ty : ResTy) -> Bool {
   match ty {
-    ResInt | ResString => true
+    ResInt
+    | ResUInt
+    | ResInt64
+    | ResUInt64
+    | ResFloat
+    | ResDouble
+    | ResBool
+    | ResString => true
     _ => false
   }
 }
@@ -1879,12 +1893,12 @@ fn is_set_elem_ty(ty : ResTy) -> Bool {
 fn validate_map_shape(key : ResTy, value : ResTy) -> Unit raise FrontendError {
   if !is_map_key_ty(key) {
     raise FrontendError(
-      "'HashMap' keys must be Int or String in the subset, found \{res_name(key)}",
+      "'HashMap' keys must be a scalar (Int, UInt, Int64, UInt64, Float, Double, Bool or String) in the subset, found \{res_name(key)}",
     )
   }
   if !is_map_value_ty(value) {
     raise FrontendError(
-      "'HashMap' values must be Int or String in the subset, found \{res_name(value)}",
+      "'HashMap' values must be a scalar (Int, UInt, Int64, UInt64, Float, Double, Bool or String) in the subset, found \{res_name(value)}",
     )
   }
 }
@@ -6776,8 +6790,9 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SStringToBytes(target_expr) => expr_contains_break_to(target_expr, target)
     SHashMapNew(seed) => expr_contains_break_to(seed, target)
     SMapLit(entries) => {
-      for (_, value_expr) in entries {
-        if expr_contains_break_to(value_expr, target) {
+      for (key_expr, value_expr) in entries {
+        if expr_contains_break_to(key_expr, target) ||
+          expr_contains_break_to(value_expr, target) {
           return true
         }
       }
@@ -14444,27 +14459,42 @@ fn check_expr_mut_try(
       mk(TEHashMapNew(typed_seed, res), res)
     }
     SMapLit(entries) => {
-      // `{ "key": value, ... }`: a `Map[String, V]` literal. The
-      // key type is fixed to `String` (the parser's map literal
-      // only takes string-literal keys); the value type comes
-      // from the `expected` `Map[String, V]` context. Each entry
-      // becomes a `(key, value)` tuple seed, reusing the
-      // `HashMap(...)` lowering path (duplicate keys keep the
+      // `{ key: value, ... }`: a `Map[K, V]` literal. The key and
+      // value types come from the `expected` `Map[K, V]` context;
+      // each entry becomes a `(key, value)` tuple seed, reusing
+      // the `HashMap(...)` lowering path (duplicate keys keep the
       // last value, as in the seed loop).
-      let value_ty = match expected {
-        Some(ResMap(ResString, value_ty)) => value_ty
+      let (key_ty, value_ty) = match expected {
+        Some(ResMap(key_ty, value_ty)) => (key_ty, value_ty)
         Some(other) =>
           raise FrontendError(
-            "map literal expects a Map[String, V] type context, found \{res_name(other)}",
+            "map literal expects a Map[K, V] type context, found \{res_name(other)}",
           )
         None =>
           raise FrontendError(
             "map literal needs a type annotation, e.g. 'let m : Map[String, Int] = { \"k\": 1 }'",
           )
       }
-      let res = ResMap(ResString, value_ty)
+      let res = ResMap(key_ty, value_ty)
       let typed_elements : Array[TypedExpr] = []
-      for (key_units, value_expr) in entries {
+      for (key_expr, value_expr) in entries {
+        let key_typed = check_expr_mut_try(
+          key_expr,
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          Some(key_ty),
+          in_try,
+        )
+        expect_res(key_typed.ty, key_ty, "map literal key")
         let value_typed = check_expr_mut_try(
           value_expr,
           env,
@@ -14483,10 +14513,7 @@ fn check_expr_mut_try(
         )
         expect_res(value_typed.ty, value_ty, "map literal value")
         typed_elements.push(
-          mk(
-            TETupleLit([mk(TEStringLit(key_units), ResString), value_typed]),
-            ResTuple([ResString, value_ty]),
-          ),
+          mk(TETupleLit([key_typed, value_typed]), ResTuple([key_ty, value_ty])),
         )
       }
       mk(TEHashMapNew(typed_elements, res), res)
@@ -27114,7 +27141,8 @@ fn collect_free_vars(
     SStringToBytes(target) => collect_free_vars(target, bound, out)
     SHashMapNew(seed) => collect_free_vars(seed, bound, out)
     SMapLit(entries) =>
-      for (_, value_expr) in entries {
+      for (key_expr, value_expr) in entries {
+        collect_free_vars(key_expr, bound, out)
         collect_free_vars(value_expr, bound, out)
       }
     SHashSetNew(seed) => collect_free_vars(seed, bound, out)
@@ -31974,7 +32002,8 @@ fn collect_name_refs(
     SStringToBytes(target) => collect_name_refs(target, bound, out)
     SHashMapNew(seed) => collect_name_refs(seed, bound, out)
     SMapLit(entries) =>
-      for (_, value_expr) in entries {
+      for (key_expr, value_expr) in entries {
+        collect_name_refs(key_expr, bound, out)
         collect_name_refs(value_expr, bound, out)
       }
     SHashSetNew(seed) => collect_name_refs(seed, bound, out)
@@ -33512,10 +33541,13 @@ fn rewrite_reexport_refs(
       SStringToBytes(rewrite_reexport_refs(target, bound, table))
     SHashMapNew(seed) => SHashMapNew(rewrite_reexport_refs(seed, bound, table))
     SMapLit(entries) => {
-      let new_entries : Array[(Array[Int32], SubExpr)] = []
-      for (key_units, value_expr) in entries {
+      let new_entries : Array[(SubExpr, SubExpr)] = []
+      for (key_expr, value_expr) in entries {
         new_entries.push(
-          (key_units, rewrite_reexport_refs(value_expr, bound, table)),
+          (
+            rewrite_reexport_refs(key_expr, bound, table),
+            rewrite_reexport_refs(value_expr, bound, table),
+          ),
         )
       }
       SMapLit(new_entries)
@@ -35336,11 +35368,13 @@ fn rewrite_variant_refs(
         ),
       )
     SMapLit(entries) => {
-      let new_entries : Array[(Array[Int32], SubExpr)] = []
-      for (key_units, value_expr) in entries {
+      let new_entries : Array[(SubExpr, SubExpr)] = []
+      for (key_expr, value_expr) in entries {
         new_entries.push(
           (
-            key_units,
+            rewrite_variant_refs(
+              key_expr, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+            ),
             rewrite_variant_refs(
               value_expr, bound, variant_aliases, qualified_variants, reexported_variant_forms,
             ),
