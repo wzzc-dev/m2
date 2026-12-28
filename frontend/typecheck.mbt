@@ -15879,6 +15879,11 @@ fn check_expr_mut_try(
           Some(param_tys[index]),
           in_try,
         )
+        // Argument-position view widening (`Bytes` -> `BytesView`,
+        // `String` -> `StringView`, containers -> `ArrayView`),
+        // mirroring the named-call path at the `coerce_to_view_param`
+        // call above.
+        let typed = coerce_to_view_param(typed, res_to_ty(param_tys[index]))
         expect_res(
           typed.ty,
           param_tys[index],
@@ -25388,10 +25393,36 @@ fn check_expr_mut_try(
                   }
                   mk(TERaise(payload), ResNever)
               }
-              _ =>
-                raise FrontendError(
-                  "'raise \{variant}(...)' expects a String message in the subset, found \{res_name(typed.ty)}",
+              _ => {
+                // A single non-String payload (e.g. `raise
+                // InvalidIterationCount(iter)`): render `Variant(arg)`
+                // through the same Show-based formatting as the
+                // multi-argument arm below.
+                if !in_try {
+                  raise FrontendError(
+                    "'raise' requires an enclosing 'try' block or a function declared with 'raise' in the subset",
+                  )
+                }
+                if !in_try { ctx.raising_calls.set("<raise>", true) }
+                let parts : Array[TypedExpr] = []
+                parts.push(mk(TEStringLit(name_units(variant)), ResString))
+                parts.push(
+                  match typed.ty {
+                    ResString => typed
+                    ResStringView =>
+                      mk(TEPrim("%stringview.str", [typed]), ResString)
+                    _ if is_show_ty(typed.ty) => mk(TETostring(typed), ResString)
+                    _ =>
+                      mk(TEStringLit(name_units(res_name(typed.ty))), ResString)
+                  },
                 )
+                parts.push(mk(TEStringLit([41]), ResString))
+                let mut payload = parts[0]
+                for i in 1..<parts.length() {
+                  payload = mk(TEBin("+", payload, parts[i]), ResString)
+                }
+                mk(TERaise(payload), ResNever)
+              }
             }
           } else if args.length() == 0 {
             // A parameterless error constructor (`raise InvalidEof`
