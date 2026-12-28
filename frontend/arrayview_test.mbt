@@ -427,6 +427,29 @@ test "array view get_view is option-returning and never traps" {
 }
 
 ///|
+test "get_view accepts start~/end~ pun arguments" {
+  // `arr.get_view(start~, end~)` in a `for start in ...` loop: the
+  // pun spelling must bind by name like `Labelled`, not fall to the
+  // labelled/optional rejection.
+  let source =
+    #|fn array_get_view_pun(xs : Array[Int]) -> Int {
+    #|  let mut total = 0
+    #|  for start in 0..<3 {
+    #|    for end in 0..<3 {
+    #|      match xs.get_view(start~, end~) {
+    #|        Some(v) => total += v.length()
+    #|        None => ()
+    #|      }
+    #|    }
+    #|  }
+    #|  total
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "array_get_view_some")
+  assert_has(ir, "array_get_view_none")
+}
+
+///|
 test "array get_view is option-returning and never traps" {
   let source =
     #|fn array_get_view_ok(xs : Array[Int]) -> Int {

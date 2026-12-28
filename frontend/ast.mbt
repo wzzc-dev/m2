@@ -10855,6 +10855,20 @@ fn extract_expr(
                         "'.get_view()' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}?'",
                       )
                   }
+                LabelledPun(label) =>
+                  // `start~`/`end~` pun: the parser fills the value
+                  // with an Ident of the label, so it binds by name
+                  // exactly like `Labelled`; unknown pun names are
+                  // rejected with the same whitelist.
+                  match label.name {
+                    "start" | "end" =>
+                      set_bound(label.name, extract_expr(arg.value, ctx))
+                    _ =>
+                      raise error_at(
+                        loc,
+                        "'.get_view()' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}~'",
+                      )
+                  }
                 _ =>
                   raise error_at(
                     loc, "labelled/optional arguments are not supported in the subset",
