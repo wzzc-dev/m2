@@ -40329,8 +40329,21 @@ fn check_program(
           if existing.body is None && func.body is Some(_) {
             builtin_methods.set(key, func)
           }
-          // Two declarations with bodies are still a duplicate.
-          if existing.body is Some(_) && func.body is Some(_) {
+          // Two declarations with bodies are still a duplicate,
+          // except two inline primitive declarations (`= "%name"`)
+          // of the same primitive: core re-declares a container
+          // primitive in every package that uses it (`deque`'s
+          // private `UninitializedArray::unsafe_get` vs the main
+          // package's), and `merge_dependencies` pulls the
+          // duplicate in. The synthesized `SPrim` bodies are
+          // identical, so the first registration wins; two
+          // different primitives under one key stay an error.
+          let same_prim = match (existing.body, func.body) {
+            (Some(SPrim(a, _)), Some(SPrim(b, _))) => a == b
+            _ => false
+          }
+          if existing.body is Some(_) && func.body is Some(_) &&
+            !same_prim {
             raise FrontendError("duplicate builtin method '\{key}'")
           }
         } else {
