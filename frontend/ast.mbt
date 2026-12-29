@@ -1890,6 +1890,31 @@ priv struct ExtractCtx {
   /// `extract_program_with_prefix` before any function is
   /// extracted; empty for packages without top-level constants.
   const_table : Map[String, SubConstDecl]
+  /// Test-segment constant isolation: `<stem>__<bare>` (stem of the
+  /// `*_test.mbt` file) -> the declaration's effective internal
+  /// name. Only populated when the concatenated source merges a
+  /// `*_test.mbt` segment declaring a top-level constant whose bare
+  /// name also appears in a non-test segment (`hasher.mbt`'s `seed`
+  /// vs `tuple_hash_test.mbt`'s `seed`): `moon test` compiles test
+  /// files as a separate package, so the collision is an artifact of
+  /// the merged corpus. The test-segment declaration is renamed and
+  /// references inside that segment are rewritten through
+  /// `test_const_alias_key` (below); empty otherwise.
+  test_const_aliases : Map[String, String]
+  /// Effective internal names of every test-segment top-level
+  /// constant (renamed or not) -> the file stem of its `*_test.mbt`
+  /// segment, so constant folding can resolve a same-segment
+  /// reference whose sibling declaration was renamed. Filled
+  /// alongside `test_const_aliases`; empty when no `*_test.mbt`
+  /// segment declares a constant.
+  test_const_segments : Map[String, String]
+  /// `// __FILE__` segment boundaries of the (file-target-filtered)
+  /// source, as `(file name?, first line number)` in source order;
+  /// the initial `None` segment covers lines before the first
+  /// marker. `loc.start.lnum` selects the segment enclosing a
+  /// reference. Built once per extraction; empty (preamble only)
+  /// for a single-file source without markers.
+  file_segments : Array[(String?, Int32)]
   /// Internal names of every `#intrinsic` declaration of this
   /// package, keyed by their `Type::method` spelling (e.g.
   /// `Array::length`). A call in that spelling resolves to the
@@ -7769,9 +7794,8 @@ fn extract_expr(
           )
       }
     Ident(id~, loc~) => {
-      let _ = loc
       match id.name {
-        Ident(name~) => SVar(resolve_value_name(ctx, name))
+        Ident(name~) => SVar(resolve_value_name(ctx, name, loc))
         Dot(pkg~, id~) => SVar(resolve_qualified_name(ctx, pkg, id, loc))
         _ =>
           raise error_at(
@@ -12862,7 +12886,7 @@ fn extract_expr(
             // an import alias (the same mangling
             // `extract_const_decl` applied to the declaration, so
             // the reference matches the entry in `const_table`).
-            let resolved = resolve_value_name(ctx, name)
+            let resolved = resolve_value_name(ctx, name, loc)
             if resolved == name {
               match ctx.name_prefix {
                 Some(alias_) => SVar(imported_name(alias_, name))
@@ -17382,6 +17406,23 @@ fn extract_program_with_prefix(
   // but without extracting the body: only the header facts the
   // desugar needs. First declaration wins on a duplicate key;
   // the duplicate itself is reported by `extract_impl`.
+  // `// __FILE__ <basename>` segment boundaries of the filtered
+  // source (blanked-out files keep their line counts, so the line
+  // numbers below match the parsed `loc`s). Used only to tell a
+  // `*_test.mbt` segment apart from a library segment when
+  // isolating a colliding top-level constant; a source without
+  // markers yields the single preamble segment.
+  let file_segments : Array[(String?, Int32)] = [(None, 1)]
+  {
+    let mut lnum = 1
+    for line in source.split("\n") {
+      let owned = line.to_owned()
+      if owned.has_prefix("// __FILE__ ") {
+        file_segments.push((Some(owned[12:].trim().to_owned()), lnum))
+      }
+      lnum = lnum + 1
+    }
+  }
   let (effects, rewritten) = parse_effect_declarations(source)
   let impls = parse_impls(rewritten)
   let collected = collect_import_ctx(impls)
@@ -17639,6 +17680,9 @@ fn extract_program_with_prefix(
     current_type_params: Ref([]),
     continue_init_names: Ref(None),
     const_table: Map([]),
+    test_const_aliases: Map([]),
+    test_const_segments: Map([]),
+    file_segments,
     local_funcs,
     intrinsic_methods,
     builtin_methods,
@@ -17988,7 +18032,7 @@ fn extract_program_with_prefix(
   // previously-or-later-declared `const`s), so first gather the
   // declarations without folding their initializers, then fold in
   // dependency order (`fold_const_decls` below).
-  let raw_consts : Array[(SubConstDecl, @syntax.Expr)] = []
+  let raw_consts : Array[(SubConstDecl, @syntax.Expr, @basic.Location)] = []
   for impl_ in impls {
     match impl_ {
       TopLetDef(
@@ -18009,13 +18053,54 @@ fn extract_program_with_prefix(
                 binder, ty, vis, is_constant, is_declare, loc, expr, ctx,
               ),
               expr,
+              loc,
             ),
           )
         }
       _ => ()
     }
   }
-  let folded_pairs = fold_const_decls(raw_consts, ctx)
+  // Test-segment isolation: a `*_test.mbt` segment declaring a
+  // top-level constant whose bare name also appears in another
+  // segment (`hasher.mbt`'s `seed` vs `tuple_hash_test.mbt`'s
+  // `seed`) is renamed to `<stem>__<name>` so the merged corpus
+  // keeps one declaration per name, as `moon test`'s separate
+  // test package would. Only test-segment declarations are
+  // renamed, and only on a genuine bare-name collision; a
+  // duplicate inside one segment kind keeps the typecheck
+  // `duplicate constant definition` diagnostic.
+  let bare_counts : Map[String, Int32] = Map([])
+  for (decl, _, _) in raw_consts {
+    let bare = const_bare_name(decl.name, ctx)
+    bare_counts.set(bare, bare_counts.get(bare).unwrap_or(0) + 1)
+  }
+  let isolated : Array[(SubConstDecl, @syntax.Expr)] = []
+  for (decl, expr, decl_loc) in raw_consts {
+    let bare = const_bare_name(decl.name, ctx)
+    let file = segment_file_at_line(ctx, decl_loc.start.lnum)
+    if is_test_segment_file(file) && bare_counts.get(bare).unwrap_or(0) > 1 {
+      let key = file_stem(file.unwrap()) + "__" + bare
+      let effective = match ctx.name_prefix {
+        Some(alias_) => imported_name(alias_, key)
+        None => key
+      }
+      ctx.test_const_aliases.set(key, effective)
+      // Keyed by the effective (renamed) name so `fold_const_decls`
+      // can find this declaration's segment by `decl.name`.
+      ctx.test_const_segments.set(effective, file_stem(file.unwrap()))
+      isolated.push(({ ..decl, name: effective }, expr))
+    } else {
+      match file {
+        Some(test_file) =>
+          if is_test_segment_file(Some(test_file)) {
+            ctx.test_const_segments.set(decl.name, file_stem(test_file))
+          }
+        None => ()
+      }
+      isolated.push((decl, expr))
+    }
+  }
+  let folded_pairs = fold_const_decls(isolated, ctx)
   // The constant table maps each constant's effective internal name
   // (`<alias>__NAME` when extracted under a prefix, else the bare
   // name) to its declaration. `extract_expr` consults it to rewrite
@@ -18539,7 +18624,7 @@ fn infer_const_decl_type(
   expr : @syntax.Expr,
   ctx : ExtractCtx,
 ) -> Ty? raise FrontendError {
-  match fold_const_expr_with_consts(expr, ctx, Map([])) {
+  match fold_const_expr_with_consts(expr, ctx, Map([]), None) {
     Folded(value) => ty_of_folded_literal(value)
     _ =>
       // `Folded` is the only shape whose type is determined by the
@@ -18627,7 +18712,7 @@ fn fold_const_decls(
     while i < remaining.length() {
       let (decl, expr) = remaining[i]
       let visible = if decl.is_constant { folded_consts } else { folded }
-      let outcome = fold_const_expr_with_consts(expr, ctx, visible)
+      let outcome = fold_const_expr_with_consts(expr, ctx, visible, ctx.test_const_segments.get(decl.name))
       match outcome {
         Folded(folded_value) => {
           folded.set(const_bare_name(decl.name, ctx), folded_value)
@@ -18683,7 +18768,9 @@ fn fold_const_decls(
         ctx.imports.length() > 0 &&
         (
           expr_has_cross_package_const_ref(expr, ctx) ||
-          expr_mentions_deferred(remaining, expr, ctx)
+          expr_mentions_deferred(
+            remaining, expr, ctx, ctx.test_const_segments.get(decl.name),
+          )
         ) {
         deferred.set(const_bare_name(decl.name, ctx), expr)
         let _ = remaining.remove(0)
@@ -18695,7 +18782,9 @@ fn fold_const_decls(
         continue
       }
       let visible = folded_consts
-      match first_unresolved_const_ref(expr, visible) {
+      match first_unresolved_const_ref(
+        expr, visible, ctx, ctx.test_const_segments.get(decl.name),
+      ) {
         Some(name) =>
           raise FrontendError(
             "constant '\{decl.name}' has an unresolved constant reference '\{name}' (cycle or unknown constant)",
@@ -18839,6 +18928,71 @@ fn const_bare_name(name : String, ctx : ExtractCtx) -> String {
 }
 
 ///|
+/// The `// __FILE__` segment enclosing `lnum` (1-based line of the
+/// filtered source), or `None` for the preamble before the first
+/// marker. Boundaries come from `ExtractCtx.file_segments`, whose
+/// entries are in source order and whose first entry always starts
+/// at line 1, so the last entry with `start <= lnum` wins.
+fn segment_file_at_line(ctx : ExtractCtx, lnum : Int32) -> String? {
+  let mut current : String? = None
+  for (name, start) in ctx.file_segments {
+    if start <= lnum {
+      current = name
+    } else {
+      break
+    }
+  }
+  current
+}
+
+///|
+/// Whether a `// __FILE__` basename is a `moon test` file
+/// (`*_test.mbt`; `*_wbtest.mbt` is excluded from the merged corpus
+/// upstream, so any `_test.mbt` segment here is a real test file).
+fn is_test_segment_file(name : String?) -> Bool {
+  match name {
+    Some(file) => file.has_suffix("_test.mbt")
+    None => false
+  }
+}
+
+///|
+/// The file stem of a `// __FILE__` basename (`tuple_hash_test.mbt`
+/// -> `tuple_hash_test`), used to name an isolated test-segment
+/// constant.
+fn file_stem(name : String) -> String {
+  if name.has_suffix(".mbt") {
+    name[0:name.length() - 4].to_owned()
+  } else {
+    name
+  }
+}
+
+///|
+/// Resolve a bare constant reference in a `*_test.mbt` segment to
+/// its isolated internal name when that segment's declaration of
+/// the same bare name was renamed (`<stem>__<bare>`); returns `None`
+/// when the reference is not in a test segment or no isolation
+/// applies. Only applies under `name_prefix = None` — a package
+/// extracted under an import alias is never a test-file merge —
+/// but the effective name recorded in `test_const_aliases` is
+/// prefix-aware, so the lookup key is prefix-stripped first.
+fn test_const_alias_key(
+  ctx : ExtractCtx,
+  name : String,
+  loc : @basic.Location,
+) -> String? {
+  if ctx.name_prefix is Some(_) {
+    return None
+  }
+  match segment_file_at_line(ctx, loc.start.lnum) {
+    Some(file) if file.has_suffix("_test.mbt") =>
+      ctx.test_const_aliases.get(file_stem(file) + "__" + name)
+    _ => None
+  }
+}
+
+///|
 /// Outcome of trying to fold a constant initializer. `UnresolvedRef`
 /// means a sibling constant has not been folded yet (retry in
 /// dependency order); `NotFoldable` means the initializer is not a
@@ -18873,6 +19027,7 @@ fn fold_const_expr_with_consts(
   expr : @syntax.Expr,
   ctx : ExtractCtx,
   folded : Map[String, SubExpr],
+  segment : String?,
 ) -> ConstFoldOutcome raise FrontendError {
   match expr {
     Constant(c~, loc~) =>
@@ -18939,7 +19094,7 @@ fn fold_const_expr_with_consts(
       let op_name = extract_long_ident(op.name) catch {
         FrontendError(message) => raise error_at(op.loc, message)
       }
-      match fold_const_expr_with_consts(expr, ctx, folded) {
+      match fold_const_expr_with_consts(expr, ctx, folded, segment) {
         UnresolvedRef => UnresolvedRef
         NotFoldable => NotFoldable
         Folded(inner) =>
@@ -18960,11 +19115,11 @@ fn fold_const_expr_with_consts(
       let op_name = extract_long_ident(op.name) catch {
         FrontendError(message) => raise error_at(op.loc, message)
       }
-      match fold_const_expr_with_consts(lhs, ctx, folded) {
+      match fold_const_expr_with_consts(lhs, ctx, folded, segment) {
         UnresolvedRef => UnresolvedRef
         NotFoldable => NotFoldable
         Folded(left) =>
-          match fold_const_expr_with_consts(rhs, ctx, folded) {
+          match fold_const_expr_with_consts(rhs, ctx, folded, segment) {
             UnresolvedRef => UnresolvedRef
             NotFoldable => NotFoldable
             Folded(right) =>
@@ -19153,7 +19308,7 @@ fn fold_const_expr_with_consts(
           }
       }
     }
-    Group(expr~, ..) => fold_const_expr_with_consts(expr, ctx, folded)
+    Group(expr~, ..) => fold_const_expr_with_consts(expr, ctx, folded, segment)
     Array(exprs~, is_iter~, ..) =>
       if is_iter {
         NotFoldable
@@ -19169,7 +19324,7 @@ fn fold_const_expr_with_consts(
         // rejects it.
         let folded_elems : Array[SubExpr] = []
         for e in exprs.to_array() {
-          match fold_const_expr_with_consts(e, ctx, folded) {
+          match fold_const_expr_with_consts(e, ctx, folded, segment) {
             Folded(v) => folded_elems.push(v)
             UnresolvedRef => return UnresolvedRef
             NotFoldable => return NotFoldable
@@ -19186,13 +19341,24 @@ fn fold_const_expr_with_consts(
           // package's mangled name, present in `folded` only once
           // the imported literal is seeded by
           // `fold_deferred_consts`; at extraction time the lookup
-          // misses and the declaration defers.
+          // misses and the declaration defers. A bare reference in
+          // a `*_test.mbt` segment whose declaration was isolated
+          // resolves to the `<stem>__<name>` key instead (folded is
+          // keyed by `const_bare_name`, which keeps that stem).
           match using_bound_const_value(ctx, name, folded) {
             Some(value) => Folded(value)
             None =>
-              match fold_const_ref(name, folded) {
-                Some(value) => Folded(value)
-                None => UnresolvedRef
+              match test_const_fold_key(ctx, name, segment) {
+                Some(key) =>
+                  match fold_const_ref(key, folded) {
+                    Some(value) => Folded(value)
+                    None => UnresolvedRef
+                  }
+                None =>
+                  match fold_const_ref(name, folded) {
+                    Some(value) => Folded(value)
+                    None => UnresolvedRef
+                  }
               }
           }
         Dot(pkg~, id~) =>
@@ -19213,13 +19379,42 @@ fn fold_const_expr_with_consts(
           match using_bound_const_value(ctx, constr.name.name, folded) {
             Some(value) => Folded(value)
             None =>
-              match fold_const_ref(constr.name.name, folded) {
-                Some(value) => Folded(value)
-                None => UnresolvedRef
+              match test_const_fold_key(ctx, constr.name.name, segment) {
+                Some(key) =>
+                  match fold_const_ref(key, folded) {
+                    Some(value) => Folded(value)
+                    None => UnresolvedRef
+                  }
+                None =>
+                  match fold_const_ref(constr.name.name, folded) {
+                    Some(value) => Folded(value)
+                    None => UnresolvedRef
+                  }
               }
           }
       }
     _ => NotFoldable
+  }
+}
+
+///|
+/// The `folded`-map key for a bare constant reference inside a
+/// `*_test.mbt` segment whose declaration was isolated: the
+/// `<stem>__<name>` stemmed name recorded in `test_const_aliases`
+/// (its value is the effective internal name; the map is keyed by
+/// the unprefixed stemmed name, which is what `fold_const_decls`
+/// writes into `folded`). `None` for a non-test segment, an
+/// unisolated name, or extraction under an import alias.
+fn test_const_fold_key(ctx : ExtractCtx, name : String, segment : String?) -> String? {
+  if ctx.name_prefix is Some(_) {
+    return None
+  }
+  match segment {
+    Some(stem) => {
+      let key = stem + "__" + name
+      if ctx.test_const_aliases.contains(key) { Some(key) } else { None }
+    }
+    None => None
   }
 }
 
@@ -19276,6 +19471,7 @@ fn expr_mentions_deferred(
   remaining : Array[(SubConstDecl, @syntax.Expr)],
   expr : @syntax.Expr,
   ctx : ExtractCtx,
+  segment : String?,
 ) -> Bool {
   fn is_remaining(name : String) -> Bool {
     for (decl, _) in remaining {
@@ -19285,18 +19481,27 @@ fn expr_mentions_deferred(
     }
     false
   }
+  fn mentions(name : String) -> Bool {
+    if is_remaining(name) {
+      return true
+    }
+    match test_const_fold_key(ctx, name, segment) {
+      Some(key) => is_remaining(key)
+      None => false
+    }
+  }
   match expr {
     Ident(id~, ..) =>
       match id.name {
-        Ident(name~) => is_remaining(name)
+        Ident(name~) => mentions(name)
         _ => false
       }
-    Constr(constr~, ..) => is_remaining(constr.name.name)
-    Unary(expr~, ..) => expr_mentions_deferred(remaining, expr, ctx)
+    Constr(constr~, ..) => mentions(constr.name.name)
+    Unary(expr~, ..) => expr_mentions_deferred(remaining, expr, ctx, segment)
     Infix(lhs~, rhs~, ..) =>
-      expr_mentions_deferred(remaining, lhs, ctx) ||
-      expr_mentions_deferred(remaining, rhs, ctx)
-    Group(expr~, ..) => expr_mentions_deferred(remaining, expr, ctx)
+      expr_mentions_deferred(remaining, lhs, ctx, segment) ||
+      expr_mentions_deferred(remaining, rhs, ctx, segment)
+    Group(expr~, ..) => expr_mentions_deferred(remaining, expr, ctx, segment)
     _ => false
   }
 }
@@ -19370,11 +19575,21 @@ fn fold_const_ref(name : String, folded : Map[String, SubExpr]) -> SubExpr? {
 fn first_unresolved_const_ref(
   expr : @syntax.Expr,
   folded : Map[String, SubExpr],
+  ctx : ExtractCtx,
+  segment : String?,
 ) -> String? {
+  fn unresolved(name : String) -> String? {
+    // A test-segment reference to an isolated sibling resolves
+    // under its `<stem>__<name>` key, not the bare name.
+    match test_const_fold_key(ctx, name, segment) {
+      Some(key) => if folded.contains(key) { None } else { Some(key) }
+      None => if folded.contains(name) { None } else { Some(name) }
+    }
+  }
   match expr {
     Ident(id~, ..) =>
       match id.name {
-        Ident(name~) => if folded.contains(name) { None } else { Some(name) }
+        Ident(name~) => unresolved(name)
         Dot(pkg~, id~) =>
           if folded.contains(imported_name(pkg, id)) {
             None
@@ -19391,20 +19606,15 @@ fn first_unresolved_const_ref(
           } else {
             Some(imported_name(pkg, constr.name.name))
           }
-        _ =>
-          if folded.contains(constr.name.name) {
-            None
-          } else {
-            Some(constr.name.name)
-          }
+        _ => unresolved(constr.name.name)
       }
-    Unary(expr~, ..) => first_unresolved_const_ref(expr, folded)
+    Unary(expr~, ..) => first_unresolved_const_ref(expr, folded, ctx, segment)
     Infix(lhs~, rhs~, ..) =>
-      match first_unresolved_const_ref(lhs, folded) {
+      match first_unresolved_const_ref(lhs, folded, ctx, segment) {
         Some(name) => Some(name)
-        None => first_unresolved_const_ref(rhs, folded)
+        None => first_unresolved_const_ref(rhs, folded, ctx, segment)
       }
-    Group(expr~, ..) => first_unresolved_const_ref(expr, folded)
+    Group(expr~, ..) => first_unresolved_const_ref(expr, folded, ctx, segment)
     _ => None
   }
 }
@@ -19573,6 +19783,9 @@ fn collect_import_ctx(
     current_type_params: Ref([]),
     continue_init_names: Ref(None),
     const_table: Map([]),
+    test_const_aliases: Map([]),
+    test_const_segments: Map([]),
+    file_segments: [(None, 1)],
     local_funcs: [],
     intrinsic_methods: Map([]),
     builtin_methods: Map([]),
@@ -22405,7 +22618,11 @@ fn using_binds_value(ctx : ExtractCtx, name : String) -> Bool {
 /// A `Dot(alias, name)` qualified reference (`@alias.CONST`) is
 /// resolved by `resolve_qualified_name` at the call site; this
 /// helper handles bare identifiers only.
-fn resolve_value_name(ctx : ExtractCtx, name : String) -> String {
+fn resolve_value_name(
+  ctx : ExtractCtx,
+  name : String,
+  loc : @basic.Location,
+) -> String {
   if is_bound(ctx, name) {
     return name
   }
@@ -22413,6 +22630,14 @@ fn resolve_value_name(ctx : ExtractCtx, name : String) -> String {
     if using_.local_name == name {
       return imported_name(using_.pkg_alias, using_.target_name)
     }
+  }
+  // A reference inside a `*_test.mbt` segment to a constant
+  // isolated from a same-named library declaration takes the
+  // `<stem>__<name>` internal name (see `test_const_alias_key`);
+  // references in other segments keep the bare name.
+  match test_const_alias_key(ctx, name, loc) {
+    Some(alias_) => return alias_
+    None => ()
   }
   match ctx.name_prefix {
     Some(alias_) =>

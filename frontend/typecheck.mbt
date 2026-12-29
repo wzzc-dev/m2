@@ -38113,7 +38113,9 @@ fn fold_deferred_consts(
           visible.set(name, value)
         }
       }
-      let outcome = fold_const_expr_with_consts(raw_expr, ctx, visible)
+      let outcome = fold_const_expr_with_consts(
+        raw_expr, ctx, visible, ctx.test_const_segments.get(decl.name),
+      )
       match outcome {
         Folded(folded_value) => {
           folded_values.set(decl.name, folded_value)
@@ -38161,7 +38163,9 @@ fn fold_deferred_consts(
       for (name, value) in folded_const_values.to_array() {
         visible.set(name, value)
       }
-      match first_unresolved_const_ref(raw_expr, visible) {
+      match first_unresolved_const_ref(
+        raw_expr, visible, ctx, ctx.test_const_segments.get(decl.name),
+      ) {
         Some(name) =>
           raise FrontendError(
             "constant '\{decl.name}' has an unresolved constant reference '\{name}' (cycle or unknown constant)",
