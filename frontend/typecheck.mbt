@@ -7239,9 +7239,8 @@ fn builtin_receiver_of(ty : ResTy, ctx : CheckCtx) -> String? {
             ctx.generic_structs.keys().to_array() +
             ctx.generic_enums.keys().to_array(),
           ) {
-          Some(start) =>
-            Some(last_segment(name.substring(start=0, end=start - 2)))
-          None => Some(last_segment(name))
+          Some(start) => Some(name.substring(start=0, end=start - 2))
+          None => Some(name)
         }
       }
     ResEnum(instance_name) =>
@@ -7257,11 +7256,8 @@ fn builtin_receiver_of(ty : ResTy, ctx : CheckCtx) -> String? {
               instance_name,
               ctx.generic_enums.keys().to_array(),
             ) {
-            Some(start) =>
-              Some(
-                last_segment(instance_name.substring(start=0, end=start - 2)),
-              )
-            None => Some(last_segment(base))
+            Some(start) => Some(instance_name.substring(start=0, end=start - 2))
+            None => Some(base)
           }
         None => None
       }
@@ -40312,12 +40308,31 @@ fn check_program(
   for func in program.funcs {
     match func.receiver {
       Some(recv) => {
-        // The declaration's internal name is `Recv::method`
-        // (possibly alias-prefixed when imported); the method
-        // name is the part after the last `::`.
+        // The method name is the part of the internal name
+        // after the last `::`. The key's receiver must match
+        // what `builtin_receiver_of` reports for a value of the
+        // receiver type: builtin receivers and trait-object
+        // receivers keep the bare `recv` spelling (an imported
+        // package's `UninitializedArray::unsafe_get` declaration
+        // is name-prefixed to `deque__UninitializedArray::...`
+        // but the receiver type is still `UninitializedArray`);
+        // a qualified (`@alias.Type`) receiver already carries
+        // its mangling in `recv`. A bare user-type receiver
+        // (`Node::update_height` in `sorted_set`) takes the
+        // `::`-prefix segment of the internal name, which the
+        // extraction name-prefix mangled to `sorted_set__Node`
+        // — distinct from `sorted_map__Node`, whose method of
+        // the same bare spelling must not collide.
         let parts = func.name.split("::").to_array()
         let method_name = parts[parts.length() - 1].to_owned()
-        let key = builtin_method_key(recv, method_name)
+        let key_recv = if recv.starts_with("&") ||
+          recv.contains("__") ||
+          is_builtin_type_name(recv) {
+          recv
+        } else {
+          parts[0].to_owned()
+        }
+        let key = builtin_method_key(key_recv, method_name)
         if builtin_methods.contains(key) {
           // A foreign-language stub paired with a native
           // implementation of the same signature: the stub only
