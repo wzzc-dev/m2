@@ -11087,10 +11087,18 @@ fn extract_expr(
             // represented as `None`.
             let mut start : SubExpr? = None
             let mut end : SubExpr? = None
+            // A `?`-labelled binding (`end?` / `start?`) carries an
+            // `Option[Int]` value, not a plain bound: the view node
+            // wants a plain `Int` or no bound at all, so the whole
+            // view is wrapped in a `match` below (`Some(v)` binds
+            // `v`, `None` omits the bound).
+            let mut start_optional = false
+            let mut end_optional = false
             let positional : Array[SubExpr] = []
             fn set_bound(
               name : String,
               value : SubExpr,
+              optional : Bool,
             ) -> Unit raise FrontendError {
               // `start_offset~` / `end_offset?` (String::view
               // legacy labels) bind the same slots as
@@ -11107,6 +11115,7 @@ fn extract_expr(
                   )
                 } else {
                   start = Some(value)
+                  start_optional = optional
                 }
               } else if end is Some(_) {
                 raise error_at(
@@ -11115,6 +11124,7 @@ fn extract_expr(
                 )
               } else {
                 end = Some(value)
+                end_optional = optional
               }
             }
             for arg in args.to_array() {
@@ -11123,7 +11133,7 @@ fn extract_expr(
                 Labelled(label, ..) =>
                   match label.name {
                     "start" | "end" | "start_offset" | "end_offset" =>
-                      set_bound(label.name, extract_expr(arg.value, ctx))
+                      set_bound(label.name, extract_expr(arg.value, ctx), false)
                     _ =>
                       raise error_at(
                         loc,
@@ -11133,7 +11143,7 @@ fn extract_expr(
                 LabelledOption(label~, ..) =>
                   match label.name {
                     "start" | "end" | "start_offset" | "end_offset" =>
-                      set_bound(label.name, extract_expr(arg.value, ctx))
+                      set_bound(label.name, extract_expr(arg.value, ctx), true)
                     _ =>
                       raise error_at(
                         loc,
@@ -11147,11 +11157,23 @@ fn extract_expr(
                   // rejected with the same whitelist.
                   match label.name {
                     "start" | "end" | "start_offset" | "end_offset" =>
-                      set_bound(label.name, extract_expr(arg.value, ctx))
+                      set_bound(label.name, extract_expr(arg.value, ctx), false)
                     _ =>
                       raise error_at(
                         loc,
                         "'.\{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}~'",
+                      )
+                  }
+                LabelledOptionPun(label~) =>
+                  // `start?`/`end?` optional pun: same binding by
+                  // label name as `LabelledOption`.
+                  match label.name {
+                    "start" | "end" | "start_offset" | "end_offset" =>
+                      set_bound(label.name, extract_expr(arg.value, ctx), true)
+                    _ =>
+                      raise error_at(
+                        loc,
+                        "'.\{method_name.name}' only takes 'start~' and 'end?' arguments in the subset, got '\{label.name}?'",
                       )
                   }
                 _ =>
@@ -11188,11 +11210,56 @@ fn extract_expr(
                 }
               _ => ()
             }
-            match method_name.name {
-              "mut_view" => SMutArrayView(extract_expr(self, ctx), start, end)
-              "clamped_view" =>
-                SClampedView(extract_expr(self, ctx), start, end)
-              _ => SExactView(extract_expr(self, ctx), start, end)
+            // Build the view for a given pair of plain bounds,
+            // closing over the (already extracted) receiver.
+            let build_view = (start_bound : SubExpr?, end_bound : SubExpr?) => {
+              match method_name.name {
+                "mut_view" =>
+                  SMutArrayView(extract_expr(self, ctx), start_bound, end_bound)
+                "clamped_view" =>
+                  SClampedView(extract_expr(self, ctx), start_bound, end_bound)
+                _ => SExactView(extract_expr(self, ctx), start_bound, end_bound)
+              }
+            }
+            // A `?`-labelled bound is an `Option[Int]`: unwrap it
+            // with a two-case match (`Some(v)` binds `v`, `None`
+            // omits the bound), exactly as the synthesized
+            // intrinsic view bodies do. Wrap the end slot first so
+            // a `Some`/`None` end match sits inside any start
+            // match, and vice versa.
+            let with_end = (start_bound : SubExpr?) => {
+              match (end_optional, end) {
+                (true, Some(end_expr)) =>
+                  SMatch(end_expr, [
+                    {
+                      pattern: SPConstr("Some", [SPBind("__view_end")], false),
+                      guard_: None,
+                      body: build_view(start_bound, Some(SVar("__view_end"))),
+                    },
+                    {
+                      pattern: SPConstr("None", [], false),
+                      guard_: None,
+                      body: build_view(start_bound, None),
+                    },
+                  ])
+                _ => build_view(start_bound, end)
+              }
+            }
+            match (start_optional, start) {
+              (true, Some(start_expr)) =>
+                SMatch(start_expr, [
+                  {
+                    pattern: SPConstr("Some", [SPBind("__view_start")], false),
+                    guard_: None,
+                    body: with_end(Some(SVar("__view_start"))),
+                  },
+                  {
+                    pattern: SPConstr("None", [], false),
+                    guard_: None,
+                    body: with_end(None),
+                  },
+                ])
+              _ => with_end(start)
             }
           } else if method_name.name == "blit_from_array" {
             // core `MutArrayView::blit_from_array(source,
