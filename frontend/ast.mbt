@@ -3770,6 +3770,14 @@ fn extract_type(
         }
         None => ()
       }
+      // A qualified builtin spelling (`@float.Float` in
+      // `range.mbt` / `random.mbt`) resolves to the mangled
+      // `float__Float`, but builtin types have no declaration:
+      // restore the bare head so the builtin arms below apply.
+      let name = match last_segment(name) {
+        head if is_builtin_type_name(head) => head
+        _ => name
+      }
       match name {
         // `FuncRef[T]` is accepted as a declaration but has no
         // `Ty` representation; uses keep the rejection (clearer
@@ -15478,7 +15486,18 @@ fn extract_impl(
         } else {
           decl_type_prefix(ctx) + name
         }
-      Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+      Dot(pkg~, id~) => {
+        // A qualified builtin (`@float.Float` in `range.mbt`'s
+        // `impl Step for @float.Float`): the resolved spelling is
+        // mangled (`float__Float`), but builtin self types resolve
+        // through `receiver_ty`, so return the bare head.
+        let resolved = resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+        if is_builtin_self_head(id) {
+          id
+        } else {
+          resolved
+        }
+      }
       _ =>
         raise error_at(
           loc, "impl type must be a named struct/enum type in the subset",
