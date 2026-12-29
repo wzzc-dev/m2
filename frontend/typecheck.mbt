@@ -2940,6 +2940,7 @@ fn instantiate_struct_decl(decl : SubStruct, values : Array[Ty]) -> SubStruct {
     fields,
     is_pub: decl.is_pub,
     derives: decl.derives,
+    alias_names: decl.alias_names,
   }
 }
 
@@ -2968,6 +2969,7 @@ fn instantiate_enum_decl(decl : SubEnum, values : Array[Ty]) -> SubEnum {
     is_pub: decl.is_pub,
     derives: decl.derives,
     is_suberror: decl.is_suberror,
+    alias_names: decl.alias_names,
   }
 }
 
@@ -30954,6 +30956,7 @@ fn builtin_option_decl() -> SubEnum {
     is_pub: false,
     derives: [],
     is_suberror: false,
+    alias_names: [],
   }
 }
 
@@ -30978,6 +30981,7 @@ fn builtin_result_decl() -> SubEnum {
     is_pub: false,
     derives: [],
     is_suberror: false,
+    alias_names: [],
   }
 }
 
@@ -30997,6 +31001,7 @@ fn builtin_stringbuilder_decl() -> SubStruct {
     fields: [{ name: "val", ty: TyString, mut_: true, is_priv: false, }],
     is_pub: false,
     derives: [],
+    alias_names: [],
   }
 }
 
@@ -31121,6 +31126,7 @@ fn builtin_failure_decl() -> SubEnum {
     is_pub: false,
     derives: [],
     is_suberror: false,
+    alias_names: [],
   }
 }
 
@@ -31421,7 +31427,7 @@ fn resolve_imported_package(
   let structs : Array[SubStruct] = []
   let private_structs : Array[SubStruct] = []
   for decl in imported.structs {
-    if decl.is_pub {
+    if decl.is_pub || decl.alias_names.length() != 0 {
       structs.push(decl)
     } else {
       private_structs.push(decl)
@@ -31430,7 +31436,7 @@ fn resolve_imported_package(
   let enums : Array[SubEnum] = []
   let private_enums : Array[SubEnum] = []
   for decl in imported.enums {
-    if decl.is_pub {
+    if decl.is_pub || decl.alias_names.length() != 0 {
       enums.push(decl)
     } else {
       private_enums.push(decl)

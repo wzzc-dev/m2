@@ -1553,6 +1553,11 @@ priv struct SubStruct {
   /// `check_program`'s derive pass; other names are rejected at
   /// extraction.
   derives : Array[String]
+  /// `#alias(Name)` spellings on the declaration: importing
+  /// packages may name the type through them even when it is not
+  /// `pub` (core's `Bench`), so `resolve_imported_package` marks
+  /// alias-bearing declarations visible.
+  alias_names : Array[String]
 }
 
 ///|
@@ -1598,6 +1603,11 @@ priv struct SubEnum {
   /// `ResError`, and constructor patterns against an `Error`
   /// scrutinee resolve the variant through this flag.
   is_suberror : Bool
+  /// `#alias(Name)` spellings on the declaration: importing
+  /// packages may name the enum through them even when it is not
+  /// `pub`, so `resolve_imported_package` marks alias-bearing
+  /// declarations visible.
+  alias_names : Array[String]
 }
 
 ///|
@@ -14743,6 +14753,7 @@ fn extract_struct_decl(
           _ => false
         },
         derives: derive_trait_names(decl.attrs),
+        alias_names: type_alias_names(decl.attrs),
       }
     }
     TupleStruct(field_tys) => {
@@ -14788,6 +14799,7 @@ fn extract_struct_decl(
           _ => false
         },
         derives: derive_trait_names(decl.attrs),
+        alias_names: type_alias_names(decl.attrs),
       }
     }
     _ =>
@@ -14942,6 +14954,7 @@ fn extract_enum_decl(
     },
     derives: derive_trait_names(decl.attrs),
     is_suberror,
+    alias_names: type_alias_names(decl.attrs),
   }
 }
 
