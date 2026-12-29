@@ -2929,7 +2929,7 @@ fn Lowerer::range_bound_value(
 fn bitstring_ctor_width(ctor : String) -> Int32 {
   match ctor {
     "u16le" | "u16be" => 2
-    "u32le" | "i32le" => 4
+    "u32le" | "u32be" | "i32le" | "i32be" => 4
     "v128le" => 16
     _ => 8
   }
@@ -2948,9 +2948,9 @@ fn bitstring_consumed(entries : Array[(String, SubPattern)]) -> Int32 {
 fn bitstring_ctor_res(ctor : String) -> ResTy {
   match ctor {
     "u16le" | "u16be" => ResUInt16
-    "u32le" => ResUInt
-    "i32le" => ResInt
-    "u64le" => ResUInt64
+    "u32le" | "u32be" => ResUInt
+    "i32le" | "i32be" => ResInt
+    "u64le" | "u64be" => ResUInt64
     "v128le" => ResV128
     _ => ResInt64
   }
@@ -3003,7 +3003,7 @@ fn Lowerer::decode_bitstring_ctor(
     _ => {
       let width = bitstring_ctor_width(ctor)
       let is_64 = width == 8
-      let is_be = ctor == "u16be"
+      let is_be = ctor.ends_with("be")
       let mut acc : &@IR.Value? = None
       for i in 0..<width {
         // Big-endian constructors read the first byte as the
@@ -10358,6 +10358,8 @@ fn Lowerer::lower_expr(
       self.lower_makei_impl(
         len, fun, elem_ty, env, mut_env, loops, "Array::makei",
       )
+    TEArrayMake(len, init, elem_ty) =>
+      self.lower_array_make(len, init, elem_ty, env, mut_env, loops)
     TEReadOnlyArrayMakei(len, fun, elem_ty) =>
       self.lower_makei_impl(
         len, fun, elem_ty, env, mut_env, loops, "ReadOnlyArray::makei",
@@ -31513,6 +31515,81 @@ fn Lowerer::lower_makei_impl(
   } else {
     Some(result_ptr)
   }
+}
+
+///|
+/// `Array::make(len, init)`: allocate a payload and store the
+/// single `init` value `len` times. The `init` value is lowered
+/// once; every stored copy incref's it (counted types) and the
+/// original reference is dropped at the merge block.
+fn Lowerer::lower_array_make(
+  self : Lowerer,
+  len : TypedExpr,
+  init : TypedExpr,
+  elem_ty : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let len_value = self.lower_as_value(
+    len,
+    env,
+    mut_env,
+    loops,
+    "'Array::make' length",
+  )
+  let count = self.clamp_fixed_array_length(len_value)
+  let init_value = self.lower_as_value(
+    init,
+    env,
+    mut_env,
+    loops,
+    "'Array::make' initial value",
+  )
+  let result_ptr = self.alloc_array_payload(elem_ty, count)
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("array_make_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "array_make_cond")
+  let body_bb = self.add_block(func, "array_make_body")
+  let step_bb = self.add_block(func, "array_make_step")
+  let merge_bb = self.add_block(func, "array_make_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let in_range = self.builder.createICmpSLT(current, count)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  self.incref(elem_ty, init_value)
+  let _ = self.builder.createStore(
+    self.normalize_int16(init_value, elem_ty),
+    self.element_ptr(result_ptr, self.elem_type(elem_ty), index_value),
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(step_bb)
+  }
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let incremented = self.builder.createAdd(
+    next_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(incremented, index_ptr)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(cond_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  self.drop_value(init.ty, init_value)
+  Some(self.make_array_shell(result_ptr, count))
 }
 
 ///|

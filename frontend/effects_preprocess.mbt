@@ -554,6 +554,19 @@ fn rewrite_handle(
   )
 }
 
+///| Check that `source` spells the given byte codes starting at `start`.
+fn matches_word(source : String, start : Int32, codes : Array[Int]) -> Bool {
+  let mut idx = 0
+  while idx < codes.length() {
+    match source.get(start + idx) {
+      Some(c) if c.to_int() == codes[idx] => ()
+      _ => return false
+    }
+    idx = idx + 1
+  }
+  true
+}
+
 ///|
 /// Main prepass driver: strip `effect` declarations (recording their
 /// signatures) and rewrite `handle { ... } with E { ... }` into
@@ -566,6 +579,81 @@ fn parse_effect_declarations(
   let mut i = 0
   let n = source.length()
   while i < n {
+    // Compile-neutral attributes that the `@syntax` parser does
+    // not accept in the positions core uses them: `#deprecated(...)`
+    // before a declaration and `#trust_unsafe` between statements
+    // in a test block. Both are accepted and ignored by
+    // `check_attrs_accepted`, so strip such attribute lines here
+    // (paren-balanced, string-aware) and let the declaration /
+    // statement parse normally; `#cfg`, `#intrinsic`, `#external`
+    // and the other semantic attributes are left untouched.
+    if source.get(i) is Some(35) &&
+      (matches_word(source, i + 1, [100, 101, 112, 114, 101, 99, 97, 116, 101, 100]) ||
+        matches_word(source, i + 1, [116, 114, 117, 115, 116, 95, 117, 110, 115, 97, 102, 101])) {
+      // Only at line start (modulo leading spaces/tabs): an
+      // attribute mid-line is not one of these.
+      let mut prev = i - 1
+      while prev >= 0 &&
+          (source.get(prev) is Some(32) || source.get(prev) is Some(9)) {
+        prev = prev - 1
+      }
+      if prev < 0 || source.get(prev) is Some(10) {
+        let mut j = i + 1
+        while j < n && is_word_char(source.get(j).unwrap_or(0).to_int()) {
+          j = j + 1
+        }
+        while j < n && (source.get(j) is Some(32) || source.get(j) is Some(9)) {
+          j = j + 1
+        }
+        // End index just past the attribute: through the closing
+        // paren when parenthesised, else through the line end.
+        let mut k = j
+        if source.get(j) is Some(40) {
+          let mut depth = 0
+          while k < n {
+            match source.get(k) {
+              Some(34) => {
+                let mut m = k + 1
+                while m < n {
+                  match source.get(m) {
+                    Some(92) => m = m + 2
+                    Some(34) => {
+                      m = m + 1
+                      break
+                    }
+                    None => break
+                    _ => m = m + 1
+                  }
+                }
+                k = m
+              }
+              Some(40) => {
+                depth = depth + 1
+                k = k + 1
+              }
+              Some(41) => {
+                depth = depth - 1
+                k = k + 1
+                if depth == 0 {
+                  break
+                }
+              }
+              None => break
+              _ => k = k + 1
+            }
+          }
+        }
+        // Drop through the end of the line (and its newline).
+        while k < n && !(source.get(k) is Some(10)) {
+          k = k + 1
+        }
+        if k < n {
+          k = k + 1
+        }
+        i = k
+        continue
+      }
+    }
     match source.get(i) {
       Some(34) => {
         // Double-quoted string (escape-aware): copy verbatim.
@@ -723,5 +811,57 @@ fn parse_effect_declarations(
       }
     }
   }
-  (effects, join_str(out, ""))
+  let joined = join_str(out, "")
+  // TEMP DIAGNOSTIC: count #deprecated before/after for this call.
+  {
+    let mut cnt_in = 0
+    let mut cnt_out = 0
+    let mut q = 0
+    while q + 11 <= source.length() {
+      if sub_str(source, q, q + 11) == "#deprecated" {
+        cnt_in += 1
+        q += 11
+      } else {
+        q += 1
+      }
+    }
+    q = 0
+    while q + 11 <= joined.length() {
+      if sub_str(joined, q, q + 11) == "#deprecated" {
+        cnt_out += 1
+        q += 11
+      } else {
+        q += 1
+      }
+    }
+    if cnt_in != 0 || cnt_out != 0 {
+      eprintln("DBG DEPR in=\{cnt_in} out=\{cnt_out} src_len=\{source.length()}")
+    }
+  }
+  // TEMP DIAGNOSTIC: report any surviving #deprecated.
+  {
+    let mut idx = 0
+    let mut limit = 0
+    while idx < joined.length() && limit < 5 {
+      limit += 1
+      let mut found : Int = -1
+      let mut q = idx
+      while q + 11 <= joined.length() {
+        if sub_str(joined, q, q + 11) == "#deprecated" {
+          found = q
+          break
+        }
+        q += 1
+      }
+      if found < 0 {
+        break
+      }
+      let lo = if found > 80 { found - 80 } else { 0 }
+      let hi = if found + 120 < joined.length() { found + 120 } else { joined.length() }
+      eprintln("DBG SURVIVE at=\{found} lo=\{lo} hi=\{hi}")
+      eprintln("DBG SURVIVE-CTX[\{sub_str(joined, lo, hi)}]")
+      idx = found + 11
+    }
+  }
+  (effects, joined)
 }

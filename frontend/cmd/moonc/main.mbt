@@ -1129,7 +1129,13 @@ fn collect_import_sources(
           "' (no -pkg-sources / -all-pkgs entry)",
         )
     }
-    let dep_source = match read_package_sources(dir, p.test_mode, p.target) {
+    // Dependencies are always read in library mode: their
+    // `*_test.mbt` / `*_wbtest.mbt` files test the dependency,
+    // not the importing package, and may use facilities only
+    // available in the dependency's own test context (e.g.
+    // `using @self` in `json/value_test.mbt`, benchmark tests).
+    // `p.test_mode` applies only to the root package.
+    let dep_source = match read_package_sources(dir, false, p.target) {
       Some(s) => s
       None =>
         raise ShimError(

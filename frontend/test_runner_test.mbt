@@ -126,9 +126,13 @@ test "test_runner: a test body must not raise or call a fallible function" {
 }
 
 ///|
-test "test_runner: async and parameterized tests are rejected" {
-  expect_test_failure(
-    "async test \"bad\" {\n  assert_true(true)\n}", "async tests are not supported",
+test "test_runner: async tests are skipped, parameterized tests are rejected" {
+  // An `async test` runs under moon's asynchronous runner, which
+  // the subset's synchronous `test_main` cannot drive: its body
+  // is skipped, not rejected, so a package carrying async tests
+  // still assembles.
+  let _ = @frontend.compile_test_main(
+    "async test \"skipped\" {\n  assert_true(true)\n}",
   )
   expect_test_failure(
     "test \"bad\" (x : Int) {\n  assert_eq(x, 1)\n}", "parameterized tests are not supported",
