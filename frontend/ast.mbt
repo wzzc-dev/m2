@@ -2823,9 +2823,16 @@ fn decode_string_literal(
                     )
                   }
                   // A code point above the BMP is stored as a UTF-16
-                  // surrogate pair; surrogates themselves and values
-                  // above U+10FFFF are not valid scalars.
-                  if value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF) {
+                  // surrogate pair; values above U+10FFFF are not
+                  // valid scalars. A surrogate code point is kept
+                  // verbatim as one UTF-16 unit: MoonBit strings
+                  // are UTF-16 code units, and core spells a
+                  // non-BMP character as two adjacent surrogate
+                  // escapes (`"\\u{D83D}\\u{DE00}"`), so a
+                  // surrogate escape is legal when it forms such a
+                  // pair (pairing is not validated here, matching
+                  // the fixed-width `\\uXXXX` branch above).
+                  if value > 0x10FFFF {
                     raise error_at(
                       loc, "'\\u{...}' escape is not a valid Unicode scalar",
                     )
