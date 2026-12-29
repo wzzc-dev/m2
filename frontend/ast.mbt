@@ -3577,6 +3577,27 @@ fn decl_type_prefix(ctx : ExtractCtx) -> String {
 }
 
 ///|
+/// Normalize a quantifier constraint trait name at extraction: a
+/// qualified name already carries its `pkg__` mangling from
+/// `extract_quantifiers`; a bare core builtin trait (`Hash`, `Eq`,
+/// ...) keeps its bare name, since its declaration lives in the
+/// merged main package, not in the extracted package — unless this
+/// package declares a same-named trait itself. Any other bare name
+/// is the extracting package's own trait and takes the package
+/// prefix. Shared by `extract_fun` and `extract_impl` (impl- and
+/// method-level constraints).
+fn normalize_constraint_trait(ctx : ExtractCtx, trait_name : String) -> String {
+  if trait_name.contains("__") {
+    trait_name
+  } else if is_core_builtin_trait(trait_name) &&
+    !ctx.declared_traits.contains(decl_type_prefix(ctx) + trait_name) {
+    trait_name
+  } else {
+    decl_type_prefix(ctx) + trait_name
+  }
+}
+
+///|
 /// A core builtin trait whose declaration lives in the merged
 /// main package under its bare name, never in the package being
 /// extracted: every dep package spells its `impl Show for T` /
@@ -13996,14 +14017,7 @@ fn extract_fun(
   // constraint handling in `extract_impl`).
   let constraints : Array[(String, String)] = []
   for (param, trait_name) in constraints_raw {
-    // A qualified constraint trait already carries its `pkg__`
-    // mangling from `extract_quantifiers`; only bare names are
-    // this package's own traits.
-    if trait_name.contains("__") {
-      constraints.push((param, trait_name))
-    } else {
-      constraints.push((param, decl_type_prefix(ctx) + trait_name))
-    }
+    constraints.push((param, normalize_constraint_trait(ctx, trait_name)))
   }
   // Type-parameter → constraint traits for the `Method` dispatch:
   // a `X::method(...)` head inside the body names a type parameter,
@@ -15386,18 +15400,13 @@ fn extract_impl(
   let (impl_type_params, impl_constraints_raw) = extract_quantifiers(
     quantifiers, loc, ctx,
   )
-  // Impl-level constraints name traits like method-level ones: a bare
-  // trait name in an imported package is the package's own trait
-  // (prefixed at extraction); a qualified constraint trait already
-  // carries its `pkg__` mangling from `extract_quantifiers` and must
-  // not be prefixed again.
+  // Impl-level constraints normalize like function constraints:
+  // qualified names keep their `pkg__` mangling, bare core builtin
+  // traits keep their bare name, and other bare names take the
+  // package prefix (see `normalize_constraint_trait`).
   let impl_constraints : Array[(String, String)] = []
   for (param, trait_name) in impl_constraints_raw {
-    if trait_name.contains("__") {
-      impl_constraints.push((param, trait_name))
-    } else {
-      impl_constraints.push((param, decl_type_prefix(ctx) + trait_name))
-    }
+    impl_constraints.push((param, normalize_constraint_trait(ctx, trait_name)))
   }
   let (method_type_params, method_constraints) = extract_quantifiers(
     method_quantifiers, loc, ctx,
@@ -15419,12 +15428,7 @@ fn extract_impl(
     push_type_param_trait(param, trait_name)
   }
   for (param, trait_name) in method_constraints {
-    let normalized = if trait_name.contains("__") {
-      trait_name
-    } else {
-      decl_type_prefix(ctx) + trait_name
-    }
-    push_type_param_trait(param, normalized)
+    push_type_param_trait(param, normalize_constraint_trait(ctx, trait_name))
   }
   // Bare trait names are the importing package's own traits; when
   // extracting an imported package, its trait names take the
