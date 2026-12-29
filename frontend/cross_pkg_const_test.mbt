@@ -314,3 +314,47 @@ test "cross_pkg_const: deferred const with a call initializer is rejected" {
     message.contains("constant initializer supports only".to_string_view()),
   )
 }
+
+///|
+test "cross_pkg_const: qualified int constant receiver to_string(radix=) lowers to the radix helper" {
+  // census 74409:11 — `@int.MIN_VALUE.to_string(radix=16)`: a
+  // qualified constant receiver parses as `Constr` with `Package`
+  // extra info; the `to_string(radix~)` form must route through
+  // `extract_to_string_radix` instead of the variant `reject_labelled`
+  // path (constant folding happens at typecheck, after the `SVar`).
+  let source =
+    #|import { "pkg" @pkg }
+    #|fn use_min() -> String {
+    #|  @pkg.MIN_VALUE.to_string(radix=16)
+    #|}
+    #|fn use_max() -> String {
+    #|  @pkg.MAX_VALUE.to_string(radix=16)
+    #|}
+  let ir = cross_pkg_ir(
+    source,
+    Map([
+      (
+        "pkg", "pub const MIN_VALUE = -2147483648\npub const MAX_VALUE = 2147483647",
+      ),
+    ]),
+  )
+  assert_has(ir, "call ptr @mb_int_to_string_radix")
+}
+
+///|
+test "cross_pkg_const: qualified variant method with labelled argument is still rejected" {
+  let source =
+    #|import { "pkg" @pkg }
+    #|fn use() -> Int {
+    #|  @pkg.Wrapper::NoWrap.tag(x=1)
+    #|}
+  let message = cross_pkg_failure(
+    source,
+    Map([("pkg", "pub enum Wrapper { NoWrap }")]),
+  )
+  assert_true(
+    message.contains(
+      "labelled/optional arguments are not supported".to_string_view(),
+    ),
+  )
+}

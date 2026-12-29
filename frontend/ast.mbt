@@ -10034,6 +10034,19 @@ fn extract_expr(
               )
             }
             Package(pkg) => {
+              // A qualified constant receiver (`@int.MIN_VALUE`) is
+              // a value, not a variant; its `.to_string(radix~)`
+              // form routes through the same radix extraction as a
+              // plain receiver so the labelled argument survives
+              // (constant folding happens at typecheck, after the
+              // `SVar` receiver is resolved).
+              if method_name.name == "to_string" {
+                match extract_to_string_radix(args, loc, ctx) {
+                  None => return SToString(extract_expr(self, ctx))
+                  Some(radix) =>
+                    return SToStringRadix(extract_expr(self, ctx), radix)
+                }
+              }
               let (positional, labelled) = extract_call_args(args, loc, ctx)
               reject_labelled(labelled, loc)
               return SMethodCall(
