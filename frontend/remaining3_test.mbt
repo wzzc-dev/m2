@@ -320,15 +320,13 @@ test "an undeclared trait static call reports the unknown trait" {
 }
 
 ///|
-test "TemplateWriting <+ stays rejected (char.mbt / v128.mbt trigger)" {
-  let bad_plain =
+test "TemplateWriting <+ on &Logger dispatches through write_string" {
+  let source_plain =
     #|fn f(logger : &Logger) -> Unit { logger <+ "hi" }
-  expect_failure(
-    bad_plain, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
-  let bad_interp =
+  let ir = ir_of(source_plain)
+  assert_has(ir, "define ptr @f(ptr %logger)")
+  let source_interp =
     #|fn f(logger : &Logger, x : Int) -> Unit { logger <+ "v=\{x}" }
-  expect_failure(
-    bad_interp, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
+  let _ = riscv_of(source_interp)
+  let _ = aarch64_of(source_interp)
 }

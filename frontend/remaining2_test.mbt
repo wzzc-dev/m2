@@ -260,12 +260,13 @@ test "an undeclared trait static call reports the unknown trait" {
 }
 
 ///|
-test "<+ stays rejected (no &Logger dispatch)" {
-  let bad =
+test "<+ on &Logger dispatches through write_string" {
+  let source =
     #|fn write_demo(logger : &Logger, msg : String) -> Unit {
     #|  logger <+ "value: \{msg}"
     #|}
-  expect_failure(
-    bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @write_demo(ptr %logger, ptr %msg)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
 }

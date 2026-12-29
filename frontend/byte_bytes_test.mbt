@@ -358,6 +358,116 @@ test "bytes is_empty covers Bytes and BytesView" {
 }
 
 ///|
+test "Bytes::unsafe_view builds a BytesView over the container" {
+  // Core `Bytes::unsafe_view(start~, end~)` (`%bytesview.make_view`):
+  // bounds are relative to the container and the fresh owned
+  // reference transfers into the view.
+  let ir = ir_of(
+    (
+      #|fn f(bs : Bytes) -> Int {
+      #|  bs.unsafe_view(start=1, end=3).length()
+      #|}
+    ),
+  )
+  assert_has(ir, "define ptr @f(ptr %bs)")
+  assert_has(ir, "call ptr @mb_regular_make_raw_tagged")
+  let _ = riscv_of(
+    (
+      #|fn f(bs : Bytes) -> Int {
+      #|  bs.unsafe_view(start=1, end=3).length()
+      #|}
+    ),
+  )
+  let _ = aarch64_of(
+    (
+      #|fn f(bs : Bytes) -> Int {
+      #|  bs.unsafe_view(start=1, end=3).length()
+      #|}
+    ),
+  )
+}
+
+///|
+test "Bytes::to_unchecked_string copies bytes as UTF-16 units" {
+  // Core `Bytes::to_unchecked_string(offset~ = 0, len?)`
+  // (builtin/bytes.mbt:112): bounds-trapped copy of
+  // `[offset, offset + len)` into a fresh `String`.
+  let ir = ir_of(
+    (
+      #|fn f(bs : Bytes) -> String {
+      #|  bs.to_unchecked_string(offset=1, len?=2)
+      #|}
+    ),
+  )
+  assert_has(ir, "define ptr @f(ptr %bs)")
+  assert_has(ir, "call ptr @moonbit_make_string_raw")
+  assert_has(ir, "call ptr @mb_abort")
+  let _ = riscv_of(
+    (
+      #|fn f(bs : Bytes) -> String {
+      #|  bs.to_unchecked_string(offset=1, len?=2)
+      #|}
+    ),
+  )
+  let _ = aarch64_of(
+    (
+      #|fn f(bs : Bytes) -> String {
+      #|  bs.to_unchecked_string(offset=1, len?=2)
+      #|}
+    ),
+  )
+  // The no-argument spelling defaults to offset 0, len = total.
+  let ir_default = ir_of(
+    (
+      #|fn g(bs : Bytes) -> String {
+      #|  bs.to_unchecked_string()
+      #|}
+    ),
+  )
+  assert_has(ir_default, "call ptr @moonbit_make_string_raw")
+  expect_failure(
+    (
+      #|fn h(bs : Bytes) -> String {
+      #|  bs.to_unchecked_string(1)
+      #|}
+    ),
+    "takes no positional arguments",
+  )
+}
+
+///|
+test "FixedArray::unsafe_reinterpret_as_bytes reinterprets as Bytes" {
+  // Core `FixedArray::unsafe_reinterpret_as_bytes` (builtin/bytes.mbt)
+  // is `%identity` under the declared `Bytes` return type.
+  let ir = ir_of(
+    (
+      #|fn f(a : FixedArray[Byte]) -> Bytes {
+      #|  a.unsafe_reinterpret_as_bytes()
+      #|}
+    ),
+  )
+  assert_has(ir, "define ptr @f(ptr %a)")
+  let _ = riscv_of(
+    (
+      #|fn f(a : FixedArray[Byte]) -> Bytes {
+      #|  a.unsafe_reinterpret_as_bytes()
+      #|}
+    ),
+  )
+  let _ = aarch64_of(
+    (
+      #|fn f(a : FixedArray[Byte]) -> Bytes {
+      #|  a.unsafe_reinterpret_as_bytes()
+      #|}
+    ),
+  )
+  expect_failure(
+    "fn f(a : FixedArray[Int]) -> Bytes { a.unsafe_reinterpret_as_bytes() }",
+    "method call '.unsafe_reinterpret_as_bytes()' on a non-struct/non-enum value of type FixedArray[Int]",
+  )
+}
+
+///|
 test "bytes makei allocates and calls the init closure per index" {
   let ir = ir_of(
     (

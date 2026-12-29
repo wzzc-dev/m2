@@ -302,11 +302,11 @@ test "template writing accepts a multiline template" {
 ///|
 test "template writing on a non-StringBuilder receiver is rejected" {
   let bad =
-    #|fn write_demo(logger : &Logger, msg : String) -> Unit {
-    #|  logger <+ "value: \{msg}"
+    #|fn write_demo(n : Int) -> Unit {
+    #|  n <+ "value"
     #|}
   expect_failure(
-    bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
+    bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found Int",
   )
 }
 

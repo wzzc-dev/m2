@@ -817,6 +817,89 @@ void mb_array_push_inplace(void *shell, void *value_slot, int32_t elem_kind,
   *shell_len = len + 1;
 }
 
+/* In-place insert for the `Array[T]` `{ buf, len }` shell: the
+ * element at `value_slot` is written at position `index` (elements
+ * at and after `index` shift one slot right), `len` advances, and
+ * the shell's `buf` is repointed when a fresh payload is needed.
+ * Like `mb_array_push_inplace`, the shell's own rc is untouched:
+ * aliases keep their reference to the same shell object.
+ *
+ * When the backing payload is uniquely owned and its capacity
+ * covers `len + 1`, the tail is shifted in place with `memmove`
+ * (the `value_slot` is a separate stack slot, so the write into
+ * position `index` cannot clobber the shifted elements). Otherwise
+ * a fresh payload of `len + 1` is allocated and the elements are
+ * copied around the new element, retaining reference elements when
+ * the old payload is shared and nulling the old slots when it is
+ * unique (the `mb_grow_array` rule) before the caller's reference
+ * to the old payload is released. */
+void mb_array_insert_inplace(void *shell, void *value_slot,
+                             int32_t elem_kind, int32_t elem_size,
+                             int32_t index) {
+  void **shell_buf = (void **)shell;
+  int32_t *shell_len = (int32_t *)((uint8_t *)shell + sizeof(void *));
+  void *buf = *shell_buf;
+  int32_t len = *shell_len;
+  struct moonbit_object *buf_header = (struct moonbit_object *)buf - 1;
+  int32_t capacity = (int32_t)buf_header->meta;
+  if (mb_raw_rc_is_dynamic(buf_header->rc) &&
+      !mb_raw_rc_is_shared(buf_header->rc) && capacity > len) {
+    memmove((uint8_t *)buf + (size_t)(index + 1) * (size_t)elem_size,
+            (uint8_t *)buf + (size_t)index * (size_t)elem_size,
+            (size_t)(len - index) * (size_t)elem_size);
+    memcpy((uint8_t *)buf + (size_t)index * (size_t)elem_size, value_slot,
+           (size_t)elem_size);
+    *shell_len = len + 1;
+    return;
+  }
+  void *new_buf;
+  if (elem_kind == 3) {
+    new_buf = mb_ref_valtype_array_make_raw(
+        len + 1, elem_size, Moonbit_valtype_header(buf)->elem_header);
+  } else if (elem_kind == 2) {
+    new_buf = moonbit_make_ref_array_raw(len + 1);
+  } else {
+    new_buf = moonbit_malloc_array(moonbit_BLOCK_KIND_VAL_ARRAY,
+                                   elem_size == 1 ? 0 : elem_size == 2 ? 1
+                                                 : elem_size == 4 ? 2
+                                                 : elem_size == 8 ? 3
+                                                                 : 0,
+                                   len + 1);
+  }
+  memcpy(new_buf, buf, (size_t)index * (size_t)elem_size);
+  memcpy((uint8_t *)new_buf + (size_t)index * (size_t)elem_size, value_slot,
+         (size_t)elem_size);
+  memcpy((uint8_t *)new_buf + (size_t)(index + 1) * (size_t)elem_size,
+         (uint8_t *)buf + (size_t)index * (size_t)elem_size,
+         (size_t)(len - index) * (size_t)elem_size);
+  if (elem_kind == 3) {
+    if (mb_raw_rc_is_shared(buf_header->rc)) {
+      for (int32_t i = 0; i < len; i++) {
+        mb_incref_ref_valtype_elem((uint8_t *)buf +
+                                   (size_t)i * (size_t)elem_size);
+      }
+    } else if (mb_raw_rc_is_dynamic(buf_header->rc)) {
+      for (int32_t i = 0; i < len; i++) {
+        mb_null_ref_valtype_elem((uint8_t *)buf +
+                                 (size_t)i * (size_t)elem_size);
+      }
+    }
+  } else if (elem_kind == 2 && mb_raw_rc_is_dynamic(buf_header->rc)) {
+    if (mb_raw_rc_is_shared(buf_header->rc)) {
+      for (int32_t i = 0; i < len; i++) {
+        if (((void **)buf)[i]) moonbit_incref(((void **)buf)[i]);
+      }
+    } else {
+      for (int32_t i = 0; i < len; i++) {
+        ((void **)buf)[i] = NULL;
+      }
+    }
+  }
+  moonbit_decref(buf);
+  *shell_buf = new_buf;
+  *shell_len = len + 1;
+}
+
 /* In-place append for the `Array[T]` `{ buf, len }` shell: the
  * elements of the owned `other` shell are copied after the
  * receiver shell's elements, the receiver's `buf`/`len` are
@@ -2415,6 +2498,199 @@ static int32_t lexmatch_attempt(const uint16_t *s, int32_t start,
   }
 }
 
+/* `int32_t mb_lexmatch_via(int32_t (*read)(void *state, int32_t pos),
+ *                        void *state, int32_t start, int32_t end,
+ *                        const int32_t *prog, int32_t prog_len,
+ *                        int32_t *captures, int32_t capture_count,
+ *                        int32_t *match_start, int32_t *match_end)`
+ * The protocol-native twin of `mb_lexmatch`: reads code units
+ * through `read(state, pos)` (a `__unsafe_code_unit_at` call on
+ * the lexbuf) instead of a contiguous buffer, for lexscan over
+ * `Lexbuf` / `BytesLexbuf` / `AsyncLexbuf` / `AsyncBytesLexbuf`
+ * (their input may refill between scans; positions are absolute
+ * and `end` is `__buffer_end`). `^` tests `pos == start` and `$`
+ * tests `pos == end`, exactly as in `mb_lexmatch`. */
+typedef struct {
+  int32_t (*read)(void *state, int32_t pos);
+  void *state;
+} LexReadState;
+
+static int32_t lex_read_unit(const uint16_t *s, int32_t pos) {
+  return (int32_t)s[pos];
+}
+
+static int32_t lexmatch_attempt_via(
+    int32_t (*read)(void *state, int32_t pos), void *state,
+    int32_t start, int32_t try_start, int32_t end,
+    const int32_t *prog, int32_t prog_len,
+    int32_t *captures, int32_t capture_count, int32_t *match_end) {
+  typedef struct {
+    int32_t pc;
+    int32_t pos;
+    int32_t caps[64];
+  } Frame;
+  Frame stack[1024];
+  int32_t sp = 0;
+  for (int32_t i = 0; i < capture_count * 2; i++) {
+    captures[i] = -1;
+  }
+  int32_t pc = 0;
+  int32_t pos = try_start;
+  for (;;) {
+    if (pc >= prog_len) {
+      if (sp == 0) return 0;
+      Frame f = stack[--sp];
+      pc = f.pc;
+      pos = f.pos;
+      for (int32_t i = 0; i < capture_count * 2; i++) captures[i] = f.caps[i];
+      continue;
+    }
+    int32_t op = prog[pc];
+    switch (op) {
+      case 0: {
+        if (pos < end && read(state, pos) == prog[pc + 1]) {
+          pos++;
+          pc += 2;
+        } else {
+          goto backtrack;
+        }
+        break;
+      }
+      case 1: {
+        if (pos < end) {
+          pos++;
+          pc += 1;
+        } else {
+          goto backtrack;
+        }
+        break;
+      }
+      case 2: {
+        int32_t flags = prog[pc + 1];
+        int32_t n = prog[pc + 2];
+        if (pos < end) {
+          int32_t c = read(state, pos);
+          int32_t hit = 0;
+          for (int32_t k = 0; k < n; k++) {
+            if (c >= prog[pc + 3 + 2 * k] && c <= prog[pc + 4 + 2 * k]) {
+              hit = 1;
+              break;
+            }
+          }
+          if ((flags & 1) ? !hit : hit) {
+            pos++;
+            pc += 3 + 2 * n + 2;
+            break;
+          }
+        }
+        goto backtrack;
+      }
+      case 3: {
+        if (sp >= 1024) return 0;
+        Frame f;
+        f.pc = prog[pc + 2];
+        f.pos = pos;
+        for (int32_t i = 0; i < capture_count * 2; i++) f.caps[i] = captures[i];
+        stack[sp++] = f;
+        pc = prog[pc + 1];
+        break;
+      }
+      case 4: {
+        pc = prog[pc + 1];
+        break;
+      }
+      case 5: {
+        if (pos == start) {
+          pc += 1;
+        } else {
+          goto backtrack;
+        }
+        break;
+      }
+      case 6: {
+        if (pos == end) {
+          pc += 1;
+        } else {
+          goto backtrack;
+        }
+        break;
+      }
+      case 7: {
+        {
+          int32_t before = pos > 0 && is_word_unit((uint16_t)read(state, pos - 1));
+          int32_t after = pos < end && is_word_unit((uint16_t)read(state, pos));
+          if (before != after) {
+            pc += 1;
+          } else {
+            goto backtrack;
+          }
+        }
+        break;
+      }
+      case 8: {
+        {
+          int32_t before = pos > 0 && is_word_unit((uint16_t)read(state, pos - 1));
+          int32_t after = pos < end && is_word_unit((uint16_t)read(state, pos));
+          if (before == after) {
+            pc += 1;
+          } else {
+            goto backtrack;
+          }
+        }
+        break;
+      }
+      case 9: {
+        int32_t slot = prog[pc + 1];
+        if (slot >= 0 && slot < capture_count) {
+          if (captures[2 * slot] == -1) {
+            captures[2 * slot] = pos;
+            captures[2 * slot + 1] = pos;
+          } else {
+            captures[2 * slot + 1] = pos;
+          }
+        }
+        pc += 2;
+        break;
+      }
+      case 10: {
+        for (int32_t i = 0; i < capture_count * 2; i += 2) {
+          if (captures[i] < 0) {
+            captures[i] = start;
+            captures[i + 1] = start;
+          }
+        }
+        *match_end = pos;
+        return 1;
+      }
+      default:
+        return 0;
+    }
+    continue;
+  backtrack:
+    if (sp == 0) return 0;
+    {
+      Frame f = stack[--sp];
+      pc = f.pc;
+      pos = f.pos;
+      for (int32_t i = 0; i < capture_count * 2; i++) captures[i] = f.caps[i];
+    }
+  }
+}
+
+int32_t mb_lexmatch_via(int32_t (*read)(void *state, int32_t pos),
+                        void *state, int32_t start, int32_t end,
+                        const int32_t *prog, int32_t prog_len,
+                        int32_t *captures, int32_t capture_count,
+                        int32_t *match_start, int32_t *match_end) {
+  if (capture_count < 0 || capture_count > 32) return 0;
+  if (lexmatch_attempt_via(read, state, start, start, end, prog, prog_len,
+                            captures, capture_count, match_end)) {
+    *match_start = start;
+    return 1;
+  }
+  return 0;
+}
+
 int32_t mb_lexmatch(const uint16_t *s, int32_t start, int32_t end,
                     const int32_t *prog, int32_t prog_len,
                     int32_t *captures, int32_t capture_count,
@@ -2446,6 +2722,8 @@ int32_t mb_lexmatch(const uint16_t *s, int32_t start, int32_t end,
  * forwards to the plain-named implementation. */
 int32_t mb_lexmatch_a64(const uint16_t *a, int32_t b, int32_t c, const int32_t *d, int32_t e, int32_t *f, int32_t g, int32_t *h, int32_t i, int32_t j) __asm__("_" "mb_lexmatch");
 int32_t mb_lexmatch_a64(const uint16_t *a, int32_t b, int32_t c, const int32_t *d, int32_t e, int32_t *f, int32_t g, int32_t *h, int32_t i, int32_t j) { return mb_lexmatch(a, b, c, d, e, f, g, h, i, j); }
+int32_t mb_lexmatch_via_a64(int32_t (*a)(void *s, int32_t p), void *b, int32_t c, int32_t d, const int32_t *e, int32_t f, int32_t *g, int32_t h, int32_t *i, int32_t *j) __asm__("_" "mb_lexmatch_via");
+int32_t mb_lexmatch_via_a64(int32_t (*a)(void *s, int32_t p), void *b, int32_t c, int32_t d, const int32_t *e, int32_t f, int32_t *g, int32_t h, int32_t *i, int32_t *j) { return mb_lexmatch_via(a, b, c, d, e, f, g, h, i, j); }
 void * mb_regular_make_raw_a64(int32_t a, int32_t b) __asm__("_" "mb_regular_make_raw");
 void * mb_regular_make_raw_a64(int32_t a, int32_t b) { return mb_regular_make_raw(a, b); }
 void * mb_regular_make_raw_tagged_a64(int32_t a, int32_t b, int32_t c) __asm__("_" "mb_regular_make_raw_tagged");
@@ -2540,6 +2818,8 @@ void mb_array_push_inplace_a64(void *a, void *b, int32_t c, int32_t d) __asm__("
 void mb_array_push_inplace_a64(void *a, void *b, int32_t c, int32_t d) { mb_array_push_inplace(a, b, c, d); }
 void mb_array_append_inplace_a64(void *a, void *b, int32_t c, int32_t d) __asm__("_" "mb_array_append_inplace");
 void mb_array_append_inplace_a64(void *a, void *b, int32_t c, int32_t d) { mb_array_append_inplace(a, b, c, d); }
+void mb_array_insert_inplace_a64(void *a, void *b, int32_t c, int32_t d, int32_t e) __asm__("_" "mb_array_insert_inplace");
+void mb_array_insert_inplace_a64(void *a, void *b, int32_t c, int32_t d, int32_t e) { mb_array_insert_inplace(a, b, c, d, e); }
 /* `mb_array_layout_offset` is generated by the frontend (a
  * zero-arg getter returning the "Array" layout-table offset), not
  * defined here. On AArch64 MoonMIR emits it only under the
