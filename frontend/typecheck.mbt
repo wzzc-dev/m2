@@ -39392,11 +39392,28 @@ fn check_program(
       // `TyNamedArgs` are allowed for generic declarations; the
       // type-parameter validation below checks they are declared.
       for arg_ty in variant.args {
+        // Every scalar `Ty` is an i32/i64/f32/f64 word (see
+        // `return_type_for_ty` in lower.mbt) and is stored inline
+        // as the enum payload's first word, exactly like `TyInt`;
+        // `TyUnit` is the one scalar with no payload word. The
+        // gate below therefore accepts all scalars plus the
+        // heap/tuple/function/named shapes `check_heap_field_type`
+        // validates recursively.
         match arg_ty {
           TyInt
+          | TyInt64
+          | TyUInt
+          | TyUInt64
+          | TyInt16
+          | TyUInt16
+          | TyByte
+          | TyChar
+          | TyFloat
+          | TyDouble
           | TyBool
           | TyString
           | TyStringView
+          | TyBytes
           | TyBytesView
           | TyArray(_)
           | TyTuple(_)
@@ -39413,7 +39430,7 @@ fn check_program(
           | TySourceLoc => ()
           _ =>
             raise FrontendError(
-              "enum '\{decl.name}' variant '\{variant.name}' has unsupported argument type \{ty_name(arg_ty)}; enum variant arguments must be Int, Bool, String, Array[...], a tuple type, a function type or a named struct/enum type in the subset",
+              "enum '\{decl.name}' variant '\{variant.name}' has unsupported argument type \{ty_name(arg_ty)}; enum variant arguments must be a scalar, String, Array[...], a tuple type, a function type or a named struct/enum type in the subset",
             )
         }
       }

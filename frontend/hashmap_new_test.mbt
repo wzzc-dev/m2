@@ -17,8 +17,7 @@ test "HashMap::new associated function extracts and checks" {
     #|  @hashmap.HashMap::new(capacity=4)
     #|}
   let ir = @frontend.compile_ir_with_imports(
-    main,
-    Map([("moonbitlang/core/hashmap", dep_src)]),
+    main, Map([("moonbitlang/core/hashmap", dep_src)]),
   ).to_string()
   assert_has(ir, "define ptr @hashmap__HashMap__new__Int_Int(i32 %capacity)")
 }
@@ -35,8 +34,7 @@ test "HashSet::new associated function extracts and checks" {
     #|  @hashset.HashSet::new(capacity=4)
     #|}
   let ir = @frontend.compile_ir_with_imports(
-    main,
-    Map([("moonbitlang/core/hashset", dep_src)]),
+    main, Map([("moonbitlang/core/hashset", dep_src)]),
   ).to_string()
   assert_has(ir, "define ptr @hashset__HashSet__new__Int(i32 %capacity)")
 }
