@@ -1,3 +1,4 @@
+///|
 test "Iter::empty desugars to SIterEmpty" {
   let source =
     #|fn main {
@@ -11,6 +12,7 @@ test "Iter::empty desugars to SIterEmpty" {
   let _ = ir_of(source)
 }
 
+///|
 test "Iter::empty rejects arguments" {
   let source =
     #|fn main {
