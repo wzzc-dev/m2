@@ -216,6 +216,33 @@ test "type-Any: Array[_] let annotation accepts any element" {
 }
 
 ///|
+test "type-Any: ReadOnlyArray[_] let annotation accepts any element" {
+  // census 73918:60 — `(Default::default() : ReadOnlyArray[_])`.
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let xs : ReadOnlyArray[_] = [1, 2, 3]
+      #|  xs[0]
+      #|}
+    ),
+  )
+  assert_has(ir, "define i32 @f")
+}
+
+///|
+test "type-Any: ReadOnlyArray[_] with String elements" {
+  let ir = ir_of(
+    (
+      #|fn f() -> String {
+      #|  let xs : ReadOnlyArray[_] = ["a", "b"]
+      #|  xs[0]
+      #|}
+    ),
+  )
+  assert_has(ir, "define ptr @f")
+}
+
+///|
 test "fn-no-body: declare fn lowers to a default return" {
   let ir = ir_of(
     (

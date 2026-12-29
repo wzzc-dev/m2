@@ -4124,6 +4124,7 @@ fn extract_type(
             | TyTuple(_)
             | TyFn(_, _, _)
             | TyUnit
+            | TyAny
             | TyError
             | TySourceLoc => TyReadOnlyArray(elem)
             other =>
