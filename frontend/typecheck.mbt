@@ -28430,9 +28430,20 @@ fn check_one_func(
   // `SField`/`SFieldSet` compare it against a struct's prefix to
   // enforce `priv` field visibility. Restored after the body.
   let saved_prefix = ctx.current_func_prefix
-  ctx.current_func_prefix = match find_substring(func.name, "__") {
-    Some(pos) => func.name.substring(start=0, end=pos)
-    None => ""
+  // Synthesized impl functions (`impl_<Trait>_<Self>_<method>`,
+  // e.g. `impl_coroutine__Hash_coroutine__Coroutine_hash_combine`)
+  // carry the trait/self mangling in their name, so the first `__`
+  // would cut out `impl_<pkg>` instead of the package prefix. The
+  // caller (`check_impl_with_name`) seeds the self type's package
+  // prefix so `priv` field accesses inside an imported package's
+  // own impl stay visible.
+  ctx.current_func_prefix = if func.name.starts_with("impl_") {
+    saved_prefix
+  } else {
+    match find_substring(func.name, "__") {
+      Some(pos) => func.name.substring(start=0, end=pos)
+      None => ""
+    }
   }
   let saved_type_bindings = ctx.current_type_bindings
   ctx.current_type_bindings = type_bindings
@@ -29431,9 +29442,21 @@ fn check_impl_with_name(
   // un-resolved for this one check, then restore the flag.
   let saved_self_placeholder = ctx.allow_self_placeholder
   ctx.allow_self_placeholder = impl_decl.is_blanket
+  // Seed the package prefix from the self type (`coroutine__Coroutine`
+  // -> `coroutine`) so `priv` field accesses in this impl's body
+  // are judged against the declaring package, not the importer.
+  let saved_impl_prefix = ctx.current_func_prefix
+  match impl_self_base(impl_decl) {
+    base =>
+      match find_substring(base, "__") {
+        Some(pos) => ctx.current_func_prefix = base.substring(start=0, end=pos)
+        None => ()
+      }
+  }
   let typed = check_one_func(
     func, sigs, generic, records, seen, effects, ctx, type_bindings,
   )
+  ctx.current_func_prefix = saved_impl_prefix
   ctx.allow_self_placeholder = saved_self_placeholder
   typed
 }
@@ -31148,6 +31171,12 @@ priv struct ImportedSurface {
   structs : Array[SubStruct]
   enums : Array[SubEnum]
   traits : Array[SubTrait]
+  /// Non-`pub` trait declarations, already prefixed. Like
+  /// `private_structs`, they stay invisible unless a `pub using`
+  /// re-export names them (`pub using @inner { trait T }`):
+  /// `resolve_in_surface` and the `type_usings` validation look
+  /// them up alongside the `pub` traits.
+  private_traits : Array[SubTrait]
   /// `impl`s for merged self types/traits.
   impls : Array[SubImpl]
   /// `pub` top-level constants, already prefixed.
@@ -31239,6 +31268,7 @@ fn empty_prelude_surface() -> ImportedSurface {
     structs: [],
     enums: [],
     traits: [],
+    private_traits: [],
     impls: [],
     consts: [],
     private_funcs: [],
@@ -31301,12 +31331,21 @@ fn resolve_imported_package(
     )
   }
   let trait_non_receiver : Map[String, Bool] = Map([])
+  let nested_trait_arities : Map[String, Int32] = Map([])
   for nested_surface in nested.values() {
     for trait_decl in nested_surface.traits {
       for method in trait_decl.methods {
         trait_non_receiver.set(
           trait_decl.name + "::" + method.name,
           method.non_receiver,
+        )
+        nested_trait_arities.set(
+          trait_decl.name + "::" + method.name,
+          if method.non_receiver {
+            method.params.length()
+          } else {
+            method.params.length() + 1
+          },
         )
       }
     }
@@ -31318,6 +31357,7 @@ fn resolve_imported_package(
     import_sources,
     Map([]),
     trait_non_receiver,
+    nested_trait_arities,
   )
   if imported.effects.length() != 0 {
     raise FrontendError(
@@ -31393,7 +31433,7 @@ fn resolve_imported_package(
         found = true
       }
     }
-    for decl in surface.traits {
+    for decl in surface.traits + surface.private_traits {
       if decl.name == mangled {
         found = true
       }
@@ -31470,9 +31510,12 @@ fn resolve_imported_package(
     }
   }
   let traits : Array[SubTrait] = []
+  let private_traits : Array[SubTrait] = []
   for decl in imported.traits {
     if decl.is_pub {
       traits.push(decl)
+    } else {
+      private_traits.push(decl)
     }
   }
   let consts : Array[SubConstDecl] = []
@@ -31508,6 +31551,28 @@ fn resolve_imported_package(
     for candidate in traits {
       if candidate.name == decl.trait_name {
         trait_merged = true
+      }
+    }
+    // A non-`pub` trait implemented for a visible (pub / alias /
+    // receiver-exposed) self type is part of that type's surface:
+    // the impl merges, so the trait declaration must merge with
+    // it (otherwise `check_program` reports an impl for an
+    // unknown trait). A private trait implemented only for
+    // builtin / private self types stays package-private.
+    if !trait_merged && self_merged {
+      for candidate in private_traits {
+        if candidate.name == decl.trait_name {
+          trait_merged = true
+          let mut already = false
+          for existing in traits {
+            if existing.name == candidate.name {
+              already = true
+            }
+          }
+          if !already {
+            traits.push(candidate)
+          }
+        }
       }
     }
     // A trait declared in a nested import (`impl[A : @json.FromJson]
@@ -31601,6 +31666,7 @@ fn resolve_imported_package(
     structs,
     enums,
     traits,
+    private_traits,
     impls,
     consts,
     private_funcs,
@@ -31734,7 +31800,7 @@ fn merge_reexports(
         return true
       }
     }
-    for decl in surface.traits {
+    for decl in surface.traits + surface.private_traits {
       if decl.name == mangled {
         merge_trait(decl)
         return true
@@ -37028,9 +37094,10 @@ fn collect_imported_methods(
   import_sources : Map[String, String],
   target : String,
   stack : Array[String],
-) -> (Map[String, String], Map[String, Bool]) raise FrontendError {
+) -> (Map[String, String], Map[String, Bool], Map[String, Int32]) raise FrontendError {
   let index : Map[String, String] = Map([])
   let trait_non_receiver : Map[String, Bool] = Map([])
+  let trait_method_arities : Map[String, Int32] = Map([])
   for imp in imports {
     let surface = resolve_imported_package(
       imp.path,
@@ -37045,17 +37112,29 @@ fn collect_imported_methods(
     // Trait methods declared in the imported package, keyed by
     // the merged trait name (`alias__Trait`) plus `::method`, so
     // `extract_impl` can tell a data first parameter from a
-    // receiver for imported traits.
+    // receiver for imported traits, and so dot-call arity gates
+    // can route imported trait methods through `SMethodCall`.
+    // `SubTraitMethod.params` holds the rest parameters after
+    // `Self`, so a receiver method's arity is `params + 1`; a
+    // non-receiver method takes no receiver argument.
     for trait_decl in surface.traits {
       for method in trait_decl.methods {
         trait_non_receiver.set(
           trait_decl.name + "::" + method.name,
           method.non_receiver,
         )
+        trait_method_arities.set(
+          trait_decl.name + "::" + method.name,
+          if method.non_receiver {
+            method.params.length()
+          } else {
+            method.params.length() + 1
+          },
+        )
       }
     }
   }
-  (index, trait_non_receiver)
+  (index, trait_non_receiver, trait_method_arities)
 }
 
 ///|
@@ -37309,10 +37388,14 @@ fn check_program_with_imports(
         }
       }
     }
-    for decl in surface.traits {
+    for decl in surface.traits + surface.private_traits {
       if decl.name == mangled {
         found = true
         using_type_names.set(mangled, true)
+        if !seen_types.contains(decl.name) {
+          seen_types.set(decl.name, true)
+          merged_traits.push(decl)
+        }
       }
     }
     for (local_name, _) in surface.reexported_types {

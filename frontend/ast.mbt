@@ -2603,6 +2603,32 @@ fn has_builtin_method_with_arity(
 }
 
 ///|
+/// Whether a trait declared in this package declares a method
+/// named `method` taking `arity` arguments (excluding the implicit
+/// receiver). The trait first-pass arity table is keyed by the
+/// mangled trait name; the dot-call arity gates for shared names
+/// (`get` / `set` / `contains`) consult it so a zero-parameter
+/// trait method like `fn get(Self)` routes through the ordinary
+/// `SMethodCall` dispatch instead of being rejected as a malformed
+/// builtin call. Imported traits are not indexed here: their
+/// declarations are not in this package's first-pass table.
+fn has_local_trait_method(
+  ctx : ExtractCtx,
+  method : String,
+  arity : Int32,
+) -> Bool {
+  for (key, count) in ctx.trait_method_arities.iter() {
+    if count == arity + 1 &&
+      key.length() > method.length() + 2 &&
+      key.substring(start=key.length() - method.length() - 2, end=key.length()) ==
+      "::" + method {
+      return true
+    }
+  }
+  false
+}
+
+///|
 fn builtin_receiver_key(type_name : String) -> String {
   if type_name.starts_with("&") {
     "&" + builtin_receiver_key(type_name.substring(start=1))
@@ -9168,7 +9194,22 @@ fn extract_expr(
                     "unsupported '\{type_name}::\{method_name.name}' in the subset",
                   )
                 }
-                STraitStaticCall(type_name, method_name.name, arguments)
+                // A package declaring its own `Hash`/`Compare`
+                // trait (the async probe's traits stub, core's
+                // own packages) keeps the prefixed name, exactly
+                // like `extract_impl`; the bare name is only for
+                // a trait of the merged main package.
+                STraitStaticCall(
+                  if ctx.declared_traits.contains(
+                      decl_type_prefix(ctx) + type_name,
+                    ) {
+                    decl_type_prefix(ctx) + type_name
+                  } else {
+                    type_name
+                  },
+                  method_name.name,
+                  arguments,
+                )
               } else {
                 // A static call on a user trait (`FromJson::from_json(
                 // json, ctx)`, or the qualified spelling
@@ -9283,7 +9324,8 @@ fn extract_expr(
                   // unknown trait. The dep's own `impl Show for T`
                   // is normalized the same way in `extract_impl`.
                   Some(key) if qualified_pkg is None &&
-                    is_core_builtin_trait(type_name) =>
+                    is_core_builtin_trait(type_name) &&
+                    !ctx.declared_traits.contains(key) =>
                     STraitStaticCall(type_name, method_name.name, arguments)
                   // A qualified head (`@shrink.Shrink::shrink`) names a
                   // trait declared in an imported package. The dep's
@@ -10911,7 +10953,8 @@ fn extract_expr(
               // (immut `Tree::get(index, shift)`) dispatches
               // through the ordinary method path; the one-argument
               // builtin `SGet` forms keep the arity rejection.
-              if has_builtin_method_with_arity(ctx, "get", args.length()) {
+              if has_builtin_method_with_arity(ctx, "get", args.length()) ||
+                has_local_trait_method(ctx, "get", args.length()) {
                 let (arguments, labelled) = extract_call_args(args, loc, ctx)
                 SMethodCall(extract_expr(self, ctx), "get", arguments, labelled)
               } else {
@@ -17026,7 +17069,15 @@ fn is_builtin_enum_decl(decl : @syntax.TypeDecl) -> Bool {
 fn extract_program(
   source : String,
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
-  extract_program_with_prefix(source, None, "native", Map([]), Map([]), Map([]))
+  extract_program_with_prefix(
+    source,
+    None,
+    "native",
+    Map([]),
+    Map([]),
+    Map([]),
+    Map([]),
+  )
 }
 
 ///|
@@ -17172,6 +17223,7 @@ fn extract_program_with_file_targets(
   import_sources : Map[String, String],
   imported_methods : Map[String, String],
   imported_trait_non_receiver : Map[String, Bool],
+  imported_trait_method_arities : Map[String, Int32],
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
   extract_program_with_prefix(
     filter_source_by_file_targets(source, file_targets, target),
@@ -17180,6 +17232,7 @@ fn extract_program_with_file_targets(
     import_sources,
     imported_methods,
     imported_trait_non_receiver,
+    imported_trait_method_arities,
   )
 }
 
@@ -17261,6 +17314,7 @@ fn extract_program_with_prefix(
   import_sources : Map[String, String],
   imported_methods : Map[String, String],
   imported_trait_non_receiver : Map[String, Bool],
+  imported_trait_method_arities : Map[String, Int32],
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
   // Non-generic `impl Trait for <builtin receiver>` methods,
   // indexed by the bare `Receiver::method` spelling for the
@@ -17503,7 +17557,13 @@ fn extract_program_with_prefix(
     declared_types: [],
     abstract_aliases: Map([]),
     declared_traits: [],
-    trait_method_arities: Map([]),
+    // Imported traits' method arities (seeded by the compile
+    // entry points via `collect_imported_methods`) so dot-call
+    // arity gates can route trait methods of imported packages
+    // (`b.get()` on an imported `Hidden` trait) through
+    // `SMethodCall`; local declarations are merged into the same
+    // table by the first pass below.
+    trait_method_arities: imported_trait_method_arities,
     trait_non_receiver_methods: Map([]),
     imported_trait_non_receiver,
     valtype_tuples: Map([]),
