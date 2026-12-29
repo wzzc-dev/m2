@@ -8281,13 +8281,15 @@ fn extract_expr(
                   // bare (`StringBuilder()` / `StringBuilder(capacity=5)`)
                   // but parses as a constructor; route it to the
                   // synthesized qualified declaration instead of an
-                  // enum variant.
+                  // enum variant. Under an import prefix the decl
+                  // was injected as `alias__StringBuilder` (see
+                  // `resolve_imported_package`), so the call must
+                  // be mangled the same way.
+                  let ctor = decl_type_prefix(ctx) +
+                    "StringBuilder::StringBuilder"
                   match labelled {
-                    [] => SCall("StringBuilder::StringBuilder", arguments)
-                    _ =>
-                      SLabelledCall(
-                        "StringBuilder::StringBuilder", arguments, labelled,
-                      )
+                    [] => SCall(ctor, arguments)
+                    _ => SLabelledCall(ctor, arguments, labelled)
                   }
                 } else if labelled.length() != 0 {
                   // `Variant(positionals..., label=value, ...)` enum

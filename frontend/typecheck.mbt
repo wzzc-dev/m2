@@ -7213,26 +7213,36 @@ fn builtin_receiver_of(ty : ResTy, ctx : CheckCtx) -> String? {
     ResSourceLoc => Some("SourceLoc")
     ResV128 => Some("V128")
     ResStruct(name) =>
-      // Every struct may declare `Type::method` functions
-      // (`Coroutine::wake`, `Cond::wait`); dot calls dispatch
-      // through `builtin_methods` only when such a declaration
-      // exists, and fall back to the impl path otherwise. An
-      // imported package's struct arrives mangled
-      // (`set__Set`, instantiated as `set__Set__Int`); the
-      // `builtin_methods` key is the bare receiver spelling
-      // (`Set`). The declaration name is the instance name
-      // minus the encoded type arguments, so find where the
-      // first encoded argument starts and take the last
-      // `__`-separated segment of the head.
-      match
-        find_instance_args_start(
-          name,
-          ctx.generic_structs.keys().to_array() +
-          ctx.generic_enums.keys().to_array(),
-        ) {
-        Some(start) =>
-          Some(last_segment(name.substring(start=0, end=start - 2)))
-        None => Some(last_segment(name))
+      // The builtin `StringBuilder` is non-generic, so an
+      // imported package's injected copy (`testpkg__StringBuilder`)
+      // keeps its full mangled spelling as the receiver key: the
+      // synthesized `Type::method` functions register under the
+      // same mangled receiver, distinct from the main package's
+      // bare `StringBuilder` injection.
+      if name == "StringBuilder" || name.ends_with("__StringBuilder") {
+        Some(name)
+      } else {
+        // Every struct may declare `Type::method` functions
+        // (`Coroutine::wake`, `Cond::wait`); dot calls dispatch
+        // through `builtin_methods` only when such a declaration
+        // exists, and fall back to the impl path otherwise. An
+        // imported package's struct arrives mangled
+        // (`set__Set`, instantiated as `set__Set__Int`); the
+        // `builtin_methods` key is the bare receiver spelling
+        // (`Set`). The declaration name is the instance name
+        // minus the encoded type arguments, so find where the
+        // first encoded argument starts and take the last
+        // `__`-separated segment of the head.
+        match
+          find_instance_args_start(
+            name,
+            ctx.generic_structs.keys().to_array() +
+            ctx.generic_enums.keys().to_array(),
+          ) {
+          Some(start) =>
+            Some(last_segment(name.substring(start=0, end=start - 2)))
+          None => Some(last_segment(name))
+        }
       }
     ResEnum(instance_name) =>
       // `Result[T, E]` instances dispatch to `Result::method`
@@ -7616,7 +7626,7 @@ fn check_builtin_method_call(
         "method call '.\{method}()' on a non-struct/non-enum value of type \{res_name(receiver_typed.ty)}",
       )
   }
-  if recv == "StringBuilder" {
+  if recv == "StringBuilder" || recv.ends_with("__StringBuilder") {
     ctx.stringbuilder_used = true
   }
   // The declared signature (already resolved by `check_program`
@@ -18584,7 +18594,7 @@ fn check_expr_mut_try(
         in_try,
       )
       match receiver_typed.ty {
-        ResStruct(name) if name == "StringBuilder" =>
+        ResStruct(name) if name == "StringBuilder" || name.ends_with("__StringBuilder") =>
           ctx.stringbuilder_used = true
         ResObject(_) => {
           let calls : Array[TypedExpr] = []
@@ -18642,7 +18652,13 @@ fn check_expr_mut_try(
         }
         calls.push(
           mk(
-            TECall("StringBuilder::write_string", [receiver_typed, part_typed]),
+            TECall(
+              match receiver_typed.ty {
+                ResStruct(name) => name + "::write_string"
+                _ => "StringBuilder::write_string"
+              },
+              [receiver_typed, part_typed],
+            ),
             ResUnit,
           ),
         )
@@ -31401,6 +31417,65 @@ fn empty_prelude_surface() -> ImportedSurface {
 }
 
 ///|
+///|
+/// Rewrite a bare `TyNamed("StringBuilder")` occurrence to the
+/// import-alias spelling (`alias__StringBuilder`) used by the
+/// synthesized `StringBuilder` declaration injected into an
+/// imported package's surface (see `resolve_imported_package`).
+fn rewrite_ty_stringbuilder(ty : Ty, alias_ : String) -> Ty {
+  match ty {
+    TyNamed(name) if name == "StringBuilder" =>
+      TyNamed(imported_name(alias_, "StringBuilder"))
+    TyArray(inner) => TyArray(rewrite_ty_stringbuilder(inner, alias_))
+    TyFixedArray(inner) =>
+      TyFixedArray(rewrite_ty_stringbuilder(inner, alias_))
+    TyArrayView(inner) =>
+      TyArrayView(rewrite_ty_stringbuilder(inner, alias_))
+    TyMutArrayView(inner) =>
+      TyMutArrayView(rewrite_ty_stringbuilder(inner, alias_))
+    TyReadOnlyArray(inner) =>
+      TyReadOnlyArray(rewrite_ty_stringbuilder(inner, alias_))
+    TyUninitializedArray(inner) =>
+      TyUninitializedArray(rewrite_ty_stringbuilder(inner, alias_))
+    TyMap(key, value) =>
+      TyMap(
+        rewrite_ty_stringbuilder(key, alias_),
+        rewrite_ty_stringbuilder(value, alias_),
+      )
+    TySet(inner) => TySet(rewrite_ty_stringbuilder(inner, alias_))
+    TyIter(inner) => TyIter(rewrite_ty_stringbuilder(inner, alias_))
+    TyFn(params, ret, err_ty) => {
+      let rewritten_params : Array[Ty] = []
+      for param in params {
+        rewritten_params.push(rewrite_ty_stringbuilder(param, alias_))
+      }
+      TyFn(
+        rewritten_params,
+        rewrite_ty_stringbuilder(ret, alias_),
+        match err_ty {
+          Some(err) => Some(rewrite_ty_stringbuilder(err, alias_))
+          None => None
+        },
+      )
+    }
+    TyTuple(elements) => {
+      let rewritten : Array[Ty] = []
+      for element in elements {
+        rewritten.push(rewrite_ty_stringbuilder(element, alias_))
+      }
+      TyTuple(rewritten)
+    }
+    TyNamedArgs(name, args) => {
+      let rewritten_args : Array[Ty] = []
+      for arg in args {
+        rewritten_args.push(rewrite_ty_stringbuilder(arg, alias_))
+      }
+      TyNamedArgs(name, rewritten_args)
+    }
+    other => other
+  }
+}
+
 fn resolve_imported_package(
   path : String,
   alias_ : String,
@@ -31621,6 +31696,120 @@ fn resolve_imported_package(
       enums.push(decl)
     } else {
       private_enums.push(decl)
+    }
+  }
+  // Built-in `StringBuilder` (core `builtin` package, never merged
+  // into importing packages): an imported package that uses it
+  // (`buffer : StringBuilder` in `moonbitlang/core/test`, `impl
+  // Debug for StringBuilder` in `debug`) extracts every reference
+  // under the import alias (`test__StringBuilder`), but no
+  // declaration of it exists in this package's own sources. Inject
+  // the synthesized declaration and its `Type::method` functions
+  // under the mangled alias so `merge_dependencies` can pull them
+  // in by name, exactly like the main package's `check_program`
+  // injection — but only when this package actually references
+  // `StringBuilder`, and never when it declares its own (a local
+  // declaration already flows through the tables above).
+  let mut uses_stringbuilder = false
+  fn ty_mentions_stringbuilder(ty : Ty) -> Bool {
+    let names : Array[String] = []
+    collect_ty_names(ty, names)
+    names.contains(imported_name(alias_, "StringBuilder"))
+  }
+  for decl in imported.structs {
+    for field in decl.fields {
+      if ty_mentions_stringbuilder(field.ty) {
+        uses_stringbuilder = true
+      }
+    }
+  }
+  for decl in imported.enums {
+    for variant in decl.variants {
+      for arg_ty in variant.args {
+        if ty_mentions_stringbuilder(arg_ty) {
+          uses_stringbuilder = true
+        }
+      }
+    }
+  }
+  for func in imported.funcs {
+    for (_, param_ty) in func.params {
+      if ty_mentions_stringbuilder(param_ty) {
+        uses_stringbuilder = true
+      }
+    }
+    if ty_mentions_stringbuilder(func.ret) {
+      uses_stringbuilder = true
+    }
+  }
+  for decl in imported.impls {
+    if ty_mentions_stringbuilder(decl.self_ty) {
+      uses_stringbuilder = true
+    }
+  }
+  let mut has_own_stringbuilder = false
+  for decl in imported.structs {
+    if decl.name == imported_name(alias_, "StringBuilder") {
+      has_own_stringbuilder = true
+    }
+  }
+  if uses_stringbuilder && !has_own_stringbuilder {
+    let injected_decl = builtin_stringbuilder_decl()
+    private_structs.push({
+      name: imported_name(alias_, injected_decl.name),
+      type_params: injected_decl.type_params,
+      fields: injected_decl.fields,
+      is_pub: false,
+      derives: injected_decl.derives,
+      alias_names: injected_decl.alias_names,
+    })
+    for func in builtin_stringbuilder_funcs() {
+      let mangled_name = match func.name.split("::").to_array() {
+        [head, rest] => imported_name(alias_, head.to_string() + "::" + rest.to_string())
+        _ => func.name
+      }
+      let mangled_params : Array[(String, Ty)] = []
+      for (param_name, param_ty) in func.params {
+        mangled_params.push(
+          (
+            param_name,
+            rewrite_ty_stringbuilder(param_ty, alias_),
+          ),
+        )
+      }
+      private_funcs.push({
+        name: mangled_name,
+        type_params: func.type_params,
+        constraints: func.constraints,
+        params: mangled_params,
+        param_kinds: func.param_kinds,
+        ret: rewrite_ty_stringbuilder(func.ret, alias_),
+        err_ty: func.err_ty,
+        body: match func.body {
+          Some(SStructLit("StringBuilder", fields)) =>
+            Some(
+              SStructLit(
+                imported_name(alias_, "StringBuilder"),
+                fields,
+              ),
+            )
+          other => other
+        },
+        is_pub: false,
+        intrinsic: func.intrinsic,
+        extern_symbol: func.extern_symbol,
+        is_async: func.is_async,
+        nocancel_: func.nocancel_,
+        self_mutable: func.self_mutable,
+        // Register under the mangled receiver so the imported
+        // package's dot calls (`b.write_string(...)`) dispatch
+        // through their own `builtin_methods` key, distinct
+        // from the main package's bare `StringBuilder` injection.
+        receiver: match func.receiver {
+          Some(_) => Some(imported_name(alias_, "StringBuilder"))
+          None => None
+        },
+      })
     }
   }
   let traits : Array[SubTrait] = []
