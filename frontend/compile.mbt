@@ -138,23 +138,40 @@ pub fn compile_test_main_with_imports_for_target(
   import_sources : Map[String, String],
   target : String,
 ) -> @IR.Module raise FrontendError {
+  compile_test_main_with_imports_for_target_with_files(
+    source,
+    import_sources,
+    target,
+    Map([]),
+  )
+}
+
+///|
+/// Like `compile_test_main_with_imports_for_target`, additionally
+/// applying file-level target gating to the main package (see
+/// `compile_ir_with_imports_for_target_with_files`): the census
+/// merged corpus concatenates `stringbuilder_buffer.mbt` (`["not",
+/// "js"]`) and `stringbuilder_concat.mbt` (`["js"]`), both declaring
+/// `struct StringBuilder`, so test-mode compilation needs the same
+/// gating the lib path has.
+pub fn compile_test_main_with_imports_for_target_with_files(
+  source : String,
+  import_sources : Map[String, String],
+  target : String,
+  file_targets : Map[String, Array[String]],
+) -> @IR.Module raise FrontendError {
   try {
     // Two-phase extraction, as in
     // `compile_ir_with_imports_for_target_with_files`: seed the
     // imports' `Type::method` index before extracting the tests.
     let (imported_methods, imported_trait_non_receiver) = collect_imported_methods(
-      import_decls_of(source, Map([]), target),
+      import_decls_of(source, file_targets, target),
       import_sources,
       target,
       [],
     )
-    let (program, ctx) = extract_program_with_prefix(
-      source,
-      None,
-      target,
-      import_sources,
-      imported_methods,
-      imported_trait_non_receiver,
+    let (program, ctx) = extract_program_with_file_targets(
+      source, file_targets, target, import_sources, imported_methods, imported_trait_non_receiver,
     )
     let typed = check_program_with_imports(program, import_sources, ctx, true)
     lower_program(typed, true)
