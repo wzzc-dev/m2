@@ -297,16 +297,19 @@ test "iter take then map chain lowers nested stages" {
 }
 
 ///|
-test "iter take on a non-iterator is rejected" {
-  let message = failure_of(
+test "iter take on a plain Array variable auto-iterates" {
+  // A bare `Array` variable receiver is wrapped as an iterator
+  // (`check_iter_receiver`), so `xs.take(2)` is the same lazy
+  // stage as `xs.iter().take(2)`.
+  let ir = ir_of(
     (
       #|fn f() -> Int {
       #|  let xs = [1, 2, 3]
-      #|  xs.take(2).length()
+      #|  xs.take(2).collect().length()
       #|}
     ),
   )
-  assert_has(message, "'.take()' on an iterator: expected an Iter type")
+  assert_has(ir, "iter_take_cond")
 }
 
 ///|
@@ -322,15 +325,18 @@ test "iter take with a non-Int count is rejected" {
 }
 
 ///|
-test "iter zip with a non-iterator argument is rejected" {
-  let message = failure_of(
+test "iter zip with a plain Array argument auto-iterates" {
+  // The argument goes through `check_iter_receiver` too, so a
+  // plain `Array` literal zips element-wise like its `.iter()`
+  // form.
+  let ir = ir_of(
     (
       #|fn f() -> Int {
-      #|  [1, 2, 3].iter().zip([4, 5]).collect().length()
+      #|  [1, 2, 3].iter().zip([10, 20]).collect().length()
       #|}
     ),
   )
-  assert_has(message, "'.zip()' argument")
+  assert_has(ir, "iter_zip_left")
 }
 
 ///|
@@ -706,8 +712,8 @@ test "iter map_while with a wrong-typed argument is rejected" {
 }
 
 ///|
-test "iter map_while on a non-iterator is rejected" {
-  let message = failure_of(
+test "iter map_while on a plain Array variable auto-iterates" {
+  let ir = ir_of(
     (
       #|fn f() -> Int {
       #|  let xs = [1, 2, 3]
@@ -716,7 +722,7 @@ test "iter map_while on a non-iterator is rejected" {
       #|}
     ),
   )
-  assert_has(message, "'.map_while()' on an iterator: expected an Iter type")
+  assert_has(ir, "iter_map_while_check")
 }
 
 ///|
@@ -924,10 +930,22 @@ test "iter2 next with an argument is rejected" {
 }
 
 ///|
-test "next on a non-iterator receiver is rejected" {
-  expect_failure(
-    "fn f() -> Int { let xs = [1, 2, 3]\n xs.next() }", "'.next()' on an iterator: expected an Iter type",
+test "next on a plain Array variable auto-iterates and yields an Option" {
+  // `xs.next()` pulls the first element as an `Option[Int]`;
+  // the result must be unwrapped, so the function returns its
+  // length instead of the `Option` itself.
+  let ir = ir_of(
+    (
+      #|fn f() -> Int {
+      #|  let xs = [1, 2, 3]
+      #|  match xs.next() {
+      #|    Some(x) => x
+      #|    None => 0
+      #|  }
+      #|}
+    ),
   )
+  assert_has(ir, "iter_next_cond")
 }
 
 ///|
@@ -1010,16 +1028,22 @@ test "iter2 each with a raise in the callback is rejected" {
 }
 
 ///|
-test "iter2 each on a non-pair iterator is rejected" {
-  expect_failure(
+test "iter each on a single-element iterator lowers through the pull" {
+  // `Iter::each` (unlike `Iter2::each`) takes a one-parameter
+  // callback over the element; the receiver is distinguished by
+  // its `TEIter` shape, not the element being a pair.
+  let ir = ir_of(
     (
       #|fn f() -> Int {
-      #|  [10, 20, 30].iter().each((x : Int) => ())
-      #|  0
+      #|  let mut total = 0
+      #|  [10, 20, 30].iter().each((x : Int) => {
+      #|    total = total + x
+      #|  })
+      #|  total
       #|}
     ),
-    "'.each()' requires an iterator of pairs",
   )
+  assert_has(ir, "iter_each1_cond")
 }
 
 ///|

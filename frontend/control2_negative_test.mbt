@@ -66,8 +66,10 @@ test "errors: for x in ... shape restrictions" {
     #|  for (i, j) in 0..<n { i }
     #|  0
     #|}
+  // A tuple pattern has two binders, so the range-for one-variable
+  // check fires first (before the destructuring restriction).
   expect_failure(
-    tuple_pattern, "for x in ... only supports variable patterns in the subset",
+    tuple_pattern, "range for loops support exactly one loop variable in the subset",
   )
   // A range `for` with an init block is now supported (desugared
   // to `SFor`); a non-init `continue` block is still rejected.

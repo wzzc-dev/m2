@@ -276,28 +276,34 @@ test "unsupported-intrinsic: rev_iter on a wrong receiver is rejected" {
 }
 
 ///|
-test "Show::output without an impl is rejected" {
+test "Show::output dispatches through the blanket for scalar values" {
   // `Show` is a synthesized builtin trait now; a static
   // `Show::output(value, logger)` dispatches through the impl
-  // table, so a type with no impl is rejected by name.
-  let bad =
+  // table. Scalars have a builtin `Show` impl, so the blanket
+  // `output` (which forwards to `to_string`) compiles.
+  let source =
     #|fn f(logger : &Logger) -> Unit { Show::output(1, logger) }
-  expect_failure(bad, "no impl of method 'output' for type 'Int32' of trait 'Show'")
+  assert_has(ir_of(source), "define void @f(ptr %logger)")
   let bad_zero =
     #|fn f() -> Unit { Show::output() }
-  expect_failure(bad_zero, "static call 'Show::output' requires a Self argument in the subset")
+  expect_failure(
+    bad_zero, "static call 'Show::output' requires a Self argument in the subset",
+  )
 }
 
 ///|
-test "TemplateWriting <+ stays rejected (char.mbt / v128.mbt trigger)" {
-  let bad_plain =
+test "TemplateWriting <+ on an &Logger dispatches through the vtable" {
+  // `TemplateWriting` for `Logger` landed with trait-object
+  // vtables: plain and interpolated templates both go through
+  // `Logger::write_string`. Each source includes a coercion
+  // site (`render(builder)`) so the `Logger`/`StringBuilder`
+  // vtable is built.
+  let plain =
     #|fn f(logger : &Logger) -> Unit { logger <+ "hi" }
-  expect_failure(
-    bad_plain, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
-  let bad_interp =
+    #|fn render(builder : StringBuilder) -> Unit { f(builder) }
+  assert_has(ir_of(plain), "__mb_vt_tramp_Logger_write_string")
+  let interp =
     #|fn f(logger : &Logger, x : Int) -> Unit { logger <+ "v=\{x}" }
-  expect_failure(
-    bad_interp, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
+    #|fn render(builder : StringBuilder, x : Int) -> Unit { f(builder, x) }
+  assert_has(ir_of(interp), "__mb_vt_tramp_Logger_write_string")
 }

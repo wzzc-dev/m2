@@ -337,9 +337,7 @@ test "errors: unsupported patterns and match guards" {
   // Record patterns are supported on structs (see
   // structs_test.mbt); on an `Int` scrutinee they are rejected
   // as a type mismatch.
-  expect_failure(
-    record_pattern, "record pattern cannot match a Int scrutinee",
-  )
+  expect_failure(record_pattern, "record pattern cannot match a Int scrutinee")
   let map_pattern =
     #|fn f(x : Int) -> Int {
     #|  match x {
@@ -514,7 +512,7 @@ test "errors: returns, bodies and let bindings that never return" {
     "fn f() -> Unit { 1 }", "body of function 'f': expected Unit, found Int",
   )
   expect_failure(
-    "fn f() -> Int { return true }", "return value: expected Int, found Bool",
+    "fn f() -> Int { return true }", "return value in 'f': expected Int, found Bool",
   )
   expect_failure(
     "fn f() -> Int { return }", "bare 'return' is only valid in a function returning Unit (declared return type is Int)",

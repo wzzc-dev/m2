@@ -283,14 +283,23 @@ test "template writing appends to a StringBuilder" {
 }
 
 ///|
-test "template writing on a non-StringBuilder receiver is rejected" {
-  let bad =
+test "template writing on an &Logger dispatches through the Logger vtable" {
+  // A coercion site (`render(builder)`) builds the
+  // `Logger`/`StringBuilder` vtable; without one no vtable is
+  // emitted.
+  let source =
     #|fn write_demo(logger : &Logger, msg : String) -> Unit {
     #|  logger <+ "value: \{msg}"
     #|}
-  expect_failure(
-    bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
+    #|fn render(builder : StringBuilder, msg : String) -> Unit {
+    #|  write_demo(builder, msg)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @write_demo(ptr %logger, ptr %msg)")
+  assert_has(ir, "__mb_vt_Logger_StringBuilder")
+  assert_has(ir, "__mb_vt_tramp_Logger_write_string")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
 }
 
 ///|

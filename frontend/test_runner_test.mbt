@@ -126,13 +126,17 @@ test "test_runner: a test body must not raise or call a fallible function" {
 }
 
 ///|
-test "test_runner: async and parameterized tests are rejected" {
+test "test_runner: async tests are rejected, parameterized tests compile" {
   expect_test_failure(
     "async test \"bad\" {\n  assert_true(true)\n}", "async tests are not supported",
   )
-  expect_test_failure(
-    "test \"bad\" (x : Int) {\n  assert_eq(x, 1)\n}", "parameterized tests are not supported",
-  )
+  let ir = @frontend.compile_test_main(
+    "test \"param\" (x : Int) {\n  assert_eq(x, 1)\n}",
+  ).to_string() catch {
+    FrontendError(message) => fail("unexpected FrontendError: " + message)
+  }
+  assert_has(ir, "define void @test_main()")
+  assert_has(ir, "define void @mbtest_0(i32 %x)")
 }
 
 ///|

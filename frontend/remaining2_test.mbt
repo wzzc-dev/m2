@@ -250,21 +250,33 @@ test "Default::default without an impl is rejected" {
     #|  let zero = Default::default()
     #|  zero
     #|}
-  expect_failure(bad, "static call 'Default::default' needs an expected result type in the subset")
+  expect_failure(
+    bad, "static call 'Default::default' needs an expected result type in the subset",
+  )
   let bad2 =
     #|fn zero2() -> Int {
     #|  (Default::default() : Int)
     #|}
-  expect_failure(bad2, "no impl of method 'default' for type 'Int32' of trait 'Default'")
+  expect_failure(
+    bad2, "no impl of method 'default' for type 'Int32' of trait 'Default'",
+  )
 }
 
 ///|
-test "<+ stays rejected (no &Logger dispatch)" {
-  let bad =
+test "<+ on an &Logger dispatches through the Logger vtable" {
+  // `TemplateWriting` for `Logger` landed with trait-object
+  // vtables: each template part calls `write_string` on the
+  // `&Logger` object through its vtable trampoline. A coercion
+  // site (`render(builder)`) builds the `Logger`/`StringBuilder`
+  // vtable; without one no vtable is emitted.
+  let source =
     #|fn write_demo(logger : &Logger, msg : String) -> Unit {
     #|  logger <+ "value: \{msg}"
     #|}
-  expect_failure(
-    bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
+    #|fn render(builder : StringBuilder, msg : String) -> Unit {
+    #|  write_demo(builder, msg)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "__mb_vt_Logger_StringBuilder")
+  assert_has(ir, "__mb_vt_tramp_Logger_write_string")
 }

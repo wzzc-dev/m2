@@ -1708,6 +1708,26 @@ int mb_string_range_equal(const uint16_t *a, int32_t a_start,
   return equal;
 }
 
+/* `int mb_bytes_range_equal_borrowed(...)` — 1 when the `len`
+ * bytes of `a` starting at `a_start` equal those of `b` starting
+ * at `b_start`. Borrows both buffers: no reference is taken or
+ * released, and out-of-range inputs simply report 0 (callers
+ * guard the bounds first). */
+int mb_bytes_range_equal_borrowed(const uint8_t *a, int32_t a_start,
+                                  const uint8_t *b, int32_t b_start,
+                                  int32_t len) {
+  if (len < 0 || a_start < 0 || b_start < 0 ||
+      a_start + len > mb_length(a) || b_start + len > mb_length(b)) {
+    return 0;
+  }
+  for (int32_t i = 0; i < len; i++) {
+    if (a[a_start + i] != b[b_start + i]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 /* `int mb_string_view_range_equal(...)` — 1 when the `len` code
  * units of `a` starting at `a_start` equal those of `b` starting
  * at `b_start`. Borrows both strings: no reference is taken or
@@ -3050,6 +3070,277 @@ uint16_t *mb_string_escape(const uint16_t *s, int32_t quote) {
   return payload;
 }
 
+/* `uint16_t *mb_debug_render_repr(const void *repr)` — single-line
+ * rendering of a `Repr` enum value (the synthesized `Repr` enum of
+ * `builtin_repr_decl`), used by `debug_inspect` in place of the
+ * `debug` package's pretty-printer chain (`render_pruned` /
+ * `prune_info` / `print_content`), which is outside the subset.
+ * Fidelity boundary: every node renders on one line regardless of
+ * length (core's 70-column threshold may wrap), and no depth
+ * pruning is applied (`debug_inspect` passes `max_depth=None`).
+ *
+ * Layout, matching `builtin_repr_decl`'s declaration order (tag =
+ * low byte of the object's header meta):
+ *   0 UnitLit, 1 Integer(String), 2 DoubleLit(double),
+ *   3 FloatLit(float), 4 BoolLit(i1), 5 CharLit(i32),
+ *   6 StringLit(String), 7 Tuple(Array), 8 Array(Array),
+ *   9 Record(Array), 10 Enum(String, Array),
+ *   11 Map(Array), 12 RecordField(String, Repr),
+ *   13 EnumLabeledArg(String, Repr), 14 Opaque(String, Repr),
+ *   15 Literal(String), 16 MapEntry(Repr, Repr), 17 Omitted.
+ * Payload fields follow `variant_payload_type`/`field_type_for_ty`:
+ * `TyNamed`/`TyNamedArgs` fields are pointers, `TyBool` is i1,
+ * `TyChar` is i32, `TyDouble`/`TyFloat` are f64/f32. The input
+ * `Repr` is borrowed, not consumed; child pointers are read, never
+ * decref'd. Fresh owned Strings are built with
+ * `moonbit_make_string_raw` and joined with `moonbit_add_string`
+ * (operands are decref'd after each join). */
+static uint16_t *mb_repr_string_from_ascii(const char *s) {
+  int32_t len = (int32_t)strlen(s);
+  uint16_t *payload = moonbit_make_string_raw(len);
+  for (int32_t i = 0; i < len; i++) {
+    payload[i] = (uint16_t)(uint8_t)s[i];
+  }
+  return payload;
+}
+
+static uint16_t *mb_repr_join(uint16_t *a, uint16_t *b) {
+  uint16_t *merged = moonbit_add_string(a, b);
+  moonbit_decref(a);
+  moonbit_decref(b);
+  return merged;
+}
+
+static uint16_t *mb_repr_join3(uint16_t *a, uint16_t *b, uint16_t *c) {
+  uint16_t *merged = mb_repr_join(a, b);
+  return mb_repr_join(merged, c);
+}
+
+static int32_t mb_repr_tag(const void *repr) {
+  return ((const struct moonbit_object *)repr - 1)->meta & 255;
+}
+
+static int32_t mb_repr_array_len(const void *array) {
+  return ((const struct moonbit_object *)array - 1)->meta;
+}
+
+static uint16_t *mb_repr_render(const void *repr);
+
+static uint16_t *mb_repr_render_children(const void *array) {
+  int32_t len = mb_repr_array_len(array);
+  uint16_t *result = mb_repr_string_from_ascii("");
+  for (int32_t i = 0; i < len; i++) {
+    if (i > 0) {
+      result = mb_repr_join(result, mb_repr_string_from_ascii(", "));
+    }
+    result = mb_repr_join(result, mb_repr_render(((void **)array)[i]));
+  }
+  return result;
+}
+
+static uint16_t *mb_repr_render(const void *repr) {
+  const uint8_t *p = (const uint8_t *)repr;
+  switch (mb_repr_tag(repr)) {
+    case 0: /* UnitLit */
+      return mb_repr_string_from_ascii("()");
+    case 1: { /* Integer(String) */
+      const uint16_t *s = (const uint16_t *)*(const uint16_t *const *)p;
+      moonbit_incref((void *)s);
+      return (uint16_t *)s;
+    }
+    case 2: /* DoubleLit(double) */
+      return mb_double_to_string(*(const double *)p);
+    case 3: /* FloatLit(float) */
+      return mb_float_to_string(*(const float *)p);
+    case 4: /* BoolLit(i1) */
+      return mb_bool_to_string(*(const uint8_t *)p);
+    case 5: /* CharLit(i32) */
+      return mb_char_escape(*(const int32_t *)p, 1);
+    case 6: { /* StringLit(String) */
+      const uint16_t *s = (const uint16_t *)*(const uint16_t *const *)p;
+      moonbit_incref((void *)s);
+      return mb_string_escape((const uint16_t *)s, 1);
+    }
+    case 7: /* Tuple(Array[Repr]) */
+      return mb_repr_join3(mb_repr_string_from_ascii("("),
+                           mb_repr_render_children(*(void *const *)p),
+                           mb_repr_string_from_ascii(")"));
+    case 8: /* Array(Array[Repr]) */
+      return mb_repr_join3(mb_repr_string_from_ascii("["),
+                           mb_repr_render_children(*(void *const *)p),
+                           mb_repr_string_from_ascii("]"));
+    case 9: /* Record(Array[Repr]) */
+      return mb_repr_join3(mb_repr_string_from_ascii("{"),
+                           mb_repr_render_children(*(void *const *)p),
+                           mb_repr_string_from_ascii("}"));
+    case 10: { /* Enum(String, Array[Repr]) */
+      const uint16_t *name = (const uint16_t *)*(const uint16_t *const *)p;
+      void **children = (void **)*(const uint16_t *const *)(p + sizeof(void *));
+      if (mb_repr_array_len(children) == 0) {
+        moonbit_incref((void *)name);
+        return (uint16_t *)name;
+      }
+      moonbit_incref((void *)name);
+      uint16_t *result = mb_repr_join((uint16_t *)name,
+                                      mb_repr_string_from_ascii("("));
+      result = mb_repr_join(result, mb_repr_render_children(children));
+      return mb_repr_join(result, mb_repr_string_from_ascii(")"));
+    }
+    case 11: /* Map(Array[Repr]) */
+      return mb_repr_join3(mb_repr_string_from_ascii("{"),
+                           mb_repr_render_children(*(void *const *)p),
+                           mb_repr_string_from_ascii("}"));
+    case 12: { /* RecordField(String, Repr) */
+      const uint16_t *name = (const uint16_t *)*(const uint16_t *const *)p;
+      void *child = *(void *const *)(p + sizeof(void *));
+      moonbit_incref((void *)name);
+      uint16_t *result = mb_repr_join((uint16_t *)name,
+                                      mb_repr_string_from_ascii(": "));
+      return mb_repr_join(result, mb_repr_render(child));
+    }
+    case 13: { /* EnumLabeledArg(String, Repr) */
+      const uint16_t *name = (const uint16_t *)*(const uint16_t *const *)p;
+      void *child = *(void *const *)(p + sizeof(void *));
+      moonbit_incref((void *)name);
+      uint16_t *result = mb_repr_join((uint16_t *)name,
+                                      mb_repr_string_from_ascii("="));
+      return mb_repr_join(result, mb_repr_render(child));
+    }
+    case 14: { /* Opaque(String, Repr) */
+      const uint16_t *name = (const uint16_t *)*(const uint16_t *const *)p;
+      void *child = *(void *const *)(p + sizeof(void *));
+      moonbit_incref((void *)name);
+      uint16_t *result = mb_repr_join((uint16_t *)name,
+                                      mb_repr_string_from_ascii(": "));
+      result = mb_repr_join(result, mb_repr_render(child));
+      return mb_repr_join3(mb_repr_string_from_ascii("<"), result,
+                           mb_repr_string_from_ascii(">"));
+    }
+    case 15: { /* Literal(String) */
+      const uint16_t *s = (const uint16_t *)*(const uint16_t *const *)p;
+      moonbit_incref((void *)s);
+      return (uint16_t *)s;
+    }
+    case 16: { /* MapEntry(Repr, Repr) */
+      void *key = *(void *const *)p;
+      void *value = *(void *const *)(p + sizeof(void *));
+      uint16_t *result = mb_repr_join(mb_repr_render(key),
+                                      mb_repr_string_from_ascii(": "));
+      return mb_repr_join(result, mb_repr_render(value));
+    }
+    case 17: /* Omitted */
+      return mb_repr_string_from_ascii("...");
+    default:
+      abort();
+  }
+}
+
+uint16_t *mb_debug_render_repr(const void *repr) {
+  return mb_repr_render(repr);
+}
+
+/* `uint16_t *mb_json_stringify(const void *json)` — compact
+ * rendering of a `Json` enum value (core `json/json.mbt`
+ * `Json::stringify(escape_slash=false, indent=0)`), used by
+ * `json_inspect` in place of the `json` package's explicit-stack
+ * `WriteFrame` walker, which is outside the subset. The input
+ * `Json` is borrowed, not consumed; child pointers are read,
+ * never decref'd. Layout, matching `builtin_json_decl`'s
+ * declaration order (tag = low byte of the object's header
+ * meta): 0 Null, 1 True, 2 False, 3 Number(double, Option),
+ * 4 String(String), 5 Array(Array[Json]), 6 Object(Map). The
+ * Number `repr` field is honored when `Some` (core writes it
+ * verbatim); `None` falls back to the Double rendering.
+ * Strings and object keys are quoted through `mb_string_escape`
+ * (which consumes its input, so the string is incref'd first). */
+static uint16_t *mb_json_render(const void *json);
+
+static uint16_t *mb_json_string_from_ascii(const char *s) {
+  int32_t len = (int32_t)strlen(s);
+  uint16_t *payload = moonbit_make_string_raw(len);
+  for (int32_t i = 0; i < len; i++) {
+    payload[i] = (uint16_t)(uint8_t)s[i];
+  }
+  return payload;
+}
+
+static uint16_t *mb_json_join(uint16_t *a, uint16_t *b) {
+  uint16_t *merged = moonbit_add_string(a, b);
+  moonbit_decref(a);
+  moonbit_decref(b);
+  return merged;
+}
+
+static uint16_t *mb_json_render_array(const void *array) {
+  int32_t len = ((const struct moonbit_object *)array - 1)->meta;
+  uint16_t *result = mb_json_string_from_ascii("[");
+  for (int32_t i = 0; i < len; i++) {
+    if (i > 0) {
+      result = mb_json_join(result, mb_json_string_from_ascii(","));
+    }
+    result = mb_json_join(result, mb_json_render(((void **)array)[i]));
+  }
+  return mb_json_join(result, mb_json_string_from_ascii("]"));
+}
+
+static uint16_t *mb_json_render(const void *json) {
+  int32_t tag = ((const struct moonbit_object *)json - 1)->meta & 255;
+  const void *p = json;
+  switch (tag) {
+    case 0: /* Null */
+      return mb_json_string_from_ascii("null");
+    case 1: /* True */
+      return mb_json_string_from_ascii("true");
+    case 2: /* False */
+      return mb_json_string_from_ascii("false");
+    case 3: { /* Number(double, Option[String]) */
+      const void *repr_opt = *(void *const *)(p + sizeof(double));
+      if (((const struct moonbit_object *)repr_opt - 1)->meta & 255) {
+        /* Option tag 1 is `None` (declaration order Some, None);
+         * tag 0 is `Some` (field 0). */
+        return mb_double_to_string(*(const double *)p);
+      }
+      const uint16_t *s =
+          (const uint16_t *)*(const uint16_t *const *)repr_opt;
+      moonbit_incref((void *)s);
+      return (uint16_t *)s;
+    }
+    case 4: { /* String(String) */
+      const uint16_t *s = (const uint16_t *)*(const uint16_t *const *)p;
+      moonbit_incref((void *)s);
+      return mb_string_escape(s, 1);
+    }
+    case 5: /* Array(Array[Json]) */
+      return mb_json_render_array(*(void *const *)p);
+    case 6: { /* Object(Map[String, Json]) */
+      void **members = (void **)*(void *const *)p;
+      int32_t len = ((const struct moonbit_object *)members - 1)->meta;
+      uint16_t *result = mb_json_string_from_ascii("{");
+      for (int32_t i = 0; i < len; i++) {
+        if (i > 0) {
+          result = mb_json_join(result, mb_json_string_from_ascii(","));
+        }
+        void *entry = members[i];
+        const uint16_t *key =
+            (const uint16_t *)*(const uint16_t *const *)entry;
+        moonbit_incref((void *)key);
+        uint16_t *key_text = mb_string_escape(key, 1);
+        result = mb_json_join(result, key_text);
+        result = mb_json_join(result, mb_json_string_from_ascii(":"));
+        result = mb_json_join(
+            result, mb_json_render(*(void *const *)(entry + sizeof(void *))));
+      }
+      return mb_json_join(result, mb_json_string_from_ascii("}"));
+    }
+    default:
+      abort();
+  }
+}
+
+uint16_t *mb_json_stringify(const void *json) {
+  return mb_json_render(json);
+}
+
 #if defined(__aarch64__)
 /* MoonMIR prefixes every AArch64 symbol with a leading underscore,
  * so the generated assembly calls `_mb_*` / `_moonbit_*` names
@@ -3178,6 +3469,8 @@ int mb_string_range_equal_a64(const uint16_t *a, int32_t b, const uint16_t *c, i
 int mb_string_range_equal_a64(const uint16_t *a, int32_t b, const uint16_t *c, int32_t d, int32_t e) { return mb_string_range_equal(a, b, c, d, e); }
 int mb_bytes_range_equal_a64(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d, int32_t e) __asm__("_" "mb_bytes_range_equal");
 int mb_bytes_range_equal_a64(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d, int32_t e) { return mb_bytes_range_equal(a, b, c, d, e); }
+int mb_bytes_range_equal_borrowed_a64(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d, int32_t e) __asm__("_" "mb_bytes_range_equal_borrowed");
+int mb_bytes_range_equal_borrowed_a64(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d, int32_t e) { return mb_bytes_range_equal_borrowed(a, b, c, d, e); }
 uint16_t mb_bytes_read_16le_a64(const uint8_t *a, int32_t b) __asm__("_" "mb_bytes_read_16le");
 uint16_t mb_bytes_read_16le_a64(const uint8_t *a, int32_t b) { return mb_bytes_read_16le(a, b); }
 uint16_t mb_bytes_read_16be_a64(const uint8_t *a, int32_t b) __asm__("_" "mb_bytes_read_16be");
@@ -3328,4 +3621,8 @@ uint16_t * mb_char_escape_a64(int32_t a, int32_t b) __asm__("_" "mb_char_escape"
 uint16_t * mb_char_escape_a64(int32_t a, int32_t b) { return mb_char_escape(a, b); }
 uint16_t * mb_string_escape_a64(const uint16_t *a, int32_t b) __asm__("_" "mb_string_escape");
 uint16_t * mb_string_escape_a64(const uint16_t *a, int32_t b) { return mb_string_escape(a, b); }
+uint16_t * mb_debug_render_repr_a64(const void *a) __asm__("_" "mb_debug_render_repr");
+uint16_t * mb_debug_render_repr_a64(const void *a) { return mb_debug_render_repr(a); }
+uint16_t * mb_json_stringify_a64(const void *a) __asm__("_" "mb_json_stringify");
+uint16_t * mb_json_stringify_a64(const void *a) { return mb_json_stringify(a); }
 #endif

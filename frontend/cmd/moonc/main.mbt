@@ -567,7 +567,11 @@ fn scan_import_paths(source : String) -> Array[String] {
           path += Char::from_int(line[k].to_int()).to_string()
           k = k + 1
         }
-        paths.push(path)
+        // The `for "test"` / `for "wbtest"` suffix quotes a build
+        // kind, not a package path.
+        if !((line.contains("for") && path == "test") || path == "wbtest") {
+          paths.push(path)
+        }
         j = k + 1
       } else {
         j = j + 1
@@ -786,6 +790,7 @@ extern "C" fn mbmoonc_list_dir(dir : String, dir_len : Int32) -> String = "mbmoo
 /// (excluding generated test drivers and markdown files) and
 /// concatenate them in sorted order. Returns `None` when the
 /// directory cannot be listed or has no usable sources.
+
 ///|
 /// Whether a `#cfg(...)` predicate on an `import` block holds for
 /// `target`. Handles the forms core packages use: `target="x"`,
@@ -803,7 +808,10 @@ fn cfg_predicate_holds(expr : String, target : String) -> Bool {
     return false
   }
   if trimmed.starts_with("not(") && trimmed.ends_with(")") {
-    return !cfg_predicate_holds(trimmed[4:trimmed.length() - 1].to_owned(), target)
+    return !cfg_predicate_holds(
+      trimmed[4:trimmed.length() - 1].to_owned(),
+      target,
+    )
   }
   if trimmed.starts_with("all(") && trimmed.ends_with(")") {
     let inner = trimmed[4:trimmed.length() - 1]
@@ -826,6 +834,7 @@ fn cfg_predicate_holds(expr : String, target : String) -> Bool {
   false
 }
 
+///|
 /// The `import { ... }` blocks of a package's `moon.pkg` whose
 /// `#cfg` guard (if any) holds for `target`, joined with blank
 /// lines; `for "test"` / `for "wbtest"` blocks are skipped in
@@ -835,7 +844,11 @@ fn cfg_predicate_holds(expr : String, target : String) -> Bool {
 /// merged dependency source without the block hides every nested
 /// import from `collect_import_sources` and from the frontend's
 /// import context.
-fn moon_pkg_import_blocks(dir : String, target : String) -> String {
+fn moon_pkg_import_blocks(
+  dir : String,
+  target : String,
+  mode : String,
+) -> String {
   let pkg_file = dir + "/moon.pkg"
   if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 0 {
     return ""
@@ -887,9 +900,18 @@ fn moon_pkg_import_blocks(dir : String, target : String) -> String {
   let mut result = ""
   for block in blocks {
     // `import { ... } for "test"` / `for "wbtest"` blocks are
-    // test-only: they must not leak into a library merge (their
-    // `for` clause is rejected by `collect_import_ctx` anyway).
-    if block.contains("for \"test\"") || block.contains("for \"wbtest\"") {
+    // test-only: they must not leak into a library merge, but a
+    // test-mode build of the package itself needs them (its test
+    // files name those aliases). Dependency merges keep the
+    // library semantics: their own test imports are never
+    // needed, and `collect_import_ctx` rejects `for` clauses
+    // when a block slips through a non-test merge.
+    if block.contains("for \"test\"") {
+      if mode != "test" && mode != "wbtest" {
+        continue
+      }
+    }
+    if block.contains("for \"wbtest\"") && mode != "wbtest" {
       continue
     }
     if result != "" {
@@ -900,18 +922,13 @@ fn moon_pkg_import_blocks(dir : String, target : String) -> String {
   result
 }
 
-
 ///|
 /// Whether a file's `options(targets)` list from `moon.pkg`
 /// includes `target`. Only the `targets: { "file": [ ... ] }`
 /// table is consulted; entries use plain target names plus
 /// `"not"` negations, e.g. `["native", "llvm"]` or
 /// `["not", "js"]`. Files absent from the table are included.
-fn file_target_included(
-  dir : String,
-  file : String,
-  target : String,
-) -> Bool {
+fn file_target_included(dir : String, file : String, target : String) -> Bool {
   let pkg_file = dir + "/moon.pkg"
   if mbmoonc_file_exists(pkg_file, pkg_file.length()) == 0 {
     return true
@@ -950,6 +967,7 @@ fn file_target_included(
   true
 }
 
+///|
 fn read_package_sources(dir : String, target : String) -> String? raise {
   let listing = mbmoonc_list_dir(dir, dir.length())
   if listing == "" {
@@ -976,7 +994,7 @@ fn read_package_sources(dir : String, target : String) -> String? raise {
   }
   // Prepend the package's `moon.pkg` import blocks so nested
   // dependencies are discoverable (see `moon_pkg_import_blocks`).
-  let block = moon_pkg_import_blocks(dir, target)
+  let block = moon_pkg_import_blocks(dir, target, "lib")
   if block != "" {
     combined = block + "\n" + combined
   }
@@ -1087,13 +1105,14 @@ fn collect_import_sources(
           "' (no -pkg-sources / -all-pkgs entry)",
         )
     }
-    let dep_source = match read_package_sources(
-      dir,
-      match p.target {
-        Some(t) if t != "" => t
-        _ => "native"
-      },
-    ) {
+    let dep_source = match
+      read_package_sources(
+        dir,
+        match p.target {
+          Some(t) if t != "" => t
+          _ => "native"
+        },
+      ) {
       Some(s) => s
       None =>
         raise ShimError(
@@ -1260,6 +1279,13 @@ fn do_build_package(p : Parsed) -> Unit raise {
           match p.target {
             Some(t) if t != "" => t
             _ => "native"
+          },
+          if p.whitebox_test {
+            "wbtest"
+          } else if p.test_mode {
+            "test"
+          } else {
+            "lib"
           },
         )
         if block != "" {
