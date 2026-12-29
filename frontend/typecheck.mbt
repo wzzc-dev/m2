@@ -31148,6 +31148,96 @@ fn builtin_stringbuilder_funcs() -> Array[SubFunc] {
 }
 
 ///|
+/// Built-in generic struct `Ref[T]` (core `moonbitlang/core/ref`):
+/// synthesized by `check_program` because the prelude re-export
+/// (`pub using @ref {type Ref}`) is never merged into importing
+/// packages, yet core packages spell `Ref[T]` / `Ref(x)` bare.
+/// The single `mut val : T` field carries the reference payload
+/// (`mut_` mirrors the real declaration so `.val` assignment is
+/// allowed through the ordinary field-mutability check). The
+/// declaration is registered in `generic_structs` before the
+/// user-struct loop, so a program declaring its own `Ref` is
+/// rejected as a duplicate, and the `Ref::Ref` constructor body
+/// flows through the generic `SStructLit` branch once the
+/// declaration is in place.
+fn builtin_ref_decl() -> SubStruct {
+  {
+    name: "Ref",
+    type_params: ["T"],
+    fields: [{ name: "val", ty: TyVar("T"), mut_: true, is_priv: false, }],
+    is_pub: false,
+    derives: [],
+    alias_names: [],
+  }
+}
+
+///|
+/// The synthesized `Ref` functions (see `builtin_ref_decl`): the
+/// generic `Ref::Ref(x : T) -> Ref[T]` constructor, spelled bare
+/// (`Ref(42)`) as well as qualified. The constructor's `T` is
+/// bound from the argument (and, when the expected type names the
+/// instance, from `expected`), and its body materializes the
+/// `Ref[T]` instance through the generic `SStructLit` branch.
+fn builtin_ref_funcs() -> Array[SubFunc] {
+  let make = {
+    name: "Ref::Ref",
+    type_params: ["T"],
+    constraints: [],
+    params: [("x", TyVar("T"))],
+    param_kinds: [Positional],
+    ret: TyNamedArgs("Ref", [TyVar("T")]),
+    err_ty: None,
+    body: Some(SStructLit("Ref", [("val", SVar("x"))])),
+    is_pub: false,
+    intrinsic: None,
+    extern_symbol: None,
+    is_async: false,
+    nocancel_: false,
+    self_mutable: false,
+    receiver: Some("Ref"),
+  }
+  // `Show::to_string` for `Ref[T]` (core's `impl[X : Show] Show
+  // for Ref[X]` renders `{val: <val>}`), as a generic
+  // `Type::method` so `SToString` / `SMethodCall` dispatch
+  // through the `builtin_methods` table like `StringBuilder`'s
+  // `to_string`, with no `SToString` generic-impl path needed.
+  // The inner `.to_string()` is `SToString`, which is only
+  // valid on concrete receivers: the body is checked once per
+  // instance after monomorphization, where `T` is concrete.
+  // No `T : Show` constraint is recorded (the synthesized body
+  // checks the value itself, and the only call sites are
+  // concrete `Ref[T]` values).
+  let to_string = {
+    name: "Ref::to_string",
+    type_params: ["T"],
+    constraints: [],
+    params: [("self", TyNamedArgs("Ref", [TyVar("T")]))],
+    param_kinds: [Positional],
+    ret: TyString,
+    err_ty: None,
+    body: Some(
+      SBin(
+        "+",
+        SStringLit([123, 118, 97, 108, 58, 32]),
+        SBin(
+          "+",
+          SToString(SField(SVar("self"), "val")),
+          SStringLit([125]),
+        ),
+      ),
+    ),
+    is_pub: false,
+    intrinsic: None,
+    extern_symbol: None,
+    is_async: false,
+    nocancel_: false,
+    self_mutable: false,
+    receiver: Some("Ref"),
+  }
+  [make, to_string]
+}
+
+///|
 /// Built-in `Failure` exception (core `exception Failure`): a
 /// single-variant enum whose one variant `Failure` carries a single
 /// `String` payload (core's `Failure` is a suberror with a message).
@@ -39213,6 +39303,38 @@ fn check_program(
       has_user_stringbuilder = true
     }
   }
+  // The builtin `Ref[T]` declaration is registered unconditionally
+  // (a user declaration named `Ref` collides with it in the
+  // duplicate check below), so bare `Ref[T]` spellings always
+  // resolve. The synthesized `Ref::Ref` constructor is appended
+  // only when the (merged) program does not already declare one:
+  // an importing package that merges `moonbitlang/core/ref`
+  // brings its own `ref__Ref::Ref`, which shares the `Ref::Ref`
+  // builtin-method key and would duplicate against the synthesized
+  // copy.
+  let mut has_user_ref = false
+  for decl in program.structs {
+    if decl.name == "Ref" {
+      has_user_ref = true
+    }
+  }
+  for decl in program.enums {
+    if decl.name == "Ref" {
+      has_user_ref = true
+    }
+  }
+  let mut has_ref_ctor = false
+  for func in program.funcs {
+    match func.receiver {
+      Some("Ref") =>
+        match func.name.split("::").to_array() {
+          parts if parts.length() == 2 && parts[1] == "Ref" =>
+            has_ref_ctor = true
+          _ => ()
+        }
+      _ => ()
+    }
+  }
   // `#derive(Eq)` without a local `Eq` declaration (core's `Eq`
   // lives in the unmerged prelude) still needs the trait to
   // register the synthesized impl against.
@@ -39261,11 +39383,16 @@ fn check_program(
     effective_traits = effective_traits + [builtin_debug_trait()]
   }
   let program = {
-    funcs: if has_user_stringbuilder {
+    funcs: (if has_user_stringbuilder {
       program.funcs
     } else {
       program.funcs + builtin_stringbuilder_funcs()
-    },
+    }) +
+    (if has_ref_ctor {
+      []
+    } else {
+      builtin_ref_funcs()
+    }),
     effects: program.effects,
     structs: program.structs,
     enums: program.enums,
@@ -39334,6 +39461,12 @@ fn check_program(
   // flows through the ordinary table and duplicate checks.
   if !has_user_stringbuilder {
     structs.set("StringBuilder", builtin_stringbuilder_decl())
+  }
+  // Built-in generic `Ref[T]` (see `builtin_ref_decl`): registered
+  // before the user-struct loop so a user `Ref` collides with it
+  // in the duplicate check below.
+  if !has_user_ref {
+    generic_structs.set("Ref", builtin_ref_decl())
   }
   for decl in program.structs {
     if structs.contains(decl.name) || generic_structs.contains(decl.name) {

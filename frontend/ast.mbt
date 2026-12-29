@@ -8186,6 +8186,25 @@ fn extract_expr(
                         }
                       None => ()
                     }
+                  // `@alias.Type(args)` for a `Type::Type`
+                  // associated constructor declared in an imported
+                  // package (`@ref.Ref(42)`): route through the
+                  // imported `Type::method` index, mirroring the
+                  // `Method` arm's qualified lookup. Unresolved
+                  // spellings fall through to enum construction.
+                  Package(pkg) =>
+                    match
+                      ctx.imported_methods.get(
+                        pkg + "__" + constr.name.name + "::" + constr.name.name,
+                      ) {
+                      Some(internal) =>
+                        if labelled.length() != 0 {
+                          return SLabelledCall(internal, arguments, labelled)
+                        } else {
+                          return SCall(internal, arguments)
+                        }
+                      None => ()
+                    }
                   _ => ()
                 }
                 // A `#valtype` tuple struct construction
@@ -17544,6 +17563,41 @@ fn extract_program_with_prefix(
       }
       None => ()
     }
+  }
+  // The builtin `Ref::Ref` constructor is synthesized by
+  // `check_program` (the prelude re-export is never merged), but
+  // the bare spelling `Ref(x)` parses as a `Constr`, which only
+  // routes to a function call when `builtin_methods` already
+  // knows the `Ref::Ref` key. Seed it here (first occurrence
+  // wins, mirroring the import scan above) so packages that do
+  // not import `moonbitlang/core/ref` still extract `Ref(x)` as
+  // a call; packages that do import it keep the import scan's
+  // mangled value. A local enum variant named `Ref` (`Link {
+  // Ref(CycleNode) }`) shadows the builtin, exactly like a local
+  // `Option` declaration shadows the builtin enum, so the seed
+  // is skipped when any local `Variant`/`Error` declaration has
+  // a variant called `Ref`.
+  let mut local_ref_variant = false
+  for impl_ in impls {
+    match impl_ {
+      TopTypeDef(decl) =>
+        if cfg_accepted(decl.attrs, target) {
+          match decl.components {
+            Variant(constrs) | Error(EnumPayload(constrs)) =>
+              for constr in constrs.to_array() {
+                if constr.name.name == "Ref" {
+                  local_ref_variant = true
+                }
+              }
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  if !builtin_methods.contains("Ref::Ref") && !local_ref_variant {
+    builtin_methods.set("Ref::Ref", "Ref::Ref")
+    builtin_method_arities.set("Ref::Ref", 1)
   }
   let ctx : ExtractCtx = {
     imports: collected.imports,
