@@ -15736,7 +15736,16 @@ fn extract_impl(
                       decl_type_prefix(ctx) + name
                     }
                   Dot(pkg~, id~) =>
-                    resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+                    // A qualified builtin self annotation
+                    // (`self : @float.Float` in `json.mbt`): the
+                    // resolved spelling is mangled, but builtin
+                    // self types compare through `receiver_ty_args`,
+                    // so return the bare head.
+                    if is_builtin_self_head(id) {
+                      id
+                    } else {
+                      resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+                    }
                   _ =>
                     raise error_at(
                       binder.loc,

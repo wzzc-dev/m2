@@ -45,6 +45,29 @@ test "qualified builtin type annotation resolves to TyFloat" {
 }
 
 ///|
+///|
+test "impl method with qualified builtin self annotation" {
+  // `json.mbt`: `impl ToJson for @float.Float with fn to_json(self : @float.Float)`.
+  let source =
+    #|import {
+    #|  "moonbitlang/core/float"
+    #|}
+    #|
+    #|trait ToJson {
+    #|  fn to_json(self : Self) -> Float
+    #|}
+    #|
+    #|impl ToJson for @float.Float with fn to_json(self : @float.Float) -> Float {
+    #|  self
+    #|}
+    #|
+    #|fn f(x : @float.Float) -> Float {
+    #|  x.to_json()
+    #|}
+  let ir = qualified_builtin_ir(source)
+  assert_has(ir, "define float @f(float %x)")
+}
+
 test "impl for qualified builtin self type" {
   let source =
     #|import {
