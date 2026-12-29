@@ -17612,6 +17612,70 @@ fn extract_program_with_prefix(
       _ => ()
     }
   }
+  // A `Show` impl that only declares `output` gets a synthesized
+  // `to_string` at typecheck (see
+  // `synthesize_show_output_to_string_impls`); index the
+  // `Receiver::to_string` spelling here too so a bare reference
+  // (`V128::to_string`) desugars to the same `STraitStaticCall`
+  // dispatch. Only builtin receivers are indexed, matching the
+  // pass above; a real `to_string` impl (already indexed) wins.
+  for impl_ in impls {
+    match impl_ {
+      TopImpl(
+        self_ty~,
+        trait_~,
+        method_name~,
+        quantifiers~,
+        method_quantifiers~,
+        attrs~,
+        body~,
+        ..
+      ) =>
+        if cfg_accepted(attrs, target) &&
+          quantifiers.length() == 0 &&
+          method_quantifiers.length() == 0 &&
+          method_name.name == "output" {
+          let body_is_stub = match body {
+            DeclStubs(_) => true
+            _ => false
+          }
+          if !body_is_stub {
+            let trait_key = match trait_.name {
+              Ident(name~) if name == "Show" => "Show"
+              _ => ""
+            }
+            let self_head = match self_ty {
+              Some(@syntax.Name(constr_id~, tys~, ..)) =>
+                match (constr_id.id, tys.length()) {
+                  (@syntax.Ident(name~), 0) =>
+                    if is_builtin_self_head_for_impl_index(name) {
+                      name
+                    } else {
+                      ""
+                    }
+                  _ => ""
+                }
+              _ => ""
+            }
+            if trait_key != "" && self_head != "" {
+              let key = self_head + "::to_string"
+              if !ctx.builtin_impl_methods.contains(key) {
+                let recv_ty : Ty? = Some(
+                  extract_type(self_ty.unwrap(), [], ctx),
+                ) catch {
+                  _ => None
+                }
+                match recv_ty {
+                  Some(ty) => ctx.builtin_impl_methods.set(key, ("Show", [ty]))
+                  None => ()
+                }
+              }
+            }
+          }
+        }
+      _ => ()
+    }
+  }
   // Abstract-type aliases (`type Name` duplicating a real
   // declaration of the same name) are collected in a first pass
   // so a use may precede either declaration. The alias and the

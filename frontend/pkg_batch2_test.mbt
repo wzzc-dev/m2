@@ -300,14 +300,19 @@ test "template writing accepts a multiline template" {
 }
 
 ///|
-test "template writing on a non-StringBuilder receiver is rejected" {
-  let bad =
+test "template writing on a &Logger receiver dispatches write_string" {
+  let source =
+    #|trait Logger {
+    #|  fn write_string(Self, String) -> Unit
+    #|}
+    #|impl Logger with fn write_string(self, value) {
+    #|  let _ = value.length()
+    #|}
     #|fn write_demo(logger : &Logger, msg : String) -> Unit {
     #|  logger <+ "value: \{msg}"
     #|}
-  expect_failure(
-    bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
+  let ir = ir_of(source)
+  assert_has(ir, "call void @impl_Logger_Logger_write_string(")
 }
 
 ///|

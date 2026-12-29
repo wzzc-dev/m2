@@ -262,12 +262,17 @@ test "Default::default without a declared Default trait reports the unknown trai
 }
 
 ///|
-test "<+ stays rejected (no &Logger dispatch)" {
-  let bad =
+test "&Logger template writing dispatches write_string" {
+  let source =
+    #|trait Logger {
+    #|  fn write_string(Self, String) -> Unit
+    #|}
+    #|impl Logger with fn write_string(self, value) {
+    #|  let _ = value.length()
+    #|}
     #|fn write_demo(logger : &Logger, msg : String) -> Unit {
     #|  logger <+ "value: \{msg}"
     #|}
-  expect_failure(
-    bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
+  let ir = ir_of(source)
+  assert_has(ir, "call void @impl_Logger_Logger_write_string(")
 }

@@ -320,15 +320,16 @@ test "Show::output without a declared Show trait reports the unknown trait" {
 }
 
 ///|
-test "TemplateWriting <+ stays rejected (char.mbt / v128.mbt trigger)" {
-  let bad_plain =
+test "TemplateWriting <+ on &Logger dispatches write_string" {
+  let source =
+    #|trait Logger {
+    #|  fn write_string(Self, String) -> Unit
+    #|}
+    #|impl Logger with fn write_string(self, value) {
+    #|  let _ = value.length()
+    #|}
     #|fn f(logger : &Logger) -> Unit { logger <+ "hi" }
-  expect_failure(
-    bad_plain, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
-  let bad_interp =
-    #|fn f(logger : &Logger, x : Int) -> Unit { logger <+ "v=\{x}" }
-  expect_failure(
-    bad_interp, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found &Logger",
-  )
+    #|fn g(logger : &Logger, x : Int) -> Unit { logger <+ "v=\{x}" }
+  let ir = ir_of(source)
+  assert_has(ir, "call void @impl_Logger_Logger_write_string(")
 }

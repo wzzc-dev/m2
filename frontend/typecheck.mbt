@@ -18441,9 +18441,37 @@ fn check_expr_mut_try(
       if is_show_ty(typed.ty) {
         mk(TEPrint(typed, newline), ResUnit)
       } else {
-        raise FrontendError(
-          "'println'/'print' only support integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found \{res_name(typed.ty)}",
-        )
+        // A builtin receiver with a `Show::to_string` impl (a
+        // body impl or a synthesized `output`-only one) prints
+        // through the impl, like `SToString` does.
+        match builtin_receiver_of(typed.ty, ctx) {
+          Some(recv) =>
+            match find_impl(ctx, recv, "to_string") {
+              Some(impl_decl) if impl_decl.params.length() == 0 &&
+                impl_decl.type_params.length() == 0 &&
+                impl_decl.impl_type_params.length() == 0 => {
+                record_impl_effect(impl_decl, ctx, in_try)
+                mk(
+                  TEPrint(
+                    mk(
+                      TEImplCall(impl_func_name(impl_decl), typed, []),
+                      ResString,
+                    ),
+                    newline,
+                  ),
+                  ResUnit,
+                )
+              }
+              _ =>
+                raise FrontendError(
+                  "'println'/'print' only support integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found \{res_name(typed.ty)}",
+                )
+            }
+          None =>
+            raise FrontendError(
+              "'println'/'print' only support integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found \{res_name(typed.ty)}",
+            )
+        }
       }
     }
     SInspect(target, content) => {
@@ -18454,9 +18482,37 @@ fn check_expr_mut_try(
       if is_show_ty(typed.ty) {
         mk(TEInspect(typed, content), ResUnit)
       } else {
-        raise FrontendError(
-          "'inspect' only supports integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found \{res_name(typed.ty)}",
-        )
+        // A builtin receiver with a `Show::to_string` impl (a
+        // body impl or a synthesized `output`-only one) formats
+        // through the impl, like `SToString` does.
+        match builtin_receiver_of(typed.ty, ctx) {
+          Some(recv) =>
+            match find_impl(ctx, recv, "to_string") {
+              Some(impl_decl) if impl_decl.params.length() == 0 &&
+                impl_decl.type_params.length() == 0 &&
+                impl_decl.impl_type_params.length() == 0 => {
+                record_impl_effect(impl_decl, ctx, in_try)
+                mk(
+                  TEInspect(
+                    mk(
+                      TEImplCall(impl_func_name(impl_decl), typed, []),
+                      ResString,
+                    ),
+                    content,
+                  ),
+                  ResUnit,
+                )
+              }
+              _ =>
+                raise FrontendError(
+                  "'inspect' only supports integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found \{res_name(typed.ty)}",
+                )
+            }
+          None =>
+            raise FrontendError(
+              "'inspect' only supports integer, Float, Double, Bool, String, Bytes, Array and FixedArray (of Show types) in the subset, found \{res_name(typed.ty)}",
+            )
+        }
       }
     }
     SAssertEq(lhs, rhs) => {
@@ -18485,8 +18541,11 @@ fn check_expr_mut_try(
       // (core `TemplateWriting` for `Logger`). Each part is a
       // literal `SStringLit` or a `SToString` hole; both lower to a
       // `String`, so each part appends through the synthesized
-      // `StringBuilder::write_string`. Any other receiver type
-      // (e.g. an `&Logger` trait object) stays rejected.
+      // `StringBuilder::write_string`. A trait-object receiver
+      // (`logger <+ ...` on a `&Logger`) writes each part through
+      // the trait's `write_string` method call, dispatching
+      // through the ordinary `SMethodCall` path (a `as &Logger`
+      // cast keeps its concrete source type for the dispatch).
       let receiver_typed = check_expr_mut_try(
         target,
         env,
@@ -18506,9 +18565,33 @@ fn check_expr_mut_try(
       match receiver_typed.ty {
         ResStruct(name) if name == "StringBuilder" =>
           ctx.stringbuilder_used = true
+        ResObject(_) => {
+          let calls : Array[TypedExpr] = []
+          for part in parts {
+            calls.push(
+              check_expr_mut_try(
+                SMethodCall(target, "write_string", [part], []),
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                None,
+                in_try,
+              ),
+            )
+          }
+          return mk(TESeq(calls, mk(TEUnitLit, ResUnit)), ResUnit)
+        }
         _ =>
           raise FrontendError(
-            "template writing '<+' requires a 'StringBuilder' receiver in the subset, found \{res_name(receiver_typed.ty)}",
+            "template writing '<+' requires a 'StringBuilder' or trait-object receiver in the subset, found \{res_name(receiver_typed.ty)}",
           )
       }
       let calls : Array[TypedExpr] = []
@@ -26040,10 +26123,31 @@ fn check_expr_mut_try(
           // the trait named by the object type: `find_impl`'s
           // `Self` fallback finds the template and the blanket
           // branch below instantiates it with `TyObject(name)`.
-          // A concrete impl keyed by the trait name itself
-          // (`impl Logger for StringBuilder`) is not selected
-          // here: the object type carries no concrete type.
-          name
+          // A `as &Trait` cast just checked keeps its concrete
+          // source type in the cast's inner value: when that
+          // source type has a concrete impl of the method, the
+          // call dispatches to it instead (the cast is an
+          // identity in the opaque `ptr` model, so the receiver
+          // value is already the concrete object). A plain
+          // `&Trait` parameter carries no concrete type and
+          // keeps the blanket dispatch.
+          match receiver_typed.kind {
+            TECast(inner) =>
+              match impl_base_name(res_to_ty(inner.ty)) {
+                Some(base) =>
+                  match find_impl(ctx, base, method) {
+                    Some(impl_decl) =>
+                      if impl_decl.trait_name == name {
+                        base
+                      } else {
+                        name
+                      }
+                    None => name
+                  }
+                None => name
+              }
+            _ => name
+          }
         _ =>
           match builtin_receiver_of(receiver_typed.ty, ctx) {
             // A builtin receiver with no declared `Type::method`
@@ -30269,6 +30373,258 @@ fn synthesize_compare_derived_impls(
     )
   }
   impls
+}
+
+///|
+/// Synthesize `impl Logger for StringBuilder` for the builtin
+/// `StringBuilder` (`val : String`) when the program declares a
+/// `Logger` trait but no `Logger` impl for `StringBuilder` itself.
+/// The synthesized methods append to `val` directly; they back
+/// `Show::to_string` synthesis for `output`-only `Show` impls,
+/// whose `output` bodies write through a `&Logger` that a
+/// `StringBuilder` cast supplies. `write` /
+/// `write_string_interpolation` take a `&Show` and stay empty:
+/// the subset's `&Show` dispatch cannot yet render a trait
+/// object, and `output` bodies in scope write strings/chars
+/// directly. A user-declared `impl Logger for StringBuilder`
+/// wins (this synthesis is skipped when one is present).
+fn synthesize_stringbuilder_logger_impls(
+  traits : Array[SubTrait],
+  impls : Array[SubImpl],
+) -> Array[SubImpl] {
+  let mut logger : SubTrait? = None
+  for trait_decl in traits {
+    if trait_decl.name == "Logger" || trait_decl.name.ends_with("__Logger") {
+      logger = Some(trait_decl)
+      break
+    }
+  }
+  let logger = match logger {
+    Some(decl) => decl
+    None => return []
+  }
+  for impl_decl in impls {
+    if impl_decl.trait_name == logger.name {
+      let is_stringbuilder = match impl_decl.self_ty {
+        TyNamed(name) => name == "StringBuilder"
+        _ => false
+      }
+      if is_stringbuilder {
+        return []
+      }
+    }
+  }
+  let out : Array[SubImpl] = []
+  fn make_impl(
+    method : String,
+    params : Array[(String, Ty)],
+    body : SubExpr,
+  ) -> SubImpl {
+    {
+      trait_name: logger.name,
+      self_ty: TyNamed("StringBuilder"),
+      method,
+      type_params: [],
+      constraints: [],
+      impl_type_params: [],
+      impl_constraints: [],
+      params,
+      ret: TyUnit,
+      err_ty: None,
+      body,
+      is_prim: false,
+      is_builtin: false,
+      self_binder_name: "self",
+      has_self_param: true,
+      self_mutable: false,
+      is_blanket: false,
+    }
+  }
+  fn append_to_val(expr : SubExpr) -> SubExpr {
+    SFieldSet(
+      SVar("self"),
+      "val",
+      SBin("+", SField(SVar("self"), "val"), expr),
+      None,
+    )
+  }
+  for method in logger.methods {
+    match method.name {
+      "write_string" =>
+        out.push(
+          make_impl(
+            "write_string",
+            [("__logger_str", TyString)],
+            append_to_val(SVar("__logger_str")),
+          ),
+        )
+      "write_char" =>
+        out.push(
+          make_impl(
+            "write_char",
+            [("__logger_ch", TyChar)],
+            append_to_val(SToString(SVar("__logger_ch"))),
+          ),
+        )
+      "write_view" =>
+        out.push(
+          make_impl(
+            "write_view",
+            [("__logger_view", TyStringView)],
+            append_to_val(STOOwned(SVar("__logger_view"))),
+          ),
+        )
+      "write_substring" =>
+        out.push(
+          make_impl(
+            "write_substring",
+            [
+              ("__logger_value", TyString),
+              ("__logger_start", TyInt),
+              ("__logger_len", TyInt),
+            ],
+            append_to_val(
+              SSubstring(
+                SVar("__logger_value"),
+                SVar("__logger_start"),
+                Some(SBin("+", SVar("__logger_start"), SVar("__logger_len"))),
+              ),
+            ),
+          ),
+        )
+      "write" | "write_string_interpolation" =>
+        // `SubTraitMethod.params` already excludes the `Self`
+        // receiver; `SubImpl.params` matches that shape.
+        out.push(make_impl(method.name, method.params, SUnitLit))
+      _ => ()
+    }
+  }
+  out
+}
+
+///|
+/// Synthesize `Show::to_string` for every `Show` impl that only
+/// declares `output` (`#must_implement_one(output, to_string)`):
+/// build a `StringBuilder`, write through `output(self, builder
+/// as &Logger)`, and return `builder.to_string()`. The synthesized
+/// `impl Logger for StringBuilder` (see
+/// `synthesize_stringbuilder_logger_impls`) backs the `&Logger`
+/// dispatch; a type whose `Show` impl already declares `to_string`
+/// is left alone, as is a `to_string`-only impl. The builtin
+/// `StringBuilder` is required: user `StringBuilder` declarations
+/// keep their own `Logger` impls and are skipped here.
+fn synthesize_show_output_to_string_impls(
+  traits : Array[SubTrait],
+  impls : Array[SubImpl],
+  has_user_stringbuilder : Bool,
+) -> Array[SubImpl] {
+  if has_user_stringbuilder {
+    return []
+  }
+  let mut show_name : String? = None
+  for trait_decl in traits {
+    if trait_decl.name == "Show" || trait_decl.name.ends_with("__Show") {
+      show_name = Some(trait_decl.name)
+      break
+    }
+  }
+  let show_name = match show_name {
+    Some(name) => name
+    None => return []
+  }
+  // Without a `to_string` method on the `Show` trait there is
+  // nothing to synthesize against (a `output`-only trait).
+  let mut show_trait : SubTrait? = None
+  for trait_decl in traits {
+    if trait_decl.name == show_name {
+      show_trait = Some(trait_decl)
+      break
+    }
+  }
+  let show_trait = match show_trait {
+    Some(decl) => decl
+    None => return []
+  }
+  let mut has_to_string = false
+  for method in show_trait.methods {
+    if method.name == "to_string" {
+      has_to_string = true
+      break
+    }
+  }
+  if !has_to_string {
+    return []
+  }
+  // The `&Logger` cast target uses the declared `Logger` trait
+  // name (package-prefixed when imported); without a `Logger`
+  // trait the synthesized `output` call cannot be typed.
+  let mut logger_name : String? = None
+  for trait_decl in traits {
+    if trait_decl.name == "Logger" || trait_decl.name.ends_with("__Logger") {
+      logger_name = Some(trait_decl.name)
+      break
+    }
+  }
+  let logger_name = match logger_name {
+    Some(name) => name
+    None => return []
+  }
+  let out : Array[SubImpl] = []
+  for impl_decl in impls {
+    if impl_decl.trait_name != show_name || impl_decl.method != "output" {
+      continue
+    }
+    // A `to_string` impl for the same self type already covers
+    // the type.
+    let mut covered = false
+    for other in impls {
+      if other.trait_name == show_name &&
+        other.method == "to_string" &&
+        ty_eq(other.self_ty, impl_decl.self_ty) {
+        covered = true
+        break
+      }
+    }
+    if covered {
+      continue
+    }
+    let self_ty = impl_decl.self_ty
+    out.push({
+      trait_name: show_name,
+      self_ty,
+      method: "to_string",
+      type_params: [],
+      constraints: [],
+      impl_type_params: [],
+      impl_constraints: [],
+      params: [],
+      ret: TyString,
+      err_ty: None,
+      body: SLet(
+        "__show_builder",
+        None,
+        SCall("StringBuilder", []),
+        SSeq(
+          [
+            SMethodCall(
+              SVar("self"),
+              "output",
+              [SCast(SVar("__show_builder"), TyObject(logger_name))],
+              [],
+            ),
+          ],
+          SMethodCall(SVar("__show_builder"), "to_string", [], []),
+        ),
+      ),
+      is_prim: false,
+      is_builtin: is_builtin_self_ty(self_ty),
+      self_binder_name: "self",
+      has_self_param: true,
+      self_mutable: false,
+      is_blanket: false,
+    })
+  }
+  out
 }
 
 ///|
@@ -38775,6 +39131,16 @@ fn check_program(
     enums: program.enums,
     traits: effective_traits,
     impls: program.impls +
+    (if has_user_stringbuilder {
+      []
+    } else {
+      synthesize_stringbuilder_logger_impls(effective_traits, program.impls)
+    }) +
+    synthesize_show_output_to_string_impls(
+      effective_traits,
+      program.impls,
+      has_user_stringbuilder,
+    ) +
     synthesize_derived_impls(program.enums) +
     synthesize_struct_derived_impls(program.structs, program.enums) +
     synthesize_tojson_derived_impls(
@@ -39634,26 +40000,6 @@ fn check_program(
       check_one_func(func, sigs, generic, records, seen, effects, ctx, Map([])),
     )
   }
-  // Synthesized `StringBuilder` functions are checked only when a
-  // body actually used them (the flag is set by the constructor
-  // redirection, dot dispatch and `<+`); unused programs emit no
-  // `StringBuilder` definitions, keeping layout offsets stable.
-  if ctx.stringbuilder_used {
-    for func in synthesized {
-      typed_funcs.push(
-        check_one_func(
-          func,
-          sigs,
-          generic,
-          records,
-          seen,
-          effects,
-          ctx,
-          Map([]),
-        ),
-      )
-    }
-  }
   // `test` blocks are checked only for the `compile_test_main*`
   // entry points (`check_tests`); the regular `compile_ir*` path
   // ignores them entirely (a test block is a `moon test` unit, not
@@ -39684,6 +40030,40 @@ fn check_program(
     // Generic impls and blanket impls are checked lazily, once per
     // instantiated type argument combination (or per receiver type
     // for a blanket), by the worklist below.
+  }
+  // Synthesized `StringBuilder` functions are checked only when a
+  // body actually used them (the flag is set by the constructor
+  // redirection, dot dispatch and `<+`); unused programs emit no
+  // `StringBuilder` definitions, keeping layout offsets stable.
+  // Checked after the impl loop: a synthesized `Show::to_string`
+  // body (`output`-only impls) itself constructs a `StringBuilder`
+  // and sets the flag there. A synthesized `Logger for
+  // StringBuilder` impl also needs the `StringBuilder` layout
+  // even when no body constructs one directly.
+  if !ctx.stringbuilder_used {
+    for impl_decl in program.impls {
+      match impl_decl.self_ty {
+        TyNamed(name) if name == "StringBuilder" =>
+          ctx.stringbuilder_used = true
+        _ => ()
+      }
+    }
+  }
+  if ctx.stringbuilder_used {
+    for func in synthesized {
+      typed_funcs.push(
+        check_one_func(
+          func,
+          sigs,
+          generic,
+          records,
+          seen,
+          effects,
+          ctx,
+          Map([]),
+        ),
+      )
+    }
   }
   // Worklists over discovered instantiations. The cursors grow as
   // new records are appended while checking instances; an impl

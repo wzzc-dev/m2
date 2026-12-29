@@ -199,7 +199,7 @@ test "TemplateWriting <+ stays rejected" {
     #|  logger <+ "x"
     #|}
   expect_failure(
-    bad, "template writing '<+' requires a 'StringBuilder' receiver in the subset, found Int",
+    bad, "template writing '<+' requires a 'StringBuilder' or trait-object receiver in the subset, found Int",
   )
 }
 
