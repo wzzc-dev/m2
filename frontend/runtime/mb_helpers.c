@@ -455,6 +455,17 @@ MB_ARRAY_PUSH(mb_array_push_int64, int64_t, int64_t)
 MB_ARRAY_PUSH(mb_array_push_float, float, float)
 MB_ARRAY_PUSH(mb_array_push_double, double, double)
 
+/* Opaque-handle variant: pointer elements stored in a plain
+ * VAL_ARRAY (no reference counting — `#external` handles such as
+ * `Worker` are owned by the OS/runtime, not the MoonBit heap). */
+MB_ARRAY_PUSH(mb_array_push_ptr, void *, void *)
+
+/* Empty VAL_ARRAY of opaque-handle pointers (the `Worker` map-value
+ * array constructor). */
+void **moonbit_make_ptr_array_raw(int32_t count) {
+  return (void **)moonbit_malloc_array(moonbit_BLOCK_KIND_VAL_ARRAY, 3, count);
+}
+
 /* Bool variant: elements stored as one byte, 0/1. */
 void *mb_array_push_bool(uint8_t *payload, int32_t value) {
   int32_t len = mb_length(payload);
@@ -1184,6 +1195,56 @@ uint16_t *mb_string_trim(const uint16_t *s, const uint16_t *chars,
   }
   uint16_t *payload = moonbit_make_string_raw(end - start);
   memcpy(payload, s + start, (size_t)(end - start) * sizeof(uint16_t));
+  moonbit_decref((void *)s);
+  moonbit_decref((void *)chars);
+  return payload;
+}
+
+/* `uint16_t *mb_string_trim_end(const uint16_t *s, const uint16_t
+ *     *chars, int32_t chars_len)` — fresh owned String holding `s`
+ * without the trailing code units that occur in `chars`. Takes
+ * ownership of both references. */
+uint16_t *mb_string_trim_end(const uint16_t *s, const uint16_t *chars,
+                             int32_t chars_len) {
+  int32_t len = mb_length(s);
+  int32_t end = len;
+  while (end > 0) {
+    int32_t j = 0;
+    while (j < chars_len && chars[j] != s[end - 1]) {
+      j++;
+    }
+    if (j == chars_len) {
+      break;
+    }
+    end--;
+  }
+  uint16_t *payload = moonbit_make_string_raw(end);
+  memcpy(payload, s, (size_t)end * sizeof(uint16_t));
+  moonbit_decref((void *)s);
+  moonbit_decref((void *)chars);
+  return payload;
+}
+
+/* `uint16_t *mb_string_trim_start(const uint16_t *s, const uint16_t
+ *     *chars, int32_t chars_len)` — fresh owned String holding `s`
+ * without the leading code units that occur in `chars`. Takes
+ * ownership of both references. */
+uint16_t *mb_string_trim_start(const uint16_t *s, const uint16_t *chars,
+                               int32_t chars_len) {
+  int32_t len = mb_length(s);
+  int32_t start = 0;
+  while (start < len) {
+    int32_t j = 0;
+    while (j < chars_len && chars[j] != s[start]) {
+      j++;
+    }
+    if (j == chars_len) {
+      break;
+    }
+    start++;
+  }
+  uint16_t *payload = moonbit_make_string_raw(len - start);
+  memcpy(payload, s + start, (size_t)(len - start) * sizeof(uint16_t));
   moonbit_decref((void *)s);
   moonbit_decref((void *)chars);
   return payload;
@@ -2218,6 +2279,10 @@ void ** mb_string_split_a64(const uint16_t *a, const uint16_t *b, int32_t *c) __
 void ** mb_string_split_a64(const uint16_t *a, const uint16_t *b, int32_t *c) { return mb_string_split(a, b, c); }
 uint16_t * mb_string_trim_a64(const uint16_t *a, const uint16_t *b, int32_t c) __asm__("_" "mb_string_trim");
 uint16_t * mb_string_trim_a64(const uint16_t *a, const uint16_t *b, int32_t c) { return mb_string_trim(a, b, c); }
+uint16_t * mb_string_trim_end_a64(const uint16_t *a, const uint16_t *b, int32_t c) __asm__("_" "mb_string_trim_end");
+uint16_t * mb_string_trim_end_a64(const uint16_t *a, const uint16_t *b, int32_t c) { return mb_string_trim_end(a, b, c); }
+uint16_t * mb_string_trim_start_a64(const uint16_t *a, const uint16_t *b, int32_t c) __asm__("_" "mb_string_trim_start");
+uint16_t * mb_string_trim_start_a64(const uint16_t *a, const uint16_t *b, int32_t c) { return mb_string_trim_start(a, b, c); }
 uint16_t * mb_string_case_fold_a64(const uint16_t *a, int32_t b) __asm__("_" "mb_string_case_fold");
 uint16_t * mb_string_case_fold_a64(const uint16_t *a, int32_t b) { return mb_string_case_fold(a, b); }
 uint16_t * mb_int_to_string_a64(int32_t a) __asm__("_" "mb_int_to_string");
@@ -2294,6 +2359,10 @@ double * moonbit_make_double_array_raw_a64(int32_t a) __asm__("_" "moonbit_make_
 double * moonbit_make_double_array_raw_a64(int32_t a) { return moonbit_make_double_array_raw(a); }
 void ** moonbit_make_ref_array_raw_a64(int32_t a) __asm__("_" "moonbit_make_ref_array_raw");
 void ** moonbit_make_ref_array_raw_a64(int32_t a) { return moonbit_make_ref_array_raw(a); }
+void ** moonbit_make_ptr_array_raw_a64(int32_t a) __asm__("_" "moonbit_make_ptr_array_raw");
+void ** moonbit_make_ptr_array_raw_a64(int32_t a) { return moonbit_make_ptr_array_raw(a); }
+void * mb_array_push_ptr_a64(void **a, void *b) __asm__("_" "mb_array_push_ptr");
+void * mb_array_push_ptr_a64(void **a, void *b) { return mb_array_push_ptr(a, b); }
 uint16_t * moonbit_add_string_a64(uint16_t *a, uint16_t *b) __asm__("_" "moonbit_add_string");
 uint16_t * moonbit_add_string_a64(uint16_t *a, uint16_t *b) { return moonbit_add_string(a, b); }
 void * moonbit_malloc_array_a64(enum moonbit_block_kind a, int b, int32_t c) __asm__("_" "moonbit_malloc_array");

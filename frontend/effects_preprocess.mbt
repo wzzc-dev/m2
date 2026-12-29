@@ -642,7 +642,17 @@ fn parse_effect_declarations(
                 is_word_char(source.get(dot_scan).unwrap_or(0).to_int()) {
             dot_scan = dot_scan + 1
           }
-          let is_qualified = dot_scan < source.length() &&
+          // The head must be an uppercase `Constr` name (an effect
+          // declaration): a lowercase head (`raise err.wrap_context(...)`,
+          // `raise xs.pop()`) is a user-level error value, not an
+          // effect operation, and keeps its `raise` keyword.
+          let head_start = skip_ws(source, j)
+          let head_upper = match source.get(head_start) {
+            Some(c) => c >= 65 && c <= 90
+            None => false
+          }
+          let is_qualified = head_upper &&
+            dot_scan < source.length() &&
             source.get(dot_scan) is Some(46)
           if at_statement && is_qualified {
             // A raise that is the last expression of its block (next
