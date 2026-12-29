@@ -8095,6 +8095,21 @@ fn primitive_method_prim(
       Some(("%u16.is_leading_surrogate", [], ResBool))
     ("UInt16", "is_trailing_surrogate") =>
       Some(("%u16.is_trailing_surrogate", [], ResBool))
+    // `Shl` / `Shr` on the four integer receivers (core
+    // `builtin/int*.mbt`): `impl Shl for Int32 with fn shl(self,
+    // other) = "%i32_shl"` and friends. These are trait impls,
+    // not `Type::method` declarations, so a bare `Int32::shl`
+    // function-value reference resolves through this table.
+    // The shift amount is always `Int32` (see `require_shift_amount`
+    // in `check_prim`); the result is the receiver type.
+    ("Int32", "shl") => Some(("%i32_shl", [ResInt], ResInt))
+    ("Int32", "shr") => Some(("%i32_shr", [ResInt], ResInt))
+    ("Int64", "shl") => Some(("%i64_shl", [ResInt], ResInt64))
+    ("Int64", "shr") => Some(("%i64_shr", [ResInt], ResInt64))
+    ("UInt32", "shl") => Some(("%u32.shl", [ResInt], ResUInt))
+    ("UInt32", "shr") => Some(("%u32.shr", [ResInt], ResUInt))
+    ("UInt64", "shl") => Some(("%u64.shl", [ResInt], ResUInt64))
+    ("UInt64", "shr") => Some(("%u64.shr", [ResInt], ResUInt64))
     _ => None
   }
 }

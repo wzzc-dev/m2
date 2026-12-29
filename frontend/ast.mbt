@@ -12764,14 +12764,21 @@ fn extract_expr(
                 let param_name = "__arg" + i.to_string()
                 // The receiver parameter takes the receiver's own
                 // `Ty` (the prim's argument check is strict); the
-                // rest arguments stay unannotated for the use
-                // site's expected function type.
+                // rest arguments take their declared `arg_tys`
+                // shapes (a bare `let f = Int32::shl` has no
+                // use-site function type to fill them from, and
+                // the shift-amount / operand strictness of the
+                // prim would otherwise have no annotation to
+                // check against).
                 params.push(
                   (
                     param_name,
                     match i {
                       0 => receiver_ty(builtin_receiver_key(type_name_str))
-                      _ => TyVar(UNANNOTATED_PARAM)
+                      _ =>
+                        res_to_ty(arg_tys[i - 1]) catch {
+                          _ => TyVar(UNANNOTATED_PARAM)
+                        }
                     },
                   ),
                 )
