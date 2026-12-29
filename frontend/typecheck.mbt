@@ -31424,10 +31424,35 @@ fn resolve_imported_package(
       private_funcs.push(func)
     }
   }
+  // A non-`pub` struct/enum is still part of the visible surface
+  // when an importing package can name it through a `#alias(Name)`
+  // spelling (core's `Bench`) or through a `pub` `Type::method`
+  // declaration on it (core's `Rand`, whose constructors and
+  // methods are `pub fn Rand::...`): those `Type::method`s are
+  // merged unconditionally, and their receiver type must be too.
+  fn has_pub_receiver_method(decl_name : String) -> Bool {
+    // `SubFunc.receiver` carries the unprefixed receiver spelling
+    // (`"Rand"`); `decl_name` is the mangled form (`random__Rand`).
+    let bare = match decl_name.split("__").to_array() {
+      [_, rest] => rest.to_owned()
+      _ => decl_name
+    }
+    for func in imported.funcs {
+      if func.is_pub {
+        match func.receiver {
+          Some(recv) if recv == bare || recv == decl_name => return true
+          _ => ()
+        }
+      }
+    }
+    false
+  }
   let structs : Array[SubStruct] = []
   let private_structs : Array[SubStruct] = []
   for decl in imported.structs {
-    if decl.is_pub || decl.alias_names.length() != 0 {
+    if decl.is_pub ||
+      decl.alias_names.length() != 0 ||
+      has_pub_receiver_method(decl.name) {
       structs.push(decl)
     } else {
       private_structs.push(decl)
@@ -31436,7 +31461,9 @@ fn resolve_imported_package(
   let enums : Array[SubEnum] = []
   let private_enums : Array[SubEnum] = []
   for decl in imported.enums {
-    if decl.is_pub || decl.alias_names.length() != 0 {
+    if decl.is_pub ||
+      decl.alias_names.length() != 0 ||
+      has_pub_receiver_method(decl.name) {
       enums.push(decl)
     } else {
       private_enums.push(decl)
