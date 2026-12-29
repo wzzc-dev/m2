@@ -4119,6 +4119,10 @@ fn check_heap_field_type(
       check_heap_field_type(
         elem, structs, enums, generic_structs, generic_enums, context,
       )
+    TyFixedArray(elem) =>
+      check_heap_field_type(
+        elem, structs, enums, generic_structs, generic_enums, context,
+      )
     TyError => ()
     TySourceLoc => ()
     TyMap(key, value) => {
@@ -28299,6 +28303,11 @@ fn parse_ty_key(s : String, pos : Int32) -> (Ty, Int32)? {
       Some((elem, next)) => Some((TyArray(elem), next))
       None => None
     }
+  } else if has_prefix_at(s, pos, "FixedArray__") {
+    match parse_ty_key(s, pos + 12) {
+      Some((elem, next)) => Some((TyFixedArray(elem), next))
+      None => None
+    }
   } else if has_prefix_at(s, pos, "Fn_") {
     // `Fn_<p1>_...<pn>__<ret>` for `n >= 1` parameters, `Fn_<ret>`
     // for zero. Try the parameter form first (it requires a `__`
@@ -39431,6 +39440,7 @@ fn check_program(
           | TyBytes
           | TyBytesView
           | TyArray(_)
+          | TyFixedArray(_)
           | TyTuple(_)
           | TyMap(_, _)
           | TySet(_)
@@ -39451,7 +39461,7 @@ fn check_program(
           | TySourceLoc => ()
           _ =>
             raise FrontendError(
-              "enum '\{decl.name}' variant '\{variant.name}' has unsupported argument type \{ty_name(arg_ty)}; enum variant arguments must be a scalar, String, Array[...], a tuple type, a function type, an Iter[...] or a named struct/enum type in the subset",
+              "enum '\{decl.name}' variant '\{variant.name}' has unsupported argument type \{ty_name(arg_ty)}; enum variant arguments must be a scalar, String, Array[...], FixedArray[...], a tuple type, a function type, an Iter[...] or a named struct/enum type in the subset",
             )
         }
       }
