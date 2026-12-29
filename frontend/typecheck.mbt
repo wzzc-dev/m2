@@ -39472,6 +39472,34 @@ fn record_variant_coverage_in_or(
 }
 
 ///|
+///|
+/// Whether a function with `name` has already been registered
+/// with a body in the `plain` / `generic` / `synthesized` tables
+/// (i.e. a real implementation, not a bodiless stub). Used by the
+/// stub branch of `check_program`'s signature loop to accept a
+/// foreign stub written after its native implementation.
+fn has_body_registered(
+  name : String,
+  plain : Array[SubFunc],
+  generic : Map[String, SubFunc],
+  synthesized : Array[SubFunc],
+) -> Bool {
+  for func in plain {
+    if func.name == name {
+      return true
+    }
+  }
+  if generic.contains(name) {
+    return true
+  }
+  for func in synthesized {
+    if func.name == name {
+      return true
+    }
+  }
+  false
+}
+
 fn check_program(
   program : SubProgram,
   check_tests : Bool,
@@ -40427,8 +40455,17 @@ fn check_program(
   for func in program.funcs {
     if func.body is None {
       stub_names.set(func.name, true)
-      if sigs.contains(func.name) {
+      if sigs.contains(func.name) && !has_body_registered(func.name, plain, generic, synthesized) {
+        // A stub after another stub is a genuine duplicate. A stub
+        // after an implementation is the reverse order of the
+        // native/foreign pair (`double_min_max_js.mbt`'s
+        // `"Math" "min"` stub following `double_min_max.mbt`'s
+        // native copy): the native copy already won, so the stub
+        // is recorded as superseded and dropped below.
         raise FrontendError("duplicate function definition '\{func.name}'")
+      }
+      if sigs.contains(func.name) {
+        implemented_names.set(func.name, true)
       }
     } else if sigs.contains(func.name) && !stub_names.contains(func.name) {
       raise FrontendError("duplicate function definition '\{func.name}'")
