@@ -583,9 +583,18 @@ priv enum SubExpr {
   /// `UInt16(x)` (core `UInt16::from_int` / `Char::to_uint16`):
   /// low 16 bits of an integer or code point; result `UInt16`.
   SUInt16Conv(SubExpr)
+  /// `UInt(x)` / `UInt32(x)` (core `UInt32::from_int`): an
+  /// integer reinterpreted as `UInt`; result `UInt`.
+  SUIntConv(SubExpr)
   /// `Int16(x)` (core `Int16::from_int`): low 16 bits of an
   /// integer; result `Int16`.
   SInt16Conv(SubExpr)
+  /// `UInt64(x)` (core `UInt64::from_int`): an integer widened or
+  /// truncated to 64 bits; result `UInt64`.
+  SUInt64Conv(SubExpr)
+  /// `Int64(x)` (core `Int64::from_int`): an integer widened or
+  /// truncated to 64 bits; result `Int64`.
+  SInt64Conv(SubExpr)
   /// `x.lnot()` (core's bitwise NOT on every integer type): flips
   /// all bits within the operand's width. parser 0.4.10 has no `~`
   /// prefix token, so `.lnot()` is the only spelling.
@@ -610,9 +619,15 @@ priv enum SubExpr {
   /// `FixedArray[Byte]` as `Bytes` without copying — the two
   /// share the `i8` payload layout.
   SFixedArrayToBytes(SubExpr)
+  /// `bs.to_fixedarray()` (core `Bytes::to_fixedarray`): copy a
+  /// `Bytes` payload into a fresh `FixedArray[Byte]`.
+  SBytesToFixedArray(SubExpr)
   /// `String::from_array(chars)` (core): a `String` built from the
   /// `Char` code points in `chars`, UTF-16 encoded.
   SStringFromArray(SubExpr)
+  /// `String::make(length, value)` (core): a `String` of `length`
+  /// copies of the `Char` code point `value`, UTF-16 encoded.
+  SStringMake(SubExpr, SubExpr)
   /// A bare `[e0, e1, ...]` literal in a `Bytes` expected context
   /// (core `float::to_be_bytes` / `to_le_bytes`): the elements are
   /// `Bytes::makei(len, f)` (core `Bytes::makei`; `len <= 0` yields
@@ -955,6 +970,12 @@ priv enum SubExpr {
   /// `assert_false(x)` in a `test` block: traps via `mb_abort`
   /// when `x` is true.
   SAssertFalse(SubExpr)
+  /// `@test.expect_error(f)` (core `test`): run the raising
+  /// zero-argument closure `f` and return the raised payload;
+  /// trap when `f` completes normally. Desugared at extraction
+  /// into a `try` whose catch-all binds the payload, exactly
+  /// mirroring the declaration's own `try`/`noraise` shape.
+  SExpectError(SubExpr)
   /// `parse_int(s)` (core `String::parse_int`, default `radix~ = 0`)
   SParseInt(SubExpr)
   /// `parse_int64(s)` (core `String::parse_int64`, default `radix~ = 0`)
@@ -991,6 +1012,10 @@ priv enum SubExpr {
   /// `Failure` value; the optional noraise cases run (with `Unit`
   /// as the scrutinee) when the body completes without raising.
   STry(SubExpr, Array[SubMatchCase], Array[SubMatchCase]?)
+  /// `try! <expr>`: evaluate `<expr>` and abort the test if it
+  /// raises (the `moon test` failure semantics). The value has
+  /// the inner expression's type.
+  STryBang(SubExpr)
   /// `for p1, p2? in expr; init_name = init_expr, ...;
   /// continue_name = continue_expr, ... { body } nobreak { else }?`
   /// (names has one entry for the single-pattern form and two for
@@ -1437,6 +1462,10 @@ priv struct SubEffectOp {
   name : String
   params : Array[(String, Ty)]
   ret : Ty
+  /// Declared error type of the trait method (`raise E` / bare
+  /// `raise`); `None` for non-raising methods. Impl methods that
+  /// omit their own `raise` inherit it (`check_impl_with_name`).
+  err_ty : Ty?
 }
 
 ///|
@@ -1523,6 +1552,10 @@ priv struct SubTraitMethod {
   has_self : Bool
   params : Array[(String, Ty)]
   ret : Ty
+  /// Declared error type of the trait method (`raise E` / bare
+  /// `raise`); `None` for non-raising methods. Impl methods that
+  /// omit their own `raise` inherit it (`check_impl_with_name`).
+  err_ty : Ty?
 }
 
 ///|
@@ -1564,6 +1597,12 @@ priv struct SubImpl {
   impl_constraints : Array[(String, String)]
   params : Array[(String, Ty)]
   ret : Ty
+  /// Declared error type of the impl method (`raise E` / bare
+  /// `raise`); `None` for non-raising impl methods. `check_impl_with_name`
+  /// propagates it to the synthetic function so `raise` sites in
+  /// the body are accepted (and the trait method's `raise`
+  /// declaration is inherited when the impl omits it).
+  err_ty : Ty?
   body : SubExpr
   /// True for an `impl Trait for Primitive with fn m(...) = "%name"`
   /// stub synthesized by `extract_inline_prim_impl`: the self type
@@ -1622,6 +1661,13 @@ priv struct SubImpl {
   /// the `UNANNOTATED_PARAM` placeholder, filled from the trait
   /// declaration like the other rest parameters.
   receiver_param_ty : Ty?
+  /// True for a bare `impl Trait for T` relation declaration
+  /// (no `with` body): the impl carries no method to check or
+  /// lower, only the fact that `T` implements `Trait`. Such
+  /// relations are recorded as `SubImpl`s with `method == ""` so
+  /// trait-object acceptance (`unify_ty`'s `TyObject` arm) can
+  /// find them; `check_program` skips their validation entirely.
+  is_relation : Bool
 }
 
 ///|
@@ -1690,10 +1736,11 @@ priv struct SubProgram {
 /// value, only a body expression. `name` is the optional test
 /// name as decoded UTF-16 code units (`Some` for
 /// `test "name" { ... }`, `None` for `test { ... }`); `params`
-/// is always absent in the subset (parameterized and `async`
-/// tests are rejected at extraction).
+/// are the declared test parameters (`test "name" (it : @bench.T)
+/// { ... }`); `async` tests are rejected at extraction.
 priv struct SubTest {
   name : Array[Int32]?
+  params : Array[(String, Ty)]
   body : SubExpr
 }
 
@@ -1868,6 +1915,17 @@ priv struct ExtractCtx {
   /// traits, never to a local declaration shadowing them.
   /// Filled by `extract_program_with_prefix` in a first pass.
   local_trait_names : Map[String, Bool]
+  /// Effective internal name (`<alias>__Name` when extracted
+  /// under a prefix, else the bare name) of each `#alias`
+  /// spelling of a type declaration in this package, mapped to
+  /// the declaration's own internal name (e.g. `bench__T` ->
+  /// `bench__Bench`). A reference to the alias spelling
+  /// (`@bench.T`) canonicalizes to the primary declaration
+  /// everywhere — type references, `Type::method` receivers and
+  /// struct-literal heads — so dispatch and lowering key on one
+  /// name. Filled by `extract_program_with_prefix` in a first
+  /// pass, like `tuple_structs`.
+  type_alias_names : Map[String, String]
   /// MoonBit compile target the source is being extracted for
   /// (`"native"`, `"wasm"`, `"js"` or `"wasm-gc"`). Used to
   /// evaluate `#cfg` predicates: a declaration guarded by a
@@ -3392,6 +3450,11 @@ fn resolve_qualified_variant(
     }
   }
   if !found {
+    // Self-reference: a package's own variants may be spelled
+    // `@pkg.Variant` from test files.
+    if ctx.name_prefix is None && ctx.enum_names.contains(variant) {
+      return variant
+    }
     raise error_at(
       loc,
       "qualified constructor '\{pkg}::\{variant}' uses unimported package '\{pkg}' in the subset",
@@ -3400,7 +3463,8 @@ fn resolve_qualified_variant(
   if is_builtin_variant(variant) {
     variant
   } else {
-    imported_name(pkg, variant)
+    let mangled = imported_name(pkg, variant)
+    ctx.type_alias_names.get(mangled).unwrap_or(mangled)
   }
 }
 
@@ -3541,6 +3605,19 @@ fn extract_type(
       if last_segment_of(name) == "ArgsLoc" && tys.length() == 0 {
         return TyStruct("ArgsLoc")
       }
+      // `Ref[T]` is the single generic struct declared in the
+      // `moonbitlang/core/ref` package: the package is never
+      // merged (its source is synthesized as an `ImportedSurface`
+      // in `resolve_imported_package`), and every spelling resolves
+      // to `TyNamedArgs("Ref", args)` so `generic_structs` keys on
+      // the bare name, matching the synthesized declaration.
+      if last_segment_of(name) == "Ref" {
+        let args : Array[Ty] = []
+        for arg in tys.to_array() {
+          args.push(extract_type(arg, type_params, ctx))
+        }
+        return TyNamedArgs("Ref", args)
+      }
       // `InspectError` is the builtin `suberror` declared in
       // `builtin/console.mbt` (`suberror InspectError {
       // InspectError(String) }`): spellings in a dependency
@@ -3600,6 +3677,11 @@ fn extract_type(
           raise error_at(
             loc, "type 'FuncRef' has no representation in the subset",
           )
+        // `Timestamp` (core `bench`): an opaque `extern "C"`
+        // clock handle with no layout in the subset. Model it as
+        // an `Int64` so the monotonic-clock externs typecheck and
+        // the handle round-trips as a scalar.
+        "Timestamp" if tys.length() == 0 => TyInt64
         "Int"
         | "Int32"
         | "Bool"
@@ -4060,14 +4142,24 @@ fn extract_type(
           if tys.length() == 0 {
             match ctx.valtype_tuples.get(prefix_named_type(name, ctx)) {
               Some(fields) => TyTuple(fields)
-              None => TyNamed(prefix_named_type(name, ctx))
+              None =>
+                TyNamed(
+                  ctx.type_alias_names
+                  .get(prefix_named_type(name, ctx))
+                  .unwrap_or(prefix_named_type(name, ctx)),
+                )
             }
           } else {
             let args : Array[Ty] = []
             for arg in tys.to_array() {
               args.push(extract_type(arg, type_params, ctx))
             }
-            TyNamedArgs(prefix_named_type(name, ctx), args)
+            TyNamedArgs(
+              ctx.type_alias_names
+              .get(prefix_named_type(name, ctx))
+              .unwrap_or(prefix_named_type(name, ctx)),
+              args,
+            )
           }
       }
     }
@@ -5570,11 +5662,11 @@ fn extract_pipe(
     DotApply(self~, method_name~, args~, return_self~, ..) =>
       match self {
         Hole(..) => {
-          if return_self {
-            raise error_at(
-              loc, "return-self method calls are not supported in the subset",
-            )
-          }
+          // A `..` chain (`x..m(a)..n(b)`) re-applies the receiver
+          // of each call; extracting with `return_self=false`
+          // nests the same `SMethodCall` shape, so the flag only
+          // matters to the parser, not the subset IR.
+          let _ = return_self
           extract_expr(
             @syntax.DotApply(
               self=lhs,
@@ -6161,6 +6253,18 @@ fn guard_bang_message() -> Array[Int32] {
 }
 
 ///|
+/// The fixed message for `@test.expect_error`'s `noraise` arm
+/// (core's `"expected error, but no error is raised"`), as the
+/// code-unit sequence matching `decode_string_literal` output.
+fn fail_no_error_message() -> Array[Int32] {
+  [
+    101, 120, 112, 101, 99, 116, 101, 100, 32, 101, 114, 114, 111, 114, 44, 32, 98,
+    117, 116, 32, 110, 111, 32, 101, 114, 114, 111, 114, 32, 105, 115, 32, 114,
+    97, 105, 115, 101, 100,
+  ]
+}
+
+///|
 fn extract_expr(
   expr : @syntax.Expr,
   ctx : ExtractCtx,
@@ -6289,12 +6393,16 @@ fn extract_expr(
                 loc, "qualified identifiers are not supported in the subset",
               )
           }
-          if name == "inspect" {
+          if name == "inspect" || name == "debug_inspect" {
             // `inspect(value)` prints the value; `inspect(value,
             // content="expected")` asserts the Show formatting.
-            // Checked before the labelled-call early return below:
-            // `content~` is an `SInspect` argument, not a
-            // `SLabelledCall` parameter.
+            // `debug_inspect` (core `debug` package, called bare in
+            // tests) asserts the `Debug` rendering; the subset
+            // checks it through the same `SInspect` shape, accepting
+            // enum payloads (`Option[String]`) the `Show` gate
+            // rejects. Checked before the labelled-call early
+            // return below: `content~` is an `SInspect` argument,
+            // not a `SLabelledCall` parameter.
             if arguments.length() != 1 {
               raise error_at(
                 loc, "'inspect' takes exactly one positional argument in the subset",
@@ -6351,27 +6459,42 @@ fn extract_expr(
               )
             }
             SPrint(arguments[0], name == "println")
-          } else if name == "assert_eq" {
+          } else if name == "assert_eq" || name == "test__assert_eq" {
+            // `@test.assert_eq` is mangled to `test__assert_eq` by
+            // `resolve_qualified_name`; the `test` package's
+            // surface is empty, so the call desugars here instead
+            // of resolving against a merged declaration.
             if arguments.length() != 2 {
               raise error_at(
                 loc, "'assert_eq' takes exactly two arguments in the subset",
               )
             }
             SAssertEq(arguments[0], arguments[1])
-          } else if name == "assert_true" {
+          } else if name == "assert_true" || name == "test__assert_true" {
             if arguments.length() != 1 {
               raise error_at(
                 loc, "'assert_true' takes exactly one argument in the subset",
               )
             }
             SAssertTrue(arguments[0])
-          } else if name == "assert_false" {
+          } else if name == "assert_false" || name == "test__assert_false" {
             if arguments.length() != 1 {
               raise error_at(
                 loc, "'assert_false' takes exactly one argument in the subset",
               )
             }
             SAssertFalse(arguments[0])
+          } else if name == "expect_error" || name == "test__expect_error" {
+            // `@test.expect_error` is mangled to `test__expect_error`
+            // by `resolve_qualified_name` (the `test` package's
+            // surface is empty, so the call desugars here instead
+            // of resolving against a merged declaration).
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'expect_error' takes exactly one argument in the subset",
+              )
+            }
+            SExpectError(arguments[0])
           } else if name == "parse_int" {
             if arguments.length() != 1 {
               raise error_at(
@@ -6673,6 +6796,74 @@ fn extract_expr(
                   return SInt16Conv(arguments[0])
                 }
               }
+              // A 32-bit `UInt`/`UInt32` builtin construction is a
+              // numeric conversion, not an enum variant: the
+              // variant lookup would mangle it to `alias__UInt`
+              // (or the package prefix) and fail. A local enum
+              // variant of the same spelling stays an enum
+              // construction (registered in `ctx.enum_names`).
+              let is_uint_ctor = match constr.extra_info {
+                @syntax.NoExtraInfo =>
+                  (constr.name.name == "UInt" || constr.name.name == "UInt32") &&
+                  !ctx.enum_names.contains(
+                    decl_type_prefix(ctx) + constr.name.name,
+                  )
+                TypeName(_) | TypeNameWithConstrPackage(..) =>
+                  constr.name.name == "UInt" || constr.name.name == "UInt32"
+                _ => false
+              }
+              if is_uint_ctor {
+                if arguments.length() != 1 || labelled.length() != 0 {
+                  raise error_at(
+                    loc,
+                    "'\{constr.name.name}' takes exactly one argument in the subset",
+                  )
+                }
+                return SUIntConv(arguments[0])
+              }
+              // A 64-bit integer builtin construction (`UInt64(x)` /
+              // `Int64(x)`) is a numeric conversion, not an enum
+              // variant: the variant lookup would mangle it to
+              // `alias__UInt64` (or the package prefix) and fail.
+              let is_int64_ctor = match constr.extra_info {
+                @syntax.NoExtraInfo =>
+                  (constr.name.name == "Int64" || constr.name.name == "UInt64") &&
+                  !ctx.enum_names.contains(
+                    decl_type_prefix(ctx) + constr.name.name,
+                  )
+                TypeName(_) | TypeNameWithConstrPackage(..) =>
+                  constr.name.name == "Int64" || constr.name.name == "UInt64"
+                _ => false
+              }
+              if is_int64_ctor {
+                if arguments.length() != 1 || labelled.length() != 0 {
+                  raise error_at(
+                    loc,
+                    "'\{constr.name.name}' takes exactly one argument in the subset",
+                  )
+                }
+                if constr.name.name == "UInt64" {
+                  return SUInt64Conv(arguments[0])
+                } else {
+                  return SInt64Conv(arguments[0])
+                }
+              }
+              // A `@pkg.Type()` self-reference from a test file
+              // (the package's own `Type::Type()` constructor,
+              // declared locally): resolve before the variant
+              // lookup, which would reject the unimported alias.
+              match constr.extra_info {
+                Package(pkg) if ctx.name_prefix is None =>
+                  match
+                    ctx.builtin_methods.get(
+                      constr.name.name + "::" + constr.name.name,
+                    ) {
+                    Some(internal) if arguments.length() == 0 =>
+                      return SCall(internal, arguments)
+                    _ => ()
+                  }
+                _ => ()
+              }
               let variant_name = match constr.extra_info {
                 TypeName(type_name) =>
                   variant_name_for_type(
@@ -6730,7 +6921,22 @@ fn extract_expr(
                       } else {
                         return SCall(internal, arguments)
                       }
-                    None => ()
+                    None =>
+                      // A `@pkg.Type()` self-reference from a test
+                      // file (the package's own `Type::Type()`
+                      // constructor, declared locally): route to
+                      // the extracted declaration, like the
+                      // bare-name arm below.
+                      if ctx.name_prefix is None {
+                        match
+                          ctx.builtin_methods.get(
+                            constr.name.name + "::" + constr.name.name,
+                          ) {
+                          Some(internal) if arguments.length() == 0 =>
+                            return SCall(internal, arguments)
+                          _ => ()
+                        }
+                      }
                   }
                 // A bare capitalized call (`Adler32()`, `StringBuilder()`)
                 // parses as `Constr` with `NoExtraInfo`, not as a
@@ -6914,7 +7120,12 @@ fn extract_expr(
                 ctx.intrinsic_methods.get(
                   bare_receiver + "::" + method_name.name,
                 ) {
-                Some(internal) => return SCall(internal, arguments)
+                Some(internal) =>
+                  if labelled.length() != 0 {
+                    return SLabelledCall(internal, arguments, labelled)
+                  } else {
+                    return SCall(internal, arguments)
+                  }
                 None => ()
               }
               // An ordinary `Type::method` declaration on a builtin
@@ -6926,7 +7137,12 @@ fn extract_expr(
               // spelling (e.g. a declared `Bytes::from_array`).
               match
                 ctx.builtin_methods.get(bare_receiver + "::" + method_name.name) {
-                Some(internal) => return SCall(internal, arguments)
+                Some(internal) =>
+                  if labelled.length() != 0 {
+                    return SLabelledCall(internal, arguments, labelled)
+                  } else {
+                    return SCall(internal, arguments)
+                  }
                 None => ()
               }
               // A `Type::method` declaration of an imported package,
@@ -6944,7 +7160,12 @@ fn extract_expr(
                     ctx.imported_methods.get(
                       alias_ + "__" + type_name + "::" + method_name.name,
                     ) {
-                    Some(internal) => return SCall(internal, arguments)
+                    Some(internal) =>
+                      if labelled.length() != 0 {
+                        return SLabelledCall(internal, arguments, labelled)
+                      } else {
+                        return SCall(internal, arguments)
+                      }
                     None => ()
                   }
                 None => ()
@@ -6963,6 +7184,14 @@ fn extract_expr(
                       )
                     }
                     SStringFromArray(arguments[0])
+                  }
+                  "make" => {
+                    if arguments.length() != 2 {
+                      raise error_at(
+                        loc, "'String::make' takes exactly two arguments in the subset",
+                      )
+                    }
+                    SStringMake(arguments[0], arguments[1])
                   }
                   _ =>
                     raise error_at(
@@ -8511,11 +8740,10 @@ fn extract_expr(
       )
     }
     DotApply(self~, method_name~, args~, return_self~, loc~) => {
-      if return_self {
-        raise error_at(
-          loc, "return-self method calls are not supported in the subset",
-        )
-      }
+      // A `..` chain (`x..m(a)..n(b)`) re-applies the receiver of
+      // each call; the subset IR nests the same `SMethodCall`
+      // shape, so the flag only matters to the parser.
+      let _ = return_self
       match self {
         Constr(constr~) => {
           // `Enum::Variant.method(args)` -- a method call on a
@@ -10116,6 +10344,13 @@ fn extract_expr(
               SVar(_) => SMethodCall(receiver, method_name.name, [], [])
               _ => SStringToBytes(receiver)
             }
+          } else if method_name.name == "to_fixedarray" {
+            if args.length() != 0 {
+              raise error_at(
+                loc, "'.to_fixedarray()' takes no arguments in the subset",
+              )
+            }
+            SBytesToFixedArray(extract_expr(self, ctx))
           } else if method_name.name == "to_array" {
             if args.length() != 0 {
               raise error_at(
@@ -11210,9 +11445,28 @@ fn extract_expr(
               )
           }
         None =>
-          raise error_at(
-            loc, "bare 'TypeName::method' reference is not supported in the subset",
-          )
+          // A trait method of a locally declared type
+          // (`LimitKind::equal` for `#derive(Eq)` / an explicit
+          // `impl Eq`) desugars to a closure forwarding to the
+          // dot call, whose dispatch resolves the impl from the
+          // argument types at the use site.
+          if method_name.name == "equal" || method_name.name == "not_equal" {
+            let params : Array[(String, Ty)] = [
+              ("__arg0", TyVar(UNANNOTATED_PARAM)),
+              ("__arg1", TyVar(UNANNOTATED_PARAM)),
+            ]
+            SClosure(
+              params,
+              None,
+              false,
+              SMethodCall(SVar("__arg0"), method_name.name, [SVar("__arg1")], []),
+              None,
+            )
+          } else {
+            raise error_at(
+              loc, "bare 'TypeName::method' reference is not supported in the subset",
+            )
+          }
       }
     }
     Map(elems~, loc~) => {
@@ -11384,8 +11638,7 @@ fn extract_expr(
       }
       STry(extract_expr(body, ctx), cases, noraise_cases)
     }
-    TryOperator(loc~, ..) =>
-      raise error_at(loc, "'try!' is not supported in the subset")
+    TryOperator(body~, loc~, ..) => STryBang(extract_expr(body, ctx))
     Pipe(lhs~, rhs~, loc~) => extract_pipe(lhs, rhs, loc, ctx)
     RevPipe(lhs~, rhs~, loc~) => extract_rev_pipe(lhs, rhs, loc, ctx)
     For(
@@ -11490,14 +11743,23 @@ fn extract_expr(
         )
       }
       let pattern_names : Array[String] = []
+      // A single tuple pattern (`for (a, b) in pairs`) desugars to
+      // a hidden element binder destructured at the top of the
+      // body; the destructuring `SLetPattern` is applied when the
+      // non-range branch extracts the body.
+      let mut destructure_pat : SubPattern? = None
       for pattern in patterns_list {
         // A discarded `_` loop variable still iterates: bind the
         // counter to a hidden name the body cannot spell, so the
-        // loop runs the right number of times without exposing
-        // the value.
+        // loop runs the right number of times without exposing the
+        // value.
         match pattern {
           Var(binder) if binder.name != "_" => pattern_names.push(binder.name)
           Var(_) | Any(..) => pattern_names.push(fresh_for_discard_name(ctx))
+          Tuple(..) if patterns_list.length() == 1 => {
+            destructure_pat = Some(extract_pattern(pattern, ctx))
+            pattern_names.push(fresh_for_discard_name(ctx))
+          }
           _ =>
             raise error_at(
               loc, "for x in ... only supports variable patterns in the subset",
@@ -11674,7 +11936,11 @@ fn extract_expr(
             }
             continue_pairs.push((binder.name, extract_expr(continue_expr, ctx)))
           }
-          let body_expr = extract_expr(body, ctx)
+          let body_expr = match destructure_pat {
+            Some(pat) =>
+              SLetPattern(pat, SVar(pattern_names[0]), extract_expr(body, ctx))
+            None => extract_expr(body, ctx)
+          }
           let else_expr = match else_block {
             Some(e) => Some(extract_expr(e, ctx))
             None => None
@@ -12404,8 +12670,14 @@ fn receiver_ty(receiver : String, ctx : ExtractCtx) -> Ty {
     // `Self` spells the declared type under the package's name
     // prefix (the declaration itself is mangled the same way at
     // extraction), which typecheck resolves to the `TyStruct` /
-    // `TyEnum` declaration.
-    _ => TyNamed(decl_type_prefix(ctx) + receiver)
+    // `TyEnum` declaration. An `#alias` receiver spelling
+    // (`T::method`) canonicalizes to the primary declaration.
+    _ =>
+      TyNamed(
+        ctx.type_alias_names
+        .get(decl_type_prefix(ctx) + receiver)
+        .unwrap_or(decl_type_prefix(ctx) + receiver),
+      )
   }
 }
 
@@ -13153,6 +13425,9 @@ fn extract_trait_decl(
       has_self,
       params: rest,
       ret,
+      err_ty: extract_error_type(
+        method.error_type, method_type_params, method.loc, ctx,
+      ),
     })
   }
   {
@@ -13171,6 +13446,172 @@ fn extract_trait_decl(
 /// The `self` parameter must be the first one; its annotation, if
 /// present, must name the impl's `SelfType`. The impl type must be a
 /// named (struct/enum) type; primitive impls are rejected.
+
+///|
+/// Resolve a `TopImplRelation`'s trait name (bare: the package's
+/// own trait, prefixed when extracting an imported package;
+/// qualified: through the import context), mirroring `extract_impl`.
+fn extract_relation_trait_name(
+  trait_ : @syntax.TypeName,
+  ctx : ExtractCtx,
+) -> String raise FrontendError {
+  match trait_.name {
+    Ident(name~) => trait_prefix_name(name, ctx)
+    Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, trait_.loc)
+    _ =>
+      raise error_at(
+        trait_.loc,
+        "qualified trait name is not supported in the subset",
+      )
+  }
+}
+
+///|
+/// Extract a bare `impl Trait for T` relation declaration as a
+/// `SubImpl` with `method == ""` and `is_relation == true`: the
+/// relation carries no method to check or lower, only the fact
+/// that `T` implements `Trait`, which `unify_ty`'s `TyObject` arm
+/// consults when a concrete `T` is used where `&Trait` is
+/// expected. The self type follows `extract_impl`'s spelling
+/// rules: a bare base name takes the package prefix, a qualified
+/// `@alias.T` resolves through the import context, a generic
+/// spelling `Base[T1, ...]` whose arguments mention impl-level
+/// quantifiers becomes `TyNamedArgs`, and builtin heads go through
+/// `receiver_ty_args`.
+fn extract_impl_relation(
+  self_ty : @syntax.Type,
+  trait_ : @syntax.TypeName,
+  quantifiers : @list.List[@syntax.TypeVarBinder],
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> SubImpl raise FrontendError {
+  let (impl_type_params, impl_constraints_raw) = extract_quantifiers(
+    quantifiers, loc, ctx,
+  )
+  let impl_constraints : Array[(String, String)] = []
+  for (param, trait_name) in impl_constraints_raw {
+    if trait_name.contains("__") {
+      impl_constraints.push((param, trait_name))
+    } else {
+      impl_constraints.push((param, trait_prefix_name(trait_name, ctx)))
+    }
+  }
+  let trait_name = extract_relation_trait_name(trait_, ctx)
+  fn is_builtin_self_head(name : String) -> Bool {
+    match name {
+      "Bool"
+      | "Byte"
+      | "Char"
+      | "Unit"
+      | "Int"
+      | "Int32"
+      | "Int64"
+      | "UInt"
+      | "UInt32"
+      | "UInt64"
+      | "Int16"
+      | "UInt16"
+      | "Float"
+      | "Double"
+      | "String"
+      | "StringView"
+      | "Bytes"
+      | "BytesView"
+      | "Array"
+      | "FixedArray"
+      | "ArrayView"
+      | "MutArrayView"
+      | "ReadOnlyArray"
+      | "UninitializedArray"
+      | "Error"
+      | "SourceLoc"
+      | "V128"
+      | "StringBuilder"
+      | "Hasher"
+      | "ArgsLoc" => true
+      _ => false
+    }
+  }
+  fn self_head_name(
+    constr_id : @syntax.ConstrId,
+  ) -> String raise FrontendError {
+    match constr_id.id {
+      Ident(name~) =>
+        if is_builtin_self_head(name) {
+          name
+        } else {
+          decl_type_prefix(ctx) + name
+        }
+      Dot(pkg~, id~) => resolve_qualified_name(ctx, pkg, id, constr_id.loc)
+      _ =>
+        raise error_at(
+          loc, "impl type must be a named struct/enum type in the subset",
+        )
+    }
+  }
+  let (self_ty, is_builtin) = match self_ty {
+    @syntax.Name(constr_id~, tys~, ..) => {
+      let head = self_head_name(constr_id)
+      if is_builtin_self_head(head) {
+        let args : Array[Ty] = []
+        for arg in tys.to_array() {
+          args.push(extract_type(arg, impl_type_params, ctx))
+        }
+        (receiver_ty_args(head, args, ctx), true)
+      } else if tys.length() == 0 {
+        if impl_type_params.length() != 0 {
+          raise error_at(
+            loc, "generic impl relation must give the impl type type arguments",
+          )
+        }
+        (TyNamed(head), false)
+      } else if impl_type_params.length() == 0 {
+        let args : Array[Ty] = []
+        for arg in tys.to_array() {
+          args.push(extract_type(arg, [], ctx))
+        }
+        (TyNamed(instance_key(head, args)), false)
+      } else {
+        let args : Array[Ty] = []
+        for arg in tys.to_array() {
+          args.push(extract_type(arg, impl_type_params, ctx))
+        }
+        (TyNamedArgs(head, args), false)
+      }
+    }
+    @syntax.Tuple(_) => (extract_type(self_ty, impl_type_params, ctx), false)
+    @syntax.Option(_) => (extract_type(self_ty, impl_type_params, ctx), true)
+    _ =>
+      raise error_at(
+        loc, "impl type must be a named struct/enum type in the subset",
+      )
+  }
+  {
+    trait_name,
+    self_ty,
+    method: "",
+    type_params: [],
+    constraints: [],
+    impl_type_params,
+    impl_constraints,
+    params: [],
+    ret: TyUnit,
+    err_ty: None,
+    body: SVar("self"),
+    is_prim: false,
+    is_builtin,
+    self_binder_name: "self",
+    has_self_param: false,
+    self_mutable: false,
+    is_blanket: false,
+    receiver_param_consumed: false,
+    receiver_param_name: "self",
+    receiver_param_ty: None,
+    is_relation: true,
+  }
+}
+
+///|
 fn extract_impl(
   self_ty~ : @syntax.Type?,
   trait_~ : @syntax.TypeName,
@@ -13179,6 +13620,7 @@ fn extract_impl(
   method_quantifiers~ : @list.List[@syntax.TypeVarBinder],
   params~ : @list.List[@syntax.Parameter],
   ret_ty~ : @syntax.Type?,
+  err_ty~ : @syntax.ErrorType,
   body~ : @syntax.DeclBody,
   loc~ : @basic.Location,
   ctx : ExtractCtx,
@@ -13611,6 +14053,7 @@ fn extract_impl(
     TyNamed(name) if name == "Self" => self_ty
     _ => ret
   }
+  let err_ty = extract_error_type(err_ty, all_type_params, loc, ctx)
   let body_expr = match body {
     DeclBody(expr~) => {
       if !is_static_impl {
@@ -13655,6 +14098,7 @@ fn extract_impl(
     impl_constraints,
     params: rest,
     ret,
+    err_ty,
     body: body_expr,
     is_prim: false,
     is_builtin,
@@ -13669,6 +14113,7 @@ fn extract_impl(
     receiver_param_consumed: !is_static_impl && param_list.length() > 0,
     receiver_param_name,
     receiver_param_ty,
+    is_relation: false,
   }
 }
 
@@ -14124,6 +14569,141 @@ fn derives_debug(decl : @syntax.TypeDecl) -> Bool {
 }
 
 ///|
+/// Whether any `#derive(...)` entry names `Eq` (bare): `#derive(Eq)`
+/// on an enum materializes an `Eq` impl via
+/// `synth_eq_impl_for_enum` (the structural `==` lowering already
+/// covers direct comparisons; the impl exists for `Type::equal`
+/// references and trait dispatch).
+fn derives_eq(decl : @syntax.TypeDecl) -> Bool {
+  for attr in decl.attrs.to_array() {
+    match attr.parsed {
+      Some(@attribute.Apply(id, props)) if id.name == "derive" =>
+        for prop in props.to_array() {
+          match prop {
+            @attribute.Prop::Expr(@attribute.Expr::Ident(id_)) =>
+              if (id_.qual, id_.name) == (None, "Eq") {
+                return true
+              }
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+/// Whether any `#derive(...)` entry names `ToJson` (bare or
+/// `json`-qualified): `#derive(@json.ToJson)` on a struct
+/// materializes a `ToJson` impl via `synth_tojson_impl_for_struct`.
+fn derives_tojson(decl : @syntax.TypeDecl) -> Bool {
+  for attr in decl.attrs.to_array() {
+    match attr.parsed {
+      Some(@attribute.Apply(id, props)) if id.name == "derive" =>
+        for prop in props.to_array() {
+          match prop {
+            @attribute.Prop::Expr(@attribute.Expr::Ident(id_)) =>
+              if (id_.qual, id_.name) == (None, "ToJson") ||
+                (id_.qual, id_.name) == (Some("json"), "ToJson") {
+                return true
+              }
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+/// Synthesize the `ToJson` impl that `#derive(@json.ToJson)`
+/// generates on a non-generic record struct: `fn to_json(self)
+/// -> Json` builds the `Object` form from each field through
+/// `ToJson::to_json` (the trait's free-function form, dispatched
+/// on the field's type). The body is synthesized in the package's
+/// own extraction context, so field types carry the same package
+/// prefix the declaration does (see `extract_type`).
+fn synth_tojson_impl_for_struct(
+  decl : @syntax.TypeDecl,
+  struct_decl : SubStruct,
+  ctx : ExtractCtx,
+) -> SubImpl {
+  // Build the `Object(Map[...])` form: each field becomes a
+  // `(name, ToJson::to_json(self.field))` pair in the map seed.
+  // `variant_name_for_type` prefixes the variant with the Json
+  // enum's namespace (`<alias>__Object`) when the json package
+  // is imported, exactly as the `Object(...)` spelling extracts.
+  let seed_entries : Array[SubExpr] = []
+  for field in struct_decl.fields {
+    seed_entries.push(
+      STupleLit([
+        SStringLit(string_units(field.name)),
+        STraitStaticCall(tojson_trait_name(ctx), "to_json", [
+          SField(SVar("self"), field.name),
+        ]),
+      ]),
+    )
+  }
+  {
+    trait_name: tojson_trait_name(ctx),
+    self_ty: TyNamed(struct_decl.name),
+    method: "to_json",
+    type_params: [],
+    constraints: [],
+    impl_type_params: [],
+    impl_constraints: [],
+    params: [],
+    ret: TyNamed(tojson_type_name(ctx)),
+    err_ty: None,
+    body: SEnumConstr(
+      variant_name_for_type(tojson_type_name(ctx), "Object"),
+      [SHashMapNew(SArrayLit(seed_entries))],
+      [],
+    ),
+    is_prim: false,
+    is_builtin: false,
+    self_binder_name: "self",
+    has_self_param: true,
+    self_mutable: false,
+    is_blanket: false,
+    receiver_param_consumed: false,
+    receiver_param_name: "self",
+    receiver_param_ty: None,
+    is_relation: false,
+  }
+}
+
+///|
+/// The `ToJson` trait name as spelled inside the synthesized
+/// derive impl: the merged `json` package's trait under its
+/// import alias (`<alias>__ToJson`) when the declaration's
+/// package imports a `json` path, else the bare `ToJson`.
+fn tojson_trait_name(ctx : ExtractCtx) -> String {
+  for import_ in ctx.imports {
+    if import_.path == "moonbitlang/core/json" {
+      return imported_name(import_.alias_, "ToJson")
+    }
+  }
+  "ToJson"
+}
+
+///|
+/// The `Json` enum type name as spelled inside the synthesized
+/// derive impl: the merged `json` package's enum under its
+/// import alias (`<alias>__Json`) when the declaration's package
+/// imports a `json` path, else the bare `Json`.
+fn tojson_type_name(ctx : ExtractCtx) -> String {
+  for import_ in ctx.imports {
+    if import_.path == "moonbitlang/core/json" {
+      return imported_name(import_.alias_, "Json")
+    }
+  }
+  "Json"
+}
+
+///|
 /// Synthesize the `Debug` impl that `#derive(@debug.Debug)`
 /// generates on a non-generic enum: `fn to_repr(self) -> Repr`
 /// matches on the variant and builds `Repr::ctor(name, args)`
@@ -14135,6 +14715,41 @@ fn derives_debug(decl : @syntax.TypeDecl) -> Bool {
 /// Only the enum form is synthesized: struct derives keep the
 /// accepted-no-impl behavior (their field-wise rendering has no
 /// corresponding caller in the batch probes yet).
+///|
+/// Synthesize the `Eq` impl that `#derive(Eq)` generates on a
+/// non-generic enum: `equal` / `not_equal` forward to the
+/// structural `==` / `!=` lowering (which never consults the
+/// impl, so there is no recursion).
+fn synth_eq_impl_for_enum(
+  enum_decl : SubEnum,
+  ctx : ExtractCtx,
+) -> SubImpl {
+  let _ = ctx
+  {
+    trait_name: "Eq",
+    self_ty: TyNamed(enum_decl.name),
+    method: "equal",
+    type_params: [],
+    constraints: [],
+    impl_type_params: [],
+    impl_constraints: [],
+    params: [("other", TyNamed(enum_decl.name))],
+    ret: TyBool,
+    err_ty: None,
+    body: SBin("==", SVar("self"), SVar("other")),
+    is_prim: false,
+    is_builtin: false,
+    self_binder_name: "self",
+    has_self_param: true,
+    self_mutable: false,
+    is_blanket: false,
+    receiver_param_consumed: false,
+    receiver_param_name: "self",
+    receiver_param_ty: None,
+    is_relation: false,
+  }
+}
+
 fn synth_debug_impl_for_enum(
   decl : @syntax.TypeDecl,
   enum_decl : SubEnum,
@@ -14184,6 +14799,7 @@ fn synth_debug_impl_for_enum(
     impl_constraints: [],
     params: [],
     ret: TyNamed(debug_repr_type_name(ctx)),
+    err_ty: None,
     body: SMatch(SVar("self"), cases),
     is_prim: false,
     is_builtin: false,
@@ -14194,6 +14810,58 @@ fn synth_debug_impl_for_enum(
     receiver_param_consumed: false,
     receiver_param_name: "self",
     receiver_param_ty: None,
+    is_relation: false,
+  }
+}
+
+///|
+/// Synthesize the `Debug` impl that `#derive(@debug.Debug)`
+/// generates on a non-generic record struct: `fn to_repr(self)
+/// -> Repr` builds the `Record` form from each field through
+/// `Debug::to_repr` (the trait's free-function form, dispatched
+/// on the field's type). The body is synthesized in the package's
+/// own extraction context, so field types carry the same package
+/// prefix the declaration does (see `extract_type`).
+fn synth_debug_impl_for_struct(
+  decl : @syntax.TypeDecl,
+  struct_decl : SubStruct,
+  ctx : ExtractCtx,
+) -> SubImpl {
+  let seed_entries : Array[SubExpr] = []
+  for field in struct_decl.fields {
+    seed_entries.push(
+      STupleLit([
+        SStringLit(string_units(field.name)),
+        STraitStaticCall(debug_trait_name(ctx), "to_repr", [
+          SField(SVar("self"), field.name),
+        ]),
+      ]),
+    )
+  }
+  {
+    trait_name: debug_trait_name(ctx),
+    self_ty: TyNamed(struct_decl.name),
+    method: "to_repr",
+    type_params: [],
+    constraints: [],
+    impl_type_params: [],
+    impl_constraints: [],
+    params: [],
+    ret: TyNamed(debug_repr_type_name(ctx)),
+    err_ty: None,
+    body: SCall(debug_repr_type_name(ctx) + "::record", [
+      SHashMapNew(SArrayLit(seed_entries)),
+    ]),
+    is_prim: false,
+    is_builtin: false,
+    self_binder_name: "self",
+    has_self_param: true,
+    self_mutable: false,
+    is_blanket: false,
+    receiver_param_consumed: false,
+    receiver_param_name: "self",
+    receiver_param_ty: None,
+    is_relation: false,
   }
 }
 
@@ -14632,6 +15300,7 @@ fn is_builtin_abstract_type(name : String) -> Bool {
     | "MutArrayView"
     | "Error"
     | "SourceLoc"
+    | "Timestamp"
     | "FuncRef" => true
     _ => false
   }
@@ -15012,7 +15681,7 @@ fn is_builtin_enum_decl(decl : @syntax.TypeDecl) -> Bool {
 fn extract_program(
   source : String,
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
-  extract_program_with_prefix(source, None, "native", Map([]), Map([]))
+  extract_program_with_prefix(source, None, "native", Map([]), Map([]), Map([]))
 }
 
 ///|
@@ -15157,6 +15826,7 @@ fn extract_program_with_file_targets(
   target : String,
   import_sources : Map[String, String],
   imported_methods : Map[String, String],
+  imported_type_aliases : Map[String, String],
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
   extract_program_with_prefix(
     filter_source_by_file_targets(source, file_targets, target),
@@ -15164,6 +15834,7 @@ fn extract_program_with_file_targets(
     target,
     import_sources,
     imported_methods,
+    imported_type_aliases,
   )
 }
 
@@ -15189,6 +15860,7 @@ fn extract_program_with_prefix(
   target : String,
   import_sources : Map[String, String],
   imported_methods : Map[String, String],
+  imported_type_aliases : Map[String, String],
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
   let (effects, rewritten) = parse_effect_declarations(source)
   let impls = parse_impls(rewritten)
@@ -15355,6 +16027,10 @@ fn extract_program_with_prefix(
     tuple_structs: Map([]),
     enum_names: Map([]),
     local_trait_names: Map([]),
+    // Seed with the direct imports' `#alias` spellings (collected
+    // before extraction by `collect_imported_methods`); the
+    // first pass below adds this package's own declarations.
+    type_alias_names: imported_type_aliases,
     target,
   }
   // `#valtype` tuple structs are collected in a first pass (like
@@ -15399,6 +16075,13 @@ fn extract_program_with_prefix(
           match decl.components {
             Variant(variants) =>
               if decl.tycon != "Option" && decl.tycon != "Result" {
+                // The enum's own name too: `@pkg.Enum` self-
+                // references in type positions resolve through
+                // `is_self_decl` (e.g. `@zip.ZipErrorKind`).
+                let _ = ctx.enum_names.set(
+                  decl_type_prefix(ctx) + decl.tycon,
+                  true,
+                )
                 for variant in variants.to_array() {
                   let _ = ctx.enum_names.set(
                     decl_type_prefix(ctx) + variant.name.name,
@@ -15406,6 +16089,28 @@ fn extract_program_with_prefix(
                   )
                 }
               }
+            // A `suberror` extracts as an enum named after its
+            // `tycon` (single variant of the same name), so a
+            // qualified self-reference (`@pkg.ZipError(...)` from a
+            // test file) resolves through `enum_names` like any
+            // local enum construction.
+            Error(_) => {
+              let _ = ctx.enum_names.set(
+                decl_type_prefix(ctx) + decl.tycon,
+                true,
+              )
+            }
+            // Struct names too: `@pkg.Struct` self-references in
+            // type positions (e.g. `@zip.ReadRange`) resolve
+            // through `is_self_decl`, which consults this table.
+            // Record/tuple-struct names never collide with the
+            // builtin-constructor guards above.
+            Record(_) | TupleStruct(_) => {
+              let _ = ctx.enum_names.set(
+                decl_type_prefix(ctx) + decl.tycon,
+                true,
+              )
+            }
             _ => ()
           }
         }
@@ -15432,6 +16137,29 @@ fn extract_program_with_prefix(
                 )
               }
             _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  // `#alias` spellings of struct/enum declarations are collected
+  // in a first pass (like type aliases) so a reference may precede
+  // the declaration: `extract_type` canonicalizes the alias
+  // spelling to the declaration's own name. Only distinct
+  // spellings are recorded; the twin declaration itself is still
+  // extracted in the main dispatch loop (a second `ctx.structs`
+  // entry is harmless there, but type references never reach it).
+  for impl_ in impls {
+    match impl_ {
+      TopTypeDef(decl) =>
+        if cfg_accepted(decl.attrs, target) {
+          for alias_name in alias_attr_names(decl.attrs) {
+            if alias_name != decl.tycon {
+              ctx.type_alias_names.set(
+                decl_type_prefix(ctx) + alias_name,
+                decl_type_prefix(ctx) + decl.tycon,
+              )
+            }
           }
         }
       _ => ()
@@ -15649,13 +16377,6 @@ fn extract_program_with_prefix(
             )
           None => ()
         }
-        match params {
-          Some(_) =>
-            raise error_at(
-              loc, "parameterized tests are not supported in the subset",
-            )
-          None => ()
-        }
         // `#skip(...)` marks the test as skipped at run time: it
         // is neither typechecked nor lowered, exactly like a test
         // in an imported package. Accept it here (rather than in
@@ -15671,22 +16392,56 @@ fn extract_program_with_prefix(
             Some((raw_name, _)) => Some(decode_string_literal(raw_name, loc))
             None => None
           }
-          tests.push({ name: test_name, body: extract_expr(expr, ctx), })
+          let test_params : Array[(String, Ty)] = match params {
+            Some(param_list) => extract_params(param_list, [], "test", ctx)
+            None => []
+          }
+          tests.push({
+            name: test_name,
+            params: test_params,
+            body: extract_expr(expr, ctx),
+          })
         }
       }
       TopTypeDef(decl) =>
         if cfg_accepted(decl.attrs, target) {
           match decl.components {
-            Record(..) => structs.push(extract_struct_decl(decl, ctx))
-            // Tuple structs (`struct Name[T](fields...)` and
-            // single-field newtypes) are extracted as structs with
-            // fields named "0", "1", ... (#496). `#valtype` tuple
-            // structs (degraded to plain tuples) and builtin tuple
-            // structs (`UninitializedArray`, ...) keep their
-            // dedicated accept-and-ignore arms below.
-            TupleStruct(_) if !is_valtype_tuple_struct_decl(decl) &&
-              !is_builtin_tuple_struct_decl(decl) =>
-              structs.push(extract_struct_decl(decl, ctx))
+            Record(..) | TupleStruct(_) if !is_valtype_tuple_struct_decl(decl) &&
+              !is_builtin_tuple_struct_decl(decl) => {
+              let extracted = extract_struct_decl(decl, ctx)
+              structs.push(extracted)
+              // `#alias(T)` (e.g. core `bench.Bench`): register
+              // the same declaration under the alias name too, so
+              // `@bench.T` references resolve to it.
+              for alias_name in alias_attr_names(decl.attrs) {
+                if alias_name != decl.tycon {
+                  structs.push({
+                    name: decl_type_prefix(ctx) + alias_name,
+                    type_params: extracted.type_params,
+                    fields: extracted.fields,
+                    is_pub: extracted.is_pub,
+                  })
+                }
+              }
+              // `#derive(@json.ToJson)` on a non-generic
+              // record struct materializes the `ToJson` impl
+              // here, where the package prefix and import
+              // context are in hand.
+              if derives_tojson(decl) && extracted.type_params.length() == 0 {
+                impl_decls.push(
+                  synth_tojson_impl_for_struct(decl, extracted, ctx),
+                )
+              }
+              // `#derive(@debug.Debug)` on a non-generic
+              // record struct materializes the `Debug` impl
+              // here, where the package prefix and import
+              // context are in hand.
+              if derives_debug(decl) && extracted.type_params.length() == 0 {
+                impl_decls.push(
+                  synth_debug_impl_for_struct(decl, extracted, ctx),
+                )
+              }
+            }
             Variant(_) =>
               // The exact core spellings of the built-in `Option` /
               // `Result` enums are accepted and ignored: typecheck
@@ -15699,6 +16454,9 @@ fn extract_program_with_prefix(
               } else {
                 let enum_decl = extract_enum_decl(decl, ctx)
                 enums.push(enum_decl)
+                if derives_eq(decl) && enum_decl.type_params.length() == 0 {
+                  impl_decls.push(synth_eq_impl_for_enum(enum_decl, ctx))
+                }
                 // `#derive(@debug.Debug)` on a non-generic enum
                 // materializes the `Debug` impl here, where the
                 // package prefix and import context are in hand.
@@ -15792,6 +16550,9 @@ fn extract_program_with_prefix(
             Error(EnumPayload(_)) => {
               let enum_decl = extract_enum_decl(decl, ctx)
               enums.push(enum_decl)
+              if derives_eq(decl) && enum_decl.type_params.length() == 0 {
+                impl_decls.push(synth_eq_impl_for_enum(enum_decl, ctx))
+              }
               if derives_debug(decl) && enum_decl.type_params.length() == 0 {
                 impl_decls.push(synth_debug_impl_for_enum(decl, enum_decl, ctx))
               }
@@ -15840,6 +16601,7 @@ fn extract_program_with_prefix(
         method_quantifiers~,
         params~,
         ret_ty~,
+        err_ty~,
         body~,
         loc~,
         attrs~,
@@ -15883,6 +16645,7 @@ fn extract_program_with_prefix(
                     method_quantifiers~,
                     params~,
                     ret_ty~,
+                    err_ty~,
                     body~,
                     loc~,
                     ctx,
@@ -15899,6 +16662,7 @@ fn extract_program_with_prefix(
                 method_quantifiers~,
                 params~,
                 ret_ty~,
+                err_ty~,
                 body~,
                 loc~,
                 ctx,
@@ -15914,9 +16678,13 @@ fn extract_program_with_prefix(
       TopUsing(..) => ()
       // A bare `impl Trait for T` relation declaration carries no
       // method bodies; it only permits implementations, which live
-      // in the `with` blocks extracted as `TopImpl`. Ignore it like
-      // `TopImport`/`TopUsing` (no attribute check).
-      TopImplRelation(..) => ()
+      // in the `with` blocks extracted as `TopImpl`. Record it as
+      // a relation `SubImpl` (no attribute check, mirroring the
+      // previous ignore) so trait-object acceptance can find it.
+      TopImplRelation(self_ty~, trait_~, quantifiers~, loc~, ..) =>
+        impl_decls.push(
+          extract_impl_relation(self_ty, trait_, quantifiers, loc, ctx),
+        )
       // `pub extend T with Trait::{m1, m2}` is a relation-only
       // promotion: it names methods already implemented elsewhere
       // (a `TopImpl` in another file of the package) and carries
@@ -16997,6 +17765,7 @@ fn collect_import_ctx(
     tuple_structs: Map([]),
     enum_names: Map([]),
     local_trait_names: Map([]),
+    type_alias_names: Map([]),
     target: "native",
   }
 }
@@ -18396,6 +19165,7 @@ fn extract_inline_prim_impl(
     impl_constraints: [],
     params: rest,
     ret,
+    err_ty: None,
     body: SPrim(name, args),
     is_prim: true,
     is_builtin: false,
@@ -18406,6 +19176,7 @@ fn extract_inline_prim_impl(
     receiver_param_consumed: false,
     receiver_param_name: "self",
     receiver_param_ty: None,
+    is_relation: false,
   }
 }
 
@@ -18425,6 +19196,7 @@ fn inline_prim_known(name : String) -> Bool {
     | "%bool_eq"
     | "%bool_compare"
     | "%bool_default"
+    | "%bool_to_u64"
     | "%char_to_int"
     | "%char.to_ascii_lowercase"
     | "%char.to_ascii_uppercase"
@@ -18439,6 +19211,7 @@ fn inline_prim_known(name : String) -> Bool {
     | "%i16_to_i64"
     | "%i16_to_i32"
     | "%i16_to_byte"
+    | "%i16_to_u64"
     | "%i32_neg"
     | "%i32_add"
     | "%i32_sub"
@@ -18496,6 +19269,8 @@ fn inline_prim_known(name : String) -> Bool {
     | "%i64.ge"
     | "%i64_default"
     | "%i64_to_i32"
+    | "%u64_to_i32"
+    | "%i64_to_u32"
     | "%i64_to_f64"
     | "%i64_to_f64_reinterpret"
     | "%i64_to_byte"
@@ -19470,6 +20245,21 @@ fn is_double_receiver(receiver : String?) -> Bool {
 }
 
 ///|
+/// Whether `name` names a declaration of this package itself:
+/// a top-level function, trait, type alias, tuple struct,
+/// `#valtype` tuple struct, or enum variant. Used to accept a
+/// self-reference `@pkg.name` when the package is extracted bare.
+fn is_self_decl(ctx : ExtractCtx, name : String) -> Bool {
+  ctx.local_funcs.contains(name) ||
+  ctx.local_trait_names.contains(name) ||
+  ctx.type_aliases.contains(name) ||
+  ctx.tuple_structs.contains(name) ||
+  ctx.valtype_tuples.contains(name) ||
+  ctx.enum_names.contains(name) ||
+  ctx.const_table.contains(name)
+}
+
+///|
 /// Resolve a qualified call head `@alias.name` against the import
 /// context. Returns the mangled name, or raises when the alias is
 /// not imported.
@@ -19493,12 +20283,25 @@ fn resolve_qualified_name(
     }
   }
   if !found {
+    // A package may qualify its own declarations with its own
+    // name (MoonBit test files commonly write `@pkg.name` for a
+    // sibling declaration). When this package is extracted bare
+    // and the qualified name is one of this package's own
+    // declarations, resolve to the bare name.
+    if ctx.name_prefix is None && is_self_decl(ctx, name) {
+      return name
+    }
     raise error_at(
       loc,
       "qualified call '\{alias_}::\{name}' uses unimported package '\{alias_}' in the subset",
     )
   }
-  imported_name(alias_, name)
+  // A type position (`@bench.T`) may name an `#alias` spelling
+  // of this package's own declaration: canonicalize to the
+  // primary declaration's mangled name. Function/method heads
+  // never appear in `type_alias_names`, so this is inert there.
+  let mangled = imported_name(alias_, name)
+  ctx.type_alias_names.get(mangled).unwrap_or(mangled)
 }
 
 ///|

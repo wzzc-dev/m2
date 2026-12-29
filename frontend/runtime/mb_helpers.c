@@ -312,6 +312,13 @@ int32_t mb_popcnt64(int64_t a) {
  * primitive (MoonLLVM has no `createSqrt`). */
 double mb_sqrt64(double a) { return sqrt(a); }
 
+/* `double mb_fma64(double, double, double)` and
+ * `float mb_fma32(float, float, float)` for the inline
+ * `"%f64_fma"` / `"%f32_fma"` primitives: fused multiply-add in
+ * a single rounding (MoonLLVM has no `createFMA`). */
+double mb_fma64(double a, double b, double c) { return fma(a, b, c); }
+float mb_fma32(float a, float b, float c) { return fmaf(a, b, c); }
+
 /* `int32_t mb_string_unsafe_char_at(uint16_t *, int32_t)` for
  * the inline `"%string.unsafe_char_at"` primitive: the
  * unchecked code point at a UTF-16 index, joining a
@@ -3238,6 +3245,10 @@ int32_t mb_popcnt64_a64(int64_t a) __asm__("_" "mb_popcnt64");
 int32_t mb_popcnt64_a64(int64_t a) { return mb_popcnt64(a); }
 double mb_sqrt64_a64(double a) __asm__("_" "mb_sqrt64");
 double mb_sqrt64_a64(double a) { return mb_sqrt64(a); }
+double mb_fma64_a64(double a, double b, double c) __asm__("_" "mb_fma64");
+double mb_fma64_a64(double a, double b, double c) { return mb_fma64(a, b, c); }
+float mb_fma32_a64(float a, float b, float c) __asm__("_" "mb_fma32");
+float mb_fma32_a64(float a, float b, float c) { return mb_fma32(a, b, c); }
 double mb_floor64_a64(double a) __asm__("_" "mb_floor64");
 double mb_floor64_a64(double a) { return mb_floor64(a); }
 double mb_pow64_a64(double a, double b) __asm__("_" "mb_pow64");

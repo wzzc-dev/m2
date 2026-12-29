@@ -82,14 +82,14 @@ pub fn compile_ir_with_imports_for_target_with_files(
     // Two-phase extraction: resolve the direct imports'
     // `Type::method` declarations first so `@alias.Type::method(...)`
     // calls in the main package resolve at extraction time.
-    let imported_methods = collect_imported_methods(
+    let (imported_methods, imported_type_aliases) = collect_imported_methods(
       import_decls_of(source, file_targets, target),
       import_sources,
       target,
       [],
     )
     let (program, ctx) = extract_program_with_file_targets(
-      source, file_targets, target, import_sources, imported_methods,
+      source, file_targets, target, import_sources, imported_methods, imported_type_aliases,
     )
     let typed = check_program_with_imports(program, import_sources, ctx, false)
     lower_program(typed, false)
@@ -139,7 +139,10 @@ pub fn compile_test_main_with_imports_for_target(
   target : String,
 ) -> @IR.Module raise FrontendError {
   compile_test_main_with_imports_for_target_with_files(
-    source, import_sources, target, Map([]),
+    source,
+    import_sources,
+    target,
+    Map([]),
   )
 }
 
@@ -164,14 +167,14 @@ pub fn compile_test_main_with_imports_for_target_with_files(
     // Two-phase extraction, as in
     // `compile_ir_with_imports_for_target_with_files`: seed the
     // imports' `Type::method` index before extracting the tests.
-    let imported_methods = collect_imported_methods(
+    let (imported_methods, imported_type_aliases) = collect_imported_methods(
       import_decls_of(source, file_targets, target),
       import_sources,
       target,
       [],
     )
     let (program, ctx) = extract_program_with_file_targets(
-      source, file_targets, target, import_sources, imported_methods,
+      source, file_targets, target, import_sources, imported_methods, imported_type_aliases,
     )
     let typed = check_program_with_imports(program, import_sources, ctx, true)
     lower_program(typed, true)
@@ -210,9 +213,15 @@ pub fn test_riscv64_assembly_with_imports_for_target(
   import_sources : Map[String, String],
   target : String,
 ) -> String raise FrontendError {
-  test_riscv64_assembly_with_imports_for_target_with_files(source, import_sources, target, Map([]))
+  test_riscv64_assembly_with_imports_for_target_with_files(
+    source,
+    import_sources,
+    target,
+    Map([]),
+  )
 }
 
+///|
 /// Like `test_riscv64_assembly_with_imports_for_target`, additionally applying file-level target gating
 /// (`options(targets)` in the main package's `moon.pkg`) — see
 /// `compile_test_main_with_imports_for_target_with_files`.
@@ -265,9 +274,15 @@ pub fn test_aarch64_assembly_with_imports_for_target(
   import_sources : Map[String, String],
   target : String,
 ) -> String raise FrontendError {
-  test_aarch64_assembly_with_imports_for_target_with_files(source, import_sources, target, Map([]))
+  test_aarch64_assembly_with_imports_for_target_with_files(
+    source,
+    import_sources,
+    target,
+    Map([]),
+  )
 }
 
+///|
 /// Like `test_aarch64_assembly_with_imports_for_target`, additionally applying file-level target gating
 /// (`options(targets)` in the main package's `moon.pkg`) — see
 /// `compile_test_main_with_imports_for_target_with_files`.
@@ -318,9 +333,15 @@ pub fn test_x86_64_assembly_with_imports_for_target(
   import_sources : Map[String, String],
   target : String,
 ) -> String raise FrontendError {
-  test_x86_64_assembly_with_imports_for_target_with_files(source, import_sources, target, Map([]))
+  test_x86_64_assembly_with_imports_for_target_with_files(
+    source,
+    import_sources,
+    target,
+    Map([]),
+  )
 }
 
+///|
 /// Like `test_x86_64_assembly_with_imports_for_target`, additionally applying file-level target gating
 /// (`options(targets)` in the main package's `moon.pkg`) — see
 /// `compile_test_main_with_imports_for_target_with_files`.
@@ -367,9 +388,15 @@ pub fn riscv64_assembly_with_imports_for_target(
   import_sources : Map[String, String],
   target : String,
 ) -> String raise FrontendError {
-  riscv64_assembly_with_imports_for_target_with_files(source, import_sources, target, Map([]))
+  riscv64_assembly_with_imports_for_target_with_files(
+    source,
+    import_sources,
+    target,
+    Map([]),
+  )
 }
 
+///|
 /// Like `riscv64_assembly_with_imports_for_target`, additionally applying file-level target gating
 /// (`options(targets)` in the main package's `moon.pkg`) — see
 /// `compile_ir_with_imports_for_target_with_files`.
@@ -418,9 +445,15 @@ pub fn x86_64_assembly_with_imports_for_target(
   import_sources : Map[String, String],
   target : String,
 ) -> String raise FrontendError {
-  x86_64_assembly_with_imports_for_target_with_files(source, import_sources, target, Map([]))
+  x86_64_assembly_with_imports_for_target_with_files(
+    source,
+    import_sources,
+    target,
+    Map([]),
+  )
 }
 
+///|
 /// Like `x86_64_assembly_with_imports_for_target`, additionally applying file-level target gating
 /// (`options(targets)` in the main package's `moon.pkg`) — see
 /// `compile_ir_with_imports_for_target_with_files`.
@@ -467,9 +500,15 @@ pub fn aarch64_assembly_with_imports_for_target(
   import_sources : Map[String, String],
   target : String,
 ) -> String raise FrontendError {
-  aarch64_assembly_with_imports_for_target_with_files(source, import_sources, target, Map([]))
+  aarch64_assembly_with_imports_for_target_with_files(
+    source,
+    import_sources,
+    target,
+    Map([]),
+  )
 }
 
+///|
 /// Like `aarch64_assembly_with_imports_for_target`, additionally applying file-level target gating
 /// (`options(targets)` in the main package's `moon.pkg`) — see
 /// `compile_ir_with_imports_for_target_with_files`.

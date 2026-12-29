@@ -311,7 +311,7 @@ fn parse_effect_op(
       "malformed effect operation return type '\{rest}' in effect '\{effect_name}'",
     )
   }
-  { name, params, ret, }
+  { name, params, ret, err_ty: None, }
 }
 
 ///|
