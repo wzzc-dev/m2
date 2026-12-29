@@ -73,7 +73,7 @@ test "errors: array iteration and string literal escapes" {
     "fn f() -> String { \"bad \\u{12\" }", "unterminated '\\u{...}' escape",
   )
   expect_failure(
-    "fn f() -> String { \"bad \\u{12345}\" }", "'\\u{...}' escape must have at most 4 hex digits",
+    "fn f() -> String { \"bad \\u{1234567}\" }", "'\\u{...}' escape must have at most 6 hex digits",
   )
   expect_failure(
     "fn f() -> String { \"bad \\u{}\" }", "'\\u{...}' escape must have at least one hex digit",

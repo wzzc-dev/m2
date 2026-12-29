@@ -2644,7 +2644,8 @@ fn const_string_units(expr : SubExpr) -> Array[Int32]? {
 /// keeps the raw escape text (`"a\nb"` arrives as the characters
 /// `a`, `\`, `n`, `b`); supported escapes are `\n`, `\t`, `\b`,
 /// `\r`, `\f`, `\\`, `\"`, `\'`, `\0`, `\uXXXX` and `\u{XXXX}`
-/// (1-4 hex digits, one code unit). Unknown escapes are rejected.
+/// (1-6 hex digits; code points above the BMP emit a UTF-16
+/// surrogate pair). Unknown escapes are rejected.
 fn decode_string_literal(
   text : String,
   loc : @basic.Location,
@@ -2750,9 +2751,9 @@ fn decode_string_literal(
                         }
                         value = value * 16 + digit
                         digits = digits + 1
-                        if digits > 4 {
+                        if digits > 6 {
                           raise error_at(
-                            loc, "'\\u{...}' escape must have at most 4 hex digits",
+                            loc, "'\\u{...}' escape must have at most 6 hex digits",
                           )
                         }
                         j = j + 1
@@ -2769,7 +2770,20 @@ fn decode_string_literal(
                       loc, "'\\u{...}' escape must have at least one hex digit",
                     )
                   }
-                  units.push(value)
+                  // A code point above the BMP is stored as a UTF-16
+                  // surrogate pair; surrogates themselves and values
+                  // above U+10FFFF are not valid scalars.
+                  if value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF) {
+                    raise error_at(
+                      loc, "'\\u{...}' escape is not a valid Unicode scalar",
+                    )
+                  } else if value > 0xFFFF {
+                    let v = value - 0x10000
+                    units.push(0xD800 + (v >> 10))
+                    units.push(0xDC00 + (v & 0x3FF))
+                  } else {
+                    units.push(value)
+                  }
                   i = j
                 }
                 _ =>
