@@ -3955,6 +3955,7 @@ fn impl_base_name(concrete : Ty) -> String? {
     TyBytesView => Some("BytesView")
     TyError => Some("Error")
     TySourceLoc => Some("SourceLoc")
+    TyV128 => Some("V128")
     TyTuple(_) =>
       // A concrete tuple keys by its encoded type (`Tuple2_Int_String`),
       // matching `impl_self_base`'s `TyTuple` arm.

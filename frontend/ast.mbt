@@ -2016,6 +2016,22 @@ priv struct ExtractCtx {
   /// `compile_ir*`/`*_assembly*` entry points default to
   /// `"native"`.
   target : String
+  /// `(trait key, declared parameter types)` of every
+  /// non-generic `impl Trait for <builtin receiver>` method
+  /// declared by this package, keyed by the bare
+  /// `Receiver::method` spelling (e.g. `V128::equal`). A bare
+  /// `Type::method` reference to such an impl method desugars to
+  /// a forwarding closure over `STraitStaticCall`, which
+  /// dispatches through `find_impl` at typecheck exactly as the
+  /// dot spelling does; the declared parameter types annotate
+  /// the synthetic parameters so the static call's strict
+  /// argument checks see concrete types. Generic, blanket,
+  /// `DeclStubs`, and non-builtin impls are excluded: their
+  /// function names depend on type arguments the bare spelling
+  /// does not carry. Filled by `extract_program_with_prefix`
+  /// before any function is extracted, so uses may precede the
+  /// declaration.
+  builtin_impl_methods : Map[String, (String, Array[Ty])]
 }
 
 ///|
@@ -12884,40 +12900,25 @@ fn extract_expr(
               }
               SClosure(params, None, NoEffect, SPrim(prim, args))
             }
-            None => {
-              // A bare trait-method reference on a type parameter of
-              // the enclosing generic declaration (`Arbitrary::arbitrary`
-              // inside `fn[T : Arbitrary] spawn()`): desugar to a
-              // forwarding closure whose body dispatches through
-              // `STraitStaticCallTyParam`, exactly as a qualified call
-              // on the parameter would. The trait key is the prefixed
-              // form recorded in `type_param_traits`; the arity comes
-              // from the trait's first-pass method table.
-              let trait_key = decl_type_prefix(ctx) + type_name_str
-              let mut found : (String, Int32)? = None
-              for param in ctx.type_param_traits.val.keys() {
-                match ctx.type_param_traits.val.get(param) {
-                  Some(constraints) =>
-                    if constraints.contains(trait_key) {
-                      match
-                        ctx.trait_method_arities.get(
-                          trait_key + "::" + method_name.name,
-                        ) {
-                        Some(arity) => found = Some((param, arity))
-                        None => ()
-                      }
-                    }
-                  None => ()
-                }
-              }
-              match found {
-                Some((param, arity)) => {
+            None =>
+              match ctx.builtin_impl_methods.get(key) {
+                Some((trait_key, param_tys)) => {
+                  // A bare reference to a concrete `impl Trait for
+                  // <builtin receiver>` method (`V128::equal`):
+                  // desugar to a forwarding closure over
+                  // `STraitStaticCall`, which resolves the impl
+                  // through `find_impl` at typecheck exactly as the
+                  // dot spelling does. The synthetic parameters take
+                  // the impl's declared parameter types, so the
+                  // static call's strict argument checks see
+                  // concrete types (an unannotated parameter would
+                  // survive as `$unannotated_param`).
                   let params : Array[(String, Ty)] = []
                   let args : Array[SubExpr] = []
                   let mut i = 0
-                  while i < arity {
+                  while i < param_tys.length() {
                     let param_name = "__arg" + i.to_string()
-                    params.push((param_name, TyVar(UNANNOTATED_PARAM)))
+                    params.push((param_name, param_tys[i]))
                     args.push(SVar(param_name))
                     i = i + 1
                   }
@@ -12925,77 +12926,129 @@ fn extract_expr(
                     params,
                     None,
                     NoEffect,
-                    STraitStaticCallTyParam(
-                      param,
-                      trait_key,
-                      method_name.name,
-                      args,
-                    ),
+                    STraitStaticCall(trait_key, method_name.name, args),
                   )
                 }
                 None => {
-                  // A bare trait-method reference whose head names a
-                  // trait itself (`Compare::compare`, `Eq::equal`):
-                  // desugar to a forwarding closure over the
-                  // qualified call, like the `Type::method` form
-                  // above. The trait key is the package-local
-                  // declaration when one exists, else the bare core
-                  // builtin trait name (core's `Compare` lives in the
-                  // merged main package, so dep packages spell it
-                  // bare). The synthetic parameters are unannotated,
-                  // so their types come from the use site's expected
-                  // function type.
-                  let bare_trait_key = match
-                    ctx.declared_traits.contains(trait_key) {
-                    true => Some(trait_key)
-                    false =>
-                      match is_core_builtin_trait(type_name_str) {
-                        true => Some(type_name_str)
-                        false => None
-                      }
+                  // A bare trait-method reference on a type parameter of
+                  // the enclosing generic declaration (`Arbitrary::arbitrary`
+                  // inside `fn[T : Arbitrary] spawn()`): desugar to a
+                  // forwarding closure whose body dispatches through
+                  // `STraitStaticCallTyParam`, exactly as a qualified call
+                  // on the parameter would. The trait key is the prefixed
+                  // form recorded in `type_param_traits`; the arity comes
+                  // from the trait's first-pass method table.
+                  let trait_key = decl_type_prefix(ctx) + type_name_str
+                  let mut found : (String, Int32)? = None
+                  for param in ctx.type_param_traits.val.keys() {
+                    match ctx.type_param_traits.val.get(param) {
+                      Some(constraints) =>
+                        if constraints.contains(trait_key) {
+                          match
+                            ctx.trait_method_arities.get(
+                              trait_key + "::" + method_name.name,
+                            ) {
+                            Some(arity) => found = Some((param, arity))
+                            None => ()
+                          }
+                        }
+                      None => ()
+                    }
                   }
-                  match bare_trait_key {
-                    Some(key) => {
-                      let arity = match
-                        ctx.trait_method_arities.get(
-                          key + "::" + method_name.name,
-                        ) {
-                        Some(arity) => Some(arity)
-                        None =>
-                          // A core builtin trait declared in the merged
-                          // main package never enters this package's
-                          // first-pass arity table. Fall back to the
-                          // trait's known method shape: every builtin
-                          // receiver method takes `Self` plus one rest
-                          // argument (`Neg::neg` takes `Self` alone,
-                          // `Default::default` takes none).
-                          match (key, method_name.name) {
-                            ("Neg", "neg") => Some(1)
-                            ("Default", "default") => Some(0)
-                            _ =>
-                              match is_core_builtin_trait(key) {
-                                true => Some(2)
-                                false => None
+                  match found {
+                    Some((param, arity)) => {
+                      let params : Array[(String, Ty)] = []
+                      let args : Array[SubExpr] = []
+                      let mut i = 0
+                      while i < arity {
+                        let param_name = "__arg" + i.to_string()
+                        params.push((param_name, TyVar(UNANNOTATED_PARAM)))
+                        args.push(SVar(param_name))
+                        i = i + 1
+                      }
+                      SClosure(
+                        params,
+                        None,
+                        NoEffect,
+                        STraitStaticCallTyParam(
+                          param,
+                          trait_key,
+                          method_name.name,
+                          args,
+                        ),
+                      )
+                    }
+                    None => {
+                      // A bare trait-method reference whose head names a
+                      // trait itself (`Compare::compare`, `Eq::equal`):
+                      // desugar to a forwarding closure over the
+                      // qualified call, like the `Type::method` form
+                      // above. The trait key is the package-local
+                      // declaration when one exists, else the bare core
+                      // builtin trait name (core's `Compare` lives in the
+                      // merged main package, so dep packages spell it
+                      // bare). The synthetic parameters are unannotated,
+                      // so their types come from the use site's expected
+                      // function type.
+                      let bare_trait_key = match
+                        ctx.declared_traits.contains(trait_key) {
+                        true => Some(trait_key)
+                        false =>
+                          match is_core_builtin_trait(type_name_str) {
+                            true => Some(type_name_str)
+                            false => None
+                          }
+                      }
+                      match bare_trait_key {
+                        Some(key) => {
+                          let arity = match
+                            ctx.trait_method_arities.get(
+                              key + "::" + method_name.name,
+                            ) {
+                            Some(arity) => Some(arity)
+                            None =>
+                              // A core builtin trait declared in the merged
+                              // main package never enters this package's
+                              // first-pass arity table. Fall back to the
+                              // trait's known method shape: every builtin
+                              // receiver method takes `Self` plus one rest
+                              // argument (`Neg::neg` takes `Self` alone,
+                              // `Default::default` takes none).
+                              match (key, method_name.name) {
+                                ("Neg", "neg") => Some(1)
+                                ("Default", "default") => Some(0)
+                                _ =>
+                                  match is_core_builtin_trait(key) {
+                                    true => Some(2)
+                                    false => None
+                                  }
                               }
                           }
-                      }
-                      match arity {
-                        Some(arity) => {
-                          let params : Array[(String, Ty)] = []
-                          let args : Array[SubExpr] = []
-                          let mut i = 0
-                          while i < arity {
-                            let param_name = "__arg" + i.to_string()
-                            params.push((param_name, TyVar(UNANNOTATED_PARAM)))
-                            args.push(SVar(param_name))
-                            i = i + 1
+                          match arity {
+                            Some(arity) => {
+                              let params : Array[(String, Ty)] = []
+                              let args : Array[SubExpr] = []
+                              let mut i = 0
+                              while i < arity {
+                                let param_name = "__arg" + i.to_string()
+                                params.push(
+                                  (param_name, TyVar(UNANNOTATED_PARAM)),
+                                )
+                                args.push(SVar(param_name))
+                                i = i + 1
+                              }
+                              SClosure(
+                                params,
+                                None,
+                                NoEffect,
+                                STraitStaticCall(key, method_name.name, args),
+                              )
+                            }
+                            None =>
+                              raise error_at(
+                                loc, "bare 'TypeName::method' reference is not supported in the subset",
+                              )
                           }
-                          SClosure(
-                            params,
-                            None,
-                            NoEffect,
-                            STraitStaticCall(key, method_name.name, args),
-                          )
                         }
                         None =>
                           raise error_at(
@@ -13003,14 +13056,9 @@ fn extract_expr(
                           )
                       }
                     }
-                    None =>
-                      raise error_at(
-                        loc, "bare 'TypeName::method' reference is not supported in the subset",
-                      )
                   }
                 }
               }
-            }
           }
       }
     }
@@ -17147,6 +17195,45 @@ fn is_constant_constr(ctx : ExtractCtx, constr : @syntax.Constructor) -> Bool {
 }
 
 ///|
+/// Bare-name twin of `extract_impl`'s `is_builtin_self_head`:
+/// the builtin receiver heads a concrete (non-generic) `impl`
+/// self type may spell for the `builtin_impl_methods` index.
+/// `&`-object receivers are excluded — their `impl` is a blanket
+/// instance keyed by the trait name, not a concrete self head.
+fn is_builtin_self_head_for_impl_index(name : String) -> Bool {
+  match name {
+    "Bool"
+    | "Byte"
+    | "Char"
+    | "Unit"
+    | "Int"
+    | "Int32"
+    | "Int64"
+    | "UInt"
+    | "UInt32"
+    | "UInt64"
+    | "Int16"
+    | "UInt16"
+    | "Float"
+    | "Double"
+    | "String"
+    | "StringView"
+    | "Bytes"
+    | "BytesView"
+    | "Array"
+    | "FixedArray"
+    | "ArrayView"
+    | "MutArrayView"
+    | "ReadOnlyArray"
+    | "UninitializedArray"
+    | "Error"
+    | "SourceLoc"
+    | "V128" => true
+    _ => false
+  }
+}
+
+///|
 /// `extract_program` for an imported package's own source:
 /// `prefix` is the import alias (`Some(alias)`) under which the
 /// package is merged into the importing package. Type
@@ -17162,6 +17249,16 @@ fn extract_program_with_prefix(
   imported_methods : Map[String, String],
   imported_trait_non_receiver : Map[String, Bool],
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
+  // Non-generic `impl Trait for <builtin receiver>` methods,
+  // indexed by the bare `Receiver::method` spelling for the
+  // `Method` arm's bare-reference desugar. Mirrors the trait-name
+  // resolution of `extract_impl` (core builtin traits keep their
+  // bare name; other bare names take the package prefix, which
+  // the synthesized `impl_...` name carries) and the builtin
+  // receiver classification of `extract_impl`'s self-type pass,
+  // but without extracting the body: only the header facts the
+  // desugar needs. First declaration wins on a duplicate key;
+  // the duplicate itself is reported by `extract_impl`.
   let (effects, rewritten) = parse_effect_declarations(source)
   let impls = parse_impls(rewritten)
   let collected = collect_import_ctx(impls)
@@ -17400,6 +17497,7 @@ fn extract_program_with_prefix(
     tuple_structs: Map([]),
     opaque_types: Map([]),
     target,
+    builtin_impl_methods: Map([]),
   }
   // Package-local named types are collected before any alias is
   // registered so an alias target may name a `struct` / `enum` /
@@ -17431,6 +17529,86 @@ fn extract_program_with_prefix(
             )
           }
         }
+      _ => ()
+    }
+  }
+  // Non-generic `impl Trait for <builtin receiver>` methods,
+  // indexed by `Receiver::method` for the `Method` arm's
+  // bare-reference desugar. Mirrors the trait-name resolution
+  // of `extract_impl` (core builtin traits keep their bare
+  // name; other bare names take the package prefix) and its
+  // builtin receiver classification, but only extracts the
+  // header: the trait key and the declared parameter types.
+  // A header whose parameters cannot be extracted (a
+  // labelled/optional spelling `extract_impl` would reject)
+  // is skipped here and reported by `extract_impl` itself.
+  // First declaration wins on a duplicate key; the duplicate
+  // itself is reported by `extract_impl`. `DeclStubs` prim
+  // stubs are excluded: they already resolve through
+  // `primitive_method_prim`.
+  for impl_ in impls {
+    match impl_ {
+      TopImpl(
+        self_ty~,
+        trait_~,
+        method_name~,
+        quantifiers~,
+        method_quantifiers~,
+        params~,
+        attrs~,
+        body~,
+        ..
+      ) => {
+        let body_is_stub = match body {
+          DeclStubs(_) => true
+          _ => false
+        }
+        if cfg_accepted(attrs, target) &&
+          quantifiers.length() == 0 &&
+          method_quantifiers.length() == 0 &&
+          !body_is_stub {
+          let trait_key = match trait_.name {
+            Ident(name~) =>
+              if is_core_builtin_trait(name) &&
+                !ctx.declared_traits.contains(decl_type_prefix(ctx) + name) {
+                name
+              } else {
+                decl_type_prefix(ctx) + name
+              }
+            _ => ""
+          }
+          let self_head = match self_ty {
+            Some(@syntax.Name(constr_id~, tys~, ..)) =>
+              match (constr_id.id, tys.length()) {
+                (@syntax.Ident(name~), 0) =>
+                  if is_builtin_self_head_for_impl_index(name) {
+                    name
+                  } else {
+                    ""
+                  }
+                _ => ""
+              }
+            _ => ""
+          }
+          if trait_key != "" && self_head != "" {
+            let key = self_head + "::" + method_name.name
+            if !ctx.builtin_impl_methods.contains(key) {
+              let param_tys = extract_params(params, [], "impl method", ctx).map(fn(
+                  pair,
+                ) {
+                  let (_, ty) = pair
+                  ty
+                },
+              ) catch {
+                _ => []
+              }
+              if param_tys.length() == params.length() {
+                ctx.builtin_impl_methods.set(key, (trait_key, param_tys))
+              }
+            }
+          }
+        }
+      }
       _ => ()
     }
   }
@@ -19183,6 +19361,7 @@ fn collect_import_ctx(
     tuple_structs: Map([]),
     opaque_types: Map([]),
     target: "native",
+    builtin_impl_methods: Map([]),
   }
 }
 
