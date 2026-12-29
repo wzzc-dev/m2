@@ -184,7 +184,10 @@ test "Show::output stays rejected" {
     #|fn bad() -> Unit {
     #|  Show::output(1, 2)
     #|}
-  expect_failure(bad, "no impl of method 'output' for type 'Int32' of trait 'Show'")
+  // The synthesized `Show` impls register `output` for `Int32`,
+  // so the static call resolves and fails on the `&Logger`
+  // argument type instead.
+  expect_failure(bad, "argument 2 of static call 'Show::output': expected &Logger, found Int")
 }
 
 ///|

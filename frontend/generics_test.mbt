@@ -17,8 +17,10 @@ test "generic functions monomorphize per call site" {
   assert_not_has(ir, "define i32 @id(")
   assert_has(ir, "call i32 @id__Int(i32 41)")
   assert_has(ir, "call i1 @id__Bool(i1 true)")
-  assert_has(ir, "call i32 @head__Int(ptr %xs)")
-  assert_has(ir, "call i1 @head__Bool(ptr %xs)")
+  // `Array` parameters live in a heap cell, so the call goes
+  // through the loaded cell value rather than the raw parameter.
+  assert_has(ir, "call i32 @head__Int(ptr %2)")
+  assert_has(ir, "call i1 @head__Bool(ptr %2)")
   // Array[Bool] elements are i1 GEPs, not i32.
   assert_has(ir, "getelementptr [0 x i1]")
 }

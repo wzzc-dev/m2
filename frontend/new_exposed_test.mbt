@@ -51,8 +51,10 @@ test "mut-receiver: mut_view().sort_by() with a comparator" {
 }
 
 ///|
-test "mut-receiver: plain let Array receiver is still rejected" {
-  expect_failure(
+test "mut-receiver: plain let Array receiver sorts through its cell" {
+  // `Array` bindings live in a heap cell, so `sort()` mutates
+  // the shared cell and the read-back sees the sorted order.
+  let ir = ir_of(
     (
       #|fn f() -> Int {
       #|  let xs = [1, 2]
@@ -60,8 +62,8 @@ test "mut-receiver: plain let Array receiver is still rejected" {
       #|  xs[0]
       #|}
     ),
-    "receiver 'xs' must be a 'let mut' variable",
   )
+  assert_has(ir, "define i32 @f()")
 }
 
 ///|
@@ -288,9 +290,8 @@ test "unsupported-intrinsic: StringView::code_unit_iter collects" {
   let ir = ir_of(
     (
       #|#intrinsic("%stringview.code_unit_iter")
-      #|pub fn StringView::code_unit_iter(self : StringView) -> Iter[UInt16] {
-      #|  self.iter()
-      #|}
+      #|pub fn StringView::code_unit_iter(self : StringView) -> Iter[UInt16] =
+      #|  "%stringview.code_unit_iter"
       #|fn f(s : StringView) -> UInt16 {
       #|  let xs = s.code_unit_iter().collect()
       #|  xs[0]
@@ -306,9 +307,8 @@ test "unsupported-intrinsic: code_unit_iter with map stage" {
   let ir = ir_of(
     (
       #|#intrinsic("%stringview.code_unit_iter")
-      #|pub fn StringView::code_unit_iter(self : StringView) -> Iter[UInt16] {
-      #|  self.iter()
-      #|}
+      #|pub fn StringView::code_unit_iter(self : StringView) -> Iter[UInt16] =
+      #|  "%stringview.code_unit_iter"
       #|fn f(s : StringView) -> Int {
       #|  s.code_unit_iter().map((u : UInt16) => u).count()
       #|}

@@ -44,9 +44,12 @@ test "errors: length() and string typing rules" {
   expect_failure(
     "fn f(s : String) -> Int { s.length(1) }", "'.length()' takes no arguments in the subset",
   )
-  expect_failure(
-    "fn f(xs : Array[Int]) -> Int { xs.push(1) }", "'.push()' receiver 'xs' must be a 'let mut' variable",
+  // `Array` parameters live in a heap cell, so `push` mutates
+  // the shared cell: no `let mut` receiver rejection here.
+  let push_ir = ir_of(
+    "fn f(xs : Array[Int]) -> Int { xs.push(1); xs.length() }",
   )
+  assert_has(push_ir, "define i32 @f(ptr %xs)")
   expect_failure(
     "fn f() -> String { \"a\" + 1 }", "right operand of '+': expected String, found Int",
   )

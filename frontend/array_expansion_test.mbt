@@ -92,8 +92,11 @@ test "concat lowers to two copy passes over a fresh array" {
 }
 
 ///|
-test "rev_in_place and sort require a let mut receiver" {
-  expect_failure(
+test "rev_in_place and sort work on a plain let Array receiver" {
+  // Every `Array` binding lives in a heap cell, so in-place
+  // methods mutate the shared cell and see the change without
+  // a `let mut` declaration.
+  let ir = ir_of(
     (
       #|fn f() -> Int {
       #|  let xs = [1, 2]
@@ -101,9 +104,9 @@ test "rev_in_place and sort require a let mut receiver" {
       #|  xs[0]
       #|}
     ),
-    "rev_in_place",
   )
-  expect_failure(
+  assert_has(ir, "define i32 @f()")
+  let sort_ir = ir_of(
     (
       #|fn f() -> Int {
       #|  let xs = [1, 2]
@@ -111,8 +114,8 @@ test "rev_in_place and sort require a let mut receiver" {
       #|  xs[0]
       #|}
     ),
-    "sort",
   )
+  assert_has(sort_ir, "define i32 @f()")
 }
 
 ///|
@@ -273,8 +276,8 @@ test "sort_by accepts a capturing inline closure" {
 }
 
 ///|
-test "sort_by requires a let mut array receiver" {
-  expect_failure(
+test "sort_by works on a plain let Array receiver" {
+  let ir = ir_of(
     (
       #|fn f() -> Int {
       #|  let xs = [1, 2]
@@ -282,8 +285,8 @@ test "sort_by requires a let mut array receiver" {
       #|  xs[0]
       #|}
     ),
-    "sort_by",
   )
+  assert_has(ir, "define i32 @f()")
   expect_failure(
     (
       #|fn f() -> Int {

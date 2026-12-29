@@ -1075,7 +1075,7 @@ test "HashMap: new methods reject wrong receivers and callback shapes" {
       #|  HashMap::from_iter([1, 2].iter())
       #|}
     ),
-    "'HashMap::from_iter' expects a HashMap type context, found Int",
+    "'HashMap::from_iter' expects an Iter[(K, V)] of key/value pairs, found Iter[Int]",
   )
   expect_failure(
     (

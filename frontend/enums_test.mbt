@@ -79,7 +79,7 @@ test "enum construction rejects unknown variants, arity and type errors" {
   )
   expect_failure(
     decl + "\nfn f() -> Int { let s = Circle(1, 2)\n  0 }",
-    "variant 'Circle' expects 1 argument(s), got 2",
+    "variant 'Circle' has too many positional arguments",
   )
   expect_failure(
     decl + "\nfn f() -> Int { let s = Circle(true)\n  0 }",
@@ -111,7 +111,7 @@ test "enum match rejects non-exhaustive and duplicate patterns" {
   expect_failure(
     decl +
     "\nfn f(s : Shape) -> Int { match s { Circle(r, q) => r\n  _ => 0 } }",
-    "variant 'Circle' expects 1 argument pattern(s), got 2",
+    "variant 'Circle' expects 1 argument pattern(s), got more",
   )
   // Literal patterns inside constructor patterns are supported
   // (see tuple_test.mbt); only a shape mismatch is rejected.

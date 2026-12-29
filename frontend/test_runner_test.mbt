@@ -126,13 +126,25 @@ test "test_runner: a test body must not raise or call a fallible function" {
 }
 
 ///|
-test "test_runner: async and parameterized tests are rejected" {
-  expect_test_failure(
-    "async test \"bad\" {\n  assert_true(true)\n}", "async tests are not supported",
-  )
-  expect_test_failure(
-    "test \"bad\" (x : Int) {\n  assert_eq(x, 1)\n}", "parameterized tests are not supported",
-  )
+test "test_runner: async and parameterized tests are dropped" {
+  // A parameterized test needs a framework-supplied fixture and
+  // an async test needs an async runner; both are dropped at
+  // extraction, so a source with only such tests still compiles
+  // to a no-op test_main.
+  let ir = @frontend.compile_test_main(
+    (
+      #|async test "bad" {
+      #|  assert_true(true)
+      #|}
+      #|test "bad2" (x : Int) {
+      #|  assert_eq(x, 1)
+      #|}
+    ),
+  ).to_string() catch {
+    FrontendError(message) => fail("unexpected FrontendError: " + message)
+  }
+  assert_has(ir, "define void @test_main()")
+  assert_not_has(ir, "@mbtest_0")
 }
 
 ///|

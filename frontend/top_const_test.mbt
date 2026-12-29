@@ -49,7 +49,8 @@ test "top_const: chained const references fold transitively" {
     #|  C
     #|}
   let ir = ir_of(source)
-  assert_not_has(ir, "C")
+  // No `@C` global/symbol: the chain folds to the constant 30.
+  assert_not_has(ir, "@C")
   assert_has(ir, "30")
 }
 

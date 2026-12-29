@@ -123,8 +123,9 @@ test "const: Int64 and UInt constants fold" {
     #|  U
     #|}
   let ir = ir_of(source)
-  assert_not_has(ir, "BIG")
-  assert_not_has(ir, "U")
+  // No `@BIG`/`@U` symbols: both fold to the constant 42.
+  assert_not_has(ir, "@BIG")
+  assert_not_has(ir, "@U")
   assert_has(ir, "42")
 }
 

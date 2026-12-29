@@ -58,7 +58,7 @@ test "String::split lowers through mb_string_split" {
 }
 
 ///|
-test "String::trim lowers through mb_string_trim with default and labelled chars" {
+test "String::trim lowers through mb_stringview_trim with default and labelled chars" {
   let source =
     #|fn trim_default() -> Int {
     #|  "  hello  ".trim().length()
@@ -67,7 +67,7 @@ test "String::trim lowers through mb_string_trim with default and labelled chars
     #|  "xyhelloxy".trim(chars="xy").length()
     #|}
   let ir = ir_of(source)
-  assert_has(ir, "call ptr @mb_string_trim(ptr")
+  assert_has(ir, "call void @mb_stringview_trim(ptr")
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }

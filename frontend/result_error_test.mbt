@@ -142,13 +142,20 @@ test "Result with the wrong number of type arguments is rejected" {
 }
 
 ///|
-test "a user enum variant named Ok or Err is rejected" {
-  let message = failure_of(
+test "a user enum may reuse the builtin Ok variant name" {
+  // Variant resolution disambiguates by the expected type, so a
+  // user enum's `Ok` coexists with the prelude `Result`'s.
+  let ir = ir_of(
     (
-      #|enum Bad { Ok(Int) }
+      #|enum Tag { Ok(String) }
+      #|fn f() -> String {
+      #|  match Ok("x") {
+      #|    Ok(s) => s
+      #|  }
+      #|}
     ),
   )
-  assert_true(message.contains("duplicate variant name 'Ok'"))
+  assert_has(ir, "define ptr @f()")
 }
 
 ///|

@@ -59,6 +59,14 @@ static int32_t mb_length(const void *payload) {
   return (int32_t)((const struct moonbit_object *)payload - 1)->meta;
 }
 
+/* Layout of a `StringView` object (mirrors `view_payload_type` in
+ * lower.mbt: `{ ptr buf, i32 start, i32 end }`, end absolute). */
+struct mb_string_view {
+  const uint16_t *buf;
+  int32_t start;
+  int32_t end;
+};
+
 /* `void *mb_regular_make_raw(int32_t layout_index, int32_t size)` —
  * fresh REGULAR object (rc = 1, kind 0) with meta
  * `(INDEXED << 30) | (layout_index << 8)` (tag 0). The payload is
@@ -336,6 +344,53 @@ int32_t mb_string_char_length(const uint16_t *s) {
   return count;
 }
 
+/* `Array::join` / `ArrayView::join` / `FixedArray::join` /
+ * `ReadOnlyArray::join` for `String` elements (core
+ * `builtin/array.mbt`, `arrayview.mbt`, `fixedarray.mbt`,
+ * `readonlyarray.mbt`). The lowering passes the element-pointer
+ * array payload, its start index and element count, plus the
+ * separator as a `StringView` (backing string, start, absolute
+ * end). These helpers only read and write UTF-16 code units;
+ * allocation of the result stays in the lowering
+ * (`moonbit_make_string_raw`), so no runtime entry points are
+ * needed here. */
+int32_t mb_join_strings_len(const void *buf, int32_t start, int32_t count,
+                            int32_t sep_len) {
+  if (count <= 0) {
+    return 0;
+  }
+  const uint16_t *const *elems = (const uint16_t *const *)buf;
+  int32_t total = 0;
+  for (int32_t i = 0; i < count; i++) {
+    total += mb_length(elems[start + i]);
+  }
+  total += sep_len * (count - 1);
+  return total;
+}
+
+void mb_join_strings_into(uint16_t *dst, const void *buf, int32_t start,
+                          int32_t count, const uint16_t *sep_buf,
+                          int32_t sep_start, int32_t sep_end) {
+  if (count <= 0) {
+    return;
+  }
+  const uint16_t *const *elems = (const uint16_t *const *)buf;
+  uint16_t *out = dst;
+  for (int32_t i = 0; i < count; i++) {
+    if (i > 0 && sep_end > sep_start) {
+      memcpy(out, sep_buf + sep_start,
+             (size_t)(sep_end - sep_start) * sizeof(uint16_t));
+      out += sep_end - sep_start;
+    }
+    const uint16_t *elem = elems[start + i];
+    int32_t len = mb_length(elem);
+    if (len > 0) {
+      memcpy(out, elem, (size_t)len * sizeof(uint16_t));
+      out += len;
+    }
+  }
+}
+
 /* `double mb_floor64(double)` for the inline `"%f64_floor"`
  * primitive (MoonMIR has no floor IR builder). */
 double mb_floor64(double a) { return floor(a); }
@@ -588,6 +643,110 @@ void mb_array_push_inplace(void *shell, void *value_slot, int32_t elem_kind,
   /* `mb_grow_array` released the caller's reference to the old
    * payload, but the shell still pointed at it; repoint now. */
   memcpy((uint8_t *)new_buf + (size_t)len * (size_t)elem_size, value_slot,
+         (size_t)elem_size);
+  *shell_buf = new_buf;
+  *shell_len = len + 1;
+}
+
+/* In-place insert for the `Array[T]` `{ buf, len }` shell
+ * (`Array::insert(index, value)`): the element at `value_slot`
+ * (storage of `elem_size` bytes; for reference elements a
+ * pointer-sized slot holding the owned reference, for inline
+ * struct elements a payload copy whose counted children are
+ * owned by the caller) is placed at `index`, elements `[index,
+ * len)` shift one slot right, and the shell's `len` advances by
+ * one so aliases observe the insert. `elem_kind` is 2 for
+ * reference elements, 1 for value elements, and 3 for inline
+ * struct elements stored in a kind-3 payload.
+ *
+ * When the backing payload is uniquely owned and its capacity
+ * already covers `len + 1`, the tail shifts in place with
+ * `memmove`. Otherwise a fresh payload of `len + 1` is
+ * allocated, the old elements are copied around the inserted
+ * slot (retaining reference elements / counted struct children
+ * when the old shell is shared, per `mb_grow_array`'s rule), the
+ * old payload is released, and the shell's `buf` is repointed.
+ * The shell's own rc is untouched. The caller has already
+ * bounds-checked `index` (`0 <= index <= len`) and traps
+ * otherwise. */
+void mb_array_insert_inplace(void *shell, int32_t index, void *value_slot,
+                             int32_t elem_kind, int32_t elem_size) {
+  void **shell_buf = (void **)shell;
+  int32_t *shell_len = (int32_t *)((uint8_t *)shell + sizeof(void *));
+  void *buf = *shell_buf;
+  int32_t len = *shell_len;
+  struct moonbit_object *buf_header = (struct moonbit_object *)buf - 1;
+  int32_t capacity = (int32_t)buf_header->meta;
+  if (elem_kind == 3) {
+    uint32_t elem_header = Moonbit_valtype_header(buf)->elem_header;
+    if (mb_raw_rc_is_dynamic(buf_header->rc) &&
+        !mb_raw_rc_is_shared(buf_header->rc) && capacity > len) {
+      if (index < len) {
+        memmove((uint8_t *)buf + (size_t)(index + 1) * (size_t)elem_size,
+                (uint8_t *)buf + (size_t)index * (size_t)elem_size,
+                (size_t)(len - index) * (size_t)elem_size);
+      }
+      memcpy((uint8_t *)buf + (size_t)index * (size_t)elem_size, value_slot,
+             (size_t)elem_size);
+      *shell_len = len + 1;
+      return;
+    }
+    void *new_buf = mb_ref_valtype_array_make_raw(
+        len + 1, elem_size, elem_header);
+    if (index > 0) {
+      memcpy(new_buf, buf, (size_t)index * (size_t)elem_size);
+    }
+    memcpy((uint8_t *)new_buf + (size_t)index * (size_t)elem_size, value_slot,
+           (size_t)elem_size);
+    if (index < len) {
+      memcpy((uint8_t *)new_buf + (size_t)(index + 1) * (size_t)elem_size,
+             (uint8_t *)buf + (size_t)index * (size_t)elem_size,
+             (size_t)(len - index) * (size_t)elem_size);
+    }
+    if (mb_raw_rc_is_shared(buf_header->rc)) {
+      for (int32_t i = 0; i < len; i++) {
+        mb_incref_ref_valtype_elem(
+            (uint8_t *)buf + (size_t)i * (size_t)elem_size);
+      }
+      moonbit_decref(buf);
+    } else if (mb_raw_rc_is_dynamic(buf_header->rc)) {
+      for (int32_t i = 0; i < len; i++) {
+        mb_null_ref_valtype_elem(
+            (uint8_t *)buf + (size_t)i * (size_t)elem_size);
+      }
+      moonbit_decref(buf);
+    }
+    *shell_buf = new_buf;
+    *shell_len = len + 1;
+    return;
+  }
+  if (mb_raw_rc_is_dynamic(buf_header->rc) &&
+      !mb_raw_rc_is_shared(buf_header->rc) && capacity > len) {
+    /* Unique payload with spare capacity: shift the tail in
+     * place and write the inserted element. */
+    if (index < len) {
+      memmove((uint8_t *)buf + (size_t)(index + 1) * (size_t)elem_size,
+              (uint8_t *)buf + (size_t)index * (size_t)elem_size,
+              (size_t)(len - index) * (size_t)elem_size);
+    }
+    memcpy((uint8_t *)buf + (size_t)index * (size_t)elem_size, value_slot,
+           (size_t)elem_size);
+    *shell_len = len + 1;
+    return;
+  }
+  int32_t kind = elem_kind == 2 ? moonbit_BLOCK_KIND_REF_ARRAY
+                                : moonbit_BLOCK_KIND_VAL_ARRAY;
+  void *new_buf = mb_grow_array(buf, len + 1, kind, (size_t)elem_size);
+  /* `mb_grow_array` transferred the old elements into `new_buf`
+   * (incref'ing them when the old shell was shared, nulling the
+   * old slots otherwise), so shift the tail inside `new_buf`
+   * and write the inserted element there. */
+  if (index < len) {
+    memmove((uint8_t *)new_buf + (size_t)(index + 1) * (size_t)elem_size,
+            (uint8_t *)new_buf + (size_t)index * (size_t)elem_size,
+            (size_t)(len - index) * (size_t)elem_size);
+  }
+  memcpy((uint8_t *)new_buf + (size_t)index * (size_t)elem_size, value_slot,
          (size_t)elem_size);
   *shell_buf = new_buf;
   *shell_len = len + 1;
@@ -1040,6 +1199,82 @@ int mb_string_range_equal(const uint16_t *a, int32_t a_start,
   return equal;
 }
 
+/* `int mb_stringview_range_equal(...)` — 1 when the `len` code
+ * units of `a` starting at `a_start` equal those of `b` starting
+ * at `b_start`. Pure read: unlike `mb_string_range_equal` it does
+ * not take ownership of either string, so the lowering can drop
+ * its own references afterwards. Out-of-range is UB (the
+ * lowering only calls it on in-range views). */
+int mb_stringview_range_equal(const uint16_t *a, int32_t a_start,
+                              const uint16_t *b, int32_t b_start, int32_t len) {
+  for (int32_t i = 0; i < len; i++) {
+    if (a[a_start + i] != b[b_start + i]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* `void mb_stringview_repeat_into(...)` — copy the `len` code
+ * units of `src` starting at `start` into `dst` `n` times. The
+ * caller allocated `dst` with `len * n` code units and checked
+ * `n >= 1` and overflow; pure read of `src`, no ownership
+ * transfer. */
+void mb_stringview_repeat_into(uint16_t *dst, const uint16_t *src,
+                               int32_t start, int32_t len, int32_t n) {
+  uint16_t *out = dst;
+  for (int32_t i = 0; i < n; i++) {
+    if (len > 0) {
+      memcpy(out, src + start, (size_t)len * sizeof(uint16_t));
+      out += len;
+    }
+  }
+}
+
+/* `Array[StringView]::join` variants of `mb_join_strings_len` /
+ * `mb_join_strings_into`: the element array holds `StringView`
+ * objects, so each element's length is `end - start` over its
+ * backing string. Same read-only contract as the `String`
+ * helpers. */
+int32_t mb_join_string_views_len(const void *buf, int32_t start,
+                                 int32_t count, int32_t sep_len) {
+  if (count <= 0) {
+    return 0;
+  }
+  const struct mb_string_view *const *elems =
+      (const struct mb_string_view *const *)buf;
+  int32_t total = 0;
+  for (int32_t i = 0; i < count; i++) {
+    total += elems[start + i]->end - elems[start + i]->start;
+  }
+  total += sep_len * (count - 1);
+  return total;
+}
+
+void mb_join_string_views_into(uint16_t *dst, const void *buf, int32_t start,
+                               int32_t count, const uint16_t *sep_buf,
+                               int32_t sep_start, int32_t sep_end) {
+  if (count <= 0) {
+    return;
+  }
+  const struct mb_string_view *const *elems =
+      (const struct mb_string_view *const *)buf;
+  uint16_t *out = dst;
+  for (int32_t i = 0; i < count; i++) {
+    if (i > 0 && sep_end > sep_start) {
+      memcpy(out, sep_buf + sep_start,
+             (size_t)(sep_end - sep_start) * sizeof(uint16_t));
+      out += sep_end - sep_start;
+    }
+    const struct mb_string_view *view = elems[start + i];
+    int32_t len = view->end - view->start;
+    if (len > 0) {
+      memcpy(out, view->buf + view->start, (size_t)len * sizeof(uint16_t));
+      out += len;
+    }
+  }
+}
+
 /* `uint16_t *mb_string_substring(const uint16_t *s, int32_t start,
  *     int32_t len)` — fresh owned String holding the `len` code
  * units of `s` starting at `start`. Takes ownership of `s`. */
@@ -1157,6 +1392,42 @@ void **mb_string_split(const uint16_t *s, const uint16_t *sep,
  *     int32_t chars_len)` — fresh owned String holding `s` without
  * the leading/trailing code units that occur in `chars`. Takes
  * ownership of both references. */
+/* `int32_t mb_stringview_trim(...)` — for `StringView::trim`
+ * (core `builtin/string_methods.mbt`): the half-open range
+ * `[new_start, new_end)` within `s` after removing the leading
+ * and trailing code units of `s[start:end)` that occur in
+ * `chars[chars_start:chars_end)`. Pure read: no ownership taken,
+ * unlike `mb_string_trim`. The lowering wraps the range in a
+ * `StringView` over `s`. */
+void mb_stringview_trim(const uint16_t *s, int32_t start, int32_t end,
+                        const uint16_t *chars, int32_t chars_start,
+                        int32_t chars_end, int32_t *new_start,
+                        int32_t *new_end) {
+  int32_t chars_len = chars_end - chars_start;
+  while (start < end) {
+    int32_t j = 0;
+    while (j < chars_len && chars[chars_start + j] != s[start]) {
+      j++;
+    }
+    if (j == chars_len) {
+      break;
+    }
+    start++;
+  }
+  while (end > start) {
+    int32_t j = 0;
+    while (j < chars_len && chars[chars_start + j] != s[end - 1]) {
+      j++;
+    }
+    if (j == chars_len) {
+      break;
+    }
+    end--;
+  }
+  *new_start = start;
+  *new_end = end;
+}
+
 uint16_t *mb_string_trim(const uint16_t *s, const uint16_t *chars,
                          int32_t chars_len) {
   int32_t len = mb_length(s);
@@ -2069,6 +2340,10 @@ double mb_nearest64_a64(double a) __asm__("_" "mb_nearest64");
 double mb_nearest64_a64(double a) { return mb_nearest64(a); }
 int32_t mb_string_char_length_a64(const uint16_t *a) __asm__("_" "mb_string_char_length");
 int32_t mb_string_char_length_a64(const uint16_t *a) { return mb_string_char_length(a); }
+int32_t mb_join_strings_len_a64(const void *a, int32_t b, int32_t c, int32_t d) __asm__("_" "mb_join_strings_len");
+int32_t mb_join_strings_len_a64(const void *a, int32_t b, int32_t c, int32_t d) { return mb_join_strings_len(a, b, c, d); }
+void mb_join_strings_into_a64(uint16_t *a, const void *b, int32_t c, int32_t d, const uint16_t *e, int32_t f, int32_t g) __asm__("_" "mb_join_strings_into");
+void mb_join_strings_into_a64(uint16_t *a, const void *b, int32_t c, int32_t d, const uint16_t *e, int32_t f, int32_t g) { mb_join_strings_into(a, b, c, d, e, f, g); }
 int32_t mb_string_unsafe_char_at_a64(const uint16_t *a, int32_t b) __asm__("_" "mb_string_unsafe_char_at");
 int32_t mb_string_unsafe_char_at_a64(const uint16_t *a, int32_t b) { return mb_string_unsafe_char_at(a, b); }
 int mb_bytes_equal_a64(const uint8_t *a, const uint8_t *b) __asm__("_" "mb_bytes_equal");
@@ -2081,6 +2356,8 @@ void * mb_ref_valtype_array_make_raw_a64(int32_t a, int32_t b, int32_t c) __asm_
 void * mb_ref_valtype_array_make_raw_a64(int32_t a, int32_t b, int32_t c) { return mb_ref_valtype_array_make_raw(a, b, c); }
 void mb_array_push_inplace_a64(void *a, void *b, int32_t c, int32_t d) __asm__("_" "mb_array_push_inplace");
 void mb_array_push_inplace_a64(void *a, void *b, int32_t c, int32_t d) { mb_array_push_inplace(a, b, c, d); }
+void mb_array_insert_inplace_a64(void *a, int32_t b, void *c, int32_t d, int32_t e) __asm__("_" "mb_array_insert_inplace");
+void mb_array_insert_inplace_a64(void *a, int32_t b, void *c, int32_t d, int32_t e) { mb_array_insert_inplace(a, b, c, d, e); }
 void mb_array_append_inplace_a64(void *a, void *b, int32_t c, int32_t d) __asm__("_" "mb_array_append_inplace");
 void mb_array_append_inplace_a64(void *a, void *b, int32_t c, int32_t d) { mb_array_append_inplace(a, b, c, d); }
 /* `mb_array_layout_offset` is generated by the frontend (a
@@ -2116,6 +2393,14 @@ void * mb_array_append_ref_a64(void **a, void **b) __asm__("_" "mb_array_append_
 void * mb_array_append_ref_a64(void **a, void **b) { return mb_array_append_ref(a, b); }
 int mb_string_range_equal_a64(const uint16_t *a, int32_t b, const uint16_t *c, int32_t d, int32_t e) __asm__("_" "mb_string_range_equal");
 int mb_string_range_equal_a64(const uint16_t *a, int32_t b, const uint16_t *c, int32_t d, int32_t e) { return mb_string_range_equal(a, b, c, d, e); }
+int mb_stringview_range_equal_a64(const uint16_t *a, int32_t b, const uint16_t *c, int32_t d, int32_t e) __asm__("_" "mb_stringview_range_equal");
+int mb_stringview_range_equal_a64(const uint16_t *a, int32_t b, const uint16_t *c, int32_t d, int32_t e) { return mb_stringview_range_equal(a, b, c, d, e); }
+void mb_stringview_repeat_into_a64(uint16_t *a, const uint16_t *b, int32_t c, int32_t d, int32_t e) __asm__("_" "mb_stringview_repeat_into");
+void mb_stringview_repeat_into_a64(uint16_t *a, const uint16_t *b, int32_t c, int32_t d, int32_t e) { mb_stringview_repeat_into(a, b, c, d, e); }
+int32_t mb_join_string_views_len_a64(const void *a, int32_t b, int32_t c, int32_t d) __asm__("_" "mb_join_string_views_len");
+int32_t mb_join_string_views_len_a64(const void *a, int32_t b, int32_t c, int32_t d) { return mb_join_string_views_len(a, b, c, d); }
+void mb_join_string_views_into_a64(uint16_t *a, const void *b, int32_t c, int32_t d, const uint16_t *e, int32_t f, int32_t g) __asm__("_" "mb_join_string_views_into");
+void mb_join_string_views_into_a64(uint16_t *a, const void *b, int32_t c, int32_t d, const uint16_t *e, int32_t f, int32_t g) { mb_join_string_views_into(a, b, c, d, e, f, g); }
 int mb_bytes_range_equal_a64(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d, int32_t e) __asm__("_" "mb_bytes_range_equal");
 int mb_bytes_range_equal_a64(const uint8_t *a, int32_t b, const uint8_t *c, int32_t d, int32_t e) { return mb_bytes_range_equal(a, b, c, d, e); }
 uint16_t mb_bytes_read_16le_a64(const uint8_t *a, int32_t b) __asm__("_" "mb_bytes_read_16le");
@@ -2174,6 +2459,8 @@ void ** mb_string_split_a64(const uint16_t *a, const uint16_t *b, int32_t *c) __
 void ** mb_string_split_a64(const uint16_t *a, const uint16_t *b, int32_t *c) { return mb_string_split(a, b, c); }
 uint16_t * mb_string_trim_a64(const uint16_t *a, const uint16_t *b, int32_t c) __asm__("_" "mb_string_trim");
 uint16_t * mb_string_trim_a64(const uint16_t *a, const uint16_t *b, int32_t c) { return mb_string_trim(a, b, c); }
+void mb_stringview_trim_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e, int32_t f, int32_t *g, int32_t *h) __asm__("_" "mb_stringview_trim");
+void mb_stringview_trim_a64(const uint16_t *a, int32_t b, int32_t c, const uint16_t *d, int32_t e, int32_t f, int32_t *g, int32_t *h) { mb_stringview_trim(a, b, c, d, e, f, g, h); }
 uint16_t * mb_string_case_fold_a64(const uint16_t *a, int32_t b) __asm__("_" "mb_string_case_fold");
 uint16_t * mb_string_case_fold_a64(const uint16_t *a, int32_t b) { return mb_string_case_fold(a, b); }
 uint16_t * mb_int_to_string_a64(int32_t a) __asm__("_" "mb_int_to_string");
