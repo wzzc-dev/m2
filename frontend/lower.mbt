@@ -3052,6 +3052,52 @@ fn Lowerer::test_pattern(
             j = j + 1
           }
         }
+        ResStringView => {
+          // A `StringView` pattern tests a prefix of code units
+          // (check_pattern rejected a suffix). Length is
+          // `end - start`; an open (`..`) pattern only requires at
+          // least the fixed prefix, a closed one the exact length.
+          let start_value = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(value, 1, self.i32_ty),
+          )
+          let end_value = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(value, 2, self.i32_ty),
+          )
+          let length_value = self.builder.createSub(end_value, start_value)
+          let func = self.builder.getInsertFunction()
+          let ok_bb = self.add_block(func, "pat_test_ok")
+          if !self.block_terminated() {
+            let length_ok = if is_open {
+              self.builder.createICmpSGE(
+                length_value,
+                (self.ctx.getConstInt32(prefix.length()) : &@IR.Value),
+              )
+            } else {
+              self.builder.createICmpEQ(
+                length_value,
+                (self.ctx.getConstInt32(prefix.length()) : &@IR.Value),
+              )
+            }
+            let _ = self.builder.createCondBr(length_ok, ok_bb, fail_bb)
+          }
+          self.builder.setInsertPoint(ok_bb)
+          let mut i = 0
+          for subpat in prefix {
+            let unit = self.builder.createLoad(
+              (self.i16_ty : &@IR.Type),
+              self.view_element_ptr(
+                value,
+                (self.i16_ty : &@IR.Type),
+                (self.ctx.getConstInt32(i) : &@IR.Value),
+              ),
+            )
+            let element_value = self.zero_extend_i16(unit)
+            self.test_pattern(subpat, ResUInt16, element_value, fail_bb)
+            i = i + 1
+          }
+        }
         _ =>
           raise FrontendError(
             "internal lowering error: array pattern against non-array value",
@@ -3336,6 +3382,57 @@ fn Lowerer::bind_pattern(
                 prefix.length(),
                 suffix.length(),
               )
+              scope.push({
+                ty,
+                value: Some(rest_ptr),
+                slot: None,
+                cursor: None,
+              })
+              env.set(name, rest_ptr)
+            }
+            None => ()
+          }
+        }
+        ResStringView => {
+          // Prefix subpatterns bind against `Char` (i32 code
+          // units); a `.. rest` binder takes a fresh `StringView`
+          // over the remaining window.
+          let mut i = 0
+          for subpat in prefix {
+            let unit = self.builder.createLoad(
+              (self.i16_ty : &@IR.Type),
+              self.view_element_ptr(
+                value,
+                (self.i16_ty : &@IR.Type),
+                (self.ctx.getConstInt32(i) : &@IR.Value),
+              ),
+            )
+            let element_value = self.zero_extend_i16(unit)
+            self.bind_pattern(subpat, ResUInt16, element_value, env, scope, loops)
+            i = i + 1
+          }
+          match rest_name {
+            Some(name) => {
+              let str_ptr = self.builder.createLoad(
+                self.ptr_ty,
+                self.view_field_ptr(value, 0, self.ptr_ty),
+              )
+              let base_start = self.builder.createLoad(
+                self.i32_ty,
+                self.view_field_ptr(value, 1, self.i32_ty),
+              )
+              let end_value = self.builder.createLoad(
+                self.i32_ty,
+                self.view_field_ptr(value, 2, self.i32_ty),
+              )
+              let new_start = self.builder.createAdd(
+                base_start,
+                (self.ctx.getConstInt32(prefix.length()) : &@IR.Value),
+              )
+              let rest_ptr = self.construct_string_view(
+                str_ptr, new_start, end_value,
+              )
+              self.incref(ResString, str_ptr)
               scope.push({
                 ty,
                 value: Some(rest_ptr),
@@ -7354,6 +7451,8 @@ fn Lowerer::lower_expr(
       self.lower_string_contains(target, sub, env, mut_env, loops)
     TESubstring(target, start, end_opt) =>
       self.lower_substring(target, start, end_opt, env, mut_env, loops)
+    TEUnsafeSubstring(target, start, end) =>
+      self.lower_unsafe_substring(target, start, end, env, mut_env, loops)
     TEStringRangeEqual(target, start, other, other_start, len) =>
       self.lower_string_range_equal(
         target, start, other, other_start, len, env, mut_env, loops,
@@ -7390,6 +7489,8 @@ fn Lowerer::lower_expr(
       )
     TEBytesUnsafeView(target, start, end) =>
       self.lower_bytes_unsafe_view(target, start, end, env, mut_env, loops)
+    TEStringUnsafeView(target, start, end) =>
+      self.lower_string_unsafe_view(target, start, end, env, mut_env, loops)
     TEUnsafeMutView(target, start, end) =>
       self.lower_unsafe_mut_view(target, start, end, env, mut_env, loops)
     TEStringGetView(target, start_opt, end_opt) =>
@@ -15199,6 +15300,74 @@ fn Lowerer::lower_bytes_unsafe_view(
     self.drop_value(target.ty, target_ptr)
   }
   Some(view_ptr)
+}
+
+///|
+/// Lower `v.unsafe_view(start~, end~)` (core
+/// `StringView::unsafe_view` / `String::unsafe_view`): unchecked
+/// `StringView` sub-window, built with `construct_string_view`
+/// (field 2 is the *absolute* end, not a length). For a
+/// `StringView` receiver the bounds are relative to the current
+/// window: rebase onto the backing string's absolute `start`
+/// field, `moonbit_incref` the string, and drop the source view
+/// via `drop_value`. For a `String` receiver the bounds are
+/// absolute and the fresh owned reference transfers into the
+/// view directly (the `%stringview.make` prim shape).
+fn Lowerer::lower_string_unsafe_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start : TypedExpr,
+  end : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  match target.ty {
+    ResString | ResStringView => ()
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.unsafe_view()' target is not a String or StringView",
+      )
+  }
+  let target_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.unsafe_view()' target",
+  )
+  let start_value = self.lower_as_value(
+    start, env, mut_env, loops, "'.unsafe_view()' start",
+  )
+  let end_value = self.lower_as_value(
+    end, env, mut_env, loops, "'.unsafe_view()' end",
+  )
+  match target.ty {
+    ResStringView => {
+      let str_ptr = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(target_ptr, 0, self.ptr_ty),
+      )
+      let base_start = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target_ptr, 1, self.i32_ty),
+      )
+      let view_ptr = self.construct_string_view(
+        str_ptr,
+        self.builder.createAdd(base_start, start_value),
+        self.builder.createAdd(base_start, end_value),
+      )
+      let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [
+        str_ptr,
+      ])
+      if !self.block_terminated() {
+        self.drop_value(target.ty, target_ptr)
+      }
+      Some(view_ptr)
+    }
+    ResString =>
+      Some(self.construct_string_view(target_ptr, start_value, end_value))
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.unsafe_view()' target is not a String or StringView",
+      )
+  }
 }
 
 ///|
@@ -26336,11 +26505,24 @@ fn Lowerer::lower_is_empty(
         self.view_field_ptr(ptr, 2, self.i32_ty),
       )
     ResArray(_) => self.array_len_value(ptr)
-    ResFixedArray(_) | ResUninitializedArray(_) | ResBytes =>
+    ResFixedArray(_) | ResUninitializedArray(_) | ResBytes | ResString =>
       self.builder.createLoad(self.i32_ty, self.header_meta_ptr(ptr))
+    ResStringView => {
+      // StringView `{ ptr str, i32 start, i32 end }`: the length is
+      // `end - start` (field 2 is the absolute end).
+      let start_value = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(ptr, 1, self.i32_ty),
+      )
+      let end_value = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(ptr, 2, self.i32_ty),
+      )
+      self.builder.createSub(end_value, start_value)
+    }
     _ =>
       raise FrontendError(
-        "internal lowering error: '.is_empty()' target is not an Array, FixedArray, ArrayView, MutArrayView, Bytes or BytesView",
+        "internal lowering error: '.is_empty()' target is not an Array, FixedArray, ArrayView, MutArrayView, Bytes, BytesView, String or StringView",
       )
   }
   let cmp_lhs = length_value
@@ -27643,6 +27825,45 @@ fn Lowerer::lower_substring(
   // The runtime takes ownership of `source` and returns a fresh
   // owned String.
   Some(result)
+}
+
+///|
+/// Lower `s.unsafe_substring(start~, end~)` (core
+/// `String::unsafe_substring`): unchecked substring of `end - start`
+/// UTF-16 code units via the same `mb_string_substring` runtime call
+/// as `lower_substring`, but with no range check and no trap branch
+/// (invalid bounds are UB).
+fn Lowerer::lower_unsafe_substring(
+  self : Lowerer,
+  target : TypedExpr,
+  start : TypedExpr,
+  end : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  match target.ty {
+    ResString => ()
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.unsafe_substring()' target is not a String",
+      )
+  }
+  let source = self.lower_as_value(
+    target, env, mut_env, loops, "'.unsafe_substring()' target",
+  )
+  let start_value = self.lower_as_value(
+    start, env, mut_env, loops, "'.unsafe_substring()' start",
+  )
+  let end_value = self.lower_as_value(
+    end, env, mut_env, loops, "'.unsafe_substring()' end",
+  )
+  let count = self.builder.createSub(end_value, start_value)
+  // The runtime takes ownership of `source` and returns a fresh
+  // owned String.
+  Some(
+    self.call_runtime_ptr("mb_string_substring", [source, start_value, count]),
+  )
 }
 
 ///|

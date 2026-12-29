@@ -243,3 +243,115 @@ test "generic struct and enum inference errors" {
   let ir = ir_of("struct Box[T] { mut v : T }\nfn f() -> Int { 1 }")
   assert_has(ir, "define i32 @f()")
 }
+
+///|
+test "generic builtin method with a defaulted labelled parameter binds T from expected" {
+  let source =
+    #|struct Ctx {
+    #|  offset : Int
+    #|}
+    #|fn[T] Ctx::invalid_char(ctx : Ctx, shift~ : Int32 = 0) -> T raise Failure {
+    #|  raise "x"
+    #|}
+    #|fn use_it(ctx : Ctx) -> Int {
+    #|  try ctx.invalid_char() catch {
+    #|    _ => -1
+    #|  }
+    #|}
+    #|fn use_shifted(ctx : Ctx) -> Int {
+    #|  try ctx.invalid_char(shift=2) catch {
+    #|    _ => -2
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @Ctx__invalid_char__Int")
+  assert_has(ir, "call i32 @Ctx__invalid_char__Int")
+}
+
+///|
+test "UInt64::clz dot call lowers through the %u64.clz prim" {
+  let source =
+    #|fn clz_of(x : UInt64) -> Int { x.clz() }
+    #|fn ctz_of(x : UInt64) -> Int { x.ctz() }
+  let ir = ir_of(source)
+  assert_has(ir, "call i32 @mb_clz64")
+  assert_has(ir, "call i32 @mb_ctz64")
+}
+
+///|
+test "Int64/UInt64 to_double dot calls lower through the to_f64 prims" {
+  let source =
+    #|fn from_i64(x : Int64) -> Double { x.to_double() }
+    #|fn from_u64(x : UInt64) -> Double { x.to_double() }
+    #|fn from_u32(x : UInt32) -> Double { x.to_double() }
+  let ir = ir_of(source)
+  assert_has(ir, "sitofp i64 %x to double")
+  // The unsigned conversions split on the sign bit (`uint_to_fp`).
+  assert_has(ir, "uitofp i64 %")
+  assert_has(ir, "uitofp i32 %")
+}
+
+///|
+test "raise of a top-level constant folds like a value, not an effect" {
+  let source =
+    #|const LIMIT : Int64 = 22L
+    #|fn use_it() -> Int64 {
+    #|  try { raise LIMIT } catch {
+    #|    _ => -1L
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i64 @use_it()")
+}
+
+///|
+test "method call on a top-level constant dispatches on the folded value" {
+  let source =
+    #|const LIMIT : Int64 = 22L
+    #|fn use_it() -> Int { LIMIT.to_int() }
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @use_it()")
+}
+
+///|
+test "char literal in an arithmetic context retypes to the partner integer" {
+  let source =
+    #|fn digit_of(unit : Int) -> Int { unit - '0' }
+    #|fn hex_of(unit : Int) -> Int { unit - 'A' + 10 }
+    #|fn wide_of(unit : Int64) -> Int64 { unit - '0' }
+  let ir = ir_of(source)
+  assert_has(ir, "sub i32")
+  assert_has(ir, "sub i64")
+}
+
+///|
+test "statement-position raising generic method binds T to Unit" {
+  let source =
+    #|struct Ctx {
+    #|  mut offset : Int32
+    #|}
+    #|fn[T] Ctx::invalid_char(ctx : Ctx, shift~ : Int32 = 0) -> T raise Failure {
+    #|  raise "x"
+    #|}
+    #|fn scan(ctx : Ctx, limit : Int32) -> Int32 {
+    #|  for i in 0..<limit {
+    #|    if i < 32 {
+    #|      ctx.offset = i + 1
+    #|      ctx.invalid_char(shift=-1)
+    #|    }
+    #|  }
+    #|  ctx.offset
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @Ctx__invalid_char__Unit")
+  assert_has(ir, "define i32 @scan(")
+}
+
+///|
+test "generic call binds a type parameter only in a structural return type" {
+  let source =
+    #|fn[X] mk(seed : Int) -> Array[X] { [] }
+    #|fn use_it() -> Array[Int] { mk(1) }
+  let ir = ir_of(source)
+  assert_has(ir, "define")
+}

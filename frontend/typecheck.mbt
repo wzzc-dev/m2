@@ -552,6 +552,9 @@ priv enum TeKind {
   TEStringContains(TypedExpr, TypedExpr)
   /// `s.substring(start, end?)` — UTF-16 code units; result String.
   TESubstring(TypedExpr, TypedExpr, TypedExpr?)
+  /// `s.unsafe_substring(start~, end~)` — UTF-16 code units, unchecked;
+  /// result String.
+  TEUnsafeSubstring(TypedExpr, TypedExpr, TypedExpr)
   /// `s.unsafe_range_equal(start, other, other_start, len)` (core
   /// `String::unsafe_range_equal`) — `len` UTF-16 code units at
   /// `start` of `s` vs `other_start` of `other`; lowers to
@@ -607,6 +610,11 @@ priv enum TeKind {
   /// unchecked `BytesView` sub-view (bounds relative to the
   /// current window). No bounds check.
   TEBytesUnsafeView(TypedExpr, TypedExpr, TypedExpr)
+  /// `v.unsafe_view(start, end)` (core `StringView::unsafe_view` /
+  /// `String::unsafe_view`) — unchecked `StringView` sub-window;
+  /// bounds are relative to the current window (`StringView`) or
+  /// the String start (`String`). No bounds check.
+  TEStringUnsafeView(TypedExpr, TypedExpr, TypedExpr)
   /// `bs.unsafe_read_uint{16,32,64}_{be,le}(index)` (core
   /// `Bytes::unsafe_read_uint*` / `fixedarray_read_*` on
   /// `FixedArray[Byte]`) — unchecked multi-byte read; the kind
@@ -1410,10 +1418,12 @@ fn check_generic_labelled_args(
   expected : ResTy?,
   in_try : Bool,
   callee_desc : String,
+  prefix : Array[TypedExpr],
+  initial_bindings : Map[String, Ty],
 ) -> (Array[TypedExpr], String, ResTy) raise FrontendError {
-  let bindings : Map[String, Ty] = Map([])
+  let bindings = initial_bindings
   let _ = bind_ret_from_expected_early(raw_sig, bindings, expected, ctx)
-  let typed_args : Array[TypedExpr] = []
+  let typed_args = prefix
   for (arg, kind, param_index) in ordered {
     match kind {
       "none" => {
@@ -4293,12 +4303,59 @@ fn bind_ret_only_from_expected(
                     }
                   }
                 }
+                TyArray(_)
+                | TyFixedArray(_)
+                | TyArrayView(_)
+                | TyMutArrayView(_)
+                | TyReadOnlyArray(_)
+                | TyUninitializedArray(_)
+                | TyMap(_, _)
+                | TySet(_)
+                | TyTuple(_)
+                | TyFn(_, _, _) => {
+                  // A structural return type whose type parameters
+                  // occur only inside it (`fn[X] mk() -> Array[X]`,
+                  // `-> (X, Int)`): unify the return type against
+                  // the expected type to bind them. A shape mismatch
+                  // leaves the precise `cannot infer` error.
+                  try {
+                    unify_ty(
+                      sig.ret, res_to_ty(expected_ty), bindings,
+                      "return type of generic function",
+                    )
+                  } catch {
+                    _ => ()
+                  }
+                }
                 _ => ()
               }
             }
           }
       }
-    None => ()
+    None => {
+      // A statement-position call (`expected` is `None`: a
+      // sequence front or a loop body) of a raising
+      // return-type-only generic (`fn[T] ParseContext::invalid_char
+      // (ctx, shift~ : Int32 = 0) -> T raise ParseError`) has no
+      // hint to bind `T` from. Such functions are error paths
+      // whose body raises (or never returns) on every path the
+      // subset accepts, so binding `T` to `Unit` instantiates a
+      // never-returning instance — the same shape `guard!` /
+      // `%abort` already use. Non-raising generics keep the
+      // precise `cannot infer` error.
+      if sig.err_ty is Some(_) {
+        for type_param in sig.type_params {
+          if !bindings.contains(type_param) &&
+            !params_mention_var(sig.params, type_param) {
+            match sig.ret {
+              TyVar(ret_param) if ret_param == type_param =>
+                bindings.set(type_param, TyUnit)
+              _ => ()
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -4874,7 +4931,7 @@ fn coerce_literal_operand(
   ctx : CheckCtx,
   in_try : Bool,
 ) -> (TypedExpr, TypedExpr) raise FrontendError {
-  if is_numeric_literal(lhs) &&
+  if (is_numeric_literal(lhs) || lhs is SCharLit(_)) &&
     !res_eq(lhs_typed.ty, rhs_typed.ty) &&
     (is_integer_ty(rhs_typed.ty) || is_float_ty(rhs_typed.ty)) {
     (
@@ -4896,7 +4953,7 @@ fn coerce_literal_operand(
       ),
       rhs_typed,
     )
-  } else if is_numeric_literal(rhs) &&
+  } else if (is_numeric_literal(rhs) || rhs is SCharLit(_)) &&
     !res_eq(lhs_typed.ty, rhs_typed.ty) &&
     (is_integer_ty(lhs_typed.ty) || is_float_ty(lhs_typed.ty)) {
     (
@@ -5597,6 +5654,11 @@ fn collect_break_types(
       sub(start)
       sub(end)
     }
+    TEStringUnsafeView(target, start, end) => {
+      sub(target)
+      sub(start)
+      sub(end)
+    }
     TEBytesReadInt(target, index, _) => {
       sub(target)
       sub(index)
@@ -5694,6 +5756,11 @@ fn collect_break_types(
       sub(target_expr)
       sub(start)
       opt(end_opt)
+    }
+    TEUnsafeSubstring(target_expr, start, end) => {
+      sub(target_expr)
+      sub(start)
+      sub(end)
     }
     TEStringRangeEqual(target_expr, start, other, other_start, len) => {
       sub(target_expr)
@@ -6804,6 +6871,10 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       }
       found
     }
+    SUnsafeSubstring(target_expr, start, end) =>
+      expr_contains_break_to(target_expr, target) ||
+      expr_contains_break_to(start, target) ||
+      expr_contains_break_to(end, target)
     SStringFind(target_expr, sub) =>
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(sub, target)
@@ -7334,7 +7405,50 @@ fn check_builtin_method_call(
         rest.push(entry)
       }
     }
-    let checked_rest = check_resolved_labelled_args(
+    if raw_sig.type_params.length() == 0 {
+      let checked_rest = check_resolved_labelled_args(
+        rest,
+        raw_sig,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        in_try,
+        raw_sig.param_names[0] + "." + method,
+      )
+      let typed_args : Array[TypedExpr] = [receiver_typed]
+      for checked in checked_rest {
+        typed_args.push(checked)
+      }
+      if typed_args.length() != raw_sig.params.length() {
+        raise FrontendError(
+          "internal typecheck error: labelled method call '\{method}' resolved to \{typed_args.length()} argument(s) for \{raw_sig.params.length()} parameter(s)",
+        )
+      }
+      return mk(TECall(func.name, typed_args), ty_to_res(raw_sig.ret))
+    }
+    // Generic method with labelled/optional parameters (e.g.
+    // `fn[T] ParseContext::invalid_char(ctx, shift~ : Int32 = 0)
+    // -> T`): bind the receiver first (its type may determine
+    // type parameters, like the positional generic branch), then
+    // check the remaining arguments and instantiate, exactly as
+    // the generic `SLabelledCall` path does. Without this, the
+    // raw `TyVar` return type reaches `ty_to_res`.
+    let bindings : Map[String, Ty] = Map([])
+    unify_ty(
+      raw_sig.params[0],
+      res_to_ty(receiver_typed.ty),
+      bindings,
+      "receiver of method '\{method}'",
+    )
+    let (typed_args, instance, ret_res) = check_generic_labelled_args(
       rest,
       raw_sig,
       env,
@@ -7348,19 +7462,13 @@ fn check_builtin_method_call(
       effects,
       resume_ty,
       ctx,
+      expected,
       in_try,
-      raw_sig.param_names[0] + "." + method,
+      func.name,
+      [receiver_typed],
+      bindings,
     )
-    let typed_args : Array[TypedExpr] = [receiver_typed]
-    for checked in checked_rest {
-      typed_args.push(checked)
-    }
-    if typed_args.length() != raw_sig.params.length() {
-      raise FrontendError(
-        "internal typecheck error: labelled method call '\{method}' resolved to \{typed_args.length()} argument(s) for \{raw_sig.params.length()} parameter(s)",
-      )
-    }
-    return mk(TECall(func.name, typed_args), ty_to_res(raw_sig.ret))
+    return mk(TECall(instance, typed_args), ret_res)
   }
   if arguments.length() + 1 != raw_sig.params.length() {
     raise FrontendError(
@@ -7653,13 +7761,20 @@ fn primitive_method_prim(
     ("Float", "reinterpret_as_uint") =>
       Some(("%f32.to_i32_reinterpret", [], ResUInt))
     ("Int32", "clz") => Some(("%i32_clz", [], ResInt))
+    ("UInt32", "clz") => Some(("%u32.clz", [], ResInt))
+    ("Int64", "clz") => Some(("%i64_clz", [], ResInt))
+    ("UInt64", "clz") => Some(("%u64.clz", [], ResInt))
     // `Int32::ctz` (core `intrinsics.mbt`) is `%i32_ctz`; the
     // `UInt32` spelling is `%u32.ctz` on the same `i32` container.
     ("Int32", "ctz") => Some(("%i32_ctz", [], ResInt))
     ("UInt32", "ctz") => Some(("%u32.ctz", [], ResInt))
+    ("Int64", "ctz") => Some(("%i64_ctz", [], ResInt))
+    ("UInt64", "ctz") => Some(("%u64.ctz", [], ResInt))
     // `Int32::popcnt` / `UInt32::popcnt` (core `intrinsics.mbt`).
     ("Int32", "popcnt") => Some(("%i32_popcnt", [], ResInt))
     ("UInt32", "popcnt") => Some(("%u32.popcnt", [], ResInt))
+    ("Int64", "popcnt") => Some(("%i64_popcnt", [], ResInt))
+    ("UInt64", "popcnt") => Some(("%u64.popcnt", [], ResInt))
     // `Int32::next_power_of_two` (core `builtin/int.mbt`): the
     // smallest power of two >= self, capped at 2^30; `guard!
     // self >= 0` aborts on negative input. The computation is
@@ -7672,6 +7787,9 @@ fn primitive_method_prim(
       Some(("%i32.to_u32_reinterpret", [], ResUInt))
     ("Int32", "to_int64") => Some(("%i32_to_i64", [], ResInt64))
     ("Int32", "to_double") => Some(("%i32_to_f64", [], ResDouble))
+    ("UInt32", "to_double") => Some(("%u32.to_f64", [], ResDouble))
+    ("Int64", "to_double") => Some(("%i64_to_f64", [], ResDouble))
+    ("UInt64", "to_double") => Some(("%u64.to_f64", [], ResDouble))
     ("UInt32", "reinterpret_as_int") =>
       Some(("%u32.to_i32_reinterpret", [], ResInt))
     ("UInt32", "land") => Some(("%u32.bitand", [ResUInt], ResUInt))
@@ -7680,6 +7798,9 @@ fn primitive_method_prim(
     ("UInt64", "reinterpret_as_double") =>
       Some(("%i64_to_f64_reinterpret", [], ResDouble))
     ("StringView", "str") => Some(("%stringview.str", [], ResString))
+    // `StringView::data` (core `builtin/stringview.mbt`) is
+    // `self.str()`: the backing `String`.
+    ("StringView", "data") => Some(("%stringview.str", [], ResString))
     ("BytesView", "bytes") => Some(("%bytesview.bytes", [], ResBytes))
     ("BytesView", "data") => Some(("%bytesview.bytes", [], ResBytes))
     ("BytesView", "start") => Some(("%bytesview.start", [], ResInt))
@@ -7848,6 +7969,7 @@ fn is_primitive_method_name(method : String) -> Bool {
     | "to_double"
     | "land"
     | "str"
+    | "data"
     | "bytes"
     | "start"
     | "to_int"
@@ -8783,6 +8905,21 @@ fn check_pattern(
             check_pattern(subpat, elem, ctx)
           }
         }
+        TyStringView => {
+          // A `StringView` scrutinee matches an array pattern as a
+          // prefix of its code units (core `['+' | '-', .. rest]`
+          // on a view): the prefix subpatterns bind against `Char`
+          // and a `.. rest` binder takes the remaining `StringView`.
+          // A suffix is not supported.
+          if suffix.length() != 0 {
+            raise FrontendError(
+              "array pattern with a suffix cannot match a StringView scrutinee in the subset",
+            )
+          }
+          for subpat in prefix {
+            check_pattern(subpat, TyChar, ctx)
+          }
+        }
         _ =>
           raise FrontendError(
             "array pattern cannot match a \{ty_name(expected)} scrutinee",
@@ -8928,6 +9065,17 @@ fn bind_pattern(
           let elem = if expected is TyString { TyChar } else { TyByte }
           for subpat in prefix {
             bind_pattern(subpat, elem, env, ctx)
+          }
+        }
+        TyStringView => {
+          // Prefix subpatterns bind against `Char`; a `.. rest`
+          // binder takes the remaining `StringView`.
+          for subpat in prefix {
+            bind_pattern(subpat, TyChar, env, ctx)
+          }
+          match rest_name {
+            Some(name) => env.set(name, TyStringView)
+            None => ()
           }
         }
         _ =>
@@ -12015,6 +12163,19 @@ fn check_expr_mut_try(
         // parameter.
         Some(ResUInt16) =>
           mk(TEIntLit(value.to_uint16().to_int()), ResUInt16)
+        // A char literal in an integer context denotes its code
+        // point (`Char` is an i32 container), so `unit.to_int() - '0'`
+        // retypes the literal to the partner's integer type instead
+        // of leaving `ResChar` for `require_same_integer` to reject.
+        Some(ResInt) => mk(TEIntLit(value.to_int()), ResInt)
+        Some(ResInt64) => mk(TEInt64Lit(value.to_int().to_int64()), ResInt64)
+        Some(ResUInt) => mk(TEUIntLit(value.to_int().to_uint()), ResUInt)
+        Some(ResUInt64) =>
+          mk(TEUInt64Lit(value.to_int().to_uint64()), ResUInt64)
+        Some(ResInt16) =>
+          mk(TEIntLit(value.to_int()), ResInt16)
+        Some(ResByte) =>
+          mk(TEByteLit(value.to_int() & 0xFF), ResByte)
         _ => mk(TECharLit(value), ResChar)
       }
     SBytesLit(bytes) => mk(TEBytesLit(bytes), ResBytes)
@@ -12179,6 +12340,33 @@ fn check_expr_mut_try(
           "%abort", arguments, ret_ty, env, mut_env, loops, sigs, generic, records,
           seen, effects, resume_ty, ctx, expected, in_try,
         )
+      }
+      // Core's `fn[T] ignore(x : T) -> Unit` is a prelude-injected
+      // function (`builtin`/`prelude` packages are never extracted),
+      // so a bare `ignore(v)` / `expr |> ignore` call has no
+      // declaration to resolve against. Evaluate the argument for
+      // its effects (raising calls inside must still be recorded)
+      // and discard the value. A local binding named `ignore`
+      // shadows it.
+      if name == "ignore" && !env.contains(name) && !sigs.contains(name) &&
+        arguments.length() == 1 {
+        let arg_typed = check_expr_mut_try(
+          arguments[0],
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          None,
+          in_try,
+        )
+        return mk(TESeq([arg_typed], mk(TEUnitLit, ResUnit)), ResUnit)
       }
       // A bare name that is not a top-level function may be a local
       // function value (e.g. `let add = make_adder(10); add(5)`); the
@@ -12490,7 +12678,7 @@ fn check_expr_mut_try(
         // monomorphized call like the `SCall` generic branch.
         let (typed_args, instance, ret_res) = check_generic_labelled_args(
           ordered, raw_sig, env, mut_env, loops, sigs, ret_ty, generic, records,
-          seen, effects, resume_ty, ctx, expected, in_try, name,
+          seen, effects, resume_ty, ctx, expected, in_try, name, [], Map([]),
         )
         mk(TECall(instance, typed_args), ret_res)
       }
@@ -17070,7 +17258,9 @@ fn check_expr_mut_try(
         | ResArrayView(_)
         | ResMutArrayView(_)
         | ResBytes
-        | ResBytesView => mk(TEIsEmpty(typed), ResBool)
+        | ResBytesView
+        | ResString
+        | ResStringView => mk(TEIsEmpty(typed), ResBool)
         ResMap(_, _) | ResSet(_) => mk(TEContainerIsEmpty(typed), ResBool)
         ResNever =>
           raise FrontendError("'.is_empty()' target: expression never returns")
@@ -18962,19 +19152,24 @@ fn check_expr_mut_try(
         ResBytesView => true
         _ => false
       }
+      let is_string_view = match target_typed.ty {
+        ResString | ResStringView => true
+        _ => false
+      }
       let elem_ty = match target_typed.ty {
         ResArray(elem)
         | ResArrayView(elem)
         | ResMutArrayView(elem)
         | ResFixedArray(elem) => elem
         ResBytesView => ResByte
+        ResString | ResStringView => ResByte
         ResNever =>
           raise FrontendError(
             "'.unsafe_view()' target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'.unsafe_view()' target: expected an Array, ArrayView, MutArrayView, FixedArray or BytesView type, found \{res_name(other)}",
+            "'.unsafe_view()' target: expected an Array, ArrayView, MutArrayView, FixedArray, BytesView, String or StringView type, found \{res_name(other)}",
           )
       }
       let start_typed = check_expr_mut_try(
@@ -18991,6 +19186,11 @@ fn check_expr_mut_try(
         mk(
           TEBytesUnsafeView(target_typed, start_typed, end_typed),
           ResBytesView,
+        )
+      } else if is_string_view {
+        mk(
+          TEStringUnsafeView(target_typed, start_typed, end_typed),
+          ResStringView,
         )
       } else {
         mk(
@@ -19719,6 +19919,36 @@ fn check_expr_mut_try(
         None => None
       }
       mk(TESubstring(target_typed, start_typed, end_typed), ResString)
+    }
+    SUnsafeSubstring(target, start, end) => {
+      // Core `String::unsafe_substring(start~, end~)`: unchecked
+      // substring (no bounds check at lowering).
+      let target_typed = check_expr_mut_try(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      match target_typed.ty {
+        ResString => ()
+        ResNever =>
+          raise FrontendError(
+            "'.unsafe_substring()' target: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'.unsafe_substring()' target: expected a String, found \{res_name(other)}",
+          )
+      }
+      let start_typed = check_expr_mut_try(
+        start, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(start_typed.ty, "'.unsafe_substring()' start")
+      let end_typed = check_expr_mut_try(
+        end, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      require_int(end_typed.ty, "'.unsafe_substring()' end")
+      mk(TEUnsafeSubstring(target_typed, start_typed, end_typed), ResString)
     }
     SStringFind(target, sub) => {
       // `find` is core's name; `index_of` is accepted as an alias
@@ -24132,9 +24362,18 @@ fn check_expr_mut_try(
           let typed_args : Array[TypedExpr] = []
           let mut index = 0
           for arg in arguments {
+            // Hint the argument from its declared variant field
+            // type (e.g. `Object(Map([]))`: the `Map` constructor
+            // needs the `Map[String, Json]` context), not from the
+            // enclosing enum's `expected`.
+            let field_expected : ResTy? = try {
+              Some(ty_to_res(resolve_decl_ty(variant_decl.args[index], ctx)))
+            } catch {
+              FrontendError(_) => None
+            }
             let typed = check_expr_mut_try(
               arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-              resume_ty, ctx, expected, in_try,
+              resume_ty, ctx, field_expected, in_try,
             )
             // A caught payload (`ResError`) and a `String` message
             // are the same opaque `ptr` on the raise channel: the
@@ -27016,6 +27255,11 @@ fn collect_free_vars(
         Some(end) => collect_free_vars(end, bound, out)
         None => ()
       }
+    }
+    SUnsafeSubstring(target, start, end) => {
+      collect_free_vars(target, bound, out)
+      collect_free_vars(start, bound, out)
+      collect_free_vars(end, bound, out)
     }
     SStringFind(target, sub) => {
       collect_free_vars(target, bound, out)
@@ -31868,6 +32112,11 @@ fn collect_name_refs(
         None => ()
       }
     }
+    SUnsafeSubstring(target, start, end) => {
+      collect_name_refs(target, bound, out)
+      collect_name_refs(start, bound, out)
+      collect_name_refs(end, bound, out)
+    }
     SStringFind(target, other) => {
       collect_name_refs(target, bound, out)
       collect_name_refs(other, bound, out)
@@ -33459,6 +33708,12 @@ fn rewrite_reexport_refs(
           None => None
         },
       )
+    SUnsafeSubstring(target, start, end) =>
+      SUnsafeSubstring(
+        rewrite_reexport_refs(target, bound, table),
+        rewrite_reexport_refs(start, bound, table),
+        rewrite_reexport_refs(end, bound, table),
+    )
     SStringFind(target, other) =>
       SStringFind(
         rewrite_reexport_refs(target, bound, table),
@@ -35429,6 +35684,18 @@ fn rewrite_variant_refs(
             )
           None => None
         },
+      )
+    SUnsafeSubstring(target, start, end) =>
+      SUnsafeSubstring(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          start, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          end, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
       )
     SStringFind(target, needle) =>
       SStringFind(
@@ -37506,6 +37773,11 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
           None => ()
         }
       }
+      TEUnsafeSubstring(target, start, end) => {
+        walk(target)
+        walk(start)
+        walk(end)
+      }
       TEStringRangeEqual(target, start, other, other_start, len) => {
         walk(target)
         walk(start)
@@ -37568,6 +37840,11 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         }
       }
       TEBytesUnsafeView(target, start, end) => {
+        walk(target)
+        walk(start)
+        walk(end)
+      }
+      TEStringUnsafeView(target, start, end) => {
         walk(target)
         walk(start)
         walk(end)
@@ -38950,52 +39227,64 @@ fn check_program(
   let builtin_methods : Map[String, SubFunc] = Map([])
   for func in program.funcs {
     match func.receiver {
-      Some(recv) =>
-        // A body-less stub (a foreign-target `DeclStubs` declaration
-        // degraded to signature-only, or a `declare fn`) is not a
-        // dispatchable implementation: the current target's real
-        // body for the same `(receiver, method)` lives in another
-        // file of the package. Skip it so the real declaration
-        // registers instead of colliding as a duplicate.
-        if func.body is None {
-          ()
-        } else {
-          // The declaration's internal name is `Recv::method`
-          // (possibly alias-prefixed when imported); the method
-          // name is the part after the last `::`.
-          let parts = func.name.split("::").to_array()
-          let method_name = parts[parts.length() - 1].to_owned()
-          let key = builtin_method_key(recv, method_name)
-          // A foreign-target inline-primitive stub (`Float::to_int`
-          // in `float/to_int_wasm.mbt`, `= "%f32.to_i32_saturate"`)
-          // leaks into the concatenation alongside the current
-          // target's real body, in either file order; the real body
-          // wins and the stub yields, mirroring the `sigs` dedupe.
-          // Two real bodies or two prim stubs is a true duplicate.
-          match builtin_methods.get(key) {
-            Some(existing) =>
-              if func_body_rank(existing) == func_body_rank(func) {
-                raise FrontendError("duplicate builtin method '\{key}'")
-              } else if func_body_rank(func) > func_body_rank(existing) {
-                builtin_methods.set(key, func)
-              }
-            None => builtin_methods.set(key, func)
-          }
-          // `#alias(name)` spellings dispatch to this same
-          // declaration under their own name.
-          for alias_name in func.aliases {
-            let alias_key = builtin_method_key(recv, alias_name)
-            match builtin_methods.get(alias_key) {
-              Some(existing) =>
-                if func_body_rank(existing) == func_body_rank(func) {
-                  raise FrontendError("duplicate builtin method '\{alias_key}'")
-                } else if func_body_rank(func) > func_body_rank(existing) {
-                  builtin_methods.set(alias_key, func)
-                }
-              None => builtin_methods.set(alias_key, func)
+      Some(recv) => {
+        // A body-less declaration (a foreign-target `DeclStubs`
+        // stub, a `declare fn`, or a real body degraded to
+        // signature-only because it uses lexmatch/lexscan) is
+        // dispatchable by signature: `check_builtin_method_call`
+        // only needs `sigs`. Register it at a lower rank so a
+        // real body for the same `(receiver, method)` in another
+        // file still wins, mirroring the `sigs` supersede.
+        let body_rank = match func.body {
+          Some(SPrim(_, _)) | None => 0
+          Some(_) => 1
+        }
+        // The declaration's internal name is `Recv::method`
+        // (possibly alias-prefixed when imported); the method
+        // name is the part after the last `::`.
+        let parts = func.name.split("::").to_array()
+        let method_name = parts[parts.length() - 1].to_owned()
+        let key = builtin_method_key(recv, method_name)
+        // A foreign-target inline-primitive stub (`Float::to_int`
+        // in `float/to_int_wasm.mbt`, `= "%f32.to_i32_saturate"`)
+        // leaks into the concatenation alongside the current
+        // target's real body, in either file order; the real body
+        // wins and the stub yields, mirroring the `sigs` dedupe.
+        // Two real bodies or two prim stubs is a true duplicate.
+        match builtin_methods.get(key) {
+          Some(existing) => {
+            let existing_rank = match existing.body {
+              Some(SPrim(_, _)) | None => 0
+              Some(_) => 1
+            }
+            if existing_rank == body_rank {
+              raise FrontendError("duplicate builtin method '\{key}'")
+            } else if body_rank > existing_rank {
+              builtin_methods.set(key, func)
             }
           }
+          None => builtin_methods.set(key, func)
         }
+        // `#alias(name)` spellings dispatch to this same
+        // declaration under their own name.
+        for alias_name in func.aliases {
+          let alias_key = builtin_method_key(recv, alias_name)
+          match builtin_methods.get(alias_key) {
+            Some(existing) => {
+              let existing_rank = match existing.body {
+                Some(SPrim(_, _)) | None => 0
+                Some(_) => 1
+              }
+              if existing_rank == body_rank {
+                raise FrontendError("duplicate builtin method '\{alias_key}'")
+              } else if body_rank > existing_rank {
+                builtin_methods.set(alias_key, func)
+              }
+            }
+            None => builtin_methods.set(alias_key, func)
+          }
+        }
+      }
       None => ()
     }
   }
@@ -40058,6 +40347,11 @@ fn collect_container_types(
             None => ()
           }
         }
+        TEUnsafeSubstring(target, start, end) => {
+          walk(target)
+          walk(start)
+          walk(end)
+        }
         TEStringRangeEqual(target, start, other, other_start, len) => {
           walk(target)
           walk(start)
@@ -40120,6 +40414,11 @@ fn collect_container_types(
           }
         }
         TEBytesUnsafeView(target, start, end) => {
+          walk(target)
+          walk(start)
+          walk(end)
+        }
+        TEStringUnsafeView(target, start, end) => {
           walk(target)
           walk(start)
           walk(end)
@@ -41136,6 +41435,11 @@ fn collect_tuple_types(
             None => ()
           }
         }
+        TEUnsafeSubstring(target, start, end) => {
+          walk(target)
+          walk(start)
+          walk(end)
+        }
         TEStringRangeEqual(target, start, other, other_start, len) => {
           walk(target)
           walk(start)
@@ -41198,6 +41502,11 @@ fn collect_tuple_types(
           }
         }
         TEBytesUnsafeView(target, start, end) => {
+          walk(target)
+          walk(start)
+          walk(end)
+        }
+        TEStringUnsafeView(target, start, end) => {
           walk(target)
           walk(start)
           walk(end)

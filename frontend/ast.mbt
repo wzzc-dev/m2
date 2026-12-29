@@ -816,6 +816,9 @@ priv enum SubExpr {
   /// `s.substring(start, end?)` (core `String::substring`, UTF-16 code
   /// units; out-of-bounds traps via `mb_abort`)
   SSubstring(SubExpr, SubExpr, SubExpr?)
+  /// `s.unsafe_substring(start~, end~)` (core `String::unsafe_substring`,
+  /// UTF-16 code units; unchecked, no bounds check)
+  SUnsafeSubstring(SubExpr, SubExpr, SubExpr)
   /// `s.find(sub)` / `s.index_of(sub)` (core `String::find` -> `Int?`,
   /// UTF-16 code units; `index_of` is the pre-rename alias spelling)
   SStringFind(SubExpr, SubExpr)
@@ -7002,12 +7005,13 @@ fn extract_expr(
               )
             }
             SByteConv(arguments[0])
-          } else if name == "HashMap" {
+          } else if name == "HashMap" || name == "Map" {
             // Core `hashmap.HashMap::HashMap` / `from_array`: one
             // array literal argument of `(key, value)` tuples.
+            // `Map` is the same container in the subset (`TyMap`).
             if arguments.length() != 1 {
               raise error_at(
-                loc, "'HashMap' takes exactly one argument in the subset",
+                loc, "'\{name}' takes exactly one argument in the subset",
               )
             }
             SHashMapNew(arguments[0])
@@ -7206,10 +7210,11 @@ fn extract_expr(
                 }
                 SByteConv(arguments[0])
               } else if constr.name.name == "HashMap" ||
+                constr.name.name == "Map" ||
                 constr.name.name == "HashSet" {
-                // `HashMap([...])` / `HashSet([...])` constructors
-                // (the parser treats capitalized calls as
-                // constructors; the `Ident` arm above is never
+                // `HashMap([...])` / `Map([...])` / `HashSet([...])`
+                // constructors (the parser treats capitalized calls
+                // as constructors; the `Ident` arm above is never
                 // reached for them).
                 if arguments.length() != 1 {
                   raise error_at(
@@ -7217,10 +7222,10 @@ fn extract_expr(
                     "'\{constr.name.name}' takes exactly one argument in the subset",
                   )
                 }
-                if constr.name.name == "HashMap" {
-                  SHashMapNew(arguments[0])
-                } else {
+                if constr.name.name == "HashSet" {
                   SHashSetNew(arguments[0])
+                } else {
+                  SHashMapNew(arguments[0])
                 }
               } else if constr.name.name == "Repr" &&
                 { match constr.extra_info {
@@ -8945,6 +8950,29 @@ fn extract_expr(
               )
             }
             _ => ()
+          }
+          // A bare uppercase `Constr` naming a top-level constant
+          // (`CONST.method(args)`) is a method call on the constant
+          // value, not an effect operation (`Effect.op(args)`) or a
+          // type constructor. `extract_expr` folds the bare name to
+          // `SVar`, so extract it the same way and dispatch through
+          // the ordinary `DotApply` path.
+          if !is_bound(ctx, constr.name.name) &&
+            (ctx.const_table.contains(constr.name.name) ||
+              ctx.const_table.contains(resolve_value_name(ctx, constr.name.name))) {
+            let resolved = resolve_value_name(ctx, constr.name.name)
+            let (positional, labelled) = extract_call_args(args, loc, ctx)
+            reject_labelled(labelled, loc)
+            return SMethodCall(
+              match ctx.name_prefix {
+                Some(alias_) if resolved == constr.name.name =>
+                  SVar(imported_name(alias_, constr.name.name))
+                _ => SVar(resolved)
+              },
+              method_name.name,
+              positional,
+              [],
+            )
           }
           // `Bytes::make` / `Bytes::from_array` -- core constructors
           // on the `Bytes` type (not effect operations).
@@ -10997,6 +11025,53 @@ fn extract_expr(
               _ =>
                 raise error_at(
                   loc, "'.unsafe_view()' requires both 'start~' and 'end~' in the subset",
+                )
+            }
+          } else if method_name.name == "unsafe_substring" {
+            // core `String::unsafe_substring(start~ : Int32, end~ : Int32)`:
+            // both bounds are required labelled arguments.
+            let mut start : SubExpr? = None
+            let mut end : SubExpr? = None
+            for arg in args.to_array() {
+              let label_name = match arg.kind {
+                Labelled(l, ..) => Some(l.name)
+                LabelledPun(l) => Some(l.name)
+                _ => None
+              }
+              match label_name {
+                Some("start") =>
+                  if start is Some(_) {
+                    raise error_at(
+                      loc, "duplicate 'start~' argument for '.unsafe_substring()' in the subset",
+                    )
+                  } else {
+                    start = Some(extract_expr(arg.value, ctx))
+                  }
+                Some("end") =>
+                  if end is Some(_) {
+                    raise error_at(
+                      loc, "duplicate 'end~' argument for '.unsafe_substring()' in the subset",
+                    )
+                  } else {
+                    end = Some(extract_expr(arg.value, ctx))
+                  }
+                Some(other) =>
+                  raise error_at(
+                    loc,
+                    "'.unsafe_substring()' only takes 'start~' and 'end~' labelled arguments in the subset, got '\{other}~'",
+                  )
+                None =>
+                  raise error_at(
+                    loc, "'.unsafe_substring()' takes only labelled 'start~'/'end~' arguments in the subset",
+                  )
+              }
+            }
+            match (start, end) {
+              (Some(s), Some(e)) =>
+                SUnsafeSubstring(extract_expr(self, ctx), s, e)
+              _ =>
+                raise error_at(
+                  loc, "'.unsafe_substring()' requires both 'start~' and 'end~' in the subset",
                 )
             }
           } else if method_name.name == "unsafe_mut_view" {
@@ -16064,30 +16139,26 @@ fn extract_program_with_prefix_own(
           None => ()
         }
         // An imported package's function whose body uses a
-        // `lexmatch`/`lexscan` anywhere (e.g. `json`'s
-        // `ParseContext::lex_value`) cannot be extracted by the
-        // subset. Only the importing package's own bodies are ever
-        // lowered, so dropping the declaration here keeps the
-        // import's surface usable; calls into it are rejected at
-        // typecheck as an unresolved function. The check must run
-        // before the intrinsic dispatch: a `#intrinsic` fallback
-        // body is never extracted, but a plain body with a scan
-        // must not reach `extract_fun`.
-        match decl_body {
-          DeclBody(expr~) if prefix is Some(_) && (expr_uses_lexmatch(expr) || expr_uses_unsupported_literal(expr)) =>
-            ()
-          _ =>
-            match intrinsic_attr_name(fun_decl) {
-              // `#intrinsic("%name")` declarations synthesize
-              // their body from the A/B mapping table; the
-              // fallback body is never extracted. Unknown and
-              // C-class names raise here, naming the intrinsic.
-              Some(intrinsic) =>
-                funcs.push(
-                  extract_intrinsic_fun(fun_decl, intrinsic, loc, ctx),
-                )
-              None => funcs.push(extract_fun(fun_decl, decl_body, loc, ctx))
-            }
+        // `lexmatch`/`lexscan` or an unsupported literal cannot be
+        // extracted by the subset. Keep the declaration
+        // signature-only (`extract_fun` degrades such bodies to
+        // `body: None` before extracting the body expression):
+        // `merge_dependencies` can then link the helper when a
+        // merged `pub` body calls it (e.g. `strconv`'s
+        // `parse_double` calling the private `check_underscore`),
+        // and `check_one_func` skips body-less functions. Dropping
+        // the declaration outright made every such call fail with
+        // "unknown function".
+        match intrinsic_attr_name(fun_decl) {
+          // `#intrinsic("%name")` declarations synthesize
+          // their body from the A/B mapping table; the
+          // fallback body is never extracted. Unknown and
+          // C-class names raise here, naming the intrinsic.
+          Some(intrinsic) =>
+            funcs.push(
+              extract_intrinsic_fun(fun_decl, intrinsic, loc, ctx),
+            )
+          None => funcs.push(extract_fun(fun_decl, decl_body, loc, ctx))
         }
       }
       TopExpr(loc~, ..) =>
@@ -20203,6 +20274,25 @@ fn extract_raise(
       }
       match self {
         Constr(constr~) => {
+          // A bare uppercase `Constr` is a top-level constant
+          // reference when this package declares one under that
+          // name (`raise MAX_EXPONENT_FAST_PATH`): `extract_expr`
+          // folds such names to `SVar`, not `SEnumConstr`, and the
+          // typecheck `SVar` arm validates the constant's folded
+          // literal. Only a genuine effect name keeps the `SRaise`
+          // shape.
+          if !is_bound(ctx, constr.name.name) &&
+            (ctx.const_table.contains(constr.name.name) ||
+              ctx.const_table.contains(resolve_value_name(ctx, constr.name.name))) {
+            let resolved = resolve_value_name(ctx, constr.name.name)
+            return SUserRaise(
+              match ctx.name_prefix {
+                Some(alias_) if resolved == constr.name.name =>
+                  SVar(imported_name(alias_, constr.name.name))
+                _ => SVar(resolved)
+              },
+            )
+          }
           let arguments : Array[SubExpr] = []
           for arg in args.to_array() {
             match arg.kind {
