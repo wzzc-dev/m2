@@ -2642,9 +2642,9 @@ fn const_string_units(expr : SubExpr) -> Array[Int32]? {
 ///|
 /// Decode a parser string literal into UTF-16 code units. The parser
 /// keeps the raw escape text (`"a\nb"` arrives as the characters
-/// `a`, `\`, `n`, `b`); supported escapes are `\n`, `\t`, `\r`, `\\`,
-/// `\"`, `\'`, `\0`, and `\u{XXXX}` (1-4 hex digits, one code unit).
-/// Surrogate-pair escapes and unknown escapes are rejected.
+/// `a`, `\`, `n`, `b`); supported escapes are `\n`, `\t`, `\b`,
+/// `\r`, `\f`, `\\`, `\"`, `\'`, `\0`, `\uXXXX` and `\u{XXXX}`
+/// (1-4 hex digits, one code unit). Unknown escapes are rejected.
 fn decode_string_literal(
   text : String,
   loc : @basic.Location,
@@ -2667,7 +2667,9 @@ fn decode_string_literal(
               match esc {
                 110 => units.push(10)
                 116 => units.push(9)
+                98 => units.push(8)
                 114 => units.push(13)
+                102 => units.push(12)
                 92 => units.push(92)
                 34 => units.push(34)
                 39 => units.push(39)
