@@ -4133,6 +4133,10 @@ fn check_heap_field_type(
       check_heap_field_type(
         elem, structs, enums, generic_structs, generic_enums, context,
       )
+    TyIter(elem) =>
+      check_heap_field_type(
+        elem, structs, enums, generic_structs, generic_enums, context,
+      )
     TyFn(params, ret, raising) => {
       for param in params {
         check_heap_field_type(
@@ -4512,7 +4516,14 @@ fn expect_strict(
   expected : Ty,
   context : String,
 ) -> Unit raise FrontendError {
-  require_not_iter(actual, context)
+  // An Iter slot (e.g. an enum variant's `Iter[...]` argument)
+  // accepts an Iter argument: the single-pass value is transferred
+  // into the typed container, not bound or escaped. Any other
+  // expected type still rejects an Iter actual.
+  match expected {
+    TyIter(_) => ()
+    _ => require_not_iter(actual, context)
+  }
   match actual {
     ResNever =>
       raise FrontendError(
@@ -4732,7 +4743,11 @@ fn is_counted_ty(ty : ResTy) -> Bool {
     | ResTuple(_)
     | ResMap(_, _)
     | ResSet(_)
-    | ResFn(_, _, _) => true
+    | ResFn(_, _, _)
+    // An `Iter[...]` value is its heap-allocated next-closure,
+    // a counted function value like `ResFn` (see
+    // `param_type_for_ty` in lower.mbt).
+    | ResIter(_) => true
     _ => false
   }
 }
@@ -39423,6 +39438,12 @@ fn check_program(
           | TyNamedArgs(_, _)
           | TyVar(_)
           | TyFn(_, _, _)
+          // An `Iter[...]` payload is stored as its heap-allocated
+          // next-closure (a `ptr` like any counted value, see
+          // `param_type_for_ty`); the enum object owns one
+          // reference, and a constructor pattern re-installs it as
+          // an `IterConstrCursor` (lowering's `bind_pattern`).
+          | TyIter(_)
           // The opaque `Error` / `SourceLoc` types are heap-boxed
           // values like a named struct/enum argument (see
           // `check_heap_field_type`).
@@ -39430,7 +39451,7 @@ fn check_program(
           | TySourceLoc => ()
           _ =>
             raise FrontendError(
-              "enum '\{decl.name}' variant '\{variant.name}' has unsupported argument type \{ty_name(arg_ty)}; enum variant arguments must be a scalar, String, Array[...], a tuple type, a function type or a named struct/enum type in the subset",
+              "enum '\{decl.name}' variant '\{variant.name}' has unsupported argument type \{ty_name(arg_ty)}; enum variant arguments must be a scalar, String, Array[...], a tuple type, a function type, an Iter[...] or a named struct/enum type in the subset",
             )
         }
       }

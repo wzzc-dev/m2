@@ -41,6 +41,11 @@ priv struct Lowerer {
   /// restored by `lower_function` so nested function lowering
   /// never sees another function's bindings.
   mut iter_bindings : Array[(String, IterCursor)]
+  /// Number of `iter_bindings` entries pushed by the innermost
+  /// in-flight `bind_pattern` call (enum-payload Iter bindings);
+  /// the call pops them when it returns, so a cursor installed by
+  /// a pattern never leaks into a sibling case or later code.
+  mut bind_pattern_iter_pushes : Int32
   /// Open `handle` frames on the global handler stack (see
   /// `HandleState`). Early exits (`return`/`break`/`continue`) restore
   /// the saved stack head and release the frames they unwind through
@@ -2328,6 +2333,7 @@ fn Lowerer::resolve_decl_ty_to_ty(
     TyMap(key, value) =>
       TyMap(self.resolve_decl_ty_to_ty(key), self.resolve_decl_ty_to_ty(value))
     TySet(elem) => TySet(self.resolve_decl_ty_to_ty(elem))
+    TyIter(elem) => TyIter(self.resolve_decl_ty_to_ty(elem))
     TyReadOnlyArray(elem) => TyReadOnlyArray(self.resolve_decl_ty_to_ty(elem))
     TyUninitializedArray(elem) =>
       TyUninitializedArray(self.resolve_decl_ty_to_ty(elem))
@@ -3579,23 +3585,49 @@ fn Lowerer::bind_pattern(
   env : Map[String, &@IR.Value],
   scope : Array[OwnedBinding],
   loops : Array[LoopTarget],
-) -> Unit raise {
+) -> Int32 raise {
   let _ = loops
+  let pushes_before = self.bind_pattern_iter_pushes
   match pattern {
     SPBitInt(_, _, _, _) =>
       raise FrontendError(
         "internal lowering error: bitstring integer pattern outside a byte array pattern",
       )
-    SPBind(name) => {
-      if is_counted_ty(ty) {
-        scope.push({ ty, value: Some(value), slot: None, cursor: None, })
+    SPBind(name) =>
+      match ty {
+        ResIter(elem) => {
+          // An enum payload's Iter is stored as its next-closure;
+          // install it as a cursor (like a TyIter parameter) so
+          // `it.next()` / `for x in it` pull through it. The
+          // scope entry owns the loaded reference, released when
+          // the case body finishes.
+          let option_ty = ResEnum("Option__" + encode_ty_key(res_to_ty(elem)))
+          scope.push({
+            ty,
+            value: None,
+            slot: None,
+            cursor: Some(
+              IterConstrCursor(value, elem, ResFn([], option_ty, None)),
+            ),
+          })
+          self.incref(ty, value)
+          env.set(name, value)
+          self.iter_bindings.push(
+            (name, IterConstrCursor(value, elem, ResFn([], option_ty, None))),
+          )
+          self.bind_pattern_iter_pushes = self.bind_pattern_iter_pushes + 1
+        }
+        _ => {
+          if is_counted_ty(ty) {
+            scope.push({ ty, value: Some(value), slot: None, cursor: None, })
+          }
+          self.incref(ty, value)
+          env.set(name, value)
+        }
       }
-      self.incref(ty, value)
-      env.set(name, value)
-    }
     SPWild => ()
     SPAlias(inner, name) => {
-      self.bind_pattern(inner, ty, value, env, scope, loops)
+      let _ = self.bind_pattern(inner, ty, value, env, scope, loops)
       if is_counted_ty(ty) {
         scope.push({ ty, value: Some(value), slot: None, cursor: None, })
       }
@@ -3639,7 +3671,9 @@ fn Lowerer::bind_pattern(
               self.elem_type(value_ty),
               self.element_ptr(values, self.elem_type(value_ty), hit),
             )
-            self.bind_pattern(subpat, value_ty, elem_value, env, scope, loops)
+            let _ = self.bind_pattern(
+              subpat, value_ty, elem_value, env, scope, loops,
+            )
           }
         }
         _ =>
@@ -3651,7 +3685,7 @@ fn Lowerer::bind_pattern(
       // The successful branch binds exactly the names of the
       // first branch (verified at typecheck), so binding from the
       // first branch is correct for every successful branch.
-      self.bind_pattern(branches[0], ty, value, env, scope, loops)
+      ignore(self.bind_pattern(branches[0], ty, value, env, scope, loops))
     SPIntLit(_)
     | SPInt64Lit(_)
     | SPUIntLit(_)
@@ -3677,7 +3711,7 @@ fn Lowerer::bind_pattern(
               self.field_type_for_ty(variant_decl.args[i]),
               self.struct_field_ptr(value, payload_ty, i),
             )
-            self.bind_pattern(
+            let _ = self.bind_pattern(
               arg_pat,
               self.res_of_decl_ty(variant_decl.args[i]),
               field_value,
@@ -3709,7 +3743,7 @@ fn Lowerer::bind_pattern(
               self.field_type_for_ty(variant_args[i]),
               self.struct_field_ptr(value, payload_ty, i),
             )
-            self.bind_pattern(
+            let _ = self.bind_pattern(
               arg_pat,
               self.res_of_decl_ty(variant_args[i]),
               field_value,
@@ -3742,7 +3776,7 @@ fn Lowerer::bind_pattern(
               self.field_type_for_ty(variant_decl.args[i]),
               self.struct_field_ptr(value, payload_ty, i),
             )
-            self.bind_pattern(
+            let _ = self.bind_pattern(
               arg_pat,
               self.res_of_decl_ty(variant_decl.args[i]),
               field_value,
@@ -3774,7 +3808,7 @@ fn Lowerer::bind_pattern(
               self.field_type_for_ty(variant_args[i]),
               self.struct_field_ptr(value, payload_ty, i),
             )
-            self.bind_pattern(
+            let _ = self.bind_pattern(
               arg_pat,
               self.res_of_decl_ty(variant_args[i]),
               field_value,
@@ -3805,7 +3839,7 @@ fn Lowerer::bind_pattern(
               self.value_type(elems[i]),
               self.struct_field_ptr(value, payload_ty, i),
             )
-            self.bind_pattern(
+            let _ = self.bind_pattern(
               subpat,
               elems[i],
               element_value,
@@ -3831,13 +3865,20 @@ fn Lowerer::bind_pattern(
               SPBitInt(width, signed, le, inner) => {
                 if width == 16 {
                   let decoded = self.decode_v128_le(value, ty, offset)
-                  self.bind_pattern(inner, ResV128, decoded, env, scope, loops)
+                  let _ = self.bind_pattern(
+                    inner,
+                    ResV128,
+                    decoded,
+                    env,
+                    scope,
+                    loops,
+                  )
                 } else {
                   let int_ty = bit_res_ty(width, signed)
                   let decoded = self.decode_fixed_int(
                     value, ty, width, offset, le,
                   )
-                  self.bind_pattern(
+                  let _ = self.bind_pattern(
                     inner,
                     int_ty,
                     self.normalize_decoded_int(int_ty, decoded),
@@ -3863,7 +3904,9 @@ fn Lowerer::bind_pattern(
                 (self.ctx.getConstInt32(i) : &@IR.Value),
               ),
             )
-            self.bind_pattern(subpat, elem, element_value, env, scope, loops)
+            let _ = self.bind_pattern(
+              subpat, elem, element_value, env, scope, loops,
+            )
             i = i + 1
           }
           let length_value = self.array_len_value(value)
@@ -3877,7 +3920,14 @@ fn Lowerer::bind_pattern(
               self.elem_type(elem),
               self.array_element_ptr(value, self.elem_type(elem), index),
             )
-            self.bind_pattern(suffix[j], elem, element_value, env, scope, loops)
+            let _ = self.bind_pattern(
+              suffix[j],
+              elem,
+              element_value,
+              env,
+              scope,
+              loops,
+            )
             j = j + 1
           }
           match rest_name {
@@ -3921,7 +3971,7 @@ fn Lowerer::bind_pattern(
               self.field_type_for_ty(struct_fields[field_index].ty),
               self.struct_field_ptr(value, payload_ty, field_index),
             )
-            self.bind_pattern(
+            let _ = self.bind_pattern(
               subpat,
               self.res_of_decl_ty(struct_fields[field_index].ty),
               field_value,
@@ -3937,6 +3987,7 @@ fn Lowerer::bind_pattern(
           )
       }
   }
+  self.bind_pattern_iter_pushes - pushes_before
 }
 
 ///|
@@ -5395,7 +5446,7 @@ fn Lowerer::lower_expr(
       let scope : Array[OwnedBinding] = []
       let depth_before = self.drop_scopes.length()
       self.drop_scopes.push(scope)
-      self.bind_pattern(
+      let mut iter_pushes = self.bind_pattern(
         pattern, rhs_ty, scrutinee_value, body_env, scope, loops,
       )
       let body_mut = mut_env.copy()
@@ -5411,6 +5462,11 @@ fn Lowerer::lower_expr(
         }
         self.drop_value(rhs.ty, scrutinee_value)
         self.drop_scope(scope)
+      }
+      while iter_pushes > 0 {
+        let _ = self.iter_bindings.pop()
+        self.bind_pattern_iter_pushes = self.bind_pattern_iter_pushes - 1
+        iter_pushes = iter_pushes - 1
       }
       result
     }
@@ -5538,7 +5594,7 @@ fn Lowerer::lower_expr(
         let scope : Array[OwnedBinding] = []
         let depth_before = self.drop_scopes.length()
         self.drop_scopes.push(scope)
-        self.bind_pattern(
+        let mut iter_pushes = self.bind_pattern(
           last_case.pattern,
           scrutinee.ty,
           self.unit_value(),
@@ -5552,6 +5608,11 @@ fn Lowerer::lower_expr(
             let _ = self.pop_scope()
           }
           self.drop_scope(scope)
+        }
+        while iter_pushes > 0 {
+          let _ = self.iter_bindings.pop()
+          self.bind_pattern_iter_pushes = self.bind_pattern_iter_pushes - 1
+          iter_pushes = iter_pushes - 1
         }
         return result
       }
@@ -5574,7 +5635,7 @@ fn Lowerer::lower_expr(
         let scope : Array[OwnedBinding] = []
         let depth_before = self.drop_scopes.length()
         self.drop_scopes.push(scope)
-        self.bind_pattern(
+        let mut iter_pushes = self.bind_pattern(
           last_case.pattern,
           scrutinee.ty,
           scrutinee_value,
@@ -5597,6 +5658,11 @@ fn Lowerer::lower_expr(
           }
           self.drop_value(scrutinee.ty, scrutinee_value)
           self.drop_scope(scope)
+        }
+        while iter_pushes > 0 {
+          let _ = self.iter_bindings.pop()
+          self.bind_pattern_iter_pushes = self.bind_pattern_iter_pushes - 1
+          iter_pushes = iter_pushes - 1
         }
         return result
       }
@@ -5645,7 +5711,7 @@ fn Lowerer::lower_expr(
         // the next case's test (dropping the bindings it made).
         let body_env = env.copy()
         let scope : Array[OwnedBinding] = []
-        self.bind_pattern(
+        let mut iter_pushes = self.bind_pattern(
           case_.pattern,
           scrutinee.ty,
           scrutinee_value,
@@ -5685,6 +5751,11 @@ fn Lowerer::lower_expr(
           }
           self.drop_value(scrutinee.ty, scrutinee_value)
           self.drop_scope(scope)
+        }
+        while iter_pushes > 0 {
+          let _ = self.iter_bindings.pop()
+          self.bind_pattern_iter_pushes = self.bind_pattern_iter_pushes - 1
+          iter_pushes = iter_pushes - 1
         }
         let end_block = self.builder.getInsertBlock()
         let branch_reaches = end_block.getTerminator() is None
@@ -5880,7 +5951,7 @@ fn Lowerer::lower_expr(
       let body_env = env.copy()
       let body_mut = mut_env.copy()
       let scope : Array[OwnedBinding] = []
-      self.bind_pattern(
+      let mut iter_pushes = self.bind_pattern(
         pattern, scrutinee_ty, scrutinee_value, body_env, scope, loops,
       )
       let depth_before = self.drop_scopes.length()
@@ -5901,6 +5972,11 @@ fn Lowerer::lower_expr(
         valued_continue_bb: None,
       })
       let _ = self.lower_expr(body, body_env, body_mut, body_loops)
+      while iter_pushes > 0 {
+        let _ = self.iter_bindings.pop()
+        self.bind_pattern_iter_pushes = self.bind_pattern_iter_pushes - 1
+        iter_pushes = iter_pushes - 1
+      }
       if !self.block_terminated() {
         if self.drop_scopes.length() > depth_before {
           let _ = self.pop_scope()
@@ -7156,9 +7232,10 @@ fn Lowerer::lower_expr(
       ])
       let mut index = 0
       for arg in args {
-        let arg_value = self.lower_as_value(
-          arg, env, mut_env, loops, "variant argument",
-        )
+        let arg_value = match arg.ty {
+          ResIter(_) => self.lower_iter_arg_as_closure(arg, env, mut_env, loops)
+          _ => self.lower_as_value(arg, env, mut_env, loops, "variant argument")
+        }
         let _ = self.builder.createStore(
           arg_value,
           self.struct_field_ptr(ptr, payload_ty, index),
@@ -10229,6 +10306,7 @@ fn lower_program(
     effect_ids: Map([]),
     drop_scopes: [],
     iter_bindings: [],
+    bind_pattern_iter_pushes: 0,
     handle_frames: [],
     try_handlers: [],
     raising_funcs: Map([]),
@@ -13597,7 +13675,7 @@ fn Lowerer::lower_try(
     let scope : Array[OwnedBinding] = []
     let depth_before = self.drop_scopes.length()
     self.drop_scopes.push(scope)
-    self.bind_pattern(
+    let mut iter_pushes = self.bind_pattern(
       last_case.pattern,
       ResString,
       payload_value,
@@ -13611,6 +13689,11 @@ fn Lowerer::lower_try(
       mut_env,
       loops,
     )
+    while iter_pushes > 0 {
+      let _ = self.iter_bindings.pop()
+      self.bind_pattern_iter_pushes = self.bind_pattern_iter_pushes - 1
+      iter_pushes = iter_pushes - 1
+    }
     if !self.block_terminated() {
       if self.drop_scopes.length() > depth_before {
         let _ = self.pop_scope()
@@ -13674,7 +13757,7 @@ fn Lowerer::lower_try(
     self.builder.setInsertPoint(body_blocks[i])
     let body_env = env.copy()
     let scope : Array[OwnedBinding] = []
-    self.bind_pattern(
+    let mut iter_pushes = self.bind_pattern(
       case_.pattern,
       ResString,
       payload_value,
@@ -13700,6 +13783,11 @@ fn Lowerer::lower_try(
       None => ()
     }
     let handler_value = self.lower_expr(case_.body, body_env, mut_env, loops)
+    while iter_pushes > 0 {
+      let _ = self.iter_bindings.pop()
+      self.bind_pattern_iter_pushes = self.bind_pattern_iter_pushes - 1
+      iter_pushes = iter_pushes - 1
+    }
     if !self.block_terminated() {
       if self.drop_scopes.length() > depth_before {
         let _ = self.pop_scope()
@@ -13738,7 +13826,7 @@ fn Lowerer::lower_try(
             let scope : Array[OwnedBinding] = []
             let depth_before = self.drop_scopes.length()
             self.drop_scopes.push(scope)
-            self.bind_pattern(
+            let mut iter_pushes = self.bind_pattern(
               last_else.pattern,
               ResUnit,
               self.unit_value(),
@@ -13752,6 +13840,11 @@ fn Lowerer::lower_try(
               mut_env,
               loops,
             )
+            while iter_pushes > 0 {
+              let _ = self.iter_bindings.pop()
+              self.bind_pattern_iter_pushes = self.bind_pattern_iter_pushes - 1
+              iter_pushes = iter_pushes - 1
+            }
             if !self.block_terminated() {
               if self.drop_scopes.length() > depth_before {
                 let _ = self.pop_scope()
@@ -13800,7 +13893,7 @@ fn Lowerer::lower_try(
               self.builder.setInsertPoint(else_bodies[i])
               let body_env = env.copy()
               let scope : Array[OwnedBinding] = []
-              self.bind_pattern(
+              let mut iter_pushes = self.bind_pattern(
                 case_.pattern,
                 ResUnit,
                 self.unit_value(),
@@ -13833,6 +13926,12 @@ fn Lowerer::lower_try(
                 mut_env,
                 loops,
               )
+              while iter_pushes > 0 {
+                let _ = self.iter_bindings.pop()
+                self.bind_pattern_iter_pushes = self.bind_pattern_iter_pushes -
+                  1
+                iter_pushes = iter_pushes - 1
+              }
               if !self.block_terminated() {
                 if self.drop_scopes.length() > depth_before {
                   let _ = self.pop_scope()
