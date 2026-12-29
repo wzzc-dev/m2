@@ -31,6 +31,7 @@ test "list comprehension with a discarded loop variable builds a constant array"
   assert_has(ir, "mb_array_push_int")
 }
 
+///|
 test "list comprehension with Bool guard lowers to a guarded push" {
   let source =
     #|fn evens(xs : Array[Int]) -> Array[Int] {
