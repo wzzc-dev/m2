@@ -22,6 +22,7 @@ fn ir_for_files_r4(
     Map([]),
     target,
     file_targets,
+    None,
   ).to_string() catch {
     FrontendError(message) => fail("unexpected FrontendError: " + message)
   }

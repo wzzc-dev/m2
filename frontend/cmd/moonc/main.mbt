@@ -503,12 +503,13 @@ fn compile_assembly(
   test_mode : Bool,
   import_sources : Map[String, String],
   target : String,
+  own_pkg : String?,
 ) -> String raise {
   try {
     match (arch, test_mode) {
       ("aarch64", true) =>
         @frontend.test_aarch64_assembly_with_imports_for_target(
-          source, import_sources, target,
+          source, import_sources, target, own_pkg,
         )
       ("aarch64", false) =>
         @frontend.aarch64_assembly_with_imports_for_target(
@@ -516,7 +517,7 @@ fn compile_assembly(
         )
       ("x86_64", true) =>
         @frontend.test_x86_64_assembly_with_imports_for_target(
-          source, import_sources, target,
+          source, import_sources, target, own_pkg,
         )
       ("x86_64", false) =>
         @frontend.x86_64_assembly_with_imports_for_target(
@@ -524,7 +525,7 @@ fn compile_assembly(
         )
       (_, true) =>
         @frontend.test_riscv64_assembly_with_imports_for_target(
-          source, import_sources, target,
+          source, import_sources, target, own_pkg,
         )
       (_, false) =>
         @frontend.riscv64_assembly_with_imports_for_target(
@@ -1228,6 +1229,7 @@ fn do_build_package(p : Parsed) -> Unit raise {
     p.test_mode,
     import_sources,
     cfg_target(p.target),
+    Some(pkg),
   )
   let mut core = "MBMOONC-CORE1\n"
   core += "pkg " + pkg + "\n"

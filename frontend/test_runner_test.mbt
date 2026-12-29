@@ -93,10 +93,29 @@ test "test_runner: assert_eq on String, Int64, Double, Bool and Char lowers" {
 }
 
 ///|
-test "test_runner: assert_eq rejects non-scalar and mismatched operands" {
-  expect_test_failure(
-    "test \"bad\" {\n  assert_eq([1, 2], [1, 2])\n}", "only supports Int, Int64, UInt, UInt64, Int16, UInt16, Byte, Char, Float, Double, Bool and String",
-  )
+test "test_runner: assert_eq accepts heap values and rejects non-comparable operands" {
+  // Arrays, tuples, maps, enums, structs and Unit compare through
+  // the same element-wise / by-tag lowerings as `==`; only the
+  // non-`Eq` heap shapes (functions, iterators, V128, uninit
+  // arrays, opaque handles) stay rejected.
+  let ir = @frontend.compile_test_main(
+    (
+      #|priv struct Point { x : Int, y : Int }
+      #|priv enum Shape { Dot, Circle(Int) }
+      #|test "heap" {
+      #|  assert_eq([1, 2], [1, 2])
+      #|  assert_eq((1, "a"), (1, "a"))
+      #|  assert_eq({ "k": 1 }, { "k": 1 })
+      #|  assert_eq(Dot, Dot)
+      #|  assert_eq(Circle(1), Circle(1))
+      #|  assert_eq({ x: 1, y: 2 }, { x: 1, y: 2 })
+      #|  assert_eq((), ())
+      #|}
+    ),
+  ).to_string() catch {
+    FrontendError(message) => fail("unexpected FrontendError: " + message)
+  }
+  assert_has(ir, "define void @mbtest_0()")
   expect_test_failure(
     "test \"bad\" {\n  assert_eq(1, 1L)\n}", "requires both operands to have the same type",
   )

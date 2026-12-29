@@ -54,6 +54,7 @@ pub fn compile_ir_with_imports_for_target(
     import_sources,
     target,
     Map([]),
+    None,
   )
 }
 
@@ -77,6 +78,7 @@ pub fn compile_ir_with_imports_for_target_with_files(
   import_sources : Map[String, String],
   target : String,
   file_targets : Map[String, Array[String]],
+  own_pkg : String?,
 ) -> @IR.Module raise FrontendError {
   try {
     // Two-phase extraction: resolve the direct imports'
@@ -89,7 +91,7 @@ pub fn compile_ir_with_imports_for_target_with_files(
       [],
     )
     let (program, ctx) = extract_program_with_file_targets(
-      source, file_targets, target, import_sources, imported_methods,
+      source, file_targets, target, import_sources, imported_methods, own_pkg,
     )
     let typed = check_program_with_imports(program, import_sources, ctx, false)
     let lowered = lower_program(typed, false)
@@ -128,7 +130,7 @@ pub fn compile_test_main_with_imports(
   source : String,
   import_sources : Map[String, String],
 ) -> @IR.Module raise FrontendError {
-  compile_test_main_with_imports_for_target(source, import_sources, "native")
+  compile_test_main_with_imports_for_target(source, import_sources, "native", None)
 }
 
 ///|
@@ -138,6 +140,7 @@ pub fn compile_test_main_with_imports_for_target(
   source : String,
   import_sources : Map[String, String],
   target : String,
+  own_pkg : String?,
 ) -> @IR.Module raise FrontendError {
   try {
     // Two-phase extraction, as in
@@ -155,6 +158,7 @@ pub fn compile_test_main_with_imports_for_target(
       target,
       import_sources,
       imported_methods,
+      own_pkg,
     )
     let typed = check_program_with_imports(program, import_sources, ctx, true)
     lower_program(typed, true)
@@ -181,7 +185,7 @@ pub fn test_riscv64_assembly_with_imports(
   import_sources : Map[String, String],
 ) -> String raise FrontendError {
   test_riscv64_assembly_with_imports_for_target(
-    source, import_sources, "native",
+    source, import_sources, "native", None,
   )
 }
 
@@ -192,10 +196,11 @@ pub fn test_riscv64_assembly_with_imports_for_target(
   source : String,
   import_sources : Map[String, String],
   target : String,
+  own_pkg : String?,
 ) -> String raise FrontendError {
   try {
     let module_ = compile_test_main_with_imports_for_target(
-      source, import_sources, target,
+      source, import_sources, target, own_pkg,
     )
     @riscv64.compile(module_).to_string()
   } catch {
@@ -224,7 +229,7 @@ pub fn test_aarch64_assembly_with_imports(
   import_sources : Map[String, String],
 ) -> String raise FrontendError {
   test_aarch64_assembly_with_imports_for_target(
-    source, import_sources, "native",
+    source, import_sources, "native", None,
   )
 }
 
@@ -235,10 +240,11 @@ pub fn test_aarch64_assembly_with_imports_for_target(
   source : String,
   import_sources : Map[String, String],
   target : String,
+  own_pkg : String?,
 ) -> String raise FrontendError {
   try {
     let module_ = compile_test_main_with_imports_for_target(
-      source, import_sources, target,
+      source, import_sources, target, own_pkg,
     )
     @aarch64.compile(module_).to_string()
   } catch {
@@ -266,7 +272,7 @@ pub fn test_x86_64_assembly_with_imports(
   source : String,
   import_sources : Map[String, String],
 ) -> String raise FrontendError {
-  test_x86_64_assembly_with_imports_for_target(source, import_sources, "native")
+  test_x86_64_assembly_with_imports_for_target(source, import_sources, "native", None)
 }
 
 ///|
@@ -276,10 +282,11 @@ pub fn test_x86_64_assembly_with_imports_for_target(
   source : String,
   import_sources : Map[String, String],
   target : String,
+  own_pkg : String?,
 ) -> String raise FrontendError {
   try {
     let module_ = compile_test_main_with_imports_for_target(
-      source, import_sources, target,
+      source, import_sources, target, own_pkg,
     )
     @x86_64.compile(module_).to_string()
   } catch {

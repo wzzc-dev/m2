@@ -18,6 +18,7 @@ fn ir_for_files(
     Map([]),
     target,
     file_targets,
+    None,
   ).to_string() catch {
     FrontendError(message) => fail("unexpected FrontendError: " + message)
   }
@@ -35,6 +36,7 @@ fn failure_for_files(
       Map([]),
       target,
       file_targets,
+    None,
     )
     None
   } catch {
