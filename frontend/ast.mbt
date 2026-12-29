@@ -16742,6 +16742,57 @@ fn is_builtin_type_name(name : String) -> Bool {
 }
 
 ///|
+/// Whether `name` is a builtin receiver whose values have a
+/// dedicated `Ty`/`ResTy` representation (the arms of
+/// `builtin_receiver_of` and `receiver_ty_args`): the receiver
+/// spelling is global, so a `Type::method` declaration on it
+/// registers under the bare name even when an imported package
+/// name-prefixes the declaration (`deque__UninitializedArray::
+/// unsafe_get` still keys on `UninitializedArray`).
+/// `HashMap` / `HashSet` / `Iter` / `Iter2` / `Option` / `FuncRef`
+/// are builtin *type names* (`is_builtin_type_name`) but are
+/// declared as ordinary package-local structs/enums in core
+/// (`hashmap.HashMap`, `immut.HashMap`, ...): their `Type::method`
+/// declarations must key on the mangled `::`-prefix segment of
+/// the declaration name, not the bare head, or two packages'
+/// same-named methods collide. `StringBuilder` is included: its
+/// mangled imported copies take the `__`-containing path.
+fn is_dedicated_builtin_receiver(name : String) -> Bool {
+  match name {
+    "Bool"
+    | "Byte"
+    | "Char"
+    | "Unit"
+    | "Int"
+    | "Int32"
+    | "Int64"
+    | "UInt"
+    | "UInt32"
+    | "UInt64"
+    | "Int16"
+    | "UInt16"
+    | "Float"
+    | "Double"
+    | "String"
+    | "StringView"
+    | "Bytes"
+    | "BytesView"
+    | "Array"
+    | "FixedArray"
+    | "ArrayView"
+    | "MutArrayView"
+    | "ReadOnlyArray"
+    | "UninitializedArray"
+    | "Result"
+    | "Error"
+    | "SourceLoc"
+    | "V128"
+    | "StringBuilder" => true
+    _ => false
+  }
+}
+
+///|
 /// Whether `name` is a builtin type whose representation is a
 /// dedicated `Ty` variant (or a `TyNamedArgs` instantiation
 /// synthesized by typecheck): the bare `type X` /

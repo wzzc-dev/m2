@@ -40311,23 +40311,30 @@ fn check_program(
         // The method name is the part of the internal name
         // after the last `::`. The key's receiver must match
         // what `builtin_receiver_of` reports for a value of the
-        // receiver type: builtin receivers and trait-object
-        // receivers keep the bare `recv` spelling (an imported
-        // package's `UninitializedArray::unsafe_get` declaration
-        // is name-prefixed to `deque__UninitializedArray::...`
-        // but the receiver type is still `UninitializedArray`);
-        // a qualified (`@alias.Type`) receiver already carries
-        // its mangling in `recv`. A bare user-type receiver
-        // (`Node::update_height` in `sorted_set`) takes the
-        // `::`-prefix segment of the internal name, which the
-        // extraction name-prefix mangled to `sorted_set__Node`
-        // — distinct from `sorted_map__Node`, whose method of
-        // the same bare spelling must not collide.
+        // receiver type: dedicated builtin receivers and
+        // trait-object receivers keep the bare `recv` spelling
+        // (an imported package's `UninitializedArray::unsafe_get`
+        // declaration is name-prefixed to
+        // `deque__UninitializedArray::...` but the receiver type
+        // is still `UninitializedArray`); a qualified
+        // (`@alias.Type`) receiver already carries its mangling
+        // in `recv`. Any other receiver — a bare user-type
+        // receiver (`Node::update_height` in `sorted_set`), or a
+        // package-local struct/enum that merely shares a builtin
+        // type name (`HashMap::contains` in both `hashmap` and
+        // `immut/hashmap`, whose `extract_type` maps the head to
+        // `TyMap` but whose declaration still extracts as an
+        // ordinary struct) — takes the `::`-prefix segment of the
+        // internal name, which the extraction name-prefix mangled
+        // to `sorted_set__Node` / `hashmap__HashMap` — distinct
+        // from `sorted_map__Node` / `immut__hashmap__HashMap`,
+        // whose methods of the same bare spelling must not
+        // collide.
         let parts = func.name.split("::").to_array()
         let method_name = parts[parts.length() - 1].to_owned()
         let key_recv = if recv.starts_with("&") ||
           recv.contains("__") ||
-          is_builtin_type_name(recv) {
+          is_dedicated_builtin_receiver(recv) {
           recv
         } else {
           parts[0].to_owned()
