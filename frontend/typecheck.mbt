@@ -31680,13 +31680,13 @@ fn merge_reexports(
         return true
       }
     }
-    for decl in surface.structs {
+    for decl in surface.structs + surface.private_structs {
       if decl.name == mangled {
         merge_struct(decl)
         return true
       }
     }
-    for decl in surface.enums {
+    for decl in surface.enums + surface.private_enums {
       if decl.name == mangled {
         merge_enum(decl)
         return true
