@@ -56,6 +56,38 @@ test "char range bound still rejects other scrutinee types" {
 }
 
 ///|
+test "char literal compares against integer operands by code unit" {
+  // Core's `String::unsafe_get` / `code_unit_iter` yields compare
+  // directly against char literals (`cu != '0'`, `code < ' '`,
+  // `unit == '"'`); a char literal against an integer operand is
+  // its UTF-16 code unit, in either operand order.
+  let source =
+    #|fn eq_int(unit : Int) -> Bool {
+    #|  unit == 'a' && 'b' != unit
+    #|}
+    #|fn lt_unit(unit : Int) -> Bool {
+    #|  unit < ' ' || 'z' >= unit
+    #|}
+    #|fn eq_u16(unit : UInt16) -> Bool {
+    #|  unit == '"'
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i1 @eq_int(i32 %unit)")
+  assert_has(ir, "define i1 @lt_unit(i32 %unit)")
+  assert_has(ir, "define i1 @eq_u16(i32 %unit)")
+}
+
+test "char value still rejects integer comparison" {
+  // Only a char *literal* coerces to the integer code unit; a
+  // Char-valued expression keeps the strict Char rule.
+  let source =
+    #|fn f(c : Char, n : Int) -> Bool {
+    #|  c == n
+    #|}
+  expect_failure(source, "right operand of '==': expected Char, found Int")
+}
+
+///|
 test "char literal pattern still rejects other scrutinee types" {
   let source =
     #|fn f(n : Int64) -> Int {

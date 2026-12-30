@@ -5309,6 +5309,61 @@ fn is_integer_literal(expr : SubExpr) -> Bool {
 /// Non-literal operands and already-agreeing pairs pass through
 /// unchanged; the existing `require_same_*` validation then
 /// reports any genuine mismatch.
+fn coerce_char_literal_operand(
+  lhs : SubExpr,
+  rhs : SubExpr,
+  lhs_typed : TypedExpr,
+  rhs_typed : TypedExpr,
+) -> (TypedExpr, TypedExpr) raise FrontendError {
+  if res_eq(lhs_typed.ty, ResChar) && is_integer_ty(rhs_typed.ty) {
+    match lhs {
+      SCharLit(value) => (
+        mk(
+          char_literal_as_integer(value, rhs_typed.ty),
+          rhs_typed.ty,
+        ),
+        rhs_typed,
+      )
+      _ =>
+        // A non-literal Char operand is not coerced; keep both
+        // and let the caller's strict check report the mismatch.
+        (lhs_typed, rhs_typed)
+    }
+  } else if res_eq(rhs_typed.ty, ResChar) && is_integer_ty(lhs_typed.ty) {
+    match rhs {
+      SCharLit(value) => (
+        lhs_typed,
+        mk(char_literal_as_integer(value, lhs_typed.ty), lhs_typed.ty),
+      )
+      _ => (lhs_typed, rhs_typed)
+    }
+  } else {
+    (lhs_typed, rhs_typed)
+  }
+}
+
+///|
+/// The typed literal node for a char literal viewed as an integer
+/// of type `ty`: the value is the UTF-16 code unit, normalized the
+/// way the corresponding integer literal patterns are (16-bit
+/// truncations, `Byte` masking, `UInt` reinterpretation). Only
+/// called when `ty` is an integer type.
+fn char_literal_as_integer(value : Int32, ty : ResTy) -> TeKind raise FrontendError {
+  match ty {
+    ResInt => TEIntLit(value)
+    ResUInt => TEUIntLit(value.to_uint())
+    ResInt16 => TEIntLit(Int16::from_int(value).to_int())
+    ResUInt16 => TEIntLit(value.to_uint16().to_int())
+    ResByte => TEByteLit(value & 0xFF)
+    ResInt64 => TEInt64Lit(value.to_int64())
+    ResUInt64 => TEUInt64Lit(value.to_uint64())
+    _ =>
+      raise FrontendError(
+        "internal typecheck error: char literal as non-integer type",
+      )
+  }
+}
+
 fn coerce_literal_operand(
   lhs : SubExpr,
   rhs : SubExpr,
@@ -13952,7 +14007,21 @@ fn check_expr_mut_try(
         _ => mk(TEDoubleLit(value), ResDouble)
       }
     SByteLit(value) => mk(TEByteLit(value), ResByte)
-    SCharLit(value) => mk(TECharLit(value), ResChar)
+    SCharLit(value) =>
+      // A char literal in an integer context is the UTF-16 code
+      // unit (core `Char::to_int()` returns `Int32`; `String` code
+      // units compare against char literals directly). The value is
+      // already the code unit; only the typed node and type change.
+      match expected {
+        Some(ResInt) => mk(TEIntLit(value), ResInt)
+        Some(ResUInt) => mk(TEUIntLit(value.to_uint()), ResUInt)
+        Some(ResInt16) =>
+          mk(TEIntLit(Int16::from_int(value).to_int()), ResInt16)
+        Some(ResUInt16) =>
+          mk(TEIntLit(value.to_uint16().to_int()), ResUInt16)
+        Some(ResByte) => mk(TEByteLit(value & 0xFF), ResByte)
+        _ => mk(TECharLit(value), ResChar)
+      }
     SBytesLit(bytes) => mk(TEBytesLit(bytes), ResBytes)
     SBoolLit(value) => mk(TEBoolLit(value), ResBool)
     SUnitLit => mk(TEUnitLit, ResUnit)
@@ -14994,6 +15063,11 @@ fn check_expr_mut_try(
             lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
             records, seen, effects, resume_ty, ctx, in_try,
           )
+          // A char literal against an integer operand is the UTF-16
+          // code unit (core compares `String::unsafe_get` results
+          // and `code_unit_iter` yields against char literals).
+          let (lhs_typed, rhs_typed) =
+            coerce_char_literal_operand(lhs, rhs, lhs_typed, rhs_typed)
           match lhs_typed.ty {
             ResBool =>
               expect_strict(rhs_typed.ty, TyBool, "right operand of '\{op}'")
@@ -15237,6 +15311,10 @@ fn check_expr_mut_try(
               ),
             )
           }
+          // A char literal against an integer operand is the UTF-16
+          // code unit (`code < ' '` in core's JSON scanner).
+          let (lhs_typed, rhs_typed) =
+            coerce_char_literal_operand(lhs, rhs, lhs_typed, rhs_typed)
           if is_float_ty(lhs_typed.ty) {
             require_same_float(lhs_typed.ty, rhs_typed.ty, op)
           } else if res_eq(lhs_typed.ty, ResString) {
