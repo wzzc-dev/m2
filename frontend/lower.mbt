@@ -5174,6 +5174,29 @@ fn Lowerer::lower_expr(
           }
       }
     TECall(name, args) => {
+      // A never-returning generic instantiation (`abort` / `panic`
+      // with a body that is an `SPrim` stub) has no return value to
+      // read: its body traps, so the call itself never returns and
+      // the block is terminated by the callee. Lower it as a bare
+      // call and report no value, exactly like `TEPrim`.
+      if expr.ty is ResNever {
+        let func = match self.funcs.get(name) {
+          Some(func) => func
+          None =>
+            raise FrontendError(
+              "internal lowering error: unknown function '\{name}'",
+            )
+        }
+        let arg_values : Array[&@IR.Value] = []
+        for arg in args {
+          arg_values.push(
+            self.lower_as_value(arg, env, mut_env, loops, "call argument"),
+          )
+        }
+        let _ = self.builder.createCall(func, arg_values)
+        self.trap_ret_zero()
+        return None
+      }
       let func = match self.funcs.get(name) {
         Some(func) => func
         None =>

@@ -13559,9 +13559,25 @@ fn check_expr_mut_try(
           let call_expected = match expected {
             Some(_) => expected
             None =>
-              match (arguments.length() == 0, raw_sig.ret) {
-                (true, TyVar(ret_param)) if ret_param == raw_sig.type_params[0] &&
+              match (arguments.length(), raw_sig.ret) {
+                (0, TyVar(ret_param)) if ret_param == raw_sig.type_params[0] &&
                   raw_sig.type_params.length() == 1 => {
+                  let ret_res : ResTy? = Some(ty_to_res(ret_ty)) catch {
+                    _ => None
+                  }
+                  ret_res
+                }
+                // A single-argument call whose only type parameter
+                // is the return type (`abort(msg) -> T`): the
+                // argument determines nothing, so bind `T` from the
+                // enclosing function's return type — the call's
+                // value can only flow into it (e.g. the `abort`
+                // branch of an `if` inside a `-> Semaphore`
+                // constructor). The same `ret_ty` fallback the
+                // zero-argument form uses.
+                (1, TyVar(ret_param)) if ret_param == raw_sig.type_params[0] &&
+                  raw_sig.type_params.length() == 1 &&
+                  !params_mention_var(raw_sig.params, ret_param) => {
                   let ret_res : ResTy? = Some(ty_to_res(ret_ty)) catch {
                     _ => None
                   }
@@ -13667,7 +13683,21 @@ fn check_expr_mut_try(
             values.push(bindings.get(type_param).unwrap())
           }
           record_instantiation(records, seen, name, values)
-          mk(TECall(instance_key(name, values), typed_args), ty_to_res(sig.ret))
+          // A never-returning generic function (`abort`, `panic`:
+          // the body is an `SPrim("%abort")` / `SPrim("%panic")`
+          // stub) types its calls as `ResNever`, not the bound
+          // return type — the bound type is only an instantiation
+          // key, and `ResNever` unifies with every context.
+          let result_ty = match generic.get(name) {
+            Some(decl) =>
+              match decl.body {
+                Some(SPrim("%abort", _)) | Some(SPrim("%panic", _)) =>
+                  ResNever
+                _ => ty_to_res(sig.ret)
+              }
+            None => ty_to_res(sig.ret)
+          }
+          mk(TECall(instance_key(name, values), typed_args), result_ty)
         }
       }
     }
@@ -22043,10 +22073,38 @@ fn check_expr_mut_try(
           }
         }
         None => {
-          let then_typed = check_expr_mut_try(
-            then_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-            effects, resume_ty, ctx, expected, in_try,
-          )
+          // A never-returning then-branch (`abort` / `panic` as a
+          // statement) is checked without the enclosing `expected`
+          // hint first: the hint would bind its result type to the
+          // enclosing return type, and the branch then reports as
+          // that type instead of `ResNever`. Retry with the hint
+          // only when the unhinted check did not produce a
+          // never-returning branch.
+          let then_typed : TypedExpr = match expected {
+            Some(_) => {
+              let unhinted : TypedExpr? = Some(
+                check_expr_mut_try(
+                  then_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                  effects, resume_ty, ctx, None, in_try,
+                ),
+              ) catch {
+                FrontendError(_) => None
+              }
+              match unhinted {
+                Some(typed) if typed.ty is ResNever => typed
+                _ =>
+                  check_expr_mut_try(
+                    then_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                    effects, resume_ty, ctx, expected, in_try,
+                  )
+              }
+            }
+            None =>
+              check_expr_mut_try(
+                then_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, None, in_try,
+              )
+          }
           match then_typed.ty {
             ResUnit => ()
             ResNever => ()
@@ -31404,6 +31462,35 @@ fn builtin_string_payload_suberror_decl(name : String) -> SubEnum {
 /// core builtin traits bare). The imported packages' dot calls
 /// dispatch through their own mangled-receiver `builtin_methods`
 /// key, distinct from the main package's bare `Hasher` methods.
+///|
+/// The synthesized `abort` declaration (core's `fn[T] abort(msg :
+/// String) -> T = "%abort"`): packages that call the bare
+/// spelling without a local declaration get this generic
+/// never-returning function instead of the unbound-`T` error, so
+/// `bind_ret_only_from_expected` instantiates it at each call
+/// site. Packages declaring their own `abort` keep theirs.
+fn builtin_abort_funcs() -> Array[SubFunc] {
+  [
+    {
+      name: "abort",
+      type_params: ["T"],
+      constraints: [],
+      params: [("msg", TyString)],
+      param_kinds: [Positional],
+      ret: TyVar("T"),
+      err_ty: None,
+      body: Some(SPrim("%abort", [SVar("msg")])),
+      is_pub: false,
+      intrinsic: None,
+      extern_symbol: None,
+      is_async: false,
+      nocancel_: false,
+      self_mutable: false,
+      receiver: None,
+    },
+  ]
+}
+
 fn builtin_hasher_funcs() -> Array[SubFunc] {
   let make = {
     name: "Hasher::Hasher",
@@ -40587,7 +40674,11 @@ fn check_program(
     }
   }
   let mut has_ref_ctor = false
+  let mut has_user_abort = false
   for func in program.funcs {
+    if func.name == "abort" {
+      has_user_abort = true
+    }
     match func.receiver {
       Some("Ref") =>
         match func.name.split("::").to_array() {
@@ -40655,6 +40746,11 @@ fn check_program(
       []
     } else {
       builtin_ref_funcs()
+    }) +
+    (if has_user_abort {
+      []
+    } else {
+      builtin_abort_funcs()
     }),
     effects: program.effects,
     structs: program.structs,
