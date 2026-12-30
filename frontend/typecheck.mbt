@@ -31065,6 +31065,74 @@ fn builtin_stringbuilder_decl() -> SubStruct {
 }
 
 ///|
+/// Built-in `ArgsLoc` struct (core `autoloc.mbt`):
+/// `pub(all) struct ArgsLoc(Array[SourceLoc?])`, declared only in
+/// the main package of the merged corpus. Imported packages spell
+/// it bare as a `#callsite(autofill(args_loc, loc))` parameter
+/// (`json_inspect`, `Test::snapshot`, `debug_inspect`) and call
+/// `args_loc.to_json()`, so extraction prefixes every reference
+/// to `<alias>__ArgsLoc` with no declaration anywhere. Like
+/// `StringBuilder` / `Ref`, it is injected into the importing
+/// package's surface when referenced — but only when that package
+/// does not declare its own `ArgsLoc` (a local declaration flows
+/// through the ordinary tables). The single positional field is
+/// `Array[Option[SourceLoc]]`, exactly the `TyArray` /
+/// `TyNamedArgs("Option", ...)` shape `extract_type` produces for
+/// `Array[SourceLoc?]`; the tuple struct extracts as an ordinary
+/// positional struct with field `"0"`.
+fn builtin_args_loc_decl() -> SubStruct {
+  {
+    name: "ArgsLoc",
+    type_params: [],
+    fields: [
+      {
+        name: "0",
+        ty: TyArray(TyNamedArgs("Option", [TySourceLoc])),
+        mut_: false,
+        is_priv: false,
+      },
+    ],
+    is_pub: false,
+    derives: [],
+    alias_names: [],
+  }
+}
+
+///|
+/// The synthesized `ArgsLoc::to_json` (core `autoloc.mbt`): the
+/// JSON rendering of the location array, used only in error
+/// messages. The imported packages' bodies call it through dot
+/// dispatch on the injected `alias__ArgsLoc` receiver, so the
+/// synthesized function registers under the mangled receiver and
+/// returns the empty array spelling; the location array's content
+/// never reaches the subset's observable behaviour. The
+/// constructor is deliberately not synthesized: no imported
+/// package constructs `ArgsLoc(...)` (the compiler autofills it
+/// through `#callsite`), so the positional `SStructLit` path
+/// through the injected declaration suffices for call sites that
+/// do spell a literal.
+fn builtin_args_loc_funcs() -> Array[SubFunc] {
+  let to_json = {
+    name: "ArgsLoc::to_json",
+    type_params: [],
+    constraints: [],
+    params: [("self", TyNamed("ArgsLoc"))],
+    param_kinds: [Positional],
+    ret: TyString,
+    err_ty: None,
+    body: Some(SStringLit([91, 93])),
+    is_pub: false,
+    intrinsic: None,
+    extern_symbol: None,
+    is_async: false,
+    nocancel_: false,
+    self_mutable: false,
+    receiver: Some("ArgsLoc"),
+  }
+  [to_json]
+}
+
+///|
 /// The synthesized `StringBuilder` functions (see
 /// `builtin_stringbuilder_decl`): the zero-parameter / `capacity~`
 /// constructor, `write_string`, `write_char` and `to_string`, as
@@ -31803,6 +31871,117 @@ fn resolve_imported_package(
         // from the main package's bare `StringBuilder` injection.
         receiver: match func.receiver {
           Some(_) => Some(imported_name(alias_, "StringBuilder"))
+          None => None
+        },
+      })
+    }
+  }
+  // Built-in `ArgsLoc` (core `autoloc.mbt`, see
+  // `builtin_args_loc_decl`): an imported package that spells
+  // `args_loc~ : ArgsLoc` or destructures `let ArgsLoc(arr) = ...`
+  // extracts every reference under the import alias
+  // (`json__ArgsLoc`) but no declaration of it exists in this
+  // package's own sources — it is declared only in the main
+  // package, which is never merged into imports. Inject the
+  // synthesized declaration and its `ArgsLoc::to_json` function
+  // under the mangled alias so `merge_dependencies` can pull them
+  // in by name, exactly like the `StringBuilder` injection above —
+  // but only when this package actually references `ArgsLoc`, and
+  // never when it declares its own (a local declaration already
+  // flows through the tables above).
+  let mut uses_args_loc = false
+  fn ty_mentions_args_loc(ty : Ty) -> Bool {
+    let names : Array[String] = []
+    collect_ty_names(ty, names)
+    names.contains(imported_name(alias_, "ArgsLoc"))
+  }
+  for decl in imported.structs {
+    for field in decl.fields {
+      if ty_mentions_args_loc(field.ty) {
+        uses_args_loc = true
+      }
+    }
+  }
+  for decl in imported.enums {
+    for variant in decl.variants {
+      for arg_ty in variant.args {
+        if ty_mentions_args_loc(arg_ty) {
+          uses_args_loc = true
+        }
+      }
+    }
+  }
+  for func in imported.funcs {
+    for (_, param_ty) in func.params {
+      if ty_mentions_args_loc(param_ty) {
+        uses_args_loc = true
+      }
+    }
+    if ty_mentions_args_loc(func.ret) {
+      uses_args_loc = true
+    }
+  }
+  for decl in imported.impls {
+    if ty_mentions_args_loc(decl.self_ty) {
+      uses_args_loc = true
+    }
+  }
+  let mut has_own_args_loc = false
+  for decl in imported.structs {
+    if decl.name == imported_name(alias_, "ArgsLoc") {
+      has_own_args_loc = true
+    }
+  }
+  if uses_args_loc && !has_own_args_loc {
+    let injected_decl = builtin_args_loc_decl()
+    private_structs.push({
+      name: imported_name(alias_, injected_decl.name),
+      type_params: injected_decl.type_params,
+      fields: injected_decl.fields,
+      is_pub: false,
+      derives: injected_decl.derives,
+      alias_names: injected_decl.alias_names,
+    })
+    for func in builtin_args_loc_funcs() {
+      let mangled_name = match func.name.split("::").to_array() {
+        [head, rest] =>
+          imported_name(alias_, head.to_string() + "::" + rest.to_string())
+        _ => func.name
+      }
+      let mangled_params : Array[(String, Ty)] = []
+      for (param_name, param_ty) in func.params {
+        mangled_params.push(
+          (
+            param_name,
+            match param_ty {
+              TyNamed(name) if name == "ArgsLoc" =>
+                TyNamed(imported_name(alias_, "ArgsLoc"))
+              other => other
+            },
+          ),
+        )
+      }
+      private_funcs.push({
+        name: mangled_name,
+        type_params: func.type_params,
+        constraints: func.constraints,
+        params: mangled_params,
+        param_kinds: func.param_kinds,
+        ret: func.ret,
+        err_ty: func.err_ty,
+        body: func.body,
+        is_pub: false,
+        intrinsic: func.intrinsic,
+        extern_symbol: func.extern_symbol,
+        is_async: func.is_async,
+        nocancel_: func.nocancel_,
+        self_mutable: func.self_mutable,
+        // Register under the mangled receiver so the imported
+        // package's dot calls (`args_loc.to_json()`) dispatch
+        // through their own `builtin_methods` key, distinct
+        // from the main package's bare `ArgsLoc::to_json`.
+        receiver: match func.receiver {
+          Some(_) => Some(imported_name(alias_, "ArgsLoc"))
           None => None
         },
       })

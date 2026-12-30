@@ -5006,6 +5006,27 @@ fn extract_pattern(
           )
         }
         SPTuple(arg_pats)
+      } else if ctx.tuple_structs.contains(name) {
+        // A positional struct destructuring (`let ArgsLoc(arr) =
+        // ...`): desugar to the closed record pattern over the
+        // positional field names `"0"`, `"1"`, ... that
+        // `extract_struct_decl` registered, mirroring the `SStructLit`
+        // construction path. The declaration is resolved by the
+        // `SPRecord` checking arms against the scrutinee's struct.
+        let arity = ctx.tuple_structs.get(name).unwrap()
+        if arg_pats.length() != arity || labelled_pats.length() != 0 {
+          raise error_at(
+            loc,
+            "'\{constr.name.name}' pattern expects \{arity} field(s) in the subset, got \{arg_pats.length()}",
+          )
+        }
+        let fields : Array[(String, SubPattern)] = []
+        let mut index = 0
+        for arg_pat in arg_pats {
+          fields.push((index.to_string(), arg_pat))
+          index = index + 1
+        }
+        SPRecord(fields, true)
       } else if labelled_pats.length() != 0 {
         SPLabelledConstr(name, arg_pats, labelled_pats, is_open)
       } else {
@@ -18033,6 +18054,21 @@ fn extract_program_with_prefix(
         }
       _ => ()
     }
+  }
+  // The builtin `ArgsLoc` tuple struct (core `autoloc.mbt`,
+  // `pub(all) struct ArgsLoc(Array[SourceLoc?])`): declared only
+  // in the main package, which is never merged into imports, so
+  // an imported package's `ArgsLoc(...)` construction has no
+  // local declaration to register. Seed the arity under this
+  // package's type prefix so the `Constr` arm desugars it to an
+  // `SStructLit` exactly like a declared tuple struct; the
+  // declaration itself is injected by `resolve_imported_package`
+  // (see `builtin_args_loc_decl`). A package declaring its own
+  // `ArgsLoc` has already registered it in the first pass above
+  // and keeps its own arity.
+  let args_loc_key = decl_type_prefix(ctx) + "ArgsLoc"
+  if !ctx.tuple_structs.contains(args_loc_key) {
+    ctx.tuple_structs.set(args_loc_key, 1)
   }
   // Type aliases are collected in a first pass (like constants) so
   // a function may use an alias declared after it. Each target is
