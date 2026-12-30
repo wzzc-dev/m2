@@ -9011,7 +9011,12 @@ fn check_range_endpoint(
       }
     SPIntLit(_) =>
       match expected {
-        TyInt | TyInt16 | TyUInt16 | TyByte => ()
+        // `UInt` is the unsigned `Int` width (both are i32
+        // containers): core's `Char::to_int()` returns `UInt`
+        // and its ranges use plain literals (`0..<=0xFF`), so an
+        // unsuffixed bound is a valid `UInt` bound, lowered as an
+        // i32 constant with unsigned compares.
+        TyInt | TyUInt | TyInt16 | TyUInt16 | TyByte => ()
         _ =>
           raise FrontendError(
             "integer range bound cannot match a \{ty_name(expected)} scrutinee",

@@ -78,6 +78,26 @@ test "range patterns: unsigned, 64-bit and char widths" {
 }
 
 ///|
+test "range patterns: unsuffixed integer bounds on a UInt scrutinee" {
+  // Core's `Char::to_int()` returns `UInt` and its `to_hex` match
+  // spells the bounds as plain literals (`0..<=0xFF`,
+  // `_..<=0xFFFF`); `UInt` is the unsigned i32 width, so an
+  // unsuffixed bound is a valid `UInt` bound, lowered as an i32
+  // constant with unsigned compares.
+  let source =
+    #|fn to_hex_class(code : UInt) -> Int {
+    #|  match code {
+    #|    0..<=0xFF => 1
+    #|    _..<=0xFFFF => 2
+    #|    _ => 3
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "icmp uge i32")
+  assert_has(ir, "icmp ule i32")
+}
+
+///|
 test "range patterns: rejected shapes" {
   // Non-constant bound.
   let var_bound =
