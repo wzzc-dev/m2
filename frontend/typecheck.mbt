@@ -8220,6 +8220,21 @@ fn primitive_method_prim(
 }
 
 ///|
+/// Whether `method` is one of the six unchecked multi-byte
+/// `Bytes::unsafe_read_uint*` intrinsics.
+fn is_unsafe_read_uint_method(method : String) -> Bool {
+  match method {
+    "unsafe_read_uint16_le"
+    | "unsafe_read_uint16_be"
+    | "unsafe_read_uint32_le"
+    | "unsafe_read_uint32_be"
+    | "unsafe_read_uint64_le"
+    | "unsafe_read_uint64_be" => true
+    _ => false
+  }
+}
+
+///|
 /// Whether `method` is covered by `primitive_method_prim` for
 /// some receiver (used to gate the hint-free receiver re-check
 /// in `SMethodCall`).
@@ -26431,6 +26446,41 @@ fn check_expr_mut_try(
             None => ()
           }
         _ => ()
+      }
+      // `Bytes::unsafe_read_uint*` are `#intrinsic` declarations
+      // with no `builtin_methods` registration (their synthesized
+      // bodies are consumed in place as `SBytesReadInt`); a dot
+      // call on a Bytes / FixedArray[Byte] receiver routes through
+      // the intrinsic node instead. `BytesView::unsafe_read_uint*`
+      // are ordinary declared methods and fall through to the
+      // `builtin_methods` dispatch below.
+      if is_unsafe_read_uint_method(method) {
+        match receiver_typed.ty {
+          ResBytes | ResFixedArray(_) =>
+            if arguments.length() == 1 && labelled.length() == 0 {
+              return check_expr_mut_try(
+                SBytesReadInt(
+                  receiver,
+                  arguments[0],
+                  bytes_int_kind("%bytes." + method),
+                ),
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                expected,
+                in_try,
+              )
+            }
+          _ => ()
+        }
       }
       match builtin_receiver_of(receiver_typed.ty, ctx) {
         Some(recv) =>

@@ -12673,6 +12673,23 @@ fn extract_expr(
             method_name.name == "unsafe_read_uint64_be" {
             // core `Bytes::unsafe_read_uint*` (`#intrinsic`): exactly
             // one positional index; receiver validation at typecheck.
+            // `BytesView::unsafe_read_uint*` are ordinary declared
+            // `Type::method`s (they delegate through `bytes()` with
+            // an offset), so a `BytesView` receiver routes through
+            // `SMethodCall` and the declared signature resolves the
+            // call instead of the Bytes/FixedArray[Byte] intrinsic
+            // node. The arities table is pre-seeded for every
+            // `Type::method` before extraction, so this sees the
+            // declaration regardless of order.
+            if has_builtin_method_on_head(ctx, "BytesView", method_name.name) {
+              let (positional, labelled) = extract_call_args(args, loc, ctx)
+              return SMethodCall(
+                extract_expr(self, ctx),
+                method_name.name,
+                positional,
+                labelled,
+              )
+            }
             if args.length() != 1 {
               raise error_at(
                 loc, "'.unsafe_read_uint*()' takes exactly one argument in the subset",
