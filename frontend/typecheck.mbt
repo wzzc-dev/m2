@@ -1247,6 +1247,22 @@ fn bind_ret_from_expected_early(
                   }
                 _ => false
               }
+            // `Array[T]` extracts to `TyArray`, not a named generic
+            // (core's `Array::unsafe_make_uninit(len) -> Array[T]`);
+            // the expected `Array[T]` context determines `T` when
+            // no argument does.
+            TyArray(elem_var) =>
+              match expected_ty {
+                ResArray(expected_elem) =>
+                  match elem_var {
+                    TyVar(var_name) if !bindings.contains(var_name) => {
+                      bindings.set(var_name, res_to_ty(expected_elem))
+                      true
+                    }
+                    _ => false
+                  }
+                _ => false
+              }
             TyNamedArgs(base, args) if args.length() == sig.type_params.length() => {
               let key = res_name(expected_ty)
               let head = base + "__"
@@ -4357,6 +4373,29 @@ fn bind_ret_only_from_expected(
                 TySet(elem_var) =>
                   match expected_ty {
                     ResSet(expected_elem) =>
+                      match elem_var {
+                        TyVar(var_name) if var_name == type_param =>
+                          bindings.set(type_param, res_to_ty(expected_elem))
+                        _ => ()
+                      }
+                    _ => ()
+                  }
+                TyUninitializedArray(elem_var) => {
+                  match expected_ty {
+                    ResUninitializedArray(expected_elem) =>
+                      match elem_var {
+                        TyVar(var_name) if var_name == type_param =>
+                          bindings.set(type_param, res_to_ty(expected_elem))
+                        _ => ()
+                      }
+                    _ => ()
+                  }
+                }
+                // `Array[T]` extracts to `TyArray` (builtin head),
+                // mirroring the `TyUninitializedArray` arm above.
+                TyArray(elem_var) =>
+                  match expected_ty {
+                    ResArray(expected_elem) =>
                       match elem_var {
                         TyVar(var_name) if var_name == type_param =>
                           bindings.set(type_param, res_to_ty(expected_elem))
@@ -24803,6 +24842,58 @@ fn check_expr_mut_try(
       // expectation, fall back to the unique non-generic struct
       // declaration whose field names match exactly (core's
       // `let waiter = { coro: ..., index: -1, ... }`).
+      // Core's `Array::unsafe_make_uninit` body is the anonymous
+      // shell literal `{ buf: UninitializedArray::make(len), len }`
+      // under an `Array[T]` expectation: the two fields are the
+      // builtin shell, not a named struct. Recognize the exact
+      // shape (a `buf` field plus a `len` field, no others) and
+      // desugar it through the dedicated `SArrayUnsafeMakeUninit`
+      // node — the same lowering the qualified call form uses —
+      // taking the length from the `len` field, whose pun form
+      // (`{ ..., len, }`) is the corpus spelling.
+      match expected {
+        Some(ResArray(elem)) =>
+          if fields.length() == 2 &&
+            fields.any(fn(pair) { pair.0 == "buf" }) &&
+            fields.any(fn(pair) { pair.0 == "len" }) {
+            let mut len_expr : SubExpr? = None
+            let mut buf_expr : SubExpr? = None
+            for pair in fields {
+              match pair.0 {
+                "len" => len_expr = Some(pair.1)
+                "buf" => buf_expr = Some(pair.1)
+                _ => ()
+              }
+            }
+            // The `buf` field must be the `UninitializedArray::make`
+            // call; anything else is not the shell shape and falls
+            // through to the generic rejection below. The call may
+            // extract as `SUninitMake` (the builtin constructor
+            // fallback) or as an `SCall` to the declared intrinsic
+            // (`ctx.intrinsic_methods` wins in the qualified-call
+            // arm); both spellings allocate the same payload, and
+            // the shell lowering does both steps, so only the
+            // `len` field's expression is carried forward.
+            let is_uninit_make = match buf_expr {
+              Some(SUninitMake(_)) => true
+              Some(SCall(name, args)) if name == "UninitializedArray::make" &&
+                args.length() == 1 => true
+              _ => false
+            }
+            if is_uninit_make {
+              match len_expr {
+                Some(len_value) =>
+                  return check_expr_mut_try(
+                    SArrayUnsafeMakeUninit(len_value),
+                    env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                    effects, resume_ty, ctx, Some(ResArray(elem)), in_try,
+                  )
+                None => ()
+              }
+            }
+          }
+        _ => ()
+      }
       let type_name = match expected {
         Some(ResStruct(name)) => name
         _ =>
