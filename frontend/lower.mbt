@@ -4409,17 +4409,14 @@ fn Lowerer::lower_expr(
       // the narrower one), float->float is extension/truncation,
       // and integer->float / float->integer use the typed
       // SI/UI conversions. Narrow results restore the
-      // `normalize_int16` invariant.
+      // `normalize_int16` invariant. The result type comes from
+      // the checked expression (a numeric `expected` context may
+      // have redirected the conversion, e.g. `UInt64(0)` in a
+      // `UInt` slot), not from the spelling alone.
       let value = self.lower_as_value(
         argument, env, mut_env, loops, "'\{name}(...)' argument",
       )
-      let target = match prim_conv_result(name) {
-        Some(target) => target
-        None =>
-          raise FrontendError(
-            "internal lowering error: unknown primitive type '\{name}'",
-          )
-      }
+      let target = expr.ty
       let converted = match (argument.ty, target) {
         (ResFloat, ResDouble) =>
           self.builder.createFPExt(value, self.f64_ty)

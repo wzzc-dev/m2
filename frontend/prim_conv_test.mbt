@@ -16,3 +16,13 @@ test "bare primitive-type conversions extract and lower" {
   assert_true(ir.contains("define i32 @convert16"))
   assert_true(ir.contains("define float @convert_float"))
 }
+
+let prim_conv_ctx_source : String =
+  #|fn make_u32() -> FixedArray[UInt] {
+  #|  FixedArray::make(3, UInt64(0))
+  #|}
+
+test "primitive conversion lands in a numeric expected context" {
+  let ir = ir_of(prim_conv_ctx_source)
+  assert_true(ir.contains("define ptr @make_u32"))
+}

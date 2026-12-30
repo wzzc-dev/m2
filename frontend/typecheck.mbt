@@ -17473,32 +17473,34 @@ fn check_expr_mut_try(
       // the target type directly (core `UInt64(0xffff_ffff_ffff_ffff)`
       // takes the value as `UInt64`), bypassing the plain `Int`
       // range check a bare literal would hit.
-      let typed = match (argument, target) {
-        (SIntWideLit(_) | SIntOverflowLit | SIntUInt64Lit(_), _) =>
-          check_expr_mut_try(
-            argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, Some(target), in_try,
-          )
-        _ =>
-          check_expr_mut_try(
-            argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
-          )
+      // A numeric `expected` context for the *result* (e.g.
+      // `FixedArray::make(len, UInt64(0))` against a
+      // `FixedArray[UInt]` annotation) makes the conversion land
+      // in that type instead: the argument is checked at the
+      // named type and the conversion reinterprets its bits,
+      // exactly as the bare literal form would.
+      let result_ty = match expected {
+        Some(ctx_ty) if is_prim_conv_source(ctx_ty) && !res_eq(ctx_ty, target) => ctx_ty
+        _ => target
       }
+      let typed = check_expr_mut_try(
+        argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, Some(target), in_try,
+      )
       match typed.ty {
         ResFloat | ResDouble =>
-          match target {
+          match result_ty {
             ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 =>
               raise FrontendError(
                 "'\{name}(...)' does not accept a floating-point argument in the subset, found \{res_name(typed.ty)}",
               )
-            _ => mk(TEPrimConv(name, typed), target)
+            _ => mk(TEPrimConv(name, typed), result_ty)
           }
         _ if !is_prim_conv_source(typed.ty) =>
           raise FrontendError(
             "'\{name}(...)' only supports numeric arguments in the subset, found \{res_name(typed.ty)}",
           )
-        _ => mk(TEPrimConv(name, typed), target)
+        _ => mk(TEPrimConv(name, typed), result_ty)
       }
     }
     SByteConv(argument) => {
