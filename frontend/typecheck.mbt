@@ -994,6 +994,101 @@ priv struct TypedExpr {
 }
 
 ///|
+/// Replace every `TEVar(name)` in a checked default expression
+/// with the already-checked argument value bound to that
+/// parameter name at the call site (defaults evaluate at the
+/// call site, so `len~ : Int32 = self.length()` reads the
+/// receiver argument). Nodes outside the shapes a default
+/// expression takes are returned unchanged.
+fn subst_te_var(
+  expr : TypedExpr,
+  name : String,
+  replacement : TypedExpr,
+) -> TypedExpr {
+  match expr.kind {
+    TEVar(var_name) if var_name == name => replacement
+    TECall(func_name, args) => {
+      let new_args : Array[TypedExpr] = []
+      for arg in args {
+        new_args.push(subst_te_var(arg, name, replacement))
+      }
+      mk(TECall(func_name, new_args), expr.ty)
+    }
+    TECallExpr(callee, args) => {
+      let new_args : Array[TypedExpr] = []
+      for arg in args {
+        new_args.push(subst_te_var(arg, name, replacement))
+      }
+      mk(
+        TECallExpr(subst_te_var(callee, name, replacement), new_args),
+        expr.ty,
+      )
+    }
+    TEBin(op, lhs, rhs) =>
+      mk(
+        TEBin(op, subst_te_var(lhs, name, replacement), subst_te_var(rhs, name, replacement)),
+        expr.ty,
+      )
+    TEUn(op, operand) => mk(TEUn(op, subst_te_var(operand, name, replacement)), expr.ty)
+    TEIf(cond, then_expr, else_opt) => {
+      let new_else = match else_opt {
+        Some(else_expr) => Some(subst_te_var(else_expr, name, replacement))
+        None => None
+      }
+      mk(
+        TEIf(
+          subst_te_var(cond, name, replacement),
+          subst_te_var(then_expr, name, replacement),
+          new_else,
+        ),
+        expr.ty,
+      )
+    }
+    TEIndexGet(target, index) =>
+      mk(
+        TEIndexGet(
+          subst_te_var(target, name, replacement),
+          subst_te_var(index, name, replacement),
+        ),
+        expr.ty,
+      )
+    TEField(target, field, type_name) => mk(TEField(subst_te_var(target, name, replacement), field, type_name), expr.ty)
+    TEArrayLit(elements) => {
+      let new_elements : Array[TypedExpr] = []
+      for element in elements {
+        new_elements.push(subst_te_var(element, name, replacement))
+      }
+      mk(TEArrayLit(new_elements), expr.ty)
+    }
+    TEEnumConstr(instance, variant, args) => {
+      let new_args : Array[TypedExpr] = []
+      for arg in args {
+        new_args.push(subst_te_var(arg, name, replacement))
+      }
+      mk(TEEnumConstr(instance, variant, new_args), expr.ty)
+    }
+    TESeq(parts, last) => {
+      let new_parts : Array[TypedExpr] = []
+      for part in parts {
+        new_parts.push(subst_te_var(part, name, replacement))
+      }
+      mk(TESeq(new_parts, subst_te_var(last, name, replacement)), expr.ty)
+    }
+    TELet(binder, rhs, body) =>
+      mk(
+        TELet(binder, subst_te_var(rhs, name, replacement), subst_te_var(body, name, replacement)),
+        expr.ty,
+      )
+    TEStringToView(target) => mk(TEStringToView(subst_te_var(target, name, replacement)), expr.ty)
+    TEBytesToView(target) => mk(TEBytesToView(subst_te_var(target, name, replacement)), expr.ty)
+    TELength(target) => mk(TELength(subst_te_var(target, name, replacement)), expr.ty)
+    TEArrayLen(target) => mk(TEArrayLen(subst_te_var(target, name, replacement)), expr.ty)
+    TEArrayBuf(target) => mk(TEArrayBuf(subst_te_var(target, name, replacement)), expr.ty)
+    _ => expr
+  }
+}
+
+///|
 /// Resolve a labelled/optional call against a callee signature.
 /// `names` are the parameter names parallel to `sig.params` /
 /// `sig.param_kinds`. Positional arguments fill `Positional`
@@ -1565,6 +1660,30 @@ fn check_generic_labelled_args(
         typed_args.push(typed)
       }
       _ => {
+        // A filled-in default may reference earlier parameters
+        // (`len~ : Int32 = self.length()`): evaluate it in an
+        // environment extended with the already-checked arguments
+        // under their declared names, so the receiver and any
+        // earlier values resolve at the call site.
+        let arg_env = if kind == "default" {
+          let extended : Map[String, Ty] = Map([])
+          for (k, v) in env {
+            extended.set(k, v)
+          }
+          let mut checked_index = 0
+          for typed_arg in typed_args {
+            if checked_index < raw_sig.param_names.length() {
+              extended.set(
+                raw_sig.param_names[checked_index],
+                res_to_ty(typed_arg.ty),
+              )
+            }
+            checked_index = checked_index + 1
+          }
+          extended
+        } else {
+          env
+        }
         let substituted = subst_ty(
           raw_sig.params[param_index],
           raw_sig.type_params,
@@ -1609,10 +1728,24 @@ fn check_generic_labelled_args(
             }
           }
         }
-        let typed = check_expr_mut_try(
-          arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        let mut typed = check_expr_mut_try(
+          arg, arg_env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
           resume_ty, ctx, param_hint, in_try,
         )
+        // A default's `TEVar` references to earlier parameters
+        // must become the checked argument values, or lowering
+        // reports an unbound variable.
+        if kind == "default" {
+          let mut checked_index = 0
+          for checked_arg in typed_args {
+            if checked_index < raw_sig.param_names.length() {
+              typed = subst_te_var(
+                typed, raw_sig.param_names[checked_index], checked_arg,
+              )
+            }
+            checked_index = checked_index + 1
+          }
+        }
         // Core's implicit array -> `ArrayView` coercion, against
         // the substituted parameter (an `ArrayView[T]` parameter
         // whose `T` the receiver / earlier arguments bound).
@@ -1795,10 +1928,45 @@ fn check_resolved_labelled_args(
             _ => None
           }
         }
-        let typed = check_expr_mut_try(
-          arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        // A filled-in default may reference earlier parameters
+        // (`len~ : Int32 = self.length()`): evaluate it in an
+        // environment extended with the already-checked arguments
+        // under their declared names.
+        let arg_env = if kind == "default" {
+          let extended : Map[String, Ty] = Map([])
+          for (k, v) in env {
+            extended.set(k, v)
+          }
+          let mut checked_index = 0
+          for typed_arg in typed_args {
+            if checked_index < sig.param_names.length() {
+              extended.set(
+                sig.param_names[checked_index],
+                res_to_ty(typed_arg.ty),
+              )
+            }
+            checked_index = checked_index + 1
+          }
+          extended
+        } else {
+          env
+        }
+        let mut typed = check_expr_mut_try(
+          arg, arg_env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
           resume_ty, ctx, hint, in_try,
         )
+        // A default's `TEVar` references to earlier parameters
+        // must become the checked argument values, or lowering
+        // reports an unbound variable.
+        if kind == "default" {
+          let mut checked_index = 0
+          for checked_arg in typed_args {
+            if checked_index < sig.param_names.length() {
+              typed = subst_te_var(typed, sig.param_names[checked_index], checked_arg)
+            }
+            checked_index = checked_index + 1
+          }
+        }
         let typed = coerce_array_to_view(typed, inner)
         expect_iter_arg(
           typed.ty,
@@ -13986,6 +14154,42 @@ fn check_expr_mut_try(
           seen, effects, resume_ty, ctx, in_try, name,
         )
         mk(TECall(name, typed_args), ty_to_res(raw_sig.ret))
+      } else if has_optional_param(raw_sig) {
+        // Generic callee with `Optional` / `QuestionOptional`
+        // parameters called positionally with fewer arguments
+        // (e.g. `Array::blit_to(src, dst, len=6)` reaches this
+        // path through `SLabelledCall`, but `Array::blit_to(src,
+        // dst)` does not): fill the missing parameters from their
+        // defaults and bind the type parameters from the resolved
+        // arguments, like the generic labelled path below.
+        let ordered = resolve_labelled_args(
+          raw_sig.param_names,
+          raw_sig,
+          arguments,
+          [],
+          name,
+          false,
+        )
+        let (typed_args, instance, ret_res) = check_generic_labelled_args(
+          ordered,
+          raw_sig,
+          env,
+          mut_env,
+          loops,
+          sigs,
+          ret_ty,
+          generic,
+          records,
+          seen,
+          effects,
+          resume_ty,
+          ctx,
+          expected,
+          in_try,
+          name,
+          Map([]),
+        )
+        mk(TECall(instance, typed_args), ret_res)
       } else {
         if arguments.length() != raw_sig.params.length() {
           raise FrontendError(
