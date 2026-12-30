@@ -31133,6 +31133,39 @@ fn builtin_args_loc_funcs() -> Array[SubFunc] {
 }
 
 ///|
+/// Built-in `InspectError` suberror (core `inspect.mbt`):
+/// `pub(all) suberror InspectError { InspectError(String) }`,
+/// declared only in the main package of the merged corpus.
+/// Imported packages spell it bare as a `raise` error type
+/// (`-> Unit raise InspectError`), raise it, and match on it
+/// (`impl Debug for InspectError`), so extraction prefixes every
+/// reference to `<alias>__InspectError` with no declaration
+/// anywhere. Like `ArgsLoc` / `StringBuilder`, it is injected
+/// into the importing package's surface when referenced — but
+/// only when that package does not declare its own `InspectError`.
+/// The declaration keeps `is_suberror: true` so `raise` and
+/// `Error`-scrutinee patterns resolve the variant through the
+/// suberror channel, exactly as the main package's declaration.
+fn builtin_inspect_error_decl() -> SubEnum {
+  {
+    name: "InspectError",
+    type_params: [],
+    variants: [
+      {
+        name: "InspectError",
+        args: [TyString],
+        arg_labels: [None],
+        arg_mut: [false],
+      },
+    ],
+    is_pub: false,
+    derives: [],
+    is_suberror: true,
+    alias_names: [],
+  }
+}
+
+///|
 /// The synthesized `StringBuilder` functions (see
 /// `builtin_stringbuilder_decl`): the zero-parameter / `capacity~`
 /// constructor, `write_string`, `write_char` and `to_string`, as
@@ -31986,6 +32019,87 @@ fn resolve_imported_package(
         },
       })
     }
+  }
+  // Built-in `InspectError` suberror (core `inspect.mbt`, see
+  // `builtin_inspect_error_decl`): an imported package that
+  // declares `-> Unit raise InspectError`, raises it, or
+  // implements a trait for it extracts every reference under the
+  // import alias (`json__InspectError`) but no declaration of it
+  // exists in this package's own sources — it is declared only
+  // in the main package, which is never merged into imports.
+  // Inject the synthesized suberror declaration under the mangled
+  // alias so `merge_dependencies` can pull it in by name, exactly
+  // like the `ArgsLoc` injection above — but only when this
+  // package actually references `InspectError` (including as a
+  // function's `err_ty`), and never when it declares its own.
+  let mut uses_inspect_error = false
+  fn ty_mentions_inspect_error(ty : Ty) -> Bool {
+    let names : Array[String] = []
+    collect_ty_names(ty, names)
+    names.contains(imported_name(alias_, "InspectError"))
+  }
+  for decl in imported.structs {
+    for field in decl.fields {
+      if ty_mentions_inspect_error(field.ty) {
+        uses_inspect_error = true
+      }
+    }
+  }
+  for decl in imported.enums {
+    for variant in decl.variants {
+      for arg_ty in variant.args {
+        if ty_mentions_inspect_error(arg_ty) {
+          uses_inspect_error = true
+        }
+      }
+    }
+  }
+  for func in imported.funcs {
+    for (_, param_ty) in func.params {
+      if ty_mentions_inspect_error(param_ty) {
+        uses_inspect_error = true
+      }
+    }
+    if ty_mentions_inspect_error(func.ret) {
+      uses_inspect_error = true
+    }
+    match func.err_ty {
+      Some(err_ty) if ty_mentions_inspect_error(err_ty) =>
+        uses_inspect_error = true
+      _ => ()
+    }
+  }
+  for decl in imported.impls {
+    if ty_mentions_inspect_error(decl.self_ty) {
+      uses_inspect_error = true
+    }
+  }
+  let mut has_own_inspect_error = false
+  for decl in imported.enums {
+    if decl.name == imported_name(alias_, "InspectError") {
+      has_own_inspect_error = true
+    }
+  }
+  if uses_inspect_error && !has_own_inspect_error {
+    let injected_decl = builtin_inspect_error_decl()
+    let injected_variants : Array[SubVariant] = []
+    for variant in injected_decl.variants {
+      injected_variants.push({
+        name: imported_name(alias_, variant.name),
+        args: variant.args,
+        arg_labels: variant.arg_labels,
+        arg_mut: variant.arg_mut,
+      })
+    }
+    private_enums.push({
+      name: imported_name(alias_, injected_decl.name),
+      type_params: injected_decl.type_params,
+      variants: injected_variants,
+      is_pub: false,
+      derives: injected_decl.derives,
+      is_suberror: injected_decl.is_suberror,
+      alias_names: injected_decl.alias_names,
+    })
   }
   let traits : Array[SubTrait] = []
   let private_traits : Array[SubTrait] = []
