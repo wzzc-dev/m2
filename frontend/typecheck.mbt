@@ -4020,6 +4020,14 @@ fn type_has_trait_impl(
       _ => false
     }
   }
+  // A trait object `&Trait` satisfies the constraint on its own
+  // trait: the object is a value of the trait (the interpolation
+  // writer hole passes `&Logger` where a `[T : Logger]` method
+  // expects its `T`).
+  match concrete {
+    TyObject(name) if name == trait_name => return true
+    _ => ()
+  }
   // Bindings from a receiver-type decode (`decode_instance_args`)
   // are `TyNamed` instance names (`Box__Int`); the impl table is
   // keyed by the same names, so accept `TyNamed` alongside the
@@ -7486,6 +7494,17 @@ fn check_trait_object_method(
   ctx : CheckCtx,
   in_try : Bool,
 ) -> TypedExpr raise FrontendError {
+  // A `&Trait::method` `Type::method` declaration (core's
+  // `&Logger::write_object`) is not a trait method: dispatch it
+  // through the builtin-method table, like any other declared
+  // `Type::method`, before the trait declaration is consulted.
+  if ctx.builtin_methods.contains(builtin_method_key("&" + trait_name, method)) {
+    return check_builtin_method_call(
+      "&" + trait_name, method, receiver_typed, arguments, [], env, mut_env,
+      loops, sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx,
+      None, in_try,
+    )
+  }
   let trait_decl = match lookup_trait_decl(ctx, trait_name) {
     Some(decl) => decl
     None =>
@@ -12052,6 +12071,30 @@ fn infer_closure_param_from_calls(
         }
         _ => None
       }
+    // A plain call passing the parameter as an argument
+    // (`build_path(parent, cb)`, `write_token(cb, key)`): the
+    // callee's declared parameter type at that position pins the
+    // parameter (an interpolation hole's writer is `&Logger`).
+    SCall(name, arguments) =>
+      match sigs.get(name) {
+        Some(sig) => {
+          let mut index = 0
+          for arg in arguments {
+            match arg {
+              SVar(arg_name) if arg_name == param_name =>
+                if index < sig.params.length() {
+                  return infer_param_ty_from_decl_param(
+                    sig.params[index], sig.constraints, ctx,
+                  )
+                }
+              _ => ()
+            }
+            index = index + 1
+          }
+          None
+        }
+        None => None
+      }
     SSeq(exprs, last_expr) => {
       for e in exprs {
         match
@@ -12171,7 +12214,192 @@ fn infer_closure_param_from_calls(
         value, param_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
         effects, resume_ty, ctx,
       )
+    // A method call passing the parameter as an argument
+    // (`self.filename.escape_to(sb)`, `self.escape_to(cb)`): the
+    // method's declared parameter type at that position pins the
+    // parameter (an interpolation hole's writer is `&Logger`, or
+    // a `[T : Logger]` generic's trait-object spelling). The
+    // receiver itself may be the parameter (`cb.write_object(x)`):
+    // a trait-object method's self type is the object type.
+    SMethodCall(receiver, method, arguments, labelled) =>
+      infer_param_ty_from_method_call(
+        receiver, method, arguments, labelled, param_name, env, mut_env, loops,
+        sigs, ret_ty, generic, records, seen, effects, resume_ty, ctx,
+      )
     _ => None
+  }
+}
+
+///|
+/// Infer an unannotated closure parameter's type from a method
+/// call in the closure body: the parameter appears either as a
+/// positional argument (its type is the method's parameter at that
+/// position, after the receiver) or as the receiver itself (its
+/// type is the method's self type, a trait object for
+/// `&Trait::method`). Returns `None` when the call does not pin
+/// the parameter down; the caller then falls back to recursing
+/// into the receiver and arguments.
+fn infer_param_ty_from_method_call(
+  receiver : SubExpr,
+  method : String,
+  arguments : Array[SubExpr],
+  labelled : Array[(String, SubExpr, Bool)],
+  param_name : String,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+) -> Ty? raise FrontendError {
+  // The parameter is the receiver itself (`cb.write_object(x)`):
+  // only a trait-object method (`&Trait::method`) takes the
+  // parameter as its receiver, and its self type is the object
+  // type. Scan the registered builtin methods for a unique one
+  // with this name whose first parameter is a trait object.
+  match receiver {
+    SVar(receiver_name) if receiver_name == param_name => {
+      let mut found : Ty? = None
+      for (_, func) in ctx.builtin_methods.iter() {
+        let parts = func.name.split("::").to_array()
+        if parts.length() == 0 || parts[parts.length() - 1] != method {
+          continue
+        }
+        match sigs.get(func.name) {
+          Some(sig) if sig.params.length() != 0 =>
+            match sig.params[0] {
+              TyObject(_) if found is None => found = Some(sig.params[0])
+              TyObject(_) => found = None
+              _ => ()
+            }
+          _ => ()
+        }
+      }
+      return found
+    }
+    _ => ()
+  }
+  // A declared `Type::method` on a concrete receiver type:
+  // `builtin_methods` is keyed by the receiver's base name, which
+  // only the receiver's checked type supplies.
+  let receiver_typed = check_expr_mut_try(
+    receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+    resume_ty, ctx, None, false,
+  )
+  match builtin_receiver_of(receiver_typed.ty, ctx) {
+    Some(recv) =>
+      match ctx.builtin_methods.get(builtin_method_key(recv, method)) {
+        Some(func) =>
+          match sigs.get(func.name) {
+            Some(sig) => {
+              let mut index = 0
+              for arg in arguments {
+                match arg {
+                  SVar(arg_name) if arg_name == param_name =>
+                    if index + 1 < sig.params.length() {
+                      return infer_param_ty_from_decl_param(
+                        sig.params[index + 1], sig.constraints, ctx,
+                      )
+                    }
+                  _ => ()
+                }
+                index = index + 1
+              }
+              None
+            }
+            None => None
+          }
+        None => None
+      }
+    None => None
+  }
+}
+
+///|
+/// Check a function-valued interpolation hole (`\{sb => ...}`) as a
+/// writer callback: allocate a fresh `StringBuilder`, invoke the
+/// closure with it cast to `&logger_name`, and read the builder's
+/// string. The closure is re-checked with the `ResFn([TyObject],
+/// ResUnit, None)` shape so its unannotated parameter is filled by
+/// `infer_closure_param_from_calls`; the call then goes through the
+/// ordinary `SCallExpr` path against the cast's `ResObject` type.
+fn check_writer_hole(
+  closure : SubExpr,
+  logger_name : String,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  in_try : Bool,
+) -> TypedExpr raise FrontendError {
+  ctx.stringbuilder_used = true
+  let body = SSeq(
+    [
+      SCallExpr(
+        closure,
+        [SCast(SVar("__interp_builder"), TyObject(logger_name))],
+      ),
+    ],
+    SMethodCall(SVar("__interp_builder"), "to_string", [], []),
+  )
+  check_expr_mut_try(
+    SLet(
+      "__interp_builder",
+      Some(TyStruct("StringBuilder")),
+      SCall("StringBuilder", []),
+      body,
+    ),
+    env,
+    mut_env,
+    loops,
+    sigs,
+    ret_ty,
+    generic,
+    records,
+    seen,
+    effects,
+    resume_ty,
+    ctx,
+    None,
+    in_try,
+  )
+}
+
+///|
+/// Resolve a declared parameter type for an unannotated closure
+/// parameter inferred from a call site. A bare type variable
+/// constrained by a trait (`[T : Logger] fn ... (logger : T)`) is
+/// the interpolation writer: the hole's callback receives a trait
+/// object of that trait (`&Logger`), not the bare variable, so it
+/// becomes `TyObject(trait)`. A type variable with no trait
+/// constraint cannot be pinned down and yields `None`.
+fn infer_param_ty_from_decl_param(
+  param_ty : Ty,
+  constraints : Array[(String, String)],
+  ctx : CheckCtx,
+) -> Ty? raise FrontendError {
+  match param_ty {
+    TyVar(var_name) => {
+      for (bound_var, trait_name) in constraints {
+        if bound_var == var_name {
+          return Some(TyObject(trait_name))
+        }
+      }
+      None
+    }
+    _ => Some(resolve_decl_ty(param_ty, ctx))
   }
 }
 
@@ -18585,6 +18813,28 @@ fn check_expr_mut_try(
       }
     }
     SToString(target) => {
+      // A function-valued interpolation hole (`\{sb => ...}`): the
+      // hole is a writer callback, not a value. Invoke it once with
+      // a fresh `StringBuilder` cast to `&Logger` and take the
+      // builder's string. The callback's parameter type is pinned
+      // by the `SClosure` inference (a `&Logger` from the call in
+      // the body); a function value of any other shape stays an
+      // error below.
+      match target {
+        SClosure(_, _, NoEffect, _) =>
+          match check_expr_mut_try(
+            target, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, None, in_try,
+          ).ty {
+            ResFn([ResObject(logger_name)], ResUnit, None) =>
+              return check_writer_hole(
+                target, logger_name, env, mut_env, loops, sigs, ret_ty, generic,
+                records, seen, effects, resume_ty, ctx, in_try,
+              )
+            _ => ()
+          }
+        _ => ()
+      }
       let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
