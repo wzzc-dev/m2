@@ -9306,7 +9306,11 @@ fn check_range_endpoint(
       }
     SPCharLit(_) =>
       match expected {
-        TyChar => ()
+        // `Array[Int]` holds UTF-16 code units, so a char range
+        // bound matches an `Int` scrutinee by its code unit (same
+        // as char literal patterns); lowering compares the i32
+        // code unit directly.
+        TyChar | TyInt => ()
         _ =>
           raise FrontendError(
             "char range bound cannot match a \{ty_name(expected)} scrutinee",

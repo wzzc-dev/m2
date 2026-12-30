@@ -25,6 +25,37 @@ test "char literal patterns match an Int scrutinee by code unit" {
 }
 
 ///|
+test "char range bounds match an Int scrutinee by code unit" {
+  // Same UTF-16 code unit shape as the literal test: a char
+  // range bound on an `Array[Int]` element compares code units.
+  let source =
+    #|fn bucket(unit : Int) -> Int {
+    #|  match unit {
+    #|    'a'..='z' => 1
+    #|    'A'..='Z' => 2
+    #|    '0'..='9' => 3
+    #|    _ => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @bucket(i32 %unit)")
+}
+
+test "char range bound still rejects other scrutinee types" {
+  let source =
+    #|fn f(n : Int64) -> Int {
+    #|  match n {
+    #|    'a'..='z' => 1
+    #|    _ => 0
+    #|  }
+    #|}
+  expect_failure(
+    source,
+    "char range bound cannot match a Int64 scrutinee",
+  )
+}
+
+///|
 test "char literal pattern still rejects other scrutinee types" {
   let source =
     #|fn f(n : Int64) -> Int {
