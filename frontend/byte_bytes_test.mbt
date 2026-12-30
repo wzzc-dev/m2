@@ -294,7 +294,7 @@ test "byte / bytes typing rejects bad shapes" {
     "fn f(x : Int) -> Bytes { Bytes::make(2, x) }", "'Bytes::make' initial value must be a Byte",
   )
   expect_failure(
-    "fn f(xs : Array[Int]) -> Bytes { Bytes::from_array(xs) }", "'Bytes::from_array' requires an Array[Byte], ArrayView[Byte] or MutArrayView[Byte]",
+    "fn f(xs : Array[Int]) -> Bytes { Bytes::from_array(xs) }", "'Bytes::from_array' requires an Array[Byte], ArrayView[Byte], FixedArray[Byte], ReadOnlyArray[Byte] or MutArrayView[Byte]",
   )
   expect_failure(
     "fn f(n : Int) -> Bytes { n.to_bytes() }", "'.to_bytes()' is only supported on String",

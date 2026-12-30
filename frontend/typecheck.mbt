@@ -1613,6 +1613,27 @@ fn check_generic_labelled_args(
           arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
           resume_ty, ctx, param_hint, in_try,
         )
+        // Core's implicit array -> `ArrayView` coercion, against
+        // the substituted parameter (an `ArrayView[T]` parameter
+        // whose `T` the receiver / earlier arguments bound).
+        let typed = match param_hint {
+          Some(ResArrayView(elem)) => {
+            let mut coerced = typed
+            match typed.ty {
+              ResArray(actual) | ResFixedArray(actual) |
+              ResReadOnlyArray(actual) =>
+                if res_eq(actual, elem) {
+                  coerced = mk(
+                    TEArrayView(typed, None, None),
+                    ResArrayView(elem),
+                  )
+                }
+              _ => ()
+            }
+            coerced
+          }
+          _ => typed
+        }
         let context = "argument \{param_index + 1} of call to '\{callee_desc}'"
         match typed.ty {
           ResNever =>
@@ -1778,6 +1799,7 @@ fn check_resolved_labelled_args(
           arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
           resume_ty, ctx, hint, in_try,
         )
+        let typed = coerce_array_to_view(typed, inner)
         expect_iter_arg(
           typed.ty,
           inner,
@@ -4542,6 +4564,41 @@ fn is_assert_scalar(ty : ResTy) -> Bool {
     | ResBool
     | ResString => true
     _ => false
+  }
+}
+
+///|
+/// Core's implicit array -> `ArrayView` coercion: an `Array[T]`,
+/// `FixedArray[T]` or `ReadOnlyArray[T]` value in an `ArrayView[T]`
+/// parameter position becomes a whole-array view over it (e.g.
+/// `Bytes::from_array(arr)` where `arr : Array[Byte]`, or a
+/// `ReadOnlyArray[Byte]` literal in a `Bytes::from_array` call).
+/// The view construction is the same `TEArrayView` node an
+/// unguarded `arr[:]` slice produces; `lower_array_view` handles
+/// all three source containers. Any other shape is returned
+/// unchanged for the caller's strict check to reject.
+fn coerce_array_to_view(typed : TypedExpr, param : Ty) -> TypedExpr {
+  match param {
+    TyArrayView(elem) if !ty_contains_var(elem) => {
+      let elem_res : ResTy? = Some(ty_to_res(elem)) catch {
+        _ => None
+      }
+      match elem_res {
+        Some(elem_res) =>
+          match typed.ty {
+            ResArray(actual) | ResFixedArray(actual) |
+            ResReadOnlyArray(actual) =>
+              if res_eq(actual, elem_res) {
+                mk(TEArrayView(typed, None, None), ResArrayView(elem_res))
+              } else {
+                typed
+              }
+            _ => typed
+          }
+        None => typed
+      }
+    }
+    _ => typed
   }
 }
 
@@ -7909,6 +7966,7 @@ fn check_builtin_method_call(
         (ResBytes, TyBytesView) => mk(TEBytesToView(typed), ResBytesView)
         _ => typed
       }
+      let typed = coerce_array_to_view(typed, raw_sig.params[index])
       expect_iter_arg(
         typed.ty,
         raw_sig.params[index],
@@ -7967,6 +8025,7 @@ fn check_builtin_method_call(
         arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, param_hint, in_try,
       )
+      let typed = coerce_array_to_view(typed, substituted)
       match typed.ty {
         ResNever =>
           raise FrontendError(
@@ -13830,6 +13889,7 @@ fn check_expr_mut_try(
               Some(ty_to_res(sig.params[index])),
               in_try,
             )
+            let typed = coerce_array_to_view(typed, sig.params[index])
             expect_iter_arg(
               typed.ty,
               sig.params[index],
@@ -13962,6 +14022,27 @@ fn check_expr_mut_try(
               arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
               resume_ty, ctx, param_hint, in_try,
             )
+            // Core's implicit array -> `ArrayView` coercion, against
+            // the substituted parameter (an `ArrayView[T]` parameter
+            // whose `T` the receiver / earlier arguments bound).
+            let typed = match param_hint {
+              Some(ResArrayView(elem)) => {
+                let mut coerced = typed
+                match typed.ty {
+                  ResArray(actual) | ResFixedArray(actual) |
+                  ResReadOnlyArray(actual) =>
+                    if res_eq(actual, elem) {
+                      coerced = mk(
+                        TEArrayView(typed, None, None),
+                        ResArrayView(elem),
+                      )
+                    }
+                  _ => ()
+                }
+                coerced
+              }
+              _ => typed
+            }
             let context = "argument \{index + 1} of call to '\{name}'"
             match typed.ty {
               ResNever =>
@@ -18088,7 +18169,11 @@ fn check_expr_mut_try(
         // A slice of an `Array[Byte]` (`data[position:end]`)
         // yields an `ArrayView[Byte]`; copying it into `Bytes`
         // is the same element copy, rebased through the view.
-        ResArray(ResByte) | ResArrayView(ResByte) | ResMutArrayView(ResByte) =>
+        // `ReadOnlyArray[Byte]` shares the fixed-array header
+        // layout the copy reads.
+        ResArray(ResByte) | ResFixedArray(ResByte) |
+        ResReadOnlyArray(ResByte) | ResArrayView(ResByte) |
+        ResMutArrayView(ResByte) =>
           mk(TEBytesFromArray(typed), ResBytes)
         ResNever =>
           raise FrontendError(
@@ -18096,7 +18181,7 @@ fn check_expr_mut_try(
           )
         other =>
           raise FrontendError(
-            "'Bytes::from_array' requires an Array[Byte], ArrayView[Byte] or MutArrayView[Byte] in the subset, found \{res_name(other)}",
+            "'Bytes::from_array' requires an Array[Byte], ArrayView[Byte], FixedArray[Byte], ReadOnlyArray[Byte] or MutArrayView[Byte] in the subset, found \{res_name(other)}",
           )
       }
     }
