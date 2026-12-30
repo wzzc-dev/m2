@@ -8365,6 +8365,20 @@ fn extract_expr(
                     [] => SCall(ctor, arguments)
                     _ => SLabelledCall(ctor, arguments, labelled)
                   }
+                } else if constr.name.name == "Hasher" {
+                  // The builtin `Hasher` constructor is spelled
+                  // bare (`Hasher()` / `Hasher(seed=0)`) but
+                  // parses as a constructor; route it to the
+                  // synthesized qualified declaration instead of
+                  // an enum variant. Under an import prefix the
+                  // decl was injected as `alias__Hasher` (see
+                  // `resolve_imported_package`), so the call must
+                  // be mangled the same way.
+                  let ctor = decl_type_prefix(ctx) + "Hasher::Hasher"
+                  match labelled {
+                    [] => SCall(ctor, arguments)
+                    _ => SLabelledCall(ctor, arguments, labelled)
+                  }
                 } else if labelled.length() != 0 {
                   // `Variant(positionals..., label=value, ...)` enum
                   // construction with labelled payload fields.

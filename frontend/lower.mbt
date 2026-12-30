@@ -3140,6 +3140,28 @@ fn Lowerer::test_pattern(
       }
     SPConstr(variant, arg_pats, _) =>
       match ty {
+        ResString => {
+          // `try/catch` handlers bind against `ResString` (the
+          // raise channel carries the message), but a
+          // `Variant(msg)` handler still names a suberror enum:
+          // the payload is the message itself, so test only the
+          // first payload pattern against the value (single
+          // `String` payloads, the subset's raise channel).
+          let (_, variant_decl) = self.suberror_variant(variant)
+          if arg_pats.length() != variant_decl.args.length() {
+            raise FrontendError(
+              "internal lowering error: variant '\{variant}' argument pattern count does not match payload arity",
+            )
+          }
+          for arg_pat in arg_pats {
+            self.test_pattern(
+              arg_pat,
+              self.res_of_decl_ty(variant_decl.args[0]),
+              value,
+              fail_bb,
+            )
+          }
+        }
         ResError => {
           let (enum_name, variant_decl) = self.suberror_variant(variant)
           let variants = self.enum_variant_decls(enum_name)
@@ -3252,6 +3274,31 @@ fn Lowerer::test_pattern(
       }
     SPLabelledConstr(variant, pos_pats, labelled_pats, _) =>
       match ty {
+        ResString => {
+          // `try/catch` handlers bind against `ResString` (see
+          // `SPConstr` above); a labelled handler still names a
+          // suberror enum, and the payload is the message.
+          let (_, variant_decl) = self.suberror_variant(variant)
+          let merged = merge_pattern_args(
+            variant,
+            pos_pats,
+            labelled_pats,
+            variant_decl.arg_labels,
+          )
+          if merged.length() != variant_decl.args.length() {
+            raise FrontendError(
+              "internal lowering error: variant '\{variant}' argument pattern count does not match payload arity",
+            )
+          }
+          for arg_pat in merged {
+            self.test_pattern(
+              arg_pat,
+              self.res_of_decl_ty(variant_decl.args[0]),
+              value,
+              fail_bb,
+            )
+          }
+        }
         ResError => {
           let (enum_name, variant_decl) = self.suberror_variant(variant)
           let variants = self.enum_variant_decls(enum_name)
@@ -3697,6 +3744,30 @@ fn Lowerer::bind_pattern(
     | SPDoubleLit(_) => ()
     SPConstr(variant, arg_pats, _) =>
       match ty {
+        ResString => {
+          // `try/catch` handlers bind against `ResString` (the
+          // raise channel carries the message), but a
+          // `Variant(msg)` handler still names a suberror enum:
+          // the payload is the message itself, so bind it
+          // directly (single `String` payloads, the subset's
+          // raise channel).
+          let (_, variant_decl) = self.suberror_variant(variant)
+          if arg_pats.length() != variant_decl.args.length() {
+            raise FrontendError(
+              "internal lowering error: variant '\{variant}' argument pattern count does not match payload arity",
+            )
+          }
+          for arg_pat in arg_pats {
+            let _ = self.bind_pattern(
+              arg_pat,
+              self.res_of_decl_ty(variant_decl.args[0]),
+              value,
+              env,
+              scope,
+              loops,
+            )
+          }
+        }
         ResError => {
           let (enum_name, variant_decl) = self.suberror_variant(variant)
           if arg_pats.length() > variant_decl.args.length() {
@@ -3761,6 +3832,33 @@ fn Lowerer::bind_pattern(
       }
     SPLabelledConstr(variant, pos_pats, labelled_pats, _) =>
       match ty {
+        ResString => {
+          // `try/catch` handlers bind against `ResString` (see
+          // `SPConstr` above); a labelled handler still names a
+          // suberror enum, and the payload is the message.
+          let (_, variant_decl) = self.suberror_variant(variant)
+          let merged = merge_pattern_args(
+            variant,
+            pos_pats,
+            labelled_pats,
+            variant_decl.arg_labels,
+          )
+          if merged.length() != variant_decl.args.length() {
+            raise FrontendError(
+              "internal lowering error: variant '\{variant}' argument pattern count does not match payload arity",
+            )
+          }
+          for arg_pat in merged {
+            let _ = self.bind_pattern(
+              arg_pat,
+              self.res_of_decl_ty(variant_decl.args[0]),
+              value,
+              env,
+              scope,
+              loops,
+            )
+          }
+        }
         ResError => {
           let (_, variant_decl) = self.suberror_variant(variant)
           let merged = merge_pattern_args(
@@ -13610,9 +13708,22 @@ fn Lowerer::lower_try(
   let func = self.builder.getInsertFunction()
   // A `Unit` body has no value to join across the normal/catch
   // paths; skip the result slot (the stores and loads below are
-  // guarded by `body.ty`).
+  // guarded by `body.ty`). A `Never` body (`raise` only) likewise
+  // never falls through; its value comes from the catch handlers,
+  // so the result slot carries the first handler's type (handlers
+  // are uniform by typecheck).
   let result_slot : &@IR.Value? = match body.ty {
     ResUnit => None
+    ResNever => match cases[0].body.ty {
+      ResUnit | ResNever => None
+      _ =>
+        Some(
+          self.builder.createAlloca(
+            self.alloca_type(cases[0].body.ty),
+            name=self.fresh_name("try_result"),
+          ),
+        )
+    }
     _ =>
       Some(
         self.builder.createAlloca(
@@ -13700,8 +13811,8 @@ fn Lowerer::lower_try(
       }
       self.drop_value(ResString, payload_value)
       self.drop_scope(scope)
-      match body.ty {
-        ResUnit => ()
+      match (body.ty, last_case.body.ty) {
+        (ResUnit, _) | (ResNever, ResUnit) | (ResNever, ResNever) => ()
         _ =>
           match (handler_value, result_slot) {
             (Some(value), Some(slot)) => {
@@ -13722,8 +13833,12 @@ fn Lowerer::lower_try(
       // merge is only reachable from the catch block; stay there.
       self.builder.setInsertPoint(merge_bb)
     }
+    // A `Never` body takes the result from the (single) handler:
+    // the slot is alloca'd at the handler's type, not `body.ty`.
     return match (body.ty, result_slot) {
-      (ResUnit, _) => None
+      (ResUnit, _) | (ResNever, None) => None
+      (ResNever, Some(slot)) =>
+        Some(self.builder.createLoad(self.alloca_type(last_case.body.ty), slot))
       (_, Some(slot)) =>
         Some(self.builder.createLoad(self.alloca_type(body.ty), slot))
       (_, None) =>
@@ -13794,9 +13909,9 @@ fn Lowerer::lower_try(
       }
       self.drop_value(ResString, payload_value)
       self.drop_scope(scope)
-      match (body.ty, handler_value, result_slot) {
-        (ResUnit, _, _) => ()
-        (_, Some(value), Some(slot)) => {
+      match (body.ty, case_.body.ty, handler_value, result_slot) {
+        (ResUnit, _, _, _) | (ResNever, ResUnit, _, _) | (ResNever, ResNever, _, _) => ()
+        (_, _, Some(value), Some(slot)) => {
           let _ = self.builder.createStore(value, slot)
         }
         _ =>
@@ -13959,8 +14074,15 @@ fn Lowerer::lower_try(
     None => ()
   }
   self.builder.setInsertPoint(merge_bb)
+  // A `Never` body takes the result from the handlers, whose
+  // types are uniform (typecheck requires them to equal the
+  // body's type unless the body is `Never`, in which case the
+  // first handler's type is the joined type).
   match (body.ty, result_slot) {
     (ResUnit, _) => None
+    (ResNever, Some(slot)) =>
+      Some(self.builder.createLoad(self.alloca_type(cases[0].body.ty), slot))
+    (ResNever, None) => None
     (_, Some(slot)) =>
       Some(self.builder.createLoad(self.alloca_type(body.ty), slot))
     (_, None) =>

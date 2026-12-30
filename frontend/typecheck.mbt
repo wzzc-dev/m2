@@ -4555,6 +4555,28 @@ fn expect_strict(
         }
       _ => ()
     }
+    // An injected builtin copy (`<alias>__Hasher` / `<alias>__StringBuilder`
+    // / `<alias>__ArgsLoc`, synthesized by `resolve_imported_package`
+    // when an imported package references a main-only builtin) is
+    // layout-identical to the main package's declaration, so a value
+    // of either spelling satisfies a parameter of the other — e.g.
+    // the `Hash` trait's `hash_combine(Self, Hasher)` parameter
+    // (main's `Hasher`) against an injected `bigint__Hasher::combine`
+    // call. Only these injected names relax; same-named package-local
+    // structs (`hashmap__HashMap` vs `immut__hashmap__HashMap`) stay
+    // distinct.
+    match (actual, expected) {
+      (ResStruct(actual_name), TyNamed(expected_name)) |
+      (ResStruct(actual_name), TyStruct(expected_name)) =>
+        if last_segment(actual_name) == last_segment(expected_name) &&
+          (last_segment(actual_name) == "Hasher" ||
+          last_segment(actual_name) == "StringBuilder" ||
+          last_segment(actual_name) == "ArgsLoc") &&
+          (actual_name != expected_name) {
+          return
+        }
+      _ => ()
+    }
     raise FrontendError(
       "\{context}: expected \{ty_name(expected)}, found \{res_name(actual)}",
     )
@@ -8974,6 +8996,42 @@ fn resolve_suberror_enum(
 }
 
 ///|
+/// `check_pattern` with a `TyString` expected type is used only
+/// for `try/catch` handler patterns (the raise channel carries
+/// the `Failure` message as a `String`). A `Variant(msg)` handler
+/// pattern still matches a suberror enum, so resolve the variant
+/// against the suberror declarations and check the payloads
+/// against the variant's declared argument types. This helper
+/// also serves the matching `bind_pattern` call, which must bind
+/// the payloads at the same resolved types.
+fn resolve_catch_handler_variant(
+  variant : String,
+  ctx : CheckCtx,
+) -> (String, SubVariant) raise FrontendError {
+  let mut found : (String, SubVariant)? = None
+  for enum_decl in ctx.enum_decls {
+    if !enum_decl.is_suberror {
+      continue
+    }
+    match find_variant(enum_decl, variant) {
+      Some(decl) => found = Some((enum_decl.name, decl))
+      None =>
+        for candidate in enum_decl.variants {
+          if last_segment(candidate.name) == variant {
+            found = Some((enum_decl.name, candidate))
+          }
+        }
+    }
+  }
+  match found {
+    Some(pair) => pair
+    None =>
+      raise FrontendError(
+        "unknown variant '\{variant}' for try/catch handler",
+      )
+  }
+}
+
 fn check_pattern(
   pat : SubPattern,
   expected : Ty,
@@ -9102,6 +9160,37 @@ fn check_pattern(
       match expected {
         TyError => {
           let (_, variant_decl) = resolve_suberror_enum(variant, ctx)
+          if is_open {
+            if arg_pats.length() > variant_decl.args.length() {
+              raise FrontendError(
+                "open variant pattern '\{variant}' binds \{arg_pats.length()} argument pattern(s), more than the variant's \{variant_decl.args.length()} payload(s)",
+              )
+            }
+          } else if arg_pats.length() != variant_decl.args.length() {
+            raise FrontendError(
+              "variant '\{variant}' expects \{variant_decl.args.length()} argument pattern(s), got \{arg_pats.length()}",
+            )
+          }
+          let mut j = 0
+          for arg_pat in arg_pats {
+            check_pattern(
+              arg_pat,
+              resolve_pat_ty(variant_decl.args[j], ctx),
+              ctx,
+            )
+            j = j + 1
+          }
+        }
+        TyString => {
+          // `try/catch` handler patterns check against `TyString`
+          // (the raise channel carries the message), but a
+          // `Variant(msg)` handler still names a suberror enum:
+          // resolve it against the suberror declarations and
+          // check the payloads against the variant's argument
+          // types. A single `String` payload (the subset's raise
+          // channel) binds as before.
+          let (_, variant_decl) =
+            resolve_catch_handler_variant(variant, ctx)
           if is_open {
             if arg_pats.length() > variant_decl.args.length() {
               raise FrontendError(
@@ -9421,6 +9510,24 @@ fn bind_pattern(
       match expected {
         TyError => {
           let (_, variant_decl) = resolve_suberror_enum(variant, ctx)
+          let mut j = 0
+          for arg_pat in arg_pats {
+            bind_pattern(
+              arg_pat,
+              resolve_pat_ty(variant_decl.args[j], ctx),
+              env,
+              ctx,
+            )
+            j = j + 1
+          }
+        }
+        TyString => {
+          // `try/catch` handler patterns bind against `TyString`
+          // (the raise channel carries the message); a
+          // `Variant(msg)` handler resolves against the suberror
+          // declarations, mirroring `check_pattern`.
+          let (_, variant_decl) =
+            resolve_catch_handler_variant(variant, ctx)
           let mut j = 0
           for arg_pat in arg_pats {
             bind_pattern(
@@ -31133,6 +31240,249 @@ fn builtin_args_loc_funcs() -> Array[SubFunc] {
 }
 
 ///|
+/// Built-in `Hasher` struct (core `hasher.mbt`):
+/// `struct Hasher { mut acc : UInt32 }`, declared only in the
+/// main package of the merged corpus. Imported packages spell
+/// it bare as a `Hasher` parameter (`bigint`'s `hash_magnitude_words`)
+/// and construct / dot-call it (`immut/hashmap`, `regex_engine`),
+/// so extraction prefixes every reference to `<alias>__Hasher`
+/// with no declaration anywhere. Like `ArgsLoc` / `StringBuilder`,
+/// it is injected into the importing package's surface when
+/// referenced — but only when that package does not declare its
+/// own `Hasher`. The single field is `mut acc : UInt32`, exactly
+/// the shape `extract_struct_decl` registers for the declaration.
+fn builtin_hasher_decl() -> SubStruct {
+  {
+    name: "Hasher",
+    type_params: [],
+    fields: [
+      { name: "acc", ty: TyUInt, mut_: true, is_priv: false, },
+    ],
+    is_pub: false,
+    derives: [],
+    alias_names: [],
+  }
+}
+
+///|
+/// Built-in single-`String`-payload suberror (core's
+/// `pub(all) suberror <Name> { <Name>(String) }` declarations —
+/// `Failure`, `SnapshotError`, `BenchError`, `InspectError` — all
+/// declared only in the main package of the merged corpus).
+/// Imported packages spell such a name bare as a `raise` error
+/// type, raise it, and match on it, so extraction prefixes every
+/// reference to `<alias>__<Name>` with no declaration anywhere.
+/// Like `ArgsLoc` / `StringBuilder`, it is injected into the
+/// importing package's surface when referenced — but only when
+/// that package does not declare its own `<Name>`. The
+/// declaration keeps `is_suberror: true` so `raise` and
+/// `Error`-scrutinee patterns resolve the variant through the
+/// suberror channel, exactly as the main package's declaration.
+/// `InspectError` keeps its own `builtin_inspect_error_decl`
+/// (identical shape) for the historical reason it landed first.
+fn builtin_string_payload_suberror_decl(name : String) -> SubEnum {
+  {
+    name,
+    type_params: [],
+    variants: [
+      {
+        name,
+        args: [TyString],
+        arg_labels: [None],
+        arg_mut: [false],
+      },
+    ],
+    is_pub: false,
+    derives: [],
+    is_suberror: true,
+    alias_names: [],
+  }
+}
+
+///|
+/// The synthesized `Hasher` methods (core `hasher.mbt`): the
+/// `Hasher(seed~)` constructor plus the `combine*` family and
+/// `finalize` that imported packages call. The bodies are the
+/// subset's observable behaviour only: `acc` accumulates the
+/// folded value (real mixing is irrelevant to which code paths
+/// the corpus exercises), and `combine` dispatches through the
+/// `Hash` trait's `hash_combine` like core's. `combine` keeps
+/// its `[T : Hash]` type parameter and constraint, with the
+/// trait name left bare (as `normalize_constraint_trait` keeps
+/// core builtin traits bare). The imported packages' dot calls
+/// dispatch through their own mangled-receiver `builtin_methods`
+/// key, distinct from the main package's bare `Hasher` methods.
+fn builtin_hasher_funcs() -> Array[SubFunc] {
+  let make = {
+    name: "Hasher::Hasher",
+    type_params: [],
+    constraints: [],
+    params: [("seed", TyInt)],
+    param_kinds: [Optional(SIntLit(0))],
+    ret: TyNamed("Hasher"),
+    err_ty: None,
+    body: Some(
+      SStructLit("Hasher", [("acc", SIntLit(0))]),
+    ),
+    is_pub: false,
+    intrinsic: None,
+    extern_symbol: None,
+    is_async: false,
+    nocancel_: false,
+    self_mutable: false,
+    receiver: Some("Hasher"),
+  }
+  let combine = {
+    name: "Hasher::combine",
+    type_params: ["T"],
+    constraints: [("T", "Hash")],
+    params: [("self", TyNamed("Hasher")), ("value", TyVar("T"))],
+    param_kinds: [Positional, Positional],
+    ret: TyUnit,
+    err_ty: None,
+    body: Some(
+      SMethodCall(SVar("value"), "hash_combine", [SVar("self")], []),
+    ),
+    is_pub: false,
+    intrinsic: None,
+    extern_symbol: None,
+    is_async: false,
+    nocancel_: false,
+    self_mutable: false,
+    receiver: Some("Hasher"),
+  }
+  let combine_int = {
+    name: "Hasher::combine_int",
+    type_params: [],
+    constraints: [],
+    params: [("self", TyNamed("Hasher")), ("value", TyInt)],
+    param_kinds: [Positional, Positional],
+    ret: TyUnit,
+    err_ty: None,
+    body: Some(
+      SFieldSet(
+        SVar("self"),
+        "acc",
+        SBin("+", SField(SVar("self"), "acc"), SMethodCall(SVar("value"), "reinterpret_as_uint", [], [])),
+        None,
+      ),
+    ),
+    is_pub: false,
+    intrinsic: None,
+    extern_symbol: None,
+    is_async: false,
+    nocancel_: false,
+    self_mutable: true,
+    receiver: Some("Hasher"),
+  }
+  let combine_int64 = {
+    name: "Hasher::combine_int64",
+    type_params: [],
+    constraints: [],
+    params: [("self", TyNamed("Hasher")), ("value", TyInt64)],
+    param_kinds: [Positional, Positional],
+    ret: TyUnit,
+    err_ty: None,
+    body: Some(
+      SFieldSet(
+        SVar("self"),
+        "acc",
+        SBin(
+          "+",
+          SField(SVar("self"), "acc"),
+          SMethodCall(
+            SMethodCall(SVar("value"), "reinterpret_as_uint64", [], []),
+            "to_uint",
+            [],
+            [],
+          ),
+        ),
+        None,
+      ),
+    ),
+    is_pub: false,
+    intrinsic: None,
+    extern_symbol: None,
+    is_async: false,
+    nocancel_: false,
+    self_mutable: true,
+    receiver: Some("Hasher"),
+  }
+  let combine_uint = {
+    name: "Hasher::combine_uint",
+    type_params: [],
+    constraints: [],
+    params: [("self", TyNamed("Hasher")), ("value", TyUInt)],
+    param_kinds: [Positional, Positional],
+    ret: TyUnit,
+    err_ty: None,
+    body: Some(
+      SFieldSet(
+        SVar("self"),
+        "acc",
+        SBin("+", SField(SVar("self"), "acc"), SVar("value")),
+        None,
+      ),
+    ),
+    is_pub: false,
+    intrinsic: None,
+    extern_symbol: None,
+    is_async: false,
+    nocancel_: false,
+    self_mutable: true,
+    receiver: Some("Hasher"),
+  }
+  let combine_uint64 = {
+    name: "Hasher::combine_uint64",
+    type_params: [],
+    constraints: [],
+    params: [("self", TyNamed("Hasher")), ("value", TyUInt64)],
+    param_kinds: [Positional, Positional],
+    ret: TyUnit,
+    err_ty: None,
+    body: Some(
+      SFieldSet(
+        SVar("self"),
+        "acc",
+        SBin(
+          "+",
+          SField(SVar("self"), "acc"),
+          SMethodCall(SVar("value"), "to_uint", [], []),
+        ),
+        None,
+      ),
+    ),
+    is_pub: false,
+    intrinsic: None,
+    extern_symbol: None,
+    is_async: false,
+    nocancel_: false,
+    self_mutable: true,
+    receiver: Some("Hasher"),
+  }
+  let finalize = {
+    name: "Hasher::finalize",
+    type_params: [],
+    constraints: [],
+    params: [("self", TyNamed("Hasher"))],
+    param_kinds: [Positional],
+    ret: TyInt,
+    err_ty: None,
+    body: Some(
+      SMethodCall(SField(SVar("self"), "acc"), "reinterpret_as_int", [], []),
+    ),
+    is_pub: false,
+    intrinsic: None,
+    extern_symbol: None,
+    is_async: false,
+    nocancel_: false,
+    self_mutable: false,
+    receiver: Some("Hasher"),
+  }
+  [make, combine, combine_int, combine_int64, combine_uint, combine_uint64, finalize]
+}
+
+///|
 /// Built-in `InspectError` suberror (core `inspect.mbt`):
 /// `pub(all) suberror InspectError { InspectError(String) }`,
 /// declared only in the main package of the merged corpus.
@@ -31147,22 +31497,7 @@ fn builtin_args_loc_funcs() -> Array[SubFunc] {
 /// `Error`-scrutinee patterns resolve the variant through the
 /// suberror channel, exactly as the main package's declaration.
 fn builtin_inspect_error_decl() -> SubEnum {
-  {
-    name: "InspectError",
-    type_params: [],
-    variants: [
-      {
-        name: "InspectError",
-        args: [TyString],
-        arg_labels: [None],
-        arg_mut: [false],
-      },
-    ],
-    is_pub: false,
-    derives: [],
-    is_suberror: true,
-    alias_names: [],
-  }
+  builtin_string_payload_suberror_decl("InspectError")
 }
 
 ///|
@@ -32100,6 +32435,303 @@ fn resolve_imported_package(
       is_suberror: injected_decl.is_suberror,
       alias_names: injected_decl.alias_names,
     })
+  }
+  // Built-in `Hasher` (core `hasher.mbt`, see `builtin_hasher_decl`):
+  // an imported package that spells `hasher : Hasher` (bigint) or
+  // constructs / dot-calls it (`Hasher()`, `hasher.combine(...)`)
+  // extracts every reference under the import alias
+  // (`bigint__Hasher`) but no declaration of it exists in this
+  // package's own sources — it is declared only in the main
+  // package, which is never merged into imports. Inject the
+  // synthesized struct and its `Hasher::...` methods under the
+  // mangled alias so `merge_dependencies` can pull them in by
+  // name, exactly like the `ArgsLoc` injection above — but only
+  // when this package actually references `Hasher`, and never
+  // when it declares its own. The reference scan covers
+  // signatures (struct fields, enum variant arguments, function
+  // parameters / returns / error types, impl self types) plus
+  // function bodies: a package that only *uses* `Hasher()` /
+  // `combine` in a body (`immut/hashmap`, `regex_engine`) has no
+  // signature mention, so the body scan looks for a `Hasher` /
+  // `Hasher::...` call spelling or a `combine*` / `finalize` dot
+  // call on an untyped receiver. The synthesized methods are
+  // registered under the mangled receiver, so dot calls dispatch
+  // through their own `builtin_methods` key distinct from the
+  // main package's bare `Hasher` methods.
+  let mut uses_hasher = false
+  fn ty_mentions_hasher(ty : Ty) -> Bool {
+    let names : Array[String] = []
+    collect_ty_names(ty, names)
+    names.contains(imported_name(alias_, "Hasher"))
+  }
+  fn body_mentions_hasher(expr : SubExpr) -> Bool {
+    match expr {
+      SCall(name, arguments) => {
+        if name == imported_name(alias_, "Hasher::Hasher") ||
+          name == "Hasher::Hasher" {
+          return true
+        }
+        for arg in arguments {
+          if body_mentions_hasher(arg) {
+            return true
+          }
+        }
+        false
+      }
+      SLabelledCall(name, arguments, labelled) => {
+        if name == imported_name(alias_, "Hasher::Hasher") ||
+          name == "Hasher::Hasher" {
+          return true
+        }
+        for arg in arguments {
+          if body_mentions_hasher(arg) {
+            return true
+          }
+        }
+        for (_, value, _) in labelled {
+          if body_mentions_hasher(value) {
+            return true
+          }
+        }
+        false
+      }
+      SMethodCall(_, method, arguments, labelled) => {
+        if method.starts_with("combine") || method == "finalize" {
+          return true
+        }
+        for arg in arguments {
+          if body_mentions_hasher(arg) {
+            return true
+          }
+        }
+        for (_, value, _) in labelled {
+          if body_mentions_hasher(value) {
+            return true
+          }
+        }
+        false
+      }
+      SFieldSet(receiver, _, value, _) => {
+        body_mentions_hasher(receiver) || body_mentions_hasher(value)
+      }
+      SLet(_, _, init, body) | SLetMut(_, _, init, body) => {
+        body_mentions_hasher(init) || body_mentions_hasher(body)
+      }
+      SIf(cond, then_, else_) => {
+        if body_mentions_hasher(cond) || body_mentions_hasher(then_) {
+          return true
+        }
+        match else_ {
+          Some(e) => body_mentions_hasher(e)
+          None => false
+        }
+      }
+      SSeq(exprs, last_expr) => {
+        for e in exprs {
+          if body_mentions_hasher(e) {
+            return true
+          }
+        }
+        body_mentions_hasher(last_expr)
+      }
+      SBin(_, lhs, rhs) => {
+        body_mentions_hasher(lhs) || body_mentions_hasher(rhs)
+      }
+      SUn(_, inner) => body_mentions_hasher(inner)
+      _ => false
+    }
+  }
+  for decl in imported.structs {
+    for field in decl.fields {
+      if ty_mentions_hasher(field.ty) {
+        uses_hasher = true
+      }
+    }
+  }
+  for decl in imported.enums {
+    for variant in decl.variants {
+      for arg_ty in variant.args {
+        if ty_mentions_hasher(arg_ty) {
+          uses_hasher = true
+        }
+      }
+    }
+  }
+  for func in imported.funcs {
+    for (_, param_ty) in func.params {
+      if ty_mentions_hasher(param_ty) {
+        uses_hasher = true
+      }
+    }
+    if ty_mentions_hasher(func.ret) {
+      uses_hasher = true
+    }
+    match func.err_ty {
+      Some(err_ty) if ty_mentions_hasher(err_ty) => uses_hasher = true
+      _ => ()
+    }
+    match func.body {
+      Some(body) if body_mentions_hasher(body) => uses_hasher = true
+      _ => ()
+    }
+  }
+  for decl in imported.impls {
+    if ty_mentions_hasher(decl.self_ty) {
+      uses_hasher = true
+    }
+  }
+  let mut has_own_hasher = false
+  for decl in imported.structs {
+    if decl.name == imported_name(alias_, "Hasher") {
+      has_own_hasher = true
+    }
+  }
+  if uses_hasher && !has_own_hasher {
+    let injected_decl = builtin_hasher_decl()
+    private_structs.push({
+      name: imported_name(alias_, injected_decl.name),
+      type_params: injected_decl.type_params,
+      fields: injected_decl.fields,
+      is_pub: false,
+      derives: injected_decl.derives,
+      alias_names: injected_decl.alias_names,
+    })
+    for func in builtin_hasher_funcs() {
+      let mangled_name = match func.name.split("::").to_array() {
+        [head, rest] =>
+          imported_name(alias_, head.to_string() + "::" + rest.to_string())
+        _ => func.name
+      }
+      let mangled_params : Array[(String, Ty)] = []
+      for (param_name, param_ty) in func.params {
+        mangled_params.push(
+          (
+            param_name,
+            match param_ty {
+              TyNamed(name) if name == "Hasher" =>
+                TyNamed(imported_name(alias_, "Hasher"))
+              other => other
+            },
+          ),
+        )
+      }
+      private_funcs.push({
+        name: mangled_name,
+        type_params: func.type_params,
+        constraints: func.constraints,
+        params: mangled_params,
+        param_kinds: func.param_kinds,
+        ret: match func.ret {
+          TyNamed(name) if name == "Hasher" =>
+            TyNamed(imported_name(alias_, "Hasher"))
+          other => other
+        },
+        err_ty: func.err_ty,
+        body: match func.body {
+          Some(SStructLit("Hasher", fields)) =>
+            Some(
+              SStructLit(
+                imported_name(alias_, "Hasher"),
+                fields,
+              ),
+            )
+          other => other
+        },
+        is_pub: false,
+        intrinsic: func.intrinsic,
+        extern_symbol: func.extern_symbol,
+        is_async: func.is_async,
+        nocancel_: func.nocancel_,
+        self_mutable: func.self_mutable,
+        receiver: match func.receiver {
+          Some(_) => Some(imported_name(alias_, "Hasher"))
+          None => None
+        },
+      })
+    }
+  }
+  // Built-in single-`String`-payload suberrors declared only in
+  // the main package of the merged corpus (see
+  // `builtin_string_payload_suberror_decl`): `Failure` (bigint
+  // catches `Failure(msg)` / raises `Failure::Failure(...)`),
+  // `SnapshotError` (`test`'s `Test::snapshot` raises it), and
+  // `BenchError` (`debug` implements `Debug for BenchError`).
+  // Each is injected under the mangled alias when the package
+  // references it (signature scan, including `err_ty` and impl
+  // self types — the same scan as `InspectError` above, which
+  // keeps its dedicated block), and never when the package
+  // declares its own.
+  for suberror_name in ["Failure", "SnapshotError", "BenchError"] {
+    let mut uses_suberror = false
+    fn ty_mentions_suberror(ty : Ty) -> Bool {
+      let names : Array[String] = []
+      collect_ty_names(ty, names)
+      names.contains(imported_name(alias_, suberror_name))
+    }
+    for decl in imported.structs {
+      for field in decl.fields {
+        if ty_mentions_suberror(field.ty) {
+          uses_suberror = true
+        }
+      }
+    }
+    for decl in imported.enums {
+      for variant in decl.variants {
+        for arg_ty in variant.args {
+          if ty_mentions_suberror(arg_ty) {
+            uses_suberror = true
+          }
+        }
+      }
+    }
+    for func in imported.funcs {
+      for (_, param_ty) in func.params {
+        if ty_mentions_suberror(param_ty) {
+          uses_suberror = true
+        }
+      }
+      if ty_mentions_suberror(func.ret) {
+        uses_suberror = true
+      }
+      match func.err_ty {
+        Some(err_ty) if ty_mentions_suberror(err_ty) =>
+          uses_suberror = true
+        _ => ()
+      }
+    }
+    for decl in imported.impls {
+      if ty_mentions_suberror(decl.self_ty) {
+        uses_suberror = true
+      }
+    }
+    let mut has_own_suberror = false
+    for decl in imported.enums {
+      if decl.name == imported_name(alias_, suberror_name) {
+        has_own_suberror = true
+      }
+    }
+    if uses_suberror && !has_own_suberror {
+      let injected_decl =
+        builtin_string_payload_suberror_decl(suberror_name)
+      let injected_variants : Array[SubVariant] = []
+      for variant in injected_decl.variants {
+        injected_variants.push({
+          name: imported_name(alias_, variant.name),
+          args: variant.args,
+          arg_labels: variant.arg_labels,
+          arg_mut: variant.arg_mut,
+        })
+      }
+      private_enums.push({
+        name: imported_name(alias_, injected_decl.name),
+        type_params: injected_decl.type_params,
+        variants: injected_variants,
+        is_pub: false,
+        derives: injected_decl.derives,
+        is_suberror: injected_decl.is_suberror,
+        alias_names: injected_decl.alias_names,
+      })
+    }
   }
   let traits : Array[SubTrait] = []
   let private_traits : Array[SubTrait] = []
@@ -39833,6 +40465,24 @@ fn check_program(
       has_user_ref = true
     }
   }
+  // Whether the program declares its own `Failure` enum (the
+  // merged corpus's main package does, as a `suberror`): its
+  // declaration then serves as the builtin's replacement, exactly
+  // like a user `StringBuilder` / `Ref`. Only a single-variant
+  // `Failure(String)` declaration qualifies — the builtin's shape;
+  // anything else (an `Int` payload, extra variants) still
+  // collides with the builtin in the duplicate check below.
+  let mut has_user_failure = false
+  for decl in program.enums {
+    if decl.name == "Failure" &&
+      decl.type_params.length() == 0 &&
+      decl.variants.length() == 1 &&
+      decl.variants[0].name == "Failure" &&
+      decl.variants[0].args.length() == 1 &&
+      decl.variants[0].args[0] is TyString {
+      has_user_failure = true
+    }
+  }
   let mut has_ref_ctor = false
   for func in program.funcs {
     match func.receiver {
@@ -40009,15 +40659,27 @@ fn check_program(
   generic_enums.set("Result", builtin_result_decl())
   // Built-in `Failure` exception (see `builtin_failure_decl`):
   // a concrete enum so `raise Failure` / `raise Failure("...")`
-  // and `raise Failure` signatures resolve; user `Failure` /
-  // `Failure` variant declarations collide as duplicates.
-  enums.set("Failure", builtin_failure_decl())
+  // and `raise Failure` signatures resolve. The merged corpus's
+  // main package declares its own `pub(all) suberror Failure`
+  // (same single-`String`-payload shape); like `StringBuilder`
+  // and `Ref`, a user declaration flows through the ordinary
+  // table and the builtin is skipped instead of colliding with
+  // it in the duplicate check below.
+  if !has_user_failure {
+    enums.set("Failure", builtin_failure_decl())
+  }
   let variant_owners : Map[String, String] = Map([])
   variant_owners.set("Some", "Option")
   variant_owners.set("None", "Option")
   variant_owners.set("Err", "Result")
   variant_owners.set("Ok", "Result")
-  variant_owners.set("Failure", "Failure")
+  // A user `Failure` owns its own `Failure` variant (it *is*
+  // the declaration), so the builtin's reservation would
+  // collide with it in the loop below; only reserve the name
+  // when the builtin supplies the declaration.
+  if !has_user_failure {
+    variant_owners.set("Failure", "Failure")
+  }
   for decl in program.enums {
     if enums.contains(decl.name) ||
       generic_enums.contains(decl.name) ||
@@ -40334,8 +40996,14 @@ fn check_program(
       // `Failure` is a synthesized builtin, not a program
       // declaration, so it must be listed explicitly for variant
       // lookups (a bare `Failure("...")` construction outside a
-      // `raise` resolves through this list).
-      enum_decls: program.enums + [builtin_failure_decl()],
+      // `raise` resolves through this list) — unless the program
+      // declares its own `Failure`, which is already in
+      // `program.enums` and would duplicate the variant entry.
+      enum_decls: if has_user_failure {
+        program.enums
+      } else {
+        program.enums + [builtin_failure_decl()]
+      },
       materialized_structs: [],
       materialized_enums: [],
       builtin_methods: Map([]),
@@ -40711,8 +41379,14 @@ fn check_program(
     // `Failure` is a synthesized builtin, not a program
     // declaration, so it must be listed explicitly for variant
     // lookups (a bare `Failure("...")` construction outside a
-    // `raise` resolves through this list).
-    enum_decls: program.enums + [builtin_failure_decl()],
+    // `raise` resolves through this list) — unless the program
+    // declares its own `Failure`, which is already in
+    // `program.enums` and would duplicate the variant entry.
+    enum_decls: if has_user_failure {
+      program.enums
+    } else {
+      program.enums + [builtin_failure_decl()]
+    },
     materialized_structs,
     materialized_enums,
     builtin_methods,
@@ -41102,8 +41776,10 @@ fn check_program(
   // by the variant lookup in `ctx.failure_enum_used`; a `raise`
   // lowers to a string store, not an enum object): appending it
   // unconditionally would shift every layout-table word offset
-  // and break the hardcoded offsets other tests pin.
-  if ctx.failure_enum_used {
+  // and break the hardcoded offsets other tests pin. A
+  // user-declared `Failure` is already in `program.enums` above
+  // and must not be duplicated.
+  if ctx.failure_enum_used && !has_user_failure {
     concrete_enums.push(builtin_failure_decl())
   }
   // `enum_decls` (used by variant-name lookups) must list concrete
