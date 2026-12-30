@@ -19792,14 +19792,18 @@ fn check_expr_mut_try(
       // also a valid receiver (its result is still a read-only
       // `ArrayView[T]`, clamped against the current window).
       // Core `s[:]` on a String is the whole-string `StringView`;
-      // bounded String slices stay rejected here.
+      // bounded String slices route to `TEClampedView` below
+      // (core's `String::clamped_view` with surrogate-aware
+      // snapping), so `StringView` receivers go through the
+      // same sub-view path.
       if target_typed.ty is ResString {
-        if start_opt is Some(_) || end_opt is Some(_) {
-          raise FrontendError(
-            "array view target: bounded String slices are not supported in the subset",
-          )
+        if start_opt is None && end_opt is None {
+          return mk(TEStringToView(target_typed), ResStringView)
         }
-        return mk(TEStringToView(target_typed), ResStringView)
+      }
+      let is_string_slice = match target_typed.ty {
+        ResString | ResStringView => true
+        _ => false
       }
       let elem_ty = match target_typed.ty {
         ResArray(elem) => elem
@@ -19807,11 +19811,12 @@ fn check_expr_mut_try(
         ResArrayView(elem) => elem
         ResMutArrayView(elem) => elem
         ResBytes | ResBytesView => ResByte
+        ResString | ResStringView => ResUInt16
         ResNever =>
           raise FrontendError("array view target: expression never returns")
         other =>
           raise FrontendError(
-            "array view target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes or BytesView type, found \{res_name(other)}",
+            "array view target: expected an Array, FixedArray, ArrayView, MutArrayView, Bytes, BytesView, String or StringView type, found \{res_name(other)}",
           )
       }
       let start_typed = match start_opt {
@@ -19836,7 +19841,9 @@ fn check_expr_mut_try(
         }
         None => None
       }
-      if is_bytes_slice {
+      if is_string_slice {
+        mk(TEClampedView(target_typed, start_typed, end_typed), ResStringView)
+      } else if is_bytes_slice {
         match target_typed.ty {
           ResBytes =>
             mk(
