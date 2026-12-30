@@ -581,6 +581,13 @@ priv enum SubExpr {
   /// `Int32::to_byte`: low 8 bits). Argument must be `Int` or
   /// `Byte`; result `Byte`.
   SByteConv(SubExpr)
+  /// `Int(x)` / `UInt(x)` / `Int64(x)` / `UInt64(x)` / `Int16(x)` /
+  /// `UInt16(x)` / `Float(x)` / `Double(x)` (core's primitive-type
+  /// conversions): one integer argument (the `Float`/`Double` arms
+  /// also accept a `Float`/`Double` argument). The second payload
+  /// is the target type's bare name; the argument is widened,
+  /// truncated, or converted to that width at typecheck.
+  SPrimConv(String, SubExpr)
   /// `x.lnot()` (core's bitwise NOT on every integer type): flips
   /// all bits within the operand's width. parser 0.4.10 has no `~`
   /// prefix token, so `.lnot()` is the only spelling.
@@ -8087,6 +8094,16 @@ fn extract_expr(
               )
             }
             SByteConv(arguments[0])
+          } else if is_prim_conv_name(name) {
+            // `Int(x)` / `UInt64(x)` / ...: core's primitive-type
+            // conversions, spelled bare (the parser reports them as
+            // `Ident` calls, unlike the `Constr` arm below).
+            if arguments.length() != 1 {
+              raise error_at(
+                loc, "'\{name}' takes exactly one argument in the subset",
+              )
+            }
+            SPrimConv(name, arguments[0])
           } else if name == "HashMap" {
             // Core `hashmap.HashMap::HashMap` / `from_array`: one
             // array literal argument of `(key, value)` tuples.
@@ -8365,6 +8382,18 @@ fn extract_expr(
                     [] => SCall(ctor, arguments)
                     _ => SLabelledCall(ctor, arguments, labelled)
                   }
+                } else if is_prim_conv_name(constr.name.name) {
+                  // `UInt64(x)` / `Int64(x)` / ...: the same core
+                  // primitive-type conversions as the `Ident` arm,
+                  // but the parser reports capitalized calls as
+                  // `Constr` nodes.
+                  if arguments.length() != 1 {
+                    raise error_at(
+                      loc,
+                      "'\{constr.name.name}' takes exactly one argument in the subset",
+                    )
+                  }
+                  SPrimConv(constr.name.name, arguments[0])
                 } else if constr.name.name == "Hasher" {
                   // The builtin `Hasher` constructor is spelled
                   // bare (`Hasher()` / `Hasher(seed=0)`) but
@@ -16736,6 +16765,28 @@ fn register_type_alias(
 /// the builtin arms take precedence in `extract_type`, so a
 /// shadowed alias would be silently dead. Mirrors the arm list of
 /// `extract_type`'s `Name` match.
+///|
+/// Whether `name` is a primitive numeric type whose bare
+/// `Name(x)` spelling is core's primitive-type conversion
+/// (`Int64(x)`, `UInt(x)`, `Float(x)`, ...). `Byte` is excluded:
+/// it has its own `SByteConv` form. `Int32`/`UInt32` are the
+/// aliases of `Int`/`UInt`.
+fn is_prim_conv_name(name : String) -> Bool {
+  match name {
+    "Int"
+    | "Int32"
+    | "Int64"
+    | "UInt"
+    | "UInt32"
+    | "UInt64"
+    | "Int16"
+    | "UInt16"
+    | "Float"
+    | "Double" => true
+    _ => false
+  }
+}
+
 fn is_builtin_type_name(name : String) -> Bool {
   match name {
     "Int"

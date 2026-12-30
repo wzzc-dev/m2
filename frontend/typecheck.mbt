@@ -537,6 +537,11 @@ priv enum TeKind {
   TEBytesLit(Array[Int32])
   /// `Byte(x)` / `x.to_byte()` — `Int`/`Byte` -> `Byte`.
   TEByteConv(TypedExpr)
+  /// `Int(x)` / `UInt(x)` / `Int64(x)` / `UInt64(x)` / `Int16(x)` /
+  /// `UInt16(x)` / `Float(x)` / `Double(x)` — a primitive-type
+  /// conversion: the argument is widened, truncated, or converted
+  /// to the named target type (see `prim_conv_result`).
+  TEPrimConv(String, TypedExpr)
   /// A bare `[e0, e1, ...]` literal in a `Bytes` expected context:
   /// the `Byte` elements are stored directly into a fresh `Bytes`
   /// payload (no intermediate `Array[Byte]`).
@@ -4901,6 +4906,35 @@ fn require_shift_amount(ty : ResTy, op : String) -> Unit raise FrontendError {
 }
 
 ///|
+/// The `ResTy` of a primitive-type conversion target name (`Int`,
+/// `UInt64`, `Float`, ...), or `None` for a non-conversion name.
+fn prim_conv_result(name : String) -> ResTy? {
+  match name {
+    "Int" | "Int32" => Some(ResInt)
+    "Int64" => Some(ResInt64)
+    "UInt" | "UInt32" => Some(ResUInt)
+    "UInt64" => Some(ResUInt64)
+    "Int16" => Some(ResInt16)
+    "UInt16" => Some(ResUInt16)
+    "Float" => Some(ResFloat)
+    "Double" => Some(ResDouble)
+    _ => None
+  }
+}
+
+///|
+/// Whether `ty` is a primitive numeric type a primitive-type
+/// conversion accepts as its argument (every integer type, plus
+/// `Float`/`Double` for the float targets).
+fn is_prim_conv_source(ty : ResTy) -> Bool {
+  match ty {
+    ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 | ResByte |
+    ResFloat | ResDouble => true
+    _ => false
+  }
+}
+
+///|
 /// Truncate a plain `Int` literal value to the 16-bit type of
 /// `expected`, mirroring core's `Int16::from_int` / `UInt16` from-Int
 /// conversions. Returns `None` when `expected` is not a 16-bit type.
@@ -5646,6 +5680,7 @@ fn collect_break_types(
       opt(end_opt)
     }
     TEByteConv(target_expr) => sub(target_expr)
+    TEPrimConv(_, target_expr) => sub(target_expr)
     TELNot(target_expr) => sub(target_expr)
     TECharFromInt(target_expr) => sub(target_expr)
     TECharToInt(target_expr) => sub(target_expr)
@@ -6648,6 +6683,7 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(target_expr, target) ||
       expr_contains_break_to(radix_expr, target)
     SByteConv(target_expr) => expr_contains_break_to(target_expr, target)
+    SPrimConv(_, target_expr) => expr_contains_break_to(target_expr, target)
     SLNot(target_expr) => expr_contains_break_to(target_expr, target)
     SCharFromInt(target_expr) => expr_contains_break_to(target_expr, target)
     SCharToInt(target_expr) => expr_contains_break_to(target_expr, target)
@@ -17419,6 +17455,52 @@ fn check_expr_mut_try(
           )
       }
     }
+    SPrimConv(name, argument) => {
+      // `Int64(x)` / `UInt(x)` / `Float(x)` / ...: core's
+      // primitive-type conversions. The argument must be a
+      // primitive numeric value; float targets accept float
+      // arguments (widening/narrowing), integer targets accept
+      // integer arguments (widening/truncating by the target
+      // width). Conversion is by value at lowering, so a
+      // negative input to an unsigned target wraps (core's
+      // reinterpret semantics) and a wide input to a narrow
+      // target keeps its low bits.
+      let target = match prim_conv_result(name) {
+        Some(target) => target
+        None => raise FrontendError("unknown primitive type '\{name}'")
+      }
+      // A wide integer literal inside the conversion narrows to
+      // the target type directly (core `UInt64(0xffff_ffff_ffff_ffff)`
+      // takes the value as `UInt64`), bypassing the plain `Int`
+      // range check a bare literal would hit.
+      let typed = match (argument, target) {
+        (SIntWideLit(_) | SIntOverflowLit | SIntUInt64Lit(_), _) =>
+          check_expr_mut_try(
+            argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, Some(target), in_try,
+          )
+        _ =>
+          check_expr_mut_try(
+            argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+      }
+      match typed.ty {
+        ResFloat | ResDouble =>
+          match target {
+            ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 =>
+              raise FrontendError(
+                "'\{name}(...)' does not accept a floating-point argument in the subset, found \{res_name(typed.ty)}",
+              )
+            _ => mk(TEPrimConv(name, typed), target)
+          }
+        _ if !is_prim_conv_source(typed.ty) =>
+          raise FrontendError(
+            "'\{name}(...)' only supports numeric arguments in the subset, found \{res_name(typed.ty)}",
+          )
+        _ => mk(TEPrimConv(name, typed), target)
+      }
+    }
     SByteConv(argument) => {
       // `Byte(x)` is core's identity constructor for `Byte`; for any
       // other argument the subset reads it as `Int32::to_byte`
@@ -27363,6 +27445,7 @@ fn collect_free_vars(
       collect_free_vars(radix, bound, out)
     }
     SByteConv(target) => collect_free_vars(target, bound, out)
+    SPrimConv(_, target) => collect_free_vars(target, bound, out)
     SLNot(target) => collect_free_vars(target, bound, out)
     SCharFromInt(target) => collect_free_vars(target, bound, out)
     SCharToInt(target) => collect_free_vars(target, bound, out)
@@ -33662,6 +33745,7 @@ fn collect_name_refs(
       collect_name_refs(radix, bound, out)
     }
     SByteConv(target) => collect_name_refs(target, bound, out)
+    SPrimConv(_, target) => collect_name_refs(target, bound, out)
     SLNot(target) => collect_name_refs(target, bound, out)
     SCharFromInt(target) => collect_name_refs(target, bound, out)
     SCharToInt(target) => collect_name_refs(target, bound, out)
@@ -35153,6 +35237,8 @@ fn rewrite_reexport_refs(
         rewrite_reexport_refs(index, bound, table),
       )
     SByteConv(target) => SByteConv(rewrite_reexport_refs(target, bound, table))
+    SPrimConv(name, target) =>
+      SPrimConv(name, rewrite_reexport_refs(target, bound, table))
     SLNot(target) => SLNot(rewrite_reexport_refs(target, bound, table))
     SCharFromInt(target) =>
       SCharFromInt(rewrite_reexport_refs(target, bound, table))
@@ -36690,6 +36776,13 @@ fn rewrite_variant_refs(
       )
     SByteConv(target) =>
       SByteConv(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SPrimConv(name, target) =>
+      SPrimConv(
+        name,
         rewrite_variant_refs(
           target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
@@ -39517,6 +39610,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         }
       }
       TEByteConv(argument) => walk(argument)
+      TEPrimConv(_, argument) => walk(argument)
       TELNot(argument) => walk(argument)
       TECharFromInt(argument) => walk(argument)
       TECharToInt(argument) => walk(argument)
@@ -42173,6 +42267,7 @@ fn collect_container_types(
           }
         }
         TEByteConv(argument) => walk(argument)
+        TEPrimConv(_, argument) => walk(argument)
         TELNot(argument) => walk(argument)
         TECharFromInt(argument) => walk(argument)
         TECharToInt(argument) => walk(argument)
@@ -43267,6 +43362,7 @@ fn collect_tuple_types(
           }
         }
         TEByteConv(argument) => walk(argument)
+        TEPrimConv(_, argument) => walk(argument)
         TELNot(argument) => walk(argument)
         TECharFromInt(argument) => walk(argument)
         TECharToInt(argument) => walk(argument)

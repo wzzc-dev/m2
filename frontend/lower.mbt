@@ -4400,6 +4400,67 @@ fn Lowerer::lower_expr(
       )
       Some(self.normalize_int16(value, ResByte))
     }
+    TEPrimConv(name, argument) => {
+      // `Int64(x)` / `UInt(x)` / `Float(x)` / ...: primitive-type
+      // conversions. The container types are i32 for the 32-bit
+      // integer types, i64 for Int64/UInt64, and f32/f64 for the
+      // floats; integer->integer conversions are reinterpretation
+      // (zero/sign extension to the wider container, truncation to
+      // the narrower one), float->float is extension/truncation,
+      // and integer->float / float->integer use the typed
+      // SI/UI conversions. Narrow results restore the
+      // `normalize_int16` invariant.
+      let value = self.lower_as_value(
+        argument, env, mut_env, loops, "'\{name}(...)' argument",
+      )
+      let target = match prim_conv_result(name) {
+        Some(target) => target
+        None =>
+          raise FrontendError(
+            "internal lowering error: unknown primitive type '\{name}'",
+          )
+      }
+      let converted = match (argument.ty, target) {
+        (ResFloat, ResDouble) =>
+          self.builder.createFPExt(value, self.f64_ty)
+        (ResDouble, ResFloat) =>
+          self.builder.createFPTrunc(value, self.f32_ty)
+        (ResFloat, ResFloat) | (ResDouble, ResDouble) => value
+        (ResFloat, ResInt | ResInt16 | ResUInt | ResUInt16 | ResByte) =>
+          self.builder.createFPToSI(value, (self.i32_ty : &@IR.IntegerType))
+        (ResFloat, ResInt64) =>
+          self.builder.createFPToSI(value, (self.i64_ty : &@IR.IntegerType))
+        (ResDouble, ResInt | ResInt16 | ResUInt | ResUInt16 | ResByte) =>
+          self.builder.createFPToSI(value, (self.i32_ty : &@IR.IntegerType))
+        (ResDouble, ResInt64) =>
+          self.builder.createFPToSI(value, (self.i64_ty : &@IR.IntegerType))
+        (ResInt, ResFloat) | (ResByte, ResFloat) | (ResInt16, ResFloat) |
+        (ResUInt, ResFloat) | (ResUInt16, ResFloat) =>
+          self.builder.createSIToFP(value, self.f32_ty)
+        (ResInt64, ResFloat) =>
+          self.builder.createSIToFP(value, self.f32_ty)
+        (ResUInt64, ResFloat) =>
+          self.builder.createUIToFP(value, self.f32_ty)
+        (ResInt, ResDouble) | (ResByte, ResDouble) | (ResInt16, ResDouble) |
+        (ResUInt, ResDouble) | (ResUInt16, ResDouble) =>
+          self.builder.createSIToFP(value, self.f64_ty)
+        (ResInt64, ResDouble) =>
+          self.builder.createSIToFP(value, self.f64_ty)
+        (ResUInt64, ResDouble) =>
+          self.builder.createUIToFP(value, self.f64_ty)
+        (ResInt64 | ResUInt64, ResInt | ResUInt | ResByte | ResInt16 |
+          ResUInt16) =>
+          self.builder.createTrunc(value, (self.i32_ty : &@IR.IntegerType))
+        (ResInt | ResUInt | ResByte | ResInt16 | ResUInt16,
+         ResInt64 | ResUInt64) =>
+          self.builder.createZExt(value, (self.i64_ty : &@IR.IntegerType))
+        (ResInt | ResUInt | ResByte | ResInt16 | ResUInt16,
+         ResInt | ResUInt | ResByte | ResInt16 | ResUInt16) => value
+        (ResInt64, ResInt64) | (ResUInt64, ResUInt64) => value
+        _ => value
+      }
+      Some(self.normalize_int16(converted, target))
+    }
     TELNot(argument) => {
       // `x.lnot()`: bitwise NOT within the operand's width. `xor`
       // with the all-ones constant of the container width, then
