@@ -8220,6 +8220,18 @@ fn primitive_method_prim(
 }
 
 ///|
+/// Whether `ty` is a scalar numeric type (Int/UInt/Float/Double
+/// family): the types an integer or float literal widens to under
+/// an `expected` hint.
+fn is_numeric_res(ty : ResTy) -> Bool {
+  match ty {
+    ResInt | ResInt64 | ResInt16 | ResUInt | ResUInt64 | ResUInt16 | ResFloat | ResDouble | ResByte =>
+      true
+    _ => false
+  }
+}
+
+///|
 /// Whether `method` is one of the six unchecked multi-byte
 /// `Bytes::unsafe_read_uint*` intrinsics.
 fn is_unsafe_read_uint_method(method : String) -> Bool {
@@ -22318,6 +22330,35 @@ fn check_expr_mut_try(
                 else_typed.ty,
                 "if branches",
               )
+              // Both branches agreed on a numeric type that differs
+              // from the enclosing expectation (e.g. `if self { 1 }
+              // else { 0 }` as the body of `fn Bool::to_int64() ->
+              // Int64`): the then-branch was checked unhinted and the
+              // else-branch against the then-branch, so the literal
+              // width never saw the return type. Re-check both
+              // branches under `expected`, like the one-branch
+              // retry above, and take the shared width when both
+              // agree with it.
+              match expected {
+                Some(exp) =>
+                  if is_numeric_res(exp) && is_numeric_res(result_ty) &&
+                    !res_eq(exp, result_ty) {
+                    let then_exp : TypedExpr = check_expr_mut_try(
+                      then_expr, env, mut_env, loops, sigs, ret_ty, generic,
+                      records, seen, effects, resume_ty, ctx, expected, in_try,
+                    )
+                    let else_exp : TypedExpr = check_expr_mut_try(
+                      else_expr, env, mut_env, loops, sigs, ret_ty, generic,
+                      records, seen, effects, resume_ty, ctx, expected, in_try,
+                    )
+                    if res_eq(then_exp.ty, exp) && res_eq(else_exp.ty, exp) {
+                      return mk(
+                        TEIf(cond_typed, then_exp, Some(else_exp)), exp,
+                      )
+                    }
+                  }
+                None => ()
+              }
               mk(TEIf(cond_typed, then_typed, Some(else_typed)), result_ty)
             }
             None => {
@@ -22338,6 +22379,26 @@ fn check_expr_mut_try(
                 else_typed.ty,
                 "if branches",
               )
+              match expected {
+                Some(exp) =>
+                  if is_numeric_res(exp) && is_numeric_res(result_ty) &&
+                    !res_eq(exp, result_ty) {
+                    let then_exp : TypedExpr = check_expr_mut_try(
+                      then_expr, env, mut_env, loops, sigs, ret_ty, generic,
+                      records, seen, effects, resume_ty, ctx, expected, in_try,
+                    )
+                    let else_exp : TypedExpr = check_expr_mut_try(
+                      else_expr, env, mut_env, loops, sigs, ret_ty, generic,
+                      records, seen, effects, resume_ty, ctx, expected, in_try,
+                    )
+                    if res_eq(then_exp.ty, exp) && res_eq(else_exp.ty, exp) {
+                      return mk(
+                        TEIf(cond_typed, then_exp, Some(else_exp)), exp,
+                      )
+                    }
+                  }
+                None => ()
+              }
               mk(TEIf(cond_typed, then_typed, Some(else_typed)), result_ty)
             }
           }
