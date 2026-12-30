@@ -9502,7 +9502,11 @@ fn check_pattern(
       }
     SPCharLit(_) =>
       match expected {
-        TyChar => ()
+        // `Array[Int]` holds UTF-16 code units, so a char literal
+        // matches an `Int` scrutinee by its code unit (core's
+        // quickcheck `other[pos]` shape); lowering compares the
+        // i32 code unit directly.
+        TyChar | TyInt => ()
         _ =>
           raise FrontendError(
             "char literal pattern cannot match a \{ty_name(expected)} scrutinee",
