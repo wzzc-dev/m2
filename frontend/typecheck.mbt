@@ -7329,6 +7329,16 @@ priv struct CheckCtx {
   /// concrete declarations); `STraitStaticCallTyParam` resolves a
   /// `X::method(...)` head through it.
   mut current_type_bindings : Map[String, Ty]
+  deferred_binder_tys : Map[String, Ty]
+  /// Names of `for`-loop binders currently deferred (see
+  /// `deferred_binder_tys`): distinguishes them from other
+  /// `UNANNOTATED_PARAM` placeholders (closure parameters), so
+  /// the `SVar` arm reports the loop-specific error only for
+  /// these. Names accumulate across loops and are never cleared;
+  /// a later loop reusing a name keeps the earlier entry, which
+  /// only affects which error message a premature use reports —
+  /// the `deferred_binder_tys` lookup still gates the value.
+  deferred_binder_names : Array[String]
 }
 
 ///|
@@ -8877,6 +8887,19 @@ fn find_enum_field(
 }
 
 ///|
+/// Whether any generic enum declaration has a variant with this
+/// name (used to spot a parameterless generic variant such as a
+/// `for`-loop binder's `None` initializer).
+fn is_generic_variant(ctx : CheckCtx, variant : String) -> Bool {
+  for decl in ctx.generic_enums.values() {
+    if enum_declares_variant(decl, variant) {
+      return true
+    }
+  }
+  false
+}
+
+///|
 fn find_variant(enum_decl : SubEnum, name : String) -> SubVariant? {
   for variant in enum_decl.variants {
     if variant.name == name {
@@ -10233,6 +10256,62 @@ fn check_hashmap_each(
 /// checked with an expected `(X, Y) -> Unit` signature so
 /// unannotated parameter types infer. `raise?` callbacks are not
 /// supported, as for `SIterEach`.
+///|
+/// Check `opt.map(f)` on an `Option[T]` value: desugar to a
+/// match that applies `f` to the payload and wraps it in `Some`,
+/// or propagates `None`. The `Some` branch's result type is
+/// guided by the enclosing `expected` when it is an `Option`
+/// instance, else by the closure's own return.
+fn check_option_map(
+  target : SubExpr,
+  fun : SubExpr,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  in_try : Bool,
+) -> TypedExpr raise FrontendError {
+  let bind_name = "__option_map_value"
+  check_expr_mut_try(
+    SMatch(
+      target,
+      [
+        {
+          pattern: SPConstr("Some", [SPBind(bind_name)], false),
+          guard_: None,
+          body: SEnumConstr("Some", [SCallExpr(fun, [SVar(bind_name)])]),
+        },
+        {
+          pattern: SPConstr("None", [], false),
+          guard_: None,
+          body: SEnumConstr("None", []),
+        },
+      ],
+    ),
+    env,
+    mut_env,
+    loops,
+    sigs,
+    ret_ty,
+    generic,
+    records,
+    seen,
+    effects,
+    resume_ty,
+    ctx,
+    expected,
+    in_try,
+  )
+}
+
 fn check_bound_iter_each(
   name : String,
   fun : SubExpr,
@@ -12983,9 +13062,6 @@ fn check_enum_constr(
         labelled,
         generic_variant.arg_labels,
       )
-      if variant == "None" {
-
-      }
       if arguments.length() != generic_variant.args.length() {
         raise FrontendError(
           "variant '\{variant}' expects \{generic_variant.args.length()} argument(s), got \{arguments.length()}",
@@ -13077,6 +13153,37 @@ fn check_enum_constr(
             _ => ()
           }
         _ => ()
+      }
+      // Fall back to the enclosing function's return type when the
+      // call site gave no concrete instance and the variant has no
+      // argument that could determine it.
+      if arguments.length() == 0 {
+        match ret_ty {
+          TyEnum(instance_name) =>
+            match decode_instance_key_for_base(instance_name, generic_name) {
+              Some(values) if values.length() == generic_decl.type_params.length() => {
+                let mut param_index = 0
+                for type_param in generic_decl.type_params {
+                  if !bindings.contains(type_param) {
+                    bindings.set(type_param, values[param_index])
+                  }
+                  param_index = param_index + 1
+                }
+              }
+              _ => ()
+            }
+          TyNamedArgs(base, args) if base == generic_name &&
+            args.length() == generic_decl.type_params.length() => {
+            let mut param_index = 0
+            for type_param in generic_decl.type_params {
+              if !bindings.contains(type_param) {
+                bindings.set(type_param, args[param_index])
+              }
+              param_index = param_index + 1
+            }
+          }
+          _ => ()
+        }
       }
       for type_param in generic_decl.type_params {
         if !bindings.contains(type_param) {
@@ -13675,6 +13782,23 @@ fn check_expr_mut_try(
     SUnitLit => mk(TEUnitLit, ResUnit)
     SVar(name) =>
       match env.get(name) {
+        Some(TyVar(var_name)) if var_name == UNANNOTATED_PARAM =>
+          match ctx.deferred_binder_tys.get(name) {
+            Some(ty) => mk(TEVar(name), ty_to_res(ty))
+            None =>
+              // Only a deferred `for`-loop binder is recorded in
+              // `deferred_binder_tys`; any other placeholder (a
+              // closure parameter with no inference source) falls
+              // through to the standard unresolved-parameter error
+              // raised by `ty_to_res`.
+              if ctx.deferred_binder_names.contains(name) {
+                raise FrontendError(
+                  "cannot use '\{name}' before its type is determined by a 'continue' value",
+                )
+              } else {
+                mk(TEVar(name), ty_to_res(TyVar(var_name)))
+              }
+          }
         Some(ty) => {
           let typed = mk(TEVar(name), ty_to_res(ty))
           // Core's implicit `String` -> `StringView` coercion: a
@@ -14177,6 +14301,70 @@ fn check_expr_mut_try(
       }
     }
     SCallExpr(callee, arguments) => {
+      // A closure literal with unannotated parameters
+      // (`best.map(node => (node.key, node.value))`): the
+      // enclosing `expected` is the call's result type, not a
+      // function type, so the closure's parameters cannot be
+      // filled from it, and its body may have no call site to
+      // infer them from. Check the arguments first, then hint
+      // the closure with their types; the normal path below
+      // keeps hint-driven checking for annotated closures.
+      match callee {
+        SClosure(params, _, _, _) => {
+          let mut has_unannotated = false
+          for pair in params {
+            match pair.1 {
+              TyVar(var_name) if var_name == UNANNOTATED_PARAM =>
+                has_unannotated = true
+              _ => ()
+            }
+          }
+          if has_unannotated && arguments.length() != 0 {
+            let hinted_args : Array[TypedExpr] = []
+            for arg in arguments {
+              hinted_args.push(
+                check_expr_mut_try(
+                  arg, env, mut_env, loops, sigs, ret_ty, generic, records,
+                  seen, effects, resume_ty, ctx, None, in_try,
+                ),
+              )
+            }
+            let hint_params : Array[ResTy] = []
+            for typed in hinted_args {
+              hint_params.push(typed.ty)
+            }
+            let hinted_callee = check_expr_mut_try(
+              callee, env, mut_env, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx,
+              Some(ResFn(hint_params, ResUnit, None)), in_try,
+            )
+            match hinted_callee.ty {
+              ResFn(param_tys, ret_res, _) => {
+                if arguments.length() != param_tys.length() {
+                  raise FrontendError(
+                    "call to a function value expects \{param_tys.length()} argument(s), got \{arguments.length()}",
+                  )
+                }
+                let mut idx = 0
+                for typed in hinted_args {
+                  expect_res(
+                    typed.ty,
+                    param_tys[idx],
+                    "argument \{idx + 1} of call to a function value",
+                  )
+                  idx = idx + 1
+                }
+                return mk(TECallExpr(hinted_callee, hinted_args), ret_res)
+              }
+              other =>
+                raise FrontendError(
+                  "cannot call a value of type \{res_name(other)}; expected a function type",
+                )
+            }
+          }
+        }
+        _ => ()
+      }
       let callee_typed = check_expr_mut_try(
         callee, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
@@ -16615,6 +16803,36 @@ fn check_expr_mut_try(
               )
           }
         }
+        _ => ()
+      }
+      // `opt.map(f)` on an `Option[T]`: core's `Option::map`
+      // has no declaration in the subset (the builtin `Option`
+      // is injected, not declared), so desugar to a match that
+      // applies `f` to the payload and wraps it in `Some`, or
+      // propagates `None`.
+      match target_typed.ty {
+        ResEnum(instance_name) =>
+          match decode_instance_key_for_base(instance_name, "Option") {
+            Some([_]) =>
+              return check_option_map(
+                target,
+                fun,
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                expected,
+                in_try,
+              )
+            _ => ()
+          }
         _ => ()
       }
       // A user struct with a declared `Type::map` method (a
@@ -22765,6 +22983,31 @@ fn check_expr_mut_try(
                 }
                 catch_all = true
               }
+              SPArray(prefix, suffix, _) if prefix.length() == 0 && suffix.length() != 0 && i == last_index => {
+                // An open *suffix* array pattern (`[.., last]`)
+                // covers every length *at least* its suffix, so
+                // it is a catch-all only when a preceding
+                // zero-length arm (`[]`) already covered the
+                // shorter arrays — core's `Array::last` shape.
+                // Without such an arm the empty array escapes
+                // (`[a] => ... [.., last] => ...` is not
+                // exhaustive), so the arm stays ordinary. A
+                // prefix-only open pattern (`[u32be(word), ..]`,
+                // `[head, ..rest]`) likewise leaves shorter
+                // arrays to following arms. Closed patterns
+                // (`[]`, `[a]`) match exactly one length.
+                let mut saw_empty = false
+                for j in 0..<i {
+                  match cases[j].pattern {
+                    SPArray(p, s, _) if p.length() == 0 && s.length() == 0 =>
+                      saw_empty = true
+                    _ => ()
+                  }
+                }
+                if saw_empty {
+                  catch_all = true
+                }
+              }
               SPAlias(inner, _) =>
                 if is_catchall_pattern(inner) {
                   if i != last_index {
@@ -23702,9 +23945,22 @@ fn check_expr_mut_try(
       // Binders are checked progressively: each init expression may
       // see the binders before it (`for i = 0, j = i + 1; ...`).
       let binder_typed : Array[(String, TypedExpr)] = []
+      let deferred_binders : Array[(String, SubExpr)] = []
       let loop_env = env.copy()
       let loop_mut = mut_env.copy()
       for (name, init) in binder_exprs {
+        let deferred_init = match init {
+          SEnumConstr(variant, []) => is_generic_variant(ctx, variant)
+          SLabelledEnumConstr(variant, [], []) => is_generic_variant(ctx, variant)
+          _ => false
+        }
+        if deferred_init {
+          binder_typed.push((name, mk(TEVar("__deferred_for_binder"), ResNever)))
+          loop_env.set(name, TyVar(UNANNOTATED_PARAM))
+          loop_mut.set(name, TyVar(UNANNOTATED_PARAM))
+          deferred_binders.push((name, init))
+          ctx.deferred_binder_names.push(name)
+        } else {
         let init_typed = check_expr_mut_try(
           init,
           loop_env,
@@ -23726,6 +23982,7 @@ fn check_expr_mut_try(
         loop_env.set(name, binding_ty)
         loop_mut.set(name, binding_ty)
         binder_typed.push((name, init_typed))
+        }
       }
       let binder_names : Array[String] = []
       for (name, _) in binder_typed {
@@ -23820,28 +24077,99 @@ fn check_expr_mut_try(
           )
         None => None
       }
+      // Re-check deferred binder initializers now that the body
+      // (and steps) have fixed their types from `continue` values.
+      // The `continue` recording is the only source: a binder no
+      // `continue` ever supplies has no type and stays an error.
+      for (name, init) in deferred_binders {
+        match ctx.deferred_binder_tys.get(name) {
+          Some(ty) => {
+            let init_typed = check_expr_mut_try(
+              init,
+              loop_env,
+              loop_mut,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              Some(ty_to_res(ty)),
+              in_try,
+            )
+            expect_bindable(init_typed.ty, "for loop variable '\{name}'")
+            if !res_eq(init_typed.ty, ty_to_res(ty)) {
+              raise FrontendError(
+                "initializer of 'for' loop variable '\{name}': expected \{ty_name(ty)}, found \{res_name(init_typed.ty)}",
+              )
+            }
+            let mut idx = 0
+            for (binder_name, _) in binder_typed {
+              if binder_name == name {
+                binder_typed[idx] = (name, init_typed)
+              }
+              idx = idx + 1
+            }
+          }
+          None =>
+            raise FrontendError(
+              "type of 'for' loop variable '\{name}' cannot be determined: no 'continue' value supplies it",
+            )
+        }
+      }
       // Without a `nobreak` block the loop is Unit-valued and a
       // valued break is rejected (core 4110); with one, the loop
       // yields the nobreak value's type unified with every break
-      // targeting this loop. The step is not checked for breaks:
-      // typecheck already pushed the loop context there, so a
-      // break in the step (core allows it) is collected too.
+      // targeting this loop. The iterator form (`for x = expr {}`)
+      // has no condition to fall through, so it exits only via
+      // `break`: a valued break alone determines the loop's type
+      // (core's `successor`/`predecessor` shape), unified across
+      // every break targeting this loop. The step is not checked
+      // for breaks: typecheck already pushed the loop context
+      // there, so a break in the step (core allows it) is
+      // collected too.
       let result_ty = match else_typed {
-        None => {
-          let break_types : Array[ResTy] = []
-          collect_break_types(body_typed, label, break_types)
-          for (_, step) in step_typed {
-            collect_break_types(step, label, break_types)
-          }
-          for break_ty in break_types {
-            if !res_eq(break_ty, ResUnit) {
-              raise FrontendError(
-                "valued 'break' in a 'for' loop without a 'nobreak' block is not supported in the subset; add a 'nobreak' block or remove the break value",
-              )
+        None =>
+          if is_iterator {
+            let break_types : Array[ResTy] = []
+            collect_break_types(body_typed, label, break_types)
+            for (_, step) in step_typed {
+              collect_break_types(step, label, break_types)
             }
+            let mut result : ResTy? = None
+            for break_ty in break_types {
+              match result {
+                None => result = Some(break_ty)
+                Some(current) =>
+                  if !res_eq(current, break_ty) {
+                    raise FrontendError(
+                      "for loop: break values have incompatible types \{res_name(current)} and \{res_name(break_ty)}",
+                    )
+                  }
+              }
+            }
+            match result {
+              Some(ty) => ty
+              None => ResUnit
+            }
+          } else {
+            let break_types : Array[ResTy] = []
+            collect_break_types(body_typed, label, break_types)
+            for (_, step) in step_typed {
+              collect_break_types(step, label, break_types)
+            }
+            for break_ty in break_types {
+              if !res_eq(break_ty, ResUnit) {
+                raise FrontendError(
+                  "valued 'break' in a 'for' loop without a 'nobreak' block is not supported in the subset; add a 'nobreak' block or remove the break value",
+                )
+              }
+            }
+            ResUnit
           }
-          ResUnit
-        }
         Some(else_typed) => {
           let step_values : Array[TypedExpr] = []
           for (_, step) in step_typed {
@@ -24714,6 +25042,10 @@ fn check_expr_mut_try(
         Some(target) =>
           for (value_typed, binder_name) in values_typed.zip(target.binders) {
             match mut_env.get(binder_name) {
+              Some(TyVar(var_name)) if var_name == UNANNOTATED_PARAM =>
+                if !ctx.deferred_binder_tys.contains(binder_name) {
+                  ctx.deferred_binder_tys.set(binder_name, res_to_ty(value_typed.ty))
+                }
               Some(expected_ty) =>
                 expect_strict(
                   value_typed.ty,
@@ -41761,6 +42093,8 @@ fn check_program(
       maybe_calls: Map([]),
       current_func_err_ty: None,
       current_type_bindings: Map([]),
+      deferred_binder_tys: Map([]),
+      deferred_binder_names: [],
     })
   }
   let impls : Map[String, SubImpl] = Map([])
@@ -42144,6 +42478,8 @@ fn check_program(
     maybe_calls: Map([]),
     current_func_err_ty: None,
     current_type_bindings: Map([]),
+    deferred_binder_tys: Map([]),
+    deferred_binder_names: [],
   }
   let sigs : Map[String, FuncSig] = Map([])
   let generic : Map[String, SubFunc] = Map([])
