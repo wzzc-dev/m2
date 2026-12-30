@@ -13053,7 +13053,12 @@ fn check_lex_scan(
     match result_ty {
       None => result_ty = Some(body_typed.ty)
       Some(expected_ty) =>
-        if !res_eq(expected_ty, body_typed.ty) {
+        // A never-returning case (`panic()` / `abort(...)` catch-all)
+        // unifies with any result type, like `loose_unify` for `if`/
+        // `match` branches.
+        if !res_eq(expected_ty, body_typed.ty) &&
+          !res_eq(body_typed.ty, ResNever) &&
+          !res_eq(expected_ty, ResNever) {
           raise FrontendError(
             "lexmatch/lexscan case \{i + 1} has type \{res_name(body_typed.ty)}, expected \{res_name(expected_ty)}",
           )

@@ -20,6 +20,21 @@ test "lexmatch: anchored literal with longest strategy lowers" {
 }
 
 ///|
+test "lexmatch: never-returning catch-all unifies with the result type" {
+  let source =
+    #|fn[T] panic() -> T = "%panic"
+    #|fn parse_int(text : String) -> Int {
+    #|  lexmatch text with longest {
+    #|    (re"^[0-9]+" as digits) => digits.to_owned().length()
+    #|    _ => panic()
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @parse_int")
+  assert_has(ir, "call i32 @mb_lexmatch(")
+}
+
+///|
 test "lexmatch: first-match strategy and captures lower" {
   let source =
     #|fn split_at_plus(text : String) -> String {
