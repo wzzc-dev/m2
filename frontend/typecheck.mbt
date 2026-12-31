@@ -5521,6 +5521,118 @@ fn coerce_literal_operand(
 }
 
 ///|
+/// Whether `expr` is a wide plain integer literal (no suffix,
+/// value outside `Int32` range) whose type only an explicit
+/// context can pin: `narrow_wide_literal` rejects it without one.
+fn is_wide_literal(expr : SubExpr) -> Bool {
+  match expr {
+    SIntWideLit(_) | SIntOverflowLit | SIntUInt64Lit(_) => true
+    _ => false
+  }
+}
+
+///|
+/// Check one side of an integer binary operator, deferring a wide
+/// literal until the partner's type is known. A bare wide literal
+/// (`0xFFFF_FFFF_0000_0000` in `bits & 0xFFFF_FFFF_0000_0000` with
+/// `bits : UInt64`) has no type of its own; checking it with the
+/// enclosing hint (`None` here, since an unannotated `let` does not
+/// inherit it) rejects it before `coerce_literal_operand` can
+/// re-check it against the partner. When the partner already
+/// checked as an integer type, the wide literal is checked against
+/// that type directly; otherwise it keeps the enclosing hint and
+/// the partner check may still fix it through the re-check.
+fn check_binop_operand(
+  expr : SubExpr,
+  partner : TypedExpr?,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  in_try : Bool,
+) -> TypedExpr raise FrontendError {
+  let hint = match (expr, partner) {
+    (_, Some(partner_typed)) if is_wide_literal(expr) &&
+      is_integer_ty(partner_typed.ty) =>
+      Some(partner_typed.ty)
+    _ => expected
+  }
+  check_expr_mut_try(
+    expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+    resume_ty, ctx, hint, in_try,
+  )
+}
+
+///|
+/// Check both sides of an integer binary operator, deferring a
+/// wide literal operand until its partner's type is known (see
+/// `check_binop_operand`). When neither side is a wide literal,
+/// both are checked with the enclosing hint, preserving the
+/// existing literal-coercion behaviour.
+fn check_binop_pair(
+  lhs : SubExpr,
+  rhs : SubExpr,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  in_try : Bool,
+) -> (TypedExpr, TypedExpr) raise FrontendError {
+  if is_wide_literal(lhs) && !is_wide_literal(rhs) {
+    let rhs_typed = check_expr_mut_try(
+      rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+      resume_ty, ctx, expected, in_try,
+    )
+    (
+      check_binop_operand(
+        lhs, Some(rhs_typed), env, mut_env, loops, sigs, ret_ty, generic,
+        records, seen, effects, resume_ty, ctx, expected, in_try,
+      ),
+      rhs_typed,
+    )
+  } else if is_wide_literal(rhs) && !is_wide_literal(lhs) {
+    let lhs_typed = check_expr_mut_try(
+      lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+      resume_ty, ctx, expected, in_try,
+    )
+    (
+      lhs_typed,
+      check_binop_operand(
+        rhs, Some(lhs_typed), env, mut_env, loops, sigs, ret_ty, generic,
+        records, seen, effects, resume_ty, ctx, expected, in_try,
+      ),
+    )
+  } else {
+    (
+      check_expr_mut_try(
+        lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      ),
+      check_expr_mut_try(
+        rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      ),
+    )
+  }
+}
+
+///|
 /// Whether `expr` is a numeric literal (`Int`/`Int64`/`UInt`/
 /// `UInt64`/`Float`/`Double`) whose type a numeric context can
 /// still coerce (the `SIntLit`/`SDoubleLit` expected arms). Used
@@ -15039,14 +15151,13 @@ fn check_expr_mut_try(
           // than its partner is re-checked against the partner's
           // type: the enclosing hint must not retype a literal
           // that belongs to the other operand (`(0x1UL << 11) - 1`
-          // keeps the `1` as `UInt64`).
-          let lhs_typed = check_expr_mut_try(
-            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
-          )
-          let rhs_typed = check_expr_mut_try(
-            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
+          // keeps the `1` as `UInt64`). A wide literal operand is
+          // deferred until the partner is known, so it narrows to
+          // the partner's type instead of failing on the missing
+          // hint.
+          let (lhs_typed, rhs_typed) = check_binop_pair(
+            lhs, rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected, in_try,
           )
           let (lhs_typed, rhs_typed) = coerce_literal_operand(
             lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
@@ -15076,13 +15187,11 @@ fn check_expr_mut_try(
           // As in `+`: the enclosing hint may coerce a literal
           // operand, but a literal that disagrees with its
           // partner is re-checked against the partner's type.
-          let lhs_typed = check_expr_mut_try(
-            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
-          )
-          let rhs_typed = check_expr_mut_try(
-            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
+          // A wide literal operand is deferred until the partner
+          // is known, so it narrows to the partner's type.
+          let (lhs_typed, rhs_typed) = check_binop_pair(
+            lhs, rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected, in_try,
           )
           let (lhs_typed, rhs_typed) = coerce_literal_operand(
             lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
@@ -15096,13 +15205,9 @@ fn check_expr_mut_try(
           mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
         }
         "%" => {
-          let lhs_typed = check_expr_mut_try(
-            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
-          )
-          let rhs_typed = check_expr_mut_try(
-            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
+          let (lhs_typed, rhs_typed) = check_binop_pair(
+            lhs, rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected, in_try,
           )
           let (lhs_typed, rhs_typed) = coerce_literal_operand(
             lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
@@ -15154,13 +15259,13 @@ fn check_expr_mut_try(
           // operand, but a literal that disagrees with its
           // partner is re-checked against the partner's type
           // (`(a >> shift) & 0xFF` keeps the `0xFF` as `UInt64`).
-          let lhs_typed = check_expr_mut_try(
-            lhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
-          )
-          let rhs_typed = check_expr_mut_try(
-            rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
+          // A wide literal operand is deferred until the partner
+          // is known (`bits & 0xFFFF_FFFF_0000_0000` with
+          // `bits : UInt64`), so it narrows to the partner's type
+          // instead of failing on the missing hint.
+          let (lhs_typed, rhs_typed) = check_binop_pair(
+            lhs, rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, expected, in_try,
           )
           let (lhs_typed, rhs_typed) = coerce_literal_operand(
             lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
