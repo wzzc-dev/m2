@@ -4998,23 +4998,54 @@ fn is_res_iter_root(ty : ResTy) -> Bool {
 }
 
 ///|
-fn subexpr_is_iter_constr_only(expr : SubExpr?) -> Bool {
+/// Whether a function body yields only iterator-constructor
+/// values (the `Iter < | next` / `[||]` next-closures that are
+/// heap-allocated function values and may cross a function
+/// boundary). The spine forms mirror what `lower_iter_constr_value`
+/// lowers: `let`/`let mut` bindings, statement sequences (front
+/// statements are lowered, the last expression decides), `if`
+/// with both branches constructors, a no-else `if` whose
+/// then-branch is an early-return constructor guard, `return`
+/// of a constructor, and a single call to another
+/// closure-ified Iter-returning function (delegation).
+fn subexpr_is_iter_constr_only(expr : SubExpr?, ctx : CheckCtx) -> Bool {
   match expr {
     Some(SIterConstr(_, _)) => true
+    Some(SIterEmpty) => true
     Some(SIf(_, then_expr, else_expr)) => {
-      let then_ok = subexpr_is_iter_constr_only(Some(then_expr))
-      let else_ok = match else_expr {
-        Some(e) => subexpr_is_iter_constr_only(Some(e))
-        None => false
+      let then_ok = subexpr_is_iter_constr_only(Some(then_expr), ctx)
+      match else_expr {
+        Some(e) => then_ok && subexpr_is_iter_constr_only(Some(e), ctx)
+        // A no-else `if` in the spine is an early-return guard:
+        // the then-branch returns a constructor (or never
+        // returns), and execution falls through otherwise, so
+        // only the then-branch needs to be constructor-only.
+        None => then_ok
       }
-      then_ok && else_ok
     }
-    Some(SReturn(Some(value))) => subexpr_is_iter_constr_only(Some(value))
+    Some(SReturn(Some(value))) => subexpr_is_iter_constr_only(Some(value), ctx)
     Some(SLet(_, _, _, body))
     | Some(SLetMut(_, _, _, body))
-    | Some(SLetDiscard(_, body)) => subexpr_is_iter_constr_only(Some(body))
-    Some(SSeq(_, last)) => subexpr_is_iter_constr_only(Some(last))
+    | Some(SLetDiscard(_, body)) => subexpr_is_iter_constr_only(Some(body), ctx)
+    Some(SSeq(_, last)) => subexpr_is_iter_constr_only(Some(last), ctx)
+    Some(SCall(name, _)) => is_iter_constr_delegate(name, ctx)
     _ => false
+  }
+}
+
+///|
+/// Whether `name` names a function whose extracted body is itself
+/// iterator-constructor-only (the delegation case: a wrapper whose
+/// body is a single call to such a function returns the callee's
+/// next-closure unchanged). `ctx` is the package's function table
+/// built by `check_program`; the check is purely syntactic, so a
+/// delegation chain is recognized regardless of check order (a
+/// cycle would be rejected by the call graph's own recursion
+/// limits elsewhere).
+fn is_iter_constr_delegate(name : String, ctx : CheckCtx) -> Bool {
+  match ctx.func_bodies.get(name) {
+    Some(func) => subexpr_is_iter_constr_only(func.body, ctx)
+    None => false
   }
 }
 
@@ -5026,6 +5057,7 @@ fn subexpr_is_iter_constr_only(expr : SubExpr?) -> Bool {
 fn is_iter_constr_return_value(value : SubExpr) -> Bool {
   match value {
     SIterConstr(_, _) => true
+    SIterEmpty => true
     _ => false
   }
 }
@@ -7573,6 +7605,12 @@ priv struct CheckCtx {
   /// receiver as argument 0. Built before `ctx` so `check_program`
   /// can report duplicates like any other declaration.
   builtin_methods : Map[String, SubFunc]
+  /// Every function declaration with a body, keyed by effective
+  /// name. Used by the Iter-return gate to recognize delegation:
+  /// a wrapper whose body is a single call to another
+  /// closure-ified Iter-returning function returns the callee's
+  /// next-closure unchanged.
+  func_bodies : Map[String, SubFunc]
   /// Package prefix of the function whose body is being checked
   /// (the part of its mangled internal name before the first
   /// `__`; empty for the importing package's own declarations).
@@ -30092,16 +30130,17 @@ fn check_one_func(
   // chain-root Iter directly (e.g.
   // `#intrinsic("%stringview.code_unit_iter")` -> `Iter[UInt16]`),
   // and a function whose body is a single `Iter < | next`
-  // constructor (or a `return [||]` empty iterator). The latter
-  // returns the heap-allocated next-closure itself — a counted
-  // function value with no cursor state — so it crosses the
-  // boundary safely: the callee emits the closure as its `ptr`
+  // constructor (or a `return [||]` empty iterator, an early-return
+  // guard, or a single delegating call to such a function). The
+  // latter returns the heap-allocated next-closure itself — a
+  // counted function value with no cursor state — so it crosses
+  // the boundary safely: the callee emits the closure as its `ptr`
   // return and `build_iter_cursor` wraps it in an
   // `IterConstrCursor` at the call site. Source iterators
   // (`xs.iter()`) stay rejected.
   if ty_contains_iter(ret) &&
     func.intrinsic is None &&
-    !subexpr_is_iter_constr_only(func.body) {
+    !subexpr_is_iter_constr_only(func.body, ctx) {
     raise FrontendError(
       "function '\{func.name}' has an Iter return type; Iter values are local cursors and cannot be returned in the subset",
     )
@@ -30212,7 +30251,7 @@ fn check_one_func(
           )
         }
       } else if is_res_iter_root(body_typed.ty) &&
-        subexpr_is_iter_constr_only(Some(body_expr)) {
+        subexpr_is_iter_constr_only(Some(body_expr), ctx) {
         // An `Iter < | next` constructor body returns the
         // next-closure as a plain counted function value; the
         // single-pass binding guard does not apply.
@@ -42495,6 +42534,7 @@ fn check_program(
       materialized_structs: [],
       materialized_enums: [],
       builtin_methods: Map([]),
+      func_bodies: Map([]),
       failure_enum_used: false,
       stringbuilder_used: false,
       current_func_prefix: "",
@@ -42854,6 +42894,12 @@ fn check_program(
       None => ()
     }
   }
+  let func_bodies : Map[String, SubFunc] = Map([])
+  for func in program.funcs {
+    if func.body is Some(_) {
+      func_bodies.set(func.name, func)
+    }
+  }
   let ctx : CheckCtx = {
     consts: const_table,
     structs,
@@ -42866,6 +42912,7 @@ fn check_program(
     impl_templates,
     impl_records,
     impl_seen,
+    func_bodies,
     // `Failure` is a synthesized builtin, not a program
     // declaration, so it must be listed explicitly for variant
     // lookups (a bare `Failure("...")` construction outside a

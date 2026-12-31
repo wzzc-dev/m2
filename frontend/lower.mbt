@@ -32178,10 +32178,12 @@ fn is_iter_chain_root(expr : TypedExpr) -> Bool {
 ///|
 /// Lower the body of a closure-ified `Iter[T]`-returning function
 /// to the next-closure value: the body is a single `Iter < | next`
-/// construction (or an `if`/`return` spine of them), and each
-/// `TEIterConstr` lowers to its next-closure (the `size_hint` is
-/// evaluated and discarded, exactly as in `build_iter_cursor`).
-/// The caller rebuilds the cursor from this value.
+/// construction (or an `if`/`return` spine of them, an early-return
+/// guard, or a delegating call to another closure-ified
+/// Iter-returning function), and each `TEIterConstr` lowers to its
+/// next-closure (the `size_hint` is evaluated and discarded,
+/// exactly as in `build_iter_cursor`). The caller rebuilds the
+/// cursor from this value.
 fn Lowerer::lower_iter_constr_value(
   self : Lowerer,
   expr : TypedExpr,
@@ -32190,6 +32192,26 @@ fn Lowerer::lower_iter_constr_value(
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
   match expr.kind {
+    TEIterEmpty(elem_ty) => {
+      // `[||]`: synthesize the always-exhausted next closure
+      // `() -> Option[T]`, mirroring the `TEIterEmpty` arm of
+      // `build_iter_cursor`.
+      let instance = instance_key("Option", [res_to_ty(elem_ty)])
+      let parent = self.builder.getInsertFunction()
+      Some(
+        self.lower_closure(
+          [],
+          TyEnum(instance),
+          false,
+          mk(TEEnumConstr(instance, "None", []), ResEnum(instance)),
+          [],
+          env,
+          mut_env,
+          loops,
+          parent.getName().unwrap(),
+        ),
+      )
+    }
     TEIterConstr(hint, next, _) => {
       match hint {
         Some(hint_expr) => {
@@ -32216,13 +32238,98 @@ fn Lowerer::lower_iter_constr_value(
             expr, then_expr, else_expr, env, mut_env, loops,
           )
         None =>
-          raise FrontendError(
-            "internal lowering error: Iter-returning function body has an 'if' without an 'else' constructor branch",
+          // An early-return guard in the spine: the then-branch
+          // returns a constructor or never returns; when the
+          // condition is false, execution falls through to the
+          // rest of the spine (the caller resumes the insert point
+          // at the fall-through block).
+          self.lower_iter_constr_guard(
+            expr, then_expr, env, mut_env, loops,
           )
       }
-    TESeq(_, last) => self.lower_iter_constr_value(last, env, mut_env, loops)
+    TESeq(front, last) => {
+      // Front expressions are statements whose values are
+      // discarded: lower them in order (an early-return guard
+      // branches and falls through), then lower the last
+      // expression, which decides the closure value. A `None`
+      // result after lowering the front means the block
+      // terminated (a return or trap): the rest of the spine is
+      // unreachable and skipped.
+      for stmt in front {
+        match stmt.kind {
+          // Early-return guards in the spine (`if cond { return
+          // [||] }`): lower through the guard path, which returns
+          // the constructor's next-closure directly and falls
+          // through to the merge block when the condition is false.
+          // Plain `lower_expr` would hit the "without a consumer"
+          // arm on the returned `TEIterEmpty` / `TEIterConstr`.
+          TEIf(_, guard_then, None) => {
+            let _ = self.lower_iter_constr_guard(
+              stmt, guard_then, env, mut_env, loops,
+            )
+          }
+          TEReturn(Some(value)) => {
+            match self.lower_iter_constr_value(value, env, mut_env, loops) {
+              Some(ret_value) =>
+                if !self.block_terminated() {
+                  let _ = self.builder.createRet(ret_value)
+                }
+              None =>
+                if !self.block_terminated() {
+                  self.trap_ret()
+                }
+            }
+          }
+          TEReturn(None) =>
+            if !self.block_terminated() {
+              self.trap_ret()
+            }
+          _ =>
+            match self.lower_expr(stmt, env, mut_env, loops) {
+              Some(value) => {
+                if !self.block_terminated() {
+                  self.drop_value(stmt.ty, value)
+                }
+              }
+              None => ()
+            }
+        }
+        if self.block_terminated() {
+          return None
+        }
+      }
+      self.lower_iter_constr_value(last, env, mut_env, loops)
+    }
     TEReturn(Some(value)) =>
       self.lower_iter_constr_value(value, env, mut_env, loops)
+    TECall(name, args) => {
+      // Delegation: a wrapper whose body is a single call to a
+      // closure-ified Iter-returning function returns the callee's
+      // next-closure unchanged. Lower the callee as a call and hand
+      // its `ptr` return straight through (the callee's own body
+      // was lowered through `lower_iter_constr_value`, so its
+      // return is exactly the next-closure). The arguments lower
+      // with `lower_as_value`, so they transfer ownership into the
+      // callee as for any call.
+      match self.funcs.get(name) {
+        Some(_) => ()
+        None =>
+          raise FrontendError(
+            "internal lowering error: unknown delegated Iter function '\{name}'",
+          )
+      }
+      let arg_values : Array[&@IR.Value] = []
+      for arg in args {
+        arg_values.push(
+          self.lower_as_value(
+            arg, env, mut_env, loops, "delegated Iter call argument",
+          ),
+        )
+      }
+      Some(
+        self.builder.createCall(self.funcs.get(name).unwrap(), arg_values),
+      )
+    }
     TELet(name, rhs, body) => {
       // Bind the RHS like `lower_let_value`, then keep lowering the
       // spine in the extended environment. A `let` of an Iter value
@@ -32328,6 +32435,63 @@ fn Lowerer::lower_iter_constr_value(
         "internal lowering error: Iter-returning function body is not an 'Iter < | next' construction",
       )
   }
+}
+
+///|
+/// Lower a no-else `if` guard in an Iter-returning function spine:
+/// the then-branch is a `return` of a constructor (or never
+/// returns), so it is lowered as its own spine and the produced
+/// next-closure is returned directly from the function. When the
+/// condition is false, execution falls through to the merge
+/// block, which becomes the insert point for the rest of the
+/// spine. A then-branch that is not a `return` is lowered as a
+/// plain expression and falls through to the merge block.
+fn Lowerer::lower_iter_constr_guard(
+  self : Lowerer,
+  expr : TypedExpr,
+  then_expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let func = self.builder.getInsertFunction()
+  let cond = match expr.kind {
+    TEIf(cond_expr, _, _) =>
+      self.lower_as_value(
+        cond_expr, env, mut_env, loops, "Iter-returning guard condition",
+      )
+    _ =>
+      raise FrontendError(
+        "internal lowering error: expected an 'if' in an Iter-returning function guard",
+      )
+  }
+  let then_bb = self.add_block(func, "iter_constr_guard_then")
+  let merge_bb = self.add_block(func, "iter_constr_guard_merge")
+  if !self.block_terminated() {
+    let _ = self.builder.createCondBr(cond, then_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(then_bb)
+  match then_expr.kind {
+    TEReturn(_) =>
+      match self.lower_iter_constr_value(then_expr, env, mut_env, loops) {
+        Some(value) =>
+          if !self.block_terminated() {
+            let _ = self.builder.createRet(value)
+          }
+        None =>
+          if !self.block_terminated() {
+            self.trap_ret()
+          }
+      }
+    _ => {
+      let _ = self.lower_expr(then_expr, env, mut_env, loops)
+    }
+  }
+  if !self.block_terminated() {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  None
 }
 
 ///|
