@@ -25549,31 +25549,47 @@ fn check_expr_mut_try(
     }
     SContinue(values, label, offset) => {
       resolve_loop_target(label, loops, "continue")
-      let values_typed : Array[TypedExpr] = []
-      for value in values {
-        let typed = check_expr_mut_try(
-          value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-          resume_ty, ctx, expected, in_try,
-        )
-        expect_bindable(typed.ty, "continue value")
-        values_typed.push(typed)
-      }
-      // A plain `continue` (no values) re-evaluates the loop
-      // head / advances normally; only a valued continue must
-      // supply values for the binders starting at `offset` (0 for
-      // a source `continue`, the desugared range+init offset for
-      // the init binders).
-      if values_typed.length() != 0 {
-        match find_continue_ctx(loops, label) {
+      // A valued `continue` supplies values for the binders
+      // starting at `offset` (0 for a source `continue`, the
+      // desugared range+init offset for the init binders). Check
+      // the arity first and hint each value with the binder it
+      // supplies: an anonymous record literal (`continue { ... }`)
+      // has no other source for its struct type, and the enclosing
+      // `expected` (e.g. the function's return type) is unrelated.
+      let target = find_continue_ctx(loops, label)
+      if values.length() != 0 {
+        match target {
           Some(target) =>
-            if offset < 0 || offset + values_typed.length() !=
+            if offset < 0 || offset + values.length() !=
               target.binders.length() {
               raise FrontendError(
-                "continue with \{values_typed.length()} value(s) at offset \{offset} does not match the enclosing loop's \{target.binders.length()} binder(s)",
+                "continue with \{values.length()} value(s) at offset \{offset} does not match the enclosing loop's \{target.binders.length()} binder(s)",
               )
             }
           None => ()
         }
+      }
+      let values_typed : Array[TypedExpr] = []
+      let mut index = 0
+      for value in values {
+        let hint = match target {
+          Some(target) if offset + index < target.binders.length() =>
+            match mut_env.get(target.binders[offset + index]) {
+              // A deferred binder (`best = None`) has no type yet;
+              // the value's own type is recorded below instead.
+              Some(TyVar(var_name)) if var_name == UNANNOTATED_PARAM => None
+              Some(ty) => Some(ty_to_res(resolve_decl_ty(ty, ctx)))
+              None => None
+            }
+          _ => None
+        }
+        let typed = check_expr_mut_try(
+          value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+          resume_ty, ctx, hint, in_try,
+        )
+        expect_bindable(typed.ty, "continue value")
+        values_typed.push(typed)
+        index = index + 1
       }
       // Each value must match the binder it supplies, in order,
       // starting at `offset` in the target's binder list.
