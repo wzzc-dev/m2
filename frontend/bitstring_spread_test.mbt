@@ -52,6 +52,26 @@ test "bytes spread prefix mixed with a fixed-width integer prefix" {
 }
 
 ///|
+test "aliased bitstring integer prefix binds the alias at the decoded type" {
+  let source =
+    #|fn decode_pair(v : BytesView) -> UInt16 {
+    #|  match v {
+    #|    [u16le(0xD800..<=0xDBFF as higher), u16le(0xDC00..<=0xDFFF as lower), .. rest] => higher + lower
+    #|    _ => 0
+    #|  }
+    #|}
+    #|fn main {
+    #|  let bs = b"\x00\xd8\x00\xdc\x00\x41"
+    #|  let v : BytesView = bs[0:6]
+    #|  let _ = decode_pair(v)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
 test "bytes spread in suffix is still rejected" {
   let source =
     #|fn walk(bs : Bytes) -> Int {

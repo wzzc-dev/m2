@@ -9692,6 +9692,27 @@ fn resolve_catch_handler_variant(
   }
 }
 
+///|
+/// Check one prefix element of a `Bytes` / `BytesView` array
+/// pattern: a fixed-width integer constr read (`u16le(...)`) or a
+/// single byte from a `.. b"..."` spread. An alias
+/// (`u16le(...) as higher`) unwraps to the element it names.
+fn check_byte_prefix_pat(
+  pat : SubPattern,
+  ctx : CheckCtx,
+) -> Unit raise FrontendError {
+  match pat {
+    SPBitInt(width, signed, _, inner) =>
+      check_pattern(inner, bit_int_ty(width, signed), ctx)
+    SPByteLit(_) => ()
+    SPAlias(inner, _) => check_byte_prefix_pat(inner, ctx)
+    _ =>
+      raise FrontendError(
+        "byte patterns only support fixed-width integer constr patterns or byte literals in the subset",
+      )
+  }
+}
+
 fn check_pattern(
   pat : SubPattern,
   expected : Ty,
@@ -10069,18 +10090,7 @@ fn check_pattern(
             )
           }
           for subpat in prefix {
-            match subpat {
-              SPBitInt(width, signed, _, inner) =>
-                check_pattern(inner, bit_int_ty(width, signed), ctx)
-              // A `.. b"..."` spread expands to one byte literal
-              // per byte; each matches a single byte of the
-              // scrutinee, so there is nothing further to check.
-              SPByteLit(_) => ()
-              _ =>
-                raise FrontendError(
-                  "byte patterns only support fixed-width integer constr patterns or byte literals in the subset",
-                )
-            }
+            check_byte_prefix_pat(subpat, ctx)
           }
         }
         _ =>
@@ -10161,6 +10171,44 @@ fn check_pattern(
             "record pattern cannot match a \{ty_name(expected)} scrutinee",
           )
       }
+  }
+}
+
+///|
+/// Bind the names introduced by one prefix element of a `Bytes` /
+/// `BytesView` array pattern. Aliases (`u16le(...) as higher`) are
+/// unwrapped first: the inner element binds against the decoded
+/// integer type and every alias name binds at that same type. A
+/// spread byte literal binds nothing.
+fn bind_byte_prefix_pat(
+  pat : SubPattern,
+  env : Map[String, Ty],
+  ctx : CheckCtx,
+) -> Unit raise FrontendError {
+  let aliases : Array[String] = []
+  let mut element = pat
+  while true {
+    match element {
+      SPAlias(inner, name) => {
+        aliases.push(name)
+        element = inner
+      }
+      _ => break
+    }
+  }
+  match element {
+    SPBitInt(width, signed, _, inner) => {
+      let decoded_ty = bit_int_ty(width, signed)
+      bind_pattern(inner, decoded_ty, env, ctx)
+      for name in aliases {
+        env.set(name, decoded_ty)
+      }
+    }
+    SPByteLit(_) => ()
+    _ =>
+      raise FrontendError(
+        "internal typecheck error: unexpected byte array prefix pattern",
+      )
   }
 }
 
@@ -10352,11 +10400,7 @@ fn bind_pattern(
         TyBytes | TyBytesView => {
           let _ = suffix
           for subpat in prefix {
-            match subpat {
-              SPBitInt(width, signed, _, inner) =>
-                bind_pattern(inner, bit_int_ty(width, signed), env, ctx)
-              _ => ()
-            }
+            bind_byte_prefix_pat(subpat, env, ctx)
           }
           match rest_name {
             // The remaining bytes are a window over the same

@@ -2665,6 +2665,31 @@ fn Lowerer::range_bound_value(
 /// failure has terminated the block).
 
 ///|
+/// Unwrap alias wrappers (`u16le(...) as higher`) around a `Bytes` /
+/// `BytesView` array-pattern prefix element, returning the element
+/// itself. Typecheck already verified the shape; the alias name
+/// binds at the decoded integer type through the `SPBitInt` inner.
+fn unwrap_byte_prefix(pat : SubPattern) -> SubPattern {
+  match pat {
+    SPAlias(inner, _) => unwrap_byte_prefix(inner)
+    _ => pat
+  }
+}
+
+///|
+/// Byte width consumed by one prefix element of a `Bytes` /
+/// `BytesView` array pattern: the fixed width of a `SPBitInt`
+/// element, or 1 for a byte literal from a `.. b"..."` spread.
+/// Aliases unwrap to their element.
+fn byte_prefix_width(pat : SubPattern) -> Int32 {
+  match unwrap_byte_prefix(pat) {
+    SPBitInt(width, _, _, _) => width
+    SPByteLit(_) => 1
+    _ => 0
+  }
+}
+
+///|
 /// The `ResTy` decoded by a fixed-width bitstring constr pattern
 /// (`u32be` -> `ResUInt`, `i64be` -> `ResInt64`, `v128le` ->
 /// `ResV128`, ...).
@@ -3448,11 +3473,7 @@ fn Lowerer::test_pattern(
           }
           let mut needed = 0
           for subpat in prefix {
-            match subpat {
-              SPBitInt(width, _, _, _) => needed += width
-              SPByteLit(_) => needed += 1
-              _ => ()
-            }
+            needed += byte_prefix_width(subpat)
           }
           let ok_bb = self.add_block(func, "pat_test_ok")
           if !self.block_terminated() {
@@ -3465,7 +3486,7 @@ fn Lowerer::test_pattern(
           self.builder.setInsertPoint(ok_bb)
           let mut offset = 0
           for subpat in prefix {
-            match subpat {
+            match unwrap_byte_prefix(subpat) {
               SPBitInt(width, signed, le, inner) => {
                 if width == 16 {
                   let decoded = self.decode_v128_le(value, ty, offset)
@@ -3992,7 +4013,18 @@ fn Lowerer::bind_pattern(
           let _ = suffix
           let mut offset = 0
           for subpat in prefix {
-            match subpat {
+            let aliases : Array[String] = []
+            let mut element = subpat
+            while true {
+              match element {
+                SPAlias(inner, name) => {
+                  aliases.push(name)
+                  element = inner
+                }
+                _ => break
+              }
+            }
+            match element {
               SPBitInt(width, signed, le, inner) => {
                 if width == 16 {
                   let decoded = self.decode_v128_le(value, ty, offset)
@@ -4004,19 +4036,44 @@ fn Lowerer::bind_pattern(
                     scope,
                     loops,
                   )
+                  for name in aliases {
+                    if is_counted_ty(ResV128) {
+                      scope.push({
+                        ty: ResV128,
+                        value: Some(decoded),
+                        slot: None,
+                        cursor: None,
+                      })
+                    }
+                    self.incref(ResV128, decoded)
+                    env.set(name, decoded)
+                  }
                 } else {
                   let int_ty = bit_res_ty(width, signed)
-                  let decoded = self.decode_fixed_int(
-                    value, ty, width, offset, le,
+                  let decoded = self.normalize_decoded_int(
+                    int_ty,
+                    self.decode_fixed_int(value, ty, width, offset, le),
                   )
                   let _ = self.bind_pattern(
                     inner,
                     int_ty,
-                    self.normalize_decoded_int(int_ty, decoded),
+                    decoded,
                     env,
                     scope,
                     loops,
                   )
+                  for name in aliases {
+                    if is_counted_ty(int_ty) {
+                      scope.push({
+                        ty: int_ty,
+                        value: Some(decoded),
+                        slot: None,
+                        cursor: None,
+                      })
+                    }
+                    self.incref(int_ty, decoded)
+                    env.set(name, decoded)
+                  }
                 }
                 offset += width
               }
