@@ -88,6 +88,42 @@ test "char value still rejects integer comparison" {
 }
 
 ///|
+///|
+test "char literal patterns match a UInt16 scrutinee by code unit" {
+  // Core's escape shape: `String::unsafe_get` / `StringView::unsafe_get`
+  // yield a `UInt16` UTF-16 code unit, matched against char literals
+  // (including an or-pattern alias bound as the `UInt16` unit).
+  let source =
+    #|fn escape_like(code : UInt16) -> Int {
+    #|  match code {
+    #|    '"' | '\\' as c => if c == '"' { 1 } else { 2 }
+    #|    '\n' => 10
+    #|    '\t' => 9
+    #|    _ => -1
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @escape_like(i32 %code)")
+  let riscv = riscv_of(source)
+  assert_has(riscv, "escape_like:")
+  let aarch64 = aarch64_of(source)
+  assert_has(aarch64, "escape_like:")
+}
+
+///|
+test "char range bounds match a UInt16 scrutinee by code unit" {
+  let source =
+    #|fn is_digit_unit(unit : UInt16) -> Bool {
+    #|  match unit {
+    #|    '0'..='9' => true
+    #|    _ => false
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i1 @is_digit_unit(i32 %unit)")
+}
+
+///|
 test "char literal pattern still rejects other scrutinee types" {
   let source =
     #|fn f(n : Int64) -> Int {

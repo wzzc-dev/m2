@@ -9588,9 +9588,10 @@ fn check_range_endpoint(
       match expected {
         // `Array[Int]` holds UTF-16 code units, so a char range
         // bound matches an `Int` scrutinee by its code unit (same
-        // as char literal patterns); lowering compares the i32
-        // code unit directly.
-        TyChar | TyInt => ()
+        // as char literal patterns); `unsafe_get` yields the same
+        // unit as `UInt16`, so char range bounds match it too.
+        // Lowering compares the i32 code unit directly.
+        TyChar | TyInt | TyUInt16 => ()
         _ =>
           raise FrontendError(
             "char range bound cannot match a \{ty_name(expected)} scrutinee",
@@ -9812,9 +9813,10 @@ fn check_pattern(
       match expected {
         // `Array[Int]` holds UTF-16 code units, so a char literal
         // matches an `Int` scrutinee by its code unit (core's
-        // quickcheck `other[pos]` shape); lowering compares the
-        // i32 code unit directly.
-        TyChar | TyInt => ()
+        // quickcheck `other[pos]` shape); `unsafe_get` yields the
+        // same unit as `UInt16`, so char literals match it too.
+        // Lowering compares the i32 code unit directly.
+        TyChar | TyInt | TyUInt16 => ()
         _ =>
           raise FrontendError(
             "char literal pattern cannot match a \{ty_name(expected)} scrutinee",
