@@ -26500,6 +26500,10 @@ fn check_expr_mut_try(
                   "augmented field assignment '\{op}=' requires an integer field in the subset, got field '\{field_name}' of type \{ty_name(resolved_field_ty)}",
                 )
               }
+              // The value is typed against the field's own type,
+              // not the enclosing `expected`: a literal in
+              // `self.acc += 8` with `acc : UInt` must become
+              // `UInt`, not stay `Int`.
               let value_typed = check_expr_mut_try(
                 value,
                 env,
@@ -26513,7 +26517,7 @@ fn check_expr_mut_try(
                 effects,
                 resume_ty,
                 ctx,
-                None,
+                Some(field_res),
                 in_try,
               )
               require_same_integer(field_res, value_typed.ty, op)
@@ -26627,9 +26631,13 @@ fn check_expr_mut_try(
                   "augmented field assignment '\{op}=' requires an integer field in the subset, got field '\{field_name}' of type \{ty_name(field_decl.ty)}",
                 )
               }
+              // The value is typed against the field's own type,
+              // not the enclosing `expected`: a literal in
+              // `self.acc += 8` with `acc : UInt` must become
+              // `UInt`, not stay `Int`.
               let value_typed = check_expr_mut_try(
                 value, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-                effects, resume_ty, ctx, expected, in_try,
+                effects, resume_ty, ctx, Some(field_res), in_try,
               )
               require_same_integer(field_res, value_typed.ty, op)
               let receiver_typed = check_expr_mut_try(
