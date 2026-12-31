@@ -10702,6 +10702,17 @@ fn check_string_expr_lit(
 }
 
 ///|
+///|
+/// Core's implicit `String` -> `StringView` coercion: a `String`
+/// value in a `StringView` expected position becomes a whole-string
+/// view, taking ownership of the fresh owned reference.
+fn coerce_string_to_view(typed : TypedExpr, expected : ResTy?) -> TypedExpr {
+  match (typed.ty, expected) {
+    (ResString, Some(ResStringView)) => mk(TEStringToView(typed), ResStringView)
+    _ => typed
+  }
+}
+
 fn check_expr_mut_with_expected(
   expr : SubExpr,
   env : Map[String, Ty],
@@ -10717,7 +10728,7 @@ fn check_expr_mut_with_expected(
   ctx : CheckCtx,
   expected : ResTy?,
 ) -> TypedExpr raise FrontendError {
-  match (expr, expected) {
+  let result = match (expr, expected) {
     (SArrayLit(elements), Some(ResArray(elem))) if elements.length() == 0 =>
       mk(TEArrayLit([]), ResArray(elem))
     (SArrayLit(elements), Some(ResFixedArray(elem))) if elements.length() == 0 =>
@@ -10747,6 +10758,7 @@ fn check_expr_mut_with_expected(
         resume_ty, ctx, expected,
       )
   }
+  coerce_string_to_view(result, expected)
 }
 
 ///|
@@ -30576,21 +30588,24 @@ fn check_one_func(
   // is extracted). The stub's `TypedFunc.body` stays `None`.
   let body : TypedExpr? = match func.body {
     Some(body_expr) => {
-      let body_typed = check_expr_mut_try(
-        body_expr,
-        env,
-        mut_env,
-        [],
-        sigs,
-        ret,
-        generic,
-        records,
-        seen,
-        effects,
-        None,
-        ctx,
+      let body_typed = coerce_string_to_view(
+        check_expr_mut_try(
+          body_expr,
+          env,
+          mut_env,
+          [],
+          sigs,
+          ret,
+          generic,
+          records,
+          seen,
+          effects,
+          None,
+          ctx,
+          Some(ty_to_res(ret)),
+          is_raising_ty(func.err_ty),
+        ),
         Some(ty_to_res(ret)),
-        is_raising_ty(func.err_ty),
       )
       if func.intrinsic is Some(_) && is_res_iter_root(body_typed.ty) {
         // A synthesized `#intrinsic` body may produce a chain-root
