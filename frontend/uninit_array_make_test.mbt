@@ -20,6 +20,24 @@ test "UninitializedArray::make binds T from the enclosing expectation" {
 }
 
 ///|
+/// With the inline-prim stub declared, an annotated
+/// `UninitializedArray::make` must still take the element type from
+/// the annotation (the dedicated `SUninitMake` node), not fall
+/// back to the generic call route.
+test "UninitializedArray::make with a declared inline-prim stub takes the annotation's element type" {
+  let source =
+    #|pub fn[T] UninitializedArray::make(size : Int32) -> UninitializedArray[T] = "%fixedarray.make_uninit"
+    #|fn make_bytes(n : Int32) -> Int32 {
+    #|  let data : UninitializedArray[Byte] = UninitializedArray::make(n * 2)
+    #|  data.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @make_bytes(i32 %n)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
 test "UninitializedArray::make through the qualified call form binds T" {
   // The `SUninitMake` extraction fallback (no local declaration)
   // takes the element type from the enclosing `expected` context.

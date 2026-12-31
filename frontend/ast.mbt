@@ -8438,12 +8438,32 @@ fn extract_expr(
               // package's `builtin_methods` / `intrinsic_methods`
               // tables are keyed by the bare receiver name.
               let bare_receiver = builtin_receiver_key(type_name)
-              match
-                ctx.intrinsic_methods.get(
-                  bare_receiver + "::" + method_name.name,
-                ) {
-                Some(internal) => return SCall(internal, arguments)
-                None => ()
+              // The array constructors (`FixedArray::make` /
+              // `UninitializedArray::make`) are inline-prim stubs
+              // (`= "%fixedarray.make"` / `"%fixedarray.make_uninit"`,
+              // no `#intrinsic` attribute) in core, but their
+              // dedicated nodes take the element type from the
+              // call-site `expected` context (an annotation / return
+              // type); routing them through `SCall` would infer the
+              // element type from the initializer alone and lose
+              // the annotation. Fall through to the constructor
+              // arms below for exactly these two spellings (with
+              // a qualified `@alias.` prefix the index is keyed by
+              // the bare receiver, so the guard is on the bare
+              // spelling either way); every other declaration keeps
+              // the `SCall` route.
+              let is_ctor_intrinsic = match (bare_receiver, method_name.name) {
+                ("FixedArray", "make") | ("UninitializedArray", "make") => true
+                _ => false
+              }
+              if !is_ctor_intrinsic {
+                match
+                  ctx.intrinsic_methods.get(
+                    bare_receiver + "::" + method_name.name,
+                  ) {
+                  Some(internal) => return SCall(internal, arguments)
+                  None => ()
+                }
               }
               // An ordinary `Type::method` declaration on a builtin
               // receiver of this package (e.g. `Bool::to_int`,
@@ -8452,15 +8472,19 @@ fn extract_expr(
               // like the dot spelling. This takes precedence over
               // the constructor fallbacks below for the same
               // spelling (e.g. a declared `Bytes::from_array`).
-              match
-                ctx.builtin_methods.get(bare_receiver + "::" + method_name.name) {
-                Some(internal) =>
-                  if labelled.length() != 0 {
-                    return SLabelledCall(internal, arguments, labelled)
-                  } else {
-                    return SCall(internal, arguments)
-                  }
-                None => ()
+              if !is_ctor_intrinsic {
+                match
+                  ctx.builtin_methods.get(
+                    bare_receiver + "::" + method_name.name,
+                  ) {
+                  Some(internal) =>
+                    if labelled.length() != 0 {
+                      return SLabelledCall(internal, arguments, labelled)
+                    } else {
+                      return SCall(internal, arguments)
+                    }
+                  None => ()
+                }
               }
               // A `Type::method` declaration of an imported package,
               // spelled `@alias.Type::method` in the importing
@@ -8471,8 +8495,8 @@ fn extract_expr(
               // `alias__Type::method`; try each direct import alias
               // in turn. Bare local `Type::method` spellings keep
               // the constructor fallbacks below.
-              match qualified_pkg {
-                Some(alias_) =>
+              match (qualified_pkg, is_ctor_intrinsic) {
+                (Some(alias_), false) =>
                   match
                     ctx.imported_methods.get(
                       alias_ + "__" + type_name + "::" + method_name.name,
@@ -8485,7 +8509,7 @@ fn extract_expr(
                       }
                     None => ()
                   }
-                None => ()
+                _ => ()
               }
               // `Bytes::make` / `Bytes::from_array` -- core
               // constructors on the `Bytes` type (not effect

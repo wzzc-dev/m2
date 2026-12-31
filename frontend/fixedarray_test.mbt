@@ -152,6 +152,37 @@ test "FixedArray::make with String initial value increfs per slot" {
 }
 
 ///|
+/// When the program declares the inline-prim stub for
+/// `FixedArray::make` (core's shape), the call must still use the
+/// dedicated `SFixedArrayMake` node: the annotation binds the
+/// element type and the literal `0` truncates to `Byte` instead of
+/// inferring `Int` from the initializer.
+test "FixedArray::make with a declared inline-prim stub takes the annotation's element type" {
+  let source =
+    #|pub fn[T] FixedArray::make(len : Int32, init : T) -> FixedArray[T] = "%fixedarray.make"
+    #|fn base64_encode_string_codepoint(s : String) -> Int {
+    #|  let n = s.length()
+    #|  let data : FixedArray[Byte] = FixedArray::make(n * 4, 0)
+    #|  data.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @base64_encode_string_codepoint(ptr %s)")
+  assert_has(ir, "call ptr @moonbit_make_int32_array_raw(")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+  // A non-constant length also binds from the annotation.
+  let derived_source =
+    #|pub fn[T] FixedArray::make(len : Int32, init : T) -> FixedArray[T] = "%fixedarray.make"
+    #|fn build(s : String) -> Int {
+    #|  let codepoint_length = s.char_length()
+    #|  let data : FixedArray[Byte] = FixedArray::make(codepoint_length * 4, 0)
+    #|  data.length()
+    #|}
+  let derived_ir = ir_of(derived_source)
+  assert_has(derived_ir, "define i32 @build(ptr %s)")
+}
+
+///|
 test "FixedArray::makei calls the closure per index" {
   let source =
     #|fn fa_makei() -> Int {
