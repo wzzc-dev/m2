@@ -664,6 +664,12 @@ priv enum TeKind {
   /// unchecked `BytesView` sub-view (bounds relative to the
   /// current window). No bounds check.
   TEBytesUnsafeView(TypedExpr, TypedExpr, TypedExpr)
+  /// `s.unsafe_view(start, end)` / `v.unsafe_view(start, end)` (core
+  /// `String::unsafe_view` / `StringView::unsafe_view`) — unchecked
+  /// `StringView` sub-view over UTF-16 code-unit offsets; absolute
+  /// for a `String` receiver, relative to the current window for a
+  /// `StringView`. No bounds check, no surrogate adjustment.
+  TEStringUnsafeView(TypedExpr, TypedExpr, TypedExpr)
   /// `bs.unsafe_read_uint{16,32,64}_{be,le}(index)` (core
   /// `Bytes::unsafe_read_uint*` / `fixedarray_read_*` on
   /// `FixedArray[Byte]`) — unchecked multi-byte read; the kind
@@ -6174,6 +6180,11 @@ fn collect_break_types(
       opt(end_opt)
     }
     TEBytesUnsafeView(target, start, end) => {
+      sub(target)
+      sub(start)
+      sub(end)
+    }
+    TEStringUnsafeView(target, start, end) => {
       sub(target)
       sub(start)
       sub(end)
@@ -21388,13 +21399,16 @@ fn check_expr_mut_try(
       // Core `ArrayView::unsafe_view(start~ : Int32, end~ : Int32)` /
       // `MutArrayView::unsafe_view` / `FixedArray::unsafe_view` /
       // `Array::unsafe_view` (`%array.unsafe_view`) /
-      // `BytesView::unsafe_view` (`%bytesview.unsafe_view`):
-      // unchecked sub-view (both bounds required labelled, enforced
-      // at extraction). Bounds are relative to the current view
-      // window for view receivers, to the container start for
-      // `Array` / `FixedArray` receivers. No bounds check at
-      // lowering. A `BytesView` receiver routes to
-      // `TEBytesUnsafeView` (result `BytesView`).
+      // `BytesView::unsafe_view` (`%bytesview.unsafe_view`) /
+      // `String::unsafe_view` (`%stringview.make`) /
+      // `StringView::unsafe_view`: unchecked sub-view (both bounds
+      // required labelled, enforced at extraction). Bounds are
+      // relative to the current view window for view receivers, to
+      // the container start for `Array` / `FixedArray` receivers.
+      // No bounds check at lowering. A `BytesView` receiver routes
+      // to `TEBytesUnsafeView` (result `BytesView`); `String` /
+      // `StringView` receivers route to `TEStringUnsafeView`
+      // (result `StringView`).
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
@@ -21403,19 +21417,24 @@ fn check_expr_mut_try(
         ResBytesView => true
         _ => false
       }
+      let is_string = match target_typed.ty {
+        ResString | ResStringView => true
+        _ => false
+      }
       let elem_ty = match target_typed.ty {
         ResArray(elem)
         | ResArrayView(elem)
         | ResMutArrayView(elem)
         | ResFixedArray(elem) => elem
         ResBytesView => ResByte
+        ResString | ResStringView => ResUInt16
         ResNever =>
           raise FrontendError(
             "'.unsafe_view()' target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "'.unsafe_view()' target: expected an Array, ArrayView, MutArrayView, FixedArray or BytesView type, found \{res_name(other)}",
+            "'.unsafe_view()' target: expected an Array, ArrayView, MutArrayView, FixedArray, BytesView, String or StringView type, found \{res_name(other)}",
           )
       }
       let start_typed = check_expr_mut_try(
@@ -21432,6 +21451,11 @@ fn check_expr_mut_try(
         mk(
           TEBytesUnsafeView(target_typed, start_typed, end_typed),
           ResBytesView,
+        )
+      } else if is_string {
+        mk(
+          TEStringUnsafeView(target_typed, start_typed, end_typed),
+          ResStringView,
         )
       } else {
         mk(
@@ -41267,6 +41291,11 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(start)
         walk(end)
       }
+      TEStringUnsafeView(target, start, end) => {
+        walk(target)
+        walk(start)
+        walk(end)
+      }
       TEBytesReadInt(target, index, _) => {
         walk(target)
         walk(index)
@@ -43944,6 +43973,11 @@ fn collect_container_types(
           walk(start)
           walk(end)
         }
+        TEStringUnsafeView(target, start, end) => {
+          walk(target)
+          walk(start)
+          walk(end)
+        }
         TEBytesReadInt(target, index, _) => {
           walk(target)
           walk(index)
@@ -45036,6 +45070,11 @@ fn collect_tuple_types(
           }
         }
         TEBytesUnsafeView(target, start, end) => {
+          walk(target)
+          walk(start)
+          walk(end)
+        }
+        TEStringUnsafeView(target, start, end) => {
           walk(target)
           walk(start)
           walk(end)

@@ -8400,6 +8400,8 @@ fn Lowerer::lower_expr(
       self.lower_unsafe_set(target, index, value, env, mut_env, loops)
     TEUnsafeView(target, start, end) =>
       self.lower_unsafe_view(target, start, end, env, mut_env, loops)
+    TEStringUnsafeView(target, start, end) =>
+      self.lower_string_unsafe_view(target, start, end, env, mut_env, loops)
     TEBlitFromArray(target, source, dst_offset_opt) =>
       self.lower_blit_from_array(
         target, source, dst_offset_opt, env, mut_env, loops,
@@ -16312,6 +16314,70 @@ fn Lowerer::lower_bytes_unsafe_view(
     self.drop_value(target.ty, target_ptr)
   }
   Some(view_ptr)
+}
+
+///|
+/// Lower `s.unsafe_view(start~, end~)` (core `String::unsafe_view`,
+/// `%stringview.make`) / `v.unsafe_view(start~, end~)` (core
+/// `StringView::unsafe_view`): unchecked `StringView` sub-view over
+/// UTF-16 code-unit offsets, with no bounds check and no surrogate
+/// adjustment. For a `String` receiver the bounds are absolute and
+/// the string's fresh owned reference transfers into the view. For a
+/// `StringView` receiver the bounds are relative to the current
+/// window: the new view is rebased onto the backing string
+/// (`base + start` / `base + end`), the backing string is incref'd,
+/// and the source view is dropped.
+fn Lowerer::lower_string_unsafe_view(
+  self : Lowerer,
+  target : TypedExpr,
+  start : TypedExpr,
+  end : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  match target.ty {
+    ResString | ResStringView => ()
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.unsafe_view()' target is not a String or StringView",
+      )
+  }
+  let target_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'.unsafe_view()' target",
+  )
+  let start_value = self.lower_as_value(
+    start, env, mut_env, loops, "'.unsafe_view()' start",
+  )
+  let end_value = self.lower_as_value(
+    end, env, mut_env, loops, "'.unsafe_view()' end",
+  )
+  match target.ty {
+    ResString =>
+      Some(self.construct_string_view(target_ptr, start_value, end_value))
+    ResStringView => {
+      let str_ptr = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(target_ptr, 0, self.ptr_ty),
+      )
+      let base_start = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(target_ptr, 1, self.i32_ty),
+      )
+      let abs_start = self.builder.createAdd(base_start, start_value)
+      let abs_end = self.builder.createAdd(base_start, end_value)
+      let sub_view = self.construct_string_view(str_ptr, abs_start, abs_end)
+      let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [str_ptr])
+      if !self.block_terminated() {
+        self.drop_value(target.ty, target_ptr)
+      }
+      Some(sub_view)
+    }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.unsafe_view()' target is not a String or StringView",
+      )
+  }
 }
 
 ///|

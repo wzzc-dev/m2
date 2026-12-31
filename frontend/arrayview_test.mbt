@@ -1252,9 +1252,10 @@ test "unsafe_get/unsafe_set/unsafe_view reject bad receivers and arguments" {
     "'.unsafe_set()' takes exactly two arguments in the subset",
   )
   // unsafe_view rejects non-container receivers (Array is now valid
-  // through %array.unsafe_view).
+  // through %array.unsafe_view; String/StringView are now valid too,
+  // see string_unsafe_view_test.mbt).
   expect_failure(
-    "fn f(s : String) -> Int { s.unsafe_view(start=0, end=1).length() }", "'.unsafe_view()' target: expected an Array, ArrayView, MutArrayView, FixedArray or BytesView type, found String",
+    "fn f(n : Int) -> Int { n.unsafe_view(start=0, end=1).length() }", "'.unsafe_view()' target: expected an Array, ArrayView, MutArrayView, FixedArray, BytesView, String or StringView type, found Int",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { xs[0:2].unsafe_view(start=\"x\", end=1).length() }",
