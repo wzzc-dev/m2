@@ -11867,6 +11867,57 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
+          } else if method_name.name == "unsafe_substring" {
+            // Core `String::unsafe_substring(self, start~, end~)`:
+            // a `#intrinsic("%string.substring")` declaration, so
+            // the unchecked raw code-unit blit is the dedicated
+            // `SSubstring` node with a required `end`. Labelled and
+            // pun spellings bind by name, as for `substring`.
+            let mut start : SubExpr? = None
+            let mut end : SubExpr? = None
+            for arg in args.to_array() {
+              match arg.kind {
+                Labelled(label, ..) | LabelledPun(label, ..) =>
+                  match label.name {
+                    "start" =>
+                      if start is Some(_) {
+                        raise error_at(
+                          loc, "duplicate 'start~' argument for '.unsafe_substring()' in the subset",
+                        )
+                      } else {
+                        start = Some(extract_expr(arg.value, ctx))
+                      }
+                    "end" =>
+                      if end is Some(_) {
+                        raise error_at(
+                          loc, "duplicate 'end~' argument for '.unsafe_substring()' in the subset",
+                        )
+                      } else {
+                        end = Some(extract_expr(arg.value, ctx))
+                      }
+                    _ =>
+                      raise error_at(
+                        loc,
+                        "'.unsafe_substring()' only takes 'start~' and 'end~' labelled arguments in the subset, got '\{label.name}~'",
+                      )
+                  }
+                Positional =>
+                  raise error_at(
+                    loc, "'.unsafe_substring()' takes labelled 'start~' and 'end~' arguments in the subset",
+                  )
+                _ =>
+                  raise error_at(
+                    loc, "labelled/optional arguments are not supported in the subset",
+                  )
+              }
+            }
+            match (start, end) {
+              (Some(s), Some(e)) => SSubstring(extract_expr(self, ctx), s, Some(e))
+              _ =>
+                raise error_at(
+                  loc, "'.unsafe_substring()' requires 'start~' and 'end~' in the subset",
+                )
+            }
           } else if method_name.name == "substring" {
             let mut has_labelled = false
             for arg in args.to_array() {
