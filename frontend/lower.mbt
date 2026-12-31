@@ -6651,7 +6651,7 @@ fn Lowerer::lower_expr(
       }
       None
     }
-    TEContinue(values, label) => {
+    TEContinue(values, label, offset) => {
       match find_continue_target(label, loops) {
         Some(target) =>
           if !self.block_terminated() {
@@ -6683,7 +6683,7 @@ fn Lowerer::lower_expr(
                 self.unwind_handles(target.handle_depth)
                 for i in 0..<new_values.length() {
                   let value = new_values[i]
-                  let slot = target.binder_slots[i]
+                  let slot = target.binder_slots[offset + i]
                   let value_ty = values[i].ty
                   if is_counted_ty(value_ty) {
                     let old_value = self.builder.createLoad(

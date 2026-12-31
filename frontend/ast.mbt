@@ -505,8 +505,14 @@ priv enum SubExpr {
   /// break values and the fall-through value — see typecheck)
   SBreak(SubExpr?, String?)
   /// `continue` / `continue expr, ...` (label is a String?; values
-  /// must match the enclosing loop's binder count in typecheck)
-  SContinue(Array[SubExpr], String?)
+  /// must match the enclosing loop's binder count in typecheck).
+  /// The third field is a binder offset used only by the range+init
+  /// desugar: its values supply the init binders starting at
+  /// `offset` in the desugared `SFor` binder list (after the range
+  /// and hidden hi binders), so they are matched positionally
+  /// rather than by name and a same-named `let` inside the body
+  /// cannot shadow the target slot.
+  SContinue(Array[SubExpr], String?, Int)
   /// `label~: { body }` (LabelledBlock; body is lowered with the label bound)
   SLabelledBlock(String, SubExpr)
   /// String literal, already escape-decoded into UTF-16 code units.
@@ -1883,13 +1889,14 @@ priv struct ExtractCtx {
   /// type.
   current_type_params : Ref[Array[String]]
   /// When extracting the body of a range `for` with an init block
-  /// that is being desugared to an `SFor`, the init binder names in
-  /// order; a valued `continue` targeting this loop is rewritten to
-  /// an assignment of its value to the first init binder followed by
-  /// a plain `continue` (the range binder's advance stays in the
-  /// `SFor` step). `None` outside such a body; saved/restored at
-  /// nested loops and closures.
-  continue_init_names : Ref[Array[String]?]
+  /// that is being desugared to an `SFor`, the init binder count and
+  /// the offset of the first init binder in the desugared binder
+  /// list (after the range variable and the hidden hi binder); a
+  /// valued `continue` targeting this loop becomes an offset
+  /// `SContinue` supplying the init binders positionally (the range
+  /// binder's advance stays in the `SFor` step). `None` outside
+  /// such a body; saved/restored at nested loops and closures.
+  continue_init_names : Ref[(Int, Int)?]
   /// Top-level constants of this package, keyed by effective
   /// internal name (`<alias>__NAME` when extracted under a prefix,
   /// else the bare name). Consulted by `resolve_value_name` so a
@@ -13707,9 +13714,9 @@ fn extract_expr(
                 // it is evaluated once (as `SForEach` does). The
                 // range binder keeps the plain `SVar` spelling; a
                 // body `continue <expr>` is rewritten by the
-                // `Continue` arm into `acc = <expr>` + plain
-                // `continue`, so the step still advances the
-                // range binder after the accumulator update.
+                // `Continue` arm into an offset `SContinue` for
+                // the init binders, so the step still advances
+                // the range binder after the accumulator update.
                 let hi_binder = fresh_range_hi_name(ctx, pattern_names[0])
                 let binder_pairs : Array[(String, SubExpr)] = [
                   (pattern_names[0], lo_expr),
@@ -13734,7 +13741,9 @@ fn extract_expr(
                 ]
                 ctx.bound_names.push(pattern_names[0])
                 ctx.bound_names.push(hi_binder)
-                ctx.continue_init_names.val = Some(init_names)
+                // Init binders start at offset 2 (after the range
+                // variable and the hidden hi binder).
+                ctx.continue_init_names.val = Some((init_names.length(), 2))
                 let body_expr = extract_expr(body, ctx)
                 ctx.continue_init_names.val = saved_continue
                 let else_expr = match else_block {
@@ -13861,24 +13870,19 @@ fn extract_expr(
       // Inside a desugared range `for ...; init` body, an
       // unlabelled valued `continue v1, v2, ...` supplies new values
       // for the init binders (exactly one per init binder, in
-      // order): rewrite it to one `acc = v` assignment per init
-      // binder followed by a plain `continue` so the `SFor` step
-      // advances the range binder (a valued continue on the `SFor`
-      // itself would have to supply every binder, range included).
-      // A value count that does not match the init binder count is
-      // left as-is; typecheck then reports it against the `SFor`
-      // binders.
+      // order): keep it a valued `SContinue` carrying the init
+      // binder offset, so typecheck and lowering update the binder
+      // slots positionally and a same-named `let` inside the body
+      // cannot shadow the target slot (the range binder's advance
+      // stays in the `SFor` step). A value count that does not
+      // match the init binder count is left as-is; typecheck then
+      // reports it against the `SFor` binders.
       match ctx.continue_init_names.val {
-        Some(init_names) if values.length() != 0 &&
-          values.length() == init_names.length() &&
-          label_name is None => {
-          let assigns : Array[SubExpr] = []
-          for (name, value) in init_names.zip(values) {
-            assigns.push(SAssign(name, value, None))
-          }
-          SSeq(assigns, SContinue([], None))
-        }
-        _ => SContinue(values, label_name)
+        Some((count, offset)) if values.length() != 0 &&
+          values.length() == count &&
+          label_name is None =>
+          SContinue(values, label_name, offset)
+        _ => SContinue(values, label_name, 0)
       }
     }
     LabelledBlock(label~, body~, loc~) => {

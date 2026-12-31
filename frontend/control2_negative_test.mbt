@@ -47,7 +47,8 @@ test "errors: break/continue with value arguments" {
     #|  0
     #|}
   expect_failure(
-    continue_args, "continue with 2 value(s) does not match the enclosing loop's 0 binder(s)",
+    continue_args,
+    "continue with 2 value(s) at offset 0 does not match the enclosing loop's 0 binder(s)",
   )
 }
 

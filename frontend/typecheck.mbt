@@ -224,7 +224,7 @@ priv enum TeKind {
   TELetMut(String, TypedExpr, TypedExpr)
   TEAssign(String, TypedExpr, String?)
   TEBreak(TypedExpr?, String?)
-  TEContinue(Array[TypedExpr], String?)
+  TEContinue(Array[TypedExpr], String?, Int)
   TELabelledBlock(String, TypedExpr)
   TEStringLit(Array[Int32])
   TEArrayLit(Array[TypedExpr])
@@ -5929,7 +5929,7 @@ fn collect_break_types(
           None => out.push(ResUnit)
         }
       }
-    TEContinue(values, _) =>
+    TEContinue(values, _, _) =>
       for value in values {
         sub(value)
       }
@@ -6789,7 +6789,7 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
         Some(name) => name == target
         None => false
       }
-    SContinue(values, _) => {
+    SContinue(values, _, _) => {
       let mut found = false
       for value in values {
         found = found || expr_contains_break_to(value, target)
@@ -25547,7 +25547,7 @@ fn check_expr_mut_try(
       }
       mk(TEBreak(value_typed, label), ResNever)
     }
-    SContinue(values, label) => {
+    SContinue(values, label, offset) => {
       resolve_loop_target(label, loops, "continue")
       let values_typed : Array[TypedExpr] = []
       for value in values {
@@ -25560,22 +25560,28 @@ fn check_expr_mut_try(
       }
       // A plain `continue` (no values) re-evaluates the loop
       // head / advances normally; only a valued continue must
-      // supply exactly one value per loop binder.
+      // supply values for the binders starting at `offset` (0 for
+      // a source `continue`, the desugared range+init offset for
+      // the init binders).
       if values_typed.length() != 0 {
         match find_continue_ctx(loops, label) {
           Some(target) =>
-            if values_typed.length() != target.binders.length() {
+            if offset < 0 || offset + values_typed.length() !=
+              target.binders.length() {
               raise FrontendError(
-                "continue with \{values_typed.length()} value(s) does not match the enclosing loop's \{target.binders.length()} binder(s)",
+                "continue with \{values_typed.length()} value(s) at offset \{offset} does not match the enclosing loop's \{target.binders.length()} binder(s)",
               )
             }
           None => ()
         }
       }
-      // Each value must match the binder it supplies, in order.
+      // Each value must match the binder it supplies, in order,
+      // starting at `offset` in the target's binder list.
       match find_continue_ctx(loops, label) {
-        Some(target) =>
-          for (value_typed, binder_name) in values_typed.zip(target.binders) {
+        Some(target) => {
+          let mut index = 0
+          for value_typed in values_typed {
+            let binder_name = target.binders[offset + index]
             match mut_env.get(binder_name) {
               Some(TyVar(var_name)) if var_name == UNANNOTATED_PARAM =>
                 if !ctx.deferred_binder_tys.contains(binder_name) {
@@ -25589,10 +25595,12 @@ fn check_expr_mut_try(
                 )
               None => ()
             }
+            index = index + 1
           }
+        }
         None => ()
       }
-      mk(TEContinue(values_typed, label), ResNever)
+      mk(TEContinue(values_typed, label, offset), ResNever)
     }
     SLabelledBlock(label, body) => {
       // A plain labelled block is a `break` target (core: `break
@@ -29379,7 +29387,7 @@ fn collect_free_vars(
         Some(value) => collect_free_vars(value, bound, out)
         None => ()
       }
-    SContinue(values, _) =>
+    SContinue(values, _, _) =>
       for value in values {
         collect_free_vars(value, bound, out)
       }
@@ -35746,7 +35754,7 @@ fn collect_name_refs(
         Some(value) => collect_name_refs(value, bound, out)
         None => ()
       }
-    SContinue(values, _) =>
+    SContinue(values, _, _) =>
       for value in values {
         collect_name_refs(value, bound, out)
       }
@@ -38149,7 +38157,7 @@ fn rewrite_variant_refs(
         },
         label,
       )
-    SContinue(values, label) =>
+    SContinue(values, label, offset) =>
       SContinue(
         values.map(fn(v) {
           rewrite_variant_refs(
@@ -38157,6 +38165,7 @@ fn rewrite_variant_refs(
           )
         }),
         label,
+        offset,
       )
     SForEachArray(
       names,
@@ -41584,7 +41593,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         for element in elements {
           walk(element)
         }
-      TEContinue(values, _) =>
+      TEContinue(values, _, _) =>
         for value in values {
           walk(value)
         }
@@ -44275,7 +44284,7 @@ fn collect_container_types(
           for element in elements {
             walk(element)
           }
-        TEContinue(values, _) =>
+        TEContinue(values, _, _) =>
           for value in values {
             walk(value)
           }
@@ -45376,7 +45385,7 @@ fn collect_tuple_types(
           for element in elements {
             walk(element)
           }
-        TEContinue(values, _) =>
+        TEContinue(values, _, _) =>
           for value in values {
             walk(value)
           }

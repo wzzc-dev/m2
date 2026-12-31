@@ -331,7 +331,8 @@ test "continue value arity must match the loop binders" {
     #|  }
     #|}
   expect_failure(
-    source, "continue with 1 value(s) does not match the enclosing loop's 2 binder(s)",
+    source,
+    "continue with 1 value(s) at offset 0 does not match the enclosing loop's 2 binder(s)",
   )
 }
 
