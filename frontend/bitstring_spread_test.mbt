@@ -72,6 +72,52 @@ test "aliased bitstring integer prefix binds the alias at the decoded type" {
 }
 
 ///|
+test "single-byte binder prefix binds a Byte and rest starts after it" {
+  let source =
+    #|fn first_byte(data : BytesView) -> Int {
+    #|  if data is [b0, .. rest] {
+    #|    b0.to_int() + rest.length()
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|fn main {
+    #|  let bs = b"\x01\x02\x03"
+    #|  let v : BytesView = bs[0:3]
+    #|  let _ = first_byte(v)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "nested single-byte binder prefixes on Bytes consume one byte each" {
+  let source =
+    #|fn consume3(data : Bytes) -> Int {
+    #|  if data is [b0, .. data] {
+    #|    if data is [b1, .. data] {
+    #|      if data is [b2, ..] {
+    #|        b0.to_int() + b1.to_int() + b2.to_int()
+    #|      } else {
+    #|        0
+    #|      }
+    #|    } else {
+    #|      0
+    #|    }
+    #|  } else {
+    #|    0
+    #|  }
+    #|}
+    #|fn main {
+    #|  let _ = consume3(b"\x01\x02\x03")
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define")
+}
+
+///|
 test "bytes spread in suffix is still rejected" {
   let source =
     #|fn walk(bs : Bytes) -> Int {

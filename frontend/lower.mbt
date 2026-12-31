@@ -2684,7 +2684,7 @@ fn unwrap_byte_prefix(pat : SubPattern) -> SubPattern {
 fn byte_prefix_width(pat : SubPattern) -> Int32 {
   match unwrap_byte_prefix(pat) {
     SPBitInt(width, _, _, _) => width
-    SPByteLit(_) => 1
+    SPByteLit(_) | SPBind(_) | SPWild => 1
     _ => 0
   }
 }
@@ -3537,6 +3537,10 @@ fn Lowerer::test_pattern(
                 self.builder.setInsertPoint(ok_bb)
                 offset += 1
               }
+              // A bare binder or wildcard matches the byte at the
+              // running offset unconditionally; only the offset
+              // advances (binding happens in `bind_pattern`).
+              SPBind(_) | SPWild => offset += 1
               _ => ()
             }
           }
@@ -4078,6 +4082,43 @@ fn Lowerer::bind_pattern(
                 offset += width
               }
               SPByteLit(_) => offset += 1
+              SPBind(_) | SPWild => {
+                // A bare binder matches the single byte at the
+                // running offset as a `Byte` (same width-1 decode
+                // as `u8be`).
+                let decoded = self.normalize_decoded_int(
+                  ResByte,
+                  self.decode_fixed_int(value, ty, 1, offset, false),
+                )
+                match element {
+                  SPBind(binder) => {
+                    if is_counted_ty(ResByte) {
+                      scope.push({
+                        ty: ResByte,
+                        value: Some(decoded),
+                        slot: None,
+                        cursor: None,
+                      })
+                    }
+                    self.incref(ResByte, decoded)
+                    env.set(binder, decoded)
+                  }
+                  _ => ()
+                }
+                for alias in aliases {
+                  if is_counted_ty(ResByte) {
+                    scope.push({
+                      ty: ResByte,
+                      value: Some(decoded),
+                      slot: None,
+                      cursor: None,
+                    })
+                  }
+                  self.incref(ResByte, decoded)
+                  env.set(alias, decoded)
+                }
+                offset += 1
+              }
               _ => ()
             }
           }

@@ -9704,11 +9704,14 @@ fn check_byte_prefix_pat(
   match pat {
     SPBitInt(width, signed, _, inner) =>
       check_pattern(inner, bit_int_ty(width, signed), ctx)
+    // A bare binder or wildcard matches the single byte at the
+    // running offset as a `Byte`.
+    SPBind(_) | SPWild => ()
     SPByteLit(_) => ()
     SPAlias(inner, _) => check_byte_prefix_pat(inner, ctx)
     _ =>
       raise FrontendError(
-        "byte patterns only support fixed-width integer constr patterns or byte literals in the subset",
+        "byte patterns only support fixed-width integer constr patterns, byte literals or single-byte binders in the subset",
       )
   }
 }
@@ -10205,6 +10208,17 @@ fn bind_byte_prefix_pat(
       }
     }
     SPByteLit(_) => ()
+    SPBind(name) => {
+      env.set(name, TyByte)
+      for alias in aliases {
+        env.set(alias, TyByte)
+      }
+    }
+    SPWild => {
+      for alias in aliases {
+        env.set(alias, TyByte)
+      }
+    }
     _ =>
       raise FrontendError(
         "internal typecheck error: unexpected byte array prefix pattern",
