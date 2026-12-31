@@ -1768,6 +1768,9 @@ fn check_generic_labelled_args(
           _ => typed
         }
         let context = "argument \{param_index + 1} of call to '\{callee_desc}'"
+        let typed = coerce_to_trait_object(
+          typed, raw_sig.params[param_index], ctx, context,
+        )
         match typed.ty {
           ResNever =>
             raise FrontendError(
@@ -1968,6 +1971,12 @@ fn check_resolved_labelled_args(
           }
         }
         let typed = coerce_array_to_view(typed, inner)
+        let typed = coerce_to_trait_object(
+          typed,
+          inner,
+          ctx,
+          "argument \{param_index + 1} of call to '\{callee_desc}'",
+        )
         expect_iter_arg(
           typed.ty,
           inner,
@@ -5309,6 +5318,44 @@ fn is_integer_literal(expr : SubExpr) -> Bool {
 /// Non-literal operands and already-agreeing pairs pass through
 /// unchanged; the existing `require_same_*` validation then
 /// reports any genuine mismatch.
+///|
+/// Core passes a concrete `Logger` implementor directly where a
+/// trait-object parameter (`&Logger`) is declared — `self.escape_to(buf, quote~)`
+/// with `buf : StringBuilder` and `logger : &Logger` — relying on
+/// the implicit cast. The subset's `as &Trait` cast already
+/// validates the impl and wraps the value in a `TECast`; apply the
+/// same cast when a call argument's type differs from a `TyObject`
+/// parameter only by being a concrete implementor. A `ResNever`
+/// argument and an already-`ResObject` argument pass through; a
+/// concrete type with no impl of the trait keeps the strict
+/// unification error.
+fn coerce_to_trait_object(
+  typed : TypedExpr,
+  param : Ty,
+  ctx : CheckCtx,
+  context : String,
+) -> TypedExpr raise FrontendError {
+  match param {
+    TyObject(trait_name) =>
+      match typed.ty {
+        ResObject(name) if name == trait_name => typed
+        ResNever => typed
+        _ =>
+          match lookup_trait_decl(ctx, trait_name) {
+            Some(trait_decl) => {
+              require_trait_impl(typed.ty, trait_decl.name, ctx)
+              mk(TECast(typed), ResObject(trait_decl.name))
+            }
+            None =>
+              raise FrontendError(
+                "\{context}: expected \{ty_name(param)}, found \{res_name(typed.ty)}",
+              )
+          }
+      }
+    _ => typed
+  }
+}
+
 fn coerce_char_literal_operand(
   lhs : SubExpr,
   rhs : SubExpr,
@@ -8200,6 +8247,12 @@ fn check_builtin_method_call(
         _ => typed
       }
       let typed = coerce_array_to_view(typed, raw_sig.params[index])
+      let typed = coerce_to_trait_object(
+        typed,
+        raw_sig.params[index],
+        ctx,
+        "argument \{index} of method '\{method}'",
+      )
       expect_iter_arg(
         typed.ty,
         raw_sig.params[index],
@@ -8259,6 +8312,12 @@ fn check_builtin_method_call(
         resume_ty, ctx, param_hint, in_try,
       )
       let typed = coerce_array_to_view(typed, substituted)
+      let typed = coerce_to_trait_object(
+        typed,
+        substituted,
+        ctx,
+        "argument \{index} of method '\{method}'",
+      )
       match typed.ty {
         ResNever =>
           raise FrontendError(
@@ -14295,6 +14354,12 @@ fn check_expr_mut_try(
               in_try,
             )
             let typed = coerce_array_to_view(typed, sig.params[index])
+            let typed = coerce_to_trait_object(
+              typed,
+              sig.params[index],
+              ctx,
+              "argument \{index + 1} of call to '\{name}'",
+            )
             expect_iter_arg(
               typed.ty,
               sig.params[index],
@@ -14449,6 +14514,9 @@ fn check_expr_mut_try(
               _ => typed
             }
             let context = "argument \{index + 1} of call to '\{name}'"
+            let typed = coerce_to_trait_object(
+              typed, raw_sig.params[index], ctx, context,
+            )
             match typed.ty {
               ResNever =>
                 raise FrontendError(
@@ -27777,6 +27845,12 @@ fn check_expr_mut_try(
           // Resolve before comparing: a named self type (e.g.
           // `Point`) is stored as `TyNamed` in the impl, which
           // `ty_to_res` does not accept directly.
+          let typed = coerce_to_trait_object(
+            typed,
+            resolve_decl_ty(filled_params[index].1, ctx),
+            ctx,
+            "argument \{index + 1} of method '\{method}'",
+          )
           expect_iter_arg(
             typed.ty,
             resolve_decl_ty(filled_params[index].1, ctx),
@@ -27901,6 +27975,12 @@ fn check_expr_mut_try(
           let typed = check_expr_mut_try(
             arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected, in_try,
+          )
+          let typed = coerce_to_trait_object(
+            typed,
+            resolve_decl_ty(impl_decl.params[index].1, ctx),
+            ctx,
+            "argument \{index + 1} of method '\{method}'",
           )
           match typed.ty {
             ResNever =>
