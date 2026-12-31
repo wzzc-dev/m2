@@ -23156,6 +23156,84 @@ fn check_expr_mut_try(
           // the *other* branch (e.g. `if c { index } else { 0 }`
           // in a `UInt16` context must keep `0` as `Int` to match
           // `index`, not widen it to `UInt16`).
+          // When the enclosing expectation is numeric and both
+          // branches check cleanly under it, take that width up
+          // front: a bare literal (`0`) in one branch and a
+          // suffixed literal (`4294967295U`, which ignores the
+          // then-hint) in the other would otherwise unify as
+          // `Int` against `UInt` below, and the later retries —
+          // which re-check under the then-branch's own type —
+          // cannot recover once the inner `else if` chain has
+          // already unified at the wrong width. The two re-checks
+          // are bound before any `match` on them so the `catch`
+          // closures capture only this arm's parameters, not
+          // `cond_typed` (whose binding would close a definition
+          // cycle through the checker).
+          let pre_then : TypedExpr? = match expected {
+            Some(_) =>
+              Some(
+                check_expr_mut_try(
+                  then_expr,
+                  env,
+                  mut_env,
+                  loops,
+                  sigs,
+                  ret_ty,
+                  generic,
+                  records,
+                  seen,
+                  effects,
+                  resume_ty,
+                  ctx,
+                  expected,
+                  in_try,
+                ),
+              ) catch {
+                FrontendError(_) => None
+              }
+            None => None
+          }
+          let pre_else : TypedExpr? = match expected {
+            Some(_) =>
+              Some(
+                check_expr_mut_try(
+                  else_expr,
+                  env,
+                  mut_env,
+                  loops,
+                  sigs,
+                  ret_ty,
+                  generic,
+                  records,
+                  seen,
+                  effects,
+                  resume_ty,
+                  ctx,
+                  expected,
+                  in_try,
+                ),
+              ) catch {
+                FrontendError(_) => None
+              }
+            None => None
+          }
+          match pre_then {
+            Some(then_exp) =>
+              match pre_else {
+                Some(else_exp) =>
+                  match expected {
+                    Some(exp) if is_numeric_res(exp) =>
+                      if res_eq(then_exp.ty, exp) && res_eq(else_exp.ty, exp) {
+                        return mk(
+                          TEIf(cond_typed, then_exp, Some(else_exp)), exp,
+                        )
+                      }
+                    _ => ()
+                  }
+                None => ()
+              }
+            None => ()
+          }
           let then_attempt : TypedExpr? = Some(
             check_expr_mut_try(
               then_expr,
