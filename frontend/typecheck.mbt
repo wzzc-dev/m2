@@ -10656,6 +10656,52 @@ fn check_bytes_expr_lit(
 }
 
 ///|
+/// Check a bare `[e0, ...]` in a `String` expected context (core
+/// `Byte::to_hex` returning `[to_hex_digit(...), to_hex_digit(...)]`
+/// for a `-> String` function): every element is a `Char`, collected
+/// into an `Array[Char]` and converted through the existing
+/// `TEStringFromArray` path. An empty literal is the empty string.
+fn check_string_expr_lit(
+  elements : Array[SubExpr],
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+) -> TypedExpr raise FrontendError {
+  if elements.length() == 0 {
+    return mk(TEStringLit([]), ResString)
+  }
+  let typed_elements : Array[TypedExpr] = []
+  for element in elements {
+    let typed = check_expr_mut(
+      element,
+      env,
+      mut_env,
+      loops,
+      sigs,
+      ret_ty,
+      generic,
+      records,
+      seen,
+      effects,
+      resume_ty,
+      ctx,
+      Some(ResChar),
+    )
+    expect_res(typed.ty, ResChar, "string literal element")
+    typed_elements.push(typed)
+  }
+  mk(TEStringFromArray(mk(TEArrayLit(typed_elements), ResArray(ResChar))), ResString)
+}
+
+///|
 fn check_expr_mut_with_expected(
   expr : SubExpr,
   env : Map[String, Ty],
@@ -10684,6 +10730,14 @@ fn check_expr_mut_with_expected(
     // `Bytes` payload (no intermediate `Array[Byte]`).
     (SArrayLit(elements), Some(ResBytes)) if elements.length() != 0 =>
       check_bytes_expr_lit(
+        elements, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx,
+      )
+    // A bare `[e0, ...]` in a `String` expected context
+    // (core `Byte::to_hex`): check the elements as `Char`s and
+    // convert the collected `Array[Char]` to a `String`.
+    (SArrayLit(elements), Some(ResString)) =>
+      check_string_expr_lit(
         elements, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx,
       )
@@ -15744,6 +15798,7 @@ fn check_expr_mut_try(
             return mk(TEArrayLit([]), ResReadOnlyArray(elem))
           Some(ResUninitializedArray(elem)) =>
             return mk(TEArrayLit([]), ResUninitializedArray(elem))
+          Some(ResString) => return mk(TEStringLit([]), ResString)
           _ =>
             raise FrontendError(
               "empty array literal has no element type in the subset; annotate it with a 'let mut' type, e.g. 'let mut xs : Array[Int] = []', or give it a non-empty initial value",
@@ -15755,6 +15810,15 @@ fn check_expr_mut_try(
       // are `Byte`s collected directly into a `Bytes` payload.
       if expected is Some(ResBytes) {
         return check_bytes_expr_lit(
+          elements, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+          resume_ty, ctx,
+        )
+      }
+      // A non-empty `[e0, ...]` in a `String` expected context
+      // (core `Byte::to_hex`): the elements are `Char`s, collected
+      // into an `Array[Char]` and converted to a `String`.
+      if expected is Some(ResString) {
+        return check_string_expr_lit(
           elements, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
           resume_ty, ctx,
         )
