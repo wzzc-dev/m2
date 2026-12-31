@@ -22629,32 +22629,15 @@ fn check_expr_mut_try(
       mk(TEStringCase(target_typed, to_lower), ResString)
     }
     SBytesRangeEqual(target, start, other, other_start, len) => {
-      // Synthesized only for `#intrinsic("%bytes.unsafe_range_equal")`:
+      // DotApply synthesizes this node for every receiver, so the
+      // string family (`String` / `StringView` operands, core's
+      // `String::unsafe_range_equal` / `StringView::unsafe_range_equal`)
+      // is dispatched here too and rebased onto its backing `String`
+      // first, mirroring the `Bytes` / `BytesView` shapes below.
       // `mb_bytes_range_equal` compares `len` bytes at `start` /
-      // `other_start` of the two `Bytes`, aborting out of range
-      // (the intrinsic is `unsafe` in core). Both operands take
+      // `other_start` of the two `Bytes`, aborting out of range (the
+      // intrinsic is `unsafe` in core). Both operands take
       // ownership (mirrors `SStringRangeEqual`).
-      fn check_bytes(
-        expr : SubExpr,
-        what : String,
-      ) -> TypedExpr raise FrontendError {
-        let typed = check_expr_mut_try(
-          expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-          resume_ty, ctx, expected, in_try,
-        )
-        match typed.ty {
-          ResBytes => ()
-          ResNever =>
-            raise FrontendError(
-              "'.unsafe_range_equal()' \{what}: expression never returns",
-            )
-          other =>
-            raise FrontendError(
-              "'.unsafe_range_equal()' \{what}: expected a Bytes, found \{res_name(other)}",
-            )
-        }
-        typed
-      }
       fn check_int(
         expr : SubExpr,
         what : String,
@@ -22666,17 +22649,90 @@ fn check_expr_mut_try(
         require_int(typed.ty, "'.unsafe_range_equal()' \{what}")
         typed
       }
-      let target_typed = check_bytes(target, "target")
-      let start_typed = check_int(start, "start")
-      let other_typed = check_bytes(other, "other")
-      let other_start_typed = check_int(other_start, "other_start")
+      fn check_target(
+        expr : SubExpr,
+        what : String,
+      ) -> TypedExpr raise FrontendError {
+        let typed = check_expr_mut_try(
+          expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+          resume_ty, ctx, expected, in_try,
+        )
+        match typed.ty {
+          ResBytes | ResBytesView | ResString | ResStringView => typed
+          ResNever =>
+            raise FrontendError(
+              "'.unsafe_range_equal()' \{what}: expression never returns",
+            )
+          other =>
+            raise FrontendError(
+              "'.unsafe_range_equal()' \{what}: expected a Bytes, BytesView, String or StringView, found \{res_name(other)}",
+            )
+        }
+      }
+      // Rebase a view operand onto its backing payload, folding the
+      // view's start into the offset, so the runtime compares
+      // backing bytes / code units at absolute positions.
+      fn rebase(
+        typed : TypedExpr,
+        offset : SubExpr,
+        what : String,
+      ) -> (TypedExpr, TypedExpr) raise FrontendError {
+        match typed.ty {
+          ResBytes | ResString => (typed, check_int(offset, what))
+          ResBytesView => (
+            mk(TEPrim("%bytesview.bytes", [typed]), ResBytes),
+            mk(
+              TEBin(
+                "+",
+                mk(TEPrim("%bytesview.start", [typed]), ResInt),
+                check_int(offset, what),
+              ),
+              ResInt,
+            ),
+          )
+          ResStringView => (
+            mk(TEPrim("%stringview.str", [typed]), ResString),
+            mk(
+              TEBin(
+                "+",
+                mk(TEPrim("%stringview.start", [typed]), ResInt),
+                check_int(offset, what),
+              ),
+              ResInt,
+            ),
+          )
+          _ =>
+            raise FrontendError(
+              "internal typecheck error: unexpected '.unsafe_range_equal()' operand",
+            )
+        }
+      }
+      let target_typed = check_target(target, "target")
+      let other_typed = check_target(other, "other")
+      let (target_typed, start_typed) = rebase(target_typed, start, "target")
+      let (other_typed, other_start_typed) =
+        rebase(other_typed, other_start, "other")
       let len_typed = check_int(len, "len")
-      mk(
-        TEBytesRangeEqual(
-          target_typed, start_typed, other_typed, other_start_typed, len_typed,
-        ),
-        ResBool,
-      )
+      match (target_typed.ty, other_typed.ty) {
+        (ResBytes, ResBytes) =>
+          mk(
+            TEBytesRangeEqual(
+              target_typed, start_typed, other_typed, other_start_typed, len_typed,
+            ),
+            ResBool,
+          )
+        (ResString, ResString) =>
+          mk(
+            TEStringRangeEqual(
+              target_typed, start_typed, other_typed, other_start_typed, len_typed,
+            ),
+            ResBool,
+          )
+        _ =>
+          raise FrontendError(
+            "'.unsafe_range_equal()' target and other must have the same kind, found \{res_name(target_typed.ty)} and \{res_name(other_typed.ty)}",
+          )
+      }
     }
     SBytesReadInt(target, index, kind) => {
       // Synthesized only for `#intrinsic("%bytes.unsafe_read_uint*")`
@@ -22923,27 +22979,10 @@ fn check_expr_mut_try(
       // declarations: `mb_string_range_equal` compares `len` UTF-16
       // code units at `start` / `other_start` of the two strings,
       // aborting out of range (the intrinsic is `unsafe` in core).
-      fn check_string(
-        expr : SubExpr,
-        what : String,
-      ) -> TypedExpr raise FrontendError {
-        let typed = check_expr_mut_try(
-          expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-          resume_ty, ctx, expected, in_try,
-        )
-        match typed.ty {
-          ResString => ()
-          ResNever =>
-            raise FrontendError(
-              "'.unsafe_range_equal()' \{what}: expression never returns",
-            )
-          other =>
-            raise FrontendError(
-              "'.unsafe_range_equal()' \{what}: expected a String, found \{res_name(other)}",
-            )
-        }
-        typed
-      }
+      // A `StringView` operand is rebased onto its backing `String`
+      // first (core's `StringView::unsafe_range_equal` body), so a
+      // view target / `other` is accepted and its start offset is
+      // folded into the checked offset.
       fn check_int(
         expr : SubExpr,
         what : String,
@@ -22955,10 +22994,45 @@ fn check_expr_mut_try(
         require_int(typed.ty, "'.unsafe_range_equal()' \{what}")
         typed
       }
-      let target_typed = check_string(target, "target")
-      let start_typed = check_int(start, "start")
-      let other_typed = check_string(other, "other")
-      let other_start_typed = check_int(other_start, "other_start")
+      // Rebase a `StringView` operand onto its backing `String`,
+      // folding the view's start into the offset, so the runtime
+      // compares backing code units at absolute positions.
+      fn check_string_or_view(
+        expr : SubExpr,
+        offset : SubExpr,
+        what : String,
+      ) -> (TypedExpr, TypedExpr) raise FrontendError {
+        let typed = check_expr_mut_try(
+          expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+          resume_ty, ctx, expected, in_try,
+        )
+        match typed.ty {
+          ResString => (typed, check_int(offset, what))
+          ResStringView => (
+            mk(TEPrim("%stringview.str", [typed]), ResString),
+            mk(
+              TEBin(
+                "+",
+                mk(TEPrim("%stringview.start", [typed]), ResInt),
+                check_int(offset, what),
+              ),
+              ResInt,
+            ),
+          )
+          ResNever =>
+            raise FrontendError(
+              "'.unsafe_range_equal()' \{what}: expression never returns",
+            )
+          other =>
+            raise FrontendError(
+              "'.unsafe_range_equal()' \{what}: expected a String or StringView, found \{res_name(other)}",
+            )
+        }
+      }
+      let (target_typed, start_typed) =
+        check_string_or_view(target, start, "target")
+      let (other_typed, other_start_typed) =
+        check_string_or_view(other, other_start, "other")
       let len_typed = check_int(len, "len")
       mk(
         TEStringRangeEqual(
