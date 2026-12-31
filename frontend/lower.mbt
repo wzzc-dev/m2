@@ -3956,7 +3956,7 @@ fn Lowerer::bind_pattern(
     SPArray(prefix, suffix, rest_name) =>
       match ty {
         ResBytes | ResBytesView => {
-          let _ = (suffix, rest_name)
+          let _ = suffix
           let mut offset = 0
           for subpat in prefix {
             match subpat {
@@ -3989,6 +3989,67 @@ fn Lowerer::bind_pattern(
               }
               _ => ()
             }
+          }
+          match rest_name {
+            Some(name) => {
+              // The rest is a `BytesView` window over the same
+              // backing store, starting at the prefix width.
+              // `test_pattern` already required the scrutinee to
+              // hold at least `offset` bytes, so the remaining
+              // length is the scrutinee length minus the prefix.
+              let (buf, base_start, length_value) = match ty {
+                ResBytesView => {
+                  let buf = self.builder.createLoad(
+                    self.ptr_ty,
+                    self.view_field_ptr(value, 0, self.ptr_ty),
+                  )
+                  let base_start = self.builder.createLoad(
+                    self.i32_ty,
+                    self.view_field_ptr(value, 1, self.i32_ty),
+                  )
+                  let length_value = self.builder.createLoad(
+                    self.i32_ty,
+                    self.view_field_ptr(value, 2, self.i32_ty),
+                  )
+                  (buf, base_start, length_value)
+                }
+                _ => {
+                  // A `Bytes` object is its own payload pointer:
+                  // `element_ptr` indexes it directly, and its
+                  // length lives in the header meta word.
+                  (
+                    value,
+                    (self.ctx.getConstInt32(0) : &@IR.Value),
+                    self.builder.createLoad(
+                      self.i32_ty,
+                      self.header_meta_ptr(value),
+                    ),
+                  )
+                }
+              }
+              let abs_start = self.builder.createAdd(
+                base_start,
+                (self.ctx.getConstInt32(offset) : &@IR.Value),
+              )
+              let remaining = self.builder.createSub(
+                length_value,
+                (self.ctx.getConstInt32(offset) : &@IR.Value),
+              )
+              let rest_ptr = self.construct_view(
+                "BytesView",
+                buf,
+                abs_start,
+                remaining,
+              )
+              scope.push({
+                ty: ResBytesView,
+                value: Some(rest_ptr),
+                slot: None,
+                cursor: None,
+              })
+              env.set(name, rest_ptr)
+            }
+            None => ()
           }
         }
         ResArray(elem) => {

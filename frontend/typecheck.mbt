@@ -10058,11 +10058,14 @@ fn check_pattern(
         TyBytes | TyBytesView => {
           // Bitstring prefix patterns (`[u32be(word), ..]` on a
           // `BytesView` slice): every prefix element is a fixed-
-          // width big-endian integer read; suffix / rest spellings
-          // have no defined byte offset and stay out.
-          if suffix.length() != 0 || rest_name is Some(_) {
+          // width big-endian integer read. A rest binder
+          // (`[u16be(code_unit), .. rest]`) binds the remaining
+          // bytes as a `BytesView`; a suffix has no defined byte
+          // offset (it would anchor to the end of the scrutinee)
+          // and stays out.
+          if suffix.length() != 0 {
             raise FrontendError(
-              "byte patterns with suffix or rest are not supported in the subset",
+              "byte patterns with suffix are not supported in the subset",
             )
           }
           for subpat in prefix {
@@ -10343,13 +10346,21 @@ fn bind_pattern(
           }
         }
         TyBytes | TyBytesView => {
-          let _ = (suffix, rest_name)
+          let _ = suffix
           for subpat in prefix {
             match subpat {
               SPBitInt(width, signed, _, inner) =>
                 bind_pattern(inner, bit_int_ty(width, signed), env, ctx)
               _ => ()
             }
+          }
+          match rest_name {
+            // The remaining bytes are a window over the same
+            // backing store, so the binder is a `BytesView`
+            // regardless of whether the scrutinee was `Bytes`
+            // or already a `BytesView`.
+            Some(name) => env.set(name, TyBytesView)
+            None => ()
           }
         }
         _ =>
