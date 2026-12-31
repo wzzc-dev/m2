@@ -10072,9 +10072,13 @@ fn check_pattern(
             match subpat {
               SPBitInt(width, signed, _, inner) =>
                 check_pattern(inner, bit_int_ty(width, signed), ctx)
+              // A `.. b"..."` spread expands to one byte literal
+              // per byte; each matches a single byte of the
+              // scrutinee, so there is nothing further to check.
+              SPByteLit(_) => ()
               _ =>
                 raise FrontendError(
-                  "byte patterns only support fixed-width integer constr patterns in the subset",
+                  "byte patterns only support fixed-width integer constr patterns or byte literals in the subset",
                 )
             }
           }

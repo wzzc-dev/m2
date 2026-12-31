@@ -3450,6 +3450,7 @@ fn Lowerer::test_pattern(
           for subpat in prefix {
             match subpat {
               SPBitInt(width, _, _, _) => needed += width
+              SPByteLit(_) => needed += 1
               _ => ()
             }
           }
@@ -3482,6 +3483,38 @@ fn Lowerer::test_pattern(
                   )
                 }
                 offset += width
+              }
+              SPByteLit(expected_byte) => {
+                // A spread byte literal matches the single byte at
+                // the running offset (same load path as
+                // `decode_fixed_int`, width 1).
+                let byte = self.builder.createLoad(
+                  self.ctx.getInt8Ty(),
+                  match ty {
+                    ResBytesView =>
+                      self.view_element_ptr(
+                        value,
+                        self.ctx.getInt8Ty(),
+                        (self.ctx.getConstInt32(offset) : &@IR.Value),
+                      )
+                    _ =>
+                      self.element_ptr(
+                        value,
+                        self.ctx.getInt8Ty(),
+                        (self.ctx.getConstInt32(offset) : &@IR.Value),
+                      )
+                  },
+                )
+                let comparison = self.builder.createICmpEQ(
+                  byte,
+                  (self.ctx.getConstInt8(expected_byte) : &@IR.Value),
+                )
+                let ok_bb = self.add_block(func, "pat_test_ok")
+                if !self.block_terminated() {
+                  let _ = self.builder.createCondBr(comparison, ok_bb, fail_bb)
+                }
+                self.builder.setInsertPoint(ok_bb)
+                offset += 1
               }
               _ => ()
             }
@@ -3987,6 +4020,7 @@ fn Lowerer::bind_pattern(
                 }
                 offset += width
               }
+              SPByteLit(_) => offset += 1
               _ => ()
             }
           }
