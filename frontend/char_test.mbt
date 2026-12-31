@@ -158,6 +158,37 @@ test "char literal rejects surrogate and out-of-range escapes" {
 }
 
 ///|
+/// Core `Byte::to_char` returns the plain `Char` (a byte is
+/// always a valid code point), unlike `Int32::to_char` /
+/// `UInt16::to_char` which return `Char?`. Regression test for
+/// the census first error on `2ef861c`: `argument 1 of method
+/// 'write_char': expected Char, found Option__Char` from
+/// `BytesView::escape_to` calling `logger.write_char(byte.to_char())`.
+test "byte to_char returns the plain Char" {
+  let source =
+    #|trait Logger {
+    #|  fn write_char(Self, Char) -> Unit
+    #|}
+    #|struct StringBuilder {
+    #|  val : String
+    #|}
+    #|impl Logger for StringBuilder with fn write_char(self, ch) {
+    #|  let _ = ch
+    #|}
+    #|fn Byte::to_char(self : Byte) -> Char {
+    #|  self.to_int().unsafe_to_char()
+    #|}
+    #|fn escape(byte : Byte) -> Unit {
+    #|  let buf = StringBuilder::{ val: "", }
+    #|  buf.write_char(byte.to_char())
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @escape(i32 %byte)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
 test "to_char rejects non-integer arguments" {
   expect_failure(
     (

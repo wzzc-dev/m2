@@ -593,8 +593,9 @@ priv enum SubExpr {
   /// prefix token, so `.lnot()` is the only spelling.
   SLNot(SubExpr)
   /// `x.to_char()` (core `Int32::to_char` / `UInt16::to_char` /
-  /// `Byte::to_char`): `Int`/`UInt`/`Byte` code point -> `Char?`
-  /// (`Some` when the value is a valid Unicode scalar).
+  /// `Byte::to_char`): `Int`/`UInt` code point -> `Char?` (`Some`
+  /// when the value is a valid Unicode scalar); a `Byte` receiver
+  /// yields the plain `Char` (core `Byte::to_char`).
   SCharFromInt(SubExpr)
   /// `c.to_int()` (core `Char::to_int`): code point -> `Int`;
   /// identity on the `i32` container.

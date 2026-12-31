@@ -4505,12 +4505,21 @@ fn Lowerer::lower_expr(
           argument, env, mut_env, loops, "'.to_uint()' argument",
         ),
       )
+    TECharFromByte(argument) =>
+      // `b.to_char()` (core `Byte::to_char`): a byte is always a
+      // valid code point, so the plain `Char` value passes through
+      // on the `i32` container.
+      Some(
+        self.lower_as_value(
+          argument, env, mut_env, loops, "'.to_char()' argument",
+        ),
+      )
     TECharFromInt(argument) => {
-      // `x.to_char()` (core `Int32::to_char` / `UInt16::to_char` /
-      // `Byte::to_char`): `Some(char)` when the code point is a
-      // valid Unicode scalar, `None` otherwise. The result is an
-      // `Option[Char]` enum object (tag 0 = `Some`, tag 1 = `None`,
-      // mirroring `TEGet`'s materialization).
+      // `x.to_char()` (core `Int32::to_char` / `UInt16::to_char`):
+      // `Some(char)` when the code point is a valid Unicode scalar,
+      // `None` otherwise. The result is an `Option[Char]` enum
+      // object (tag 0 = `Some`, tag 1 = `None`, mirroring `TEGet`'s
+      // materialization).
       let value = self.lower_as_value(
         argument, env, mut_env, loops, "'.to_char()' argument",
       )

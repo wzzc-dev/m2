@@ -549,9 +549,13 @@ priv enum TeKind {
   /// `x.lnot()` — bitwise NOT within the operand's width; result
   /// has the operand's integer type.
   TELNot(TypedExpr)
-  /// `x.to_char()` — `Int`/`UInt`/`Byte` code point -> `Char?`
-  /// (`Some` when the value is a valid Unicode scalar).
+  /// `x.to_char()` — `Int`/`UInt` code point -> `Char?` (`Some`
+  /// when the value is a valid Unicode scalar).
   TECharFromInt(TypedExpr)
+  /// `b.to_char()` — core `Byte::to_char`: a byte is always a
+  /// valid code point, so the result is the plain `Char` (identity
+  /// on the `i32` container), unlike `Int::to_char`'s `Char?`.
+  TECharFromByte(TypedExpr)
   /// `c.to_int()` — `Char` code point -> `Int` (identity on the
   /// `i32` container).
   TECharToInt(TypedExpr)
@@ -6057,6 +6061,7 @@ fn collect_break_types(
     TEPrimConv(_, target_expr) => sub(target_expr)
     TELNot(target_expr) => sub(target_expr)
     TECharFromInt(target_expr) => sub(target_expr)
+    TECharFromByte(target_expr) => sub(target_expr)
     TECharToInt(target_expr) => sub(target_expr)
     TEBoolToInt(target_expr) => sub(target_expr)
     TECharToUInt(target_expr) => sub(target_expr)
@@ -18557,11 +18562,16 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match typed.ty {
-        ResInt | ResUInt | ResByte => {
+        ResInt | ResUInt => {
           let instance_name = instance_key("Option", [TyChar])
           ensure_instance("Option", false, [TyChar], ctx)
           mk(TECharFromInt(typed), ResEnum(instance_name))
         }
+        ResByte =>
+          // Core `Byte::to_char` returns the plain `Char` (a byte
+          // is always a valid code point), not `Char?` like
+          // `Int32::to_char` / `UInt16::to_char`.
+          mk(TECharFromByte(typed), ResChar)
         ResNever =>
           raise FrontendError("'.to_char()' argument: expression never returns")
         other =>
@@ -40951,6 +40961,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       TEPrimConv(_, argument) => walk(argument)
       TELNot(argument) => walk(argument)
       TECharFromInt(argument) => walk(argument)
+      TECharFromByte(argument) => walk(argument)
       TECharToInt(argument) => walk(argument)
       TEBoolToInt(argument) => walk(argument)
       TECharToUInt(argument) => walk(argument)
@@ -43621,6 +43632,7 @@ fn collect_container_types(
         TEPrimConv(_, argument) => walk(argument)
         TELNot(argument) => walk(argument)
         TECharFromInt(argument) => walk(argument)
+      TECharFromByte(argument) => walk(argument)
         TECharToInt(argument) => walk(argument)
         TEBoolToInt(argument) => walk(argument)
         TECharToUInt(argument) => walk(argument)
@@ -44716,6 +44728,7 @@ fn collect_tuple_types(
         TEPrimConv(_, argument) => walk(argument)
         TELNot(argument) => walk(argument)
         TECharFromInt(argument) => walk(argument)
+      TECharFromByte(argument) => walk(argument)
         TECharToInt(argument) => walk(argument)
         TEBoolToInt(argument) => walk(argument)
         TECharToUInt(argument) => walk(argument)
