@@ -91,6 +91,46 @@ test "string spread: String and StringView sources concatenate" {
 }
 
 ///|
+test "string spread: guard early return still propagates the expectation" {
+  // `guard len < total_width else { return s }` desugars to
+  // `SIf(cond, [..padding, ..s], Some(return s))`; the then-branch
+  // must be re-checked under the enclosing `String` expectation
+  // (not `None`) when the else branch is `ResNever`.
+  let ir = ir_of(
+    (
+      #|fn pad_start(s : String, padding : String, total_width : Int32) -> String {
+      #|  guard s.length() < total_width else { return s }
+      #|  [..padding, ..s]
+      #|}
+      #|fn pad_end(v : StringView, padding : String, total_width : Int32) -> String {
+      #|  guard v.length() < total_width else { return padding }
+      #|  [..v, ..padding]
+      #|}
+    ),
+  )
+  assert_has(ir, "define ptr @pad_start(ptr %s, ptr %padding, i32 %total_width)")
+  assert_has(ir, "define ptr @pad_end(ptr %v, ptr %padding, i32 %total_width)")
+  assert_has(ir, "call ptr @moonbit_make_string_raw")
+  assert_has(ir, "string_spread_copy_cond")
+  let _ = riscv_of(
+    (
+      #|fn pad_start(s : String, padding : String, total_width : Int32) -> String {
+      #|  guard s.length() < total_width else { return s }
+      #|  [..padding, ..s]
+      #|}
+    ),
+  )
+  let _ = aarch64_of(
+    (
+      #|fn pad_end(v : StringView, padding : String, total_width : Int32) -> String {
+      #|  guard v.length() < total_width else { return padding }
+      #|  [..v, ..padding]
+      #|}
+    ),
+  )
+}
+
+///|
 test "string spread: non-string source is rejected" {
   let message = failure_of(
     (

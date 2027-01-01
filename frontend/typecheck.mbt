@@ -24124,7 +24124,13 @@ fn check_expr_mut_try(
                 effects, resume_ty, ctx, expected, in_try,
               )
               let then_expected = match else_typed.ty {
-                ResNever => None
+                // A never-returning else (`guard cond else { return }`
+                // desugars to `SIf(cond, body, Some(return))`): fall
+                // back to the enclosing expectation so a body whose
+                // type only the context fixes (e.g. a string spread
+                // literal) still sees it, mirroring the then-first
+                // path above.
+                ResNever => expected
                 _ => Some(else_typed.ty)
               }
               let then_typed = check_expr_mut_try(
