@@ -3585,6 +3585,53 @@ fn Lowerer::test_pattern(
             j = j + 1
           }
         }
+        ResFixedArray(elem) | ResReadOnlyArray(elem) => {
+          // A `FixedArray`/`ReadOnlyArray` value is a bare payload
+          // pointer (header at -8, elements from the pointer), so
+          // the length comes from the header and elements load by
+          // absolute index, unlike the `Array` shell above.
+          let length_value = self.builder.createLoad(
+            self.i32_ty,
+            self.header_meta_ptr(value),
+          )
+          let needed = prefix.length() + suffix.length()
+          let func = self.builder.getInsertFunction()
+          let ok_bb = self.add_block(func, "pat_test_ok")
+          if !self.block_terminated() {
+            let enough = self.builder.createICmpSGE(
+              length_value,
+              (self.ctx.getConstInt32(needed) : &@IR.Value),
+            )
+            let _ = self.builder.createCondBr(enough, ok_bb, fail_bb)
+          }
+          self.builder.setInsertPoint(ok_bb)
+          let mut i = 0
+          for subpat in prefix {
+            let element_value = self.builder.createLoad(
+              self.elem_type(elem),
+              self.element_ptr(
+                value,
+                self.elem_type(elem),
+                (self.ctx.getConstInt32(i) : &@IR.Value),
+              ),
+            )
+            self.test_pattern(subpat, elem, element_value, fail_bb)
+            i = i + 1
+          }
+          let mut j = 0
+          while j < suffix.length() {
+            let index = self.builder.createSub(
+              length_value,
+              (self.ctx.getConstInt32(suffix.length() - j) : &@IR.Value),
+            )
+            let element_value = self.builder.createLoad(
+              self.elem_type(elem),
+              self.element_ptr(value, self.elem_type(elem), index),
+            )
+            self.test_pattern(suffix[j], elem, element_value, fail_bb)
+            j = j + 1
+          }
+        }
         ResStringView => {
           // `StringView` patterns match Unicode code points, not
           // UTF-16 code units: each prefix/suffix element decodes
@@ -4317,6 +4364,67 @@ fn Lowerer::bind_pattern(
             None => ()
           }
         }
+        ResFixedArray(elem) | ResReadOnlyArray(elem) => {
+          // Elements load by absolute index from the bare payload
+          // pointer; the length comes from the header.
+          let length_value = self.builder.createLoad(
+            self.i32_ty,
+            self.header_meta_ptr(value),
+          )
+          let mut i = 0
+          for subpat in prefix {
+            let element_value = self.builder.createLoad(
+              self.elem_type(elem),
+              self.element_ptr(
+                value,
+                self.elem_type(elem),
+                (self.ctx.getConstInt32(i) : &@IR.Value),
+              ),
+            )
+            let _ = self.bind_pattern(
+              subpat, elem, element_value, env, scope, loops,
+            )
+            i = i + 1
+          }
+          let mut j = 0
+          while j < suffix.length() {
+            let index = self.builder.createSub(
+              length_value,
+              (self.ctx.getConstInt32(suffix.length() - j) : &@IR.Value),
+            )
+            let element_value = self.builder.createLoad(
+              self.elem_type(elem),
+              self.element_ptr(value, self.elem_type(elem), index),
+            )
+            let _ = self.bind_pattern(
+              suffix[j],
+              elem,
+              element_value,
+              env,
+              scope,
+              loops,
+            )
+            j = j + 1
+          }
+          match rest_name {
+            Some(name) => {
+              let rest_ptr = self.build_rest_fixed(
+                value,
+                elem,
+                prefix.length(),
+                suffix.length(),
+              )
+              scope.push({
+                ty,
+                value: Some(rest_ptr),
+                slot: None,
+                cursor: None,
+              })
+              env.set(name, rest_ptr)
+            }
+            None => ()
+          }
+        }
         ResStringView => {
           // Decode one `Char` per prefix/suffix element (a
           // surrogate pair consumes two units), mirroring
@@ -4508,6 +4616,88 @@ fn Lowerer::build_rest_slice(
   let _ = self.builder.createBr(cond_bb)
   self.builder.setInsertPoint(merge_bb)
   self.make_array_shell(result_ptr, count)
+}
+
+///|
+/// Build a fresh owned `FixedArray[elem]`/`ReadOnlyArray[elem]`
+/// payload holding the middle segment of `source` (elements
+/// `head_count .. length - tail_count`), copying with an incref
+/// per reference element. Like `build_rest_slice` but the source
+/// is a bare payload pointer (length from the header) and the
+/// result is the raw payload, not an `Array` shell.
+fn Lowerer::build_rest_fixed(
+  self : Lowerer,
+  source : &@IR.Value,
+  elem : ResTy,
+  head_count : Int32,
+  tail_count : Int32,
+) -> &@IR.Value raise {
+  let length_value = self.builder.createLoad(
+    self.i32_ty,
+    self.header_meta_ptr(source),
+  )
+  let count = self.builder.createSub(
+    length_value,
+    (self.ctx.getConstInt32(head_count + tail_count) : &@IR.Value),
+  )
+  let result_ptr = match elem {
+    ResInt64 | ResUInt64 =>
+      self.call_runtime_ptr("moonbit_make_int64_array_raw", [count])
+    ResFloat => self.call_runtime_ptr("moonbit_make_float_array_raw", [count])
+    ResDouble => self.call_runtime_ptr("moonbit_make_double_array_raw", [count])
+    _ =>
+      if is_ref_elem(elem) {
+        self.call_runtime_ptr("moonbit_make_ref_array_raw", [count])
+      } else {
+        self.call_runtime_ptr("moonbit_make_int32_array_raw", [count])
+      }
+  }
+  let func = self.builder.getInsertFunction()
+  let index_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("rest_fixed_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    index_ptr,
+  )
+  let cond_bb = self.add_block(func, "rest_fixed_cond")
+  let body_bb = self.add_block(func, "rest_fixed_body")
+  let step_bb = self.add_block(func, "rest_fixed_step")
+  let merge_bb = self.add_block(func, "rest_fixed_merge")
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(cond_bb)
+  let current = self.builder.createLoad(self.i32_ty, index_ptr)
+  let in_range = self.builder.createICmpSLT(current, count)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+  }
+  self.builder.setInsertPoint(body_bb)
+  let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let src_index = self.builder.createAdd(
+    index_value,
+    (self.ctx.getConstInt32(head_count) : &@IR.Value),
+  )
+  let element = self.builder.createLoad(
+    self.elem_type(elem),
+    self.element_ptr(source, self.elem_type(elem), src_index),
+  )
+  self.incref(elem, element)
+  let _ = self.builder.createStore(
+    self.normalize_int16(element, elem),
+    self.element_ptr(result_ptr, self.elem_type(elem), index_value),
+  )
+  let _ = self.builder.createBr(step_bb)
+  self.builder.setInsertPoint(step_bb)
+  let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+  let incremented = self.builder.createAdd(
+    next_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(incremented, index_ptr)
+  let _ = self.builder.createBr(cond_bb)
+  self.builder.setInsertPoint(merge_bb)
+  result_ptr
 }
 
 ///|

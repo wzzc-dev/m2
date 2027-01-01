@@ -61,3 +61,72 @@ test ".rev_iter() on an Int receiver is still rejected" {
     "'.rev_iter()' target: expected an Array, ArrayView, MutArrayView, BytesView or StringView type",
   )
 }
+
+test ".rev() delegates String and StringView receivers to the declared method" {
+  let ir = ir_of(
+    (
+      #|pub fn StringView::rev_iter(self : StringView) -> Iter[Char] {
+      #|  Iter(fn() { None })
+      #|}
+      #|pub fn StringView::rev(self : StringView) -> String {
+      #|  let buf = StringBuilder(capacity=self.length())
+      #|  for c in self.rev_iter() {
+      #|    buf.write_char(c)
+      #|  }
+      #|  buf.to_string()
+      #|}
+      #|pub fn String::rev(self : String) -> String {
+      #|  self[:].rev()
+      #|}
+      #|fn use_string(s : String) -> String { s.rev() }
+      #|fn use_view(v : StringView) -> String { v.rev() }
+    ),
+  )
+  assert_has(ir, "define ptr @String__rev")
+  assert_has(ir, "define ptr @StringView__rev")
+}
+
+test ".rev() delegates ArrayView and FixedArray receivers to the declared method" {
+  let ir = ir_of(
+    (
+      #|pub fn[T] ArrayView::rev(self : ArrayView[T]) -> Array[T] {
+      #|  let len = self.length()
+      #|  let arr = Array::unsafe_make_uninit(len)
+      #|  for i in 0..<len {
+      #|    arr.unsafe_set(i, self.unsafe_get(len - i - 1))
+      #|  }
+      #|  arr
+      #|}
+      #|pub fn[T] FixedArray::rev(self : FixedArray[T]) -> FixedArray[T] {
+      #|  match self {
+      #|    [] => []
+      #|    [.., first] => {
+      #|      let res = FixedArray::make(self.length(), first)
+      #|      let len = self.length()
+      #|      for i in 1..<len {
+      #|        res[i] = self[len - 1 - i]
+      #|      }
+      #|      res
+      #|    }
+      #|  }
+      #|}
+      #|fn use_arrayview(v : ArrayView[Int]) -> Array[Int] { v.rev() }
+      #|fn use_fixed(f : FixedArray[Int]) -> FixedArray[Int] { f.rev() }
+    ),
+  )
+  assert_has(ir, "define ptr @ArrayView__rev")
+  assert_has(ir, "define ptr @FixedArray__rev")
+  assert_has(ir, "pat_test_ok")
+}
+
+test ".rev() on an Int receiver is still rejected" {
+  expect_failure(
+    (
+      #|fn f(x : Int) -> Int32 {
+      #|  let y = x.rev()
+      #|  0
+      #|}
+    ),
+    "'.rev()' target: expected an Array, ArrayView, FixedArray, ReadOnlyArray, String or StringView type",
+  )
+}

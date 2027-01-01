@@ -10290,7 +10290,7 @@ fn check_pattern(
       }
     SPArray(prefix, suffix, rest_name) =>
       match expected {
-        TyArray(elem) => {
+        TyArray(elem) | TyFixedArray(elem) | TyReadOnlyArray(elem) => {
           let _ = rest_name
           for subpat in prefix {
             check_pattern(subpat, elem, ctx)
@@ -10633,7 +10633,7 @@ fn bind_pattern(
       }
     SPArray(prefix, suffix, rest_name) =>
       match expected {
-        TyArray(elem) => {
+        TyArray(elem) | TyFixedArray(elem) | TyReadOnlyArray(elem) => {
           for subpat in prefix {
             bind_pattern(subpat, elem, env, ctx)
           }
@@ -21248,16 +21248,129 @@ fn check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
-      let elem_ty = match target_typed.ty {
-        ResArray(elem) => elem
+      match target_typed.ty {
+        ResArray(elem) => mk(TERev(target_typed), ResArray(elem))
+        // `StringView::rev` / `String::rev` / `ArrayView::rev` /
+        // `FixedArray::rev` / `ReadOnlyArray::rev` are real
+        // `Type::method` declarations in core (the string forms
+        // build a new string through `rev_iter`; the container
+        // forms allocate a fresh container), not source-cursor
+        // intrinsics. Route through the ordinary builtin method
+        // call, mirroring the `SIterRev` delegation; a `String`
+        // receiver delegates to `String::rev`, whose body
+        // `self[:].rev()` then delegates to `StringView::rev`.
+        ResString =>
+          check_builtin_method_call(
+            "String",
+            "rev",
+            target_typed,
+            [],
+            [],
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
+            in_try,
+          )
+        ResStringView =>
+          check_builtin_method_call(
+            "StringView",
+            "rev",
+            target_typed,
+            [],
+            [],
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
+            in_try,
+          )
+        ResArrayView(_) =>
+          check_builtin_method_call(
+            "ArrayView",
+            "rev",
+            target_typed,
+            [],
+            [],
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
+            in_try,
+          )
+        ResFixedArray(_) =>
+          check_builtin_method_call(
+            "FixedArray",
+            "rev",
+            target_typed,
+            [],
+            [],
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
+            in_try,
+          )
+        ResReadOnlyArray(_) =>
+          check_builtin_method_call(
+            "ReadOnlyArray",
+            "rev",
+            target_typed,
+            [],
+            [],
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
+            in_try,
+          )
         ResNever =>
           raise FrontendError("'.rev()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.rev()' target: expected an Array type, found \{res_name(other)}",
+            "'.rev()' target: expected an Array, ArrayView, FixedArray, ReadOnlyArray, String or StringView type, found \{res_name(other)}",
           )
       }
-      mk(TERev(target_typed), ResArray(elem_ty))
     }
     SRevInPlace(name) => {
       let elem_ty = mut_array_elem_ty(name, mut_env, "rev_in_place")
