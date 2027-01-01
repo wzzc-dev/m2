@@ -130,3 +130,75 @@ test ".rev() on an Int receiver is still rejected" {
     "'.rev()' target: expected an Array, ArrayView, FixedArray, ReadOnlyArray, String or StringView type",
   )
 }
+
+test ".iter() delegates StringView receivers and returned .map() stages synthesize next-closures" {
+  // The corpus `StringView::split` shape: a returned
+  // `self.iter().map(c => c.to_string())` stage chain over the
+  // declared `StringView::iter`, with the map closure's `String`
+  // result coerced to the `StringView` expectation.
+  let source = (
+    #|fn StringView::start(self : StringView) -> Int32 = "%stringview.start"
+    #|fn StringView::end(self : StringView) -> Int32 = "%stringview.end"
+    #|pub fn StringView::iter(self : StringView) -> Iter[Char] {
+    #|  let start = self.start()
+    #|  let end = self.end()
+    #|  let mut index = start
+    #|  Iter(fn() {
+    #|    guard index < end else { None }
+    #|    index += 1
+    #|    Some('x')
+    #|  })
+    #|}
+    #|pub fn StringView::split(
+    #|  self : StringView,
+    #|  sep : StringView,
+    #|) -> Iter[StringView] {
+    #|  let sep_len = sep.length()
+    #|  if sep_len == 0 {
+    #|    return self.iter().map(c => c.to_string())
+    #|  }
+    #|  let mut remaining = Some(self)
+    #|  Iter(() => {
+    #|    guard remaining is Some(view) else { None }
+    #|    remaining = None
+    #|    Some(view)
+    #|  })
+    #|}
+  )
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @StringView__iter")
+  assert_has(ir, "define ptr @StringView__split")
+  // The returned `.map()` stage is lowered to a synthesized
+  // `() -> Option[StringView]` next-closure wrapping the
+  // `StringView__iter` next-closure.
+  assert_has(ir, "iter_stage_map")
+  assert_has(ir, "iter_stage_drain")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+test "returned .filter()/.take() stages over .iter() synthesize next-closures" {
+  let source = (
+    #|fn StringView::start(self : StringView) -> Int32 = "%stringview.start"
+    #|fn StringView::end(self : StringView) -> Int32 = "%stringview.end"
+    #|pub fn StringView::iter(self : StringView) -> Iter[Char] {
+    #|  let start = self.start()
+    #|  let end = self.end()
+    #|  let mut index = start
+    #|  Iter(fn() {
+    #|    guard index < end else { None }
+    #|    index += 1
+    #|    Some('x')
+    #|  })
+    #|}
+    #|pub fn StringView::first_chars(self : StringView) -> Iter[Char] {
+    #|  self.iter().filter(c => c != 'x').take(3)
+    #|}
+  )
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @StringView__first_chars")
+  assert_has(ir, "iter_stage_filter")
+  assert_has(ir, "iter_stage_take")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}

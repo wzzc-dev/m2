@@ -5097,6 +5097,20 @@ fn subexpr_is_iter_constr_only(expr : SubExpr?, gate : IterConstrGate) -> Bool {
     // via `lower_iter_source_as_closure`. Invalid receivers are
     // still rejected by the `SContainerIter` arm's typecheck.
     Some(SContainerIter(_)) => true
+    // Lazy stage chains over a constructor root (`self.iter().map(
+    // c => c.to_string())`): each stage's lowering wraps the
+    // inner next-closure in a synthesized `() -> Option[T]`
+    // next-closure, so the whole chain is constructor-only when
+    // its root is. The spine recursion on the target enforces the
+    // root; the stage function itself is an ordinary closure value.
+    Some(SIterMap(target, _)) => subexpr_is_iter_constr_only(Some(target), gate)
+    Some(SIterFilter(target, _)) => subexpr_is_iter_constr_only(Some(target), gate)
+    Some(SIterTakeWhile(target, _)) => subexpr_is_iter_constr_only(Some(target), gate)
+    Some(SIterDropWhile(target, _)) => subexpr_is_iter_constr_only(Some(target), gate)
+    Some(SIterFilterMap(target, _)) => subexpr_is_iter_constr_only(Some(target), gate)
+    Some(SIterMapWhile(target, _)) => subexpr_is_iter_constr_only(Some(target), gate)
+    Some(SIterTake(target, _)) => subexpr_is_iter_constr_only(Some(target), gate)
+    Some(SIterDrop(target, _)) => subexpr_is_iter_constr_only(Some(target), gate)
     Some(SIf(_, then_expr, else_expr)) => {
       let then_ok = subexpr_is_iter_constr_only(Some(then_expr), gate)
       match else_expr {
@@ -5261,6 +5275,18 @@ fn is_iter_constr_return_value(value : SubExpr) -> Bool {
   match value {
     SIterConstr(_, _) => true
     SIterEmpty => true
+    // Lazy stage chains over a constructor root (`return
+    // self.iter().map(f)`): lowering wraps the inner next-closure
+    // in a synthesized next-closure, so the returned value is a
+    // heap-allocated `() -> Option[T]` closure, not cursor state.
+    SIterMap(target, _) | SIterFilter(target, _) | SIterTakeWhile(target, _) |
+    SIterDropWhile(target, _) | SIterFilterMap(target, _) |
+    SIterMapWhile(target, _) | SIterTake(target, _) | SIterDrop(target, _) =>
+      is_iter_constr_return_value(target)
+    // `.iter()` / `.iter2()` / `.rev_iter()` roots build
+    // next-closures through `lower_iter_source_as_closure`
+    // (mirroring `subexpr_is_iter_constr_only`).
+    SIter(_) | SIter2(_) | SIterRev(_) | SContainerIter(_) => true
     _ => false
   }
 }
@@ -11284,9 +11310,12 @@ fn check_iter_predicate(
   context : String,
   elem_ty : ResTy,
 ) -> TypedExpr raise FrontendError {
+  // Hint the predicate with the required `(elem) -> Bool` shape
+  // so an unannotated parameter binds to the receiver element
+  // type instead of staying unresolved.
   let typed = check_expr_mut(
     expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects, resume_ty,
-    ctx, expected,
+    ctx, Some(ResFn([elem_ty], ResBool, None)),
   )
   match typed.ty {
     ResFn(params, ret, err_ty) => {
@@ -15469,13 +15498,23 @@ fn check_expr_mut_try(
           _ => false
         },
       )
+      // A body yielding `String` against an expected
+      // `ResStringView` result (e.g. `.map(c => c.to_string())`
+      // for `Iter[StringView]`) coerces to a whole-string view,
+      // mirroring `check_expr_mut_with_expected` /
+      // `check_one_func`; the `TEClosure` and its declared type
+      // both see the view type.
+      let closure_body = match annotated_ret {
+        Some(_) => body_typed
+        None => coerce_string_to_view(body_typed, body_expected)
+      }
       let ret_ty_ = match annotated_ret {
         Some(ty) => {
           expect_function_result(body_typed.ty, ty, "<closure>")
           ty
         }
         None =>
-          match body_typed.ty {
+          match closure_body.ty {
             ResNever => TyUnit
             other => res_to_ty(other)
           }
@@ -15516,7 +15555,7 @@ fn check_expr_mut_try(
             RaiseEffect => true
             _ => false
           },
-          body_typed,
+          closure_body,
           captures,
         ),
         ResFn(
@@ -17040,13 +17079,39 @@ fn check_expr_mut_try(
                 ResIter(ty_to_res(elem)),
               )
             }
+            // `StringView::iter` (core `builtin/stringview.mbt`) is a
+            // real `Type::method` with an `Iter(fn() {...})` body,
+            // not a source-cursor intrinsic: route through the
+            // ordinary builtin method call, mirroring the
+            // `SIterRev` delegation.
+            Some(TyStringView) =>
+              check_builtin_method_call(
+                "StringView",
+                "iter",
+                mk(TEVar(name), ResStringView),
+                [],
+                [],
+                env,
+                mut_env,
+                loops,
+                sigs,
+                ret_ty,
+                generic,
+                records,
+                seen,
+                effects,
+                resume_ty,
+                ctx,
+                expected,
+                in_try,
+              )
             Some(ty) =>
               raise FrontendError(
-                "'.iter()' receiver '\{name}' must be an Array, HashMap, HashSet, String, ArrayView or MutArrayView in the subset, found \{ty_name(ty)}",
+                "'.iter()' receiver '\{name}' must be an Array, HashMap, HashSet, String, ArrayView, MutArrayView or StringView in the subset, found \{ty_name(ty)}",
               )
             None =>
               raise FrontendError(
-                "'.iter()' receiver '\{name}' must be an Array, HashMap, HashSet, String, ArrayView or MutArrayView in the subset",
+                "'.iter()' receiver '\{name}' must be an Array, HashMap, HashSet, String, ArrayView, MutArrayView or StringView in the subset",
               )
           }
       }
@@ -18255,11 +18320,37 @@ fn check_expr_mut_try(
           ensure_instance("Option", false, [res_to_ty(elem)], ctx)
           mk(TEIter(target_typed), ResIter(elem))
         }
+        // `StringView::iter` (core `builtin/stringview.mbt`) is a
+        // real `Type::method` with an `Iter(fn() {...})` body,
+        // not a source-cursor intrinsic: route through the
+        // ordinary builtin method call, mirroring the
+        // `SIterRev` delegation.
+        ResStringView =>
+          check_builtin_method_call(
+            "StringView",
+            "iter",
+            target_typed,
+            [],
+            [],
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
+            in_try,
+          )
         ResNever =>
           raise FrontendError("'.iter()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.iter()' target: expected an Array, String, ArrayView or MutArrayView type, found \{res_name(other)}",
+            "'.iter()' target: expected an Array, String, ArrayView, MutArrayView or StringView type, found \{res_name(other)}",
           )
       }
     }
@@ -18512,9 +18603,22 @@ fn check_expr_mut_try(
             "internal typecheck error: '.map()' receiver is not an Iter",
           )
       }
+      // Hint the closure with the required `(elem) -> ret` shape
+      // so an unannotated parameter binds to the receiver element
+      // type (e.g. `self.iter().map(c => c.to_string())`); the
+      // result type comes from an enclosing `Iter[ret]` expectation
+      // when present, else `ResUnit` — the closure's own body fixes
+      // the real result, and `SReturn`/`SIterLit` validate against
+      // the hint only when it is concrete, which `ResUnit` is not a
+      // distinguishing guide for (the post-check below validates
+      // the shape instead).
+      let fun_expected = match expected {
+        Some(ResIter(ret)) => Some(ResFn([elem_ty], ret, None))
+        _ => Some(ResFn([elem_ty], ResUnit, None))
+      }
       let fun_typed = check_expr_mut_try(
         fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        resume_ty, ctx, fun_expected, in_try,
       )
       match fun_typed.ty {
         ResFn(params, ret, err_ty) => {
@@ -18523,6 +18627,10 @@ fn check_expr_mut_try(
               "'.map()' function must take one \{res_name(elem_ty)} argument, found \{res_name(fun_typed.ty)}",
             )
           }
+          // The next-closure synthesis for a returned map chain
+          // builds `Option[ret]` values; register the instance so
+          // lowering has the variant layout.
+          ensure_instance("Option", false, [res_to_ty(ret)], ctx)
           mk(TEIterMap(target_typed, fun_typed), ResIter(ret))
         }
         other =>
@@ -18544,9 +18652,12 @@ fn check_expr_mut_try(
             "internal typecheck error: '.filter()' receiver is not an Iter",
           )
       }
+      // Hint the predicate with the required `(elem) -> Bool`
+      // shape so an unannotated parameter binds to the receiver
+      // element type instead of staying unresolved.
       let fun_typed = check_expr_mut_try(
         fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        resume_ty, ctx, Some(ResFn([elem_ty], ResBool, None)), in_try,
       )
       match fun_typed.ty {
         ResFn(params, ret, err_ty) => {
@@ -18557,6 +18668,10 @@ fn check_expr_mut_try(
               "'.filter()' predicate must be a ( \{res_name(elem_ty)} ) -> Bool function, found \{res_name(fun_typed.ty)}",
             )
           }
+          // The next-closure synthesis for a returned filter chain
+          // builds `Option[elem_ty]` values; register the instance
+          // so lowering has the variant layout.
+          ensure_instance("Option", false, [res_to_ty(elem_ty)], ctx)
           mk(TEIterFilter(target_typed, fun_typed), ResIter(elem_ty))
         }
         other =>
@@ -18583,6 +18698,10 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       require_int(count_typed.ty, "'.take()' count")
+      // The next-closure synthesis for a returned take chain
+      // builds `Option[elem_ty]` values; register the instance so
+      // lowering has the variant layout.
+      ensure_instance("Option", false, [res_to_ty(elem_ty)], ctx)
       mk(TEIterTake(target_typed, count_typed), ResIter(elem_ty))
     }
     SIterDrop(target, count) => {
@@ -18603,6 +18722,10 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       require_int(count_typed.ty, "'.drop()' count")
+      // The next-closure synthesis for a returned drop chain
+      // builds `Option[elem_ty]` values; register the instance so
+      // lowering has the variant layout.
+      ensure_instance("Option", false, [res_to_ty(elem_ty)], ctx)
       mk(TEIterDrop(target_typed, count_typed), ResIter(elem_ty))
     }
     SIterZip(target, other) => {
@@ -18839,9 +18962,12 @@ fn check_expr_mut_try(
             "internal typecheck error: '.take_while()' receiver is not an Iter",
           )
       }
+      // Hint the predicate with the required `(elem) -> Bool`
+      // shape so an unannotated parameter binds to the receiver
+      // element type instead of staying unresolved.
       let fun_typed = check_expr_mut_try(
         fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        resume_ty, ctx, Some(ResFn([elem_ty], ResBool, None)), in_try,
       )
       match fun_typed.ty {
         ResFn(params, ret, err_ty) => {
@@ -18852,6 +18978,10 @@ fn check_expr_mut_try(
               "'.take_while()' function must take one \{res_name(elem_ty)} argument and return Bool, found \{res_name(fun_typed.ty)}",
             )
           }
+          // The next-closure synthesis for a returned take_while
+          // chain builds `Option[elem_ty]` values; register the
+          // instance so lowering has the variant layout.
+          ensure_instance("Option", false, [res_to_ty(elem_ty)], ctx)
           mk(TEIterTakeWhile(target_typed, fun_typed), ResIter(elem_ty))
         }
         other =>
@@ -18874,9 +19004,12 @@ fn check_expr_mut_try(
             "internal typecheck error: '.drop_while()' receiver is not an Iter",
           )
       }
+      // Hint the predicate with the required `(elem) -> Bool`
+      // shape so an unannotated parameter binds to the receiver
+      // element type instead of staying unresolved.
       let fun_typed = check_expr_mut_try(
         fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        resume_ty, ctx, Some(ResFn([elem_ty], ResBool, None)), in_try,
       )
       match fun_typed.ty {
         ResFn(params, ret, err_ty) => {
@@ -18887,6 +19020,10 @@ fn check_expr_mut_try(
               "'.drop_while()' function must take one \{res_name(elem_ty)} argument and return Bool, found \{res_name(fun_typed.ty)}",
             )
           }
+          // The next-closure synthesis for a returned drop_while
+          // chain builds `Option[elem_ty]` values; register the
+          // instance so lowering has the variant layout.
+          ensure_instance("Option", false, [res_to_ty(elem_ty)], ctx)
           mk(TEIterDropWhile(target_typed, fun_typed), ResIter(elem_ty))
         }
         other =>
@@ -18910,9 +19047,20 @@ fn check_expr_mut_try(
             "internal typecheck error: '.filter_map()' receiver is not an Iter",
           )
       }
+      // Hint the closure with the required `(elem) -> Option[Y]`
+      // shape so an unannotated parameter binds to the receiver
+      // element type; the `Option[Y]` result comes from an
+      // enclosing `Iter[Y]` expectation when present, else
+      // `ResUnit` (the body fixes the real `Option` instance,
+      // which the post-check decodes).
+      let fun_expected = match expected {
+        Some(ResIter(y)) =>
+          Some(ResFn([elem_ty], ResEnum("Option__" + encode_ty_key(res_to_ty(y))), None))
+        _ => Some(ResFn([elem_ty], ResUnit, None))
+      }
       let fun_typed = check_expr_mut_try(
         fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        resume_ty, ctx, fun_expected, in_try,
       )
       match fun_typed.ty {
         ResFn(params, ret, err_ty) => {
@@ -18946,7 +19094,14 @@ fn check_expr_mut_try(
             _ => None
           }
           match out_elem {
-            Some(y) => mk(TEIterFilterMap(target_typed, fun_typed), ResIter(y))
+            Some(y) => {
+              // The next-closure synthesis for a returned
+              // filter_map chain builds `Option[y]` values;
+              // register the instance so lowering has the
+              // variant layout.
+              ensure_instance("Option", false, [res_to_ty(y)], ctx)
+              mk(TEIterFilterMap(target_typed, fun_typed), ResIter(y))
+            }
             None =>
               raise FrontendError(
                 "'.filter_map()' function must return an Option type, found \{res_name(fun_typed.ty)}",
@@ -18976,9 +19131,18 @@ fn check_expr_mut_try(
             "internal typecheck error: '.flat_map()' receiver is not an Iter",
           )
       }
+      // Hint the closure with the required `(elem) -> Iter[Y]`
+      // shape so an unannotated parameter binds to the receiver
+      // element type; the `Iter[Y]` result comes from an
+      // enclosing `Iter[Y]` expectation when present, else
+      // `ResUnit` (the body fixes the real iterator).
+      let fun_expected = match expected {
+        Some(ResIter(y)) => Some(ResFn([elem_ty], ResIter(y), None))
+        _ => Some(ResFn([elem_ty], ResUnit, None))
+      }
       let fun_typed = check_expr_mut_try(
         fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        resume_ty, ctx, fun_expected, in_try,
       )
       match fun_typed.ty {
         ResFn(params, ret, err_ty) => {
@@ -19023,9 +19187,20 @@ fn check_expr_mut_try(
             "internal typecheck error: '.map_while()' receiver is not an Iter",
           )
       }
+      // Hint the closure with the required `(elem) -> Option[Y]`
+      // shape so an unannotated parameter binds to the receiver
+      // element type; the `Option[Y]` result comes from an
+      // enclosing `Iter[Y]` expectation when present, else
+      // `ResUnit` (the body fixes the real `Option` instance,
+      // which the post-check decodes).
+      let fun_expected = match expected {
+        Some(ResIter(y)) =>
+          Some(ResFn([elem_ty], ResEnum("Option__" + encode_ty_key(res_to_ty(y))), None))
+        _ => Some(ResFn([elem_ty], ResUnit, None))
+      }
       let fun_typed = check_expr_mut_try(
         fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        resume_ty, ctx, fun_expected, in_try,
       )
       match fun_typed.ty {
         ResFn(params, ret, err_ty) => {

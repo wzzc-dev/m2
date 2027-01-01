@@ -789,7 +789,7 @@ test "array view iter and rev_iter reject bad receivers and arguments" {
   )
   // A non-iterable `let mut` binding is still rejected.
   expect_failure(
-    "fn f(xs : Array[Int]) -> Int { let mut n = 0; n.iter().count() }", "'.iter()' receiver 'n' must be an Array, HashMap, HashSet, String, ArrayView or MutArrayView in the subset, found Int",
+    "fn f(xs : Array[Int]) -> Int { let mut n = 0; n.iter().count() }", "'.iter()' receiver 'n' must be an Array, HashMap, HashSet, String, ArrayView, MutArrayView or StringView in the subset, found Int",
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let v = xs[0:2]; v.iter(1).count() }", "'.iter()' takes no arguments in the subset",

@@ -34011,11 +34011,491 @@ fn Lowerer::lower_iter_constr_value(
           )
       }
     }
+    TEIterMap(inner, fun)
+    | TEIterFilter(inner, fun)
+    | TEIterTakeWhile(inner, fun)
+    | TEIterDropWhile(inner, fun)
+    | TEIterFilterMap(inner, fun)
+    | TEIterMapWhile(inner, fun) => Some(
+      self.lower_iter_stage_as_closure(expr, inner, fun, env, mut_env, loops),
+    )
+    TEIterTake(inner, count) | TEIterDrop(inner, count) => Some(
+      self.lower_iter_count_stage_as_closure(expr, inner, count, env, mut_env, loops),
+    )
     _ =>
       raise FrontendError(
         "internal lowering error: Iter-returning function body is not an 'Iter < | next' construction",
       )
   }
+}
+
+///|
+/// Synthesize a next-closure for a lazy `.map()`/`.filter()`/
+/// `.take_while()`/`.drop_while()`/`.filter_map()`/`.map_while()`
+/// stage over an `Iter < | next` root, mirroring
+/// `lower_iter_source_as_closure`: the caller lowers the inner
+/// expression to its next-closure and the stage function to a
+/// closure, both captured in a `{ ptr fn, ptr inner, ptr fun,
+/// i32 done }` environment (the `done` field is present only for
+/// the `*_while` stages, which persist their done flag across
+/// calls). Each pull in the synthesized `() -> Option[T]` calls
+/// the inner next-closure through an `IterConstrCursor` wrapped in
+/// the stage cursor, and the first exhaustion drops both captured
+/// closures once, guarded by an `exhausted` slot (the inner
+/// `IterConstrCursor` pull itself never drops the closure, so the
+/// synthesized function owns the drops).
+fn Lowerer::lower_iter_stage_as_closure(
+  self : Lowerer,
+  expr : TypedExpr,
+  inner : TypedExpr,
+  fun : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value raise {
+  let inner_elem = match inner.ty {
+    ResIter(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: iterator stage receiver is not an Iter",
+      )
+  }
+  let out_elem = match expr.ty {
+    ResIter(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: iterator stage result is not an Iter",
+      )
+  }
+  let next_ty = ResFn(
+    [],
+    ResEnum("Option__" + encode_ty_key(res_to_ty(inner_elem))),
+    None,
+  )
+  let stage_name = match expr.kind {
+    TEIterMap(_, _) => "map"
+    TEIterFilter(_, _) => "filter"
+    TEIterTakeWhile(_, _) => "take_while"
+    TEIterDropWhile(_, _) => "drop_while"
+    TEIterFilterMap(_, _) => "filter_map"
+    TEIterMapWhile(_, _) => "map_while"
+    _ =>
+      raise FrontendError(
+        "internal lowering error: iterator stage closure built for a non-closure stage",
+      )
+  }
+  let has_done = match expr.kind {
+    TEIterTakeWhile(_, _) | TEIterDropWhile(_, _) | TEIterMapWhile(_, _) => true
+    _ => false
+  }
+  let parent = self.builder.getInsertFunction()
+  let func_name = parent.getName().unwrap() + "__iter_stage_" + stage_name + "_" + self.fresh_name("s")
+  let module_ = parent.getModule()
+  let function_type = self.ctx.getFunctionType(
+    self.return_type_for_ty(TyEnum(expr_option_instance(out_elem))),
+    [(self.ptr_ty : &@IR.Type)],
+  )
+  let closure_func = module_.addFunction(function_type, func_name)
+  let fields : Array[&@IR.Type] = [self.ptr_ty, self.ptr_ty, self.ptr_ty]
+  if has_done {
+    fields.push(self.i32_ty)
+  }
+  let struct_ty = self.ctx.getStructType(fields)
+  let size_value = (
+    self.ctx.getConstInt32(
+      module_.getDataLayout().getTypeAllocSize((struct_ty : &@IR.Type)),
+    ) : &@IR.Value)
+  let capture_key = "v:IterStage:" + stage_name + ":" + res_name(inner_elem) + ":" + res_name(out_elem) + ":" + res_name(fun.ty) + ";"
+  let layout_id = match self.closure_layouts.get(capture_key) {
+    Some((id, _, _)) => id
+    None => {
+      let id = self.next_closure_layout_id
+      self.next_closure_layout_id = id + 3
+      self.closure_layouts.set(
+        capture_key,
+        (id, struct_ty, [(1, next_ty), (2, fun.ty)]),
+      )
+      id
+    }
+  }
+  let inner_closure = match self.lower_iter_constr_value(inner, env, mut_env, loops) {
+    Some(closure) => closure
+    None =>
+      raise FrontendError(
+        "internal lowering error: iterator stage root produced no next-closure",
+      )
+  }
+  let stage_closure = self.lower_as_value(
+    fun, env, mut_env, loops, "iterator stage function",
+  )
+  let env_ptr = self.call_runtime_ptr("mb_regular_make_raw", [
+    (self.ctx.getConstInt32(layout_id) : &@IR.Value),
+    size_value,
+  ])
+  let zero = (self.ctx.getConstInt32(0) : &@IR.Value)
+  let one = (self.ctx.getConstInt32(1) : &@IR.Value)
+  let _ = self.builder.createStore(
+    (closure_func : &@IR.Value),
+    self.builder.createGEP(env_ptr, (struct_ty : &@IR.Type), [zero, zero]),
+  )
+  self.incref(next_ty, inner_closure)
+  let _ = self.builder.createStore(
+    inner_closure,
+    self.builder.createGEP(env_ptr, (struct_ty : &@IR.Type), [zero, one]),
+  )
+  self.drop_value(next_ty, inner_closure)
+  self.incref(fun.ty, stage_closure)
+  let _ = self.builder.createStore(
+    stage_closure,
+    self.builder.createGEP(env_ptr, (struct_ty : &@IR.Type), [zero, (self.ctx.getConstInt32(2) : &@IR.Value)]),
+  )
+  self.drop_value(fun.ty, stage_closure)
+  if has_done {
+    let _ = self.builder.createStore(
+      zero,
+      self.builder.createGEP(env_ptr, (struct_ty : &@IR.Type), [zero, (self.ctx.getConstInt32(3) : &@IR.Value)]),
+    )
+  }
+  let saved_scopes = self.drop_scopes
+  self.drop_scopes = []
+  let saved_handles = self.handle_frames
+  self.handle_frames = []
+  let saved_trys = self.try_handlers
+  self.try_handlers = []
+  let saved_receiver_params = self.receiver_params
+  self.receiver_params = []
+  let saved_defers = self.defer_stack
+  self.defer_stack = []
+  let saved_async = self.async_current
+  self.async_current = false
+  let saved_nocancel = self.nocancel_current
+  self.nocancel_current = false
+  let caller_block = self.builder.getInsertBlock()
+  let entry = closure_func.addBasicBlock(name="entry")
+  self.builder.setInsertPoint(entry)
+  let closure_env = match closure_func.getArg(0) {
+    Some(arg) => arg
+    None =>
+      raise FrontendError(
+        "internal lowering error: iterator stage function has no environment argument",
+      )
+  }
+  let captured_inner = self.builder.createLoad(
+    self.ptr_ty,
+    self.builder.createGEP(closure_env, (struct_ty : &@IR.Type), [zero, one]),
+  )
+  let captured_fun = self.builder.createLoad(
+    self.ptr_ty,
+    self.builder.createGEP(
+      closure_env, (struct_ty : &@IR.Type),
+      [zero, (self.ctx.getConstInt32(2) : &@IR.Value)],
+    ),
+  )
+  let child = IterConstrCursor(captured_inner, inner_elem, next_ty)
+  let done_slot = if has_done {
+    Some(
+      self.builder.createGEP(
+        closure_env, (struct_ty : &@IR.Type),
+        [zero, (self.ctx.getConstInt32(3) : &@IR.Value)],
+      ),
+    )
+  } else {
+    None
+  }
+  let cursor = match expr.kind {
+    TEIterMap(_, _) => IterMapCursor(child, inner_elem, out_elem, captured_fun, fun.ty)
+    TEIterFilter(_, _) => IterFilterCursor(child, inner_elem, captured_fun, fun.ty)
+    TEIterFilterMap(_, _) => IterFilterMapCursor(child, inner_elem, out_elem, captured_fun, fun.ty)
+    TEIterTakeWhile(_, _) => IterTakeWhileCursor(child, inner_elem, captured_fun, fun.ty, done_slot.unwrap())
+    TEIterDropWhile(_, _) => IterDropWhileCursor(child, inner_elem, captured_fun, fun.ty, done_slot.unwrap())
+    TEIterMapWhile(_, _) => IterMapWhileCursor(child, inner_elem, out_elem, captured_fun, fun.ty, done_slot.unwrap())
+    _ =>
+      raise FrontendError(
+        "internal lowering error: iterator stage closure built for a non-closure stage",
+      )
+  }
+  let exhausted_slot = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("iter_stage_exhausted"),
+  )
+  let _ = self.builder.createStore(zero, exhausted_slot)
+  let func = self.builder.getInsertFunction()
+  let pull_bb = self.add_block(func, "iter_stage_pull")
+  let _ = self.builder.createBr(pull_bb)
+  self.builder.setInsertPoint(pull_bb)
+  let already_exhausted = self.builder.createICmpNE(
+    self.builder.createLoad(self.i32_ty, exhausted_slot),
+    zero,
+  )
+  let merge_bb = self.add_block(func, "iter_stage_merge")
+  let elem_bb = self.add_block(func, "iter_stage_elem")
+  let drain_bb = self.add_block(func, "iter_stage_drain")
+  if !self.block_terminated() {
+    let _ = self.builder.createCondBr(already_exhausted, merge_bb, drain_bb)
+  }
+  self.builder.setInsertPoint(drain_bb)
+  let pulled = self.iter_pull_cursor(cursor, elem_bb, merge_bb, Map([]), Map([]), [])
+  match pulled {
+    Some(element) => {
+      self.builder.setInsertPoint(elem_bb)
+      if !self.block_terminated() {
+        let _ = self.builder.createRet(
+          self.make_option_value(out_elem, Some(element)),
+        )
+      }
+    }
+    None => ()
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let is_first = self.builder.createICmpEQ(
+    self.builder.createLoad(self.i32_ty, exhausted_slot),
+    zero,
+  )
+  let cleanup_bb = self.add_block(func, "iter_stage_cleanup")
+  let ret_none_bb = self.add_block(func, "iter_stage_none")
+  if !self.block_terminated() {
+    let _ = self.builder.createCondBr(is_first, cleanup_bb, ret_none_bb)
+  }
+  self.builder.setInsertPoint(cleanup_bb)
+  if !self.block_terminated() {
+    self.iter_cursor_cleanup(cursor)
+    let _ = self.builder.createStore(one, exhausted_slot)
+    let _ = self.builder.createBr(ret_none_bb)
+  }
+  self.builder.setInsertPoint(ret_none_bb)
+  if !self.block_terminated() {
+    let _ = self.builder.createRet(self.make_option_value(out_elem, None))
+  }
+  self.drop_scopes = saved_scopes
+  self.handle_frames = saved_handles
+  self.try_handlers = saved_trys
+  self.receiver_params = saved_receiver_params
+  self.defer_stack = saved_defers
+  self.async_current = saved_async
+  self.nocancel_current = saved_nocancel
+  self.builder.setInsertPoint(caller_block)
+  (env_ptr : &@IR.Value)
+}
+
+///|
+/// Synthesize a next-closure for a `.take(n)`/`.drop(n)` stage
+/// over an `Iter < | next` root, mirroring
+/// `lower_iter_stage_as_closure`: the caller lowers the inner
+/// expression to its next-closure and the count, captured in a
+/// `{ ptr fn, ptr inner, i32 count, i32 done }` environment (the
+/// `done` field is present only for `.drop()`). Each pull walks an
+/// `IterTakeCursor`/`IterDropCursor` over an `IterConstrCursor`
+/// child, and the first exhaustion drops the captured
+/// next-closure once, guarded by an `exhausted` slot.
+fn Lowerer::lower_iter_count_stage_as_closure(
+  self : Lowerer,
+  expr : TypedExpr,
+  inner : TypedExpr,
+  count : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value raise {
+  let inner_elem = match inner.ty {
+    ResIter(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: iterator count stage receiver is not an Iter",
+      )
+  }
+  let next_ty = ResFn(
+    [],
+    ResEnum("Option__" + encode_ty_key(res_to_ty(inner_elem))),
+    None,
+  )
+  let stage_name = match expr.kind {
+    TEIterTake(_, _) => "take"
+    TEIterDrop(_, _) => "drop"
+    _ =>
+      raise FrontendError(
+        "internal lowering error: iterator count stage closure built for a non-count stage",
+      )
+  }
+  let is_drop = match expr.kind {
+    TEIterDrop(_, _) => true
+    _ => false
+  }
+  let parent = self.builder.getInsertFunction()
+  let func_name = parent.getName().unwrap() + "__iter_stage_" + stage_name + "_" + self.fresh_name("s")
+  let module_ = parent.getModule()
+  let function_type = self.ctx.getFunctionType(
+    self.return_type_for_ty(TyEnum(expr_option_instance(inner_elem))),
+    [(self.ptr_ty : &@IR.Type)],
+  )
+  let closure_func = module_.addFunction(function_type, func_name)
+  let fields : Array[&@IR.Type] = [self.ptr_ty, self.ptr_ty, self.i32_ty]
+  if is_drop {
+    fields.push(self.i32_ty)
+  }
+  let struct_ty = self.ctx.getStructType(fields)
+  let size_value = (
+    self.ctx.getConstInt32(
+      module_.getDataLayout().getTypeAllocSize((struct_ty : &@IR.Type)),
+    ) : &@IR.Value)
+  let capture_key = "v:IterStage:" + stage_name + ":" + res_name(inner_elem) + ";"
+  let layout_id = match self.closure_layouts.get(capture_key) {
+    Some((id, _, _)) => id
+    None => {
+      let id = self.next_closure_layout_id
+      self.next_closure_layout_id = id + 3
+      self.closure_layouts.set(
+        capture_key,
+        (id, struct_ty, [(1, next_ty)]),
+      )
+      id
+    }
+  }
+  let inner_closure = match self.lower_iter_constr_value(inner, env, mut_env, loops) {
+    Some(closure) => closure
+    None =>
+      raise FrontendError(
+        "internal lowering error: iterator count stage root produced no next-closure",
+      )
+  }
+  let count_value = self.lower_as_value(
+    count, env, mut_env, loops, "'.take()'/'drop()' count",
+  )
+  let env_ptr = self.call_runtime_ptr("mb_regular_make_raw", [
+    (self.ctx.getConstInt32(layout_id) : &@IR.Value),
+    size_value,
+  ])
+  let zero = (self.ctx.getConstInt32(0) : &@IR.Value)
+  let one = (self.ctx.getConstInt32(1) : &@IR.Value)
+  let _ = self.builder.createStore(
+    (closure_func : &@IR.Value),
+    self.builder.createGEP(env_ptr, (struct_ty : &@IR.Type), [zero, zero]),
+  )
+  self.incref(next_ty, inner_closure)
+  let _ = self.builder.createStore(
+    inner_closure,
+    self.builder.createGEP(env_ptr, (struct_ty : &@IR.Type), [zero, one]),
+  )
+  self.drop_value(next_ty, inner_closure)
+  let _ = self.builder.createStore(
+    count_value,
+    self.builder.createGEP(env_ptr, (struct_ty : &@IR.Type), [zero, (self.ctx.getConstInt32(2) : &@IR.Value)]),
+  )
+  if is_drop {
+    let _ = self.builder.createStore(
+      zero,
+      self.builder.createGEP(env_ptr, (struct_ty : &@IR.Type), [zero, (self.ctx.getConstInt32(3) : &@IR.Value)]),
+    )
+  }
+  let saved_scopes = self.drop_scopes
+  self.drop_scopes = []
+  let saved_handles = self.handle_frames
+  self.handle_frames = []
+  let saved_trys = self.try_handlers
+  self.try_handlers = []
+  let saved_receiver_params = self.receiver_params
+  self.receiver_params = []
+  let saved_defers = self.defer_stack
+  self.defer_stack = []
+  let saved_async = self.async_current
+  self.async_current = false
+  let saved_nocancel = self.nocancel_current
+  self.nocancel_current = false
+  let caller_block = self.builder.getInsertBlock()
+  let entry = closure_func.addBasicBlock(name="entry")
+  self.builder.setInsertPoint(entry)
+  let closure_env = match closure_func.getArg(0) {
+    Some(arg) => arg
+    None =>
+      raise FrontendError(
+        "internal lowering error: iterator count stage function has no environment argument",
+      )
+  }
+  let captured_inner = self.builder.createLoad(
+    self.ptr_ty,
+    self.builder.createGEP(closure_env, (struct_ty : &@IR.Type), [zero, one]),
+  )
+  let child = IterConstrCursor(captured_inner, inner_elem, next_ty)
+  let count_slot = self.builder.createGEP(
+    closure_env, (struct_ty : &@IR.Type),
+    [zero, (self.ctx.getConstInt32(2) : &@IR.Value)],
+  )
+  let cursor = match expr.kind {
+    TEIterTake(_, _) => IterTakeCursor(count_slot, child)
+    TEIterDrop(_, _) => IterDropCursor(
+      count_slot,
+      self.builder.createGEP(
+        closure_env, (struct_ty : &@IR.Type),
+        [zero, (self.ctx.getConstInt32(3) : &@IR.Value)],
+      ),
+      child,
+      inner_elem,
+    )
+    _ =>
+      raise FrontendError(
+        "internal lowering error: iterator count stage closure built for a non-count stage",
+      )
+  }
+  let exhausted_slot = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("iter_stage_exhausted"),
+  )
+  let _ = self.builder.createStore(zero, exhausted_slot)
+  let func = self.builder.getInsertFunction()
+  let pull_bb = self.add_block(func, "iter_stage_pull")
+  let _ = self.builder.createBr(pull_bb)
+  self.builder.setInsertPoint(pull_bb)
+  let already_exhausted = self.builder.createICmpNE(
+    self.builder.createLoad(self.i32_ty, exhausted_slot),
+    zero,
+  )
+  let merge_bb = self.add_block(func, "iter_stage_merge")
+  let elem_bb = self.add_block(func, "iter_stage_elem")
+  let drain_bb = self.add_block(func, "iter_stage_drain")
+  if !self.block_terminated() {
+    let _ = self.builder.createCondBr(already_exhausted, merge_bb, drain_bb)
+  }
+  self.builder.setInsertPoint(drain_bb)
+  let pulled = self.iter_pull_cursor(cursor, elem_bb, merge_bb, Map([]), Map([]), [])
+  match pulled {
+    Some(element) => {
+      self.builder.setInsertPoint(elem_bb)
+      if !self.block_terminated() {
+        let _ = self.builder.createRet(
+          self.make_option_value(inner_elem, Some(element)),
+        )
+      }
+    }
+    None => ()
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let is_first = self.builder.createICmpEQ(
+    self.builder.createLoad(self.i32_ty, exhausted_slot),
+    zero,
+  )
+  let cleanup_bb = self.add_block(func, "iter_stage_cleanup")
+  let ret_none_bb = self.add_block(func, "iter_stage_none")
+  if !self.block_terminated() {
+    let _ = self.builder.createCondBr(is_first, cleanup_bb, ret_none_bb)
+  }
+  self.builder.setInsertPoint(cleanup_bb)
+  if !self.block_terminated() {
+    self.iter_cursor_cleanup(cursor)
+    let _ = self.builder.createStore(one, exhausted_slot)
+    let _ = self.builder.createBr(ret_none_bb)
+  }
+  self.builder.setInsertPoint(ret_none_bb)
+  if !self.block_terminated() {
+    let _ = self.builder.createRet(self.make_option_value(inner_elem, None))
+  }
+  self.drop_scopes = saved_scopes
+  self.handle_frames = saved_handles
+  self.try_handlers = saved_trys
+  self.receiver_params = saved_receiver_params
+  self.defer_stack = saved_defers
+  self.async_current = saved_async
+  self.nocancel_current = saved_nocancel
+  self.builder.setInsertPoint(caller_block)
+  (env_ptr : &@IR.Value)
 }
 
 ///|
