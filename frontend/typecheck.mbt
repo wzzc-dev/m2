@@ -8176,6 +8176,7 @@ priv struct CheckCtx {
   /// only affects which error message a premature use reports —
   /// the `deferred_binder_tys` lookup still gates the value.
   deferred_binder_names : Array[String]
+  mut current_body : SubExpr?
 }
 
 ///|
@@ -13965,6 +13966,567 @@ fn infer_field_expected_from_uses(
 }
 
 ///|
+/// Whether `name` is bound by an empty array literal anywhere in
+/// `expr` (the `let vec = []` / `let parents = []` shape). A
+/// binding found anywhere is accepted: the array shell is
+/// heap-mutated in place, so a re-`let` of the same name by a
+/// later empty literal still refers to a pushable binding, and
+/// `let_push_binding` is only a guard against the historical
+/// `let mut` requirement for non-empty literals and parameters.
+/// Nested function literals are descended into: a closure pushing
+/// to an outer `let vec = []` (core `Tree::iter`) is the same
+/// shape, and the binding search is purely syntactic.
+///|
+/// Forward hint for an empty-array `let`/`let mut` binding: when the
+/// bound name is later pushed to (`vec.push(value)` in core
+/// `ParseContext::parse_array`, `parents.push((x, r))` in `Tree::iter`),
+/// the pushed value's type fixes the element type. Checks the pushed
+/// argument against a tentative `env` carrying the pattern bindings in
+/// scope at the push site, and returns `Some(ResArray(elem))`. Only
+/// plain `Array` hints are produced: `TEArrayLit` lowering rejects a
+/// `ResArrayView` literal. Returns `None` when no such push exists or
+/// the argument cannot be typed yet.
+fn infer_array_expected_from_uses(
+  expr : SubExpr,
+  bound_name : String,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+) -> ResTy? {
+  match expr {
+    SPush(target, value) =>
+      match target {
+        SVar(name) if name == bound_name =>
+          try {
+            let typed = check_expr_mut_try(
+              value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              resume_ty, ctx, None, false,
+            )
+            // A push of a never-returning value (`return`/`raise`)
+            // would otherwise hint `Array[Never]` and mask the real
+            // error; fall through to the outer hint instead.
+            match typed.ty {
+              ResNever | ResError | ResMaybeError | ResAny => None
+              _ => Some(ResArray(typed.ty))
+            }
+          } catch { FrontendError(_) => None }
+        _ => None
+      }
+    SLet(name, ann_opt, init, body)
+    | SLetMut(name, ann_opt, init, body) =>
+      match infer_array_expected_from_uses(
+        init, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx,
+      ) {
+        Some(ty) => Some(ty)
+        None => {
+          // Bind `name` in a tentative env before scanning the body:
+          // a later push may mention a local bound between here and
+          // the push (`let value = match ... { ... }; vec.push(value)`
+          // in `ParseContext::parse_array`). The binding type comes
+          // from the annotation when present, else from checking the
+          // init; an untypable init leaves the body scan unbound.
+          // `env` itself is seeded with the target binding at
+          // `TyAny` first: an init that references the target
+          // (`None => return Json::array(vec)`) would otherwise fail
+          // on `unknown variable` and the body scan would never
+          // reach the push. `TyAny` is the wildcard: argument checks
+          // against it are permissive (`res_eq` matches any type),
+          // so the tentative init check can still yield the binding
+          // type from the other match arms.
+          let seeded_env = env.copy()
+          seeded_env.set(bound_name, TyAny)
+          let body_env = match ann_opt {
+            Some(ann) =>
+              try {
+                let e = seeded_env.copy()
+                e.set(name, resolve_bound_ty(ann, ctx))
+                Some(e)
+              } catch { FrontendError(_) => None }
+            None =>
+              try {
+                let init_typed = check_expr_mut_try(
+                  init, seeded_env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+                  resume_ty, ctx, None, false,
+                )
+                match init_typed.ty {
+                  ResNever | ResError | ResMaybeError | ResAny => None
+                  _ => {
+                    let e = seeded_env.copy()
+                    e.set(name, res_to_ty(init_typed.ty))
+                    Some(e)
+                  }
+                }
+              } catch { FrontendError(_) => None }
+          }
+          match body_env {
+            Some(e) =>
+              infer_array_expected_from_uses(
+                body, bound_name, e, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx,
+              )
+            None =>
+              infer_array_expected_from_uses(
+                body, bound_name, seeded_env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx,
+              )
+          }
+        }
+      }
+    SLetPattern(pattern, rhs, body) =>
+      match infer_array_expected_from_uses(
+        rhs, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx,
+      ) {
+        Some(ty) => Some(ty)
+        None => {
+          let body_env = try {
+            let scrut = check_expr_mut_try(
+              rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              resume_ty, ctx, None, false,
+            )
+            let e = env.copy()
+            check_pattern(pattern, res_to_ty(scrut.ty), ctx)
+            bind_pattern(pattern, res_to_ty(scrut.ty), e, ctx)
+            Some(e)
+          } catch { FrontendError(_) => None }
+          match body_env {
+            Some(e) =>
+              infer_array_expected_from_uses(
+                body, bound_name, e, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx,
+              )
+            None =>
+              infer_array_expected_from_uses(
+                body, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx,
+              )
+          }
+        }
+      }
+    SIf(cond, then_, else_) =>
+      match infer_array_expected_from_uses(
+        cond, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx,
+      ) {
+        Some(ty) => Some(ty)
+        None =>
+          match infer_array_expected_from_uses(
+            then_, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx,
+          ) {
+            Some(ty) => Some(ty)
+            None =>
+              match else_ {
+                Some(e) =>
+                  infer_array_expected_from_uses(
+                    e, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                    effects, resume_ty, ctx,
+                  )
+                None => None
+              }
+          }
+      }
+    SBin(_, lhs, rhs) =>
+      match infer_array_expected_from_uses(
+        lhs, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx,
+      ) {
+        Some(ty) => Some(ty)
+        None =>
+          infer_array_expected_from_uses(
+            rhs, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx,
+          )
+      }
+    SUn(_, inner) =>
+      infer_array_expected_from_uses(
+        inner, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx,
+      )
+    SSeq(exprs, last_expr) => {
+      for e in exprs {
+        match infer_array_expected_from_uses(
+          e, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+          effects, resume_ty, ctx,
+        ) {
+          Some(ty) => return Some(ty)
+          None => ()
+        }
+      }
+      infer_array_expected_from_uses(
+        last_expr, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx,
+      )
+    }
+    SMatch(scrutinee, cases) =>
+      match infer_array_expected_from_uses(
+        scrutinee, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx,
+      ) {
+        Some(ty) => Some(ty)
+        None => {
+          for case in cases {
+            let case_env = env.copy()
+            try {
+              let scrut = check_expr_mut_try(
+                scrutinee, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+                resume_ty, ctx, None, false,
+              )
+              let scrut_ty = res_to_ty(scrut.ty)
+              check_pattern(case.pattern, scrut_ty, ctx)
+              bind_pattern(case.pattern, scrut_ty, case_env, ctx)
+            } catch { FrontendError(_) => () }
+            match infer_array_expected_from_uses(
+              case.body, bound_name, case_env, mut_env, loops, sigs, ret_ty, generic, records,
+              seen, effects, resume_ty, ctx,
+            ) {
+              Some(ty) => return Some(ty)
+              None => ()
+            }
+          }
+          None
+        }
+      }
+    SReturn(value_opt) =>
+      match value_opt {
+        Some(e) =>
+          infer_array_expected_from_uses(
+            e, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx,
+          )
+        None => None
+      }
+    SCall(_, arguments) | SCallExpr(_, arguments) => {
+      for arg in arguments {
+        match infer_array_expected_from_uses(
+          arg, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+          effects, resume_ty, ctx,
+        ) {
+          Some(ty) => return Some(ty)
+          None => ()
+        }
+      }
+      None
+    }
+    SMethodCall(receiver, _, arguments, labelled) =>
+      match infer_array_expected_from_uses(
+        receiver, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx,
+      ) {
+        Some(ty) => Some(ty)
+        None => {
+          for arg in arguments {
+            match infer_array_expected_from_uses(
+              arg, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+              effects, resume_ty, ctx,
+            ) {
+              Some(ty) => return Some(ty)
+              None => ()
+            }
+          }
+          for (_, arg, _) in labelled {
+            match infer_array_expected_from_uses(
+              arg, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+              effects, resume_ty, ctx,
+            ) {
+              Some(ty) => return Some(ty)
+              None => ()
+            }
+          }
+          None
+        }
+      }
+    SClosure(_, _, _, body) =>
+      infer_array_expected_from_uses(
+        body, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx,
+      )
+    STry(body, cases, noraise_cases) =>
+      match infer_array_expected_from_uses(
+        body, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx,
+      ) {
+        Some(ty) => Some(ty)
+        None => {
+          for case in cases {
+            match infer_array_expected_from_uses(
+              case.body, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+              effects, resume_ty, ctx,
+            ) {
+              Some(ty) => return Some(ty)
+              None => ()
+            }
+          }
+          None
+        }
+      }
+    SFor(bindings, cond, updates, body, else_, label, is_iterator) => {
+      // The push may sit inside the loop body, the condition, or an
+      // update expression. Bind each loop binder from its init
+      // expression (when typable) before scanning the body, so a
+      // push argument mentioning a binder (`parents.push((x, r))`
+      // in `Tree::iter`) resolves; an untypable init leaves that
+      // binder unbound and the scan moves on.
+      let body_env = env.copy()
+      for (binder, init) in bindings {
+        try {
+          let init_typed = check_expr_mut_try(
+            init, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, None, false,
+          )
+          match init_typed.ty {
+            ResNever | ResError | ResMaybeError | ResAny => ()
+            _ => body_env.set(binder, res_to_ty(init_typed.ty))
+          }
+        } catch { FrontendError(_) => () }
+      }
+      let scan_list = []
+      for (_, init) in bindings {
+        scan_list.push(init)
+      }
+      match cond {
+        Some(c) => scan_list.push(c)
+        None => ()
+      }
+      for (_, update) in updates {
+        scan_list.push(update)
+      }
+      scan_list.push(body)
+      match else_ {
+        Some(e) => scan_list.push(e)
+        None => ()
+      }
+      for e in scan_list {
+        match infer_array_expected_from_uses(
+          e, bound_name, body_env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+          effects, resume_ty, ctx,
+        ) {
+          Some(ty) => return Some(ty)
+          None => ()
+        }
+      }
+      None
+    }
+    SForEach(_, lo, hi, body, else_, label, inc, rev) => {
+      let scan_list = [lo, hi, body]
+      match else_ {
+        Some(e) => scan_list.push(e)
+        None => ()
+      }
+      for e in scan_list {
+        match infer_array_expected_from_uses(
+          e, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+          effects, resume_ty, ctx,
+        ) {
+          Some(ty) => return Some(ty)
+          None => ()
+        }
+      }
+      None
+    }
+    SFieldSet(_, _, value, _) =>
+      infer_array_expected_from_uses(
+        value, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx,
+      )
+    SWhile(cond, body, else_, label) => {
+      let scan_list = [cond, body]
+      match else_ {
+        Some(e) => scan_list.push(e)
+        None => ()
+      }
+      for e in scan_list {
+        match infer_array_expected_from_uses(
+          e, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+          effects, resume_ty, ctx,
+        ) {
+          Some(ty) => return Some(ty)
+          None => ()
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn let_push_binding(expr : SubExpr, name : String) -> Bool {
+  match expr {
+    SLet(bind_name, _, rhs, body) | SLetMut(bind_name, _, rhs, body) =>
+      if bind_name != name {
+        let_push_binding(body, name)
+      } else {
+        match rhs {
+          SArrayLit(elements) => elements.length() == 0
+          _ => false
+        }
+      }
+    SLetPattern(_, _, body) | SLetDiscard(_, body) =>
+      let_push_binding(body, name)
+    SIf(cond, then_, else_) =>
+      match let_push_binding(cond, name) {
+        true => true
+        false =>
+          match let_push_binding(then_, name) {
+            true => true
+            false =>
+              match else_ {
+                Some(e) => let_push_binding(e, name)
+                None => false
+              }
+          }
+      }
+    SBin(_, lhs, rhs) =>
+      match let_push_binding(lhs, name) {
+        true => true
+        false => let_push_binding(rhs, name)
+      }
+    SUn(_, inner) => let_push_binding(inner, name)
+    SSeq(exprs, last_expr) => {
+      for e in exprs {
+        if let_push_binding(e, name) {
+          return true
+        }
+      }
+      let_push_binding(last_expr, name)
+    }
+    SMatch(scrutinee, cases) =>
+      match let_push_binding(scrutinee, name) {
+        true => true
+        false => {
+          for case in cases {
+            if let_push_binding(case.body, name) {
+              return true
+            }
+          }
+          false
+        }
+      }
+    SReturn(value_opt) =>
+      match value_opt {
+        Some(e) => let_push_binding(e, name)
+        None => false
+      }
+    SCall(_, arguments) | SCallExpr(_, arguments) => {
+      for arg in arguments {
+        if let_push_binding(arg, name) {
+          return true
+        }
+      }
+      false
+    }
+    SFieldSet(_, _, value, _) => let_push_binding(value, name)
+    SFor(bindings, cond, updates, body, else_, _, _) => {
+      for (_, init) in bindings {
+        if let_push_binding(init, name) {
+          return true
+        }
+      }
+      match cond {
+        Some(c) if let_push_binding(c, name) => return true
+        _ => ()
+      }
+      for (_, update) in updates {
+        if let_push_binding(update, name) {
+          return true
+        }
+      }
+      match let_push_binding(body, name) {
+        true => true
+        false =>
+          match else_ {
+            Some(e) => let_push_binding(e, name)
+            None => false
+          }
+      }
+    }
+    SWhile(cond, body, else_, _) =>
+      match let_push_binding(cond, name) {
+        true => true
+        false =>
+          match let_push_binding(body, name) {
+            true => true
+            false =>
+              match else_ {
+                Some(e) => let_push_binding(e, name)
+                None => false
+              }
+          }
+      }
+    SForEach(_, lo, hi, body, else_, _, _, _) =>
+      match let_push_binding(lo, name) {
+        true => true
+        false =>
+          match let_push_binding(hi, name) {
+            true => true
+            false =>
+              match let_push_binding(body, name) {
+                true => true
+                false =>
+                  match else_ {
+                    Some(e) => let_push_binding(e, name)
+                    None => false
+                  }
+              }
+          }
+      }
+    SClosure(_, _, _, body) => let_push_binding(body, name)
+    _ => false
+  }
+}
+
+///|
+/// A plain (immutable) `let` Array binding from an empty literal
+/// (`let vec = []`, core `ParseContext::parse_array` and
+/// `Tree::iter`) may be pushed to: the binding's `Array` shell is
+/// heap-mutated in place by the push, so the element type can be
+/// read from `env` directly. Returns `Some(TEPush)` when `name`
+/// is such a binding in the enclosing function body, else `None`
+/// (a non-empty literal or a parameter falls through to the
+/// `Type::method` `push` dispatch and the `let mut` error).
+fn check_let_push(
+  name : String,
+  elem : Ty,
+  value : SubExpr,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  expected : ResTy?,
+  in_try : Bool,
+) -> TypedExpr? raise FrontendError {
+  match ctx.current_body {
+    Some(body) if let_push_binding(body, name) => {
+      let body_mut = mut_env.copy()
+      body_mut.set(name, TyArray(elem))
+      let value_typed = check_expr_mut_try(
+        value, env, body_mut, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, expected, in_try,
+      )
+      expect_res(value_typed.ty, ty_to_res(elem), "argument of '.push'")
+      Some(mk(TEPush(name, value_typed), ResUnit))
+    }
+    _ => None
+  }
+}
+
+///|
 /// Like `check_expr_mut`, with `in_try` recording whether the
 /// current expression is lexically inside a `try` body (the
 /// innermost enclosing `try` is the one that catches `raise` /
@@ -18008,25 +18570,53 @@ fn check_expr_mut_try(
             ResUnit,
           )
         }
-        SVar(name) =>
+        SVar(name) => {
           // A plain (immutable) `SVar` receiver: a `let mut`
           // Array binding was handled above, and a `let mut`
           // non-Array binding raised with its type. What remains
           // is an immutable binding (parameter or `let`) of any
           // type: a declared `Type::method` `push` on its type
           // (core `Queue::push`) still dispatches, otherwise the
-          // receiver is not a `let mut` Array variable.
-          match
-            try_builtin_push(
-              target, value, env, mut_env, loops, sigs, ret_ty, generic, records,
-              seen, effects, resume_ty, ctx, expected, in_try,
-            ) {
-            Some(typed) => typed
-            None =>
-              raise FrontendError(
-                "'.push()' receiver '\{name}' must be a 'let mut' variable in the subset",
-              )
+          // receiver is not a `let mut` Array variable. A plain
+          // `let` Array binding from an empty literal (`let vec
+          // = []`, core `ParseContext::parse_array` and
+          // `Tree::iter`) is the one exception: the binding's
+          // `Array` shell is heap-mutated in place by the push,
+          // so the element type can be read from `env` directly.
+          match env.get(name) {
+            Some(TyArray(elem)) =>
+              match check_let_push(
+                name, elem, value, env, mut_env, loops, sigs, ret_ty, generic, records,
+                seen, effects, resume_ty, ctx, expected, in_try,
+              ) {
+                Some(typed) => typed
+                None =>
+                  match
+                    try_builtin_push(
+                      target, value, env, mut_env, loops, sigs, ret_ty, generic, records,
+                      seen, effects, resume_ty, ctx, expected, in_try,
+                    ) {
+                    Some(typed) => typed
+                    None =>
+                      raise FrontendError(
+                        "'.push()' receiver '\{name}' must be a 'let mut' variable in the subset",
+                      )
+                  }
+              }
+            _ =>
+              match
+                try_builtin_push(
+                  target, value, env, mut_env, loops, sigs, ret_ty, generic, records,
+                  seen, effects, resume_ty, ctx, expected, in_try,
+                ) {
+                Some(typed) => typed
+                None =>
+                  raise FrontendError(
+                    "'.push()' receiver '\{name}' must be a 'let mut' variable in the subset",
+                  )
+              }
           }
+        }
         _ =>
           // A `Type::method` `push` (core `Queue::push` on a
           // field receiver such as `cond.waiters.push(waiter)`)
@@ -24260,7 +24850,24 @@ fn check_expr_mut_try(
         Some(_) => ann_res
         None =>
           match rhs {
-            SArrayLit(elements) if elements.length() == 0 => expected
+            SArrayLit(elements) if elements.length() == 0 =>
+              match expected {
+                Some(ResArray(_)) | Some(ResFixedArray(_))
+                | Some(ResReadOnlyArray(_)) | Some(ResBytes)
+                | Some(ResString) | Some(ResUninitializedArray(_)) => expected
+                // A later `name.push(value)` fixes the element
+                // type (core `ParseContext::parse_array`,
+                // `Tree::iter`); otherwise keep the enclosing
+                // hint, which only the empty-literal arms accept.
+                _ =>
+                  match infer_array_expected_from_uses(
+                    body, name, env, mut_env, loops, sigs, ret_ty, generic,
+                    records, seen, effects, resume_ty, ctx,
+                  ) {
+                    Some(inferred) => Some(inferred)
+                    None => expected
+                  }
+              }
             SUninitMake(_) => expected
             SArrayUnsafeMakeUninit(_) => expected
             SIntLit(_)
@@ -27134,9 +27741,25 @@ fn check_expr_mut_try(
         Some(ann) => Some(ty_to_res(resolve_bound_ty(ann, ctx)))
         None => None
       }
+      // An unannotated `let mut` whose RHS is an empty array literal
+      // borrows the element type from a later `name.push(value)` if
+      // one exists; the enclosing `expected` is deliberately not
+      // inherited (it belongs to the body, not the binding).
+      let rhs_hint = match ann_res {
+        Some(_) => ann_res
+        None =>
+          match rhs {
+            SArrayLit(elements) if elements.length() == 0 =>
+              infer_array_expected_from_uses(
+                body, name, env, mut_env, loops, sigs, ret_ty, generic,
+                records, seen, effects, resume_ty, ctx,
+              )
+            _ => None
+          }
+      }
       let rhs_typed = check_expr_mut_with_expected(
         rhs, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, ann_res,
+        resume_ty, ctx, rhs_hint,
       )
       // A `let mut` Iter binding is accepted: the binding owns a
       // persistent cursor like a plain `let` (lowering builds it
@@ -31855,8 +32478,10 @@ fn check_one_func(
   // and the body comes from a cfg-gated implementation elsewhere
   // in the package (or from a default return when no implementation
   // is extracted). The stub's `TypedFunc.body` stays `None`.
+  let saved_body = ctx.current_body
   let body : TypedExpr? = match func.body {
     Some(body_expr) => {
+      ctx.current_body = Some(body_expr)
       let body_typed = coerce_string_to_view(
         check_expr_mut_try(
           body_expr,
@@ -31909,6 +32534,7 @@ fn check_one_func(
     }
     None => None
   }
+  ctx.current_body = saved_body
   let resolved_params : Array[(String, Ty)] = []
   let mut rp_index = 0
   for pair in func.params {
@@ -44196,6 +44822,7 @@ fn check_program(
       current_type_bindings: Map([]),
       deferred_binder_tys: Map([]),
       deferred_binder_names: [],
+      current_body: None,
     })
   }
   let impls : Map[String, SubImpl] = Map([])
@@ -44588,6 +45215,7 @@ fn check_program(
     current_type_bindings: Map([]),
     deferred_binder_tys: Map([]),
     deferred_binder_names: [],
+    current_body: None,
   }
   let sigs : Map[String, FuncSig] = Map([])
   let generic : Map[String, SubFunc] = Map([])

@@ -30818,14 +30818,20 @@ fn Lowerer::lower_push(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
-  let slot = match mut_env.get(name) {
-    Some(slot) => slot
+  let current = match mut_env.get(name) {
+    Some(slot) => self.builder.createLoad(self.ptr_ty, slot)
+    // A plain (immutable) `let` Array binding (core
+    // `ParseContext::parse_array`, `Tree::iter`): the `env` value
+    // is the shell itself and the push mutates it in place.
     None =>
-      raise FrontendError(
-        "internal lowering error: '.push()' on unbound mutable '\{name}'",
-      )
+      match env.get(name) {
+        Some(value) => value
+        None =>
+          raise FrontendError(
+            "internal lowering error: '.push()' on unbound mutable '\{name}'",
+          )
+      }
   }
-  let current = self.builder.createLoad(self.ptr_ty, slot)
   self.push_into_array(current, value, env, mut_env, loops)
   None
 }
