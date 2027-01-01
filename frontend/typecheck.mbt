@@ -15267,10 +15267,11 @@ fn check_expr_mut_try(
       // with its own parameters; `ret_ty` of the *enclosing* function is
       // not used: `return` inside a closure exits the closure itself.
       // When the return type is omitted it is inferred from the body's
-      // type (unlike top-level functions, which default to `Unit`); a
-      // `return` with a value inside an unannotated closure is then
-      // checked against a `Unit` placeholder and rejected unless it is
-      // `Unit`-valued, so value-returning closures should annotate.
+      // type (unlike top-level functions, which default to `Unit`); an
+      // unannotated closure with an expected function/result type uses
+      // that expected type as the `return` placeholder (e.g. an
+      // `Iter` next-closure's `Option[T]`), and only with no expected
+      // hint does a `return` fall back to a `Unit` placeholder.
       // Resolve declaration-level type annotations (generic named
       // types such as `Option[Int]` become materialized `TyEnum`
       // instances) before the body is checked; `ty_to_res` alone
@@ -15366,7 +15367,10 @@ fn check_expr_mut_try(
         sigs,
         match annotated_ret {
           Some(ty) => ty
-          None => TyUnit
+          None => match body_expected {
+            Some(res) => res_to_ty(res)
+            None => TyUnit
+          }
         },
         generic,
         records,
