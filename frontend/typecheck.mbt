@@ -8604,9 +8604,14 @@ fn check_builtin_method_call(
       // value in a `BytesView` parameter position becomes a
       // whole-bytes view, taking ownership of the fresh owned
       // reference (mirrors the `String` -> `StringView` coercion
-      // in the `SVar` arm).
+      // in the `SVar` arm). The same coercion applies to a
+      // `String` argument in a `StringView` parameter position
+      // (`String::find(self : String, str : StringView)`): the
+      // declared parameter type drives it here, since the `SVar`
+      // arm only sees the enclosing `expected` hint.
       let typed = match (typed.ty, raw_sig.params[index]) {
         (ResBytes, TyBytesView) => mk(TEBytesToView(typed), ResBytesView)
+        (ResString, TyStringView) => mk(TEStringToView(typed), ResStringView)
         _ => typed
       }
       let typed = coerce_array_to_view(typed, raw_sig.params[index])
@@ -22857,6 +22862,73 @@ fn check_expr_mut_try(
             "'.find()' target: expected a String, found \{res_name(target_typed.ty)}",
           )
         }
+        // `StringView::find` (core `string.mbt`): a real
+        // `Type::method` with a body; `String::find` delegates
+        // through `self[:].find(str)` with a `StringView`
+        // argument. Route a `StringView` receiver (and a
+        // `StringView` argument) through the declared method
+        // when present, instead of the String-only intrinsic.
+        ResStringView => {
+          if ctx.builtin_methods.contains(builtin_method_key("StringView", "find")) {
+            return check_builtin_method_call(
+              "StringView",
+              "find",
+              target_typed,
+              [sub],
+              [],
+              env,
+              mut_env,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              expected,
+              in_try,
+            )
+          }
+          raise FrontendError(
+            "'.find()' target: expected a String, found \{res_name(target_typed.ty)}",
+          )
+        }
+        // `String::find` (core `string.mbt`) is declared with a
+        // `StringView` argument and delegates through
+        // `self[:].find(str)`; when the declaration is present,
+        // route a `String` receiver through the declared method
+        // too, so a `StringView` (or a `String` to be coerced to
+        // a view) argument reaches `StringView::find`. Without
+        // the declaration the String-only intrinsic below is
+        // used. `mb_string_index_of` takes bare string pointers
+        // and decrefs them, so a view cannot be passed to it
+        // directly.
+        ResString => {
+          if ctx.builtin_methods.contains(builtin_method_key("String", "find")) {
+            return check_builtin_method_call(
+              "String",
+              "find",
+              target_typed,
+              [sub],
+              [],
+              env,
+              mut_env,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              expected,
+              in_try,
+            )
+          }
+        }
         _ => ()
       }
       match target_typed.ty {
@@ -22865,7 +22937,7 @@ fn check_expr_mut_try(
           raise FrontendError("'.find()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.find()' target: expected a String, found \{res_name(other)}",
+            "'.find()' target: expected a String or StringView, found \{res_name(other)}",
           )
       }
       let sub_typed = check_expr_mut_try(

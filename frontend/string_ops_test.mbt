@@ -88,6 +88,31 @@ test "String::to_lower and to_upper lower through mb_string_case_fold" {
 }
 
 ///|
+test "StringView::find delegates through the declared method" {
+  // `String::find` is `self[:].find(str)` in core; the
+  // `StringView` receiver reaches `SStringFind` and must route
+  // through the declared `StringView::find` body instead of the
+  // String-only intrinsic rejection.
+  let ir = ir_of(
+    (
+      #|pub fn StringView::find(self : StringView, str : StringView) -> Int32? {
+      #|  Some(0)
+      #|}
+      #|pub fn String::find(self : String, str : StringView) -> Int32? {
+      #|  self[:].find(str)
+      #|}
+      #|fn use_find(s : String, pat : StringView) -> Int32 {
+      #|  match s.find(pat) {
+      #|    Some(v) => v
+      #|    None => -1
+      #|  }
+      #|}
+    ),
+  )
+  assert_has(ir, "define ptr @String__find")
+  assert_has(ir, "define ptr @StringView__find")
+}
+
 test "new string operations reject bad receivers, arguments and shapes" {
   let bad_find_receiver =
     #|fn bad_find_receiver() -> Int {
