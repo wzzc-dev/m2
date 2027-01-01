@@ -77,6 +77,26 @@ test "char literal compares against integer operands by code unit" {
   assert_has(ir, "define i1 @eq_u16(i32 %unit)")
 }
 
+test "char literal .to_int() keeps Char despite Int expectation" {
+  // The acceptance program's `char_ascii_code` shape: a char
+  // literal receiver of `.to_int()` in an `-> Int` function must
+  // stay `ResChar` (the expected-type code-unit coercion in the
+  // `SCharLit` arm would otherwise re-type it as an integer
+  // literal before the `SCharToInt` arm sees it).
+  let ir = ir_of(
+    (
+      #|fn char_ascii_code() -> Int {
+      #|  'A'.to_int()
+      #|}
+      #|fn char_cjk_code() -> Int {
+      #|  '中'.to_int()
+      #|}
+    ),
+  )
+  assert_has(ir, "define i32 @char_ascii_code")
+  assert_has(ir, "define i32 @char_cjk_code")
+}
+
 test "char value still rejects integer comparison" {
   // Only a char *literal* coerces to the integer code unit; a
   // Char-valued expression keeps the strict Char rule.

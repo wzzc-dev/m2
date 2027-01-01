@@ -19221,9 +19221,14 @@ fn check_expr_mut_try(
       // value zero-extended to `Int32`. A declared `Bool::to_int`
       // in the package wins over the built-in form (checked first,
       // as for Char).
+      // Check the receiver without the enclosing `expected`: a
+      // char literal in an `Int`-expected position would otherwise
+      // be re-typed as an integer literal (the code-unit coercion
+      // in the `SCharLit` arm), and this arm's `ResChar` case
+      // would never see it.
       let typed = check_expr_mut_try(
         argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        resume_ty, ctx, None, in_try,
       )
       match typed.ty {
         ResChar => mk(TECharToInt(typed), ResInt)
