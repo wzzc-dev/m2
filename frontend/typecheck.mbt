@@ -5111,6 +5111,13 @@ fn subexpr_is_iter_constr_only(expr : SubExpr?, gate : IterConstrGate) -> Bool {
     Some(SIterMapWhile(target, _)) => subexpr_is_iter_constr_only(Some(target), gate)
     Some(SIterTake(target, _)) => subexpr_is_iter_constr_only(Some(target), gate)
     Some(SIterDrop(target, _)) => subexpr_is_iter_constr_only(Some(target), gate)
+    // `.split(sep)` extracts as the dedicated `SStringSplit`
+    // node, not `SMethodCall`: a wrapper delegating to a
+    // constructor-only `String::split` / `StringView::split`
+    // body (`self[:].split(sep)`) is constructor-only when the
+    // callee is, like the method-call delegation above.
+    Some(SStringSplit(target, sep)) =>
+      is_iter_constr_split_delegate(target, sep, gate, [sep])
     Some(SIf(_, then_expr, else_expr)) => {
       let then_ok = subexpr_is_iter_constr_only(Some(then_expr), gate)
       match else_expr {
@@ -5267,6 +5274,91 @@ fn is_iter_constr_method_delegate(
 }
 
 ///|
+/// The `SStringSplit` form of Iter delegation: a wrapper whose
+/// body is a single `.split(sep)` call to a closure-ified
+/// Iter-returning `String::split` / `StringView::split` callee
+/// (`self[:].split(sep)`). Extraction folds one-argument
+/// `.split(...)` into `SStringSplit` instead of `SMethodCall`,
+/// so this mirrors `is_iter_constr_method_delegate` on the two
+/// string receivers only: type the target in the gate's
+/// environment, look the declaration up by
+/// `builtin_receiver_of`, validate the positional arity against
+/// the callee signature, then recurse on the callee's body. Any
+/// resolution failure means the real body check will report the
+/// precise error, so the probe returns `false` here.
+fn is_iter_constr_split_delegate(
+  target : SubExpr,
+  sep : SubExpr,
+  gate : IterConstrGate,
+  arguments : Array[SubExpr],
+) -> Bool {
+  let target_typed : TypedExpr? = try {
+    Some(
+      check_expr_mut_try(
+        target,
+        gate.env,
+        gate.mut_env,
+        [],
+        gate.sigs,
+        gate.ret_ty,
+        gate.generic,
+        gate.records,
+        gate.seen,
+        gate.effects,
+        gate.resume_ty,
+        gate.ctx,
+        None,
+        gate.in_try,
+      ),
+    )
+  } catch {
+    _ => None
+  }
+  let target_typed = match target_typed {
+    Some(typed) => typed
+    None => return false
+  }
+  let recv : String? = match target_typed.ty {
+    ResString => Some("String")
+    ResStringView => Some("StringView")
+    _ => None
+  }
+  let recv = match recv {
+    Some(recv) => recv
+    None => return false
+  }
+  let func = match gate.ctx.builtin_methods.get(builtin_method_key(recv, "split")) {
+    Some(func) => func
+    None => return false
+  }
+  if func.body is None || gate.visited.any(fn(candidate) { candidate == func.name }) {
+    return false
+  }
+  let raw_sig = match gate.sigs.get(func.name) {
+    Some(sig) => sig
+    None => return false
+  }
+  if raw_sig.params.length() != 0 && !is_receiver_type(recv, raw_sig.params[0]) {
+    return false
+  }
+  if has_optional_param(raw_sig) || arguments.length() + 1 != raw_sig.params.length() {
+    return false
+  }
+  match gate.ctx.func_bodies.get(func.name) {
+    Some(callee) =>
+      subexpr_is_iter_constr_only(
+        callee.body,
+        make_iter_constr_gate(
+          gate.env, gate.mut_env, gate.sigs, gate.ret_ty, gate.generic,
+          gate.records, gate.seen, gate.effects, gate.resume_ty,
+          gate.ctx, gate.in_try, gate.visited + [func.name],
+        ),
+      )
+    None => false
+  }
+}
+
+///|
 /// Whether a `return` value is an iterator constructor (`Iter < | next`
 /// or the desugared `[||]` empty iterator). A `return` of such a value
 /// from an `Iter[T]`-returning function is the closure-ification case:
@@ -5287,6 +5379,11 @@ fn is_iter_constr_return_value(value : SubExpr) -> Bool {
     // next-closures through `lower_iter_source_as_closure`
     // (mirroring `subexpr_is_iter_constr_only`).
     SIter(_) | SIter2(_) | SIterRev(_) | SContainerIter(_) => true
+    // `return self[:].split(sep)`: the delegation's next-closure
+    // crosses the boundary through `check_builtin_method_call`
+    // (mirroring the `SStringSplit` gate arm in
+    // `subexpr_is_iter_constr_only`).
+    SStringSplit(_, _) => true
     _ => false
   }
 }
@@ -23415,6 +23512,43 @@ fn check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
+      // Core declares `String::split` / `StringView::split` as
+      // real `Type::method` bodies returning `Iter[StringView]`
+      // (the latter is an `Iter` next-closure over `self.iter()`
+      // / `view.find(sep)`); when a declaration is in scope the
+      // dot call delegates to it, mirroring `SContains` /
+      // `SStringFind`. The intrinsic `TEStringSplit` path below
+      // (String target, String separator, `Array[String]` result)
+      // is kept for programs without the declaration.
+      let delegate_recv : String? = match target_typed.ty {
+        ResString => Some("String")
+        ResStringView => Some("StringView")
+        _ => None
+      }
+      match delegate_recv {
+        Some(recv) if ctx.builtin_methods.contains(builtin_method_key(recv, "split")) =>
+          return check_builtin_method_call(
+            recv,
+            "split",
+            target_typed,
+            [sep],
+            [],
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
+            in_try,
+          )
+        _ => ()
+      }
       match target_typed.ty {
         ResString => ()
         ResNever =>

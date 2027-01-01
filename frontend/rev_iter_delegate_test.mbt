@@ -177,6 +177,61 @@ test ".iter() delegates StringView receivers and returned .map() stages synthesi
   let _ = aarch64_of(source)
 }
 
+test ".split() keeps the intrinsic path when no declaration is in scope" {
+  let ir = ir_of(
+    (
+      #|fn split_commas(s : String) -> Array[String] {
+      #|  s.split(",")
+      #|}
+    ),
+  )
+  assert_has(ir, "define ptr @split_commas")
+}
+
+test ".split() delegates String/StringView receivers to the declared Iter body" {
+  let source = (
+    #|fn StringView::start(self : StringView) -> Int32 = "%stringview.start"
+    #|fn StringView::end(self : StringView) -> Int32 = "%stringview.end"
+    #|pub fn StringView::iter(self : StringView) -> Iter[Char] {
+    #|  let start = self.start()
+    #|  let end = self.end()
+    #|  let mut index = start
+    #|  Iter(fn() {
+    #|    guard index < end else { None }
+    #|    index += 1
+    #|    Some('x')
+    #|  })
+    #|}
+    #|pub fn StringView::split(
+    #|  self : StringView,
+    #|  sep : StringView,
+    #|) -> Iter[StringView] {
+    #|  let sep_len = sep.length()
+    #|  if sep_len == 0 {
+    #|    return self.iter().map(c => c.to_string())
+    #|  }
+    #|  let mut remaining = Some(self)
+    #|  Iter(() => {
+    #|    guard remaining is Some(view) else { None }
+    #|    remaining = None
+    #|    Some(view)
+    #|  })
+    #|}
+    #|pub fn String::split(self : String, sep : StringView) -> Iter[StringView] {
+    #|  self[:].split(sep)
+    #|}
+    #|fn count_parts(s : String) -> Int32 {
+    #|  s.split(",").count()
+    #|}
+  )
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @String__split")
+  assert_has(ir, "define ptr @StringView__split")
+  assert_has(ir, "define i32 @count_parts")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
 test "returned .filter()/.take() stages over .iter() synthesize next-closures" {
   let source = (
     #|fn StringView::start(self : StringView) -> Int32 = "%stringview.start"
