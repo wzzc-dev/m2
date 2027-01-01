@@ -14024,6 +14024,39 @@ fn infer_field_expected_from_uses(
 /// to an outer `let vec = []` (core `Tree::iter`) is the same
 /// shape, and the binding search is purely syntactic.
 ///|
+/// The hint for an empty-array binding used as a struct-literal
+/// field value: when some field's expression is exactly `SVar(name)`
+/// and the struct is non-generic, the field's declared type fixes
+/// the binding's type. Generic instances need the declaration's
+/// type parameters bound first and return `None`.
+fn struct_literal_field_hint(
+  type_name : String,
+  fields : Array[(String, SubExpr)],
+  bound_name : String,
+  ctx : CheckCtx,
+) -> ResTy? {
+  match ctx.structs.get(type_name) {
+    Some(decl) if decl.type_params.length() == 0 => {
+      for (field_name, field_expr) in fields {
+        match field_expr {
+          SVar(use_name) if use_name == bound_name =>
+            match find_struct_field(decl, field_name) {
+              Some(field_decl) =>
+                try {
+                  return Some(ty_to_res(resolve_decl_ty(field_decl.ty, ctx)))
+                } catch { FrontendError(_) => () }
+              None => ()
+            }
+          _ => ()
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+///|
 /// Forward hint for an empty-array `let`/`let mut` binding: when the
 /// bound name is later pushed to (`vec.push(value)` in core
 /// `ParseContext::parse_array`, `parents.push((x, r))` in `Tree::iter`),
@@ -14535,6 +14568,87 @@ fn infer_array_expected_from_uses(
       for e in scan_list {
         match infer_array_expected_from_uses(
           e, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+          effects, resume_ty, ctx,
+        ) {
+          Some(ty) => return Some(ty)
+          None => ()
+        }
+      }
+      None
+    }
+    SStructLit(type_name, fields) =>
+      struct_literal_field_hint(type_name, fields, bound_name, ctx)
+    SAnonRecordLit(fields, _) => {
+      // An anonymous `{ ... }` literal (core `Bench::Bench`'s
+      // `{ buffer, summaries, _storage: ... }`) resolves through
+      // the function's return type or the unique field-name match
+      // (`infer_anon_record_struct`); either way the bound name's
+      // field type is the hint. The generic-instance case is
+      // left to the enclosing expectation.
+      let type_name = try {
+        match ty_to_res(ret_ty) {
+          ResStruct(name) => Some(name)
+          _ => infer_anon_record_struct(fields, ctx)
+        }
+      } catch { FrontendError(_) => infer_anon_record_struct(fields, ctx) }
+      match type_name {
+        Some(name) => struct_literal_field_hint(name, fields, bound_name, ctx)
+        None => None
+      }
+    }
+    SForEachArray(names, iterable, init_pairs, continue_pairs, body, else_, _) => {
+      // Bind the loop names from a tentatively typed iterable
+      // before scanning the body, so a push of a loop variable or
+      // of a pattern binding derived from one resolves (core
+      // `ObservationSummary::record`: `for observation in
+      // observations { match observation { Label(value) => labels.push(value) } }`).
+      let body_env = env.copy()
+      try {
+        let iterable_typed = check_expr_mut_try(
+          iterable, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+          resume_ty, ctx, None, false,
+        )
+        let binder_tys : Array[ResTy] = match iterable_typed.ty {
+          ResArray(elem) | ResFixedArray(elem) | ResReadOnlyArray(elem)
+          | ResUninitializedArray(elem) | ResArrayView(elem)
+          | ResMutArrayView(elem) =>
+            match names.length() {
+              1 => [elem]
+              _ => [ResInt, elem]
+            }
+          ResBytes | ResBytesView =>
+            match names.length() {
+              1 => [ResByte]
+              _ => [ResInt, ResByte]
+            }
+          ResString | ResStringView =>
+            match names.length() {
+              1 => [ResChar]
+              _ => [ResInt, ResChar]
+            }
+          ResIter(elem) => [elem]
+          _ => []
+        }
+        if binder_tys.length() == names.length() {
+          for (name, binder_ty) in names.zip(binder_tys) {
+            body_env.set(name, res_to_ty(binder_ty))
+          }
+        }
+      } catch { FrontendError(_) => () }
+      let scan_list = [iterable, body]
+      for (_, init) in init_pairs {
+        scan_list.push(init)
+      }
+      for (_, cont) in continue_pairs {
+        scan_list.push(cont)
+      }
+      match else_ {
+        Some(e) => scan_list.push(e)
+        None => ()
+      }
+      for e in scan_list {
+        match infer_array_expected_from_uses(
+          e, bound_name, body_env, mut_env, loops, sigs, ret_ty, generic, records, seen,
           effects, resume_ty, ctx,
         ) {
           Some(ty) => return Some(ty)
@@ -29015,9 +29129,17 @@ fn check_expr_mut_try(
               "augmented field assignment on 'buf' of an Array is not supported in the subset",
             )
           }
+          // An empty literal needs the field type as its hint
+          // (`self.buf = []` in `Array::resize_buffer`): the
+          // enclosing `expected` is the statement's `Unit`, so
+          // hint with `UninitializedArray[elem]` when `elem` is
+          // already concrete (the instance check instantiates it).
+          let buf_hint = try {
+            Some(ResUninitializedArray(ty_to_res(elem)))
+          } catch { FrontendError(_) => expected }
           let value_typed = check_expr_mut_try(
             value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
+            resume_ty, ctx, buf_hint, in_try,
           )
           expect_strict(
             value_typed.ty,

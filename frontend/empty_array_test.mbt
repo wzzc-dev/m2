@@ -309,3 +309,71 @@ test "lone break None in a valued for loop still cannot infer T" {
     "cannot infer type parameter 'T' of enum 'Option': no variant argument determines it",
   )
 }
+
+///|
+test "Array::resize_buffer resets self.buf to an empty literal" {
+  // The `[]` needs the field type (`UninitializedArray[T]`) as its
+  // hint: the enclosing `expected` is the statement's `Unit`.
+  let source =
+    #|fn[T] Array::resize_buffer(self : Array[T], new_capacity : Int32) -> Unit {
+    #|  let old_buf = self.buf
+    #|  self.buf = []
+    #|  let len = self.len
+    #|  let new_buf = UninitializedArray::make_and_blit(old_buf, allocate_len=new_capacity, len=len)
+    #|  self.buf = new_buf
+    #|}
+    #|pub fn force_resize_buffer() -> Unit {
+    #|  let arr : Array[Int] = [0]
+    #|  arr.resize_buffer(4)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @force_resize_buffer()")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "empty array in a non-generic struct literal takes the field type" {
+  // `{ buffer, summaries, }` is an anonymous record literal; the
+  // `summaries : Array[Int]` field declaration fixes the binding.
+  let source =
+    #|struct Bench {
+    #|  buffer : String
+    #|  summaries : Array[Int]
+    #|}
+    #|fn make() -> Bench {
+    #|  let buffer = ""
+    #|  let summaries = []
+    #|  { buffer, summaries, }
+    #|}
+    #|pub fn main() -> Unit { }
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @make()")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "push of a pattern-bound value inside for x in xs over an Array" {
+  // The `Label(value)` binding's type comes from tentatively typing
+  // the `for` iterable, so `labels` infers as `Array[String]`.
+  let source =
+    #|enum Obs {
+    #|  Label(String)
+    #|  Class(String, Bool)
+    #|}
+    #|fn record(observations : Array[Obs]) -> Array[String] {
+    #|  let labels = []
+    #|  for observation in observations {
+    #|    match observation {
+    #|      Label(value) => labels.push(value)
+    #|      Class(_, _) => ()
+    #|    }
+    #|  }
+    #|  labels
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @record(ptr")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
