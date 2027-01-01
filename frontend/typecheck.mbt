@@ -5078,6 +5078,11 @@ fn subexpr_is_iter_constr_only(expr : SubExpr?, gate : IterConstrGate) -> Bool {
     // regardless of the target shape.
     Some(SIter(_)) => true
     Some(SIter2(_)) => true
+    // `.rev_iter()` builds a reverse source cursor, or delegates
+    // to `StringView::rev_iter` for a StringView receiver; both
+    // are constructor-only. Invalid receivers are still rejected
+    // by the `SIterRev` arm's typecheck.
+    Some(SIterRev(_)) => true
     // `self.iter()` on a bare variable receiver extracts as
     // `SContainerIter` (Array/String/view disambiguation at
     // typecheck). Every disambiguation is a constructor shape
@@ -5183,11 +5188,17 @@ fn is_iter_constr_method_delegate(
   }
   let recv = match builtin_receiver_of(receiver_typed.ty, gate.ctx) {
     Some(recv) => recv
-    None => return false
+    None => {
+      debug("DBG delegate: no recv for ty=" + res_name(receiver_typed.ty))
+      return false
+    }
   }
   let func = match gate.ctx.builtin_methods.get(builtin_method_key(recv, method)) {
     Some(func) => func
-    None => return false
+    None => {
+      debug("DBG delegate: no builtin method for " + builtin_method_key(recv, method))
+      return false
+    }
   }
   if func.body is None || gate.visited.any(fn(candidate) { candidate == func.name }) {
     return false
@@ -18157,11 +18168,62 @@ fn check_expr_mut_try(
         ResArrayView(elem) => mk(TEIterRev(target_typed), ResIter(elem))
         ResMutArrayView(elem) => mk(TEIterRev(target_typed), ResIter(elem))
         ResBytesView => mk(TEIterRev(target_typed), ResIter(ResByte))
+        // `String::rev_iter` delegates to `self[:].rev_iter()` in
+        // core; route a bare `String` receiver through the same
+        // builtin method call so it lands on the `String::rev_iter`
+        // declaration (whose body then delegates to the view form).
+        ResString =>
+          check_builtin_method_call(
+            "String",
+            "rev_iter",
+            target_typed,
+            [],
+            [],
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
+            in_try,
+          )
+        // `StringView::rev_iter` is a real `Type::method` with a
+        // body (core `builtin/stringview.mbt`), not a source-cursor
+        // intrinsic: `String::rev_iter` delegates through it.
+        // Route through the ordinary builtin method call so the
+        // callee's next-closure is handed through as a `TECall`.
+        ResStringView =>
+          check_builtin_method_call(
+            "StringView",
+            "rev_iter",
+            target_typed,
+            [],
+            [],
+            env,
+            mut_env,
+            loops,
+            sigs,
+            ret_ty,
+            generic,
+            records,
+            seen,
+            effects,
+            resume_ty,
+            ctx,
+            expected,
+            in_try,
+          )
         ResNever =>
           raise FrontendError("'.rev_iter()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.rev_iter()' target: expected an Array, ArrayView, MutArrayView or BytesView type, found \{res_name(other)}",
+            "'.rev_iter()' target: expected an Array, ArrayView, MutArrayView, BytesView or StringView type, found \{res_name(other)}",
           )
       }
     }

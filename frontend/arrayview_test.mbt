@@ -785,7 +785,7 @@ test "array view iter and rev_iter reject bad receivers and arguments" {
   assert_has(array_rev_ir, "iter_count_cond")
   // A non-iterable `rev_iter` receiver is still rejected.
   expect_failure(
-    "fn f() -> Int { let n = 0; n.rev_iter().count() }", "'.rev_iter()' target: expected an Array, ArrayView, MutArrayView or BytesView type, found Int",
+    "fn f() -> Int { let n = 0; n.rev_iter().count() }", "'.rev_iter()' target: expected an Array, ArrayView, MutArrayView, BytesView or StringView type, found Int",
   )
   // A non-iterable `let mut` binding is still rejected.
   expect_failure(
