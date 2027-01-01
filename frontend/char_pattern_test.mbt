@@ -154,6 +154,27 @@ test "char range bounds match a UInt16 scrutinee by code unit" {
 }
 
 ///|
+test "integer literal patterns match a UInt scrutinee" {
+  // Core's `build_ascii_char_set` shape: `c.to_uint()` yields a
+  // `UInt`, matched with plain unsuffixed literals.
+  let source =
+    #|fn word_index(code : UInt) -> Int {
+    #|  match code >> 7 {
+    #|    0 => 0
+    #|    1 => 1
+    #|    2 => 2
+    #|    _ => 3
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @word_index(i32 %code)")
+  let riscv = riscv_of(source)
+  assert_has(riscv, "word_index:")
+  let aarch64 = aarch64_of(source)
+  assert_has(aarch64, "word_index:")
+}
+
+///|
 test "char literal pattern still rejects other scrutinee types" {
   let source =
     #|fn f(n : Int64) -> Int {

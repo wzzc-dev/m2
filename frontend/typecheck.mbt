@@ -9983,7 +9983,13 @@ fn check_pattern(
       }
     SPIntLit(value) =>
       match expected {
-        TyInt | TyInt16 | TyUInt16 | TyByte => ()
+        // `UInt` is the unsigned `Int` width (both are i32
+        // containers): core's `Char::to_uint()` returns `UInt`,
+        // and its `match code >> shift { 0 => ...; 1 => ... }`
+        // shapes use plain unsuffixed literals. Lowering emits
+        // the literal as an i32 constant, compared with the
+        // scrutinee by the same icmp equality as `Int`.
+        TyInt | TyUInt | TyInt16 | TyUInt16 | TyByte => ()
         _ =>
           raise FrontendError(
             "integer literal pattern cannot match a \{ty_name(expected)} scrutinee",
