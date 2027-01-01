@@ -224,6 +224,29 @@ test "StringView == and != compare window contents through mb_string_range_equal
 }
 
 ///|
+test "StringView::contains delegates through the declared method" {
+  // `String::contains` is `self[:].contains(str)` in core; the
+  // `StringView` receiver reaches `SContains` and must route
+  // through the declared `StringView::contains` body instead of
+  // the String-only intrinsic rejection.
+  let ir = ir_of(
+    (
+      #|pub fn StringView::contains(self : StringView, str : StringView) -> Bool {
+      #|  true
+      #|}
+      #|pub fn String::contains(self : String, str : StringView) -> Bool {
+      #|  self[:].contains(str)
+      #|}
+      #|fn use_contains(s : String, pat : StringView) -> Bool {
+      #|  s.contains(pat)
+      #|}
+    ),
+  )
+  assert_has(ir, "define i1 @String__contains")
+  assert_has(ir, "define i1 @StringView__contains")
+}
+
+///|
 test "StringView equality rejects a non-StringView right operand" {
   expect_failure(
     "fn f(a : StringView, b : String) -> Bool { a == b }",

@@ -21033,6 +21033,35 @@ fn check_expr_mut_try(
           mk(TEHashSetContains(target_typed, elem_typed), ResBool)
         }
         ResString => {
+          // `String::contains` is declared with a `StringView`
+          // argument and delegates through `self[:].contains(str)`;
+          // when the declaration is present, route a `String`
+          // receiver through the declared method too, so a
+          // `StringView` (or a `String` to be coerced to a view)
+          // argument reaches `StringView::contains`. Without the
+          // declaration the String-only intrinsic below is used.
+          if ctx.builtin_methods.contains(builtin_method_key("String", "contains")) {
+            return check_builtin_method_call(
+              "String",
+              "contains",
+              target_typed,
+              [value],
+              [],
+              env,
+              mut_env,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              expected,
+              in_try,
+            )
+          }
           let sub_typed = check_expr_mut_try(
             value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
             resume_ty, ctx, expected, in_try,
@@ -21045,6 +21074,39 @@ fn check_expr_mut_try(
               )
           }
           mk(TEStringContains(target_typed, sub_typed), ResBool)
+        }
+        // `StringView::contains` (core `string.mbt`) is a real
+        // `Type::method` body; `String::contains` delegates
+        // through `self[:].contains(str)` with a `StringView`
+        // argument. Route a `StringView` receiver through the
+        // declared method when present, instead of the
+        // String-only intrinsic.
+        ResStringView => {
+          if ctx.builtin_methods.contains(builtin_method_key("StringView", "contains")) {
+            return check_builtin_method_call(
+              "StringView",
+              "contains",
+              target_typed,
+              [value],
+              [],
+              env,
+              mut_env,
+              loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              expected,
+              in_try,
+            )
+          }
+          raise FrontendError(
+            "'.contains()' target: expected an Array, FixedArray, ArrayView, String, HashMap or HashSet, found \{res_name(target_typed.ty)}",
+          )
         }
         ResArray(elem_ty)
         | ResFixedArray(elem_ty)
