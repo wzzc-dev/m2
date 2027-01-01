@@ -43659,12 +43659,12 @@ fn check_program(
       has_user_abort = true
     }
     match func.receiver {
-      Some("Ref") =>
-        match func.name.split("::").to_array() {
-          parts if parts.length() == 2 && parts[1] == "Ref" =>
-            has_ref_ctor = true
-          _ => ()
-        }
+      // Only a bare `Ref::Ref` declared in this package counts:
+      // an imported `ref__Ref::Ref` (split into 3 parts) is a
+      // distinct declaration whose bare-spelling call sites still
+      // need the synthesized `Ref::Ref` in scope.
+      Some("Ref") if func.name == "Ref::Ref" =>
+        has_ref_ctor = true
       _ => ()
     }
   }

@@ -112,6 +112,23 @@ test "bare Ref(x) with an argument routes to the synthesized constructor" {
   assert_has(ir, "define i32 @k()")
 }
 
+test "bare Ref(x) still works when an imported package declares its own Ref::Ref" {
+  // The imported `ref__Ref::Ref` must not suppress the
+  // synthesized bare `Ref::Ref`: `has_ref_ctor` only counts a
+  // bare `Ref::Ref` declared in this package.
+  let ir = ref_import_ir(
+    #|import {
+    #|  "moonbitlang/core/ref"
+    #|}
+    #|
+    #|fn f() -> Int {
+    #|  let r = Ref(42)
+    #|  r.val
+    #|}
+  )
+  assert_has(ir, "define i32 @f()")
+}
+
 test "qualified @ref.Ref constructor through an import" {
   let ir = ref_import_ir(
     #|import {
