@@ -83,6 +83,35 @@ test "bare Ref to_string renders {val: ...}" {
   assert_has(ir, "define ptr @f()")
 }
 
+test "bare Ref(x) with an argument routes to the synthesized constructor" {
+  // Census main.mbt spells `Ref(0)` in an annotated let and
+  // `Ref(3)` / `Ref(2)` inside `FixedArray::makei` callbacks
+  // (whose element type the annotated binding pins), without
+  // importing `moonbitlang/core/ref`: the bare `Constr` must
+  // route to the seeded `Ref::Ref` (arity 1) rather than fall
+  // through to enum construction.
+  let ir = ir_of(
+    #|fn g() -> Int {
+    #|  let count : Ref[Int32] = Ref(0)
+    #|  count.val
+    #|}
+    #|fn h() -> Int {
+    #|  let fa : FixedArray[Ref[Int32]] = FixedArray::makei(1, _i => Ref(2))
+    #|  fa[0].val
+    #|}
+    #|fn k() -> Int {
+    #|  let empty : FixedArray[Ref[Int32]] = FixedArray::makei(0, _i => Ref(3))
+    #|  empty.length()
+    #|}
+    #|fn m() -> Array[Ref[Int32]] {
+    #|  Array::makei(3, i => Ref(i))
+    #|}
+  )
+  assert_has(ir, "define i32 @g()")
+  assert_has(ir, "define i32 @h()")
+  assert_has(ir, "define i32 @k()")
+}
+
 test "qualified @ref.Ref constructor through an import" {
   let ir = ref_import_ir(
     #|import {

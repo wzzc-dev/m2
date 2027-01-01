@@ -8262,8 +8262,22 @@ fn extract_expr(
                       ctx.builtin_methods.get(
                         constr.name.name + "::" + constr.name.name,
                       ) {
-                      Some(internal) if arguments.length() == 0 =>
-                        return SCall(internal, arguments)
+                      // A `Type::Type` associated constructor whose
+                      // arity matches the declared one (seeded for
+                      // the synthesized `Ref::Ref`, arity 1; zero for
+                      // `Adler32()` / `StringBuilder()`), called
+                      // bare: route to the extracted function. The
+                      // arity check keeps a same-named enum variant
+                      // call from being hijacked.
+                      Some(internal) =>
+                        match
+                          ctx.builtin_method_arities.get(
+                            constr.name.name + "::" + constr.name.name,
+                          ) {
+                          Some(arity) if arguments.length() == arity =>
+                            return SCall(internal, arguments)
+                          _ => ()
+                        }
                       _ => ()
                     }
                   // `@builtin.Type(args)` for a declared builtin-

@@ -20407,6 +20407,10 @@ fn check_expr_mut_try(
         in_try,
       )
       require_int(len_typed.ty, "'FixedArray::makei' length")
+      // With an element context (annotated `let`), hint the
+      // closure as `(Int) -> elem` so unannotated parameters bind
+      // to `Int` and the body (e.g. `Ref(2)`) is checked against
+      // the element type; without one, infer from the closure.
       let fun_typed = check_expr_mut_try(
         fun,
         env,
@@ -20420,7 +20424,10 @@ fn check_expr_mut_try(
         effects,
         resume_ty,
         ctx,
-        None,
+        match elem_ty {
+          Some(elem) => Some(ResFn([ResInt], elem, None))
+          None => None
+        },
         in_try,
       )
       let (param_ty, ret_ty_) = match fun_typed.ty {
@@ -20493,6 +20500,8 @@ fn check_expr_mut_try(
         in_try,
       )
       require_int(len_typed.ty, "'Array::makei' length")
+      // As for `FixedArray::makei`: an annotated element context
+      // hints the closure as `(Int) -> elem`.
       let fun_typed = check_expr_mut_try(
         fun,
         env,
@@ -20506,7 +20515,10 @@ fn check_expr_mut_try(
         effects,
         resume_ty,
         ctx,
-        None,
+        match elem_ty {
+          Some(elem) => Some(ResFn([ResInt], elem, None))
+          None => None
+        },
         in_try,
       )
       let (param_ty, ret_ty_) = match fun_typed.ty {
