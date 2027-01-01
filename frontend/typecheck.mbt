@@ -24475,6 +24475,21 @@ fn check_expr_mut_try(
           }
           match then_attempt {
             Some(then_typed) => {
+              // A `String` then-branch against a `StringView`
+              // expectation (core `StringView::replace_all`'s
+              // `if old_len == 0 { buf.to_string() } else { ... }`)
+              // must not seed the else branch with `Some(ResString)`:
+              // the else branch would be checked without the
+              // `StringView` hint, and a nested `if`/`match` whose
+              // branches mix `String` and `StringView` then fails
+              // unification deep inside. Check the else branch
+              // under the enclosing `expected` and wrap the
+              // then-branch as a whole-string view instead.
+              let then_typed = match (then_typed.ty, expected) {
+                (ResString, Some(ResStringView)) =>
+                  mk(TEStringToView(then_typed), ResStringView)
+                _ => then_typed
+              }
               let else_expected = match then_typed.ty {
                 ResNever => expected
                 _ => Some(then_typed.ty)
@@ -24545,6 +24560,15 @@ fn check_expr_mut_try(
                 else_expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
                 effects, resume_ty, ctx, expected, in_try,
               )
+              // The mirror of the then-first `String` ->
+              // `StringView` wrap: a `String` else-branch against a
+              // `StringView` expectation must not seed the then
+              // branch with `Some(ResString)`.
+              let else_typed = match (else_typed.ty, expected) {
+                (ResString, Some(ResStringView)) =>
+                  mk(TEStringToView(else_typed), ResStringView)
+                _ => else_typed
+              }
               let then_expected = match else_typed.ty {
                 // A never-returning else (`guard cond else { return }`
                 // desugars to `SIf(cond, body, Some(return))`): fall

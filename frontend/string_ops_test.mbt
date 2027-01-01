@@ -184,6 +184,106 @@ test "match String case bodies coerce to a StringView expectation" {
   assert_has(ir_nested, "define ptr @pick_nested")
 }
 
+test "if branches coerce String against a StringView expectation" {
+  // Core `StringView::replace_all`: the outer `if old_len == 0`
+  // then-branch is `buf.to_string()` (`String`) while the else
+  // branch is a nested `if ... is Some { for ... nobreak {
+  // buf.to_string() } } else { self }`. The `SIf` then-first path
+  // used to check the then-branch unhinted and seed the else
+  // branch with `Some(ResString)`, so the nested branches failed
+  // with `match case bodies: branches have incompatible types
+  // String and StringView`; the then-branch now wraps as a
+  // whole-string view and the else branch is checked under the
+  // enclosing `StringView` expectation.
+  let source =
+    (
+      #|pub fn StringView::find(self : StringView, str : StringView) -> Int32? {
+      #|  Some(0)
+      #|}
+      #|fn replace_all(self : StringView, old : StringView, new : StringView) -> StringView {
+      #|  let len = self.length()
+      #|  let buf = StringBuilder(capacity=len)
+      #|  let old_len = old.length()
+      #|  let new_owned = new.to_owned()
+      #|  if old_len == 0 {
+      #|    buf.write_string(new_owned)
+      #|    buf.to_string()
+      #|  } else {
+      #|    let first_end = self.find(old)
+      #|    if first_end is Some(end) {
+      #|      for view = self, end = end {
+      #|        buf.write_string(new_owned)
+      #|        continue view, end
+      #|      }
+      #|      buf.to_string()
+      #|    } else {
+      #|      self
+      #|    }
+      #|  }
+      #|}
+    )
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @replace_all")
+  let _ = riscv_of(
+    (
+      #|pub fn StringView::find(self : StringView, str : StringView) -> Int32? {
+      #|  Some(0)
+      #|}
+      #|fn replace_all(s : StringView, old : StringView, new : StringView) -> StringView {
+      #|  let len = s.length()
+      #|  let buf = StringBuilder(capacity=len)
+      #|  let old_len = old.length()
+      #|  let new_owned = new.to_owned()
+      #|  if old_len == 0 {
+      #|    buf.write_string(new_owned)
+      #|    buf.to_string()
+      #|  } else {
+      #|    let first_end = s.find(old)
+      #|    if first_end is Some(end) {
+      #|      buf.to_string()
+      #|    } else {
+      #|      s
+      #|    }
+      #|  }
+      #|}
+    ),
+  )
+  let _ = aarch64_of(
+    (
+      #|pub fn StringView::find(self : StringView, str : StringView) -> Int32? {
+      #|  Some(0)
+      #|}
+      #|fn replace_all(s : StringView, old : StringView, new : StringView) -> StringView {
+      #|  let len = s.length()
+      #|  let buf = StringBuilder(capacity=len)
+      #|  let old_len = old.length()
+      #|  let new_owned = new.to_owned()
+      #|  if old_len == 0 {
+      #|    buf.write_string(new_owned)
+      #|    buf.to_string()
+      #|  } else {
+      #|    let first_end = s.find(old)
+      #|    if first_end is Some(end) {
+      #|      buf.to_string()
+      #|    } else {
+      #|      s
+      #|    }
+      #|  }
+      #|}
+    ),
+  )
+  // A `StringView` branch against a `String` expectation stays an
+  // error (the wrap is one-way).
+  expect_failure(
+    (
+      #|fn f(s : StringView) -> String {
+      #|  if true { s } else { "x" }
+      #|}
+    ),
+    "if branches: branches have incompatible types StringView and String",
+  )
+}
+
 test "new string operations reject bad receivers, arguments and shapes" {
   let bad_find_receiver =
     #|fn bad_find_receiver() -> Int {
