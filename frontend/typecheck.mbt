@@ -30568,6 +30568,7 @@ fn parse_ty_key(s : String, pos : Int32) -> (Ty, Int32)? {
       "Int16" => Some((TyInt16, end))
       "UInt16" => Some((TyUInt16, end))
       "Byte" => Some((TyByte, end))
+      "Char" => Some((TyChar, end))
       "Float" => Some((TyFloat, end))
       "Double" => Some((TyDouble, end))
       "Bool" => Some((TyBool, end))

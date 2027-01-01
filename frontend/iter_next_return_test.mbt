@@ -35,6 +35,32 @@ test "Iter next-closure returns Some(Int) from a guard" {
 }
 
 ///|
+test "Iter[Char] next-closure returns Some(Char) from a guard" {
+  let ir = ir_of(
+    (
+      #|pub fn String::chars(self : String) -> Iter[Char] {
+      #|  let mut index = 0
+      #|  let len = self.length()
+      #|  Iter(fn() {
+      #|    guard index < len else { None }
+      #|    index += 1
+      #|    return Some('a')
+      #|  })
+      #|}
+      #|fn collect(s : String) -> Int32 {
+      #|  let mut n = 0
+      #|  for _ in s.chars() {
+      #|    n = n + 1
+      #|  }
+      #|  n
+      #|}
+    ),
+  )
+  assert_has(ir, "define")
+  assert_has(ir, "define ptr @String__chars")
+}
+
+///|
 test "Iter next-closure returns Some(UInt16) from a guard" {
   let ir = ir_of(
     (
