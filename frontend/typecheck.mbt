@@ -10316,6 +10316,20 @@ fn check_pattern(
             check_byte_prefix_pat(subpat, ctx)
           }
         }
+        TyStringView => {
+          // `StringView` patterns match Unicode code points, not
+          // UTF-16 code units: each prefix/suffix element binds a
+          // `Char` (a surrogate pair consumes two units), and a
+          // rest binder (`[c, .. rest]`, `[.. rest, c]`) binds the
+          // remaining window as a `StringView`. A rest-less
+          // pattern must consume the whole window.
+          for subpat in prefix {
+            check_pattern(subpat, TyChar, ctx)
+          }
+          for subpat in suffix {
+            check_pattern(subpat, TyChar, ctx)
+          }
+        }
         _ =>
           raise FrontendError(
             "array pattern cannot match a \{ty_name(expected)} scrutinee",
@@ -10642,6 +10656,18 @@ fn bind_pattern(
             // regardless of whether the scrutinee was `Bytes`
             // or already a `BytesView`.
             Some(name) => env.set(name, TyBytesView)
+            None => ()
+          }
+        }
+        TyStringView => {
+          for subpat in prefix {
+            bind_pattern(subpat, TyChar, env, ctx)
+          }
+          for subpat in suffix {
+            bind_pattern(subpat, TyChar, env, ctx)
+          }
+          match rest_name {
+            Some(name) => env.set(name, TyStringView)
             None => ()
           }
         }

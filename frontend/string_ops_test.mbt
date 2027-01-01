@@ -247,6 +247,57 @@ test "StringView::contains delegates through the declared method" {
 }
 
 ///|
+test "StringView array patterns bind Char elements and StringView rests" {
+  // Core's `StringView::trim_start_with_chars` / `contains_any`
+  // shapes: `[c, .. rest]` and `[.. rest, c]` decode one code
+  // point (a surrogate pair consumes two UTF-16 units) into a
+  // `Char`, and the rest binder is a remaining `StringView`.
+  let source =
+    #|fn trim_head(s : StringView) -> StringView {
+    #|  for x = s {
+    #|    match x {
+    #|      [] as v => break v
+    #|      [c, .. rest] as v =>
+    #|        if c == ' ' {
+    #|          continue rest
+    #|        } else {
+    #|          break v
+    #|        }
+    #|    }
+    #|  }
+    #|}
+    #|fn trim_tail(s : StringView) -> StringView {
+    #|  for x = s {
+    #|    match x {
+    #|      [] as v => break v
+    #|      [.. rest, c] as v =>
+    #|        if c == ' ' {
+    #|          continue rest
+    #|        } else {
+    #|          break v
+    #|        }
+    #|    }
+    #|  }
+    #|}
+    #|fn single_char(s : StringView) -> Bool {
+    #|  match s {
+    #|    [] => false
+    #|    [c] => c == 'x'
+    #|    _ => true
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @trim_head(ptr %s)")
+  assert_has(ir, "define ptr @trim_tail(ptr %s)")
+  assert_has(ir, "define i1 @single_char(ptr %s)")
+  assert_has(ir, "sv_pat_pair")
+  assert_has(ir, "sv_pat_back_pair")
+  assert_has(ir, "sv_pat_meet_ok")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
 test "StringView equality rejects a non-StringView right operand" {
   expect_failure(
     "fn f(a : StringView, b : String) -> Bool { a == b }",

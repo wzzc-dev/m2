@@ -3455,7 +3455,7 @@ fn Lowerer::test_pattern(
             "internal lowering error: tuple pattern against non-tuple value",
           )
       }
-    SPArray(prefix, suffix, _) =>
+    SPArray(prefix, suffix, rest_name) =>
       match ty {
         ResBytes | ResBytesView => {
           // Bitstring prefix patterns (`[u32be(word), ..]`): the
@@ -3584,6 +3584,83 @@ fn Lowerer::test_pattern(
             self.test_pattern(suffix[j], elem, element_value, fail_bb)
             j = j + 1
           }
+        }
+        ResStringView => {
+          // `StringView` patterns match Unicode code points, not
+          // UTF-16 code units: each prefix/suffix element decodes
+          // one `Char` (a surrogate pair consumes two units), so
+          // the cursors move by decoded width, not by element
+          // count. A rest-less pattern must consume the whole
+          // window; with a rest, only `prefix_cursor <=
+          // suffix_cursor` is required.
+          let buf = self.builder.createLoad(
+            self.ptr_ty,
+            self.view_field_ptr(value, 0, self.ptr_ty),
+          )
+          let view_start = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(value, 1, self.i32_ty),
+          )
+          let view_end = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(value, 2, self.i32_ty),
+          )
+          let func = self.builder.getInsertFunction()
+          let cursor_slot = self.builder.createAlloca(
+            self.i32_ty,
+            name=self.fresh_name("sv_pat_cursor"),
+          )
+          let _ = self.builder.createStore(view_start, cursor_slot)
+          let prefix_ok = self.add_block(func, "sv_pat_prefix_ok")
+          let _ = self.builder.createBr(prefix_ok)
+          self.builder.setInsertPoint(prefix_ok)
+          for subpat in prefix {
+            let (char_value, advance) =
+              self.decode_string_view_char(buf, view_start, view_end, cursor_slot)
+            let next = self.builder.createAdd(
+              self.builder.createLoad(self.i32_ty, cursor_slot),
+              advance,
+            )
+            let _ = self.builder.createStore(next, cursor_slot)
+            self.test_pattern(subpat, ResChar, char_value, fail_bb)
+          }
+          // The suffix walks backwards from `view_end`, sharing
+          // `cursor_slot` with the prefix: a rest-less pattern
+          // needs the suffix cursor to land exactly on the prefix
+          // cursor; with a rest, only `prefix <= suffix` is
+          // required, so the two cursors may not cross.
+          let suffix_slot = self.builder.createAlloca(
+            self.i32_ty,
+            name=self.fresh_name("sv_pat_suffix_cursor"),
+          )
+          let _ = self.builder.createStore(view_end, suffix_slot)
+          let suffix_ok = self.add_block(func, "sv_pat_suffix_ok")
+          let _ = self.builder.createBr(suffix_ok)
+          self.builder.setInsertPoint(suffix_ok)
+          let mut j = suffix.length()
+          while j > 0 {
+            j = j - 1
+            let (char_value, advance) =
+              self.decode_string_view_char_back(buf, view_start, view_end, suffix_slot)
+            let prev = self.builder.createSub(
+              self.builder.createLoad(self.i32_ty, suffix_slot),
+              advance,
+            )
+            let _ = self.builder.createStore(prev, suffix_slot)
+            self.test_pattern(suffix[j], ResChar, char_value, fail_bb)
+          }
+          let func2 = self.builder.getInsertFunction()
+          let meet_bb = self.add_block(func2, "sv_pat_meet_ok")
+          let prefix_cursor = self.builder.createLoad(self.i32_ty, cursor_slot)
+          let suffix_cursor = self.builder.createLoad(self.i32_ty, suffix_slot)
+          let meets = match rest_name {
+            Some(_) => self.builder.createICmpSLE(prefix_cursor, suffix_cursor)
+            None => self.builder.createICmpEQ(prefix_cursor, suffix_cursor)
+          }
+          if !self.block_terminated() {
+            let _ = self.builder.createCondBr(meets, meet_bb, fail_bb)
+          }
+          self.builder.setInsertPoint(meet_bb)
         }
         _ =>
           raise FrontendError(
@@ -4231,6 +4308,77 @@ fn Lowerer::bind_pattern(
               )
               scope.push({
                 ty,
+                value: Some(rest_ptr),
+                slot: None,
+                cursor: None,
+              })
+              env.set(name, rest_ptr)
+            }
+            None => ()
+          }
+        }
+        ResStringView => {
+          // Decode one `Char` per prefix/suffix element (a
+          // surrogate pair consumes two units), mirroring
+          // `test_pattern`. A rest binder takes a fresh
+          // `StringView` over `[prefix_cursor, suffix_cursor)`
+          // on the same backing string, incref'd for the new
+          // view and registered in `scope` so the case body
+          // drops it.
+          let buf = self.builder.createLoad(
+            self.ptr_ty,
+            self.view_field_ptr(value, 0, self.ptr_ty),
+          )
+          let view_start = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(value, 1, self.i32_ty),
+          )
+          let view_end = self.builder.createLoad(
+            self.i32_ty,
+            self.view_field_ptr(value, 2, self.i32_ty),
+          )
+          let cursor_slot = self.builder.createAlloca(
+            self.i32_ty,
+            name=self.fresh_name("sv_bind_cursor"),
+          )
+          let _ = self.builder.createStore(view_start, cursor_slot)
+          for subpat in prefix {
+            let (char_value, advance) =
+              self.decode_string_view_char(buf, view_start, view_end, cursor_slot)
+            let next = self.builder.createAdd(
+              self.builder.createLoad(self.i32_ty, cursor_slot),
+              advance,
+            )
+            let _ = self.builder.createStore(next, cursor_slot)
+            let _ = self.bind_pattern(subpat, ResChar, char_value, env, scope, loops)
+          }
+          let suffix_slot = self.builder.createAlloca(
+            self.i32_ty,
+            name=self.fresh_name("sv_bind_suffix_cursor"),
+          )
+          let _ = self.builder.createStore(view_end, suffix_slot)
+          let mut j = suffix.length()
+          while j > 0 {
+            j = j - 1
+            let (char_value, advance) =
+              self.decode_string_view_char_back(buf, view_start, view_end, suffix_slot)
+            let prev = self.builder.createSub(
+              self.builder.createLoad(self.i32_ty, suffix_slot),
+              advance,
+            )
+            let _ = self.builder.createStore(prev, suffix_slot)
+            let _ = self.bind_pattern(
+              suffix[j], ResChar, char_value, env, scope, loops,
+            )
+          }
+          match rest_name {
+            Some(name) => {
+              let new_start = self.builder.createLoad(self.i32_ty, cursor_slot)
+              let new_end = self.builder.createLoad(self.i32_ty, suffix_slot)
+              let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [buf])
+              let rest_ptr = self.construct_string_view(buf, new_start, new_end)
+              scope.push({
+                ty: ResStringView,
                 value: Some(rest_ptr),
                 slot: None,
                 cursor: None,
@@ -6537,7 +6685,10 @@ fn Lowerer::lower_expr(
         handle_depth: self.handle_frames.length(),
         break_vals: match else_opt {
           Some(_) => Some(break_vals)
-          None => None
+          // The iterator form without a `nobreak` block still
+          // records break values: a valued `break` determines
+          // the loop's type and joins through the merge.
+          None => if is_iterator { Some(break_vals) } else { None }
         },
         binder_slots,
         valued_continue_bb: valued_bb,
@@ -6642,10 +6793,25 @@ fn Lowerer::lower_expr(
         }
       }
       match (else_opt, nobreak_bb) {
-        (None, None) => {
-          self.builder.setInsertPoint(merge_bb)
-          None
-        }
+        (None, None) =>
+          if is_iterator && !res_eq(expr.ty, ResUnit) && !res_eq(expr.ty, ResNever) {
+            // Iterator form without a `nobreak` block: the loop
+            // exits only via valued `break` (typecheck derives
+            // `expr.ty` from the breaks), so the merge joins
+            // only the break values; there is no fall-through
+            // predecessor.
+            self.join_break_merge(
+              merge_bb,
+              expr.ty,
+              break_vals,
+              self.builder.getInsertBlock(),
+              None,
+              false,
+            )
+          } else {
+            self.builder.setInsertPoint(merge_bb)
+            None
+          }
         (Some(else_expr), Some(nobreak_block)) => {
           // The `nobreak` block is the normal-exit predecessor:
           // its value joins the break values through a PHI. The
@@ -15700,6 +15866,266 @@ fn Lowerer::lower_unsafe_get(
     self.drop_value(target.ty, view_ptr)
   }
   Some(element)
+}
+
+///|
+/// Decode the code point starting at the absolute index in
+/// `cursor_slot` of backing string `buf`, where the window is
+/// `[view_start, view_end)`. A leading surrogate followed by a
+/// trailing surrogate merges into one `Char` (advance 2 units);
+/// anything else yields the single unit (advance 1). Mirrors the
+/// `IterString` pull in `iter_pull_source`. The returned
+/// `(value, advance)` are pure SSA values loaded from slots
+/// written on every path; the caller updates the cursor slot.
+/// The window is always in bounds: the meet check in
+/// `test_pattern` runs before any decode that could read past
+/// `view_end`, and `bind_pattern` runs after a successful test.
+fn Lowerer::decode_string_view_char(
+  self : Lowerer,
+  buf : &@IR.Value,
+  view_start : &@IR.Value,
+  view_end : &@IR.Value,
+  cursor_slot : &@IR.Value,
+) -> (&@IR.Value, &@IR.Value) raise {
+  let func = self.builder.getInsertFunction()
+  let value_slot = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("sv_pat_value"),
+  )
+  let advance_slot = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("sv_pat_advance"),
+  )
+  let idx_value = self.builder.createLoad(self.i32_ty, cursor_slot)
+  let unit = self.zero_extend_i16(
+    self.builder.createLoad(
+      (self.i16_ty : &@IR.Type),
+      self.element_ptr(buf, (self.i16_ty : &@IR.Type), idx_value),
+    ),
+  )
+  let next_idx = self.builder.createAdd(
+    idx_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let is_lead = self.builder.createAnd(
+    self.builder.createICmpSGE(
+      unit,
+      (self.ctx.getConstInt32(0xD800) : &@IR.Value),
+    ),
+    self.builder.createICmpSLE(
+      unit,
+      (self.ctx.getConstInt32(0xDBFF) : &@IR.Value),
+    ),
+  )
+  let has_next = self.builder.createICmpSLT(next_idx, view_end)
+  let pair_bb = self.add_block(func, "sv_pat_pair")
+  let single_bb = self.add_block(func, "sv_pat_single")
+  let merge_bb = self.add_block(func, "sv_pat_merge")
+  let entry_end = self.builder.getInsertBlock()
+  let _ = self.builder.createCondBr(
+    self.builder.createAnd(is_lead, has_next),
+    pair_bb,
+    single_bb,
+  )
+  self.builder.setInsertPoint(pair_bb)
+  let second_unit = self.zero_extend_i16(
+    self.builder.createLoad(
+      (self.i16_ty : &@IR.Type),
+      self.element_ptr(buf, (self.i16_ty : &@IR.Type), next_idx),
+    ),
+  )
+  let is_trail = self.builder.createAnd(
+    self.builder.createICmpSGE(
+      second_unit,
+      (self.ctx.getConstInt32(0xDC00) : &@IR.Value),
+    ),
+    self.builder.createICmpSLE(
+      second_unit,
+      (self.ctx.getConstInt32(0xDFFF) : &@IR.Value),
+    ),
+  )
+  let pair_val_bb = self.add_block(func, "sv_pat_pair_val")
+  let single_from_pair_bb = self.add_block(func, "sv_pat_single_from_pair")
+  let _ = self.builder.createCondBr(is_trail, pair_val_bb, single_from_pair_bb)
+  self.builder.setInsertPoint(pair_val_bb)
+  let pair_value = self.builder.createAdd(
+    self.builder.createAdd(
+      self.builder.createMul(
+        self.builder.createSub(
+          unit,
+          (self.ctx.getConstInt32(0xD800) : &@IR.Value),
+        ),
+        (self.ctx.getConstInt32(0x400) : &@IR.Value),
+      ),
+      self.builder.createSub(
+        second_unit,
+        (self.ctx.getConstInt32(0xDC00) : &@IR.Value),
+      ),
+    ),
+    (self.ctx.getConstInt32(0x10000) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(pair_value, value_slot)
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(2) : &@IR.Value),
+    advance_slot,
+  )
+  let pair_end = self.builder.getInsertBlock()
+  if !self.block_terminated() {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(single_from_pair_bb)
+  let _ = self.builder.createStore(unit, value_slot)
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+    advance_slot,
+  )
+  let single_from_pair_end = self.builder.getInsertBlock()
+  if !self.block_terminated() {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(single_bb)
+  let _ = self.builder.createStore(unit, value_slot)
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+    advance_slot,
+  )
+  let single_end = self.builder.getInsertBlock()
+  if !self.block_terminated() {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  (self.builder.createLoad(self.i32_ty, value_slot),
+   self.builder.createLoad(self.i32_ty, advance_slot))
+}
+
+///|
+/// Decode the code point ending at the absolute index in
+/// `cursor_slot` (exclusive) of backing string `buf`, where the
+/// window is `[view_start, view_end)`. A trailing surrogate
+/// preceded by a leading surrogate merges into one `Char`
+/// (advance 2 units); anything else yields the single unit
+/// (advance 1). The returned `(value, advance)` are pure SSA
+/// values loaded from slots written on every path; the caller
+/// subtracts the advance from the cursor slot. The window is
+/// always in bounds: `test_pattern` runs before
+/// `bind_pattern`, and the meet check guarantees the suffix
+/// cursor never crosses the prefix cursor.
+fn Lowerer::decode_string_view_char_back(
+  self : Lowerer,
+  buf : &@IR.Value,
+  view_start : &@IR.Value,
+  view_end : &@IR.Value,
+  cursor_slot : &@IR.Value,
+) -> (&@IR.Value, &@IR.Value) raise {
+  let func = self.builder.getInsertFunction()
+  let value_slot = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("sv_pat_value"),
+  )
+  let advance_slot = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("sv_pat_advance"),
+  )
+  let end_value = self.builder.createLoad(self.i32_ty, cursor_slot)
+  let last_idx = self.builder.createSub(
+    end_value,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let unit = self.zero_extend_i16(
+    self.builder.createLoad(
+      (self.i16_ty : &@IR.Type),
+      self.element_ptr(buf, (self.i16_ty : &@IR.Type), last_idx),
+    ),
+  )
+  let prev_idx = self.builder.createSub(
+    last_idx,
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+  )
+  let is_trail = self.builder.createAnd(
+    self.builder.createICmpSGE(
+      unit,
+      (self.ctx.getConstInt32(0xDC00) : &@IR.Value),
+    ),
+    self.builder.createICmpSLE(
+      unit,
+      (self.ctx.getConstInt32(0xDFFF) : &@IR.Value),
+    ),
+  )
+  let has_prev = self.builder.createICmpSGT(prev_idx, view_start)
+  let pair_bb = self.add_block(func, "sv_pat_back_pair")
+  let single_bb = self.add_block(func, "sv_pat_back_single")
+  let merge_bb = self.add_block(func, "sv_pat_back_merge")
+  let _ = self.builder.createCondBr(
+    self.builder.createAnd(is_trail, has_prev),
+    pair_bb,
+    single_bb,
+  )
+  self.builder.setInsertPoint(pair_bb)
+  let prev_unit = self.zero_extend_i16(
+    self.builder.createLoad(
+      (self.i16_ty : &@IR.Type),
+      self.element_ptr(buf, (self.i16_ty : &@IR.Type), prev_idx),
+    ),
+  )
+  let is_lead = self.builder.createAnd(
+    self.builder.createICmpSGE(
+      prev_unit,
+      (self.ctx.getConstInt32(0xD800) : &@IR.Value),
+    ),
+    self.builder.createICmpSLE(
+      prev_unit,
+      (self.ctx.getConstInt32(0xDBFF) : &@IR.Value),
+    ),
+  )
+  let pair_val_bb = self.add_block(func, "sv_pat_back_pair_val")
+  let single_from_pair_bb = self.add_block(func, "sv_pat_back_single_from_pair")
+  let _ = self.builder.createCondBr(is_lead, pair_val_bb, single_from_pair_bb)
+  self.builder.setInsertPoint(pair_val_bb)
+  let pair_value = self.builder.createAdd(
+    self.builder.createAdd(
+      self.builder.createMul(
+        self.builder.createSub(
+          prev_unit,
+          (self.ctx.getConstInt32(0xD800) : &@IR.Value),
+        ),
+        (self.ctx.getConstInt32(0x400) : &@IR.Value),
+      ),
+      self.builder.createSub(
+        unit,
+        (self.ctx.getConstInt32(0xDC00) : &@IR.Value),
+      ),
+    ),
+    (self.ctx.getConstInt32(0x10000) : &@IR.Value),
+  )
+  let _ = self.builder.createStore(pair_value, value_slot)
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(2) : &@IR.Value),
+    advance_slot,
+  )
+  if !self.block_terminated() {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(single_from_pair_bb)
+  let _ = self.builder.createStore(unit, value_slot)
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+    advance_slot,
+  )
+  if !self.block_terminated() {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(single_bb)
+  let _ = self.builder.createStore(unit, value_slot)
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+    advance_slot,
+  )
+  if !self.block_terminated() {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  (self.builder.createLoad(self.i32_ty, value_slot),
+   self.builder.createLoad(self.i32_ty, advance_slot))
 }
 
 ///|
