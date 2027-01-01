@@ -215,3 +215,97 @@ test "unannotated push inside an ArrayView::each closure over a slice" {
   let ir = ir_of(source)
   assert_has(ir, "define void @run(ptr")
 }
+
+///|
+test "corpus Tree::iter shape, valued for loop with is guard" {
+  // `let parents = []` element type comes from the `push` inside
+  // the `Iter` next closure; `None if parents.pop() is Some((x, r))`
+  // binds `x`/`r` from the guard into the case body.
+  let source =
+    #|pub fn[T] Array::push(self : Array[T], value : T) -> Unit {
+    #|  let _ = self
+    #|  let _ = value
+    #|}
+    #|pub fn[T] Array::pop(self : Array[T]) -> T? {
+    #|  let _ = self
+    #|  None
+    #|}
+    #|enum Tree {
+    #|  Leaf(Int32)
+    #|  Node(Tree, Int32, Tree)
+    #|}
+    #|fn iter(self : Tree) -> Iter[Int32] {
+    #|  let parents = []
+    #|  let mut head = Some(self)
+    #|  Iter(fn() {
+    #|    for v = head {
+    #|      match v {
+    #|        Some(Leaf(x)) => {
+    #|          head = None
+    #|          break Some(x)
+    #|        }
+    #|        Some(Node(l, x, r)) => {
+    #|          parents.push((x, r))
+    #|          continue Some(l)
+    #|        }
+    #|        None if parents.pop() is Some((x, r)) => {
+    #|          head = Some(r)
+    #|          break Some(x)
+    #|        }
+    #|        None => break None
+    #|      }
+    #|    }
+    #|  })
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @iter(ptr")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "nested constructor cases jointly cover an outer variant" {
+  let source =
+    #|enum Tree {
+    #|  Leaf(Int32)
+    #|  Node(Tree, Int32, Tree)
+    #|}
+    #|fn pick(t : Tree?) -> Int32 {
+    #|  match t {
+    #|    Some(Leaf(x)) => x
+    #|    Some(Node(_, x, _)) => x
+    #|    None => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @pick(ptr")
+  let missing =
+    #|enum Tree {
+    #|  Leaf(Int32)
+    #|  Node(Tree, Int32, Tree)
+    #|}
+    #|fn pick(t : Tree?) -> Int32 {
+    #|  match t {
+    #|    Some(Leaf(x)) => x
+    #|    None => 0
+    #|  }
+    #|}
+  expect_failure(
+    missing,
+    "non-exhaustive match on 'Option__Tree': variant 'Some' is not covered",
+  )
+}
+
+///|
+test "lone break None in a valued for loop still cannot infer T" {
+  let source =
+    #|fn f(head : Int?) -> Unit {
+    #|  for v = head {
+    #|    break None
+    #|  }
+    #|}
+  expect_failure(
+    source,
+    "cannot infer type parameter 'T' of enum 'Option': no variant argument determines it",
+  )
+}

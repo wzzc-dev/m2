@@ -1787,6 +1787,31 @@ fn Lowerer::literal_pattern_value(
 }
 
 ///|
+///|
+/// Lower a plain (non-`is`) match guard: evaluate it as a Bool
+/// and branch into the case body on true, else fall through to
+/// the next case's test.
+fn Lowerer::lower_plain_guard(
+  self : Lowerer,
+  guard_expr : TypedExpr,
+  body_env : Map[String, &@IR.Value],
+  body_mut : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+  next_test : @IR.BasicBlock,
+) -> Unit raise {
+  let func = self.builder.getInsertFunction()
+  let guard_value = self.lower_as_value(
+    guard_expr, body_env, body_mut, loops, "match guard",
+  )
+  let body_after_guard = self.add_block(func, "match_guard_body")
+  if !self.block_terminated() {
+    let _ = self.builder.createCondBr(
+      guard_value, body_after_guard, next_test,
+    )
+  }
+  self.builder.setInsertPoint(body_after_guard)
+}
+
 fn Lowerer::lower_as_value(
   self : Lowerer,
   expr : TypedExpr,
@@ -6457,18 +6482,74 @@ fn Lowerer::lower_expr(
         let depth_before = self.drop_scopes.length()
         self.drop_scopes.push(scope)
         match case_.guard_ {
-          Some(guard_expr) => {
-            let guard_value = self.lower_as_value(
-              guard_expr, body_env, body_mut, loops, "match guard",
-            )
-            let body_after_guard = self.add_block(func, "match_guard_body")
-            if !self.block_terminated() {
-              let _ = self.builder.createCondBr(
-                guard_value, body_after_guard, next_test,
+          Some(guard_expr) =>
+            match guard_expr.kind {
+              // An `expr is pat` guard extracts as
+              // `match expr { pat => true; _ => false }` and
+              // typecheck hoisted `pat`'s bindings into the
+              // case body: lower the scrutinee once, test and
+              // bind `pat` here (a false test falls through to
+              // the next case), so the body sees the bindings
+              // and the scrutinee is evaluated exactly once.
+              TEMatch(guard_scrut, guard_cases) if guard_cases.length() == 2 =>
+                match (guard_cases[0].pattern, guard_cases[1].pattern) {
+                  (guard_pattern, SPWild) =>
+                    match (guard_cases[0].guard_, guard_cases[1].guard_) {
+                      (None, None) =>
+                        match (guard_cases[0].body.kind, guard_cases[1].body.kind) {
+                          (TEBoolLit(true), TEBoolLit(false)) => {
+                            let guard_value = self.lower_as_value(
+                              guard_scrut, body_env, body_mut, loops,
+                              "match guard scrutinee",
+                            )
+                            let body_after_guard = self.add_block(
+                              func, "match_guard_body",
+                            )
+                            if !is_catch_all(guard_pattern) {
+                              self.test_pattern(
+                                guard_pattern,
+                                guard_scrut.ty,
+                                guard_value,
+                                next_test,
+                              )
+                            }
+                            if !self.block_terminated() {
+                              let _ = self.builder.createBr(body_after_guard)
+                            }
+                            self.builder.setInsertPoint(body_after_guard)
+                            let _ = self.bind_pattern(
+                              guard_pattern,
+                              guard_scrut.ty,
+                              guard_value,
+                              body_env,
+                              scope,
+                              loops,
+                            )
+                            self.cell_back_pattern_bindings(
+                              guard_pattern,
+                              guard_scrut.ty,
+                              body_env,
+                              body_mut,
+                              scope,
+                            )
+                            self.drop_value(guard_scrut.ty, guard_value)
+                          }
+                          _ => self.lower_plain_guard(
+                            guard_expr, body_env, body_mut, loops, next_test,
+                          )
+                        }
+                      _ => self.lower_plain_guard(
+                        guard_expr, body_env, body_mut, loops, next_test,
+                      )
+                    }
+                  _ => self.lower_plain_guard(
+                    guard_expr, body_env, body_mut, loops, next_test,
+                  )
+                }
+              _ => self.lower_plain_guard(
+                guard_expr, body_env, body_mut, loops, next_test,
               )
             }
-            self.builder.setInsertPoint(body_after_guard)
-          }
           None => ()
         }
         let body_value = self.lower_expr(case_.body, body_env, body_mut, loops)

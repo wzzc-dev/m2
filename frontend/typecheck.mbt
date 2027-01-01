@@ -8177,6 +8177,16 @@ priv struct CheckCtx {
   /// the `deferred_binder_tys` lookup still gates the value.
   deferred_binder_names : Array[String]
   mut current_body : SubExpr?
+  /// `true` while checking a `break` value: a parameterless
+  /// generic variant (`None`) with no enclosing `expected` then
+  /// yields a placeholder instance type instead of raising, so
+  /// an `is_iterator` `for` loop can unify it with a sibling
+  /// break's concrete type and re-check the body with a hint.
+  mut in_break_value : Bool
+  /// Concrete break type unified from a first `is_iterator`
+  /// body pass, fed to `break` values as their `expected` on
+  /// the re-check pass.
+  mut pending_break_hint : ResTy?
 }
 
 ///|
@@ -14069,6 +14079,26 @@ fn infer_array_expected_from_uses(
             effects, resume_ty, ctx,
           )
       }
+    SIterConstr(size_hint, next) =>
+      match size_hint {
+        Some(hint) =>
+          match infer_array_expected_from_uses(
+            hint, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx,
+          ) {
+            Some(ty) => Some(ty)
+            None =>
+              infer_array_expected_from_uses(
+                next, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx,
+              )
+          }
+        None =>
+          infer_array_expected_from_uses(
+            next, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx,
+          )
+      }
     SLet(name, ann_opt, init, body)
     | SLetMut(name, ann_opt, init, body) =>
       match infer_array_expected_from_uses(
@@ -15137,6 +15167,28 @@ fn check_enum_constr(
             }
           }
           _ => ()
+        }
+      }
+      // A parameterless generic variant (`None`) in a `break`
+      // value with no enclosing `expected` gets a placeholder
+      // instance: the enclosing `is_iterator` loop unifies it
+      // with a sibling break's concrete type and re-checks the
+      // body with `pending_break_hint`. Outside a `break`, the
+      // missing type parameter is still an error.
+      if arguments.length() == 0 && ctx.in_break_value &&
+        expected is None {
+        let mut any_missing = false
+        for type_param in generic_decl.type_params {
+          if !bindings.contains(type_param) {
+            any_missing = true
+          }
+        }
+        if any_missing {
+          let placeholder = generic_name + "__break_unresolved"
+          return mk(
+            TEEnumConstr(placeholder, variant, typed_args),
+            ResEnum(placeholder),
+          )
         }
       }
       for type_param in generic_decl.type_params {
@@ -25839,6 +25891,10 @@ fn check_expr_mut_try(
       let mut saw_false = false
       let last_index = cases.length() - 1
       let seen_variants : Array[String] = []
+      // Unguarded constructor cases with their (merged) payload
+      // patterns, for recursive exhaustiveness: `Some(Leaf(..))`
+      // plus `Some(Node(..))` jointly cover `Some`.
+      let seen_variant_cases : Array[(String, Array[SubPattern])] = []
       for i, case_ in cases {
         let pattern = case_.pattern
         check_pattern(pattern, scrutinee_ty, ctx)
@@ -25866,10 +25922,14 @@ fn check_expr_mut_try(
               SPConstr(_, _, _)
               | SPLabelledConstr(_, _, _, _)
               | SPOr(_)
-              | SPAlias(_, _) =>
+              | SPAlias(_, _) => {
                 record_variant_coverage(
                   pattern, scrutinee_ty, seen_variants, ctx,
                 )
+                record_variant_case(
+                  pattern, scrutinee_ty, seen_variant_cases, ctx,
+                )
+              }
               SPIntLit(value) => {
                 let normalized = match scrutinee_ty {
                   TyInt16 => Int16::from_int(value).to_int()
@@ -26023,6 +26083,59 @@ fn check_expr_mut_try(
         let body_env = env.copy()
         bind_pattern(pattern, scrutinee_ty, body_env, ctx)
         let case_mut = mut_env.copy()
+        // An `expr is pat` guard extracts as the two-case
+        // `match expr { pat => true; _ => false }` (ast `Is`
+        // arm); its pattern's bindings are in scope for the
+        // case body when the guard matches, mirroring the
+        // `If(Is(...))` desugar. Hoist them into `body_env`
+        // before checking the guard and body: the guard itself
+        // still lowers to the same Bool match, so a failed
+        // guard falls through to the next case as before.
+        match case_.guard_ {
+          Some(SMatch(guard_scrutinee, guard_cases)) if guard_cases.length() ==
+            2 =>
+            match (guard_cases[0].guard_, guard_cases[1].guard_) {
+              (None, None) =>
+                match (guard_cases[0].pattern, guard_cases[1].pattern) {
+                  (guard_pattern, SPWild) =>
+                    match (guard_cases[0].body, guard_cases[1].body) {
+                      (SBoolLit(true), SBoolLit(false)) => {
+                        let guard_scrut_typed = check_expr_mut_try(
+                          guard_scrutinee,
+                          env,
+                          mut_env,
+                          loops,
+                          sigs,
+                          ret_ty,
+                          generic,
+                          records,
+                          seen,
+                          effects,
+                          resume_ty,
+                          ctx,
+                          None,
+                          in_try,
+                        )
+                        let guard_scrut_ty = match guard_scrut_typed.ty {
+                          ResUnit | ResFn(_, _, _) => TyError
+                          _ => res_to_ty(guard_scrut_typed.ty)
+                        }
+                        check_pattern(guard_pattern, guard_scrut_ty, ctx)
+                        bind_pattern(guard_pattern, guard_scrut_ty, body_env, ctx)
+                        let guard_bound : Array[String] = []
+                        collect_pattern_bindings(guard_pattern, guard_bound)
+                        seed_mut_field_bindings(
+                          guard_bound, body_env, mut_env, ctx,
+                        )
+                      }
+                      _ => ()
+                    }
+                  _ => ()
+                }
+              _ => ()
+            }
+          _ => ()
+        }
         let case_bound : Array[String] = []
         collect_pattern_bindings(pattern, case_bound)
         seed_mut_field_bindings(case_bound, body_env, case_mut, ctx)
@@ -26129,11 +26242,16 @@ fn check_expr_mut_try(
                   "internal typecheck error: unknown enum '\{enum_name}'",
                 )
             }
-            for variant in decl.variants {
-              if !seen_variants.contains(variant.name) {
-                raise FrontendError(
-                  "non-exhaustive match on '\{enum_name}': variant '\{variant.name}' is not covered",
-                )
+            if !variant_cases_cover(enum_name, seen_variant_cases, ctx) {
+              for variant in decl.variants {
+                if !seen_variants.contains(variant.name) &&
+                  !variant_case_covers_payloads(
+                    variant, enum_name, seen_variant_cases, ctx,
+                  ) {
+                  raise FrontendError(
+                    "non-exhaustive match on '\{enum_name}': variant '\{variant.name}' is not covered",
+                  )
+                }
               }
             }
           }
@@ -27028,7 +27146,7 @@ fn check_expr_mut_try(
         }
         None => None
       }
-      let body_typed = check_expr_mut_try(
+      let mut body_typed = check_expr_mut_try(
         body,
         loop_env,
         loop_mut,
@@ -27145,6 +27263,67 @@ fn check_expr_mut_try(
       // for breaks: typecheck already pushed the loop context
       // there, so a break in the step (core allows it) is
       // collected too.
+      // An `is_iterator` body whose only `break` values are
+      // parameterless generic variants (`break None` beside
+      // `break Some(x)`) first checks with placeholder instance
+      // types; unify the concrete break types, then re-check the
+      // body once with the unified type as `pending_break_hint`
+      // so the placeholders resolve. Steps are re-checked too,
+      // since a break in a step (core allows it) is collected
+      // alongside the body's.
+      if is_iterator && else_typed is None {
+        let first_break_types : Array[ResTy] = []
+        collect_break_types(body_typed, label, first_break_types)
+        for (_, step) in step_typed {
+          collect_break_types(step, label, first_break_types)
+        }
+        let mut saw_placeholder = false
+        let mut concrete : ResTy? = None
+        for break_ty in first_break_types {
+          match break_ty {
+            ResEnum(name) if name.ends_with("__break_unresolved") =>
+              saw_placeholder = true
+            _ =>
+              match concrete {
+                None => concrete = Some(break_ty)
+                Some(current) =>
+                  if !res_eq(current, break_ty) {
+                    raise FrontendError(
+                      "for loop: break values have incompatible types \{res_name(current)} and \{res_name(break_ty)}",
+                    )
+                  }
+              }
+          }
+        }
+        match (saw_placeholder, concrete) {
+          (true, None) =>
+            raise FrontendError(
+              "cannot infer type parameter 'T' of enum 'Option': no variant argument determines it",
+            )
+          (true, Some(hint)) => {
+            let saved_hint = ctx.pending_break_hint
+            ctx.pending_break_hint = Some(hint)
+            body_typed = check_expr_mut_try(
+              body,
+              loop_env,
+              loop_mut,
+              body_loops,
+              sigs,
+              ret_ty,
+              generic,
+              records,
+              seen,
+              effects,
+              resume_ty,
+              ctx,
+              None,
+              in_try,
+            )
+            ctx.pending_break_hint = saved_hint
+          }
+          _ => ()
+        }
+      }
       let result_ty = match else_typed {
         None =>
           if is_iterator {
@@ -28005,13 +28184,22 @@ fn check_expr_mut_try(
     SBreak(value_opt, label) => {
       resolve_loop_target(label, loops, "break")
       let value_typed = match value_opt {
-        Some(value) =>
-          Some(
-            check_expr_mut_try(
-              value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-              resume_ty, ctx, expected, in_try,
-            ),
+        Some(value) => {
+          let saved_break = ctx.in_break_value
+          let saved_hint = ctx.pending_break_hint
+          ctx.in_break_value = true
+          let break_expected = match ctx.pending_break_hint {
+            Some(hint) => Some(hint)
+            None => expected
+          }
+          let typed = check_expr_mut_try(
+            value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, break_expected, in_try,
           )
+          ctx.in_break_value = saved_break
+          ctx.pending_break_hint = saved_hint
+          Some(typed)
+        }
         None => None
       }
       // A break value of `ResNever` (e.g. `break return ...`) never
@@ -44493,10 +44681,305 @@ fn canonical_variant_name(
 }
 
 ///|
+/// Whether a constructor pattern's payloads are all
+/// constructor-agnostic (wildcard / binding / alias). A
+/// constructor payload leaves only some values of the payload
+/// type uncovered, so the outer variant is not fully covered
+/// (`Some(Leaf(x))` does not cover `Some(Node(..))`).
+fn constructor_payloads_catchall(pattern : SubPattern) -> Bool {
+  match pattern {
+    SPConstr(_, args, _) => {
+      let mut index = 0
+      while index < args.length() {
+        if !constructor_payload_catchall(args[index]) {
+          return false
+        }
+        index = index + 1
+      }
+      true
+    }
+    SPLabelledConstr(_, args, labelled, _) => {
+      let mut index = 0
+      while index < args.length() {
+        if !constructor_payload_catchall(args[index]) {
+          return false
+        }
+        index = index + 1
+      }
+      index = 0
+      while index < labelled.length() {
+        if !constructor_payload_catchall(labelled[index].1) {
+          return false
+        }
+        index = index + 1
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// Whether a single payload pattern matches every value of its
+/// type regardless of which constructor it has: a wildcard, a
+/// binding, an alias of one, or a tuple / array / record whose
+/// elements are all such. A constructor pattern is not
+/// constructor-agnostic even when its own payloads are all
+/// bindings.
+fn constructor_payload_catchall(pattern : SubPattern) -> Bool {
+  match pattern {
+    SPWild | SPBind(_) => true
+    SPAlias(inner, _) => constructor_payload_catchall(inner)
+    SPTuple(elems) => {
+      let mut index = 0
+      while index < elems.length() {
+        if !constructor_payload_catchall(elems[index]) {
+          return false
+        }
+        index = index + 1
+      }
+      true
+    }
+    SPArray(prefix, suffix, _) => {
+      let mut index = 0
+      while index < prefix.length() {
+        if !constructor_payload_catchall(prefix[index]) {
+          return false
+        }
+        index = index + 1
+      }
+      index = 0
+      while index < suffix.length() {
+        if !constructor_payload_catchall(suffix[index]) {
+          return false
+        }
+        index = index + 1
+      }
+      true
+    }
+    SPRecord(fields, _) => {
+      let mut index = 0
+      while index < fields.length() {
+        if !constructor_payload_catchall(fields[index].1) {
+          return false
+        }
+        index = index + 1
+      }
+      true
+    }
+    SPMap(entries, _) => {
+      let mut index = 0
+      while index < entries.length() {
+        if !entries[index].2 || !constructor_payload_catchall(entries[index].1) {
+          return false
+        }
+        index = index + 1
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// Record an unguarded constructor case's `(variant, merged
+/// payload patterns)` for recursive exhaustiveness checking;
+/// `SPOr` branches record individually. Patterns whose payloads
+/// cannot be merged against the scrutinee enum are skipped
+/// (the case was already checked by `check_pattern`).
+fn record_variant_case(
+  pattern : SubPattern,
+  scrutinee_ty : Ty,
+  cases : Array[(String, Array[SubPattern])],
+  ctx : CheckCtx,
+) -> Unit {
+  match pattern {
+    SPConstr(variant, args, _) => cases.push((variant, args))
+    SPLabelledConstr(variant, pos_pats, labelled_pats, _) =>
+      match scrutinee_ty {
+        TyEnum(enum_name) =>
+          try {
+            let decl = ctx.enums.get(enum_name).unwrap()
+            let variant_decl = find_variant(decl, variant).unwrap()
+            cases.push((
+              variant,
+              merge_pattern_args(
+                variant, pos_pats, labelled_pats, variant_decl.arg_labels,
+              ),
+            ))
+          } catch {
+            FrontendError(_) => ()
+          }
+        _ => ()
+      }
+    SPOr(branches) =>
+      for branch in branches {
+        record_variant_case(branch, scrutinee_ty, cases, ctx)
+      }
+    SPAlias(inner, _) => record_variant_case(inner, scrutinee_ty, cases, ctx)
+    _ => ()
+  }
+}
+
+///|
+/// Whether the recorded cases cover `variant` of `enum_name`
+/// through their payloads alone (every payload position of the
+/// variant covered by the cases naming it).
+fn variant_case_covers_payloads(
+  variant : SubVariant,
+  enum_name : String,
+  cases : Array[(String, Array[SubPattern])],
+  ctx : CheckCtx,
+) -> Bool {
+  let variant_payloads : Array[Array[SubPattern]] = []
+  for (name, payloads) in cases {
+    if canonical_variant_name(name, TyEnum(enum_name), ctx) == variant.name {
+      variant_payloads.push(payloads)
+    }
+  }
+  if variant_payloads.length() == 0 {
+    return false
+  }
+  let mut position = 0
+  while position < variant.args.length() {
+    let arg_ty = try {
+      resolve_decl_ty(variant.args[position], ctx)
+    } catch {
+      FrontendError(_) => TyError
+    }
+    let position_patterns : Array[SubPattern] = []
+    for payloads in variant_payloads {
+      if position < payloads.length() {
+        position_patterns.push(payloads[position])
+      }
+    }
+    if !payload_patterns_cover(arg_ty, position_patterns, ctx) {
+      return false
+    }
+    position = position + 1
+  }
+  true
+}
+
+///|
+/// Whether the unguarded constructor patterns in `cases`
+/// jointly cover every value of the enum `enum_name`: each
+/// variant is covered when some case matches it with
+/// constructor-agnostic payloads, or when the cases' payloads
+/// for that variant recursively cover the payload type (so
+/// `Some(Leaf(..))` plus `Some(Node(..))` covers `Some`).
+/// `cases` holds `(variant, merged payload patterns)` for
+/// unguarded constructor cases only; guarded cases may fail
+/// their guard and fall through, so they cover nothing.
+fn variant_cases_cover(
+  enum_name : String,
+  cases : Array[(String, Array[SubPattern])],
+  ctx : CheckCtx,
+) -> Bool {
+  match ctx.enums.get(enum_name) {
+    Some(decl) => {
+      for variant in decl.variants {
+        let mut covered = false
+        for (name, payloads) in cases {
+          if canonical_variant_name(name, TyEnum(enum_name), ctx) ==
+            variant.name &&
+            payloads.all(fn(p) { constructor_payload_catchall(p) }) {
+            covered = true
+            break
+          }
+        }
+        if !covered &&
+          !variant_case_covers_payloads(variant, enum_name, cases, ctx) {
+          return false
+        }
+      }
+      true
+    }
+    None => false
+  }
+}
+
+///|
+/// Whether the payload patterns jointly cover every value of
+/// `ty`: a constructor-agnostic pattern covers everything;
+/// constructor patterns cover their variant, and when every
+/// variant of an enum payload type is covered (recursively)
+/// the payload type is covered. Other types need a
+/// constructor-agnostic pattern.
+fn payload_patterns_cover(
+  ty : Ty,
+  patterns : Array[SubPattern],
+  ctx : CheckCtx,
+) -> Bool {
+  for pattern in patterns {
+    match pattern {
+      SPWild | SPBind(_) => return true
+      SPAlias(inner, _) =>
+        match inner {
+          SPWild | SPBind(_) => return true
+          _ => ()
+        }
+      _ => ()
+    }
+  }
+  match ty {
+    TyEnum(enum_name) => {
+      let variant_cases : Array[(String, Array[SubPattern])] = []
+      for pattern in patterns {
+        match pattern {
+          SPConstr(variant, args, _) =>
+            variant_cases.push((variant, args))
+          SPLabelledConstr(variant, pos_pats, labelled_pats, _) =>
+            try {
+              let decl = ctx.enums.get(enum_name).unwrap()
+              let variant_decl = find_variant(decl, variant).unwrap()
+              variant_cases.push((
+                variant,
+                merge_pattern_args(
+                  variant, pos_pats, labelled_pats, variant_decl.arg_labels,
+                ),
+              ))
+            } catch {
+              FrontendError(_) => ()
+            }
+          SPAlias(inner, _) => {
+            match inner {
+              SPConstr(variant, args, _) =>
+                variant_cases.push((variant, args))
+              SPLabelledConstr(variant, pos_pats, labelled_pats, _) =>
+                try {
+                  let decl = ctx.enums.get(enum_name).unwrap()
+                  let variant_decl = find_variant(decl, variant).unwrap()
+                  variant_cases.push((
+                    variant,
+                    merge_pattern_args(
+                      variant, pos_pats, labelled_pats, variant_decl.arg_labels,
+                    ),
+                  ))
+                } catch {
+                  FrontendError(_) => ()
+                }
+              _ => ()
+            }
+          }
+          _ => ()
+        }
+      }
+      if variant_cases.length() == 0 {
+        return false
+      }
+      variant_cases_cover(enum_name, variant_cases, ctx)
+    }
+    _ => false
+  }
+}
+
+///|
 /// Record an unguarded constructor (or `or`-pattern) case's
 /// variant coverage, rejecting a variant already covered by an
-/// earlier case. Only catchall patterns count: a constructor
-/// with a non-catchall payload leaves other payloads uncovered.
+/// earlier case. Only patterns whose payloads are all
+/// constructor-agnostic count: a constructor with a
+/// discriminating payload leaves other payloads uncovered.
 fn record_variant_coverage(
   pattern : SubPattern,
   scrutinee_ty : Ty,
@@ -44504,7 +44987,7 @@ fn record_variant_coverage(
   ctx : CheckCtx,
 ) -> Unit raise FrontendError {
   match pattern {
-    SPConstr(variant, _, _) if is_catchall_pattern(pattern) => {
+    SPConstr(variant, _, _) if constructor_payloads_catchall(pattern) => {
       let canonical = canonical_variant_name(variant, scrutinee_ty, ctx)
       if seen.contains(canonical) {
         raise FrontendError(
@@ -44513,7 +44996,9 @@ fn record_variant_coverage(
       }
       seen.push(canonical)
     }
-    SPLabelledConstr(variant, _, _, _) if is_catchall_pattern(pattern) => {
+    SPLabelledConstr(variant, _, _, _) if constructor_payloads_catchall(
+      pattern,
+    ) => {
       let canonical = canonical_variant_name(variant, scrutinee_ty, ctx)
       if seen.contains(canonical) {
         raise FrontendError(
@@ -44548,7 +45033,7 @@ fn record_variant_coverage_in_or(
   ctx : CheckCtx,
 ) -> Unit raise FrontendError {
   match pattern {
-    SPConstr(variant, _, _) if is_catchall_pattern(pattern) => {
+    SPConstr(variant, _, _) if constructor_payloads_catchall(pattern) => {
       let canonical = canonical_variant_name(variant, scrutinee_ty, ctx)
       if seen.contains(canonical) {
         raise FrontendError(
@@ -44559,7 +45044,9 @@ fn record_variant_coverage_in_or(
         local.push(canonical)
       }
     }
-    SPLabelledConstr(variant, _, _, _) if is_catchall_pattern(pattern) => {
+    SPLabelledConstr(variant, _, _, _) if constructor_payloads_catchall(
+      pattern,
+    ) => {
       let canonical = canonical_variant_name(variant, scrutinee_ty, ctx)
       if seen.contains(canonical) {
         raise FrontendError(
@@ -45212,6 +45699,8 @@ fn check_program(
       deferred_binder_tys: Map([]),
       deferred_binder_names: [],
       current_body: None,
+      in_break_value: false,
+      pending_break_hint: None,
     })
   }
   let impls : Map[String, SubImpl] = Map([])
@@ -45605,6 +46094,8 @@ fn check_program(
     deferred_binder_tys: Map([]),
     deferred_binder_names: [],
     current_body: None,
+    in_break_value: false,
+    pending_break_hint: None,
   }
   let sigs : Map[String, FuncSig] = Map([])
   let generic : Map[String, SubFunc] = Map([])
