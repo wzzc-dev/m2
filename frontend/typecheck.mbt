@@ -20210,9 +20210,14 @@ fn check_expr_mut_try(
           }
         _ => ()
       }
+      // The receiver is checked without the enclosing `expected`:
+      // a char literal receiver in an `Int`-expected position
+      // (`'A'.to_string().length()` in an `-> Int` function) must
+      // stay `ResChar` and use the char conversion, not be
+      // re-typed as an integer literal and rendered in decimal.
       let typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        resume_ty, ctx, None, in_try,
       )
       match
         try_declared_builtin_method(

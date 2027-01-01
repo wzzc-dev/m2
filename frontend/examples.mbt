@@ -3331,10 +3331,7 @@ pub fn acceptance_source() -> String {
     #|}
     #|
     #|fn byte_to_char() -> Int {
-    #|  match b'A'.to_char() {
-    #|    Some(c) => c.to_int()
-    #|    None => -1
-    #|  }
+    #|  b'A'.to_char().to_int()
     #|}
     #|
     #|fn char_array_sum() -> Int {
