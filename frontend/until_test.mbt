@@ -186,7 +186,7 @@ test "until: delegation to a closure-ified Iter-returning callee is accepted" {
 test "until: delegation to a non-construction callee is still rejected" {
   expect_failure(
     (
-      #|fn source(xs : Array[Int32]) -> Iter[Int32] { xs.iter() }
+      #|fn source(xs : Array[Int32]) -> Array[Int32] { xs }
       #|fn wrap(xs : Array[Int32]) -> Iter[Int32] { source(xs) }
     ),
     "Iter return type",

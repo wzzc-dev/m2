@@ -5070,6 +5070,22 @@ fn subexpr_is_iter_constr_only(expr : SubExpr?, gate : IterConstrGate) -> Bool {
   match expr {
     Some(SIterConstr(_, _)) => true
     Some(SIterEmpty) => true
+    // `.iter()` / `.iter2()` on a container (or, for `.iter2()`,
+    // on an Iter): `TEIter`/`TEIter2` lowering builds a source
+    // cursor that the next-closure synthesis in
+    // `lower_iter_source_as_closure` turns into a heap-allocated
+    // `() -> Option[T]` next-closure, so both are constructor-only
+    // regardless of the target shape.
+    Some(SIter(_)) => true
+    Some(SIter2(_)) => true
+    // `self.iter()` on a bare variable receiver extracts as
+    // `SContainerIter` (Array/String/view disambiguation at
+    // typecheck). Every disambiguation is a constructor shape
+    // now: `TEIter` sources and the `let mut` map/set drains
+    // (`TEHashMapIter`/`TEHashSetIter`) all become next-closures
+    // via `lower_iter_source_as_closure`. Invalid receivers are
+    // still rejected by the `SContainerIter` arm's typecheck.
+    Some(SContainerIter(_)) => true
     Some(SIf(_, then_expr, else_expr)) => {
       let then_ok = subexpr_is_iter_constr_only(Some(then_expr), gate)
       match else_expr {
@@ -16821,68 +16837,88 @@ fn check_expr_mut_try(
       }
     }
     SContainerIter(name) =>
+      // The next-closure synthesis (`lower_iter_source_as_closure`)
+      // wraps each pull in `Option[T]`, so register the instance
+      // for every shape here — the `SIter` arm does the same.
       match mut_env.get(name) {
-        Some(TyMap(key, value)) =>
+        Some(TyMap(key, value)) => {
+          ensure_instance("Option", false, [TyTuple([key, value])], ctx)
           mk(
             TEHashMapIter(name),
             ResIter(ResTuple([ty_to_res(key), ty_to_res(value)])),
           )
-        Some(TySet(elem)) => mk(TEHashSetIter(name), ResIter(ty_to_res(elem)))
+        }
+        Some(TySet(elem)) => {
+          ensure_instance("Option", false, [elem], ctx)
+          mk(TEHashSetIter(name), ResIter(ty_to_res(elem)))
+        }
         // A `let mut` `ArrayView` binding is an ordinary view
         // receiver, not a container: the drain takes a fresh owned
         // reference and drops it, like a plain `let` binding.
-        Some(TyArrayView(elem)) =>
+        Some(TyArrayView(elem)) => {
+          ensure_instance("Option", false, [elem], ctx)
           mk(
             TEIter(mk(TEVar(name), ty_to_res(TyArrayView(elem)))),
             ResIter(ty_to_res(elem)),
           )
+        }
         // `MutArrayView::iter` (core `builtin/mutarrayview.mbt`):
         // same shape as the `ArrayView` case, over the writable
         // view's `{ buf, start, length }`; the drain drops the fresh
         // reference via `mb_drop_mut_array_view`.
-        Some(TyMutArrayView(elem)) =>
+        Some(TyMutArrayView(elem)) => {
+          ensure_instance("Option", false, [elem], ctx)
           mk(
             TEIter(mk(TEVar(name), ty_to_res(TyMutArrayView(elem)))),
             ResIter(ty_to_res(elem)),
           )
+        }
         // Not a `let mut` container: a plain variable receiver is
         // the ordinary `Array::iter` case (the extractor routes
         // every `SVar` receiver here; non-`let mut` containers and
         // arrays land in `env`).
         _ =>
           match env.get(name) {
-            Some(TyArray(elem)) =>
+            Some(TyArray(elem)) => {
+              ensure_instance("Option", false, [elem], ctx)
               mk(
                 TEIter(mk(TEVar(name), ty_to_res(TyArray(elem)))),
                 ResIter(ty_to_res(elem)),
               )
+            }
             // `String::iter` (core `builtin/string.mbt`): a lazy
             // `Iter[Char]` over Unicode code points, merging UTF-16
             // surrogate pairs into one `Char` (see `IterString` in
             // lowering). The receiver is a fresh owned reference from
             // `lower_as_value`, held by the drain for the whole pull
             // loop (the `let mut` slot itself is never written).
-            Some(TyString) =>
+            Some(TyString) => {
+              ensure_instance("Option", false, [TyChar], ctx)
               mk(TEIter(mk(TEVar(name), ResString)), ResIter(ResChar))
+            }
             // `ArrayView::iter` (core `builtin/arrayview.mbt`): lazy
             // `Iter[T]` over the view's `buf[start..start+length]`.
             // The receiver takes a fresh owned reference in setup
             // and is dropped by the drain (see `IterView` in
             // lowering).
-            Some(TyArrayView(elem)) =>
+            Some(TyArrayView(elem)) => {
+              ensure_instance("Option", false, [elem], ctx)
               mk(
                 TEIter(mk(TEVar(name), ty_to_res(TyArrayView(elem)))),
                 ResIter(ty_to_res(elem)),
               )
+            }
             // `MutArrayView::iter` (core `builtin/mutarrayview.mbt`):
             // same shape as the `ArrayView` case, over the writable
             // view's `{ buf, start, length }`; the drain drops the
             // fresh reference via `mb_drop_mut_array_view`.
-            Some(TyMutArrayView(elem)) =>
+            Some(TyMutArrayView(elem)) => {
+              ensure_instance("Option", false, [elem], ctx)
               mk(
                 TEIter(mk(TEVar(name), ty_to_res(TyMutArrayView(elem)))),
                 ResIter(ty_to_res(elem)),
               )
+            }
             Some(ty) =>
               raise FrontendError(
                 "'.iter()' receiver '\{name}' must be an Array, HashMap, HashSet, String, ArrayView or MutArrayView in the subset, found \{ty_name(ty)}",
@@ -18066,23 +18102,38 @@ fn check_expr_mut_try(
       // `xs.iter()` (core `Array::iter`): a lazy `Iter[T]` over the
       // array. The iterator is an expression-only value: it may not
       // be bound, passed or returned, so it is consumed exactly
-      // once by construction (see `require_not_iter`).
+      // once by construction (see `require_not_iter`). When the
+      // result is returned from a function, lowering synthesizes a
+      // next-closure whose `Some`/`None` values need the
+      // `Option[T]` instance registered (see `SIterEmpty`).
       let target_typed = check_expr_mut_try(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
-        ResArray(elem) => mk(TEIter(target_typed), ResIter(elem))
+        ResArray(elem) => {
+          ensure_instance("Option", false, [res_to_ty(elem)], ctx)
+          mk(TEIter(target_typed), ResIter(elem))
+        }
         // `String::iter` (core `builtin/string.mbt`): lazy
         // `Iter[Char]` over Unicode code points.
-        ResString => mk(TEIter(target_typed), ResIter(ResChar))
+        ResString => {
+          ensure_instance("Option", false, [TyChar], ctx)
+          mk(TEIter(target_typed), ResIter(ResChar))
+        }
         // `ArrayView::iter` (core `builtin/arrayview.mbt`): lazy
         // `Iter[T]` over the view's `buf[start..start+length]`.
-        ResArrayView(elem) => mk(TEIter(target_typed), ResIter(elem))
+        ResArrayView(elem) => {
+          ensure_instance("Option", false, [res_to_ty(elem)], ctx)
+          mk(TEIter(target_typed), ResIter(elem))
+        }
         // `MutArrayView::iter` (core `builtin/mutarrayview.mbt`):
         // lazy `Iter[T]` over the writable view's
         // `buf[start..start+length]`.
-        ResMutArrayView(elem) => mk(TEIter(target_typed), ResIter(elem))
+        ResMutArrayView(elem) => {
+          ensure_instance("Option", false, [res_to_ty(elem)], ctx)
+          mk(TEIter(target_typed), ResIter(elem))
+        }
         ResNever =>
           raise FrontendError("'.iter()' target: expression never returns")
         other =>
@@ -18126,23 +18177,56 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       match target_typed.ty {
-        ResArray(elem) =>
+        // The synthesized next-closure yields `Option[(Int32, T)]`
+        // pairs, so the `Option` instance for the pair shape is
+        // registered here (see `SIterEmpty`).
+        ResArray(elem) => {
+          ensure_instance(
+            "Option", false, [TyTuple([TyInt, res_to_ty(elem)])], ctx,
+          )
           mk(TEIter2(target_typed), ResIter(ResTuple([ResInt, elem])))
-        ResArrayView(elem) =>
+        }
+        ResArrayView(elem) => {
+          ensure_instance(
+            "Option", false, [TyTuple([TyInt, res_to_ty(elem)])], ctx,
+          )
           mk(TEIter2(target_typed), ResIter(ResTuple([ResInt, elem])))
-        ResMutArrayView(elem) =>
+        }
+        ResMutArrayView(elem) => {
+          ensure_instance(
+            "Option", false, [TyTuple([TyInt, res_to_ty(elem)])], ctx,
+          )
           mk(TEIter2(target_typed), ResIter(ResTuple([ResInt, elem])))
-        ResFixedArray(elem) =>
+        }
+        ResFixedArray(elem) => {
+          ensure_instance(
+            "Option", false, [TyTuple([TyInt, res_to_ty(elem)])], ctx,
+          )
           mk(TEIter2(target_typed), ResIter(ResTuple([ResInt, elem])))
-        ResBytes =>
+        }
+        ResBytes => {
+          ensure_instance("Option", false, [TyTuple([TyInt, TyByte])], ctx)
           mk(TEIter2(target_typed), ResIter(ResTuple([ResInt, ResByte])))
-        ResBytesView =>
+        }
+        ResBytesView => {
+          ensure_instance("Option", false, [TyTuple([TyInt, TyByte])], ctx)
           mk(TEIter2(target_typed), ResIter(ResTuple([ResInt, ResByte])))
+        }
+        // `Iter::iter2` (core): index a lazy iterator — the
+        // next-closure pulls one element and pairs it with a
+        // running counter. Lowered as `IterIndexedIter` over the
+        // inner iterator's next-closure.
+        ResIter(elem) => {
+          ensure_instance(
+            "Option", false, [TyTuple([TyInt, res_to_ty(elem)])], ctx,
+          )
+          mk(TEIter2(target_typed), ResIter(ResTuple([ResInt, elem])))
+        }
         ResNever =>
           raise FrontendError("'.iter2()' target: expression never returns")
         other =>
           raise FrontendError(
-            "'.iter2()' target: expected an Array, ArrayView, MutArrayView, FixedArray, Bytes or BytesView type, found \{res_name(other)}",
+            "'.iter2()' target: expected an Array, ArrayView, MutArrayView, FixedArray, Bytes, BytesView or Iter type, found \{res_name(other)}",
           )
       }
     }

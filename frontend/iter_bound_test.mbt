@@ -246,15 +246,22 @@ test "bound Iter over a second for is exhausted" {
 }
 
 ///|
-test "Iter return type is rejected: cursors cannot cross a function boundary" {
-  expect_failure(
+test "Iter return over an array parameter compiles" {
+  let ir = ir_of(
     (
       #|fn f(xs : Array[Int]) -> Iter[Int] {
       #|  xs.iter()
       #|}
+      #|fn collect(xs : Array[Int]) -> Int {
+      #|  let mut n = 0
+      #|  for _ in f(xs) {
+      #|    n = n + 1
+      #|  }
+      #|  n
+      #|}
     ),
-    "has an Iter return type; Iter values are local cursors",
   )
+  assert_has(ir, "define ptr @f")
 }
 
 ///|

@@ -254,11 +254,18 @@ test "pkg-b6: Iter-returning function with an Iter < | next body closure-ifies" 
 }
 
 ///|
-test "pkg-b6: Iter-returning function over a source iterator is still rejected" {
-  expect_failure(
+test "pkg-b6: Iter-returning function over a source iterator compiles" {
+  let ir = ir_of(
     (
       #|fn f(xs : Array[Int]) -> Iter[Int] { xs.iter() }
+      #|fn collect(xs : Array[Int]) -> Int {
+      #|  let mut n = 0
+      #|  for _ in f(xs) {
+      #|    n = n + 1
+      #|  }
+      #|  n
+      #|}
     ),
-    "Iter return type",
   )
+  assert_has(ir, "define ptr @f")
 }

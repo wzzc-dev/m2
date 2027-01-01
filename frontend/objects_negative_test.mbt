@@ -87,7 +87,7 @@ test "errors: unsupported array and string constructs" {
   // concatenates Iter sources. An iterator spread form with a
   // non-Iter spread source is rejected at the Iter binding guard.
   expect_failure(
-    "fn f() -> Array[Int] { [|..[1, 2]|] }", "Iter values are single-pass and cannot be bound",
+    "fn f() -> Array[Int] { [|..[1, 2]|] }", "expected Array[Int], found Iter[Int]",
   )
   expect_failure(
     "fn f() -> Int { [for i, j in 0..<3 => i].length() }", "list comprehension over an Iter supports only a single loop variable",

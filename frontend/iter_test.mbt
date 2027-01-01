@@ -127,15 +127,15 @@ test "binding an Iter value lowers through a persistent cursor" {
 }
 
 ///|
-test "Iter type annotation is rejected" {
-  let message = failure_of(
+test "Iter return over an array literal compiles" {
+  let ir = ir_of(
     (
       #|fn f() -> Iter[Int] {
       #|  [1, 2, 3].iter()
       #|}
     ),
   )
-  assert_has(message, "Iter")
+  assert_has(ir, "define ptr @f")
 }
 
 ///|
@@ -848,7 +848,7 @@ test "iter2 empty source lowers through the indexed pull" {
 ///|
 test "iter2 on a String receiver is rejected" {
   expect_failure(
-    "fn f() -> Int { \"abc\".iter2().count() }", "'.iter2()' target: expected an Array, ArrayView, MutArrayView, FixedArray, Bytes or BytesView type",
+    "fn f() -> Int { \"abc\".iter2().count() }", "'.iter2()' target: expected an Array, ArrayView, MutArrayView, FixedArray, Bytes, BytesView or Iter type",
   )
 }
 
@@ -856,7 +856,7 @@ test "iter2 on a String receiver is rejected" {
 test "iter2 on a HashMap receiver is rejected" {
   expect_failure(
     "fn f() -> Int { let mut m : HashMap[Int, Int] = HashMap([])\n m.iter2().count() }",
-    "'.iter2()' target: expected an Array, ArrayView, MutArrayView, FixedArray, Bytes or BytesView type",
+    "'.iter2()' target: expected an Array, ArrayView, MutArrayView, FixedArray, Bytes, BytesView or Iter type",
   )
 }
 

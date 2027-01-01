@@ -30402,6 +30402,15 @@ priv enum IterSource {
     ResTy,
     ResTy,
   )
+  /// `it.iter2()` on an `Iter[T]` (core `Iter::iter2`): the inner
+  /// iterator's next-closure (`inner_next_ptr`) is called on each
+  /// pull and the element is paired with the running counter in
+  /// `idx_slot`. `inner_next_ptr` is the inner next-closure value
+  /// owned by the synthesized wrapping next-closure's environment
+  /// (the setup transfer below); the drain releases nothing for
+  /// it — the closure's own drop decrefs the environment, which
+  /// decrefs the captured next-closure.
+  IterIndexedIter(&@IR.Value, &@IR.Value, ResTy)
 }
 
 ///|
@@ -30427,71 +30436,9 @@ fn Lowerer::setup_iter_source(
       let array_ptr = self.lower_as_value(
         target, env, mut_env, loops, "'.iter()' target",
       )
-      let is_array_shell = match target.ty {
-        ResArray(_) => true
-        _ => false
-      }
-      let len_value = if is_array_shell {
-        self.array_len_value(array_ptr)
-      } else {
-        self.builder.createLoad(self.i32_ty, self.header_meta_ptr(array_ptr))
-      }
-      let idx_slot = self.builder.createAlloca(
-        self.i32_ty,
-        name=self.fresh_name("iter_idx"),
+      self.setup_iter_source_from_value(
+        target.ty, elem_ty, array_ptr,
       )
-      let _ = self.builder.createStore(
-        (self.ctx.getConstInt32(0) : &@IR.Value),
-        idx_slot,
-      )
-      // `String::iter` (core `builtin/string.mbt`): the element is a
-      // `Char` (Unicode code point), not a UTF-16 code unit; the
-      // drain merges surrogate pairs (see `iter_pull_source`). The
-      // receiver type decides, not the element type (`Array[Char]`
-      // also yields `Char` but walks one code unit per element).
-      // `ArrayView::iter` (core `builtin/arrayview.mbt`) /
-      // `MutArrayView::iter` (core `builtin/mutarrayview.mbt`): walk
-      // the view's `buf[start..start+length]`; `start` and `length`
-      // come from view fields 1 and 2, and the fresh view reference
-      // is dropped by the drain (`iter_cursor_cleanup`) via the
-      // view's own type.
-      match target.ty {
-        ResString => (IterString(array_ptr, len_value, idx_slot), elem_ty)
-        ResArrayView(_) | ResMutArrayView(_) => {
-          let buf_ptr = self.builder.createLoad(
-            self.ptr_ty,
-            self.view_field_ptr(array_ptr, 0, self.ptr_ty),
-          )
-          let start = self.builder.createLoad(
-            self.i32_ty,
-            self.view_field_ptr(array_ptr, 1, self.i32_ty),
-          )
-          let view_len = self.builder.createLoad(
-            self.i32_ty,
-            self.view_field_ptr(array_ptr, 2, self.i32_ty),
-          )
-          (
-            IterView(
-              array_ptr,
-              buf_ptr,
-              start,
-              view_len,
-              idx_slot,
-              false,
-              target.ty,
-            ),
-            elem_ty,
-          )
-        }
-        ResArray(_) =>
-          // The shell's `buf` payload is the backing array; the
-          // shell itself is dropped by the drain via `ResArray`.
-          (
-            IterArray(self.array_buf_ptr(array_ptr), len_value, idx_slot, false),
-            elem_ty,
-          )
-        _ => (IterArray(array_ptr, len_value, idx_slot, false), elem_ty)
-      }
     }
     TEIterRev(target) => {
       // `ArrayView::rev_iter` (core `builtin/arrayview.mbt`) /
@@ -30633,69 +30580,28 @@ fn Lowerer::setup_iter_source(
             "internal lowering error: '.iter2()' chain root is not an Iter of pairs",
           )
       }
-      let base_ptr = self.lower_as_value(
-        target, env, mut_env, loops, "'.iter2()' target",
-      )
-      let idx_slot = self.builder.createAlloca(
-        self.i32_ty,
-        name=self.fresh_name("iter_idx"),
-      )
-      let _ = self.builder.createStore(
-        (self.ctx.getConstInt32(0) : &@IR.Value),
-        idx_slot,
-      )
+      // `Iter::iter2` over an inner iterator: the inner `TEIter`
+      // has no value form, so lower it through
+      // `lower_iter_constr_value` to its next-closure and index
+      // its pulls (`IterIndexedIter`).
       match target.ty {
-        ResArrayView(_) | ResMutArrayView(_) | ResBytesView => {
-          let buf_ptr = self.builder.createLoad(
-            self.ptr_ty,
-            self.view_field_ptr(base_ptr, 0, self.ptr_ty),
+        ResIter(_) =>
+          match self.lower_iter_constr_value(target, env, mut_env, loops) {
+            Some(inner_next) =>
+              self.setup_iter2_source_from_value(
+                target.ty, elem_ty, pair_ty, inner_next,
+              )
+            None =>
+              raise FrontendError(
+                "internal lowering error: inner iterator for '.iter2()' produced no next-closure",
+              )
+          }
+        _ => {
+          let base_ptr = self.lower_as_value(
+            target, env, mut_env, loops, "'.iter2()' target",
           )
-          let start = self.builder.createLoad(
-            self.i32_ty,
-            self.view_field_ptr(base_ptr, 1, self.i32_ty),
-          )
-          let view_len = self.builder.createLoad(
-            self.i32_ty,
-            self.view_field_ptr(base_ptr, 2, self.i32_ty),
-          )
-          (
-            IterIndexedView(
-              base_ptr,
-              buf_ptr,
-              start,
-              view_len,
-              idx_slot,
-              target.ty,
-              elem_ty,
-            ),
-            pair_ty,
-          )
+          self.setup_iter2_source_from_value(target.ty, elem_ty, pair_ty, base_ptr)
         }
-        ResArray(_) =>
-          (
-            IterIndexed(
-              self.array_buf_ptr(base_ptr),
-              self.array_len_value(base_ptr),
-              idx_slot,
-              target.ty,
-              elem_ty,
-            ),
-            pair_ty,
-          )
-        ResFixedArray(_) | ResUninitializedArray(_) | ResBytes => {
-          let len_value = self.builder.createLoad(
-            self.i32_ty,
-            self.header_meta_ptr(base_ptr),
-          )
-          (
-            IterIndexed(base_ptr, len_value, idx_slot, target.ty, elem_ty),
-            pair_ty,
-          )
-        }
-        _ =>
-          raise FrontendError(
-            "internal lowering error: '.iter2()' target has unsupported type \{res_name(target.ty)}",
-          )
       }
     }
     TEHashMapIter(name) => {
@@ -30890,6 +30796,169 @@ fn Lowerer::setup_iter_source(
     _ =>
       raise FrontendError(
         "internal lowering error: iterator chain has no source",
+      )
+  }
+}
+
+///|
+/// Build the `TEIter` source from an already-materialized target
+/// value (the `lower_as_value` result of the `.iter()` target,
+/// taken in the current insert block): allocate the `i32` cursor
+/// slot here and cache the length / view fields, so the caller can
+/// run this inside a synthesized next-closure function whose entry
+/// block owns the slot (see `lower_iter_source_as_closure`). The
+/// drain releases the target reference via `iter_cursor_cleanup`,
+/// exactly as when `setup_iter_source` materialized it itself.
+/// `String::iter` (core `builtin/string.mbt`) yields a `Char`
+/// (Unicode code point), not a UTF-16 code unit — the pull merges
+/// surrogate pairs; the receiver type decides, not the element
+/// type (`Array[Char]` walks one code unit per element).
+fn Lowerer::setup_iter_source_from_value(
+  self : Lowerer,
+  target_ty : ResTy,
+  elem_ty : ResTy,
+  array_ptr : &@IR.Value,
+) -> (IterSource, ResTy) raise {
+  let is_array_shell = match target_ty {
+    ResArray(_) => true
+    _ => false
+  }
+  let len_value = if is_array_shell {
+    self.array_len_value(array_ptr)
+  } else {
+    self.builder.createLoad(self.i32_ty, self.header_meta_ptr(array_ptr))
+  }
+  let idx_slot = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("iter_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    idx_slot,
+  )
+  // `ArrayView::iter` (core `builtin/arrayview.mbt`) /
+  // `MutArrayView::iter` (core `builtin/mutarrayview.mbt`): walk
+  // the view's `buf[start..start+length]`; `start` and `length`
+  // come from view fields 1 and 2, and the fresh view reference
+  // is dropped by the drain (`iter_cursor_cleanup`) via the
+  // view's own type.
+  match target_ty {
+    ResString => (IterString(array_ptr, len_value, idx_slot), elem_ty)
+    ResArrayView(_) | ResMutArrayView(_) => {
+      let buf_ptr = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(array_ptr, 0, self.ptr_ty),
+      )
+      let start = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(array_ptr, 1, self.i32_ty),
+      )
+      let view_len = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(array_ptr, 2, self.i32_ty),
+      )
+      (
+        IterView(
+          array_ptr,
+          buf_ptr,
+          start,
+          view_len,
+          idx_slot,
+          false,
+          target_ty,
+        ),
+        elem_ty,
+      )
+    }
+    ResArray(_) =>
+      // The shell's `buf` payload is the backing array; the
+      // shell itself is dropped by the drain via `ResArray`.
+      (
+        IterArray(self.array_buf_ptr(array_ptr), len_value, idx_slot, false),
+        elem_ty,
+      )
+    _ => (IterArray(array_ptr, len_value, idx_slot, false), elem_ty)
+  }
+}
+
+///|
+/// Build the `TEIter2` source from an already-materialized target
+/// value (the `lower_as_value` result of the `.iter2()` target,
+/// taken in the current insert block). Container targets allocate
+/// the `i32` cursor slot here and cache the length / view fields,
+/// so a synthesized next-closure function owns the slot (see
+/// `lower_iter_source_as_closure`); the drain releases the target
+/// reference via `iter_cursor_cleanup`. The `Iter::iter2` shape
+/// instead takes over the already-lowered inner next-closure
+/// value (see `lower_iter_source_as_closure`'s `TEIter2` arm) and
+/// pairs each pulled element with the counter.
+fn Lowerer::setup_iter2_source_from_value(
+  self : Lowerer,
+  target_ty : ResTy,
+  elem_ty : ResTy,
+  pair_ty : ResTy,
+  base_ptr : &@IR.Value,
+) -> (IterSource, ResTy) raise {
+  let idx_slot = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("iter_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    idx_slot,
+  )
+  match target_ty {
+    ResArrayView(_) | ResMutArrayView(_) | ResBytesView => {
+      let buf_ptr = self.builder.createLoad(
+        self.ptr_ty,
+        self.view_field_ptr(base_ptr, 0, self.ptr_ty),
+      )
+      let start = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(base_ptr, 1, self.i32_ty),
+      )
+      let view_len = self.builder.createLoad(
+        self.i32_ty,
+        self.view_field_ptr(base_ptr, 2, self.i32_ty),
+      )
+      (
+        IterIndexedView(
+          base_ptr,
+          buf_ptr,
+          start,
+          view_len,
+          idx_slot,
+          target_ty,
+          elem_ty,
+        ),
+        pair_ty,
+      )
+    }
+    ResArray(_) =>
+      (
+        IterIndexed(
+          self.array_buf_ptr(base_ptr),
+          self.array_len_value(base_ptr),
+          idx_slot,
+          target_ty,
+          elem_ty,
+        ),
+        pair_ty,
+      )
+    ResFixedArray(_) | ResUninitializedArray(_) | ResBytes => {
+      let len_value = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(base_ptr),
+      )
+      (
+        IterIndexed(base_ptr, len_value, idx_slot, target_ty, elem_ty),
+        pair_ty,
+      )
+    }
+    ResIter(_) => (IterIndexedIter(base_ptr, idx_slot, elem_ty), pair_ty)
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.iter2()' target has unsupported type \{res_name(target_ty)}",
       )
   }
 }
@@ -31235,6 +31304,62 @@ fn Lowerer::iter_pull_source(
         }
       }
       Some(self.make_index_pair(idx_value, element, elem_ty))
+    }
+    IterIndexedIter(inner_next_ptr, idx_slot, elem_ty) => {
+      // `it.iter2()` on an `Iter[T]`: call the inner iterator's
+      // next-closure once. `Some(elem)` (header tag 0) pairs the
+      // payload with the counter in `idx_slot` (read before the
+      // increment, like `IterIndexed`) in `elem_bb`; `None`
+      // (tag 1) exhausts in `merge_bb`. The `Option` shell is
+      // dropped on both paths; the payload is the fresh owned
+      // reference the inner next-closure returned, so it moves
+      // straight into the pair.
+      let func = self.builder.getInsertFunction()
+      let call_bb = self.add_block(func, "iter_indexed_iter_call")
+      let _ = self.builder.createBr(call_bb)
+      self.builder.setInsertPoint(call_bb)
+      let option_ty = ResEnum("Option__" + encode_ty_key(res_to_ty(elem_ty)))
+      let result = match
+        self.call_closure_value_with(inner_next_ptr, [], [], option_ty) {
+        Some(v) => v
+        None =>
+          raise FrontendError(
+            "internal lowering error: inner iterator produced no value",
+          )
+      }
+      let tag = self.meta_tag_value(result)
+      let is_some = self.builder.createICmpEQ(
+        tag,
+        (self.ctx.getConstInt32(0) : &@IR.Value),
+      )
+      let some_bb = self.add_block(func, "iter_indexed_iter_some")
+      let none_bb = self.add_block(func, "iter_indexed_iter_none")
+      if !self.block_terminated() {
+        let _ = self.builder.createCondBr(is_some, some_bb, none_bb)
+      }
+      self.builder.setInsertPoint(some_bb)
+      let payload_ty = self.variant_payload_type([res_to_ty(elem_ty)])
+      let payload = self.builder.createLoad(
+        self.value_type(elem_ty),
+        self.struct_field_ptr(result, payload_ty, 0),
+      )
+      self.drop_value(option_ty, result)
+      let idx_value = self.builder.createLoad(self.i32_ty, idx_slot)
+      let next_idx = self.builder.createAdd(
+        idx_value,
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      )
+      let _ = self.builder.createStore(next_idx, idx_slot)
+      if !self.block_terminated() {
+        let _ = self.builder.createBr(elem_bb)
+      }
+      self.builder.setInsertPoint(none_bb)
+      self.drop_value(option_ty, result)
+      if !self.block_terminated() {
+        let _ = self.builder.createBr(merge_bb)
+      }
+      self.builder.setInsertPoint(elem_bb)
+      Some(self.make_index_pair(idx_value, payload, elem_ty))
     }
     IterPair(keys_ptr, values_ptr, len_value, idx_slot) => {
       let (key_ty, value_ty) = match elem_ty {
@@ -32369,14 +32494,372 @@ fn is_iter_chain_root(expr : TypedExpr) -> Bool {
 }
 
 ///|
-/// Lower the body of a closure-ified `Iter[T]`-returning function
-/// to the next-closure value: the body is a single `Iter < | next`
-/// construction (or an `if`/`return` spine of them, an early-return
-/// guard, or a delegating call to another closure-ified
-/// Iter-returning function), and each `TEIterConstr` lowers to its
-/// next-closure (the `size_hint` is evaluated and discarded,
-/// exactly as in `build_iter_cursor`). The caller rebuilds the
-/// cursor from this value.
+/// Synthesize a heap-allocated `() -> Option[T]` next-closure for a
+/// `TEIter` / `TEIter2` chain root, so a function returning
+/// `Iter[T]` / `Iter2[X, T]` whose body is `xs.iter()` /
+/// `xs.iter2()` / `it.iter().iter2()` can hand its cursor across
+/// the boundary. Mirrors the `TEIterEmpty` synthesis in
+/// `lower_iter_constr_value`, but the body is a real source drain:
+/// the target expression is evaluated exactly once in the caller,
+/// then the source state is built inside the new function's entry
+/// block — the `idx_slot` allocas live in the synthesized function,
+/// not the caller, so no stack slot is captured across the
+/// boundary. On each pull, `iter_pull_source` leaves the insert
+/// point in `elem_bb` with a fresh owned element (`Some`) or in
+/// `merge_bb` on exhaustion (`None`).
+///
+/// Ownership: the target value is captured as an immutable closure
+/// capture (the environment takes its own reference, exactly like
+/// `lower_iter_arg_as_closure`'s `TEIter` arm), so the caller drops
+/// its own reference after the environment is built; the wrapping
+/// closure's drop decrefs the capture when it is released. The
+/// `TEIter2` over an `Iter` target instead lowers the inner
+/// `TEIter` through `lower_iter_constr_value` to its next-closure
+/// and transfers that owned pointer into the environment the same
+/// way. At exhaustion the source is cleaned up once: the same
+/// `iter_cursor_cleanup` a local drain would run, guarded by
+/// `exhausted` so repeated pulls after exhaustion do not drop the
+/// owned target twice.
+fn Lowerer::lower_iter_source_as_closure(
+  self : Lowerer,
+  expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value raise {
+  let elem_ty = match expr.ty {
+    ResIter(elem) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.iter()'/'iter2()' chain root is not an Iter",
+      )
+  }
+  let parent = self.builder.getInsertFunction()
+  let func_name = parent.getName().unwrap() + "__iter_src_" + self.fresh_name("s")
+  let module_ = parent.getModule()
+  let function_type = self.ctx.getFunctionType(
+    self.return_type_for_ty(TyEnum(expr_option_instance(elem_ty))),
+    [(self.ptr_ty : &@IR.Type)],
+  )
+  let closure_func = module_.addFunction(function_type, func_name)
+  // The captured target/next-closure is field 1 of a minimal
+  // `{ ptr, ptr }` environment: field 0 is the function pointer,
+  // mirroring `lower_closure`'s layout.
+  let struct_ty = self.ctx.getStructType([
+    (self.ptr_ty : &@IR.Type),
+    (self.ptr_ty : &@IR.Type),
+  ])
+  let size_value = (
+    self.ctx.getConstInt32(
+      module_.getDataLayout().getTypeAllocSize((struct_ty : &@IR.Type)),
+    ) : &@IR.Value)
+  // The captured value is field 1 of the environment for every
+  // source shape, so one layout registration covers all of them;
+  // it is keyed by the captured value's own type, which is also
+  // the type the environment's drop decrefs through. For the
+  // `TEIter2`-over-`Iter` shape the capture is the inner
+  // next-closure, whose drop type is the `() -> Option[T]` ResFn
+  // of the inner element; for container shapes it is the target
+  // container type itself.
+  let (captured_ty, capture_key) = match expr.kind {
+    TEIter(target) => (target.ty, "v:" + res_name(target.ty) + ";")
+    TEIter2(target) =>
+      match target.ty {
+        ResIter(inner_elem) =>
+          (
+            ResFn(
+              [],
+              ResEnum("Option__" + encode_ty_key(res_to_ty(inner_elem))),
+              None,
+            ),
+            "v:IterNext:" + res_name(inner_elem) + ";",
+          )
+        _ => (target.ty, "v:" + res_name(target.ty) + ";")
+      }
+    TEHashMapIter(_) =>
+      match expr.ty {
+        ResIter(ResTuple([key_ty, value_ty])) =>
+          (ResMap(key_ty, value_ty), "v:HashMap:" + res_name(key_ty) + ":" + res_name(value_ty) + ";")
+        _ =>
+          raise FrontendError(
+            "internal lowering error: HashMap iterator source is not an Iter of pairs",
+          )
+      }
+    TEHashSetIter(_) => (ResSet(elem_ty), "v:HashSet;")
+    _ =>
+      raise FrontendError(
+        "internal lowering error: iterator-source closure built for a non-Iter chain root",
+      )
+  }
+  let layout_id = match self.closure_layouts.get(capture_key) {
+    Some((id, _, _)) => id
+    None => {
+      let id = self.next_closure_layout_id
+      self.next_closure_layout_id = id + 3
+      self.closure_layouts.set(
+        capture_key,
+        (id, struct_ty, [(1, captured_ty)]),
+      )
+      id
+    }
+  }
+  // Evaluate the target exactly once in the caller. The fresh
+  // owned reference transfers into the environment (the env takes
+  // its own reference below, so the caller's reference is dropped
+  // after the store). The `TEIter2`-over-`Iter` shape instead
+  // lowers the inner `TEIter` to its next-closure.
+  let captured_value : &@IR.Value = match expr.kind {
+    TEIter(target) =>
+      self.lower_as_value(target, env, mut_env, loops, "'.iter()' target")
+    TEIter2(target) =>
+      match target.ty {
+        ResIter(_) =>
+          match self.lower_iter_constr_value(target, env, mut_env, loops) {
+            Some(closure) => closure
+            None =>
+              raise FrontendError(
+                "internal lowering error: inner iterator for '.iter2()' produced no next-closure",
+              )
+          }
+        _ => self.lower_as_value(target, env, mut_env, loops, "'.iter2()' target")
+      }
+    TEHashMapIter(name) =>
+      // A `let mut` map receiver: load the map from its cell slot
+      // (like `setup_iter_source`'s `TEHashMapIter` arm) so the
+      // synthesized function can walk its key/value arrays.
+      self.container_slot_value(name, mut_env, "'.iter()' receiver")
+    TEHashSetIter(name) =>
+      self.container_slot_value(name, mut_env, "'.iter()' receiver")
+    _ =>
+      raise FrontendError(
+        "internal lowering error: iterator-source closure built for a non-Iter chain root",
+      )
+  }
+  let env_ptr = self.call_runtime_ptr("mb_regular_make_raw", [
+    (self.ctx.getConstInt32(layout_id) : &@IR.Value),
+    size_value,
+  ])
+  let zero = (self.ctx.getConstInt32(0) : &@IR.Value)
+  let one = (self.ctx.getConstInt32(1) : &@IR.Value)
+  let fn_ptr_slot = self.builder.createGEP(env_ptr, (struct_ty : &@IR.Type), [
+    zero, zero,
+  ])
+  let _ = self.builder.createStore((closure_func : &@IR.Value), fn_ptr_slot)
+  let capture_slot = self.builder.createGEP(env_ptr, (struct_ty : &@IR.Type), [
+    zero, one,
+  ])
+  // The environment takes its own reference; the binding's scope
+  // (here, the caller) keeps its own and drops it below.
+  self.incref(captured_ty, captured_value)
+  let _ = self.builder.createStore(captured_value, capture_slot)
+  self.drop_value(captured_ty, captured_value)
+  // Save the lowering state, like `lower_closure`: the body lowers
+  // in the synthesized function, then the caller's insert point
+  // and bookkeeping are restored.
+  let saved_scopes = self.drop_scopes
+  self.drop_scopes = []
+  let saved_handles = self.handle_frames
+  self.handle_frames = []
+  let saved_trys = self.try_handlers
+  self.try_handlers = []
+  let saved_receiver_params = self.receiver_params
+  self.receiver_params = []
+  let saved_defers = self.defer_stack
+  self.defer_stack = []
+  let saved_async = self.async_current
+  self.async_current = false
+  let saved_nocancel = self.nocancel_current
+  self.nocancel_current = false
+  let caller_block = self.builder.getInsertBlock()
+  let entry = closure_func.addBasicBlock(name="entry")
+  self.builder.setInsertPoint(entry)
+  let closure_env = match closure_func.getArg(0) {
+    Some(arg) => arg
+    None =>
+      raise FrontendError(
+        "internal lowering error: iterator-source function has no environment argument",
+      )
+  }
+  // The captured target/next-closure value, restored from the
+  // environment (the env owns its reference; the synthesized
+  // function borrows it for the life of the closure).
+  let captured = self.builder.createLoad(
+    self.ptr_ty,
+    self.builder.createGEP(closure_env, (struct_ty : &@IR.Type), [zero, one]),
+  )
+  // A zero-argument `() -> Option[T]` next-closure: build the
+  // source state in this entry block, then pull once per call.
+  let source = match expr.kind {
+    TEIter(target) =>
+      match self.setup_iter_source_from_value(target.ty, elem_ty, captured) {
+        (source, _) => source
+      }
+    TEHashMapIter(_) =>
+      match expr.ty {
+        ResIter(ResTuple([key_ty, value_ty])) => {
+          let keys = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(captured, 0),
+          )
+          let values = self.builder.createLoad(
+            self.ptr_ty,
+            self.map_field_ptr(captured, 1),
+          )
+          let len_value = self.builder.createLoad(
+            self.i32_ty,
+            self.header_meta_ptr(keys),
+          )
+          let idx_slot = self.builder.createAlloca(
+            self.i32_ty,
+            name=self.fresh_name("iter_idx"),
+          )
+          let _ = self.builder.createStore(zero, idx_slot)
+          IterPair(keys, values, len_value, idx_slot)
+        }
+        _ =>
+          raise FrontendError(
+            "internal lowering error: HashMap iterator source is not an Iter of pairs",
+          )
+      }
+    TEHashSetIter(_) => {
+      let elems = self.builder.createLoad(
+        self.ptr_ty,
+        self.set_field_ptr(captured, 0),
+      )
+      let len_value = self.builder.createLoad(
+        self.i32_ty,
+        self.header_meta_ptr(elems),
+      )
+      let idx_slot = self.builder.createAlloca(
+        self.i32_ty,
+        name=self.fresh_name("iter_idx"),
+      )
+      let _ = self.builder.createStore(zero, idx_slot)
+      // The map/set value is a borrowed child array: the captured
+      // container reference (owned by the environment) keeps it
+      // alive for the whole closure life, so the drain releases
+      // nothing, like the slot-based `setup_iter_source` arm.
+      IterArrayBorrowed(elems, len_value, idx_slot, None, None)
+    }
+    TEIter2(target) =>
+      match target.ty {
+        ResIter(inner_elem) =>
+          match self.setup_iter2_source_from_value(
+            target.ty, inner_elem, ResTuple([ResInt, inner_elem]), captured,
+          ) {
+            (source, _) => source
+          }
+        ResArray(_) | ResArrayView(_) | ResMutArrayView(_) | ResFixedArray(_) |
+        ResBytes | ResBytesView =>
+          match self.setup_iter2_source_from_value(
+            target.ty, elem_ty_pair_elem(expr.ty), expr_ty_pair_ty(expr.ty), captured,
+          ) {
+            (source, _) => source
+          }
+        other =>
+          raise FrontendError(
+            "internal lowering error: '.iter2()' target has unsupported type \{res_name(other)}",
+          )
+      }
+    _ =>
+      raise FrontendError(
+        "internal lowering error: iterator-source closure built for a non-Iter chain root",
+      )
+  }
+  // `exhausted` remembers whether `iter_cursor_cleanup` already ran
+  // (on the first exhausted pull), so repeated pulls do not drop
+  // the captured target twice.
+  let exhausted_slot = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("iter_src_exhausted"),
+  )
+  let _ = self.builder.createStore(zero, exhausted_slot)
+  let func = self.builder.getInsertFunction()
+  let pull_bb = self.add_block(func, "iter_src_pull")
+  let _ = self.builder.createBr(pull_bb)
+  self.builder.setInsertPoint(pull_bb)
+  let already_exhausted = self.builder.createICmpNE(
+    self.builder.createLoad(self.i32_ty, exhausted_slot),
+    zero,
+  )
+  let merge_bb = self.add_block(func, "iter_src_merge")
+  let elem_bb = self.add_block(func, "iter_src_elem")
+  let drain_bb = self.add_block(func, "iter_src_drain")
+  if !self.block_terminated() {
+    let _ = self.builder.createCondBr(already_exhausted, merge_bb, drain_bb)
+  }
+  self.builder.setInsertPoint(drain_bb)
+  let pulled = self.iter_pull_source(source, elem_ty, elem_bb, merge_bb)
+  match pulled {
+    Some(element) => {
+      self.builder.setInsertPoint(elem_bb)
+      if !self.block_terminated() {
+        let _ = self.builder.createRet(
+          self.make_option_value(elem_ty, Some(element)),
+        )
+      }
+    }
+    None => ()
+  }
+  self.builder.setInsertPoint(merge_bb)
+  // First exhaustion: clean the source up (drops the captured
+  // target reference); later pulls skip it via `exhausted`.
+  let is_first = self.builder.createICmpEQ(
+    self.builder.createLoad(self.i32_ty, exhausted_slot),
+    zero,
+  )
+  let cleanup_bb = self.add_block(func, "iter_src_cleanup")
+  let ret_none_bb = self.add_block(func, "iter_src_none")
+  if !self.block_terminated() {
+    let _ = self.builder.createCondBr(is_first, cleanup_bb, ret_none_bb)
+  }
+  self.builder.setInsertPoint(cleanup_bb)
+  if !self.block_terminated() {
+    self.iter_cursor_cleanup(IterSourceCursor(source, elem_ty))
+    let _ = self.builder.createStore(one, exhausted_slot)
+    let _ = self.builder.createBr(ret_none_bb)
+  }
+  self.builder.setInsertPoint(ret_none_bb)
+  if !self.block_terminated() {
+    let _ = self.builder.createRet(self.make_option_value(elem_ty, None))
+  }
+  self.drop_scopes = saved_scopes
+  self.handle_frames = saved_handles
+  self.try_handlers = saved_trys
+  self.receiver_params = saved_receiver_params
+  self.defer_stack = saved_defers
+  self.async_current = saved_async
+  self.nocancel_current = saved_nocancel
+  self.builder.setInsertPoint(caller_block)
+  (env_ptr : &@IR.Value)
+}
+
+///|
+/// Element type of an `Iter[(Int32, T)]` result (the `T` of a
+/// container `.iter2()`).
+fn elem_ty_pair_elem(ty : ResTy) -> ResTy raise {
+  match ty {
+    ResIter(ResTuple([_, elem])) => elem
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.iter2()' result is not an Iter of pairs",
+      )
+  }
+}
+
+///|
+/// Pair element type of an `Iter[(Int32, T)]` result (the whole
+/// `ResTuple([ResInt, T])`).
+fn expr_ty_pair_ty(ty : ResTy) -> ResTy raise {
+  match ty {
+    ResIter(pair) => pair
+    _ =>
+      raise FrontendError(
+        "internal lowering error: '.iter2()' result is not an Iter of pairs",
+      )
+  }
+}
+
 fn Lowerer::lower_iter_constr_value(
   self : Lowerer,
   expr : TypedExpr,
@@ -32385,6 +32868,10 @@ fn Lowerer::lower_iter_constr_value(
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
   match expr.kind {
+    // `.iter()` / `.iter2()` as the whole body: synthesize a
+    // source-draining next-closure (see
+    // `lower_iter_source_as_closure`).
+    TEIter(_) | TEIter2(_) => Some(self.lower_iter_source_as_closure(expr, env, mut_env, loops))
     TEIterEmpty(elem_ty) => {
       // `[||]`: synthesize the always-exhausted next closure
       // `() -> Option[T]`, mirroring the `TEIterEmpty` arm of
@@ -32750,6 +33237,18 @@ fn Lowerer::lower_iter_constr_if(
 fn substitute_self(expr : TypedExpr, replacement : TypedExpr) -> TypedExpr {
   match expr.kind {
     TEVar("self") => replacement
+    TEIter(target) => {
+      { kind: TEIter(substitute_self(target, replacement)), ty: expr.ty, }
+    }
+    TEIter2(target) => {
+      { kind: TEIter2(substitute_self(target, replacement)), ty: expr.ty, }
+    }
+    TEArrayView(target, start_opt, end_opt) => {
+      { kind: TEArrayView(substitute_self(target, replacement), start_opt, end_opt), ty: expr.ty, }
+    }
+    TEArrayViewGetView(target, start_opt, end_opt) => {
+      { kind: TEArrayViewGetView(substitute_self(target, replacement), start_opt, end_opt), ty: expr.ty, }
+    }
     TEStringViewIter(_) => {
       // Rebuild with the receiver argument as the target; the
       // original `self` var would have no binding in the caller.
@@ -33488,6 +33987,13 @@ fn Lowerer::iter_cursor_cleanup(
         // stays alive for the whole pull loop, like `IterView`.
         IterIndexedView(view_ptr, _, _, _, _, view_ty, _) =>
           self.drop_value(view_ty, view_ptr)
+        // `IterIndexedIter` owns nothing to release here: the
+        // inner next-closure's reference was transferred into the
+        // wrapping next-closure's environment at setup (the env
+        // took the owned value, no second reference), so the
+        // wrapping closure's own drop decrefs it. Dropping it
+        // here too would double-free the next-closure.
+        IterIndexedIter(_, _, _) => ()
       }
     BorrowedCursor(_) => ()
     IterTakeCursor(_, inner) => self.iter_cursor_cleanup(inner)
