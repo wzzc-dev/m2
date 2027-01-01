@@ -19286,10 +19286,13 @@ fn check_expr_mut_try(
       // `c.to_uint()` (core `Char::to_uint`): identity on the code
       // point container, reinterpreted as unsigned. `b.to_uint()`
       // (core `Byte::to_uint`): the byte value zero-extended to
-      // `UInt32` through `%byte_to_int` then `%i32_to_u32`.
+      // `UInt32` through `%byte_to_int` then `%i32_to_u32`. The
+      // receiver is checked without `expected` for the same reason
+      // as `SCharToInt`: a char literal in a `UInt`-expected
+      // position must stay `ResChar`.
       let typed = check_expr_mut_try(
         argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        resume_ty, ctx, None, in_try,
       )
       match typed.ty {
         ResChar => mk(TECharToUInt(typed), ResUInt)

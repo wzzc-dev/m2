@@ -95,6 +95,16 @@ test "char literal .to_int() keeps Char despite Int expectation" {
   )
   assert_has(ir, "define i32 @char_ascii_code")
   assert_has(ir, "define i32 @char_cjk_code")
+  // The `UInt`-expected sibling: `'é'.to_uint()` in an `-> UInt`
+  // function hits the same coercion in the `SCharToUInt` arm.
+  let ir2 = ir_of(
+    (
+      #|fn char_to_uint() -> UInt {
+      #|  'é'.to_uint()
+      #|}
+    ),
+  )
+  assert_has(ir2, "define i32 @char_to_uint")
 }
 
 test "char value still rejects integer comparison" {
