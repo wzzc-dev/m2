@@ -4998,6 +4998,62 @@ fn is_res_iter_root(ty : ResTy) -> Bool {
 }
 
 ///|
+/// Probe context for the Iter-return gate: the enclosing
+/// function's checking environment, threaded through
+/// `subexpr_is_iter_constr_only` so a method-call delegation
+/// (`self[:].suffixes(include_empty~)`) can be resolved against
+/// `builtin_methods` / `sigs` exactly like the real check.
+/// `visited` holds the function names already on the delegation
+/// stack (seeded with the enclosing function), so a self- or
+/// mutually-recursive delegation chain terminates as "not
+/// constructor-only" instead of looping.
+priv struct IterConstrGate {
+  env : Map[String, Ty]
+  mut_env : Map[String, Ty]
+  sigs : Map[String, FuncSig]
+  ret_ty : Ty
+  generic : Map[String, SubFunc]
+  records : Array[(String, String, Array[Ty])]
+  seen : Map[String, Bool]
+  effects : Map[String, SubEffect]
+  resume_ty : Ty?
+  ctx : CheckCtx
+  in_try : Bool
+  visited : Array[String]
+}
+
+///|
+fn make_iter_constr_gate(
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+  in_try : Bool,
+  visited : Array[String],
+) -> IterConstrGate {
+  {
+    env: env,
+    mut_env: mut_env,
+    sigs: sigs,
+    ret_ty: ret_ty,
+    generic: generic,
+    records: records,
+    seen: seen,
+    effects: effects,
+    resume_ty: resume_ty,
+    ctx: ctx,
+    in_try: in_try,
+    visited: visited,
+  }
+}
+
+///|
 /// Whether a function body yields only iterator-constructor
 /// values (the `Iter < | next` / `[||]` next-closures that are
 /// heap-allocated function values and may cross a function
@@ -5006,16 +5062,18 @@ fn is_res_iter_root(ty : ResTy) -> Bool {
 /// statements are lowered, the last expression decides), `if`
 /// with both branches constructors, a no-else `if` whose
 /// then-branch is an early-return constructor guard, `return`
-/// of a constructor, and a single call to another
-/// closure-ified Iter-returning function (delegation).
-fn subexpr_is_iter_constr_only(expr : SubExpr?, ctx : CheckCtx) -> Bool {
+/// of a constructor, a single call to another closure-ified
+/// Iter-returning function (delegation), or a single builtin
+/// method call delegating to such a function (e.g.
+/// `self[:].suffixes(include_empty~)`).
+fn subexpr_is_iter_constr_only(expr : SubExpr?, gate : IterConstrGate) -> Bool {
   match expr {
     Some(SIterConstr(_, _)) => true
     Some(SIterEmpty) => true
     Some(SIf(_, then_expr, else_expr)) => {
-      let then_ok = subexpr_is_iter_constr_only(Some(then_expr), ctx)
+      let then_ok = subexpr_is_iter_constr_only(Some(then_expr), gate)
       match else_expr {
-        Some(e) => then_ok && subexpr_is_iter_constr_only(Some(e), ctx)
+        Some(e) => then_ok && subexpr_is_iter_constr_only(Some(e), gate)
         // A no-else `if` in the spine is an early-return guard:
         // the then-branch returns a constructor (or never
         // returns), and execution falls through otherwise, so
@@ -5023,12 +5081,14 @@ fn subexpr_is_iter_constr_only(expr : SubExpr?, ctx : CheckCtx) -> Bool {
         None => then_ok
       }
     }
-    Some(SReturn(Some(value))) => subexpr_is_iter_constr_only(Some(value), ctx)
+    Some(SReturn(Some(value))) => subexpr_is_iter_constr_only(Some(value), gate)
     Some(SLet(_, _, _, body))
     | Some(SLetMut(_, _, _, body))
-    | Some(SLetDiscard(_, body)) => subexpr_is_iter_constr_only(Some(body), ctx)
-    Some(SSeq(_, last)) => subexpr_is_iter_constr_only(Some(last), ctx)
-    Some(SCall(name, _)) => is_iter_constr_delegate(name, ctx)
+    | Some(SLetDiscard(_, body)) => subexpr_is_iter_constr_only(Some(body), gate)
+    Some(SSeq(_, last)) => subexpr_is_iter_constr_only(Some(last), gate)
+    Some(SCall(name, _)) => is_iter_constr_delegate(name, gate)
+    Some(SMethodCall(receiver, method, arguments, labelled)) =>
+      is_iter_constr_method_delegate(receiver, method, arguments, labelled, gate)
     _ => false
   }
 }
@@ -5037,14 +5097,124 @@ fn subexpr_is_iter_constr_only(expr : SubExpr?, ctx : CheckCtx) -> Bool {
 /// Whether `name` names a function whose extracted body is itself
 /// iterator-constructor-only (the delegation case: a wrapper whose
 /// body is a single call to such a function returns the callee's
-/// next-closure unchanged). `ctx` is the package's function table
-/// built by `check_program`; the check is purely syntactic, so a
-/// delegation chain is recognized regardless of check order (a
-/// cycle would be rejected by the call graph's own recursion
-/// limits elsewhere).
-fn is_iter_constr_delegate(name : String, ctx : CheckCtx) -> Bool {
-  match ctx.func_bodies.get(name) {
-    Some(func) => subexpr_is_iter_constr_only(func.body, ctx)
+/// next-closure unchanged). `gate.ctx` is the package's function
+/// table built by `check_program`; the check is purely syntactic,
+/// so a delegation chain is recognized regardless of check order.
+/// A name already on the delegation stack (`gate.visited`) is a
+/// cycle: it is not constructor-only by this proof, so the
+/// predicate terminates instead of looping.
+fn is_iter_constr_delegate(name : String, gate : IterConstrGate) -> Bool {
+  if gate.visited.any(fn(candidate) { candidate == name }) {
+    false
+  } else {
+    match gate.ctx.func_bodies.get(name) {
+      Some(func) =>
+        subexpr_is_iter_constr_only(
+          func.body,
+          make_iter_constr_gate(
+            gate.env, gate.mut_env, gate.sigs, gate.ret_ty, gate.generic,
+            gate.records, gate.seen, gate.effects, gate.resume_ty,
+            gate.ctx, gate.in_try, gate.visited + [name],
+          ),
+        )
+      None => false
+    }
+  }
+}
+
+///|
+/// The method-call form of Iter delegation: a wrapper whose body
+/// is a single builtin method call (`self[:].suffixes(...)`) to a
+/// closure-ified Iter-returning callee. Resolves the callee
+/// through `builtin_methods` / `sigs` like `check_builtin_method_call`
+/// does — typing the receiver without the enclosing `expected`
+/// and validating labelled/optional arguments through
+/// `resolve_labelled_args` — then recurses on the callee's body.
+/// Any resolution failure means the real body check will report
+/// the precise error, so the probe returns `false` here.
+fn is_iter_constr_method_delegate(
+  receiver : SubExpr,
+  method : String,
+  arguments : Array[SubExpr],
+  labelled : Array[(String, SubExpr, Bool)],
+  gate : IterConstrGate,
+) -> Bool {
+  let receiver_typed : TypedExpr? = try {
+    Some(
+      check_expr_mut_try(
+        receiver,
+        gate.env,
+        gate.mut_env,
+        [],
+        gate.sigs,
+        gate.ret_ty,
+        gate.generic,
+        gate.records,
+        gate.seen,
+        gate.effects,
+        gate.resume_ty,
+        gate.ctx,
+        None,
+        gate.in_try,
+      ),
+    )
+  } catch {
+    _ => None
+  }
+  let receiver_typed = match receiver_typed {
+    Some(typed) => typed
+    None => return false
+  }
+  let recv = match builtin_receiver_of(receiver_typed.ty, gate.ctx) {
+    Some(recv) => recv
+    None => return false
+  }
+  let func = match gate.ctx.builtin_methods.get(builtin_method_key(recv, method)) {
+    Some(func) => func
+    None => return false
+  }
+  if func.body is None || gate.visited.any(fn(candidate) { candidate == func.name }) {
+    return false
+  }
+  let raw_sig = match gate.sigs.get(func.name) {
+    Some(sig) => sig
+    None => return false
+  }
+  // An associated function (first parameter is not the receiver
+  // type) has no receiver slot: dot calls never bind to it.
+  if raw_sig.params.length() != 0 && !is_receiver_type(recv, raw_sig.params[0]) {
+    return false
+  }
+  if labelled.length() != 0 || has_optional_param(raw_sig) {
+    let resolved_ok = try {
+      let _ = resolve_labelled_args(
+        raw_sig.param_names,
+        raw_sig,
+        arguments,
+        labelled,
+        raw_sig.param_names[0] + "." + method,
+        true,
+      )
+      true
+    } catch {
+      _ => false
+    }
+    if !resolved_ok {
+      return false
+    }
+  } else if arguments.length() + 1 != raw_sig.params.length() {
+    return false
+  }
+  match gate.ctx.func_bodies.get(func.name) {
+    Some(callee) =>
+      subexpr_is_iter_constr_only(
+        callee.body,
+        make_iter_constr_gate(
+          gate.env, gate.mut_env, gate.sigs, gate.ret_ty, gate.generic,
+          gate.records, gate.seen, gate.effects, gate.resume_ty,
+          gate.ctx, gate.in_try, gate.visited + [func.name],
+        ),
+      )
     None => false
   }
 }
@@ -30578,9 +30748,20 @@ fn check_one_func(
   // return and `build_iter_cursor` wraps it in an
   // `IterConstrCursor` at the call site. Source iterators
   // (`xs.iter()`) stay rejected.
+  // The Iter-return gate runs before `mut_env` is seeded (below),
+  // so the probe gets the empty `mut_env` entry point like a
+  // user-function body; its method-delegation arm only ever types
+  // the receiver expression, never assignments.
+  let mut_env : Map[String, Ty] = Map([])
   if ty_contains_iter(ret) &&
     func.intrinsic is None &&
-    !subexpr_is_iter_constr_only(func.body, ctx) {
+    !subexpr_is_iter_constr_only(
+      func.body,
+      make_iter_constr_gate(
+        env, mut_env, sigs, ret, generic, records, seen, effects, None,
+        ctx, is_raising_ty(func.err_ty), [func.name],
+      ),
+    ) {
     raise FrontendError(
       "function '\{func.name}' has an Iter return type; Iter values are local cursors and cannot be returned in the subset",
     )
@@ -30605,7 +30786,8 @@ fn check_one_func(
   // receivers. Seed the receiver parameter only for intrinsic
   // functions — user functions keep the empty `mut_env` entry
   // point, so `v[i] = x` on a parameter stays rejected there.
-  let mut_env : Map[String, Ty] = Map([])
+  // (`mut_env` itself was declared above, for the Iter-return gate;
+  // the seeding below mutates that same map.)
   match func.intrinsic {
     Some(_) =>
       match func.params {
@@ -30694,7 +30876,13 @@ fn check_one_func(
           )
         }
       } else if is_res_iter_root(body_typed.ty) &&
-        subexpr_is_iter_constr_only(Some(body_expr), ctx) {
+        subexpr_is_iter_constr_only(
+          Some(body_expr),
+          make_iter_constr_gate(
+            env, mut_env, sigs, ret, generic, records, seen, effects, None,
+            ctx, is_raising_ty(func.err_ty), [func.name],
+          ),
+        ) {
         // An `Iter < | next` constructor body returns the
         // next-closure as a plain counted function value; the
         // single-pass binding guard does not apply.
