@@ -113,6 +113,56 @@ test "StringView::find delegates through the declared method" {
   assert_has(ir, "define ptr @StringView__find")
 }
 
+///|
+test "match String case bodies coerce to a StringView expectation" {
+  // Core `StringView::repeat`: `0 => ""` and `buf.to_string()`
+  // produce `String` bodies in a `-> StringView` function; the
+  // match arm now coerces them to whole-string views, mirroring
+  // the function-body coercion, instead of failing the
+  // `match case bodies` unification.
+  let ir = ir_of(
+    (
+      #|fn StringView::repeat(self : StringView, n : Int32) -> StringView {
+      #|  match n {
+      #|    _..<0 => abort("negative repeat count")
+      #|    0 => ""
+      #|    1 => self
+      #|    _ => {
+      #|      let len = self.length()
+      #|      let total = len * n
+      #|      guard len == 0 || total / n == len else { abort("repeat result too large") }
+      #|      let buf = StringBuilder(capacity=total)
+      #|      let str = self.to_owned()
+      #|      for _ in 0..<n { buf.write_string(str) }
+      #|      buf.to_string()
+      #|    }
+      #|  }
+      #|}
+    ),
+  )
+  assert_has(ir, "define ptr @StringView__repeat")
+  let _ = riscv_of(
+    (
+      #|fn StringView::repeat(self : StringView, n : Int32) -> StringView {
+      #|  match n {
+      #|    0 => ""
+      #|    _ => self
+      #|  }
+      #|}
+    ),
+  )
+  let _ = aarch64_of(
+    (
+      #|fn StringView::repeat(self : StringView, n : Int32) -> StringView {
+      #|  match n {
+      #|    0 => ""
+      #|    _ => self
+      #|  }
+      #|}
+    ),
+  )
+}
+
 test "new string operations reject bad receivers, arguments and shapes" {
   let bad_find_receiver =
     #|fn bad_find_receiver() -> Int {

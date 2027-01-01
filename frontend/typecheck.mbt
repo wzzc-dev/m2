@@ -24503,6 +24503,17 @@ fn check_expr_mut_try(
           case_expected,
           in_try,
         )
+        // A `String` case body against a `StringView` expectation
+        // (core `StringView::repeat`: `0 => ""` / `buf.to_string()`
+        // in a `-> StringView` function) coerces to a whole-string
+        // view, mirroring `check_expr_mut_with_expected` /
+        // `check_one_func`; a `StringView` body against a `String`
+        // expectation is still an error.
+        let body_typed = match (body_typed.ty, expected) {
+          (ResString, Some(ResStringView)) =>
+            mk(TEStringToView(body_typed), ResStringView)
+          _ => body_typed
+        }
         let next_ty = match result_ty {
           Some(prev) =>
             Some(loose_unify(prev, body_typed.ty, "match case bodies"))
