@@ -11231,6 +11231,43 @@ fn iter_binding_ty(
 }
 
 ///|
+/// The builtin receiver name of a container binding named `name`
+/// (`Array`, `ArrayView`, `FixedArray` or `MutArrayView`) in
+/// `env`/`mut_env`, or `None` when the name is not a container
+/// binding. Used by `SHashMapEach` to route `container.each(f)`
+/// through the declared `Type::each` instead of the HashMap
+/// semantics.
+fn each_container_binding_ty(
+  name : String,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  ctx : CheckCtx,
+) -> String? raise FrontendError {
+  match env.get(name) {
+    Some(ty) =>
+      match resolve_decl_ty(ty, ctx) {
+        TyArray(_) => Some("Array")
+        TyArrayView(_) => Some("ArrayView")
+        TyFixedArray(_) => Some("FixedArray")
+        TyMutArrayView(_) => Some("MutArrayView")
+        _ => None
+      }
+    None =>
+      match mut_env.get(name) {
+        Some(ty) =>
+          match resolve_decl_ty(ty, ctx) {
+            TyArray(_) => Some("Array")
+            TyArrayView(_) => Some("ArrayView")
+            TyFixedArray(_) => Some("FixedArray")
+            TyMutArrayView(_) => Some("MutArrayView")
+            _ => None
+          }
+        None => None
+      }
+  }
+}
+
+///|
 /// `name.each(f)` on a `let mut` HashMap (the parser routes every
 /// `SVar.each(f)` here; see `SHashMapEach` in `check_expr_mut`).
 fn check_hashmap_each(
@@ -14020,6 +14057,18 @@ fn infer_array_expected_from_uses(
           } catch { FrontendError(_) => None }
         _ => None
       }
+    SLetDiscard(init, body) =>
+      match infer_array_expected_from_uses(
+        init, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx,
+      ) {
+        Some(ty) => Some(ty)
+        None =>
+          infer_array_expected_from_uses(
+            body, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx,
+          )
+      }
     SLet(name, ann_opt, init, body)
     | SLetMut(name, ann_opt, init, body) =>
       match infer_array_expected_from_uses(
@@ -14245,11 +14294,142 @@ fn infer_array_expected_from_uses(
           None
         }
       }
-    SClosure(_, _, _, body) =>
+    SClosure(params, _, _, body) => {
+      // Bind the closure's annotated parameters before scanning the
+      // body, so a push of an annotated parameter (`x : Int => seen.push(x)`)
+      // resolves. Unannotated parameters keep no binding here; the
+      // callback-specific arms below (`SMap` / `SHashMapEach` / the
+      // Iter stages) seed them from the receiver's element type.
+      let body_env = env.copy()
+      for (param_name, param_ty) in params {
+        try {
+          match resolve_bound_ty(param_ty, ctx) {
+            TyVar(var_name) if var_name == UNANNOTATED_PARAM => ()
+            resolved => body_env.set(param_name, resolved)
+          }
+        } catch { FrontendError(_) => () }
+      }
       infer_array_expected_from_uses(
-        body, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        body, bound_name, body_env, mut_env, loops, sigs, ret_ty, generic, records, seen,
         effects, resume_ty, ctx,
       )
+    }
+    SMap(target, fun) | SIterMap(target, fun) | SIterFlatMap(target, fun)
+    | SIterMapWhile(target, fun) | SIterFilterMap(target, fun) =>
+      // A single-parameter callback whose parameter is the receiver's
+      // element type (`input.map(x => { seen.push(x); ... })`); the
+      // receiver is typified tentatively to seed the parameter, then
+      // the callback body is scanned. `SIterMap` / `SIterFilterMap` /
+      // `SIterFlatMap` / `SIterMapWhile` take an `Iter[T]` receiver
+      // with the same one-parameter shape.
+      match infer_array_expected_from_uses(
+        target, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx,
+      ) {
+        Some(ty) => Some(ty)
+        None =>
+          match infer_array_expected_from_uses(
+            fun, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx,
+          ) {
+            Some(ty) => Some(ty)
+            None =>
+              match infer_array_expected_from_uses(
+                fun, bound_name,
+                callback_env_for_receiver(
+                  target, fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                  effects, resume_ty, ctx,
+                ),
+                mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+                resume_ty, ctx,
+              ) {
+                Some(ty) => Some(ty)
+                None => None
+              }
+          }
+      }
+    SHashMapFilter(target, fun) | SIterFilter(target, fun)
+    | SIterTakeWhile(target, fun) | SIterDropWhile(target, fun) =>
+      // A single-parameter predicate (`xs.filter(x => seen.push(x))`):
+      // same seeding as `SMap`, but the parameter is bound from the
+      // receiver's element type.
+      match infer_array_expected_from_uses(
+        target, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx,
+      ) {
+        Some(ty) => Some(ty)
+        None =>
+          match infer_array_expected_from_uses(
+            fun, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx,
+          ) {
+            Some(ty) => Some(ty)
+            None =>
+              match infer_array_expected_from_uses(
+                fun, bound_name,
+                callback_env_for_receiver(
+                  target, fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                  effects, resume_ty, ctx,
+                ),
+                mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+                resume_ty, ctx,
+              ) {
+                Some(ty) => Some(ty)
+                None => None
+              }
+          }
+      }
+    SIterEach(target, fun) => {
+      // `it.each((x, y) => seen.push(...))` on an `Iter[(X, Y)]`:
+      // seed the callback's two parameters from the pair element.
+      match infer_array_expected_from_uses(
+        target, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx,
+      ) {
+        Some(ty) => Some(ty)
+        None =>
+          match infer_array_expected_from_uses(
+            fun, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx,
+          ) {
+            Some(ty) => Some(ty)
+            None =>
+              match infer_array_expected_from_uses(
+                fun, bound_name,
+                callback_env_for_receiver(
+                  target, fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                  effects, resume_ty, ctx,
+                ),
+                mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+                resume_ty, ctx,
+              ) {
+                Some(ty) => Some(ty)
+                None => None
+              }
+          }
+      }
+    }
+    SHashMapEach(name, fun) => {
+      // `view.each(x => seen.push(x))` / `m.each((k, v) => ...)`: the
+      // binding itself fixes the callback shape (one parameter for a
+      // container, two for a HashMap or a bound `Iter[(X, Y)]`).
+      match infer_array_expected_from_uses(
+        fun, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx,
+      ) {
+        Some(ty) => Some(ty)
+        None =>
+          match infer_array_expected_from_uses(
+            fun, bound_name,
+            each_env_for_binding(name, fun, env, mut_env, ctx),
+            mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx,
+          ) {
+            Some(ty) => Some(ty)
+            None => None
+          }
+      }
+    }
     STry(body, cases, noraise_cases) =>
       match infer_array_expected_from_uses(
         body, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
@@ -14357,6 +14537,180 @@ fn infer_array_expected_from_uses(
     }
     _ => None
   }
+}
+
+///|
+/// An `env` extended with the callback's unannotated parameters
+/// bound from the receiver's element type, for the scan in
+/// `infer_array_expected_from_uses` (`input.map(x => seen.push(x))`).
+/// The receiver is checked tentatively: `ResArray`/`ResFixedArray`/
+/// `ResArrayView`/`ResReadOnlyArray`/`ResMap`/`ResIter` receivers
+/// fix the callback shape (one element parameter, a `(K, V)` pair
+/// for a map, or the two components of an `Iter[(X, Y)]` pair).
+/// Falls back to the plain `env` when the receiver cannot be typed
+/// or the callback is not a closure with unannotated parameters.
+fn callback_env_for_receiver(
+  target : SubExpr,
+  fun : SubExpr,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+) -> Map[String, Ty] {
+  match fun {
+    SClosure(params, _, _, _) =>
+      match tentative_receiver_param_tys(
+        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx,
+      ) {
+        Some(param_tys) if param_tys.length() == params.length() => {
+          let body_env = env.copy()
+          let mut index = 0
+          for (param_name, param_ty) in params {
+            try {
+              let filled = match param_ty {
+                TyVar(var_name) if var_name == UNANNOTATED_PARAM =>
+                  res_to_ty(param_tys[index])
+                other => resolve_bound_ty(other, ctx)
+              }
+              body_env.set(param_name, filled)
+            } catch { FrontendError(_) => () }
+            index = index + 1
+          }
+          body_env
+        }
+        _ => env
+      }
+    _ => env
+  }
+}
+
+///|
+/// The callback parameter types implied by a receiver expression:
+/// one element type for `Array`/`FixedArray`/`ArrayView`/
+/// `ReadOnlyArray`/`Iter` receivers, the `(K, V)` pair for a
+/// `HashMap` receiver, and the two components of an `Iter[(X, Y)]`
+/// pair. `None` when the receiver cannot be typified tentatively.
+fn tentative_receiver_param_tys(
+  target : SubExpr,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  loops : Array[JumpCtx],
+  sigs : Map[String, FuncSig],
+  ret_ty : Ty,
+  generic : Map[String, SubFunc],
+  records : Array[(String, String, Array[Ty])],
+  seen : Map[String, Bool],
+  effects : Map[String, SubEffect],
+  resume_ty : Ty?,
+  ctx : CheckCtx,
+) -> Array[ResTy]? {
+  try {
+    let typed = check_expr_mut_try(
+      target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+      resume_ty, ctx, None, false,
+    )
+    match typed.ty {
+      ResArray(elem) | ResFixedArray(elem) | ResArrayView(elem)
+      | ResReadOnlyArray(elem) | ResIter(elem) => Some([elem])
+      ResMap(key_ty, value_ty) => Some([key_ty, value_ty])
+      _ => None
+    }
+  } catch { FrontendError(_) => None }
+}
+
+///|
+/// An `env` extended with the callback's unannotated parameters
+/// bound from the named binding's type, for `name.each(f)` scans
+/// (`view.each(x => seen.push(x))`): a container binding binds the
+/// single element parameter, a `let mut` HashMap binds `(K, V)`,
+/// and a bound `Iter[(X, Y)]` binds the pair's components. Falls
+/// back to the plain `env` when the binding fixes no shape.
+fn each_env_for_binding(
+  name : String,
+  fun : SubExpr,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  ctx : CheckCtx,
+) -> Map[String, Ty] {
+  match fun {
+    SClosure(params, _, _, _) =>
+      match each_binding_param_tys(name, env, mut_env, ctx) {
+        Some(param_tys) if param_tys.length() == params.length() => {
+          let body_env = env.copy()
+          let mut index = 0
+          for (param_name, param_ty) in params {
+            try {
+              let filled = match param_ty {
+                TyVar(var_name) if var_name == UNANNOTATED_PARAM =>
+                  res_to_ty(param_tys[index])
+                other => resolve_bound_ty(other, ctx)
+              }
+              body_env.set(param_name, filled)
+            } catch { FrontendError(_) => () }
+            index = index + 1
+          }
+          body_env
+        }
+        _ => env
+      }
+    _ => env
+  }
+}
+
+///|
+/// The `each` callback parameter types implied by a named binding:
+/// one element type for a container binding (`Array`/`ArrayView`/
+/// `FixedArray`/`MutArrayView`), the `(K, V)` pair for a `let mut`
+/// HashMap, and the two components of a bound `Iter[(X, Y)]` pair.
+/// `None` when the binding is none of those.
+fn each_binding_param_tys(
+  name : String,
+  env : Map[String, Ty],
+  mut_env : Map[String, Ty],
+  ctx : CheckCtx,
+) -> Array[ResTy]? {
+  try {
+    match env.get(name) {
+      Some(ty) =>
+        match resolve_decl_ty(ty, ctx) {
+          TyArray(elem) | TyArrayView(elem) | TyFixedArray(elem)
+          | TyMutArrayView(elem) => Some([ty_to_res(elem)])
+          TyMap(key_ty, value_ty) => Some([ty_to_res(key_ty), ty_to_res(value_ty)])
+          TyIter(inner) =>
+            match inner {
+              TyTuple([first, second]) => Some([ty_to_res(first), ty_to_res(second)])
+              _ => None
+            }
+          _ => None
+        }
+      None =>
+        match mut_env.get(name) {
+          Some(ty) =>
+            match resolve_decl_ty(ty, ctx) {
+              TyArray(elem) | TyArrayView(elem) | TyFixedArray(elem)
+              | TyMutArrayView(elem) => Some([ty_to_res(elem)])
+              TyMap(key_ty, value_ty) =>
+                Some([ty_to_res(key_ty), ty_to_res(value_ty)])
+              TyIter(inner) =>
+                match inner {
+                  TyTuple([first, second]) =>
+                    Some([ty_to_res(first), ty_to_res(second)])
+                  _ => None
+                }
+              _ => None
+            }
+          None => None
+        }
+    }
+  } catch { FrontendError(_) => None }
 }
 
 fn let_push_binding(expr : SubExpr, name : String) -> Bool {
@@ -17708,24 +18062,47 @@ fn check_expr_mut_try(
           )
       }
     }
-    SHashMapEach(name, fun) =>
+    SHashMapEach(name, fun) => {
       // The parser routes every `SVar.each(f)` here (it cannot tell
       // a bound Iter variable from a `let mut` map). A bound Iter
       // (plain `let` or `let mut`, in `env` or `mut_env`) is an
       // `Iter[(X, Y)]` consumer: check it through the Iter branch;
       // anything else keeps the HashMap semantics.
-      match iter_binding_ty(name, env, mut_env, ctx) {
-        Some(_) =>
-          check_bound_iter_each(
-            name, fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+      // A container binding (`Array`/`ArrayView`/`FixedArray`/
+      // `MutArrayView`, core's `Array::each` / `ArrayView::each` /
+      // `FixedArray::each`) with a declared `Type::each` dispatches
+      // through `check_builtin_method_call` instead: the declared
+      // `f : (T) -> Unit` signature hints the closure's unannotated
+      // parameter from the receiver's element type, and the call
+      // lowers as an ordinary `TECall` into the declared body
+      // (`for v in self { f(v) }`).
+      match each_container_binding_ty(name, env, mut_env, ctx) {
+        Some(recv) if ctx.builtin_methods.contains(builtin_method_key(recv, "each")) => {
+          let receiver_typed = check_expr_mut_try(
+            SVar(name), env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+            effects, resume_ty, ctx, None, in_try,
+          )
+          check_builtin_method_call(
+            recv, "each", receiver_typed, [fun], [],
+            env, mut_env, loops, sigs, ret_ty, generic, records, seen,
             effects, resume_ty, ctx, expected, in_try,
           )
-        None =>
-          check_hashmap_each(
-            name, fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
-            effects, resume_ty, ctx, expected, in_try,
-          )
+        }
+        _ =>
+          match iter_binding_ty(name, env, mut_env, ctx) {
+            Some(_) =>
+              check_bound_iter_each(
+                name, fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected, in_try,
+              )
+            None =>
+              check_hashmap_each(
+                name, fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx, expected, in_try,
+              )
+          }
       }
+    }
     SHashMapFromIter(target) => {
       // The key/value types come from `expected` (a `let mut`
       // annotation or a function return type); the source must be
@@ -18748,9 +19125,18 @@ fn check_expr_mut_try(
             "'.map()' target: expected an Array type, found \{res_name(other)}",
           )
       }
+      // Hint the closure with the required `(elem) -> ret` shape so
+      // an unannotated parameter binds to the receiver element type
+      // (e.g. `input.map(x => { seen.push(x); ... })`); the result
+      // type comes from an enclosing `Array[ret]` expectation when
+      // present, else the closure's own body fixes it.
+      let fun_expected = match expected {
+        Some(ResArray(ret)) => Some(ResFn([elem_ty], ret, None))
+        _ => Some(ResFn([elem_ty], ResUnit, None))
+      }
       let fun_typed = check_expr_mut_try(
         fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
+        resume_ty, ctx, fun_expected, in_try,
       )
       match fun_typed.ty {
         ResFn(params, ret, err_ty) => {
@@ -18802,9 +19188,12 @@ fn check_expr_mut_try(
           }
         }
         ResArray(elem) => {
+          // Hint the predicate with the required `(elem) -> Bool`
+          // shape so an unannotated parameter binds to the receiver
+          // element type instead of staying unresolved.
           let fun_typed = check_expr_mut_try(
             fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-            resume_ty, ctx, expected, in_try,
+            resume_ty, ctx, Some(ResFn([elem], ResBool, None)), in_try,
           )
           match fun_typed.ty {
             ResFn(params, ret, err_ty) => {

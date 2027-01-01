@@ -136,3 +136,82 @@ test "push of a pattern-bound value inside for ;;" {
   let ir = ir_of(source)
   assert_has(ir, "define ptr @collect_pairs()")
 }
+
+///|
+test "unannotated push inside a map closure over an Array" {
+  let source =
+    #|fn run(input : Array[Int]) -> Unit {
+    #|  let seen = []
+    #|  let _ = input.map(x => {
+    #|    seen.push(x)
+    #|    x + 1
+    #|  })
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @run(ptr")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "unannotated push inside a filter predicate over an Array" {
+  let source =
+    #|fn run(input : Array[Int]) -> Unit {
+    #|  let seen = []
+    #|  let _ = input.filter(x => {
+    #|    seen.push(x)
+    #|    x > 0
+    #|  })
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @run(ptr")
+}
+
+///|
+test "unannotated push inside a map closure with an annotated parameter" {
+  let source =
+    #|fn run(input : Array[Int]) -> Unit {
+    #|  let seen = []
+    #|  let _ = input.map((x : Int) => {
+    #|    seen.push(x)
+    #|    x + 1
+    #|  })
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @run(ptr")
+}
+
+///|
+test "unannotated push inside an Array::each closure" {
+  let source =
+    #|pub fn[T] Array::each(self : Array[T], f : (T) -> Unit raise?) -> Unit raise? {
+    #|  for v in self {
+    #|    f(v)
+    #|  }
+    #|}
+    #|fn run(view : Array[Int]) -> Unit raise? {
+    #|  let seen = []
+    #|  view.each(x => seen.push(x))
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @run(ptr")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "unannotated push inside an ArrayView::each closure over a slice" {
+  let source =
+    #|pub fn[T] ArrayView::each(self : ArrayView[T], f : (T) -> Unit raise?) -> Unit raise? {
+    #|  for v in self {
+    #|    f(v)
+    #|  }
+    #|}
+    #|fn run(view : Array[Int]) -> Unit raise? {
+    #|  let seen = []
+    #|  let v = view[1:4]
+    #|  v.each(x => seen.push(x))
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @run(ptr")
+}
