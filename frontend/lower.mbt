@@ -28526,6 +28526,11 @@ fn Lowerer::lower_array_spread(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
+  match expr.ty {
+    ResString | ResStringView =>
+      return self.lower_string_spread(parts, expr, env, mut_env, loops)
+    _ => ()
+  }
   let elem_ty = match expr.ty {
     ResArray(elem) | ResFixedArray(elem) | ResReadOnlyArray(elem) => elem
     _ =>
@@ -28668,6 +28673,195 @@ fn Lowerer::lower_array_spread(
   match expr.ty {
     ResArray(_) => Some(self.make_array_shell(buf, total))
     _ => Some(buf)
+  }
+}
+
+///|
+/// Lower a string spread literal (`[..a, ..b]`): evaluate every
+/// source left to right, sum the code-unit lengths, allocate one
+/// fresh `String` payload with `moonbit_make_string_raw`, then copy
+/// each source's UTF-16 code units into it. A `String` source reads
+/// its header length and units from the payload directly; a
+/// `StringView` source reads `buf`/`start`/`end` from the view
+/// object (field 2 is the absolute `end`, so the length is
+/// `end - start`) and copies from `buf[start .. end)`. The fresh
+/// payload needs no incref; each source's owned reference is
+/// dropped after its copy. A `ResStringView` result wraps the
+/// fresh payload in a whole-string view (`{ str, 0, total }`).
+fn Lowerer::lower_string_spread(
+  self : Lowerer,
+  parts : Array[TEArraySpreadPart],
+  expr : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let func = self.builder.getInsertFunction()
+  let i16_ty = (self.ctx.getInt16Ty() : &@IR.Type)
+  // Evaluate sources once, in order, accumulating the total unit
+  // count in SSA.
+  let evaluated : Array[&@IR.Value] = []
+  let mut total : &@IR.Value = (self.ctx.getConstInt32(0) : &@IR.Value)
+  for part in parts {
+    match part {
+      TESpread(source) => {
+        let src_ptr = self.lower_as_value(
+          source, env, mut_env, loops, "string spread source",
+        )
+        evaluated.push(src_ptr)
+        let len_value = match source.ty {
+          ResString =>
+            self.builder.createLoad(self.i32_ty, self.header_meta_ptr(src_ptr))
+          ResStringView => {
+            let start_value = self.builder.createLoad(
+              self.i32_ty,
+              self.view_field_ptr(src_ptr, 1, self.i32_ty),
+            )
+            let end_value = self.builder.createLoad(
+              self.i32_ty,
+              self.view_field_ptr(src_ptr, 2, self.i32_ty),
+            )
+            self.builder.createSub(end_value, start_value)
+          }
+          _ =>
+            raise FrontendError(
+              "internal lowering error: string spread source is not a String or StringView",
+            )
+        }
+        total = self.builder.createAdd(total, len_value)
+      }
+      TERegular(_) =>
+        raise FrontendError(
+          "internal lowering error: string spread has a plain element",
+        )
+    }
+  }
+  let dst_ptr = self.call_runtime_ptr("moonbit_make_string_raw", [total])
+  let offset_slot : &@IR.Value = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("string_spread_offset"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    offset_slot,
+  )
+  for (part, value) in parts.zip(evaluated) {
+    match part {
+      TESpread(source) => {
+        let src_len = match source.ty {
+          ResString =>
+            self.builder.createLoad(self.i32_ty, self.header_meta_ptr(value))
+          ResStringView => {
+            let start_value = self.builder.createLoad(
+              self.i32_ty,
+              self.view_field_ptr(value, 1, self.i32_ty),
+            )
+            let end_value = self.builder.createLoad(
+              self.i32_ty,
+              self.view_field_ptr(value, 2, self.i32_ty),
+            )
+            self.builder.createSub(end_value, start_value)
+          }
+          _ =>
+            raise FrontendError(
+              "internal lowering error: string spread source is not a String or StringView",
+            )
+        }
+        let base_offset = self.builder.createLoad(self.i32_ty, offset_slot)
+        // Source unit addresses: a `String` reads from its payload,
+        // a `StringView` from `buf[start + i)`.
+        let (src_base, src_start) = match source.ty {
+          ResString => (value, (self.ctx.getConstInt32(0) : &@IR.Value))
+          ResStringView => (
+            self.builder.createLoad(
+              self.ptr_ty,
+              self.view_field_ptr(value, 0, self.ptr_ty),
+            ),
+            self.builder.createLoad(
+              self.i32_ty,
+              self.view_field_ptr(value, 1, self.i32_ty),
+            ),
+          )
+          _ =>
+            raise FrontendError(
+              "internal lowering error: string spread source is not a String or StringView",
+            )
+        }
+        let index_ptr : &@IR.Value = self.builder.createAlloca(
+          self.i32_ty,
+          name=self.fresh_name("string_spread_idx"),
+        )
+        let _ = self.builder.createStore(
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+          index_ptr,
+        )
+        let cond_bb = self.add_block(func, "string_spread_copy_cond")
+        let body_bb = self.add_block(func, "string_spread_copy_body")
+        let step_bb = self.add_block(func, "string_spread_copy_step")
+        let merge_bb = self.add_block(func, "string_spread_copy_merge")
+        let _ = self.builder.createBr(cond_bb)
+        self.builder.setInsertPoint(cond_bb)
+        let current = self.builder.createLoad(self.i32_ty, index_ptr)
+        let in_range = self.builder.createICmpSLT(current, src_len)
+        if self.builder.getInsertBlock().getTerminator() is None {
+          let _ = self.builder.createCondBr(in_range, body_bb, merge_bb)
+        }
+        self.builder.setInsertPoint(body_bb)
+        let index_value = self.builder.createLoad(self.i32_ty, index_ptr)
+        let unit = self.builder.createLoad(
+          i16_ty,
+          self.element_ptr(
+            src_base,
+            i16_ty,
+            self.builder.createAdd(src_start, index_value),
+          ),
+        )
+        let _ = self.builder.createStore(
+          unit,
+          self.element_ptr(
+            dst_ptr,
+            i16_ty,
+            self.builder.createAdd(base_offset, index_value),
+          ),
+        )
+        if self.builder.getInsertBlock().getTerminator() is None {
+          let _ = self.builder.createBr(step_bb)
+        }
+        self.builder.setInsertPoint(step_bb)
+        let next_value = self.builder.createLoad(self.i32_ty, index_ptr)
+        let _ = self.builder.createStore(
+          self.builder.createAdd(
+            next_value,
+            (self.ctx.getConstInt32(1) : &@IR.Value),
+          ),
+          index_ptr,
+        )
+        if self.builder.getInsertBlock().getTerminator() is None {
+          let _ = self.builder.createBr(cond_bb)
+        }
+        self.builder.setInsertPoint(merge_bb)
+        self.drop_value(source.ty, value)
+        let _ = self.builder.createStore(
+          self.builder.createAdd(base_offset, src_len),
+          offset_slot,
+        )
+      }
+      TERegular(_) =>
+        raise FrontendError(
+          "internal lowering error: string spread has a plain element",
+        )
+    }
+  }
+  match expr.ty {
+    ResStringView =>
+      Some(
+        self.construct_string_view(
+          dst_ptr,
+          (self.ctx.getConstInt32(0) : &@IR.Value),
+          total,
+        ),
+      )
+    _ => Some(dst_ptr)
   }
 }
 

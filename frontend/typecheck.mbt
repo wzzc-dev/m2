@@ -16199,6 +16199,50 @@ fn check_expr_mut_try(
       }
     }
     SArraySpread(parts) => {
+      // String spread (`[..a, ..b]`): every part is a `..source`
+      // whose source is a `String` or `StringView`; the parts
+      // concatenate into a fresh `String` (or a `StringView` when
+      // the enclosing expectation asks for one). Triggered only
+      // when the expectation is `ResString` / `ResStringView`, so
+      // a mixed regular-element spread keeps the array path below.
+      // `check_expr_mut_try` does not coerce `String` to `StringView`
+      // itself, so both source types are accepted as-is.
+      let is_string_spread = match expected {
+        Some(ResString) | Some(ResStringView) =>
+          parts.length() > 0 &&
+          parts.iter().all(part => part is SSpread(_))
+        _ => false
+      }
+      if is_string_spread {
+        let typed_parts : Array[TEArraySpreadPart] = []
+        for part in parts {
+          match part {
+            SSpread(expr) => {
+              let typed = check_expr_mut_try(
+                expr, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+                resume_ty, ctx, None, in_try,
+              )
+              match typed.ty {
+                ResString | ResStringView => ()
+                ResNever =>
+                  raise FrontendError(
+                    "array spread source: expression never returns",
+                  )
+                other =>
+                  raise FrontendError(
+                    "string spread source must be a String or StringView, found \{res_name(other)}",
+                  )
+              }
+              typed_parts.push(TESpread(typed))
+            }
+            SRegular(_) => ()
+          }
+        }
+        match expected {
+          Some(ResStringView) => mk(TEArraySpread(typed_parts), ResStringView)
+          _ => mk(TEArraySpread(typed_parts), ResString)
+        }
+      } else {
       // `[..a, e, ..b]`: spread sources must be `Array[T]` /
       // `FixedArray[T]` / `ReadOnlyArray[T]`; every regular element
       // and every spread source must share one element type. An
@@ -16275,6 +16319,7 @@ fn check_expr_mut_try(
           raise FrontendError(
             "empty array spread literal has no element type in the subset; annotate it, e.g. 'let mut xs : Array[Int] = [..ys]'",
           )
+      }
       }
     }
     SHashMapNew(seed) => {

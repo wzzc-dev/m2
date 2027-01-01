@@ -54,6 +54,57 @@ test "array spread: mismatched element type is rejected" {
 }
 
 ///|
+test "string spread: String and StringView sources concatenate" {
+  let ir = ir_of(
+    (
+      #|fn pad_start(s : String, padding : String) -> String {
+      #|  [..padding, ..s]
+      #|}
+      #|fn pad_end(v : StringView, padding : String) -> String {
+      #|  [..v, ..padding]
+      #|}
+      #|fn add(a : StringView, b : StringView) -> StringView {
+      #|  [..a, ..b]
+      #|}
+    ),
+  )
+  assert_has(ir, "define ptr @pad_start(ptr %s, ptr %padding)")
+  assert_has(ir, "define ptr @pad_end(ptr %v, ptr %padding)")
+  assert_has(ir, "define ptr @add(ptr %a, ptr %b)")
+  assert_has(ir, "call ptr @moonbit_make_string_raw")
+  assert_has(ir, "string_spread_copy_cond")
+  assert_has(ir, "mb_regular_make_raw")
+  let _ = riscv_of(
+    (
+      #|fn pad_start(s : String, padding : String) -> String {
+      #|  [..padding, ..s]
+      #|}
+    ),
+  )
+  let _ = aarch64_of(
+    (
+      #|fn pad_end(v : StringView, padding : String) -> String {
+      #|  [..v, ..padding]
+      #|}
+    ),
+  )
+}
+
+///|
+test "string spread: non-string source is rejected" {
+  let message = failure_of(
+    (
+      #|fn f(xs : Array[Int]) -> String {
+      #|  [..xs]
+      #|}
+    ),
+  )
+  assert_has(
+    message, "string spread source must be a String or StringView",
+  )
+}
+
+///|
 test "array spread: struct elements are rejected at lowering" {
   let message = failure_of(
     (
