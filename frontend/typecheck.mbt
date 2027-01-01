@@ -648,6 +648,12 @@ priv enum TeKind {
   /// `buf`/`start`/`end` and calling `mb_string_range_equal` on
   /// fresh owned references.
   TEStringViewEq(TypedExpr, TypedExpr)
+  /// `a == b` / `a != b` between two values of the same enum type
+  /// whose variants are all parameterless (core's derived `Eq`
+  /// for unit enums, e.g. `bigint`'s `Sign`): tag equality only.
+  /// Lowers by comparing the header `meta` tags of the two enum
+  /// pointers. Result Bool.
+  TEEnumEq(TypedExpr, TypedExpr)
   /// `a == b` / `a != b` between two containers of the same scalar
   /// element type (`Array`, `FixedArray`, `ArrayView`,
   /// `MutArrayView`, `ReadOnlyArray` in any combination): length
@@ -1227,9 +1233,21 @@ fn resolve_labelled_args(
             "call to '\{callee_desc}' is missing positional argument '\{names[i]}'",
           )
         Labelled =>
-          raise FrontendError(
-            "call to '\{callee_desc}' is missing required labelled argument '\{names[i]}~'",
-          )
+          // A `#callsite(autofill(...))` `loc~ : SourceLoc` parameter
+          // is compiler-injected at every call site (core
+          // `debug::assert_eq` / `debug_inspect`, `json_inspect`):
+          // the subset has no location values, so an omitted one is
+          // filled with the `SUnitLit` placeholder, which the
+          // argument checkers turn into a `ResSourceLoc` null
+          // (see the "callsite" kind in `check_resolved_labelled_args`
+          // and `check_generic_labelled_args`).
+          match sig.params[i] {
+            TySourceLoc => resolved.push((SUnitLit, "callsite", i))
+            _ =>
+              raise FrontendError(
+                "call to '\{callee_desc}' is missing required labelled argument '\{names[i]}~'",
+              )
+          }
         Optional(default) => resolved.push((default, "default", i))
         QuestionOptional => resolved.push((SEnumConstr("None", []), "none", i))
       }
@@ -1255,6 +1273,20 @@ fn has_optional_param(sig : FuncSig) -> Bool {
       _ => false
     }
   })
+}
+
+///|
+/// Whether a signature declares a `#callsite(autofill(...))`
+/// `loc~ : SourceLoc` parameter: the compiler injects it at every
+/// call site, so a plain positional call may omit it and the
+/// `resolve_labelled_args` gap fill supplies the placeholder.
+fn has_callable_param(sig : FuncSig) -> Bool {
+  for param in sig.params {
+    if param is TySourceLoc {
+      return true
+    }
+  }
+  false
 }
 
 ///|
@@ -1634,6 +1666,12 @@ fn check_generic_labelled_args(
   let typed_args : Array[TypedExpr] = []
   for (arg, kind, param_index) in ordered {
     match kind {
+      "callsite" => {
+        // `#callsite(autofill(...))` `loc~ : SourceLoc` filled by
+        // `resolve_labelled_args`: a `ResSourceLoc` null placeholder
+        // (never read by lowering).
+        typed_args.push(mk(TEUnitLit, ResSourceLoc))
+      }
       "none" => {
         // A missing `QuestionOptional` argument: the placeholder
         // `None` is checked against `Option[T]` once the parameter
@@ -1935,6 +1973,13 @@ fn check_resolved_labelled_args(
   for (arg, kind, param_index) in ordered {
     let inner = resolve_bound_ty(sig.params[param_index], ctx)
     match kind {
+      "callsite" => {
+        // `#callsite(autofill(...))` `loc~ : SourceLoc` filled by
+        // `resolve_labelled_args`: the placeholder `SUnitLit`
+        // becomes a `ResSourceLoc` null, which lowering passes
+        // through as a null pointer (never read).
+        typed_args.push(mk(TEUnitLit, ResSourceLoc))
+      }
       "positional" | "default" => {
         // A still-free type variable (template check of a generic
         // declaration, before instantiation binds it) carries no
@@ -5478,6 +5523,28 @@ fn is_container_eq_elem(ty : ResTy) -> Bool {
 }
 
 ///|
+/// Whether enum `name` (a concrete, monomorphized `ResEnum` name)
+/// has any variant with payload arguments. Unknown enums report
+/// `false`: the `ResEnum` was already validated when the operand
+/// was checked, so a miss here only means the declaration was
+/// synthesized (e.g. an `Option` instance), whose variants the
+/// callers do not route through unit-enum equality.
+fn enum_has_payload_variant(name : String, ctx : CheckCtx) -> Bool {
+  match ctx.enums.get(name) {
+    Some(decl) => {
+      let mut found_payload = false
+      for variant in decl.variants {
+        if variant.args.length() != 0 {
+          found_payload = true
+        }
+      }
+      found_payload
+    }
+    None => false
+  }
+}
+
+///|
 fn is_integer_ty(ty : ResTy) -> Bool {
   match ty {
     ResInt | ResInt64 | ResUInt | ResUInt64 | ResInt16 | ResUInt16 | ResByte =>
@@ -6631,6 +6698,10 @@ fn collect_break_types(
       sub(rhs)
     }
     TEStringViewEq(lhs, rhs) => {
+      sub(lhs)
+      sub(rhs)
+    }
+    TEEnumEq(lhs, rhs) => {
       sub(lhs)
       sub(rhs)
     }
@@ -14952,8 +15023,13 @@ fn check_expr_mut_try(
       // missing trailing parameters are filled with their
       // defaults / `None` by `resolve_labelled_args`. (Extraction
       // only builds `SLabelledCall` when a labelled argument is
-      // present; a plain `scaled(21)` stays an `SCall`.)
-      if has_optional_param(raw_sig) && raw_sig.type_params.length() == 0 {
+      // present; a plain `scaled(21)` stays an `SCall`.) A
+      // `#callsite(autofill(...))` `loc~ : SourceLoc` parameter is
+      // compiler-injected at every call site, so a plain positional
+      // call may also omit it (the `resolve_labelled_args` gap fill
+      // supplies the placeholder).
+      if (has_optional_param(raw_sig) || has_callable_param(raw_sig)) &&
+        raw_sig.type_params.length() == 0 {
         let ordered = resolve_labelled_args(
           raw_sig.param_names,
           raw_sig,
@@ -14967,7 +15043,7 @@ fn check_expr_mut_try(
           seen, effects, resume_ty, ctx, in_try, name,
         )
         mk(TECall(name, typed_args), ty_to_res(raw_sig.ret))
-      } else if has_optional_param(raw_sig) {
+      } else if has_optional_param(raw_sig) || has_callable_param(raw_sig) {
         // Generic callee with `Optional` / `QuestionOptional`
         // parameters called positionally with fewer arguments
         // (e.g. `Array::blit_to(src, dst, len=6)` reaches this
@@ -15688,6 +15764,11 @@ fn check_expr_mut_try(
             lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
             records, seen, effects, resume_ty, ctx, in_try,
           )
+          // A char literal against an integer operand is the UTF-16
+          // code unit (`c - 'A'` in core's ASCII fold), like the
+          // comparison arms.
+          let (lhs_typed, rhs_typed) =
+            coerce_char_literal_operand(lhs, rhs, lhs_typed, rhs_typed)
           match lhs_typed.ty {
             ResString => {
               expect_strict(rhs_typed.ty, TyString, "right operand of '+'")
@@ -15722,6 +15803,11 @@ fn check_expr_mut_try(
             lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
             records, seen, effects, resume_ty, ctx, in_try,
           )
+          // A char literal against an integer operand is the UTF-16
+          // code unit (`c - 'A'` in core's ASCII fold), like the
+          // comparison arms.
+          let (lhs_typed, rhs_typed) =
+            coerce_char_literal_operand(lhs, rhs, lhs_typed, rhs_typed)
           if is_float_ty(lhs_typed.ty) {
             require_same_float(lhs_typed.ty, rhs_typed.ty, op)
           } else {
@@ -15738,6 +15824,11 @@ fn check_expr_mut_try(
             lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
             records, seen, effects, resume_ty, ctx, in_try,
           )
+          // A char literal against an integer operand is the UTF-16
+          // code unit (`c - 'A'` in core's ASCII fold), like the
+          // comparison arms.
+          let (lhs_typed, rhs_typed) =
+            coerce_char_literal_operand(lhs, rhs, lhs_typed, rhs_typed)
           // `Float`/`Double` `%` is `frem` (truncated remainder,
           // sign of the dividend); integers keep the existing path.
           if is_float_ty(lhs_typed.ty) {
@@ -15796,6 +15887,11 @@ fn check_expr_mut_try(
             lhs, rhs, lhs_typed, rhs_typed, env, mut_env, loops, sigs, ret_ty, generic,
             records, seen, effects, resume_ty, ctx, in_try,
           )
+          // A char literal against an integer operand is the UTF-16
+          // code unit (`c - 'A'` in core's ASCII fold), like the
+          // comparison arms.
+          let (lhs_typed, rhs_typed) =
+            coerce_char_literal_operand(lhs, rhs, lhs_typed, rhs_typed)
           require_same_integer(lhs_typed.ty, rhs_typed.ty, op)
           mk(TEBin(op, lhs_typed, rhs_typed), lhs_typed.ty)
         }
@@ -15881,6 +15977,25 @@ fn check_expr_mut_try(
                 )
               }
             }
+            ResEnum(name) =>
+              // Unit-enum equality (core's derived `Eq` for enums
+              // with parameterless variants, e.g. `bigint`'s
+              // `Sign`): both operands must be the same enum and
+              // every variant must be parameterless (tag equality
+              // then decides); payload variants are not compared
+              // in the subset.
+              match rhs_typed.ty {
+                ResEnum(other) if res_eq(ResEnum(name), ResEnum(other)) =>
+                  if enum_has_payload_variant(name, ctx) {
+                    raise FrontendError(
+                      "operator '\{op}' on enum '\{name}' with payload variants is not supported in the subset",
+                    )
+                  }
+                _ =>
+                  raise FrontendError(
+                    "operator '\{op}' requires both operands to be the same enum type, found \{res_name(lhs_typed.ty)} and \{res_name(rhs_typed.ty)}",
+                  )
+              }
             _ => {
               if !is_integer_ty(lhs_typed.ty) {
                 raise FrontendError(
@@ -15914,6 +16029,15 @@ fn check_expr_mut_try(
             // `!=` is its negation. `TEStringViewEq` always computes
             // `==`, so `!=` wraps it in a negation.
             let eq = mk(TEStringViewEq(lhs_typed, rhs_typed), ResBool)
+            if op == "!=" {
+              mk(TEUn("!", eq), ResBool)
+            } else {
+              eq
+            }
+          } else if lhs_typed.ty is ResEnum(_) {
+            // Unit-enum equality (see the arm above): `TEEnumEq`
+            // always computes `==`; `!=` negates it.
+            let eq = mk(TEEnumEq(lhs_typed, rhs_typed), ResBool)
             if op == "!=" {
               mk(TEUn("!", eq), ResBool)
             } else {
@@ -42799,6 +42923,10 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(lhs)
         walk(rhs)
       }
+      TEEnumEq(lhs, rhs) => {
+        walk(lhs)
+        walk(rhs)
+      }
       TEContainerEq(lhs, rhs) => {
         walk(lhs)
         walk(rhs)
@@ -45491,6 +45619,10 @@ fn collect_container_types(
           walk(lhs)
           walk(rhs)
         }
+        TEEnumEq(lhs, rhs) => {
+          walk(lhs)
+          walk(rhs)
+        }
         TEContainerEq(lhs, rhs) => {
           walk(lhs)
           walk(rhs)
@@ -46593,6 +46725,10 @@ fn collect_tuple_types(
           walk(rhs)
         }
         TEStringViewEq(lhs, rhs) => {
+          walk(lhs)
+          walk(rhs)
+        }
+        TEEnumEq(lhs, rhs) => {
           walk(lhs)
           walk(rhs)
         }

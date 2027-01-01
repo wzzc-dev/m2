@@ -333,3 +333,61 @@ test "Show::output dispatches a concrete impl for the receiver type" {
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }
+
+///|
+test "dot-form unsafe_blit desugars the receiver as the destination" {
+  // Core `FixedArray::unsafe_blit` / `Array::unsafe_blit` /
+  // `UninitializedArray::unsafe_blit` in dot spelling: the
+  // receiver is `dst` and the four arguments are
+  // `(dst_offset, src, src_offset, len)`, exactly the corpus
+  // `bigint` / `Array::flatten` shapes. All three receiver
+  // families route through the shared `SFixedArrayCopy` node.
+  let fa =
+    #|fn fa_dot(dst : FixedArray[Int], src : FixedArray[Int]) -> Int {
+    #|  dst.unsafe_blit(1, src, 0, 2)
+    #|  dst.length()
+    #|}
+  let ir = ir_of(fa)
+  assert_has(ir, "define i32 @fa_dot")
+  let _ = riscv_of(fa)
+  let _ = aarch64_of(fa)
+  let arr =
+    #|fn arr_dot(dst : Array[Int], src : Array[Int]) -> Int {
+    #|  dst.unsafe_blit(1, src, 0, 2)
+    #|  dst.length()
+    #|}
+  let ir2 = ir_of(arr)
+  assert_has(ir2, "define i32 @arr_dot")
+  let uninit =
+    #|fn uninit_dot(dst : UninitializedArray[Int], src : UninitializedArray[Int]) -> Int {
+    #|  dst.unsafe_blit(1, src, 0, 2)
+    #|  dst.length()
+    #|}
+  let ir3 = ir_of(uninit)
+  assert_has(ir3, "define i32 @uninit_dot")
+  let bad_arity =
+    #|fn bad_arity(dst : FixedArray[Int], src : FixedArray[Int]) -> Int {
+    #|  dst.unsafe_blit(1, src, 0)
+    #|  dst.length()
+    #|}
+  expect_failure(
+    bad_arity, "'.unsafe_blit()' takes exactly four arguments",
+  )
+  let bad_mix =
+    #|fn bad_mix(dst : FixedArray[Int], src : Array[Int]) -> Int {
+    #|  dst.unsafe_blit(1, src, 0, 2)
+    #|  dst.length()
+    #|}
+  expect_failure(
+    bad_mix,
+    "'%fixedarray.copy' source: expected a FixedArray or UninitializedArray type, found Array",
+  )
+  let bad_offset =
+    #|fn bad_offset(dst : FixedArray[Int], src : FixedArray[Int]) -> Int {
+    #|  dst.unsafe_blit(1.5, src, 0, 2)
+    #|  dst.length()
+    #|}
+  expect_failure(
+    bad_offset, "operand of ''%fixedarray.copy' dst_offset': expected Int, found Double",
+  )
+}

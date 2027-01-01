@@ -11521,6 +11521,39 @@ fn extract_expr(
                 ])
               _ => with_end(start)
             }
+          } else if method_name.name == "unsafe_blit" {
+            // Dot spelling of the `#intrinsic("%fixedarray.copy")`
+            // blit: `dst.unsafe_blit(dst_offset, src, src_offset,
+            // len)`. The receiver is the destination; the qualified
+            // spelling takes the same five operands with the
+            // destination first. `Array::unsafe_blit` (which the
+            // same dot form also binds to, e.g. core
+            // `Array::flatten`'s `res.unsafe_blit(i, xs, 0, xs_len)`)
+            // is handled by the shared `SFixedArrayCopy` typecheck,
+            // which derives the source family from the destination
+            // and rejects family mixes.
+            if args.length() != 4 {
+              raise error_at(
+                loc, "'.unsafe_blit()' takes exactly four arguments in the subset",
+              )
+            }
+            let positional : Array[SubExpr] = []
+            for arg in args.to_array() {
+              match arg.kind {
+                Positional => positional.push(extract_expr(arg.value, ctx))
+                _ =>
+                  raise error_at(
+                    loc, "'.unsafe_blit()' takes only positional arguments in the subset",
+                  )
+              }
+            }
+            SFixedArrayCopy(
+              extract_expr(self, ctx),
+              positional[0],
+              positional[1],
+              positional[2],
+              positional[3],
+            )
           } else if method_name.name == "blit_from_array" {
             // core `MutArrayView::blit_from_array(source,
             // dst_offset~ : Int32 = 0)`: exactly one positional

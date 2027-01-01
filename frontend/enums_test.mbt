@@ -146,3 +146,62 @@ test "enum variant with a function argument matches and calls the bound value" {
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }
+
+///|
+test "unit enum equality compares variant tags" {
+  // Core derives `Eq` for parameterless-variant enums (`bigint`'s
+  // `Sign`): `self.sign == Positive` compares the header `meta`
+  // tag, not pointer identity.
+  let source =
+    #|enum Sign {
+    #|  Positive
+    #|  Negative
+    #|}
+    #|fn is_pos(s : Sign) -> Bool {
+    #|  s == Positive
+    #|}
+    #|fn is_neg(s : Sign) -> Bool {
+    #|  s != Negative
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i1 @is_pos(ptr %s)")
+  assert_has(ir, "define i1 @is_neg(ptr %s)")
+  // Tag reads load the header `meta` field and mask it to a byte.
+  assert_has(ir, "and i32")
+  assert_has(ir, "icmp eq i32")
+  // `!=` negates the tag-equality result with an `xor` against true.
+  assert_has(ir, "xor i1")
+  assert_has(ir, "call void @moonbit_decref(ptr")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+  // A payload variant makes tag equality insufficient: rejected.
+  expect_failure(
+    (
+      #|enum Shape {
+      #|  Circle(Int)
+      #|  Dot
+      #|}
+      #|fn eq_shape(a : Shape, b : Shape) -> Bool {
+      #|  a == b
+      #|}
+    ),
+    "operator '==' on enum 'Shape' with payload variants is not supported",
+  )
+  // Different enum types are rejected.
+  expect_failure(
+    (
+      #|enum Sign {
+      #|  Positive
+      #|  Negative
+      #|}
+      #|enum Other {
+      #|  Yes
+      #|  No
+      #|}
+      #|fn eq_mixed(s : Sign, o : Other) -> Bool {
+      #|  s == o
+      #|}
+    ),
+    "operator '==' requires both operands to be the same enum type",
+  )
+}

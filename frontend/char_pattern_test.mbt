@@ -107,6 +107,29 @@ test "char literal .to_int() keeps Char despite Int expectation" {
   assert_has(ir2, "define i32 @char_to_uint")
 }
 
+test "char literal arithmetic against integer operands by code unit" {
+  // Core's ASCII fold (`ascii_fold_lower_u16` / `ascii_case_pair_u16`):
+  // a `UInt16` code unit is subtracted from / bit-or'd with char
+  // literals; in the arithmetic arms a char literal against an
+  // integer operand is its UTF-16 code unit, in either order.
+  let source =
+    #|fn fold_lower(c : UInt16) -> UInt16 {
+    #|  if c - 'A' < 26 { c | 0x20 } else { c }
+    #|}
+    #|fn case_pair(a : UInt16, b : UInt16) -> Bool {
+    #|  (a ^ b) == 0x20 && (a | 0x20) - 'a' < 26
+    #|}
+    #|fn shifted(n : Int) -> Int {
+    #|  'a' - n + n * 2
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @fold_lower(i32 %c)")
+  assert_has(ir, "define i1 @case_pair(i32 %a, i32 %b)")
+  assert_has(ir, "define i32 @shifted(i32 %n)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
 test "char value still rejects integer comparison" {
   // Only a char *literal* coerces to the integer code unit; a
   // Char-valued expression keeps the strict Char rule.

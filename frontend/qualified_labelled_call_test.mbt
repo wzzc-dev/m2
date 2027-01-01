@@ -130,3 +130,51 @@ test "qualified generic call with optional defaults referencing earlier paramete
   let ir = ir_of(source)
   assert_has(ir, "define void @copy(ptr %src, ptr %dst)")
 }
+
+///|
+test "#callsite(autofill(loc)) fills an omitted loc~ : SourceLoc" {
+  // Core `debug::assert_eq` / `debug_inspect` / `json_inspect`
+  // declare a `loc~ : SourceLoc` (and `debug_inspect` an
+  // `args_loc~ : ArgsLoc`) that the compiler autofills at every
+  // call site; the subset has no location values, so an omitted
+  // `loc~` is filled with a `ResSourceLoc` null placeholder
+  // instead of a "missing required labelled argument" error.
+  // Both generic and non-generic declarations, positional and
+  // labelled call shapes, route through the same gap fill.
+  let generic =
+    #|#callsite(autofill(loc))
+    #|pub fn[T] assert_eq(a : T, b : T, msg? : String, loc~ : SourceLoc) -> Unit raise {
+    #|  if a != b { abort("no") }
+    #|}
+    #|fn main() -> Int {
+    #|  assert_eq(1, 2)
+    #|  assert_eq(1, 2, msg="x")
+    #|  0
+    #|}
+  let ir = ir_of(generic)
+  assert_has(ir, "define i32 @main()")
+  let _ = riscv_of(generic)
+  let _ = aarch64_of(generic)
+  let plain =
+    #|#callsite(autofill(loc))
+    #|pub fn spawn(f : (Int) -> Unit, loc~ : SourceLoc) -> Int {
+    #|  f(1)
+    #|  0
+    #|}
+    #|fn main() -> Int {
+    #|  spawn(fn(x) { () })
+    #|}
+  let _ = ir_of(plain)
+  let bad_loc =
+    #|#callsite(autofill(loc))
+    #|pub fn spawn(f : (Int) -> Unit, loc~ : SourceLoc) -> Int {
+    #|  f(1)
+    #|  0
+    #|}
+    #|fn main() -> Int {
+    #|  spawn(fn(x) { () }, loc=42)
+    #|}
+  expect_failure(
+    bad_loc, "argument 2 of call to 'spawn': expected SourceLoc, found Int",
+  )
+}

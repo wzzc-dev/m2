@@ -4875,7 +4875,15 @@ fn Lowerer::lower_expr(
     TEByteLit(value) => Some((self.ctx.getConstInt32(value) : &@IR.Value))
     TECharLit(value) => Some((self.ctx.getConstInt32(value) : &@IR.Value))
     TEBoolLit(value) => Some((self.ctx.getConstBool(value) : &@IR.Value))
-    TEUnitLit => None
+    // A `ResSourceLoc` `TEUnitLit` is the `#callsite(autofill)`
+    // placeholder: `SourceLoc` is an opaque `ptr`, so the null
+    // pointer stands in for the (never read) location. A plain
+    // `Unit` value still lowers to no value.
+    TEUnitLit =>
+      match expr.ty {
+        ResSourceLoc => Some(self.unit_value())
+        _ => None
+      }
     TEBytesLit(bytes) => {
       // A `Bytes` object: headed VAL_ARRAY-kind allocation with an
       // `i8` payload. Allocate via `moonbit_make_bytes_raw` and
@@ -9086,6 +9094,7 @@ fn Lowerer::lower_expr(
       self.lower_bytes_view_eq(lhs, rhs, env, mut_env, loops)
     TEStringViewEq(lhs, rhs) =>
       self.lower_string_view_eq(lhs, rhs, env, mut_env, loops)
+    TEEnumEq(lhs, rhs) => self.lower_enum_eq(lhs, rhs, env, mut_env, loops)
     TEContainerEq(lhs, rhs) =>
       self.lower_container_eq(lhs, rhs, env, mut_env, loops)
     TEBytesReadInt(target, index, kind) =>
@@ -25001,6 +25010,35 @@ fn Lowerer::lower_bytes_view_eq(
 /// takes ownership of both backing references and decrefs them,
 /// so fresh references are handed over; the views themselves are
 /// dropped at the end.
+///|
+/// Lower `a == b` between two values of the same unit enum: the
+/// enum values are regular objects whose header `meta` low byte is
+/// the variant tag, so tag equality decides (typecheck admitted
+/// only parameterless-variant enums). Both operands are fresh owned
+/// references and are dropped after the comparison.
+fn Lowerer::lower_enum_eq(
+  self : Lowerer,
+  lhs : TypedExpr,
+  rhs : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let lhs_value = self.lower_as_value(
+    lhs, env, mut_env, loops, "enum '==' target",
+  )
+  let rhs_value = self.lower_as_value(
+    rhs, env, mut_env, loops, "enum '==' argument",
+  )
+  let result = self.builder.createICmpEQ(
+    self.meta_tag_value(lhs_value),
+    self.meta_tag_value(rhs_value),
+  )
+  self.drop_value(lhs.ty, lhs_value)
+  self.drop_value(rhs.ty, rhs_value)
+  Some(result)
+}
+
 fn Lowerer::lower_string_view_eq(
   self : Lowerer,
   lhs : TypedExpr,
