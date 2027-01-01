@@ -202,3 +202,35 @@ test "String comparisons reject non-String operands" {
     "fn f(a : String, b : Int) -> Bool { a == b }", "right operand of '==': expected String, found Int",
   )
 }
+
+///|
+test "StringView == and != compare window contents through mb_string_range_equal" {
+  // Core `Eq for StringView` compares window contents (length
+  // first, then code units), not view identity.
+  let source =
+    #|fn eq_views(a : StringView, b : StringView) -> Bool {
+    #|  a == b
+    #|}
+    #|fn ne_views(a : StringView, b : StringView) -> Bool {
+    #|  a != b
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "call i1 @mb_string_range_equal(ptr")
+  assert_has(ir, "stringview_eq_equal")
+  assert_has(ir, "stringview_eq_diff")
+  assert_has(ir, "stringview_eq_merge")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "StringView equality rejects a non-StringView right operand" {
+  expect_failure(
+    "fn f(a : StringView, b : String) -> Bool { a == b }",
+    "right operand of '==': expected StringView, found String",
+  )
+  expect_failure(
+    "fn f(a : StringView, b : Int) -> Bool { a != b }",
+    "right operand of '!=': expected StringView, found Int",
+  )
+}

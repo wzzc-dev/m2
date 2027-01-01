@@ -8728,6 +8728,8 @@ fn Lowerer::lower_expr(
       )
     TEBytesViewEq(lhs, rhs) =>
       self.lower_bytes_view_eq(lhs, rhs, env, mut_env, loops)
+    TEStringViewEq(lhs, rhs) =>
+      self.lower_string_view_eq(lhs, rhs, env, mut_env, loops)
     TEContainerEq(lhs, rhs) =>
       self.lower_container_eq(lhs, rhs, env, mut_env, loops)
     TEBytesReadInt(target, index, kind) =>
@@ -24363,6 +24365,95 @@ fn Lowerer::lower_bytes_view_eq(
   let result = self.builder.createPHI(
     self.i1_ty,
     name=self.fresh_name("bytesview_eq"),
+  )
+  let _ = result.addIncoming(equal, equal_bb)
+  let _ = result.addIncoming(
+    (self.ctx.getConstBool(false) : &@IR.Value),
+    diff_bb,
+  )
+  self.drop_value(lhs.ty, lhs_ptr)
+  self.drop_value(rhs.ty, rhs_ptr)
+  Some(result)
+}
+
+///|
+/// Lower `a == b` between two `StringView`s: a length mismatch is
+/// `false`; otherwise code-unit equality of the two windows'
+/// backing ranges. A `StringView` payload is `{buf, start, end}`
+/// (unlike a `BytesView` whose third field is a length), so the
+/// compared length is `end - start`. `mb_string_range_equal`
+/// takes ownership of both backing references and decrefs them,
+/// so fresh references are handed over; the views themselves are
+/// dropped at the end.
+fn Lowerer::lower_string_view_eq(
+  self : Lowerer,
+  lhs : TypedExpr,
+  rhs : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let lhs_ptr = self.lower_as_value(
+    lhs, env, mut_env, loops, "StringView '==' target",
+  )
+  let rhs_ptr = self.lower_as_value(
+    rhs, env, mut_env, loops, "StringView '==' argument",
+  )
+  let lhs_buf = self.builder.createLoad(
+    self.ptr_ty,
+    self.view_field_ptr(lhs_ptr, 0, self.ptr_ty),
+  )
+  let lhs_start = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(lhs_ptr, 1, self.i32_ty),
+  )
+  let lhs_end = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(lhs_ptr, 2, self.i32_ty),
+  )
+  let rhs_buf = self.builder.createLoad(
+    self.ptr_ty,
+    self.view_field_ptr(rhs_ptr, 0, self.ptr_ty),
+  )
+  let rhs_start = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(rhs_ptr, 1, self.i32_ty),
+  )
+  let rhs_end = self.builder.createLoad(
+    self.i32_ty,
+    self.view_field_ptr(rhs_ptr, 2, self.i32_ty),
+  )
+  let lhs_len = self.builder.createSub(lhs_end, lhs_start)
+  let rhs_len = self.builder.createSub(rhs_end, rhs_start)
+  let func = self.builder.getInsertFunction()
+  let equal_bb = self.add_block(func, "stringview_eq_equal")
+  let diff_bb = self.add_block(func, "stringview_eq_diff")
+  let merge_bb = self.add_block(func, "stringview_eq_merge")
+  let same_len = self.builder.createICmpEQ(lhs_len, rhs_len)
+  let entry_block = self.builder.getInsertBlock()
+  if entry_block.getTerminator() is None {
+    let _ = self.builder.createCondBr(same_len, equal_bb, diff_bb)
+  }
+  self.builder.setInsertPoint(equal_bb)
+  // `mb_string_range_equal` takes ownership of both backing
+  // references and aborts out of range; give it fresh ones. The
+  // windows are in-bounds by construction, so this cannot trap.
+  let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [lhs_buf])
+  let _ = self.builder.createCall(self.runtime_func("moonbit_incref"), [rhs_buf])
+  let equal = self.call_runtime("mb_string_range_equal", [
+    lhs_buf, lhs_start, rhs_buf, rhs_start, lhs_len,
+  ])
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(diff_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(merge_bb)
+  }
+  self.builder.setInsertPoint(merge_bb)
+  let result = self.builder.createPHI(
+    self.i1_ty,
+    name=self.fresh_name("stringview_eq"),
   )
   let _ = result.addIncoming(equal, equal_bb)
   let _ = result.addIncoming(

@@ -642,6 +642,12 @@ priv enum TeKind {
   /// view's `buf`/`start`/`length` and calling
   /// `mb_bytes_range_equal` on fresh owned references.
   TEBytesViewEq(TypedExpr, TypedExpr)
+  /// `a == b` / `a != b` between two `StringView`s: length
+  /// mismatch is `false`; otherwise code-unit equality of the two
+  /// windows' backing ranges. Lowers by extracting each view's
+  /// `buf`/`start`/`end` and calling `mb_string_range_equal` on
+  /// fresh owned references.
+  TEStringViewEq(TypedExpr, TypedExpr)
   /// `a == b` / `a != b` between two containers of the same scalar
   /// element type (`Array`, `FixedArray`, `ArrayView`,
   /// `MutArrayView`, `ReadOnlyArray` in any combination): length
@@ -6498,6 +6504,10 @@ fn collect_break_types(
     }
     TEStringToView(target_expr) => sub(target_expr)
     TEBytesViewEq(lhs, rhs) => {
+      sub(lhs)
+      sub(rhs)
+    }
+    TEStringViewEq(lhs, rhs) => {
       sub(lhs)
       sub(rhs)
     }
@@ -15663,6 +15673,14 @@ fn check_expr_mut_try(
                 TyBytesView,
                 "right operand of '\{op}'",
               )
+            ResStringView =>
+              // `StringView == StringView` (core `Eq for StringView`):
+              // window contents, not identity.
+              expect_strict(
+                rhs_typed.ty,
+                TyStringView,
+                "right operand of '\{op}'",
+              )
             ResArray(elem)
             | ResFixedArray(elem)
             | ResArrayView(elem)
@@ -15718,6 +15736,16 @@ fn check_expr_mut_try(
             // `!=` is its negation. `TEBytesViewEq` always computes
             // `==`, so `!=` wraps it in a negation.
             let eq = mk(TEBytesViewEq(lhs_typed, rhs_typed), ResBool)
+            if op == "!=" {
+              mk(TEUn("!", eq), ResBool)
+            } else {
+              eq
+            }
+          } else if res_eq(lhs_typed.ty, ResStringView) {
+            // `StringView` equality is window-content equality;
+            // `!=` is its negation. `TEStringViewEq` always computes
+            // `==`, so `!=` wraps it in a negation.
+            let eq = mk(TEStringViewEq(lhs_typed, rhs_typed), ResBool)
             if op == "!=" {
               mk(TEUn("!", eq), ResBool)
             } else {
@@ -42156,6 +42184,10 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         walk(lhs)
         walk(rhs)
       }
+      TEStringViewEq(lhs, rhs) => {
+        walk(lhs)
+        walk(rhs)
+      }
       TEContainerEq(lhs, rhs) => {
         walk(lhs)
         walk(rhs)
@@ -44844,6 +44876,10 @@ fn collect_container_types(
           walk(lhs)
           walk(rhs)
         }
+        TEStringViewEq(lhs, rhs) => {
+          walk(lhs)
+          walk(rhs)
+        }
         TEContainerEq(lhs, rhs) => {
           walk(lhs)
           walk(rhs)
@@ -45942,6 +45978,10 @@ fn collect_tuple_types(
           walk(len)
         }
         TEBytesViewEq(lhs, rhs) => {
+          walk(lhs)
+          walk(rhs)
+        }
+        TEStringViewEq(lhs, rhs) => {
           walk(lhs)
           walk(rhs)
         }
