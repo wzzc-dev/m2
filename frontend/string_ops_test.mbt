@@ -161,6 +161,27 @@ test "match String case bodies coerce to a StringView expectation" {
       #|}
     ),
   )
+  // The established first-case type also counts: a `String` body
+  // following a `StringView` body in a match whose enclosing
+  // context gave no expectation (e.g. a nested match) coerces
+  // the same way instead of failing `match case bodies`.
+  let ir_nested = ir_of(
+    (
+      #|fn pick(n : Int32, v : StringView) -> StringView {
+      #|  match n {
+      #|    0 => ""
+      #|    _ => v
+      #|  }
+      #|}
+      #|fn pick_nested(n : Int32, m : Int32, v : StringView) -> StringView {
+      #|  match n {
+      #|    0 => match m { 0 => v; _ => "" }
+      #|    _ => v
+      #|  }
+      #|}
+    ),
+  )
+  assert_has(ir_nested, "define ptr @pick_nested")
 }
 
 test "new string operations reject bad receivers, arguments and shapes" {

@@ -24931,7 +24931,16 @@ fn check_expr_mut_try(
         // view, mirroring `check_expr_mut_with_expected` /
         // `check_one_func`; a `StringView` body against a `String`
         // expectation is still an error.
-        let body_typed = match (body_typed.ty, expected) {
+        // The established `prev` (an earlier case's body type)
+        // also counts as the expectation: a `String` case body
+        // following a `StringView` case in a match whose enclosing
+        // context gave no `expected` (e.g. a nested match inside a
+        // `match` body) still coerces to a whole-string view,
+        // mirroring the `case_expected` hint the body was just
+        // checked with. `case_expected` already falls back to
+        // `None` when `prev` is `ResNever`, so a leading `abort`
+        // case keeps the enclosing `expected` in force.
+        let body_typed = match (body_typed.ty, case_expected) {
           (ResString, Some(ResStringView)) =>
             mk(TEStringToView(body_typed), ResStringView)
           _ => body_typed
