@@ -11190,7 +11190,30 @@ fn extract_fun(
   // core `Adler32::Adler32()` / `Sha512::Sha512()`) is an
   // associated function with no data parameters: it is accepted
   // when its return type is the receiver type itself.
+  // An `extern "js"`/`"wasm"`/`"wasm-gc"` stub whose receiver
+  // spelling is a user-defined type (`extern "js" fn
+  // BigInt::js_parse_string(str : String, ...)`) is a
+  // platform-only declaration: its body lives in the host
+  // language, and on other targets the merged corpus carries a
+  // non-`extern` implementation of the same name. It is
+  // extracted as an ordinary no-body declaration (like the
+  // `DeclStubs` fall-through below), skipping the receiver /
+  // return-type shape check; the stub lowers to a default
+  // return when no implementation is extracted, and its
+  // declaration is registered like any other.
+  let is_platform_extern_stub = match decl_body {
+    DeclStubs(stubs) => match stubs {
+      @syntax.Embedded(language~, code~) =>
+        match language {
+          Some("js") | Some("wasm") | Some("wasm-gc") => true
+          _ => false
+        }
+      _ => false
+    }
+    _ => false
+  }
   match receiver {
+    Some(recv) if is_platform_extern_stub => ()
     Some(recv) =>
       match params.get(0) {
         Some((_, self_ty)) =>

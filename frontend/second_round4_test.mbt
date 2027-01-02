@@ -237,6 +237,34 @@ test "platform stubs lower to a default return, implementation supersedes" {
 }
 
 ///|
+test "extern js method stub with non-receiver first parameter is accepted" {
+  // core `bigint_js.mbt`: `extern "js" fn
+  // BigInt::js_parse_string(str : String, ...)` — the first
+  // parameter is not the receiver, but the stub is
+  // platform-only and its body lives in JS, so the receiver /
+  // return-type shape check is skipped and the signature
+  // registers like any other no-body stub. A plain (non-extern)
+  // declaration with the same bad shape is still rejected
+  // (see `negative_test.mbt` `Foo::bar`).
+  let ir = ir_of(
+    (
+      #|struct BigInt {
+      #|  value : Int32
+      #|}
+      #|extern "js" fn BigInt::js_parse_string(str : String, start : Int32, end : Int32, base : Int32, some : (BigInt) -> BigInt?, none : BigInt?) -> BigInt? = "parse"
+    ),
+  )
+  assert_has(ir, "js_parse_string")
+  // The `extern "C"` path keeps the receiver check: a C-symbol
+  // declaration is not platform-only in the same sense and its
+  // shape is validated by `check_extern_c_shape`.
+  expect_failure(
+    "extern \"C\" fn Foo::bar(x : Int) -> Int = \"bar\"",
+    "method 'Foo::bar' first parameter must be 'Foo'",
+  )
+}
+
+///|
 test "cross-file: abort inline primitive declared after its caller" {
   let source =
     #|pub fn[T] abort(msg : String) -> T = "%abort"
