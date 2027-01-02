@@ -382,3 +382,24 @@ test "builtin method body calling another builtin method" {
   assert_has(ir, "define i64 @Bool__to_int64(i1 %self)")
   assert_has(ir, "call i64 @Bool__to_int64(")
 }
+
+test "#alias spelling resolves to the aliased Type::method declaration" {
+  // Core `immut/vector` declares `pub fn[A] Vector::Vector`
+  // with `#alias(from_array)`: `Vector::from_array(values)`
+  // must extract as a call to the aliased declaration.
+  let source =
+    #|struct Vector[A] {
+    #|  items : Array[A]
+    #|}
+    #|#alias(from_array)
+    #|pub fn[A] Vector::Vector(arr : ArrayView[A]) -> Vector[A] {
+    #|  { items: Array::make(arr.length(), arr[0]) }
+    #|}
+    #|pub fn from_arr(xs : Array[Int]) -> Vector[Int] {
+    #|  Vector::from_array(xs[0:2])
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @Vector__Vector__Int(")
+  assert_has(ir, "call ptr @Vector__Vector__Int(")
+  assert_not_has(ir, "from_array")
+}

@@ -14979,6 +14979,28 @@ fn extract_program_with_prefix_test_mode(
                           None => 0
                         },
                       )
+                      // `#alias(...)` spellings (`Vector::from_array`
+                      // for `Vector::Vector`) index the same
+                      // declaration under the alias name.
+                      for alias_ in alias_names_of(fun_decl) {
+                        builtin_methods.set(
+                          recv + "::" + alias_,
+                          match prefix {
+                            Some(prefix_alias) =>
+                              imported_name(
+                                prefix_alias, recv + "::" + fun_decl.name.name,
+                              )
+                            None => recv + "::" + fun_decl.name.name
+                          },
+                        )
+                        builtin_method_arities.set(
+                          recv + "::" + alias_,
+                          match fun_decl.decl_params {
+                            Some(parameter_list) => parameter_list.length()
+                            None => 0
+                          },
+                        )
+                      }
                     }
                     None => ()
                   }
@@ -15030,6 +15052,25 @@ fn extract_program_with_prefix_test_mode(
                               None => 0
                             },
                           )
+                        }
+                        // `#alias(...)` spellings index the same
+                        // declaration under the alias name.
+                        for alias_ in alias_names_of(fun_decl) {
+                          let alias_key = recv + "::" + alias_
+                          if !builtin_methods.contains(alias_key) {
+                            builtin_methods.set(
+                              alias_key,
+                              imported_name(imp.alias_, key),
+                            )
+                            builtin_method_arities.set(
+                              alias_key,
+                              match fun_decl.decl_params {
+                                Some(parameter_list) =>
+                                  parameter_list.length()
+                                None => 0
+                              },
+                            )
+                          }
                         }
                       }
                       None => ()
@@ -15112,11 +15153,11 @@ fn extract_program_with_prefix_test_mode(
                           if builtin_receiver_key(recv) == "Buffer" {
                             let key =
                               builtin_receiver_key(recv) + "::" + fun_decl.name.name
+                            let param_count = match fun_decl.decl_params {
+                              Some(parameter_list) => parameter_list.length()
+                              None => 0
+                            }
                             if !builtin_methods.contains(key) {
-                              let param_count = match fun_decl.decl_params {
-                                Some(parameter_list) => parameter_list.length()
-                                None => 0
-                              }
                               builtin_methods.set(
                                 key,
                                 imported_name(
@@ -15125,6 +15166,22 @@ fn extract_program_with_prefix_test_mode(
                                 ),
                               )
                               builtin_method_arities.set(key, param_count)
+                            }
+                            for method_alias in alias_names_of(fun_decl) {
+                              let alias_key =
+                                builtin_receiver_key(recv) + "::" + method_alias
+                              if !builtin_methods.contains(alias_key) {
+                                builtin_methods.set(
+                                  alias_key,
+                                  imported_name(
+                                    alias_,
+                                    recv + "::" + fun_decl.name.name,
+                                  ),
+                                )
+                                builtin_method_arities.set(
+                                  alias_key, param_count,
+                                )
+                              }
                             }
                           }
                         None => ()
@@ -16824,6 +16881,36 @@ fn intrinsic_attr_name_no_raise(fun_decl : @syntax.FunDecl) -> String? {
   intrinsic_attr_name(fun_decl) catch {
     _ => None
   }
+}
+
+///|
+/// Identifier aliases declared by `#alias(name)` / `#alias(name,
+/// deprecated=...)` on a declaration (core's `Vector::Vector`
+/// carries `#alias(from_array)`). String payloads
+/// (`#alias("_[_]")`, operator spellings) and malformed
+/// attributes yield no alias: the call-site index must never
+/// raise, since the declaration itself is rejected when
+/// extracted. Used to seed `builtin_methods` under the alias
+/// spelling, so `Vector::from_array(x)` resolves to the
+/// `Vector::Vector` declaration exactly like the real name.
+fn alias_names_of(fun_decl : @syntax.FunDecl) -> Array[String] {
+  let aliases : Array[String] = []
+  for attr in fun_decl.attrs.to_array() {
+    match attr.parsed {
+      Some(@attribute.Apply(id, props)) =>
+        if id.name == "alias" {
+          for prop in props.to_array() {
+            match prop {
+              @attribute.Expr(@attribute.Ident(inner)) =>
+                aliases.push(inner.name)
+              _ => ()
+            }
+          }
+        }
+      _ => ()
+    }
+  }
+  aliases
 }
 
 ///|
