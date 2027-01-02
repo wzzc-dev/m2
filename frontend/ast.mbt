@@ -8963,12 +8963,12 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
-          } else if method_name.name == "contains" {
-            if args.length() != 1 {
-              raise error_at(
-                loc, "'.contains()' takes exactly one argument in the subset",
-              )
-            }
+          } else if method_name.name == "contains" && args.length() == 1 {
+            // The single-argument membership test (`Array::contains`,
+            // `HashSet::contains`, ...). A `contains` with any other
+            // arity belongs to a declared method on a user type
+            // (core's `Node::contains(self, key, path)`) and falls
+            // through to the generic `SMethodCall` dispatch below.
             let only = args.to_array()[0]
             match only.kind {
               Positional =>
@@ -8981,12 +8981,12 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
-          } else if method_name.name == "set" {
-            if args.length() != 2 {
-              raise error_at(
-                loc, "'.set()' takes exactly two arguments in the subset",
-              )
-            }
+          } else if method_name.name == "set" && args.length() == 2 {
+            // The two-argument container assignment (`Array::set`,
+            // `HashMap::set`). A `set` with any other arity belongs
+            // to a declared method on a user type (core's
+            // `Tree::set(self, index, shift, value)`) and falls
+            // through to the generic `SMethodCall` dispatch below.
             let positional : Array[SubExpr] = []
             for arg in args.to_array() {
               match arg.kind {

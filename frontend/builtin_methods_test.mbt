@@ -215,6 +215,52 @@ test "method with a non-receiver first parameter and non-receiver return is reje
 }
 
 ///|
+test "three-argument set on a generic enum dispatches to Type::set" {
+  // Core's `immut/vector` `Tree::set(self, index, shift, value)`:
+  // a `set` with three arguments is a declared enum method, not
+  // the two-argument container `SSet` form.
+  let source =
+    #|priv enum Tree[T] {
+    #|  Leaf(Array[T])
+    #|  Empty
+    #|}
+    #|fn[T] Tree::set(self : Tree[T], index : Int32, shift : Int32, value : T) -> Tree[T] {
+    #|  match self {
+    #|    Leaf(a) => Leaf([value])
+    #|    Empty => Leaf([value])
+    #|  }
+    #|}
+    #|fn store(t : Tree[Int32], i : Int32) -> Tree[Int32] {
+    #|  t.set(i, 0, 1)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @Tree__set__Int(ptr %self, i32 %index, i32 %shift, i32 %value)")
+}
+
+///|
+test "two-argument contains on a generic enum dispatches to Type::contains" {
+  // Core's `immut/hashset` `Node::contains(self, key, path)`: a
+  // `contains` with two arguments is a declared enum method, not
+  // the single-argument `SContains` form.
+  let source =
+    #|priv enum Node[T] {
+    #|  Leaf(T)
+    #|  Empty
+    #|}
+    #|fn[T] Node::contains(self : Node[T], key : T, path : Int32) -> Bool {
+    #|  match self {
+    #|    Leaf(v) => path == 0
+    #|    Empty => false
+    #|  }
+    #|}
+    #|fn check(n : Node[Int32], k : Int32) -> Bool {
+    #|  n.contains(k, 0)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i1 @Node__contains__Int(ptr %self, i32 %key, i32 %path)")
+}
+
+///|
 test "method on a user-defined struct type is accepted" {
   // #490: user-defined struct receivers dispatch like builtins.
   let source =
