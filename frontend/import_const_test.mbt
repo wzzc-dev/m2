@@ -251,6 +251,25 @@ test "const: division initializer is rejected" {
 }
 
 ///|
+test "const: shift initializers fold at the left value's width" {
+  // Core `bigint.mbt` spells `const RADIX : UInt64 = 1 << RADIX_BIT_LEN`
+  // and `const RADIX_MASK : UInt64 = RADIX - 1`: shifts fold with
+  // the left literal's width (32-bit forms wrap, 64-bit forms wrap
+  // at 64) and the amount is a plain `Int` literal.
+  let ir = ir_of(
+    (
+      #|const RADIX_BIT_LEN : Int32 = 32
+      #|const RADIX : UInt64 = 1 << RADIX_BIT_LEN
+      #|const RADIX_MASK : UInt64 = RADIX - 1
+      #|const NEG_SHIFT : Int32 = -16 >> 2
+      #|fn use_radix() -> UInt64 { RADIX_MASK }
+    ),
+  )
+  assert_has(ir, "define i64 @use_radix()")
+  assert_has(ir, "ret i64 4294967295")
+}
+
+///|
 test "nested: intermediate package uses its own import" {
   let source =
     #|import { "mid" @mid }

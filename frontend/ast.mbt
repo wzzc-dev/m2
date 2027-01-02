@@ -15132,7 +15132,7 @@ fn fold_const_decls(
     while i < remaining.length() {
       let (decl, expr) = remaining[i]
       let visible = if decl.is_constant { folded_consts } else { folded }
-      let outcome = fold_const_expr_with_consts(expr, ctx, visible)
+      let outcome = fold_const_expr_typed(expr, ctx, visible, Some(decl.ty))
       match outcome {
         Folded(folded_value) => {
           folded.set(const_bare_name(decl.name, ctx), folded_value)
@@ -15379,6 +15379,22 @@ fn fold_const_expr_with_consts(
   ctx : ExtractCtx,
   folded : Map[String, SubExpr],
 ) -> ConstFoldOutcome raise FrontendError {
+  fold_const_expr_typed(expr, ctx, folded, None)
+}
+
+///|
+/// `fold_const_expr_with_consts` with the declaration's
+/// annotation: a top-level `<<`/`>>` whose left operand is a
+/// plain `Int` literal widens to the annotation's integer width
+/// first (core `const RADIX : UInt64 = 1 << RADIX_BIT_LEN` is
+/// `1UL << 32`, not `1 << 32` truncated to 32 bits). A
+/// non-integer annotation keeps the plain width.
+fn fold_const_expr_typed(
+  expr : @syntax.Expr,
+  ctx : ExtractCtx,
+  folded : Map[String, SubExpr],
+  hint : Ty?,
+) -> ConstFoldOutcome raise FrontendError {
   match expr {
     Constant(c~, loc~) =>
       match c {
@@ -15444,7 +15460,7 @@ fn fold_const_expr_with_consts(
       let op_name = extract_long_ident(op.name) catch {
         FrontendError(message) => raise error_at(op.loc, message)
       }
-      match fold_const_expr_with_consts(expr, ctx, folded) {
+      match fold_const_expr_typed(expr, ctx, folded, hint) {
         UnresolvedRef => UnresolvedRef
         NotFoldable => NotFoldable
         Folded(inner) =>
@@ -15465,14 +15481,31 @@ fn fold_const_expr_with_consts(
       let op_name = extract_long_ident(op.name) catch {
         FrontendError(message) => raise error_at(op.loc, message)
       }
-      match fold_const_expr_with_consts(lhs, ctx, folded) {
+      match fold_const_expr_typed(lhs, ctx, folded, hint) {
         UnresolvedRef => UnresolvedRef
         NotFoldable => NotFoldable
         Folded(left) =>
-          match fold_const_expr_with_consts(rhs, ctx, folded) {
+          match fold_const_expr_typed(rhs, ctx, folded, hint) {
             UnresolvedRef => UnresolvedRef
             NotFoldable => NotFoldable
-            Folded(right) =>
+            Folded(right) => {
+              // A plain `Int` literal coerces to the other
+              // operand's integer width (`RADIX : UInt64 = 1 <<
+              // RADIX_BIT_LEN` then `RADIX_MASK = RADIX - 1`:
+              // the `1` is a `UInt64`, not an `Int`).
+              let (left, right) = match (left, right) {
+                (SIntLit(v), SInt64Lit(_)) => (SInt64Lit(v.to_int64()), right)
+                (SInt64Lit(_), SIntLit(v)) => (left, SInt64Lit(v.to_int64()))
+                (SIntLit(v), SUInt64Lit(_)) => (SUInt64Lit(v.to_uint64()), right)
+                (SUInt64Lit(_), SIntLit(v)) => (left, SUInt64Lit(v.to_uint64()))
+                (SIntLit(v), SIntWideLit(_)) => (SIntWideLit(v.to_int64()), right)
+                (SIntWideLit(_), SIntLit(v)) => (left, SIntWideLit(v.to_int64()))
+                (SIntLit(v), SIntUInt64Lit(_)) => (SIntUInt64Lit(v.to_uint64()), right)
+                (SIntUInt64Lit(_), SIntLit(v)) => (left, SIntUInt64Lit(v.to_uint64()))
+                (SIntLit(v), SUIntLit(_)) => (SUIntLit(v.to_uint()), right)
+                (SUIntLit(_), SIntLit(v)) => (left, SUIntLit(v.to_uint()))
+                _ => (left, right)
+              }
               match (op_name, left, right) {
                 ("+", SIntLit(a), SIntLit(b)) => Folded(SIntLit(a + b))
                 ("-", SIntLit(a), SIntLit(b)) => Folded(SIntLit(a - b))
@@ -15486,13 +15519,47 @@ fn fold_const_expr_with_consts(
                 ("+", SUInt64Lit(a), SUInt64Lit(b)) => Folded(SUInt64Lit(a + b))
                 ("-", SUInt64Lit(a), SUInt64Lit(b)) => Folded(SUInt64Lit(a - b))
                 ("*", SUInt64Lit(a), SUInt64Lit(b)) => Folded(SUInt64Lit(a * b))
+                // Shifts fold like the runtime operator: the
+                // amount is an `Int` (the right literal must be a
+                // plain `Int`/`Int32` form), the left value keeps
+                // its own width (32-bit forms wrap, 64-bit forms
+                // wrap at 64), `<<` drops high bits, and `>>` on
+                // a signed form is arithmetic, on an unsigned
+                // form logical. A plain `Int` left literal widens
+                // to the declaration annotation first (core
+                // `const RADIX : UInt64 = 1 << RADIX_BIT_LEN` is
+                // `1UL << 32`, not `1 << 32` truncated to 32
+                // bits).
+                ("<<", SIntLit(a), SIntLit(s)) =>
+                  match hint {
+                    Some(TyUInt64) => Folded(SUInt64Lit(a.to_uint64() << s))
+                    Some(TyInt64) => Folded(SInt64Lit(a.to_int64() << s))
+                    _ => Folded(SIntLit(a << s))
+                  }
+                (">>", SIntLit(a), SIntLit(s)) =>
+                  match hint {
+                    Some(TyUInt64) => Folded(SUInt64Lit(a.to_uint64() >> s))
+                    Some(TyInt64) => Folded(SInt64Lit(a.to_int64() >> s))
+                    _ => Folded(SIntLit(a >> s))
+                  }
+                ("<<", SUIntLit(a), SIntLit(s)) => Folded(SUIntLit(a << s))
+                (">>", SUIntLit(a), SIntLit(s)) => Folded(SUIntLit(a >> s))
+                ("<<", SInt64Lit(a), SIntLit(s)) => Folded(SInt64Lit(a << s))
+                (">>", SInt64Lit(a), SIntLit(s)) => Folded(SInt64Lit(a >> s))
+                ("<<", SUInt64Lit(a), SIntLit(s)) => Folded(SUInt64Lit(a << s))
+                (">>", SUInt64Lit(a), SIntLit(s)) => Folded(SUInt64Lit(a >> s))
+                ("<<", SIntWideLit(a), SIntLit(s)) => Folded(SIntWideLit(a << s))
+                (">>", SIntWideLit(a), SIntLit(s)) => Folded(SIntWideLit(a >> s))
+                ("<<", SIntUInt64Lit(a), SIntLit(s)) => Folded(SUInt64Lit(a << s))
+                (">>", SIntUInt64Lit(a), SIntLit(s)) => Folded(SUInt64Lit(a >> s))
                 ("+", SStringLit(a), SStringLit(b)) => Folded(SStringLit(a + b))
                 _ => NotFoldable
               }
+            }
           }
       }
     }
-    Group(expr~, ..) => fold_const_expr_with_consts(expr, ctx, folded)
+    Group(expr~, ..) => fold_const_expr_typed(expr, ctx, folded, hint)
     Array(exprs~, is_iter~, ..) =>
       if is_iter {
         NotFoldable
@@ -15508,7 +15575,7 @@ fn fold_const_expr_with_consts(
         // rejects it.
         let folded_elems : Array[SubExpr] = []
         for e in exprs.to_array() {
-          match fold_const_expr_with_consts(e, ctx, folded) {
+          match fold_const_expr_typed(e, ctx, folded, hint) {
             Folded(v) => folded_elems.push(v)
             UnresolvedRef => return UnresolvedRef
             NotFoldable => return NotFoldable
