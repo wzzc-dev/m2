@@ -12361,14 +12361,19 @@ fn Lowerer::lower_hashmap_set(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
 ) -> &@IR.Value? raise {
-  let slot = match mut_env.get(name) {
-    Some(slot) => slot
+  let map_ptr = match mut_env.get(name) {
+    Some(slot) => self.builder.createLoad(self.ptr_ty, slot)
+    // A plain (immutable) `let` Map binding: the `env` value is
+    // the map object itself, and `set` mutates it in place.
     None =>
-      raise FrontendError(
-        "internal lowering error: '.set()' on unbound mutable '\{name}'",
-      )
+      match env.get(name) {
+        Some(value) => value
+        None =>
+          raise FrontendError(
+            "internal lowering error: '.set()' on unbound mutable '\{name}'",
+          )
+      }
   }
-  let map_ptr = self.builder.createLoad(self.ptr_ty, slot)
   let keys = self.builder.createLoad(
     self.ptr_ty,
     self.map_field_ptr(map_ptr, 0),

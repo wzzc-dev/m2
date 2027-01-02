@@ -14948,6 +14948,135 @@ fn each_binding_param_tys(
   } catch { FrontendError(_) => None }
 }
 
+///|
+/// Whether `name` is bound by a `let`/`let mut` anywhere in
+/// `expr` (a plain parameter is not): gates the plain-`let` `TyMap`
+/// `.set()` fallback in the `SSet` arm, mirroring `let_push_binding`
+/// but without requiring an empty-literal initializer. Descent is
+/// the same nested-`match` shape (a plain `if`/`let` in a match
+/// action is rejected by the parser).
+fn let_binding(expr : SubExpr, name : String) -> Bool {
+  match expr {
+    SLet(bind_name, _, _, body) | SLetMut(bind_name, _, _, body) =>
+      if bind_name == name {
+        true
+      } else {
+        let_binding(body, name)
+      }
+    SLetPattern(_, _, body) | SLetDiscard(_, body) =>
+      let_binding(body, name)
+    SIf(cond, then_, else_) =>
+      match let_binding(cond, name) {
+        true => true
+        false =>
+          match let_binding(then_, name) {
+            true => true
+            false =>
+              match else_ {
+                Some(e) => let_binding(e, name)
+                None => false
+              }
+          }
+      }
+    SBin(_, lhs, rhs) =>
+      match let_binding(lhs, name) {
+        true => true
+        false => let_binding(rhs, name)
+      }
+    SUn(_, inner) => let_binding(inner, name)
+    SSeq(exprs, last_expr) => {
+      for e in exprs {
+        if let_binding(e, name) {
+          return true
+        }
+      }
+      let_binding(last_expr, name)
+    }
+    SMatch(scrutinee, cases) =>
+      match let_binding(scrutinee, name) {
+        true => true
+        false => {
+          for case in cases {
+            if let_binding(case.body, name) {
+              return true
+            }
+          }
+          false
+        }
+      }
+    SReturn(value_opt) =>
+      match value_opt {
+        Some(e) => let_binding(e, name)
+        None => false
+      }
+    SCall(_, arguments) | SCallExpr(_, arguments) => {
+      for arg in arguments {
+        if let_binding(arg, name) {
+          return true
+        }
+      }
+      false
+    }
+    SFieldSet(_, _, value, _) => let_binding(value, name)
+    SFor(bindings, cond, updates, body, else_, _, _) => {
+      for (_, init) in bindings {
+        if let_binding(init, name) {
+          return true
+        }
+      }
+      match cond {
+        Some(c) if let_binding(c, name) => return true
+        _ => ()
+      }
+      for (_, update) in updates {
+        if let_binding(update, name) {
+          return true
+        }
+      }
+      match let_binding(body, name) {
+        true => true
+        false =>
+          match else_ {
+            Some(e) => let_binding(e, name)
+            None => false
+          }
+      }
+    }
+    SWhile(cond, body, else_, _) =>
+      match let_binding(cond, name) {
+        true => true
+        false =>
+          match let_binding(body, name) {
+            true => true
+            false =>
+              match else_ {
+                Some(e) => let_binding(e, name)
+                None => false
+              }
+          }
+      }
+    SForEach(_, lo, hi, body, else_, _, _, _) =>
+      match let_binding(lo, name) {
+        true => true
+        false =>
+          match let_binding(hi, name) {
+            true => true
+            false =>
+              match let_binding(body, name) {
+                true => true
+                false =>
+                  match else_ {
+                    Some(e) => let_binding(e, name)
+                    None => false
+                  }
+              }
+          }
+      }
+    SClosure(_, _, _, body) => let_binding(body, name)
+    _ => false
+  }
+}
+
 fn let_push_binding(expr : SubExpr, name : String) -> Bool {
   match expr {
     SLet(bind_name, _, rhs, body) | SLetMut(bind_name, _, rhs, body) =>
@@ -22618,15 +22747,35 @@ fn check_expr_mut_try(
     SSet(target, index, value) =>
       match target {
         SVar(name) => {
-          // Dispatch on the `let mut` binding's type: a `HashMap`
-          // takes a key and a value; an Array takes an index and an
-          // element.
+          // Dispatch on the binding's type: a `HashMap` takes a key
+          // and a value; an Array takes an index and an element.
+          // The `TyMap` case accepts a plain `let` binding too
+          // (`make_bytes_hash_bench_map`): the map object is a heap
+          // value mutated in place, so `let mut` is not required.
           let container_ty = match mut_env.get(name) {
             Some(ty) => ty
             None =>
-              raise FrontendError(
-                "'.set()' receiver '\{name}' must be a 'let mut' variable in the subset",
-              )
+              match env.get(name) {
+                Some(ty) =>
+                  match ty {
+                    TyMap(_, _) =>
+                      match ctx.current_body {
+                        Some(body) if let_binding(body, name) => ty
+                        _ =>
+                          raise FrontendError(
+                            "'.set()' receiver '\{name}' must be a 'let mut' variable in the subset",
+                          )
+                      }
+                    _ =>
+                      raise FrontendError(
+                        "'.set()' receiver '\{name}' must be a 'let mut' variable in the subset",
+                      )
+                  }
+                None =>
+                  raise FrontendError(
+                    "'.set()' receiver '\{name}' must be a 'let mut' variable in the subset",
+                  )
+              }
           }
           match container_ty {
             TyMap(key_ty, value_ty) => {

@@ -1133,3 +1133,19 @@ test "HashMap: new methods reject wrong receivers and callback shapes" {
     "'.to_array()' is only supported on HashMap, HashSet and Bytes in the subset",
   )
 }
+
+///|
+test "plain let HashMap set mutates the map in place" {
+  // The map object is a heap value, so `let mut` is not required
+  // for `.set()` on a plain `let` binding.
+  let source =
+    #|fn run() -> Unit {
+    #|  let m : HashMap[Int, Int] = HashMap([])
+    #|  m.set(1, 2)
+    #|  let _ = m
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @run()")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
