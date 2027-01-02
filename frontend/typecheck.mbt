@@ -7102,11 +7102,16 @@ fn builtin_receiver_of(ty : ResTy, ctx : CheckCtx) -> String? {
       }
     ResEnum(instance_name) =>
       // `Result[T, E]` instances dispatch to `Result::method`
-      // declarations; other enums use the impl path.
+      // declarations; other enums use the impl path only when no
+      // `Type::method` declaration exists for the receiver
+      // (dispatch at the `SMethodCall` site falls back to the
+      // impl path when `ctx.builtin_methods` has no entry), so
+      // any enum with declared `Type::method`s (e.g. `Tree::get`
+      // on the private `Tree` enum in core's `immut/vector`)
+      // routes through the builtin-method path.
       match decode_instance_key(instance_name) {
-        Some((base, values)) if base == "Result" && values.length() == 2 =>
-          Some("Result")
-        _ => None
+        Some((base, _)) => Some(base)
+        None => None
       }
     ResObject(name) =>
       // A reference to a trait (`&Show`) dispatches through the

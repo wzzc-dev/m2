@@ -8948,12 +8948,12 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
-          } else if method_name.name == "get" {
-            if args.length() != 1 {
-              raise error_at(
-                loc, "'.get()' takes exactly one argument in the subset",
-              )
-            }
+          } else if method_name.name == "get" && args.length() == 1 {
+            // The single-argument container lookup (`Array::get`,
+            // `HashMap::get`, ...). A `get` with any other arity
+            // belongs to a declared method on a user type (core's
+            // `Tree::get(self, index, shift)`) and falls through
+            // to the generic `SMethodCall` dispatch below.
             let only = args.to_array()[0]
             match only.kind {
               Positional =>

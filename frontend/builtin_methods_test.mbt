@@ -229,6 +229,29 @@ test "method on a user-defined struct type is accepted" {
 }
 
 ///|
+test "two-argument get on a generic enum dispatches to Type::get" {
+  // Core's `immut/vector` `Tree::get(self, index, shift)`: a `get`
+  // with two arguments is a declared enum method, not the
+  // single-argument container `SGet` form.
+  let source =
+    #|priv enum Tree[T] {
+    #|  Leaf(Array[T])
+    #|  Empty
+    #|}
+    #|fn[T] Tree::get(self : Tree[T], index : Int32, shift : Int32) -> T {
+    #|  match self {
+    #|    Leaf(a) => a[index]
+    #|    Empty => abort("oob")
+    #|  }
+    #|}
+    #|fn lookup(t : Tree[Int32], i : Int32) -> Int32 {
+    #|  t.get(i, 0)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @Tree__get__Int(ptr %self, i32 %index, i32 %shift)")
+}
+
+///|
 test "unknown method on a builtin receiver is rejected at typecheck" {
   expect_failure(
     (
