@@ -238,6 +238,29 @@ test "three-argument set on a generic enum dispatches to Type::set" {
 }
 
 ///|
+test "two-positional-argument fold on a generic enum dispatches to Type::fold" {
+  // Core's `immut/vector` `Tree::fold(self, acc, f)`: a `fold`
+  // with two positional arguments is a declared enum method,
+  // not the `init~`-labelled `SIterFold` form.
+  let source =
+    #|priv enum Tree[T] {
+    #|  Leaf(Array[T])
+    #|  Empty
+    #|}
+    #|fn[A, B] Tree::fold(self : Tree[A], acc : B, f : (B, A) -> B) -> B {
+    #|  match self {
+    #|    Leaf(a) => acc
+    #|    Empty => acc
+    #|  }
+    #|}
+    #|fn sum(t : Tree[Int32]) -> Int32 {
+    #|  t.fold(0, (acc, x) => acc + x)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @Tree__fold__Int_Int(ptr %self, i32 %acc, ptr %f)")
+}
+
+///|
 test "two-argument contains on a generic enum dispatches to Type::contains" {
   // Core's `immut/hashset` `Node::contains(self, key, path)`: a
   // `contains` with two arguments is a declared enum method, not

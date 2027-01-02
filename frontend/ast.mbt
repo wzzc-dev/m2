@@ -5775,6 +5775,24 @@ fn subpattern_bound_names(pattern : SubPattern) -> Array[String] {
 /// rejecting the labelled list; only the generic call paths
 /// (`Apply`, `DotApply` fallthrough) route it into
 /// `SLabelledCall` for signature resolution at typecheck time.
+
+///|
+/// Number of `Positional` arguments in a parser argument list.
+/// `DotApply` arity gates use it to distinguish the fixed-shape
+/// builtin forms (one positional argument) from declared methods
+/// on user types with a different arity (e.g. `Tree::fold(acc,
+/// f)`), which fall through to the generic dispatch.
+fn positional_arg_count(args : @list.List[@syntax.Argument]) -> Int {
+  let mut count = 0
+  for arg in args.to_array() {
+    match arg.kind {
+      Positional => count = count + 1
+      _ => ()
+    }
+  }
+  count
+}
+
 fn extract_call_args(
   args : @list.List[@syntax.Argument],
   loc : @basic.Location,
@@ -8705,11 +8723,17 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
-          } else if method_name.name == "fold" {
+          } else if method_name.name == "fold" &&
+            positional_arg_count(args) <= 1 {
             // core `Iter::fold(self, init~, f)`: the initial value
             // is a named `init~` argument and `f` the only
             // positional one. Accept `init=` spelling plus the
-            // positional `fold(init, f)` spelling.
+            // positional `fold(init, f)` spelling. A `fold` with
+            // two positional arguments (`t.fold(acc, f)`) is a
+            // declared method on a user type whose initial value
+            // is positional (core's `Tree::fold(self, acc, f)`)
+            // and falls through to the generic `SMethodCall`
+            // dispatch below.
             let mut init_arg : SubExpr? = None
             let mut fun_arg : SubExpr? = None
             for arg in args.to_array() {
