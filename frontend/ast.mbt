@@ -6940,6 +6940,25 @@ fn extract_expr(
                       arguments,
                     )
                   }
+                  "compare" => {
+                    // Qualified spelling of the `Compare` impl
+                    // (`x.compare(y)` desugars through
+                    // `primitive_method_prim` at typecheck);
+                    // route to the same compare prim.
+                    if arguments.length() != 2 {
+                      raise error_at(
+                        loc,
+                        "'\{type_name}::compare' takes exactly two arguments in the subset",
+                      )
+                    }
+                    SPrim(
+                      match type_name {
+                        "UInt32" => "%u32.compare"
+                        _ => "%u64.compare"
+                      },
+                      arguments,
+                    )
+                  }
                   _ =>
                     raise error_at(
                       loc,

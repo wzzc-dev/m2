@@ -176,6 +176,37 @@ test "UInt64::trunc_double truncates a Double to UInt64" {
 }
 
 ///|
+test "UInt32::compare orders two UInts as -1/0/1" {
+  // `bigint.mbt`'s `BigInt::compare_int` shape.
+  let source =
+    #|fn cmp32(a : UInt, b : UInt) -> Int {
+    #|  UInt32::compare(a, b)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "icmp")
+  assert_has(ir, "define i32 @cmp32(i32 %a, i32 %b)")
+  expect_failure(
+    source + "\nfn bad() -> Int { UInt32::compare(1) }",
+    "'UInt32::compare' takes exactly two arguments",
+  )
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "UInt64::compare orders two UInt64s as -1/0/1" {
+  let source =
+    #|fn cmp64(a : UInt64, b : UInt64) -> Int {
+    #|  UInt64::compare(a, b)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "icmp")
+  assert_has(ir, "define i32 @cmp64(i64 %a, i64 %b)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
 test "Hash::hash dispatches through the Hash impl of the argument type" {
   let source =
     #|trait Hash {
