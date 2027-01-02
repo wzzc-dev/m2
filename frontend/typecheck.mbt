@@ -19259,8 +19259,9 @@ fn check_expr_mut_try(
           // struct (owned by the receiver's struct object, hence
           // mutable through the receiver even when the receiver is
           // a plain parameter). The push mutates the shell in
-          // place, so no store-back is needed; the field must be
-          // declared `mut`.
+          // place, so no store-back is needed, and the field does
+          // not need a `mut` declaration: the shell itself is a
+          // heap object (corpus `SliceProbe.events`).
           let receiver_typed = check_expr_mut_try(
             receiver, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
             effects, resume_ty, ctx, expected, in_try,
@@ -19325,11 +19326,6 @@ fn check_expr_mut_try(
                     "'.push()' field '\{field_name}' of struct '\{type_name}' must be an Array in the subset, found \{ty_name(field_ty)}",
                   )
               }
-          }
-          if !field_decl.mut_ {
-            raise FrontendError(
-              "field '\{field_name}' of struct '\{type_name}' is not mutable",
-            )
           }
           let value_typed = check_expr_mut_try(
             value, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
@@ -33584,6 +33580,11 @@ fn check_test_body(
       body_expr,
     )
   }
+  // `ctx.current_body` lets body-local scans (the plain-`let`
+  // `.set()` fallback, `let_push_binding`) tell a `let` binding
+  // apart from a parameter, as in `check_one_func`.
+  let saved_body = ctx.current_body
+  ctx.current_body = Some(body_expr)
   let body = check_expr_mut_try(
     body_expr,
     Map([]),
@@ -33600,6 +33601,7 @@ fn check_test_body(
     Some(ResUnit),
     false,
   )
+  ctx.current_body = saved_body
   expect_function_result(body.ty, TyUnit, name)
   {
     name,

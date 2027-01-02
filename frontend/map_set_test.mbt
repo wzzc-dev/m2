@@ -1149,3 +1149,20 @@ test "plain let HashMap set mutates the map in place" {
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }
+
+///|
+test "plain let HashMap set inside a test block" {
+  // Test blocks check through `check_test_body`, which sets
+  // `ctx.current_body` so the plain-`let` fallback applies there
+  // too (capacity_wbtest corpus shape).
+  let source =
+    #|test "set in a test block" {
+    #|  let map : HashMap[String, Int32] = HashMap([])
+    #|  map.set("a", 1)
+    #|  let _ = map
+    #|}
+  // `compile_ir` ignores test blocks; the test-main entry checks
+  // them, which is where the `current_body` fix applies.
+  let ir = @frontend.compile_test_main(source).to_string()
+  assert_has(ir, "define void @mbtest_0")
+}

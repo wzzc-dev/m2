@@ -167,6 +167,37 @@ test "struct field assignment requires a let mut binding and a mut field" {
 }
 
 ///|
+test "push on a non-mut Array field mutates the heap shell in place" {
+  // Corpus `SliceProbe::slice` does `self.events.push("slice")`
+  // on a plain `events : Array[String]` field: the `Array` shell
+  // is a heap object, so the push needs no `mut` declaration and
+  // no store-back, unlike field assignment (`p.x = 9`, still
+  // rejected above).
+  let decl =
+    #|priv struct Holder {
+    #|  events : Array[String]
+    #|}
+    #|fn Holder::record(self : Holder) -> Unit {
+    #|  self.events.push("slice")
+    #|}
+    #|fn make_holder() -> Holder { Holder::{ events: [] } }
+  let ir = ir_of(decl)
+  assert_has(ir, "define void @Holder__record(ptr %self)")
+  assert_has(ir, "define ptr @make_holder()")
+  let _ = riscv_of(decl)
+  let _ = aarch64_of(decl)
+  // A non-Array field with no declared `push` still rejects.
+  expect_failure(
+    #|struct Counter {
+    #|  count : Int
+    #|}
+    #|fn Counter::bump(self : Counter) -> Unit { self.count.push(1) }
+    ,
+    "must be an Array in the subset",
+  )
+}
+
+///|
 test "struct fields support nested heap types (String, Array, struct, enum)" {
   let source =
     #|struct Inner {
