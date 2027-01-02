@@ -3,6 +3,59 @@
 /// `c/expected.txt` carry the hand-computed numeric expectations; these
 /// tests pin the IR shape (normalization, unsigned compares, `i8`
 /// payload addressing, runtime helper calls) and the rejection rules.
+///|
+test "String::from_array encodes BMP chars as single UTF-16 units" {
+  let source =
+    #|fn from_chars_bmp() -> Int {
+    #|  let s = String::from_array(['a', 'b', 'c'])
+    #|  s.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "str_from_arr_count_cond")
+  assert_has(ir, "str_from_arr_write_dispatch")
+  assert_has(ir, "moonbit_make_string_raw")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "String::from_array accepts an ArrayView slice" {
+  let source =
+    #|fn from_chars_slice(chars : Array[Char], pos : Int) -> String {
+    #|  String::from_array(chars[pos:])
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "str_from_arr_count_cond")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "String::from_array accepts a FixedArray" {
+  let source =
+    #|fn from_chars_fixed() -> Int {
+    #|  let s = String::from_array(FixedArray::make(2, 'x'))
+    #|  s.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "str_from_arr_count_cond")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "String::from_array rejects a non-Char container" {
+  let source =
+    #|fn from_ints() -> String {
+    #|  String::from_array([1, 2, 3])
+    #|}
+  expect_failure(
+    source,
+    "'String::from_array' expects an Array, ArrayView, MutArrayView or FixedArray of Char",
+  )
+}
+
+///|
 test "bytesview data() is the bytes() alias" {
   let source =
     #|fn backing(v : BytesView) -> Bytes {

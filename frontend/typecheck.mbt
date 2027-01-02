@@ -522,6 +522,9 @@ priv enum TeKind {
   TEStringToBytes(TypedExpr)
   /// `bs.to_unchecked_string(offset?, len?)` — `Bytes` -> `String`.
   TEBytesToString(TypedExpr, TypedExpr?, TypedExpr?)
+  /// `String::from_array(chars)` — UTF-16 encode each `Char` of a
+  /// `Char` container into a fresh `String`.
+  TEStringFromArray(TypedExpr)
   /// `bs.to_array()` — `Bytes` -> `Array[Byte]`.
   TEBytesToArray(TypedExpr)
   /// `bs + other` — `Bytes` concatenation.
@@ -5444,6 +5447,7 @@ fn collect_break_types(
         None => ()
       }
     }
+    TEStringFromArray(target) => sub(target)
     TEBytesToArray(target_expr) => sub(target_expr)
     TEBytesAdd(lhs, rhs) => {
       sub(lhs)
@@ -6560,6 +6564,8 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       }
       found
     }
+    SStringFromArray(target_expr) =>
+      expr_contains_break_to(target_expr, target)
     SHashMapNew(seed) => expr_contains_break_to(seed, target)
     SRegexMatch(target_expr, _) => expr_contains_break_to(target_expr, target)
     SMapLit(entries) => {
@@ -16244,6 +16250,31 @@ fn check_expr_mut_try(
         other =>
           raise FrontendError(
             "'.to_unchecked_string()' is only supported on Bytes in the subset, found \{res_name(other)}",
+          )
+      }
+    }
+    SStringFromArray(argument) => {
+      // Core `String::from_array(chars)`: the source must be a
+      // `Char` container (`Array` / `ArrayView` / `MutArrayView` /
+      // `FixedArray`); each `Char` is UTF-16 encoded at lowering.
+      // The source's fresh owned reference is released once read.
+      let typed = check_expr_mut_try(
+        argument, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, None, in_try,
+      )
+      match typed.ty {
+        ResArray(ResChar)
+        | ResArrayView(ResChar)
+        | ResMutArrayView(ResChar)
+        | ResFixedArray(ResChar) =>
+          mk(TEStringFromArray(typed), ResString)
+        ResNever =>
+          raise FrontendError(
+            "'String::from_array' argument: expression never returns",
+          )
+        other =>
+          raise FrontendError(
+            "'String::from_array' expects an Array, ArrayView, MutArrayView or FixedArray of Char, found \{res_name(other)}",
           )
       }
     }
@@ -26090,6 +26121,7 @@ fn collect_free_vars(
         None => ()
       }
     }
+    SStringFromArray(target) => collect_free_vars(target, bound, out)
     SHashMapNew(seed) => collect_free_vars(seed, bound, out)
     SMapLit(entries) =>
       for (_, value) in entries {
@@ -28440,6 +28472,7 @@ fn typed_expr_uses_impl(expr : TypedExpr, impl_name : String) -> Bool {
     TEBytesToString(target, offset, len) =>
       typed_expr_uses_impl(target, impl_name) ||
       opt_list_uses_impl([offset, len], impl_name)
+    TEStringFromArray(target) => typed_expr_uses_impl(target, impl_name)
     TEBytesAdd(lhs, rhs) =>
       typed_expr_uses_impl(lhs, impl_name) ||
       typed_expr_uses_impl(rhs, impl_name)
@@ -30866,6 +30899,7 @@ fn collect_name_refs(
         None => ()
       }
     }
+    SStringFromArray(target) => collect_name_refs(target, bound, out)
     SHashMapNew(seed) => collect_name_refs(seed, bound, out)
     SMapLit(entries) =>
       for (_, value) in entries {
@@ -32335,6 +32369,8 @@ fn rewrite_reexport_refs(
           None => None
         },
       )
+    SStringFromArray(target) =>
+      SStringFromArray(rewrite_reexport_refs(target, bound, table))
     SRegexMatch(target, pattern) =>
       SRegexMatch(rewrite_reexport_refs(target, bound, table), pattern)
     SHashMapNew(seed) => SHashMapNew(rewrite_reexport_refs(seed, bound, table))
@@ -34006,6 +34042,12 @@ fn rewrite_variant_refs(
             )
           None => None
         },
+      )
+    SStringFromArray(target) =>
+      SStringFromArray(
+        rewrite_variant_refs(
+          target, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
       )
     SRegexMatch(target, pattern) =>
       SRegexMatch(
@@ -36267,6 +36309,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
           None => ()
         }
       }
+      TEStringFromArray(target) => walk(target)
       TEBytesToArray(target) => walk(target)
       TEBytesAdd(lhs, rhs) => {
         walk(lhs)
@@ -38908,6 +38951,7 @@ fn collect_container_types(
             None => ()
           }
         }
+        TEStringFromArray(target) => walk(target)
         TEBytesToArray(target) => walk(target)
         TEBytesAdd(lhs, rhs) => {
           walk(lhs)
@@ -39974,6 +40018,7 @@ fn collect_tuple_types(
             None => ()
           }
         }
+        TEStringFromArray(target) => walk(target)
         TEBytesToArray(target) => walk(target)
         TEBytesAdd(lhs, rhs) => {
           walk(lhs)

@@ -541,6 +541,11 @@ priv enum SubExpr {
   /// a `String` over the byte window (no UTF-16 validation).
   /// `None` offset defaults to 0, `None` len to the remainder.
   SBytesToString(SubExpr, SubExpr?, SubExpr?)
+  /// `String::from_array(chars)` (core): a `String` over the
+  /// UTF-16 encoding of each `Char` in an `Array[Char]` /
+  /// `ArrayView[Char]` / `MutArrayView[Char]` / `FixedArray[Char]`
+  /// (BMP chars one code unit, astral chars a surrogate pair).
+  SStringFromArray(SubExpr)
   /// A bare `[e0, e1, ...]` literal in a `Bytes` expected context
   /// (core `float::to_be_bytes` / `to_le_bytes`): the elements are
   /// `Bytes::makei(len, f)` (core `Bytes::makei`; `len <= 0` yields
@@ -6286,6 +6291,22 @@ fn extract_expr(
                     raise error_at(
                       loc,
                       "unsupported 'Bytes::\{method_name.name}' in the subset",
+                    )
+                }
+              } else if bare_receiver == "String" {
+                match method_name.name {
+                  "from_array" => {
+                    if arguments.length() != 1 {
+                      raise error_at(
+                        loc, "'String::from_array' takes exactly one argument in the subset",
+                      )
+                    }
+                    SStringFromArray(arguments[0])
+                  }
+                  _ =>
+                    raise error_at(
+                      loc,
+                      "unsupported 'String::\{method_name.name}' in the subset",
                     )
                 }
               } else if bare_receiver == "HashMap" || bare_receiver == "Map" {

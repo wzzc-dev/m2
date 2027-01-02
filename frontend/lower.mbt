@@ -4798,6 +4798,8 @@ fn Lowerer::lower_expr(
       }
       Some(ptr)
     }
+    TEStringFromArray(target) =>
+      self.lower_string_from_array(target, env, mut_env, loops)
     TEBytesToArray(target) => {
       // `Bytes::to_array()`: copy the `i8` payload into a fresh
       // `Array[Byte]` (zero-extending each byte to `i32`). The
@@ -27514,6 +27516,296 @@ fn Lowerer::trap_ret_zero(self : Lowerer) -> Unit raise {
 }
 
 ///|
+///|
+/// Lower `String::from_array(chars)`: UTF-16-encode each `Char` of a
+/// `Char` container into a fresh `String` payload. A second counting
+/// pass sizes the result (one code unit at or below U+FFFF, a
+/// surrogate pair above it); the first pass walks the same window
+/// again and writes each unit. The source's fresh owned reference
+/// is dropped once copied.
+fn Lowerer::lower_string_from_array(
+  self : Lowerer,
+  target : TypedExpr,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  let src_ptr = self.lower_as_value(
+    target, env, mut_env, loops, "'String::from_array' argument",
+  )
+  let is_view = match target.ty {
+    ResArrayView(_) | ResMutArrayView(_) => true
+    _ => false
+  }
+  let is_array_shell = match target.ty {
+    ResArray(_) => true
+    _ => false
+  }
+  let length_value = if is_view {
+    self.builder.createLoad(
+      self.i32_ty,
+      self.view_field_ptr(src_ptr, 2, self.i32_ty),
+    )
+  } else if is_array_shell {
+    self.array_len_value(src_ptr)
+  } else {
+    self.builder.createLoad(self.i32_ty, self.header_meta_ptr(src_ptr))
+  }
+  // Pass 1: count code units.
+  let func = self.builder.getInsertFunction()
+  let count_idx_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("str_from_arr_count_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    count_idx_ptr,
+  )
+  let count_phi_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("str_from_arr_units"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    count_phi_ptr,
+  )
+  let count_cond = self.add_block(func, "str_from_arr_count_cond")
+  let count_body = self.add_block(func, "str_from_arr_count_body")
+  let count_step = self.add_block(func, "str_from_arr_count_step")
+  let count_merge = self.add_block(func, "str_from_arr_count_merge")
+  let _ = self.builder.createBr(count_cond)
+  self.builder.setInsertPoint(count_cond)
+  let count_current = self.builder.createLoad(self.i32_ty, count_idx_ptr)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSLT(count_current, length_value),
+      count_body,
+      count_merge,
+    )
+  }
+  self.builder.setInsertPoint(count_body)
+  let count_index = self.builder.createLoad(self.i32_ty, count_idx_ptr)
+  let count_elem_ptr = if is_view {
+    self.view_element_ptr(src_ptr, self.i32_ty, count_index)
+  } else if is_array_shell {
+    self.array_element_ptr(src_ptr, self.i32_ty, count_index)
+  } else {
+    self.element_ptr(src_ptr, self.i32_ty, count_index)
+  }
+  let count_cp = self.builder.createLoad(self.i32_ty, count_elem_ptr)
+  // MoonMIR does not translate `select`; branch on the BMP test
+  // and join with a PHI instead.
+  let count_bmp_bb = self.add_block(func, "str_from_arr_count_bmp")
+  let count_astral_bb = self.add_block(func, "str_from_arr_count_astral")
+  let count_join_bb = self.add_block(func, "str_from_arr_count_join")
+  let count_is_bmp = self.builder.createICmpSLE(
+    count_cp,
+    (self.ctx.getConstInt32(0xFFFF) : &@IR.Value),
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      count_is_bmp,
+      count_bmp_bb,
+      count_astral_bb,
+    )
+  }
+  self.builder.setInsertPoint(count_bmp_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(count_join_bb)
+  }
+  self.builder.setInsertPoint(count_astral_bb)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(count_join_bb)
+  }
+  self.builder.setInsertPoint(count_join_bb)
+  let count_units = self.builder.createPHI(
+    self.i32_ty,
+    name=self.fresh_name("str_from_arr_count_units"),
+  )
+  let _ = count_units.addIncoming(
+    (self.ctx.getConstInt32(1) : &@IR.Value),
+    count_bmp_bb,
+  )
+  let _ = count_units.addIncoming(
+    (self.ctx.getConstInt32(2) : &@IR.Value),
+    count_astral_bb,
+  )
+  let count_acc = self.builder.createLoad(self.i32_ty, count_phi_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(count_acc, count_units),
+    count_phi_ptr,
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(count_step)
+  }
+  self.builder.setInsertPoint(count_step)
+  let count_next = self.builder.createLoad(self.i32_ty, count_idx_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(
+      count_next,
+      (self.ctx.getConstInt32(1) : &@IR.Value),
+    ),
+    count_idx_ptr,
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(count_cond)
+  }
+  self.builder.setInsertPoint(count_merge)
+  let unit_count = self.builder.createLoad(self.i32_ty, count_phi_ptr)
+  let result_ptr = self.call_runtime_ptr("moonbit_make_string_raw", [
+    unit_count,
+  ])
+  // Pass 2: encode each Char into the result. `unit_index` tracks
+  // the current code-unit slot; astral chars advance it by two.
+  let write_idx_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("str_from_arr_write_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    write_idx_ptr,
+  )
+  let unit_idx_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("str_from_arr_unit_idx"),
+  )
+  let _ = self.builder.createStore(
+    (self.ctx.getConstInt32(0) : &@IR.Value),
+    unit_idx_ptr,
+  )
+  let write_cond = self.add_block(func, "str_from_arr_write_cond")
+  let write_dispatch = self.add_block(func, "str_from_arr_write_dispatch")
+  let write_bmp = self.add_block(func, "str_from_arr_write_bmp")
+  let write_astral = self.add_block(func, "str_from_arr_write_astral")
+  let write_step = self.add_block(func, "str_from_arr_write_step")
+  let write_merge = self.add_block(func, "str_from_arr_write_merge")
+  let _ = self.builder.createBr(write_cond)
+  self.builder.setInsertPoint(write_cond)
+  let write_current = self.builder.createLoad(self.i32_ty, write_idx_ptr)
+  let write_in_range = self.builder.createICmpSLT(
+    write_current,
+    length_value,
+  )
+  let write_cp_ptr = self.builder.createAlloca(
+    self.i32_ty,
+    name=self.fresh_name("str_from_arr_cp"),
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      write_in_range,
+      write_dispatch,
+      write_merge,
+    )
+  }
+  self.builder.setInsertPoint(write_dispatch)
+  let write_index = self.builder.createLoad(self.i32_ty, write_idx_ptr)
+  let write_elem_ptr = if is_view {
+    self.view_element_ptr(src_ptr, self.i32_ty, write_index)
+  } else if is_array_shell {
+    self.array_element_ptr(src_ptr, self.i32_ty, write_index)
+  } else {
+    self.element_ptr(src_ptr, self.i32_ty, write_index)
+  }
+  let write_cp = self.builder.createLoad(self.i32_ty, write_elem_ptr)
+  let _ = self.builder.createStore(write_cp, write_cp_ptr)
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createCondBr(
+      self.builder.createICmpSLE(
+        write_cp,
+        (self.ctx.getConstInt32(0xFFFF) : &@IR.Value),
+      ),
+      write_bmp,
+      write_astral,
+    )
+  }
+  self.builder.setInsertPoint(write_bmp)
+  let bmp_unit = self.builder.createLoad(self.i32_ty, unit_idx_ptr)
+  let _ = self.builder.createStore(
+    self.low16_bits(self.builder.createLoad(self.i32_ty, write_cp_ptr)),
+    self.element_ptr(result_ptr, (self.ctx.getInt16Ty() : &@IR.Type), bmp_unit),
+  )
+  let _ = self.builder.createStore(
+    self.builder.createAdd(
+      bmp_unit,
+      (self.ctx.getConstInt32(1) : &@IR.Value),
+    ),
+    unit_idx_ptr,
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(write_step)
+  }
+  self.builder.setInsertPoint(write_astral)
+  let astral_cp = self.builder.createLoad(self.i32_ty, write_cp_ptr)
+  let astral_v = self.builder.createSub(
+    astral_cp,
+    (self.ctx.getConstInt32(0x10000) : &@IR.Value),
+  )
+  let astral_high = self.builder.createOr(
+    self.builder.createAnd(
+      self.builder.createLShr(
+        astral_v,
+        (self.ctx.getConstInt32(10) : &@IR.Value),
+      ),
+      (self.ctx.getConstInt32(0x03FF) : &@IR.Value),
+    ),
+    (self.ctx.getConstInt32(0xD800) : &@IR.Value),
+  )
+  let astral_low = self.builder.createOr(
+    self.builder.createAnd(
+      astral_v,
+      (self.ctx.getConstInt32(0x03FF) : &@IR.Value),
+    ),
+    (self.ctx.getConstInt32(0xDC00) : &@IR.Value),
+  )
+  let astral_unit = self.builder.createLoad(self.i32_ty, unit_idx_ptr)
+  let _ = self.builder.createStore(
+    self.low16_bits(astral_high),
+    self.element_ptr(
+      result_ptr,
+      (self.ctx.getInt16Ty() : &@IR.Type),
+      astral_unit,
+    ),
+  )
+  let _ = self.builder.createStore(
+    self.low16_bits(astral_low),
+    self.element_ptr(
+      result_ptr,
+      (self.ctx.getInt16Ty() : &@IR.Type),
+      self.builder.createAdd(
+        astral_unit,
+        (self.ctx.getConstInt32(1) : &@IR.Value),
+      ),
+    ),
+  )
+  let _ = self.builder.createStore(
+    self.builder.createAdd(
+      astral_unit,
+      (self.ctx.getConstInt32(2) : &@IR.Value),
+    ),
+    unit_idx_ptr,
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(write_step)
+  }
+  self.builder.setInsertPoint(write_step)
+  let write_next = self.builder.createLoad(self.i32_ty, write_idx_ptr)
+  let _ = self.builder.createStore(
+    self.builder.createAdd(
+      write_next,
+      (self.ctx.getConstInt32(1) : &@IR.Value),
+    ),
+    write_idx_ptr,
+  )
+  if self.builder.getInsertBlock().getTerminator() is None {
+    let _ = self.builder.createBr(write_cond)
+  }
+  self.builder.setInsertPoint(write_merge)
+  if !self.block_terminated() {
+    self.drop_value(target.ty, src_ptr)
+  }
+  Some(result_ptr)
+}
+
 fn Lowerer::lower_bytes_makei(
   self : Lowerer,
   len : TypedExpr,
