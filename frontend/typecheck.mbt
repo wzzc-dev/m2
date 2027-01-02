@@ -7752,6 +7752,19 @@ fn primitive_method_prim(
     // `Int32::ctz` (core `builtin/intrinsics.mbt`): count of
     // trailing zero bits, 32 for zero (`%i32_ctz`).
     ("Int32", "ctz") => Some(("%i32_ctz", [], ResInt))
+    // The `UInt32`/`Int64`/`UInt64` bit-count intrinsics
+    // (core `builtin/intrinsics.mbt`, merged `main.mbt`):
+    // declared in the main package when present, so the prim
+    // table only covers packages without the declaration.
+    ("UInt32", "clz") => Some(("%u32.clz", [], ResInt))
+    ("UInt32", "popcnt") => Some(("%u32.popcnt", [], ResInt))
+    ("UInt32", "ctz") => Some(("%u32.ctz", [], ResInt))
+    ("Int64", "clz") => Some(("%i64_clz", [], ResInt))
+    ("Int64", "popcnt") => Some(("%i64_popcnt", [], ResInt))
+    ("Int64", "ctz") => Some(("%i64_ctz", [], ResInt))
+    ("UInt64", "clz") => Some(("%u64.clz", [], ResInt))
+    ("UInt64", "popcnt") => Some(("%u64.popcnt", [], ResInt))
+    ("UInt64", "ctz") => Some(("%u64.ctz", [], ResInt))
     ("Int32", "reinterpret_as_uint") =>
       Some(("%i32.to_u32_reinterpret", [], ResUInt))
     ("Int32", "to_int64") => Some(("%i32_to_i64", [], ResInt64))
@@ -7895,6 +7908,7 @@ fn is_primitive_method_name(method : String) -> Bool {
     | "reinterpret_as_double"
     | "is_nan"
     | "clz"
+    | "ctz"
     | "to_int64"
     | "to_double"
     | "land"

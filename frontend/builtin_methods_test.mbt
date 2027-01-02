@@ -544,3 +544,42 @@ test "labelled fold on a declared Type::fold dispatches to the declaration" {
   assert_has(ir, "define i32 @Tree__fold__Int_Int")
   assert_has(ir, "call i32 @Tree__fold__Int_Int")
 }
+
+///|
+test "dot ctz on a struct field without a UInt32::ctz declaration" {
+  // Core `immut/internal/sparse_array` `Bitset::first_idx`
+  // calls `self.0.ctz()`. The declaration lives in the main
+  // package, so a dep package extracts it as a generic
+  // `SMethodCall` and the primitive table must cover it.
+  let source =
+    #|pub struct Bitset(UInt32)
+    #|
+    #|pub fn Bitset::first_idx(self : Bitset) -> Int32 {
+    #|  self.0.ctz()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "mb_ctz32")
+}
+
+///|
+test "dot bit counts on UInt32, UInt64 and Int64" {
+  // The `ctz`/`clz`/`popcnt` primitive-table entries for the
+  // 64-bit families and `UInt32`, previously only `Int32`
+  // was covered.
+  let source =
+    #|fn ctz32(x : UInt32) -> Int32 {
+    #|  x.ctz()
+    #|}
+    #|
+    #|fn clz64(x : UInt64) -> Int32 {
+    #|  x.clz()
+    #|}
+    #|
+    #|fn popcnt64(x : Int64) -> Int32 {
+    #|  x.popcnt()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "mb_ctz32")
+  assert_has(ir, "mb_clz64")
+  assert_has(ir, "mb_popcnt64")
+}
