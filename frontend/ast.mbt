@@ -10002,8 +10002,16 @@ fn extract_expr(
                   SVar(name) =>
                     SHashMapEach(name, extract_expr(only.value, ctx))
                   _ =>
-                    raise error_at(
-                      loc, "'.each()' receiver must be an iterator chain or a 'let mut' variable in the subset",
+                    // Non-chain, non-variable receiver (e.g. a field
+                    // access like `self.tree.each(f)`): a declared
+                    // `Type::each` on a user enum. Route through the
+                    // generic method-call path, which dispatches by
+                    // the receiver's concrete type.
+                    SMethodCall(
+                      receiver,
+                      "each",
+                      [extract_expr(only.value, ctx)],
+                      [],
                     )
                 }
               }

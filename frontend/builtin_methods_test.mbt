@@ -321,6 +321,32 @@ test "two-argument get on a generic enum dispatches to Type::get" {
 }
 
 ///|
+test "each on a field receiver dispatches to declared Type::each" {
+  // Core's `immut/vector` `Vector::each` body is
+  // `self.tree.each(f)`: a field-access receiver is a declared
+  // enum method, not an iterator chain or a `let mut` variable.
+  let source =
+    #|priv enum Tree[T] {
+    #|  Leaf(Array[T])
+    #|  Empty
+    #|}
+    #|fn[A] Tree::each(self : Tree[A], f : (A) -> Unit raise?) -> Unit raise? {
+    #|  ()
+    #|}
+    #|struct Vector[A] {
+    #|  tree : Tree[A]
+    #|}
+    #|pub fn[A] Vector::each(self : Vector[A], f : (A) -> Unit raise?) -> Unit raise? {
+    #|  self.tree.each(f)
+    #|}
+    #|pub fn walk(v : Vector[Int32], f : (Int32) -> Unit raise?) -> Unit raise? {
+    #|  Vector::each(v, f)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "@Tree__each__Int(")
+  assert_has(ir, "call void @Tree__each__Int(ptr")
+}
+
 test "unknown method on a builtin receiver is rejected at typecheck" {
   expect_failure(
     (

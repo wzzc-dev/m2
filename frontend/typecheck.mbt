@@ -2789,12 +2789,24 @@ fn resolve_named_ty_with_generic(
           ),
         )
       }
+      // The raising error type resolves like any other type:
+      // `TyNamed("Failure")` (the `raise?` fold) becomes
+      // `TyEnum("Failure")`, so a `TyFn` signature stored in `sigs`
+      // never keeps an unresolved `TyNamed` for `ty_to_res`.
       TyFn(
         resolved,
         resolve_named_ty_with_generic(
           ret, structs, enums, generic_structs, generic_enums,
         ),
-        raising,
+        match raising {
+          Some(err_ty) =>
+            Some(
+              resolve_named_ty_with_generic(
+                err_ty, structs, enums, generic_structs, generic_enums,
+              ),
+            )
+          None => None
+        },
       )
     }
     TyTuple(elems) => {
