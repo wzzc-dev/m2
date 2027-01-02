@@ -354,6 +354,58 @@ test "empty array in a non-generic struct literal takes the field type" {
 }
 
 ///|
+test "unannotated push inside a declared Array::map call" {
+  // When `Array::map` is declared, `SMap` dispatches through
+  // `check_builtin_method_call`; the callback's `U` result type is
+  // still unbound, so the parameter types are hinted as a partial
+  // `ResFn` to fill the unannotated closure parameter.
+  let source =
+    #|pub fn[T, U] Array::map(self : Array[T], f : (T) -> U raise?) -> Array[U] raise? {
+    #|  let arr = Array::unsafe_make_uninit(self.length())
+    #|  for i, v in self {
+    #|    arr.unsafe_set(i, f(v))
+    #|  }
+    #|  arr
+    #|}
+    #|fn run(input : Array[Int]) -> Unit raise? {
+    #|  let seen = []
+    #|  let _ = input.map(x => {
+    #|    seen.push(x)
+    #|    x + 1
+    #|  })
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @run(ptr")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "unannotated push inside a declared Array::map over a literal" {
+  let source =
+    #|pub fn[T, U] Array::map(self : Array[T], f : (T) -> U raise?) -> Array[U] raise? {
+    #|  let arr = Array::unsafe_make_uninit(self.length())
+    #|  for i, v in self {
+    #|    arr.unsafe_set(i, f(v))
+    #|  }
+    #|  arr
+    #|}
+    #|fn run() -> Unit raise? {
+    #|  let input = [4, 8, 3]
+    #|  let seen = []
+    #|  let _ = input.map(x => {
+    #|    seen.push(x)
+    #|    x + 1
+    #|  })
+    #|}
+    #|pub fn main() -> Unit { }
+  let ir = ir_of(source)
+  assert_has(ir, "define void @run()")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
 test "push of a pattern-bound value inside for x in xs over an Array" {
   // The `Label(value)` binding's type comes from tentatively typing
   // the `for` iterable, so `labels` infers as `Array[String]`.

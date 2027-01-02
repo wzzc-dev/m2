@@ -8626,6 +8626,46 @@ fn first_trait_impl(
 }
 
 ///|
+/// Partial `ResFn` hint for a callback parameter whose result type is
+/// still unbound (e.g. `Array::map`'s `f : (T) -> U`): the parameter
+/// types are fixed by the receiver's bindings, so hint those and let
+/// `SClosure` fill unannotated parameters; the result falls back to
+/// the enclosing `Array[ret]` expectation when present, else `Unit`.
+/// Returns `None` when any parameter type cannot be resolved.
+fn callback_param_hint(substituted : Ty, expected : ResTy?, ctx : CheckCtx) -> ResTy? {
+  match substituted {
+    TyFn(fn_params, _, _) => {
+      let param_res : Array[ResTy] = []
+      let mut ok = true
+      for fn_param in fn_params {
+        let converted : ResTy? = Some(ty_to_res(resolve_decl_ty(fn_param, ctx))) catch {
+          _ => None
+        }
+        match converted {
+          Some(res) => param_res.push(res)
+          None => ok = false
+        }
+      }
+      if ok {
+        Some(
+          ResFn(
+            param_res,
+            match expected {
+              Some(ResArray(ret)) => ret
+              _ => ResUnit
+            },
+            None,
+          ),
+        )
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
 fn check_builtin_method_call(
   recv : String,
   method : String,
@@ -8879,16 +8919,21 @@ fn check_builtin_method_call(
       // unresolved generic names. A resolved `Option__X` hint binds
       // the argument's generic parameter to the outer variable, which
       // unification then accepts.
-      let param_hint : ResTy? = {
-        let converted : ResTy? = Some(
-          ty_to_res(resolve_decl_ty(substituted, ctx)),
-        ) catch {
-          _ => None
-        }
-        match converted {
-          Some(res) => Some(res)
-          None => expected
-        }
+      let converted : ResTy? = Some(
+        ty_to_res(resolve_decl_ty(substituted, ctx)),
+      ) catch {
+        _ => None
+      }
+      let param_hint : ResTy? = match converted {
+        Some(res) => Some(res)
+        // A callback parameter `(T) -> U` whose result type is
+        // still unbound (`U` is only fixed by the closure body,
+        // e.g. `Array::map`) cannot convert wholesale. Hint the
+        // parameter types — which the receiver's bindings do fix —
+        // as a partial `ResFn` so an unannotated closure parameter
+        // fills in; the result falls back to the enclosing
+        // `Array[ret]` expectation when present, else `Unit`.
+        None => callback_param_hint(substituted, expected, ctx)
       }
       let typed = check_expr_mut_try(
         arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
