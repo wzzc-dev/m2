@@ -7436,7 +7436,9 @@ fn Lowerer::lower_expr(
         ResArray(elem)
         | ResFixedArray(elem)
         | ResReadOnlyArray(elem)
-        | ResUninitializedArray(elem) => elem
+        | ResUninitializedArray(elem)
+        | ResArrayView(elem)
+        | ResMutArrayView(elem) => elem
         _ =>
           raise FrontendError(
             "internal lowering error: array literal has non-array/FixedArray/ReadOnlyArray type",
@@ -7508,6 +7510,18 @@ fn Lowerer::lower_expr(
           // length, as before).
           match expr.ty {
             ResArray(_) => Some(self.make_array_shell(ptr, len_value))
+            ResArrayView(_) =>
+              Some(
+                self.construct_view(
+                  "ArrayView", ptr, self.ctx.getConstInt32(0), len_value,
+                ),
+              )
+            ResMutArrayView(_) =>
+              Some(
+                self.construct_view(
+                  "MutArrayView", ptr, self.ctx.getConstInt32(0), len_value,
+                ),
+              )
             _ => Some(ptr)
           }
         }
@@ -7543,8 +7557,22 @@ fn Lowerer::lower_expr(
           // Only `Array[T]` gets the `{ buf, len }` shell;
           // `FixedArray`/`ReadOnlyArray`/`UninitializedArray`
           // keep the raw payload pointer (header meta = length).
+          // `ArrayView`/`MutArrayView` literals wrap the payload
+          // in a `{ buf, start=0, length }` view object.
           match expr.ty {
             ResArray(_) => Some(self.make_array_shell(buf, len_value))
+            ResArrayView(_) =>
+              Some(
+                self.construct_view(
+                  "ArrayView", buf, self.ctx.getConstInt32(0), len_value,
+                ),
+              )
+            ResMutArrayView(_) =>
+              Some(
+                self.construct_view(
+                  "MutArrayView", buf, self.ctx.getConstInt32(0), len_value,
+                ),
+              )
             _ => Some(buf)
           }
         }

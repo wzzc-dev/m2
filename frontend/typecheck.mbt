@@ -17511,6 +17511,14 @@ fn check_expr_mut_try(
             return mk(TEArrayLit([]), ResReadOnlyArray(elem))
           Some(ResUninitializedArray(elem)) =>
             return mk(TEArrayLit([]), ResUninitializedArray(elem))
+          // An `ArrayView[T]` / `MutArrayView[T]` parameter
+          // (`Map([], capacity=...)`'s `arr : ArrayView[(K, V)]`):
+          // the empty literal is the empty view over a fresh empty
+          // backing payload.
+          Some(ResArrayView(elem)) =>
+            return mk(TEArrayLit([]), ResArrayView(elem))
+          Some(ResMutArrayView(elem)) =>
+            return mk(TEArrayLit([]), ResMutArrayView(elem))
           Some(ResString) => return mk(TEStringLit([]), ResString)
           _ =>
             raise FrontendError(

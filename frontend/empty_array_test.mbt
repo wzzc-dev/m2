@@ -515,3 +515,41 @@ test "unannotated push inside an assert_eq operand over a declared Array::map ca
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }
+
+///|
+test "empty array literal as an ArrayView argument of a declared constructor" {
+  // `Map([], capacity=...)` passes the empty literal to an
+  // `ArrayView[(K, V)]` parameter: the parameter's element type
+  // fixes the literal, which lowers as an empty view.
+  let source =
+    #|struct Map[K, V] {
+    #|  mut size : Int32
+    #|}
+    #|pub fn Map::Map(arr : ArrayView[(Bytes, Int32)], capacity? : Int32) -> Map[Bytes, Int32] {
+    #|  let _ = arr.length()
+    #|  abort("stub")
+    #|}
+    #|fn run() -> Unit {
+    #|  let map : Map[Bytes, Int32] = Map([], capacity=1024)
+    #|  let _ = map
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @run()")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "empty array literal as a plain ArrayView parameter" {
+  let source =
+    #|fn f(xs : ArrayView[Int]) -> Int32 {
+    #|  xs.length()
+    #|}
+    #|fn run() -> Unit {
+    #|  let _ = f([])
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @run()")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
