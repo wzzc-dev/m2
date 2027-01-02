@@ -88,8 +88,19 @@ pub fn compile_ir_with_imports_for_target_with_files(
       target,
       [],
     )
+    let imported_traits = collect_imported_traits(
+      import_decls_of(source, file_targets, target),
+      import_sources,
+      target,
+      [],
+    )
     let (program, ctx) = extract_program_with_file_targets(
-      source, file_targets, target, import_sources, imported_methods,
+      source,
+      file_targets,
+      target,
+      import_sources,
+      imported_methods,
+      imported_traits,
     )
     let typed = check_program_with_imports(program, import_sources, ctx, false)
     lower_program(typed, false)
@@ -148,12 +159,19 @@ pub fn compile_test_main_with_imports_for_target(
       target,
       [],
     )
+    let imported_traits = collect_imported_traits(
+      import_decls_of_test_mode(source, Map([]), target, true),
+      import_sources,
+      target,
+      [],
+    )
     let (program, ctx) = extract_program_with_prefix_test_mode(
       source,
       None,
       target,
       import_sources,
       imported_methods,
+      imported_traits,
       true,
     )
     let typed = check_program_with_imports(program, import_sources, ctx, true)

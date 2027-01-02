@@ -308,6 +308,60 @@ test "type parameter trait method dispatches through the bound impl" {
 }
 
 ///|
+/// An imported trait head (`@json.FromJson::from_json`) inside a
+/// generic impl: the trait merges under its mangled name and the
+/// expected element type binds the generic impl template, exactly
+/// as the local `FromJson::from_json` head does.
+test "imported trait head dispatches through the expected type" {
+  let json_pkg =
+    #|pub trait FromJson {
+    #|  fn from_json(data : Json, tag : Int32) -> Self
+    #|}
+    #|pub struct Json {
+    #|  pub v : Int32
+    #|}
+    #|pub impl FromJson for Int32 with fn from_json(data : Json, tag : Int32) -> Int32 {
+    #|  data.v + tag
+    #|}
+  let source =
+    #|import { "wzzc-dev/json" }
+    #|
+    #|pub impl[A : @json.FromJson] @json.FromJson for Array[A] with fn from_json(
+    #|  data : @json.Json,
+    #|  tag : Int32,
+    #|) -> Array[A] {
+    #|  let elem : A = @json.FromJson::from_json(data, tag)
+    #|  Array::make(1, elem)
+    #|}
+    #|fn [A : @json.FromJson] decode(
+    #|  seed : Array[A],
+    #|  data : @json.Json,
+    #|  tag : Int32,
+    #|) -> Array[A] {
+    #|  let elem = A::from_json(data, tag)
+    #|  let mut xs = seed
+    #|  xs.push(elem)
+    #|  xs
+    #|}
+    #|fn build_int() {
+    #|  let inner : Array[Int32] = Array::make(0, 0)
+    #|  let seed : Array[Array[Int32]] = [inner]
+    #|  let _ = decode(seed, @json.Json::{ v: 1 }, 2)
+    #|}
+  let ir =
+    @frontend.compile_ir_with_imports(
+      source,
+      Map([("wzzc-dev/json", json_pkg)]),
+    ).to_string() catch {
+      FrontendError(message) => fail("unexpected FrontendError: " + message)
+    }
+  assert_has(ir, "define i32 @impl_json__FromJson_Int32_from_json(")
+  assert_has(ir, "define ptr @impl_json__FromJson_Array__Int_from_json(")
+  assert_has(ir, "call ptr @impl_json__FromJson_Array__Int_from_json(")
+  assert_has(ir, "call i32 @impl_json__FromJson_Int32_from_json(")
+}
+
+///|
 test "type parameter trait method without a constraint is rejected" {
   let source =
     #|trait FromJson {

@@ -1779,6 +1779,15 @@ priv struct ExtractCtx {
   /// Filled by `extract_program_with_prefix` before any function
   /// is extracted.
   local_traits : Array[String]
+  /// Traits declared by this package's direct imports, keyed by
+  /// their mangled name (`<alias>__<Trait>`). A qualified
+  /// `@alias.Trait::method(...)` call routes to `STraitStaticCall`
+  /// under the mangled trait name, exactly as a local trait head
+  /// routes under its bare name. Seeded by the compile entry
+  /// points (and by `resolve_imported_package` for nested imports)
+  /// from the resolved import surfaces; empty during the initial
+  /// extraction of a package whose imports are unresolved.
+  imported_traits : Map[String, Bool]
   /// Names of every generic type parameter declared with a trait
   /// constraint anywhere in this package (`fn[T : Trait]`,
   /// `impl[T : Trait]`, `trait` quantifiers): a qualified
@@ -1791,6 +1800,16 @@ priv struct ExtractCtx {
   /// `extract_program_with_prefix` before any function is
   /// extracted.
   type_param_constraints : Array[String]
+  /// Type parameters of the declaration whose body is currently
+  /// being extracted (`fn [T, ...]` / `impl[T, ...]`); `let`
+  /// annotations and ascriptions inside the body extract against
+  /// this set so a parameter spelling (`let elem : A = ...`) becomes
+  /// a `TyVar` that instantiation substitutes, not a `TyNamed`
+  /// that typecheck would reject. Empty outside a generic body and
+  /// during signature extraction. Saved/restored around nested
+  /// bodies (closures do not rebind it: a closure inside a generic
+  /// function still mentions the enclosing parameters).
+  current_type_params : Ref[Array[String]]
   /// Type aliases (`type Alias[T, ...] = Target`) of this package,
   /// keyed by alias name. `extract_type` expands a reference to an
   /// alias by substituting its type arguments into the stored target
@@ -7122,6 +7141,21 @@ fn extract_expr(
                 // spellings resolve through `builtin_methods` /
                 // dedicated desugars above.
                 STraitStaticCall(type_name, method_name.name, arguments)
+              } else if (match qualified_pkg {
+                Some(alias_) =>
+                  ctx.imported_traits.contains(alias_ + "__" + type_name)
+                None => false
+              }) {
+                // An imported trait head (`@json.FromJson::from_json`
+                // inside a package importing `json`): the trait
+                // merges under its mangled name, so the static call
+                // carries the mangled head for the typechecker's
+                // trait/impl lookups.
+                STraitStaticCall(
+                  qualified_pkg.unwrap() + "__" + type_name,
+                  method_name.name,
+                  arguments,
+                )
               } else if ctx.type_param_constraints.contains(bare_receiver) {
                 // A constructor-style trait method through a
                 // generic type parameter (`A::from_json(json,
@@ -7381,7 +7415,8 @@ fn extract_expr(
       // (anonymous record literals resolve through it) and check
       // the RHS strictly against it.
       let (unwrapped, ann) = match pattern {
-        Constraint(pat~, ty~) => (pat, Some(extract_type(ty, [], ctx)))
+        Constraint(pat~, ty~) =>
+          (pat, Some(extract_type(ty, ctx.current_type_params.val, ctx)))
         _ => (pattern, None)
       }
       match unwrapped {
@@ -10259,7 +10294,10 @@ fn extract_expr(
       // Type ascription `(expr : Type)`: the annotation is a
       // declaration-level type; typecheck checks the operand
       // against it and requires the result to match.
-      SAscribe(extract_expr(expr, ctx), extract_type(ty, [], ctx))
+      SAscribe(
+        extract_expr(expr, ctx),
+        extract_type(ty, ctx.current_type_params.val, ctx),
+      )
     Constr(constr~, loc~) =>
       // A bare uppercase identifier parses as `Constr` with
       // `NoExtraInfo`, not `Ident` — that is either a zero-argument
@@ -11350,7 +11388,10 @@ fn extract_fun(
       for (param_name, _) in params {
         ctx.bound_names.push(param_name)
       }
+      let saved_type_params = ctx.current_type_params.val
+      ctx.current_type_params.val = type_params
       let body_expr = extract_expr(expr, ctx)
+      ctx.current_type_params.val = saved_type_params
       let mut i = 0
       while i < params.length() {
         let _ = ctx.bound_names.pop()
@@ -12938,7 +12979,10 @@ fn extract_impl(
       for (param_name, _) in rest {
         ctx.bound_names.push(param_name)
       }
+      let saved_type_params = ctx.current_type_params.val
+      ctx.current_type_params.val = all_type_params
       let body_expr = extract_expr(expr, ctx)
+      ctx.current_type_params.val = saved_type_params
       let mut i = 0
       while i < rest.length() + (if constructor_style { 0 } else { 1 }) {
         let _ = ctx.bound_names.pop()
@@ -14135,6 +14179,7 @@ fn extract_program(
     "native",
     Map([]),
     Map([]),
+    Map([]),
     false,
   )
 }
@@ -14293,6 +14338,7 @@ fn extract_program_with_file_targets(
   target : String,
   import_sources : Map[String, String],
   imported_methods : Map[String, String],
+  imported_traits : Map[String, Bool],
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
   extract_program_with_prefix_test_mode(
     filter_source_by_file_targets(source, file_targets, target),
@@ -14300,6 +14346,7 @@ fn extract_program_with_file_targets(
     target,
     import_sources,
     imported_methods,
+    imported_traits,
     false,
   )
 }
@@ -14326,9 +14373,16 @@ fn extract_program_with_prefix(
   target : String,
   import_sources : Map[String, String],
   imported_methods : Map[String, String],
+  imported_traits : Map[String, Bool],
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
   extract_program_with_prefix_test_mode(
-    source, prefix, target, import_sources, imported_methods, false,
+    source,
+    prefix,
+    target,
+    import_sources,
+    imported_methods,
+    imported_traits,
+    false,
   )
 }
 
@@ -14344,6 +14398,7 @@ fn extract_program_with_prefix_test_mode(
   target : String,
   import_sources : Map[String, String],
   imported_methods : Map[String, String],
+  imported_traits : Map[String, Bool],
   test_mode : Bool,
 ) -> (SubProgram, ExtractCtx) raise FrontendError {
   let (effects, rewritten) = parse_effect_declarations(source)
@@ -14668,7 +14723,9 @@ fn extract_program_with_prefix_test_mode(
     const_table: Map([]),
     local_funcs,
     local_traits,
+    imported_traits,
     type_param_constraints,
+    current_type_params: Ref([]),
     intrinsic_methods,
     builtin_methods,
     builtin_method_arities,
@@ -16258,7 +16315,9 @@ fn collect_import_ctx_test_mode(
     const_table: Map([]),
     local_funcs: [],
     local_traits: [],
+    imported_traits: Map([]),
     type_param_constraints: [],
+    current_type_params: Ref([]),
     intrinsic_methods: Map([]),
     builtin_methods: Map([]),
     builtin_method_arities: Map([]),
